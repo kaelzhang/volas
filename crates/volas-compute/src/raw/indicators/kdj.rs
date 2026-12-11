@@ -3,90 +3,6 @@
 
 
 
-#[cfg(test)]
-use super::oscillators::rsv_value;
-#[cfg(test)]
-use crate::raw::kernels::{self, canonical_zero};
-/// KDJ's RSV: [`rsv_value`] over each `period_rsv`-bar window, and — before the first
-/// full window — over the bars available so far (the 通达信 convention for KDJ, a
-/// China-origin indicator: `LLV` / `HHV` of fewer bars than the period reduce what there
-/// is). So %K is seeded from real RSVs, never from a warm-up placeholder.
-#[cfg(test)]
-fn kdj_rsv(high: &[f64], low: &[f64], close: &[f64], period_rsv: usize) -> Vec<f64> {
-    let llv = kernels::rolling_min(low, period_rsv);
-    let mut rsv = kernels::rolling_max(high, period_rsv);
-    let n = close.len();
-    rsv.truncate(n);
-    let warm = period_rsv.saturating_sub(1).min(n);
-    let (mut hh, mut ll) = (f64::NEG_INFINITY, f64::INFINITY);
-    for i in 0..warm {
-        // A partial window: NaN marks a previously missing input; ±inf are
-        // extrema identities until a real input replaces them.
-        hh = if hh.is_nan() || high[i].is_nan() { f64::NAN } else { hh.max(high[i]) };
-        ll = if ll.is_nan() || low[i].is_nan() { f64::NAN } else { ll.min(low[i]) };
-        rsv[i] = rsv_value(close[i], canonical_zero(hh), canonical_zero(ll));
-    }
-    for ((h, &l), &c) in rsv[warm..n].iter_mut().zip(&llv[warm..n]).zip(&close[warm..]) {
-        *h = rsv_value(c, *h, l);
-    }
-    rsv
-}
-
-/// KDJ %K line.
-#[cfg(test)]
-pub fn kdj_k(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period_rsv: usize,
-    period_k: usize,
-    init: f64,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let rsv = kdj_rsv(high, low, close, period_rsv);
-    let ws = crate::raw::codec_test_support::workspace();
-    kernels::ewma_with_init_in(&rsv, period_k, init, &ws, 0).expect("kdj_k ewma allocation")
-}
-
-/// KDJ %D line.
-#[cfg(test)]
-pub fn kdj_d(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period_rsv: usize,
-    period_k: usize,
-    period_d: usize,
-    init: f64,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let rsv = kdj_rsv(high, low, close, period_rsv);
-    let ws = crate::raw::codec_test_support::workspace();
-    let k = kernels::ewma_with_init_in(&rsv, period_k, init, &ws, 0).expect("kdj_d ewma allocation");
-    kernels::ewma_with_init_in(&k, period_d, init, &ws, 0).expect("kdj_d ewma allocation")
-}
-
-/// KDJ %J line (`3K - 2D`).
-#[cfg(test)]
-pub fn kdj_j(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period_rsv: usize,
-    period_k: usize,
-    period_d: usize,
-    init: f64,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let rsv = kdj_rsv(high, low, close, period_rsv);
-    let ws = crate::raw::codec_test_support::workspace();
-    let k = kernels::ewma_with_init_in(&rsv, period_k, init, &ws, 0).expect("kdj_j ewma allocation");
-    let d = kernels::ewma_with_init_in(&k, period_d, init, &ws, 0).expect("kdj_j ewma allocation");
-    let mut out = k;
-    for (k, d) in out.iter_mut().zip(d) { *k = kdj_j_value(*k, d); }
-    out
-}
-
 #[inline(always)]
 pub(crate) fn kdj_j_value(k: f64, d: f64) -> f64 {
     let project = |[k, d]: [f64; 2]| 3.0 * k - 2.0 * d;
@@ -114,9 +30,10 @@ mod tests {
     fn kdj_resume_is_bit_identical_to_full() {
         let (high, low, close) = ohlc(150);
         let (p, pk, pd, init) = (9usize, 3usize, 3usize, 50.0);
-        let k_full = kdj_k(&high, &low, &close, p, pk, init);
-        let d_full = kdj_d(&high, &low, &close, p, pk, pd, init);
-        let j_full = kdj_j(&high, &low, &close, p, pk, pd, init);
+        let (hc, lc, cc) = (col(&high), col(&low), col(&close));
+        let k_full = values(crate::indicators::kdj_k(&hc, &lc, &cc, p, pk, init, obs_options(), &mut budget()).unwrap());
+        let d_full = values(crate::indicators::kdj_d(&hc, &lc, &cc, p, pk, pd, init, obs_options(), &mut budget()).unwrap());
+        let j_full = values(crate::indicators::kdj_j(&hc, &lc, &cc, p, pk, pd, init, obs_options(), &mut budget()).unwrap());
         let kk = IndicatorKernel::Kdj { period_rsv: p, period_k: pk, period_d: pd, init, line: KdjLine::K };
         let kd = IndicatorKernel::Kdj { period_rsv: p, period_k: pk, period_d: pd, init, line: KdjLine::D };
         let kj = IndicatorKernel::Kdj { period_rsv: p, period_k: pk, period_d: pd, init, line: KdjLine::J };
@@ -162,34 +79,56 @@ mod tests {
 
 #[cfg(test)]
 mod sentinel_tests {
-    use super::*;
-
     #[test]
     fn partial_extrema_identities_are_not_missing_inputs() {
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+        let omit = volas_core::IndicatorOptions {
+            nan_policy: volas_core::NanPolicy::Omit,
+            ..volas_core::IndicatorOptions::default()
+        };
+        let rsv_via_prod = |h: &[f64], l: &[f64], c: &[f64]| {
+            values(crate::indicators::kdj_k(&col(h), &col(l), &col(c), 3, 1, 50.0, prop_options(), &mut budget()).unwrap())
+        };
         let high = [3.0, 4.0, 5.0, 6.0];
         let low = [1.0, 2.0, 3.0, 4.0];
         let close = [2.0, 3.0, 4.0, 5.0];
-        let got = kdj_rsv(&high, &low, &close, 3);
+        let got = rsv_via_prod(&high, &low, &close);
         assert_eq!(got[0], 50.0);
         assert_eq!(got[1], (3.0 - 1.0) / (4.0 - 1.0) * 100.0);
+        let rsv_value = |c: f64, h: f64, l: f64| if h == l { 0.0 } else { (c - l) / (h - l) * 100.0 };
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut h = high;
             h[0] = bad;
-            let got = kdj_rsv(&h, &low, &close, 3);
+            let got = rsv_via_prod(&h, &low, &close);
             for (i, &value) in got[..3].iter().enumerate() {
                 if bad.is_nan() { assert!(value.is_nan()); }
                 else { assert_eq!(value, rsv_value(close[i], h[..=i].iter().copied().fold(f64::NEG_INFINITY, f64::max), low[0])); }
             }
-            assert_eq!(got[3], 75.0);
+            if bad.is_nan() {
+                assert!(got[3].is_nan());
+                let omitted = values(crate::indicators::kdj_k(&col(&h), &col(&low), &col(&close), 3, 1, 50.0, omit, &mut budget()).unwrap());
+                assert_eq!(omitted[3], 75.0);
+            } else {
+                assert_eq!(got[3], 75.0);
+            }
             let mut l = low;
             l[0] = bad;
-            let got = kdj_rsv(&high, &l, &close, 3);
+            let got = rsv_via_prod(&high, &l, &close);
+            let row0_nan = bad.is_nan() || rsv_value(close[0], high[0], bad).is_nan();
             for (i, &value) in got[..3].iter().enumerate() {
                 let expected = rsv_value(close[i], high[i], l[..=i].iter().copied().fold(f64::INFINITY, f64::min));
-                if bad.is_nan() || expected.is_nan() { assert!(value.is_nan()); }
+                if row0_nan || expected.is_nan() { assert!(value.is_nan()); }
                 else { assert_eq!(value, expected); }
             }
-            assert_eq!(got[3], 75.0);
+            if row0_nan {
+                assert!(got[3].is_nan());
+                if bad.is_nan() {
+                    let omitted = values(crate::indicators::kdj_k(&col(&high), &col(&l), &col(&close), 3, 1, 50.0, omit, &mut budget()).unwrap());
+                    assert_eq!(omitted[3], 75.0);
+                }
+            } else {
+                assert_eq!(got[3], 75.0);
+            }
         }
     }
 }

@@ -375,9 +375,12 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
     let execution_workspace = |bytes: u128| {
         let mut plan = MaterializationPlan::new("execution workspace", 0);
         let slot = plan.push_workspace(0, bytes);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
         admitted.finish();
+        scope.commit();
         workspace
     };
     let make = |start, len| {
@@ -551,14 +554,19 @@ fn a_plan_counts_frozen_words_already_charged_to_the_budget() {
         let slot = plan.push_workspace(0, 1);
         (plan, slot)
     };
-    assert!(matches!(
-        make_plan().0.admit(&mut budget),
-        Err(VolasError::Memory(_))
-    ));
+    {
+        let mut scope = budget.scope();
+        assert!(matches!(
+            make_plan().0.admit(&mut scope),
+            Err(VolasError::Memory(_))
+        ));
+    }
     assert_eq!(budget.committed(), frozen_bytes as u128);
     drop(state);
     let (plan, slot) = make_plan();
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
 }

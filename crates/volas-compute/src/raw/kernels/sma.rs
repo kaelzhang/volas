@@ -179,27 +179,6 @@ unsafe fn finish_sma<const INTERNAL: bool, S: crate::pass::StateSink>(
     valid.then(|| out.finish())
 }
 
-#[cfg(test)]
-#[test]
-fn sma_discards_a_speculative_mean_with_the_write_marker_payload() {
-    use crate::buf::OutBuf;
-    use crate::pass::ValueSink;
-    let src = [1.0, 2.0, 3.0];
-    let poison = f64::from_bits(0x7ff8_0000_dead_beef);
-    let fill = |mut out: OutBuf| {
-        out.writable(1..3)[0].write(poison);
-        out.writable(1..3)[1].write(2.5);
-        out
-    };
-    let direct = fill(OutBuf::warmup(3, 1));
-    let sink = fill(OutBuf::from_initialized(vec![f64::NAN; 3], 1));
-    // SAFETY: the prefix and both candidate means have been written.
-    unsafe {
-        assert!(finish_sma::<false, ()>(direct, &src, 1, false).is_none());
-        assert!(finish_sma::<false, ValueSink>(sink, &src, 1, false).is_none());
-    }
-}
-
 /// With terms at least 2^-760, the sum lies on the 2^-812 lattice.
 /// After division by a usize, a nonzero quotient is at least 2^-876.
 /// Its 53-bit significand and a second division in the correction still
@@ -675,5 +654,30 @@ impl Slide<1> {
         };
         slide.write_state(next);
         Ok(Some(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sma_discards_a_speculative_mean_with_the_write_marker_payload() {
+        use crate::buf::OutBuf;
+        use crate::pass::ValueSink;
+        let src = [1.0, 2.0, 3.0];
+        let poison = f64::from_bits(0x7ff8_0000_dead_beef);
+        let fill = |mut out: OutBuf| {
+            out.writable(1..3)[0].write(poison);
+            out.writable(1..3)[1].write(2.5);
+            out
+        };
+        let direct = fill(OutBuf::from_reserved(Vec::with_capacity(3), 3, 1));
+        let sink = fill(OutBuf::from_initialized(vec![f64::NAN; 3], 1));
+        // SAFETY: the prefix and both candidate means have been written.
+        unsafe {
+            assert!(finish_sma::<false, ()>(direct, &src, 1, false).is_none());
+            assert!(finish_sma::<false, ValueSink>(sink, &src, 1, false).is_none());
+        }
     }
 }

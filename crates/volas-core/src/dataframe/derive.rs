@@ -187,16 +187,15 @@ impl DataFrame {
         let mut budget = match workspace {
             Some(workspace) => workspace.memory_budget(end - start, resident)?,
             None => {
-                let mut budget = MemoryBudget::host_default();
-                budget.charge_persistent(end - start, resident, "frame slice bytes")?;
-                budget
+                let host = MemoryBudget::host_default();
+                host.check_transient(end - start, resident, "frame slice bytes")?;
+                MemoryBudget::with_cap(Some((host.limit() - resident) as u64))
             }
         };
-        let baseline = budget.committed();
         let (columns, index) =
             self.slice_columns_in_budget(&self.columns, start, end, &mut budget)?;
         let frame = self.same_schema(columns, index)?;
-        Ok((frame, budget.committed() - baseline))
+        Ok((frame, budget.committed()))
     }
 
     fn slice_columns_and_index(
@@ -254,9 +253,11 @@ impl DataFrame {
             budget.check_transient(count, gather_columns_lower_bytes(&columns, count), role)?;
             let mut mat = crate::MaterializationPlan::new(role, count);
             let first_slot = plan_gather_columns(&columns, stride.iter(), &mut mat)?;
-            let mut admitted = mat.admit(&mut budget)?;
+            let mut scope = budget.scope();
+            let mut admitted = mat.admit(&mut scope)?;
             let out = gather_columns_admitted(&columns, stride.iter(), &mut admitted, first_slot)?;
             admitted.finish();
+            scope.commit();
             DataFrame::new_series(names, out, index)
         } else {
             self.take(&stride.positions()?)
@@ -299,12 +300,14 @@ impl DataFrame {
             crate::Lifetime::Persistent,
         );
         let first_slot = plan_gather_columns(columns, positions.iter().copied(), &mut mat)?;
-        let mut admitted = mat.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         let index = self
             .index
             .take_admitted(positions, &mut admitted, index_slot)?;
         let out = gather_columns_admitted(columns, positions.iter().copied(), &mut admitted, first_slot)?;
         admitted.finish();
+        scope.commit();
         Ok((out, index))
     }
 
@@ -448,9 +451,11 @@ impl DataFrame {
         let mut budget = crate::MemoryBudget::host_default();
         budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
         let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, live_bytes, role);
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         if targets.is_empty() {
             admitted.finish();
+            scope.commit();
             return self.try_clone();
         }
         let mut columns = self.columns().to_vec();
@@ -460,6 +465,7 @@ impl DataFrame {
             columns[pos] = out;
         }
         admitted.finish();
+        scope.commit();
         self.derive_new_series_columns(columns)
     }
 
@@ -482,7 +488,8 @@ impl DataFrame {
         }
         budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
         let plan = crate::ColumnOpPlan::for_columns(self.columns(), op, role);
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let mut columns = Vec::with_capacity(self.width());
         for (pos, col) in self.columns().iter().enumerate() {
             match apply(pos, col) {
@@ -494,6 +501,7 @@ impl DataFrame {
             }
         }
         admitted.finish();
+        scope.commit();
         Ok(Ok(columns))
     }
 

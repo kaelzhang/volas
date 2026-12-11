@@ -333,11 +333,13 @@ impl CheckpointRef {
             BufferKind::Overhead { bytes: Self::HEADER_BYTES as u128 },
             SharingMode::Owned, Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         admitted.claim_external(existing, resident);
         let at = point.at;
         let points = admitted.share(header, CheckpointBank::One(point))?;
         admitted.finish();
+        scope.commit();
         Ok(Self { cached_position: at, points, slot: 0 })
     }
 }

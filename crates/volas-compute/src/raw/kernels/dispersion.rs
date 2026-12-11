@@ -6,31 +6,6 @@ use crate::guard::Slide;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::FlatRun;
 
-/// Rolling standard deviation with `ddof` degrees of freedom; row 0 is at absolute
-/// position `origin` (see [`volas_numeric::exact`]).
-///
-/// O(n) sliding exact sums of `x` and of the squared deviations `(x − K)²` from the
-/// window's shift `K` (the value at its anchor row, see [`volas_numeric::exact`]'s second
-/// moments): `var = (Σd² − (Σd)²/n) / (n − ddof)` — within `(36n + 2)·2⁻⁵³` of the exact
-/// variance however the window's level dwarfs its spread, exactly zero for a flat
-/// window — emitted only for fully-populated windows.
-#[inline]
-#[cfg(test)]
-pub fn rolling_std(data: &[f64], period: usize, ddof: usize, origin: usize) -> Vec<f64> {
-    rolling_dispersion_pass(data, period, ddof, origin, &mut (), |_, std| std)
-}
-
-/// The mean and standard deviation of a window of `p` rows from its exact sums
-/// `[Σx, Σ(x − k)²]` ([`shifted_terms`]) where the centred sum of squares is in the
-/// trusted range ([`volas_numeric::window`] — the sums are then finite, and so is the mean), else
-/// whatever `doubt` settles `(mean, centred sum)` as.
-#[inline(always)]
-#[cfg(test)]
-pub(crate) fn mean_std_of_sums([sum, sq]: &[Csum; 2], k: f64, p: f64, denom: f64, doubt: impl FnOnce(f64, f64) -> (f64, f64)) -> (f64, f64) {
-    let (mean, c) = spread(p, sum, k, sq);
-    if volas_numeric::ieee::trusted(c) { (mean, (c / denom).sqrt()) } else { doubt(mean, c) }
-}
-
 /// The IEEE reading of sums outside the trusted range: a flat window's zero deviation;
 /// for a window holding a non-finite value the sum's infinity (or NaN) over `p` as
 /// mean, NaN as deviation.
@@ -40,85 +15,6 @@ fn mean_std_as_read(sum: &Csum, mean: f64, c: f64, p: f64, denom: f64) -> (f64, 
     let total = sum.value();
     let mean = if total.is_finite() { mean } else { total / p };
     (mean, if variance.is_nan() { f64::NAN } else { variance.max(0.0).sqrt() })
-}
-
-/// Mean and std of the window `rows` (shifted by `k`) evaluated on its own rows — the
-/// value of a window holding a non-finite row: its exact sums' IEEE reading.
-#[cfg(test)]
-pub(crate) fn window_mean_std_of(
-    rows: impl Iterator<Item = f64> + Clone,
-    k: f64,
-    p: f64,
-    denom: f64,
-) -> (f64, f64) {
-    let [sum, sq] = Csum::of_rows(rows.map(|x| shifted_terms(x, k)));
-    let (mean, c) = spread(p, &sum, k, &sq);
-    mean_std_as_read(&sum, mean, c, p, denom)
-}
-
-/// The window of finite rows `term(i + 1 - period..=i)` whose centred sum of squares
-/// `c` read outside the trusted range.
-#[cfg(test)]
-pub(crate) struct Doubted<'a, F> {
-    pub(crate) term: F,
-    pub(crate) i: usize,
-    pub(crate) period: usize,
-    pub(crate) k: f64,
-    pub(crate) denom: f64,
-    pub(crate) run: &'a mut FlatRun,
-}
-
-#[cfg(test)]
-impl<F: Fn(usize) -> f64> Doubted<'_, F> {
-    /// Its mean and standard deviation: a constant window's reading stands; any other
-    /// window keeps the exact mean and scales its dispersion into range.
-    #[cold]
-    #[inline(never)]
-    #[cfg(test)]
-    pub(crate) fn mean_std(self, sum: &Csum, mean: f64, c: f64) -> (f64, f64) {
-        let Doubted { term, i, period, k, denom, run } = self;
-        let p = period as f64;
-        if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, &term)) {
-            return mean_std_as_read(sum, mean, c, p, denom);
-        }
-        let ddof = period - denom as usize;
-        let rows = (i + 1 - period..=i).map(&term);
-        volas_numeric::window::window_shifted_mean_std(rows, k, period, ddof)
-    }
-}
-
-/// Fused rolling **mean and std** in a single pass — one sliding accumulation of Σx
-/// and Σ(x − K)² (row 0 at absolute position `origin`). Bollinger bands / bandwidth need
-/// both, so this halves the rolling work.
-#[inline]
-#[cfg(test)]
-pub fn rolling_mean_std(
-    data: &[f64],
-    period: usize,
-    ddof: usize,
-    origin: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    rolling_mean_std_pass(data, period, ddof, origin, &mut ())
-}
-
-/// The fused batch pass with terminal-state publication.
-#[inline]
-#[cfg(test)]
-pub fn rolling_mean_std_pass(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, Vec<f64>) {
-    let mut mean = vec![f64::NAN; data.len()];
-    let mut std = vec![f64::NAN; data.len()];
-    rolling_mean_std_each::<false>(data, period, ddof, origin, states, |i, m, d, _| { mean[i] = m; std[i] = d; });
-    (mean, std)
-}
-
-/// Project mean/std directly into one owned output column, including the original
-/// warm-up arithmetic, without materializing either intermediate column.
-#[inline]
-#[cfg(test)]
-pub fn rolling_dispersion_pass(data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, project: impl Fn(f64, f64) -> f64) -> Vec<f64> {
-    let Some(mut out) = states.output(data.len(), project(f64::NAN, f64::NAN)) else { return Vec::new(); };
-    rolling_mean_std_each::<false>(data, period, ddof, origin, states, |i, m, d, _| out[i] = project(m, d));
-    out
 }
 
 /// Apply a dispersion projection while the input window is available for recovery.

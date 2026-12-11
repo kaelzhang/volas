@@ -38,14 +38,14 @@ fn direct_rows<const KURTOSIS: bool, const FINITE: bool>(
         return Ok(f64::NAN);
     }
     if !KURTOSIS {
-        return moments::try_skew_present_with_scratch(rows, normalized, budget);
+        return moments::try_skew_present(rows, budget);
     }
     if is_constant(rows) {
         return Ok(-3.0);
     }
     let n = rows.len() as f64;
     let powers = |b: &[f64]| -> Result<_, SpillExhausted> {
-        let (m2, higher) = try_window_center(b, budget)?.fourth_powers(b);
+        let (m2, higher) = try_window_center(b, budget)?.fourth_powers(b.iter().copied());
         Ok((m2 / n, higher / n))
     };
     let read = |m2, higher| read_kurt(n, m2, higher);

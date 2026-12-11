@@ -376,8 +376,11 @@ fn grouped_fold_prices_the_output_without_executing_the_reduction() {
     let mut plan = MaterializationPlan::new("grouped sum", 2);
     let fold = groups.plan_fold(&mut plan, &column, CombineOp::Sum, ReductionOptions::default(), 0, 0).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(u64::try_from(plan.peak_bytes()).unwrap()));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     assert!(matches!(fold.execute(&mut admitted), Err((1, VolasError::Overflow(_)))));
+    drop(admitted);
+    drop(scope);
 }
 
 #[test]
@@ -393,9 +396,11 @@ fn grouped_string_fold_prices_the_selected_valid_endpoint() {
         let mut plan = MaterializationPlan::new("grouped string fold", 2);
         let fold = groups.plan_fold(&mut plan, &column, op, options, 0, 0).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(u64::try_from(plan.peak_bytes()).unwrap()));
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let result = fold.execute(&mut admitted).unwrap();
         admitted.finish();
+        scope.commit();
         assert!(result.is_valid(0));
         assert_eq!(result.str_at(0), Some(text));
         assert!(!result.is_valid(1));
@@ -479,11 +484,18 @@ fn grouped_count_admits_i64_storage_for_narrow_sources() {
         };
         let (mat, _) = make_plan();
         assert_eq!(mat.persistent_bytes(), u128::from(bytes));
-        assert!(matches!(mat.admit(&mut MemoryBudget::with_cap(Some(bytes - 1))), Err(VolasError::Memory(_))));
+        {
+            let mut tight = MemoryBudget::with_cap(Some(bytes - 1));
+            let mut scope = tight.scope();
+            assert!(matches!(mat.admit(&mut scope), Err(VolasError::Memory(_))));
+        }
         let (mat, fold) = make_plan();
-        let mut admitted = mat.admit(&mut MemoryBudget::with_cap(Some(bytes))).unwrap();
+        let mut exact = MemoryBudget::with_cap(Some(bytes));
+        let mut scope = exact.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
         let count = fold.execute(&mut admitted).unwrap();
         admitted.finish();
+        scope.commit();
         assert_eq!(count.as_i64(), Some(&[1, 1][..]));
         assert_eq!(count.null_count(), 0);
     }

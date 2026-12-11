@@ -33,6 +33,9 @@ fn zero_period_resumes_decline_before_writing() {
         ("kdj K", IndicatorKernel::Kdj { period_rsv: 2, period_k: 0, period_d: 2, init: 50.0, line: KdjLine::K }),
         ("kdj D", IndicatorKernel::Kdj { period_rsv: 2, period_k: 2, period_d: 0, init: 50.0, line: KdjLine::K }),
         ("crsi rank", IndicatorKernel::ConnorsRsi { rsi_len: 1, streak_len: 1, rank_len: 0 }),
+        ("coppock roc1", IndicatorKernel::Coppock { period: 1, long: 0, short: 2 }),
+        ("coppock roc2", IndicatorKernel::Coppock { period: 1, long: 2, short: 0 }),
+        ("coppock wma", IndicatorKernel::Coppock { period: 0, long: 2, short: 1 }),
     ] {
         if !matches!(IndicatorCodec::new(kernel, opts), Err(volas_core::VolasError::Value(_))) {
             rejected.push(name);
@@ -50,9 +53,6 @@ fn zero_period_resumes_decline_before_writing() {
     decline!(dema_resume_one(&data, 0, 3); 2);
     decline!(tema_resume_one(&data, 0, 3); 3);
     decline!(t3_resume_one(&data, 0, 0.7, 3); 6);
-    let mut coppock_next = [42.0; 6];
-    assert!(ind::coppock_step_in(&data, 0, 2, 1, 0, &[0.0; 6], &mut coppock_next, None, 0).unwrap().is_none());
-    assert_eq!(coppock_next, [42.0; 6]);
     assert!(rejected.is_empty(), "invalid zero-period cases: {rejected:?}");
 }
 

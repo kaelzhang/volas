@@ -194,9 +194,10 @@ fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_v
 fn admitted_math(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
     let mut plan = volas_core::MaterializationPlan::new("indicator test workspace", 128);
     let slot = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     workspace
 }
 

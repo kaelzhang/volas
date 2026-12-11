@@ -234,11 +234,10 @@ impl DataFrame {
         for right in &sources {
             row_values.clear();
             let mut has_nulls = false;
-            {
-                let mut reduce_scope = scope.scope();
+            scope.transient(|reduce_scope| -> Result<()> {
                 reduce_scope.charge_persistent(width, loop_transient, "pairwise reduction scratch")?;
                 for left in &sources {
-                    match left.reduce(operation, Some(*right), options, &mut reduce_scope)? {
+                    match left.reduce(operation, Some(*right), options, reduce_scope)? {
                         Scalar::NA(_) => {
                             row_values.push(None);
                             has_nulls = true;
@@ -251,7 +250,8 @@ impl DataFrame {
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
             let kind = BufferKind::FixedColumn {
                 dtype: DType::F64,
                 rows: width,
@@ -303,15 +303,14 @@ impl DataFrame {
             let count = match cache.get(&id) {
                 Some(&cached) => cached,
                 None => {
-                    let computed = {
-                        let mut col_scope = scope.scope();
+                    let computed = scope.transient(|col_scope| -> Result<i64> {
                         let cache_bytes = crate::materialization::hashmap_table_bytes::<
                             ColumnIdentity,
                             i64,
                         >(cache.capacity());
                         col_scope.charge_persistent(cache.len(), cache_bytes, "nunique column cache")?;
-                        col.nunique_in_budget(&col_scope)? as i64
-                    };
+                        Ok(col.nunique_in_budget(col_scope)? as i64)
+                    })?;
                     if cache.len() == cache.capacity() {
                         grow_hashmap_with_base(&scope, 0, &mut cache, width, "nunique column cache")?;
                     }

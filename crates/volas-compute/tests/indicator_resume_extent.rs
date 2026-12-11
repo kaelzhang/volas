@@ -7,9 +7,12 @@ use volas_core::{Clock, Column, DType, MaterializationPlan, MemoryBudget, Reduct
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("test indicator state", 100);
     let slot = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let storage = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
     storage
 }
 

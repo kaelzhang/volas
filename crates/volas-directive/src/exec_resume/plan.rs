@@ -802,9 +802,12 @@ fn command_output_bytes(cmd: &Command<Bound>) -> u128 {
 pub(crate) fn test_workspace(bytes: usize) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("test directive workspace", 1);
     let slot = plan.push_workspace(0, bytes as u128);
-    let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes as u64))).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
     workspace
 }
 

@@ -1,6 +1,4 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
-#[cfg(test)]
-use crate::guard::state_after;
 use crate::guard::Slide;
 use crate::raw::kernels;
 use volas_core::missing::InputFact;
@@ -8,14 +6,6 @@ use volas_numeric::algebra::{
     midpoint_diff_for_ratio, midpoint_diff_from_pairs, midpoint_diff_wide,
 };
 use volas_numeric::wide::Wide;
-
-/// EMV Ease of Movement: `SMA_n(distance / box)`, `distance = mid - prev mid`,
-/// `box = (volume / 1e8) / (high - low)`, `mid = (high + low) / 2`. The 1e8 volume scale is
-/// StockCharts' presentation convention. Source: StockCharts — Ease of Movement.
-#[cfg(test)]
-pub fn emv(high: &[f64], low: &[f64], volume: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    emv_pass(high, low, volume, n, origin, &mut ())
-}
 
 /// Batch computation with terminal-state publication.
 pub fn emv_pass<S: crate::pass::StateSink>(
@@ -97,10 +87,6 @@ pub fn emv_pass_with<S: crate::pass::StateSink>(
 pub fn emv_workset(rows: usize) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
 }
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub const EMV_STATE_WORDS: usize = kernels::SMA_STATE;
 
 const VOLUME_SCALE: f64 = 100_000_000.0;
 
@@ -310,48 +296,6 @@ fn emv_wide(
     // On a flat bar the box has infinite magnitude when volume is nonzero.
     // Reconstruct it after scaling so neither 0/0 nor inf/inf masks zero movement.
     distance / (volume / Wide::difference(high, low))
-}
-
-/// [`emv`]'s state after the rows: its SMA's.
-#[cfg(test)]
-pub fn emv_state(
-    high: &[f64],
-    low: &[f64],
-    volume: &[f64],
-    n: usize,
-    origin: usize,
-) -> Option<Vec<f64>> {
-    if n == 0 {
-        return None;
-    }
-    if !crate::missing::same_len(&[high, low, volume]) {
-        return None;
-    }
-    state_after(
-        Slide::<1>::initial(origin),
-        high.len(),
-        |row, prev, next| emv_step(high, low, volume, n, row, prev, next),
-    )
-}
-
-volas_numeric::fma_dispatch! {
-/// One row of [`emv`] at `row`, from `state` into `next`.
-#[cfg(test)]
-pub fn emv_step(
-    high: &[f64],
-    low: &[f64],
-    volume: &[f64],
-    n: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if !crate::missing::same_len(&[high, low, volume]) { return None; }
-    if row >= high.len() {
-        return None;
-    }
-    emv_step_at(n, row, |i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]], state, next)
-}
 }
 
 pub(crate) fn emv_step_at(

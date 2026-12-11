@@ -52,9 +52,12 @@ fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
     });
     let mut plan = volas_core::MaterializationPlan::new("cache row", 1);
     let slot = plan.push_workspace(0, 1);
-    let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(1))).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(1));
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
     assert!(matches!(
         advance_cached_in(&mut data, NAME, &node, (256, 0), None, &workspace),
         Err(VolasError::Memory(_))

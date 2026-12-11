@@ -4,12 +4,8 @@
 //! computations in the parent module.
 
 use crate::admission::QuotientRecovery;
-#[cfg(test)]
-use crate::guard::state_after;
 use crate::guard::{ring_push, Slide};
 use crate::missing;
-#[cfg(test)]
-use crate::raw::indicators::{read_wma_state, wma_initial, FiniteComposition};
 use crate::raw::indicators::{wma_row_in, WMA_STATE};
 use crate::raw::kernels::{self, SMA_STATE};
 use volas_core::materialization::AdmittedWorkspace;
@@ -155,50 +151,6 @@ fn vr_bar<const COMPLETE: bool>(c: f64, prev: f64, v: f64) -> [f64; 3] {
     }
 }
 
-/// [`super::coppock`]'s state after the rows of `close`: its WMA's.
-#[cfg(test)]
-pub fn coppock_state(
-    close: &[f64],
-    w: usize,
-    roc_long: usize,
-    roc_short: usize,
-    _origin: usize,
-) -> volas_core::Result<Option<Vec<f64>>> {
-    if w == 0 {
-        return Ok(None);
-    }
-    crate::guard::try_state_after(wma_initial(), close.len(), |row, prev, next| {
-        coppock_step_in(close, w, roc_long, roc_short, row, prev, next, None, 0)
-    })
-}
-
-/// One row of [`super::coppock`] at `row`, from `state` into `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn coppock_step_in(
-    close: &[f64],
-    w: usize,
-    roc_long: usize,
-    roc_short: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-    workspace: Option<&AdmittedWorkspace>,
-    resident: u128,
-) -> volas_core::Result<Option<f64>> {
-    coppock_row::<false>(
-        close,
-        w,
-        [roc_long, roc_short],
-        row,
-        state,
-        next,
-        &mut None,
-        workspace,
-        resident,
-    )
-}
-
 pub const COPPOCK_STATE_WORDS: usize = WMA_STATE;
 
 #[allow(clippy::too_many_arguments)]
@@ -321,48 +273,6 @@ pub fn rvi_state_len(signal: bool) -> usize {
     2 * SMA_STATE + if signal { 3 } else { 0 }
 }
 
-/// [`super::relative_vigor`] (or its `signal`)'s state after the rows.
-#[cfg(test)]
-pub fn relative_vigor_state(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    signal: bool,
-    origin: usize,
-) -> Option<Vec<f64>> {
-    if n == 0 {
-        return None;
-    }
-    if !crate::missing::same_len(&[open, high, low, close]) {
-        return None;
-    }
-    let mut init = Slide::<1>::initial(origin).repeat(2);
-    init.resize(rvi_state_len(signal), 0.0);
-    state_after(init, close.len(), |row, prev, next| {
-        relative_vigor_step(open, high, low, close, n, signal, row, prev, next)
-    })
-}
-
-/// One row of [`super::relative_vigor`] (or its `signal`) at `row`, from `state` into
-/// `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn relative_vigor_step(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    signal: bool,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    relative_vigor_row::<false>(open, high, low, close, n, signal, row, state, next)
-}
-
 volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
@@ -401,105 +311,6 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
 }
 }
 
-/// Width of the finite DKX projection checkpoint.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn dkx_state_len(ma: Option<usize>) -> usize {
-    FiniteComposition::dkx(ma).map_or(0, |operator| operator.state_words())
-}
-
-/// [`super::dkx`]'s state after the rows.
-#[cfg(test)]
-pub fn dkx_state(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    ma: Option<usize>,
-    _origin: usize,
-) -> Option<Vec<f64>> {
-    if !crate::missing::same_len(&[open, high, low, close])
-        || ma.is_some_and(|period| period == 0 || period > close.len())
-    {
-        return None;
-    }
-    FiniteComposition::dkx(ma)?.capture(close.len(), |slot, row| {
-        [open, high, low, close][slot].get(row).copied()
-    })
-}
-
-/// One row of [`super::dkx`] (or with `ma`, [`super::dkx_ma`]) at `row`, from `state` into `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn dkx_step(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    ma: Option<usize>,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if !crate::missing::same_len(&[open, high, low, close]) || row >= close.len() {
-        return None;
-    }
-    let operator = FiniteComposition::dkx(ma)?;
-    let at = |slot: usize, row| [open, high, low, close][slot].get(row).copied();
-    if row == 0 && state.len() == operator.state_words() && state.iter().all(|&word| word == 0.0) {
-        operator.seed(row, at, next).ok().flatten()
-    } else {
-        operator.slice_step(row, at, state, next)
-    }
-}
-
-/// [`super::wvad`]'s state after the rows: its rolling sum's.
-#[cfg(test)]
-pub fn wvad_state(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    origin: usize,
-) -> Option<Vec<f64>> {
-    if n == 0 {
-        return None;
-    }
-    if !crate::missing::same_len(&[open, high, low, close, volume]) {
-        return None;
-    }
-    state_after(
-        Slide::<1>::initial(origin),
-        close.len(),
-        |row, prev, next| wvad_step(open, high, low, close, volume, n, row, prev, next),
-    )
-}
-
-volas_numeric::fma_dispatch! {
-/// One row of [`super::wvad`] at `row`, from `state` into `next`.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn wvad_step(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if !crate::missing::same_len(&[open, high, low, close, volume]) { return None; }
-    if row >= close.len() {
-        return None;
-    }
-    wvad_step_at(n, row, |j| [open[j], high[j], low[j], close[j], volume[j]], state, next)
-}
-}
-
 pub(crate) fn wvad_step_at(
     period: usize,
     row: usize,
@@ -508,45 +319,6 @@ pub(crate) fn wvad_step_at(
     next: &mut [f64],
 ) -> Option<f64> {
     super::super::math_ops::sum_internal_row(period, row, |j| wvad_term_at(bar(j), None, 0).expect("wvad quotient recovery"), state, next)
-}
-
-/// [`super::vr`]'s state after the rows: its three rolling sums'.
-#[cfg(test)]
-pub fn vr_state(
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    origin: usize,
-) -> volas_core::Result<Option<Vec<f64>>> {
-    if n == 0 {
-        return Ok(None);
-    }
-    if close.len() != volume.len() {
-        return Ok(None);
-    }
-    crate::guard::try_state_after(
-        Slide::<1>::initial(origin).repeat(3),
-        close.len(),
-        |row, prev, next| vr_step_in(close, volume, n, row, prev, next, None, 0),
-    )
-}
-
-/// One row of [`super::vr`] at `row`, from `state` into `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn vr_step_in(
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-    workspace: Option<&AdmittedWorkspace>,
-    resident: u128,
-) -> volas_core::Result<Option<f64>> {
-    vr_row::<false>(
-        close, volume, n, row, state, next, &mut None, workspace, resident,
-    )
 }
 
 pub const VR_STATE_WORDS: usize = 3 * SMA_STATE;
@@ -621,24 +393,6 @@ pub(crate) fn vr_step_at(
 }
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn coppock_state_admits(w: usize, state: &[f64]) -> bool {
-    read_wma_state(w, state).is_some()
-}
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn relative_vigor_state_admits(n: usize, signal: bool, state: &[f64]) -> bool {
-    state.len() == rvi_state_len(signal)
-        && state[..2 * SMA_STATE]
-            .chunks_exact(SMA_STATE)
-            .all(|w| Slide::<1>::from_state_for(crate::guard::Order::AddDrop, n, w).is_some())
-}
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn dkx_state_admits(ma: Option<usize>, state: &[f64]) -> bool {
-    FiniteComposition::dkx(ma).is_some_and(|operator| operator.admits(state))
-}
 pub fn wvad_state_admits(n: usize, state: &[f64]) -> bool {
     Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, n, state).is_some()
 }

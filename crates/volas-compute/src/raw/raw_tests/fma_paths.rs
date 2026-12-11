@@ -107,6 +107,8 @@ fn pairwise_windows_compute_the_same_bits_on_the_baseline_and_the_fma_build() {
 
 #[test]
 fn triangular_average_state_and_stochastic_steps_use_the_same_rounding() {
+    use crate::raw::codec_test_support::{capture_words, resume_one};
+    use crate::IndicatorKernel as K;
     let data = series().remove(0);
     let row = data.len() - 1;
     let high: Vec<_> = data.iter().map(|&x| x + 0.02).collect();
@@ -114,24 +116,17 @@ fn triangular_average_state_and_stochastic_steps_use_the_same_rounding() {
     let evaluate = || {
         let mut values = Vec::new();
         for period in [3, 4, 10] {
-            let state = ind::ma_state(&data[..row], period, 5, 0).unwrap();
-            let mut next = vec![0.0; state.len()];
-            values.push(ind::ma_step(&data, period, 5, row, &state, &mut next).unwrap());
-            values.extend(next);
-            values.extend(&state);
-
-            let state = ind::trima_state(&data[..row], period, 0).unwrap();
-            let mut next = vec![0.0; state.len()];
-            values.push(ind::trima_step(&data, period, row, &state, &mut next).unwrap());
+            let k = K::MovingAverage(ind::MaStage::new(period, 5).unwrap());
+            let state = capture_words(k.clone(), &[&data[..row]], 0).unwrap();
+            let (v, next) = resume_one(k, &[&data], 0, row, &state).unwrap();
+            values.push(v);
             values.extend(next);
             values.extend(&state);
         }
-        let stages = [(3, 5), (4, 5)];
-        let state = ind::stoch_state(&high[..row], &low[..row], &data[..row], 5, &stages, 0).unwrap();
-        let mut next = vec![0.0; state.len()];
-        values.push(ind::stoch_step(&high, &low, &data, 5, &stages, row, &state, &mut next).unwrap());
-        values.extend(&next);
-        values.push(ind::stoch_step_complete(&high, &low, &data, 5, &stages, row, &state, &mut next).unwrap());
+        let sk = K::Stochastic { period: 5, stages: [ind::MaStage::new(3, 5), ind::MaStage::new(4, 5)], rsi_period: None };
+        let state = capture_words(sk.clone(), &[&high[..row], &low[..row], &data[..row]], 0).unwrap();
+        let (v, next) = resume_one(sk, &[&high, &low, &data], 0, row, &state).unwrap();
+        values.push(v);
         values.extend(next);
         bits(&values)
     };

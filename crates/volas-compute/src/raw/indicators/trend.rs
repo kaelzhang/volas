@@ -5,9 +5,7 @@
 //! `indicators::<name>` (and `indicators::trend::<name>`).
 
 mod cascade;
-pub(super) mod finite_linear;
-#[cfg(test)]
-pub(crate) use finite_linear::measure_finite_composition_work;
+pub(crate) mod finite_linear;
 pub use finite_linear::FiniteComposition;
 pub(crate) use finite_linear::{
     exact_linear_window, exact_pair_moments, exact_window_moment, PowerSums,

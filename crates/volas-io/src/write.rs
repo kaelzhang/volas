@@ -95,7 +95,12 @@ pub fn frame_to_csv_string(
         return Err(err);
     }
     res?;
-    Ok(writer.out)
+    let out = writer.out;
+    let bytes = out.capacity() as u128;
+    if bytes > 0 {
+        budget.charge_persistent(frame.height(), bytes, "CSV bytes")?;
+    }
+    Ok(out)
 }
 
 fn validate_write_options(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Result<()> {
@@ -412,13 +417,26 @@ mod tests {
             "unexpected csv len {}",
             csv.len()
         );
-        assert!(
-            csv.capacity() as u128 <= budget.remaining(),
-            "CSV buffer capacity {} exceeded remaining budget {} (limit {}, committed {})",
-            csv.capacity(),
-            budget.remaining(),
-            budget.limit(),
+        assert_eq!(
             budget.committed(),
+            800 + csv.capacity() as u128,
+            "frame_to_csv_string must commit the returned CSV buffer capacity to the caller budget",
+        );
+        assert!(
+            csv.capacity() as u128 <= 300,
+            "CSV buffer capacity {} exceeded initial remaining budget 300",
+            csv.capacity(),
+        );
+        // Holding the first CSV string leaves too little remaining budget for a second copy.
+        let second = frame_to_csv_string(&df, &opts, &mut budget);
+        assert!(
+            matches!(second, Err(VolasError::Memory(_))),
+            "second CSV string must be refused once the first is committed: {second:?}",
+        );
+        assert_eq!(
+            budget.committed(),
+            800 + csv.capacity() as u128,
+            "refused second CSV string must leave committed bytes unchanged",
         );
     }
 

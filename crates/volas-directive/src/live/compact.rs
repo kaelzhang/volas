@@ -62,113 +62,128 @@ impl LiveFrame {
 
         let held = origin.saturating_sub(self.lead_rows());
         let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
-        let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
-        let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
-        for (name_arc, meta) in &self.computed {
-            if !meta.reach.history.recursive() || meta.since >= head {
-                continue;
-            }
-            let name = name_arc.as_ref();
-            let end = head + meta.reach.resume - origin;
-            let at = origin + end - 1;
-            if let Some(point) = self.computed_pending_checkpoint(name, at) {
-                let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
-                if raw_start.is_none_or(|s| s >= head) {
-                    volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
-                        updates.try_reserve(n)
-                    })?;
-                    updates.push((name.to_owned(), CompactionCheckpoint::PromotePending { at }));
+        let (updates, staged_anchors) = budget.transient(|staging| -> Result<_> {
+            let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
+            let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
+            for (name_arc, meta) in &self.computed {
+                if !meta.reach.history.recursive() || meta.since >= head {
                     continue;
                 }
-            }
-            if let Some(why) = self.computed_history_lost(name) {
-                volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
-                    updates.try_reserve(n)
-                })?;
-                updates.push((
-                    name.to_owned(),
-                    CompactionCheckpoint::Set(Err(Some(why.clone()))),
-                ));
-                continue;
-            }
-            if let Some(cp) = self.computed_checkpoint(name) {
-                if cp.at >= at {
-                    let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, cp)?;
+                let name = name_arc.as_ref();
+                let end = head + meta.reach.resume - origin;
+                let at = origin + end - 1;
+                if let Some(point) = self.computed_pending_checkpoint(name, at) {
+                    let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
                     if raw_start.is_none_or(|s| s >= head) {
+                        volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                            updates.try_reserve(n)
+                        })?;
+                        updates.push((name.to_owned(), CompactionCheckpoint::PromotePending { at }));
                         continue;
                     }
                 }
-            }
-            if self
-                .reusable_retention_checkpoint(
-                    meta,
-                    None,
-                    head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
-                    held,
-                    earliest,
-                )
-                .is_some()
-            {
-                continue;
-            }
-            let checkpoint_at = self
-                .computed_checkpoint(name)
-                .map_or(at, |cp| cp.at.max(at));
-            let staged = match crate::replay::stage_checkpoint_for_retention_in(
-                self,
-                name,
-                checkpoint_at,
-                head,
-                budget,
-            ) {
-                Ok(None) if checkpoint_at != at => {
-                    crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, budget)
+                if let Some(why) = self.computed_history_lost(name) {
+                    volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                        updates.try_reserve(n)
+                    })?;
+                    updates.push((
+                        name.to_owned(),
+                        CompactionCheckpoint::Set(Err(Some(why.clone()))),
+                    ));
+                    continue;
                 }
-                result => result,
-            };
-            let (checkpoint, anchors) = match staged {
-                Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
-                    (Err(Some(error)), Vec::new())
-                }
-                Err(error) => return Err(error),
-                Ok(Some((cp, anchors))) => (Ok(cp), anchors),
-                Ok(None) => match self.computed_history_lost(name) {
-                    Some(why) => (Err(Some(why.clone())), Vec::new()),
-                    None => {
-                        let probe = {
-                            let mut probe_scope = budget.scope();
-                            crate::exec::execute_in(
-                                &self.frame,
-                                &meta.directive,
-                                meta.options,
-                                &mut probe_scope,
-                            )
-                        };
-                        match probe {
-                            Ok(_) => (Err(None), Vec::new()),
-                            Err(
-                                error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_)),
-                            ) => (Err(Some(error)), Vec::new()),
-                            Err(error) => return Err(error),
+                if let Some(cp) = self.computed_checkpoint(name) {
+                    if cp.at >= at {
+                        let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, cp)?;
+                        if raw_start.is_none_or(|s| s >= head) {
+                            continue;
                         }
                     }
-                },
-            };
-            let kept_anchors: Vec<super::Checkpoint> = anchors
-                .into_iter()
-                .filter(|point| point.at >= head && point.at < head + kept)
-                .collect();
-            if !kept_anchors.is_empty() {
-                volas_core::reserve_row_storage(1, "compaction anchors", |n| {
-                    staged_anchors.try_reserve(n)
+                }
+                if self
+                    .reusable_retention_checkpoint(
+                        meta,
+                        None,
+                        head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
+                        held,
+                        earliest,
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
+                let checkpoint_at = self
+                    .computed_checkpoint(name)
+                    .map_or(at, |cp| cp.at.max(at));
+                let staged = match crate::replay::stage_checkpoint_for_retention_in(
+                    self,
+                    name,
+                    checkpoint_at,
+                    head,
+                    staging,
+                ) {
+                    Ok(None) if checkpoint_at != at => {
+                        crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, staging)
+                    }
+                    result => result,
+                };
+                let (checkpoint, anchors) = match staged {
+                    Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
+                        (Err(Some(error)), Vec::new())
+                    }
+                    Err(error) => return Err(error),
+                    Ok(Some((cp, anchors))) => (Ok(cp), anchors),
+                    Ok(None) => match self.computed_history_lost(name) {
+                        Some(why) => (Err(Some(why.clone())), Vec::new()),
+                        None => {
+                            let probe = staging.transient(|probe_scope| {
+                                crate::exec::execute_in(
+                                    &self.frame,
+                                    &meta.directive,
+                                    meta.options,
+                                    probe_scope,
+                                )
+                            });
+                            match probe {
+                                Ok(_) => (Err(None), Vec::new()),
+                                Err(
+                                    error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_)),
+                                ) => (Err(Some(error)), Vec::new()),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    },
+                };
+                let kept_anchors: Vec<super::Checkpoint> = anchors
+                    .into_iter()
+                    .filter(|point| point.at >= head && point.at < head + kept)
+                    .collect();
+                let mut staged_bytes = checkpoint
+                    .as_ref()
+                    .ok()
+                    .map_or(0, crate::exec_resume::history::checkpoint_bytes);
+                if !kept_anchors.is_empty() {
+                    staged_bytes = staged_bytes.saturating_add(
+                        kept_anchors
+                            .iter()
+                            .map(crate::exec_resume::history::checkpoint_bytes)
+                            .sum::<u128>(),
+                    );
+                    volas_core::reserve_row_storage(1, "compaction anchors", |n| {
+                        staged_anchors.try_reserve(n)
+                    })?;
+                    staged_anchors.push((name.to_owned(), kept_anchors));
+                }
+                if staged_bytes > 0 {
+                    staging.charge_persistent(1, staged_bytes, "compaction staged checkpoints")?;
+                }
+                volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                    updates.try_reserve(n)
                 })?;
-                staged_anchors.push((name.to_owned(), kept_anchors));
+                updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
             }
-            volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
-                updates.try_reserve(n)
-            })?;
-            updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
-        }
+            Ok((updates, staged_anchors))
+        })?;
 
         let mut scope = budget.scope();
         let (mut next_computed, _) =

@@ -376,8 +376,7 @@ impl Column {
         let mut admitted = plan.admit(&mut scope)?;
         let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
         admitted.finish();
-        drop(scope);
-        budget.charge_persistent(total, out.allocated_bytes(), "padded column bytes")?;
+        scope.commit_net(total, out.allocated_bytes(), "padded column bytes")?;
         Ok(out)
     }
 
@@ -407,12 +406,15 @@ impl Column {
             join_plan.total_len,
             join_plan.buffer_kind(),
         );
+        let mut host_budget = crate::MemoryBudget::host_default();
+        let mut host_scope = host_budget.scope();
         let mut admitted = match workspace {
             Some(workspace) => plan.admit_in_workspace(workspace, live_bytes)?,
-            None => plan.admit(&mut crate::MemoryBudget::host_default())?,
+            None => plan.admit(&mut host_scope)?,
         };
         let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
         admitted.finish();
+        host_scope.commit();
         Ok(out)
     }
 
@@ -481,10 +483,12 @@ mod tests_join_nan {
         let plan = Column::plan_join_segments(&segs_f64, DType::F64).unwrap();
         let (mat, slot) = MaterializationPlan::single("join f64", 2, plan.buffer_kind());
         let mut budget = MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
         let joined_f64 =
             Column::join_segments_admitted(&segs_f64, plan, &mut admitted, slot).unwrap();
         admitted.finish();
+        scope.commit();
         match &joined_f64.data {
             ColumnValues::F64(buf) => {
                 assert!(buf.as_slice()[1].is_nan());
@@ -504,10 +508,12 @@ mod tests_join_nan {
         let segs_f32 = [ColumnSegment::Slice(&col_f32, 0..2)];
         let plan = Column::plan_join_segments(&segs_f32, DType::F32).unwrap();
         let (mat, slot) = MaterializationPlan::single("join f32", 2, plan.buffer_kind());
-        let mut admitted = mat.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
         let joined_f32 =
             Column::join_segments_admitted(&segs_f32, plan, &mut admitted, slot).unwrap();
         admitted.finish();
+        scope.commit();
         match &joined_f32.data {
             ColumnValues::F32(buf) => {
                 assert!(buf.as_slice()[1].is_nan());

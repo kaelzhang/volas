@@ -1,6 +1,4 @@
 
-#[cfg(test)]
-use crate::guard::state_after;
 use crate::guard::{Order, Slide};
 use crate::raw::kernels;
 use volas_numeric::wide::Wide;
@@ -8,24 +6,6 @@ use volas_numeric::wide::Wide;
 // ---------------------------------------------------------------------------
 // Support / resistance
 // ---------------------------------------------------------------------------
-
-/// Bollinger middle band (= MA).
-#[cfg(test)]
-pub fn boll(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    kernels::sma(close, period, origin)
-}
-
-/// Bollinger upper band (`ma + times * std`, population std).
-#[cfg(test)]
-pub fn boll_upper(close: &[f64], period: usize, times: f64, origin: usize) -> Vec<f64> {
-    boll_band_pass(close, period, times, BollLine::Upper, origin, &mut ())
-}
-
-/// Bollinger lower band (`ma - times * std`, population std).
-#[cfg(test)]
-pub fn boll_lower(close: &[f64], period: usize, times: f64, origin: usize) -> Vec<f64> {
-    boll_band_pass(close, period, times, BollLine::Lower, origin, &mut ())
-}
 
 fn boll_project(mean: f64, std: f64, times: f64, line: BollLine) -> f64 {
     match line {
@@ -72,12 +52,6 @@ pub(crate) fn project_bollinger(
     boll_project_wide(mean, moment.sqrt() / Wide::of(period as f64), times, line)
 }
 
-/// Bollinger Band Width (`4 * std / ma`).
-#[cfg(test)]
-pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    boll_band_pass(close, period, 0.0, BollLine::Width, origin, &mut ())
-}
-
 /// Bollinger band projection with optional continuation-state publication.
 pub fn boll_band_pass(close: &[f64], period: usize, times: f64, line: BollLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     kernels::rolling_dispersion_projected(
@@ -94,44 +68,10 @@ pub fn bbw_value(mean: f64, std: f64) -> f64 {
     volas_numeric::algebra::product_ratio(std, 4.0, mean)
 }
 
-/// Historical Volatility: the sample (ddof = 1) standard deviation of the one-bar log
-/// returns `ln(close_t / close_{t-1})` over `period` bars, times `annualization` — the
-/// square root of the bars per year, which the caller derives from the bar's time frame.
-#[cfg(test)]
-pub fn hv(close: &[f64], period: usize, annualization: f64, origin: usize) -> Vec<f64> {
-    hv_pass(close, period, annualization, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn hv_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, annualization: f64, origin: usize, states: &mut S) -> Vec<f64> {
-    let live = states.resident_bytes();
-    let Some(mut returns) = crate::pass::scratch::<f64>(states, close.len(), live) else { return Vec::new(); };
-    returns.extend((0..close.len()).map(|i| log_return(close, i)));
-    states.with_resident(returns.capacity() as u128 * 8, |states| {
-        kernels::rolling_dispersion_pass(&returns, period, 1, origin, states, |_, s| s * annualization)
-    })
-}
-
-/// Historical volatility's return column and output.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn hv_workset(rows: usize) -> crate::raw::KernelWorkset {
-    crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub const HV_STATE_WORDS: usize = kernels::MEAN_STD_STATE;
-
 /// An outer band's unsmoothed terms and output.
 pub fn accbands_workset(rows: usize) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
 }
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub const ACCBANDS_STATE_WORDS: usize = kernels::SMA_STATE;
 
 /// The raw (pre-SMA) Acceleration Band edge for each bar: `high·(1 + 4·(h-l)/(h+l))`
 /// for the upper edge, `low·(1 − 4·(h-l)/(h+l))` for the lower. A zero `high+low`
@@ -238,38 +178,6 @@ pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], 
     out
 }
 
-/// Acceleration Bands middle (TA-Lib ACCBANDS middle) — the SMA of close, identical
-/// to the Bollinger middle band. Lookback `period-1`.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn accbands_middle(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    kernels::sma(close, period, origin)
-}
-
-/// Acceleration Bands upper (TA-Lib ACCBANDS upper) — SMA of the raw upper edge.
-#[cfg(test)]
-pub fn accbands_upper(high: &[f64], low: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    accbands_upper_pass(high, low, period, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn accbands_upper_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    accbands_band_pass(high, low, period, origin, true, false, states)
-}
-
-/// Acceleration Bands lower (TA-Lib ACCBANDS lower) — SMA of the raw lower edge.
-#[cfg(test)]
-pub fn accbands_lower(high: &[f64], low: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    accbands_lower_pass(high, low, period, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn accbands_lower_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    accbands_band_pass(high, low, period, origin, false, false, states)
-}
-
 // ---------------------------------------------------------------------------
 // Resumable forms: the running sums of each full computation, in its exact operation
 // order, so a resume of one row at a time is bit-identical to recomputing the column.
@@ -286,16 +194,6 @@ pub enum BollLine {
     Width,
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub const BOLL_STATE_WORDS: usize = kernels::MEAN_STD_STATE + 1;
-
-/// The one-bar log return of `close` at `i` that [`hv`] takes the deviation of.
-#[cfg(test)]
-fn log_return(close: &[f64], i: usize) -> f64 {
-    if i == 0 { f64::NAN } else { log_return_value(close[i], close[i - 1]) }
-}
-
 pub(crate) fn log_return_value(now: f64, prior: f64) -> f64 {
     if prior > 0.0 && now > 0.0 {
         let ratio = now / prior;
@@ -308,73 +206,6 @@ pub(crate) fn log_return_value(now: f64, prior: f64) -> f64 {
 #[cold]
 fn log_return_wide(now: f64, prior: f64) -> f64 {
     if now.is_finite() && prior.is_finite() { now.ln() - prior.ln() } else { f64::NAN }
-}
-
-/// [`hv`]'s state after the rows of `close`: the deviation's [`Slide`] of `[Σr, Σr²]`
-/// (shifted, see [`kernels::mean_std_row`]).
-#[cfg(test)]
-pub fn hv_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period <= 1 { return None; }
-    state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
-        hv_step(close, period, 1.0, row, prev, next)
-    })
-}
-
-/// One row of [`hv`] at `row`, from `state` into `next`.
-#[cfg(test)]
-pub fn hv_step(
-    close: &[f64],
-    period: usize,
-    annualization: f64,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if period <= 1 || row >= close.len() || next.len() != kernels::MEAN_STD_STATE {
-        return None;
-    }
-    let mut slide = Slide::<2>::from_state(state)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_nan(log_return(close, j)))?;
-    let (_, std) = kernels::mean_std_row(&mut slide, period, 1, row, false, |j| log_return(close, j));
-    slide.write_state(next);
-    Some(std * annualization)
-}
-
-/// [`accbands_upper`] / [`accbands_lower`]'s state after the rows: the SMA's of the raw
-/// edge (the middle band is [`super::ma_state`]'s).
-#[cfg(test)]
-pub fn accbands_band_state(
-    high: &[f64],
-    low: &[f64],
-    period: usize,
-    upper: bool,
-    origin: usize,
-) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
-    if high.len() != low.len() { return None; }
-    state_after(Slide::<1>::initial(origin), high.len(), |row, prev, next| {
-        accbands_band_step(high, low, period, upper, row, prev, next)
-    })
-}
-
-volas_numeric::fma_dispatch! {
-/// One row of the upper (`upper`) or lower acceleration band at `row`, from `state` into
-/// `next`.
-#[cfg(test)]
-pub fn accbands_band_step(
-    high: &[f64],
-    low: &[f64],
-    period: usize,
-    upper: bool,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if high.len() != low.len() { return None; }
-    if row >= high.len() {
-        return None;
-    }
-    accbands_step_at(period, upper, row, |j| [high[j], low[j]], state, next)
-}
 }
 
 pub(crate) fn accbands_step_at(
@@ -392,30 +223,19 @@ pub(crate) fn accbands_step_at(
     })
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn boll_band_state_admits(period: usize, state: &[f64]) -> bool {
-    let Some((word, words)) = state.split_last() else { return false; };
-    let Some(slide) = Slide::<2>::from_state_for(Order::AddDrop, period, words) else { return false; };
-    crate::guard::decode_state_count(*word).is_some_and(|run| run <= period.min(slide.pos()))
-}
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn hv_state_admits(period: usize, state: &[f64]) -> bool {
-    period > 1 && Slide::<2>::from_state_for(Order::AddDrop, period, state).is_some()
-}
 pub fn accbands_band_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<1>::from_state_for(Order::AddDrop, period, state).is_some()
 }
 
 #[cfg(test)]
 mod one_sample_tests {
-    use super::*;
+    use crate::indicators as prod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 
     #[test]
     fn a_one_sample_lower_band_is_the_value_itself() {
         let close: Vec<_> = (0..500).map(|row| 100.0 + f64::from(row % 17) / 7.0).collect();
-        let band = boll_lower(&close, 1, 2.0, 0);
+        let band = values(prod::boll_lower(&col(&close), 1, 2.0, 0, prop_options(), &mut budget()).unwrap());
         assert_eq!(band.len(), close.len());
         assert!(band.iter().zip(&close).all(|(band, close)| (band - close).abs() <= 1e-9 * close.abs()));
     }

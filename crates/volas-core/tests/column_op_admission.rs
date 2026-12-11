@@ -394,7 +394,9 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
         assert_eq!(op.role(), role);
         let plan = ColumnOpPlan::for_columns(std::slice::from_ref(col), op, op.role());
         assert!(plan.peak_bytes() > 0, "{op:?} mints its output");
-        match plan.admit(&mut MemoryBudget::with_cap(Some(0))) {
+        let mut empty_budget = MemoryBudget::with_cap(Some(0));
+        let mut scope = empty_budget.scope();
+        match plan.admit(&mut scope) {
             Err(VolasError::Memory(message)) => assert!(message.contains(role), "{op:?}: {message}"),
             Err(other) => panic!("{op:?}: {other}"),
             Ok(_) => panic!("{op:?} admitted against an empty budget"),
@@ -404,7 +406,10 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
     assert_eq!(window.role(), "windowed values");
     let plan = ColumnOpPlan::for_columns(std::slice::from_ref(&values), window, window.role());
     let mut empty = MemoryBudget::with_cap(Some(0));
-    assert!(matches!(plan.admit(&mut empty), Err(VolasError::Memory(message)) if message.contains("windowed values")));
+    {
+        let mut scope = empty.scope();
+        assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(message)) if message.contains("windowed values")));
+    }
     assert_eq!(empty.committed(), 0);
     // A cast and an ingestion name their own storage through the target's action.
     let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };

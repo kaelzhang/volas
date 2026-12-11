@@ -136,37 +136,36 @@ impl DataFrame {
         writes: Vec<CellWrite>,
         budget: &mut crate::MemoryBudget,
     ) -> Result<CellWrites<'_>> {
-        let (checked, staged_validity, growth) = {
-            // Phase 1: validate every write before rebuilding any string column.
-            let mut scope = budget.scope();
-            let mut validated: Vec<(usize, Vec<usize>, Column)> = Vec::with_capacity(writes.len());
-            for CellWrite { col, rows, values } in writes {
-                if rows.is_empty() {
-                    continue;
-                }
-                let Some(column) = self.columns.get(col) else {
-                    return Err(VolasError::Shape(format!(
-                        "column position {col} is out of range (width {})",
-                        self.columns.len()
-                    )));
-                };
-                let n = rows.len();
-                if values.len() != 1 && values.len() != n {
-                    return Err(VolasError::Shape(format!(
-                        "cannot assign {} values to {n} selected rows",
-                        values.len()
-                    )));
-                }
-                if let Some(&p) = rows.iter().find(|&&p| p >= self.height) {
-                    return Err(VolasError::Shape(format!(
-                        "row position {p} is out of range (height {})",
-                        self.height
-                    )));
-                }
-                let values = column.assignable(&values, &mut scope)?;
-                validated.push((col, rows, values));
+        // Phase 1: validate every write before rebuilding any string column.
+        let mut scope = budget.scope();
+        let mut validated: Vec<(usize, Vec<usize>, Column)> = Vec::with_capacity(writes.len());
+        for CellWrite { col, rows, values } in writes {
+            if rows.is_empty() {
+                continue;
             }
-            let after_assign = scope.committed();
+            let Some(column) = self.columns.get(col) else {
+                return Err(VolasError::Shape(format!(
+                    "column position {col} is out of range (width {})",
+                    self.columns.len()
+                )));
+            };
+            let n = rows.len();
+            if values.len() != 1 && values.len() != n {
+                return Err(VolasError::Shape(format!(
+                    "cannot assign {} values to {n} selected rows",
+                    values.len()
+                )));
+            }
+            if let Some(&p) = rows.iter().find(|&&p| p >= self.height) {
+                return Err(VolasError::Shape(format!(
+                    "row position {p} is out of range (height {})",
+                    self.height
+                )));
+            }
+            let values = column.assignable(&values, &mut scope)?;
+            validated.push((col, rows, values));
+        }
+        scope.mark_transient();
 
             // Phase 2: group Utf8 writes by column so repeated writes rebuild once, and
             // build one MaterializationPlan across the whole batch (rebuilt strings +
@@ -266,12 +265,7 @@ impl DataFrame {
                 staged_validity.push((col, staged));
             }
             admitted.finish();
-            let growth = scope.committed().saturating_sub(after_assign);
-            (checked, staged_validity, growth)
-        };
-        if growth > 0 {
-            budget.charge_persistent(self.height, growth, "cell write bytes")?;
-        }
+            scope.commit();
         Ok(CellWrites { frame: self, writes: checked, staged_validity })
     }
 
@@ -289,8 +283,10 @@ impl DataFrame {
             }
         }
         let ops: Vec<crate::ColumnOp> = plans.iter().map(CellReplacement::op).collect();
+        let mut budget = crate::MemoryBudget::host_default();
+        let mut scope = budget.scope();
         let mut admitted = crate::ColumnOpPlan::for_ops(self.columns(), &ops, "replaced frame bytes")
-            .admit(&mut crate::MemoryBudget::host_default())?;
+            .admit(&mut scope)?;
         let mut columns = Vec::with_capacity(plans.len());
         for (pos, planned) in plans.into_iter().enumerate() {
             let input = planned.column;
@@ -299,6 +295,7 @@ impl DataFrame {
             columns.push(out);
         }
         admitted.finish();
+        scope.commit();
         Ok(Ok(columns))
     }
 

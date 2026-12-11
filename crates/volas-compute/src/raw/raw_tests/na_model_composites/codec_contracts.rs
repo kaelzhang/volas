@@ -464,8 +464,9 @@ fn cmo_period_one_follows_ieee_arithmetic_for_infinities() {
             Some(v) => assert_eq!(rsi_col.get_f64(1).to_bits(), v.to_bits(), "rsi({pair:?})"),
             None => assert!(rsi_col.get_f64(1).is_nan(), "rsi({pair:?})"),
         }
-        let raw_cmo = raw::cmo(&pair, 1);
-        assert!(raw_cmo[1].is_nan(), "raw::cmo({pair:?})");
+        let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
+        let prop_cmo = indicators::cmo(&Column::f64(pair.to_vec()), 1, prop, &mut budget).unwrap();
+        assert!(prop_cmo.get_f64(1).is_nan(), "prop cmo({pair:?})");
     }
 
     // Finite inputs whose difference overflows still resolve by price ordering.
@@ -478,8 +479,9 @@ fn cmo_period_one_follows_ieee_arithmetic_for_infinities() {
     {
         exact(&overflow_out, row, expected);
     }
-    let overflow_raw = raw::cmo(&overflow_pair, 1);
-    assert_eq!(&overflow_raw[1..], &[100.0, -100.0, 0.0]);
+    let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
+    let overflow_prop = indicators::cmo(&overflow_col, 1, prop, &mut budget).unwrap();
+    assert_eq!([overflow_prop.get_f64(1), overflow_prop.get_f64(2), overflow_prop.get_f64(3)], [100.0, -100.0, 0.0]);
 
     // Series mixing infinities, equal infinities, finite recovery, and finite overflow:
     // verify values plus batch-vs-incremental bit-identity on both typed and raw paths.
@@ -551,16 +553,17 @@ fn cmo_period_one_follows_ieee_arithmetic_for_infinities() {
         }
     }
 
-    let raw_full = raw::cmo(&series, 1);
+    let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
+    let prop_full = indicators::cmo(&Column::f64(series.to_vec()), 1, prop, &mut budget).unwrap();
+    let raw_full: Vec<f64> = (0..series.len()).map(|i| prop_full.get_f64(i)).collect();
     for (row, &expected) in raw_full.iter().enumerate().skip(1) {
         assert_eq!(
             expected.to_bits(),
             batch.get_f64(row).to_bits(),
-            "raw vs column at row {row}"
+            "prop vs column at row {row}"
         );
     }
     let cmo_k = IndicatorKernel::GainLoss(crate::column_kernel::gain_loss::GainLossCodec::cmo(1));
-    let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
     for from in 2..series.len() {
         let state = crate::raw::codec_test_support::capture_words_with(cmo_k.clone(), prop, &[&series[..from]], 0).unwrap();
         let (tail, _) = crate::raw::codec_test_support::resume_batch_with(cmo_k.clone(), prop, &[&series], 0, from, &state).unwrap();

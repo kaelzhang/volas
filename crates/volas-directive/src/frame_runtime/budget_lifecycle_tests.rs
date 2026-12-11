@@ -359,3 +359,66 @@ fn install_computed_live_rolls_back_prepare_budget_on_publish_failure() {
         "failed install_computed must roll back PreparedCache::prepare_in budget",
     );
 }
+
+#[test]
+fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
+    // Compare two frames with identical schema and row count, compacting to a small tail (16 of 4096
+    // rows) so the retention replay peak dominates the final frame-slice peak.
+    // In `both_unanchored`, both recursive columns must replay; in `one_unanchored`, the first
+    // already holds a valid checkpoint so only the second replays.
+    let mut one_unanchored = LiveFrame::new(f64_frame(4096, 0)).unwrap();
+    let options = IndicatorOptions::default();
+    let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| one_unanchored.frame().has_column(c)).unwrap();
+    PreparedCache::prepare(&one_unanchored, &node, "ema5", 0, options)
+        .unwrap()
+        .publish(&mut one_unanchored)
+        .unwrap();
+    install_unanchored_ema(&mut one_unanchored, "ema5_b");
+
+    let mut both_unanchored = LiveFrame::new(f64_frame(4096, 0)).unwrap();
+    install_unanchored_ema(&mut both_unanchored, "ema5");
+    install_unanchored_ema(&mut both_unanchored, "ema5_b");
+
+    let keep = 16;
+    let head = 4096 - keep;
+    let min_cap = |frame: &LiveFrame| -> u64 {
+        let mut lo = 0_u64;
+        let mut hi = 4 * 1024 * 1024_u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut probe = frame.clone();
+            let mut b = MemoryBudget::with_cap(Some(mid));
+            if probe.compact_to(keep, &mut b).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    let mut stage_budget = MemoryBudget::host_default();
+    let (cp, anchors) = crate::replay::stage_checkpoint_for_retention_in(
+        &both_unanchored,
+        "ema5",
+        head,
+        head,
+        &mut stage_budget,
+    )
+    .unwrap()
+    .expect("unanchored ema must stage a retention checkpoint");
+    let kept_anchors: Vec<_> = anchors
+        .into_iter()
+        .filter(|point| point.at >= head && point.at < head + keep)
+        .collect();
+    let staged_one = crate::exec_resume::history::checkpoint_bytes(&cp)
+        + kept_anchors.iter().map(crate::exec_resume::history::checkpoint_bytes).sum::<u128>();
+    assert!(staged_one > 0, "staged checkpoint + anchors must be non-empty");
+
+    let cap_one = min_cap(&one_unanchored);
+    let cap_both = min_cap(&both_unanchored);
+    assert!(
+        u128::from(cap_both) >= u128::from(cap_one) + staged_one,
+        "two-column compact_to peak ({cap_both}) must include first column's staged checkpoint/anchors ({staged_one}) above single-replay peak ({cap_one})",
+    );
+}

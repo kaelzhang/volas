@@ -38,9 +38,10 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
 
     let mut plan = MaterializationPlan::new("resume workspace", inputs[0].len());
     let slot = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut budget).expect("admit workspace");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit workspace");
     let workspace = admitted.workspace(slot).expect("workspace");
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     let head_cols: Vec<Column> = inputs
         .iter()
@@ -222,9 +223,10 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
 
     let mut plan = MaterializationPlan::new("window resume", inputs[0].len());
     let slot = plan.push_workspace(0, 1 << 22);
-    let mut admitted = plan.admit(&mut budget).expect("admit");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit");
     let ws = admitted.workspace(slot).expect("ws");
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     for split in [1usize, 15, 48, inputs[0].len() - 1] {
         let head_cols: Vec<Column> = inputs
@@ -514,9 +516,10 @@ fn a_malformed_state_or_argument_declines() {
     let mut budget = MemoryBudget::with_cap(None);
     let mut plan = MaterializationPlan::new("malformed", 64);
     let slot = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut budget).expect("admit");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit");
     let ws = admitted.workspace(slot).expect("ws");
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     // Zero periods and invalid parameters decline at codec construction.
     assert!(IndicatorCodec::new(
@@ -695,9 +698,10 @@ fn a_state_reading_rows_before_the_frame_declines() {
     let mut budget = MemoryBudget::with_cap(None);
     let mut plan = MaterializationPlan::new("before frame", 64);
     let slot = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut budget).expect("admit");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit");
     let ws = admitted.workspace(slot).expect("ws");
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     for (name, kernel) in [
         (
@@ -755,9 +759,10 @@ fn an_extreme_before_the_frame_is_rebuilt() {
     let mut budget = MemoryBudget::with_cap(None);
     let mut plan = MaterializationPlan::new("extreme rebuild", 64);
     let slot = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut budget).expect("admit");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit");
     let ws = admitted.workspace(slot).expect("ws");
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     for (name, col, maximum) in [("maxindex", &data, true), ("minindex", &low, false)] {
         let codec = IndicatorCodec::new(
@@ -802,9 +807,10 @@ fn stage_selector_boundary_preserves_identity_values_and_state() {
     let mut budget = MemoryBudget::with_cap(None);
     let mut plan = MaterializationPlan::new("stage selector", 64);
     let slot = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut budget).expect("admit");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit");
     let ws = admitted.workspace(slot).expect("ws");
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     let sma = IndicatorCodec::new(
         IndicatorKernel::MovingAverage(MaStage::new(1, 0).unwrap()),

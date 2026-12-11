@@ -1,4 +1,4 @@
-use crate::raw::indicators::{SmoothingCodec, SmoothingState};
+use crate::raw::indicators::SmoothingCodec;
 
 fn carried_scale(words: &[f64]) -> volas_numeric::scale::ScalePower {
     // Finite activity adds a tag above the high half of the scale word.
@@ -46,7 +46,7 @@ fn deep_decay_preserves_activity_past_the_binary64_projection() {
 #[test]
 fn bound_checkpoint_requires_the_same_smoother_and_period() {
     let codec = SmoothingCodec::ema(2);
-    let live: SmoothingState = codec.capture(&[1.0, 3.0]).unwrap();
+    let live = codec.capture(&[1.0, 3.0]).unwrap();
     let mut snapshot = vec![];
     codec.snapshot_bound(live, &mut snapshot).unwrap();
     assert_eq!(codec.layout().snapshot_words, snapshot.len());
@@ -76,9 +76,9 @@ fn bound_checkpoint_refuses_wrong_output_width_without_writing() {
 #[test]
 fn zero_period_ema_has_no_values_and_nan_identity_publishes_activity() {
     use crate::pass::KernelPass;
-    use crate::raw::indicators::{ema, ema_pass};
+    use crate::raw::indicators::ema_pass;
 
-    let result = ema(&[1.0, 3.0], 0);
+    let result = ema_pass(&[1.0, 3.0], 0, &mut ());
     assert_eq!(result.len(), 2);
     assert!(result.into_iter().all(f64::is_nan));
     let data = [f64::NAN; 2];
@@ -95,13 +95,13 @@ fn zero_period_ema_has_no_values_and_nan_identity_publishes_activity() {
 
 #[test]
 fn output_only_ema_propagates_a_nan_inside_the_seed() {
-    use crate::raw::indicators::ema;
+    use crate::raw::indicators::ema_pass;
 
     let mut prices = [3.0, 6.0, 9.0, 12.0, 15.0];
     for row in 0..3 {
         let saved = prices[row];
         prices[row] = f64::NAN;
-        assert!(ema(&prices, 3).into_iter().all(f64::is_nan));
+        assert!(ema_pass(&prices, 3, &mut ()).into_iter().all(f64::is_nan));
         prices[row] = saved;
     }
 }
@@ -109,7 +109,7 @@ fn output_only_ema_propagates_a_nan_inside_the_seed() {
 #[test]
 fn efi_keeps_the_same_subnormal_prefix_before_an_overflowing_force() {
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
-    use crate::raw::indicators::efi;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     use crate::IndicatorKernel;
 
     // Three seed forces are [3q, 0, 0], where q is the smallest subnormal.
@@ -117,8 +117,8 @@ fn efi_keeps_the_same_subnormal_prefix_before_an_overflowing_force() {
     let small = f64::from_bits(3);
     let close = [0.0, small, small, small, small, f64::MAX];
     let volume = [1.0, 1.0, 1.0, 1.0, 1.0, 2.0];
-    let prefix = efi(&close[..5], &volume[..5], 3);
-    let full = efi(&close, &volume, 3);
+    let prefix = values(crate::indicators::efi(&col(&close[..5]), &col(&volume[..5]), 3, prop_options(), &mut budget()).unwrap());
+    let full = values(crate::indicators::efi(&col(&close), &col(&volume), 3, prop_options(), &mut budget()).unwrap());
     assert_eq!(prefix[3].to_bits(), 1);
     assert_eq!(prefix[4].to_bits(), 0);
     assert_eq!(full[4].to_bits(), 0);
@@ -134,7 +134,7 @@ fn efi_keeps_the_same_subnormal_prefix_before_an_overflowing_force() {
 #[test]
 fn efi_restores_a_force_wider_than_one_lowered_block() {
     use crate::raw::codec_test_support::{capture_words, resume_batch};
-    use crate::raw::indicators::efi;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     use crate::IndicatorKernel;
 
     // Opposite finite endpoints make a force with exponent 2048. The next
@@ -143,7 +143,7 @@ fn efi_restores_a_force_wider_than_one_lowered_block() {
     let volume = [1.0, 0.0, f64::MAX, 0.0];
     let kernel = IndicatorKernel::ElderForce { period: 1 };
     let prior = capture_words(kernel.clone(), &[&close[..3], &volume[..3]], 0).unwrap();
-    let full = efi(&close, &volume, 1);
+    let full = values(crate::indicators::efi(&col(&close), &col(&volume), 1, prop_options(), &mut budget()).unwrap());
     assert_eq!(full[2], f64::NEG_INFINITY);
     let (tail, end) = resume_batch(kernel.clone(), &[&close, &volume], 0, 3, &prior).unwrap();
     assert_eq!(tail[0].to_bits(), 0);

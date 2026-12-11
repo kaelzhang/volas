@@ -1,5 +1,6 @@
 use crate::raw::codec_test_support::{capture_words_with, column_values_with, resume_batch_with, resume_one_with};
-use crate::raw::indicators::{self as raw, VolatilityCodec};
+use crate::raw::indicators::test_support::{budget, col, values};
+use crate::raw::indicators::VolatilityCodec;
 use crate::{IndicatorCodec, IndicatorKernel};
 use volas_core::{IndicatorOptions, NanPolicy};
 
@@ -26,9 +27,9 @@ fn tsi_seeds_after_leading_nan_with_wide_momentum() {
         let reference = column_values_with(kernel.clone(), omit, &[&scaled], 0).unwrap();
         assert!(reference[4].is_finite());
         assert_same_bits(&full, &reference);
-        assert_same_bits(&raw::tsi(&close, 2, 2), &full);
+        assert_same_bits(&values(crate::indicators::tsi(&col(&close), 2, 2, omit, &mut budget()).unwrap()), &full);
         for (long, short) in [(0, 2), (2, 0)] {
-            assert_same_bits(&raw::tsi(&close, long, short), &[f64::NAN; 7]);
+            assert!(crate::indicators::tsi(&col(&close), long, short, omit, &mut budget()).is_err());
             assert!(IndicatorCodec::new(IndicatorKernel::Tsi { long, short }, omit).is_err());
         }
         for cut in 1..close.len() {
@@ -60,7 +61,7 @@ fn mass_index_seeds_after_leading_nan_with_wide_ranges() {
         let reference = column_values_with(kernel.clone(), omit, &[&high.map(|x| x * 0.25), &low.map(|x| x * 0.25)], 0).unwrap();
         assert!(reference[18].is_finite());
         assert_same_bits(&full, &reference);
-        assert_same_bits(&raw::mass_index(&high, &low, 2, 0), &full);
+        assert_same_bits(&values(crate::indicators::mass_index(&col(&high), &col(&low), 2, 0, omit, &mut budget()).unwrap()), &full);
         for cut in 1..high.len() {
             let prefix = column_values_with(kernel.clone(), omit, &[&high[..cut], &low[..cut]], 0).unwrap();
             assert_same_bits(&prefix, &full[..cut]);

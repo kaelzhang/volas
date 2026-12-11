@@ -1,8 +1,4 @@
 use crate::guard::Slide;
-#[cfg(test)]
-use crate::guard::{all_finite, Order, Window};
-#[cfg(test)]
-use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Result, VolasError};
 use volas_numeric::exact::{Center, Csum};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
@@ -11,16 +7,6 @@ use volas_numeric::{SpillBudget, SpillExhausted};
 #[inline(always)]
 fn cci_low_limit(period: usize) -> f64 {
     (f64::MIN_POSITIVE / 0.015) * period as f64
-}
-
-/// Commodity Channel Index (TA-Lib CCI): `(tp − SMA(tp)) / (0.015 · meanDev)` over
-/// `period`, where `tp = (high+low+close)/3` and `meanDev` is the mean absolute
-/// deviation of `tp` from its average. A zero numerator or zero deviation yields 0
-/// (TA-Lib's guard). Row 0 is at absolute position `origin`. Lookback `period-1`.
-/// O(n·period), as in TA-Lib.
-#[cfg(test)]
-pub fn cci(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    cci_pass(high, low, close, period, origin, &mut ())
 }
 
 /// CCI batch pass with terminal-state publication.
@@ -225,13 +211,6 @@ fn recovery_memory(_: SpillExhausted) -> VolasError {
     VolasError::Memory("cannot reserve deviation recovery".into())
 }
 
-/// The typical price `(high + low + close) / 3` at `i`.
-#[inline]
-#[cfg(test)]
-fn typical(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
-    typical_checked([high[i], low[i], close[i]])
-}
-
 /// [`typical`] in plain arithmetic.
 #[inline(always)]
 fn typical_of([h, l, c]: [f64; 3]) -> f64 {
@@ -314,86 +293,6 @@ fn cci_parts(
     } else {
         None
     }
-}
-
-/// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.
-#[cfg(test)]
-pub fn cci_state(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    origin: usize,
-) -> volas_core::Result<Option<Vec<f64>>> {
-    if period == 0 {
-        return Ok(None);
-    }
-    if !crate::missing::same_len(&[high, low, close]) {
-        return Ok(None);
-    }
-    crate::guard::try_state_after(
-        Slide::<1>::initial(origin),
-        close.len(),
-        |row, prev, next| cci_step_in(high, low, close, period, row, prev, next, None, 0),
-    )
-}
-
-volas_numeric::fma_dispatch! {
-/// One row of [`cci`] at `row` (add, read, drop), from `state` into `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn cci_step_in(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize,
-    state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
-) -> Result<Option<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return Ok(None); }
-    if period == 0 || row >= close.len() || next.len() != Slide::<1>::STATE {
-        return Ok(None);
-    }
-    let tp = |j: usize| typical(high, low, close, j);
-    let Some(mut slide) = Slide::<1>::from_state(state)
-        .and_then(|slide| slide.counting(Order::AddReadDrop, period, row, |j| tp(j).is_finite()))
-    else { return Ok(None); };
-    let scratch = std::cell::OnceCell::new();
-    let recovery = || {
-        if scratch.get().is_none() {
-            let limit = crate::admission::sum_recovery_limit(period, workspace, resident)?;
-            let _ = scratch.set(SpillBudget::new(limit));
-        }
-        Ok::<_, VolasError>(scratch.get())
-    };
-    let mut error = None;
-    let window = slide.row_with_recovery(Order::AddReadDrop, period, row, |j| all_finite([tp(j)]), |rows| {
-        let result = recovery().and_then(|budget| {
-            Csum::try_of(rows.map(tp).filter(|x| x.is_finite()), budget).map_err(recovery_memory)
-        });
-        match result {
-            Ok(sum) => [sum],
-            Err(failure) => { error = Some(failure); [Csum::default()] }
-        }
-    });
-    if let Some(error) = error { return Err(error); }
-
-    let value = match window {
-        Window::Partial | Window::Bad => f64::NAN,
-        Window::Sums([sum]) => {
-            let rows = row + 1 - period..=row;
-            cci_value_with(rows.clone().map(tp), period, &sum, |unit| {
-                let mut slider = volas_numeric::window::SlidingSumState::with_budget(recovery()?);
-                slider.try_step(row, period, close.len(), &tp).map_err(recovery_memory)?;
-                slider.try_scaled_center_at(unit, period as f64).map_err(recovery_memory)
-            }, || cci_exact_window([high, low, close], rows, recovery))?
-        }
-    };
-    slide.write_state(next);
-    Ok(Some(value))
-}
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn cci_state_admits(period: usize, state: &[f64]) -> bool {
-    Slide::<1>::from_state_for(Order::AddReadDrop, period, state).is_some()
 }
 
 /// Exact `(h + l + c) / 3` when plain summation overflows or mixed-sign terms cancel.

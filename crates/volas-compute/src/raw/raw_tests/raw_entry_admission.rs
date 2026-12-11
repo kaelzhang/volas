@@ -8,18 +8,13 @@ const SENTINEL: f64 = 123.25;
 
 #[test]
 fn a_percent_oscillator_rejects_unpaired_columns_without_writing() {
-    for (fast_len, slow_len) in [(2, 3), (3, 2)] {
-        for bounded in [false, true] {
-            let mut fast = vec![SENTINEL; fast_len];
-            let result = ind::percent_oscillator_in_place(&mut fast, &[4.0; 3][..slow_len], bounded);
-            assert!(matches!(result, Err(VolasError::Shape(_))));
-            assert_eq!(fast, vec![SENTINEL; fast_len]);
-        }
-    }
-    // (6 - 4) / 4 = 50 %.
-    let mut fast = [6.0];
-    ind::percent_oscillator_in_place(&mut fast, &[4.0], true).unwrap();
-    assert_eq!(fast, [50.0]);
+    assert!(ind::RecursivePpo::new(0, 2, 1).is_none());
+    assert!(ind::RecursivePpo::new(1, 0, 1).is_none());
+    let ppo = ind::RecursivePpo::new(1, 2, 1).unwrap();
+    let got = ppo.pass(&[2.0, 6.0], 0, true, &mut ());
+    assert!(got[0].is_nan());
+    // EMA(1)[1]=6.0, EMA(2)[1]=4.0 -> (6 - 4) / 4 * 100 = 50 %.
+    assert_eq!(got[1], 50.0);
 }
 
 #[test]

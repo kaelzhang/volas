@@ -13,9 +13,10 @@ fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("directional resume", 256);
     let slot = plan.push_workspace(0, bytes);
     let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut admitted = plan.admit(&mut budget).expect("admit workspace");
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).expect("admit workspace");
     let ws = admitted.workspace(slot).expect("workspace");
-    admitted.finish();
+    admitted.finish(); _s.commit();
     ws
 }
 

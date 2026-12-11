@@ -1,4 +1,3 @@
-use crate::pass::States;
 use crate::raw::indicators::{VolatilityCodec, VolatilityState};
 use volas_core::VolasError;
 
@@ -160,27 +159,25 @@ fn foreign_activity_is_rejected_by_every_entry_without_writing() {
 
 #[test]
 fn natr_projects_identically_when_capturing_a_seed_checkpoint() {
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values as col_values};
     // The first two true ranges seed Wilder at 6. Two more ranges of 8
     // advance it to 7 and 7.5 before division by their respective closes.
     let close = [4.0, 8.0, 16.0, 8.0, 16.0];
     let bars = [&close[..]; 3];
     let codec = VolatilityCodec::natr(2);
-    let mut states = States::with_marks(vec![3]);
-    for values in [
-        codec.pass(bars, false, &mut ()),
-        codec.pass(bars, true, &mut ()),
-        codec.pass(bars, false, &mut states),
-    ] {
-        assert!(values[..2].iter().all(|value| value.is_nan()));
-        assert_eq!(values[2..], [37.5, 87.5, 46.875]);
-    }
+    let cc = col(&close);
+    let values = col_values(crate::indicators::natr(&cc, &cc, &cc, 2, prop_options(), &mut budget()).unwrap());
+    assert!(values[..2].iter().all(|value| value.is_nan()));
+    assert_eq!(values[2..], [37.5, 87.5, 46.875]);
 
-    let seed = states.points.at(3).unwrap();
-    let mut activity = codec.restore_bound(seed).unwrap();
-    assert_eq!(codec.advance(&mut activity, [8.0; 3]).unwrap(), 87.5);
-    let mut before_last = codec.restore_bound(states.before.as_deref().unwrap()).unwrap();
+    let mut seed = codec.capture([&close[..3]; 3]).unwrap();
+    let mut seed_words = Vec::new();
+    codec.snapshot_bound(seed, &mut seed_words).unwrap();
+    seed = codec.restore_bound(&seed_words).unwrap();
+    assert_eq!(codec.advance(&mut seed, [8.0; 3]).unwrap(), 87.5);
+    let mut before_last = codec.capture([&close[..4]; 3]).unwrap();
     assert_eq!(codec.advance(&mut before_last, [16.0; 3]).unwrap(), 46.875);
-    let mut last = codec.restore_bound(states.after.as_deref().unwrap()).unwrap();
+    let mut last = codec.capture(bars).unwrap();
     assert_eq!(codec.advance(&mut last, [16.0; 3]).unwrap(), 23.4375);
 }
 

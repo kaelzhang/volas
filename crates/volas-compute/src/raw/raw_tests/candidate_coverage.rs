@@ -1,5 +1,7 @@
-use crate::pass::States;
-use crate::raw::{indicators as ind, kernels};
+use crate::indicators as prod;
+use crate::kernels as prod_kern;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+use crate::raw::indicators as ind;
 
 const NAN: f64 = f64::NAN;
 
@@ -19,7 +21,8 @@ fn keltner_width_keeps_a_subnormal_multiplier_when_both_price_scales_are_extreme
     let mult = f64::from_bits(1);
     // ATR = 1.5·2^1024, EMA = 1.75·2^-960, 2·mult = 2^-1073.
     let expected = (1.5 / 1.75) * 2f64.powi(911);
-    same(&ind::kcw(&close, &high, &low, 1, 1, mult), &[NAN, expected, expected]);
+    let opt = prop_options();
+    same(&values(prod::kcw(&col(&close), &col(&high), &col(&low), 1, 1, mult, opt, &mut budget()).unwrap()), &[NAN, expected, expected]);
 }
 
 #[test]
@@ -33,10 +36,12 @@ fn raw_directional_and_stochastic_entries_match_their_compositions() {
         same(&super::vortex_f64(&high, &low, &close, 2, plus, 0), &[NAN, NAN, value, value]);
     }
     let close = [1.0, 3.0, 2.0, 4.0, 5.0, 3.0, 2.0];
-    let k = ind::stochrsi_fastk(&close, 2, 2);
-    let expected = kernels::sma(&k, 2, 0);
+    let opt = prop_options();
+    let cc = col(&close);
+    let k = prod::stochrsi_fastk(&cc, 2, 2, opt, &mut budget()).unwrap();
+    let expected = values(prod_kern::sma(&k, 2, 0, opt, &mut budget()).unwrap());
     assert!(expected.iter().any(|value| value.is_finite()));
-    same(&ind::stochrsi_d_sma(&close, 2, 2, 2, 0), &expected);
+    same(&values(prod::stochrsi_d_sma(&cc, 2, 2, 2, 0, opt, &mut budget()).unwrap()), &expected);
 }
 
 #[test]
@@ -44,14 +49,15 @@ fn zero_period_has_no_mean_even_when_an_emv_term_cannot_fit() {
     let high = [0.0, 1e308];
     let low = [0.0, 0.0];
     let volume = [1e8; 2];
-    same(&ind::emv(&high, &low, &volume, 1, 0), &[NAN, f64::INFINITY]);
-    same(&ind::emv(&high, &low, &volume, 0, 0), &[NAN, NAN]);
+    let opt = prop_options();
+    same(&values(prod::emv(&col(&high), &col(&low), &col(&volume), 1, 0, opt, &mut budget()).unwrap()), &[NAN, f64::INFINITY]);
+    assert!(prod::emv(&col(&high), &col(&low), &col(&volume), 0, 0, opt, &mut budget()).is_err());
 }
 
 #[test]
 fn tsi_warmup_has_no_state_when_a_difference_overflows_before_the_seed() {
     let close = [-1e308, 1e308];
-    same(&ind::tsi(&close, 2, 2), &[NAN, NAN]);
+    same(&values(prod::tsi(&col(&close), 2, 2, prop_options(), &mut budget()).unwrap()), &[NAN, NAN]);
     let kernel = crate::IndicatorKernel::Tsi { long: 2, short: 2 };
     let st = crate::raw::codec_test_support::capture_words(kernel.clone(), &[&close], 0).unwrap();
     let (tail, _) = crate::raw::codec_test_support::resume_batch(kernel, &[&[-1e308, 1e308, 0.0]], 0, 2, &st).unwrap();
@@ -70,10 +76,9 @@ fn stochastic_momentum_rejects_zero_periods_and_keeps_a_wide_short_history_missi
         ).is_err());
     }
     for (d, signal) in [(4, None), (1, Some(4))] {
-        let mut states = States::default();
-        let values = ind::stoch_momentum_pass(&high, &low, &close, 1, d, signal, &mut states);
+        let kernel = crate::IndicatorKernel::StochasticMomentum { period: 1, smoothing: d, signal };
+        let values = crate::raw::codec_test_support::column_values(kernel, &[&high, &low, &close], 0).unwrap();
         same(&values, &[NAN; 3]);
-        assert!(states.after.is_none());
     }
 }
 
@@ -109,15 +114,16 @@ fn bounded_sar_resuming_at_the_end_preserves_state_and_output() {
 
 #[test]
 fn keltner_width_defers_overflow_of_twice_the_multiplier_until_projection() {
+    let opt = prop_options();
     let mult = 2f64.powi(1023);
     let finite = [1.0; 2];
-    same(&ind::kcw(&finite, &finite, &[0.75; 2], 1, 1, mult), &[NAN, mult / 2.0]);
+    same(&values(prod::kcw(&col(&finite), &col(&finite), &col(&[0.75; 2]), 1, 1, mult, opt, &mut budget()).unwrap()), &[NAN, mult / 2.0]);
     same(&[ind::kcw_value(1.0, 0.25, mult)], &[mult / 2.0]);
 
     let tiny = 1.75 * 2f64.powi(-960);
     let big = 1.5 * 2f64.powi(1023);
     for close in [tiny, -tiny] {
-        let got = ind::kcw(&[close; 2], &[big; 2], &[-big; 2], 1, 1, mult);
+        let got = values(prod::kcw(&col(&[close; 2]), &col(&[big; 2]), &col(&[-big; 2]), 1, 1, mult, opt, &mut budget()).unwrap());
         same(&got, &[NAN, f64::INFINITY.copysign(close)]);
     }
 }
@@ -130,7 +136,7 @@ fn period_one_tsi_resumes_by_the_sign_of_each_change() {
     for prior in [2.0, 2f64.powi(600)] {
         let close = [1.0, prior, 1.0, 1.0, 3.0, 2.0];
         let expected = [NAN, 100.0, -100.0, NAN, 100.0, -100.0];
-        same(&ind::tsi(&close, 1, 1), &expected);
+        same(&values(prod::tsi(&col(&close), 1, 1, prop_options(), &mut budget()).unwrap()), &expected);
 
         let initial = capture_words(kernel.clone(), &[&close[..2]], 0).unwrap();
         let expected_state = capture_words(kernel.clone(), &[&close], 0).unwrap();

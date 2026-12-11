@@ -52,7 +52,9 @@ fn captured_seeded_smoothing_preserves_sampled_rows_and_states() {
 
 #[test]
 fn captured_crsi_matches_value_only_for_rank_and_seed_edges() {
-    use crate::raw::indicators::{crsi, crsi_pass};
+    use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    use crate::IndicatorKernel;
     for n in [0, 1, 1200] {
         for mode in ["clean", "leading", "interior", "infinite"] {
             let data: Vec<_> = (0..n).map(|i| {
@@ -62,11 +64,22 @@ fn captured_crsi_matches_value_only_for_rank_and_seed_edges() {
             }).collect();
             for (rsi, streak) in [(0, 0), (1, 1), (3, 2), (1000, 1000)] {
                 for rank in [0, 1, 100, 1000, n + 1].map(std::hint::black_box) {
-                    let marks = vec![16, 512, 1024];
-                    let mut states = States::with_marks(marks);
-                    let actual = crsi_pass(&data, rsi, streak, rank, &mut states);
-                    let expected = crsi(&data, rsi, streak, rank);
-                    assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, n{n}, rsi{rsi}, streak{streak}, rank{rank}");
+                    if rsi == 0 || streak == 0 || rank == 0 {
+                        assert!(crate::indicators::crsi(&col(&data), rsi, streak, rank, prop_options(), &mut budget()).is_err());
+                        continue;
+                    }
+                    let expected = values(crate::indicators::crsi(&col(&data), rsi, streak, rank, prop_options(), &mut budget()).unwrap());
+                    let kernel = IndicatorKernel::ConnorsRsi { rsi_len: rsi, streak_len: streak, rank_len: rank };
+                    for &mark in &[16usize, 512, 1024] {
+                        if mark >= n { continue; }
+                        let st = capture_words(kernel.clone(), &[&data[..mark]], 0).unwrap();
+                        let (tail, _) = resume_batch(kernel.clone(), &[&data], 0, mark, &st).unwrap();
+                        assert_eq!(
+                            tail.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            expected[mark..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{mode}, n{n}, rsi{rsi}, streak{streak}, rank{rank}, mark{mark}"
+                        );
+                    }
                 }
             }
         }

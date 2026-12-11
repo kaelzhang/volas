@@ -14,19 +14,6 @@ macro_rules! price_ieee {
     (wclprice, $h:expr, $l:expr, $c:expr) => { ($h + $l + 2.0 * $c) / 4.0 };
 }
 
-/// Average price: `(open + high + low + close) / 4`.
-#[cfg(test)]
-pub fn avgprice(open: &[f64], high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    avgprice_with(open, high, low, close, false)
-}
-
-/// Batch price with its inputs known bounded when `bounded` is true.
-#[cfg(test)]
-pub fn avgprice_with(open: &[f64], high: &[f64], low: &[f64], close: &[f64], _bounded: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[open, high, low, close]) { return Vec::new(); }
-    (0..close.len()).map(|i| avgprice_value(open[i], high[i], low[i], close[i])).collect()
-}
-
 /// Average price of one bar, missing when an input is missing.
 #[inline]
 pub fn avgprice_value(open: f64, high: f64, low: f64, close: f64) -> f64 {
@@ -37,19 +24,6 @@ pub fn avgprice_value(open: f64, high: f64, low: f64, close: f64) -> f64 {
 #[inline(always)]
 fn avgprice_of([open, high, low, close]: [f64; 4]) -> f64 {
     price_ieee!(avgprice, open, high, low, close)
-}
-
-/// Median price: `(high + low) / 2`.
-#[cfg(test)]
-pub fn medprice(high: &[f64], low: &[f64]) -> Vec<f64> {
-    medprice_with(high, low, false)
-}
-
-/// Batch price with its inputs known bounded when `bounded` is true.
-#[cfg(test)]
-pub fn medprice_with(high: &[f64], low: &[f64], _bounded: bool) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    (0..low.len()).map(|i| medprice_value(high[i], low[i])).collect()
 }
 
 /// Median price of one bar, missing when an input is missing.
@@ -64,19 +38,6 @@ fn medprice_of([high, low]: [f64; 2]) -> f64 {
     price_ieee!(medprice, high, low)
 }
 
-/// Typical price: `(high + low + close) / 3`.
-#[cfg(test)]
-pub fn typprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    typprice_with(high, low, close, false)
-}
-
-/// Batch price with its inputs known bounded when `bounded` is true.
-#[cfg(test)]
-pub fn typprice_with(high: &[f64], low: &[f64], close: &[f64], _bounded: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    (0..close.len()).map(|i| typprice_value(high[i], low[i], close[i])).collect()
-}
-
 /// Typical price of one bar, missing when an input is missing.
 #[inline]
 pub fn typprice_value(high: f64, low: f64, close: f64) -> f64 {
@@ -87,19 +48,6 @@ pub fn typprice_value(high: f64, low: f64, close: f64) -> f64 {
 #[inline(always)]
 pub(super) fn typprice_of([high, low, close]: [f64; 3]) -> f64 {
     price_ieee!(typprice, high, low, close)
-}
-
-/// Weighted close price: `(high + low + 2*close) / 4`.
-#[cfg(test)]
-pub fn wclprice(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    wclprice_with(high, low, close, false)
-}
-
-/// Batch price with its inputs known bounded when `bounded` is true.
-#[cfg(test)]
-pub fn wclprice_with(high: &[f64], low: &[f64], close: &[f64], _bounded: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    (0..close.len()).map(|i| wclprice_value(high[i], low[i], close[i])).collect()
 }
 
 /// Weighted close of one bar, missing when an input is missing.

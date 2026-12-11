@@ -1,47 +1,12 @@
 mod rsi_pair;
-#[cfg(test)]
-pub(crate) use rsi_pair::rsi_pair_pass;
-
-#[cfg(test)]
-use super::stochastic::stochrsi_fastk_with;
 use crate::missing;
 use crate::raw::kernels::{self};
-#[cfg(test)]
-use crate::raw::smoothing;
 use volas_numeric::algebra::fit;
 use volas_numeric::exact::{Accumulator, Csum};
 
 // ---------------------------------------------------------------------------
 // Overbought / oversold
 // ---------------------------------------------------------------------------
-
-/// Lowest of low values.
-#[cfg(test)]
-pub fn llv(data: &[f64], period: usize) -> Vec<f64> {
-    // Move the kernel's owned buffer out (no copy) rather than `to_vec`.
-    kernels::rolling_min(data, period)
-
-}
-
-/// Highest of high values.
-#[cfg(test)]
-pub fn hhv(data: &[f64], period: usize) -> Vec<f64> {
-    hhv_with(data, period, false)
-}
-
-/// Rolling maximum with an existing proof that all input values are finite.
-#[cfg(test)]
-pub fn hhv_with(data: &[f64], period: usize, _finite: bool) -> Vec<f64> {
-    kernels::rolling_max(data, period)
-}
-
-/// Raw Stochastic Value (未成熟随机值): [`rsv_value`] over each `period`-bar window —
-/// NaN during the warm-up (no full window yet) and while the window holds a missing
-/// value. Lookback `period-1`.
-#[cfg(test)]
-pub fn rsv(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    rsv_with_workspace(high, low, close, period, None).expect("rsv allocation")
-}
 
 /// Fallible workspace-admitted version of [`rsv`].
 pub(crate) fn rsv_with_workspace(
@@ -117,89 +82,6 @@ fn rsv_wide(reads: [f64; 3], delta: f64, width: f64) -> f64 {
     missing::term(&reads, volas_numeric::algebra::read_span(reads, delta, width, rsv_ratio))
 }
 
-/// StochRSI `.d` with an SMA `fastd_period` smoothing: `sma(stochrsi_fastk(..))`, row 0
-/// at absolute position `origin`.
-#[cfg(test)]
-pub fn stochrsi_d_sma(
-    close: &[f64],
-    rsi_period: usize,
-    fastk_period: usize,
-    fastd_period: usize,
-    origin: usize,
-) -> Vec<f64> {
-    stochrsi_d_sma_with(close, rsi_period, fastk_period, fastd_period, origin, false)
-}
-
-/// StochRSI smoothing with a recorded price bound for the RSI pass.
-#[cfg(test)]
-pub fn stochrsi_d_sma_with(
-    close: &[f64],
-    rsi_period: usize,
-    fastk_period: usize,
-    fastd_period: usize,
-    origin: usize,
-    bounded: bool,
-) -> Vec<f64> {
-    let k = stochrsi_fastk_with(close, rsi_period, fastk_period, bounded);
-    kernels::sma(&k, fastd_period, origin)
-}
-
-/// Relative Strength Index (TA-Lib RSI): `100·(avgGain/(avgGain+avgLoss))` over the
-/// Wilder-averaged gains and losses ([`GainLoss`]). Single pass, single allocation: the
-/// averages are seeded from the first `period` changes, emitted from index `period`, then
-/// stepped per row.
-#[cfg(test)]
-pub fn rsi(close: &[f64], period: usize) -> Vec<f64> {
-    rsi_pass(close, period, &mut ())
-}
-
-/// RSI batch values with the terminal Wilder pairs.
-#[cfg(test)]
-pub fn rsi_pass(close: &[f64], period: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    rsi_pass_with(close, period, false, states)
-}
-
-/// RSI with the caller's existing upper bound on the input magnitudes.
-#[cfg(test)]
-pub fn rsi_pass_with<S: crate::pass::StateSink>(close: &[f64], period: usize, bounded: bool, states: &mut S) -> Vec<f64> {
-    if bounded {
-        gain_loss_series::<true, S>(close, period, GainLoss::rsi::<true>, states)
-    } else {
-        gain_loss_series::<false, S>(close, period, GainLoss::rsi::<false>, states)
-    }
-}
-
-/// Chande Momentum Oscillator (TA-Lib CMO): `100·((avgGain−avgLoss)/(avgGain+avgLoss))`
-/// over the same Wilder-averaged gains and losses as RSI ([`GainLoss`]); a flat window
-/// (gain + loss = 0) yields 0. Lookback `period`. (Algebraically `2·RSI − 100`; computed
-/// directly in TA-Lib's order rather than derived from RSI.)
-#[cfg(test)]
-pub fn cmo(close: &[f64], period: usize) -> Vec<f64> {
-    cmo_with(close, period, false)
-}
-
-/// CMO with the caller's existing upper bound on the input magnitudes.
-#[cfg(test)]
-pub fn cmo_with(close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    if period == 1 && !close.is_empty() {
-        let mut out = Vec::with_capacity(close.len());
-        out.push(f64::NAN);
-        out.extend(close.array_windows().map(cmo_change));
-        return out;
-    }
-    cmo_pass_with(close, period, bounded, &mut ())
-}
-
-/// CMO with terminal and checkpoint state publication for periods greater than one.
-#[cfg(test)]
-pub fn cmo_pass_with<S: crate::pass::StateSink>(close: &[f64], period: usize, bounded: bool, states: &mut S) -> Vec<f64> {
-    if bounded {
-        gain_loss_series::<true, S>(close, period, GainLoss::cmo::<true>, states)
-    } else {
-        gain_loss_series::<false, S>(close, period, GainLoss::cmo::<false>, states)
-    }
-}
-
 #[inline(always)]
 pub(crate) fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
     // Period one has at most one nonzero Wilder side. When both prices are
@@ -214,137 +96,6 @@ pub(crate) fn cmo_change(&[prior, current]: &[f64; 2]) -> f64 {
 mod gain_loss;
 pub(crate) use gain_loss::{GainLoss, RSI_STATE};
 
-/// The full RSI / CMO series: NaN before index `period`, then `value` of the averages.
-#[cfg(test)]
-fn gain_loss_series<const BOUNDED: bool, S: crate::pass::StateSink>(close: &[f64], period: usize, value: impl Fn(GainLoss) -> f64, states: &mut S) -> Vec<f64> {
-    let n = close.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
-    if period == 0 || n <= period {
-        return out;
-    }
-    let mut w = GainLoss::seed(close, period);
-    out[period] = value(w);
-    states.record_sized(period, n, RSI_STATE, |out| w.append_state(out));
-    let avg = smoothing::Wilder::new(period);
-    if S::CAPTURE {
-        let mut from = period + 1;
-        while from < n {
-            let end = states.next_end(from + 1, n);
-            w.walk::<BOUNDED>(avg, &close[from - 1..end], |i, w| out[from + i] = value(w));
-            states.record_sized(end - 1, n, RSI_STATE, |out| w.append_state(out));
-            from = end;
-        }
-    } else {
-        w.walk::<BOUNDED>(avg, &close[period..], |i, w| out[period + 1 + i] = value(w));
-    }
-    out
-}
-
-/// Center of Gravity oscillator (TradingView `ta.cog`, John Ehlers):
-/// `-Σ((1+i)·close[i]) / Σ(close[i])` over the trailing `period`, where `close[i]`
-/// is `i` bars back (newest weighted 1, oldest weighted `period`). A zero window
-/// sum yields `NaN`. Lookback `period-1`.
-///
-/// An **O(n)** sliding recurrence ([`cog_row`]). A window holding a non-finite bar is
-/// computed on its own rows (O(period)), and the slide is re-seeded from the
-/// first clean window after it — a bad bar reaches only the windows holding it, and a
-/// value never depends on the rows after it.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn cog(close: &[f64], period: usize, _origin: usize) -> Vec<f64> {
-    cog_pass(close, period, _origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn cog_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, _origin: usize, states: &mut S) -> Vec<f64> {
-    let n = close.len();
-    let mut out = vec![f64::NAN; n];
-    if period == 0 || period > n {
-        return out;
-    }
-    let mut state = [0.0; COG_STATE];
-    for (i, o) in out.iter_mut().enumerate() {
-        // The pass has seen exactly i rows. Encode that count only for snapshots.
-        *o = cog_row(close, period, i, i, &mut state);
-        states.record(i, n, |out| {
-            state[5] = (i + 1).min(period + 1) as f64;
-            out.extend_from_slice(&state);
-        });
-    }
-    out
-}
-
-/// The length of [`cog`]'s state: `[Σ(1+age)·price, Σprice]` (each a [`Csum`]), the
-/// non-finite bars in the window, the bars seen (capped), whether the sums describe the
-/// window.
-#[cfg(test)]
-const COG_STATE: usize = 2 * Csum::STATE + 3;
-
-volas_numeric::fma_dispatch! {
-/// One row of [`cog`] at `i`, advancing `st` (bars `0..i` already seen).
-///
-/// The first full window is seeded newest-first, then each bar slides it: dropping the
-/// oldest (weight `period`) lowers every retained weight, so `num[i] = num[i-1] +
-/// den[i-1] - (period+1)·leaving + close[i]` and `den[i] = den[i-1] - leaving +
-/// close[i]` (the WMA-slide trick, mirrored to cog's newest-weighted-1 orientation).
-/// The sums are exact and the weighted terms enter and leave exactly (see
-/// [`volas_numeric::exact`]), so a window whose prices sum to zero reads exactly zero (`NaN`).
-#[inline]
-#[cfg(test)]
-fn cog_row(close: &[f64], period: usize, i: usize, seen: usize, st: &mut [f64; COG_STATE]) -> f64 {
-    let price = |j| close[j];
-    let sum_at = |k: usize| Csum::from_state(&st[2 * k..2 * k + 2]).unwrap_or_default();
-    let (mut num, mut den) = (sum_at(0), sum_at(1));
-    let mut bad = st[4] as usize;
-    let pf = period as f64;
-    if crate::missing::is_nan(close[i]) {
-        bad += 1;
-    }
-    if seen >= period && crate::missing::is_nan(close[i - period]) {
-        bad -= 1;
-    }
-    let mut valid = st[6] != 0.0;
-    let value = if seen < period - 1 {
-        f64::NAN
-    } else if bad > 0 {
-        valid = false;
-        let [num, den] = cog_sums(price, i, period);
-        cog_value(num.value(), den.value())
-    } else {
-        // Re-anchoring at an absolute position, or when a slid sum went inexact, is
-        // re-seeding the window (see `volas_numeric::exact`).
-        let slid = valid && seen >= period;
-        if slid {
-            let leaving = close[i - period];
-            num.add_sum(&den);
-            num.sub_prod(pf + 1.0, leaving);
-            num.add(close[i]);
-            den.sub(leaving);
-            den.add(close[i]);
-        }
-        if !(slid && num.is_exact() && den.is_exact()) {
-            [num, den] = cog_sums(price, i, period);
-            valid = true;
-        }
-        let (n, d) = (num.value(), den.value());
-        // An overflowing denominator can yield a finite zero. Check the sums
-        // before dividing, including a zero denominator from an inexact sum.
-        if (n.is_finite() & d.is_finite()) && (d != 0.0 || den.is_exact()) {
-            cog_value(n, d)
-        } else {
-            cog_recover((0..period).map(|age| close[i - age]), period)
-        }
-    };
-    st[0..2].copy_from_slice(&num.state());
-    st[2..4].copy_from_slice(&den.state());
-    st[4] = bad as f64;
-    st[6] = f64::from(u8::from(valid));
-    value
-}
-}
-
 /// `-num / den`, `NaN` for a window whose prices sum to zero.
 #[inline]
 fn cog_value(num: f64, den: f64) -> f64 {
@@ -353,16 +104,6 @@ fn cog_value(num: f64, den: f64) -> f64 {
     } else {
         f64::NAN
     }
-}
-
-/// [`cog`]'s window sums `[Σ(1+age)·price, Σprice]` at `i`, seeded newest first —
-/// exact (a window holding a non-finite bar takes their IEEE value). Out of the
-/// slide's loop.
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-fn cog_sums(price: impl Fn(usize) -> f64, i: usize, period: usize) -> [Csum; 2] {
-    cog_sums_newest_first((0..period).map(|age| price(i - age)))
 }
 
 #[cold]
@@ -419,64 +160,6 @@ fn cog_seed[A: Accumulator, P: Iterator<Item = f64>]::[A, P](prices: P) -> [A; 2
     }
     [num, den]
 }
-}
-
-/// [`cog`]'s state after the rows of `close`.
-#[cfg(test)]
-pub fn cog_state(close: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
-    crate::guard::state_after(vec![0.0; COG_STATE], close.len(), |row, prev, next| {
-        cog_step(close, period, row, prev, next)
-    })
-}
-
-#[cfg(test)]
-fn read_cog_state(period: usize, state: &[f64]) -> Option<([f64; COG_STATE], usize, usize)> {
-    if period == 0 { return None; }
-    let st = <[f64; COG_STATE]>::try_from(state).ok()?;
-    let (bad, seen) = (crate::guard::decode_state_count(st[4])?, crate::guard::decode_state_count(st[5])?);
-    let valid = matches!(st[6], 0.0 | 1.0)
-        && !(st[6] == 1.0 && (seen < period || bad != 0))
-        && bad <= seen.min(period)
-        && seen <= period.saturating_add(1);
-    valid.then_some((st, bad, seen))
-}
-
-/// One row of [`cog`] at `row`, from `state` into `next`.
-#[cfg(test)]
-pub fn cog_step(close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if row >= close.len() || next.len() != COG_STATE {
-        return None;
-    }
-    let (mut st, bad, seen) = read_cog_state(period, state)?;
-    if !crate::guard::holds_window(row, seen, period) {
-        return None;
-    }
-    // a state counting no non-finite row against one leaving is not this window's
-    if bad == 0 && seen >= period && crate::missing::is_nan(close[row - period]) {
-        return None;
-    }
-    let value = cog_row(close, period, row, seen, &mut st);
-    st[5] = (seen + 1).min(period.saturating_add(1)) as f64;
-    next.copy_from_slice(&st);
-    Some(value)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn cog_state_admits(period: usize, state: &[f64]) -> bool {
-    read_cog_state(period, state).is_some()
-}
-
-
-/// Rank Correlation Index (TradingView `ta.rci`): Spearman's rank correlation
-/// between `close` and the bar index over `period` bars, scaled to `[-100, 100]`.
-/// Computed as the Pearson correlation of the (average-tie) value ranks against
-/// the time ranks `1..=period`, so ties are handled exactly. A degenerate
-/// (zero-variance) window yields `NaN`. Lookback `period-1`. O(n·period·log period).
-#[cfg(test)]
-pub fn rci(close: &[f64], period: usize) -> Vec<f64> {
-    rci_with_workspace(close, period, None).expect("rci allocation")
 }
 
 /// Fallible workspace-admitted version of [`rci`].
@@ -549,70 +232,21 @@ pub(crate) fn rci_with_workspace(
     Ok(out)
 }
 
-/// Fractal pivot detection (TradingView `ta.pivothigh` / `ta.pivotlow`). A bar
-/// `p` is a pivot when its `source` value is the STRICT extremum of the window
-/// `[p-left, p+right]` (every other bar strictly lower for a high / strictly
-/// higher for a low — a tie disqualifies it, matching Pine). The pivot's value
-/// is emitted at the CONFIRMATION bar `p+right`: causal, using only bars observed
-/// through that row, never back-filled to `p`. It is `NaN` everywhere else. A missing input anywhere in the window
-/// disqualifies the pivot. Lookback `left+right`. O(n·(left+right)).
-#[cfg(test)]
-pub fn pivot(source: &[f64], left: usize, right: usize, high: bool) -> Vec<f64> {
-    pivot_with(source, left, right, high, false)
-}
-
-/// Pivot with a trusted all-finite input fact (`true` requires finite inputs).
-/// Classification and missing-window repair stay outside the numerical loop.
-#[cfg(test)]
-pub fn pivot_with(source: &[f64], left: usize, right: usize, high: bool, complete: bool) -> Vec<f64> {
-    let out = pivot_ieee(source, left, right, high);
-    let span = left.saturating_add(right).saturating_add(1);
-    if complete { out }
-    else { missing::blank_owned_windows(out, source, span) }
-}
-
-#[inline(never)]
-#[cfg(test)]
-fn pivot_ieee(source: &[f64], left: usize, right: usize, high: bool) -> Vec<f64> {
-    let n = source.len();
-    let mut out = vec![f64::NAN; n];
-    // saturating: a window past `usize` is one no series holds
-    let win = left.saturating_add(right);
-    #[allow(clippy::needless_range_loop)] // numeric kernel: index-loop kept for hot-path codegen stability
-    for i in win..n {
-        let p = i - right; // candidate pivot position
-        let cand = source[p];
-        if cand.is_nan() {
-            continue;
-        }
-        let start = i - win; // = p - left
-        let is_pivot = (start..=i).all(|j| {
-            j == p || if high { source[j] < cand } else { source[j] > cand }
-        });
-        if is_pivot {
-            out[i] = cand;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::raw::indicators::stochrsi_fastk;
     use crate::raw::indicators::test_support::*;
 
     #[test]
     fn pivot_compares_infinity_with_finite_prices() {
-        let hi = pivot(&[1.0, f64::INFINITY, 2.0], 1, 1, true);
-        let lo = pivot(&[1.0, f64::NEG_INFINITY, 2.0], 1, 1, false);
+        let hi = values(crate::indicators::pivot(&col(&[1.0, f64::INFINITY, 2.0]), 1, 1, true, 0, prop_options(), &mut budget()).unwrap());
+        let lo = values(crate::indicators::pivot(&col(&[1.0, f64::NEG_INFINITY, 2.0]), 1, 1, false, 0, prop_options(), &mut budget()).unwrap());
         assert_eq!(hi[2], f64::INFINITY);
         assert_eq!(lo[2], f64::NEG_INFINITY);
     }
 
     #[test]
     fn rci_nan_in_window_disqualifies() {
-        let out = rci(&[1.0, f64::NAN, 3.0, 4.0, 5.0], 3);
+        let out = values(crate::indicators::rci(&col(&[1.0, f64::NAN, 3.0, 4.0, 5.0]), 3, 0, prop_options(), &mut budget()).unwrap());
         assert!(out[2].is_nan(), "window [1, NaN, 3] must be NaN, got {}", out[2]);
         assert!(out[3].is_nan(), "window [NaN, 3, 4] must be NaN, got {}", out[3]);
         assert!(out[4].is_finite(), "window [3, 4, 5] is clean -> finite, got {}", out[4]);
@@ -625,11 +259,12 @@ mod tests {
         use crate::IndicatorKernel;
         let close = series(200);
         let (rp, fk, fd) = (14usize, 14usize, 3usize);
-        let k_full = stochrsi_fastk(&close, rp, fk);
-        let d_full = crate::raw::indicators::ma(&k_full, fd, 0);
+        let cc = col(&close);
+        let k_full = values(crate::indicators::stochrsi_fastk(&cc, rp, fk, obs_options(), &mut budget()).unwrap());
+        let d_full = values(crate::indicators::stochrsi_d_sma(&cc, rp, fk, fd, 0, obs_options(), &mut budget()).unwrap());
         let k_kernel = IndicatorKernel::Stochastic { period: fk, stages: [None, None], rsi_period: Some(rp) };
         let d_kernel = IndicatorKernel::Stochastic { period: fk, stages: [Some(MaStage::new(fd, 0).unwrap()), None], rsi_period: Some(rp) };
-        let d_default = crate::raw::indicators::stochrsi_d_default_sma(&close, 0).unwrap();
+        let d_default = values(crate::indicators::stochrsi_d_default_sma(&cc, 0, obs_options(), &mut budget()).unwrap().unwrap());
         let d_def_kernel = IndicatorKernel::Stochastic { period: 5, stages: [Some(MaStage::new(3, 0).unwrap()), None], rsi_period: Some(14) };
 
         for &from in &[60usize, 70, 120, 199] {
@@ -672,7 +307,7 @@ mod tests {
         nanclose[150] = f64::NAN;
         let st = capture_words_with(k_kernel.clone(), prop, &[&nanclose[..140]], 0).unwrap();
         let (tail, _) = resume_batch_with(k_kernel, prop, &[&nanclose], 0, 140, &st).unwrap();
-        let full = stochrsi_fastk(&nanclose, rp, fk);
+        let full = values(crate::indicators::stochrsi_fastk(&col(&nanclose), rp, fk, prop, &mut budget()).unwrap());
         assert!(tail.iter().zip(&full[140..]).all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
         assert!(tail[10..].iter().all(|v| v.is_nan()));
     }
@@ -684,8 +319,9 @@ mod tests {
         use crate::IndicatorKernel;
         let close = series(120);
         let p = 14usize;
-        let rsi_full = rsi(&close, p);
-        let cmo_full = cmo(&close, p);
+        let cc = col(&close);
+        let rsi_full = values(crate::indicators::rsi(&cc, p, obs_options(), &mut budget()).unwrap());
+        let cmo_full = values(crate::indicators::cmo(&cc, p, obs_options(), &mut budget()).unwrap());
         let rsi_k = IndicatorKernel::GainLoss(GainLossCodec::rsi(p));
         let cmo_k = IndicatorKernel::GainLoss(GainLossCodec::cmo(p));
         for &from in &[p + 1, 30, 60, 119] {

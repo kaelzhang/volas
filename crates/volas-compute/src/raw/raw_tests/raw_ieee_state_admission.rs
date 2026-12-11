@@ -117,7 +117,11 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
 
     let mut base_words = Vec::new();
     for want_direction in [false, true] {
-        let full = raw::supertrend(&h, &l, &c, 1, 3.0, want_direction);
+        let full = col_to_vec(&crate::indicators::supertrend(
+            &volas_core::Column::f64(h.to_vec()), &volas_core::Column::f64(l.to_vec()), &volas_core::Column::f64(c.to_vec()),
+            1, 3.0, want_direction, volas_core::IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..volas_core::IndicatorOptions::default() },
+            &mut volas_core::MemoryBudget::host_default(),
+        ).unwrap());
         let expected_bar2 = if want_direction { -1.0 } else { 2.5 };
         assert_bits_scalar(full[2], expected_bar2, "supertrend full[2]");
 

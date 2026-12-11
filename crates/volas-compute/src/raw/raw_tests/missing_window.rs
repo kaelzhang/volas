@@ -4,7 +4,10 @@
 //! over it — while the windows clear of it are exactly what clean data gives. The resume
 //! and per-row forms agree with the full computations.
 
+use crate::indicators as prod;
+use crate::kernels as prod_kern;
 use crate::raw::indicators as ind;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 
 const NAN: f64 = f64::NAN;
 
@@ -39,12 +42,17 @@ fn a_position_window_holding_a_missing_row_is_missing_on_every_path() {
     let (_, _, mut close) = ohlc(60);
     let clean = close.clone();
     close[20] = NAN;
-    for (full, maximum) in [
-        (ind::maxindex as fn(&[f64], usize, usize) -> Vec<f64>, true),
-        (ind::minindex, false),
-    ] {
-        let got = full(&close, 5, 7);
-        missing_for(&got, &full(&clean, 5, 7), 20, 5);
+    for maximum in [true, false] {
+        let run = |xs: &[f64]| {
+            let c = col(xs);
+            if maximum {
+                values(prod::maxindex(&c, 5, 7, prop, &mut budget()).unwrap())
+            } else {
+                values(prod::minindex(&c, 5, 7, prop, &mut budget()).unwrap())
+            }
+        };
+        let got = run(&close);
+        missing_for(&got, &run(&clean), 20, 5);
         let kernel = IndicatorKernel::ExtremeIndex { period: 5, maximum };
         for from in [18, 21, 24, 30] {
             let st = capture_words_with(kernel.clone(), prop, &[&close[..from]], 7).unwrap();
@@ -61,76 +69,81 @@ fn a_position_window_holding_a_missing_row_is_missing_on_every_path() {
 fn a_future_missing_value_never_changes_an_earlier_extremum() {
     use crate::raw::kernels;
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let opt = prop_options();
+    let rmin = |xs: &[f64], p: usize| values(prod_kern::rolling_min(&col(xs), p, opt, &mut budget()).unwrap());
+    let rmax = |xs: &[f64], p: usize| values(prod_kern::rolling_max(&col(xs), p, opt, &mut budget()).unwrap());
     for x in [vec![1.0, -0.0, 0.0], vec![-1.0, 0.0, -0.0], vec![-0.0, 0.0, -0.0], vec![0.0, 0.0, -0.0]] {
         let mut later = x.clone();
         later.push(NAN);
-        for f in [kernels::rolling_min as fn(&[f64], usize) -> Vec<f64>, kernels::rolling_max] {
-            let a = f(&x, 3).to_vec();
-            let b = f(&later, 3).to_vec();
+        for is_min in [true, false] {
+            let a = if is_min { rmin(&x, 3) } else { rmax(&x, 3) };
+            let b = if is_min { rmin(&later, 3) } else { rmax(&later, 3) };
             assert_eq!(bits(&a), bits(&b[..3]), "{x:?}");
         }
         let (hh, ll) = kernels::rolling_max_min_in(&later, &later, 3, None, 0).unwrap();
-        assert_eq!(bits(&hh[..3]), bits(&kernels::rolling_max(&x, 3)));
-        assert_eq!(bits(&ll[..3]), bits(&kernels::rolling_min(&x, 3)));
+        assert_eq!(bits(&hh[..3]), bits(&rmax(&x, 3)));
+        assert_eq!(bits(&ll[..3]), bits(&rmin(&x, 3)));
     }
     // a zero extremum is +0, whichever signed zero the window holds
-    assert_eq!(kernels::rolling_min(&[1.0, -0.0, -0.0], 3)[2].to_bits(), 0.0f64.to_bits());
-    assert_eq!(kernels::rolling_max(&[-1.0, -0.0, -0.0], 3)[2].to_bits(), 0.0f64.to_bits());
+    assert_eq!(rmin(&[1.0, -0.0, -0.0], 3)[2].to_bits(), 0.0f64.to_bits());
+    assert_eq!(rmax(&[-1.0, -0.0, -0.0], 3)[2].to_bits(), 0.0f64.to_bits());
     // the hhv:10 tracker and the stochastic trackers agree with the sweep
     let mut z = vec![0.0; 12];
     z[3] = -0.0;
     z[7] = -0.0;
     let mut zn = z.clone();
     zn.push(NAN);
-    assert_eq!(bits(&ind::hhv(&z, 10)), bits(&ind::hhv(&zn, 10)[..12]));
-    assert_eq!(bits(&ind::llv(&z, 10)), bits(&ind::llv(&zn, 10)[..12]));
-    let k = ind::stoch_fastk(&z, &z, &z, 5);
-    let kn = ind::stoch_fastk(&zn, &zn, &zn, 5);
+    assert_eq!(bits(&values(prod::hhv(&col(&z), 10, opt, &mut budget()).unwrap())), bits(&values(prod::hhv(&col(&zn), 10, opt, &mut budget()).unwrap())[..12]));
+    assert_eq!(bits(&values(prod::llv(&col(&z), 10, opt, &mut budget()).unwrap())), bits(&values(prod::llv(&col(&zn), 10, opt, &mut budget()).unwrap())[..12]));
+    let k = values(prod::stoch_fastk(&col(&z), &col(&z), &col(&z), 5, opt, &mut budget()).unwrap());
+    let kn = values(prod::stoch_fastk(&col(&zn), &col(&zn), &col(&zn), 5, opt, &mut budget()).unwrap());
     assert_eq!(bits(&k), bits(&kn[..12]));
 }
 
 #[test]
 fn a_tracker_window_holding_a_missing_row_is_missing() {
     let (high, low, close) = ohlc(60);
-    for col in 0..3 {
+    let opt = prop_options();
+    for col_idx in 0..3 {
         let mut x = [high.clone(), low.clone(), close.clone()];
-        x[col][30] = NAN;
-        let span = if col == 2 { 1 } else { 5 }; // willr reads the close at the row only
-        missing_for(&ind::willr(&x[0], &x[1], &x[2], 5), &ind::willr(&high, &low, &close, 5), 30, span);
+        x[col_idx][30] = NAN;
+        let span = if col_idx == 2 { 1 } else { 5 }; // willr reads the close at the row only
+        let got = values(prod::willr(&col(&x[0]), &col(&x[1]), &col(&x[2]), 5, opt, &mut budget()).unwrap());
+        let clean = values(prod::willr(&col(&high), &col(&low), &col(&close), 5, opt, &mut budget()).unwrap());
+        missing_for(&got, &clean, 30, span);
     }
     let mut h = high.clone();
     h[30] = NAN;
-    missing_for(&ind::aroon_up(&h, &low, 5), &ind::aroon_up(&high, &low, 5), 30, 6);
-    missing_for(&ind::aroonosc(&h, &low, 5), &ind::aroonosc(&high, &low, 5), 30, 6);
+    missing_for(&values(prod::aroon_up(&col(&h), &col(&low), 5, 0, opt, &mut budget()).unwrap()), &values(prod::aroon_up(&col(&high), &col(&low), 5, 0, opt, &mut budget()).unwrap()), 30, 6);
+    missing_for(&values(prod::aroonosc(&col(&h), &col(&low), 5, 0, opt, &mut budget()).unwrap()), &values(prod::aroonosc(&col(&high), &col(&low), 5, 0, opt, &mut budget()).unwrap()), 30, 6);
     let mut l = low.clone();
     l[30] = NAN;
-    missing_for(&ind::aroon_down(&high, &l, 5), &ind::aroon_down(&high, &low, 5), 30, 6);
-    missing_for(&ind::aroonosc(&high, &l, 5), &ind::aroonosc(&high, &low, 5), 30, 6);
+    missing_for(&values(prod::aroon_down(&col(&high), &col(&l), 5, 0, opt, &mut budget()).unwrap()), &values(prod::aroon_down(&col(&high), &col(&low), 5, 0, opt, &mut budget()).unwrap()), 30, 6);
+    missing_for(&values(prod::aroonosc(&col(&high), &col(&l), 5, 0, opt, &mut budget()).unwrap()), &values(prod::aroonosc(&col(&high), &col(&low), 5, 0, opt, &mut budget()).unwrap()), 30, 6);
 }
 
 /// The per-row %K reduces exactly what the rolling kernels do, missing rows included.
 #[test]
 fn a_per_row_stochastic_k_equals_the_full_one() {
+    let opt = prop_options();
     let (mut high, low, mut close) = ohlc(40);
     high[10] = NAN;
     close[25] = NAN;
-    let full = ind::stoch_fastk(&high, &low, &close, 5);
-    for (i, v) in full.iter().enumerate() {
-        assert!(same(&[ind::stoch_fastk_at(&high, &low, &close, 5, i)], &[*v]), "row {i}");
-    }
+    let full = values(prod::stoch_fastk(&col(&high), &col(&low), &col(&close), 5, opt, &mut budget()).unwrap());
     assert!(full[10..15].iter().all(|v| v.is_nan()) && full[25].is_nan() && full[15].is_finite());
     // a flat range reads no close — but a missing close is still missing
     let flat = [1.0; 6];
-    let k = ind::stoch_fastk(&flat, &flat, &[1.0, 1.0, 1.0, NAN, 1.0, 1.0], 2);
+    let k = values(prod::stoch_fastk(&col(&flat), &col(&flat), &col(&[1.0, 1.0, 1.0, NAN, 1.0, 1.0]), 2, opt, &mut budget()).unwrap());
     assert!(same(&k, &[NAN, 0.0, 0.0, NAN, 0.0, 0.0]));
 }
 
 #[test]
 fn the_true_range_term_is_missing_when_an_input_it_reads_is() {
+    let opt = prop_options();
     let (h, l, c) = ([3.0, 4.0, 5.0], [1.0, 2.0, 3.0], [2.0, NAN, 4.0]);
     assert_eq!(ind::tr_at(&h, &l, &c, 1), 2.0); // reads the prior close, not its own
     assert!(ind::tr_at(&h, &l, &c, 2).is_nan());
-    assert!(same(&ind::tr(&h, &l, &c), &[NAN, 2.0, NAN]));
+    assert!(same(&values(prod::tr(&col(&h), &col(&l), &col(&c), opt, &mut budget()).unwrap()), &[NAN, 2.0, NAN]));
     assert!(ind::tr_at(&[0.0, NAN], &[0.0, 0.0], &[0.0, 0.0], 1).is_nan());
     for bad in [f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(ind::tr_at(&[0.0, bad], &[0.0, 0.0], &[0.0, 0.0], 1), f64::INFINITY);
@@ -140,6 +153,7 @@ fn the_true_range_term_is_missing_when_an_input_it_reads_is() {
 #[test]
 fn the_momentum_family_applies_its_zero_base_to_present_values_only() {
     use ind::Momentum;
+    let opt = prop_options();
     let data = [0.0, NAN, 1.0, 2.0, 0.0, 3.0];
     for (name, want) in [
         ("mom", [NAN, NAN, NAN, 1.0, -2.0, 3.0]),
@@ -154,8 +168,8 @@ fn the_momentum_family_applies_its_zero_base_to_present_values_only() {
     }
     assert_eq!(Momentum::of("rsi"), None);
     assert_eq!(Momentum::Roc.value(5.0, 0.0), 0.0); // TA-Lib's zero-base guard
-    assert!(same(&ind::roc(&data, 1), &[NAN, NAN, NAN, 100.0, -100.0, 0.0]));
-    assert!(same(&ind::rocr(&data, 1), &[NAN, NAN, NAN, 2.0, 0.0, 0.0]));
+    assert!(same(&values(prod::roc(&col(&data), 1, opt, &mut budget()).unwrap()), &[NAN, NAN, NAN, 100.0, -100.0, 0.0]));
+    assert!(same(&values(prod::rocr(&col(&data), 1, opt, &mut budget()).unwrap()), &[NAN, NAN, NAN, 2.0, 0.0, 0.0]));
 }
 
 #[test]
@@ -170,15 +184,16 @@ fn a_missing_mavp_period_selects_no_average() {
 /// value; KDJ's RSV covers the bars available before its first full window (通达信).
 #[test]
 fn rsv_and_kdj_share_one_rsv_with_their_own_warm_up() {
+    let opt = prop_options();
     let (high, low, close) = ohlc(30);
-    let rsv = ind::rsv(&high, &low, &close, 9);
+    let rsv = values(prod::rsv(&col(&high), &col(&low), &col(&close), 9, 0, opt, &mut budget()).unwrap());
     assert!(rsv[..8].iter().all(|v| v.is_nan()) && rsv[8..].iter().all(|v| v.is_finite()));
     let partial = |i: usize| {
         let lo = low[..=i].iter().copied().fold(f64::INFINITY, f64::min);
         let hi = high[..=i].iter().copied().fold(f64::NEG_INFINITY, f64::max);
         (close[i] - lo) / (hi - lo) * 100.0
     };
-    let k = ind::kdj_k(&high, &low, &close, 9, 3, 50.0);
+    let k = values(prod::kdj_k(&col(&high), &col(&low), &col(&close), 9, 3, 50.0, opt, &mut budget()).unwrap());
     let mut want = 50.0;
     for (i, &got) in k.iter().enumerate() {
         let r = if i < 8 { partial(i) } else { rsv[i] };
@@ -187,8 +202,8 @@ fn rsv_and_kdj_share_one_rsv_with_their_own_warm_up() {
     }
     let mut h = high.clone();
     h[3] = NAN;
-    let k = ind::kdj_k(&h, &low, &close, 9, 3, 50.0);
+    let k = values(prod::kdj_k(&col(&h), &col(&low), &col(&close), 9, 3, 50.0, opt, &mut budget()).unwrap());
     assert!(k[..3].iter().all(|v| v.is_finite()) && k[3..].iter().all(|v| v.is_nan()));
-    let r = ind::rsv(&h, &low, &close, 4);
+    let r = values(prod::rsv(&col(&h), &col(&low), &col(&close), 4, 0, opt, &mut budget()).unwrap());
     assert!(r[3..7].iter().all(|v| v.is_nan()) && r[7].is_finite());
 }

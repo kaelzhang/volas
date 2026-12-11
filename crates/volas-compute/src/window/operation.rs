@@ -795,12 +795,10 @@ impl WindowMetric {
                 let capacity = window.min(rows);
                 let statistic = match self { Self::Cov(ddof) => PairStatistic::Covariance(ddof), _ => PairStatistic::Correlation, };
                 if finite {
-                    let normalized = workspace.alloc_vec(capacity, live)?;
-                    pair::slide_into::<true>(x, y, window, minimum, statistic, out, Vec::new(), normalized, spill)
+                    pair::slide_into::<true>(x, y, window, minimum, statistic, out, Vec::new(), spill)
                 } else {
                     let present = workspace.alloc_vec(capacity, live)?;
-                    let normalized = workspace.alloc_vec(capacity, live + bytes::<(f64, f64)>(present.capacity()))?;
-                    pair::slide_into::<false>(x, y, window, minimum, statistic, out, present, normalized, spill)
+                    pair::slide_into::<false>(x, y, window, minimum, statistic, out, present, spill)
                 }.map_err(spill_error)?
             }
             Self::Dev => {

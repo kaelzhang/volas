@@ -10,7 +10,7 @@ use crate::window::WindowMetric;
 mod candles_entry;
 pub use candles_entry::*;
 pub use raw::{
-    BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine, Style,
+    BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
 };
 
 pub fn ema(

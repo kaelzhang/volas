@@ -225,10 +225,14 @@ mod tests {
         let groups = RowGroups::single(&[0, 1], 2).unwrap();
         let mut mat = MaterializationPlan::new(ROLE, 1);
         let fold = FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Sum, []), None).unwrap();
-        let mut admitted = mat.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
         let index = Index::positional(1).unwrap();
 
         assert!(matches!(defer_overflow(fold.execute(index, &mut admitted)), Ok(None)));
+        drop(admitted);
+        drop(scope);
     }
 
     #[test]

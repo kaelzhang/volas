@@ -275,3 +275,45 @@ fn selection_and_numeric_folds_report_same_raise_error_on_valid_nan() {
         assert_eq!(first_err, max_err);
     }
 }
+
+#[test]
+fn moment_reductions_refuse_when_spill_exceeds_budget() {
+    // 36 disjoint binades force exact-expansion heap spill in volas_numeric::moments.
+    let wide_gap: Vec<f64> = (-18..18).map(|k| 2.0f64.powi(k * 54)).collect();
+    let wide_rev: Vec<f64> = wide_gap.iter().rev().copied().collect();
+    let col = Column::f64(wide_gap);
+    let rev = Column::f64(wide_rev);
+    let opts = ReductionOptions::default();
+
+    // Paired reductions (Corr, Cov): exact cap for left+right (36 * 2 * 8 = 576B) leaves 0B for spill.
+    let paired_cap = (col.len() * 2 * size_of::<f64>()) as u64;
+    for op in [Reduction::Corr, Reduction::Cov { ddof: 1 }] {
+        let mut tight = MemoryBudget::with_cap(Some(paired_cap));
+        let err = col.reduce(op, Some(&rev), opts, &mut tight).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "{op:?}: unexpected {err:?}");
+        assert_eq!(tight.committed(), 0, "{op:?} leaked budget on spill refusal");
+
+        let mut ample = MemoryBudget::host_default();
+        assert!(matches!(col.reduce(op, Some(&rev), opts, &mut ample).unwrap(), Scalar::F64(_)));
+        assert_eq!(ample.committed(), 0);
+    }
+
+    // Unary moment reductions: capacity grows 0->4->8->16->32->64 (64 * 2 * 8 = 1024B) leaving 0B for spill.
+    let unary_cap = (64 * 2 * size_of::<f64>()) as u64;
+    for op in [
+        Reduction::Var { ddof: 1 },
+        Reduction::Std { ddof: 1 },
+        Reduction::Sem { ddof: 1 },
+        Reduction::Skew,
+        Reduction::Kurt,
+    ] {
+        let mut tight = MemoryBudget::with_cap(Some(unary_cap));
+        let err = col.reduce(op, None, opts, &mut tight).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "{op:?}: unexpected {err:?}");
+        assert_eq!(tight.committed(), 0, "{op:?} leaked budget on spill refusal");
+
+        let mut ample = MemoryBudget::host_default();
+        assert!(matches!(col.reduce(op, None, opts, &mut ample).unwrap(), Scalar::F64(_)));
+        assert_eq!(ample.committed(), 0);
+    }
+}

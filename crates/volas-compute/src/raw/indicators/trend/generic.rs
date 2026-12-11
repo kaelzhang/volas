@@ -52,15 +52,6 @@ impl MaKind {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn compute(self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-        match self {
-            Self::Finite(FiniteKind::Sma) => super::ma(data, period, origin),
-            Self::Finite(FiniteKind::Wma) => super::wma(data, period, origin),
-            Self::Finite(FiniteKind::Trima) => super::trima(data, period, origin),
-            Self::Recursive(kind) => kind.compute(data, period, origin),
-        }
-    }
 }
 
 impl RecursiveKind {
@@ -111,18 +102,6 @@ pub fn generic_ma_lookback(period: usize, matype: usize) -> usize {
     MaKind::new(period, matype).map_or(period.saturating_sub(1), |kind| kind.lookback(period))
 }
 
-/// The generic moving average of `period` and `matype` over `data` (row 0 at absolute
-/// position `origin`). MAMA returns its primary line with `TA_MA`'s fixed 0.5 / 0.05
-/// limits, T3 its fixed volume factor 0.7. An unknown type code gives all-NaN (the
-/// directive layer rejects it when binding).
-#[cfg(test)]
-pub fn generic_ma(data: &[f64], period: usize, matype: usize, origin: usize) -> Vec<f64> {
-    match MaKind::new(period, matype) {
-        Some(kind) => kind.compute(data, period, origin),
-        None => vec![f64::NAN; data.len()],
-    }
-}
-
 /// PPO and BIAS use the same percentage and zero-base rules in a batch and in
 /// each continuation step. A fast average still warming up stays NaN.
 #[inline(always)]
@@ -135,25 +114,6 @@ pub fn percent_oscillator<const BOUNDED: bool>(fast: f64, slow: f64) -> f64 {
         return volas_numeric::scale::widened([fast, slow], 0, |[f, s]| (f - s) / s * 100.0);
     }
     difference / slow * 100.0
-}
-
-/// Replace the fast generic MA with the oscillator. Bounded inputs to those
-/// stages leave ample headroom for their difference. Averages of different
-/// lengths are rejected before any row is replaced.
-#[cfg(test)]
-pub fn percent_oscillator_in_place(fast: &mut [f64], slow: &[f64], bounded: bool) -> volas_core::Result<()> {
-    paired_averages(fast, slow)?;
-    percent_oscillator_rows(fast, slow, bounded);
-    Ok(())
-}
-
-/// Reject a fast and slow average of different lengths.
-#[cfg(test)]
-pub(super) fn paired_averages(fast: &[f64], slow: &[f64]) -> volas_core::Result<()> {
-    if fast.len() == slow.len() { return Ok(()); }
-    Err(volas_core::VolasError::Shape(format!(
-        "a fast average of {} rows and a slow average of {} rows do not pair", fast.len(), slow.len()
-    )))
 }
 
 /// [`percent_oscillator_in_place`] over averages its caller has paired.
@@ -181,26 +141,30 @@ fn apply_percent_oscillator<const BOUNDED: bool>(fast: &mut [f64], slow: &[f64])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raw::codec_test_support::{capture_words, resume_one};
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    use crate::IndicatorKernel;
 
     #[test]
     fn period_one_is_the_input_for_every_type() {
         let x = [3.0, 1.5, f64::NAN, 4.25, 2.0];
+        let xc = col(&x);
         for matype in 0..9 {
-            let got = generic_ma(&x, 1, matype, 0);
+            let got = values(crate::indicators::generic_ma(&xc, 1, matype, 0, prop_options(), &mut budget()).unwrap());
             assert!(got.iter().zip(&x).all(|(g, v)| g.to_bits() == v.to_bits() || g.is_nan() && v.is_nan()));
             assert_eq!(generic_ma_lookback(1, matype), 0);
             assert!(!is_recursive_generic_ma(1, matype));
         }
         assert!(is_recursive_generic_ma(2, 6) && !is_recursive_generic_ma(2, 5));
         assert_eq!(generic_ma_lookback(30, 7), 32);
-        assert!(generic_ma(&x, 2, 9, 0).iter().all(|v| v.is_nan()));
+        assert!(crate::indicators::generic_ma(&xc, 2, 9, 0, prop_options(), &mut budget()).is_err());
     }
 
     /// The resumable stages read the rule too: any type at period 1 is the identity SMA
     /// stage, so a caller cannot reach KAMA / MAMA at period 1 through them.
     #[test]
     fn resumable_stages_apply_the_period_one_identity() {
-        use crate::raw::indicators::{ma_state, ma_step, MaStage};
+        use crate::raw::indicators::MaStage;
         assert!(MaStage::new(1, 6).is_some() && MaStage::new(2, 6).is_some());
         // Recursive and finite stages publish the same continuation representation.
         let mut states = crate::pass::States::default();
@@ -208,8 +172,9 @@ mod tests {
         assert!(states.after.is_some() && states.before.is_some());
         assert!(MaStage::new(0, 1).is_none());
         let x = [3.0, 1.5, 4.25];
-        let state = ma_state(&x[..2], 1, 7, 0).expect("period 1 resumes for every type");
-        let mut next = state.clone();
-        assert_eq!(ma_step(&x, 1, 7, 2, &state, &mut next), Some(4.25));
+        let kernel = IndicatorKernel::MovingAverage(MaStage::new(1, 7).unwrap());
+        let state = capture_words(kernel.clone(), &[&x[..2]], 0).expect("period 1 resumes for every type");
+        let (val, _) = resume_one(kernel, &[&x], 0, 2, &state).unwrap();
+        assert_eq!(val, 4.25);
     }
 }

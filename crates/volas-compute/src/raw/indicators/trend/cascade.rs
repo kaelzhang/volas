@@ -12,14 +12,6 @@ use trima_row::trima_can_restore_difference;
 pub(crate) use trima_row::trima_row;
 pub(super) use trima_row::{trima_admits, trima_write_initial, TRIMA_STATE_WORDS};
 
-/// Double EMA: `2*EMA - EMA(EMA)` (TA-Lib DEMA). Lookback `2*(period-1)`. Single-pass
-/// lattice over the two cascaded EMAs (vs two `ema_seeded` passes + a combine);
-/// bit-identical to `2·e1 − e2`.
-#[cfg(test)]
-pub fn dema(data: &[f64], period: usize) -> Vec<f64> {
-    dema_pass(data, period, &mut ())
-}
-
 /// Batch kernel publishing its terminal recurrence states.
 pub fn dema_pass<S: crate::pass::StateSink>(
     data: &[f64],
@@ -162,14 +154,6 @@ pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_numeric::wide:
     volas_numeric::wide::Wide::new(3.0 * (e1 * 0.0625) - 3.0 * (e2 * 0.0625) + (e3 * 0.0625), 4)
 }
 
-/// Triple EMA: `3*EMA - 3*EMA(EMA) + EMA(EMA(EMA))` (TA-Lib TEMA). Lookback
-/// `3*(period-1)`. Single-pass lattice over the three cascaded EMAs; bit-identical to
-/// TA-Lib's `e3 + ((3·e1) − (3·e2))` (the sum commutes).
-#[cfg(test)]
-pub fn tema(data: &[f64], period: usize) -> Vec<f64> {
-    tema_pass(data, period, &mut ())
-}
-
 /// Batch kernel publishing its terminal recurrence states.
 pub fn tema_pass<S: crate::pass::StateSink>(
     data: &[f64],
@@ -177,15 +161,6 @@ pub fn tema_pass<S: crate::pass::StateSink>(
     states: &mut S,
 ) -> Vec<f64> {
     ema_cascade_pass::<3, S>(data, period, states, |[e0, e1, e2]| tema_of(e0, e1, e2))
-}
-
-/// Triangular moving average (TA-Lib TRIMA): a double SMA whose net weights rise to
-/// the window centre then fall. Since convolution commutes, the two SMA windows are
-/// `((n+1)/2, (n+1)/2)` for odd `n` and `(n/2, n/2+1)` for even `n` (either order).
-/// Row 0 is at absolute position `origin`. Lookback `period-1`.
-#[cfg(test)]
-pub fn trima(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    trima_pass(data, period, origin, &mut ())
 }
 
 /// Value-only storage for TRIMA, including the composed fallback when needed.
@@ -594,14 +569,6 @@ fn t3_factor_in_range(vfactor: f64) -> bool {
     vfactor == 0.0 || (f64::from_bits((1023 - 128) << 52)..=1.0).contains(&vfactor)
 }
 
-/// Tillson T3 (TA-Lib T3): `c1·e6 + c2·e5 + c3·e4 + c4·e3` over six cascaded
-/// SMA-seeded EMAs in TA-Lib's arithmetic ([`T3`]). Default period 5, vfactor 0.7;
-/// lookback `6·(period-1)`.
-#[cfg(test)]
-pub fn t3(data: &[f64], period: usize, vfactor: f64) -> Vec<f64> {
-    t3_pass(data, period, vfactor, &mut ())
-}
-
 pub(crate) fn t3_projection(period: usize, vfactor: f64, stages: &[f64; 6]) -> f64 {
     T3::new(period, vfactor).combine(stages)
 }
@@ -789,12 +756,6 @@ pub(crate) fn trima_reach(period: usize) -> usize {
     period
 }
 
-/// [`trima`]'s state after the rows of `data` (row 0 at absolute position `origin`).
-#[cfg(test)]
-pub fn trima_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    super::MaStage::new(period, 5)?.state(data.len(), origin, |j| data[j])
-}
-
 pub fn dema_state_admits(state: &[f64]) -> bool {
     state.len() == 2 && state.iter().all(|w| w.is_finite())
 }
@@ -804,34 +765,5 @@ pub fn tema_state_admits(state: &[f64]) -> bool {
 pub fn t3_state_admits(state: &[f64]) -> bool {
     state.len() == 6 && state.iter().all(|w| w.is_finite())
 }
-#[cfg(test)]
-pub fn trima_state_admits(period: usize, state: &[f64]) -> bool {
-    super::MaStage::new(period, 5).is_some_and(|stage| stage.admits_state(state))
-}
-
-/// One row of [`trima`] at `row`, from `state` into `next`.
-#[cfg(test)]
-pub fn trima_step(
-    data: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if row >= data.len() {
-        return None;
-    }
-    if period == 1 {
-        return trima_identity_step(data, row, state, next);
-    }
-    trima_row(period, row, &|j| data[j], state, next)
-}
-
-#[inline(never)]
-#[cfg(test)]
-fn trima_identity_step(data: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    kernels::sma_step(1, row, |j| data[j], state, next)
-}
-
 #[cfg(test)]
 mod publication_tests;

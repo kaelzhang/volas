@@ -226,7 +226,8 @@ impl Lead {
                 })
             })
             .collect();
-        let mut admitted = mat.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         let columns = self
             .columns
             .iter()
@@ -240,6 +241,7 @@ impl Lead {
             })
             .collect::<Result<Vec<_>>>()?;
         admitted.finish();
+        scope.commit();
         Ok(Some(Lead { columns, height: rows, from: 0, to: rows, ..self.clone() }))
     }
 }

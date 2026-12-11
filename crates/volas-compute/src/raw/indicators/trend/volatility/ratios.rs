@@ -1,7 +1,5 @@
 //! The normalized true-range projections keep decaying ATR and EMA terms live.
 
-#[cfg(test)]
-use super::VolatilityCodec;
 use volas_numeric::scale::ScaledState;
 use volas_numeric::wide::Wide;
 use super::{Atr, kcw_value, natr_value};
@@ -27,14 +25,3 @@ impl Atr {
     }
 }
 
-/// Normalized average true range, `100·ATR / close`.
-#[cfg(test)]
-pub fn natr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    VolatilityCodec::natr(period).pass([high, low, close], false, &mut ())
-}
-
-/// Keltner width, `2·mult·ATR / EMA(close)`, before rounding the two stages.
-#[cfg(test)]
-pub fn kcw(close: &[f64], high: &[f64], low: &[f64], ep: usize, ap: usize, mult: f64) -> Vec<f64> {
-    VolatilityCodec::width(ep, ap, mult).pass([high, low, close], false, &mut ())
-}

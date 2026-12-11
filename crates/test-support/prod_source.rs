@@ -347,7 +347,12 @@ pub fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 pub fn is_test_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name == "tests.rs" || name.ends_with("_tests.rs")
+    let in_test_dir = path.components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|s| {
+            s == "tests" || s.ends_with("_tests") || s.starts_with("tests_")
+        })
+    });
+    name == "tests.rs" || name.ends_with("_tests.rs") || name.starts_with("tests_") || in_test_dir
 }
 
 pub fn check_duplicate_policy_or_clock_tables(rel: &str, source: &str) -> Vec<String> {
@@ -366,6 +371,170 @@ pub fn check_duplicate_policy_or_clock_tables(rel: &str, source: &str) -> Vec<St
         }
         if trimmed.contains("Clock::Observations => 0") {
             violations.push(format!("{rel}:{}: duplicate Clock code table: {trimmed}", idx + 1));
+        }
+    }
+    violations
+}
+
+/// Detect production code outside `volas-core/src/materialization/` performing
+/// manual arithmetic/snapshotting on `.committed()`, calling deleted
+/// `.commit_excluding(...)`, or using the old `drop(scope); ... charge_persistent(`
+/// re-charge pattern.
+pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String> {
+    let norm = rel.replace('\\', "/");
+    if norm.contains("volas-core/src/materialization/") || norm.starts_with("materialization/") {
+        return Vec::new();
+    }
+    let stripped = prod_source(source);
+    let tokens = tokenize_rust(&stripped);
+    let mut violations = Vec::new();
+    let n = tokens.len();
+
+    for i in 0..n {
+        let (line, tok) = tokens[i];
+
+        // Pattern 0: calling deleted `.commit_excluding(`
+        if tok == Token::Punct(b'.')
+            && tokens.get(i + 1).is_some_and(|(_, t)| *t == Token::Ident("commit_excluding"))
+            && tokens.get(i + 2).is_some_and(|(_, t)| *t == Token::Punct(b'('))
+        {
+            violations.push(format!(
+                "{rel}:{line}: calling removed .commit_excluding(); use BudgetScope::mark_transient / commit or MemoryBudget::transient"
+            ));
+            continue;
+        }
+
+        // Pattern 1: `.committed()` used to compute a byte count (following or preceding arithmetic)
+        if tok == Token::Punct(b'.')
+            && tokens.get(i + 1).is_some_and(|(_, t)| *t == Token::Ident("committed"))
+            && tokens.get(i + 2).is_some_and(|(_, t)| *t == Token::Punct(b'('))
+            && tokens.get(i + 3).is_some_and(|(_, t)| *t == Token::Punct(b')'))
+        {
+            // Skip past optional `as <ty>` and closing `)` to catch `(b.committed() as u64).saturating_add(...)`
+            let mut after = i + 4;
+            while after < n {
+                if tokens[after].1 == Token::Ident("as") && after + 1 < n {
+                    after += 2;
+                } else if tokens[after].1 == Token::Punct(b')') {
+                    after += 1;
+                } else {
+                    break;
+                }
+            }
+            let next = tokens.get(after).map(|(_, t)| *t);
+            let is_arith_op = matches!(next, Some(Token::Punct(b'-' | b'+' | b'*' | b'/')));
+            let is_arith_method = next == Some(Token::Punct(b'.'))
+                && tokens.get(after + 1).is_some_and(|(_, t)| {
+                    matches!(
+                        *t,
+                        Token::Ident(
+                            "saturating_sub"
+                                | "checked_sub"
+                                | "wrapping_sub"
+                                | "saturating_add"
+                                | "checked_add"
+                                | "wrapping_add"
+                                | "saturating_mul"
+                                | "checked_mul"
+                        )
+                    )
+                });
+            // Also check for arithmetic immediately preceding the receiver chain (e.g. `x - b.committed()`
+            // or `x.saturating_sub(b.committed())`).
+            let mut before = i;
+            while before > 0 {
+                match tokens[before - 1].1 {
+                    Token::Ident(_) | Token::Punct(b'.' | b'(' | b')' | b':') => {
+                        if matches!(
+                            tokens[before - 1].1,
+                            Token::Ident(
+                                "saturating_sub"
+                                    | "checked_sub"
+                                    | "wrapping_sub"
+                                    | "saturating_add"
+                                    | "checked_add"
+                                    | "wrapping_add"
+                                    | "saturating_mul"
+                                    | "checked_mul"
+                            )
+                        ) {
+                            break;
+                        }
+                        before -= 1;
+                    }
+                    _ => break,
+                }
+            }
+            let prev = before.checked_sub(1).map(|idx| tokens[idx].1);
+            let is_prev_arith = matches!(
+                prev,
+                Some(
+                    Token::Punct(b'-' | b'+' | b'*' | b'/')
+                        | Token::Ident(
+                            "saturating_sub"
+                                | "checked_sub"
+                                | "wrapping_sub"
+                                | "saturating_add"
+                                | "checked_add"
+                                | "wrapping_add"
+                                | "saturating_mul"
+                                | "checked_mul"
+                        )
+                )
+            );
+            if is_arith_op || is_arith_method || is_prev_arith {
+                violations.push(format!(
+                    "{rel}:{line}: manual arithmetic on .committed(); use BudgetScope::mark_transient / commit / commit_net or MemoryBudget::transient"
+                ));
+                continue;
+            }
+            // Pattern 2: snapshotting `.committed()` into a local binding (`let <name> = ...committed();`)
+            let mut j = i;
+            let mut saw_eq = false;
+            let mut saw_let = false;
+            while j > 0 {
+                j -= 1;
+                match tokens[j].1 {
+                    Token::Punct(b';' | b'{' | b'}') => break,
+                    Token::Punct(b'=') => saw_eq = true,
+                    Token::Ident("let") if saw_eq => {
+                        saw_let = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_let {
+                violations.push(format!(
+                    "{rel}:{line}: snapshotting .committed() into a local variable; use BudgetScope::mark_transient / commit / commit_net"
+                ));
+            }
+        }
+
+        // Pattern 3: manual `drop(scope); ... .charge_persistent(` re-charge pattern
+        if tok == Token::Ident("drop")
+            && tokens.get(i + 1).is_some_and(|(_, t)| *t == Token::Punct(b'('))
+            && tokens.get(i + 2).is_some_and(|(_, t)| match *t {
+                Token::Ident(name) => name.contains("scope"),
+                _ => false,
+            })
+            && tokens.get(i + 3).is_some_and(|(_, t)| *t == Token::Punct(b')'))
+            && tokens.get(i + 4).is_some_and(|(_, t)| *t == Token::Punct(b';'))
+        {
+            let window_end = (i + 25).min(n);
+            for k in (i + 5)..window_end {
+                if tokens[k].1 == Token::Punct(b'}') {
+                    break;
+                }
+                if tokens[k].1 == Token::Punct(b'.')
+                    && tokens.get(k + 1).is_some_and(|(_, t)| *t == Token::Ident("charge_persistent"))
+                {
+                    violations.push(format!(
+                        "{rel}:{line}: manual drop(scope) followed by charge_persistent(); use BudgetScope::commit_net / commit"
+                    ));
+                    break;
+                }
+            }
         }
     }
     violations

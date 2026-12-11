@@ -19,16 +19,6 @@ pub struct MaStage {
     kind: MaKind,
 }
 
-#[cfg(test)]
-#[test]
-fn finite_stage_initial_width_refuses_overflowing_absolute_positions() {
-    for kind in [0, 5] {
-        let stage = MaStage::new(2, kind).unwrap();
-        assert_eq!(stage.initial_width(2, 0), Some(stage.state_len()));
-        assert_eq!(stage.initial_width(2, usize::MAX), None);
-    }
-}
-
 impl MaStage {
     /// The stage of `matype` over `period` — the type `TA_MA` runs there
     /// ([`super::generic_ma_type`]: any type at period 1 is the identity) — or `None` for
@@ -430,35 +420,6 @@ impl MaStage {
         }
     }
 
-    /// Whether every price-valued word in an admitted recursive stage's state lies strictly
-    /// below `limit`, so it can safely return to unit scale.
-    #[doc(hidden)]
-    #[cold]
-    #[inline(never)]
-    pub fn recursive_within_magnitude(&self, state: &[f64], limit: f64) -> bool {
-        let MaKind::Recursive(kind) = self.kind else { return false; };
-        if !self.admits_state(state) {
-            return false;
-        }
-        match kind {
-            RecursiveKind::Mama => {
-                let seed = RecursiveKind::Mama.seed_len(self.period);
-                let end = 1 + crate::raw::indicators::MAMA_STATE_LEN;
-                let kernel_ok = state[0] != seed as f64
-                    || crate::raw::indicators::hilbert::mama_within_magnitude(&state[1..end], limit);
-                kernel_ok && state[end..].iter().all(|w| w.abs() < limit)
-            }
-            RecursiveKind::Ema => {
-                let end = 1 + SmoothingCodec::WORDS;
-                self.ema_activity(state).is_none_or(|live| live.value().abs() < limit)
-                    && state[end..].iter().all(|w| w.abs() < limit)
-            }
-            RecursiveKind::Kama => state[1..].iter().enumerate()
-                .all(|(i, w)| (i == 2 && w.is_nan()) || w.abs() < limit),
-            _ => state[1..].iter().all(|w| w.abs() < limit),
-        }
-    }
-
     /// One row of the average of a series produced one row at a time — `newest` is its
     /// value at `row` — from `state` into `next` (both [`chained_len`](Self::chained_len)
     /// long: the stage's state, then the series' previous values, oldest first).
@@ -780,9 +741,10 @@ mod nonfinite_tests {
         let mut budget = MemoryBudget::host_default();
         let mut plan = MaterializationPlan::new("EMA continuation test", 8);
         let slot = plan.push_workspace(0, 65536);
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut _s = budget.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let options = IndicatorOptions::default();
         let kernels = [IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
             IndicatorKernel::Smoothing(SmoothingCodec::ema(3))];
@@ -899,5 +861,14 @@ mod boundary_tests {
         let rows = StepRows::Contiguous(&[1.0, 2.0, 3.0]);
         assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], rows, &mut next), None);
         assert_eq!(next, [7.0, 8.0]);
+    }
+
+    #[test]
+    fn finite_stage_initial_width_refuses_overflowing_absolute_positions() {
+        for kind in [0, 5] {
+            let stage = super::MaStage::new(2, kind).unwrap();
+            assert_eq!(stage.initial_width(2, 0), Some(stage.state_len()));
+            assert_eq!(stage.initial_width(2, usize::MAX), None);
+        }
     }
 }

@@ -233,8 +233,10 @@ impl WindowSpec {
                 }
                 WindowKind::LinearRegression(line) => {
                     if nonfinite { return Some(f64::NAN); }
+                    let k = math.sums[4].words().0;
+                    let flat = (math.flat == this.period).then_some(newest.values[0]?);
                     crate::raw::indicators::linreg_borrowed(
-                        rows(), this.period, line, get(0).values[0]?, &math.sums[0], &math.sums[7],
+                        rows(), this.period, line, k, &math.sums[0], &math.sums[7], flat,
                     )
                 }
                 WindowKind::CenterOfGravity => {

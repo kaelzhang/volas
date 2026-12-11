@@ -6,19 +6,6 @@ use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{Magnitude, ScalePower, ScaledState, lower, raise, widened};
 use volas_numeric::wide::Wide;
 
-/// True Range (TA-Lib TRANGE): [`tr_at`] at every row; row 0 has no prior close, so
-/// it has no TR (NaN).
-#[cfg(test)]
-pub fn tr(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    tr_with(high, low, close, false)
-}
-
-/// Batch TR with a remembered fact, or admission folded into its existing reads.
-#[cfg(test)]
-pub fn tr_with(high: &[f64], low: &[f64], close: &[f64], complete: bool) -> Vec<f64> {
-    tr_with_workspace(high, low, close, complete, None, 0).expect("tr allocation")
-}
-
 /// Fallible workspace-admitted version of [`tr_with`].
 pub(crate) fn tr_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], complete: bool,
@@ -136,23 +123,6 @@ fn atr_decay_span(
         read(row, value);
     }
     value
-}
-
-/// Average True Range — TA-Lib semantics: SMA-seeded Wilder smoothing of TR (the
-/// first ATR, at index `period`, is the SMA of the first `period` TRs; thereafter
-/// `ATR[i] = (ATR[i-1]*(period-1) + TR[i]) / period`). Kept out of line: inlined into
-/// the directive's dispatch arm it compiles to a slower loop.
-#[inline(never)]
-#[cfg(test)]
-pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    VolatilityCodec::atr(period).pass([high, low, close], false, &mut ())
-}
-
-/// ATR with a caller's proof that every price is inside the input magnitude limit.
-#[inline(never)]
-#[cfg(test)]
-pub fn atr_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    VolatilityCodec::atr(period).pass([high, low, close], bounded, &mut ())
 }
 
 #[cold]
@@ -332,12 +302,6 @@ pub fn natr_value(atr: f64, close: f64) -> f64 {
     }
 }
 
-/// TR over prices already admitted as finite, retaining the original comparison loop.
-#[cfg(test)]
-pub fn tr_complete(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    tr_with(high, low, close, true)
-}
-
 #[inline]
 fn tr_at_complete(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
     tr_value([high[i], low[i], close[i - 1]])
@@ -381,22 +345,6 @@ pub(crate) fn tr_wide(reads @ [h, l, prev_close]: [f64; 3]) -> volas_numeric::wi
 #[inline(always)]
 pub(crate) fn tr_scaled(reads: [f64; 3], scale: f64) -> f64 {
     missing::term(&reads, tr_value(reads.map(|x| x * scale)))
-}
-
-/// Keltner Channel band (modern convention): `EMA(close, ema_period) ± mult · ATR(atr_period)`.
-/// `upper` selects the `+` band. The middle line is just `EMA(close)`, so callers emit that
-/// via `ema` directly. Source: StockCharts ChartSchool — Keltner Channels.
-#[cfg(test)]
-pub fn keltner_band(
-    close: &[f64],
-    high: &[f64],
-    low: &[f64],
-    ema_period: usize,
-    atr_period: usize,
-    mult: f64,
-    upper: bool,
-) -> Vec<f64> {
-    VolatilityCodec::keltner(ema_period, atr_period, mult, upper).pass([high, low, close], false, &mut ())
 }
 
 /// Keltner Channel Width from the row's EMA and ATR.
@@ -466,5 +414,3 @@ mod tests {
 #[cfg(test)]
 mod activity_tests;
 
-#[cfg(test)]
-pub use ratios::*;

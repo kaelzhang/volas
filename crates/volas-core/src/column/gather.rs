@@ -78,13 +78,15 @@ impl Column {
                 let data_len = usize::try_from(size)
                     .map_err(|_| crate::materialization::reservation_error(count, "string bytes"))?;
                 let (plan, slot) = crate::MaterializationPlan::single("column values", count, layout(size));
-                let mut admitted = plan.admit(&mut budget)?;
+                let mut scope = budget.scope();
+                let mut admitted = plan.admit(&mut scope)?;
                 let mut builder = admitted.alloc_str_builder(slot, count, 1, data_len, 8)?;
                 for &i in idx {
                     builder.push(if val.is_valid_in_bounds(i) { v.get(i) } else { "" });
                 }
                 let valid = val.take_indices_admitted(idx.iter().copied(), &mut admitted, slot)?;
                 admitted.finish();
+                scope.commit();
                 return Ok(Column { data: ColumnValues::Str(builder.finish()), validity: valid });
             }
         }
@@ -145,9 +147,11 @@ impl Column {
         }
         let kind = self.gather_buffer_kind(rows.clone(), spare, bytes)?;
         let (plan, slot) = crate::MaterializationPlan::single("column values", rows.len(), kind);
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let out = self.gather_admitted(rows, spare, bytes, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 
@@ -224,7 +228,8 @@ impl Column {
             _ => 0,
         };
         let (plan, slot) = crate::MaterializationPlan::single("column values", len, layout(str_payload));
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let valid = if has_validity {
             admitted.alloc_validity_from_iter(
                 slot, len, idx.iter().map(|p| p.is_some_and(|i| self.is_valid(i))),
@@ -257,6 +262,7 @@ impl Column {
             }
         };
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 }

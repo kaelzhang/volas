@@ -21,9 +21,6 @@
 #![allow(clippy::unnecessary_min_or_max)]
 
 use volas_core::materialization::AdmittedWorkspace;
-#[cfg(test)]
-use volas_core::missing::{INPUT_MAGNITUDE_FLOOR, INPUT_MAGNITUDE_LIMIT, InputFact};
-
 mod precision;
 use precision::Price;
 use volas_numeric::wide::Wide;
@@ -257,15 +254,6 @@ macro_rules! candle_registry {
     ($($name:literal => $entry:ident, $kernel:ident, $reach:literal $(, $default:literal)?;)*) => {
         $(candle_entry!($entry, $kernel, $reach $(, $default)?);)*
 
-        /// Resolve a recognizer and its lookback using the recorded OHLC input fact.
-        /// A supplied fact must apply to all four price slices given to the recognizer.
-        #[cfg(test)]
-        pub fn candle_pattern_with_input_fact(name: &str, fact: Option<InputFact>) -> Option<(CandlePattern, usize)> {
-            match name {
-                $($name => Some((candle_resolve!(fact, $entry, $kernel, $reach $(, $default)?), $reach)),)*
-                _ => None,
-            }
-        }
     };
 }
 
@@ -336,32 +324,6 @@ candle_registry! {
 use volas_numeric::exact::Csum;
 use crate::missing;
 use crate::raw::kernels;
-
-/// An OHLC candle recogniser: `(open, high, low, close) -> signal`.
-#[cfg(test)]
-type PlainFn = fn(&[f64], &[f64], &[f64], &[f64], usize) -> Vec<f64>;
-/// An OHLC recogniser that also takes TA-Lib's `penetration` ratio.
-#[cfg(test)]
-type PenetrationFn = fn(&[f64], &[f64], &[f64], &[f64], f64, usize) -> Vec<f64>;
-
-/// A candlestick-pattern recogniser. Most take only `(open, high, low, close)`; a few
-/// also take TA-Lib's `penetration` ratio (with a pattern-specific default).
-#[cfg(test)]
-pub enum CandlePattern {
-    /// `(open, high, low, close)`.
-    Plain(PlainFn),
-    /// `(open, high, low, close, penetration)`, plus the TA-Lib default penetration.
-    Penetration {
-        f: PenetrationFn,
-        default: f64,
-    },
-}
-
-/// Resolve a pattern and its lookback without a numeric input guarantee.
-#[cfg(test)]
-pub fn candle_pattern(name: &str) -> Option<(CandlePattern, usize)> {
-    candle_pattern_with_input_fact(name, None)
-}
 
 
 /// Every candlestick-pattern name (the `style.<pattern>` / `cdl.<pattern>`
@@ -811,7 +773,7 @@ mod tests {
     #[test]
     fn candle_patterns_list_matches_registry() {
         for name in CANDLE_PATTERNS {
-            assert!(candle_pattern(name).is_some(), "CANDLE_PATTERNS has a phantom {name:?}");
+            assert!(crate::indicators::candle_column_pattern(name).is_some(), "CANDLE_PATTERNS has a phantom {name:?}");
         }
         let mut sorted = CANDLE_PATTERNS.to_vec();
         sorted.sort_unstable();

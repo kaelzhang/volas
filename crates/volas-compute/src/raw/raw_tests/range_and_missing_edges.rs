@@ -4,7 +4,6 @@
 //! window holding a missing row is missing whatever its other side holds, and a bar
 //! without range has no swing.
 
-use crate::raw::indicators as ind;
 use crate::window;
 use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
 
@@ -91,28 +90,33 @@ fn a_window_correlation_does_not_depend_on_scale_and_stays_within_one() {
 
 #[test]
 fn correl_and_beta_windows_holding_a_missing_row_are_missing() {
+    use crate::indicators as prod;
+    use crate::raw::codec_test_support::{capture_words, resume_one};
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    use crate::IndicatorKernel;
+    let opt = prop_options();
     for bad in [NAN, INF, -INF] {
         // the other side is constant: its zero variance is no value for an incomplete window
-        same(&ind::correl(&[1.0; 4], &[1.0, bad, 2.0, 3.0], 2, 0), &[NAN, NAN, NAN, 0.0]);
-        same(&ind::correl(&[1.0, bad, 2.0, 3.0], &[1.0; 4], 2, 0), &[NAN, NAN, NAN, 0.0]);
-        same(&ind::beta(&[1.0; 6], &[1.0, 2.0, bad, 3.0, 4.0, 5.0], 2, 0), &[NAN, NAN, NAN, NAN, NAN, 0.0]);
+        same(&values(prod::correl(&col(&[1.0; 4]), &col(&[1.0, bad, 2.0, 3.0]), 2, 0, opt, &mut budget()).unwrap()), &[NAN, NAN, NAN, 0.0]);
+        same(&values(prod::correl(&col(&[1.0, bad, 2.0, 3.0]), &col(&[1.0; 4]), 2, 0, opt, &mut budget()).unwrap()), &[NAN, NAN, NAN, 0.0]);
+        same(&values(prod::beta(&col(&[1.0; 6]), &col(&[1.0, 2.0, bad, 3.0, 4.0, 5.0]), 2, 0, opt, &mut budget()).unwrap()), &[NAN, NAN, NAN, NAN, NAN, 0.0]);
         // a return after a zero price is 0 only when the price it leads to is present
         let (x, y) = ([10.0, 20.0, 0.0, bad, 5.0, 6.0, 9.0], [10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0]);
-        let full = ind::beta(&x, &y, 2, 0);
+        let full = values(prod::beta(&col(&x), &col(&y), 2, 0, opt, &mut budget()).unwrap());
         let missing: Vec<bool> = full.iter().map(|v| v.is_nan()).collect();
         assert_eq!(missing, [true, true, false, true, true, true, false], "{bad}: {full:?}");
         // one row at a time agrees
-        let mut state = ind::beta_state(&x[..3], &y[..3], 2, 0).unwrap();
+        let bk = IndicatorKernel::Beta { period: 2 };
+        let mut state = capture_words(bk.clone(), &[&x[..3], &y[..3]], 0).unwrap();
         for (row, want) in full.iter().enumerate().skip(3) {
-            let mut next = vec![0.0; state.len()];
-            let got = ind::beta_step(&x, &y, 2, row, &state, &mut next).unwrap();
+            let (got, next) = resume_one(bk.clone(), &[&x, &y], 0, row, &state).unwrap();
             same(&[got], &[*want]);
             state = next;
         }
-        let mut state = ind::correl_state(&[1.0; 2], &[1.0, bad], 2, 0).unwrap();
+        let ck = IndicatorKernel::Correlation { period: 2 };
+        let mut state = capture_words(ck.clone(), &[&[1.0; 2], &[1.0, bad]], 0).unwrap();
         for (row, want) in [(2, NAN), (3, 0.0)] {
-            let mut next = vec![0.0; state.len()];
-            let got = ind::correl_step(&[1.0; 4], &[1.0, bad, 2.0, 3.0], 2, row, &state, &mut next).unwrap();
+            let (got, next) = resume_one(ck.clone(), &[&[1.0; 4], &[1.0, bad, 2.0, 3.0]], 0, row, &state).unwrap();
             same(&[got], &[want]);
             state = next;
         }
@@ -121,9 +125,12 @@ fn correl_and_beta_windows_holding_a_missing_row_are_missing() {
 
 #[test]
 fn dpo_carries_an_infinite_displaced_price_as_missing() {
+    use crate::indicators as prod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    let opt = prop_options();
     for n in 1..=4 {
-        let inf = ind::dpo(&[INF, 10.0, 20.0, 30.0, 40.0, 50.0], n, 0);
-        same(&inf, &ind::dpo(&[NAN, 10.0, 20.0, 30.0, 40.0, 50.0], n, 0));
+        let inf = values(prod::dpo(&col(&[INF, 10.0, 20.0, 30.0, 40.0, 50.0]), n, 0, opt, &mut budget()).unwrap());
+        same(&inf, &values(prod::dpo(&col(&[NAN, 10.0, 20.0, 30.0, 40.0, 50.0]), n, 0, opt, &mut budget()).unwrap()));
         assert!(inf.iter().all(|v| !v.is_infinite()), "dpo:{n} {inf:?}");
     }
     let close = [10.0, 20.0, -INF, 30.0, 40.0, 50.0];
@@ -147,11 +154,14 @@ fn dpo_carries_an_infinite_displaced_price_as_missing() {
 
 #[test]
 fn asi_has_no_swing_on_a_bar_without_range() {
+    use crate::indicators as prod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    let opt = prop_options();
     let (open, high, low, close) = ([100.0, 100.0, 100.0, 100.0], [100.0, 100.0, 105.0, 106.0], [100.0, 100.0, 99.0, 101.0], [100.0, 100.0, 104.0, 105.0]);
-    let got = ind::asi(&open, &high, &low, &close, 3.0);
+    let got = values(prod::asi(&col(&open), &col(&high), &col(&low), &col(&close), 3.0, opt, &mut budget()).unwrap());
     assert_eq!(&got[..2], &[0.0, 0.0]);
     assert!(got.iter().all(|v| v.is_finite()) && got[2] != 0.0, "{got:?}");
-    same(&got[1..], &ind::asi(&open[1..], &high[1..], &low[1..], &close[1..], 3.0));
+    same(&got[1..], &values(prod::asi(&col(&open[1..]), &col(&high[1..]), &col(&low[1..]), &col(&close[1..]), 3.0, opt, &mut budget()).unwrap()));
     let asi_k = crate::IndicatorKernel::AccumulativeSwing { limit: 3.0 };
     let state = crate::raw::codec_test_support::capture_words(asi_k.clone(), &[&open[..2], &high[..2], &low[..2], &close[..2]], 0).unwrap();
     let (out, _) = crate::raw::codec_test_support::resume_batch(asi_k, &[&open, &high, &low, &close], 0, 2, &state).unwrap();

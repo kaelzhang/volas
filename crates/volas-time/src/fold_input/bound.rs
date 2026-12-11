@@ -191,14 +191,14 @@ impl CheckpointFold {
             };
             let input = observation(&raw.columns()[from], raw_row, source.op);
             state.push(input, budget, retain_text)?;
-            let value = state.finish()?;
+            let value = state.finish_in_budget(budget)?;
             if let volas_core::column::fold::FoldValue::Number(volas_core::Scalar::I64(v)) =
                 value.as_fold_value()
             {
                 check_i64(&dst_names[dst], v)?;
             }
             if let Some(prev) = previous.as_deref_mut() {
-                prev.push(self.current.get()[i].finish()?);
+                prev.push(self.current.get()[i].finish_in_budget(budget)?);
             }
             values.push(value);
             candidate.push(state);

@@ -1,9 +1,10 @@
 use crate::column_kernel::gain_loss::GainLossCodec;
+use crate::indicators as prod;
 use crate::pass::States;
 use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::raw::indicators::{
-    adosc, alma, cmo, cmo_pass_with, generic_ma, kdj_d, kdj_j, kdj_k, rsi, rsi_pass_with, swma,
-    t3, t3_final_state, t3_pass, t3_resume_one, CumulativeVolume, KdjLine,
+    t3_final_state, t3_pass, t3_resume_one, CumulativeVolume, KdjLine,
 };
 use crate::IndicatorKernel;
 
@@ -12,9 +13,9 @@ const Q: f64 = f64::from_bits(1);
 #[test]
 fn alma_preserves_a_price_weighted_by_a_gaussian_below_float_range() {
     for sign in [1.0, -1.0] {
-        let close = [0.0, sign * 1e308];
+        let close = col(&[0.0, sign * 1e308]);
         let expected = sign * 3.667874584178154e-40;
-        let value = alma(&close, 2, 0.0, 80.0)[1];
+        let value = values(prod::alma(&close, 2, 0.0, 80.0, 0, prop_options(), &mut budget()).unwrap())[1];
         assert!((value / expected - 1.0).abs() < 2e-13, "ALMA returned {value}");
     }
 }
@@ -22,14 +23,14 @@ fn alma_preserves_a_price_weighted_by_a_gaussian_below_float_range() {
 #[test]
 fn alma_preserves_a_constant_subnormal_window() {
     for q in [Q, -Q] {
-        assert_eq!(alma(&[q; 2], 2, 0.5, 6.0)[1], q);
+        assert_eq!(values(prod::alma(&col(&[q; 2]), 2, 0.5, 6.0, 0, prop_options(), &mut budget()).unwrap())[1], q);
     }
 }
 
 #[test]
 fn swma_preserves_a_constant_subnormal_window() {
     for q in [Q, -Q] {
-        assert_eq!(swma(&[q; 4])[3], q);
+        assert_eq!(values(prod::swma(&col(&[q; 4]), 0, prop_options(), &mut budget()).unwrap())[3], q);
     }
 }
 
@@ -58,14 +59,14 @@ fn t3_stages_preserve_subnormal_constants_in_batch_and_resume() {
 #[test]
 fn t3_combines_subnormal_stages_before_rounding() {
     for q in [Q, -Q] {
-        assert_eq!(t3(&[q], 1, 0.4)[0], q);
+        assert_eq!(values(prod::t3(&col(&[q]), 1, 0.4, prop_options(), &mut budget()).unwrap())[0], q);
     }
 }
 
 #[test]
 fn generic_t3_preserves_subnormal_constants() {
     for q in [Q, -Q] {
-        assert_eq!(&generic_ma(&[q; 16], 3, 8, 0)[12..], &[q; 4]);
+        assert_eq!(&values(prod::generic_ma(&col(&[q; 16]), 3, 8, 0, prop_options(), &mut budget()).unwrap())[12..], &[q; 4]);
     }
 }
 
@@ -75,7 +76,8 @@ fn adosc_keeps_a_constant_subnormal_ad_line_flat() {
         let high = [1.0; 5];
         let low = [0.0; 5];
         let volume = [q, 0.0, 0.0, 0.0, 0.0];
-        let batch = adosc(&high, &low, &high, &volume, 3, 4);
+        let hc = col(&high);
+        let batch = values(prod::adosc(&hc, &col(&low), &hc, &col(&volume), 3, 4, prop_options(), &mut budget()).unwrap());
         assert_eq!(&batch[3..], &[0.0; 2]);
         let adosc_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::AdOsc { fast: 3, slow: 4 });
         let state = capture_words(adosc_k.clone(), &[&high[..3], &low[..3], &high[..3], &volume[..3]], 0).unwrap();
@@ -86,13 +88,15 @@ fn adosc_keeps_a_constant_subnormal_ad_line_flat() {
 
 #[test]
 fn kdj_preserves_a_constant_subnormal_rsv_in_each_line() {
+    let opt = prop_options();
     let high = [100.0; 4];
     let low = [0.0; 4];
     let close = [Q; 4];
+    let (hc, lc, cc) = (col(&high), col(&low), col(&close));
     let lines = [
-        (KdjLine::K, kdj_k(&high, &low, &close, 1, 2, Q)),
-        (KdjLine::D, kdj_d(&high, &low, &close, 1, 2, 2, Q)),
-        (KdjLine::J, kdj_j(&high, &low, &close, 1, 2, 2, Q)),
+        (KdjLine::K, values(prod::kdj_k(&hc, &lc, &cc, 1, 2, Q, opt, &mut budget()).unwrap())),
+        (KdjLine::D, values(prod::kdj_d(&hc, &lc, &cc, 1, 2, 2, Q, opt, &mut budget()).unwrap())),
+        (KdjLine::J, values(prod::kdj_j(&hc, &lc, &cc, 1, 2, 2, Q, opt, &mut budget()).unwrap())),
     ];
     for (line, batch) in lines {
         assert_eq!(batch, [Q; 4]);
@@ -107,32 +111,31 @@ fn kdj_preserves_a_constant_subnormal_rsv_in_each_line() {
 fn rsi_seed_keeps_a_one_ulp_gain_between_normal_prices() {
     let a = f64::MIN_POSITIVE;
     let b = a + Q;
-    assert_eq!(rsi(&[a, a, b], 2)[2], 100.0);
+    assert_eq!(values(prod::rsi(&col(&[a, a, b]), 2, prop_options(), &mut budget()).unwrap())[2], 100.0);
 }
 
 #[test]
 fn cmo_seed_keeps_a_one_ulp_move_in_either_direction() {
     let a = f64::MIN_POSITIVE;
     let b = a + Q;
-    assert_eq!(cmo(&[a, a, b], 2)[2], 100.0);
-    assert_eq!(cmo(&[b, b, a], 2)[2], -100.0);
+    assert_eq!(values(prod::cmo(&col(&[a, a, b]), 2, prop_options(), &mut budget()).unwrap())[2], 100.0);
+    assert_eq!(values(prod::cmo(&col(&[b, b, a]), 2, prop_options(), &mut budget()).unwrap())[2], -100.0);
 }
 
 #[test]
 fn rsi_and_cmo_keep_the_ratio_during_a_long_flat_run() {
+    let opt = prop_options();
     let from = 1074;
     for sign in [1.0, -1.0] {
         let mut close = vec![2.0 * sign; from + 600];
         close[0] = sign;
         let rsi_expected = if sign > 0.0 { 100.0 } else { 0.0 };
         let cmo_expected = 100.0 * sign;
-        let mut states = States::default();
-        let rsi_batch = rsi_pass_with(&close, 2, true, &mut states);
-        let cmo_batch = cmo_pass_with(&close, 2, true, &mut states);
+        let cc = col(&close);
+        let rsi_batch = values(prod::rsi(&cc, 2, opt, &mut budget()).unwrap());
+        let cmo_batch = values(prod::cmo(&cc, 2, opt, &mut budget()).unwrap());
         assert!(rsi_batch[2..].iter().all(|&v| v == rsi_expected), "RSI at row 1076 = {}", rsi_batch[1076]);
         assert!(cmo_batch[2..].iter().all(|&v| v == cmo_expected), "CMO at row 1076 = {}", cmo_batch[1076]);
-        assert_eq!(&rsi(&close, 2)[2..], &rsi_batch[2..]);
-        assert_eq!(&cmo(&close, 2)[2..], &cmo_batch[2..]);
 
         let rsi_k = IndicatorKernel::GainLoss(GainLossCodec::rsi(2));
         let cmo_k = IndicatorKernel::GainLoss(GainLossCodec::cmo(2));

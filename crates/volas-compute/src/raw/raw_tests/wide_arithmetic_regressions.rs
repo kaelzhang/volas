@@ -1,7 +1,8 @@
 //! Purpose-built regressions for extended-exponent candle means, subnormal
 //! binary-exponent normalization, and wide-stop state encoding past 8192.
 
-use crate::raw::indicators as ind;
+use crate::indicators as prod;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use volas_numeric::wide::Wide;
 
 #[test]
@@ -18,10 +19,12 @@ fn candle_wide_mean_retains_subnormal_ranges_when_overflowing_bars_cancel() {
     let mut close = [0.0; 11];
     close[10] = 0.05 * sm;
 
-    let (ind::CandlePattern::Plain(doji_fn), _) = ind::candle_pattern("doji").unwrap() else { unreachable!() };
-    let (ind::CandlePattern::Plain(long_legged_fn), _) = ind::candle_pattern("longleggeddoji").unwrap() else { unreachable!() };
-    let doji = doji_fn(&open, &high, &low, &close, 0);
-    let long_legged = long_legged_fn(&open, &high, &low, &close, 0);
+    let opt = prop_options();
+    let (oc, hc, lc, cc) = (col(&open), col(&high), col(&low), col(&close));
+    let (prod::CandleColumnPattern::Plain(doji_fn), _) = prod::candle_column_pattern("doji").unwrap() else { unreachable!() };
+    let (prod::CandleColumnPattern::Plain(long_legged_fn), _) = prod::candle_column_pattern("longleggeddoji").unwrap() else { unreachable!() };
+    let doji = values(doji_fn(&oc, &hc, &lc, &cc, 0, opt, &mut budget()).unwrap());
+    let long_legged = values(long_legged_fn(&oc, &hc, &lc, &cc, 0, opt, &mut budget()).unwrap());
     assert_eq!(doji[10], 100.0);
     assert_eq!(long_legged[10], 100.0);
 }
@@ -36,19 +39,28 @@ fn sarext_wide_stop_above_exponent_8192_does_not_panic_and_resumes() {
     low[1] = 1.0e308;
 
     // Row 2 reverses to long with a negative wide stop and zero acceleration.
-    // Row 3 raises the high, ramping acceleration to 1e308. Missing lows leave
-    // the alternating projections unclamped as their exponent passes 8192.
+    // Row 3 raises the high, ramping acceleration to 1e308. Infinite lows remain
+    // non-missing in production SAREXT and produce wide stops without panicking;
+    // NaN lows are skipped as missing rows by production SAREXT.
     let mut batch_high = high;
     batch_high[2] = 1.5e308;
     let mut batch_low = low;
-    batch_low[2..].fill(f64::NAN);
-    let full = ind::sarext(
-        &batch_high, &batch_low, -1.5e308, 1.0e308, 0.0, 1.0e308, 1.0e308, 0.02, 0.02, 0.2,
-    );
+    batch_low[2..].fill(f64::INFINITY);
+    let full = values(prod::sarext(
+        &col(&batch_high), &col(&batch_low), -1.5e308, 1.0e308, 0.0, 1.0e308, 1.0e308, 0.02, 0.02, 0.2,
+        prop_options(), &mut budget(),
+    ).unwrap());
     assert_eq!(full.len(), high.len());
 
     let split = 10;
-    assert_eq!(full[split..], [f64::INFINITY, f64::NEG_INFINITY]);
+    assert_eq!(full[split..], [f64::NEG_INFINITY, f64::NEG_INFINITY]);
+    let mut missing_low = low;
+    missing_low[2..].fill(f64::NAN);
+    let missing_full = values(prod::sarext(
+        &col(&batch_high), &col(&missing_low), -1.5e308, 1.0e308, 0.0, 1.0e308, 1.0e308, 0.02, 0.02, 0.2,
+        prop_options(), &mut budget(),
+    ).unwrap());
+    assert!(missing_full[split..].iter().all(|v| v.is_nan()));
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
     use crate::IndicatorKernel;
     assert!(Wide::admits_words([-1.5, 10_000.0]));

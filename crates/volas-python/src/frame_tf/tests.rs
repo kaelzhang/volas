@@ -297,6 +297,35 @@ fn fold_append_in_budget_enforces_budget_during_live_append() {
             .fold_append_in_budget(&incoming, &mut tight)
             .expect_err("append_folded_in must obey caller budget");
         assert!(err.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+        assert_eq!(
+            tight.committed(),
+            0,
+            "failed fold_append_in_budget must roll back fold_batch_checked charges",
+        );
+
+        // On success, the transient folded batch DataFrame must not remain double-charged.
+        let mut ok_budget = MemoryBudget::host_default();
+        let mut frame_for_live = frame.inner.clone();
+        let mut live_only = MemoryBudget::host_default();
+        frame_for_live
+            .append_folded_in(&folded, false, &mut live_only)
+            .unwrap();
+        frame.fold_append_in_budget(&incoming, &mut ok_budget).unwrap();
+        let rows_bytes: u128 = folded
+            .columns()
+            .iter()
+            .map(volas_core::Column::storage_bytes)
+            .sum::<u128>()
+            + volas_core::index_storage_bytes(folded.index());
+        assert!(rows_bytes > 0);
+        assert!(
+            ok_budget.committed() <= probe_budget.committed() + live_only.committed() - rows_bytes,
+            "fold_append_in_budget double-charged transient folded rows: committed={}, probe={}, live={}, rows={}",
+            ok_budget.committed(),
+            probe_budget.committed(),
+            live_only.committed(),
+            rows_bytes,
+        );
     });
 }
 

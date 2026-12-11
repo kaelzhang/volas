@@ -1,38 +1,43 @@
 //! Term/window owners also cover kernels whose NaN propagation was implicit IEEE math.
-use crate::raw::indicators as ind;
+use crate::indicators as prod;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+
+fn bool_to_f64(c: volas_core::Column) -> Vec<f64> {
+    let bools = c.as_bool().unwrap();
+    (0..c.len()).map(|i| if c.is_valid(i) { if bools[i] { 1.0 } else { 0.0 } } else { f64::NAN }).collect()
+}
 
 fn outputs(o: &[f64], h: &[f64], l: &[f64], c: &[f64], v: &[f64]) -> Vec<Vec<f64>> {
+    let opt = prop_options();
+    let (oc, hc, lc, cc, vc) = (col(o), col(h), col(l), col(c), col(v));
     let mut out = vec![
-        ind::alma(c, 5, 0.85, 6.0), ind::swma(c), ind::hma(c, 1, 0),
-        ind::avgprice(o, h, l, c), ind::medprice(h, l), ind::typprice(h, l, c),
-        ind::wclprice(h, l, c), ind::bop(o, h, l, c), ind::change(c, 2),
-        ind::iii(h, l, c, v), ind::emv(h, l, v, 5, 0), ind::kst(c, 0),
-        ind::coppock(c, 5, 14, 11, 0), ind::wvad(o, h, l, c, v, 5, 0),
-        ind::ichimoku_with_workspace(h, l, c, 9, 26, 52, ind::IchimokuLine::Chikou, false, None).unwrap(),
+        values(prod::alma(&cc, 5, 0.85, 6.0, 0, opt, &mut budget()).unwrap()),
+        values(prod::swma(&cc, 0, opt, &mut budget()).unwrap()),
+        values(prod::hma(&cc, 1, 0, opt, &mut budget()).unwrap()),
+        values(prod::avgprice(&oc, &hc, &lc, &cc, opt, &mut budget()).unwrap()),
+        values(prod::medprice(&hc, &lc, opt, &mut budget()).unwrap()),
+        values(prod::typprice(&hc, &lc, &cc, opt, &mut budget()).unwrap()),
+        values(prod::wclprice(&hc, &lc, &cc, opt, &mut budget()).unwrap()),
+        values(prod::bop(&oc, &hc, &lc, &cc, opt, &mut budget()).unwrap()),
+        values(prod::change(&cc, 2, opt, &mut budget()).unwrap()),
+        values(prod::iii(&hc, &lc, &cc, &vc, 0, opt, &mut budget()).unwrap()),
+        values(prod::emv(&hc, &lc, &vc, 5, 0, opt, &mut budget()).unwrap()),
+        values(prod::kst(&cc, 0, opt, &mut budget()).unwrap()),
+        values(prod::coppock(&cc, 5, 14, 11, 0, opt, &mut budget()).unwrap()),
+        values(prod::wvad(&oc, &hc, &lc, &cc, &vc, 5, 0, opt, &mut budget()).unwrap()),
+        values(prod::ichimoku(&hc, &lc, &cc, 9, 26, 52, prod::IchimokuLine::Chikou, 0, opt, &mut budget()).unwrap()),
     ];
-    let inc_col = crate::indicators::increase(
-        &volas_core::Column::f64(c.to_vec()),
-        2,
-        1,
-        volas_core::IndicatorOptions::default(),
-        &mut volas_core::MemoryBudget::with_cap(None),
-    )
-    .unwrap();
-    let inc_bools = inc_col.as_bool().unwrap();
-    let inc: Vec<Option<bool>> = (0..inc_col.len()).map(|i| inc_col.is_valid(i).then_some(inc_bools[i])).collect();
-    for values in [inc, ind::style(ind::Style::Bullish, o, c), ind::style(ind::Style::Bearish, o, c)] {
-        out.push(values.into_iter().map(|v| v.map_or(f64::NAN, |b| if b { 1.0 } else { 0.0 })).collect());
+    out.push(bool_to_f64(prod::increase(&cc, 2, 1, opt, &mut budget()).unwrap()));
+    for line in [prod::CdpLine::Cdp, prod::CdpLine::Ah, prod::CdpLine::Nh, prod::CdpLine::Nl, prod::CdpLine::Al] {
+        out.push(values(prod::cdp(&hc, &lc, &cc, line, opt, &mut budget()).unwrap()));
     }
-    for line in [ind::CdpLine::Cdp, ind::CdpLine::Ah, ind::CdpLine::Nh, ind::CdpLine::Nl, ind::CdpLine::Al] {
-        out.push(ind::cdp(h, l, c, line));
+    for line in [prod::PivotLine::Pp, prod::PivotLine::R1, prod::PivotLine::R2, prod::PivotLine::R3,
+        prod::PivotLine::S1, prod::PivotLine::S2, prod::PivotLine::S3] {
+        out.push(values(prod::pivot_points(&hc, &lc, &cc, line, opt, &mut budget()).unwrap()));
     }
-    for line in [ind::PivotLine::Pp, ind::PivotLine::R1, ind::PivotLine::R2, ind::PivotLine::R3,
-        ind::PivotLine::S1, ind::PivotLine::S2, ind::PivotLine::S3] {
-        out.push(ind::pivot_points(h, l, c, line));
-    }
-    for line in [ind::MikeLine::WeakR, ind::MikeLine::MidR, ind::MikeLine::StrongR,
-        ind::MikeLine::WeakS, ind::MikeLine::MidS, ind::MikeLine::StrongS] {
-        out.push(ind::mike(h, l, c, 5, line));
+    for line in [prod::MikeLine::WeakR, prod::MikeLine::MidR, prod::MikeLine::StrongR,
+        prod::MikeLine::WeakS, prod::MikeLine::MidS, prod::MikeLine::StrongS] {
+        out.push(values(prod::mike(&hc, &lc, &cc, 5, line, 0, opt, &mut budget()).unwrap()));
     }
     out
 }
@@ -62,7 +67,6 @@ fn nonfinite_operands_preserve_their_ieee_values_and_read_footprints() {
                         9 => &[1, 2, 3, 4],
                         10 => &[1, 2, 4],
                         13 => &[0, 1, 2, 3, 4],
-                        16 | 17 => &[0, 3],
                         _ => &[1, 2, 3],
                     };
                     let first_read = if !operands.contains(&slot) {
@@ -86,5 +90,6 @@ fn nonfinite_operands_preserve_their_ieee_values_and_read_footprints() {
     }
     // An overflow of the kernel's own arithmetic from finite inputs is no missing
     // value: the average price of a bar at the largest float is that float.
-    assert_eq!(ind::avgprice(&[f64::MAX], &[f64::MAX], &[f64::MAX], &[f64::MAX])[0], f64::MAX);
+    let m = col(&[f64::MAX]);
+    assert_eq!(values(prod::avgprice(&m, &m, &m, &m, prop_options(), &mut budget()).unwrap())[0], f64::MAX);
 }

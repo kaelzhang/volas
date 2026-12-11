@@ -132,10 +132,6 @@ pub(crate) fn exact_linear_window(
 // units. The centered numerator multiplies by the count twice.
 const HEADER: usize = 5;
 const WIDE_WORDS: usize = 1 + 2 * SUM_WORDS;
-#[cfg(test)]
-#[allow(dead_code)]
-pub(super) const BBI_WORDS: usize = HEADER + WIDE_WORDS;
-
 fn write_count(target: &mut [f64], count: u64) {
     target[0] = count as u32 as f64;
     target[1] = (count >> 32) as u32 as f64;
@@ -747,22 +743,6 @@ impl FiniteComposition {
         })
     }
 
-    #[cfg(test)]
-    pub(in crate::raw::indicators) fn capture(&self, rows: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<Vec<f64>> {
-        let mut state = vec![0.0; self.state_words()];
-        if let Some(last) = rows.checked_sub(1) {
-            self.seed(last, at, &mut state).ok()??;
-        }
-        Some(state)
-    }
-
-    #[cfg(test)]
-    pub(in crate::raw::indicators) fn slice_step(
-        &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, previous: &[f64], next: &mut [f64],
-    ) -> Option<f64> {
-        self.step_at(row, at, previous, next, true)
-    }
-
     /// Validate the payload of a finite projection checkpoint.
     #[doc(hidden)]
     pub fn admits(&self, state: &[f64]) -> bool {
@@ -775,19 +755,10 @@ impl FiniteComposition {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
-}
-
 #[inline]
 fn count_work(reads: usize, rebuilds: usize, copies: usize) {
     #[cfg(test)]
-    WORK.with(|work| {
-        if let Some([r, b, c]) = work.get() {
-            work.set(Some([r + reads, b + rebuilds, c + copies]));
-        }
-    });
+    work_counter::record(reads, rebuilds, copies);
     #[cfg(volas_test_work)]
     if reads != 0 {
         volas_numeric::exact::work::count_projection_reads(reads);
@@ -798,14 +769,28 @@ fn count_work(reads: usize, rebuilds: usize, copies: usize) {
     let _ = (rebuilds, copies);
 }
 
-/// Measure scalar reads, exact-state promotions, and checkpoint words copied.
 #[cfg(test)]
-pub(crate) fn measure_finite_composition_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
-    struct Restore(Option<[usize; 3]>);
-    impl Drop for Restore {
-        fn drop(&mut self) { WORK.set(self.0); }
+pub(crate) mod work_counter {
+    thread_local! {
+        static WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
     }
-    let _restore = Restore(WORK.replace(Some([0; 3])));
-    let result = f();
-    (result, WORK.get().unwrap())
+
+    pub(super) fn record(reads: usize, rebuilds: usize, copies: usize) {
+        WORK.with(|work| {
+            if let Some([r, b, c]) = work.get() {
+                work.set(Some([r + reads, b + rebuilds, c + copies]));
+            }
+        });
+    }
+
+    /// Measure scalar reads, exact-state promotions, and checkpoint words copied.
+    pub(crate) fn measure_finite_composition_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
+        struct Restore(Option<[usize; 3]>);
+        impl Drop for Restore {
+            fn drop(&mut self) { WORK.set(self.0); }
+        }
+        let _restore = Restore(WORK.replace(Some([0; 3])));
+        let result = f();
+        (result, WORK.get().unwrap())
+    }
 }

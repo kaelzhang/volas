@@ -324,9 +324,11 @@ impl StrBuffer {
             self.len().saturating_add(rows),
             crate::BufferKind::Overhead { bytes: needed },
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         self.prepare_growth_admitted(rows, bytes, replaces, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(())
     }
 
@@ -741,9 +743,11 @@ mod tests {
                     validity: crate::ValiditySpec::None,
                 },
             );
-            let mut admitted = plan.admit(&mut budget)?;
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope)?;
             let out = StrBuffer::empty_cells_admitted(count, &mut admitted, slot)?;
             admitted.finish();
+            scope.commit();
             Ok(out)
         };
         let host = crate::host_memory();

@@ -76,9 +76,11 @@ impl<T: Element + Clone> Buffer<T> {
                 elem_bytes: std::mem::size_of::<T>(),
             },
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let out = self.try_slice_with_spare(start, end, 0, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 

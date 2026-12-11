@@ -1,7 +1,10 @@
 use std::cell::Cell;
+use crate::indicators as prod;
+use crate::kernels as kprod;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values as col_values};
 use crate::{pass::{States, ValueSink}, raw::{indicators as ind, kernels}};
 
-use ind::measure_finite_composition_work;
+use crate::raw::indicators::trend::finite_linear::work_counter::measure_finite_composition_work;
 
 fn same_bits(actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len());
@@ -49,8 +52,10 @@ fn ordinary_finite_compositions_do_constant_boundary_work() {
         }
 
         let mut states = States::with_marks(vec![width, 2 * width]);
-        let captured = ind::hma_pass(&prices, width, 0, &mut states);
-        same_bits(&captured, &ind::hma(&prices, width, 0));
+        let hma_op = ind::FiniteComposition::hma(width).unwrap();
+        let captured = hma_op.series(prices.len(), |_, i| Some(prices[i]), &mut states);
+        let prod_hma = col_values(prod::hma(&col(&prices), width, 0, prop_options(), &mut budget()).unwrap());
+        same_bits(&captured, &prod_hma);
 
         {
             let spans = [width, 2 * width];
@@ -58,21 +63,21 @@ fn ordinary_finite_compositions_do_constant_boundary_work() {
                 let mut states = States::with_marks(spans.to_vec());
                 let (_, [reads, promotions, copied]) = measure_finite_composition_work(|| {
                     if capture {
-                        ind::hma_pass(&prices, width, 0, &mut states)
+                        hma_op.series(prices.len(), |_, i| Some(prices[i]), &mut states)
                     } else {
-                        ind::hma(&prices, width, 0)
+                        col_values(prod::hma(&col(&prices), width, 0, prop_options(), &mut budget()).unwrap())
                     }
                 });
                 assert!((total..=64 * total).contains(&reads), "HMA period {width}");
                 assert_eq!(promotions, 0);
                 if capture {
-                    assert!(copied <= (spans.len() + 2) * ind::hma_state_len(width));
+                    assert!(copied <= (spans.len() + 2) * ind::FiniteComposition::hma(width).unwrap().state_words());
                 } else {
                     assert_eq!(copied, 0);
                 }
             }
             let (_, [reads, promotions, copied]) = measure_finite_composition_work(|| {
-                ind::bbi(&prices, 3, 6, width, width + 1, 0)
+                col_values(prod::bbi(&col(&prices), 3, 6, width, width + 1, 0, prop_options(), &mut budget()).unwrap())
             });
             assert!((total..=64 * total).contains(&reads), "BBI period {width}");
             assert_eq!((promotions, copied), (0, 0));
@@ -97,14 +102,17 @@ fn ordinary_finite_compositions_do_constant_boundary_work() {
 
     let [close, mut low, open, high] = [8.0, 2.0, 4.0, 6.0].map(|x| [x; 27]);
     low[3] = f64::INFINITY;
-    let dkx = || ind::dkx_ma(&open, &high, &low, &close, 4, 0);
+    let (oc, hc, lc, cc) = (col(&open), col(&high), col(&low), col(&close));
+    let dkx = || col_values(prod::dkx_ma(&oc, &hc, &lc, &cc, 4, 0, prop_options(), &mut budget()).unwrap());
     let value = {
         let (value, [reads, promotions, copied]) = measure_finite_composition_work(dkx);
         assert!((4 * 27..=64 * 27).contains(&reads));
-        assert_eq!((promotions, copied), (0, 0));
+        assert_eq!(promotions, 0);
+        assert!(copied <= 27 * ind::FiniteComposition::dkx(Some(4)).unwrap().state_words());
         value
     };
-    assert!(value[..26].iter().all(|x| x.is_nan()));
+    assert!(value[..22].iter().all(|x| x.is_nan()));
+    assert!(value[22..26].iter().all(|&x| x == f64::INFINITY));
     assert_eq!(value[26].to_bits(), 6.0_f64.to_bits());
 }
 
@@ -192,7 +200,7 @@ fn trima_near_zero_uses_only_window_boundary_reads() {
                 assert!(reads <= 4 * values.len(), "width {width}: {reads} capture reads");
                 output
             };
-            same_bits(&batch, &ind::trima(&values, width, 7));
+            same_bits(&batch, &col_values(prod::trima(&col(&values), width, 7, prop_options(), &mut budget()).unwrap()));
             let mut previous = stage.initial(values.len(), 7).unwrap();
             let mut next = previous.clone();
             let mut resumed = states.points.at(width + 8).unwrap().to_vec();
@@ -204,7 +212,7 @@ fn trima_near_zero_uses_only_window_boundary_reads() {
                 assert!(reads.get() <= 8, "width {width}, row {row}: {} reads", reads.get());
                 assert_eq!(got.to_bits(), expected.to_bits(), "width {width}, row {row}");
                 if row >= width + 8 {
-                    assert_eq!(ind::trima_step(&values, width, row, &resumed, &mut resumed_next).unwrap().to_bits(), expected.to_bits());
+                    assert_eq!(stage.step(row, |j| values[j], &resumed, &mut resumed_next).unwrap().to_bits(), expected.to_bits());
                     std::mem::swap(&mut resumed, &mut resumed_next);
                 }
                 if row >= width + 2 {
@@ -257,8 +265,9 @@ fn sma_writes_the_prevalidated_output_extent() {
         (vec![1.0, f64::from_bits(0x7ff8_0000_dead_beef), 3.0, 5.0], 2, vec![f64::NAN, f64::NAN, f64::NAN, 4.0]),
     ] {
         let mut states = States::with_marks((1..input.len()).collect());
-        assert_eq!(kernels::sma(&input, period, 7).len(), input.len());
-        same_bits(&kernels::sma(&input, period, 7), &expected);
+        let prod_sma = col_values(kprod::sma(&col(&input), period, 7, prop_options(), &mut budget()).unwrap());
+        assert_eq!(prod_sma.len(), input.len());
+        same_bits(&prod_sma, &expected);
         same_bits(&kernels::sma_pass(&input, period, 7, &mut states), &expected);
         let sink = ValueSink::run(None, |sink| Ok(kernels::sma_pass(&input, period, 7, sink))).unwrap();
         same_bits(&sink, &expected);

@@ -96,9 +96,11 @@ fn collect_fixed<T: Copy>(
     column: impl FnOnce(Vec<T>, volas_core::Validity) -> Result<Column>,
 ) -> Result<Column> {
     let plan = ColumnOpPlan::for_fixed_output(dtype, rows, nullable, "directive column operation");
+    let mut host_budget = MemoryBudget::host_default();
+    let mut host_scope = host_budget.scope();
     let mut admitted = match workspace {
         Some(workspace) => plan.admit_in_workspace(workspace, 0)?,
-        None => plan.admit(&mut MemoryBudget::host_default())?,
+        None => plan.admit(&mut host_scope)?,
     };
     let slot = admitted.slot(0);
     let mut out = admitted.plan_mut().alloc_vec(slot, rows)?;
@@ -115,6 +117,7 @@ fn collect_fixed<T: Copy>(
         volas_core::Validity::dense()
     };
     admitted.finish();
+    host_scope.commit();
     column(out, validity)
 }
 

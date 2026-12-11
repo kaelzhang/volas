@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 mod prod_source;
 
 use prod_source::{
-    check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source,
-    tokenize_rust, Token,
+    check_budget_committed_arithmetic, check_duplicate_policy_or_clock_tables, collect_rs_files,
+    is_test_file, prod_source, tokenize_rust, Token,
 };
 
 fn python_src_dir() -> PathBuf {
@@ -871,4 +871,19 @@ fn static_gate_numpy_kind_separates_fixed_and_var_text() {
     let bad = "enum NumpyKind { Bool, Text }";
     let caught = check_numpy_kind_text_variants(bad);
     assert_eq!(caught.len(), 3, "expected gate to flag missing FixedText/VarText and collapsed Text, got: {caught:?}");
+}
+
+#[test]
+fn static_gate_no_manual_budget_committed_arithmetic_in_python() {
+    let mut violations = Vec::new();
+    for path in prod_python_files() {
+        let rel = path.strip_prefix(python_src_dir()).unwrap_or(&path).display().to_string();
+        let text = fs::read_to_string(&path).expect("read");
+        violations.extend(check_budget_committed_arithmetic(&rel, &text));
+    }
+    assert!(
+        violations.is_empty(),
+        "manual .committed() arithmetic or drop(scope)+charge_persistent in volas-python:\n{}",
+        violations.join("\n"),
+    );
 }

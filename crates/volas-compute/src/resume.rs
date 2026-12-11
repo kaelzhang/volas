@@ -321,9 +321,11 @@ impl IndicatorCodec {
         let peak_bytes = self.decode_peak_bytes(reader)?;
         let mut plan = MaterializationPlan::new("indicator state decode", 1);
         let slot = plan.push_workspace(0, peak_bytes);
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let workspace = admitted.workspace(slot)?;
         admitted.finish();
+        scope.commit();
         self.decode_in(words, &workspace)
     }
 

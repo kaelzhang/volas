@@ -269,22 +269,6 @@ pub(crate) fn rolling_max_in(
     rolling_extremum_in(data, period, f64::max, f64::NEG_INFINITY, workspace)
 }
 
-/// Rolling minimum over `period` (NaN while the window holds a missing value).
-///
-/// O(n) van Herk sliding extremum — no deque, no indirect reads, and unlike a
-/// track-and-rescan it never degrades to O(n·period).
-#[cfg(test)]
-pub fn rolling_min(data: &[f64], period: usize) -> Vec<f64> {
-    rolling_min_in(data, period, None).expect("rolling min within host budget")
-}
-
-/// Rolling maximum over `period` (NaN while the window holds a missing value) — the
-/// mirror of [`rolling_min`].
-#[cfg(test)]
-pub fn rolling_max(data: &[f64], period: usize) -> Vec<f64> {
-    rolling_max_in(data, period, None).expect("rolling max within host budget")
-}
-
 /// Length of the trailing run of equal finite values, capped at the window.
 #[inline(always)]
 pub(crate) fn flat_run_length(data: &[f64], row: usize, previous: usize, period: usize) -> usize {

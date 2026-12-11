@@ -216,8 +216,11 @@ fn opening_rejects_short_budgets_and_invalid_snapshot_geometry() {
     let mut plan = MaterializationPlan::new("ring workspace", 1);
     let slot = plan.push_workspace(0, resident + minimum - 1);
     let mut budget = MemoryBudget::host_default();
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
+    admitted.finish();
+    scope.commit();
     let mut state_ws = StateWorkspace::within("ring open", &workspace).unwrap();
     let required = RingBuffer::required_bytes(&[LAYOUT]).unwrap() + RingLayout::SEED_BYTES_PER_NODE;
     assert!(matches!(

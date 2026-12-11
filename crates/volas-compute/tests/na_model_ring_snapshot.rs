@@ -32,9 +32,10 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
     let mut plan = MaterializationPlan::new("ring snapshot", 6);
     let slot = plan.push_workspace(0, 1 << 20);
     let mut budget = MemoryBudget::host_default();
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
 
     let pass = codec.capture_pass(&[&prices], 0, 0..prices.len(), &[], &workspace).unwrap();
     // Row 4: the old endpoint precedes the fixed ring width; advance through owned state first.
@@ -122,9 +123,10 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
         let mut plan = MaterializationPlan::new("short acceleration bands", 13);
         let slot = plan.push_workspace(0, 1 << 15);
         let mut budget = MemoryBudget::host_default();
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut _s = budget.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
 
         let head = columns(0..10);
         let pass = codec

@@ -5,7 +5,6 @@ use volas_core::{
 };
 
 use crate::fold_input::{single_row_slice, FoldLayout};
-use crate::fold_plan::ROLE;
 use crate::time_frame::period_key;
 
 use super::{
@@ -360,30 +359,25 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<FoldOutcome> {
-        let (outcome, growth) = {
-            let mut scope = budget.scope();
-            let single = single_row_slice(bar, row, row_out_of_bounds, &mut scope)?;
-            let after_transient = scope.committed();
-            let outcome = if self.bars().is_none() {
-                let new_row = self.start_first_bar_inner(
-                    &single,
-                    Some((target_tz, target_index_name)),
-                    &mut scope,
-                    check_i64,
-                )?;
-                FoldOutcome::Updated {
-                    row: new_row,
-                    replaced_last_fine: false,
-                }
-            } else {
-                self.fold_bar_checked(&single, 0, &mut scope, check_i64)?
-            };
-            let growth = scope.committed().saturating_sub(after_transient);
-            (outcome, growth)
+        let mut scope = budget.scope();
+        let single = single_row_slice(bar, row, row_out_of_bounds, &mut scope)?;
+        scope.mark_transient();
+        let outcome = if self.bars().is_none() {
+            let new_row = self.start_first_bar_inner(
+                &single,
+                Some((target_tz, target_index_name)),
+                &mut scope,
+                check_i64,
+            )?;
+            FoldOutcome::Updated {
+                row: new_row,
+                replaced_last_fine: false,
+            }
+        } else {
+            self.fold_bar_checked(&single, 0, &mut scope, check_i64)?
         };
-        if growth > 0 {
-            budget.charge_persistent(1, growth, ROLE)?;
-        }
+        drop(single);
+        scope.commit();
         Ok(outcome)
     }
 
@@ -421,35 +415,31 @@ impl FormingBar {
             }
             FormingState::Open { .. } => unreachable!("start_first_bar requires no open period"),
         };
-        let (next_open, new_row, next_agg, key, layout, growth) = {
-            let mut scope = budget.scope();
-            let mut layout = None;
-            let admitted = FoldLayout::admit_cached(
-                &mut layout,
-                schema_ref,
-                single,
-                |n| self.spec.agg_for(n).as_combine_op(),
-                self.spec.reduction_options(),
-                &mut scope,
-            )?;
-            let after_transient = scope.committed();
-            let proof = admitted.bar(0)?;
-            let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
-            let (next_open, new_row, next_agg) =
-                materialize_new_period(&proof, &timed, index_name, &mut scope)?;
-            super::check_row_i64(&new_row, check_i64)?;
-            let growth = scope.committed().saturating_sub(after_transient);
-            (next_open, new_row, next_agg, timed.key(), layout, growth)
-        };
-        if growth > 0 {
-            budget.charge_persistent(1, growth, ROLE)?;
-        }
+        let mut scope = budget.scope();
+        let mut layout = None;
+        let admitted = FoldLayout::admit_cached(
+            &mut layout,
+            schema_ref,
+            single,
+            |n| self.spec.agg_for(n).as_combine_op(),
+            self.spec.reduction_options(),
+            &mut scope,
+        )?;
+        scope.mark_transient();
+        let proof = admitted.bar(0)?;
+        let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
+        let (next_open, new_row, next_agg) =
+            materialize_new_period(&proof, &timed, index_name, &mut scope)?;
+        super::check_row_i64(&new_row, check_i64)?;
+        let key = timed.key();
+        drop(admitted);
         self.state = FormingState::Open {
             bars: next_open,
             key,
             aggregate: Some(next_agg),
             layout,
         };
+        scope.commit();
         Ok(new_row)
     }
 

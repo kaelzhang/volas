@@ -1,8 +1,6 @@
 //! Live ATR and its observers, shared by batch evaluation and continuation.
 
 use super::{ATR_WORDS, Atr, atr_fold_with, atr_walk, band_value};
-#[cfg(test)]
-use crate::pass::StateSink;
 use crate::raw::smoothing::{SmoothingCodec, Smoothed, Wilder};
 use volas_core::{Result, VolasError};
 use std::cmp::Ordering;
@@ -334,25 +332,6 @@ impl VolatilityCodec {
 
     fn state(self, atr: Atr, prior: f64, live: Live) -> VolatilityState {
         VolatilityState { atr_period: self.atr_period, ema_period: self.ema_period, atr, prior, live }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pass<S: StateSink>(self, bars: [&[f64]; 3], bounded: bool, sink: &mut S) -> Vec<f64> {
-        if !aligned(bars) { return Vec::new(); }
-        let n = bars[2].len();
-        let Some(mut values) = sink.output(n, f64::NAN) else { return Vec::new(); };
-        let mut next = if S::CAPTURE { sink.next_end(self.seed_rows(), n) } else { usize::MAX };
-        let width = self.bound_words();
-        let output = values.as_mut_slice();
-        self.fold::<true>(bars, bounded, move |i, atr, live, value| {
-            output[i] = value;
-            if S::CAPTURE && i + 1 == next {
-                let state = self.state(atr, bars[2][i], live);
-                sink.record_sized(i, n, width, |words| state.append_bound(words));
-                next = sink.next_end(i + 2, n);
-            }
-        });
-        values
     }
 
     pub fn capture(self, bars: [&[f64]; 3]) -> Option<VolatilityState> {

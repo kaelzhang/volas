@@ -4,11 +4,13 @@
 
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Column;
-#[cfg(any(test, volas_test_work))]
-use volas_core::Result;
 
 mod value;
 pub(crate) use value::{output_resident, scratch, ValueSink};
+#[cfg(any(test, volas_test_work))]
+mod test_support;
+#[cfg(any(test, volas_test_work))]
+pub(crate) use test_support::StateSinkTestExt;
 
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only
 /// the directive continuation owner frames them into persisted continuation states.
@@ -323,12 +325,6 @@ pub(crate) trait StateSink: Default + sealed::Sealed {
     fn child(&self) -> Self { Self::default() }
     /// Discard snapshots from a speculative pass before its careful replacement.
     fn restart(&mut self) { *self = self.child(); }
-    /// A pass starting after a leading warm-up prefix.
-    #[cfg(test)]
-    fn shifted(&self, _start: usize) -> Self { self.child() }
-    /// Restore snapshots to the caller's row coordinates.
-    #[cfg(test)]
-    fn restore_offset(&mut self, _start: usize) {}
     /// Positive snapshot row counts requested by the caller, in strictly ascending order.
     fn marks(&self) -> &[usize] { &[] }
     /// Pre-admit and reserve snapshot storage for `count` marks totaling `words` `f64`s.
@@ -408,26 +404,12 @@ impl States {
         self.resident_bytes() - self.output_bytes
     }
 
-    /// Request snapshots at positive row counts, pre-admitting and reserving
-    /// `planned_words` of snapshot storage.
-    #[cfg(any(test, volas_test_work))]
-    pub(crate) fn try_with_marks(marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {
-        Self::try_with_workspace(marks, planned_words, None)
-    }
-
     /// Request snapshots within an already admitted directive workspace.
     pub(crate) fn try_with_workspace(mut marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
         marks.sort_unstable();
         marks.dedup();
         if marks.first() == Some(&0) { marks.remove(0); }
         Self::try_with_ordered_marks(marks, planned_words, workspace)
-    }
-
-    /// Request snapshots at positive row counts in tests.
-    #[cfg(any(test, volas_test_work))]
-    pub fn with_marks(marks: Vec<usize>) -> Self {
-        let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
-        Self::try_with_marks(marks, planned).unwrap_or_else(Self::failed)
     }
 
     fn try_with_ordered_marks(marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
@@ -649,18 +631,6 @@ impl StateSink for States {
             .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace.clone()))
             .unwrap_or_else(Self::failed)
     }
-    #[cfg(test)]
-    fn shifted(&self, start: usize) -> Self {
-        if let Some(err) = self.points.error() { return Self::failed(err.clone()); }
-        let first = self.marks.partition_point(|&end| end <= start);
-        let slice = &self.marks[first..];
-        let planned = if slice.is_empty() { 0 } else { self.points.max_words };
-        try_copy_marks(slice, start, self.workspace.clone())
-            .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace.clone()))
-            .unwrap_or_else(Self::failed)
-    }
-    #[cfg(test)]
-    fn restore_offset(&mut self, start: usize) { self.points.restore_offset(start); }
 
     fn compose(&mut self, len: usize, stages: &[&Self], tail_words: usize, tail: impl Fn(usize, &mut Vec<f64>)) {
         self.adopt_errors(stages);
@@ -703,54 +673,6 @@ impl KernelPass {
         self.values.allocated_bytes()
             + (self.after.capacity() as u128 + self.before.capacity() as u128) * 8
             + self.points.allocated_bytes()
-    }
-
-    /// Run with selected snapshot row counts in tests.
-    #[cfg(any(test, volas_test_work))]
-    pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
-        let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
-        let requested = try_copy_marks(marks, 0, None).ok()?;
-        let states = States::try_with_workspace(requested, planned, None).ok()?;
-        Self::run_with_states(states, run).ok().flatten()
-    }
-
-    /// Run with selected snapshot row counts, propagating capture admission errors.
-    #[cfg(any(test, volas_test_work))]
-    pub fn try_run_marked(
-        marks: &[usize],
-        planned_words: usize,
-        run: impl FnOnce(&mut States) -> Column,
-    ) -> Result<Option<Self>> {
-        let requested = try_copy_marks(marks, 0, None)?;
-        let states = States::try_with_workspace(requested, planned_words, None)?;
-        Self::run_with_states(states, run)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run(run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
-        Self::run_marked(&[], run)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_run_in(
-        marks: &[usize],
-        planned_words: usize,
-        workspace: Option<AdmittedWorkspace>,
-        run: impl FnOnce(&mut States) -> Column,
-    ) -> Result<Option<Self>> {
-        let requested = try_copy_marks(marks, 0, workspace.clone())?;
-        let states = States::try_with_workspace(requested, planned_words, workspace)?;
-        Self::run_with_states(states, run)
-    }
-
-    #[cfg(any(test, volas_test_work))]
-    fn run_with_states(mut states: States, run: impl FnOnce(&mut States) -> Column) -> volas_core::Result<Option<Self>> {
-        let values = run(&mut states);
-        states.take_error()?;
-        let (Some(after), Some(before)) = (states.after, states.before) else {
-            return Ok(None);
-        };
-        Ok(Some(Self { values, after, before, points: states.points }))
     }
 }
 
@@ -799,9 +721,10 @@ mod tests {
             let mut plan = MaterializationPlan::new("recursive stage test", prices.len());
             let slot = plan.push_workspace(0, bytes);
             let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-            let mut admitted = plan.admit(&mut budget).unwrap();
+            let mut _s = budget.scope();
+            let mut admitted = plan.admit(&mut _s).unwrap();
             let storage = admitted.workspace(slot).unwrap();
-            admitted.finish();
+            admitted.finish(); _s.commit();
             let mut states = States::try_with_workspace(marks, planned, Some(storage)).unwrap();
             assert!(stage.pass(&prices, 0, &mut states).is_none());
             assert!(matches!(states.take_error(), Err(volas_core::VolasError::Memory(_))));
@@ -833,19 +756,28 @@ mod tests {
 
     #[test]
     fn a_composition_waits_for_every_component_state() {
-        use crate::raw::indicators::{bbi, bbi_pass};
+        use crate::indicators as prod;
+        use crate::raw::codec_test_support::workspace;
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+        use crate::raw::indicators::FiniteComposition;
+        use crate::{IndicatorCodec, IndicatorKernel};
+        let opt = prop_options();
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::FiniteComposition(FiniteComposition::bbi([2, 3, 4, 20]).unwrap()),
+            opt,
+        ).unwrap();
+        let ws = workspace();
         for n in [10, 21] {
             let data: Vec<_> = (0..n).map(|i| i as f64 / 7.0).collect();
-            let pass = KernelPass::run_marked(&[], |s| {
-                volas_core::Column::f64(bbi_pass(&data, 2, 3, 4, 20, 13, s))
-            });
+            let dc = col(&data);
+            let pass = codec.capture_pass(&[&dc], 13, 0..n, &[], &ws).unwrap();
+            let expected = values(prod::bbi(&dc, 2, 3, 4, 20, 13, opt, &mut budget()).unwrap());
+            for (a, b) in values(pass.values).iter().zip(expected) {
+                assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
+            }
             if n < 20 {
-                assert!(pass.is_none());
+                assert!(values(prod::bbi(&dc, 2, 3, 4, 20, 13, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
             } else {
-                let pass = pass.unwrap();
-                for (a, b) in pass.values.as_f64().unwrap().iter().zip(bbi(&data, 2, 3, 4, 20, 13)) {
-                    assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
-                }
                 assert!(!pass.after.is_empty());
                 assert!(!pass.before.is_empty());
             }

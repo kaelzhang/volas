@@ -30,7 +30,7 @@ pub mod compute {
     pub mod indicators {
         pub use volas_compute::indicators::{
             BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
-            Style, accbands_lower, accbands_middle, accbands_upper, ad, adosc, adx, adxr, alma,
+            accbands_lower, accbands_middle, accbands_upper, ad, adosc, adx, adxr, alma,
             aroon_down, aroon_up, aroonosc, asi, atr, avgprice, bbi, bbw, beta, boll, boll_lower,
             boll_upper, bop, brar_ar, brar_br, cci, cdl_2crows, cdl_3blackcrows, cdl_3inside,
             cdl_3linestrike, cdl_3outside, cdl_3starsinsouth, cdl_3whitesoldiers,

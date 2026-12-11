@@ -4,7 +4,8 @@
 //! (ties and signed zeros included) whether or not the caller states them clean,
 //! and through infinities and missing bars under the missing-window rule.
 
-use crate::raw::indicators as ind;
+use crate::indicators as prod;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 
 /// TA-Lib's AROON loop for one line (`up`: highest high, else lowest low),
 /// before the missing-window rule.
@@ -86,15 +87,25 @@ impl Prices {
 }
 
 fn check(series: &[f64], period: usize) {
+    let opt = prop_options();
+    let sc = col(series);
+    if period == 0 {
+        assert!(prod::aroon_up(&sc, &sc, 0, 0, opt, &mut budget()).is_err());
+        assert!(prod::aroon_down(&sc, &sc, 0, 0, opt, &mut budget()).is_err());
+        return;
+    }
     let clean = series.iter().all(|x| x.is_finite());
     for up in [true, false] {
         let raw = tracker(series, period, up);
-        let line = |complete| if up { ind::aroon_up_with(series, series, period, complete) } else { ind::aroon_down_with(series, series, period, complete) };
+        let got = if up {
+            values(prod::aroon_up(&sc, &sc, period, 0, opt, &mut budget()).unwrap())
+        } else {
+            values(prod::aroon_down(&sc, &sc, period, 0, opt, &mut budget()).unwrap())
+        };
         if clean {
-            // The fact a caller may state: clean prices give the tracker itself.
-            assert!(same(&line(true), &raw), "up={up} period={period} complete: {series:?}");
+            assert!(same(&got, &raw), "up={up} period={period} complete: {series:?}");
         }
-        assert!(same(&line(false), &ieee_window(series, period, up)), "up={up} period={period}: {series:?}");
+        assert!(same(&got, &ieee_window(series, period, up)), "up={up} period={period}: {series:?}");
     }
 }
 

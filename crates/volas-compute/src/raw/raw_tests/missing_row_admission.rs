@@ -132,8 +132,8 @@ fn flat_series_hilbert_states_admit_and_all_missing_index_stays_finite() {
     let prop = volas_core::IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..volas_core::IndicatorOptions::default() };
     let data = [f64::NAN, f64::NAN, f64::NAN, -5.0, -3.0, -4.0, -2.0];
     for (max, full) in [
-        (true, ind::maxindex(&data, 3, 0)),
-        (false, ind::minindex(&data, 3, 0)),
+        (true, crate::raw::indicators::test_support::values(crate::indicators::maxindex(&crate::raw::indicators::test_support::col(&data), 3, 0, crate::raw::indicators::test_support::prop_options(), &mut crate::raw::indicators::test_support::budget()).unwrap())),
+        (false, crate::raw::indicators::test_support::values(crate::indicators::minindex(&crate::raw::indicators::test_support::col(&data), 3, 0, crate::raw::indicators::test_support::prop_options(), &mut crate::raw::indicators::test_support::budget()).unwrap())),
     ] {
         let kernel = crate::IndicatorKernel::ExtremeIndex { period: 3, maximum: max };
         let st = crate::raw::codec_test_support::capture_words_with(kernel.clone(), prop, &[&data[..3]], 0).unwrap();
@@ -163,19 +163,27 @@ fn step_over_and_window_count_bounds_reject_malformed_states() {
     assert!(stage.step_over(&[2.0, 99.0], &[0.0, 0.0, 0.0, 1.0, 2.0], &mut next).is_none());
 
     let data = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
-    let mut lr = ind::linreg_state(&data[..5], 5, 0).unwrap();
-    lr[4] = 999.0; // bad > seen
-    assert!(!ind::linreg_state_admits(5, &lr));
-    assert!(ind::linreg_step(&data, 5, ind::LinregLine::Value, 5, &lr, &mut [0.0; 7]).is_none());
+    use crate::raw::codec_test_support::{capture_words, workspace};
+    use crate::{IndicatorCodec, IndicatorKernel as K};
+    use volas_core::{Clock, IndicatorOptions};
+    let ws = workspace();
+    let lr_k = K::LinearRegression { period: 5, line: ind::LinregLine::Value };
+    let lr_codec = IndicatorCodec::new(lr_k.clone(), IndicatorOptions::default()).unwrap();
+    let mut lr = capture_words(lr_k, &[&data[..5]], 0).unwrap();
+    lr[36] = 999.0; // bad > seen
+    assert!(lr_codec.inspect_words(lr.len(), |i| lr[i]).is_err());
+    let mut lr_next = vec![0.0; lr.len()];
+    assert!(lr_codec.advance_words(&lr, &mut lr_next, 5, &[Some(data[5])], Clock::Observations, &ws).is_err());
 
-    let mut wma = ind::ma_state(&data[..5], 5, 2, 0).unwrap();
-    wma[4] = 999.0; // bad > seen
-    assert!(!ind::ma_state_admits(5, 2, &wma));
-    assert!(ind::ma_step(&data, 5, 2, 5, &wma, &mut [0.0; 6]).is_none());
+    let wma_k = K::MovingAverage(ind::MaStage::new(5, 2).unwrap());
+    let wma_codec = IndicatorCodec::new(wma_k.clone(), IndicatorOptions::default()).unwrap();
+    let mut wma = capture_words(wma_k, &[&data[..5]], 0).unwrap();
+    wma[36] = 999.0; // bad > seen
+    assert!(wma_codec.inspect_words(wma.len(), |i| wma[i]).is_err());
+    let mut wma_next = vec![0.0; wma.len()];
+    assert!(wma_codec.advance_words(&wma, &mut wma_next, 5, &[Some(data[5])], Clock::Observations, &ws).is_err());
 
     // Complete-domain resume rejections for non-finite carried words, and raw structural rejections.
-    use crate::{IndicatorCodec, IndicatorKernel as K};
-    use volas_core::IndicatorOptions;
     let reject = |kernel, state: &[f64]| {
         let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
         assert!(codec.inspect_words(state.len(), |i| state[i]).is_err());

@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::pass::KernelPass;
-use crate::raw::indicators::{stoch_momentum_pass_with, MaStage, RecursivePpo};
+use crate::raw::indicators::{MaStage, RecursivePpo};
 
 const RSS_LIMIT_BYTES: u64 = 384 * 1024 * 1024;
 
@@ -104,19 +104,26 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
         "recursive PPO must propagate child stage memory error"
     );
 
-    let smi_period = period * 2;
-    let smi_stage = MaStage::ema(smi_period);
-    let smi_mark_count = usize::try_from(host / ((smi_stage.state_len() as u128) * 8) + 64).unwrap();
-    let smi_len = smi_mark_count.max(smi_period) + 16;
-    let smi_marks: Vec<usize> = (1..=smi_mark_count).collect();
-    let smi_data = vec![100.0; smi_len];
+    let smi_codec = crate::IndicatorCodec::new(
+        crate::IndicatorKernel::StochasticMomentum { period: 1, smoothing: period * 2, signal: Some(2) },
+        volas_core::IndicatorOptions::default(),
+    ).expect("valid SMI codec");
+    let smi_cols = [Column::f64(vec![100.0; 16]), Column::f64(vec![100.0; 16]), Column::f64(vec![100.0; 16])];
+    let smi_refs: Vec<&Column> = smi_cols.iter().collect();
+    let smi_marks: Vec<usize> = (1..=16).collect();
+    let mut plan = volas_core::MaterializationPlan::new("tiny smi workspace", 16);
+    let slot = plan.push_workspace(0, 128);
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(1024));
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
+    let tiny_ws = admitted.workspace(slot).unwrap();
+    admitted.finish();
+    scope.commit();
     assert!(
         matches!(
-            KernelPass::try_run_marked(&smi_marks, 0, |s| {
-                Column::f64(stoch_momentum_pass_with(&smi_data, &smi_data, &smi_data, 1, smi_period, Some(2), true, s))
-            }),
+            smi_codec.capture_pass(&smi_refs, 0, 0..16, &smi_marks, &tiny_ws),
             Err(volas_core::VolasError::Memory(_))
         ),
-        "stoch_momentum must propagate child stage memory error"
+        "stoch_momentum must propagate memory error when marks exceed workspace"
     );
 }

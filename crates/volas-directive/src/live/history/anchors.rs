@@ -58,10 +58,11 @@ impl AnchorStore {
             SharingMode::Owned,
             Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         admitted.claim_external(existing, resident);
         let owner = admitted.share(header, Self::default())?;
-        admitted.finish();
+        admitted.finish(); scope.commit();
         Ok(owner)
     }
 
@@ -76,11 +77,11 @@ impl AnchorStore {
             SharingMode::Owned,
             Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope(); let mut admitted = plan.admit(&mut scope)?;
         admitted.claim_external(existing, resident);
         let mut chunks = admitted.alloc_vec(directory, count)?;
         chunks.extend_from_slice(&self.chunks);
-        admitted.finish();
+        admitted.finish(); scope.commit();
         Ok(Self { chunks, grid: self.grid, len: self.len, stride: self.stride })
     }
 
@@ -161,10 +162,10 @@ impl AnchorStore {
             BufferKind::Overhead { bytes: capacity as u128 * size_of::<AnchorChunk>() as u128 },
             SharingMode::Owned, Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope(); let mut admitted = plan.admit(&mut scope)?;
         admitted.claim_external(existing, resident);
         let chunks = admitted.alloc_vec(next, capacity)?;
-        admitted.finish();
+        admitted.finish(); scope.commit();
         Ok(Some(chunks))
     }
 
@@ -336,9 +337,9 @@ impl Publication {
 fn anchor_workspace_in(role: &'static str, count: usize, resident: u128, bytes: u128, budget: &mut MemoryBudget) -> Result<AdmittedWorkspace> {
     let mut layout = MaterializationPlan::new(role, count);
     let slot = layout.push_workspace(0, bytes.saturating_add(resident));
-    let mut admitted = layout.admit(budget)?;
+    let mut scope = budget.scope(); let mut admitted = layout.admit(&mut scope)?;
     let workspace = admitted.workspace(slot)?.with_resident(resident);
-    admitted.finish();
+    admitted.finish(); scope.commit();
     Ok(workspace)
 }
 
@@ -569,7 +570,7 @@ impl AnchorIndex<'_> {
             BufferKind::Overhead { bytes: share_bytes::<AnchorStore>() as u128 },
             SharingMode::Owned, Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope(); let mut admitted = plan.admit(&mut scope)?;
         admitted.claim_external(existing, resident);
         let mut chunks = admitted.alloc_vec(directory, count)?;
         chunks.extend(self.chunks[begin..finish].iter().map(|chunk| {
@@ -583,7 +584,7 @@ impl AnchorIndex<'_> {
             stride: if self.stride != 0 && start.is_multiple_of(self.stride as usize) { self.stride } else { 0 },
         };
         let owner = admitted.share(header, store)?;
-        admitted.finish();
+        admitted.finish(); scope.commit();
         Ok(AnchorSnapshot::Many(owner))
     }
 
@@ -661,9 +662,9 @@ impl Anchors {
             BufferKind::Overhead { bytes: share_bytes::<Mutex<Publication>>() as u128 },
             SharingMode::Owned, Lifetime::Persistent,
         );
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope(); let mut admitted = plan.admit(&mut scope)?;
         let memo = admitted.share(slot, Mutex::new(Publication::default()))?;
-        admitted.finish();
+        admitted.finish(); scope.commit();
         Ok(self.held.get_or_init(|| memo))
     }
 

@@ -7,20 +7,6 @@ use volas_numeric::algebra::{ratio_needs_recovery, WEIGHTED_FLOOR};
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideSum};
 
-/// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
-/// Source: Fidelity / MetaTrader — Relative Vigor Index.
-#[cfg(test)]
-pub fn relative_vigor(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize,
-) -> Vec<f64> {
-    relative_vigor_pass(open, high, low, close, n, origin, &mut ())
-}
-
 /// Batch computation with terminal-state publication.
 pub fn relative_vigor_pass<S: crate::pass::StateSink>(
     open: &[f64],
@@ -210,19 +196,6 @@ pub(crate) fn rvi_borrowed(n: usize, signal: bool, bar: impl Fn(usize) -> [f64; 
     let value = resume::swma4_at(|i| rows[row - i], row);
     if value.is_finite() { value } else { rvi_signal_wide_with(rows, n, row, bar) }
 }
-}
-
-/// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
-#[cfg(test)]
-pub fn relative_vigor_signal(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    n: usize,
-    origin: usize,
-) -> Vec<f64> {
-    relative_vigor_signal_pass(open, high, low, close, n, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.

@@ -81,6 +81,37 @@ fn ewm_corr(x: &[f64], y: &[f64], alpha: f64, adjust: bool, ignore: bool, min: u
     weighted(x, Some(y), alpha, adjust, ignore, min, EwmMetric::Corr)
 }
 
+/// Independent direct-window oracle used by the higher-moment tests.
+fn per_window(
+    data: &[f64],
+    window: usize,
+    min_periods: usize,
+    mut f: impl FnMut(&[f64]) -> f64,
+) -> Vec<f64> {
+    let n = data.len();
+    let mut out = vec![f64::NAN; n];
+    let mut buf: Vec<f64> = Vec::with_capacity(window.min(n));
+    for i in 0..n {
+        buf.clear();
+        #[cfg(volas_test_work)]
+        count_statistic_work(i + 1 - win_start(i, window));
+        for &x in &data[win_start(i, window)..=i] {
+            if !x.is_nan() {
+                buf.push(x);
+            }
+        }
+        if buf.len() >= min_periods.max(1) {
+            out[i] = f(&buf);
+        }
+    }
+    out
+}
+
+/// The window mean including its quotient residual, in the rows' binary units.
+fn window_center(rows: &[f64]) -> Center {
+    try_window_center(rows, None).expect("ordinary window expansion can grow")
+}
+
 /// The pre-slide evaluation: gather the present rows and compute their mean
 /// directly before reducing central powers in source row order. A window whose mean
 /// square deviation is outside `[2⁻²⁴⁰, 2²⁴⁰]` — its higher powers may have left the
@@ -121,14 +152,14 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
             if trusted {
                 return value;
             }
-            return volas_numeric::moments::skew(b);
+            return volas_numeric::moments::try_skew(b, None).unwrap();
         }
         let scale = volas_numeric::moments::sample_scale(b.iter().copied());
         let (value, _, trusted) = moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>());
         if trusted {
             value
         } else {
-            volas_numeric::moments::skew(b)
+            volas_numeric::moments::try_skew(b, None).unwrap()
         }
     })
 }
@@ -275,7 +306,7 @@ fn zero_cross_moment_needs_recovery() {
     for window in [6, usize::MAX] {
         assert_eq!(cov(&x, &y, window, 1, 1).unwrap()[5], 0.4);
     }
-    assert_eq!(volas_numeric::moments::cov(&x, &y, 1), 0.4);
+    assert_eq!(volas_numeric::moments::try_cov(&x, &y, 1, None).unwrap(), 0.4);
 }
 
 #[test]
@@ -630,14 +661,14 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
         );
 
         let got_corr = corr(&xs, &ys, W, W).unwrap()[W - 1];
-        let ref_corr = volas_numeric::moments::corr(&xs, &ys);
+        let ref_corr = volas_numeric::moments::try_corr(&xs, &ys, None).unwrap();
         assert!(
             (got_corr - ref_corr).abs() <= 1e-12,
             "{label} corr: {got_corr} vs {ref_corr}"
         );
 
         let got_cov = cov(&xs, &ys, W, W, 1).unwrap()[W - 1];
-        let ref_cov = volas_numeric::moments::cov(&xs, &ys, 1);
+        let ref_cov = volas_numeric::moments::try_cov(&xs, &ys, 1, None).unwrap();
         assert!(
             (got_cov - ref_cov).abs() <= 1e-12 * ref_cov.abs().max(1.0),
             "{label} cov: {got_cov} vs {ref_cov}"
@@ -692,7 +723,7 @@ fn skew_cancellation_matches_across_direct_rows_boundary_and_extreme_scales() {
         padded.extend_from_slice(&xs);
         let direct_val = skew(&xs, 3, 3).unwrap()[2];
         let sliding_val = skew(&padded, 300, 3).unwrap()[299];
-        let whole_val = volas_numeric::moments::skew(&xs);
+        let whole_val = volas_numeric::moments::try_skew(&xs, None).unwrap();
         assert_eq!(direct_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: direct={direct_val:e} sliding={sliding_val:e}");
         assert_eq!(whole_val.to_bits(), sliding_val.to_bits(), "xs={xs:?}: whole={whole_val:e} sliding={sliding_val:e}");
     }

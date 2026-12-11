@@ -97,3 +97,81 @@ pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue]) -> Re
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use volas_core::{Column, DataFrame, IndicatorOptions, NanPolicy, Validity};
+    use crate::{execute, parse};
+
+    fn bool_options(col: &Column) -> Vec<Option<bool>> {
+        let bools = col.as_bool().unwrap();
+        (0..col.len()).map(|i| col.is_valid(i).then_some(bools[i])).collect()
+    }
+
+    #[test]
+    fn style_directives_match_open_close_comparisons_and_missing_rows() {
+        let df_bull = DataFrame::new(
+            vec!["open".into(), "close".into()],
+            vec![
+                Column::f64_with(vec![1.0, 2.0, 0.0], Validity::from_valid_iter(3, [true, true, false]).unwrap()).unwrap(),
+                Column::f64(vec![2.0, 1.0, 3.0]),
+            ],
+            None,
+        ).unwrap();
+        let bull = execute(&df_bull, &parse("style.bullish").unwrap(), IndicatorOptions::default()).unwrap();
+        assert_eq!(bool_options(&bull), vec![Some(true), Some(false), None]);
+
+        let df_bear = DataFrame::new(
+            vec!["open".into(), "close".into()],
+            vec![Column::f64(vec![1.0, 2.0]), Column::f64(vec![2.0, 1.0])],
+            None,
+        ).unwrap();
+        let bear = execute(&df_bear, &parse("style.bearish").unwrap(), IndicatorOptions::default()).unwrap();
+        assert_eq!(bool_options(&bear), vec![Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn style_directives_preserve_nonfinite_ieee_values_and_read_footprints() {
+        let c: Vec<f64> = (0..80).map(|i| 100.0 + (i as f64 * 0.1).sin()).collect();
+        let original = [
+            c.iter().map(|x| x - 1.0).collect::<Vec<_>>(),
+            c.iter().map(|x| x + 2.0).collect::<Vec<_>>(),
+            c.iter().map(|x| x - 2.0).collect::<Vec<_>>(),
+            c,
+            vec![1000.0; 80],
+        ];
+        let opts = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
+        let eval = |x: &[Vec<f64>; 5]| -> [Vec<Option<bool>>; 2] {
+            let df = DataFrame::new(
+                vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into()],
+                x.iter().map(|v| Column::f64(v.clone())).collect(),
+                None,
+            ).unwrap();
+            [
+                bool_options(&execute(&df, &parse("style.bullish").unwrap(), opts).unwrap()),
+                bool_options(&execute(&df, &parse("style.bearish").unwrap(), opts).unwrap()),
+            ]
+        };
+        let baseline = eval(&original);
+        for slot in 0..5 {
+            for lane in [0, 1, 31, 63, 79] {
+                for bad in [f64::INFINITY, f64::NEG_INFINITY] {
+                    let mut inf = original.clone();
+                    let mut nan = original.clone();
+                    inf[slot][lane] = bad;
+                    nan[slot][lane] = f64::NAN;
+                    let infinite = eval(&inf);
+                    let poisoned = eval(&nan);
+                    let first_read = if matches!(slot, 0 | 3) { lane } else { 80 };
+                    for k in 0..2 {
+                        assert_eq!(infinite[k][..first_read], baseline[k][..first_read]);
+                        assert_eq!(poisoned[k][..first_read], baseline[k][..first_read]);
+                        if matches!(slot, 0 | 3) {
+                            assert_eq!(poisoned[k][lane], Some(false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

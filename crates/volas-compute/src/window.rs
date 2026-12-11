@@ -33,33 +33,6 @@ fn win_start(i: usize, window: usize) -> usize {
     (i + 1).saturating_sub(window)
 }
 
-/// Independent direct-window oracle used by the higher-moment tests.
-#[cfg(test)]
-fn per_window(
-    data: &[f64],
-    window: usize,
-    min_periods: usize,
-    mut f: impl FnMut(&[f64]) -> f64,
-) -> Vec<f64> {
-    let n = data.len();
-    let mut out = vec![f64::NAN; n];
-    let mut buf: Vec<f64> = Vec::with_capacity(window.min(n));
-    for i in 0..n {
-        buf.clear();
-        #[cfg(all(test, volas_test_work))]
-        tests::count_statistic_work(i + 1 - win_start(i, window));
-        for &x in &data[win_start(i, window)..=i] {
-            if !x.is_nan() {
-                buf.push(x);
-            }
-        }
-        if buf.len() >= min_periods.max(1) {
-            out[i] = f(&buf);
-        }
-    }
-    out
-}
-
 // --- count / sum / mean (sliding O(n)) ---------------------------------------
 
 /// Slide finite operands from a contiguous column, with NaN padding only. Read each
@@ -219,13 +192,6 @@ fn extremum(
 /// `0.0 == -0.0`, so signed zeros are one value.
 fn is_constant(b: &[f64]) -> bool {
     b.iter().all(|&x| x == b[0])
-}
-
-/// The window mean including its quotient residual, in the rows' binary units.
-#[cfg(test)]
-#[inline(always)]
-fn window_center(rows: &[f64]) -> Center {
-    try_window_center(rows, None).expect("ordinary window expansion can grow")
 }
 
 #[inline(always)]

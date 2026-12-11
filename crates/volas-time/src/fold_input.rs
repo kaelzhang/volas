@@ -236,9 +236,12 @@ impl AdmittedBar<'_, '_> {
     pub(crate) fn reduced(&self, index: Index) -> Result<ReducedBar> {
         let mut mat = MaterializationPlan::new("cumulated frame bytes", 1);
         let plan = self.plan_reduction(&mut mat)?;
-        let mut admitted = mat.admit(&mut MemoryBudget::host_default())?;
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         let bar = plan.execute(index, &mut admitted)?;
         admitted.finish();
+        scope.commit();
         Ok(bar)
     }
 

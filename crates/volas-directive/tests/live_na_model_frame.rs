@@ -27,9 +27,12 @@ fn scalars(column: &Column) -> Vec<Scalar> {
 fn execution_workspace(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("execution workspace", 0);
     let slot = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
     workspace
 }
 

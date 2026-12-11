@@ -8,9 +8,10 @@ use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
 pub(crate) fn workspace() -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("indicator codec test", 1 << 20);
     let scratch = plan.push_workspace(0, 16 << 20);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     workspace
 }
 
@@ -33,6 +34,10 @@ pub(crate) fn column_values_with(
     let refs: Vec<&Column> = cols.iter().collect();
     let out = codec.column(&refs, origin, &mut MemoryBudget::host_default())?;
     Ok(col_to_vec(&out))
+}
+
+pub(crate) fn column_values(kernel: IndicatorKernel, inputs: &[&[f64]], origin: usize) -> Result<Vec<f64>> {
+    column_values_with(kernel, IndicatorOptions::default(), inputs, origin)
 }
 
 pub(crate) fn capture_words_with(

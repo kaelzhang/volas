@@ -126,15 +126,19 @@ fn fixed_column_realization_prices_the_value_and_validity_owners() {
         let (too_small, _, _) = plan();
         let quoted = too_small.peak_bytes();
         let mut budget = MemoryBudget::with_cap(Some(quoted as u64 - 1));
-        assert!(matches!(
-            too_small.admit(&mut budget),
-            Err(VolasError::Memory(_))
-        ));
+        {
+            let mut scope = budget.scope();
+            assert!(matches!(
+                too_small.admit(&mut scope),
+                Err(VolasError::Memory(_))
+            ));
+        }
         assert_eq!(budget.committed(), 0);
 
         let (plan, slot, owner_slot) = plan();
         let mut budget = MemoryBudget::with_cap(Some(quoted as u64));
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let (values, payload_allocs, payload_bytes, _) =
             measure_allocs(|| admitted.alloc_repeat(slot, 7.0, rows).unwrap());
         let (mask, mask_allocs, mask_bytes, _) = measure_allocs(|| {
@@ -160,6 +164,7 @@ fn fixed_column_realization_prices_the_value_and_validity_owners() {
             (mask_bytes + value_bytes) as u128 - validity.bytes(),
         );
         admitted.finish();
+        scope.commit();
     }
 }
 
@@ -176,22 +181,27 @@ fn admitted_f64_prefix_result_allocates_only_values() {
         if let Some(cap) = payload.checked_sub(1) {
             let (plan, _) = plan();
             let mut budget = MemoryBudget::with_cap(Some(cap));
-            assert!(matches!(
-                plan.admit(&mut budget),
-                Err(VolasError::Memory(_))
-            ));
+            {
+                let mut scope = budget.scope();
+                assert!(matches!(
+                    plan.admit(&mut scope),
+                    Err(VolasError::Memory(_))
+                ));
+            }
             assert_eq!(budget.committed(), 0);
         }
 
         let (plan, slot) = plan();
         let mut budget = MemoryBudget::with_cap(Some(payload));
         let (column, calls, bytes, _) = measure_allocs(|| {
-            let mut admitted = plan.admit(&mut budget).unwrap();
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
             let values = admitted.alloc_repeat(slot, 7.0, rows).unwrap();
             let column =
                 Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, missing)
                     .unwrap();
             admitted.finish();
+            scope.commit();
             assert_eq!(
                 column.validity().bitmap().map(|mask| mask.null_count()),
                 (missing != 0).then_some(missing)
@@ -217,12 +227,14 @@ fn prefix_result_preserves_slice_sharing_and_copy_on_write() {
         BufferKind::f64_with_missing_prefix(130),
     );
     let mut budget = MemoryBudget::with_cap(Some(1040));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let values = admitted.alloc_repeat(slot, 7.0, 130).unwrap();
     let ptr = values.as_ptr();
     let mut column =
         Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, 65).unwrap();
     admitted.finish();
+    scope.commit();
 
     let slice = column.slice(63, 67).unwrap();
     assert_eq!(slice.null_count(), 2);
@@ -392,9 +404,77 @@ fn shared_plan_reports_spill_allocation_failure_without_charging_the_budget() {
     // The fifth distinct key spills the sharing index while slot storage is still inline.
     let (result, fired) = fail_alloc(1, 0, || {
         add(&mut plan, 4);
-        plan.admit(&mut budget)
+        let mut scope = budget.scope();
+        plan.admit(&mut scope)
     });
     assert!(fired);
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn plan_admit_and_scope_rollback_perform_zero_heap_allocations() {
+    use volas_core::materialization::StateWorkspace;
+    use volas_core::{BufferKind, MaterializationPlan, MemoryBudget};
+
+    let make_plan = || {
+        MaterializationPlan::single(
+            "zero-alloc admit",
+            16,
+            BufferKind::RawWords { count: 16, elem_bytes: 8 },
+        )
+    };
+
+    // 1. Inline budget (no state_capacity): admit + drop rollback and admit + commit allocate 0 times.
+    let mut budget = MemoryBudget::with_cap(Some(1024));
+    let ((), rollback_calls, rollback_bytes, _) = measure_allocs(|| {
+        let mut scope = budget.scope();
+        let (plan, _slot) = make_plan();
+        let admitted = plan.admit(&mut scope).unwrap();
+        assert_eq!(scope.committed(), 128);
+        drop(admitted);
+    });
+    assert_eq!((rollback_calls, rollback_bytes), (0, 0));
+    assert_eq!(budget.committed(), 0);
+
+    let ((), commit_calls, commit_bytes, _) = measure_allocs(|| {
+        let mut scope = budget.scope();
+        let (plan, slot) = make_plan();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        admitted.claim_external(slot, 128);
+        admitted.finish();
+        scope.commit();
+    });
+    assert_eq!((commit_calls, commit_bytes), (0, 0));
+    assert_eq!(budget.committed(), 128);
+
+    // 2. Budget with materialized state_capacity: admit + rollback and admit + commit still allocate 0 times.
+    let share_cost = volas_core::materialization::state::share_bytes::<u64>() as u128;
+    let mut ws = StateWorkspace::admit("state", 0, share_cost, &mut budget).unwrap();
+    let mut claim = ws.claim(1, share_cost).unwrap();
+    let held = claim.share(7u64).unwrap();
+    let base = budget.committed();
+
+    let ((), state_rollback_calls, state_rollback_bytes, _) = measure_allocs(|| {
+        let mut scope = budget.scope();
+        let (plan, _slot) = make_plan();
+        let admitted = plan.admit(&mut scope).unwrap();
+        assert_eq!(scope.committed(), base + 128);
+        drop(admitted);
+    });
+    assert_eq!((state_rollback_calls, state_rollback_bytes), (0, 0));
+    assert_eq!(budget.committed(), base);
+
+    let ((), state_commit_calls, state_commit_bytes, _) = measure_allocs(|| {
+        let mut scope = budget.scope();
+        let (plan, slot) = make_plan();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        admitted.claim_external(slot, 128);
+        admitted.finish();
+        scope.commit();
+    });
+    assert_eq!((state_commit_calls, state_commit_bytes), (0, 0));
+    assert_eq!(budget.committed(), base + 128);
+    drop(held);
+    assert_eq!(budget.committed(), 256);
 }

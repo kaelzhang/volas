@@ -1,5 +1,6 @@
 use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
-use crate::raw::indicators::{self as ind, CumulativeVolume};
+use crate::raw::indicators::test_support::{budget, col, obs_options, values};
+use crate::raw::indicators::CumulativeVolume;
 use crate::{IndicatorCodec, IndicatorKernel};
 use volas_core::{Clock, IndicatorOptions};
 
@@ -25,12 +26,12 @@ fn obv_mismatches(mut check: impl FnMut(&[f64], &[f64])) {
 fn obv_batch_and_capture_reject_unaligned_inputs() {
     let kernel = IndicatorKernel::CumulativeVolume(CumulativeVolume::Obv);
     obv_mismatches(|real, volume| {
-        assert!(ind::obv(real, volume).is_empty(), "{real:?}, {volume:?}");
+        assert!(crate::indicators::obv(&col(real), &col(volume), obs_options(), &mut budget()).is_err(), "{real:?}, {volume:?}");
         assert!(capture_words(kernel.clone(), &[real, volume], 0).is_err(), "{real:?}, {volume:?}");
     });
-    assert!(ind::obv(&[], &[]).is_empty());
+    assert!(values(crate::indicators::obv(&col(&[]), &col(&[]), obs_options(), &mut budget()).unwrap()).is_empty());
     assert!(capture_words(kernel, &[&[], &[]], 0).is_ok());
-    assert_eq!(ind::obv(&REAL, &VOLUME), [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
+    assert_eq!(values(crate::indicators::obv(&col(&REAL), &col(&VOLUME), obs_options(), &mut budget()).unwrap()), [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
 }
 
 #[test]
@@ -42,7 +43,8 @@ fn obv_bulk_resume_rejects_unaligned_inputs_before_appending() {
     });
     assert!(resume_batch(kernel.clone(), &[&[], &[]], 0, 1, &state).is_err());
     let (tail, next) = resume_batch(kernel.clone(), &[&REAL, &VOLUME], 0, FROM, &state).unwrap();
-    assert_eq!(tail, ind::obv(&REAL, &VOLUME)[FROM..]);
+    let full = values(crate::indicators::obv(&col(&REAL), &col(&VOLUME), obs_options(), &mut budget()).unwrap());
+    assert_eq!(tail, full[FROM..]);
     assert_eq!(next, capture_words(kernel, &[&REAL, &VOLUME], 0).unwrap());
 }
 
@@ -79,7 +81,7 @@ fn ad_rejects_a_longer_dirty_input_in_every_slot() {
             let mut inputs = full.each_ref().map(|input| &input[..7]);
             inputs[slot] = &dirty;
             let [h, l, c, v] = inputs;
-            assert!(ind::ad(h, l, c, v).is_empty(), "slot {slot}, value {bad}");
+            assert!(crate::indicators::ad(&col(h), &col(l), &col(c), &col(v), obs_options(), &mut budget()).is_err(), "slot {slot}, value {bad}");
             assert!(capture_words(kernel.clone(), &[h, l, c, v], 0).is_err(), "slot {slot}, value {bad}");
             assert!(resume_batch(kernel.clone(), &[h, l, c, v], 0, FROM, &state).is_err());
             assert!(resume_one(kernel.clone(), &[h, l, c, v], 0, FROM, &state).is_err());

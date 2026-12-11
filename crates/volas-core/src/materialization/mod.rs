@@ -176,9 +176,8 @@ pub(crate) fn with_single_admitted<R>(
     kind: BufferKind,
     f: impl FnOnce(&mut AdmittedPlan, PlanSlot) -> Result<R>,
 ) -> Result<R> {
-    let mut budget = MemoryBudget::host_default();
     let (plan, slot) = MaterializationPlan::single(role, row_count, kind);
-    let mut admitted = plan.admit(&mut budget)?;
+    let mut admitted = plan.admit_host_ephemeral()?;
     let out = f(&mut admitted, slot)?;
     admitted.finish();
     Ok(out)
@@ -388,13 +387,15 @@ mod tests {
         assert_eq!(plan.peak_bytes(), 64 + 48);
         assert!(!plan.is_zero_cost());
 
-        let mut admitted = plan.admit(&mut budget).unwrap();
-        assert_eq!(budget.committed(), 128);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        assert_eq!(scope.committed(), 128);
         let _v0 = admitted.alloc_vec::<f64>(s0, 8).unwrap();
         let mut v3 = Vec::<f64>::new();
         admitted.reserve_existing(s3, &mut v3, 4).unwrap();
         admitted.claim_external(s4, 48);
         admitted.finish();
+        scope.commit();
     }
 
     #[test]
@@ -407,7 +408,8 @@ mod tests {
             4,
             BufferKind::RawWords { count: 4, elem_bytes: 4 },
         );
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let _ = admitted.alloc_vec::<u64>(slot, 4);
     }
 
@@ -421,7 +423,9 @@ mod tests {
             4,
             BufferKind::RawWords { count: 4, elem_bytes: 4 },
         );
-        let admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let admitted = plan.admit(&mut scope).unwrap();
         admitted.finish();
+        scope.commit();
     }
 }

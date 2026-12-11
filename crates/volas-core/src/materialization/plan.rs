@@ -11,7 +11,7 @@ use crate::validity::{self, Bitmap};
 use super::alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 #[cfg(debug_assertions)]
 use super::alloc::{DebugSlotAudit, SmallSlots};
-use super::budget::MemoryBudget;
+use super::budget::{BudgetScope, MemoryBudget};
 
 /// Deduplication key for [`SharingMode::Shared`]: within one plan, the first
 /// slot carrying a given key is billed and allocated, while subsequent slots
@@ -426,17 +426,38 @@ impl MaterializationPlan {
         super::WorkspaceSlot::new((output, persistent), (scratch, transient))
     }
 
-    /// Admit this plan against `budget`, committing persistent bytes only if
-    /// `budget.committed() + self.peak_bytes() <= budget.limit()`.
+    /// Admit this plan against `scope`, checking `scope.committed() + self.peak_bytes() <= scope.limit()`
+    /// and charging persistent bytes to the enclosing [`BudgetScope`].
+    ///
+    /// Rollback lives in `scope`: dropping the scope without committing refunds
+    /// all plan charges made within it with zero heap allocation.
     #[inline]
-    pub fn admit(self, budget: &mut MemoryBudget) -> Result<AdmittedPlan> {
+    pub fn admit(self, scope: &mut BudgetScope<'_>) -> Result<AdmittedPlan> {
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
         let peak = self.peak_bytes();
         let persistent = self.persistent_bytes;
         if peak > 0 {
-            budget.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
+            if persistent > 0 {
+                scope.admit_peak_and_commit(self.row_count, peak, persistent, self.role)?;
+            } else {
+                scope.check_transient(self.row_count, peak, self.role)?;
+            }
+        }
+        Ok(self.into_admitted())
+    }
+
+    /// Admit a single-shot host-bounded plan whose temporary budget does not outlive
+    /// the call.
+    #[inline]
+    pub(super) fn admit_host_ephemeral(self) -> Result<AdmittedPlan> {
+        if self.allocation_failed {
+            return Err(super::reservation_error(self.row_count, self.role));
+        }
+        let peak = self.peak_bytes();
+        if peak > 0 {
+            MemoryBudget::host_default().check_transient(self.row_count, peak, self.role)?;
         }
         Ok(self.into_admitted())
     }
@@ -478,9 +499,12 @@ impl MaterializationPlan {
 fn a_child_plan_with_failed_metadata_cannot_redeem_the_workspace() {
     let mut parent = MaterializationPlan::new("parent", 1);
     let slot = parent.push_workspace(0, 8);
-    let mut admitted = parent.admit(&mut MemoryBudget::with_cap(Some(8))).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(8));
+    let mut scope = budget.scope();
+    let mut admitted = parent.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
 
     let mut child = MaterializationPlan::new("child plan", 1);
     // A failed sharing-table or audit-slot reservation invalidates the plan

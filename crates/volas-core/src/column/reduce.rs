@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::{BufferKind, Column, DType, MemoryBudget, NanPolicy, Result, Scalar, VolasError};
-use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct};
+use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct, SpillBudget};
 
 use super::{compare_numeric, plan::fixed_maybe_masked, CmpOp, ColumnOp, UnaryOp};
 
@@ -141,24 +141,28 @@ impl Column {
         }
         if let Some(other) = other {
             let count = participation.count;
-            budget.check_transient(count, reduction_values_bytes(count), "paired reduction values")?;
-            let mut left = crate::reserve_rows(count, "paired reduction values")?;
-            let mut right = crate::reserve_rows(count, "paired reduction values")?;
-            for row in 0..self.len() {
-                if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
-                    left.push(as_f64(self.numeric_scalar_at(row)?)?);
-                    right.push(as_f64(other.numeric_scalar_at(row)?)?);
+            return budget.transient(|scope| {
+                scope.charge_persistent(count, reduction_values_bytes(count), "paired reduction values")?;
+                let mut left = crate::reserve_rows(count, "paired reduction values")?;
+                let mut right = crate::reserve_rows(count, "paired reduction values")?;
+                for row in 0..self.len() {
+                    if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
+                        left.push(as_f64(self.numeric_scalar_at(row)?)?);
+                        right.push(as_f64(other.numeric_scalar_at(row)?)?);
+                    }
                 }
-            }
-            let value = match operation {
-                // An infinite observation participates. Centering its coordinate produces
-                // NaN, whether its mean is infinite or already NaN from opposite signs.
-                _ if participation.infinity => f64::NAN,
-                Reduction::Corr => moments::corr(&left, &right),
-                Reduction::Cov { ddof } => moments::cov(&left, &right, ddof),
-                _ => unreachable!(),
-            };
-            return Ok(Scalar::F64(value));
+                let spill = SpillBudget::new(scope.remaining());
+                let spill_err = |_| crate::materialization::reservation_error(count, "paired reduction spill");
+                let value = match operation {
+                    // An infinite observation participates. Centering its coordinate produces
+                    // NaN, whether its mean is infinite or already NaN from opposite signs.
+                    _ if participation.infinity => f64::NAN,
+                    Reduction::Corr => moments::try_corr(&left, &right, Some(&spill)).map_err(spill_err)?,
+                    Reduction::Cov { ddof } => moments::try_cov(&left, &right, ddof, Some(&spill)).map_err(spill_err)?,
+                    _ => unreachable!(),
+                };
+                Ok(Scalar::F64(value))
+            });
         }
 
         // Buffered statistics release their input workspace as soon as the scalar is returned.
@@ -169,7 +173,7 @@ impl Column {
         for row in 0..self.len() {
             fold.push(self.numeric_scalar_at(row)?, &mut scope)?;
         }
-        fold.finish()
+        fold.finish_in_budget(&scope)
     }
 
     /// Position of the first minimum or maximum among participating rows.
@@ -254,7 +258,7 @@ impl Column {
                     let result = if matches!(class, Row::NA | Row::Omitted) {
                         Scalar::NA(dtype)
                     } else {
-                        fold.finish()?
+                        fold.finish_in_budget(&scope)?
                     };
                     if let Some(mask) = &mut mask {
                         mask.extend([!matches!(result, Scalar::NA(_))]);
@@ -561,7 +565,7 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
         }
     }
     fold.participation = participation;
-    let result = fold.finish()?;
+    let result = fold.finish_in_budget(&scope)?;
     // Extrema compare values in their original types, then widen the selected value.
     Ok(match (result, dtype) {
         (Scalar::Bool(value), DType::I32) => Scalar::I32(i32::from(value)),
@@ -686,7 +690,7 @@ impl NumericFold {
             source: self.source, dtype: self.dtype, operation: self.operation,
             options: self.options, participation: self.participation };
         trial.push(value, budget)?;
-        if !commit(trial.finish()?, budget)? {
+        if !commit(trial.finish_in_budget(budget)?, budget)? {
             return Ok(false);
         }
         next.participation = trial.participation;
@@ -794,6 +798,10 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
     }
 
     pub fn finish(&self) -> Result<Scalar> {
+        self.finish_in_budget(&MemoryBudget::host_default())
+    }
+
+    pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<Scalar> {
         if let Some(result) = self.participation.special(self.dtype, self.operation, self.options) {
             return Ok(result);
         }
@@ -809,22 +817,26 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                 if self.dtype == DType::I32 { Scalar::I32(x as i32) } else { Scalar::I64(x) }
             }
             FoldState::Extreme(best) => best.unwrap_or(Scalar::NA(self.dtype)),
-            FoldState::Values(values) => Scalar::F64(self.statistic(values)?),
+            FoldState::Values(values) => Scalar::F64(self.statistic(values, budget)?),
         })
     }
 
-    fn statistic(&self, values: &[f64]) -> Result<f64> {
+    fn statistic(&self, values: &[f64], budget: &MemoryBudget) -> Result<f64> {
         if self.participation.undefined_moment(self.operation) {
             return Ok(f64::NAN);
         }
         let n = values.len();
+        let spill = SpillBudget::new(budget.remaining());
+        let spill_err = |_| crate::materialization::reservation_error(n, "reduction moment spill");
         let result = match self.operation {
             Reduction::Mean => moments::mean(values),
-            Reduction::Var { ddof } => moments::var_ddof(values, ddof),
-            Reduction::Std { ddof } => moments::std_ddof(values, ddof),
-            Reduction::Sem { ddof } => moments::std_ddof(values, ddof) / (n as f64).sqrt(),
-            Reduction::Skew => moments::skew(values),
-            Reduction::Kurt => moments::kurt(values),
+            Reduction::Var { ddof } => moments::try_var_ddof(values, ddof, Some(&spill)).map_err(spill_err)?,
+            Reduction::Std { ddof } => moments::try_std_ddof(values, ddof, Some(&spill)).map_err(spill_err)?,
+            Reduction::Sem { ddof } => {
+                moments::try_std_ddof(values, ddof, Some(&spill)).map_err(spill_err)? / (n as f64).sqrt()
+            }
+            Reduction::Skew => moments::try_skew(values, Some(&spill)).map_err(spill_err)?,
+            Reduction::Kurt => moments::try_kurt(values, Some(&spill)).map_err(spill_err)?,
             Reduction::Median | Reduction::Quantile { .. } => {
                 let mut sorted = crate::reserve_rows(n, "quantile values")?;
                 sorted.extend_from_slice(values);

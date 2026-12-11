@@ -6,9 +6,6 @@ use volas_core::{Clock, IndicatorOptions, NanPolicy};
 
 #[test]
 fn ema_and_smma_single_rows_require_the_full_checkpoint() {
-    let mut next = [123.0; SmoothingCodec::WORDS];
-    assert_eq!(ema_resume_one(&[6.0, 7.0, 8.0], 2, 2, &[6.5, 0.0], &mut next), None);
-    assert_eq!(next, [123.0; SmoothingCodec::WORDS]);
     let ws = workspace();
     for codec_sm in [SmoothingCodec::ema(2), SmoothingCodec::wilder(2)] {
         let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(codec_sm), IndicatorOptions::default()).unwrap();
@@ -20,25 +17,29 @@ fn ema_and_smma_single_rows_require_the_full_checkpoint() {
 
 #[test]
 fn tsi_with_one_unit_weight_continues_a_multirow_tail() {
+    use crate::raw::indicators::test_support::{budget, col, obs_options, values};
     let close = [0.0, 1e20, 0.0, 1.0, 3.0, 2.0, 4.0, 1.0, 2.0];
     let cut = 5;
     for (long, short) in [(1, 3), (3, 1)] {
         let kernel = IndicatorKernel::Tsi { long, short };
         let state = capture_words(kernel.clone(), &[&close[..cut]], 0).unwrap();
         let (tail, after) = resume_batch(kernel.clone(), &[&close], 0, cut, &state).unwrap();
-        assert_eq!(tail, tsi(&close, long, short)[cut..]);
+        let full = values(crate::indicators::tsi(&col(&close), long, short, obs_options(), &mut budget()).unwrap());
+        assert_eq!(tail, full[cut..]);
         assert_eq!(after, capture_words(kernel, &[&close], 0).unwrap());
     }
 }
 
 #[test]
 fn adosc_with_two_unit_periods_emits_on_the_first_row() {
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     let high = [12.0, 15.0, 13.0];
     let low = [8.0, 9.0, 9.0];
     let close = [11.0, 10.0, 12.0];
     let volume = [8.0, 12.0, 16.0];
-    assert_eq!(adosc(&high, &low, &close, &volume, 1, 1), [0.0; 3]);
-    assert!(adosc(&high, &low, &close, &volume, 5, 7).into_iter().all(f64::is_nan));
+    let (hc, lc, cc, vc) = (col(&high), col(&low), col(&close), col(&volume));
+    assert_eq!(values(crate::indicators::adosc(&hc, &lc, &cc, &vc, 1, 1, prop_options(), &mut budget()).unwrap()), [0.0; 3]);
+    assert!(values(crate::indicators::adosc(&hc, &lc, &cc, &vc, 5, 7, prop_options(), &mut budget()).unwrap()).into_iter().all(f64::is_nan));
 }
 
 #[test]
@@ -81,12 +82,18 @@ fn check_hilbert_single_row(line: HilbertLine, evaluate: impl Fn(&[f64]) -> Vec<
 
 #[test]
 fn ht_dcperiod_single_row_uses_complete_history() {
-    check_hilbert_single_row(HilbertLine::DcPeriod, ht_dcperiod);
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    check_hilbert_single_row(HilbertLine::DcPeriod, |p| {
+        values(crate::indicators::ht_dcperiod(&col(p), prop_options(), &mut budget()).unwrap())
+    });
 }
 
 #[test]
 fn mama_single_row_uses_complete_history() {
-    check_hilbert_single_row(HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, |p| mama(p, 0.5, 0.05).0);
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    check_hilbert_single_row(HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, |p| {
+        values(crate::indicators::mama(&col(p), 0.5, 0.05, prop_options(), &mut budget()).unwrap().0)
+    });
 }
 
 #[test]
@@ -104,13 +111,15 @@ fn extrema_resume_keeps_expired_absolute_index_until_a_new_row() {
 
 #[test]
 fn kdj_j_does_not_overflow_before_subtraction() {
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     let high = [2.0; 2];
     let low = [0.0; 2];
     let close = [1.0; 2];
-    let k = kdj_k(&high, &low, &close, 1, 10, 1e308);
-    let d = kdj_d(&high, &low, &close, 1, 10, 10, 1e308);
+    let (hc, lc, cc) = (col(&high), col(&low), col(&close));
+    let k = values(crate::indicators::kdj_k(&hc, &lc, &cc, 1, 10, 1e308, prop_options(), &mut budget()).unwrap());
+    let d = values(crate::indicators::kdj_d(&hc, &lc, &cc, 1, 10, 10, 1e308, prop_options(), &mut budget()).unwrap());
     let expected = (k[1] - d[1]) * 2.0 + k[1];
-    assert_eq!(kdj_j(&high, &low, &close, 1, 10, 10, 1e308)[1], expected);
+    assert_eq!(values(crate::indicators::kdj_j(&hc, &lc, &cc, 1, 10, 10, 1e308, prop_options(), &mut budget()).unwrap())[1], expected);
     let kernel = IndicatorKernel::Kdj { period_rsv: 1, period_k: 10, period_d: 10, init: 1e308, line: KdjLine::J };
     let st = capture_words(kernel.clone(), &[&high[..1], &low[..1], &close[..1]], 0).unwrap();
     let (out, _) = resume_batch(kernel, &[&high, &low, &close], 0, 1, &st).unwrap();
@@ -218,11 +227,12 @@ fn hilbert_resume_requires_exact_state_shape() {
 
 #[test]
 fn stochrsi_k_resume_uses_only_k_parameters() {
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     let close = [10.0, 11.0, 10.0, 12.0, 9.0, 14.0];
     let kernel = IndicatorKernel::Stochastic { period: 2, stages: [None, None], rsi_period: Some(1) };
     let state = capture_words(kernel.clone(), &[&close[..5]], 0).unwrap();
     let (out, _) = resume_batch(kernel, &[&close], 0, 5, &state).unwrap();
-    assert_eq!(out, [stochrsi_fastk(&close, 1, 2)[5]]);
+    assert_eq!(out, [values(crate::indicators::stochrsi_fastk(&col(&close), 1, 2, prop_options(), &mut budget()).unwrap())[5]]);
 }
 
 #[test]

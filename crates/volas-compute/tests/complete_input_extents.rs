@@ -17,9 +17,10 @@ fn obv_codec() -> (IndicatorCodec, AdmittedWorkspace) {
     let mut plan = MaterializationPlan::new("OBV extent test", REAL.len());
     let scratch = plan.push_workspace(0, codec.peak_state_bytes().unwrap());
     let mut budget = MemoryBudget::host_default();
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     (codec, workspace)
 }
 

@@ -4,7 +4,7 @@ use std::path::Path;
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source};
+use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
 use volas_compute::indicators::{self, IchimokuLine, MikeLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
@@ -207,12 +207,12 @@ fn check_pivot_doc_comment(source: &str) -> Vec<String> {
 
 #[test]
 fn pivot_doc_comment_describes_causal_confirmation() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/raw/indicators/oscillators.rs");
-    let content = fs::read_to_string(&path).expect("read oscillators.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/indicators/row_entries.rs");
+    let content = fs::read_to_string(&path).expect("read row_entries.rs");
     let violations = check_pivot_doc_comment(&content);
     assert!(violations.is_empty(), "pivot doc violations:\n{}", violations.join("\n"));
 
-    let bad = "/// non-causal pivot.\n#[cfg(test)]\npub fn pivot() {}";
+    let bad = "/// non-causal pivot.\npub fn pivot() {}";
     assert!(!check_pivot_doc_comment(bad).is_empty(), "expected gate to flag non-causal doc comment");
 }
 
@@ -380,4 +380,202 @@ fn sma_value_sink_has_a_production_assembly_gate() {
         fields.next() == Some("volas-compute") && fields.next() == Some("sma_value_kernel")
             && fields.next() == Some("max")
     }));
+}
+
+fn skip_balanced(tokens: &[(usize, Token<'_>)], start: usize, open: u8, close: u8) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < tokens.len() {
+        match tokens[i].1 {
+            Token::Punct(b) if b == open => depth += 1,
+            Token::Punct(b) if b == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn cfg_attr_mentions_positive_test(tokens: &[(usize, Token<'_>)], attr_start: usize, attr_end: usize) -> bool {
+    if tokens.get(attr_start + 2).map(|(_, t)| *t) != Some(Token::Ident("cfg")) {
+        return false;
+    }
+    let mut not_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut not_exit_depth = Vec::new();
+    let mut i = attr_start + 3;
+    while i < attr_end {
+        match tokens[i].1 {
+            Token::Ident("not") if tokens.get(i + 1).map(|(_, t)| *t) == Some(Token::Punct(b'(')) => {
+                not_exit_depth.push(paren_depth);
+                not_depth += 1;
+                paren_depth += 1;
+                i += 2;
+                continue;
+            }
+            Token::Punct(b'(') => paren_depth += 1,
+            Token::Punct(b')') => {
+                paren_depth = paren_depth.saturating_sub(1);
+                if not_exit_depth.last() == Some(&paren_depth) {
+                    not_exit_depth.pop();
+                    not_depth = not_depth.saturating_sub(1);
+                }
+            }
+            Token::Ident("test") if not_depth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn check_no_cfg_test_fn_outside_test_modules(rel: &str, source: &str) -> Vec<String> {
+    let tokens = tokenize_rust(source);
+    let mut violations = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].1 == Token::Punct(b'#')
+            && tokens.get(i + 1).map(|(_, t)| *t) == Some(Token::Punct(b'['))
+        {
+            let attr_line = tokens[i].0;
+            let attr_end = skip_balanced(&tokens, i + 1, b'[', b']');
+            if !cfg_attr_mentions_positive_test(&tokens, i, attr_end) {
+                i = attr_end;
+                continue;
+            }
+            // Advance past chained attributes on the same item.
+            let mut j = attr_end;
+            while j + 1 < tokens.len()
+                && tokens[j].1 == Token::Punct(b'#')
+                && tokens[j + 1].1 == Token::Punct(b'[')
+            {
+                j = skip_balanced(&tokens, j + 1, b'[', b']');
+            }
+            // Skip visibility (`pub`, `pub(...)`) and fn qualifiers.
+            while j < tokens.len() {
+                match tokens[j].1 {
+                    Token::Ident("pub") => {
+                        j += 1;
+                        if tokens.get(j).map(|(_, t)| *t) == Some(Token::Punct(b'(')) {
+                            j = skip_balanced(&tokens, j, b'(', b')');
+                        }
+                    }
+                    Token::Ident("const" | "unsafe" | "async" | "extern") => j += 1,
+                    _ => break,
+                }
+            }
+            match tokens.get(j).map(|(_, t)| *t) {
+                Some(Token::Ident("mod")) => {
+                    let mut k = j + 1;
+                    while k < tokens.len() {
+                        match tokens[k].1 {
+                            Token::Punct(b';') => {
+                                k += 1;
+                                break;
+                            }
+                            Token::Punct(b'{') => {
+                                k = skip_balanced(&tokens, k, b'{', b'}');
+                                break;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+                Some(Token::Ident("fn")) => {
+                    let name = match tokens.get(j + 1).map(|(_, t)| *t) {
+                        Some(Token::Ident(n)) => n,
+                        _ => "<anonymous>",
+                    };
+                    violations.push(format!(
+                        "{rel}:{attr_line}: #[cfg(test)] fn `{name}` declared outside a test module"
+                    ));
+                    i = j + 1;
+                    continue;
+                }
+                Some(Token::Ident("impl")) => {
+                    let mut k = j + 1;
+                    while k < tokens.len() && tokens[k].1 != Token::Punct(b'{') {
+                        k += 1;
+                    }
+                    let block_end = skip_balanced(&tokens, k, b'{', b'}');
+                    for idx in k..block_end {
+                        if tokens[idx].1 == Token::Ident("fn") {
+                            let name = match tokens.get(idx + 1).map(|(_, t)| *t) {
+                                Some(Token::Ident(n)) => n,
+                                _ => "<anonymous>",
+                            };
+                            violations.push(format!(
+                                "{rel}:{attr_line}: #[cfg(test)] impl declares fn `{name}` outside a test module"
+                            ));
+                        }
+                    }
+                    i = block_end;
+                    continue;
+                }
+                _ => {
+                    // Check macro blocks like `#[cfg(test)] fma_dispatch! { fn ... }`.
+                    let mut k = j;
+                    while k < tokens.len()
+                        && !matches!(tokens[k].1, Token::Punct(b'!' | b';' | b'{'))
+                    {
+                        k += 1;
+                    }
+                    if tokens.get(k).map(|(_, t)| *t) == Some(Token::Punct(b'!'))
+                        && tokens.get(k + 1).map(|(_, t)| *t) == Some(Token::Punct(b'{'))
+                    {
+                        let block_end = skip_balanced(&tokens, k + 1, b'{', b'}');
+                        for idx in (k + 1)..block_end {
+                            if tokens[idx].1 == Token::Ident("fn") {
+                                let name = match tokens.get(idx + 1).map(|(_, t)| *t) {
+                                    Some(Token::Ident(n)) => n,
+                                    _ => "<anonymous>",
+                                };
+                                violations.push(format!(
+                                    "{rel}:{attr_line}: #[cfg(test)] macro declares fn `{name}` outside a test module"
+                                ));
+                            }
+                        }
+                        i = block_end;
+                        continue;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    violations
+}
+
+#[test]
+fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_test_file(&path) || rel == "raw/read_work.rs" || rel.starts_with("window_work") || rel == "window_regressions.rs" {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read production source");
+        violations.extend(check_no_cfg_test_fn_outside_test_modules(&rel, &source));
+    }
+    assert!(
+        violations.is_empty(),
+        "production source files under volas-compute/src must not declare #[cfg(test)] functions outside test modules:\n{}",
+        violations.join("\n")
+    );
 }

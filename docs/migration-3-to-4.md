@@ -263,11 +263,11 @@ Import whole-sample statistics from `volas_numeric::moments`. Pass `ddof = 1`
 for sample variance and sample standard deviation.
 
 ```rust
-use volas_numeric::moments::{std_ddof, var_ddof};
+use volas_numeric::moments::{try_std_ddof, try_var_ddof};
 
 let values = &[1.0, 3.0, 5.0];
-assert_eq!(var_ddof(values, 1), 4.0);
-assert_eq!(std_ddof(values, 1), 2.0);
+assert_eq!(try_var_ddof(values, 1, None).unwrap(), 4.0);
+assert_eq!(try_std_ddof(values, 1, None).unwrap(), 2.0);
 ```
 
 ### Unused volas-numeric helpers are removed
@@ -289,10 +289,30 @@ assert_eq!(std_ddof(values, 1), 2.0);
   `SlidingWmaState::{try_advance, try_mean}`, `WideExpansion::try_mean_floor`,
   and `WideExpansion::try_mean_abs_deviation` (each returning
   `Result<_, SpillExhausted>`) for the fallible equivalents; use
-  `moments::std_ddof(v, 1) / (n as f64).sqrt()` for standard error of the mean,
+  `moments::try_std_ddof(v, 1, budget)? / (n as f64).sqrt()` for standard error of the mean,
   `moments::sample_scale` for binade scaling, `Center::of` for a single series,
   and `exact::{comoment, try_comoment}` for `Csum`-based comoments. The other
   removed helpers have no replacement.
+
+### Zero-copy fallible whole-sample moments in volas-numeric
+
+- Before: `volas_numeric::moments::{try_skew_present_with_scratch, try_recover_covariance_with_scratch, try_recover_correlation_with_scratch}`
+  required a caller-owned `normalized` scratch `Vec`, `Center::{third_powers, fourth_powers}`
+  took `&[f64]`, and whole-sample `var_ddof`/`std_ddof`/`skew`/`kurt`/`cov`/`corr`
+  were infallible and unbudgeted.
+- Now: `Center::{third_powers, fourth_powers}` take `impl Iterator<Item = f64>`,
+  `try_skew_present`, `try_recover_covariance`, and `try_recover_correlation`
+  replace the `*_with_scratch` variants without allocating `O(rows)` buffers;
+  the infallible `var_ddof`, `std_ddof`, `skew`, `kurt`, `cov`, and `corr`
+  functions are removed; and fallible `try_var_ddof`, `try_std_ddof`, `try_skew`,
+  `try_kurt`, `try_cov`, and `try_corr` accept `Option<&SpillBudget>` with zero
+  `O(rows)` heap copies.
+- To do: pass an iterator (e.g. `slice.iter().copied()`) to `third_powers` /
+  `fourth_powers`, drop the `normalized` buffer argument when calling
+  `try_skew_present` / `try_recover_covariance` / `try_recover_correlation`,
+  and migrate all callers of `moments::{var_ddof, std_ddof, skew, kurt, cov, corr}`
+  to `moments::{try_var_ddof, try_std_ddof, try_skew, try_kurt, try_cov, try_corr}`
+  passing `Some(&spill_budget)` on budgeted paths (or `None` when unbounded).
 
 ### Column storage is opaque and Series construction is checked
 
@@ -406,6 +426,37 @@ Commit `0226506` (`fix(core)!`).
 - Now: every public write goes through checked ownership, reusing the index
   admission plans and typed exports; a rejected write leaves the frame unchanged.
 - To do: write through the checked constructors and write methods.
+
+### Budget scopes govern plan admission, transient work, and rollback
+
+- Before: `MaterializationPlan::admit` and `ColumnOpPlan::admit` accepted
+  `&mut MemoryBudget` directly, `BudgetScope` only offered all-or-nothing
+  `commit()` / drop rollback, and callers with transient preparation phases had
+  to snapshot `committed()`, drop the scope, and re-charge manually.
+  `volas_io::frame_to_csv_string` checked transient headroom without committing
+  its returned `String` capacity to `budget`. `volas_compute::indicators::Style`
+  (re-exported as `volas::compute::indicators::Style`) had no remaining
+  production indicator entry.
+- Now: `MaterializationPlan::admit` and `ColumnOpPlan::admit` require
+  `&mut BudgetScope<'_>` so rollback lives solely in the enclosing `BudgetScope`
+  with zero heap allocation on admission; `BudgetScope` is `#[must_use]` and
+  provides `mark_transient()` and `commit_net(count, persistent, role)` (where
+  `persistent` is the retained object's measured byte size);
+  `MemoryBudget::transient(f)` runs transient-only work whose plan charges are
+  always released on return; `MemoryBudget::over_budget_message` formats
+  over-budget refusals inside the materialization owner;
+  `volas_core::NumericFold::finish_in_budget` / core moment reductions bound
+  exact-sum spill against the caller's `MemoryBudget`;
+  `volas_io::frame_to_csv_string` commits the returned `String` capacity to the
+  caller's `MemoryBudget`; and the unused `Style` enum is removed (use the
+  `style.bullish` / `style.bearish` directives).
+- To do: open `let mut scope = budget.scope();` around `plan.admit(&mut scope)?`
+  and call `scope.commit()` (or `scope.mark_transient()` / `scope.commit_net()`)
+  once outputs are ready; replace manual `committed()` subtraction and
+  drop-then-`charge_persistent` patterns with `BudgetScope::mark_transient()` +
+  `commit()`, `commit_net()`, or `MemoryBudget::transient()`; account for
+  `frame_to_csv_string`'s committed bytes when reusing a `MemoryBudget` across
+  calls.
 
 ## Pre-release fixes
 
@@ -752,7 +803,7 @@ and missing-input rules.
 | Invalid public Rust resume inputs | Missing rows and empty tails could bypass state validation, and several entries accepted zero periods or incorrectly sized states. | `volas_compute::IndicatorCodec` and `volas_directive::exec::execute_resume` reject zero periods and malformed states with `VolasError::Value`. A valid empty tail keeps its state, and failed resumptions leave caller state untouched. |
 | Indicator input extents and continuation outputs | Kernels could index past a shorter column. A failed continuation could have written part of its output. | Pass equal-length columns and valid row bounds to `volas_compute::indicators::*` and `volas_compute::IndicatorCodec`. Mismatched lengths or invalid states return `Err` without mutating caller buffers. |
 | Missing extrema in `stoch_momentum` resume | SMI resume could emit a finite result at a row where the same high/low window gave NaN in batch. | Resume propagates the window's missing extrema as batch does. Rebuild affected SMI outputs from the source inputs. |
-| Numeric helper APIs | Price functions exposed variants for complete inputs, and the new dispersion helpers were unavailable. | Call `volas_compute::indicators::{avgprice, medprice, typprice, wclprice, pivot_points, cdp}` directly over `Column` with `IndicatorOptions` and `MemoryBudget` (internal raw `_with` / `_complete` / `*_pass_with` helpers are no longer public). Public dispersion helpers include `volas_compute::window::ewm_std` and `volas_numeric::moments::{std_ddof, var_ddof}`. For sample standard deviation, call `volas_numeric::moments::std_ddof(values, 1)`. |
+| Numeric helper APIs | Price functions exposed variants for complete inputs, and the new dispersion helpers were unavailable. | Call `volas_compute::indicators::{avgprice, medprice, typprice, wclprice, pivot_points, cdp}` directly over `Column` with `IndicatorOptions` and `MemoryBudget` (internal raw `_with` / `_complete` / `*_pass_with` helpers are no longer public). Public dispersion helpers include `volas_compute::window::ewm_std` and `volas_numeric::moments::{try_std_ddof, try_var_ddof}`. For sample standard deviation, call `volas_numeric::moments::try_std_ddof(values, 1, budget)`. |
 | Candlestick pattern lookup | `candle_pattern_complete(name)` resolved patterns for already finite OHLC data. | Use `volas_compute::indicators::candle_column_pattern(name)` (returns `Option<(CandleColumnPattern, usize)>`). |
 | Command and subcommand spelling | Command names folded case but uppercase subcommands could fail to bind. | Commands and subcommands use the same ASCII case folding. For example, `MACD.SIGNAL` and `macd.signal` share a cached identity. Column names remain case-sensitive. |
 | `volas_directive` lookbacks | `spec::Lookback` returned `usize` and oversized arithmetic could wrap. | Return `spec::Rows` from lookback functions. Use `spec::MAX_LOOKBACK` and `lookback::warm_span` for bounds and warm-up calculations. Use `Ast::resume_rows()` or the cached `Reach.resume` for the raw rows a continuation needs. `volas_directive::live::History::Carried` is a unit variant. `volas_directive::LiveFrame::carried_histories` reports the resume reach and history start of each carried column. |

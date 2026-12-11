@@ -252,6 +252,10 @@ impl<const N: usize> SmallSlots<N> {
 /// Every allocation redeemed through it is fallible; debug builds additionally
 /// assert that each slot's cumulative allocated bytes never exceed its admitted
 /// bytes and that every non-zero-cost slot is consumed before [`Self::finish`].
+///
+/// **Rollback invariant:** rollback lives in the admitting [`super::BudgetScope`];
+/// dropping the scope without committing refunds all plan charges with zero
+/// heap allocation.
 pub struct AdmittedPlan {
     role: &'static str,
     #[cfg(debug_assertions)]
@@ -307,7 +311,10 @@ impl AdmittedPlan {
     }
 
     #[inline]
-    pub(super) fn new(role: &'static str, #[cfg(debug_assertions)] slots: SmallSlots<8>) -> Self {
+    pub(super) fn new(
+        role: &'static str,
+        #[cfg(debug_assertions)] slots: SmallSlots<8>,
+    ) -> Self {
         Self {
             role,
             #[cfg(debug_assertions)]
@@ -475,8 +482,8 @@ impl AdmittedPlan {
         self.charge_slot(slot, actual_bytes);
     }
 
-    /// Complete execution of the plan. Debug builds assert that every non-zero-cost
-    /// planned slot was consumed.
+    /// Complete execution of the plan. Debug builds assert that every
+    /// non-zero-cost planned slot was consumed.
     #[inline]
     pub fn finish(self) {
         #[cfg(debug_assertions)]

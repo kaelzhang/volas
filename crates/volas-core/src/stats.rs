@@ -256,15 +256,20 @@ mod tests {
 
             assert_eq!(plan().peak_bytes(), u128::from(scratch + output));
             let mut too_small = cap(scratch + output - 1);
-            assert!(matches!(plan().admit(&mut too_small), Err(VolasError::Memory(_))));
+            {
+                let mut scope = too_small.scope();
+                assert!(matches!(plan().admit(&mut scope), Err(VolasError::Memory(_))));
+            }
             assert!(matches!(float_cumsum(&values, &too_small), Err(VolasError::Memory(_))));
             assert_eq!(too_small.committed(), 0);
 
             let mut exact = cap(scratch + output);
-            let mut admitted = plan().admit(&mut exact).unwrap();
+            let mut scope = exact.scope();
+            let mut admitted = plan().admit(&mut scope).unwrap();
             let result = Column::f64(float_cumsum(&values, &cap(scratch + output)).unwrap());
             admitted.record_output(0, &input, &result);
             admitted.finish();
+            scope.commit();
             assert_eq!(exact.committed(), u128::from(output));
             assert_eq!(result.get_f64(values.len() - 1), expected);
             assert_eq!(before.to_f64_vec(), input.to_f64_vec());

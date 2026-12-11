@@ -669,9 +669,11 @@ impl Index {
             self.growth_count(plan),
             crate::BufferKind::Overhead { bytes },
         );
-        let mut admitted = mat.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         let out = self.prepare_append_admitted(plan, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 
@@ -910,9 +912,11 @@ impl Index {
         budget.check_transient(idx.len(), self.take_layout_for_count(idx.len()).buffer_kind().bytes(), role)?;
         let layout = self.take_layout(idx.iter().copied());
         let (plan, slot) = crate::MaterializationPlan::single(role, idx.len(), layout.buffer_kind());
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let out = Self::take_prepriced_admitted(idx, layout, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 }

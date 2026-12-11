@@ -325,16 +325,18 @@ impl DataFrame {
             1,
             crate::BufferKind::Overhead { bytes },
         );
+        let mut host_budget = MemoryBudget::host_default();
+        let mut host_scope = host_budget.scope();
         let mut admitted = match workspace {
             Some(workspace) => plan.admit_in_workspace(workspace.clone(), resident)?,
             None => {
-                let mut budget = MemoryBudget::host_default();
-                budget.charge_persistent(1, resident, role)?;
-                plan.admit(&mut budget)?
+                host_scope.charge_persistent(1, resident, role)?;
+                plan.admit(&mut host_scope)?
             }
         };
         let validity = column.stage_scatter_admitted(row, has_missing, &mut admitted, slot)?;
         admitted.finish();
+        host_scope.commit();
         column.install_staged_validity(validity);
         Ok(())
     }
@@ -916,11 +918,13 @@ mod tests_budget_regressions {
             crate::BufferKind::f64_with_missing_prefix(3),
         );
         let mut budget = MemoryBudget::host_default();
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let vals = admitted.alloc_repeat(slot, 4.5f64, 3).unwrap();
         let col =
             Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, vals, 1).unwrap();
         admitted.finish();
+        scope.commit();
         assert!(!col.is_valid(0));
         assert!(col.is_valid(1) && col.is_valid(2));
         assert_eq!(col.as_f64().unwrap()[1..], [4.5, 4.5]);

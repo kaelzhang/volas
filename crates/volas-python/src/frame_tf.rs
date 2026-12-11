@@ -59,21 +59,25 @@ impl PyDataFrame {
             .as_deref()
             .expect("fold_append on a plain frame")
             .clone();
+        let mut scope = budget.scope();
         let (rows, replaces_forming) = staged_tf
             .fold_batch_checked(
                 fine,
                 &target_tz,
                 target_index_name.as_deref(),
-                budget,
+                &mut scope,
                 |name, value| self.inner.check_history_integer(name, value),
             )
             .map_err(pyerr)?;
+        scope.mark_transient();
         if rows.height() > 0 {
             self.inner
-                .append_folded_in(&rows, replaces_forming, budget)
+                .append_folded_in(&rows, replaces_forming, &mut scope)
                 .map_err(pyerr)?;
         }
+        drop(rows);
         *self.tf.as_deref_mut().expect("checked above") = staged_tf;
+        scope.commit();
         Ok(())
     }
 }

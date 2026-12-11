@@ -734,30 +734,30 @@ impl CacheRefresh<'_> {
         options: IndicatorOptions,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let mut budget = budget.scope();
-        let lost = || {
-            VolasError::Shape(format!(
-                "cannot recompute '{name}' exactly: each of its values depends on every row \
-                 before it, and this frame no longer holds the rows its history started on (a \
-                 slice continues a recursive column only from its carried state, which a write \
-                 discards; a windowed frame keeps the history of the directives declared in \
-                 max_lookback). Recompute it on the frame that holds its whole history."
-            ))
-        };
-        // over the frame's lead too, when it keeps one: an operand of the recursion reads
-        // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
-        let base = &*self.inner;
-        let origin = base.origin();
-        let absolute_end = origin.checked_add(height).ok_or_else(position_error)?;
-        let lead = base.lead_rows();
-        let mut plan = MaterializationPlan::new("checkpoint replay publication", height.saturating_add(lead));
-        let owner = AdmittedWorkspace::owner_bytes();
-        let slot = plan.push_workspace(0, owner);
-        let (plan, workspace) = plan.admit_with_conditional_workspace(&mut budget, slot)?;
-        plan.finish();
-        let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
-        let led_bytes = led.as_ref().map_or(0, lead_bytes);
-        let df = led.as_ref().unwrap_or(base);
+        budget.transient(|budget| {
+            let lost = || {
+                VolasError::Shape(format!(
+                    "cannot recompute '{name}' exactly: each of its values depends on every row \
+                     before it, and this frame no longer holds the rows its history started on (a \
+                     slice continues a recursive column only from its carried state, which a write \
+                     discards; a windowed frame keeps the history of the directives declared in \
+                     max_lookback). Recompute it on the frame that holds its whole history."
+                ))
+            };
+            // over the frame's lead too, when it keeps one: an operand of the recursion reads
+            // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
+            let base = &*self.inner;
+            let origin = base.origin();
+            let absolute_end = origin.checked_add(height).ok_or_else(position_error)?;
+            let lead = base.lead_rows();
+            let mut plan = MaterializationPlan::new("checkpoint replay publication", height.saturating_add(lead));
+            let owner = AdmittedWorkspace::owner_bytes();
+            let slot = plan.push_workspace(0, owner);
+            let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
+            plan.finish();
+            let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
+            let led_bytes = led.as_ref().map_or(0, lead_bytes);
+            let df = led.as_ref().unwrap_or(base);
         let off = origin.checked_sub(df.origin()).ok_or_else(position_error)?;
         let end = absolute_end.checked_sub(df.origin()).ok_or_else(position_error)?;
         work(end);
@@ -791,7 +791,7 @@ impl CacheRefresh<'_> {
                     &fail,
                 )?;
                 drop((led, workspace));
-                return self.publish_raw_rebind(name, prepared, &mut budget);
+                return self.publish_raw_rebind(name, prepared, budget);
             }
         }
         let (checkpoint, anchors) = match self
@@ -805,7 +805,7 @@ impl CacheRefresh<'_> {
             // row before row 0
             _ => {
                 let at = origin.checked_sub(1).ok_or_else(fail)?;
-                let (point, anchors) = crate::replay::stage_checkpoint_at_in(base, name, frame, at, &mut budget)?.ok_or_else(fail)?;
+                let (point, anchors) = crate::replay::stage_checkpoint_at_in(base, name, frame, at, budget)?.ok_or_else(fail)?;
                 (Cow::Owned(point), anchors)
             }
         };
@@ -819,7 +819,7 @@ impl CacheRefresh<'_> {
             let (tail, after, before, kept) =
                 prepare_raw_replay(frame, node, &checkpoint, (height, end), pending, &fail)?;
             drop((led, checkpoint, workspace));
-            return self.publish_raw_replay(name, from, tail, [after, before], kept, anchors, source_binding, &mut budget);
+            return self.publish_raw_replay(name, from, tail, [after, before], kept, anchors, source_binding, budget);
         }
         let (tail, points, sealed) = prepare_stateful_replay(
             frame,
@@ -830,7 +830,8 @@ impl CacheRefresh<'_> {
             &fail,
         )?;
         drop((led, checkpoint, workspace));
-        self.publish_stateful_replay(name, from, height, tail, points, sealed, pending, anchors, source_binding, &mut budget)
+        self.publish_stateful_replay(name, from, height, tail, points, sealed, pending, anchors, source_binding, budget)
+        })
     }
 
     #[expect(clippy::too_many_arguments, reason = "staged raw replay publication")]
@@ -845,15 +846,16 @@ impl CacheRefresh<'_> {
         source_binding: Option<CheckpointBinding>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let mut publication = budget.scope();
-        let raw_resident = kept.as_ref().map_or(0, |point| {
-            point.raw.iter().map(|(_, col)| col.storage_bytes()).sum()
-        });
-        publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
-        self.inner.publish_computed(name, CachePublication::Rows {
-            from, tail: &tail, continues: true,
-            states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref(), budget: &mut publication },
-            anchors, pending: None, source_binding,
+        budget.transient(|publication| {
+            let raw_resident = kept.as_ref().map_or(0, |point| {
+                point.raw.iter().map(|(_, col)| col.storage_bytes()).sum()
+            });
+            publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
+            self.inner.publish_computed(name, CachePublication::Rows {
+                from, tail: &tail, continues: true,
+                states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref(), budget: publication },
+                anchors, pending: None, source_binding,
+            })
         })
     }
 
@@ -875,11 +877,12 @@ impl CacheRefresh<'_> {
         let [_, before, last] = &points;
         let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
         let states = publication_endpoints(states, height);
-        let mut publication = budget.scope();
-        self.inner.publish_computed(name, CachePublication::Rows {
-            from, tail: &tail, continues: true,
-            states: CacheStates::Replay { states, pending: sealed.as_ref().or(kept), budget: &mut publication },
-            anchors, pending: None, source_binding,
+        budget.transient(|publication| {
+            self.inner.publish_computed(name, CachePublication::Rows {
+                from, tail: &tail, continues: true,
+                states: CacheStates::Replay { states, pending: sealed.as_ref().or(kept), budget: publication },
+                anchors, pending: None, source_binding,
+            })
         })
     }
 

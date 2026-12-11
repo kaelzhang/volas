@@ -97,8 +97,9 @@ impl IndicatorCodec {
         let resident = points_bytes + terminals;
         workspace.check(rows.len(), resident + publish + state_bytes)?;
         let mut output_budget = MemoryBudget::with_cap(Some(publish as u64));
+        let mut output_scope = output_budget.scope();
         let (plan, slot) = MaterializationPlan::single("indicator capture output", rows.len(), column);
-        let mut output = plan.admit(&mut output_budget)?;
+        let mut output = plan.admit(&mut output_scope)?;
         let mut values = output.alloc_vec(slot, rows.len())?;
         let mut validity = output.alloc_validity_builder(slot, rows.len())?;
         let scalar_tail = PipelineSpec::of(&self.kernel).filter(|spec| spec.can_finish_from_scalar_tail());
@@ -186,6 +187,7 @@ impl IndicatorCodec {
         }
         let values = Column::f64_with(values, validity.finish())?;
         output.finish();
+        output_scope.commit();
         Ok(KernelPass { values, after, before, points })
     }
 
@@ -347,12 +349,34 @@ impl IndicatorCodec {
                     })
                 }).map(Some)
             }
-            IndicatorKernel::Bollinger { period, times, line } if source.input_fact().is_bounded() => dense_output(len, period - 1, source_bytes + line_bytes, budget, |workspace| {
+            IndicatorKernel::Bollinger { period, times, line } if is_dense_float(source) => dense_output(len, period - 1, source_bytes + line_bytes, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
                     crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
                         Ok(raw::boll_band_pass(&data, *period, *times, *line, origin, sink))
                     })
                 }).map(Some),
+            IndicatorKernel::CommodityChannel { period } if inputs.iter().all(|input| is_dense_float(input)) => {
+                let [high, low, close] = <[&Column; 3]>::try_from(inputs).expect("admitted HLC operands");
+                let [hb, lb, cb] = [high, low, close].map(contiguous_input_bytes);
+                let staged = hb + lb + cb;
+                dense_output(len, period - 1, staged + line_bytes, budget, |workspace| {
+                    let high = contiguous_input(high, workspace, 0)?;
+                    let low = contiguous_input(low, workspace, hb)?;
+                    let close = contiguous_input(close, workspace, hb + lb)?;
+                    crate::pass::ValueSink::run(Some(workspace.with_resident(staged)), |sink| {
+                        Ok(raw::cci_pass(&high, &low, &close, *period, origin, sink))
+                    })
+                }).map(Some)
+            }
+            IndicatorKernel::LinearRegression { period, line } if is_dense_float(source) => {
+                let bounded = source.input_fact().is_bounded();
+                dense_output(len, period - 1, source_bytes + line_bytes, budget, |workspace| {
+                    let data = contiguous_input(source, workspace, 0)?;
+                    crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
+                        Ok(raw::linreg_pass_with(&data, *period, *line, origin, bounded, sink))
+                    })
+                }).map(Some)
+            }
             IndicatorKernel::UltimateOscillator { periods } if inputs.iter().all(|input| is_dense_float(input)) => {
                 let [high, low, close] = <[&Column; 3]>::try_from(inputs).expect("admitted HLC operands");
                 let [high_bytes, low_bytes, close_bytes] = [high, low, close].map(contiguous_input_bytes);

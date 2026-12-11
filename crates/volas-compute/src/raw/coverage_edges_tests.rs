@@ -1,3 +1,6 @@
+use crate::indicators as prod;
+use crate::kernels as prod_kern;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::raw::{indicators as ind, kernels};
 
 fn assert_nan_prefix(values: &[f64], len: usize) {
@@ -39,64 +42,78 @@ fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 #[test]
 fn rolling_max_min_van_herk_fast_path_matches_separate_kernels() {
     let (_, high, low, _) = ohlc(64);
+    let opt = prop_options();
     let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, None, 0).unwrap();
-    let want_h = kernels::rolling_max(&high, 17);
-    let want_l = kernels::rolling_min(&low, 17);
+    let want_h = values(prod_kern::rolling_max(&col(&high), 17, opt, &mut budget()).unwrap());
+    let want_l = values(prod_kern::rolling_min(&col(&low), 17, opt, &mut budget()).unwrap());
     assert_f64_same(&hh, &want_h);
     assert_f64_same(&ll, &want_l);
 }
 
 #[test]
 fn momentum_and_aroon_degenerate_guards_are_publicly_covered() {
-    assert_nan_prefix(&ind::mom(&[1.0, 2.0], 2), 2);
-    assert_nan_prefix(&ind::roc(&[1.0, 2.0], 2), 2);
-    assert_eq!(ind::roc(&[0.0, 3.0], 1)[1], 0.0);
-    assert_nan_prefix(&ind::aroon_down(&[1.0, 2.0], &[1.0, 0.5], 2), 2);
+    let opt = prop_options();
+    assert_nan_prefix(&values(prod::mom(&col(&[1.0, 2.0]), 2, opt, &mut budget()).unwrap()), 2);
+    assert_nan_prefix(&values(prod::roc(&col(&[1.0, 2.0]), 2, opt, &mut budget()).unwrap()), 2);
+    assert_eq!(values(prod::roc(&col(&[0.0, 3.0]), 1, opt, &mut budget()).unwrap())[1], 0.0);
+    assert_nan_prefix(&values(prod::aroon_down(&col(&[1.0, 2.0]), &col(&[1.0, 0.5]), 2, 0, opt, &mut budget()).unwrap()), 2);
 }
 
 #[test]
 fn stochastic_public_fast_paths_match_generic_components() {
+    use crate::raw::codec_test_support::column_values_with;
     let (_, high, low, close) = ohlc(80);
-    let fk = ind::stoch_fastk(&high, &low, &close, 5);
+    let opt = prop_options();
+    let (hc, lc, cc) = (col(&high), col(&low), col(&close));
+    let fk = values(prod::stoch_fastk(&hc, &lc, &cc, 5, opt, &mut budget()).unwrap());
     assert_nan_prefix(&fk, 4);
     assert!(fk[4].is_finite());
 
-    let generic = ind::stoch_fastk(&high, &low, &close, 20);
+    let generic = values(prod::stoch_fastk(&hc, &lc, &cc, 20, opt, &mut budget()).unwrap());
     assert_nan_prefix(&generic, 19);
     assert!(generic[20].is_finite());
 
-    let slow_d = ind::stoch_d_default_sma(&high, &low, &close, false).unwrap();
+    let slow_d = column_values_with(
+        crate::IndicatorKernel::Stochastic { period: 5, stages: [ind::MaStage::new(3, 0), ind::MaStage::new(3, 0)], rsi_period: None },
+        opt, &[&high, &low, &close], 0,
+    ).unwrap();
     assert_nan_prefix(&slow_d, 8);
     assert!(slow_d[8].is_finite());
 
-    let fast_d = ind::stochf_d_default_sma(&high, &low, &close, false).unwrap();
+    let fast_d = column_values_with(
+        crate::IndicatorKernel::Stochastic { period: 5, stages: [ind::MaStage::new(3, 0), None], rsi_period: None },
+        opt, &[&high, &low, &close], 0,
+    ).unwrap();
     assert_nan_prefix(&fast_d, 6);
     assert!(fast_d[6].is_finite());
 }
 
 #[test]
 fn short_hilbert_and_sar_bootstrap_edges_are_covered() {
+    let opt = prop_options();
     let short = vec![1.0; 12];
-    let (inphase, quad) = ind::ht_phasor(&short);
-    assert!(inphase.iter().all(|v| v.is_nan()));
-    assert!(quad.iter().all(|v| v.is_nan()));
-    assert!(ind::ht_phasor_line(&short, false)
+    let sc = col(&short);
+    let (inphase, quad) = prod::ht_phasor(&sc, opt, &mut budget()).unwrap();
+    assert!(values(inphase).iter().all(|v| v.is_nan()));
+    assert!(values(quad).iter().all(|v| v.is_nan()));
+    assert!(values(prod::ht_phasor_line(&sc, false, opt, &mut budget()).unwrap())
         .iter()
         .all(|v| v.is_nan()));
-    assert!(ind::ht_trendline(&short).iter().all(|v| v.is_nan()));
-    let (mama, fama) = ind::mama(&short, 0.5, 0.05);
-    assert!(mama.iter().all(|v| v.is_nan()));
-    assert!(fama.iter().all(|v| v.is_nan()));
+    assert!(values(prod::ht_trendline(&sc, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
+    let (mama, fama) = prod::mama(&sc, 0.5, 0.05, opt, &mut budget()).unwrap();
+    assert!(values(mama).iter().all(|v| v.is_nan()));
+    assert!(values(fama).iter().all(|v| v.is_nan()));
 
     let high = vec![10.0, 9.0, 8.0, 8.5, 7.5];
     let low = vec![9.0, 7.0, 6.0, 7.0, 5.0];
-    let sar = ind::sar(&high, &low, 0.02, 0.2);
+    let (hc, lc) = (col(&high), col(&low));
+    let sar = values(prod::sar(&hc, &lc, 0.02, 0.2, opt, &mut budget()).unwrap());
     assert_eq!(sar[1], high[0]);
     let sar_k = crate::IndicatorKernel::Sar { acceleration: 0.02, maximum: 0.2 };
     let state = crate::raw::codec_test_support::capture_words(sar_k.clone(), &[&high, &low], 0).unwrap();
     assert!(!state.is_empty());
 
-    let sx = ind::sarext(&high, &low, 0.0, 0.1, 0.5, 0.5, 0.1, 0.5, 0.5, 0.1);
+    let sx = values(prod::sarext(&hc, &lc, 0.0, 0.1, 0.5, 0.5, 0.1, 0.5, 0.5, 0.1, opt, &mut budget()).unwrap());
     assert!(sx[1].is_sign_negative());
     let sx_k = crate::IndicatorKernel::SarExt {
         start_value: 0.0, offset_on_reverse: 0.0, long: [0.5, 0.5, 0.1], short: [0.5, 0.5, 0.1],
@@ -107,15 +124,17 @@ fn short_hilbert_and_sar_bootstrap_edges_are_covered() {
 
 #[test]
 fn short_candlestick_patterns_cover_output_guards() {
+    let opt = prop_options();
     let (open, high, low, close) = ohlc(1);
+    let (oc, hc, lc, cc) = (col(&open), col(&high), col(&low), col(&close));
     for name in [
         "engulfing", "piercing", "darkcloudcover", "inneck", "hangingman",
         "2crows", "stalledpattern", "tristar", "tasukigap", "3linestrike",
     ] {
-        let out = match ind::candle_pattern(name).unwrap().0 {
-            ind::CandlePattern::Plain(f) => f(&open, &high, &low, &close, 0),
-            ind::CandlePattern::Penetration { f, default } => f(&open, &high, &low, &close, default, 0),
-        };
+        let out = values(match prod::candle_column_pattern(name).unwrap().0 {
+            prod::CandleColumnPattern::Plain(f) => f(&oc, &hc, &lc, &cc, 0, opt, &mut budget()).unwrap(),
+            prod::CandleColumnPattern::Penetration { f, default } => f(&oc, &hc, &lc, &cc, default, 0, opt, &mut budget()).unwrap(),
+        });
         assert_eq!(out.len(), 1);
         assert!(out[0].is_nan());
     }
@@ -123,35 +142,39 @@ fn short_candlestick_patterns_cover_output_guards() {
 
 #[test]
 fn hikkake_warmup_confirmation_resets_pending_setup() {
-    let open = vec![5.0; 6];
-    let high = vec![10.0, 8.0, 7.0, 9.0, 9.0, 9.0];
-    let low = vec![0.0, 2.0, 1.0, 1.0, 1.0, 1.0];
-    let close = vec![5.0, 5.0, 5.0, 9.0, 5.0, 5.0];
-    let (ind::CandlePattern::Plain(hikkake), _) = ind::candle_pattern("hikkake").unwrap() else { unreachable!() };
-    let out = hikkake(&open, &high, &low, &close, 0);
+    let opt = prop_options();
+    let open = col(&[5.0; 6]);
+    let high = col(&[10.0, 8.0, 7.0, 9.0, 9.0, 9.0]);
+    let low = col(&[0.0, 2.0, 1.0, 1.0, 1.0, 1.0]);
+    let close = col(&[5.0, 5.0, 5.0, 9.0, 5.0, 5.0]);
+    let (prod::CandleColumnPattern::Plain(hikkake), _) = prod::candle_column_pattern("hikkake").unwrap() else { unreachable!() };
+    let out = values(hikkake(&open, &high, &low, &close, 0, opt, &mut budget()).unwrap());
     assert!(out[..5].iter().all(|v| v.is_nan()));
     assert_eq!(out[5], 0.0);
 }
 
 #[test]
 fn stochastic_public_fallbacks_cover_none_and_flat_generic_paths() {
+    let opt = prop_options();
     let (mut open, mut high, low, close) = ohlc(32);
     high[4] = f64::NAN;
-    let out = ind::stoch_fastk(&high, &low, &close, 5);
+    let out = values(prod::stoch_fastk(&col(&high), &col(&low), &col(&close), 5, opt, &mut budget()).unwrap());
     assert_eq!(out.len(), 32);
 
     open.fill(4.0);
-    let out = ind::stoch_fastk(&open, &open, &open, 20);
+    let oc = col(&open);
+    let out = values(prod::stoch_fastk(&oc, &oc, &oc, 20, opt, &mut budget()).unwrap());
     assert_eq!(out[19], 0.0);
 
-    let fk = ind::stochrsi_fastk(&close, 14, 5);
+    let cc = col(&close);
+    let fk = values(prod::stochrsi_fastk(&cc, 14, 5, opt, &mut budget()).unwrap());
     assert_eq!(fk.len(), close.len());
     assert!(fk.iter().any(|v| v.is_finite()));
-    let short_fk = ind::stochrsi_fastk(&close[..20], 14, 20);
+    let short_fk = values(prod::stochrsi_fastk(&col(&close[..20]), 14, 20, opt, &mut budget()).unwrap());
     assert!(short_fk.iter().all(|v| v.is_nan()));
 
     let increasing = (0..80).map(|i| 100.0 + i as f64).collect::<Vec<_>>();
-    let out = ind::stochrsi_d_default_sma(&increasing, 0).unwrap();
+    let out = values(prod::stochrsi_d_default_sma(&col(&increasing), 0, opt, &mut budget()).unwrap().unwrap());
     assert!(out.contains(&0.0));
 }
 

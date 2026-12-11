@@ -1,5 +1,3 @@
-#[cfg(test)]
-use volas_numeric::scale::Total;
 // ---------------------------------------------------------------------------
 // Volume
 // ---------------------------------------------------------------------------
@@ -47,42 +45,6 @@ impl CumulativeVolume {
             _ => 2,
         }
     }
-}
-
-/// On Balance Volume (TA-Lib OBV): a running total that adds the bar's volume when
-/// `real` rises vs the prior bar, subtracts it when `real` falls, and is unchanged
-/// when flat. Seeded with `volume[0]`; lookback 0 (no warm-up).
-#[cfg(test)]
-pub fn obv(real: &[f64], volume: &[f64]) -> Vec<f64> {
-    if real.len() != volume.len() {
-        return Vec::new();
-    }
-    let n = real.len();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return out;
-    }
-    let mut obv = Total::of(volume[0]);
-    out.push(volume[0]);
-    for i in 1..n {
-        obv = obv_step(obv, real[i - 1], real[i], volume[i]);
-        out.push(obv.value());
-    }
-    out
-}
-
-/// One OBV step (TA-Lib `ta_OBV.c`) of the running [`Total`]: add the bar's volume when `real` rose vs `prev`,
-/// subtract it when it fell, and leave the total unchanged when flat. The comparison
-/// selects the addend — `+volume`, `−volume`, or `−0.0` (`x + −0.0 == x` for every `x`,
-/// signed zeros included) — so a flat bar never multiplies its volume (`0·inf` would turn
-/// the line NaN for good), the selection compiles branch-free (the up / down outcome is
-/// unpredictable on real prices) and stays off the running total's dependency chain,
-/// which is one add per bar. The one owner of the step, shared by the full compute and
-/// every resume.
-#[inline(always)]
-#[cfg(test)]
-fn obv_step(obv: Total, prev: f64, real: f64, volume: f64) -> Total {
-    obv.plus(obv_move(prev, real, volume))
 }
 
 /// The addend of one [`obv_step`].
@@ -214,111 +176,6 @@ pub(super) fn add_money_flow_quotient_in(
     sum.try_add_weighted_sum_ratio_in(location, range, Wide::of(volume), budget)
 }
 
-/// Chaikin Accumulation/Distribution line (TA-Lib AD): the running total of each
-/// bar's money flow volume. Lookback 0 (no warm-up).
-#[cfg(test)]
-pub fn ad(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close, volume]) {
-        return Vec::new();
-    }
-    let n = close.len();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return out;
-    }
-    let flow = |i: usize| money_flow_volume(high[i], low[i], close[i], volume[i]);
-    let first = 0.0 + flow(0);
-    let mut ad = Total::of(first);
-    out.push(first);
-    for i in 1..n {
-        ad.add(flow(i));
-        out.push(ad.value());
-    }
-    out
-}
-
-/// Chaikin A/D Oscillator (TA-Lib ADOSC): `fastEMA - slowEMA` of the A/D line.
-/// Unlike a standalone EMA, both EMAs are seeded with the first A/D value and run
-/// from index 0 (TA-Lib's exact scheme); the output is masked until index
-/// `max(fast, slow) - 1`.
-#[cfg(test)]
-pub fn adosc(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    fast: usize,
-    slow: usize,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close, volume]) {
-        return Vec::new();
-    }
-    let n = close.len();
-    let lookback = fast.max(slow).saturating_sub(1);
-    if fast == 0 || slow == 0 || lookback >= n {
-        return vec![f64::NAN; n];
-    }
-    let (high, low, volume) = (&high[..n], &low[..n], &volume[..n]);
-    // Fuse the Chaikin A/D line into the oscillator's single pass: accumulate the A/D
-    // value on the fly and feed both EMAs, so the intermediate A/D array is never
-    // materialised (TA-Lib computes ADOSC in one pass).
-    // The plain line and averages; an overflow on the way stays in them for good, so
-    // only where the last ones are not numbers does the pass run on the lowered line.
-    let weights = adosc_weights(fast, slow);
-    let [fastk, slowk] = weights;
-    let mut line = money_flow_volume(high[0], low[0], close[0], volume[0]);
-    let (mut f, mut s) = (line, line);
-    let mut out = Vec::with_capacity(n);
-    out.resize(lookback, f64::NAN);
-    if lookback == 0 {
-        out.push(f - s);
-    }
-    let mut step = |[h, l, c, v]: [f64; 4]| {
-        line += money_flow_volume(h, l, c, v);
-        f = fastk.underflow_checked(f, line);
-        s = slowk.underflow_checked(s, line);
-        f - s
-    };
-    for i in 1..lookback {
-        step([high[i], low[i], close[i], volume[i]]);
-    }
-    let start = lookback.max(1);
-    let bars = high[start..]
-        .iter()
-        .zip(&low[start..])
-        .zip(&close[start..])
-        .zip(&volume[start..]);
-    out.extend(bars.map(|(((&h, &l), &c), &v)| step([h, l, c, v])));
-    if line.is_finite() && f.is_finite() && s.is_finite() {
-        return out;
-    }
-    adosc_scaled(high, low, close, volume, fast, slow, out)
-}
-
-/// [`adosc`] on its line and averages carried at their scale ([`ScaledState`]) — where the
-/// plain line or its averages left the range.
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-fn adosc_scaled(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    fast: usize,
-    slow: usize,
-    mut out: Vec<f64>,
-) -> Vec<f64> {
-    let mut a = Adosc::seed(high, low, close, volume);
-    let weights = adosc_weights(fast, slow);
-    out[0] = a.value(0, fast, slow);
-    for (i, o) in out.iter_mut().enumerate().skip(1) {
-        a.step(high, low, close, volume, i, weights);
-        *o = a.value(i, fast, slow);
-    }
-    out
-}
-
 /// ADOSC's running state — the A/D line and its fast / slow EMAs — and the one owner of
 /// its seed, step and warm-up mask, shared by [`adosc`], [`adosc_final_state`] and
 /// [`adosc_resume`].
@@ -331,31 +188,6 @@ pub(crate) fn adosc_weights(fast: usize, slow: usize) -> [smoothing::Weighted; 2
 }
 
 impl Adosc {
-    /// The state at bar 0: both EMAs seeded with the first A/D value.
-    #[cfg(test)]
-    fn seed(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Self {
-        let line = money_flow_volume(high[0], low[0], close[0], volume[0]);
-        Adosc(ScaledState::plain([line, line, line]))
-    }
-
-    /// Advance over bar `i`. The EMAs use `ta_ADOSC.c`'s weighted form
-    /// `(k·ad) + ((1 − k)·ema)` ([`smoothing::Weighted`]); the two independent chains
-    /// interleave (ILP).
-    #[inline(always)]
-    #[cfg(test)]
-    fn step(
-        &mut self,
-        high: &[f64],
-        low: &[f64],
-        close: &[f64],
-        volume: &[f64],
-        i: usize,
-        weights: [smoothing::Weighted; 2],
-    ) {
-        let flow = money_flow_volume(high[i], low[i], close[i], volume[i]);
-        self.step_flow(flow, weights);
-    }
-
     pub(crate) fn step_flow(&mut self, flow: f64, [fastk, slowk]: [smoothing::Weighted; 2]) {
         // the EMAs follow the line at its scale (an exact scaling they commute with)
         self.0.advance(|[line, fast, slow], scale| {
@@ -377,15 +209,6 @@ impl Adosc {
             f64::NAN
         }
     }
-}
-
-/// Intraday Intensity Index (TradingView `ta.iii`, David Bostian): per-bar
-/// `((2·close - high - low) / (high - low)) · volume` — the close-location money flow
-/// of AD ([`money_flow_volume`]), so a bar without range yields `0.0` as there. No
-/// window — a pointwise transform.
-#[cfg(test)]
-pub fn iii(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-    iii_with_workspace(high, low, close, volume, None).expect("iii allocation")
 }
 
 /// Fallible workspace-admitted version of [`iii`].
@@ -413,8 +236,8 @@ mod tests {
     fn iii_recovers_a_tiny_quotient() {
         let high = 2.0_f64.powi(400);
         let close = [2.0_f64.powi(-700), 3.0 * 2.0_f64.powi(-675)];
-        let generic = iii(&[high; 2], &[-high; 2], &close, &[high; 2]);
-        let repeated = iii(&[high; 2], &[-high; 2], &close, &[high; 2]);
+        let generic = values(crate::indicators::iii(&col(&[high; 2]), &col(&[-high; 2]), &col(&close), &col(&[high; 2]), 0, prop_options(), &mut budget()).unwrap());
+        let repeated = values(crate::indicators::iii(&col(&[high; 2]), &col(&[-high; 2]), &col(&close), &col(&[high; 2]), 0, prop_options(), &mut budget()).unwrap());
         assert_bits(&generic, &close, "III generic");
         assert_bits(&repeated, &close, "III repeated");
     }
@@ -425,17 +248,21 @@ mod tests {
         use crate::IndicatorKernel;
         let (high, low, close) = ohlc(20);
         let vol = vec![100.0; 20];
+        let (hc, lc, cc, vc) = (col(&high), col(&low), col(&close), col(&vol));
         let obv_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Obv);
         let st = capture_words(obv_k.clone(), &[&[], &[]], 0).unwrap();
-        assert_bits(&resume_batch(obv_k, &[&close, &vol], 0, 0, &st).unwrap().0, &obv(&close, &vol), "obv empty");
+        let obv_full = values(crate::indicators::obv(&cc, &vc, obs_options(), &mut budget()).unwrap());
+        assert_bits(&resume_batch(obv_k, &[&close, &vol], 0, 0, &st).unwrap().0, &obv_full, "obv empty");
 
         let ad_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad);
         let st = capture_words(ad_k.clone(), &[&[], &[], &[], &[]], 0).unwrap();
-        assert_bits(&resume_batch(ad_k, &[&high, &low, &close, &vol], 0, 0, &st).unwrap().0, &ad(&high, &low, &close, &vol), "ad empty");
+        let ad_full = values(crate::indicators::ad(&hc, &lc, &cc, &vc, obs_options(), &mut budget()).unwrap());
+        assert_bits(&resume_batch(ad_k, &[&high, &low, &close, &vol], 0, 0, &st).unwrap().0, &ad_full, "ad empty");
 
         let adosc_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::AdOsc { fast: 3, slow: 10 });
         let st = capture_words(adosc_k.clone(), &[&[], &[], &[], &[]], 0).unwrap();
-        assert_bits(&resume_batch(adosc_k, &[&high, &low, &close, &vol], 0, 0, &st).unwrap().0, &adosc(&high, &low, &close, &vol, 3, 10), "adosc empty");
+        let adosc_full = values(crate::indicators::adosc(&hc, &lc, &cc, &vc, 3, 10, obs_options(), &mut budget()).unwrap());
+        assert_bits(&resume_batch(adosc_k, &[&high, &low, &close, &vol], 0, 0, &st).unwrap().0, &adosc_full, "adosc empty");
     }
 
     #[test]
@@ -445,7 +272,7 @@ mod tests {
         let large = 2.0_f64.powi(1022);
         let close = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 2.0];
         let volume = [large, large, large, large, large, large, large, 1.0];
-        let full = obv(&close, &volume);
+        let full = values(crate::indicators::obv(&col(&close), &col(&volume), obs_options(), &mut budget()).unwrap());
         assert_eq!(full[3], f64::INFINITY);
         assert_eq!(full[4], 3.0 * large);
         let obv_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Obv);
@@ -466,9 +293,10 @@ mod tests {
         let vol: Vec<f64> = (0..120).map(|i| 1000.0 + 300.0 * ((i as f64) * 0.27).sin()).collect();
         let (fast, slow) = (3usize, 10usize);
 
-        let obv_full = obv(&close, &vol);
-        let ad_full = ad(&high, &low, &close, &vol);
-        let adosc_full = adosc(&high, &low, &close, &vol, fast, slow);
+        let (hc, lc, cc, vc) = (col(&high), col(&low), col(&close), col(&vol));
+        let obv_full = values(crate::indicators::obv(&cc, &vc, obs_options(), &mut budget()).unwrap());
+        let ad_full = values(crate::indicators::ad(&hc, &lc, &cc, &vc, obs_options(), &mut budget()).unwrap());
+        let adosc_full = values(crate::indicators::adosc(&hc, &lc, &cc, &vc, fast, slow, obs_options(), &mut budget()).unwrap());
         let obv_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Obv);
         let ad_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Ad);
         let adosc_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::AdOsc { fast, slow });
@@ -500,6 +328,6 @@ mod tests {
         let low = [10.0, 10.0];
         let close = [10.0, 10.0];
         let vol = [5.0, 5.0];
-        assert_eq!(ad(&high, &low, &close, &vol), vec![0.0, 0.0]);
+        assert_eq!(values(crate::indicators::ad(&col(&high), &col(&low), &col(&close), &col(&vol), prop_options(), &mut budget()).unwrap()), vec![0.0, 0.0]);
     }
 }

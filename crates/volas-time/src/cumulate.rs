@@ -9,8 +9,7 @@ use volas_core::{
 
 use crate::agg::AggSpec;
 use crate::fold_plan::{
-    defer_overflow, frame_output_floor, row_positions, words, FrameFold, GridLabels, OpenSpare,
-    ROLE,
+    defer_overflow, frame_output_floor, row_positions, FrameFold, GridLabels, OpenSpare, ROLE,
 };
 use crate::forming_bar::{FormingBar, RunningAggregate, RunningAggregatePlan};
 use crate::time_frame::{period_key, TimeFrame};
@@ -285,21 +284,26 @@ impl PeriodRuns {
 
 fn reserve_run<T>(values: &mut Vec<T>, budget: &mut MemoryBudget) -> Result<()> {
     if values.len() == values.capacity() {
-        let capacity = values.capacity().saturating_mul(2).max(4);
+        let old_cap = values.capacity();
+        let capacity = old_cap.saturating_mul(2).max(4);
+        let added = capacity - old_cap;
+        let elem_bytes = std::mem::size_of::<T>();
         let mut mat = MaterializationPlan::new(ROLE, capacity);
-        let slot = words::<T>(&mut mat, capacity);
-        // The current allocation is released by a successful reservation.
+        let slot = mat.push(
+            volas_core::BufferKind::RawWords { count: capacity, elem_bytes },
+            volas_core::SharingMode::Owned,
+            volas_core::Lifetime::Transient { stage: 0 },
+        );
+        // The current allocation is released by a successful reservation; the
+        // transient plan enforces peak (old + new) while only the added growth
+        // remains committed.
         let mut scope = budget.scope();
         let mut admitted = mat.admit(&mut scope)?;
-        admitted.reserve_existing(slot, values, capacity - values.len())?;
+        let growth = volas_core::BufferKind::RawWords { count: added, elem_bytes }.bytes();
+        scope.charge_persistent(added, growth, ROLE)?;
+        admitted.reserve_existing(slot, values, added)?;
         admitted.finish();
-        drop(scope);
-        let added = capacity - values.len();
-        budget.charge_persistent(
-            added,
-            added as u128 * std::mem::size_of::<T>() as u128,
-            ROLE,
-        )?;
+        scope.commit();
     }
     Ok(())
 }
@@ -433,24 +437,19 @@ pub(crate) fn aggregate_period_named(
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
     let key = [period_key(period, tf, tz)?];
-    let (output, growth) = {
-        let mut scope = budget.scope();
-        let positions = row_positions(period.height(), &mut scope)?;
-        let after_positions = scope.committed();
-        let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
-        let mut mat = MaterializationPlan::new(ROLE, 1);
-        let fold = FrameFold::new(&mut mat, period, groups, spec, None)?;
-        fold.check()?;
-        let labels = GridLabels::new(&mut mat, &key, 1);
-        let mut admitted = mat.admit(&mut scope)?;
-        let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?;
-        admitted.finish();
-        let growth = scope.committed().saturating_sub(after_positions);
-        (output, growth)
-    };
-    if growth > 0 {
-        budget.charge_persistent(1, growth, ROLE)?;
-    }
+    let mut scope = budget.scope();
+    let positions = row_positions(period.height(), &mut scope)?;
+    scope.mark_transient();
+    let groups = RowGroups::single(&positions, period.height()).map_err(|(_, error)| error)?;
+    let mut mat = MaterializationPlan::new(ROLE, 1);
+    let fold = FrameFold::new(&mut mat, period, groups, spec, None)?;
+    fold.check()?;
+    let labels = GridLabels::new(&mut mat, &key, 1);
+    let mut admitted = mat.admit(&mut scope)?;
+    let output = fold.execute(labels.execute(name, tz, &mut admitted)?, &mut admitted)?;
+    admitted.finish();
+    drop(positions);
+    scope.commit();
     Ok(output)
 }
 

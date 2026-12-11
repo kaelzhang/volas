@@ -20,11 +20,13 @@ fn gather_with_spare_uses_the_minimum_fixed_width_capacity() {
     assert_eq!(kind.bytes(), 4 * 4);
     let (plan, slot) = MaterializationPlan::single("gathered values", 1, kind);
     let mut budget = MemoryBudget::with_cap(Some(16));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let result = column
         .gather_admitted(positions, 1, 0, &mut admitted, slot)
         .unwrap();
     admitted.finish();
+    scope.commit();
     assert!(result.equals(&Column::i32(vec![-7])));
     assert_eq!(budget.committed(), 16);
 }
@@ -80,11 +82,13 @@ fn a_string_gather_can_reserve_payload_spare_without_offset_spare() {
     assert_eq!(kind.bytes(), 2 * 8 + 2 + 3);
     let (plan, slot) = MaterializationPlan::single("gathered text", 1, kind);
     let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let out = source
         .gather_admitted(rows, 0, 3, &mut admitted, slot)
         .unwrap();
     admitted.finish();
+    scope.commit();
     assert_eq!(out.str_at(0), Some("é"));
     assert_eq!(budget.committed(), 21);
 }
@@ -167,10 +171,13 @@ fn string_gather_returns_a_reservation_error_for_refused_payload() {
     let kind = column.gather_buffer_kind(rows.clone(), 0, 3).unwrap();
     let (plan, slot) = MaterializationPlan::single("gathered text", 1, kind);
     let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let (result, fired) = allocation::refuse_next_layout(5, 1, || {
         column.gather_admitted(rows, 0, 3, &mut admitted, slot)
     });
+    drop(admitted);
+    drop(scope);
     assert!(fired);
     assert!(
         matches!(result, Err(VolasError::Memory(message)) if message.starts_with("cannot reserve 1 strings of 5 bytes"))

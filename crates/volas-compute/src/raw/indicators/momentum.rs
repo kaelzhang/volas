@@ -1,13 +1,7 @@
-#[cfg(test)]
-use crate::guard::state_after;
 use crate::guard::{all_finite, Order, Slide, Window};
 use crate::missing;
 use crate::raw::kernels;
-#[cfg(test)]
-pub use trix::*;
 use volas_numeric::algebra::relative_change;
-#[cfg(test)]
-use volas_numeric::algebra::relative_change_rounded;
 use volas_numeric::exact::Csum;
 use volas_numeric::window::SlidingWideSums;
 // ---------------------------------------------------------------------------
@@ -85,140 +79,9 @@ impl Momentum {
         }
     }
 
-    /// The whole series: NaN warm-up `[0, period)`, then [`Momentum::value`] per row —
-    /// the valid region written once (no `vec![NaN; n]` re-write; these tiny
-    /// division-bound kernels are dominated by their result-buffer writes).
-    #[cfg(test)]
-    #[cfg(test)]
-    fn series(self, data: &[f64], period: usize) -> Vec<f64> {
-        self.series_with(data, period, false)
-    }
-
-    /// Batch evaluation using the caller's input admission fact. `complete` requires
-    /// every input to be finite; otherwise admission is folded into this pass.
-    #[cfg(test)]
-    pub fn series_with(self, data: &[f64], period: usize, complete: bool) -> Vec<f64> {
-        let n = data.len();
-        if period >= n {
-            return vec![f64::NAN; n];
-        }
-        let reads = |i| [data[i], data[i - period]];
-        match self {
-            Self::Mom | Self::Change => {
-                missing::map_terms_in(n, period, complete, None, 0, reads, |_, [c, p]| {
-                    self.ieee_value(c, p)
-                })
-                .expect("momentum allocation")
-            }
-            Self::Roc => {
-                if complete {
-                    roc_with::<false, true>(data, period)
-                } else {
-                    roc_with::<false, false>(data, period)
-                }
-            }
-            Self::Rocp => {
-                let mut out =
-                    missing::map_terms_in(n, period, complete, None, 0, reads, |_, [c, p]| rocp_fast(c, p))
-                        .expect("rocp allocation");
-                if volas_core::missing::any_nonfinite(&out[period..]) {
-                    volas_numeric::algebra::settle(&mut out, period, |i| {
-                        Self::Rocp.value(data[i], data[i - period])
-                    });
-                }
-                out
-            }
-            Self::Rocr => missing::map_terms_in(n, period, complete, None, 0, reads, |_, [c, p]| {
-                Self::Rocr.ieee_value(c, p)
-            })
-            .expect("rocr allocation"),
-            Self::Rocr100 => {
-                let mut out = Vec::with_capacity(n);
-                out.resize(period, f64::NAN);
-                out.extend((period..n).map(|i| {
-                    let (a, b) = (data[i], data[i - period]);
-                    std::hint::select_unpredictable(b != 0.0, a / b * 100.0, 0.0)
-                }));
-                volas_numeric::algebra::repair_ratio_products::<false>(&mut out, period, 100.0, |i, _| {
-                    self.value(data[i], data[i - period])
-                });
-                out
-            }
-        }
-    }
-}
-
-/// Momentum: `data[i] - data[i-period]` (TA-Lib MOM). NaN during warm-up.
-#[cfg(test)]
-pub fn mom(data: &[f64], period: usize) -> Vec<f64> {
-    Momentum::Mom.series(data, period)
-}
-
-/// Rate of change: `100 * (data/data[period ago] - 1)` (TA-Lib ROC).
-#[cfg(test)]
-pub fn roc(data: &[f64], period: usize) -> Vec<f64> {
-    roc_with::<false, false>(data, period)
 }
 
 // One call per column keeps dispatch temporaries outside the numerical frame.
-#[cfg(test)]
-#[inline(never)]
-fn roc_with<const INTERNAL: bool, const COMPLETE: bool>(data: &[f64], period: usize) -> Vec<f64> {
-    let n = data.len();
-    if period >= n {
-        return vec![f64::NAN; n];
-    }
-    // ROC is a coverage hot spot by itself, so keep the canonical line specialized:
-    // one explicit loop avoids the generic closure/iterator adapter used by ROCP/ROCR.
-    // Single-write: NaN warm-up `[0, period)`, valid region written once via the
-    // walking output pointer (no prefill memset); `out.finish()` proves it was filled.
-    let mut out = crate::buf::OutBuf::warmup(n, period);
-    let data_ptr = data.as_ptr();
-    let out_ptr = out.ptr();
-    // SAFETY: `period < n` was checked above, so `data_ptr.add(period)` and `out_ptr.add(period)`
-    // are both within their `n`-element allocations.
-    let mut cur_ptr = unsafe { data_ptr.add(period) };
-    let mut prior_ptr = data_ptr;
-    let mut out_write = unsafe { out_ptr.add(period) };
-    let mut remaining = n - period;
-    let mut inputs = missing::Finiteness::default();
-    while remaining > 0 {
-        // SAFETY: `remaining` starts at `n - period` and decrements once per iteration, so
-        // `cur_ptr` stays in `data[period..n]`, `prior_ptr` in `data[0..n - period]`, and
-        // `out_write` in `out[period..n]`.
-        let current = unsafe { *cur_ptr };
-        let prior = unsafe { *prior_ptr };
-        let value = if INTERNAL {
-            roc_internal_value(current, prior)
-        } else {
-            Momentum::Roc.ieee_value(current, prior)
-        };
-        if !INTERNAL && !COMPLETE {
-            inputs.record(current);
-            inputs.record(prior);
-        }
-        // SAFETY: `out_write` is in `out[period..n]`, and advancing by 1 stays within or
-        // one-past the end of each `n`-element buffer (`remaining >= 1`).
-        unsafe {
-            *out_write = value;
-            cur_ptr = cur_ptr.add(1);
-            prior_ptr = prior_ptr.add(1);
-            out_write = out_write.add(1);
-        }
-        remaining -= 1;
-    }
-    if !inputs.all_finite() {
-        // SAFETY: `repair_slots` writes rows `period..n`, inside the buffer's `n` rows.
-        missing::repair_slots(
-            n,
-            period,
-            |i| [data[i], data[i - period]],
-            |i, value| unsafe { out.set(i, value) },
-        );
-    }
-    out.finish()
-}
-
 /// ROC of an internal cascade term: warm-up NaN is unpublished; infinity
 /// produced by the cascade retains the indicator's IEEE arithmetic.
 #[inline(always)]
@@ -251,104 +114,6 @@ pub(crate) fn unguarded_roc_value(current: f64, prior: f64) -> f64 {
     (current / prior - 1.0) * 100.0
 }
 
-/// Branchless bounded or first-pass ROCP, with TA-Lib's zero-base convention.
-#[cfg(test)]
-#[inline(always)]
-fn rocp_fast(current: f64, prior: f64) -> f64 {
-    std::hint::select_unpredictable(
-        prior == 0.0,
-        0.0,
-        relative_change_rounded(current, prior) + 0.0,
-    )
-}
-
-/// Rate of change percentage: `(data - data[period ago]) / data[period ago]` (TA-Lib ROCP).
-#[cfg(test)]
-pub fn rocp(data: &[f64], period: usize) -> Vec<f64> {
-    Momentum::Rocp.series(data, period)
-}
-
-/// Rate of change ratio: `data/data[period ago]` (TA-Lib ROCR).
-#[cfg(test)]
-pub fn rocr(data: &[f64], period: usize) -> Vec<f64> {
-    Momentum::Rocr.series(data, period)
-}
-
-/// Rate of change ratio ×100: `100 * data/data[period ago]` (TA-Lib ROCR100).
-#[cfg(test)]
-pub fn rocr100(data: &[f64], period: usize) -> Vec<f64> {
-    Momentum::Rocr100.series(data, period)
-}
-
-/// Williams %R: `-100 * (HH - close) / (HH - LL)` over `period`, where HH/LL are
-/// the highest high / lowest low (TA-Lib WILLR). A flat range (HH == LL) yields 0; a
-/// window holding a missing value is NaN. Lookback `period-1`; the tracker preserves
-/// TA-Lib's window and tie semantics.
-#[cfg(test)]
-pub fn willr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    willr_with(high, low, close, period, false)
-}
-
-/// Williams %R with an optional proof that every price is finite and every
-/// nonzero magnitude is within `[2^-400, 2^400]`.
-#[cfg(test)]
-pub fn willr_with(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-    within_band: bool,
-) -> Vec<f64> {
-    if within_band {
-        willr_kernel::<true>(high, low, close, period)
-    } else {
-        willr_kernel::<false>(high, low, close, period)
-    }
-}
-
-#[cfg(test)]
-fn willr_kernel<const BANDED: bool>(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    period: usize,
-) -> Vec<f64> {
-    // The tracker reads its inputs unchecked: inputs of unequal length line up no row.
-    if !crate::missing::same_len(&[high, low, close]) {
-        return Vec::new();
-    }
-    let n = close.len();
-    if period == 0 || period > n {
-        return vec![f64::NAN; n];
-    }
-    let lookback = period - 1;
-    // Single-write: NaN warm-up, valid region written once via `out.set`.
-    let mut out = crate::buf::OutBuf::warmup(n, lookback);
-    let mut today = lookback;
-    let mut trailing = 0usize;
-    let mut highest = kernels::SlidingExtrema::new();
-    let mut lowest = kernels::SlidingExtrema::new();
-    while today < n {
-        let (_, lo) = lowest.update::<false, false>(low, trailing, today).unwrap();
-        let (_, hi) = highest
-            .update::<true, false>(high, trailing, today)
-            .unwrap();
-        // SAFETY: `today < n`, the buffer's length (the loop condition).
-        unsafe { out.set(today, willr_value::<BANDED>(hi, lo, close[today])) };
-        trailing += 1;
-        today += 1;
-    }
-    let mut out = out.finish();
-    // The finite-window rule: the tracker steps over a missing high / low, and a flat
-    // range reads no close — so blank every window holding one, and a missing close.
-    if !BANDED {
-        missing::blank_windows(&mut out, high, period);
-        missing::blank_windows(&mut out, low, period);
-        missing::blank_windows(&mut out, close, 1);
-    }
-    out
-}
-
 /// Williams %R from a window's extremes and the close: `(HH − close) · (−100 / (HH − LL))`,
 /// `0` for a flat range — TA-Lib's formula with one range reciprocal instead of its
 /// `(range / −100)` and second division. The extremes' zeros are made `+0` first
@@ -377,15 +142,6 @@ pub(crate) fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: 
             volas_numeric::algebra::ratio_product(-100.0, range, distance)
         }
     }
-}
-
-/// Intraday Momentum Index (TA-Lib IMI): `100·upSum/(upSum+downSum)` over `period`,
-/// where each up bar (`close>open`) adds `close-open` to upSum and each down bar adds
-/// `open-close` to downSum. Lookback `period-1`. (An all-doji window yields NaN, as in
-/// TA-Lib — no divide-by-zero guard.) Row 0 is at absolute position `origin`.
-#[cfg(test)]
-pub fn imi(open: &[f64], close: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    imi_pass(open, close, period, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
@@ -609,42 +365,6 @@ mod trix;
 mod ultosc;
 pub use ultosc::*;
 
-/// [`imi`]'s state after the rows (row 0 at absolute position `origin`): the [`Slide`]
-/// of its up / down sums.
-#[cfg(test)]
-pub fn imi_state(open: &[f64], close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if open.len() != close.len() || period == 0 {
-        return None;
-    }
-    state_after(
-        Slide::<2>::initial(origin),
-        close.len(),
-        |row, prev, next| imi_step(open, close, period, row, prev, next),
-    )
-}
-
-/// One row of [`imi`] at `row` (add, read, drop), from `state` into `next`.
-#[cfg(test)]
-pub fn imi_step(
-    open: &[f64],
-    close: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if period == 0
-        || row >= close.len()
-        || open.len() != close.len()
-        || next.len() != Slide::<2>::STATE
-    {
-        return None;
-    }
-    imi_step_at(period, row, |j| [open[j], close[j]], state, next, None, 0)
-        .ok()
-        .flatten()
-}
-
 pub(crate) fn imi_step_at(
     period: usize,
     row: usize,
@@ -781,41 +501,9 @@ pub(super) fn try_difference_window<'a>(
 mod mfi;
 pub use mfi::*;
 mod bop;
-#[cfg(test)]
-pub use bop::bop;
 pub use bop::bop_value;
 mod aroon;
 pub(crate) use aroon::*;
-
-/// Momentum over inputs already admitted as finite.
-#[cfg(test)]
-pub fn mom_complete(data: &[f64], period: usize) -> Vec<f64> {
-    Momentum::Mom.series_with(data, period, true)
-}
-/// ROCP over inputs already admitted as finite.
-#[cfg(test)]
-pub fn rocp_complete(data: &[f64], period: usize) -> Vec<f64> {
-    Momentum::Rocp.series_with(data, period, true)
-}
-/// ROCP over inputs already admitted as bounded (`|x| <= INPUT_MAGNITUDE_LIMIT`),
-/// so `current - prior` cannot overflow and no post-pass scan is needed.
-#[cfg(test)]
-pub fn rocp_bounded(data: &[f64], period: usize) -> Vec<f64> {
-    let n = data.len();
-    if period >= n {
-        return vec![f64::NAN; n];
-    }
-    missing::map_terms_in(
-        n,
-        period,
-        true,
-        None,
-        0,
-        |i| [data[i], data[i - period]],
-        |_, [c, p]| rocp_fast(c, p),
-    )
-    .expect("rocp_bounded allocation")
-}
 
 pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<2>::from_state_for(Order::AddReadDrop, period, state).is_some()
@@ -823,7 +511,7 @@ pub fn imi_state_admits(period: usize, state: &[f64]) -> bool {
 
 #[cfg(test)]
 mod imi_tests {
-    use super::imi;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 
     #[test]
     fn imi_reads_an_all_up_window_with_an_overflowing_rounded_sum() {
@@ -831,7 +519,7 @@ mod imi_tests {
         // bar leaves after reading and does not reduce the accumulated sum.
         let half_of_half_ulp = f64::from_bits(1992u64 << 52);
         let close = [0.0, f64::MAX, half_of_half_ulp, half_of_half_ulp];
-        let out = imi(&[0.0; 4], &close, 4, 0);
+        let out = values(crate::indicators::imi(&col(&[0.0; 4]), &col(&close), 4, 0, prop_options(), &mut budget()).unwrap());
         assert!(out[..3].iter().all(|value| value.is_nan()));
         assert_eq!(out[3], 100.0);
     }

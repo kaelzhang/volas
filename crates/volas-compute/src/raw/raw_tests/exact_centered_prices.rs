@@ -2,9 +2,32 @@
 //! Each test pins one narrow-range or cancellation case with hand-built data and
 //! verifies bitwise parity across batch, bounded, captured-state, and step paths.
 
-use crate::pass::States;
+use crate::indicators as prod;
+use crate::raw::codec_test_support::{capture_words, column_values, resume_one};
 use crate::raw::indicators as ind;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+use crate::IndicatorKernel;
 use volas_core::missing::InputFact;
+
+fn cci_prod(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> Vec<f64> {
+    values(prod::cci(&col(high), &col(low), &col(close), period, origin, prop_options(), &mut budget()).unwrap())
+}
+
+fn mfi_prod(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize, origin: usize) -> Vec<f64> {
+    values(prod::mfi(&col(high), &col(low), &col(close), &col(volume), period, origin, prop_options(), &mut budget()).unwrap())
+}
+
+fn emv_prod(high: &[f64], low: &[f64], volume: &[f64], period: usize, origin: usize) -> Vec<f64> {
+    values(prod::emv(&col(high), &col(low), &col(volume), period, origin, prop_options(), &mut budget()).unwrap())
+}
+
+fn dkx_prod(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize) -> Vec<f64> {
+    values(prod::dkx(&col(open), &col(high), &col(low), &col(close), origin, prop_options(), &mut budget()).unwrap())
+}
+
+fn dkx_ma_prod(open: &[f64], high: &[f64], low: &[f64], close: &[f64], ma: usize, origin: usize) -> Vec<f64> {
+    values(prod::dkx_ma(&col(open), &col(high), &col(low), &col(close), ma, origin, prop_options(), &mut budget()).unwrap())
+}
 
 fn assert_bits_eq(label: &str, actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
@@ -59,6 +82,7 @@ fn squeeze_momentum_uses_the_same_residual_fit_after_compacting_missing_rows() {
 
 #[test]
 fn smi_preserves_midpoint_residual_on_one_ulp_range() {
+    use crate::raw::codec_test_support::{capture_words, column_values, resume_batch};
     let low = 1.0_f64;
     let high = low.next_up();
     let highs = [high; 8];
@@ -67,16 +91,13 @@ fn smi_preserves_midpoint_residual_on_one_ulp_range() {
     for (close_val, expected) in [(high, 100.0_f64), (low, -100.0_f64)] {
         let closes = [close_val; 8];
         for (d, signal) in [(1, None), (3, None), (1, Some(3))] {
-            let full = ind::stoch_momentum_pass(&highs, &lows, &closes, 1, d, signal, &mut ());
-            let mut states = States::default();
-            let bounded = ind::stoch_momentum_pass_with(&highs, &lows, &closes, 1, d, signal, true, &mut states);
+            let smi_k = crate::IndicatorKernel::StochasticMomentum { period: 1, smoothing: d, signal };
+            let full = column_values(smi_k.clone(), &[&highs, &lows, &closes], 0).unwrap();
             assert_eq!(full[7], expected, "close={close_val} d={d} signal={signal:?}");
-            assert_bits_eq("smi bounded vs full", &bounded, &full);
 
             let split = 4;
-            let smi_k = crate::IndicatorKernel::StochasticMomentum { period: 1, smoothing: d, signal };
-            let state = crate::raw::codec_test_support::capture_words(smi_k.clone(), &[&highs[..split], &lows[..split], &closes[..split]], 0).unwrap();
-            let (resumed, _) = crate::raw::codec_test_support::resume_batch(smi_k, &[&highs, &lows, &closes], 0, split, &state).unwrap();
+            let state = capture_words(smi_k.clone(), &[&highs[..split], &lows[..split], &closes[..split]], 0).unwrap();
+            let (resumed, _) = resume_batch(smi_k, &[&highs, &lows, &closes], 0, split, &state).unwrap();
             assert_bits_eq("smi resumed vs full", &resumed, &full[split..]);
         }
     }
@@ -84,25 +105,29 @@ fn smi_preserves_midpoint_residual_on_one_ulp_range() {
 
 #[test]
 fn smi_preserves_opposite_rounding_direction_negative_mirror_and_signal_transition() {
+    use crate::raw::codec_test_support::column_values;
+    let smi = |h: &[f64], l: &[f64], c: &[f64], k, d, signal| {
+        column_values(crate::IndicatorKernel::StochasticMomentum { period: k, smoothing: d, signal }, &[h, l, c], 0).unwrap()
+    };
     let u = f64::EPSILON;
     // Sum rounds up: (1 + u) + (1 + 2u) = 2 + 3u -> rounds to 2 + 4u.
     let lo_up = 1.0 + u;
     let hi_up = 1.0 + 2.0 * u;
-    assert_eq!(ind::stoch_momentum(&[hi_up; 4], &[lo_up; 4], &[hi_up; 4], 1, 1)[3], 100.0);
-    assert_eq!(ind::stoch_momentum(&[hi_up; 4], &[lo_up; 4], &[lo_up; 4], 1, 1)[3], -100.0);
+    assert_eq!(smi(&[hi_up; 4], &[lo_up; 4], &[hi_up; 4], 1, 1, None)[3], 100.0);
+    assert_eq!(smi(&[hi_up; 4], &[lo_up; 4], &[lo_up; 4], 1, 1, None)[3], -100.0);
 
     // Negative mirror around -1.0.
     let lo_neg = -(1.0 + u);
     let hi_neg = -1.0;
-    assert_eq!(ind::stoch_momentum(&[hi_neg; 4], &[lo_neg; 4], &[hi_neg; 4], 1, 1)[3], 100.0);
-    assert_eq!(ind::stoch_momentum(&[hi_neg; 4], &[lo_neg; 4], &[lo_neg; 4], 1, 1)[3], -100.0);
+    assert_eq!(smi(&[hi_neg; 4], &[lo_neg; 4], &[hi_neg; 4], 1, 1, None)[3], 100.0);
+    assert_eq!(smi(&[hi_neg; 4], &[lo_neg; 4], &[lo_neg; 4], 1, 1, None)[3], -100.0);
 
     // Narrow 1-ULP bars followed by a wide centred bar: signal line must be [nan, nan, 100, 50].
     let h = 1.0_f64.next_up();
     let highs = [h, h, h, 2.0];
     let lows = [1.0, 1.0, 1.0, 0.0];
     let closes = [h, h, h, 1.0];
-    let sig = ind::stoch_momentum_signal(&highs, &lows, &closes, 1, 1, 3);
+    let sig = smi(&highs, &lows, &closes, 1, 1, Some(3));
     assert!(sig[0].is_nan() && sig[1].is_nan());
     assert_eq!(sig[2], 100.0);
     assert_eq!(sig[3], 50.0);
@@ -113,7 +138,7 @@ fn smi_preserves_opposite_rounding_direction_negative_mirror_and_signal_transiti
     let c_wide = 32.0 + 2.0_f64.powi(-47);
     // Exact 2C - H - L = -2^-48; SMI = -2^-48 / (64 + 2^-46 - 2^-48) * 100.
     let want = (-2.0_f64.powi(-48) / (h_wide - l_wide)) * 100.0;
-    let got = ind::stoch_momentum(&[h_wide; 4], &[l_wide; 4], &[c_wide; 4], 1, 1)[3];
+    let got = smi(&[h_wide; 4], &[l_wide; 4], &[c_wide; 4], 1, 1, None)[3];
     assert!((got - want).abs() <= want.abs() * 1e-14, "got={got}, want={want}");
 
     // Extreme magnitudes: 2^600, 2^-600, and MAX / next_down(MAX).
@@ -122,8 +147,8 @@ fn smi_preserves_opposite_rounding_direction_negative_mirror_and_signal_transiti
         (2.0_f64.powi(-600), 2.0_f64.powi(-600).next_up()),
         (f64::MAX.next_down(), f64::MAX),
     ] {
-        assert_eq!(ind::stoch_momentum(&[hi; 4], &[lo; 4], &[hi; 4], 1, 1)[3], 100.0);
-        assert_eq!(ind::stoch_momentum(&[hi; 4], &[lo; 4], &[lo; 4], 1, 1)[3], -100.0);
+        assert_eq!(smi(&[hi; 4], &[lo; 4], &[hi; 4], 1, 1, None)[3], 100.0);
+        assert_eq!(smi(&[hi; 4], &[lo; 4], &[lo; 4], 1, 1, None)[3], -100.0);
     }
 }
 
@@ -135,37 +160,37 @@ fn cci_avoids_typical_price_rounding_distortion_on_narrow_and_extreme_ranges() {
     let low = [1.0, 1.0, 1.0 + u, 1.0 + u];
     let close = [1.0, 1.0, 1.0, 1.0 + u];
 
-    let full = ind::cci(&high, &low, &close, 3, 0);
+    let full = cci_prod(&high, &low, &close, 3, 0);
     let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &mut ());
     assert!(full[0].is_nan() && full[1].is_nan());
     assert_eq!(full[2], 100.0);
     assert_eq!(full[3], 100.0);
     assert_bits_eq("cci bounded vs full", &bounded, &full);
 
-    let mut state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap().unwrap();
-    let mut next = state.clone();
+    let k = IndicatorKernel::CommodityChannel { period: 3 };
+    let mut state = capture_words(k.clone(), &[&high[..2], &low[..2], &close[..2]], 0).unwrap();
     for (row, &expected) in full.iter().enumerate().skip(2) {
-        let got = ind::cci_step_in(&high, &low, &close, 3, row, &state, &mut next, None, 0).unwrap().unwrap();
+        let (got, next) = resume_one(k.clone(), &[&high, &low, &close], 0, row, &state).unwrap();
         assert_eq!(got.to_bits(), expected.to_bits(), "cci step row {row}");
-        std::mem::swap(&mut state, &mut next);
+        state = next;
     }
 
     // Single-ULP step [3, 3+u, 3+u] -> exact CCI:3 = 50.0 (rounded H+L+C also loses +u at 3.0).
-    let step_cci = ind::cci(&[1.0, 1.0 + u, 1.0 + u], &[1.0; 3], &[1.0; 3], 3, 0);
+    let step_cci = cci_prod(&[1.0, 1.0 + u, 1.0 + u], &[1.0; 3], &[1.0; 3], 3, 0);
     assert_eq!(step_cci[2], 50.0);
 
     // Distinct H/L/C bars with identical typical sum (num == 0, sum_dev == 0) -> exact 0.0.
-    let same_sum = ind::cci(&[1.0 + u, 1.0 + 2.0 * u], &[1.0 + u, 1.0], &[1.0, 1.0], 2, 0);
+    let same_sum = cci_prod(&[1.0 + u, 1.0 + 2.0 * u], &[1.0 + u, 1.0], &[1.0, 1.0], 2, 0);
     assert_eq!(same_sum[1].to_bits(), 0.0_f64.to_bits());
 
     // Mixed-sign cancellation bar where naive (H + L + C) loses the middle term.
-    let mix = ind::cci(&[1e16, 1e16, 1e16], &[1.0, 2.0, 3.0], &[-1e16, -1e16, -1e16], 3, 0);
+    let mix = cci_prod(&[1e16, 1e16, 1e16], &[1.0, 2.0, 3.0], &[-1e16, -1e16, -1e16], 3, 0);
     assert_eq!(mix[2], 100.0);
 
     // Same linear construction at 1e308 scale.
     let base = 1e308_f64;
     let hi = base.next_up();
-    let big_cci = ind::cci(&[base, hi, hi, hi], &[base, base, hi, hi], &[base, base, base, hi], 3, 0);
+    let big_cci = cci_prod(&[base, hi, hi, hi], &[base, base, hi, hi], &[base, base, base, hi], 3, 0);
     assert_eq!(big_cci[2], 100.0);
     assert_eq!(big_cci[3], 100.0);
 }
@@ -179,7 +204,7 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     let close = [1.0, 1.0 + u, 1.0];
     let volume = [1.0, 1e6, 1.0];
 
-    let full = ind::mfi(&high, &low, &close, &volume, 2, 0);
+    let full = mfi_prod(&high, &low, &close, &volume, 2, 0);
     let banded = ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), &mut ());
     assert!(full[0].is_nan() && full[1].is_nan());
     assert!((full[2] - 99.9999000001).abs() < 1e-10, "mfi={}", full[2]);
@@ -205,7 +230,7 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     assert_eq!(step.to_bits(), full[2].to_bits());
 
     // Exact sum falls (3 + 2u -> 3 + 1.5u) while rounded typical price rises (1.0 -> 1.0 + u).
-    let flip = ind::mfi(
+    let flip = mfi_prod(
         &[1.0 + u, 1.0 + 2.0 * u],
         &[1.0, 1.0],
         &[1.0 + u, 1.0 - 0.5 * u],
@@ -216,7 +241,7 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     assert_eq!(flip[1], 0.0, "strictly falling sum must count as negative flow");
 
     // Equal exact sums (both 3 + 2u) with different rounded typical prices must be flat (0.0).
-    let equal = ind::mfi(
+    let equal = mfi_prod(
         &[1.0 + u, 1.0 + 2.0 * u],
         &[1.0, 1.0],
         &[1.0 + u, 1.0],
@@ -229,13 +254,13 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     // Same rising/falling construction at 1e308 scale, plus an overflowing window with a flat bar.
     let base = 1e308_f64;
     let hi = base.next_up();
-    let big = ind::mfi(&[hi; 3], &[hi, hi, base], &[base, hi, base], &volume, 2, 0);
+    let big = mfi_prod(&[hi; 3], &[hi, hi, base], &[base, hi, base], &volume, 2, 0);
     assert!((big[2] - 99.9999000001).abs() < 1e-10, "big mfi={}", big[2]);
-    let big_flat = ind::mfi(&[hi; 3], &[hi; 3], &[base, hi, hi], &[1.0, 1e6, 1e6], 2, 0);
+    let big_flat = mfi_prod(&[hi; 3], &[hi; 3], &[base, hi, hi], &[1.0, 1e6, 1e6], 2, 0);
     assert_eq!(big_flat[2], 100.0);
 
     // Mixed-sign cancellation bars where naive (H + L + C) loses the middle term.
-    let mix = ind::mfi(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0);
+    let mix = mfi_prod(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0);
     let mix_banded = ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), &mut ());
     assert_eq!(mix[2], 100.0);
     assert_eq!(mix[3], 100.0);
@@ -253,19 +278,19 @@ fn emv_avoids_midpoint_rounding_before_bar_to_bar_difference() {
     let want1 = 0.5 * 1e8 * u * u;
     let want2 = 1e8 * u * u;
 
-    let full = ind::emv(&high, &low, &volume, 1, 0);
+    let full = emv_prod(&high, &low, &volume, 1, 0);
     let banded = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(InputFact::WithinBand), &mut ());
     assert!(full[0].is_nan());
     assert!((full[1] - want1).abs() <= want1 * 1e-14, "bar1 got={} want={want1}", full[1]);
     assert!((full[2] - want2).abs() <= want2 * 1e-14, "bar2 got={} want={want2}", full[2]);
     assert_bits_eq("emv banded vs full", &banded, &full);
 
-    let mut state = ind::emv_state(&high[..1], &low[..1], &volume[..1], 1, 0).unwrap();
-    let mut next = state.clone();
+    let k = IndicatorKernel::EaseOfMovement { period: 1 };
+    let mut state = capture_words(k.clone(), &[&high[..1], &low[..1], &volume[..1]], 0).unwrap();
     for (row, &expected) in full.iter().enumerate().skip(1) {
-        let got = ind::emv_step(&high, &low, &volume, 1, row, &state, &mut next).unwrap();
+        let (got, next) = resume_one(k.clone(), &[&high, &low, &volume], 0, row, &state).unwrap();
         assert_eq!(got.to_bits(), expected.to_bits(), "emv step row {row}");
-        std::mem::swap(&mut state, &mut next);
+        state = next;
     }
 
     // Four-term cancellation across large opposite-signed components:
@@ -276,7 +301,7 @@ fn emv_avoids_midpoint_rounding_before_bar_to_bar_difference() {
     let cancel_h = [big + 256.0, big];
     let cancel_l = [-156.0 + tiny, 100.0];
     let cancel_v = [1e8, 1e8];
-    let cancel = ind::emv(&cancel_h, &cancel_l, &cancel_v, 1, 0);
+    let cancel = emv_prod(&cancel_h, &cancel_l, &cancel_v, 1, 0);
     let want_cancel = -(0.5 * tiny) * (big - 100.0);
     assert!((cancel[1] - want_cancel).abs() <= want_cancel.abs() * 1e-12, "got={} want={want_cancel}", cancel[1]);
 }
@@ -331,13 +356,14 @@ fn ttm_squeeze_momentum_preserves_nested_midpoint_and_sma_residuals() {
 #[test]
 fn dpo_preserves_sma_rounding_residual_in_displaced_difference() {
     let u = f64::EPSILON;
-    assert!(ind::dpo(&[1.0, 2.0], 0, 0).iter().all(|x| x.is_nan()));
-    assert!(ind::dpo(&[1.0, 2.0], 5, 0).iter().all(|x| x.is_nan()));
+    let opt = prop_options();
+    assert!(prod::dpo(&col(&[1.0, 2.0]), 0, 0, opt, &mut budget()).is_err());
+    assert!(values(prod::dpo(&col(&[1.0, 2.0]), 5, 0, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
     for (close, want) in [
         ([1.0, 1.0, 1.0 + u], -u / 3.0),
         ([1.0 + u, 1.0, 1.0], 2.0 * u / 3.0),
     ] {
-        let full = ind::dpo(&close, 3, 0);
+        let full = values(prod::dpo(&col(&close), 3, 0, opt, &mut budget()).unwrap());
         assert!(full[0].is_nan() && full[1].is_nan());
         assert!((full[2] - want).abs() <= want.abs() * 1e-14, "dpo got={} want={want}", full[2]);
 
@@ -372,25 +398,26 @@ fn dkx_weighted_mean_recovery_keeps_product_remainders() {
         let s_low = low.map(|x| x * scale);
         let s_close = close.map(|x| x * scale);
 
-        let dkx = ind::dkx(&open, &high, &low, &close, 0);
-        let dkx_ctrl = ind::dkx(&s_open, &s_high, &s_low, &s_close, 0);
+        let dkx = dkx_prod(&open, &high, &low, &close, 0);
+        let dkx_ctrl = dkx_prod(&s_open, &s_high, &s_low, &s_close, 0);
         assert_eq!(dkx[24], 0.0, "k={k}: expected exact 0.0, got {}", dkx[24]);
         assert_eq!(dkx[24], dkx_ctrl[24] / scale, "k={k}: dkx diverged from scaled control");
 
-        let dkx_ma = ind::dkx_ma(&open, &high, &low, &close, 3, 0);
-        let dkx_ma_ctrl = ind::dkx_ma(&s_open, &s_high, &s_low, &s_close, 3, 0);
+        let dkx_ma = dkx_ma_prod(&open, &high, &low, &close, 3, 0);
+        let dkx_ma_ctrl = dkx_ma_prod(&s_open, &s_high, &s_low, &s_close, 3, 0);
         assert_eq!(dkx_ma[24], 0.0, "k={k}: expected exact 0.0 for dkx_ma, got {}", dkx_ma[24]);
         assert_eq!(dkx_ma[24], dkx_ma_ctrl[24] / scale, "k={k}: dkx_ma diverged from scaled control");
 
         for ma in [None, Some(3)] {
             let split = 21;
             let expected = if ma.is_some() { &dkx_ma } else { &dkx };
-            let mut state = ind::dkx_state(&open[..split], &high[..split], &low[..split], &close[..split], ma, 0).unwrap();
-            let mut next = state.clone();
+            let comp = ind::FiniteComposition::dkx(ma).unwrap();
+            let dk = IndicatorKernel::FiniteComposition(comp);
+            let mut state = capture_words(dk.clone(), &[&open[..split], &high[..split], &low[..split], &close[..split]], 0).unwrap();
             for (row, &want) in expected.iter().enumerate().skip(split) {
-                let got = ind::dkx_step(&open, &high, &low, &close, ma, row, &state, &mut next).unwrap();
+                let (got, next) = resume_one(dk.clone(), &[&open, &high, &low, &close], 0, row, &state).unwrap();
                 assert_eq!(got.to_bits(), want.to_bits(), "k={k} ma={ma:?} row={row}");
-                std::mem::swap(&mut state, &mut next);
+                state = next;
             }
         }
     }
@@ -398,7 +425,7 @@ fn dkx_weighted_mean_recovery_keeps_product_remainders() {
     // Preserves a tiny residual surviving mixed-sign overflow cancellation.
     let big = 1.5 * 2.0_f64.powi(1022);
     let tiny = 6.0e-300;
-    let res = ind::dkx(&[tiny; 20], &[2.0 * big; 20], &[big; 20], &[-big; 20], 0);
+    let res = dkx_prod(&[tiny; 20], &[2.0 * big; 20], &[big; 20], &[-big; 20], 0);
     assert_eq!(res[19], 1.0e-300);
 }
 
@@ -418,31 +445,32 @@ fn smi_subnormal_midpoint_residual_preserves_exact_ratio() {
     let s_lows = lows.map(|x| x * scale);
     let s_closes = closes.map(|x| x * scale);
 
+    use crate::raw::codec_test_support::{capture_words, column_values, resume_batch};
+    let smi = |h: &[f64], l: &[f64], c: &[f64], k, d, signal| {
+        column_values(crate::IndicatorKernel::StochasticMomentum { period: k, smoothing: d, signal }, &[h, l, c], 0).unwrap()
+    };
     for (d, signal) in [(1, None), (3, None), (1, Some(3))] {
-        let full = ind::stoch_momentum_pass(&highs, &lows, &closes, 1, d, signal, &mut ());
-        let mut states = States::default();
-        let bounded = ind::stoch_momentum_pass_with(&highs, &lows, &closes, 1, d, signal, true, &mut states);
-        let control = ind::stoch_momentum_pass(&s_highs, &s_lows, &s_closes, 1, d, signal, &mut ());
+        let full = smi(&highs, &lows, &closes, 1, d, signal);
+        let control = smi(&s_highs, &s_lows, &s_closes, 1, d, signal);
         assert_eq!(full[7].to_bits(), expected.to_bits(), "d={d} signal={signal:?}: got {}", full[7]);
         assert_eq!(full[7].to_bits(), control[7].to_bits(), "d={d} signal={signal:?}: diverged from scaled control");
-        assert_bits_eq("smi subnormal bounded vs full", &bounded, &full);
 
         let split = 4;
         let smi_k = crate::IndicatorKernel::StochasticMomentum { period: 1, smoothing: d, signal };
-        let state = crate::raw::codec_test_support::capture_words(smi_k.clone(), &[&highs[..split], &lows[..split], &closes[..split]], 0).unwrap();
-        let (resumed, _) = crate::raw::codec_test_support::resume_batch(smi_k, &[&highs, &lows, &closes], 0, split, &state).unwrap();
+        let state = capture_words(smi_k.clone(), &[&highs[..split], &lows[..split], &closes[..split]], 0).unwrap();
+        let (resumed, _) = resume_batch(smi_k, &[&highs, &lows, &closes], 0, split, &state).unwrap();
         assert_bits_eq("smi subnormal resumed vs full", &resumed, &full[split..]);
     }
 
     // Wide bar with subnormal low: exact SMI = -100 * ulp(0) is still representable.
-    let wide = ind::stoch_momentum(&[1.0; 6], &[q; 6], &[0.5; 6], 1, 3);
+    let wide = smi(&[1.0; 6], &[q; 6], &[0.5; 6], 1, 3, None);
     assert_eq!(wide[5].to_bits(), (-100.0 * q).to_bits());
 
     // Identity exit from a lowered 1e308 bar directly into the subnormal-residual bar.
     let h_seq = [1e308, h, h];
     let l_seq = [-1e308, q, q];
     let c_seq = [0.0, c, c];
-    let exited = ind::stoch_momentum(&h_seq, &l_seq, &c_seq, 1, 1);
+    let exited = smi(&h_seq, &l_seq, &c_seq, 1, 1, None);
     assert_eq!(exited[2].to_bits(), expected.to_bits());
 }
 
@@ -456,28 +484,28 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     let high = [close[0], close[1] + 5.0 * u, 1.0 + 2.0 * u];
     let low = close;
     let scale = 2.0_f64.powi(-1000);
-    let ctrl = ind::cci(
+    let ctrl = cci_prod(
         &high.map(|x| x * scale),
         &low.map(|x| x * scale),
         &close.map(|x| x * scale),
         3,
         0,
     );
-    let full = ind::cci(&high, &low, &close, 3, 0);
+    let full = cci_prod(&high, &low, &close, 3, 0);
     let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &mut ());
     assert!(full[2] < 0.0, "expected negative CCI, got {}", full[2]);
     assert_eq!(full[2].to_bits(), ctrl[2].to_bits());
     assert_bits_eq("cci sign-flip bounded vs full", &bounded, &full);
 
-    let state = ind::cci_state(&high[..2], &low[..2], &close[..2], 3, 0).unwrap().unwrap();
-    let mut next = state.clone();
-    let step = ind::cci_step_in(&high, &low, &close, 3, 2, &state, &mut next, None, 0).unwrap().unwrap();
+    let k3 = IndicatorKernel::CommodityChannel { period: 3 };
+    let state = capture_words(k3.clone(), &[&high[..2], &low[..2], &close[..2]], 0).unwrap();
+    let (step, _) = resume_one(k3.clone(), &[&high, &low, &close], 0, 2, &state).unwrap();
     assert_eq!(step.to_bits(), full[2].to_bits());
 
     // Case 2: wide window where rounded typical prices yield num == 0 while exact num < 0.
     let high_zero = [close[0], close[1] + u, 1.0];
-    let zero_out = ind::cci(&high_zero, &low, &close, 3, 0);
-    let zero_ctrl = ind::cci(
+    let zero_out = cci_prod(&high_zero, &low, &close, 3, 0);
+    let zero_ctrl = cci_prod(
         &high_zero.map(|x| x * scale),
         &low.map(|x| x * scale),
         &close.map(|x| x * scale),
@@ -491,7 +519,7 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     let opp_h = [1.0 + u, -1.0, 0.0];
     let opp_l = [1.0, -1.0, 0.0];
     let opp_c = [1.0, -1.0, 0.0];
-    let opp = ind::cci(&opp_h, &opp_l, &opp_c, 3, 0);
+    let opp = cci_prod(&opp_h, &opp_l, &opp_c, 3, 0);
     let want_opp = (-u / 9.0) / (0.015 * (2.0 / 3.0));
     assert!((opp[2] - want_opp).abs() <= want_opp.abs() * 1e-12, "opp={} want={want_opp}", opp[2]);
 
@@ -499,8 +527,8 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     for offset in [2.0_f64.powi(-21), 2.0_f64.powi(-19)] {
         let c_t = [1.0 - s, 1.0 + s, 1.0 + offset];
         let h_t = [c_t[0], c_t[1] + 5.0 * u, c_t[2] + 2.0 * u];
-        let got = ind::cci(&h_t, &c_t, &c_t, 3, 0)[2];
-        let ref_val = ind::cci(
+        let got = cci_prod(&h_t, &c_t, &c_t, 3, 0)[2];
+        let ref_val = cci_prod(
             &h_t.map(|x| x * scale),
             &c_t.map(|x| x * scale),
             &c_t.map(|x| x * scale),
@@ -515,56 +543,51 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
     let nan_h = [f64::NAN, high[0], high[1], high[2]];
     let nan_l = [f64::NAN, low[0], low[1], low[2]];
     let nan_c = [f64::NAN, close[0], close[1], close[2]];
-    assert_eq!(ind::cci(&nan_h, &nan_l, &nan_c, 3, 0)[3].to_bits(), full[2].to_bits());
+    assert_eq!(cci_prod(&nan_h, &nan_l, &nan_c, 3, 0)[3].to_bits(), full[2].to_bits());
 
     let spike_h = [1e308, 1e308, 1e308, high[0], high[1], high[2]];
     let spike_l = [1e308, 1e308, 1e308, low[0], low[1], low[2]];
     let spike_c = [1e308, 1e308, 1e308, close[0], close[1], close[2]];
-    assert_eq!(ind::cci(&spike_h, &spike_l, &spike_c, 3, 0)[5].to_bits(), full[2].to_bits());
+    assert_eq!(cci_prod(&spike_h, &spike_l, &spike_c, 3, 0)[5].to_bits(), full[2].to_bits());
 
     let hi_scale = 2.0_f64.powi(1021);
     let hi_h = high.map(|x| x * hi_scale);
     let hi_l = low.map(|x| x * hi_scale);
     let hi_c = close.map(|x| x * hi_scale);
-    assert_eq!(ind::cci(&hi_h, &hi_l, &hi_c, 3, 0)[2].to_bits(), full[2].to_bits());
-    let hi_st = ind::cci_state(&hi_h[..2], &hi_l[..2], &hi_c[..2], 3, 0).unwrap().unwrap();
-    let mut hi_nx = hi_st.clone();
-    assert_eq!(
-        ind::cci_step_in(&hi_h, &hi_l, &hi_c, 3, 2, &hi_st, &mut hi_nx, None, 0).unwrap().unwrap().to_bits(),
-        full[2].to_bits()
-    );
+    assert_eq!(cci_prod(&hi_h, &hi_l, &hi_c, 3, 0)[2].to_bits(), full[2].to_bits());
+    let hi_st = capture_words(k3.clone(), &[&hi_h[..2], &hi_l[..2], &hi_c[..2]], 0).unwrap();
+    let (hi_step, _) = resume_one(k3, &[&hi_h, &hi_l, &hi_c], 0, 2, &hi_st).unwrap();
+    assert_eq!(hi_step.to_bits(), full[2].to_bits());
 
     // Finite sum and sum_dev where `n * |center| + sum_dev` overflows rescales instead of
     // switching to a differently-rounded path, keeping bitwise scale and batch/step parity.
     let wide_base = [1.0, 2.0, 3.0, 8.0];
-    let wide_ref = ind::cci(&wide_base, &wide_base, &wide_base, 4, 0)[3];
+    let wide_ref = cci_prod(&wide_base, &wide_base, &wide_base, 4, 0)[3];
     let wide_hi = wide_base.map(|x| x * 2.0_f64.powi(1020));
-    assert_eq!(ind::cci(&wide_hi, &wide_hi, &wide_hi, 4, 0)[3].to_bits(), wide_ref.to_bits());
+    assert_eq!(cci_prod(&wide_hi, &wide_hi, &wide_hi, 4, 0)[3].to_bits(), wide_ref.to_bits());
     let wide_nan = [f64::NAN, wide_hi[0], wide_hi[1], wide_hi[2], wide_hi[3]];
-    assert_eq!(ind::cci(&wide_nan, &wide_nan, &wide_nan, 4, 0)[4].to_bits(), wide_ref.to_bits());
-    let w_st = ind::cci_state(&wide_hi[..3], &wide_hi[..3], &wide_hi[..3], 4, 0).unwrap().unwrap();
-    let mut w_nx = w_st.clone();
-    assert_eq!(
-        ind::cci_step_in(&wide_hi, &wide_hi, &wide_hi, 4, 3, &w_st, &mut w_nx, None, 0).unwrap().unwrap().to_bits(),
-        wide_ref.to_bits()
-    );
+    assert_eq!(cci_prod(&wide_nan, &wide_nan, &wide_nan, 4, 0)[4].to_bits(), wide_ref.to_bits());
+    let k4 = IndicatorKernel::CommodityChannel { period: 4 };
+    let w_st = capture_words(k4.clone(), &[&wide_hi[..3], &wide_hi[..3], &wide_hi[..3]], 0).unwrap();
+    let (w_step, _) = resume_one(k4, &[&wide_hi, &wide_hi, &wide_hi], 0, 3, &w_st).unwrap();
+    assert_eq!(w_step.to_bits(), wide_ref.to_bits());
 }
 
 #[test]
 fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
     let base_neg = [1e308, 1e308, -1e308, -1e308];
     let base_pos = [-1e308, -1e308, 1e308, 1e308];
+    let k4 = IndicatorKernel::CommodityChannel { period: 4 };
     for base in [base_neg, base_pos] {
-        let short = ind::cci(&base, &base, &base, 4, 0);
-        let st = ind::cci_state(&base[..3], &base[..3], &base[..3], 4, 0).unwrap().unwrap();
-        let mut nx = st.clone();
-        let step = ind::cci_step_in(&base, &base, &base, 4, 3, &st, &mut nx, None, 0).unwrap().unwrap();
+        let short = cci_prod(&base, &base, &base, 4, 0);
+        let st = capture_words(k4.clone(), &[&base[..3], &base[..3], &base[..3]], 0).unwrap();
+        let (step, _) = resume_one(k4.clone(), &[&base, &base, &base], 0, 3, &st).unwrap();
         assert_eq!(step.to_bits(), short[3].to_bits(), "short batch vs step");
 
         for suffix in [1.0, 1e-300, f64::NAN] {
             let mut ext = base.to_vec();
             ext.push(suffix);
-            let long = ind::cci(&ext, &ext, &ext, 4, 0);
+            let long = cci_prod(&ext, &ext, &ext, 4, 0);
             assert_eq!(
                 long[3].to_bits(),
                 short[3].to_bits(),
@@ -572,16 +595,15 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
                 short[3],
                 long[3]
             );
-            let mut st_ext = ind::cci_state(&ext[..3], &ext[..3], &ext[..3], 4, 0).unwrap().unwrap();
-            let mut nx_ext = st_ext.clone();
+            let mut st_ext = capture_words(k4.clone(), &[&ext[..3], &ext[..3], &ext[..3]], 0).unwrap();
             for (r, &want) in long.iter().enumerate().skip(3) {
-                let got = ind::cci_step_in(&ext, &ext, &ext, 4, r, &st_ext, &mut nx_ext, None, 0).unwrap().unwrap();
+                let (got, next) = resume_one(k4.clone(), &[&ext, &ext, &ext], 0, r, &st_ext).unwrap();
                 if want.is_nan() {
                     assert!(got.is_nan(), "suffix {suffix} row {r}");
                 } else {
                     assert_eq!(got.to_bits(), want.to_bits(), "suffix {suffix} row {r}");
                 }
-                std::mem::swap(&mut st_ext, &mut nx_ext);
+                st_ext = next;
             }
         }
     }
@@ -590,31 +612,31 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
     // the standalone window and incremental step bit-for-bit.
     let tiny = 2.0_f64.powi(-990);
     let tail = [tiny, tiny, 1.5 * tiny];
-    let standalone = ind::cci(&tail, &tail, &tail, 3, 0)[2];
+    let standalone = cci_prod(&tail, &tail, &tail, 3, 0)[2];
     let after_spike = [1e308, 1e308, 1e308, tail[0], tail[1], tail[2]];
-    let full = ind::cci(&after_spike, &after_spike, &after_spike, 3, 0);
+    let full = cci_prod(&after_spike, &after_spike, &after_spike, 3, 0);
     assert_eq!(full[5].to_bits(), standalone.to_bits(), "post-spike tiny window");
-    let mut st = ind::cci_state(&after_spike[..2], &after_spike[..2], &after_spike[..2], 3, 0).unwrap().unwrap();
-    let mut nx = st.clone();
+    let k3 = IndicatorKernel::CommodityChannel { period: 3 };
+    let mut st = capture_words(k3.clone(), &[&after_spike[..2], &after_spike[..2], &after_spike[..2]], 0).unwrap();
     for (r, &want) in full.iter().enumerate().skip(2) {
-        let got = ind::cci_step_in(&after_spike, &after_spike, &after_spike, 3, r, &st, &mut nx, None, 0).unwrap().unwrap();
+        let (got, next) = resume_one(k3.clone(), &[&after_spike, &after_spike, &after_spike], 0, r, &st).unwrap();
         assert_eq!(got.to_bits(), want.to_bits(), "post-spike step row {r}");
-        std::mem::swap(&mut st, &mut nx);
+        st = next;
     }
 
     // Wide-span 5-row windows (last bar tiny or huge) must agree across batch, prefix, and step.
+    let k5 = IndicatorKernel::CommodityChannel { period: 5 };
     for win in [
         [1e308, 1e308, -1e308, -1e308, 1.0],
         [1.0, 1e308, 1e308, -1e308, -1e308],
     ] {
         let mut ext = win.to_vec();
         ext.push(1e-300);
-        let short = ind::cci(&win, &win, &win, 5, 0);
-        let long = ind::cci(&ext, &ext, &ext, 5, 0);
+        let short = cci_prod(&win, &win, &win, 5, 0);
+        let long = cci_prod(&ext, &ext, &ext, 5, 0);
         assert_eq!(short[4].to_bits(), long[4].to_bits());
-        let st = ind::cci_state(&win[..4], &win[..4], &win[..4], 5, 0).unwrap().unwrap();
-        let mut nx = st.clone();
-        let step = ind::cci_step_in(&win, &win, &win, 5, 4, &st, &mut nx, None, 0).unwrap().unwrap();
+        let st = capture_words(k5.clone(), &[&win[..4], &win[..4], &win[..4]], 0).unwrap();
+        let (step, _) = resume_one(k5.clone(), &[&win, &win, &win], 0, 4, &st).unwrap();
         assert_eq!(step.to_bits(), short[4].to_bits());
     }
 }
@@ -627,9 +649,10 @@ fn cci_keeps_infinite_windows_valid_and_recovers_after_eviction() {
     let mut budget = MemoryBudget::host_default();
     let mut plan = MaterializationPlan::new("CCI checkpoint", 5);
     let slot = plan.push_workspace(0, 1 << 16);
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     let codec = IndicatorCodec::new(
         IndicatorKernel::CommodityChannel { period: 2 }, IndicatorOptions::default(),
     ).unwrap();
@@ -645,7 +668,7 @@ fn cci_keeps_infinite_windows_valid_and_recovers_after_eviction() {
             assert!(full.is_valid(row));
         }
         let payload = full.as_f64().unwrap();
-        let clean = ind::cci(&highs[3..], &lows[3..], &closes[3..], 2, 3);
+        let clean = cci_prod(&highs[3..], &lows[3..], &closes[3..], 2, 3);
         assert_bits_eq("batch", &payload[2..], &[f64::NAN, f64::NAN, clean[1]]);
         let pass = codec.capture_pass(&inputs, 0, 0..3, &[], &workspace).unwrap();
         assert!(pass.values.is_valid(2));
@@ -674,11 +697,11 @@ fn linreg_batch_and_step_share_lossless_scaling_criterion() {
     ];
     let check_series = |label: &str, data: &[f64], period: usize| {
         for line in lines {
-            let full = ind::linreg_pass(data, period, line, 0, &mut ());
-            let mut st = ind::linreg_state(&data[..period - 1], period, 0).unwrap();
-            let mut nx = st.clone();
+            let k = IndicatorKernel::LinearRegression { period, line };
+            let full = column_values(k.clone(), &[data], 0).unwrap();
+            let mut st = capture_words(k.clone(), &[&data[..period - 1]], 0).unwrap();
             for (r, &want) in full.iter().enumerate().skip(period - 1) {
-                let got = ind::linreg_step(data, period, line, r, &st, &mut nx).unwrap();
+                let (got, nx) = resume_one(k.clone(), &[data], 0, r, &st).unwrap();
                 assert_eq!(
                     got.to_bits(),
                     want.to_bits(),
@@ -686,7 +709,7 @@ fn linreg_batch_and_step_share_lossless_scaling_criterion() {
                     got.to_bits(),
                     want.to_bits()
                 );
-                std::mem::swap(&mut st, &mut nx);
+                st = nx;
             }
         }
     };

@@ -333,9 +333,11 @@ fn nonrecursive_capture_honors_uniform_width() {
         };
         let slot = plan.push_workspace(0, bytes);
         let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let space = admitted.workspace(slot).unwrap();
         admitted.finish();
+        scope.commit();
         let mut arena = if uniform {
             StateWordArena::try_with_uniform_workspace(count, widths[0], space).unwrap()
         } else {

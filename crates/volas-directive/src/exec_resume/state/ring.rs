@@ -650,9 +650,11 @@ mod tests {
 
         let mut plan = MaterializationPlan::new("chain ring test", 1);
         let slot = plan.push_workspace(0, 1 << 20);
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
         admitted.finish();
+        scope.commit();
 
         // Both the output ring (node 0) and the math ring (node 1) have slots = 1,
         // kernel_words = 2. encode_chain must step structurally from node 0 rather than
@@ -720,9 +722,11 @@ mod tests {
             let mut budget = MemoryBudget::host_default();
             let mut plan = MaterializationPlan::new("stage output buffer test", 1);
             let slot = plan.push_workspace(0, bytes);
-            let mut admitted = plan.admit(&mut budget).unwrap();
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
             let workspace = admitted.workspace(slot).unwrap();
             admitted.finish();
+            scope.commit();
             workspace
         };
 

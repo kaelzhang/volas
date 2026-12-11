@@ -9,22 +9,33 @@ use crate::Result;
 use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
 
 /// Bytes held in a budget or in one admitted portion of a plan.
+///
+/// Tracks one unified ledger for `used` (`plan_committed + live StateShare bytes`)
+/// alongside the `plan_committed` sub-counter owned by [`super::BudgetScope`] and
+/// [`super::AdmittedPlan`]. `StateShare` allocations update `used` via RAII
+/// `Credit::drop`, while plan/scope charges update both `used` and `plan_committed`.
 #[derive(Debug)]
 pub(super) struct Capacity {
     limit: u64,
     used: AtomicU64,
+    plan_committed: AtomicU64,
 }
 
 impl Capacity {
-    pub(super) fn new(limit: u64, used: u64) -> Self {
+    pub(super) fn new(limit: u64, plan_committed: u64) -> Self {
         Self {
             limit,
-            used: AtomicU64::new(used),
+            used: AtomicU64::new(plan_committed),
+            plan_committed: AtomicU64::new(plan_committed),
         }
     }
 
     pub(super) fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn plan_committed(&self) -> u64 {
+        self.plan_committed.load(Ordering::Relaxed)
     }
 
     pub(super) fn reserve(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
@@ -38,6 +49,21 @@ impl Capacity {
 
     pub(super) fn refund(&self, bytes: u64) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn reserve_plan(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
+        self.reserve(peak, retained)?;
+        if retained > 0 {
+            self.plan_committed.fetch_add(retained, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refund_plan(&self, bytes: u64) {
+        if bytes > 0 {
+            self.plan_committed.fetch_sub(bytes, Ordering::Relaxed);
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 }
 

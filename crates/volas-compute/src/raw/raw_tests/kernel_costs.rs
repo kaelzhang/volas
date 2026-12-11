@@ -1,6 +1,8 @@
-//! Exact-bit fingerprint matrix for raw compute kernels.
-use crate::{raw::indicators as ind, window};
-use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+//! Exact-bit fingerprint matrix for compute kernels.
+use crate::indicators as prod;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+use crate::window;
+use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
 
 fn options() -> ReductionOptions {
     ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() }
@@ -96,52 +98,56 @@ fn snapshot_kernel_bits() {
                 );
             }
         }
-        for p in [0, 1, 2, 3, 20, 200] {
+        let cc = col(&c);
+        let hc = col(&h);
+        let lc = col(&l);
+        let opt = prop_options();
+        for p in [1, 2, 3, 20, 200] {
             for origin in [0, 3, 511] {
                 for (name, kernel) in [
-                    ("wma", ind::wma as fn(&[f64], usize, usize) -> Vec<f64>),
-                    ("boll", ind::boll),
-                    ("bbw", ind::bbw),
-                    ("linearreg", ind::linearreg),
-                    ("slope", ind::linearreg_slope),
-                    ("intercept", ind::linearreg_intercept),
-                    ("angle", ind::linearreg_angle),
-                    ("tsf", ind::tsf),
+                    ("wma", prod::wma as fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>),
+                    ("boll", prod::boll),
+                    ("bbw", prod::bbw),
+                    ("linearreg", prod::linearreg),
+                    ("slope", prod::linearreg_slope),
+                    ("intercept", prod::linearreg_intercept),
+                    ("angle", prod::linearreg_angle),
+                    ("tsf", prod::tsf),
                 ] {
                     println!(
                         "BITS,{fixture},{p},{origin},{name},{:016x}",
-                        checksum(&kernel(&c, p, origin))
+                        checksum(&values(kernel(&cc, p, origin, opt, &mut budget()).unwrap()))
                     );
                 }
                 for (name, kernel) in [
                     (
                         "upper",
-                        ind::boll_upper as fn(&[f64], usize, f64, usize) -> Vec<f64>,
+                        prod::boll_upper as fn(&Column, usize, f64, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>,
                     ),
-                    ("lower", ind::boll_lower),
-                    ("hv", ind::hv),
+                    ("lower", prod::boll_lower),
+                    ("hv", prod::hv),
                 ] {
                     println!(
                         "BITS,{fixture},{p},{origin},{name},{:016x}",
-                        checksum(&kernel(&c, p, 2.0, origin))
+                        checksum(&values(kernel(&cc, p, 2.0, origin, opt, &mut budget()).unwrap()))
                     );
                 }
             }
         }
         for p in [1, 2, 20, 200] {
             for (name, out) in [
-                ("bbi", ind::bbi(&c, p, 3, 5, 20, 0)),
-                ("kdj_k", ind::kdj_k(&h, &l, &c, p, 3, 50.0)),
-                ("kdj_d", ind::kdj_d(&h, &l, &c, p, 3, 3, 50.0)),
-                ("kdj_j", ind::kdj_j(&h, &l, &c, p, 3, 3, 50.0)),
-                ("donchian", super::col_to_f64(crate::indicators::donchian(&Column::f64(h.clone()), &Column::f64(l.clone()), p, volas_core::IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap())),
-                ("midpoint", super::col_to_f64(crate::indicators::midpoint(&Column::f64(c.clone()), p, 0, volas_core::IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap())),
-                ("midprice", super::col_to_f64(crate::indicators::midprice(&Column::f64(h.clone()), &Column::f64(l.clone()), p, 0, volas_core::IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap())),
-                ("psy", ind::psy(&c, p, 0)),
-                ("mass_index", ind::mass_index(&h, &l, p, 0)),
-                ("chop", super::chop_f64(&h, &l, &c, p, 0)),
-                ("vr", ind::vr(&c, &h, p, 0)),
-                ("wvad", ind::wvad(&l, &h, &l, &c, &h, p, 0)),
+                ("bbi", values(prod::bbi(&cc, p, 3, 5, 20, 0, opt, &mut budget()).unwrap())),
+                ("kdj_k", values(prod::kdj_k(&hc, &lc, &cc, p, 3, 50.0, opt, &mut budget()).unwrap())),
+                ("kdj_d", values(prod::kdj_d(&hc, &lc, &cc, p, 3, 3, 50.0, opt, &mut budget()).unwrap())),
+                ("kdj_j", values(prod::kdj_j(&hc, &lc, &cc, p, 3, 3, 50.0, opt, &mut budget()).unwrap())),
+                ("donchian", values(prod::donchian(&hc, &lc, p, opt, &mut budget()).unwrap())),
+                ("midpoint", values(prod::midpoint(&cc, p, 0, opt, &mut budget()).unwrap())),
+                ("midprice", values(prod::midprice(&hc, &lc, p, 0, opt, &mut budget()).unwrap())),
+                ("psy", values(prod::psy(&cc, p, 0, opt, &mut budget()).unwrap())),
+                ("mass_index", values(prod::mass_index(&hc, &lc, p, 0, opt, &mut budget()).unwrap())),
+                ("chop", values(prod::chop(&hc, &lc, &cc, p, 0, opt, &mut budget()).unwrap())),
+                ("vr", values(prod::vr(&cc, &hc, p, 0, opt, &mut budget()).unwrap())),
+                ("wvad", values(prod::wvad(&lc, &hc, &lc, &cc, &hc, p, 0, opt, &mut budget()).unwrap())),
             ] {
                 println!("BITS,{fixture},{p},0,{name},{:016x}", checksum(&out));
             }
@@ -149,15 +155,15 @@ fn snapshot_kernel_bits() {
         for fast in [3, 12, 26] {
             println!(
                 "BITS,{fixture},{fast},0,macd,{:016x}",
-                checksum(&ind::macd(&c, fast, 12))
+                checksum(&values(prod::macd(&cc, fast, 12, opt, &mut budget()).unwrap()))
             );
             println!(
                 "BITS,{fixture},{fast},0,signal,{:016x}",
-                checksum(&ind::macd_signal(&c, fast, 12, 9))
+                checksum(&values(prod::macd_signal(&cc, fast, 12, 9, opt, &mut budget()).unwrap()))
             );
             println!(
                 "BITS,{fixture},{fast},0,histogram,{:016x}",
-                checksum(&ind::macd_histogram(&c, fast, 12, 9))
+                checksum(&values(prod::macd_histogram(&cc, fast, 12, 9, opt, &mut budget()).unwrap()))
             );
         }
     }

@@ -67,7 +67,8 @@ fn supertrend_preserves_finite_near_max_centers_on_append() {
     use crate::IndicatorKernel;
     let price = f64::MAX * 0.75;
     let values = [price; 8];
-    let out = ind::supertrend(&values, &values, &values, 2, 3.0, false);
+    let vc = Column::f64(values.to_vec());
+    let out = super::col_to_f64(prod::supertrend(&vc, &vc, &vc, 2, 3.0, false, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap());
     let head = &values[..4];
     let kernel = IndicatorKernel::Volatility(ind::VolatilityCodec::supertrend(2, 3.0, false));
     let state = capture_words(kernel.clone(), &[head, head, head], 0).unwrap();
@@ -79,13 +80,13 @@ fn supertrend_preserves_finite_near_max_centers_on_append() {
 
 #[test]
 fn stochastic_momentum_uses_finite_near_max_window_centers() {
-    use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::raw::codec_test_support::{capture_words, column_values, resume_batch};
     use crate::IndicatorKernel;
     let high = [f64::MAX; 8];
     let low = [f64::MAX * 0.75; 8];
     let close = [high[0] * 0.5 + low[0] * 0.5; 8];
-    let out = ind::stoch_momentum_pass(&high, &low, &close, 2, 1, None, &mut ());
     let kernel = IndicatorKernel::StochasticMomentum { period: 2, smoothing: 1, signal: None };
+    let out = column_values(kernel.clone(), &[&high, &low, &close], 0).unwrap();
     let state = capture_words(kernel.clone(), &[&high[..4], &low[..4], &close[..4]], 0).unwrap();
     let (resumed, _) = resume_batch(kernel, &[&high, &low, &close], 0, 4, &state).unwrap();
     assert!(out[0].is_nan());
@@ -94,10 +95,11 @@ fn stochastic_momentum_uses_finite_near_max_window_centers() {
 
 #[test]
 fn ease_of_movement_uses_finite_near_max_bar_centers() {
-    let high = [f64::MAX; 5];
-    let low = [f64::MAX * 0.75; 5];
-    let volume = [f64::MAX; 5];
-    let out = ind::emv(&high, &low, &volume, 1, 0);
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    let high = col(&[f64::MAX; 5]);
+    let low = col(&[f64::MAX * 0.75; 5]);
+    let volume = col(&[f64::MAX; 5]);
+    let out = values(prod::emv(&high, &low, &volume, 1, 0, prop_options(), &mut budget()).unwrap());
     assert!(out[0].is_nan());
     assert_eq!(out[1..], [0.0; 4]);
 }

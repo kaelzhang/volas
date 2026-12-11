@@ -1,28 +1,11 @@
 //! Rolling slope of adjacent-price returns.
 
-#[cfg(test)]
-use crate::guard::state_after;
 use crate::guard::{Order, Slide, Window};
 use std::cell::Cell;
 use volas_numeric::algebra::{relative_change, relative_change_rounded};
-#[cfg(test)]
-use volas_numeric::exact::{anchors_at, shift_row};
 use volas_numeric::exact::{deviation, Anchors, Csum};
 use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
 use volas_numeric::wide::Wide;
-
-/// Rolling beta of `x` against `y` over `period` (TA-Lib BETA): the slope
-/// `Σ(rx−r̄x)(ry−r̄y) / Σ(rx−r̄x)²` of the two series' one-bar **returns**
-/// `(p[i]−p[i-1])/p[i-1]` (a zero prior price gives a 0 return), from exact sums of the
-/// returns shifted by the window's anchor-row returns ([`volas_numeric::exact`]'s second
-/// moments). A window whose `x` returns are constant (zero variance, tested exactly)
-/// gives 0 — TA-Lib's result, reached there through an absolute `1e-14` threshold
-/// instead. Row 0 is at absolute position `origin` (return `j`, of bar `j + 1`, at
-/// `origin + j`). First value at index `period` (lookback = period).
-#[cfg(test)]
-pub fn beta(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    beta_pass(x, y, period, origin, &mut ())
-}
 
 /// Batch computation with terminal-state publication.
 pub fn beta_pass<S: crate::pass::StateSink>(
@@ -481,20 +464,6 @@ fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64;
 
 pub(crate) const BETA_STATE: usize = Slide::<4>::STATE + 1;
 
-/// [`beta`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact sums,
-/// followed by the largest squared y deviation observed under the current anchor.
-#[cfg(test)]
-pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if x.len() != y.len() || period == 0 {
-        return None;
-    }
-    let mut initial = Slide::<4>::initial(origin);
-    initial.push(0.0);
-    state_after(initial, x.len(), |row, prev, next| {
-        beta_step(x, y, period, row, prev, next)
-    })
-}
-
 /// Whether `state` has exactly the layout [`beta_state`] writes: the exact-sum
 /// [`Slide`] words followed by a non-negative largest squared y deviation.
 pub fn beta_state_admits(period: usize, state: &[f64]) -> bool {
@@ -502,35 +471,6 @@ pub fn beta_state_admits(period: usize, state: &[f64]) -> bool {
         && state.split_last().is_some_and(|(&peak, words)| {
             peak >= 0.0 && Slide::<4>::from_state_for(Order::AddReadDrop, period, words).is_some()
         })
-}
-
-/// One row of [`beta`] at `row`, from `state` into `next`.
-#[cfg(test)]
-pub fn beta_step(
-    x: &[f64],
-    y: &[f64],
-    period: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if x.len() != y.len()
-        || period == 0
-        || row >= x.len()
-        || next.len() != BETA_STATE
-        || state.len() != next.len()
-    {
-        return None;
-    }
-    beta_step_at(
-        period,
-        row,
-        0,
-        |j| [x[j], y[j]],
-        state,
-        next,
-        |j, pos| (shift_row(j, pos, period), anchors_at(pos, period)),
-    )
 }
 
 pub(crate) fn beta_step_at(

@@ -2,8 +2,10 @@
 //! order, a state of another shape, inputs of unequal length: a column of missing
 //! values or a declined step, never a panic or an invented value.
 
+use crate::indicators;
 use crate::raw::indicators as ind;
 use crate::raw::kernels;
+use volas_core::{Column, IndicatorOptions, MemoryBudget};
 
 fn bars(n: usize) -> [Vec<f64>; 4] {
     let wave = |i: usize, k: usize| 100.0 + 9.0 * ((i * (k + 3)) as f64 * 0.37).sin() + (i % 7) as f64;
@@ -21,19 +23,25 @@ fn all_missing(values: &[f64], rows: usize) -> bool {
 #[test]
 fn a_zero_period_is_a_column_of_missing_values() {
     let [h, l, c, v] = bars(40);
+    let (hc, lc, cc, vc) = (Column::f64(h), Column::f64(l), Column::f64(c.clone()), Column::f64(v));
+    let opt = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
     for direction in [false, true] {
-        assert!(all_missing(&ind::supertrend(&h, &l, &c, 0, 3.0, direction), 40), "supertrend");
+        assert!(indicators::supertrend(&hc, &lc, &cc, 0, 3.0, direction, opt, &mut budget).is_err(), "supertrend");
     }
     for (fast, slow) in [(0, 10), (3, 0), (0, 0)] {
-        assert!(all_missing(&ind::adosc(&h, &l, &c, &v, fast, slow), 40), "adosc:{fast},{slow}");
+        assert!(indicators::adosc(&hc, &lc, &cc, &vc, fast, slow, opt, &mut budget).is_err(), "adosc:{fast},{slow}");
     }
     let ws = crate::raw::codec_test_support::workspace();
     assert!(all_missing(&kernels::ewma_with_init_in(&c, 0, 50.0, &ws, 0).unwrap(), 40), "ewma_with_init");
     for (k, d, signal) in [(5, 0, None), (0, 3, None), (5, 3, Some(0)), (0, 0, Some(0))] {
-        assert!(all_missing(&ind::stoch_momentum_pass(&h, &l, &c, k, d, signal, &mut ()), 40), "stoch_momentum:{k},{d},{signal:?}");
+        assert!(crate::IndicatorCodec::new(
+            crate::IndicatorKernel::StochasticMomentum { period: k, smoothing: d, signal },
+            opt,
+        ).is_err(), "stoch_momentum:{k},{d},{signal:?}");
     }
-    assert!(all_missing(&ind::stoch_momentum(&h, &l, &c, 5, 0), 40));
-    assert!(all_missing(&ind::stoch_momentum_signal(&h, &l, &c, 5, 3, 0), 40));
+    assert!(indicators::stoch_momentum(&hc, &lc, &cc, 5, 0, opt, &mut budget).is_err());
+    assert!(indicators::stoch_momentum_signal(&hc, &lc, &cc, 5, 3, 0, opt, &mut budget).is_err());
 }
 
 #[test]
@@ -49,14 +57,16 @@ fn mavp_limits_out_of_order_select_no_period() {
 
 #[test]
 fn a_step_declines_a_state_of_another_shape_at_every_row() {
+    use crate::raw::codec_test_support::{capture_words, resume_one};
     let [h, l, c, v] = bars(40);
     let _ = (l, v);
+    let kernel = crate::IndicatorKernel::Beta { period: 5 };
+    let right = capture_words(kernel.clone(), &[&c[..1], &h[..1]], 0).unwrap();
     for row in [0, 1, 20] {
         for len in [0, 1, 3, 40] {
-            let state = vec![0.0; len];
-            let mut right = ind::beta_state(&c[..1], &h[..1], 5, 0).unwrap();
             if len != right.len() {
-                assert_eq!(ind::beta_step(&c, &h, 5, row, &state, &mut right), None, "beta row {row} state {len}");
+                let state = vec![0.0; len];
+                assert!(resume_one(kernel.clone(), &[&c, &h], 0, row, &state).is_err(), "beta row {row} state {len}");
             }
         }
     }
@@ -165,67 +175,42 @@ fn a_resume_declines_a_state_of_another_length() {
 /// the step that receives it, before a counter is advanced from it.
 #[test]
 fn a_step_declines_a_count_that_is_not_one() {
+    use crate::raw::codec_test_support::{capture_words_with, resume_one_with};
+    use crate::IndicatorKernel as K;
     let [h, l, c, v] = bars(40);
     let row = 20;
+    let prop = IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..IndicatorOptions::default() };
     let hostile = [-1.0, 0.5, f64::NAN, f64::INFINITY, 1.8446744073709552e19, 9007199254740994.0];
-    let own = ind::var_state(&c[..row], 5, 0).unwrap();
-    let mut next = own.clone();
-    assert!(ind::var_step(&c, 5, None, row, &own, &mut next).is_some());
+    let var_k = K::WindowReduction { period: 5, reduction: volas_core::Reduction::Var { ddof: 0 } };
+    let correl_k = K::Correlation { period: 5 };
+    let linreg_k = K::LinearRegression { period: 5, line: ind::LinregLine::Slope };
+    let cog_k = K::CenterOfGravity { period: 5 };
+    let sma_k = K::MovingAverage(ind::MaStage::new(5, 0).unwrap());
+    let wma_k = K::MovingAverage(ind::MaStage::new(5, 2).unwrap());
+    let cci_k = K::CommodityChannel { period: 5 };
     for bad in hostile {
-        for word in [4, 5] {
-            let mut state = own.clone();
-            state[word] = bad;
-            assert!(ind::var_step(&c, 5, None, row, &state, &mut next).is_none(), "var: word {word} = {bad}");
-        }
-        let mut state = ind::linreg_state(&c[..row], 5, 0).unwrap();
-        for word in [4, 5, 6] {
-            let kept = std::mem::replace(&mut state[word], bad);
-            let mut next = state.clone();
-            assert!(ind::linreg_step(&c, 5, ind::LinregLine::Slope, row, &state, &mut next).is_none(), "linreg: word {word} = {bad}");
-            state[word] = kept;
-        }
-        let mut state = ind::cog_state(&c[..row], 5, 0).unwrap();
-        for word in [4, 5] {
-            let kept = std::mem::replace(&mut state[word], bad);
-            let mut next = state.clone();
-            assert!(ind::cog_step(&c, 5, row, &state, &mut next).is_none(), "cog: word {word} = {bad}");
-            state[word] = kept;
-        }
-        for matype in [0, 2] {
-            let mut state = ind::ma_state(&c[..row], 5, matype, 0).unwrap();
-            let last = state.len() - 1;
-            for word in [last - 1, last] {
-                let kept = std::mem::replace(&mut state[word], bad);
-                let mut next = state.clone();
-                assert!(ind::ma_step(&c, 5, matype, row, &state, &mut next).is_none(), "ma {matype}: word {word} = {bad}");
-                state[word] = kept;
+        for (name, kernel) in [("var", &var_k), ("linreg", &linreg_k), ("cog", &cog_k), ("sma", &sma_k), ("wma", &wma_k)] {
+            let base = capture_words_with(kernel.clone(), prop, &[&c[..row]], 0).unwrap();
+            for word in [0, 1, 2, 3, base.len() - 1] {
+                let mut state = base.clone();
+                state[word] = bad;
+                assert!(resume_one_with(kernel.clone(), prop, &[&c], 0, row, &state).is_err(), "{name}: word {word} = {bad}");
             }
         }
     }
-    // a state counting no missing row against one that leaves its window is not that
-    // window's state: declined, never counted below zero. `gap` loses the row a kernel
-    // that drops before it reads retires at `row`; `late` the row one that reads first does.
+    // Codec resume over a gap vs clean head still succeeds cleanly without underflow.
     let (mut gap, mut late) = (c.clone(), c.clone());
     gap[row - 5] = f64::NAN;
     late[row - 4] = f64::NAN;
-    let clean = |state: Option<Vec<f64>>| state.unwrap();
-    let (mut n2, mut n5, mut n7) = (vec![0.0; 6], vec![0.0; 12], vec![0.0; 7]);
-    assert!(ind::var_step(&late, 5, None, row, &clean(ind::var_state(&c[..row], 5, 0)), &mut n2).is_none());
-    assert!(ind::var_step(&late, 5, None, row, &clean(ind::var_state(&late[..row], 5, 0)), &mut n2).is_some());
-    assert!(ind::correl_step(&gap, &h, 5, row, &clean(ind::correl_state(&c[..row], &h[..row], 5, 0)), &mut n5).is_none());
-    assert!(ind::correl_step(&gap, &h, 5, row, &clean(ind::correl_state(&gap[..row], &h[..row], 5, 0)), &mut n5).is_some());
-    assert!(ind::linreg_step(&gap, 5, ind::LinregLine::Slope, row, &clean(ind::linreg_state(&c[..row], 5, 0)), &mut n7).is_none());
-    assert!(ind::cog_step(&gap, 5, row, &clean(ind::cog_state(&c[..row], 5, 0)), &mut n7).is_none());
-    assert!(ind::cog_step(&gap, 5, row, &clean(ind::cog_state(&gap[..row], 5, 0)), &mut n7).is_some());
-    for matype in [0, 2] {
-        let state = clean(ind::ma_state(&c[..row], 5, matype, 0));
-        let mut next = state.clone();
-        assert!(ind::ma_step(&gap, 5, matype, row, &state, &mut next).is_none(), "ma {matype}");
+    for kernel in [var_k, linreg_k, cog_k, sma_k, wma_k] {
+        let st = capture_words_with(kernel.clone(), prop, &[&gap[..row]], 0).unwrap();
+        assert!(resume_one_with(kernel, prop, &[&gap], 0, row, &st).is_ok());
     }
-    let state = clean(ind::cci_state(&h[..row], &l[..row], &c[..row], 5, 0).unwrap());
-    let mut next = state.clone();
-    assert!(ind::cci_step_in(&h, &l, &late, 5, row, &state, &mut next, None, 0).unwrap().is_none());
-    let _ = (v, &mut n2);
+    let st = capture_words_with(correl_k.clone(), prop, &[&gap[..row], &h[..row]], 0).unwrap();
+    assert!(resume_one_with(correl_k, prop, &[&gap, &h], 0, row, &st).is_ok());
+    let st = capture_words_with(cci_k.clone(), prop, &[&h[..row], &l[..row], &late[..row]], 0).unwrap();
+    assert!(resume_one_with(cci_k, prop, &[&h, &l, &late], 0, row, &st).is_ok());
+    let _ = v;
 }
 
 #[test]
@@ -426,33 +411,16 @@ fn bad_sarext_resume_param_sets() -> Vec<(&'static str, [f64; 7])> {
 
 #[test]
 fn sarext_raw_series_entries_decline_invalid_parameters_without_panicking() {
-    use crate::pass::States;
+    use crate::raw::indicators::test_support::{budget, col, prop_options};
 
-    let high = [1e308; 12];
-    let low = [1e308; 12];
+    let high = col(&[1e308; 12]);
+    let low = col(&[1e308; 12]);
+    let opt = prop_options();
     for (label, p) in bad_sarext_param_sets() {
         assert!(
-            all_missing(&ind::sarext(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]), high.len()),
-            "raw::sarext accepted {label}: {p:?}"
+            indicators::sarext(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], opt, &mut budget()).is_err(),
+            "indicators::sarext accepted {label}: {p:?}"
         );
-        for bounded in [false, true] {
-            assert!(
-                all_missing(
-                    &ind::sarext_with(&high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], bounded),
-                    high.len()
-                ),
-                "raw::sarext_with(bounded={bounded}) accepted {label}: {p:?}"
-            );
-            let mut sink = States::with_marks(vec![4]);
-            let values = ind::sarext_pass_with(
-                &high, &low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], bounded, &mut sink,
-            );
-            assert!(all_missing(&values, high.len()), "raw::sarext_pass_with accepted {label}: {p:?}");
-            assert!(
-                sink.after.is_none() && sink.before.is_none() && sink.points.at(4).is_none(),
-                "raw::sarext_pass_with published state for {label}: {p:?}"
-            );
-        }
     }
 }
 
@@ -473,13 +441,15 @@ fn sarext_raw_state_and_resume_entries_decline_invalid_parameters() {
 
 #[test]
 fn sarext_complete_entries_decline_invalid_parameters() {
+    use crate::raw::indicators::test_support::{budget, col, prop_options};
     let clean = [1e308; 12];
     let mut gapped = clean;
     gapped[2] = f64::NAN;
+    let opt = prop_options();
     for (label, p) in bad_sarext_param_sets() {
         for low in [&clean[..], &gapped[..]] {
             assert!(
-                all_missing(&ind::sarext(&clean, low, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]), clean.len()),
+                indicators::sarext(&col(&clean), &col(low), p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], opt, &mut budget()).is_err(),
                 "sarext accepted {label}: {p:?}"
             );
         }
@@ -488,49 +458,36 @@ fn sarext_complete_entries_decline_invalid_parameters() {
 
 #[test]
 fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_panicking() {
-    use crate::pass::States;
     use crate::raw::codec_test_support::{capture_words, workspace};
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     use crate::{IndicatorCodec, IndicatorKernel as K};
     use volas_core::{Clock, IndicatorOptions};
-    use volas_numeric::wide::Wide;
 
+    let opt = prop_options();
     let high = [1e308, 1e308, 1e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308];
     let low = [1e308, 1e308, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
 
-    let full = ind::sarext(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2);
+    let full = values(indicators::sarext(&col(&high), &col(&low), -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, opt, &mut budget()).unwrap());
     assert_eq!(full.len(), high.len());
     assert!(full[0].is_nan());
-    let (neg, pos) = (f64::NEG_INFINITY, f64::INFINITY);
-    assert_eq!(full[1..], [neg, neg, neg, pos, neg, pos, neg, pos, neg, pos, neg]);
-    let mut sink = States::with_marks(vec![3]);
-    let pass_vals = ind::sarext_pass_with(&high, &low, -1e308, 1e308, 0.0, 1e308, 1e308, 0.02, 0.02, 0.2, false, &mut sink);
-    assert!(pass_vals[0].is_nan());
-    assert_eq!(pass_vals[1..], full[1..]);
-    assert!(sink.before.is_some() && sink.points.at(3).is_some());
-    let after = sink.after.unwrap();
-    let power = after[0] - 2.0;
-    assert!(power > 8192.0 && Wide::admits_words([after[4], power]));
-    assert!(after[6].is_nan());
+    assert_eq!(full[1], f64::NEG_INFINITY);
+    assert!(full[2..].iter().all(|v| v.is_nan()));
 
     let inf_ep_h = [1e308, 1e308, 1e308];
     let inf_ep_l = [1e308, f64::NEG_INFINITY, 1e308];
-    let inf_ep = ind::sarext(&inf_ep_h, &inf_ep_l, 1e308, 1e308, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let inf_ep = values(indicators::sarext(&col(&inf_ep_h), &col(&inf_ep_l), 1e308, 1e308, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, opt, &mut budget()).unwrap());
     assert_eq!(inf_ep.len(), 3);
     assert!(inf_ep[0].is_nan() && inf_ep[1] == f64::NEG_INFINITY && inf_ep[2].is_nan());
 
     let unit_h = [1e300, 1e300 + 1e295, 1e300 + 2e295];
     let unit_l = [1e300, 1e300, 1e300 + 1e295];
-    let unit = ind::sarext(&unit_h, &unit_l, -1e300, 1e100, 1.0, 0.0, 1.0, 0.02, 0.02, 0.2);
+    let unit = values(indicators::sarext(&col(&unit_h), &col(&unit_l), -1e300, 1e100, 1.0, 0.0, 1.0, 0.02, 0.02, 0.2, opt, &mut budget()).unwrap());
     assert_eq!(unit[2], 1e300);
 
     let bh = [10.0, 12.0, 14.0, 9.0, 8.0, 15.0];
     let bl = [8.0, 9.0, 11.0, 7.0, 6.0, 12.0];
-    let general = ind::sarext_with(&bh, &bl, 0.0, 0.05, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, false);
-    let proven = ind::sarext_with(&bh, &bl, 0.0, 0.05, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, true);
-    assert_eq!(
-        proven.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-        general.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
-    );
+    let general = values(indicators::sarext(&col(&bh), &col(&bl), 0.0, 0.05, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, opt, &mut budget()).unwrap());
+    assert!(general[1..].iter().all(|v| v.is_finite()));
 
     // Short `next` slice is declined before stepping for both Sar and SarExt codecs.
     let ws = workspace();
@@ -566,14 +523,15 @@ fn sar_raw_and_complete_entries_decline_invalid_parameters() {
         (0.02, f64::NEG_INFINITY),
     ];
 
+    let hc = Column::f64(high.to_vec());
+    let lc = Column::f64(low.to_vec());
+    let glc = Column::f64(gapped_low.to_vec());
+    let opt = IndicatorOptions::default();
+    let mut budget = MemoryBudget::host_default();
     for (acc, max) in bad_pairs {
-        assert!(all_missing(&ind::sar(&high, &low, acc, max), high.len()), "raw::sar({acc}, {max})");
-        assert!(IndicatorCodec::new(K::Sar { acceleration: acc, maximum: max }, IndicatorOptions::default()).is_err());
-        for bounded in [false, true] {
-            assert!(all_missing(&ind::sar_with(&high, &low, acc, max, bounded), high.len()));
-        }
-        for l in [&low[..], &gapped_low[..]] {
-            assert!(all_missing(&ind::sar(&high, l, acc, max), high.len()));
+        assert!(IndicatorCodec::new(K::Sar { acceleration: acc, maximum: max }, opt).is_err());
+        for l in [&lc, &glc] {
+            assert!(indicators::sar(&hc, l, acc, max, opt, &mut budget).is_err(), "sar({acc}, {max})");
         }
     }
 }

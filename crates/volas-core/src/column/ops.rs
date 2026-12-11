@@ -467,9 +467,11 @@ impl Column {
             total_rows,
             join_plan.buffer_kind(),
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let out = Column::join_segments_admitted(&segments, join_plan, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(out)
     }
 

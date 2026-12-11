@@ -412,13 +412,6 @@ impl SmoothingCodec {
         self.run::<false, S>(data, states)
     }
 
-    /// Compute values and capture snapshots tied to this bound directive.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn bound_pass<S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
-        self.run::<true, S>(data, states)
-    }
-
     fn run<const BOUND: bool, S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
         let Some(mut output) = states.output(data.len(), f64::NAN) else {
             return Vec::new();

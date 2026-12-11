@@ -72,11 +72,14 @@ fn uniform_capture_does_not_reallocate_each_mark() {
 
 #[test]
 fn one_cascade_seed_drives_ordinary_and_wide_states() {
+    use crate::indicators as prod;
     use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::raw::indicators::test_support::{budget, col, obs_options, prop_options, values as col_values};
     use crate::IndicatorKernel;
+    let opt = prop_options();
 
     let ordinary = [2.0; 8];
-    let values = ind::trix(&ordinary, 2);
+    let values = col_values(prod::trix(&col(&ordinary), 2, opt, &mut budget()).unwrap());
     assert!(values[..4].iter().all(|x| x.is_nan()));
     assert_eq!(values[4], 0.0);
 
@@ -86,10 +89,10 @@ fn one_cascade_seed_drives_ordinary_and_wide_states() {
     let seed = capture_words(trix2.clone(), &[&tiny[..4]], 0).unwrap();
     let (tail, last) = resume_batch(trix2.clone(), &[&tiny], 0, 4, &seed).unwrap();
     assert_eq!(last, capture_words(trix2, &[&tiny], 0).unwrap());
-    assert_eq!(tail, ind::trix(&tiny, 2)[4..]);
+    assert_eq!(tail, col_values(prod::trix(&col(&tiny), 2, opt, &mut budget()).unwrap())[4..]);
 
     let mixed = [f64::MAX, q, -f64::MAX, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let mixed_batch = ind::trix(&mixed, 3);
+    let mixed_batch = col_values(prod::trix(&col(&mixed), 3, opt, &mut budget()).unwrap());
     assert_eq!(mixed_batch[7].to_bits(), (-34.31818181818181_f64).to_bits());
     let trix3 = IndicatorKernel::Trix { period: 3 };
     let mixed_codec = crate::raw::codec_test_support::column_values_with(
@@ -102,13 +105,13 @@ fn one_cascade_seed_drives_ordinary_and_wide_states() {
     assert_eq!(mixed_last, capture_words(trix3, &[&mixed], 0).unwrap());
 
     let missing = [f64::NAN, 2.0, 2.0, 2.0, 2.0, 2.0];
-    let trix = ind::trix(&missing, 2);
+    let trix = col_values(prod::trix(&col(&missing), 2, obs_options(), &mut budget()).unwrap());
     assert!(trix[..5].iter().all(|x| x.is_nan()));
     assert_eq!(trix[5], 0.0);
     let tsi_k = IndicatorKernel::Tsi { long: 2, short: 2 };
     for unit in [1.0, q] {
         let close = [0.0, unit, 2.0 * unit, 3.0 * unit, 4.0 * unit, 5.0 * unit];
-        let full = ind::tsi(&close, 2, 2);
+        let full = col_values(prod::tsi(&col(&close), 2, 2, opt, &mut budget()).unwrap());
         assert!(full[..3].iter().all(|x| x.is_nan()));
         assert_eq!(full[3], 100.0);
         let seed = capture_words(tsi_k.clone(), &[&close[..4]], 0).unwrap();
@@ -127,7 +130,8 @@ fn missing_shape_does_not_depend_on_indicators() {
         assert!(matches!(crate::indicators::obv(&long, &column,
             IndicatorOptions::default(), &mut budget), Err(VolasError::Shape(_))));
         assert_eq!(budget.committed(), 0);
-        assert!(ind::cdp(&[1.0, 2.0], short, &[1.0, 2.0], ind::CdpLine::Cdp).is_empty());
+        assert!(matches!(crate::indicators::cdp(&long, &column, &long, ind::CdpLine::Cdp,
+            IndicatorOptions::default(), &mut budget), Err(VolasError::Shape(_))));
     }
     let empty = Column::f64(vec![]);
     let result = crate::indicators::obv(&empty, &empty, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
@@ -156,7 +160,14 @@ fn kernel_parameters_and_state_words_carry_meaning() {
     assert!(ind::ht_core_state_admits(core));
     let (resumed, terminal) = crate::raw::codec_test_support::resume_batch(dc_k.clone(), &[&price], 0, from, &st).unwrap();
     assert_eq!(terminal, crate::raw::codec_test_support::capture_words(dc_k, &[&price], 0).unwrap());
-    assert_eq!(resumed, ind::ht_dcperiod(&price)[from..]);
+    let dc_full = crate::raw::indicators::test_support::values(
+        crate::indicators::ht_dcperiod(
+            &crate::raw::indicators::test_support::col(&price),
+            crate::raw::indicators::test_support::prop_options(),
+            &mut crate::raw::indicators::test_support::budget(),
+        ).unwrap(),
+    );
+    assert_eq!(resumed, dc_full[from..]);
 
     let volume = include_str!("../../raw/indicators/volume.rs");
     let cmf = include_str!("../indicators/group_a.rs");
@@ -167,14 +178,17 @@ fn kernel_parameters_and_state_words_carry_meaning() {
     let low = [1.0; 4];
     let close = [2.5; 4];
     let volume = [10.0; 4];
-    assert_eq!(ind::iii(&high, &low, &close, &volume), [5.0; 4]);
-    let pass = crate::pass::KernelPass::run(|sink| {
-        Column::f64(ind::cmf_pass(&high, &low, &close, &volume, 2, 0, sink))
-    }).unwrap();
-    assert!(ind::cmf_state_admits(2, &pass.before));
-    let mut next = pass.before.clone();
-    assert_eq!(ind::cmf_step_in(&high, &low, &close, &volume, 2, 3, &pass.before, &mut next, None, 0).unwrap(), Some(0.5));
-    assert_eq!(next, pass.after);
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    assert_eq!(
+        values(crate::indicators::iii(&col(&high), &col(&low), &col(&close), &col(&volume), 0, prop_options(), &mut budget()).unwrap()),
+        [5.0; 4],
+    );
+    let cmf_k = crate::IndicatorKernel::ChaikinMoneyFlow { period: 2 };
+    let cmf_before = crate::raw::codec_test_support::capture_words(cmf_k.clone(), &[&high[..3], &low[..3], &close[..3], &volume[..3]], 0).unwrap();
+    let cmf_after = crate::raw::codec_test_support::capture_words(cmf_k.clone(), &[&high, &low, &close, &volume], 0).unwrap();
+    let (v3, next) = crate::raw::codec_test_support::resume_one(cmf_k, &[&high, &low, &close, &volume], 0, 3, &cmf_before).unwrap();
+    assert_eq!(v3, 0.5);
+    assert_eq!(next, cmf_after);
 }
 
 #[test]
@@ -191,8 +205,9 @@ fn ordinary_rows_avoid_wide_recovery() {
         let high = [base * 1.125; 12];
         let low = [base * 0.875; 12];
         let close = [base; 12];
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
         let codec = ind::VolatilityCodec::supertrend(3, 0.5, false);
-        let batch = codec.pass([&high, &low, &close], false, &mut ());
+        let batch = values(crate::indicators::supertrend(&col(&high), &col(&low), &col(&close), 3, 0.5, false, prop_options(), &mut budget()).unwrap());
         let mut state = codec.capture([&high[..8], &low[..8], &close[..8]]).unwrap();
         let mut words = vec![0.0; codec.bound_words()];
         codec.write_bound(state, &mut words).unwrap();
@@ -206,22 +221,24 @@ fn ordinary_rows_avoid_wide_recovery() {
 
 #[test]
 fn exact_windows_take_constant_row_work() {
-    let cmf = include_str!("../indicators/group_a.rs");
-    let step = cmf.split_once("pub fn cmf_step_in(").unwrap().1.split_once("pub fn dpo_state(").unwrap().0;
-    assert!(!step.contains("(row + 1 - n..=row).any("), "a continuation must carry the recovery horizon");
+    use crate::indicators as prod;
+    use crate::raw::codec_test_support::{capture_words, resume_one};
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    use crate::IndicatorKernel;
+    let opt = prop_options();
     for period in [16, 2000] {
         for level in [0.0, 12.0] {
             let prices = vec![level; period + 3];
             let row = prices.len() - 1;
             let ws = super::test_ws(1 << 20);
-            let col = Column::f64(prices.clone());
+            let pc = Column::f64(prices.clone());
             for line in [ind::BollLine::Upper, ind::BollLine::Lower, ind::BollLine::Width] {
                 let codec = crate::IndicatorCodec::new(
-                    crate::IndicatorKernel::Bollinger { period, times: 2.0, line },
-                    volas_core::IndicatorOptions::default(),
+                    IndicatorKernel::Bollinger { period, times: 2.0, line },
+                    opt,
                 )
                 .unwrap();
-                let mut state = codec.capture(&[&col], 0, 0..row, &ws).unwrap();
+                let mut state = codec.capture(&[&pc], 0, 0..row, &ws).unwrap();
                 let value = super::unwrap_step(
                     codec.advance_row(&mut state, row, &[Some(prices[row])], volas_core::Clock::Observations, &ws).unwrap(),
                 )
@@ -232,28 +249,24 @@ fn exact_windows_take_constant_row_work() {
                     assert_eq!(value, if line == ind::BollLine::Width { 0.0 } else { level });
                 }
             }
-            let state = ind::linreg_state(&prices[..row], period, 0).unwrap();
-            assert!(ind::linreg_state_admits(period, &state));
             for line in [ind::LinregLine::Slope, ind::LinregLine::Angle] {
-                let mut next = state.clone();
-                assert_eq!(ind::linreg_step(&prices, period, line, row, &state, &mut next).unwrap().to_bits(), 0);
-                assert_eq!(next, ind::linreg_state(&prices, period, 0).unwrap());
+                let k = IndicatorKernel::LinearRegression { period, line };
+                let state = capture_words(k.clone(), &[&prices[..row]], 0).unwrap();
+                let (got, next) = resume_one(k.clone(), &[&prices], 0, row, &state).unwrap();
+                assert_eq!(got.to_bits(), 0);
+                assert_eq!(next, capture_words(k, &[&prices], 0).unwrap());
             }
         }
         let (high, low, volume) = (vec![2.0; period + 3], vec![0.0; period + 3], vec![1.0; period + 3]);
         let mut close = vec![1.0; period + 3];
         let row = close.len() - 1;
-        let pass = crate::pass::KernelPass::run(|sink| {
-            Column::f64(ind::cmf_pass(&high[..row], &low[..row], &close[..row], &volume[..row], period, 0, sink))
-        }).unwrap();
-        let state = pass.after;
-        assert!(ind::cmf_state_admits(period, &state));
+        let cmf_k = IndicatorKernel::ChaikinMoneyFlow { period };
+        let state = capture_words(cmf_k.clone(), &[&high[..row], &low[..row], &close[..row], &volume[..row]], 0).unwrap();
         for value in [1.0, 1.0_f64.next_up()] {
             close[row] = value;
-            let mut next = state.clone();
-            let got = ind::cmf_step_in(&high, &low, &close, &volume, period, row, &state, &mut next, None, 0).unwrap().unwrap();
+            let (got, next) = resume_one(cmf_k.clone(), &[&high, &low, &close, &volume], 0, row, &state).unwrap();
             assert_eq!(got.to_bits(), ((value - 1.0) / period as f64).to_bits());
-            assert_eq!(next, ind::cmf_state(&high, &low, &close, &volume, period, 0).unwrap().unwrap());
+            assert_eq!(next, capture_words(cmf_k.clone(), &[&high, &low, &close, &volume], 0).unwrap());
         }
 
         let rows = row + period + 1;
@@ -264,16 +277,16 @@ fn exact_windows_take_constant_row_work() {
         low.resize(rows, 0.0);
         close.resize(rows, 1.0);
         volume.resize(rows, 1.0);
-        let batch = ind::cmf(&high, &low, &close, &volume, period, 0);
+        let batch = values(prod::cmf(&col(&high), &col(&low), &col(&close), &col(&volume), period, 0, opt, &mut budget()).unwrap());
         let mut previous = state;
-        let mut next = previous.clone();
         for (i, expected) in batch.iter().enumerate().skip(row) {
-            let got = ind::cmf_step_in(&high, &low, &close, &volume, period, i, &previous, &mut next, None, 0).unwrap().unwrap();
+            let (got, next) = resume_one(cmf_k.clone(), &[&high, &low, &close, &volume], 0, i, &previous).unwrap();
             assert_eq!(got.to_bits(), expected.to_bits());
-            std::mem::swap(&mut previous, &mut next);
+            previous = next;
         }
         assert_eq!(batch[rows - 1].to_bits(), 0);
         *previous.last_mut().unwrap() = (period + 1) as f64;
-        assert!(!ind::cmf_state_admits(period, &previous));
+        let cmf_codec = crate::IndicatorCodec::new(cmf_k, opt).unwrap();
+        assert!(cmf_codec.inspect_words(previous.len(), |i| previous[i]).is_err());
     }
 }

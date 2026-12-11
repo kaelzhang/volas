@@ -38,16 +38,34 @@ fn an_unmet_recursive_average_does_not_publish_a_period_sized_state() {
 
 #[test]
 fn a_recursive_average_capture_does_not_allocate_beyond_its_rows() {
-    assert!(ind::ma_state(&CLOSE, PERIOD, 1, 0).is_none());
+    use crate::raw::codec_test_support::capture_words;
+    use crate::{IndicatorCodec, IndicatorKernel};
+    use volas_core::IndicatorOptions;
+    let kernel = IndicatorKernel::MovingAverage(MaStage::new(PERIOD, 1).unwrap());
+    let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
+    let words = capture_words(kernel, &[&CLOSE], 0).unwrap();
+    assert!(words.len() <= codec.state_words_for_prefix(CLOSE.len()).unwrap());
+    assert!(words.len() < PERIOD);
 }
 
 #[test]
 fn stochastic_capture_does_not_allocate_an_unmet_recursive_seed() {
-    for stages in [&[(PERIOD, 1)][..], &[(3, 0), (PERIOD, 1)][..]] {
-        assert!(
-            ind::stoch_state(&CLOSE, &CLOSE, &CLOSE, 5, stages, 0).is_none(),
-            "{stages:?}"
-        );
+    use crate::raw::codec_test_support::capture_words;
+    use crate::{IndicatorCodec, IndicatorKernel};
+    use volas_core::IndicatorOptions;
+    for period in [PERIOD, 4096] {
+        for stages in [
+            [MaStage::new(period, 1), None],
+            [MaStage::new(3, 0), MaStage::new(period, 1)],
+        ] {
+            let kernel = IndicatorKernel::Stochastic { period: 5, stages, rsi_period: None };
+            let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
+            let words = capture_words(kernel, &[&CLOSE, &CLOSE, &CLOSE], 0).unwrap();
+            assert!(words.len() <= codec.state_words_for_prefix(CLOSE.len()).unwrap());
+            if period > PERIOD {
+                assert!(words.len() < period, "{stages:?}: {} >= {period}", words.len());
+            }
+        }
     }
 }
 
@@ -67,21 +85,18 @@ fn smi_capture_does_not_allocate_an_unmet_recursive_seed() {
 
 #[test]
 fn short_histories_do_not_allocate_period_sized_state() {
+    use crate::raw::codec_test_support::capture_words;
+    use crate::IndicatorKernel;
     let c = &CLOSE[..3];
     let period = 8192;
-    let captures = [
-        (
-            "stoch",
-            ind::stoch_state(c, c, c, 3, &[(3, 0), (period, 0)], 0),
-        ),
-        ("dkx", ind::dkx_state(c, c, c, c, Some(period), 0)),
-        ("hma", ind::hma_state(c, period, 0)),
-    ];
-    let allocated: Vec<_> = captures
-        .into_iter()
-        .filter_map(|(name, v)| v.map(|v| (name, v.capacity())))
-        .collect();
-    assert!(allocated.is_empty(), "{allocated:?}");
+    for (name, kernel, inputs) in [
+        ("stoch", IndicatorKernel::Stochastic { period: 3, stages: [MaStage::new(3, 0), MaStage::new(period, 0)], rsi_period: None }, vec![c, c, c]),
+        ("dkx", IndicatorKernel::FiniteComposition(ind::FiniteComposition::dkx(Some(period)).unwrap()), vec![c, c, c, c]),
+        ("hma", IndicatorKernel::FiniteComposition(ind::FiniteComposition::hma(period).unwrap()), vec![c]),
+    ] {
+        let words = capture_words(kernel, &inputs, 0).unwrap();
+        assert!(words.len() < period, "{name}: {} >= {period}", words.len());
+    }
 }
 
 #[test]

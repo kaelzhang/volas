@@ -465,14 +465,14 @@ fn reduce_cells<'a>(
         while let Some(cell) = next_cell(budget) {
             fold.push(numeric_value(dtype, cell?), budget)?;
         }
-        return numeric_result(dtype, fold.finish()?);
+        return numeric_result(dtype, fold.finish_in_budget(budget)?);
     }
     let mut scope = budget.scope();
     let mut fold = ColumnFold::new(dtype, op, options, &mut scope)?;
     while let Some(cell) = next_cell(&mut scope) {
         fold.push(cell?, &mut scope, |text, _| Ok(text))?;
     }
-    fold.finish()
+    fold.finish_in_budget(&scope)
 }
 
 #[doc(hidden)]
@@ -572,9 +572,17 @@ impl<T> ColumnFold<T> {
     where
         T: Clone,
     {
+        self.finish_in_budget(&MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn finish_in_budget(&self, budget: &MemoryBudget) -> Result<FoldCellValue<T>>
+    where
+        T: Clone,
+    {
         Ok(match self {
             Self::Count(count) => FoldCellValue::Number(Scalar::I64(*count)),
-            Self::Numeric { dtype, fold } => numeric_result(*dtype, fold.finish()?)?,
+            Self::Numeric { dtype, fold } => numeric_result(*dtype, fold.finish_in_budget(budget)?)?,
             Self::Selection(state) => {
                 if (!state.options.skipna && state.missing) || state.observed < state.options.min_count {
                     FoldCellValue::Missing

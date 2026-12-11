@@ -42,10 +42,13 @@ fn flat_brar_br_keeps_linear_work() {
 
 #[test]
 fn one_sided_vr_keeps_linear_work() {
+    use crate::indicators as prod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values as col_values};
     const W: usize = 64;
     const N: usize = 3 * W;
     let close: Vec<_> = (1..=N).map(|i| i as f64).collect();
-    let (values, _) = measure_work(16 * N, || ind::vr(&close, &[1.0; N], W, 0));
+    let (cc, vc) = (col(&close), col(&[1.0; N]));
+    let (values, _) = measure_work(16 * N, || col_values(prod::vr(&cc, &vc, W, 0, prop_options(), &mut budget()).unwrap()));
     assert!(values[..W].iter().all(|x| x.is_nan()));
     assert!(values[W..].iter().all(|&x| x == f64::INFINITY));
 }
@@ -61,12 +64,15 @@ fn flat_chop_keeps_linear_work() {
 
 #[test]
 fn dpo_near_mean_keeps_linear_work() {
+    use crate::indicators as prod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values as col_values};
     const W: usize = 63;
     const N: usize = 3 * W;
     // The average is 1 + one third of an ULP at 1. The two repeated
     // 1.0 prices therefore cancel the upper word of the mean exactly.
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { 1.0_f64.next_up() } else { 1.0 }).collect();
-    let (values, _) = measure_work(16 * N, || ind::dpo(&close, W, 0));
+    let cc = col(&close);
+    let (values, _) = measure_work(16 * N, || col_values(prod::dpo(&cc, W, 0, prop_options(), &mut budget()).unwrap()));
     for (row, &value) in values.iter().enumerate().skip(W - 1) {
         let want = if (row - W / 2 - 1) % 3 == 2 { 2.0 } else { -1.0 } * f64::EPSILON / 3.0;
         assert_eq!(value.to_bits(), want.to_bits(), "row {row}");
@@ -135,14 +141,17 @@ fn beta_sparse_recovery_keeps_linear_work() {
 
 #[test]
 fn accbands_overflowing_edges_keep_linear_work() {
+    use crate::indicators as prod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values as col_values};
     const W: usize = 63;
     const N: usize = 3 * W;
     let high: Vec<_> = (0..N).map(|i| if i.is_multiple_of(2) { -f64::MAX } else { f64::MAX }).collect();
     let low: Vec<_> = high.iter().map(|&x| 0.5 * x).collect();
-    let (out, _) = measure_work(16 * N, || ind::accbands_upper(&high, &low, W, 0));
+    let (hc, lc) = (col(&high), col(&low));
+    let (out, _) = measure_work(16 * N, || col_values(prod::accbands_upper(&hc, &lc, W, 0, prop_options(), &mut budget()).unwrap()));
     assert!(out[..W - 1].iter().all(|x| x.is_nan()));
     for (i, &value) in out.iter().enumerate().skip(W - 1) {
-        let single = ind::accbands_upper(&high[i + 1 - W..=i], &low[i + 1 - W..=i], W, 0);
+        let single = col_values(prod::accbands_upper(&col(&high[i + 1 - W..=i]), &col(&low[i + 1 - W..=i]), W, 0, prop_options(), &mut budget()).unwrap());
         assert_eq!(value.to_bits(), single[W - 1].to_bits(), "row {i}");
     }
 }

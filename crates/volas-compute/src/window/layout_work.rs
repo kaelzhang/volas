@@ -15,25 +15,24 @@ pub(super) fn count_window_layout_work(layouts: usize, domain_rows: usize) {
     });
 }
 
-/// Measure completed window layout classifications, domain checks and span scans.
-#[cfg(test)]
-fn measure_window_layout_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
-    struct Restore(Option<[usize; 3]>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            WINDOW_LAYOUT.set(self.0);
-        }
-    }
-    let _restore = Restore(WINDOW_LAYOUT.replace(Some([0; 3])));
-    let output = f();
-    (output, WINDOW_LAYOUT.get().unwrap())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::measure_window_layout_work;
+    use super::WINDOW_LAYOUT;
     use crate::window::{WindowMetric, WindowRequest};
     use volas_core::{Column, DataFrame, MemoryBudget};
+
+    /// Measure completed window layout classifications, domain checks and span scans.
+    fn measure_window_layout_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
+        struct Restore(Option<[usize; 3]>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WINDOW_LAYOUT.set(self.0);
+            }
+        }
+        let _restore = Restore(WINDOW_LAYOUT.replace(Some([0; 3])));
+        let output = f();
+        (output, WINDOW_LAYOUT.get().unwrap())
+    }
 
     #[test]
     fn window_layout_work_belongs_to_the_window_executor() {

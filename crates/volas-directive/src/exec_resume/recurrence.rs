@@ -415,9 +415,12 @@ fn typed_workspace(
     let bytes = typed_work_bytes(cmd, options, rows, prefix)?.expect("admitting a typed command");
     let mut plan = MaterializationPlan::new("directive math state", rows);
     let slot = plan.push_workspace(0, bytes.saturating_add(resident));
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default())?;
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope)?;
     let workspace = admitted.workspace(slot)?;
     admitted.finish();
+    scope.commit();
     Ok(workspace)
 }
 

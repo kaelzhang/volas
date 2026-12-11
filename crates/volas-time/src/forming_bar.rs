@@ -396,123 +396,115 @@ impl FormingBar {
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
         on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
     ) -> Result<FoldOutcome> {
-        let (outcome, growth) = {
-            let mut scope = budget.scope();
-            let single = single_row_slice(bar, row, row_out_of_bounds, &mut scope)?;
-            if !matches!(self.state, FormingState::Open { .. }) {
-                let after_transient = scope.committed();
-                let new_row = self.start_first_bar(&single, &mut scope, check_i64)?;
-                let growth = scope.committed().saturating_sub(after_transient);
-                (
-                    FoldOutcome::Updated {
-                        row: new_row,
-                        replaced_last_fine: false,
-                    },
-                    growth,
-                )
-            } else {
-                let FormingState::Open {
-                    bars: open_bars,
-                    key: open_key,
-                    aggregate,
-                    layout: held_layout,
-                } = &self.state
-                else {
-                    unreachable!("checked Open above");
-                };
-                let open_key = *open_key;
-                let has_aggregate = aggregate.is_some();
-                let tz = open_bars.index().tz();
-                let last_ts = last_timestamp(open_bars)?;
+        let mut scope = budget.scope();
+        let single = single_row_slice(bar, row, row_out_of_bounds, &mut scope)?;
+        if !matches!(self.state, FormingState::Open { .. }) {
+            scope.mark_transient();
+            let new_row = self.start_first_bar(&single, &mut scope, check_i64)?;
+            drop(single);
+            scope.commit();
+            return Ok(FoldOutcome::Updated {
+                row: new_row,
+                replaced_last_fine: false,
+            });
+        }
+        let FormingState::Open {
+            bars: open_bars,
+            key: open_key,
+            aggregate,
+            layout: held_layout,
+        } = &self.state
+        else {
+            unreachable!("checked Open above");
+        };
+        let open_key = *open_key;
+        let has_aggregate = aggregate.is_some();
+        let tz = open_bars.index().tz();
+        let last_ts = last_timestamp(open_bars)?;
 
-                let mut layout = held_layout.clone();
-                let admitted = FoldLayout::admit_cached(
-                    &mut layout,
+        let mut layout = held_layout.clone();
+        let admitted = FoldLayout::admit_cached(
+            &mut layout,
+            open_bars,
+            &single,
+            |n| self.spec.agg_for(n).as_combine_op(),
+            self.spec.reduction_options(),
+            &mut scope,
+        )?;
+        scope.mark_transient();
+        let proof = admitted.bar(0)?;
+        let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
+        let key = timed.key();
+
+        let outcome = if key > open_key && timed.timestamp() > last_ts {
+            let new_row =
+                self.commit_rollover(&proof, &timed, &mut scope, check_i64, on_rollover)?;
+            self.set_layout(layout);
+            FoldOutcome::RolledOver {
+                closed_key: open_key,
+                new_row,
+            }
+        } else if key != open_key {
+            return Err(VolasError::Value(
+                "period aggregate push requires an increasing bar in the same period, or a re-send of its latest timestamp"
+                    .into(),
+            ));
+        } else if !has_aggregate && timed.timestamp() == last_ts {
+            let mut corrected = open_bars.try_clone()?;
+            let append = proof.prepare_append(&mut corrected)?;
+            let replaced_last_fine = append.replaces();
+            append.reserve(&mut scope)?.land();
+            let agg = RunningAggregate::new_in_budget(
+                &corrected,
+                &self.spec,
+                self.time_frame,
+                &tz,
+                &mut scope,
+            )?;
+            let row = agg.current().try_clone()?;
+            check_row_i64(&row, check_i64)?;
+            self.state = FormingState::Open {
+                bars: corrected,
+                key: open_key,
+                aggregate: Some(agg),
+                layout,
+            };
+            FoldOutcome::Updated {
+                row,
+                replaced_last_fine,
+            }
+        } else {
+            let FormingState::Open {
+                bars: open_bars,
+                aggregate,
+                layout: held_layout,
+                ..
+            } = &mut self.state
+            else {
+                unreachable!("checked Open above");
+            };
+            if aggregate.is_none() {
+                *aggregate = Some(RunningAggregate::new_in_budget(
                     open_bars,
-                    &single,
-                    |n| self.spec.agg_for(n).as_combine_op(),
-                    self.spec.reduction_options(),
+                    &self.spec,
+                    self.time_frame,
+                    &tz,
                     &mut scope,
-                )?;
-                let after_transient = scope.committed();
-                let proof = admitted.bar(0)?;
-                let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
-                let key = timed.key();
-
-                let outcome = if key > open_key && timed.timestamp() > last_ts {
-                    let new_row =
-                        self.commit_rollover(&proof, &timed, &mut scope, check_i64, on_rollover)?;
-                    self.set_layout(layout);
-                    FoldOutcome::RolledOver {
-                        closed_key: open_key,
-                        new_row,
-                    }
-                } else if key != open_key {
-                    return Err(VolasError::Value(
-                        "period aggregate push requires an increasing bar in the same period, or a re-send of its latest timestamp"
-                            .into(),
-                    ));
-                } else if !has_aggregate && timed.timestamp() == last_ts {
-                    let mut corrected = open_bars.try_clone()?;
-                    let append = proof.prepare_append(&mut corrected)?;
-                    let replaced_last_fine = append.replaces();
-                    append.reserve(&mut scope)?.land();
-                    let agg = RunningAggregate::new_in_budget(
-                        &corrected,
-                        &self.spec,
-                        self.time_frame,
-                        &tz,
-                        &mut scope,
-                    )?;
-                    let row = agg.current().try_clone()?;
-                    check_row_i64(&row, check_i64)?;
-                    self.state = FormingState::Open {
-                        bars: corrected,
-                        key: open_key,
-                        aggregate: Some(agg),
-                        layout,
-                    };
-                    FoldOutcome::Updated {
-                        row,
-                        replaced_last_fine,
-                    }
-                } else {
-                    let FormingState::Open {
-                        bars: open_bars,
-                        aggregate,
-                        layout: held_layout,
-                        ..
-                    } = &mut self.state
-                    else {
-                        unreachable!("checked Open above");
-                    };
-                    if aggregate.is_none() {
-                        *aggregate = Some(RunningAggregate::new_in_budget(
-                            open_bars,
-                            &self.spec,
-                            self.time_frame,
-                            &tz,
-                            &mut scope,
-                        )?);
-                    }
-                    let aggregate = aggregate.as_mut().expect("initialized above");
-                    let append = proof.prepare_append(open_bars)?;
-                    let replaced_last_fine = append.replaces();
-                    aggregate.publish_bar_checked(append, &timed, last_ts, &mut scope, check_i64)?;
-                    let row = aggregate.current().try_clone()?;
-                    *held_layout = layout;
-                    FoldOutcome::Updated {
-                        row,
-                        replaced_last_fine,
-                    }
-                };
-                let growth = scope.committed().saturating_sub(after_transient);
-                (outcome, growth)
+                )?);
+            }
+            let aggregate = aggregate.as_mut().expect("initialized above");
+            let append = proof.prepare_append(open_bars)?;
+            let replaced_last_fine = append.replaces();
+            aggregate.publish_bar_checked(append, &timed, last_ts, &mut scope, check_i64)?;
+            let row = aggregate.current().try_clone()?;
+            *held_layout = layout;
+            FoldOutcome::Updated {
+                row,
+                replaced_last_fine,
             }
         };
-        if growth > 0 {
-            budget.charge_persistent(1, growth, ROLE)?;
-        }
+        drop(single);
+        scope.commit();
         Ok(outcome)
     }
 
@@ -524,60 +516,55 @@ impl FormingBar {
         row: usize,
         budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        let (new_row, growth) = {
-            let mut scope = budget.scope();
-            let single = single_row_slice(bar, row, row_out_of_bounds, &mut scope)?;
-            if !matches!(self.state, FormingState::Open { .. }) {
-                let after_transient = scope.committed();
-                let new_row = self.start_first_bar(&single, &mut scope, &mut |_, _| Ok(()))?;
-                let growth = scope.committed().saturating_sub(after_transient);
-                (new_row, growth)
-            } else {
-                let FormingState::Open {
-                    bars: open_bars,
-                    key: open_key,
-                    layout: held_layout,
-                    ..
-                } = &self.state
-                else {
-                    unreachable!("checked Open above");
-                };
-                let open_key = *open_key;
-                let tz = open_bars.index().tz();
-                let last_ts = last_timestamp(open_bars)?;
-
-                let mut layout = held_layout.clone();
-                let admitted = FoldLayout::admit_cached(
-                    &mut layout,
-                    open_bars,
-                    &single,
-                    |n| self.spec.agg_for(n).as_combine_op(),
-                    self.spec.reduction_options(),
-                    &mut scope,
-                )?;
-                let after_transient = scope.committed();
-                let proof = admitted.bar(0)?;
-                let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
-                if timed.key() <= open_key || timed.timestamp() <= last_ts {
-                    return Err(VolasError::Value(
-                        "period aggregate restart requires a later period on the same grid".into(),
-                    ));
-                }
-                let new_row = self.commit_rollover(
-                    &proof,
-                    &timed,
-                    &mut scope,
-                    &mut |_, _| Ok(()),
-                    |_, _| Ok(()),
-                )?;
-                self.set_layout(layout);
-                let growth = scope.committed().saturating_sub(after_transient);
-                (new_row, growth)
-            }
-        };
-        if growth > 0 {
-            budget.charge_persistent(1, growth, ROLE)?;
+        let mut scope = budget.scope();
+        let single = single_row_slice(bar, row, row_out_of_bounds, &mut scope)?;
+        if !matches!(self.state, FormingState::Open { .. }) {
+            scope.mark_transient();
+            let new_row = self.start_first_bar(&single, &mut scope, &mut |_, _| Ok(()))?;
+            drop(single);
+            scope.commit();
+            return Ok(new_row);
         }
+        let FormingState::Open {
+            bars: open_bars,
+            key: open_key,
+            layout: held_layout,
+            ..
+        } = &self.state
+        else {
+            unreachable!("checked Open above");
+        };
+        let open_key = *open_key;
+        let tz = open_bars.index().tz();
+        let last_ts = last_timestamp(open_bars)?;
+
+        let mut layout = held_layout.clone();
+        let admitted = FoldLayout::admit_cached(
+            &mut layout,
+            open_bars,
+            &single,
+            |n| self.spec.agg_for(n).as_combine_op(),
+            self.spec.reduction_options(),
+            &mut scope,
+        )?;
+        scope.mark_transient();
+        let proof = admitted.bar(0)?;
+        let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
+        if timed.key() <= open_key || timed.timestamp() <= last_ts {
+            return Err(VolasError::Value(
+                "period aggregate restart requires a later period on the same grid".into(),
+            ));
+        }
+        let new_row = self.commit_rollover(
+            &proof,
+            &timed,
+            &mut scope,
+            &mut |_, _| Ok(()),
+            |_, _| Ok(()),
+        )?;
+        self.set_layout(layout);
+        drop(single);
+        scope.commit();
         Ok(new_row)
     }
 
@@ -773,21 +760,17 @@ impl FormingBar {
     pub fn projected(&self, data: &DataFrame, budget: &mut MemoryBudget) -> Result<Self> {
         let mut next = self.clone();
         next.spec.retain_columns(data);
-        let growth = {
-            let mut scope = budget.scope();
-            let row = data
-                .height()
-                .checked_sub(1)
-                .map(|last| data.slice_rows_in_budget(last, last + 1, SliceMode::ReadOnly, &mut scope))
-                .transpose()?;
-            let after_transient = scope.committed();
-            let empty_next = (data.height() == 0).then_some(data);
-            next.follow(row.as_ref(), row.as_ref(), empty_next, &mut scope)?;
-            scope.committed().saturating_sub(after_transient)
-        };
-        if growth > 0 {
-            budget.charge_persistent(1, growth, ROLE)?;
-        }
+        let mut scope = budget.scope();
+        let row = data
+            .height()
+            .checked_sub(1)
+            .map(|last| data.slice_rows_in_budget(last, last + 1, SliceMode::ReadOnly, &mut scope))
+            .transpose()?;
+        scope.mark_transient();
+        let empty_next = (data.height() == 0).then_some(data);
+        next.follow(row.as_ref(), row.as_ref(), empty_next, &mut scope)?;
+        drop(row);
+        scope.commit();
         Ok(next)
     }
 

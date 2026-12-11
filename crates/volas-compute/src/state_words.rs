@@ -111,7 +111,8 @@ impl StateWords {
         let before_slot = before.map(&mut plan_copy);
         let mut budget = MemoryBudget::host_default();
         budget.charge_persistent(1, resident, ROLE)?;
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let mut copy = |source: &Self, slot| -> Result<Vec<f64>> {
             let mut words = admitted.alloc_vec(slot, source.len())?;
             words.extend_from_slice(source);
@@ -120,6 +121,7 @@ impl StateWords {
         let after = copy(after, after_slot)?;
         let before = before.zip(before_slot).map(|(source, slot)| copy(source, slot)).transpose()?;
         admitted.finish();
+        scope.commit();
         Ok((after, before))
     }
 }
@@ -655,9 +657,10 @@ mod arena_tests {
         let mut budget = MemoryBudget::host_default();
         let mut plan = MaterializationPlan::new("checkpoint workspace", 2);
         let slot = plan.push_workspace(0, 7000 * 8 + StateWordArena::metadata_bytes(2));
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut _s = budget.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let mut arena = StateWordArena::try_with_workspace(2, 7000, workspace).unwrap();
         assert!(arena.try_write(1, |words| { words.push(-0.0)?; Ok(true) }).unwrap());
         assert!(matches!(arena.try_write(1, |words| {
@@ -689,9 +692,12 @@ mod growing_tests {
         let bytes = (StateWordArena::WORDS * 16) as u64;
         let mut plan = MaterializationPlan::new("state word arena", 2);
         let slot = plan.push_workspace(0, u128::from(bytes));
-        let mut admitted = plan.admit(&mut MemoryBudget::with_cap(Some(bytes))).unwrap();
+        let mut budget = MemoryBudget::with_cap(Some(bytes));
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
         admitted.finish();
+        scope.commit();
 
         let mut arena = StateWordArena::try_with_workspace(2, width + 1, workspace).unwrap();
         assert!(arena.try_write(width, |words| { words.resize(width, 7.0)?; Ok(true) }).unwrap());

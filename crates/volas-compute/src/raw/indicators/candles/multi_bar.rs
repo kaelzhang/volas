@@ -324,19 +324,19 @@ mod tests {
     /// correctness vs TA-Lib is covered by the Python parity suite.
     #[test]
     fn hikkake_initial_loop_index_5_branches() {
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
         let o = [10.0; 6];
         let c = [10.0; 6];
         // Setup detected at bar 5: inside bar at 3-4, then a bullish breakout at 5.
         let h_a = [20.0, 20.0, 20.0, 18.0, 16.0, 15.0];
         let l_a = [5.0, 5.0, 5.0, 8.0, 10.0, 7.0];
-        let (super::super::CandlePattern::Plain(hikkake), _) = super::super::candle_pattern("hikkake").unwrap() else {
-            unreachable!()
-        };
-        assert_eq!(hikkake(&o, &h_a, &l_a, &c, 0)[5], 100.0);
+        let out_a = values(crate::indicators::cdl_hikkake(&col(&o), &col(&h_a), &col(&l_a), &col(&c), 0, prop_options(), &mut budget()).unwrap());
+        assert_eq!(out_a[5], 100.0);
         // Setup at bar 3, then confirmed at bar 5 -> ±200 and the index resets.
         let c_b = [10.0, 10.0, 10.0, 10.0, 10.0, 20.0];
         let h_b = [20.0, 20.0, 18.0, 16.0, 17.0, 21.0];
         let l_b = [5.0, 5.0, 8.0, 6.0, 9.0, 19.0];
-        assert_eq!(hikkake(&o, &h_b, &l_b, &c_b, 0)[5], 200.0);
+        let out_b = values(crate::indicators::cdl_hikkake(&col(&o), &col(&h_b), &col(&l_b), &col(&c_b), 0, prop_options(), &mut budget()).unwrap());
+        assert_eq!(out_b[5], 200.0);
     }
 }

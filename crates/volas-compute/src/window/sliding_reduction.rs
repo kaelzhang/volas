@@ -564,11 +564,11 @@ impl<'a> SlidingReduction<'a> {
                         _ => PairStatistic::Correlation,
                     };
                     let value = if this.rows.len() <= super::moments::DIRECT_ROWS {
-                        let DirectScratch { values, normalized } = &mut *scratch.borrow_mut();
+                        let DirectScratch { values, .. } = &mut *scratch.borrow_mut();
                         values.clear();
                         values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
                             .map(|entry| (entry.x, entry.y)));
-                        super::pair::direct_present(values, minimum, statistic, normalized, Some(this.spill))
+                        super::pair::direct_present(values, minimum, statistic, Some(this.spill))
                             .map_err(super::operation::spill_error)?
                     } else {
                         sums.try_read(statistic).map_err(super::operation::spill_error)?
@@ -728,9 +728,10 @@ mod tests {
     fn workspace() -> AdmittedWorkspace {
         let mut plan = MaterializationPlan::new("sliding test workspace", 8);
         let slot = plan.push_workspace(0, 65536);
-        let mut plan = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut plan = plan.admit(&mut _s).unwrap();
         let space = plan.workspace(slot).unwrap();
-        plan.finish();
+        plan.finish(); _s.commit();
         space
     }
 
@@ -802,9 +803,10 @@ mod tests {
         let needed = SlidingReduction::workspace_bytes(Reduction::Corr, window)
             .max(SlidingReduction::workspace_bytes(Reduction::Kurt, window));
         let slot = plan.push_workspace(0, needed);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let space = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let zero_spill = volas_numeric::SpillBudget::new(0);
         let options = ReductionOptions::default();
 

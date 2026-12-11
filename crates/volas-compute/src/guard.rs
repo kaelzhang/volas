@@ -343,21 +343,6 @@ impl<const K: usize> Slide<K> {
         self.slide(order, period, i, false, &term, recover)
     }
 
-    /// [`row`](Self::row) for a shifted second moment: its window is also re-summed at
-    /// every anchor position (full or still filling), where its shift changes (see
-    /// [`volas_numeric::exact::shift_row`]).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn row_shifted(
-        &mut self,
-        order: Order,
-        period: usize,
-        i: usize,
-        term: impl Fn(usize) -> ([f64; K], bool),
-    ) -> Window<K> {
-        self.slide(order, period, i, true, &term, |rows| Self::reanchor(rows, &term))
-    }
-
     #[inline(always)]
     fn slide(
         &mut self,
@@ -445,33 +430,6 @@ pub(crate) fn try_recover_slide_sums<'a, const K: usize>(
     wide.try_csum_states()
 }
 
-/// The careful path of a kernel built on trailing sums of `K` per-row terms (row 0 at
-/// absolute position `origin`): slide the running sums over finite rows only, and hand `emit` each full window's sums — the
-/// running ones for a clean window, the window's own sums when it holds a row with a
-/// non-finite term. A non-finite term therefore reaches exactly the windows holding it.
-/// `emit` is called for every `i` in `period-1..n`, in order, after `order`'s update.
-#[cfg(test)]
-#[cold]
-#[inline(never)]
-pub(crate) fn window_sums_pass<const K: usize>(
-    n: usize, period: usize, order: Order, origin: usize,
-    term: impl Fn(usize) -> [f64; K], mut emit: impl FnMut(usize, [f64; K]),
-    states: &mut impl crate::pass::StateSink,
-) {
-    if period == 0 || period > n {
-        return;
-    }
-    let mut slide = Slide::<K>::at(origin);
-    for i in 0..n {
-        match slide.row(order, period, i, |j| all_finite(term(j))) {
-            Window::Partial => {}
-            Window::Sums(s) => emit(i, s.map(|c| c.value())),
-            Window::Bad => emit(i, own_sums(i + 1 - period..=i, &term)),
-        }
-        states.record(i, n, |out| slide.append_state(out));
-    }
-}
-
 /// Sum internal arithmetic terms in row order. Input admission belongs to the
 /// term owner; an arithmetic infinity here retains IEEE propagation.
 #[cold]
@@ -537,6 +495,25 @@ pub(crate) fn finite_means(out: &[f64], first: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_sums_pass<const K: usize>(
+        n: usize, period: usize, order: Order, origin: usize,
+        term: impl Fn(usize) -> [f64; K], mut emit: impl FnMut(usize, [f64; K]),
+        states: &mut impl crate::pass::StateSink,
+    ) {
+        if period == 0 || period > n {
+            return;
+        }
+        let mut slide = Slide::<K>::at(origin);
+        for i in 0..n {
+            match slide.row(order, period, i, |j| all_finite(term(j))) {
+                Window::Partial => {}
+                Window::Sums(s) => emit(i, s.map(|c| c.value())),
+                Window::Bad => emit(i, own_sums(i + 1 - period..=i, &term)),
+            }
+            states.record(i, n, |out| slide.append_state(out));
+        }
+    }
 
     #[test]
     fn carried_state_count_accepts_the_exact_boundary() {

@@ -23,7 +23,6 @@ fn direct_at[const FINITE: bool]::[FINITE](
     minimum: usize,
     statistic: PairStatistic,
     present_rows: &mut Vec<(f64, f64)>,
-    normalized: &mut Vec<(f64, f64)>,
     budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
     #[cfg(all(test, volas_test_work))]
@@ -34,25 +33,25 @@ fn direct_at[const FINITE: bool]::[FINITE](
         if n < minimum {
             return Ok(f64::NAN);
         }
-        return direct_rows(rows, n, statistic, normalized, budget);
+        return direct_rows(rows, n, statistic, budget);
     }
     present_rows.clear();
     present_rows.extend(rows.filter(|&row| present(row)));
-    direct_present(present_rows, minimum, statistic, normalized, budget)
+    direct_present(present_rows, minimum, statistic, budget)
 }
 }
 
 volas_numeric::fma_dispatch! {
 pub(super) fn direct_present(
     present_rows: &[(f64, f64)], minimum: usize, statistic: PairStatistic,
-    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+    budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
     let n = present_rows.len();
     let rows = present_rows.iter().copied();
     if n < minimum || rows.clone().any(|(x, y)| x.is_infinite() || y.is_infinite()) {
         return Ok(f64::NAN);
     }
-    direct_rows(rows, n, statistic, normalized, budget)
+    direct_rows(rows, n, statistic, budget)
 }
 }
 
@@ -60,27 +59,27 @@ pub(super) fn direct_present(
 fn direct_rows(
     rows: impl Iterator<Item = (f64, f64)> + Clone,
     n: usize, statistic: PairStatistic,
-    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+    budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
     match statistic {
         PairStatistic::Covariance(ddof) => {
             let sum = moments::try_deviation_products(rows.clone(), budget)?;
             moments::try_covariance_from(sum, n - ddof, false, || {
-                moments::try_recover_covariance_with_scratch(rows, n, n - ddof, normalized, budget)
+                moments::try_recover_covariance(rows, n, n - ddof, budget)
             })
         }
         PairStatistic::Correlation => {
             let sums = moments::try_deviation_sums(rows.clone(), budget)?;
             moments::try_correlation_from(sums, false, || {
-                moments::try_recover_correlation_with_scratch(rows, n, normalized, budget)
+                moments::try_recover_correlation(rows, n, budget)
             })
         }
     }
 }
 
 pub(super) fn recovery_bytes(rows: usize, window: usize, finite: bool) -> u128 {
-    // Normalized pairs can be live alongside a filtered copy of the input.
-    let buffers = if finite { 1 } else { 2 };
+    // Only non-finite inputs stage a filtered copy of present pairs.
+    let buffers = if finite { 0 } else { 1 };
     buffers * rows.min(window) as u128 * size_of::<(f64, f64)>() as u128
 }
 
@@ -93,12 +92,11 @@ pub(super) fn slide_into<const FINITE: bool>(
     statistic: PairStatistic,
     mut out: Vec<f64>,
     mut present_rows: Vec<(f64, f64)>,
-    mut normalized: Vec<(f64, f64)>,
     budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
     let minimum = statistic.minimum(minimum);
     let mut read_direct = |start, i| {
-        direct_at::<FINITE>(x, y, start, i, minimum, statistic, &mut present_rows, &mut normalized, budget)
+        direct_at::<FINITE>(x, y, start, i, minimum, statistic, &mut present_rows, budget)
     };
     if window.min(x.len()) <= DIRECT_ROWS {
         for i in 0..x.len() {

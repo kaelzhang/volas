@@ -3,9 +3,6 @@ use volas_numeric::wide::Wide;
 use crate::missing;
 use crate::raw::kernels;
 
-#[cfg(test)]
-use super::stoch_momentum_pass;
-
 /// Which MIKE support / resistance line to emit.
 #[derive(Clone, Copy, Debug)]
 pub enum MikeLine {
@@ -15,18 +12,6 @@ pub enum MikeLine {
     WeakS,
     MidS,
     StrongS,
-}
-
-/// MIKE 麦克支撑压力: `TYP = (H+L+C)/3`, `HH`/`LL` = n-day high-of-high / low-of-low.
-/// Resistance WEKR = TYP+(TYP−LL), MIDR = TYP+(HH−LL), STOR = 2·HH−LL; support mirrors them:
-/// WEKS = TYP−(HH−TYP), MIDS = TYP−(HH−LL), STOS = 2·LL−HH. Source: 百度百科 / MBA智库 — 麦克指标.
-#[cfg(test)]
-pub fn mike(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine) -> Vec<f64> { mike_with(high, low, close, n, line, false) }
-
-/// MIKE using the caller's all-finite fact (`true` requires finite inputs).
-#[cfg(test)]
-pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool) -> Vec<f64> {
-    mike_with_workspace(high, low, close, n, line, complete, None).expect("mike allocation")
 }
 
 /// Fallible workspace-admitted version of [`mike_with`].
@@ -114,27 +99,6 @@ fn mike_strong(
 #[inline(always)]
 pub(super) fn mike_strong_value(a: f64, b: f64) -> f64 {
     2.0 * a - b
-}
-
-/// Stochastic Momentum Index (Blau / LazyBear): `HH`/`LL` = k-day high/low; `D = C − (HH+LL)/2`,
-/// `Ds = EMA_d(EMA_d(D))`, `Dhl = EMA_d(EMA_d(HH−LL))`; `SMI = Ds / (Dhl/2) × 100`. The short
-/// double-EMA smoothing keeps it effectively finite-memory. Source: William Blau / LazyBear — SMI.
-#[cfg(test)]
-pub fn stoch_momentum(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize) -> Vec<f64> {
-    stoch_momentum_pass(high, low, close, k, d, None, &mut ())
-}
-
-/// SMI signal line = `EMA_signal(SMI)`. Source: William Blau / LazyBear — SMI.
-#[cfg(test)]
-pub fn stoch_momentum_signal(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    k: usize,
-    d: usize,
-    signal: usize,
-) -> Vec<f64> {
-    stoch_momentum_pass(high, low, close, k, d, Some(signal), &mut ())
 }
 
 /// Shift a series forward in place by `k` bars: `out[i] = x[i-k]` (NaN for the first `k`).

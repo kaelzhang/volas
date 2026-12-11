@@ -321,20 +321,6 @@ fn brar_settle<const CLAMP: bool>(
     Ok(out)
 }
 
-/// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS
-/// are the summed volumes of up- / down- / flat-close days (vs the prior close).
-/// Source: MBA智库 — 成交量比率 (VR).
-#[cfg(test)]
-pub fn vr(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    vr_pass(close, volume, n, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    vr_pass_with(close, volume, n, origin, false, states)
-}
-
 /// Batch VR with the finiteness guarantee of its original inputs when available.
 pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
     if close.len() != volume.len() { return Vec::new(); }
@@ -419,13 +405,6 @@ fn vr_wide(
     }).map_err(|_| memory())
 }
 
-/// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
-/// Source: StockCharts ChartSchool / Wikipedia — Coppock Curve.
-#[cfg(test)]
-pub fn coppock(close: &[f64], w: usize, roc_long: usize, roc_short: usize, origin: usize) -> Vec<f64> {
-    coppock_pass(close, w, roc_long, roc_short, origin, &mut ())
-}
-
 /// Batch computation with terminal-state publication.
 pub fn coppock_pass<S: crate::pass::StateSink>(close: &[f64], w: usize, roc_long: usize, roc_short: usize, origin: usize, states: &mut S) -> Vec<f64> {
     coppock_pass_with(close, w, roc_long, roc_short, origin, false, states)
@@ -485,69 +464,6 @@ fn coppock_recover(
     let w = w as f64;
     Ok(recovery.sum.try_divided_by_in(&WideSum::of(w * (w + 1.0) * 0.5), &recovery.budget)
         .map_err(memory)?.unwrap_or(f64::NAN))
-}
-
-/// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear
-/// weights 20…1 are exactly TA-Lib WMA's. Source: 百度百科 / 东方财富 — 多空线 (DKX).
-#[cfg(test)]
-pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize) -> Vec<f64> {
-    dkx_pass(open, high, low, close, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
-    dkx_series([open, high, low, close], None, origin, states)
-}
-
-/// MADKX = `SMA_m(DKX)`, the DKX signal line. Source: 百度百科 / 东方财富 — 多空线 (DKX).
-#[cfg(test)]
-pub fn dkx_ma(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, origin: usize) -> Vec<f64> {
-    dkx_ma_pass(open, high, low, close, m, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    dkx_series([open, high, low, close], Some(m), origin, states)
-}
-
-#[cfg(test)]
-fn dkx_series<S: crate::pass::StateSink>(
-    [open, high, low, close]: [&[f64]; 4], ma: Option<usize>, _origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[open, high, low, close]) { return Vec::new(); }
-    let rows = close.len();
-    if ma.is_some_and(|p| p == 0 || p > rows) {
-        return states.output(rows, f64::NAN).unwrap_or_default();
-    }
-    let Some(operator) = super::FiniteComposition::dkx(ma) else {
-        return states.output(rows, f64::NAN).unwrap_or_default();
-    };
-    operator.series(rows, |slot, row| [open, high, low, close][slot].get(row).copied(), states)
-}
-
-/// The output column; the finite projection holds its working state inline.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn dkx_workset(rows: usize, _ma: Option<usize>, _capture: bool) -> crate::raw::KernelWorkset {
-    crate::raw::KernelWorkset::values(rows)
-}
-
-/// WVAD 威廉变异离散量 = `Σₙ( (C − O) / (H − L) · V )`, a bar without range adding 0 (AD's
-/// convention, not 0/0). Source: 通达信 / MBA智库 — WVAD.
-#[cfg(test)]
-pub fn wvad(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    origin: usize,
-) -> Vec<f64> {
-    wvad_pass(open, high, low, close, volume, n, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
@@ -646,30 +562,6 @@ fn wvad_flows(
     Ok((flows, bounded))
 }
 
-/// WAD Williams Accumulation/Distribution (威廉多空力度线), cumulative: on an up close
-/// `+= C − min(prev C, L)`, on a down close `+= C − max(prev C, H)`, otherwise unchanged.
-/// Distinct from TA-Lib's AD. Source: Larry Williams / Tulip Indicators — Williams A/D.
-#[cfg(test)]
-pub fn wad(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-    wad_with(high, low, close, false)
-}
-
-/// WAD with all prices known bounded when `bounded` is true.
-#[cfg(test)]
-pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], _bounded: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let n = close.len();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 { return out; }
-    let mut acc = Total::of(0.0);
-    out.push(0.0);
-    for i in 1..n {
-        wad_add(&mut acc, high[i], low[i], close[i], close[i - 1]);
-        out.push(acc.value());
-    }
-    out
-}
-
 /// One WAD increment vs the prior close.
 #[inline(always)]
 fn wad_step(h: f64, l: f64, c: f64, prev_c: f64) -> f64 {
@@ -699,16 +591,6 @@ fn wad_add_wide(acc: &mut Total, price: f64, reference: f64) {
     acc.advance(|[total], scale| [total + (price * scale - reference * scale)]);
 }
 
-/// Supertrend (TradingView): `hl2 ± mult·ATR` bands tightened into a trailing line.
-/// With `want_direction`, emit the `+1` or `−1` trend.
-#[cfg(test)]
-pub fn supertrend(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64, want_direction: bool,
-) -> Vec<f64> {
-    super::VolatilityCodec::supertrend(period, mult, want_direction)
-        .pass([high, low, close], false, &mut ())
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -721,9 +603,10 @@ mod wvad_admission_tests {
     fn wvad_wide_respects_admitted_workspace() {
         let mut plan = MaterializationPlan::new("zero workspace", 1);
         let slot = plan.push_workspace(0, 0);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let tight = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let err = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1e308], Some(&tight), 0);
         assert!(
             matches!(err, Err(VolasError::Memory(_))),
@@ -733,8 +616,3 @@ mod wvad_admission_tests {
         assert_eq!(ok, 2.0);
     }
 }
-
-mod smi;
-
-#[cfg(test)]
-pub use smi::*;

@@ -597,9 +597,10 @@ mod tests {
     fn workspace(bytes: u128) -> AdmittedWorkspace {
         let mut plan = MaterializationPlan::new("covered MAVP test", 1);
         let slot = plan.push_workspace(0, bytes);
-        let mut storage = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut storage = plan.admit(&mut _s).unwrap();
         let workspace = storage.workspace(slot).unwrap();
-        storage.finish();
+        storage.finish(); _s.commit();
         workspace
     }
 

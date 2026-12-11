@@ -194,6 +194,8 @@ pub fn ichimoku(
     }
 }
 
+/// Confirm a causal pivot high/low: a bar's extremum over `[i - left, i + right]`
+/// is emitted only at the confirmation bar `i + right`, with no back-fill of earlier rows.
 pub fn pivot(
     source: &Column, left: usize, right: usize, high: bool, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,

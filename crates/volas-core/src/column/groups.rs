@@ -89,9 +89,11 @@ impl<'a> RowGroups<'a> {
         }
         let mut mat = MaterializationPlan::new(role, count);
         let fold = self.plan_fold_inner(&mut mat, source, op, ReductionOptions::default(), capacity)?;
-        let mut admitted = mat.admit(&mut budget).map_err(|error| (0, error))?;
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).map_err(|error| (0, error))?;
         let reduced = fold.execute(&mut admitted)?;
         admitted.finish();
+        scope.commit();
         Ok(reduced)
     }
 

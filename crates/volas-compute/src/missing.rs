@@ -14,8 +14,6 @@ pub(crate) fn is_nan(value: f64) -> bool { value.is_nan() }
 pub(crate) fn any_nan(values: &[f64]) -> bool { volas_core::missing::any_nan(values) }
 
 mod pointwise;
-#[cfg(test)]
-pub(crate) use pointwise::repair_slots;
 pub(crate) use pointwise::{map_terms_in, Finiteness};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,18 +97,6 @@ pub(crate) struct ObservationPlan {
     participating: Range<usize>,
     selected: Option<Vec<usize>>,
     classes: Vec<KernelRow>,
-}
-
-#[cfg(test)]
-pub(crate) fn plan_observations(
-    inputs: &[&Column],
-    rows: Range<usize>,
-    clock: KernelClock,
-    options: IndicatorOptions,
-    workspace: &AdmittedWorkspace,
-) -> Result<ObservationPlan> {
-    validate_inputs(inputs, &rows, clock, options.nan_policy)?;
-    ObservationPlan::classify(rows, workspace, |row| classify_row(inputs, row, options.nan_policy))
 }
 
 pub(crate) fn validate_inputs(
@@ -325,55 +311,6 @@ impl ObservationPlan {
         }
     }
 
-    /// Publish a compact observation result over the physical range of the plan.
-    #[cfg(test)]
-    pub(crate) fn publish(
-        &self,
-        values: Vec<f64>,
-        validity: Validity,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Column> {
-        let count = self.observed_before(self.rows.end);
-        if values.len() != count || !validity.covers(count) {
-            return Err(VolasError::Shape("result does not match its observations".into()));
-        }
-        if count == self.rows.len() {
-            return Column::f64_with(values, validity);
-        }
-        let len = self.rows.len();
-        let live = self.allocated_bytes() + values.capacity() as u128 * size_of::<f64>() as u128
-            + ValiditySpec::Bitmap { rows: count }.bytes() * u128::from(validity.has_nulls());
-        let (plan, slot) = MaterializationPlan::single(
-            "indicator values",
-            len,
-            BufferKind::FixedColumn {
-                dtype: volas_core::DType::F64, rows: len, spare: 0,
-                validity: ValiditySpec::Bitmap { rows: len },
-            },
-        );
-        let mut admitted = plan.admit_in_workspace(workspace.clone(), live)?;
-        let mut output = admitted.alloc_repeat(slot, 0.0, len)?;
-        let mut observed = 0;
-        for absolute in self.rows.clone() {
-            if self.row(absolute) != KernelRow::Gap {
-                if validity.is_valid(observed) {
-                    output[absolute - self.rows.start] = values[observed];
-                }
-                observed += 1;
-            }
-        }
-        let mut observed = 0;
-        let validity = admitted.alloc_validity_from_iter(slot, len, self.rows.clone().map(|absolute| {
-            if self.row(absolute) == KernelRow::Gap {
-                return false;
-            }
-            let valid = validity.is_valid(observed);
-            observed += 1;
-            valid
-        }))?;
-        admitted.finish();
-        Column::f64_with(output, validity)
-    }
 }
 
 /// Whether every input has the same length — the shape a multi-input kernel that reads
@@ -455,18 +392,70 @@ fn blank_missing_slots(x: &[f64], span: usize, mut blank: impl FnMut(usize)) {
     }
 }
 
-/// Return an owned window result after applying the input rule. Keeping ownership
-/// here also keeps repair's unwind cleanup outside the numerical kernel.
-#[cfg(test)]
-#[inline(never)]
-pub(crate) fn blank_owned_windows(mut out: Vec<f64>, x: &[f64], span: usize) -> Vec<f64> {
-    blank_windows(&mut out, x, span);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_observations(
+        inputs: &[&Column],
+        rows: Range<usize>,
+        clock: KernelClock,
+        options: IndicatorOptions,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<ObservationPlan> {
+        validate_inputs(inputs, &rows, clock, options.nan_policy)?;
+        ObservationPlan::classify(rows, workspace, |row| classify_row(inputs, row, options.nan_policy))
+    }
+
+    impl ObservationPlan {
+        fn publish(
+            &self,
+            values: Vec<f64>,
+            validity: Validity,
+            workspace: &AdmittedWorkspace,
+        ) -> Result<Column> {
+            let count = self.observed_before(self.rows.end);
+            if values.len() != count || !validity.covers(count) {
+                return Err(VolasError::Shape("result does not match its observations".into()));
+            }
+            if count == self.rows.len() {
+                return Column::f64_with(values, validity);
+            }
+            let len = self.rows.len();
+            let live = self.allocated_bytes() + values.capacity() as u128 * size_of::<f64>() as u128
+                + ValiditySpec::Bitmap { rows: count }.bytes() * u128::from(validity.has_nulls());
+            let (plan, slot) = MaterializationPlan::single(
+                "indicator values",
+                len,
+                BufferKind::FixedColumn {
+                    dtype: volas_core::DType::F64, rows: len, spare: 0,
+                    validity: ValiditySpec::Bitmap { rows: len },
+                },
+            );
+            let mut admitted = plan.admit_in_workspace(workspace.clone(), live)?;
+            let mut output = admitted.alloc_repeat(slot, 0.0, len)?;
+            let mut observed = 0;
+            for absolute in self.rows.clone() {
+                if self.row(absolute) != KernelRow::Gap {
+                    if validity.is_valid(observed) {
+                        output[absolute - self.rows.start] = values[observed];
+                    }
+                    observed += 1;
+                }
+            }
+            let mut observed = 0;
+            let validity = admitted.alloc_validity_from_iter(slot, len, self.rows.clone().map(|absolute| {
+                if self.row(absolute) == KernelRow::Gap {
+                    return false;
+                }
+                let valid = validity.is_valid(observed);
+                observed += 1;
+                valid
+            }))?;
+            admitted.finish();
+            Column::f64_with(output, validity)
+        }
+    }
 
     const NAN: f64 = f64::NAN;
 
@@ -481,7 +470,8 @@ mod tests {
         let mut budget = MemoryBudget::host_default();
         let mut storage = MaterializationPlan::new("observation test workspace", 5);
         let scratch = storage.push_workspace(AdmittedWorkspace::owner_bytes(), 512);
-        let mut admitted = storage.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = storage.admit(&mut scope).unwrap();
         let workspace = admitted.workspace(scratch).unwrap().with_resident(AdmittedWorkspace::owner_bytes());
         let rows = plan_observations(&[&source], 1..5, KernelClock::Recursive, IndicatorOptions::default(), &workspace).unwrap();
         assert!(matches!(rows.observations(), ObservationRows::Selected([1, 3, 4])));
@@ -495,6 +485,7 @@ mod tests {
         assert_eq!(output.get_f64(0), f64::INFINITY);
         assert!(output.get_f64(2).is_nan());
         admitted.finish();
+        scope.commit();
     }
 
     fn bits(v: &[f64]) -> Vec<u64> {

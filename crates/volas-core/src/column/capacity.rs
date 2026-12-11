@@ -558,11 +558,14 @@ mod tests {
             1,
             crate::BufferKind::Overhead { bytes: 0 },
         );
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         assert!(matches!(
             validity.prepare_growth_admitted(usize::MAX, 1, true, &mut admitted, slot),
             Err(VolasError::Overflow(_))
         ));
+        drop(admitted);
+        drop(scope);
         assert_eq!(validity, Validity::dense());
     }
 }

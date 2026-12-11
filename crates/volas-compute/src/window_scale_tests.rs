@@ -1,11 +1,14 @@
 use volas_numeric::scale::work::run_counted;
+use crate::indicators as prod;
 use crate::raw::codec_test_support::{capture_words, resume_batch};
-use crate::raw::indicators::{RecursivePpo, VolatilityCodec, kcw, natr};
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+use crate::raw::indicators::{RecursivePpo, VolatilityCodec};
 use crate::raw::smoothing::Stage;
 use crate::IndicatorKernel;
 
 #[test]
 fn flat_run_natr_and_kcw_conversion_work_scales_linearly() {
+    let opt = prop_options();
     let bars = |flat_rows: usize| {
         let mut h = vec![101.0, 103.0, 100.0, 102.0];
         let mut l = vec![99.0, 101.0, 98.0, 100.0];
@@ -13,19 +16,19 @@ fn flat_run_natr_and_kcw_conversion_work_scales_linearly() {
         h.resize(4 + flat_rows, 100.0);
         l.resize(4 + flat_rows, 100.0);
         c.resize(4 + flat_rows, 100.0);
-        (h, l, c)
+        (col(&h), col(&l), col(&c), h.len())
     };
-    let (sh, sl, sc) = bars(4_000);
-    let (lh, ll, lc) = bars(16_000);
+    let (sh, sl, sc, sn) = bars(4_000);
+    let (lh, ll, lc, ln) = bars(16_000);
 
-    let (small_natr, small_n_ops) = run_counted(sh.len() * 4, || natr(&sh, &sl, &sc, 2));
-    let (large_natr, large_n_ops) = run_counted(lh.len() * 4, || natr(&lh, &ll, &lc, 2));
+    let (small_natr, small_n_ops) = run_counted(sn * 4, || values(prod::natr(&sh, &sl, &sc, 2, opt, &mut budget()).unwrap()));
+    let (large_natr, large_n_ops) = run_counted(ln * 4, || values(prod::natr(&lh, &ll, &lc, 2, opt, &mut budget()).unwrap()));
     assert_eq!(small_natr.last(), Some(&0.0));
     assert_eq!(large_natr.last(), Some(&0.0));
     assert!(small_n_ops > 0 && large_n_ops <= small_n_ops * 5);
 
-    let (small_kcw, small_k_ops) = run_counted(sh.len() * 6, || kcw(&sc, &sh, &sl, 2, 2, 1.0));
-    let (large_kcw, large_k_ops) = run_counted(lh.len() * 6, || kcw(&lc, &lh, &ll, 2, 2, 1.0));
+    let (small_kcw, small_k_ops) = run_counted(sn * 6, || values(prod::kcw(&sc, &sh, &sl, 2, 2, 1.0, opt, &mut budget()).unwrap()));
+    let (large_kcw, large_k_ops) = run_counted(ln * 6, || values(prod::kcw(&lc, &lh, &ll, 2, 2, 1.0, opt, &mut budget()).unwrap()));
     assert_eq!(small_kcw.last(), Some(&0.0));
     assert_eq!(large_kcw.last(), Some(&0.0));
     assert!(small_k_ops > 0 && large_k_ops <= small_k_ops * 5);

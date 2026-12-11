@@ -1,154 +1,11 @@
 //! Extended SAR parameters, stop projection, and checkpoint state.
 
-#[cfg(test)]
-use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 use volas_numeric::wide::Wide;
 
 use super::{
     Trail,
     non_negative_finite, project_stop, sar_limit, sar_starts_long,
 };
-#[cfg(test)]
-use super::{bounded_nonunit_acceleration, bounded_prices_in_state, proven_rows};
-
-/// Parabolic SAR Extended (TA-Lib SAREXT). As [`super::sar`], but with separate long/short
-/// acceleration (init/step/max), an optional start value (`>0` forces an initial long at
-/// that level, `<0` an initial short at `|start|`, `0` = SAR's directional bootstrap), an
-/// `offset_on_reverse` that nudges the stop on each reversal, and a **signed** output —
-/// negative while short, positive while long — so reversals are visible. Lookback 1.
-/// `start_value` must be finite; `offset_on_reverse` and all acceleration parameters must
-/// be finite and non-negative, otherwise every output row is NaN.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn sarext(
-    high: &[f64],
-    low: &[f64],
-    start_value: f64,
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-) -> Vec<f64> {
-    sarext_with(
-        high, low, start_value, offset_on_reverse, accel_init_long, accel_long,
-        accel_max_long, accel_init_short, accel_short, accel_max_short, false,
-    )
-}
-
-/// SAREXT with a cached proof that both input columns are within `INPUT_MAGNITUDE_LIMIT`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn sarext_with(
-    high: &[f64],
-    low: &[f64],
-    start_value: f64,
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-    bounded: bool,
-) -> Vec<f64> {
-    sarext_pass_with(
-        high, low, start_value, offset_on_reverse, accel_init_long, accel_long,
-        accel_max_long, accel_init_short, accel_short, accel_max_short, bounded, &mut (),
-    )
-}
-
-/// Produce SAREXT values and the continuation states of that same pass.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn sarext_pass_with<S: crate::pass::StateSink>(
-    high: &[f64],
-    low: &[f64],
-    start_value: f64,
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-    bounded: bool,
-    states: &mut S,
-) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    let n = high.len();
-    let Some(p) = SarextParams::admit_with_start(
-        start_value, offset_on_reverse, accel_init_long, accel_long, accel_max_long,
-        accel_init_short, accel_short, accel_max_short,
-    ) else {
-        return vec![f64::NAN; n];
-    };
-    if n < 2 { return vec![f64::NAN; n]; }
-    let st = sarext_seed([high[0], low[0]], [high[1], low[1]], start_value, &p);
-    sarext_capture_rows(high, low, st, &p, bounded, states)
-}
-
-#[inline(always)]
-#[cfg(test)]
-fn sarext_capture_rows(
-    high: &[f64],
-    low: &[f64],
-    mut st: [f64; 7],
-    params: &SarextParams,
-    bounded: bool,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    let n = high.len();
-    let mut out = crate::buf::OutBuf::warmup(n, 1);
-    let mut from = 1;
-    while from < n {
-        let end = states.next_end(from + 1, n);
-        // SAFETY: `sarext_rows` emits only rows of `high[..end]`, a prefix of the buffer's `n` rows.
-        if sarext_rows([&high[..end], &low[..end]], from, &mut st, params, bounded, |i, value| unsafe { out.set(i, value) }).is_none() {
-            states.restart();
-            return vec![f64::NAN; n];
-        }
-        states.record(end - 1, n, |words| words.extend_from_slice(&st));
-        from = end;
-    }
-    out.finish()
-}
-
-// SAREXT state-carry: like SAR, but carry both per-direction acceleration factors —
-// `[direction, af_long, af_short, ep, sar, prev_high, prev_low]`. The inactive direction's `af`
-// is preserved across the active run (only ramped while in that direction, reset to its init on
-// re-entry), so both must be carried for a bit-exact resume. `start_value` only steers the bar-1
-// bootstrap, so it is irrelevant to a resume (`from >= 2`) and not threaded through `*_resume`;
-// `offset_on_reverse` and the long/short accel step/cap still are. A resume at `from < 2` falls
-// back (`None`), as does `*_final_state` when `n < 2`.
-
-#[inline(always)]
-#[cfg(test)]
-fn sarext_rows(
-    [high, low]: [&[f64]; 2],
-    from: usize,
-    state: &mut [f64; 7],
-    params: &SarextParams,
-    bounded: bool,
-    mut emit: impl FnMut(usize, f64),
-) -> Option<()> {
-    let [direction, af_long, af_short, ep, stop, previous_high, previous_low] = *state;
-    if bounded && params.proves_projection() && (0.0..=1.0).contains(&direction)
-        && bounded_nonunit_acceleration(af_long) && bounded_nonunit_acceleration(af_short)
-        && bounded_prices_in_state(ep, stop, previous_high, previous_low)
-    {
-        proven_rows([high, low], from, state, |state, prices, bar| {
-            sarext_advance_proven(state, prices, bar, params)
-        }, emit);
-    } else {
-        for i in from..high.len() {
-            emit(i, sarext_step(state, high[i], low[i], params)?);
-        }
-    }
-    Some(())
-}
 
 /// SAREXT's admitted parameters, with each acceleration capped by its maximum.
 pub(super) struct SarextParams {
@@ -197,33 +54,6 @@ impl SarextParams {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    fn admit_with_start(
-        start_value: f64,
-        offset_on_reverse: f64,
-        accel_init_long: f64,
-        accel_long: f64,
-        accel_max_long: f64,
-        accel_init_short: f64,
-        accel_short: f64,
-        accel_max_short: f64,
-    ) -> Option<Self> {
-        if !start_value.is_finite() {
-            return None;
-        }
-        Self::admit(
-            offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
-            accel_short, accel_max_short,
-        )
-    }
-
-    #[cfg(test)]
-    fn proves_projection(&self) -> bool {
-        self.offset_on_reverse <= INPUT_MAGNITUDE_LIMIT
-            && bounded_nonunit_acceleration(self.accel_max_long)
-            && bounded_nonunit_acceleration(self.accel_max_short)
-    }
 }
 
 /// SAREXT's state entering bar 1 (`n >= 2`): a non-zero `start_value` forces the initial
@@ -281,18 +111,6 @@ fn sarext_update<const PROVEN: bool>(
         af_short = af;
     }
     (words, af_long, af_short, ep, af)
-}
-
-#[inline(always)]
-#[cfg(test)]
-fn sarext_advance_proven(
-    st: &mut [f64; 7], [new_high, new_low]: [f64; 2], bar: Trail, p: &SarextParams,
-) -> f64 {
-    let (words, af_long, af_short, ep, af) = sarext_update::<true>(st, &bar, 0.0, p);
-    let value = words[0];
-    let next = bar.limit::<true>(project_stop::<true>(value, ep, af));
-    *st = [f64::from(bar.long), af_long, af_short, ep, next, new_high, new_low];
-    if bar.long { value } else { -value }
 }
 
 #[inline(always)]
@@ -397,13 +215,10 @@ mod tests {
         // stop. Row 1 holds it unchanged. Row 2 extends the extreme and uses
         // acceleration 4, projecting the stop past the wire exponent bound.
         let power = (1_u64 << 40) as f64;
-        let state = [power + 2.0, 0.0, 0.0, 1.0, -1.0, 1.0, f64::NAN];
+        let mut state = [power + 2.0, 0.0, 0.0, 1.0, -1.0, 1.0, f64::NAN];
         let params = SarextParams::admit(0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 0.0).unwrap();
-        let high = [1.0, 1.0, 2.0];
-        let low = [f64::NAN; 3];
-        let mut states = crate::pass::States::with_marks(vec![2]);
-        let values = sarext_capture_rows(&high, &low, state, &params, false, &mut states);
-        assert!(values.iter().all(|x| x.is_nan()));
-        assert!(states.before.is_none() && states.after.is_none());
+        // Row 1 holds the extreme; row 2 extends it and projects past the wire exponent bound.
+        assert!(sarext_step(&mut state, 1.0, f64::NAN, &params).is_some());
+        assert!(sarext_step(&mut state, 2.0, f64::NAN, &params).is_none());
     }
 }

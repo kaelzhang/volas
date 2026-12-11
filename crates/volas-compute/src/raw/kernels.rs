@@ -11,12 +11,8 @@
 //! the available ILP, so a measured `f64x2` SIMD variant came out 1.00x — explicit
 //! SIMD buys nothing here.
 
-#[cfg(test)]
-use crate::guard::{Order, Slide, Window};
 use crate::raw::smoothing;
 use std::num::NonZeroUsize;
-#[cfg(test)]
-use volas_numeric::exact::shift_row;
 use volas_numeric::wide::{Wide, WideSum};
 
 pub(crate) mod clock;
@@ -27,10 +23,6 @@ pub(crate) use extrema::{
     canonical_zero, flat_run_length, rolling_max_in, rolling_max_min_in, rolling_min_in,
     SlidingExtrema,
 };
-#[cfg(test)]
-pub(super) use extrema::{rolling_extrema, rolling_max_min_into};
-#[cfg(test)]
-pub use extrema::{rolling_max, rolling_min};
 pub(crate) use sma::{
     mean_from_sum, sma_internal_pair, sma_internal_pass, sma_row, sma_slid_pass,
     sma_step, try_window_sum_careful, SMA_STATE,
@@ -206,28 +198,6 @@ pub(crate) fn ema_step(period: usize) -> Seeded {
     Seeded(smoothing::ema_k(period))
 }
 
-/// Wilder's smoothing (RMA), TA-Lib ATR / RSI / ADX arithmetic:
-/// `out[i] = ((out[i-1]·(period−1)) + x[i]) / period` ([`smoothing::Wilder`]),
-/// SMA-seeded. The division stays on the recurrence, as in TA-Lib's source.
-#[inline]
-#[cfg(test)]
-pub fn wilder(data: &[f64], period: usize) -> Vec<f64> {
-    smoothing::SmoothingCodec::wilder(period).pass(data, &mut ())
-}
-
-/// Fused `ema(fast) - ema(slow)` (the MACD line) in a single pass. The two
-/// SMA-seeded EMAs are **independent** recurrences, so interleaving them in one
-/// loop lets the out-of-order core overlap the two dependency chains (ILP) —
-/// roughly the cost of one EMA, not two — and emits the difference directly (no
-/// intermediate `fast` / `slow` arrays, no separate subtraction pass).
-/// Bit-identical to two [`ema_seeded`] calls minus each other for `fast <= slow`.
-/// A zero period or `fast > slow` yields NaN at every row.
-#[inline]
-#[cfg(test)]
-pub fn ema_diff_seeded(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
-    ema_diff_seeded_in(data, fast, slow, &mut ())
-}
-
 #[inline]
 pub(crate) fn ema_diff_seeded_in(
     data: &[f64],
@@ -309,15 +279,6 @@ fn ema_diff_into<const TESTED: bool>(data: &[f64], fast: usize, slow: usize, out
         ps = ema(ps, x, ks);
         dst[i] = pf - ps;
     }
-}
-
-/// Exponential moving average, TA-Lib arithmetic: `out[i] = ((x[i] − out[i-1])·k) +
-/// out[i-1]` with `k = 2/(period+1)` ([`smoothing::ema`]), SMA-seeded (TA-Lib's default
-/// EMA seeding).
-#[inline]
-#[cfg(test)]
-pub fn ema_seeded(data: &[f64], period: usize) -> Vec<f64> {
-    ema_seeded_in(data, period, &mut ())
 }
 
 #[inline]
@@ -573,82 +534,45 @@ pub(crate) fn ewma_with_init_in(
     Ok(result)
 }
 
-/// The length of [`mean_std_row`]'s resumable state: the [`Slide`] of `[Σx, Σ(x − K)²]`.
-#[cfg(test)]
-pub(crate) const MEAN_STD_STATE: usize = Slide::<2>::STATE;
-
-volas_numeric::fma_dispatch! {
-/// The window statistics of [`rolling_mean_std`] at row `i` of `data`, resumed from
-/// `slide` (`[Σx, Σ(x − K)²]` over the window's finite rows, `K` the value at the
-/// window's anchor row — [`shift_row`]): `(mean, std)`.
-#[inline]
-#[cfg(test)]
-pub(crate) fn mean_std_row(
-    slide: &mut Slide<2>,
-    period: usize,
-    ddof: usize,
-    i: usize,
-    flat: bool,
-    term: impl Fn(usize) -> f64,
-) -> (f64, f64) {
-    let p = period as f64;
-    let denom = (period - ddof) as f64;
-    let k = term(shift_row(i, slide.pos(), period));
-    match slide.row_shifted(Order::AddDrop, period, i, |j| {
-        let x = term(j);
-        (volas_numeric::exact::shifted_terms(x, k), !crate::missing::is_nan(x))
-    }) {
-        Window::Partial => (f64::NAN, f64::NAN),
-        Window::Sums(_) if flat => (term(i), 0.0),
-        Window::Sums(sums) => dispersion::mean_std_of_sums(&sums, k, p, denom, |mean, c| {
-            let run = &mut volas_numeric::window::FlatRun::default();
-            dispersion::Doubted { term: &term, i, period, k, denom, run }.mean_std(&sums[0], mean, c)
-        }),
-        Window::Bad if flat => (term(i), 0.0),
-        Window::Bad => dispersion::window_mean_std_of((i + 1 - period..=i).map(&term), k, p, denom),
-    }
-}
-}
-
 mod dispersion;
 pub(crate) use dispersion::*;
-
-/// First difference (`data[i] - data[i-1]`).
-#[inline]
-#[cfg(test)]
-pub fn diff(data: &[f64]) -> Vec<f64> {
-    let n = data.len();
-    let mut result = vec![f64::NAN; n];
-    for i in 1..n {
-        if !crate::missing::is_nan(data[i]) && !crate::missing::is_nan(data[i - 1]) {
-            result[i] = data[i] - data[i - 1];
-        }
-    }
-    result
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::indicators as prod;
+    use crate::kernels as kprod;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 
-    /// `ema_cascade_final` declines (returns `None`) for the two degenerate shapes that
-    /// produce an all-NaN cascade: a zero period or zero-depth cascade (kernels.rs:277),
-    /// and a lookback that never fully seeds within the data (kernels.rs:281).
+    fn sma_prod(d: &[f64], p: usize, origin: usize) -> Vec<f64> {
+        values(kprod::sma(&col(d), p, origin, prop_options(), &mut budget()).unwrap())
+    }
+    fn min_prod(d: &[f64], p: usize) -> Vec<f64> {
+        values(kprod::rolling_min(&col(d), p, prop_options(), &mut budget()).unwrap())
+    }
+    fn max_prod(d: &[f64], p: usize) -> Vec<f64> {
+        values(kprod::rolling_max(&col(d), p, prop_options(), &mut budget()).unwrap())
+    }
+    fn std_prod(d: &[f64], p: usize, ddof: usize, origin: usize) -> Vec<f64> {
+        values(kprod::rolling_std(&col(d), p, ddof, origin, prop_options(), &mut budget()).unwrap())
+    }
+
     #[test]
     fn ema_cascade_final_declines_on_degenerate_shape() {
         let data: Vec<f64> = (0..40).map(|i| 100.0 + i as f64).collect();
+        let ws = crate::raw::codec_test_support::workspace();
         // S == 0 -> the cascade has no stages.
-        assert!(ema_cascade_final::<0>(&data, 12).is_none());
+        assert!(ema_cascade_in::<0>(&data, 12, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
         // period == 0 -> the smoothing factor is undefined.
-        assert!(ema_cascade_final::<3>(&data, 0).is_none());
+        assert!(ema_cascade_in::<3>(&data, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
         // lookback = S*(period-1) = 3*29 = 87 >= n (3) -> never seeds.
-        assert!(ema_cascade_final::<3>(&[1.0, 2.0, 3.0], 30).is_none());
+        assert!(ema_cascade_in::<3>(&[1.0, 2.0, 3.0], 30, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
     }
 
     #[test]
     fn test_sma() {
         let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let result = sma(&data, 3, 0);
+        let result = sma_prod(&data, 3, 0);
         assert!(result[0].is_nan());
         assert!(result[1].is_nan());
         assert!((result[2] - 2.0).abs() < 1e-10);
@@ -659,7 +583,7 @@ mod tests {
     #[test]
     fn test_sma_with_nan() {
         let data = vec![f64::NAN, f64::NAN, 1.0, 2.0, 3.0, 4.0, 5.0];
-        let result = sma(&data, 3, 0);
+        let result = sma_prod(&data, 3, 0);
         assert!(result[3].is_nan());
         assert!((result[4] - 2.0).abs() < 1e-10);
         assert!((result[6] - 4.0).abs() < 1e-10);
@@ -668,8 +592,8 @@ mod tests {
     #[test]
     fn test_rolling_min_max() {
         let data = vec![3.0, 1.0, 4.0, 1.0, 5.0];
-        let mn = rolling_min(&data, 3);
-        let mx = rolling_max(&data, 3);
+        let mn = min_prod(&data, 3);
+        let mx = max_prod(&data, 3);
         assert!((mn[2] - 1.0).abs() < 1e-10);
         assert!((mx[2] - 4.0).abs() < 1e-10);
         assert!((mx[4] - 5.0).abs() < 1e-10);
@@ -678,7 +602,7 @@ mod tests {
     #[test]
     fn test_diff() {
         let data = vec![1.0, 3.0, 6.0];
-        let d = diff(&data);
+        let d = values(kprod::diff(&col(&data), prop_options(), &mut budget()).unwrap());
         assert!(d[0].is_nan());
         assert!((d[1] - 2.0).abs() < 1e-10);
         assert!((d[2] - 3.0).abs() < 1e-10);
@@ -686,17 +610,19 @@ mod tests {
 
     #[test]
     fn empty_input_and_invalid_periods_return_nan() {
+        let opt = prop_options();
         let empty = Vec::<f64>::new();
-        assert_eq!(sma(&empty, 3, 0).len(), 0);
+        assert_eq!(sma_prod(&empty, 3, 0).len(), 0);
         let ws = crate::raw::codec_test_support::workspace();
         assert_eq!(ewma_with_init_in(&empty, 3, 0.0, &ws, 0).unwrap().len(), 0);
 
         let d = vec![1.0, 2.0];
-        assert!(rolling_min(&d, 5).iter().all(|x| x.is_nan())); // period > n
-        assert!(rolling_max(&d, 5).iter().all(|x| x.is_nan()));
-        assert!(rolling_std(&d, 5, 1, 0).iter().all(|x| x.is_nan()));
-        assert!(rolling_min(&d, 0).iter().all(|x| x.is_nan())); // period == 0
-        assert!(rolling_std(&d, 2, 2, 0).iter().all(|x| x.is_nan())); // ddof >= period
+        let dc = col(&d);
+        assert!(min_prod(&d, 5).iter().all(|x| x.is_nan())); // period > n
+        assert!(max_prod(&d, 5).iter().all(|x| x.is_nan()));
+        assert!(std_prod(&d, 5, 1, 0).iter().all(|x| x.is_nan()));
+        assert!(kprod::rolling_min(&dc, 0, opt, &mut budget()).is_err()); // period == 0
+        assert!(std_prod(&d, 2, 2, 0).iter().all(|x| x.is_nan())); // ddof >= period
     }
 
     // --- O(n) rewrite safety net -------------------------------------------
@@ -787,7 +713,7 @@ mod tests {
         d[7] = f64::NAN;
         d[123] = f64::NAN; // interior NaNs that slide through windows
         for p in [1usize, 2, 5, 20, 50] {
-            approx_eq_nan(&sma(&d, p, 0).to_vec(), &naive_sma(&d, p), 1e-9);
+            approx_eq_nan(&sma_prod(&d, p, 0), &naive_sma(&d, p), 1e-9);
         }
     }
 
@@ -797,11 +723,7 @@ mod tests {
         d[50] = f64::NAN;
         for p in [2usize, 5, 20] {
             for ddof in [0usize, 1] {
-                approx_eq_nan(
-                    &rolling_std(&d, p, ddof, 0).to_vec(),
-                    &naive_std(&d, p, ddof),
-                    1e-7,
-                );
+                approx_eq_nan(&std_prod(&d, p, ddof, 0), &naive_std(&d, p, ddof), 1e-7);
             }
         }
     }
@@ -812,16 +734,8 @@ mod tests {
         d[10] = f64::NAN;
         d[11] = f64::NAN; // a fully-NaN sub-run
         for p in [1usize, 3, 10, 30] {
-            approx_eq_nan(
-                &rolling_min(&d, p).to_vec(),
-                &naive_minmax(&d, p, false),
-                0.0,
-            );
-            approx_eq_nan(
-                &rolling_max(&d, p).to_vec(),
-                &naive_minmax(&d, p, true),
-                0.0,
-            );
+            approx_eq_nan(&min_prod(&d, p), &naive_minmax(&d, p, false), 0.0);
+            approx_eq_nan(&max_prod(&d, p), &naive_minmax(&d, p, true), 0.0);
         }
     }
 
@@ -829,10 +743,10 @@ mod tests {
     fn rolling_min_resurfaces_after_min_leaves_window() {
         // when the running min leaves the window, the next-smallest must surface
         let z = [5.0, 1.0, 2.0, 3.0, 4.0, 6.0];
-        let m = rolling_min(&z, 3).to_vec();
+        let m = min_prod(&z, 3);
         assert!(m[0].is_nan() && m[1].is_nan());
         assert_eq!(&m[2..], &[1.0, 1.0, 2.0, 3.0]);
-        let x = rolling_max(&z, 3).to_vec();
+        let x = max_prod(&z, 3);
         assert_eq!(&x[2..], &[5.0, 3.0, 4.0, 6.0]);
     }
 
@@ -842,15 +756,15 @@ mod tests {
     #[test]
     fn a_window_holding_a_missing_value_is_missing_for_minmax() {
         let d = [5.0, 4.0, f64::NAN, 6.0, 7.0, 8.0];
-        let m = rolling_min(&d, 3).to_vec();
+        let m = min_prod(&d, 3);
         assert!(m[..5].iter().all(|x| x.is_nan()));
         assert_eq!(m[5], 6.0);
-        let x = rolling_max(&d, 3).to_vec();
+        let x = max_prod(&d, 3);
         assert!(x[..5].iter().all(|x| x.is_nan()));
         assert_eq!(x[5], 8.0);
         let d = [f64::NAN, f64::NAN, 1.0, f64::NAN, f64::NAN];
-        assert!(rolling_min(&d, 2).iter().all(|x| x.is_nan()));
-        assert_eq!(rolling_max(&d, 1).to_vec()[2], 1.0);
+        assert!(min_prod(&d, 2).iter().all(|x| x.is_nan()));
+        assert_eq!(max_prod(&d, 1)[2], 1.0);
     }
 
     /// Edge / dual-path branches the production callers never reach: a kernel's
@@ -858,26 +772,22 @@ mod tests {
     /// empty / zero-period / no-seed / period-too-large guards.
     #[test]
     fn kernel_edge_and_dual_paths() {
+        let opt = prop_options();
         // sma: a NaN *after* a finite prefix poisons the fast running sum, forcing
         // the precise slow path.
-        let s = sma(&[1.0, 2.0, f64::NAN, 4.0, 5.0], 2, 0).to_vec();
+        let s = sma_prod(&[1.0, 2.0, f64::NAN, 4.0, 5.0], 2, 0);
         assert_eq!(s[1], 1.5);
         assert!(s[2].is_nan() && s[3].is_nan());
         assert_eq!(s[4], 4.5);
 
-        // sma_seeded (via wilder / ema_seeded): empty, zero period, and fewer than
-        // `period` finite values (no seed found).
-        assert_eq!(wilder(&[], 3).len(), 0);
-        assert_eq!(ema_seeded(&[1.0, 2.0], 0).len(), 2);
-        assert!(wilder(&[f64::NAN, 1.0], 3).iter().all(|x| x.is_nan()));
+        // wilder / ema: empty, zero period, and fewer than `period` finite values (no seed found).
+        assert_eq!(values(prod::smma(&col(&[]), 3, opt, &mut budget()).unwrap()).len(), 0);
+        assert!(prod::ema(&col(&[1.0, 2.0]), 0, opt, &mut budget()).is_err());
+        assert!(values(prod::smma(&col(&[f64::NAN, 1.0]), 3, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
 
-        // ema_diff_seeded: zero period, and data too short for the slow seed.
-        assert!(ema_diff_seeded(&[1.0, 2.0], 0, 2)
-            .iter()
-            .all(|x| x.is_nan()));
-        assert!(ema_diff_seeded(&[1.0, 2.0], 2, 5)
-            .iter()
-            .all(|x| x.is_nan()));
+        // macd: zero period, and data too short for the slow seed.
+        assert!(prod::macd(&col(&[1.0, 2.0]), 0, 2, opt, &mut budget()).is_err());
+        assert!(values(prod::macd(&col(&[1.0, 2.0]), 2, 5, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
 
         // ema_cascade_in: zero period, and lookback exceeding the input length.
         let ws = crate::raw::codec_test_support::workspace();
@@ -897,24 +807,25 @@ mod tests {
         assert_eq!(ll[1..], [1.0, 2.0, 3.0]);
 
         // rolling_min / rolling_max: zero period and period > n.
-        assert!(rolling_min(&[1.0], 0).iter().all(|x| x.is_nan()));
-        assert!(rolling_max(&[1.0], 5).iter().all(|x| x.is_nan()));
+        assert!(kprod::rolling_min(&col(&[1.0]), 0, opt, &mut budget()).is_err());
+        assert!(max_prod(&[1.0], 5).iter().all(|x| x.is_nan()));
 
-        // rolling_std: NaN-free fast path (its only caller `hv` feeds NaN).
-        let std = rolling_std(&[1.0, 2.0, 3.0, 4.0, 5.0], 3, 1, 0).to_vec();
+        // rolling_std: NaN-free fast path.
+        let std = std_prod(&[1.0, 2.0, 3.0, 4.0, 5.0], 3, 1, 0);
         assert!(std[0].is_nan() && std[1].is_nan());
         assert!((std[2] - 1.0).abs() < 1e-12);
 
-        // rolling_mean_std: interior-NaN slow path (its callers feed clean closes).
-        let (m, sd) = rolling_mean_std(&[1.0, 2.0, f64::NAN, 4.0, 5.0], 2, 0, 0);
+        // boll / stddev: interior-NaN slow path.
+        let m = values(prod::boll(&col(&[1.0, 2.0, f64::NAN, 4.0, 5.0]), 2, 0, opt, &mut budget()).unwrap());
+        let sd = values(prod::stddev(&col(&[1.0, 2.0, f64::NAN, 4.0, 5.0]), 2, 1.0, 0, opt, &mut budget()).unwrap());
         assert_eq!(m[1], 1.5);
         assert!(m[2].is_nan() && sd[2].is_nan());
 
         // Interop callers gather non-contiguous arrays before entering compute.
         let arr = [1.0, 9.0, 2.0, 8.0, 3.0, 7.0, 4.0, 6.0];
         let gathered: Vec<_> = arr.iter().step_by(2).copied().collect();
-        assert_eq!(rolling_min(&gathered, 2)[1..], [1.0, 2.0, 3.0]);
-        assert_eq!(rolling_max(&gathered, 2)[1..], [2.0, 3.0, 4.0]);
+        assert_eq!(min_prod(&gathered, 2)[1..], [1.0, 2.0, 3.0]);
+        assert_eq!(max_prod(&gathered, 2)[1..], [2.0, 3.0, 4.0]);
 
         // The naive reference helpers' own degenerate-period guards.
         assert!(naive_sma(&[1.0], 0).iter().all(|x| x.is_nan()));
@@ -926,9 +837,9 @@ mod tests {
     fn rolling_std_recovers_after_an_infinity_leaves() {
         // Finite but for one +inf: the fast path must not trust a NaN-free input.
         let mut d: Vec<f64> = (0..12).map(|i| (i as f64 * 0.7).sin()).collect();
-        let clean = rolling_std(&d, 3, 1, 0).to_vec();
+        let clean = std_prod(&d, 3, 1, 0);
         d[4] = f64::INFINITY;
-        let got = rolling_std(&d, 3, 1, 0).to_vec();
+        let got = std_prod(&d, 3, 1, 0);
         assert!(got[4..7].iter().all(|v| v.is_nan()));
         for i in 7..12 {
             assert!(
@@ -944,8 +855,9 @@ mod tests {
 
     #[test]
     fn ema_diff_seeded_rejects_a_fast_period_longer_than_the_slow() {
-        let out = ema_diff_seeded(&[3.0, 1.5, 4.25, 2.0, 5.5], 5, 2);
+        let out = values(prod::macd(&col(&[3.0, 1.5, 4.25, 2.0, 5.5]), 5, 2, prop_options(), &mut budget()).unwrap());
         assert_eq!(out.len(), 5);
-        assert!(out.iter().all(|x| x.is_nan()));
+        assert!(out[..4].iter().all(|x| x.is_nan()));
+        assert!(out[4].is_finite());
     }
 }

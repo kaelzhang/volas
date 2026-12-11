@@ -213,7 +213,9 @@ pub(crate) fn owned_column_bytes(
 /// one batch at a time.
 pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: ImportOptions) -> Result<Vec<Column>, ArrowError> {
     let Planned { buffers, columns, copies } = plan(&batches, rows, options)?;
-    let mut admitted = admit_import(buffers, &mut MemoryBudget::with_cap(options.max_bytes), options.max_bytes)?;
+    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    let mut scope = budget.scope();
+    let mut admitted = admit_import(buffers, &mut scope)?;
     let scratch = copies.map(|slot| admitted.workspace(slot)).transpose().map_err(refused)?;
     let mut builds = reserved(columns.len())?;
     for (storage, slot) in columns {
@@ -245,6 +247,7 @@ pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: 
         });
     }
     admitted.finish();
+    scope.commit();
     Ok(output)
 }
 
@@ -373,21 +376,14 @@ pub(crate) fn text_cast_price(column: &Imported, mode: FloatNaNMode) -> Result<O
 
 pub(crate) fn admit_import(
     plan: MaterializationPlan,
-    budget: &mut MemoryBudget,
-    max_bytes: Option<u64>,
+    scope: &mut volas_core::BudgetScope<'_>,
 ) -> Result<AdmittedPlan, ArrowError> {
-    let bytes = budget.committed().saturating_add(plan.peak_bytes());
-    plan.admit(budget).map_err(|error| {
-        if bytes <= budget.limit() {
-            return refused(error);
-        }
-        let limit = budget.limit();
-        let over = if max_bytes.is_some_and(|cap| u128::from(cap) == limit && cap < volas_core::host_memory()) {
-            format!("max_bytes={limit}")
-        } else {
-            format!("the host's physical memory of {limit} bytes")
-        };
-        ArrowError::InvalidArgumentError(format!("the Arrow import would materialize {bytes} bytes, over {over}"))
+    let peak = plan.peak_bytes();
+    plan.admit(scope).map_err(|error| {
+        scope
+            .over_budget_message(peak, "the Arrow import", "max_bytes")
+            .map(ArrowError::InvalidArgumentError)
+            .unwrap_or_else(|| refused(error))
     })
 }
 
@@ -399,8 +395,9 @@ mod tests {
     fn the_budget_is_the_host_memory_unless_max_bytes_tightens_it() {
         let admit = |bytes, cap| {
             let mut budget = MemoryBudget::with_cap(cap);
+            let mut scope = budget.scope();
             let (plan, _) = MaterializationPlan::single("Arrow import", 0, BufferKind::Overhead { bytes });
-            admit_import(plan, &mut budget, cap).map(drop)
+            admit_import(plan, &mut scope).map(drop)
         };
         let host = volas_core::host_memory();
         let limit = |max_bytes| ImportOptions { max_bytes, ..ImportOptions::default() };

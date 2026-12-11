@@ -733,9 +733,9 @@ impl ColumnOpPlan {
             .saturating_add(self.max_col_transient)
     }
 
-    /// Admit this plan against `budget`, returning an [`AdmittedColumnOps`] token.
-    pub fn admit(self, budget: &mut MemoryBudget) -> Result<AdmittedColumnOps> {
-        self.admit_with(|plan| plan.admit(budget))
+    /// Admit this plan against `scope`, returning an [`AdmittedColumnOps`] token.
+    pub fn admit(self, scope: &mut crate::BudgetScope<'_>) -> Result<AdmittedColumnOps> {
+        self.admit_with(|plan| plan.admit(scope))
     }
 
     /// Execute a column operation using storage admitted by its enclosing operation.

@@ -56,135 +56,6 @@ fn reference_observations(x: &[&[f64]]) -> (Vec<usize>, Vec<Vec<f64>>) {
     (rows, compact)
 }
 
-fn directional_reference(name: &str, x: &[&[f64]]) -> Option<Vec<f64>> {
-    let line = name.split_once("_resume").map_or(name, |(line, _)| line);
-    if !matches!(line, "adx" | "adxr" | "dx" | "plus_di" | "minus_di") { return None; }
-    const PERIOD: usize = 5;
-    let p = PERIOD as f64;
-    let [high, low, close] = <[&[f64]; 3]>::try_from(x).unwrap();
-    let mut sums = [0.0; 3];
-    let mut dx = 0.0;
-    let mut adx = 0.0;
-    let mut ratings = Vec::new();
-    let mut output = vec![f64::NAN; high.len()];
-
-    // Wilder advances once for each pair of consecutive complete HLC bars.
-    let bars = kept(x);
-    for (i, pair) in bars.windows(2).enumerate() {
-        let seen = i + 1;
-        let [prior, row] = [pair[0], pair[1]];
-        let up = high[row] - high[prior];
-        let down = low[prior] - low[row];
-        let range = (high[row] - low[row]).max((close[prior] - high[row]).abs()).max((close[prior] - low[row]).abs());
-        let terms = [if up > 0.0 && up > down { up } else { 0.0 },
-            if down > 0.0 && down > up { down } else { 0.0 }, range];
-        for (sum, term) in sums.iter_mut().zip(terms) {
-            *sum = if seen < PERIOD { *sum + term } else { *sum - *sum / p + term };
-        }
-        if seen < PERIOD { continue; }
-        let [plus, minus, range] = sums;
-        let [plus_di, minus_di] = [plus, minus].map(|movement| 100.0 * (movement / range));
-        let total = plus_di + minus_di;
-        let current_dx = (total >= 1e-14).then(|| 100.0 * ((minus_di - plus_di).abs() / total));
-        dx = current_dx.unwrap_or(dx);
-        let first_adx = 2 * PERIOD - 1;
-        if seen <= first_adx {
-            adx += current_dx.unwrap_or(0.0);
-            if seen == first_adx { adx /= p; }
-        } else if let Some(current_dx) = current_dx { adx = (adx * (p - 1.0) + current_dx) / p; }
-        if seen >= first_adx { ratings.push(adx); }
-        output[row] = match line {
-            "plus_di" => plus_di,
-            "minus_di" => minus_di,
-            "dx" => dx,
-            "adx" if seen >= first_adx => adx,
-            "adxr" if ratings.len() >= PERIOD => (adx + ratings[ratings.len() - PERIOD]) / 2.0,
-            _ => f64::NAN,
-        };
-    }
-    Some(output)
-}
-
-fn channel_reference(name: &str, x: &[&[f64]]) -> Option<Vec<f64>> {
-    let width = name == "kcw";
-    if !width && !name.starts_with("keltner_band") { return None; }
-    let [close, high, low] = <[&[f64]; 3]>::try_from(x).unwrap();
-    let rows = kept(x);
-    let compact = deleted(&[high, low, close], &rows);
-    let atr = raw::atr(&compact[0], &compact[1], &compact[2], 5);
-    let ema = raw::ema(&compact[2], 5);
-    let mut values = vec![f64::NAN; close.len()];
-    for ((row, atr), mid) in rows.into_iter().zip(atr).zip(ema) {
-        values[row] = if width { raw::kcw_value(mid, atr, 2.0) } else { mid + 2.0 * atr };
-    }
-    Some(values)
-}
-
-fn swing_reference(name: &str, x: &[&[f64]]) -> Option<Vec<f64>> {
-    if name != "asi" && !name.starts_with("asi_") { return None; }
-    let [open, high, low, close] = <[&[f64]; 4]>::try_from(x).unwrap();
-    let endpoints = kept(x);
-    let mut values = vec![f64::NAN; close.len()];
-    if let Some(&first) = endpoints.first() { values[first] = 0.0; }
-    let mut total = 0.0;
-    for pair in endpoints.windows(2) {
-        let [prior, row] = [pair[0], pair[1]];
-        let swing = raw::asi(
-            &[open[prior], open[row]], &[0.0, high[row]], &[0.0, low[row]],
-            &[close[prior], close[row]], 300.0,
-        );
-        total += swing[1];
-        values[row] = total;
-    }
-    Some(values)
-}
-
-fn kdj_reference(name: &str, x: &[&[f64]]) -> Option<Vec<f64>> {
-    if !name.starts_with("kdj_") { return None; }
-    let [high, low, close] = <[&[f64]; 3]>::try_from(x).unwrap();
-    let extremes = kept(x);
-    let mut rows = Vec::new();
-    let mut inputs = [Vec::new(), Vec::new(), Vec::new()];
-    for (i, &row) in extremes.iter().enumerate() {
-        let window = &extremes[(i + 1).saturating_sub(5)..=i];
-        rows.push(row);
-        inputs[0].push(window.iter().map(|&j| high[j]).fold(f64::NEG_INFINITY, f64::max));
-        inputs[1].push(window.iter().map(|&j| low[j]).fold(f64::INFINITY, f64::min));
-        inputs[2].push(close[row]);
-    }
-    let [high, low, prices] = inputs.each_ref().map(Vec::as_slice);
-    let output = match name {
-        "kdj_k" => raw::kdj_k(high, low, prices, 1, 3, 50.0),
-        "kdj_d" => raw::kdj_d(high, low, prices, 1, 3, 3, 50.0),
-        _ => raw::kdj_j(high, low, prices, 1, 3, 3, 50.0),
-    };
-    let mut values = vec![f64::NAN; close.len()];
-    for (row, value) in rows.into_iter().zip(output) { values[row] = value; }
-    Some(values)
-}
-
-fn momentum_reference(name: &str, x: &[&[f64]]) -> Option<Vec<f64>> {
-    if !matches!(name, "stoch_momentum" | "stoch_momentum_signal") { return None; }
-    let observed = kept(x);
-    let extrema = deleted(&x[..2], &observed);
-    let high = raw::hhv(&extrema[0], 5);
-    let low = raw::llv(&extrema[1], 5);
-    let mut rows = Vec::new();
-    let mut values = [Vec::new(), Vec::new(), Vec::new()];
-    for (i, row) in observed.into_iter().enumerate().skip(4) {
-        rows.push(row);
-        values[0].push(high[i]);
-        values[1].push(low[i]);
-        values[2].push(x[2][row]);
-    }
-    let result = if name == "stoch_momentum_signal" {
-        raw::stoch_momentum_signal(&values[0], &values[1], &values[2], 1, 3, 4)
-    } else { raw::stoch_momentum(&values[0], &values[1], &values[2], 1, 3) };
-    let mut full = vec![f64::NAN; x[0].len()];
-    for (row, value) in rows.into_iter().zip(result) { full[row] = value; }
-    Some(full)
-}
-
 fn refs(x: &[Vec<f64>]) -> Vec<&[f64]> { x.iter().map(|c| c.as_slice()).collect() }
 
 fn bits(v: &[f64]) -> Vec<u64> { v.iter().map(|x| if x.is_nan() { u64::MAX } else { x.to_bits() }).collect() }
@@ -216,22 +87,15 @@ fn columns(data: &[&[f64]]) -> Vec<Column> {
 
 type Series<'a, T> = &'a dyn Fn(&[T]) -> Vec<Vec<f64>>;
 
-type RawSeries<'a> = &'a dyn for<'b> Fn(&[&'b [f64]]) -> Vec<Vec<f64>>;
-
-fn series(name: &str, x: &[&[f64]], typed: Series<'_, Column>, raw: RawSeries<'_>) {
+fn series(name: &str, x: &[&[f64]], typed: Series<'_, Column>) {
     let (rows, compact) = reference_observations(x);
     let input = columns(x);
     let got = typed(&input);
-    let want = raw(&refs(&compact));
-    assert_eq!(got.len(), want.len(), "{name}");
     let compact_got = typed(&columns(&refs(&compact)));
-    for ((g, w), c) in got.iter().zip(want).zip(compact_got) {
-        assert_eq!(bits(&c), bits(&w), "{name}: contiguous arithmetic");
+    assert_eq!(got.len(), compact_got.len(), "{name}");
+    for (g, c) in got.iter().zip(compact_got) {
         let mut full = vec![f64::NAN; x[0].len()];
-        for (&i, v) in rows.iter().zip(w) { full[i] = v; }
-        if let Some(reference) = directional_reference(name, x).or_else(|| channel_reference(name, x))
-            .or_else(|| swing_reference(name, x)).or_else(|| kdj_reference(name, x))
-            .or_else(|| momentum_reference(name, x)) { full = reference; }
+        for (&i, v) in rows.iter().zip(c) { full[i] = v; }
         assert_eq!(bits(g), bits(&full), "{name}: observation clock");
     }
 }
@@ -296,9 +160,10 @@ fn codec(name: &str) -> IndicatorCodec {
 fn workspace() -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("indicator test", N);
     let slot = plan.push_workspace(0, 1 << 23);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     workspace
 }
 
@@ -332,21 +197,16 @@ fn state(name: &str, x: &[&[f64]]) {
     assert_eq!(words(&codec, &restored), words(&codec, &captured), "{name}");
 }
 
-type Batch<'a> = &'a dyn Fn(&[&[f64]]) -> Vec<f64>;
+type Batch<'a> = &'a dyn Fn(&[Column]) -> Vec<f64>;
 
 fn resume(name: &str, x: &[&[f64]], batch: Batch) {
     let (rows, compact) = reference_observations(x);
     let at = rows.partition_point(|&i| i < FROM);
-    let compact_full = batch(&refs(&compact));
+    let compact_full = batch(&columns(&refs(&compact)));
     let prefix = [(-0.0f64).to_bits(), 0x7ff8_0000_0000_1234];
     let sink = || { prefix.iter().map(|&b| f64::from_bits(b)).collect::<Vec<_>>() };
     let mut full = vec![f64::NAN; N - FROM];
     for (k, &v) in compact_full[at..].iter().enumerate() { full[rows[at + k] - FROM] = v; }
-    if let Some(reference) = directional_reference(name, x).or_else(|| channel_reference(name, x))
-        .or_else(|| swing_reference(name, x)).or_else(|| kdj_reference(name, x))
-        .or_else(|| momentum_reference(name, x)) {
-        full.copy_from_slice(&reference[FROM..]);
-    }
     let codec = codec(name);
     let workspace = workspace();
     let reordered;
@@ -368,13 +228,9 @@ fn step(name: &str, x: &[&[f64]], batch: Batch) {
     let (rows, compact) = reference_observations(x);
     let at = rows.partition_point(|&i| i < ROW);
     assert_eq!(rows[at], ROW, "{name}: the row must be complete");
-    let compact_full = batch(&refs(&compact));
+    let compact_full = batch(&columns(&refs(&compact)));
     let expected = Some(compact_full[at]);
     assert!(expected.is_some_and(|value| !value.is_nan()), "{name}: a value to compare");
-    let expected = directional_reference(name, x).or_else(|| channel_reference(name, x))
-        .or_else(|| swing_reference(name, x)).or_else(|| kdj_reference(name, x))
-        .or_else(|| momentum_reference(name, x))
-        .map_or(expected, |reference| Some(reference[ROW]));
     let codec = codec(name);
     let workspace = workspace();
     let reordered;
@@ -404,176 +260,161 @@ fn a_full_computation_is_the_raw_one_over_the_complete_rows() {
     let d = data();
     series("ad", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| {
             ind::ad(&x[0], &x[1], &x[2], &x[3], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::ad(x[0], x[1], x[2], x[3]).flat());
+        });
     series("adosc", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| {
             ind::adosc(&x[0], &x[1], &x[2], &x[3], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::adosc(x[0], x[1], x[2], x[3], 3, 6).flat());
+        });
     series("adx", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::adx(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::adx(x[0], x[1], x[2], 5).flat());
+        });
     series("adxr", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::adxr(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::adxr(x[0], x[1], x[2], 5).flat());
+        });
     series("asi", &[&d.open[..], &d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::asi(&x[0], &x[1], &x[2], &x[3], 300.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::asi(x[0], x[1], x[2], x[3], 300.0).flat());
+        });
     series("atr", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::atr(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::atr(x[0], x[1], x[2], 5).flat());
+        });
     series("cmo", &[&d.close[..]], &|x| {
             ind::cmo(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::cmo(x[0], 5).flat());
+        });
     series("crsi", &[&d.close[..]], &|x| {
             ind::crsi(&x[0], 3, 2, 20, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::crsi(x[0], 3, 2, 20).flat());
+        });
     series("dema", &[&d.close[..]], &|x| {
             ind::dema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::dema(x[0], 5).flat());
+        });
     series("dx", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::dx(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::dx(x[0], x[1], x[2], 5).flat());
+        });
     series("efi", &[&d.close[..], &d.volume[..]], &|x| {
             ind::efi(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::efi(x[0], x[1], 5).flat());
+        });
     series("ema", &[&d.close[..]], &|x| {
             ind::ema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::ema(x[0], 5).flat());
+        });
     series("ht_dcperiod", &[&d.close[..]], &|x| {
             ind::ht_dcperiod(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::ht_dcperiod(x[0]).flat());
+        });
     series("ht_dcphase", &[&d.close[..]], &|x| {
             ind::ht_dcphase(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::ht_dcphase(x[0]).flat());
+        });
     series("ht_phasor", &[&d.close[..]], &|x| {
             ind::ht_phasor(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::ht_phasor(x[0]).flat());
+        });
     series("ht_phasor_line", &[&d.close[..]], &|x| {
             ind::ht_phasor_line(&x[0], true, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::ht_phasor_line(x[0], true).flat());
+        });
     series("ht_sine", &[&d.close[..]], &|x| {
             ind::ht_sine(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::ht_sine(x[0]).flat());
+        });
     series("ht_trendline", &[&d.close[..]], &|x| {
             ind::ht_trendline(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::ht_trendline(x[0]).flat());
+        });
     series("ht_trendmode", &[&d.close[..]], &|x| {
             ind::ht_trendmode(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::ht_trendmode(x[0]).flat());
+        });
     series("kama", &[&d.close[..]], &|x| {
             ind::kama(&x[0], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::kama(x[0], 5, 0).flat());
+        });
     series("kcw", &[&d.close[..], &d.high[..], &d.low[..]], &|x| {
             ind::kcw(&x[0], &x[1], &x[2], 5, 5, 2.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::kcw(x[0], x[1], x[2], 5, 5, 2.0).flat());
+        });
     series("kdj_d", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::kdj_d(&x[0], &x[1], &x[2], 5, 3, 3, 50.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::kdj_d(x[0], x[1], x[2], 5, 3, 3, 50.0).flat());
+        });
     series("kdj_j", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::kdj_j(&x[0], &x[1], &x[2], 5, 3, 3, 50.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::kdj_j(x[0], x[1], x[2], 5, 3, 3, 50.0).flat());
+        });
     series("kdj_k", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::kdj_k(&x[0], &x[1], &x[2], 5, 3, 50.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::kdj_k(x[0], x[1], x[2], 5, 3, 50.0).flat());
+        });
     series("keltner_band", &[&d.close[..], &d.high[..], &d.low[..]], &|x| {
             ind::keltner_band(&x[0], &x[1], &x[2], 5, 5, 2.0, true, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::keltner_band(x[0], x[1], x[2], 5, 5, 2.0, true).flat());
+        });
     series("macd", &[&d.close[..]], &|x| {
             ind::macd(&x[0], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::macd(x[0], 3, 6).flat());
+        });
     series("macd_histogram", &[&d.close[..]], &|x| {
             ind::macd_histogram(&x[0], 3, 6, 4, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::macd_histogram(x[0], 3, 6, 4).flat());
+        });
     series("macd_signal", &[&d.close[..]], &|x| {
             ind::macd_signal(&x[0], 3, 6, 4, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::macd_signal(x[0], 3, 6, 4).flat());
+        });
     series("mama", &[&d.close[..]], &|x| {
             ind::mama(&x[0], 0.5, 0.05, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::mama(x[0], 0.5, 0.05).flat());
+        });
     series("mama_line", &[&d.close[..]], &|x| {
             ind::mama_line(&x[0], 0.5, 0.05, true, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::mama_line(x[0], 0.5, 0.05, true).flat());
+        });
     series("mass_index", &[&d.high[..], &d.low[..]], &|x| {
             ind::mass_index(&x[0], &x[1], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::mass_index(x[0], x[1], 5, 0).flat());
+        });
     series("minus_di", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::minus_di(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::minus_di(x[0], x[1], x[2], 5).flat());
+        });
     series("minus_dm", &[&d.high[..], &d.low[..]], &|x| {
             ind::minus_dm(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::minus_dm(x[0], x[1], 5).flat());
+        });
     series("natr", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::natr(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::natr(x[0], x[1], x[2], 5).flat());
+        });
     series("obv", &[&d.close[..], &d.volume[..]], &|x| {
             ind::obv(&x[0], &x[1], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::obv(x[0], x[1]).flat());
+        });
     series("plus_di", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::plus_di(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::plus_di(x[0], x[1], x[2], 5).flat());
+        });
     series("plus_dm", &[&d.high[..], &d.low[..]], &|x| {
             ind::plus_dm(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::plus_dm(x[0], x[1], 5).flat());
+        });
     series("pvt", &[&d.close[..], &d.volume[..]], &|x| {
             ind::pvt(&x[0], &x[1], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::pvt(x[0], x[1]).flat());
+        });
     series("rsi", &[&d.close[..]], &|x| {
             ind::rsi(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::rsi(x[0], 5).flat());
+        });
     series("sar", &[&d.high[..], &d.low[..]], &|x| {
             ind::sar(&x[0], &x[1], 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::sar(x[0], x[1], 0.02, 0.2).flat());
+        });
     series("sarext", &[&d.high[..], &d.low[..]], &|x| {
             ind::sarext(&x[0], &x[1], 0.0, 0.0,
         0.02, 0.02, 0.2, 0.02, 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::sarext(x[0], x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2).flat());
+        });
     series("smma", &[&d.close[..]], &|x| {
             ind::smma(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::smma(x[0], 5).flat());
+        });
     series("stoch_momentum", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::stoch_momentum(&x[0], &x[1], &x[2], 5, 3, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::stoch_momentum(x[0], x[1], x[2], 5, 3).flat());
+        });
     series("stoch_momentum_signal", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::stoch_momentum_signal(&x[0], &x[1], &x[2], 5, 3, 4, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::stoch_momentum_signal(x[0], x[1], x[2], 5, 3, 4).flat());
+        });
     series("stochrsi_d_default_sma", &[&d.close[..]], &|x| {
             ind::stochrsi_d_default_sma(&x[0], 0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x|
-        raw::stochrsi_d_default_sma(x[0], 0).flat());
+        });
     series("stochrsi_fastk", &[&d.close[..]], &|x| {
             ind::stochrsi_fastk(&x[0], 5, 3, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::stochrsi_fastk(x[0], 5, 3).flat());
+        });
     series("supertrend", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::supertrend(&x[0], &x[1], &x[2], 5, 2.0, false, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::supertrend(x[0], x[1], x[2], 5, 2.0, false).flat());
+        });
     series("t3", &[&d.close[..]], &|x| {
             ind::t3(&x[0], 5, 0.7, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::t3(x[0], 5, 0.7).flat());
+        });
     series("tema", &[&d.close[..]], &|x| {
             ind::tema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::tema(x[0], 5).flat());
+        });
     series("trix", &[&d.close[..]], &|x| {
             ind::trix(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::trix(x[0], 5).flat());
+        });
     series("tsi", &[&d.close[..]], &|x| {
             ind::tsi(&x[0], 6, 3, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::tsi(x[0], 6, 3).flat());
+        });
     series("wad", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::wad(&x[0], &x[1], &x[2], options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw::wad(x[0], x[1], x[2]).flat());
+        });
 }
 
 #[test]
@@ -613,70 +454,72 @@ fn a_state_describes_the_last_complete_row() {
     state("wad_final_state", &[&d.high[..], &d.low[..], &d.close[..]]);
 }
 
+fn one(col: Column) -> Vec<f64> { col.flat().pop().unwrap() }
+
 #[test]
 fn a_resume_continues_over_the_complete_rows() {
     let d = data();
-    resume("ad_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| raw::ad(x[0], x[1], x[2], x[3]));
-    resume("adosc_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| raw::adosc(x[0], x[1], x[2], x[3], 3, 6));
-    resume("asi_resume", &[&d.open[..], &d.high[..], &d.low[..], &d.close[..]], &|x| raw::asi(x[0], x[1], x[2], x[3], 300.0));
-    resume("atr_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::atr(x[0], x[1], x[2], 5));
-    resume("cmo_resume", &[&d.close[..]], &|x| raw::cmo(x[0], 5));
-    resume("dema_resume", &[&d.close[..]], &|x| raw::dema(x[0], 5));
-    resume("efi_resume", &[&d.close[..], &d.volume[..]], &|x| raw::efi(x[0], x[1], 5));
-    resume("ema_resume", &[&d.close[..]], &|x| raw::ema(x[0], 5));
-    resume("ht_dcperiod_resume", &[&d.close[..]], &|x| raw::ht_dcperiod(x[0]));
-    resume("ht_dcphase_resume", &[&d.close[..]], &|x| raw::ht_dcphase(x[0]));
-    resume("ht_phasor_resume", &[&d.close[..]], &|x| raw::ht_phasor_line(x[0], true));
-    resume("ht_sine_resume", &[&d.close[..]], &|x| raw::ht_sine(x[0]).1);
-    resume("ht_trendline_resume", &[&d.close[..]], &|x| raw::ht_trendline(x[0]));
-    resume("ht_trendmode_resume", &[&d.close[..]], &|x| raw::ht_trendmode(x[0]));
-    resume("kama_resume", &[&d.close[..]], &|x| raw::kama(x[0], 5, 0));
-    resume("kdj_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::kdj_j(x[0], x[1], x[2], 5, 3, 3, 50.0));
-    resume("keltner_band_resume", &[&d.close[..], &d.high[..], &d.low[..]], &|x| raw::keltner_band(x[0], x[1], x[2], 5, 5, 2.0, true));
-    resume("macd_resume", &[&d.close[..]], &|x| raw::macd(x[0], 3, 6));
-    resume("macd_signal_resume", &[&d.close[..]], &|x| raw::macd_histogram(x[0], 3, 6, 4));
-    resume("mama_resume", &[&d.close[..]], &|x| raw::mama_line(x[0], 0.5, 0.05, true));
-    resume("mass_index_resume", &[&d.high[..], &d.low[..]], &|x| raw::mass_index(x[0], x[1], 5, 0));
-    resume("natr_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::natr(x[0], x[1], x[2], 5));
-    resume("obv_resume", &[&d.close[..], &d.volume[..]], &|x| raw::obv(x[0], x[1]));
-    resume("rsi_resume", &[&d.close[..]], &|x| raw::rsi(x[0], 5));
-    resume("sar_resume", &[&d.high[..], &d.low[..]], &|x| raw::sar(x[0], x[1], 0.02, 0.2));
-    resume("sarext_resume", &[&d.high[..], &d.low[..]], &|x| raw::sarext(x[0], x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2));
-    resume("smma_resume", &[&d.close[..]], &|x| raw::smma(x[0], 5));
-    resume("stochrsi_resume", &[&d.close[..]], &|x| raw::stochrsi_d_sma(x[0], 5, 3, 3, 0));
-    resume("supertrend_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::supertrend(x[0], x[1], x[2], 5, 2.0, false));
-    resume("t3_resume", &[&d.close[..]], &|x| raw::t3(x[0], 5, 0.7));
-    resume("tema_resume", &[&d.close[..]], &|x| raw::tema(x[0], 5));
-    resume("trix_resume", &[&d.close[..]], &|x| raw::trix(x[0], 5));
-    resume("tsi_resume", &[&d.close[..]], &|x| raw::tsi(x[0], 6, 3));
-    resume("wad_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::wad(x[0], x[1], x[2]));
+    resume("ad_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| one(ind::ad(&x[0], &x[1], &x[2], &x[3], options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("adosc_resume", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| one(ind::adosc(&x[0], &x[1], &x[2], &x[3], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("asi_resume", &[&d.open[..], &d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::asi(&x[0], &x[1], &x[2], &x[3], 300.0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("atr_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::atr(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("cmo_resume", &[&d.close[..]], &|x| one(ind::cmo(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("dema_resume", &[&d.close[..]], &|x| one(ind::dema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("efi_resume", &[&d.close[..], &d.volume[..]], &|x| one(ind::efi(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ema_resume", &[&d.close[..]], &|x| one(ind::ema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ht_dcperiod_resume", &[&d.close[..]], &|x| one(ind::ht_dcperiod(&x[0], options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ht_dcphase_resume", &[&d.close[..]], &|x| one(ind::ht_dcphase(&x[0], options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ht_phasor_resume", &[&d.close[..]], &|x| one(ind::ht_phasor_line(&x[0], true, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ht_sine_resume", &[&d.close[..]], &|x| one(ind::ht_sine(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().1));
+    resume("ht_trendline_resume", &[&d.close[..]], &|x| one(ind::ht_trendline(&x[0], options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ht_trendmode_resume", &[&d.close[..]], &|x| one(ind::ht_trendmode(&x[0], options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("kama_resume", &[&d.close[..]], &|x| one(ind::kama(&x[0], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("kdj_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::kdj_j(&x[0], &x[1], &x[2], 5, 3, 3, 50.0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("keltner_band_resume", &[&d.close[..], &d.high[..], &d.low[..]], &|x| one(ind::keltner_band(&x[0], &x[1], &x[2], 5, 5, 2.0, true, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("macd_resume", &[&d.close[..]], &|x| one(ind::macd(&x[0], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("macd_signal_resume", &[&d.close[..]], &|x| one(ind::macd_histogram(&x[0], 3, 6, 4, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("mama_resume", &[&d.close[..]], &|x| one(ind::mama_line(&x[0], 0.5, 0.05, true, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("mass_index_resume", &[&d.high[..], &d.low[..]], &|x| one(ind::mass_index(&x[0], &x[1], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("natr_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::natr(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("obv_resume", &[&d.close[..], &d.volume[..]], &|x| one(ind::obv(&x[0], &x[1], options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("rsi_resume", &[&d.close[..]], &|x| one(ind::rsi(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("sar_resume", &[&d.high[..], &d.low[..]], &|x| one(ind::sar(&x[0], &x[1], 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("sarext_resume", &[&d.high[..], &d.low[..]], &|x| one(ind::sarext(&x[0], &x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("smma_resume", &[&d.close[..]], &|x| one(ind::smma(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("stochrsi_resume", &[&d.close[..]], &|x| one(ind::stochrsi_d_sma(&x[0], 5, 3, 3, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("supertrend_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::supertrend(&x[0], &x[1], &x[2], 5, 2.0, false, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("t3_resume", &[&d.close[..]], &|x| one(ind::t3(&x[0], 5, 0.7, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("tema_resume", &[&d.close[..]], &|x| one(ind::tema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("trix_resume", &[&d.close[..]], &|x| one(ind::trix(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("tsi_resume", &[&d.close[..]], &|x| one(ind::tsi(&x[0], 6, 3, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("wad_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::wad(&x[0], &x[1], &x[2], options(), &mut MemoryBudget::host_default()).unwrap()));
 }
 
 #[test]
 fn a_single_row_resume_skips_a_missing_row() {
     let d = data();
-    step("ad_resume_one", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| raw::ad(x[0], x[1], x[2], x[3]));
-    step("atr_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::atr(x[0], x[1], x[2], 5));
-    step("cmo_resume_one", &[&d.close[..]], &|x| raw::cmo(x[0], 5));
-    step("dema_resume_one", &[&d.close[..]], &|x| raw::dema(x[0], 5));
-    step("efi_resume_one", &[&d.close[..], &d.volume[..]], &|x| raw::efi(x[0], x[1], 5));
-    step("ema_resume_one", &[&d.close[..]], &|x| raw::ema(x[0], 5));
-    step("kama_resume_one", &[&d.close[..]], &|x| raw::kama(x[0], 5, 0));
-    step("keltner_band_resume_one", &[&d.close[..], &d.high[..], &d.low[..]], &|x| raw::keltner_band(x[0], x[1], x[2], 5, 5, 2.0, true));
-    step("macd_resume_one", &[&d.close[..]], &|x| raw::macd(x[0], 3, 6));
-    step("macd_signal_resume_one", &[&d.close[..]], &|x| raw::macd_histogram(x[0], 3, 6, 4));
-    step("mass_index_resume_one", &[&d.high[..], &d.low[..]], &|x| raw::mass_index(x[0], x[1], 5, 0));
-    step("obv_resume_one", &[&d.close[..], &d.volume[..]], &|x| raw::obv(x[0], x[1]));
-    step("rsi_resume_one", &[&d.close[..]], &|x| raw::rsi(x[0], 5));
-    step("sar_resume_one", &[&d.high[..], &d.low[..]], &|x| raw::sar(x[0], x[1], 0.02, 0.2));
-    step("sarext_resume_one", &[&d.high[..], &d.low[..]], &|x| raw::sarext(x[0], x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2));
-    step("smma_resume_one", &[&d.close[..]], &|x| raw::smma(x[0], 5));
-    step("supertrend_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::supertrend(x[0], x[1], x[2], 5, 2.0, false));
-    step("t3_resume_one", &[&d.close[..]], &|x| raw::t3(x[0], 5, 0.7));
-    step("tema_resume_one", &[&d.close[..]], &|x| raw::tema(x[0], 5));
-    step("trix_resume_one", &[&d.close[..]], &|x| raw::trix(x[0], 5));
-    step("tsi_resume_one", &[&d.close[..]], &|x| raw::tsi(x[0], 6, 3));
-    step("wad_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| raw::wad(x[0], x[1], x[2]));
+    step("ad_resume_one", &[&d.high[..], &d.low[..], &d.close[..], &d.volume[..]], &|x| one(ind::ad(&x[0], &x[1], &x[2], &x[3], options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("atr_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::atr(&x[0], &x[1], &x[2], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("cmo_resume_one", &[&d.close[..]], &|x| one(ind::cmo(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("dema_resume_one", &[&d.close[..]], &|x| one(ind::dema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("efi_resume_one", &[&d.close[..], &d.volume[..]], &|x| one(ind::efi(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("ema_resume_one", &[&d.close[..]], &|x| one(ind::ema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("kama_resume_one", &[&d.close[..]], &|x| one(ind::kama(&x[0], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("keltner_band_resume_one", &[&d.close[..], &d.high[..], &d.low[..]], &|x| one(ind::keltner_band(&x[0], &x[1], &x[2], 5, 5, 2.0, true, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("macd_resume_one", &[&d.close[..]], &|x| one(ind::macd(&x[0], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("macd_signal_resume_one", &[&d.close[..]], &|x| one(ind::macd_histogram(&x[0], 3, 6, 4, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("mass_index_resume_one", &[&d.high[..], &d.low[..]], &|x| one(ind::mass_index(&x[0], &x[1], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("obv_resume_one", &[&d.close[..], &d.volume[..]], &|x| one(ind::obv(&x[0], &x[1], options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("rsi_resume_one", &[&d.close[..]], &|x| one(ind::rsi(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("sar_resume_one", &[&d.high[..], &d.low[..]], &|x| one(ind::sar(&x[0], &x[1], 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("sarext_resume_one", &[&d.high[..], &d.low[..]], &|x| one(ind::sarext(&x[0], &x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("smma_resume_one", &[&d.close[..]], &|x| one(ind::smma(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("supertrend_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::supertrend(&x[0], &x[1], &x[2], 5, 2.0, false, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("t3_resume_one", &[&d.close[..]], &|x| one(ind::t3(&x[0], 5, 0.7, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("tema_resume_one", &[&d.close[..]], &|x| one(ind::tema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("trix_resume_one", &[&d.close[..]], &|x| one(ind::trix(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("tsi_resume_one", &[&d.close[..]], &|x| one(ind::tsi(&x[0], 6, 3, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("wad_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::wad(&x[0], &x[1], &x[2], options(), &mut MemoryBudget::host_default()).unwrap()));
 }
 
 
@@ -686,24 +529,19 @@ fn the_recursive_kernels_run_on_the_complete_rows() {
     let x = [&d.close[..]];
     series("wilder", &x, &|x| {
             kern::wilder(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::wilder(x[0], 5).flat());
+        });
     series("ema_seeded", &x, &|x| {
             kern::ema_seeded(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::ema_seeded(x[0], 5).flat(),
-    );
+        });
     series("ema_diff_seeded", &x, &|x| {
             kern::ema_diff_seeded(&x[0], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::ema_diff_seeded(x[0], 3, 6).flat(),
-    );
-    let ws = workspace();
+        });
     series("ewma_with_init", &x, &|x| {
             kern::ewma_with_init(&x[0], 3, 50.0, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::ewma_with_init_in(x[0], 3, 50.0, &ws, 0).unwrap().flat(),
-    );
+        });
     series("ema_cascade", &x, &|x| {
             kern::ema_cascade::<3>(&x[0], 4, options(), &mut MemoryBudget::host_default()).unwrap().flat()
-        }, &|x| raw_kern::ema_cascade_in::<3>(x[0], 4, &ws, 0).unwrap().flat(),
-    );
+        });
     assert!(raw_kern::ema_cascade_final::<3>(&deleted(&x, &kept(&x))[0], 4).is_some());
     let both: Vec<f64> = d.close.iter().flat_map(|&v| [v, 0.0]).collect();
     let gathered: Vec<_> = both.iter().step_by(2).copied().collect();

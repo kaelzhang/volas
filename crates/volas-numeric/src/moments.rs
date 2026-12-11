@@ -8,11 +8,6 @@ use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 
-/// The present (non-NaN) values, in order.
-fn non_nan(v: &[f64]) -> Vec<f64> {
-    v.iter().copied().filter(|x| !x.is_nan()).collect()
-}
-
 /// The linear-interpolated `q`-quantile of an ascending, NaN-free, non-empty
 /// `sorted` sample. Use the weighted endpoints when the span overflows or is
 /// infinite. An exact rank at infinity, or interpolation between equal infinities,
@@ -46,46 +41,62 @@ pub fn sorted_median(sorted: &[f64]) -> f64 {
 
 /// Variance of the present values with `ddof` delta degrees of freedom: the
 /// squared deviations over `n - ddof`. Read out of range moments at their
-/// sample's binary scale and restore that scale after the division.
-pub fn var_ddof(v: &[f64], ddof: usize) -> f64 {
-    let (value, scale) = variance_at_scale(v, ddof);
-    if scale == 1.0 { value } else { restore_product_scale(value, scale, scale) }
+/// sample's binary scale and restore that scale after the division. Exact-sum
+/// recovery is bounded by `budget`.
+pub fn try_var_ddof(v: &[f64], ddof: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    let (value, scale) = try_variance_at_scale(v, ddof, budget)?;
+    Ok(if scale == 1.0 { value } else { restore_product_scale(value, scale, scale) })
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn squared_deviations(xs: impl Iterator<Item = f64> + Clone) -> f64 {
-    let center = Center::of(xs.clone());
-    xs.map(|x| {
+fn try_squared_deviations(
+    xs: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    let center = Center::try_of(xs.clone(), budget)?;
+    Ok(xs.map(|x| {
         let delta = center.deviation(x);
         delta * delta
-    }).sum()
+    }).sum())
 }
 
 crate::fma_dispatch! {
+fn try_variance_iter(
+    xs: impl Iterator<Item = f64> + Clone, n: usize, ddof: usize, budget: Option<&SpillBudget>,
+) -> Result<(f64, f64), SpillExhausted> {
+    if n <= ddof {
+        return Ok((f64::NAN, 1.0));
+    }
+    let dof = (n - ddof) as f64;
+    let sum = try_squared_deviations(xs.clone(), budget)?;
+    if (MOMENT_LOWEST..=f64::MAX).contains(&sum) {
+        Ok((sum / dof, 1.0))
+    } else {
+        try_scaled_variance(xs, dof, budget)
+    }
+}
+}
+
 /// The variance of the sample divided by a power of two, and that power.
 /// The ordinary sum is read at scale 1. Otherwise normalize the same sample
 /// before computing its center or squaring any deviations.
-fn variance_at_scale(v: &[f64], ddof: usize) -> (f64, f64) {
-    let xs = non_nan(v);
-    let n = xs.len();
-    if n <= ddof {
-        return (f64::NAN, 1.0);
+fn try_variance_at_scale(
+    v: &[f64], ddof: usize, budget: Option<&SpillBudget>,
+) -> Result<(f64, f64), SpillExhausted> {
+    if !v.iter().any(|x| x.is_nan()) {
+        return try_variance_iter(v.iter().copied(), v.len(), ddof, budget);
     }
-    let dof = (n - ddof) as f64;
-    let sum = squared_deviations(xs.iter().copied());
-    if (MOMENT_LOWEST..=f64::MAX).contains(&sum) {
-        (sum / dof, 1.0)
-    } else {
-        scaled_variance(&xs, dof)
-    }
-}
+    let xs = v.iter().copied().filter(|x| !x.is_nan());
+    let n = xs.clone().count();
+    try_variance_iter(xs, n, ddof, budget)
 }
 
 #[cold]
 #[inline(never)]
-fn scaled_variance(xs: &[f64], dof: f64) -> (f64, f64) {
-    let scale = sample_scale(xs.iter().copied());
-    (squared_deviations(xs.iter().map(|x| x / scale)) / dof, scale)
+fn try_scaled_variance(
+    xs: impl Iterator<Item = f64> + Clone, dof: f64, budget: Option<&SpillBudget>,
+) -> Result<(f64, f64), SpillExhausted> {
+    let scale = sample_scale(xs.clone());
+    Ok((try_squared_deviations(xs.map(|x| x / scale), budget)? / dof, scale))
 }
 
 /// The mean of the present values `v` in their order (pandas `mean`; NaN when there are
@@ -107,17 +118,20 @@ fn mean_wide(v: &[f64], mean: f64) -> f64 {
     crate::algebra::wide_ordered_mean(v.iter().copied(), v.len() as f64)
 }
 
-/// Standard deviation with `ddof` delta degrees of freedom: the root of [`var_ddof`],
-/// a number wherever that variance leaves the `f64` range ([`root_of_var`]).
-pub fn std_ddof(v: &[f64], ddof: usize) -> f64 {
-    root_of_var(v, ddof, 1.0)
+/// Standard deviation with `ddof` delta degrees of freedom: the root of [`try_var_ddof`],
+/// a number wherever that variance leaves the `f64` range ([`try_root_of_var`]).
+/// Exact-sum recovery is bounded by `budget`.
+pub fn try_std_ddof(v: &[f64], ddof: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    try_root_of_var(v, ddof, 1.0, budget)
 }
 
 /// Take the root before restoring the sample's scale. The root can fit even
 /// when the variance itself overflows or underflows.
-fn root_of_var(v: &[f64], ddof: usize, over: f64) -> f64 {
-    let (value, scale) = variance_at_scale(v, ddof);
-    (value / over).sqrt() * scale
+fn try_root_of_var(
+    v: &[f64], ddof: usize, over: f64, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    let (value, scale) = try_variance_at_scale(v, ddof, budget)?;
+    Ok((value / over).sqrt() * scale)
 }
 
 /// The power of two used to normalize a sample before taking its moments.
@@ -170,67 +184,71 @@ fn trusted_third_moment(third: f64, magnitude: f64) -> bool {
     third.abs() >= magnitude * MIN_FRACTION
 }
 
-/// Adjusted Fisher-Pearson sample skewness (pandas `skew`). NaN with fewer than
-/// three finite values; 0.0 for a zero-variance sample.
-pub fn skew(v: &[f64]) -> f64 {
-    let xs = non_nan(v);
-    skew_present(&xs)
+/// Adjusted Fisher-Pearson sample skewness (pandas `skew`) without O(rows) copies.
+/// NaN with fewer than three finite values; 0.0 for a zero-variance sample.
+/// Exact/wide recovery is bounded by `budget`.
+pub fn try_skew(v: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    if !v.iter().any(|x| x.is_nan()) {
+        return try_skew_present(v, budget);
+    }
+    let xs = v.iter().copied().filter(|x| !x.is_nan());
+    let n = xs.clone().count();
+    try_skew_iter(xs, n, budget)
 }
 
 /// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
-/// [`skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
-fn skew_present(xs: &[f64]) -> f64 {
-    ordinary(try_skew_present_with_scratch(xs, &mut Vec::new(), None))
+/// [`try_skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
+pub fn try_skew_present(xs: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    try_skew_iter(xs.iter().copied(), xs.len(), budget)
 }
 
 crate::fma_dispatch! {
-pub fn try_skew_present_with_scratch(
-    xs: &[f64], normalized: &mut Vec<f64>, budget: Option<&SpillBudget>,
+fn try_skew_iter(
+    xs: impl Iterator<Item = f64> + Clone, n: usize, budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    let n = xs.len();
     if n < 3 {
         return Ok(f64::NAN);
     }
     let nf = n as f64;
-    let (sum2, sum3, magnitude) = Center::try_of(xs.iter().copied(), budget)?.third_powers(xs);
+    let (sum2, sum3, magnitude) = Center::try_of(xs.clone(), budget)?.third_powers(xs.clone());
     let m2 = sum2 / nf;
     if is_moment_safe(m2) && trusted_third_moment(sum3, magnitude) {
         return Ok(read_skew_moments(nf, m2, sum3 / nf));
     }
-    recover_skew(xs, m2, normalized, budget)
+    recover_skew(xs, n, m2, budget)
 }
 }
 
 #[cold]
 #[inline(never)]
 fn recover_skew(
-    xs: &[f64], m2: f64, normalized: &mut Vec<f64>, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, n: usize, m2: f64, budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    if xs.iter().any(|x| !x.is_finite()) {
+    if xs.clone().any(|x| !x.is_finite()) {
         return Ok(f64::NAN);
     }
-    if xs.iter().all(|&x| x == xs[0]) {
+    let first = xs.clone().next().unwrap();
+    if xs.clone().all(|x| x == first) {
         return Ok(0.0);
     }
     if !is_moment_safe(m2) {
-        let scale = BinaryScale::of(xs.iter().copied());
-        normalized.clear();
-        normalized.extend(xs.iter().map(|&x| scale.down(x)));
-        let nf = normalized.len() as f64;
-        let (sum2, sum3, magnitude) = Center::try_of(normalized.iter().copied(), budget)?.third_powers(normalized);
+        let scale = BinaryScale::of(xs.clone());
+        let scaled = xs.clone().map(|x| scale.down(x));
+        let nf = n as f64;
+        let (sum2, sum3, magnitude) = Center::try_of(scaled.clone(), budget)?.third_powers(scaled);
         if trusted_third_moment(sum3, magnitude) {
             return Ok(read_skew_moments(nf, sum2 / nf, sum3 / nf));
         }
     }
-    wide_skew(xs, budget)
+    wide_skew(xs, n, budget)
 }
 
 #[cold]
 #[inline(never)]
-fn wide_skew(xs: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+fn wide_skew(xs: impl Iterator<Item = f64>, n: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
     let empty = || WideExpansion::with_budget(budget);
     let (mut p1, mut p2, mut p3) = (empty(), empty(), empty());
-    for &x in xs {
+    for x in xs {
         let mut input = empty();
         input.try_add_f64(x)?;
         let mut square = empty();
@@ -239,7 +257,6 @@ fn wide_skew(xs: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhau
         p2.try_add_scaled(&square, 1.0)?;
         p3.try_add_product(&square, &input, 1.0)?;
     }
-    let n = xs.len();
     let nf = n as f64;
     let mut sum_squared = empty();
     sum_squared.try_add_product(&p1, &p1, 1.0)?;
@@ -286,54 +303,79 @@ fn read_exact_skew(cube: WideExpansion<'_>, n: f64, m2: f64, scale: Wide) -> Res
     cube.try_divided_by(divisor)
 }
 
+/// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition) without O(rows) copies.
+/// NaN with fewer than four finite values; 0.0 for a zero-variance sample.
+/// Exact-sum recovery is bounded by `budget`.
+pub fn try_kurt(v: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    if !v.iter().any(|x| x.is_nan()) {
+        return try_kurt_iter(v.iter().copied(), v.len(), budget);
+    }
+    let xs = v.iter().copied().filter(|x| !x.is_nan());
+    let n = xs.clone().count();
+    try_kurt_iter(xs, n, budget)
+}
+
 crate::fma_dispatch! {
-/// Bias-corrected excess kurtosis (pandas `kurt`, Fisher's definition). NaN with
-/// fewer than four finite values; 0.0 for a zero-variance sample.
-pub fn kurt(v: &[f64]) -> f64 {
-    let xs = non_nan(v);
-    let n = xs.len();
+fn try_kurt_iter(
+    xs: impl Iterator<Item = f64> + Clone, n: usize, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
     if n < 4 {
-        return f64::NAN;
+        return Ok(f64::NAN);
     }
     let nf = n as f64;
-    let moments = |xs: &[f64]| Center::of(xs.iter().copied()).fourth_powers(xs);
-    let read = |m2: f64, m4| {
+    let read = |m2: f64, m4: f64| {
         let num = nf * (nf + 1.0) * (nf - 1.0) * m4;
         let den = (nf - 2.0) * (nf - 3.0) * m2 * m2;
         let adj = 3.0 * (nf - 1.0).powi(2) / ((nf - 2.0) * (nf - 3.0));
         num / den - adj
     };
-    ordinary(try_scale_free(&xs, |rows| Ok(moments(rows)), read, || {
-        let scale = sample_scale(xs.iter().copied());
-        let normalized: Vec<_> = xs.iter().map(|x| x / scale).collect();
-        let (m2, m4) = moments(&normalized);
-        Ok(if m2 == 0.0 { 0.0 } else { read(m2, m4) })
-    }))
-}
-}
-
-/// The aligned `(x, y)` pairs with neither value NaN (pandas pairwise NaN drop).
-fn pairs(x: &[f64], y: &[f64]) -> Vec<(f64, f64)> {
-    x.iter()
-        .zip(y)
-        .filter(|(a, b)| !a.is_nan() && !b.is_nan())
-        .map(|(&a, &b)| (a, b))
-        .collect()
-}
-
-/// Pairwise covariance with `ddof` delta degrees of freedom; NaN with at most `ddof`
-/// present pairs or when a retained pair contains infinity. If the product
-/// sum leaves its useful range, retain a separate exponent for each product.
-pub fn cov(x: &[f64], y: &[f64], ddof: usize) -> f64 {
-    let p = pairs(x, y);
-    let n = p.len();
-    if n <= ddof {
-        return f64::NAN;
+    let (m2, m4) = Center::try_of(xs.clone(), budget)?.fourth_powers(xs.clone());
+    if is_moment_safe(m2) {
+        return Ok(read(m2, m4));
     }
-    let rows = p.iter().copied();
-    let sum = ordinary(try_deviation_products(rows.clone(), None));
-    covariance_from(sum, n - ddof, false, || {
-        ordinary(try_recover_covariance_with_scratch(rows, n, n - ddof, &mut Vec::new(), None))
+    recover_kurt(xs, budget, read)
+}
+}
+
+#[cold]
+#[inline(never)]
+fn recover_kurt(
+    xs: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+    read: impl Fn(f64, f64) -> f64,
+) -> Result<f64, SpillExhausted> {
+    let scale = sample_scale(xs.clone());
+    let scaled = xs.map(|x| x / scale);
+    let (m2, m4) = Center::try_of(scaled.clone(), budget)?.fourth_powers(scaled);
+    Ok(if m2 == 0.0 { 0.0 } else { read(m2, m4) })
+}
+
+/// Pairwise covariance with `ddof` delta degrees of freedom without O(rows) copies;
+/// NaN with at most `ddof` present pairs or when a retained pair contains infinity.
+/// If the product sum leaves its useful range, retain a separate exponent for each product,
+/// bounding exact/wide recovery by `budget`.
+pub fn try_cov(
+    x: &[f64], y: &[f64], ddof: usize, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    let len = x.len().min(y.len());
+    let (x, y) = (&x[..len], &y[..len]);
+    if !x.iter().any(|a| a.is_nan()) && !y.iter().any(|b| b.is_nan()) {
+        return try_cov_iter(x.iter().copied().zip(y.iter().copied()), len, ddof, budget);
+    }
+    let rows = x.iter().copied().zip(y.iter().copied()).filter(|(a, b)| !a.is_nan() && !b.is_nan());
+    let n = rows.clone().count();
+    try_cov_iter(rows, n, ddof, budget)
+}
+
+fn try_cov_iter(
+    rows: impl Iterator<Item = (f64, f64)> + Clone, n: usize, ddof: usize,
+    budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    if n <= ddof {
+        return Ok(f64::NAN);
+    }
+    let sum = try_deviation_products(rows.clone(), budget)?;
+    try_covariance_from(sum, n - ddof, false, || {
+        try_recover_covariance(rows, n, n - ddof, budget)
     })
 }
 
@@ -378,12 +420,14 @@ pub fn try_covariance_from(
     if exact_zero || trusted_cross(sum) { Ok(sum / dof as f64) } else { recover() }
 }
 
-pub fn try_recover_covariance_with_scratch(
+pub fn try_recover_covariance(
     pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize,
-    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+    budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    let (x, y) = normalize_pairs(pairs.clone(), normalized);
-    let sum = try_deviation_products(normalized.iter().copied(), budget)?;
+    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
+    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
+    let scaled = pairs.clone().map(|(a, b)| (x.down(a), y.down(b)));
+    let sum = try_deviation_products(scaled, budget)?;
     if trusted_cross(sum) {
         return Ok(x.product(y).restore(sum / dof as f64, 1));
     }
@@ -419,21 +463,29 @@ fn wide_comoments<const CORRELATION: bool>(
     })
 }
 
-/// Pairwise Pearson correlation (pandas `corr`); NaN with fewer than two finite
-/// pairs or a zero-variance input. `x` / `y` are aligned positionally. The result is
-/// a ratio of second moments, so it does not depend on either side's scale: where a
-/// moment leaves the normal `f64` range (squared deviations beyond `1e±154`, or their
-/// product) it is read from deviations with separate binary exponents.
-pub fn corr(x: &[f64], y: &[f64]) -> f64 {
-    let p = pairs(x, y);
-    let n = p.len();
-    if n < 2 {
-        return f64::NAN;
+/// Pairwise Pearson correlation (pandas `corr`) without O(rows) copies; NaN with fewer than
+/// two finite pairs or a zero-variance input. `x` / `y` are aligned positionally. Exact/wide
+/// recovery is bounded by `budget`.
+pub fn try_corr(x: &[f64], y: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    let len = x.len().min(y.len());
+    let (x, y) = (&x[..len], &y[..len]);
+    if !x.iter().any(|a| a.is_nan()) && !y.iter().any(|b| b.is_nan()) {
+        return try_corr_iter(x.iter().copied().zip(y.iter().copied()), len, budget);
     }
-    let rows = p.iter().copied();
-    let sums = ordinary(try_deviation_sums(rows.clone(), None));
-    correlation_from(sums, false, || {
-        ordinary(try_recover_correlation_with_scratch(rows, n, &mut Vec::new(), None))
+    let rows = x.iter().copied().zip(y.iter().copied()).filter(|(a, b)| !a.is_nan() && !b.is_nan());
+    let n = rows.clone().count();
+    try_corr_iter(rows, n, budget)
+}
+
+fn try_corr_iter(
+    rows: impl Iterator<Item = (f64, f64)> + Clone, n: usize, budget: Option<&SpillBudget>,
+) -> Result<f64, SpillExhausted> {
+    if n < 2 {
+        return Ok(f64::NAN);
+    }
+    let sums = try_deviation_sums(rows.clone(), budget)?;
+    try_correlation_from(sums, false, || {
+        try_recover_correlation(rows, n, budget)
     })
 }
 
@@ -481,25 +533,17 @@ pub fn try_correlation_from(
     }
 }
 
-pub fn try_recover_correlation_with_scratch(
+pub fn try_recover_correlation(
     pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize,
-    normalized: &mut Vec<(f64, f64)>, budget: Option<&SpillBudget>,
+    budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    normalize_pairs(pairs.clone(), normalized);
-    if let Some(result) = read_correlation(try_deviation_sums(normalized.iter().copied(), budget)?, false) {
+    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
+    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
+    let scaled = pairs.clone().map(|(a, b)| (x.down(a), y.down(b)));
+    if let Some(result) = read_correlation(try_deviation_sums(scaled, budget)?, false) {
         return Ok(result);
     }
     Ok(correlation_wide(wide_comoments::<true>(pairs, n, budget)?))
-}
-
-fn normalize_pairs(
-    pairs: impl Iterator<Item = (f64, f64)> + Clone, normalized: &mut Vec<(f64, f64)>,
-) -> (BinaryScale, BinaryScale) {
-    let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
-    let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
-    normalized.clear();
-    normalized.extend(pairs.map(|(a, b)| (x.down(a), y.down(b))));
-    (x, y)
 }
 
 /// Read an already recovered set of centered moments.
@@ -523,6 +567,25 @@ pub fn scale_in_place(rows: &mut [f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn var_ddof(v: &[f64], ddof: usize) -> f64 {
+        try_var_ddof(v, ddof, None).unwrap()
+    }
+    fn std_ddof(v: &[f64], ddof: usize) -> f64 {
+        try_std_ddof(v, ddof, None).unwrap()
+    }
+    fn skew(v: &[f64]) -> f64 {
+        try_skew(v, None).unwrap()
+    }
+    fn kurt(v: &[f64]) -> f64 {
+        try_kurt(v, None).unwrap()
+    }
+    fn cov(x: &[f64], y: &[f64], ddof: usize) -> f64 {
+        try_cov(x, y, ddof, None).unwrap()
+    }
+    fn corr(x: &[f64], y: &[f64]) -> f64 {
+        try_corr(x, y, None).unwrap()
+    }
 
     #[test]
     fn standard_deviation_stays_finite_when_the_variance_overflows() {
@@ -699,5 +762,47 @@ mod tests {
             assert_eq!(cov(&x, &y, 1).to_bits(), (-4.0f64).to_bits());
             assert_eq!(corr(&x, &y).to_bits(), (-1.0f64).to_bits());
         }
+    }
+
+    #[test]
+    fn moment_recovery_respects_spill_budget_without_row_copies() {
+        // 36 disjoint binades exceed the inline Partials capacity and force heap spill
+        // in ExactExpansion / WideExpansion so SpillBudget::new(0) must reject them.
+        let wide_gap: Vec<f64> = (-18..18).map(|k| shift(1.0, k * 54)).collect();
+        let zero = SpillBudget::new(0);
+        let ample = SpillBudget::new(1 << 20);
+        assert!(matches!(try_var_ddof(&wide_gap, 1, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_std_ddof(&wide_gap, 1, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_kurt(&wide_gap, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_skew(&wide_gap, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_skew_present(&wide_gap, Some(&zero)), Err(SpillExhausted)));
+        assert_eq!(try_var_ddof(&wide_gap, 1, Some(&ample)).unwrap().to_bits(), var_ddof(&wide_gap, 1).to_bits());
+        assert_eq!(try_std_ddof(&wide_gap, 1, Some(&ample)).unwrap().to_bits(), std_ddof(&wide_gap, 1).to_bits());
+        assert_eq!(try_kurt(&wide_gap, Some(&ample)).unwrap().to_bits(), kurt(&wide_gap).to_bits());
+        assert_eq!(try_skew(&wide_gap, Some(&ample)).unwrap().to_bits(), skew(&wide_gap).to_bits());
+        assert_eq!(try_skew_present(&wide_gap, Some(&ample)).unwrap().to_bits(), skew(&wide_gap).to_bits());
+
+        let wide_rev: Vec<f64> = wide_gap.iter().rev().copied().collect();
+        assert!(matches!(try_cov(&wide_gap, &wide_rev, 1, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_corr(&wide_gap, &wide_rev, Some(&zero)), Err(SpillExhausted)));
+        assert_eq!(try_cov(&wide_gap, &wide_rev, 1, Some(&ample)).unwrap().to_bits(), cov(&wide_gap, &wide_rev, 1).to_bits());
+        assert_eq!(try_corr(&wide_gap, &wide_rev, Some(&ample)).unwrap().to_bits(), corr(&wide_gap, &wide_rev).to_bits());
+
+        // Cancellation also triggers wide_skew / wide_comoments under SpillBudget.
+        let cancelled = [1.0, -1.0, 1e-16];
+        assert_eq!(try_skew(&cancelled, Some(&ample)).unwrap().to_bits(), skew(&cancelled).to_bits());
+        assert_eq!(try_skew_present(&cancelled, Some(&ample)).unwrap().to_bits(), skew(&cancelled).to_bits());
+
+        // NaN-filtered and extreme-scale paths match present-only slices bit-for-bit.
+        let with_nan_x = [shift(1.0, 600), f64::NAN, shift(2.0, 600), shift(5.0, 600), shift(9.0, 600)];
+        let clean_x = [shift(1.0, 600), shift(2.0, 600), shift(5.0, 600), shift(9.0, 600)];
+        let with_nan_y = [shift(9.0, 600), 1.0, shift(5.0, 600), shift(2.0, 600), shift(1.0, 600)];
+        let clean_y = [shift(9.0, 600), shift(5.0, 600), shift(2.0, 600), shift(1.0, 600)];
+        assert_eq!(try_var_ddof(&with_nan_x, 1, Some(&ample)).unwrap().to_bits(), var_ddof(&clean_x, 1).to_bits());
+        assert_eq!(try_std_ddof(&with_nan_x, 1, Some(&ample)).unwrap().to_bits(), std_ddof(&clean_x, 1).to_bits());
+        assert_eq!(try_skew(&with_nan_x, Some(&ample)).unwrap().to_bits(), skew(&clean_x).to_bits());
+        assert_eq!(try_kurt(&with_nan_x, Some(&ample)).unwrap().to_bits(), kurt(&clean_x).to_bits());
+        assert_eq!(try_cov(&with_nan_x, &with_nan_y, 1, Some(&ample)).unwrap().to_bits(), cov(&clean_x, &clean_y, 1).to_bits());
+        assert_eq!(try_corr(&with_nan_x, &with_nan_y, Some(&ample)).unwrap().to_bits(), corr(&clean_x, &clean_y).to_bits());
     }
 }

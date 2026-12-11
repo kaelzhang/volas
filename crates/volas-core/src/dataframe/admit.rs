@@ -204,29 +204,25 @@ impl DataFrame {
                 "retained rows must satisfy from <= shown <= frame height".into(),
             ));
         }
-        let growth = {
-            let mut scope = budget.scope();
-            let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
-            let after_admit = scope.committed();
-            let plan = index.row_plan(from, shown)?;
-            let compact = plan.compact_from();
-            if compact == 0 {
-                self.commit_rows(&rows, leads, plan, &mut scope)?;
-            } else {
-                let mut candidate = self.slice_rows_in_budget(
-                    compact,
-                    self.height,
-                    super::SliceMode::LiveAppend,
-                    &mut scope,
-                )?;
-                candidate.commit_rows(&rows, leads, plan, &mut scope)?;
-                *self = candidate;
-            }
-            scope.committed().saturating_sub(after_admit)
-        };
-        if growth > 0 {
-            budget.charge_persistent(self.height, growth, "frame append")?;
+        let mut scope = budget.scope();
+        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
+        scope.mark_transient();
+        let plan = index.row_plan(from, shown)?;
+        let compact = plan.compact_from();
+        if compact == 0 {
+            self.commit_rows(&rows, leads, plan, &mut scope)?;
+        } else {
+            let mut candidate = self.slice_rows_in_budget(
+                compact,
+                self.height,
+                super::SliceMode::LiveAppend,
+                &mut scope,
+            )?;
+            candidate.commit_rows(&rows, leads, plan, &mut scope)?;
+            *self = candidate;
         }
+        drop(rows);
+        scope.commit();
         Ok(())
     }
 
@@ -306,18 +302,13 @@ impl DataFrame {
                 &mut default_budget
             }
         };
-        let growth = {
-            let mut scope = budget.scope();
-            let admitted = self.admit_rows(other, &mut scope)?;
-            let after_admit = scope.committed();
-            let rows = admitted.rows.as_ref();
-            let plan = admitted.index.plan(AppendMode::NewRows)?;
-            self.push_rows_with_budget(rows, admitted.leads, plan, Some(&mut scope))?;
-            scope.committed().saturating_sub(after_admit)
-        };
-        if growth > 0 {
-            budget.charge_persistent(self.height, growth, "frame append")?;
-        }
+        let mut scope = budget.scope();
+        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
+        scope.mark_transient();
+        let plan = index.plan(AppendMode::NewRows)?;
+        self.push_rows_with_budget(&rows, leads, plan, Some(&mut scope))?;
+        drop(rows);
+        scope.commit();
         Ok(())
     }
 

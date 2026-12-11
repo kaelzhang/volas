@@ -26,9 +26,10 @@ fn exact(column: &Column, row: usize, value: Option<f64>) {
 fn admits_workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("composite indicator test", 128);
     let scratch = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     workspace
 }
 
@@ -39,8 +40,13 @@ fn keltner_skips_a_gap_in_either_stage() {
     let low = Column::f64(vec![f64::NAN, 11.0, 13.0, 15.0, 17.0]);
     let mut budget = MemoryBudget::host_default();
     let band = indicators::keltner_band(&close, &high, &low, 2, 2, 1.0, true, raise(), &mut budget).unwrap();
-    let compact = raw::keltner_band(&[12.0, 16.0, 18.0], &[13.0, 17.0, 19.0], &[11.0, 15.0, 17.0], 2, 2, 1.0, true);
-    for (row, value) in [None, None, None, None, Some(compact[2])].into_iter().enumerate() {
+    let compact = indicators::keltner_band(
+        &Column::f64(vec![12.0, 16.0, 18.0]),
+        &Column::f64(vec![13.0, 17.0, 19.0]),
+        &Column::f64(vec![11.0, 15.0, 17.0]),
+        2, 2, 1.0, true, raise(), &mut budget,
+    ).unwrap();
+    for (row, value) in [None, None, None, None, Some(compact.get_f64(2))].into_iter().enumerate() {
         exact(&band, row, value);
     }
     let mut thin = MemoryBudget::with_cap(Some(0));
@@ -65,8 +71,13 @@ fn true_range_and_channel_do_not_advance_at_a_missing_close() {
         &mut MemoryBudget::host_default()).unwrap();
     exact(&band, 1, None);
     exact(&band, 2, None);
-    let compact = raw::keltner_band(&[10.0, 14.0, 16.0], &[11.0, 15.0, 17.0], &[9.0, 13.0, 15.0], 2, 2, 1.0, true);
-    exact(&band, 3, Some(compact[2]));
+    let compact = indicators::keltner_band(
+        &Column::f64(vec![10.0, 14.0, 16.0]),
+        &Column::f64(vec![11.0, 15.0, 17.0]),
+        &Column::f64(vec![9.0, 13.0, 15.0]),
+        2, 2, 1.0, true, raise(), &mut MemoryBudget::host_default(),
+    ).unwrap();
+    exact(&band, 3, Some(compact.get_f64(2)));
 }
 
 #[test]
@@ -214,7 +225,7 @@ fn typed_t3_and_recursive_ppo_preserve_dense_finite_projection_bits() {
         let source = Column::f64(data.clone());
         for factor in [0.7, 0.9] {
             let actual = indicators::t3(&source, 3, factor, options, &mut budget).unwrap();
-            for (row, wanted) in raw::t3(&data, 3, factor).into_iter().enumerate() {
+            for (row, wanted) in raw::t3_pass(&data, 3, factor, &mut ()).into_iter().enumerate() {
                 exact(&actual, row, (row >= 12).then_some(wanted));
             }
         }
@@ -237,7 +248,7 @@ fn adaptive_averages_match_finite_arithmetic_and_hold_on_a_gap() {
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::host_default();
     let kama = indicators::kama(&source, 4, 0, options, &mut budget).unwrap();
-    for (row, wanted) in raw::kama(&data, 4, 0).into_iter().enumerate() {
+    for (row, wanted) in raw::kama_pass(&data, 4, 0, &mut ()).into_iter().enumerate() {
         exact(&kama, row, (row >= 4).then_some(wanted));
     }
     let mut with_gap = data.clone();
@@ -246,13 +257,13 @@ fn adaptive_averages_match_finite_arithmetic_and_hold_on_a_gap() {
     present[35] = false;
     let source = samples(&with_gap, &present);
     let (mama, fama) = indicators::mama(&source, 0.5, 0.05, options, &mut budget).unwrap();
-    let (want_mama, want_fama) = raw::mama(&data, 0.5, 0.05);
+    let (want_mama, want_fama) = indicators::mama(&Column::f64(data.clone()), 0.5, 0.05, options, &mut budget).unwrap();
     exact(&mama, 35, None);
     exact(&fama, 35, None);
     for row in 32..data.len() {
         let physical = row + usize::from(row >= 35);
-        exact(&mama, physical, Some(want_mama[row]));
-        exact(&fama, physical, Some(want_fama[row]));
+        exact(&mama, physical, Some(want_mama.get_f64(row)));
+        exact(&fama, physical, Some(want_fama.get_f64(row)));
     }
 }
 

@@ -25,7 +25,7 @@ fn col_to_f64(col: &Column) -> Vec<f64> {
 fn window_correlation_recovers_underflowed_cross_products() {
     let x = [3e-154, -3e-154, 1e-171, -1e-171];
     let y = [1e-171, -1e-171, 3e-154, -3e-154];
-    let expected = volas_numeric::moments::corr(&x, &y);
+    let expected = volas_numeric::moments::try_corr(&x, &y, None).unwrap();
     assert_ne!(expected, 0.0);
     for window in [4, usize::MAX] {
         let actual = window::corr(&Column::f64(x.to_vec()), &Column::f64(y.to_vec()), window, 4, ReductionOptions::default(), &mut MemoryBudget::host_default()).unwrap();

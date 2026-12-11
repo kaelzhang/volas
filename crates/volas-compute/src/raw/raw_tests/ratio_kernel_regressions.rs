@@ -1,5 +1,7 @@
+use crate::indicators as prod;
 use crate::pass::{KernelPass, States};
-use crate::raw::indicators::{boll_lower, boll_upper, bop, bop_value, natr, relative_vigor_pass, stddev_pass};
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+use crate::raw::indicators::{boll_band_pass, bop_value, relative_vigor_pass, stddev_pass, BollLine};
 use crate::raw::kernels::sma_pass;
 
 #[test]
@@ -9,7 +11,7 @@ fn bop_repairs_overflowing_differences_without_changing_other_rows() {
     let high = [m, -m, 3.0, 3.0];
     let low = [-m, m, 1.0, 1.0];
     let close = [m, 0.0, 2.0, 2.0];
-    let got = bop(&open, &high, &low, &close);
+    let got = values(prod::bop(&col(&open), &col(&high), &col(&low), &col(&close), prop_options(), &mut budget()).unwrap());
     assert_eq!(got[..3], [1.0, 0.0, 1.0]);
     assert_eq!(got[3], f64::NEG_INFINITY);
     assert_eq!(bop_value(open[0], high[0], low[0], close[0]), 1.0);
@@ -20,7 +22,7 @@ fn natr_keeps_the_sign_of_a_subnormal_divisor_with_an_overflowing_range() {
     let edge = 2.0_f64.powi(1023);
     let close = [1.0, -f64::from_bits(1)];
     // The range is 2^1024, and lowering the final close by 2^64 would round it to zero.
-    let got = natr(&[1.0, edge], &[1.0, -edge], &close, 1);
+    let got = values(prod::natr(&col(&[1.0, edge]), &col(&[1.0, -edge]), &col(&close), 1, prop_options(), &mut budget()).unwrap());
     assert!(got[0].is_nan());
     assert_eq!(got[1], f64::NEG_INFINITY);
 }
@@ -28,8 +30,12 @@ fn natr_keeps_the_sign_of_a_subnormal_divisor_with_an_overflowing_range() {
 #[test]
 fn bollinger_edges_with_infinite_multipliers_keep_their_ieee_result() {
     let prices = [1.0, 3.0];
-    assert_eq!(boll_upper(&prices, 2, f64::INFINITY, 0)[1], f64::INFINITY);
-    assert_eq!(boll_lower(&prices, 2, f64::INFINITY, 0)[1], f64::NEG_INFINITY);
+    let pc = col(&prices);
+    let opt = prop_options();
+    assert!(prod::boll_upper(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
+    assert!(prod::boll_lower(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
+    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, 0, &mut ())[1], f64::INFINITY);
+    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, 0, &mut ())[1], f64::NEG_INFINITY);
 }
 
 #[test]

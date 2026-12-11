@@ -314,9 +314,9 @@ fn pickle_checkpoint_words(
     }
     let mut layout = MaterializationPlan::new("pickle state bytes", frame.height());
     let slot = layout.push_workspace(0, resident.saturating_add(bytes));
-    let mut admitted = layout
-        .admit(&mut MemoryBudget::host_default())
-        .map_err(pyerr)?;
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = layout.admit(&mut scope).map_err(pyerr)?;
     let space = admitted
         .workspace(slot)
         .map_err(pyerr)?
@@ -339,6 +339,7 @@ fn pickle_checkpoint_words(
         copies.push(copy);
     }
     admitted.finish();
+    scope.commit();
     Ok(copies)
 }
 

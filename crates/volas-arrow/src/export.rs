@@ -39,9 +39,9 @@ fn export_column<T>(
     let layout = ColumnExportPlan::new(col);
     let (plan, slot) =
         MaterializationPlan::single("Arrow export", col.len(), layout.kind());
-    let mut admitted = plan
-        .admit(&mut MemoryBudget::host_default())
-        .map_err(refused)?;
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).map_err(refused)?;
     let result = build(
         col,
         ColumnExport {
@@ -51,6 +51,7 @@ fn export_column<T>(
         },
     )?;
     admitted.finish();
+    scope.commit();
     Ok(result)
 }
 
@@ -137,7 +138,8 @@ impl ArrowExportPlan {
         height: usize,
         budget: &mut MemoryBudget,
     ) -> Result<FFI_ArrowArrayStream, ArrowError> {
-        let mut admitted = self.buffers.admit(budget).map_err(refused)?;
+        let mut scope = budget.scope();
+        let mut admitted = self.buffers.admit(&mut scope).map_err(refused)?;
         let mut arrays: Vec<ArrayRef> = admitted
             .alloc_vec(self.arrays, cols.len())
             .map_err(refused)?;
@@ -174,6 +176,7 @@ impl ArrowExportPlan {
         )?;
         let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
         admitted.finish();
+        scope.commit();
         Ok(FFI_ArrowArrayStream::new(Box::new(reader)))
     }
 }

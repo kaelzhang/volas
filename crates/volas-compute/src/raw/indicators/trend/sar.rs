@@ -6,59 +6,15 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use crate::raw::smoothing::{ema, ema_blend_plain};
-#[cfg(test)]
-use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
-
 mod extended;
 use extended::{read_sarext_state_in, sarext_seed, sarext_step, SarextParams};
-#[cfg(test)]
-pub use extended::{sarext, sarext_pass_with, sarext_with};
-
 // An input proof bounds previous/current prices and EP by INPUT_MAGNITUDE_LIMIT.
 // After an offset of at most that limit, a reversal stop is within half STOP_LIMIT.
 // When |stop| <= STOP_LIMIT/2, a [0, 1] step toward EP stays within STOP_LIMIT,
 // even allowing rounding of the difference. Beyond half, the difference opposes
 // stop and has magnitude <= 2*|stop|, so the step cannot increase its magnitude.
-#[cfg(test)]
-const STOP_LIMIT: f64 = 4.0 * INPUT_MAGNITUDE_LIMIT * INPUT_MAGNITUDE_LIMIT;
-
 fn non_negative_finite(value: f64) -> bool {
     value.is_finite() && value >= 0.0
-}
-
-/// SAR's admitted acceleration parameters, with the step capped by the maximum.
-#[derive(Clone, Copy)]
-#[cfg(test)]
-struct SarParams {
-    af_init: f64,
-    maximum: f64,
-}
-
-#[cfg(test)]
-impl SarParams {
-    #[cfg(test)]
-    fn admit(acceleration: f64, maximum: f64) -> Option<Self> {
-        if !non_negative_finite(acceleration) || !non_negative_finite(maximum) {
-            return None;
-        }
-        Some(Self {
-            af_init: acceleration.min(maximum),
-            maximum,
-        })
-    }
-}
-
-#[cfg(test)]
-fn bounded_nonunit_acceleration(af: f64) -> bool {
-    (0.0..1.0).contains(&af)
-}
-
-#[cfg(test)]
-fn bounded_prices_in_state(ep: f64, stop: f64, high: f64, low: f64) -> bool {
-    stop.abs() <= STOP_LIMIT
-        && [ep, high, low]
-            .into_iter()
-            .all(|price| price.abs() <= INPUT_MAGNITUDE_LIMIT)
 }
 
 #[inline(always)]
@@ -67,74 +23,6 @@ fn project_stop<const PROVEN: bool>(stop: f64, ep: f64, af: f64) -> f64 {
         ema_blend_plain(stop, ep, af)
     } else {
         ema(stop, ep, af)
-    }
-}
-
-/// Parabolic SAR (TA-Lib SAR). Faithful port of TA-Lib's recurrence: initial trend is
-/// chosen from the first bar's −DM1; each step trails the stop by `af·(ep − sar)`,
-/// `af` ramping by `acceleration` (capped at `maximum`) on every new extreme, resetting
-/// on a reversal; the SAR is clamped within the prior two bars' range. Default
-/// acceleration 0.02, maximum 0.2; lookback 1. Both parameters must be finite and
-/// non-negative, otherwise every output row is NaN. (TA-Lib applies no rounding.)
-#[cfg(test)]
-pub fn sar(high: &[f64], low: &[f64], acceleration: f64, maximum: f64) -> Vec<f64> {
-    sar_with(high, low, acceleration, maximum, false)
-}
-
-/// SAR with a cached proof that both input columns are within `INPUT_MAGNITUDE_LIMIT`.
-#[cfg(test)]
-pub fn sar_with(
-    high: &[f64],
-    low: &[f64],
-    acceleration: f64,
-    maximum: f64,
-    bounded: bool,
-) -> Vec<f64> {
-    if high.len() != low.len() {
-        return Vec::new();
-    }
-    let n = high.len();
-    let Some(p) = SarParams::admit(acceleration, maximum) else {
-        return vec![f64::NAN; n];
-    };
-    let mut out = crate::buf::OutBuf::warmup(n, 1);
-    if n >= 2 {
-        let mut st = sar_seed([high[0], low[0]], [high[1], low[1]], p.af_init);
-        // SAFETY: `sar_rows` emits only rows of `high`, whose length is the buffer's.
-        sar_rows([high, low], 1, &mut st, p, bounded, |i, value| unsafe {
-            out.set(i, value)
-        });
-    }
-    out.finish()
-}
-
-#[inline(always)]
-#[cfg(test)]
-fn sar_rows(
-    [high, low]: [&[f64]; 2],
-    from: usize,
-    state: &mut [f64; 6],
-    p: SarParams,
-    bounded: bool,
-    mut emit: impl FnMut(usize, f64),
-) {
-    let [_, af, ep, stop, previous_high, previous_low] = *state;
-    if bounded
-        && bounded_nonunit_acceleration(p.maximum)
-        && bounded_nonunit_acceleration(af)
-        && bounded_prices_in_state(ep, stop, previous_high, previous_low)
-    {
-        proven_rows(
-            [high, low],
-            from,
-            state,
-            |state, prices, bar| sar_advance::<true>(state, prices, bar, p.af_init, p.maximum),
-            emit,
-        );
-    } else {
-        for i in from..high.len() {
-            emit(i, sar_step(state, high[i], low[i], p.af_init, p.maximum));
-        }
     }
 }
 
@@ -271,63 +159,6 @@ impl Trail {
             }
         }
     }
-}
-
-// The two SAR states have a common trailing [stop, previous_high, previous_low].
-// Stay in a direction's loop until price crosses its stop. Returning to the
-// caller at that crossing prevents the continuation from speculating a reversal
-// projection and keeps the direction's arithmetic constant within its loop.
-#[inline(always)]
-#[cfg(test)]
-fn proven_rows<const N: usize>(
-    [high, low]: [&[f64]; 2],
-    from: usize,
-    state: &mut [f64; N],
-    mut advance: impl FnMut(&mut [f64; N], [f64; 2], Trail) -> f64,
-    mut emit: impl FnMut(usize, f64),
-) {
-    if from >= high.len() {
-        return;
-    }
-    let mut bars = (from..).zip(high[from..].iter().zip(&low[from..high.len()]));
-    let mut long = state[0] != 0.0;
-    loop {
-        let reversed = if long {
-            direction_rows::<true, N>(&mut bars, state, &mut advance, &mut emit)
-        } else {
-            direction_rows::<false, N>(&mut bars, state, &mut advance, &mut emit)
-        };
-        if !reversed {
-            break;
-        }
-        long = !long;
-    }
-}
-
-#[inline(always)]
-#[cfg(test)]
-fn direction_rows<'a, const LONG: bool, const N: usize>(
-    bars: &mut impl Iterator<Item = (usize, (&'a f64, &'a f64))>,
-    state: &mut [f64; N],
-    advance: &mut impl FnMut(&mut [f64; N], [f64; 2], Trail) -> f64,
-    emit: &mut impl FnMut(usize, f64),
-) -> bool {
-    for (i, (&high, &low)) in bars {
-        let price = [high, low];
-        let previous = [state[N - 2], state[N - 1]];
-        if Trail::crosses(LONG, state[N - 3], price) {
-            emit(
-                i,
-                advance(state, price, Trail::new(!LONG, true, previous, price)),
-            );
-            return true;
-        }
-        emit(
-            i,
-            advance(state, price, Trail::new(LONG, false, previous, price)),
-        );
-    }
-    false
 }
 
 /// One SAR bar — the full computation, [`sar_final_state`], [`sar_resume`] and

@@ -5,21 +5,6 @@ use volas_numeric::scale::{ScalePower, Magnitude};
 use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
-/// Kaufman Adaptive Moving Average (TA-Lib KAMA). The smoothing constant adapts each
-/// bar via the efficiency ratio `ER = |price[i]-price[i-period]| / Σ|1-bar changes|`:
-/// `SC = (ER·(fast−slow) + slow)²` with fast `=2/3`, slow `=2/31`; then
-/// `KAMA[i] = KAMA[i-1] + SC·(price[i] − KAMA[i-1])`, seeded `KAMA[period-1] =
-/// price[period-1]`. First value at index `period` (lookback = period). TA-Lib's
-/// sliding-sum recurrence, the sum of 1-bar changes exact ([`Csum`], re-summed where it
-/// could not hold its sum) so a window's efficiency ratio is its own however long the
-/// slide — which is also why it does not depend on `_origin`, the frame's position
-/// every kernel takes. Every path — this, [`kama_final_state`], [`kama_resume`],
-/// [`kama_resume_one`] — advances by the same [`kama_update`].
-#[cfg(test)]
-pub fn kama(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
-    kama_pass(data, period, _origin, &mut ())
-}
-
 /// Batch KAMA with terminal recurrence states.
 pub fn kama_pass(data: &[f64], period: usize, _origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     if volas_core::missing::input_fact(data).is_bounded() {

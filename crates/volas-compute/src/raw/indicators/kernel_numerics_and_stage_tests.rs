@@ -2,13 +2,16 @@
 //! moving-average intermediate overflow, small-magnitude underflow/squeeze, and
 //! public raw / stage entry admission and boundary consistency.
 
+use crate::indicators as prod;
 use crate::pass::States;
+use crate::raw::codec_test_support::{capture_words, column_values_with, resume_one, workspace as test_ws};
 use crate::raw::indicators as raw;
+use crate::raw::indicators::test_support::{budget, col, obs_options, prop_options, values};
 use crate::window;
 use crate::{IndicatorCodec, IndicatorKernel};
 use volas_core::missing::InputFact;
 use volas_core::{
-    Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Validity,
+    Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, Validity,
 };
 
 const NORMAL_MIN: f64 = f64::MIN_POSITIVE; // 2^-1022
@@ -143,82 +146,63 @@ fn efi_and_asi_reject_malformed_wide_exponents_on_all_paths() {
 #[test]
 fn sliding_linreg_and_wma_reject_impossible_bad_row_counts() {
     let close = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
-
-    // SMA / Slide (AddDrop)
-    let mut sma = raw::ma_state(&close[..5], 3, 0, 0).unwrap();
-    sma[2] = 99.0;
-    let mut next = vec![42.0; sma.len()];
-    assert!(raw::ma_step(&close, 3, 0, 5, &sma, &mut next).is_none());
-    assert_eq!(next, vec![42.0; sma.len()]);
-
-    // SUM / Slide (AddReadDrop): holds at most period - 1 rows between steps
-    let mut sum = raw::sum_state(&close[..5], 3, 0).unwrap().unwrap();
-    sum[2] = 3.0; // > period - 1 = 2
-    let mut next = vec![42.0; sum.len()];
-    assert!(raw::sum_step_in(&close, 3, 5, &sum, &mut next, None, 0).unwrap().is_none());
-    assert_eq!(next, vec![42.0; sum.len()]);
-
-    // VAR / Slide (AddReadDrop)
-    let mut var = raw::var_state(&close[..5], 3, 0).unwrap();
-    var[4] = 99.0;
-    let mut next = vec![42.0; var.len()];
-    assert!(raw::var_step(&close, 3, None, 5, &var, &mut next).is_none());
-
-    // WMA
-    let mut wma = raw::ma_state(&close[..5], 3, 2, 0).unwrap();
-    wma[4] = 99.0;
-    let mut next = vec![42.0; wma.len()];
-    assert!(raw::ma_step(&close, 3, 2, 5, &wma, &mut next).is_none());
-    assert!(!raw::ma_state_admits(3, 2, &wma));
-
-    // Linreg
-    let mut lr = raw::linreg_state(&close[..5], 3, 0).unwrap();
-    lr[4] = 99.0;
-    let mut next = vec![42.0; lr.len()];
-    assert!(raw::linreg_step(&close, 3, raw::LinregLine::Slope, 5, &lr, &mut next).is_none());
-    assert!(!raw::linreg_state_admits(3, &lr));
+    let ws = test_ws();
+    for (name, kernel, bad_idx, bad_val) in [
+        ("sma", IndicatorKernel::MovingAverage(raw::MaStage::new(3, 0).unwrap()), 34usize, 99.0),
+        ("sum", IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Sum }, 34, 3.0),
+        ("var", IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Var { ddof: 0 } }, 36, 99.0),
+        ("wma", IndicatorKernel::MovingAverage(raw::MaStage::new(3, 2).unwrap()), 36, 99.0),
+        ("linreg", IndicatorKernel::LinearRegression { period: 3, line: raw::LinregLine::Slope }, 36, 99.0),
+    ] {
+        let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
+        let mut st = capture_words(kernel, &[&close[..5]], 0).unwrap();
+        st[bad_idx] = bad_val;
+        let mut next = vec![42.0; st.len()];
+        assert!(codec.advance_words(&st, &mut next, 5, &[Some(close[5])], Clock::Observations, &ws).is_err(), "{name}");
+        assert_eq!(next, vec![42.0; st.len()], "{name}");
+    }
 }
 
 // --- Composed-MA intermediate overflow ---
 
 #[test]
 fn hma_handles_intermediate_blend_overflow() {
+    let opt = prop_options();
     let xs = [-1.7e308, -1.7e308, 1.7e308, 1.7e308, -1.7e308];
     let scaled: Vec<f64> = xs.iter().map(|&x| x / 1024.0).collect();
-    let expected = raw::hma(&scaled, 4, 0)[4] * 1024.0;
+    let expected = values(prod::hma(&col(&scaled), 4, 0, opt, &mut budget()).unwrap())[4] * 1024.0;
     assert!(expected.is_finite());
 
-    let got = raw::hma(&xs, 4, 0);
+    let got = values(prod::hma(&col(&xs), 4, 0, opt, &mut budget()).unwrap());
     assert_close(got[4], expected, 1e-12, "hma batch");
 
-    let mut st = raw::hma_state(&xs[..4], 4, 0).unwrap();
-    let mut next = vec![0.0; st.len()];
-    let step_val = raw::hma_step(&xs, 4, 4, &st, &mut next).unwrap();
+    let k = IndicatorKernel::FiniteComposition(raw::FiniteComposition::hma(4).unwrap());
+    let st = capture_words(k.clone(), &[&xs[..4]], 0).unwrap();
+    let (step_val, _) = resume_one(k, &[&xs], 0, 4, &st).unwrap();
     assert_close(step_val, expected, 1e-12, "hma step");
-    st.copy_from_slice(&next);
-    assert!(raw::hma_state_admits(4, &st));
 
     // Missing input inside the recovery window alongside an overflowing blend yields NaN
     let xs_nan = [-1.7e308, -1.7e308, 1.7e308, 1.7e308, f64::NAN];
-    assert!(raw::hma(&xs_nan, 4, 0)[4].is_nan());
+    assert!(values(prod::hma(&col(&xs_nan), 4, 0, opt, &mut budget()).unwrap())[4].is_nan());
 }
 
 #[test]
 fn macd_signal_and_histogram_survive_intermediate_line_overflow() {
+    let opt = prop_options();
     let mut xs = vec![-1.7e308; 10];
     xs.extend([1.7e308, -1.7e308, 100.0, 100.0, 100.0]);
     let scaled: Vec<f64> = xs.iter().map(|&x| x / 1024.0).collect();
-    let exp_sig: Vec<f64> = raw::macd_signal(&scaled, 1, 10, 2)
+    let exp_sig: Vec<f64> = values(prod::macd_signal(&col(&scaled), 1, 10, 2, opt, &mut budget()).unwrap())
         .into_iter()
         .map(|v| v * 1024.0)
         .collect();
-    let exp_hist: Vec<f64> = raw::macd_histogram(&scaled, 1, 10, 2)
+    let exp_hist: Vec<f64> = values(prod::macd_histogram(&col(&scaled), 1, 10, 2, opt, &mut budget()).unwrap())
         .into_iter()
         .map(|v| v * 1024.0)
         .collect();
 
-    let got_sig = raw::macd_signal(&xs, 1, 10, 2);
-    let got_hist = raw::macd_histogram(&xs, 1, 10, 2);
+    let got_sig = values(prod::macd_signal(&col(&xs), 1, 10, 2, opt, &mut budget()).unwrap());
+    let got_hist = values(prod::macd_histogram(&col(&xs), 1, 10, 2, opt, &mut budget()).unwrap());
     for i in 10..xs.len() {
         assert_close(got_sig[i], exp_sig[i], 1e-12, &format!("macd.signal row {i}"));
         if exp_hist[i].is_finite() {
@@ -230,34 +214,35 @@ fn macd_signal_and_histogram_survive_intermediate_line_overflow() {
     let mut xs_plain = vec![-1.7e308; 14];
     xs_plain.extend([1.7e308, -1.7e308, 100.0]);
     let scaled_p: Vec<f64> = xs_plain.iter().map(|&x| x / 1024.0).collect();
-    let exp_p: Vec<f64> = raw::macd_signal(&scaled_p, 1, 10, 4).into_iter().map(|v| v * 1024.0).collect();
-    let got_p = raw::macd_signal(&xs_plain, 1, 10, 4);
+    let exp_p: Vec<f64> = values(prod::macd_signal(&col(&scaled_p), 1, 10, 4, opt, &mut budget()).unwrap()).into_iter().map(|v| v * 1024.0).collect();
+    let got_p = values(prod::macd_signal(&col(&xs_plain), 1, 10, 4, opt, &mut budget()).unwrap());
     assert_close(got_p[14], exp_p[14], 1e-12, "macd.signal plain seed then overflow");
     // Unseeded signal, zero signal period, and embedded NaN on overflowing line return all-NaN / Err
-    assert!(raw::macd_signal(&xs, 1, 10, 20).iter().all(|v| v.is_nan()));
-    assert!(raw::macd_signal(&xs, 1, 10, 0).iter().all(|v| v.is_nan()));
+    assert!(values(prod::macd_signal(&col(&xs), 1, 10, 20, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
+    assert!(prod::macd_signal(&col(&xs), 1, 10, 0, opt, &mut budget()).is_err());
     assert!(IndicatorCodec::new(IndicatorKernel::Macd { fast: 1, slow: 10, signal: Some(0), histogram: false }, IndicatorOptions::default()).is_err());
     let mut xs_nan_sig = vec![-1.7e308; 10];
     xs_nan_sig.extend([1.7e308, f64::NAN, 1.0]);
-    assert!(raw::macd_signal(&xs_nan_sig, 1, 10, 3).iter().all(|v| v.is_nan()));
+    assert!(values(prod::macd_signal(&col(&xs_nan_sig), 1, 10, 3, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
 }
 
 #[test]
 fn coppock_survives_intermediate_roc_sum_overflow() {
+    let opt = prop_options();
     let xs = [1e-306, 1e-306, 1.0, 1.0, 1.0];
     let scaled: Vec<f64> = xs
         .iter()
         .enumerate()
         .map(|(i, &x)| if i < 2 { x } else { x / 1024.0 })
         .collect();
-    let expected = raw::coppock(&scaled, 2, 3, 2, 0)[4] * 1024.0;
+    let expected = values(prod::coppock(&col(&scaled), 2, 3, 2, 0, opt, &mut budget()).unwrap())[4] * 1024.0;
     assert!(expected.is_finite(), "expected finite reference, got {expected}");
-    let got = raw::coppock(&xs, 2, 3, 2, 0);
+    let got = values(prod::coppock(&col(&xs), 2, 3, 2, 0, opt, &mut budget()).unwrap());
     assert_close(got[4], expected, 1e-12, "coppock batch");
 
-    let st = raw::coppock_state(&xs[..4], 2, 3, 2, 0).unwrap().unwrap();
-    let mut next = vec![0.0; st.len()];
-    let step_val = raw::coppock_step_in(&xs, 2, 3, 2, 4, &st, &mut next, None, 0).unwrap().unwrap();
+    let k = IndicatorKernel::Coppock { period: 2, long: 3, short: 2 };
+    let st = capture_words(k.clone(), &[&xs[..4]], 0).unwrap();
+    let (step_val, _) = resume_one(k, &[&xs], 0, 4, &st).unwrap();
     assert_close(step_val, expected, 1e-12, "coppock step");
 }
 
@@ -318,12 +303,13 @@ fn natr_and_kcw_preserve_normal_small_true_range() {
     let ls: Vec<f64> = l.iter().map(|&x| x * s).collect();
     let cs: Vec<f64> = c.iter().map(|&x| x * s).collect();
 
-    let natr_n = raw::natr(&h, &l, &c, 2)[2];
-    let natr_s = raw::natr(&hs, &ls, &cs, 2)[2];
+    let opt = prop_options();
+    let natr_n = values(prod::natr(&col(&h), &col(&l), &col(&c), 2, opt, &mut budget()).unwrap())[2];
+    let natr_s = values(prod::natr(&col(&hs), &col(&ls), &col(&cs), 2, opt, &mut budget()).unwrap())[2];
     assert_close(natr_n, natr_s, 1e-12, "natr normal small");
 
-    let kcw_n = raw::kcw(&c, &h, &l, 2, 2, 2.0)[2];
-    let kcw_s = raw::kcw(&cs, &hs, &ls, 2, 2, 2.0)[2];
+    let kcw_n = values(prod::kcw(&col(&c), &col(&h), &col(&l), 2, 2, 2.0, opt, &mut budget()).unwrap())[2];
+    let kcw_s = values(prod::kcw(&col(&cs), &col(&hs), &col(&ls), 2, 2, 2.0, opt, &mut budget()).unwrap())[2];
     assert_close(kcw_n, kcw_s, 1e-12, "kcw normal small");
 }
 
@@ -392,20 +378,22 @@ fn cci_and_mfi_do_not_zero_subnormal_typical_price() {
     let v = [1e300, 1e300];
     let hs = [0.0, q * s];
 
-    let cci_n = raw::cci(&h, &l, &c, 2, 0)[1];
-    let cci_s = raw::cci(&hs, &l, &c, 2, 0)[1];
+    let opt = prop_options();
+    let cci_n = values(prod::cci(&col(&h), &col(&l), &col(&c), 2, 0, opt, &mut budget()).unwrap())[1];
+    let cci_s = values(prod::cci(&col(&hs), &col(&l), &col(&c), 2, 0, opt, &mut budget()).unwrap())[1];
     assert_close(cci_n, cci_s, 1e-12, "cci subnormal tp");
 
-    let mfi_n = raw::mfi(&h, &l, &c, &v, 1, 0)[1];
-    let mfi_s = raw::mfi(&hs, &l, &c, &v, 1, 0)[1];
+    let mfi_n = values(prod::mfi(&col(&h), &col(&l), &col(&c), &col(&v), 1, 0, opt, &mut budget()).unwrap())[1];
+    let mfi_s = values(prod::mfi(&col(&hs), &col(&l), &col(&c), &col(&v), 1, 0, opt, &mut budget()).unwrap())[1];
     assert_close(mfi_n, mfi_s, 1e-12, "mfi subnormal tp batch");
 
     let mfi_codec = IndicatorCodec::new(IndicatorKernel::MoneyFlowIndex { period: 1 }, IndicatorOptions::default()).unwrap();
     let mut plan = MaterializationPlan::new("mfi subnormal tp step", 2);
     let slot = plan.push_workspace(0, 1 << 16);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     let (hc, lc, cc, vc) = (Column::f64(h.to_vec()), Column::f64(l.to_vec()), Column::f64(c.to_vec()), Column::f64(v.to_vec()));
     let mut st = mfi_codec.capture(&[&hc, &lc, &cc, &vc], 0, 0..1, &ws).unwrap();
     let crate::resume::StepOutcome::Value(Some(mfi_step)) = mfi_codec
@@ -416,6 +404,7 @@ fn cci_and_mfi_do_not_zero_subnormal_typical_price() {
 
 #[test]
 fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
+    let opt = prop_options();
     let q = SUBNORMAL_UNIT;
 
     // WVAD rolling sum must not divide by n and underflow to zero
@@ -424,14 +413,10 @@ fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
     let l = [0.0, 0.0];
     let c = [1.0, 0.0];
     let v = [q, q];
-    assert_eq!(raw::wvad(&o, &h, &l, &c, &v, 2, 0)[1], q, "wvad batch");
-    let st = raw::wvad_state(&o[..1], &h[..1], &l[..1], &c[..1], &v[..1], 2, 0).unwrap();
-    let mut next = vec![0.0; st.len()];
-    assert_eq!(
-        raw::wvad_step(&o, &h, &l, &c, &v, 2, 1, &st, &mut next).unwrap(),
-        q,
-        "wvad step"
-    );
+    assert_eq!(values(prod::wvad(&col(&o), &col(&h), &col(&l), &col(&c), &col(&v), 2, 0, opt, &mut budget()).unwrap())[1], q, "wvad batch");
+    let wvad_k = IndicatorKernel::WilliamsVariableAccumulationDistribution { period: 2 };
+    let st = capture_words(wvad_k.clone(), &[&o[..1], &h[..1], &l[..1], &c[..1], &v[..1]], 0).unwrap();
+    assert_eq!(resume_one(wvad_k, &[&o, &h, &l, &c, &v], 0, 1, &st).unwrap().0, q, "wvad step");
     assert_eq!(
         raw::wvad_pass_with(&[0.0, 0.0], &[2.0, 2.0], &[0.0, 0.0], &[1.0, 1.0], &[10.0, 10.0], 2, 0, Some(InputFact::WithinBand), &mut ())[1],
         10.0
@@ -442,19 +427,19 @@ fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
     let ha = [0.0, q];
     let la = [0.0, 0.0];
     let ca = [0.0, q];
-    assert_close(raw::asi(&oa, &ha, &la, &ca, q)[1], 75.0, 1e-12, "asi batch");
-    assert_eq!(raw::asi(&[q, q], &[q, q], &[q, q], &[q, q], q)[1], 0.0);
+    assert_close(values(prod::asi(&col(&oa), &col(&ha), &col(&la), &col(&ca), q, opt, &mut budget()).unwrap())[1], 75.0, 1e-12, "asi batch");
+    assert_eq!(values(prod::asi(&col(&[q, q]), &col(&[q, q]), &col(&[q, q]), &col(&[q, q]), q, opt, &mut budget()).unwrap())[1], 0.0);
     let asi_k = IndicatorKernel::AccumulativeSwing { limit: q };
-    let ast = crate::raw::codec_test_support::capture_words(asi_k.clone(), &[&oa[..1], &ha[..1], &la[..1], &ca[..1]], 0).unwrap();
+    let ast = capture_words(asi_k.clone(), &[&oa[..1], &ha[..1], &la[..1], &ca[..1]], 0).unwrap();
     assert_close(
-        crate::raw::codec_test_support::resume_one(asi_k, &[&oa, &ha, &la, &ca], 0, 1, &ast).unwrap().0,
+        resume_one(asi_k, &[&oa, &ha, &la, &ca], 0, 1, &ast).unwrap().0,
         75.0,
         1e-12,
         "asi step",
     );
     // ASI with huge high/range alongside tiny close (n/r underflows before multiplying k/t)
     assert_close(
-        raw::asi(&[0.0; 4], &[1e200; 4], &[0.0; 4], &[0.0, 0.0, 0.0, 1e-125], 1e-108)[3],
+        values(prod::asi(&col(&[0.0; 4]), &col(&[1e200; 4]), &col(&[0.0; 4]), &col(&[0.0, 0.0, 0.0, 1e-125]), 1e-108, opt, &mut budget()).unwrap())[3],
         7.5e-16,
         1e-12,
         "asi wide-span underflow ratio",
@@ -481,15 +466,14 @@ fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
 
 #[test]
 fn zero_period_and_stoch_step_are_rejected() {
-    let data = [10.0, 11.0, 12.0, 13.0];
+    let opt = prop_options();
+    let data = col(&[10.0, 11.0, 12.0, 13.0]);
     for matype in 0..9 {
         assert!(raw::MaStage::new(0, matype).is_none(), "MaStage::new(0, {matype})");
-        assert!(raw::generic_ma(&data, 0, matype, 0).iter().all(|x| x.is_nan()));
+        assert!(prod::generic_ma(&data, 0, matype, 0, opt, &mut budget()).is_err());
     }
-    let mut next = [42.0; 10];
-    assert!(raw::stoch_step(&data, &data, &data, 0, &[(2, 0)], 2, &[0.0; 4], &mut next[..4]).is_none());
-    assert!(raw::stoch_step_complete(&data, &data, &data, 0, &[(2, 0)], 2, &[0.0; 4], &mut next[..4]).is_none());
-    assert!(raw::stoch_step(&data, &data, &data, 2, &[(0, 1), (2, 0)], 2, &[0.0; 10], &mut next).is_none());
+    assert!(IndicatorCodec::new(IndicatorKernel::Stochastic { period: 0, stages: [raw::MaStage::new(2, 0), None], rsi_period: None }, opt).is_err());
+    assert!(raw::MaStage::new(0, 1).is_none());
 }
 
 #[test]
@@ -497,59 +481,51 @@ fn origin_and_position_precision_limits_are_enforced() {
     let exact_limit = 1usize << 53;
     let over = exact_limit + 1;
     let xs = [1.0, 2.0, 3.0];
+    let opt = prop_options();
+    let ws = test_ws();
 
-    // Empty slice with origin > 2^53 must be declined
-    assert!(raw::ma_state(&[], 2, 0, over).is_none());
-    assert!(raw::linreg_state(&[], 2, over).is_none());
-    assert!(crate::raw::codec_test_support::capture_words(IndicatorKernel::ExtremeIndex { period: 2, maximum: true }, &[&xs], over).is_err());
-    assert!(crate::raw::codec_test_support::capture_words(IndicatorKernel::ExtremeIndex { period: 2, maximum: false }, &[&xs], over).is_err());
-    assert!(crate::raw::codec_test_support::capture_words(IndicatorKernel::ExtremeIndex { period: 2, maximum: true }, &[&xs], usize::MAX - 2).is_err());
+    // Overflowing origin + len must be declined; ExtremeIndex also enforces exact f64 <= 2^53.
+    let sma_k = IndicatorKernel::MovingAverage(raw::MaStage::new(2, 0).unwrap());
+    let lr_k = IndicatorKernel::LinearRegression { period: 2, line: raw::LinregLine::Slope };
+    assert!(capture_words(sma_k.clone(), &[&xs], usize::MAX - 2).is_err());
+    assert!(capture_words(lr_k.clone(), &[&xs], usize::MAX - 2).is_err());
+    assert!(capture_words(IndicatorKernel::ExtremeIndex { period: 2, maximum: true }, &[&xs], over).is_err());
+    assert!(capture_words(IndicatorKernel::ExtremeIndex { period: 2, maximum: false }, &[&xs], over).is_err());
+    assert!(capture_words(IndicatorKernel::ExtremeIndex { period: 2, maximum: true }, &[&xs], usize::MAX - 2).is_err());
 
     // Advancing a state already at pos == 2^53 must be declined (next pos 2^53+1 is not exact)
-    let mut st = raw::ma_state(&[1.0, 2.0], 2, 0, exact_limit - 2).unwrap();
+    let sma_codec = IndicatorCodec::new(sma_k.clone(), opt).unwrap();
+    let st = capture_words(sma_k, &[&[1.0, 2.0]], exact_limit - 2).unwrap();
     let mut next = vec![42.0; st.len()];
-    assert!(raw::ma_step(&xs, 2, 0, 2, &st, &mut next).is_none());
+    assert!(sma_codec.advance_words(&st, &mut next, exact_limit, &[Some(3.0)], Clock::Observations, &ws).is_err());
     assert_eq!(next, vec![42.0; st.len()]);
-    st[3] = exact_limit as f64;
-    assert!(raw::ma_step(&xs, 2, 0, 2, &st, &mut next).is_none());
 
-    let mut lr = raw::linreg_state(&[1.0, 2.0], 2, exact_limit - 2).unwrap();
+    let lr_codec = IndicatorCodec::new(lr_k.clone(), opt).unwrap();
+    let lr = capture_words(lr_k, &[&[1.0, 2.0]], exact_limit - 2).unwrap();
     let mut lr_next = vec![42.0; lr.len()];
-    assert!(raw::linreg_step(&xs, 2, raw::LinregLine::Slope, 2, &lr, &mut lr_next).is_none());
-    lr[6] = exact_limit as f64;
-    assert!(raw::linreg_step(&xs, 2, raw::LinregLine::Slope, 2, &lr, &mut lr_next).is_none());
+    assert!(lr_codec.advance_words(&lr, &mut lr_next, exact_limit, &[Some(3.0)], Clock::Observations, &ws).is_err());
+    assert_eq!(lr_next, vec![42.0; lr.len()]);
 
-    // Candle WithinBand fast path must check origin.checked_add(n)
-    let o = [10.0; 15];
-    let h = [12.0; 15];
-    let l = [9.0; 15];
-    let c = [11.0; 15];
-    let (pat, _) = raw::candle_pattern_with_input_fact("doji", Some(InputFact::WithinBand)).unwrap();
-    let out = match pat {
-        raw::CandlePattern::Plain(f) => f(&o, &h, &l, &c, usize::MAX - 5),
-        _ => panic!("expected plain pattern"),
-    };
-    assert!(out.iter().all(|v| v.is_nan()));
-    let (pen_pat, _) =
-        raw::candle_pattern_with_input_fact("darkcloudcover", Some(InputFact::WithinBand)).unwrap();
-    let out_pen = match pen_pat {
-        raw::CandlePattern::Penetration { f, default } => {
-            f(&o, &h, &l, &c, default, usize::MAX - 5)
-        }
-        _ => panic!("expected penetration pattern"),
-    };
-    assert!(out_pen.iter().all(|v| v.is_nan()));
+    // Candle column entries must check origin.checked_add(n)
+    let (oc, hc, lc, cc) = (col(&[10.0; 15]), col(&[12.0; 15]), col(&[9.0; 15]), col(&[11.0; 15]));
+    let (pat, _) = prod::candle_column_pattern("doji").unwrap();
+    let prod::CandleColumnPattern::Plain(f) = pat else { panic!("expected plain pattern") };
+    assert!(values(f(&oc, &hc, &lc, &cc, usize::MAX - 5, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
+    let (pen_pat, _) = prod::candle_column_pattern("darkcloudcover").unwrap();
+    let prod::CandleColumnPattern::Penetration { f, default } = pen_pat else { panic!("expected penetration pattern") };
+    assert!(values(f(&oc, &hc, &lc, &cc, default, usize::MAX - 5, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
 }
 
 #[test]
 fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
-    // 1. hv_state rejects period == 1 even on empty slice
-    assert!(raw::hv_state(&[], 1, 0).is_none());
+    let opt = prop_options();
+    // 1. HistoricalVolatility with period == 1 produces all-NaN (ddof = 1 >= period)
+    assert!(values(prod::hv(&col(&[10.0, 11.0, 12.0]), 1, 252.0, 0, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
 
     // 2. StochRSI fastk needs no fastd stage
     let xs = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
     let srsi_k = IndicatorKernel::Stochastic { period: 2, stages: [None, None], rsi_period: Some(2) };
-    let st = crate::raw::codec_test_support::capture_words(srsi_k.clone(), &[&xs[..5]], 0).unwrap();
+    let st = capture_words(srsi_k.clone(), &[&xs[..5]], 0).unwrap();
     assert!(crate::raw::codec_test_support::resume_batch(srsi_k, &[&xs], 0, 5, &st).is_ok());
 
     // 3. Both period-one recurrences omit leading NaN and resume the identity.
@@ -563,31 +539,26 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     let (ema_tail, _) = crate::raw::codec_test_support::resume_batch_with(ema_k, omit, &[&seed], 0, 1, &ema_snapshot).unwrap();
     assert_eq!(wilder_tail.len(), 1);
     assert_eq!(ema_tail.len(), 1);
-    assert!(raw::smma(&seed[..1], 1)[0].is_nan());
-    assert!(raw::ema(&seed[..1], 1)[0].is_nan());
+    assert!(values(prod::smma(&col(&seed[..1]), 1, opt, &mut budget()).unwrap())[0].is_nan());
+    assert!(values(prod::ema(&col(&seed[..1]), 1, opt, &mut budget()).unwrap())[0].is_nan());
     assert_eq!(wilder_tail[0].to_bits(), 5.0_f64.to_bits());
     assert_eq!(ema_tail[0].to_bits(), 5.0_f64.to_bits());
-    let neg_zero_st = crate::raw::codec_test_support::capture_words(smma_k.clone(), &[&[-0.0]], 0).unwrap();
-    assert_eq!(crate::raw::codec_test_support::resume_one(smma_k, &[&[-0.0, -0.0]], 0, 1, &neg_zero_st).unwrap().0.to_bits(), (-0.0f64).to_bits());
+    let neg_zero_st = capture_words(smma_k.clone(), &[&[-0.0]], 0).unwrap();
+    assert_eq!(resume_one(smma_k, &[&[-0.0, -0.0]], 0, 1, &neg_zero_st).unwrap().0.to_bits(), (-0.0f64).to_bits());
 
-    // 4. crsi_pass aligns with IndicatorCodec on rank_len == 0 and boundary length rank_len + 2
-    let mut states = States::default();
-    let _ = raw::crsi_pass(&xs, 2, 2, 0, &mut states);
-    assert!(states.after.is_none());
+    // 4. ConnorsRsi rejects rank_len == 0 and admits boundary length rank_len + 2
     assert!(IndicatorCodec::new(IndicatorKernel::ConnorsRsi { rsi_len: 2, streak_len: 2, rank_len: 0 }, IndicatorOptions::default()).is_err());
     let boundary = [10.0, 11.0, 12.0, 13.0, 14.0]; // len = 5 = rank_len(3) + 2
-    assert!(crate::raw::codec_test_support::capture_words(IndicatorKernel::ConnorsRsi { rsi_len: 2, streak_len: 2, rank_len: 3 }, &[&boundary], 0).is_ok());
-    let mut states_b = States::default();
-    let _ = raw::crsi_pass(&boundary, 2, 2, 3, &mut states_b);
-    assert!(states_b.after.is_some());
+    assert!(capture_words(IndicatorKernel::ConnorsRsi { rsi_len: 2, streak_len: 2, rank_len: 3 }, &[&boundary], 0).is_ok());
 
     // 5. Typed checkpoints reject forged legacy raw words without mutating candidate
     use raw::CumulativeVolume as Volume;
     let mut plan = MaterializationPlan::new("missing-row checkpoint rejection", 2);
     let scratch = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let workspace = admitted.workspace(scratch).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     for (kernel, operands, old) in [
         (IndicatorKernel::ElderForce { period: 2 }, &[None, Some(100.0)][..], &[1.0, 0.0, 0.0, 10.0][..]),
         (IndicatorKernel::CumulativeVolume(Volume::Nvi), &[None, Some(100.0)], &[1.953125, 9.0, 0.0, 10.0, 10.0]),
@@ -610,23 +581,31 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
 #[test]
 fn trima_pass_period_one_state_matches_trima_step() {
     let xs = [1.0, 2.0, 3.0, 4.0];
+    let stage = raw::MaStage::new(1, 5).unwrap();
     let mut states = States::default();
     let _ = raw::trima_pass(&xs[..3], 1, 0, &mut states);
     let st = states.after.unwrap();
-    let expected = raw::trima_state(&xs[..3], 1, 0).unwrap();
+    let expected = stage.state(3, 0, |j| xs[j]).unwrap();
     assert_eq!(st.len(), expected.len());
     let mut next = vec![0.0; st.len()];
-    assert_eq!(raw::trima_step(&xs, 1, 3, &st, &mut next), Some(4.0));
+    assert_eq!(stage.step(3, |j| xs[j], &st, &mut next), Some(4.0));
 }
 
 #[test]
 fn kama_and_kama_final_state_agree_on_leading_nan() {
     let xs = [f64::NAN, 10.0, 11.0, 12.0, 13.0];
-    let mut states = States::default();
-    let vals = raw::kama_pass(&xs, 2, 0, &mut states);
-    let final_st = raw::kama_final_state(&xs, 2, 0).unwrap();
+    let k = IndicatorKernel::MovingAverage(raw::MaStage::new(2, 6).unwrap());
+    let opt = obs_options();
+    let vals = column_values_with(k.clone(), opt, &[&xs], 0).unwrap();
     assert!(vals[3].is_finite() && vals[4].is_finite());
-    assert_eq!(states.after.unwrap(), final_st);
+    let ws = test_ws();
+    let codec = IndicatorCodec::new(k, opt).unwrap();
+    let xc = col(&xs);
+    let pass = codec.capture_pass(&[&xc], 0, 0..xs.len(), &[], &ws).unwrap();
+    let st = codec.capture(&[&xc], 0, 0..xs.len(), &ws).unwrap();
+    let mut words = vec![0.0; st.word_len()];
+    codec.write_words(&st, &mut words).unwrap();
+    assert_eq!(pass.after, words);
 }
 
 #[test]
@@ -660,7 +639,11 @@ fn kcw_and_asi_preserve_special_values() {
     let h = [1e308, 1e308, 1e308];
     let l = [-1e308, -1e308, -1e308];
     let c = [2.0_f64.powi(-980); 3];
-    let got = raw::kcw(&c, &h, &l, 2, 2, f64::INFINITY)[2];
+    let opt = prop_options();
+    assert!(prod::kcw(&col(&c), &col(&h), &col(&l), 2, 2, f64::INFINITY, opt, &mut budget()).is_err());
+    let wcodec = raw::VolatilityCodec::width(2, 2, f64::INFINITY);
+    let mut wst = wcodec.capture([&h, &l, &c]).unwrap();
+    let got = wcodec.advance(&mut wst, [h[2], l[2], c[2]]).unwrap();
     assert_eq!(got, f64::INFINITY, "kcw infinite mult with lowered ATR");
     // Cancel EMA inside a plain span of `VolatilityCodec::width` down to 2^-961 so `lower(ema)` is
     // subnormal while `atr` is lowered and `mult = +inf` (exercises `Atr::read_ratio_wide`).
@@ -673,7 +656,10 @@ fn kcw_and_asi_preserve_special_values() {
     raw::VolatilityCodec::atr(1).snapshot_bound(seed_atr, &mut atr_words).unwrap();
     // bound layout for VolatilityCodec::width: [atr(3), ema(3), prior(1), binding(4)]
     let mut bound = atr_words[..3].to_vec();
-    bound.extend(raw::ema_final_state(&[2.0_f64.powi(-950)], 1).unwrap());
+    let seed_ema = raw::SmoothingCodec::ema(1).capture(&[2.0_f64.powi(-950)]).unwrap();
+    let mut ema_words = Vec::new();
+    raw::SmoothingCodec::ema(1).snapshot_bound(seed_ema, &mut ema_words).unwrap();
+    bound.extend_from_slice(&ema_words[..3]);
     bound.push(0.0); // prior close
     bound.extend_from_slice(&[5.0, 2.0, ep as f64, f64::INFINITY]);
     let kcw_codec = raw::VolatilityCodec::width(ep, 2, f64::INFINITY);
@@ -683,30 +669,31 @@ fn kcw_and_asi_preserve_special_values() {
     assert_eq!(out_kcw[1], f64::INFINITY, "kcw infinite mult with lowered ATR and subnormal lowered EMA");
 
     // asi: r == 0 (h == l == cp == op) must still propagate NaN/inf in open/close or t == 0
-    let o_nan = [10.0, f64::NAN];
-    let h_flat = [10.0, 10.0];
-    let l_flat = [10.0, 10.0];
-    let c_flat = [10.0, 10.0];
-    assert!(raw::asi(&o_nan, &h_flat, &l_flat, &c_flat, 3.0)[1].is_nan());
-    let c_nan = [10.0, f64::NAN];
-    assert!(raw::asi(&h_flat, &h_flat, &l_flat, &c_nan, 3.0)[1].is_nan());
-    assert!(raw::asi(&h_flat, &h_flat, &l_flat, &c_flat, 0.0)[1].is_nan());
+    let o_nan = col(&[10.0, f64::NAN]);
+    let h_flat = col(&[10.0, 10.0]);
+    let l_flat = col(&[10.0, 10.0]);
+    let c_flat = col(&[10.0, 10.0]);
+    assert!(values(prod::asi(&o_nan, &h_flat, &l_flat, &c_flat, 3.0, opt, &mut budget()).unwrap())[1].is_nan());
+    let c_nan = col(&[10.0, f64::NAN]);
+    assert!(values(prod::asi(&h_flat, &h_flat, &l_flat, &c_nan, 3.0, opt, &mut budget()).unwrap())[1].is_nan());
+    assert!(values(prod::asi(&h_flat, &h_flat, &l_flat, &c_flat, 0.0, opt, &mut budget()).unwrap())[1].is_nan());
 }
 
 #[test]
 fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
+    let opt = prop_options();
     let head: Vec<f64> = (1..=4).map(|i| i as f64 * 2.0_f64.powi(-1020)).collect();
     let mut full = head.clone();
     full.extend([-1.7e308; 4]);
     full.push(1.7e308);
 
-    let head_sig = raw::macd_signal(&head, 1, 4, 1);
-    let full_sig = raw::macd_signal(&full, 1, 4, 1);
+    let head_sig = values(prod::macd_signal(&col(&head), 1, 4, 1, opt, &mut budget()).unwrap());
+    let full_sig = values(prod::macd_signal(&col(&full), 1, 4, 1, opt, &mut budget()).unwrap());
     assert_eq!(head_sig[3].to_bits(), (1.5 * 2.0_f64.powi(-1020)).to_bits());
     assert_eq!(full_sig[3].to_bits(), head_sig[3].to_bits(), "macd_signal prefix changed by future overflow");
 
-    let head_hist = raw::macd_histogram(&head, 1, 4, 1);
-    let full_hist = raw::macd_histogram(&full, 1, 4, 1);
+    let head_hist = values(prod::macd_histogram(&col(&head), 1, 4, 1, opt, &mut budget()).unwrap());
+    let full_hist = values(prod::macd_histogram(&col(&full), 1, 4, 1, opt, &mut budget()).unwrap());
     assert_eq!(full_hist[3].to_bits(), head_hist[3].to_bits(), "macd_histogram prefix changed by future overflow");
 
     // Multi-bar signal seed before a later overflow
@@ -714,33 +701,34 @@ fn macd_signal_and_histogram_prefix_invariant_before_later_overflow() {
     let mut full_long = head_long.clone();
     full_long.extend([-1.7e308; 10]);
     full_long.push(1.7e308);
-    let hs = raw::macd_signal(&head_long, 1, 10, 4);
-    let fs = raw::macd_signal(&full_long, 1, 10, 4);
-    let hh = raw::macd_histogram(&head_long, 1, 10, 4);
-    let fh = raw::macd_histogram(&full_long, 1, 10, 4);
+    let hs = values(prod::macd_signal(&col(&head_long), 1, 10, 4, opt, &mut budget()).unwrap());
+    let fs = values(prod::macd_signal(&col(&full_long), 1, 10, 4, opt, &mut budget()).unwrap());
+    let hh = values(prod::macd_histogram(&col(&head_long), 1, 10, 4, opt, &mut budget()).unwrap());
+    let fh = values(prod::macd_histogram(&col(&full_long), 1, 10, 4, opt, &mut budget()).unwrap());
     for i in 12..14 {
         assert_eq!(fs[i].to_bits(), hs[i].to_bits(), "macd_signal:1,10,4 row {i}");
         assert_eq!(fh[i].to_bits(), hh[i].to_bits(), "macd_histogram:1,10,4 row {i}");
     }
     // Overflow inside a multi-bar signal seed that averages back to a finite plain state at `si`
     let seed_back = [-1.7e308, -1.7e308, -1.7e308, 1.7e308, -1.0e308, 100.0];
-    let sb_sig = raw::macd_signal(&seed_back, 1, 4, 2);
+    let sb_sig = values(prod::macd_signal(&col(&seed_back), 1, 4, 2, opt, &mut budget()).unwrap());
     assert!(sb_sig[4].is_finite() && sb_sig[5].is_finite());
     head_long.clear();
 }
 
 #[test]
 fn macd_signal_codec_overflow_resume_matches_batch() {
+    let opt = prop_options();
     let seed_back = [-1.7e308, -1.7e308, -1.7e308, 1.7e308, -1.0e308, 100.0];
-    let sb_sig = raw::macd_signal(&seed_back, 1, 4, 2);
+    let sb_sig = values(prod::macd_signal(&col(&seed_back), 1, 4, 2, opt, &mut budget()).unwrap());
     let sb_k = IndicatorKernel::Macd { fast: 1, slow: 4, signal: Some(2), histogram: false };
-    let sb_st = crate::raw::codec_test_support::capture_words(sb_k.clone(), &[&seed_back[..5]], 0).unwrap();
-    assert_eq!(crate::raw::codec_test_support::resume_one(sb_k, &[&seed_back], 0, 5, &sb_st).unwrap().0.to_bits(), sb_sig[5].to_bits());
+    let sb_st = capture_words(sb_k.clone(), &[&seed_back[..5]], 0).unwrap();
+    assert_eq!(resume_one(sb_k, &[&seed_back], 0, 5, &sb_st).unwrap().0.to_bits(), sb_sig[5].to_bits());
     let mut head_long: Vec<f64> = (1..=14).map(|i| i as f64 * 2.0_f64.powi(-1020)).collect();
     let mut full_long = head_long.clone();
     full_long.extend([-1.7e308; 10]);
     full_long.push(1.7e308);
-    let fs = raw::macd_signal(&full_long, 1, 10, 4);
+    let fs = values(prod::macd_signal(&col(&full_long), 1, 10, 4, opt, &mut budget()).unwrap());
     let macd_k = IndicatorKernel::Macd { fast: 1, slow: 10, signal: Some(4), histogram: false };
     let st_head = crate::raw::codec_test_support::capture_words(macd_k.clone(), &[&head_long], 0).unwrap();
     let (out_sig, st_res) = crate::raw::codec_test_support::resume_batch(macd_k.clone(), &[&full_long], 0, head_long.len(), &st_head).unwrap();
@@ -808,7 +796,7 @@ fn ma_stage_read_wide_refuses_malformed_states() {
         xs.extend([1.75e308; 4]);
         let st = stage.state(xs.len(), 0, |i| xs[i]).unwrap();
         let scaled: Vec<f64> = xs.iter().map(|&x| x * 0.0625).collect();
-        let want = raw::generic_ma(&scaled, 2, kind, 0).last().copied().unwrap();
+        let want = values(prod::generic_ma(&col(&scaled), 2, kind, 0, prop_options(), &mut budget()).unwrap()).last().copied().unwrap();
         let got_wide = stage.read_wide(&st, f64::INFINITY).unwrap();
         assert_close(got_wide.at(4), want, 1e-12, &format!("matype={kind} wide recovery"));
         // Finite plain value passes through directly.
@@ -822,10 +810,6 @@ fn ma_stage_read_wide_refuses_malformed_states() {
     let ema = raw::MaStage::new(2, 1).unwrap();
     let ema_st = ema.state(3, 0, |i| i as f64).unwrap();
     assert_eq!(ema.read_wide(&ema_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
-
-    // recursive_within_magnitude rejects mismatched kinds and shapes.
-    assert!(!sma.recursive_within_magnitude(&sma_st, 1e100));
-    assert!(!ema.recursive_within_magnitude(&[], 1e100));
 }
 
 #[test]

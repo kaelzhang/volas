@@ -660,20 +660,6 @@ impl HtCoreState {
     }
 }
 
-/// Run TA-Lib's shared Hilbert core over the whole series from the family's first
-/// recurrence bar `start`. `out[i]` is meaningful for `i >= start` only.
-#[cfg(test)]
-pub(crate) fn ht_core(price: &[f64], start: usize) -> Vec<HtBar> {
-    let n = price.len();
-    let mut bars = vec![HtBar::default(); n];
-    if n <= start {
-        return bars;
-    }
-    let mut core = HtCoreState::seed(price, start);
-    core.steps(price, start..n, |_, today, bar| bars[today] = bar);
-    bars
-}
-
 /// Rolling Dominant-Cycle-Phase accumulator (shared by `HT_DCPHASE`, `HT_SINE`
 /// and `HT_TRENDMODE`). `push` consumes one bar and returns its DC phase in
 /// degrees; the phase carries across bars (the `imagPart == 0` branch nudges the
@@ -823,19 +809,6 @@ fn ring_index(word: f64, len: usize) -> Option<usize> {
 
 /// Words in a serialised [`DcPhase`] (`phase` + `idx` + the 50-slot ring).
 pub(crate) const DCPHASE_STATE_LEN: usize = 2 + SMOOTH_PRICE_SIZE;
-
-/// DC phase per bar (degrees) over a [`PHASE_START`] core; index `< PHASE_START` holds
-/// the pre-loop state `0.0` so `phase[i-1]` is valid at `i == PHASE_START`.
-#[cfg(test)]
-pub(crate) fn dcphase_all(core: &[HtBar]) -> Vec<f64> {
-    let n = core.len();
-    let mut out = vec![0.0f64; n];
-    let mut dc = DcPhase::new();
-    for i in PHASE_START..n {
-        out[i] = dc.bar(core[i]);
-    }
-    out
-}
 
 /// One trendline bar's dominant-cycle-window raw-price average: TA-Lib's backward
 /// rescan `price[today] + price[today-1] + …` over `DCPeriod` bars, divided by the

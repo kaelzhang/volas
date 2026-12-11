@@ -70,9 +70,12 @@ impl FramedPoints {
             None => {
                 let mut plan = MaterializationPlan::new("checkpoint snapshots", count);
                 let slot = plan.push_workspace(0, bytes);
-                let mut admitted = plan.admit(&mut MemoryBudget::host_default())?;
+                let mut budget = MemoryBudget::host_default();
+                let mut scope = budget.scope();
+                let mut admitted = plan.admit(&mut scope)?;
                 let workspace = admitted.workspace(slot)?;
                 admitted.finish();
+                scope.commit();
                 workspace
             }
         };

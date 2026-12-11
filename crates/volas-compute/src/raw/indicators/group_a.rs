@@ -9,26 +9,9 @@
 use crate::guard::Slide;
 use crate::missing;
 use crate::raw::kernels;
-#[cfg(test)]
-use volas_numeric::scale::Total;
-use volas_numeric::window::{SlidingWideSum, SlidingWideSums};
+use volas_numeric::window::SlidingWideSum;
 mod choppiness;
 pub(crate) use choppiness::chop_with_workspace;
-
-/// PSY (心理线): `100 * mean(up, n)`, where `up[i] = 1` when `close[i] > close[i-1]`. The
-/// first bar has no prior close, so no flag: the first full window of `n` flags ends at
-/// bar `n` (NaN before), and each value reads its `n + 1` closes only.
-/// Source: Eastmoney 心理线. Row 0 is at absolute position `origin`.
-#[cfg(test)]
-pub fn psy(close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    psy_with(close, n, origin, false)
-}
-
-/// PSY using the caller's remembered all-finite input fact.
-#[cfg(test)]
-pub fn psy_with(close: &[f64], n: usize, origin: usize, complete: bool) -> Vec<f64> {
-    psy_with_workspace(close, n, origin, complete, None).expect("psy allocation")
-}
 
 /// Fallible workspace-admitted version of [`psy_with`].
 pub(crate) fn psy_with_workspace(
@@ -50,176 +33,6 @@ pub(crate) fn psy_with_workspace(
 /// PSY's rising flag; the batch admission pass owns its original-input check.
 #[inline(always)]
 fn psy_value(current: f64, prior: f64) -> f64 { f64::from(current > prior) }
-
-/// PVT Price Volume Trend (cumulative): `PVT_i = PVT_{i-1} + (C_i - C_{i-1}) / C_{i-1} * V_i`,
-/// with `PVT_0 = 0`.
-/// Source: StockCharts / Investopedia — Price Volume Trend.
-#[cfg(test)]
-pub fn pvt(close: &[f64], volume: &[f64]) -> Vec<f64> {
-    if close.len() != volume.len() { return Vec::new(); }
-    let n = close.len();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 { return out; }
-    let mut acc = Total::of(0.0);
-    out.push(0.0);
-    for i in 1..n {
-        pvt_add(&mut acc, close[i], close[i - 1], volume[i]);
-        out.push(acc.value());
-    }
-    out
-}
-
-/// DPO Detrended Price Oscillator: `Price[(n/2 + 1) ago] - SMA_n`.
-/// Source: StockCharts — Detrended Price Oscillator (displaced form).
-#[cfg(test)]
-pub fn dpo(close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    dpo_pass(close, n, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[cfg(test)]
-pub fn dpo_pass<S: crate::pass::StateSink>(close: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let len = close.len();
-    if n == 0 || n > len {
-        return states.output(len, f64::NAN).unwrap_or_default();
-    }
-    let Some(mut slide) = Slide::<1>::for_unshifted::<S>(origin, len) else {
-        return states.output(len, f64::NAN).unwrap_or_default();
-    };
-    let Some(mut out) = crate::pass::scratch::<f64>(states, len, 0) else { return Vec::new(); };
-    let live = crate::pass::output_resident(states, &out);
-    let workspace = states.workspace();
-    let spill = match crate::admission::admit_wide_spill(n, workspace.as_ref(), live, "detrended price recovery") {
-        Ok(budget) => budget,
-        Err(error) => { states.allocation_failed(error); return Vec::new(); }
-    };
-    let shift = n / 2 + 1;
-    let mut wide = None;
-    let mut from = 0;
-    while from < len {
-        let end = states.next_end(from + 1, len);
-        if dpo_span(&mut slide, close, n, shift, from..end, &mut wide, Some(&spill), &mut out).is_err() {
-            states.allocation_failed(volas_core::VolasError::Memory("cannot reserve detrended price recovery".into()));
-            return Vec::new();
-        }
-        states.record_sized(end - 1, len, DPO_STATE, |out| {
-            append_dpo_state(&slide, &mut wide, out)
-        });
-        from = end;
-    }
-    out
-}
-
-volas_numeric::fma_dispatch! {
-#[allow(clippy::too_many_arguments)]
-fn dpo_span['b](
-    slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, rows: std::ops::Range<usize>,
-    wide: &mut Option<Box<SlidingWideSums<'b, 1>>>, budget: Option<&'b volas_numeric::SpillBudget>,
-    out: &mut Vec<f64>,
-) -> Result<(), volas_numeric::SpillExhausted> {
-    for i in rows {
-        out.push(dpo_row(slide, close, n, shift, i, wide, budget)?);
-    }
-    Ok(())
-}
-}
-
-/// One row of [`dpo`]: the displaced price less the unrounded window mean.
-#[inline(always)]
-#[allow(dead_code)]
-fn dpo_row<'b>(
-    slide: &mut Slide<1>, close: &[f64], n: usize, shift: usize, row: usize,
-    wide: &mut Option<Box<SlidingWideSums<'b, 1>>>, budget: Option<&'b volas_numeric::SpillBudget>,
-) -> Result<f64, volas_numeric::SpillExhausted> {
-    use crate::guard::{Order, Window};
-    if wide.is_some() {
-        dpo_wide_sum(wide, close, n, row, budget)?;
-    }
-    let failed = std::cell::Cell::new(false);
-    let window = slide.row_with_recovery(Order::AddDrop, n, row, |j| {
-        let x = close[j];
-        ([x], x.is_finite())
-    }, |_| match dpo_wide_sum(wide, close, n, row, budget).and_then(SlidingWideSums::try_csum_states) {
-            Ok(sums) => sums,
-            Err(_) => { failed.set(true); [volas_numeric::exact::Csum::default(); 1] }
-        },
-    );
-    if failed.get() { return Err(volas_numeric::SpillExhausted); }
-    match window {
-        Window::Partial | Window::Bad => Ok(f64::NAN),
-        Window::Sums([sum]) if row >= shift => {
-            let value = close[row - shift];
-            let exact_failed = std::cell::Cell::new(false);
-            let mut exact = || {
-                if !value.is_finite() { return f64::NAN; }
-                match dpo_wide_sum(wide, close, n, row, budget).and_then(|wide| {
-                    volas_numeric::algebra::try_value_minus_mean(value, wide.sum(0).unwrap(), n)
-                }) {
-                    Ok(v) => v,
-                    Err(_) => { exact_failed.set(true); f64::NAN }
-                }
-            };
-            let result = if value.abs() <= f64::MIN_POSITIVE && sum.value() != 0.0
-                && sum.value().abs() / n as f64 <= f64::MIN_POSITIVE
-            {
-                exact()
-            } else {
-                volas_numeric::algebra::value_minus_window_mean(value, &sum, n, exact)
-            };
-            if exact_failed.get() { Err(volas_numeric::SpillExhausted) } else { Ok(result) }
-        }
-        Window::Sums(_) => Ok(f64::NAN),
-    }
-}
-
-#[cold]
-#[inline(never)]
-#[allow(dead_code)]
-fn dpo_wide_sum<'a, 'b>(
-    state: &'a mut Option<Box<SlidingWideSums<'b, 1>>>, close: &[f64], period: usize, row: usize,
-    budget: Option<&'b volas_numeric::SpillBudget>,
-) -> Result<&'a SlidingWideSums<'b, 1>, volas_numeric::SpillExhausted> {
-    let wide = state.get_or_insert_with(|| Box::new(SlidingWideSums::with_budget(period, budget)));
-    wide.try_step_values(row, |i| dpo_term(close[i]))?;
-    Ok(wide)
-}
-
-#[allow(dead_code)]
-fn dpo_term(value: f64) -> [f64; 1] {
-    [if value.is_finite() { value } else { 0.0 }]
-}
-
-#[cfg(test)]
-const DPO_WINDOW_STATE: usize = SlidingWideSums::FINITE_CHECKPOINT_WORDS;
-#[cfg(test)]
-const DPO_STATE: usize = Slide::<1>::STATE + DPO_WINDOW_STATE;
-
-#[cfg(test)]
-fn write_dpo_state(slide: &Slide<1>, wide: &mut Option<Box<SlidingWideSums<'_, 1>>>, out: &mut [f64]) {
-    let (ordinary, expansion) = out.split_at_mut(Slide::<1>::STATE);
-    slide.write_state(ordinary);
-    if let Some(wide) = wide {
-        wide.write_finite_checkpoint(expansion);
-    } else {
-        expansion.fill(0.0);
-        expansion[0] = -1.0;
-    }
-}
-
-#[cfg(test)]
-fn append_dpo_state(slide: &Slide<1>, wide: &mut Option<Box<SlidingWideSums<'_, 1>>>, out: &mut Vec<f64>) {
-    let at = out.len();
-    out.resize(at + DPO_STATE, 0.0);
-    write_dpo_state(slide, wide, &mut out[at..]);
-}
-
-/// CMF Chaikin Money Flow: `sum_n(MFV) / sum_n(volume)`, `MFV = ((C-L)-(H-C))/(H-L) * V`
-/// — AD's money flow volume, so a bar without range carries no flow (0, not 0/0).
-/// Source: StockCharts / Fidelity — Chaikin Money Flow.
-#[cfg(test)]
-pub fn cmf(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    cmf_pass(high, low, close, volume, n, origin, &mut ())
-}
 
 /// Batch computation with terminal-state publication.
 pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
@@ -352,14 +165,6 @@ fn cmf_wide_at(
     Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(|_| failure())?.unwrap_or(value))
 }
 
-/// KST Know Sure Thing (Pring): `1*RCMA1 + 2*RCMA2 + 3*RCMA3 + 4*RCMA4`, where
-/// `RCMA1=SMA10(ROC10)`, `RCMA2=SMA10(ROC15)`, `RCMA3=SMA10(ROC20)`, `RCMA4=SMA15(ROC30)`.
-/// Source: StockCharts — Know Sure Thing.
-#[cfg(test)]
-pub fn kst(close: &[f64], origin: usize) -> Vec<f64> {
-    kst_pass(close, origin, &mut ())
-}
-
 /// Batch computation with terminal-state publication.
 pub fn kst_pass<S: crate::pass::StateSink>(close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
     kst_pass_with(close, origin, false, states)
@@ -478,37 +283,6 @@ fn mfv_in<'a>(
     super::volume::money_flow_volume_in(bar, budget)
 }
 
-/// [`cmf`]'s state after the rows: its two sums' states.
-#[cfg(test)]
-pub fn cmf_state(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    n: usize,
-    origin: usize,
-) -> volas_core::Result<Option<Vec<f64>>> {
-    if n == 0 { return Ok(None); }
-    if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(None); }
-    let mut initial = Slide::<1>::initial(origin).repeat(2);
-    initial.push(0.0);
-    crate::guard::try_state_after(initial, close.len(), |row, prev, next| {
-        cmf_step_in(high, low, close, volume, n, row, prev, next, None, 0)
-    })
-}
-
-/// One row of [`cmf`] at `row`, from `state` into `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn cmf_step_in(
-    high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, row: usize,
-    state: &[f64], next: &mut [f64], workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
-) -> volas_core::Result<Option<f64>> {
-    if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(None); }
-    if row >= close.len() { return Ok(None); }
-    cmf_step_at(|j| [high[j], low[j], close[j], volume[j]], n, row, state, next, workspace, resident)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmf_step_at(
     bar: impl Fn(usize) -> [f64; 4], n: usize, row: usize,
@@ -576,26 +350,6 @@ pub(crate) fn cmf_step_at(
     Ok(Some(value))
 }
 
-/// [`dpo`]'s state after the rows of `close`.
-#[cfg(test)]
-pub fn dpo_state(close: &[f64], n: usize, origin: usize) -> Option<Vec<f64>> {
-    if n == 0 || !crate::guard::origin_in_range(origin, close.len()) {
-        return None;
-    }
-    if n <= close.len() {
-        let mut states = crate::pass::States::default();
-        dpo_pass(close, n, origin, &mut states);
-        return states.after;
-    }
-    let mut slide = Slide::at(origin);
-    for (i, &x) in close.iter().enumerate() {
-        slide.row(crate::guard::Order::AddDrop, n, i, |_| ([x], x.is_finite()));
-    }
-    let mut state = Vec::new();
-    append_dpo_state(&slide, &mut None, &mut state);
-    Some(state)
-}
-
 /// KST's four `(rate-of-change period, SMA period)` pairs.
 const KST_LEGS: [(usize, usize); 4] = [(10, 10), (15, 10), (20, 10), (30, 15)];
 pub(crate) const KST_FIRST: usize = KST_LEGS[3].0 + KST_LEGS[3].1 - 1;
@@ -657,7 +411,6 @@ pub fn kst_state_admits(state: &[f64]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::raw::codec_test_support::{capture_words, resume_batch};
     use crate::raw::indicators::test_support::*;
     use crate::{IndicatorCodec, IndicatorKernel};
@@ -667,9 +420,10 @@ mod tests {
     fn final_state_declines_when_unseeded() {
         let mut plan = volas_core::MaterializationPlan::new("empty cumulative", 0);
         let slot = plan.push_workspace(0, 1 << 12);
-        let mut admitted = plan.admit(&mut volas_core::MemoryBudget::host_default()).unwrap();
+        let mut _b = volas_core::MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let ws = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let empty = volas_core::Column::f64(Vec::new());
         for kind in [
             crate::metadata::CumulativeVolume::Pvt,
@@ -681,7 +435,8 @@ mod tests {
             assert_eq!(state.cursor().last_observation, None);
         }
         let (high, low, _) = ohlc(20);
-        assert!(mass_index(&high, &low, 25, 0).iter().all(|x| x.is_nan()));
+        let mi_short = values(crate::indicators::mass_index(&col(&high), &col(&low), 25, 0, obs_options(), &mut budget()).unwrap());
+        assert!(mi_short.iter().all(|x| x.is_nan()));
     }
 
     #[test]
@@ -703,9 +458,10 @@ mod tests {
         let (high, low, close) = ohlc(160);
         let vol: Vec<f64> = (0..160).map(|i| 1000.0 + 300.0 * ((i as f64) * 0.27).sin()).collect();
 
-        let efi_full = efi(&close, &vol, 13);
-        let tsi_full = tsi(&close, 25, 13);
-        let mi_full = mass_index(&high, &low, 25, 0);
+        let (hc, lc, cc, vc) = (col(&high), col(&low), col(&close), col(&vol));
+        let efi_full = values(crate::indicators::efi(&cc, &vc, 13, obs_options(), &mut budget()).unwrap());
+        let tsi_full = values(crate::indicators::tsi(&cc, 25, 13, obs_options(), &mut budget()).unwrap());
+        let mi_full = values(crate::indicators::mass_index(&hc, &lc, 25, 0, obs_options(), &mut budget()).unwrap());
         let efi_k = IndicatorKernel::ElderForce { period: 13 };
         let tsi_k = IndicatorKernel::Tsi { long: 25, short: 13 };
         let mi_k = IndicatorKernel::MassIndex { period: 25 };

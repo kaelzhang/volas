@@ -2,13 +2,20 @@ use super::*;
 
 #[test]
 fn ht_core_short_input_returns_warmup_only() {
+    use crate::indicators as ind;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     // Inputs at or below the WMA warm-up never enter the main loop (covers the
-    // early return); every bar stays at the HtBar default.
-    for (n, start) in [(0usize, PERIOD_START), (1, PERIOD_START), (PERIOD_START, PERIOD_START), (PHASE_START, PHASE_START)] {
+    // early return); every bar stays NaN.
+    for (n, phase) in [(0usize, false), (1, false), (PERIOD_START, false), (PHASE_START, true)] {
         let price: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
-        let bars = ht_core(&price, start);
-        assert_eq!(bars.len(), n);
-        assert!(bars.iter().all(|b| b.smooth_period == 0.0 && b.q1 == 0.0));
+        let c = col(&price);
+        let got = values(if phase {
+            ind::ht_dcphase(&c, prop_options(), &mut budget()).unwrap()
+        } else {
+            ind::ht_dcperiod(&c, prop_options(), &mut budget()).unwrap()
+        });
+        assert_eq!(got.len(), n);
+        assert!(got.iter().all(|v| v.is_nan()));
     }
 }
 
@@ -66,17 +73,22 @@ fn assert_bits(a: &[f64], b: &[f64], what: &str) {
 
 #[test]
 fn ht_resume_under_the_mask_is_nan_like_the_full_compute() {
+    use crate::indicators as ind;
     use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::raw::indicators::test_support::{budget, col, obs_options, values};
     use crate::IndicatorKernel;
     let price = series(120);
+    let c = col(&price);
+    let opt = obs_options();
+    let mut b = budget();
     for (from, line, second, expected, label) in [
-        (20usize, HilbertLine::DcPeriod, false, ht_dcperiod(&price), "dcperiod"),
-        (20, HilbertLine::Phasor, true, ht_phasor(&price).1, "phasor"),
-        (20, HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, mama(&price, 0.5, 0.05).0, "mama"),
-        (40, HilbertLine::DcPhase, false, ht_dcphase(&price), "dcphase"),
-        (40, HilbertLine::Sine, true, ht_sine(&price).1, "sine"),
-        (55, HilbertLine::TrendLine, false, ht_trendline(&price), "trendline"),
-        (55, HilbertLine::TrendMode, false, ht_trendmode(&price), "trendmode"),
+        (20usize, HilbertLine::DcPeriod, false, values(ind::ht_dcperiod(&c, opt, &mut b).unwrap()), "dcperiod"),
+        (20, HilbertLine::Phasor, true, values(ind::ht_phasor(&c, opt, &mut b).unwrap().1), "phasor"),
+        (20, HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, values(ind::mama(&c, 0.5, 0.05, opt, &mut b).unwrap().0), "mama"),
+        (40, HilbertLine::DcPhase, false, values(ind::ht_dcphase(&c, opt, &mut b).unwrap()), "dcphase"),
+        (40, HilbertLine::Sine, true, values(ind::ht_sine(&c, opt, &mut b).unwrap().1), "sine"),
+        (55, HilbertLine::TrendLine, false, values(ind::ht_trendline(&c, opt, &mut b).unwrap()), "trendline"),
+        (55, HilbertLine::TrendMode, false, values(ind::ht_trendmode(&c, opt, &mut b).unwrap()), "trendmode"),
     ] {
         let kernel = IndicatorKernel::Hilbert { line, second };
         let st = capture_words(kernel.clone(), &[&price[..from]], 0).unwrap();
@@ -87,20 +99,28 @@ fn ht_resume_under_the_mask_is_nan_like_the_full_compute() {
 
 #[test]
 fn ht_resume_is_bit_identical_to_full() {
+    use crate::indicators as ind;
     use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::raw::indicators::test_support::{budget, col, obs_options, values};
     use crate::IndicatorKernel;
     let price = series(250);
+    let c = col(&price);
+    let opt = obs_options();
+    let mut b = budget();
+    let phasor = ind::ht_phasor(&c, opt, &mut b).unwrap();
+    let sine = ind::ht_sine(&c, opt, &mut b).unwrap();
+    let mama_pair = ind::mama(&c, 0.5, 0.05, opt, &mut b).unwrap();
     let cases = [
-        (HilbertLine::DcPeriod, false, ht_dcperiod(&price), "dcperiod"),
-        (HilbertLine::Phasor, false, ht_phasor(&price).0, "phasor.inphase"),
-        (HilbertLine::Phasor, true, ht_phasor(&price).1, "phasor.quadrature"),
-        (HilbertLine::DcPhase, false, ht_dcphase(&price), "dcphase"),
-        (HilbertLine::Sine, false, ht_sine(&price).0, "sine.sine"),
-        (HilbertLine::Sine, true, ht_sine(&price).1, "sine.leadsine"),
-        (HilbertLine::TrendLine, false, ht_trendline(&price), "trendline"),
-        (HilbertLine::TrendMode, false, ht_trendmode(&price), "trendmode"),
-        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, mama(&price, 0.5, 0.05).0, "mama"),
-        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, true, mama(&price, 0.5, 0.05).1, "mama.fama"),
+        (HilbertLine::DcPeriod, false, values(ind::ht_dcperiod(&c, opt, &mut b).unwrap()), "dcperiod"),
+        (HilbertLine::Phasor, false, values(phasor.0), "phasor.inphase"),
+        (HilbertLine::Phasor, true, values(phasor.1), "phasor.quadrature"),
+        (HilbertLine::DcPhase, false, values(ind::ht_dcphase(&c, opt, &mut b).unwrap()), "dcphase"),
+        (HilbertLine::Sine, false, values(sine.0), "sine.sine"),
+        (HilbertLine::Sine, true, values(sine.1), "sine.leadsine"),
+        (HilbertLine::TrendLine, false, values(ind::ht_trendline(&c, opt, &mut b).unwrap()), "trendline"),
+        (HilbertLine::TrendMode, false, values(ind::ht_trendmode(&c, opt, &mut b).unwrap()), "trendmode"),
+        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, values(mama_pair.0), "mama"),
+        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, true, values(mama_pair.1), "mama.fama"),
     ];
     for &from in &[64usize, 65, 100, 200, 249] {
         let head = &price[..from];
@@ -115,10 +135,12 @@ fn ht_resume_is_bit_identical_to_full() {
 
 #[test]
 fn ht_resume_chains_bit_identical() {
+    use crate::indicators as ind;
     use crate::raw::codec_test_support::{capture_words, resume_one};
+    use crate::raw::indicators::test_support::{budget, col, obs_options, values};
     use crate::IndicatorKernel;
     let price = series(160);
-    let full = ht_dcphase(&price);
+    let full = values(ind::ht_dcphase(&col(&price), obs_options(), &mut budget()).unwrap());
     let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPhase, second: false };
     let mut state = capture_words(kernel.clone(), &[&price[..150]], 0).unwrap();
     let mut chained = Vec::with_capacity(price.len() - 150);
@@ -132,16 +154,21 @@ fn ht_resume_chains_bit_identical() {
 
 #[test]
 fn ht_resume_declines_misaligned_row_and_resumes_from_warmup() {
+    use crate::indicators as ind;
     use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::raw::indicators::test_support::{budget, col, obs_options, values};
     use crate::IndicatorKernel;
     let price = series(120);
+    let c = col(&price);
+    let opt = obs_options();
+    let mut b = budget();
     for (line, second, full, cut) in [
-        (HilbertLine::DcPeriod, false, ht_dcperiod(&price), PERIOD_START),
-        (HilbertLine::Phasor, false, ht_phasor(&price).0, PERIOD_START),
-        (HilbertLine::DcPhase, false, ht_dcphase(&price), PHASE_START),
-        (HilbertLine::Sine, true, ht_sine(&price).1, PHASE_START),
-        (HilbertLine::TrendLine, false, ht_trendline(&price), SMOOTH_PRICE_SIZE - 1),
-        (HilbertLine::TrendMode, false, ht_trendmode(&price), SMOOTH_PRICE_SIZE - 1),
+        (HilbertLine::DcPeriod, false, values(ind::ht_dcperiod(&c, opt, &mut b).unwrap()), PERIOD_START),
+        (HilbertLine::Phasor, false, values(ind::ht_phasor(&c, opt, &mut b).unwrap().0), PERIOD_START),
+        (HilbertLine::DcPhase, false, values(ind::ht_dcphase(&c, opt, &mut b).unwrap()), PHASE_START),
+        (HilbertLine::Sine, true, values(ind::ht_sine(&c, opt, &mut b).unwrap().1), PHASE_START),
+        (HilbertLine::TrendLine, false, values(ind::ht_trendline(&c, opt, &mut b).unwrap()), SMOOTH_PRICE_SIZE - 1),
+        (HilbertLine::TrendMode, false, values(ind::ht_trendmode(&c, opt, &mut b).unwrap()), SMOOTH_PRICE_SIZE - 1),
     ] {
         let kernel = IndicatorKernel::Hilbert { line, second };
         let st_full = capture_words(kernel.clone(), &[&price], 0).unwrap();

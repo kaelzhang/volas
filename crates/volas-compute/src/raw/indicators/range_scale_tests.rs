@@ -4,7 +4,12 @@
 //! their windows is still the ordinary number exact arithmetic gives — the unscaled
 //! result scaled by the statistic's degree — on the batch pass and on every resumed row.
 
+use crate::indicators as prod;
+use crate::raw::codec_test_support::{capture_words, column_values, resume_one};
 use crate::raw::indicators as ind;
+use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+use crate::IndicatorKernel;
+use volas_core::Reduction;
 
 /// A deterministic random walk around 100.
 fn walk(n: usize, mut seed: u64) -> Vec<f64> {
@@ -52,9 +57,10 @@ fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Ve
     .unwrap();
     let mut plan = volas_core::MaterializationPlan::new("range_scale boll", data.len());
     let slot = plan.push_workspace(0, 1 << 20);
-    let mut admitted = plan.admit(&mut volas_core::MemoryBudget::host_default()).unwrap();
+    let mut _b = volas_core::MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     let col = volas_core::Column::f64(data.to_vec());
     let mut state = codec.capture(&[&col], 0, 0..cut, &ws).unwrap();
     (cut..data.len())
@@ -66,13 +72,13 @@ fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Ve
         .collect()
 }
 
-/// The rows `cut..n` of a kernel resumed one row at a time from its state at `cut`.
-fn resumed(n: usize, cut: usize, state: Option<Vec<f64>>, step: impl Fn(usize, &[f64], &mut [f64]) -> Option<f64>) -> Vec<f64> {
-    let mut prev = state.expect("a state at the cut");
-    let mut next = prev.clone();
-    (cut..n).map(|row| {
-        let v = step(row, &prev, &mut next).expect("a resumed row");
-        std::mem::swap(&mut prev, &mut next);
+/// The rows `cut..n` of a kernel resumed one row at a time from its production codec state at `cut`.
+fn resumed_codec(kernel: IndicatorKernel, inputs: &[&[f64]], origin: usize, cut: usize) -> Vec<f64> {
+    let prefix: Vec<&[f64]> = inputs.iter().map(|s| &s[..cut]).collect();
+    let mut prev = capture_words(kernel.clone(), &prefix, origin).expect("a state at the cut");
+    (cut..inputs[0].len()).map(|row| {
+        let (v, next) = resume_one(kernel.clone(), inputs, origin, row, &prev).expect("a resumed row");
+        prev = next;
         v
     }).collect()
 }
@@ -82,16 +88,23 @@ const P: usize = 5;
 
 #[test]
 fn a_moving_average_is_the_mean_of_rows_whose_sum_overflows() {
-    same("ma", &ind::ma(&[1e308, 1e308, 1.5e308, -1e308], 2, 0), &[f64::NAN, 1e308, 1.25e308, 2.5e307]);
+    let opt = prop_options();
+    same("ma", &values(prod::ma(&col(&[1e308, 1e308, 1.5e308, -1e308]), 2, 0, opt, &mut budget()).unwrap()), &[f64::NAN, 1e308, 1.25e308, 2.5e307]);
     let base = walk(60, 1);
+    let base_c = col(&base);
+    let base_ma = values(prod::ma(&base_c, P, 0, opt, &mut budget()).unwrap());
+    let base_wma = values(prod::wma(&base_c, P, 0, opt, &mut budget()).unwrap());
+    let base_trima = values(prod::trima(&base_c, P, 0, opt, &mut budget()).unwrap());
     for e in EXPONENTS {
         let data = scaled(&base, e);
-        follows("ma", &ind::ma(&data, P, 0), &ind::ma(&base, P, 0), e, 1);
-        follows("wma", &ind::wma(&data, P, 0), &ind::wma(&base, P, 0), e, 1);
-        follows("trima", &ind::trima(&data, P, 0), &ind::trima(&base, P, 0), e, 1);
+        let data_c = col(&data);
+        follows("ma", &values(prod::ma(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_ma, e, 1);
+        follows("wma", &values(prod::wma(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_wma, e, 1);
+        follows("trima", &values(prod::trima(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_trima, e, 1);
         for matype in [0, 2, 5] {
-            let got = resumed(60, 20, ind::ma_state(&data[..20], P, matype, 0), |r, s, n| ind::ma_step(&data, P, matype, r, s, n));
-            let full = resumed(60, 20, ind::ma_state(&base[..20], P, matype, 0), |r, s, n| ind::ma_step(&base, P, matype, r, s, n));
+            let k = IndicatorKernel::MovingAverage(ind::MaStage::new(P, matype).unwrap());
+            let got = resumed_codec(k.clone(), &[&data], 0, 20);
+            let full = resumed_codec(k, &[&base], 0, 20);
             follows(&format!("ma_step {matype}"), &got, &full, e, 1);
         }
     }
@@ -99,9 +112,9 @@ fn a_moving_average_is_the_mean_of_rows_whose_sum_overflows() {
     let (h, l, c) = (scaled(&walk(40, 2), 1015), scaled(&walk(40, 3), 1015), scaled(&walk(40, 4), 1015));
     assert!(c[..7].iter().sum::<f64>().is_infinite() && (h[0] + l[0] + c[0]).is_finite());
     let small = |v: &[f64]| scaled(v, -1015);
-    let want = ind::cci(&small(&h), &small(&l), &small(&c), 7, 0);
-    follows("cci", &ind::cci(&h, &l, &c, 7, 0), &want, 0, 0);
-    let got = resumed(40, 15, ind::cci_state(&h[..15], &l[..15], &c[..15], 7, 0).unwrap(), |r, s, n| ind::cci_step_in(&h, &l, &c, 7, r, s, n, None, 0).unwrap());
+    let want = values(prod::cci(&col(&small(&h)), &col(&small(&l)), &col(&small(&c)), 7, 0, opt, &mut budget()).unwrap());
+    follows("cci", &values(prod::cci(&col(&h), &col(&l), &col(&c), 7, 0, opt, &mut budget()).unwrap()), &want, 0, 0);
+    let got = resumed_codec(IndicatorKernel::CommodityChannel { period: 7 }, &[&h, &l, &c], 0, 15);
     follows("cci_step", &got, &want[15..], 0, 0);
 }
 
@@ -111,10 +124,11 @@ fn a_fit_follows_its_inputs_scale() {
     for e in EXPONENTS {
         let data = scaled(&base, e);
         for (name, line) in [("value", ind::LinregLine::Value), ("slope", ind::LinregLine::Slope), ("intercept", ind::LinregLine::Intercept), ("forecast", ind::LinregLine::Forecast)] {
-            let full = ind::linreg_pass(&base, P, line, 0, &mut ());
-            let got = ind::linreg_pass(&data, P, line, 0, &mut ());
+            let k = IndicatorKernel::LinearRegression { period: P, line };
+            let full = column_values(k.clone(), &[&base], 0).unwrap();
+            let got = column_values(k.clone(), &[&data], 0).unwrap();
             follows(name, &got, &full, e, 1);
-            let step = resumed(60, 20, ind::linreg_state(&data[..20], P, 0), |r, s, n| ind::linreg_step(&data, P, line, r, s, n));
+            let step = resumed_codec(k, &[&data], 0, 20);
             same(name, &step, &got[20..]);
         }
     }
@@ -122,36 +136,50 @@ fn a_fit_follows_its_inputs_scale() {
 
 #[test]
 fn a_deviation_follows_its_inputs_scale() {
+    let opt = prop_options();
     let base = walk(60, 6);
+    let base_c = col(&base);
+    let base_std = values(prod::stddev(&base_c, P, 2.0, 0, opt, &mut budget()).unwrap());
+    let base_var = values(prod::var(&base_c, P, 0, opt, &mut budget()).unwrap());
+    let base_boll = values(prod::boll(&base_c, 20, 0, opt, &mut budget()).unwrap());
+    let base_bu = values(prod::boll_upper(&base_c, 20, 2.0, 0, opt, &mut budget()).unwrap());
+    let base_bl = values(prod::boll_lower(&base_c, 20, 2.0, 0, opt, &mut budget()).unwrap());
+    let base_bbw = values(prod::bbw(&base_c, 20, 0, opt, &mut budget()).unwrap());
     for e in EXPONENTS {
         let data = scaled(&base, e);
-        follows("stddev", &ind::stddev_pass(&data, P, 2.0, 0, &mut ()), &ind::stddev_pass(&base, P, 2.0, 0, &mut ()), e, 1);
-        follows("var", &ind::var(&data, P, 0), &ind::var(&base, P, 0), e, 2);
-        follows("boll", &ind::boll(&data, 20, 0), &ind::boll(&base, 20, 0), e, 1);
-        follows("boll_upper", &ind::boll_upper(&data, 20, 2.0, 0), &ind::boll_upper(&base, 20, 2.0, 0), e, 1);
-        follows("boll_lower", &ind::boll_lower(&data, 20, 2.0, 0), &ind::boll_lower(&base, 20, 2.0, 0), e, 1);
-        follows("bbw", &ind::bbw(&data, 20, 0), &ind::bbw(&base, 20, 0), e, 0);
-        for nbdev in [None, Some(2.0)] {
-            let full = if nbdev.is_some() { ind::stddev_pass(&data, P, 2.0, 0, &mut ()) } else { ind::var(&data, P, 0) };
-            let step = resumed(60, 20, ind::var_state(&data[..20], P, 0), |r, s, n| ind::var_step(&data, P, nbdev, r, s, n));
+        let data_c = col(&data);
+        let std_d = values(prod::stddev(&data_c, P, 2.0, 0, opt, &mut budget()).unwrap());
+        let var_d = values(prod::var(&data_c, P, 0, opt, &mut budget()).unwrap());
+        let bu_d = values(prod::boll_upper(&data_c, 20, 2.0, 0, opt, &mut budget()).unwrap());
+        follows("stddev", &std_d, &base_std, e, 1);
+        follows("var", &var_d, &base_var, e, 2);
+        follows("boll", &values(prod::boll(&data_c, 20, 0, opt, &mut budget()).unwrap()), &base_boll, e, 1);
+        follows("boll_upper", &bu_d, &base_bu, e, 1);
+        follows("boll_lower", &values(prod::boll_lower(&data_c, 20, 2.0, 0, opt, &mut budget()).unwrap()), &base_bl, e, 1);
+        follows("bbw", &values(prod::bbw(&data_c, 20, 0, opt, &mut budget()).unwrap()), &base_bbw, e, 0);
+        for (full, k) in [
+            (&var_d, IndicatorKernel::WindowReduction { period: P, reduction: Reduction::Var { ddof: 0 } }),
+            (&std_d, IndicatorKernel::StandardDeviation { period: P, multiplier: 2.0 }),
+        ] {
+            let step = resumed_codec(k, &[&data], 0, 20);
             same("var_step", &step, &full[20..]);
         }
-        let full = ind::boll_upper(&data, 20, 2.0, 0);
         let step = resumed_boll_upper(&data, 20, 2.0, 30);
-        same("boll_band_step", &step, &full[30..]);
+        same("boll_band_step", &step, &bu_d[30..]);
     }
 }
 
 #[test]
 fn a_correlation_does_not_depend_on_either_scale() {
+    let opt = prop_options();
     let (bx, by) = (walk(60, 7), walk(60, 8));
-    let base = ind::correl(&bx, &by, P, 0);
+    let base = values(prod::correl(&col(&bx), &col(&by), P, 0, opt, &mut budget()).unwrap());
     for ex in EXPONENTS {
         for ey in [ex, -ex, 0] {
             let (x, y) = (scaled(&bx, ex), scaled(&by, ey));
-            let got = ind::correl(&x, &y, P, 0);
+            let got = values(prod::correl(&col(&x), &col(&y), P, 0, opt, &mut budget()).unwrap());
             follows("correl", &got, &base, 0, 0);
-            let step = resumed(60, 20, ind::correl_state(&x[..20], &y[..20], P, 0), |r, s, n| ind::correl_step(&x, &y, P, r, s, n));
+            let step = resumed_codec(IndicatorKernel::Correlation { period: P }, &[&x, &y], 0, 20);
             same("correl_step", &step, &got[20..]);
         }
     }
@@ -192,12 +220,15 @@ fn stretches() -> Vec<f64> {
 
 #[test]
 fn every_window_of_mixed_magnitudes_reads_its_own_rows() {
+    let opt = prop_options();
     let data = stretches();
+    let data_c = col(&data);
     let n = data.len();
     let p = 4;
-    let std = ind::stddev_pass(&data, p, 1.0, 0, &mut ());
-    let var = ind::var(&data, p, 0);
-    let (mean, upper) = (ind::boll(&data, p, 0), ind::boll_upper(&data, p, 1.0, 0));
+    let std = values(prod::stddev(&data_c, p, 1.0, 0, opt, &mut budget()).unwrap());
+    let var = values(prod::var(&data_c, p, 0, opt, &mut budget()).unwrap());
+    let mean = values(prod::boll(&data_c, p, 0, opt, &mut budget()).unwrap());
+    let upper = values(prod::boll_upper(&data_c, p, 1.0, 0, opt, &mut budget()).unwrap());
     for i in p - 1..n {
         let (m, d) = spread_of(&data[i + 1 - p..=i]);
         near("stddev", i, std[i], d);
@@ -214,7 +245,7 @@ fn every_window_of_mixed_magnitudes_reads_its_own_rows() {
     }
     // every row resumes to the same bits
     for cut in [5, 14, 30, 40, 60] {
-        let step = resumed(n, cut, ind::var_state(&data[..cut], p, 0), |r, s, nx| ind::var_step(&data, p, Some(1.0), r, s, nx));
+        let step = resumed_codec(IndicatorKernel::StandardDeviation { period: p, multiplier: 1.0 }, &[&data], 0, cut);
         same("var_step", &step, &std[cut..]);
         let step = resumed_boll_upper(&data, p, 1.0, cut);
         same("boll_band_step", &step, &upper[cut..]);
@@ -238,12 +269,13 @@ fn r_of(x: &[f64], y: &[f64]) -> Option<f64> {
 
 #[test]
 fn a_correlation_of_mixed_magnitudes_reads_its_own_rows() {
+    let opt = prop_options();
     let x = stretches();
     let n = x.len();
     let mut y: Vec<f64> = x.iter().rev().copied().collect();
     y.rotate_left(5);
     let p = 4;
-    let got = ind::correl(&x, &y, p, 0);
+    let got = values(prod::correl(&col(&x), &col(&y), p, 0, opt, &mut budget()).unwrap());
     for i in p - 1..n {
         match r_of(&x[i + 1 - p..=i], &y[i + 1 - p..=i]) {
             // TA-Lib CORREL: a window constant on either side has no correlation, 0
@@ -252,21 +284,22 @@ fn a_correlation_of_mixed_magnitudes_reads_its_own_rows() {
         }
     }
     for cut in [5, 14, 30, 40, 60] {
-        let step = resumed(n, cut, ind::correl_state(&x[..cut], &y[..cut], p, 0), |r, s, nx| ind::correl_step(&x, &y, p, r, s, nx));
+        let step = resumed_codec(IndicatorKernel::Correlation { period: p }, &[&x, &y], 0, cut);
         same("correl_step", &step, &got[cut..]);
     }
 }
 
 #[test]
 fn a_beta_of_returns_past_the_range_reads_its_own_rows() {
+    let opt = prop_options();
     // returns near 1e160 (x) beside ordinary ones (y), then flat prices on each side
     let mut x = vec![1e-10, 3e150, 2e-10, 5e150, 1e-10, 4e150, 3e-10, 2e150, 1e-10];
     let mut y = vec![10.0, 11.0, 10.5, 12.0, 11.0, 13.0, 12.5, 14.0, 13.0];
     x.extend([5.0, 5.0, 5.0, 5.0, 5.0, 6.0, 7.0, 6.5, 8.0, 7.0, 9.0, 8.0]);
     y.extend([13.5, 14.5, 14.0, 15.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0, 17.0, 16.5]);
-    let (n, p) = (x.len(), 4);
+    let p = 4;
     let ret = |v: &[f64], i: usize| (v[i] - v[i - 1]) / v[i - 1];
-    let got = ind::beta(&x, &y, p, 0);
+    let got = values(prod::beta(&col(&x), &col(&y), p, 0, opt, &mut budget()).unwrap());
     for (i, &value) in got.iter().enumerate().skip(p) {
         let (rx, ry): (Vec<f64>, Vec<f64>) = (i + 1 - p..=i).map(|t| (ret(&x, t), ret(&y, t))).unzip();
         let (sx, sy) = (rx.iter().fold(0.0f64, |m, a| m.max(a.abs())).max(1e-300), ry.iter().fold(0.0f64, |m, a| m.max(a.abs())).max(1e-300));
@@ -279,35 +312,37 @@ fn a_beta_of_returns_past_the_range_reads_its_own_rows() {
     assert!(got[..p].iter().all(|v| v.is_nan()));
     assert!(got[p..].iter().all(|v| v.is_finite()), "{got:?}");
     for cut in [6, 11, 16] {
-        let step = resumed(n, cut, ind::beta_state(&x[..cut], &y[..cut], p, 0), |r, s, nx| ind::beta_step(&x, &y, p, r, s, nx));
+        let step = resumed_codec(IndicatorKernel::Beta { period: p }, &[&x, &y], 0, cut);
         same("beta_step", &step, &got[cut..]);
     }
 }
 
 #[test]
 fn beta_publishes_zero_when_retiring_a_return_overflows_the_carried_sum() {
+    let opt = prop_options();
     let small = f64::from_bits(1 << 51); // 2^-1023: the large return is finite, its double is not.
     let x = [1.0; 7];
     let y = [small, -1.0, small, 1.0, small, 1.0, small];
-    assert!(ind::beta(&x[..5], &y[..5], 5, 4).iter().all(|v| v.is_nan()));
-    let prefix = ind::beta(&x[..6], &y[..6], 5, 4);
+    assert!(values(prod::beta(&col(&x[..5]), &col(&y[..5]), 5, 4, opt, &mut budget()).unwrap()).iter().all(|v| v.is_nan()));
+    let prefix = values(prod::beta(&col(&x[..6]), &col(&y[..6]), 5, 4, opt, &mut budget()).unwrap());
     assert_eq!(prefix[5], 0.0);
-    let mut kernel = ind::beta_state(&x[..6], &y[..6], 5, 4).unwrap();
-    let previous = kernel.clone();
-    assert_eq!(ind::beta_step(&x, &y, 5, 6, &previous, &mut kernel), Some(0.0));
+    let k = IndicatorKernel::Beta { period: 5 };
+    let previous = capture_words(k.clone(), &[&x[..6], &y[..6]], 4).unwrap();
+    assert_eq!(resume_one(k, &[&x, &y], 4, 6, &previous).unwrap().0, 0.0);
 }
 
 /// Returns whose cross moment cancels to zero although neither side is constant: the
 /// window is read from its own returns, a beta of zero (not a reading of rounding).
 #[test]
 fn a_beta_whose_cross_moment_cancels_is_zero() {
+    let opt = prop_options();
     // x returns 1, -0.5, 1, -0.5 (centred: a, -a, a, -a); y returns 1, 1, 0.5, 0.5
     let x = [1.0, 2.0, 1.0, 2.0, 1.0];
     let y = [1.0, 2.0, 4.0, 6.0, 9.0];
-    let got = ind::beta(&x, &y, 4, 0);
+    let got = values(prod::beta(&col(&x), &col(&y), 4, 0, opt, &mut budget()).unwrap());
     assert!(got[..4].iter().all(|v| v.is_nan()));
     assert!(got[4].abs() < 1e-15, "{got:?}");
-    let step = resumed(5, 2, ind::beta_state(&x[..2], &y[..2], 4, 0), |r, s, nx| ind::beta_step(&x, &y, 4, r, s, nx));
+    let step = resumed_codec(IndicatorKernel::Beta { period: 4 }, &[&x, &y], 0, 2);
     same("beta_step", &step, &got[2..]);
 }
 
@@ -318,53 +353,54 @@ fn kst_cancels_opposite_weighted_overflows_from_finite_legs() {
     close[..15].fill(small);
     close[15..25].fill(-small);
     // The four means are [0, -r/2, -r, r] for a finite r greater than MAX/3.
-    assert_eq!(ind::kst(&close, 0)[44], 0.0);
+    assert_eq!(values(prod::kst(&col(&close), 0, prop_options(), &mut budget()).unwrap())[44], 0.0);
 }
 
 #[test]
 fn out_of_range_quotient_sums_cancel_exactly_across_all_indicator_families() {
+    let opt = prop_options();
     let big = 2.0_f64.powi(600);
     let tiny = 2.0_f64.powi(-600);
 
     // BETA:6
     let bx = [1., 2., 2., 4., 4., 8., 8.];
     let by = [3. * tiny, big, 6. * tiny, big, -2. * tiny, big, 3. * tiny];
-    assert_eq!(ind::beta(&bx, &by, 6, 0)[6].to_bits(), 0.0_f64.to_bits());
+    assert_eq!(values(prod::beta(&col(&bx), &col(&by), 6, 0, opt, &mut budget()).unwrap())[6].to_bits(), 0.0_f64.to_bits());
 
     // KST
     let mut kst_close = [1.0; 45];
     kst_close[25..28].copy_from_slice(&[3. * tiny, 6. * tiny, -2. * tiny]);
     kst_close[35..38].copy_from_slice(&[big, big, big]);
-    assert_eq!(ind::kst(&kst_close, 0)[44], 9.543885808426284e182);
+    assert_eq!(values(prod::kst(&col(&kst_close), 0, opt, &mut budget()).unwrap())[44], 9.543885808426284e182);
 
     // Coppock:4,4,4
     let cop = [3. * tiny, 12. * tiny, tiny, 8. * tiny, big, big, 0., -big];
-    assert_eq!(ind::coppock(&cop, 4, 4, 4, 0)[7], -200.0);
+    assert_eq!(values(prod::coppock(&col(&cop), 4, 4, 4, 0, opt, &mut budget()).unwrap())[7], -200.0);
 
     // RVI signal:1
-    let z7 = [0.0; 7];
-    let rh = [0., 0., 0., 3. * tiny, 6. * tiny, -14. * tiny, 16. * tiny];
-    let rc = [0., 0., 0., big, -big, -big, 3. * big];
-    assert_eq!(ind::relative_vigor_signal(&z7, &rh, &z7, &rc, 1, 0)[6].to_bits(), 0.0_f64.to_bits());
+    let z7 = col(&[0.0; 7]);
+    let rh = col(&[0., 0., 0., 3. * tiny, 6. * tiny, -14. * tiny, 16. * tiny]);
+    let rc = col(&[0., 0., 0., big, -big, -big, 3. * big]);
+    assert_eq!(values(prod::relative_vigor_signal(&z7, &rh, &z7, &rc, 1, 0, opt, &mut budget()).unwrap())[6].to_bits(), 0.0_f64.to_bits());
 
     // CMF:3
-    let ch = [3. * tiny, 6. * tiny, 2. * tiny];
-    let cl = [0., 0., 0.];
-    let cc = [big, big, -big];
-    let cv = [1., 1., 1.];
-    assert_eq!(ind::cmf(&ch, &cl, &cc, &cv, 3, 0)[2], -1.0);
+    let ch = col(&[3. * tiny, 6. * tiny, 2. * tiny]);
+    let cl = col(&[0., 0., 0.]);
+    let cc = col(&[big, big, -big]);
+    let cv = col(&[1., 1., 1.]);
+    assert_eq!(values(prod::cmf(&ch, &cl, &cc, &cv, 3, 0, opt, &mut budget()).unwrap())[2], -1.0);
 
     // EMV:3 exact cancellation + overflowing midpoint distance + zero volume + subnormal scaled volume
     let r = 2.0_f64.powi(550);
-    let eh = [r, big + r, 2. * big + r, r];
-    let el = [0., big, 2. * big, 0.];
-    let ev = [0., 1e8 * 3. * tiny * r, 1e8 * 6. * tiny * r, 1e8 * 4. * tiny * r];
-    assert_eq!(ind::emv(&eh, &el, &ev, 3, 0)[3].to_bits(), 0.0_f64.to_bits());
+    let eh = col(&[r, big + r, 2. * big + r, r]);
+    let el = col(&[0., big, 2. * big, 0.]);
+    let ev = col(&[0., 1e8 * 3. * tiny * r, 1e8 * 6. * tiny * r, 1e8 * 4. * tiny * r]);
+    assert_eq!(values(prod::emv(&eh, &el, &ev, 3, 0, opt, &mut budget()).unwrap())[3].to_bits(), 0.0_f64.to_bits());
 
     // EMV window wide: overflowing midpoint distance, zero volume, and subnormal scaled volume
-    let emv_dist = ind::emv(&[f64::MAX, -0.5 * f64::MAX, 2.0], &[f64::MAX, -f64::MAX, 0.0], &[1.0, 0.0, 1e8], 2, 0);
+    let emv_dist = values(prod::emv(&col(&[f64::MAX, -0.5 * f64::MAX, 2.0]), &col(&[f64::MAX, -f64::MAX, 0.0]), &col(&[1.0, 0.0, 1e8]), 2, 0, opt, &mut budget()).unwrap());
     assert_eq!(emv_dist[2], f64::NEG_INFINITY);
     let tiny_vol = 2.0_f64.powi(-1000); // tiny_vol / 1e8 is subnormal
-    let emv_sub = ind::emv(&[0.0, 1.0, 2.0], &[0.0, 0.0, 1.0], &[1.0, tiny_vol, tiny_vol], 2, 0);
+    let emv_sub = values(prod::emv(&col(&[0.0, 1.0, 2.0]), &col(&[0.0, 0.0, 1.0]), &col(&[1.0, tiny_vol, tiny_vol]), 2, 0, opt, &mut budget()).unwrap());
     assert_eq!(emv_sub[2], f64::INFINITY);
 }

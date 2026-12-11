@@ -306,9 +306,9 @@ impl Center {
     /// Sum the second and third deviation powers and the absolute cube sum
     /// used to detect third-moment cancellation.
     #[inline(always)]
-    pub fn third_powers(self, values: &[f64]) -> (f64, f64, f64) {
+    pub fn third_powers(self, values: impl Iterator<Item = f64>) -> (f64, f64, f64) {
         let (mut second, mut third, mut magnitude) = (0.0, 0.0, 0.0);
-        for &value in values {
+        for value in values {
             let delta = self.deviation(value);
             let square = delta * delta;
             let cube = square * delta;
@@ -321,9 +321,9 @@ impl Center {
 
     /// Sum the second and fourth deviation powers in the same pass.
     #[inline(always)]
-    pub fn fourth_powers(self, values: &[f64]) -> (f64, f64) {
+    pub fn fourth_powers(self, values: impl Iterator<Item = f64>) -> (f64, f64) {
         let (mut second, mut fourth) = (0.0, 0.0);
-        for &value in values {
+        for value in values {
             let delta = self.deviation(value);
             let square = delta * delta;
             second += square;
@@ -389,9 +389,9 @@ mod tests {
         let c = Center::of(wide_gap.iter().copied());
         assert_eq!(c.high(), 0.125);
         assert_eq!(c.low(), 0.0);
-        let (s2, s3, m3) = Center::of([1.0, 2.0, 6.0].into_iter()).third_powers(&[1.0, 2.0, 6.0]);
+        let (s2, s3, m3) = Center::of([1.0, 2.0, 6.0].into_iter()).third_powers([1.0, 2.0, 6.0].into_iter());
         assert!((s2 - 14.0).abs() < 1e-12 && (s3 - 18.0).abs() < 1e-12 && m3 >= s3.abs());
-        let (f2, f4) = Center::of([1.0, 2.0, 3.0].into_iter()).fourth_powers(&[1.0, 2.0, 3.0]);
+        let (f2, f4) = Center::of([1.0, 2.0, 3.0].into_iter()).fourth_powers([1.0, 2.0, 3.0].into_iter());
         assert!((f2 - 2.0).abs() < 1e-12 && (f4 - 2.0).abs() < 1e-12);
     }
 }

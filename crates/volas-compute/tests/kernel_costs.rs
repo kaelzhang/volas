@@ -119,9 +119,10 @@ fn prices(n: usize) -> Vec<f64> {
 fn test_ws(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("kernel_costs", 128);
     let slot = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     ws
 }
 

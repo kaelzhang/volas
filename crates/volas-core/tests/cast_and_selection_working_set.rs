@@ -154,7 +154,10 @@ fn float_bitwise_and_window_admission_have_named_failures() {
     let plan = ColumnOpPlan::for_columns(&[f64s], op, op.role());
     assert_eq!(plan.peak_bytes(), (2 * size_of::<f64>()) as u128);
     let mut budget = MemoryBudget::with_cap(Some(0));
-    assert!(matches!(plan.admit(&mut budget), Err(VolasError::Memory(message)) if message.contains("windowed values")));
+    {
+        let mut scope = budget.scope();
+        assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(message)) if message.contains("windowed values")));
+    }
     assert_eq!(budget.committed(), 0);
 }
 

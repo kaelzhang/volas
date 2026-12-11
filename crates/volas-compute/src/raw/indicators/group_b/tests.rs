@@ -21,15 +21,18 @@ fn a_declined_keltner_resume_leaves_candidate_untouched() {
 fn cumulative_capture_on_empty_resumes_full_series() {
     let (high, low, close) = ohlc(20);
     let open: Vec<f64> = close.iter().map(|c| c - 0.3).collect();
+    let (hc, lc, cc, oc) = (col(&high), col(&low), col(&close), col(&open));
+    let wad_full = values(crate::indicators::wad(&hc, &lc, &cc, obs_options(), &mut budget()).unwrap());
     let wad_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Wad);
     let st = capture_words(wad_k.clone(), &[&[], &[], &[]], 0).unwrap();
     let (tail, _) = resume_batch(wad_k, &[&high, &low, &close], 0, 0, &st).unwrap();
-    assert_bits(&tail, &wad(&high, &low, &close), "wad empty");
+    assert_bits(&tail, &wad_full, "wad empty");
 
+    let asi_full = values(crate::indicators::asi(&oc, &hc, &lc, &cc, 3.0, obs_options(), &mut budget()).unwrap());
     let asi_k = IndicatorKernel::AccumulativeSwing { limit: 3.0 };
     let st = capture_words(asi_k.clone(), &[&[], &[], &[], &[]], 0).unwrap();
     let (tail, _) = resume_batch(asi_k, &[&open, &high, &low, &close], 0, 0, &st).unwrap();
-    assert_bits(&tail, &asi(&open, &high, &low, &close, 3.0), "asi empty");
+    assert_bits(&tail, &asi_full, "asi empty");
 }
 
 /// wad / asi resume, fed the carried state of a full compute over the head `[0, from)`,
@@ -38,8 +41,9 @@ fn cumulative_capture_on_empty_resumes_full_series() {
 fn cumulative_resume_is_bit_identical_to_full() {
     let (high, low, close) = ohlc(160);
     let open: Vec<f64> = close.iter().map(|c| c - 0.3).collect();
-    let wad_full = wad(&high, &low, &close);
-    let asi_full = asi(&open, &high, &low, &close, 3.0);
+    let (hc, lc, cc, oc) = (col(&high), col(&low), col(&close), col(&open));
+    let wad_full = values(crate::indicators::wad(&hc, &lc, &cc, obs_options(), &mut budget()).unwrap());
+    let asi_full = values(crate::indicators::asi(&oc, &hc, &lc, &cc, 3.0, obs_options(), &mut budget()).unwrap());
     let wad_k = IndicatorKernel::CumulativeVolume(CumulativeVolume::Wad);
     let asi_k = IndicatorKernel::AccumulativeSwing { limit: 3.0 };
     for &from in &[1usize, 2, 40, 80, 159] {
@@ -58,9 +62,11 @@ fn cumulative_resume_is_bit_identical_to_full() {
 #[test]
 fn supertrend_resume_and_guards() {
     let (high, low, close) = ohlc(160);
-    assert!(supertrend(&high[..5], &low[..5], &close[..5], 10, 3.0, false).iter().all(|x| x.is_nan()));
-    let line_full = supertrend(&high, &low, &close, 10, 3.0, false);
-    let dir_full = supertrend(&high, &low, &close, 10, 3.0, true);
+    let (hc, lc, cc) = (col(&high), col(&low), col(&close));
+    let short_st = values(crate::indicators::supertrend(&col(&high[..5]), &col(&low[..5]), &col(&close[..5]), 10, 3.0, false, obs_options(), &mut budget()).unwrap());
+    assert!(short_st.iter().all(|x| x.is_nan()));
+    let line_full = values(crate::indicators::supertrend(&hc, &lc, &cc, 10, 3.0, false, obs_options(), &mut budget()).unwrap());
+    let dir_full = values(crate::indicators::supertrend(&hc, &lc, &cc, 10, 3.0, true, obs_options(), &mut budget()).unwrap());
     let line_k = IndicatorKernel::Volatility(VolatilityCodec::supertrend(10, 3.0, false));
     let dir_k = IndicatorKernel::Volatility(VolatilityCodec::supertrend(10, 3.0, true));
     for &from in &[5usize, 11, 20, 80, 159] {
@@ -94,6 +100,7 @@ fn mike_lines_agree_with_their_scalar_support_and_resistance_formulas() {
             MikeLine::StrongS => mike_strong_value(lo, hi),
         };
         assert_eq!(scalar, expected);
-        assert_eq!(mike(&high, &low, &close, 1, line), [expected]);
+        let got = values(crate::indicators::mike(&col(&high), &col(&low), &col(&close), 1, line, 0, prop_options(), &mut budget()).unwrap());
+        assert_eq!(got, [expected]);
     }
 }

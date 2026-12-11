@@ -209,9 +209,11 @@ mod tests {
         let mut budget = MemoryBudget::with_cap(Some(observed_resident as u64));
         let mut plan = MaterializationPlan::new("shared step proof", 1);
         let slot = plan.push_workspace(0, observed_resident);
-        let mut admitted = plan.admit(&mut budget).unwrap();
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
         admitted.finish();
+        scope.commit();
         let err = live
             .advance_computed_in("ema", &workspace, |frame, session| {
                 session.step_words(frame, |_, words, _, next| {

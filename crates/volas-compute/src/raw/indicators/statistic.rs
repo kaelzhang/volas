@@ -1,34 +1,14 @@
 use crate::guard::RowGuard;
 use crate::guard::Slide;
-#[cfg(test)]
-use crate::guard::state_after;
-#[cfg(test)]
-pub use admits::*;
 pub(crate) use beta::beta_pass;
-#[cfg(test)]
-use volas_numeric::exact::shift_row;
 use volas_numeric::exact::shifted_terms;
 use volas_numeric::exact::{deviation, spread, Accumulator, Anchors, Csum};
 use volas_numeric::window::FlatRun;
 
-mod admits;
 mod beta;
-mod correl;
 pub(crate) mod linreg_recovery;
-#[cfg(test)]
-mod test_steps;
-
 pub use beta::beta_state_admits;
-#[cfg(test)]
-pub use beta::{beta, beta_state, beta_step};
 pub(crate) use beta::{beta_step_at, BETA_STATE};
-#[cfg(test)]
-pub use correl::{correl, correl_pass};
-#[cfg(test)]
-use correl::correl_row;
-#[cfg(test)]
-pub use test_steps::{correl_state, correl_step, var_state, var_step};
-
 // ---------------------------------------------------------------------------
 // Statistic — rolling regression & dispersion
 // ---------------------------------------------------------------------------
@@ -263,14 +243,6 @@ fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
     linreg_sums_by(rows, |y| admit(y).then_some(y))
 }
 
-/// [`linreg_sums`] over all rows scaled by `2^-scale_exp` (no intermediate allocation).
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-fn linreg_sums_shifted(rows: &[f64], scale_exp: i32) -> (Csum, Csum) {
-    linreg_scaled_sums(rows.iter().copied(), rows.len(), scale_exp)
-}
-
 fn linreg_sums_by(rows: &[f64], term: impl Fn(f64) -> Option<f64>) -> (Csum, Csum) {
     linreg_sums_iter(rows.iter().copied().map(&term), rows.len())
 }
@@ -279,7 +251,7 @@ fn linreg_scaled_sums(rows: impl Iterator<Item = f64> + Clone, period: usize, sc
     linreg_sums_iter(rows.map(|value| Some(volas_numeric::ieee::shift(value, -scale_exp))), period)
 }
 
-fn linreg_sums_iter(rows: impl Iterator<Item = Option<f64>> + Clone, period: usize) -> (Csum, Csum) {
+pub(crate) fn linreg_sums_iter(rows: impl Iterator<Item = Option<f64>> + Clone, period: usize) -> (Csum, Csum) {
     let [sum_y, sum_xy] = Csum::settle(linreg_sums_in(rows.clone(), period), || {
         linreg_sums_in(rows, period)
     });
@@ -321,6 +293,7 @@ fn linreg_fit_of<const BOUNDED: bool>(p: f64, sum_x: f64, divisor: f64, k: f64, 
     }
     let dy = deviation(sum_y, p, k);
     let m = (p * deviation(sum_xy, sum_x, k) - sum_x * dy) / divisor;
+    let m = if m == 0.0 { 0.0 } else { m };
     (m, k + (dy - m * sum_x) / p)
 }
 
@@ -403,36 +376,6 @@ fn linreg_slide(sum_y: &mut Csum, sum_xy: &mut Csum, p: f64, entering: Option<f6
     }
 }
 
-/// Linear regression value at the current bar: `b + m·(period-1)` (TA-Lib LINEARREG).
-#[cfg(test)]
-pub fn linearreg(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    linreg_pass(data, period, LinregLine::Value, origin, &mut ())
-}
-
-/// Linear regression slope `m` (TA-Lib LINEARREG_SLOPE).
-#[cfg(test)]
-pub fn linearreg_slope(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    linreg_pass(data, period, LinregLine::Slope, origin, &mut ())
-}
-
-/// Linear regression intercept `b` (TA-Lib LINEARREG_INTERCEPT).
-#[cfg(test)]
-pub fn linearreg_intercept(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    linreg_pass(data, period, LinregLine::Intercept, origin, &mut ())
-}
-
-/// Linear regression angle in degrees: `atan(m)·180/π` (TA-Lib LINEARREG_ANGLE).
-#[cfg(test)]
-pub fn linearreg_angle(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    linreg_pass(data, period, LinregLine::Angle, origin, &mut ())
-}
-
-/// Time series forecast — regression value one bar ahead: `b + m·period` (TA-Lib TSF).
-#[cfg(test)]
-pub fn tsf(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    linreg_pass(data, period, LinregLine::Forecast, origin, &mut ())
-}
-
 /// Rolling population variance over `period`: `(Σd² − (Σd)²/p) / p` on the data shifted
 /// by the window's anchor-row value (`d = x − K`, see [`volas_numeric::exact`]'s second moments),
 /// O(n) via sliding exact sums of `x` and `d²` in TA-Lib's operation order (add the
@@ -454,12 +397,6 @@ fn rolling_var(data: &[f64], period: usize, origin: usize, states: &mut impl cra
         }
     }
     out
-}
-
-/// Variance batch pass with terminal-state publication.
-#[cfg(test)]
-pub fn var_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    rolling_var(data, period, origin, states, None)
 }
 
 /// Standard-deviation batch pass ([`stddev`]) with terminal-state publication: the
@@ -642,41 +579,6 @@ fn var_of_sums([sum, sq]: &[Csum; 2], k: f64, p: f64, stddev: Option<f64>, doubt
     if volas_numeric::ieee::trusted(c) { var_read(c / p, stddev) } else { doubt(c) }
 }
 
-/// The population variance of a window holding a non-finite row, on its own rows: its
-/// exact sums' reading (the IEEE value of that window: NaN).
-#[cfg(test)]
-fn var_of_window(rows: &[f64], k: f64, p: f64) -> f64 {
-    let [sum, sq] = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
-    spread(p, &sum, k, &sq).1 / p
-}
-
-/// The variance statistic of the window of finite rows ending at `i` whose centred sum
-/// `c` read outside the trusted range: a constant window's reading stands; any other is
-/// read from its rows scaled into range ([`volas_numeric::window`]) and scaled back — a standard
-/// deviation is a number wherever the variance it is the root of leaves the range.
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-fn var_doubted(data: &[f64], i: usize, period: usize, k: f64, c: f64, stddev: Option<f64>, run: &mut FlatRun) -> f64 {
-    let p = period as f64;
-    if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, |j| data[j])) {
-        return var_read(c / p, stddev);
-    }
-    volas_numeric::window::window_shifted_var_stat(
-        data[i + 1 - period..=i].iter().copied(),
-        k,
-        period,
-        stddev,
-    )
-}
-
-/// Rolling population variance over `period` (TA-Lib VAR). Lookback period-1.
-/// (TA-Lib's `nbdev` parameter is a no-op on the variance; it is dropped here.)
-#[cfg(test)]
-pub fn var(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    var_pass(data, period, origin, &mut ())
-}
-
 // ---------------------------------------------------------------------------
 // Statistic — two-series relationships
 // ---------------------------------------------------------------------------
@@ -706,118 +608,6 @@ pub enum LinregLine {
 /// position of the next row (for re-anchoring), and the trailing run of equal values.
 pub const LINREG_STATE: usize = 2 * Csum::STATE + 4;
 
-/// [`linreg_fit_pass`]'s state after the rows of `data` (shared by the whole family).
-#[cfg(test)]
-pub fn linreg_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 || !crate::guard::origin_in_range(origin, data.len()) { return None; }
-    let mut init = vec![0.0; LINREG_STATE];
-    init[6] = origin as f64;
-    state_after(init, data.len(), |row, prev, next| {
-        linreg_step(data, period, LinregLine::Slope, row, prev, next)
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn read_linreg_state(period: usize, state: &[f64]) -> Option<(Csum, Csum, usize, usize, usize, usize)> {
-    if period == 0 || state.len() != LINREG_STATE {
-        return None;
-    }
-    let sum_d = Csum::from_state(&state[..2])?;
-    let sum_ad = Csum::from_state(&state[2..4])?;
-    let bad = crate::guard::decode_state_count(state[4])?;
-    let seen = crate::guard::decode_state_count(state[5])?;
-    let pos = crate::guard::decode_state_count(state[6])?;
-    let flat_run = crate::guard::decode_state_count(state[7])?;
-    if seen > period || bad > seen || seen > pos || flat_run > seen - bad {
-        return None;
-    }
-    Some((sum_d, sum_ad, bad, seen, pos, flat_run))
-}
-
-volas_numeric::fma_dispatch! {
-/// One row of the linear-regression `line` at `row` — the careful [`linreg_nonfinite`]
-/// loop's row — from `state` into `next`.
-#[cfg(test)]
-pub fn linreg_step(
-    data: &[f64],
-    period: usize,
-    line: LinregLine,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if row >= data.len() || next.len() != LINREG_STATE {
-        return None;
-    }
-    let (mut sum_d, mut sum_ad, mut bad, seen, pos, flat_run) = read_linreg_state(period, state)?;
-    if pos >= crate::guard::EXACT_POS_LIMIT || !crate::guard::holds_window(row, seen, period) {
-        return None;
-    }
-    let p = period as f64;
-    let (sum_x, divisor) = linreg_x_sums(period);
-    let read = |j: usize| {
-        #[cfg(all(test, volas_test_work))]
-        volas_numeric::exact::work::count_statistic_work(1);
-        data[j]
-    };
-    let k = read(shift_row(row, pos, period));
-    let y = read(row);
-    let flat_run = if y.is_finite() {
-        crate::raw::kernels::flat_run_length(data, row, flat_run, period)
-    } else {
-        0
-    };
-    let leaving = (seen >= period).then(|| read(row - period));
-    if leaving.is_some_and(|value| !value.is_finite()) {
-        // a state counting no non-finite row against one leaving is not this window's
-        bad = bad.checked_sub(1)?;
-    }
-    if !y.is_finite() {
-        bad += 1;
-    }
-    linreg_slide(&mut sum_d, &mut sum_ad, p, y.is_finite().then_some(y), leaving.filter(|value| value.is_finite()));
-    let full = seen + 1 >= period;
-    let rows = &data[(row + 1).saturating_sub(period)..=row];
-    if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
-        #[cfg(all(test, volas_test_work))]
-        volas_numeric::exact::work::count_statistic_work(rows.len());
-        (sum_d, sum_ad) = linreg_sums(rows, f64::is_finite);
-    }
-    let value = if !full || bad != 0 {
-        f64::NAN
-    } else {
-        let fit = if flat_run == period && period > 1 { (0.0, y) }
-            else { linreg_fit_of::<false>(p, sum_x, divisor, k, &sum_d, &sum_ad) };
-        let project = |m: f64, b| match line {
-            LinregLine::Value => linreg_point(m, b, period.saturating_sub(1) as f64),
-            LinregLine::Slope => m,
-            LinregLine::Intercept => b,
-            LinregLine::Angle => m.atan() * (180.0 / std::f64::consts::PI),
-            LinregLine::Forecast => linreg_point(m, b, p),
-        };
-        let value = project(fit.0, fit.1);
-        if flat_run == period || linreg_projection_fits(fit, value, line, period, k, &sum_d, &sum_ad) {
-            value
-        } else if fit_is_finite(fit) {
-            #[cfg(all(test, volas_test_work))]
-            volas_numeric::exact::work::count_statistic_work(rows.len());
-            linreg_recovery::exact_projection(rows, line)
-        } else {
-            #[cfg(all(test, volas_test_work))]
-            volas_numeric::exact::work::count_statistic_work(rows.len());
-            linreg_recovery::read(rows, line, k, sum_x, divisor, project)
-        }
-    };
-    next[..2].copy_from_slice(&sum_d.state());
-    next[2..4].copy_from_slice(&sum_ad.state());
-    next[4] = bad as f64;
-    next[5] = (seen + 1).min(period) as f64;
-    next[6] = (pos + 1) as f64;
-    next[7] = flat_run as f64;
-    Some(value)
-}
-}
-
 /// The fitted line `b + m·x` at age `x` (LINEARREG at `period − 1`, TSF at `period`), the
 /// one owner for the batch pass and the step: a fit of finite `m`, `b` whose point
 /// overflows on the way although it is a number is formed scaled into range.
@@ -837,6 +627,7 @@ volas_numeric::fma_dispatch! {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
 pub(crate) fn linreg_borrowed(
     rows: impl Iterator<Item = f64> + Clone, period: usize, line: LinregLine, anchor: f64, sum: &Csum, age_sum: &Csum,
+    flat: Option<f64>,
 ) -> f64 {
     let project = |slope: f64, intercept: f64| match line {
         LinregLine::Value => linreg_point(slope, intercept, (period - 1) as f64),
@@ -845,6 +636,9 @@ pub(crate) fn linreg_borrowed(
         LinregLine::Angle => slope.atan() * (180.0 / std::f64::consts::PI),
         LinregLine::Forecast => linreg_point(slope, intercept, period as f64),
     };
+    if let Some(level) = flat {
+        return project(0.0, level);
+    }
     if period == 1 {
         return project(0.0, anchor);
     }
@@ -854,15 +648,13 @@ pub(crate) fn linreg_borrowed(
     if linreg_projection_fits(fit, value, line, period, anchor, sum, age_sum) {
         return value;
     }
-    linreg_recovery::read_borrowed(rows, period, line, anchor, sum_x, divisor, project)
+    if fit_is_finite(fit) {
+        linreg_recovery::exact_projection_rows(rows, period, line)
+    } else {
+        linreg_recovery::read_borrowed(rows, period, line, anchor, sum_x, divisor, project)
+    }
 }
 
-}
-
-/// Linear-regression batch pass with the same fit and terminal-state publication.
-#[cfg(test)]
-pub fn linreg_pass(data: &[f64], period: usize, line: LinregLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    linreg_pass_with(data, period, line, origin, false, states)
 }
 
 /// Linear regression with prices known bounded when `bounded` is true.

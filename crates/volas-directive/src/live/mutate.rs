@@ -147,67 +147,59 @@ impl LiveFrame {
             self.frame.append_in_window(rows, from, shown, budget)?;
             return Ok(());
         }
-        let (prep_bytes, before_drop) = {
-            let mut scope = budget.scope();
-            let before_prep = scope.committed();
-            let prev_height = self.frame.height();
-            let (admitted_rows, leads, plan) =
-                self.frame.plan_append_in_window(rows, from, shown, &mut scope)?;
-            let prep_bytes = scope.committed().saturating_sub(before_prep);
-            let compact = plan.compact_from();
-            let added = plan.appended();
-            let replaced_last = plan.replaces();
-            let last_changed = replaced_last
-                && prev_height > 0
-                && self.incoming_last_row_changes(&admitted_rows, leads);
-            let kept_height = prev_height - compact;
-            let new_height = kept_height
-                .checked_add(added)
-                .ok_or_else(|| VolasError::Overflow("frame height overflow on append".into()))?;
-            super::WindowState::admit_origin(self.origin + compact, new_height, self.has_computed())?;
+        let mut scope = budget.scope();
+        let prev_height = self.frame.height();
+        let (admitted_rows, leads, plan) =
+            self.frame.plan_append_in_window(rows, from, shown, &mut scope)?;
+        scope.mark_transient();
+        let compact = plan.compact_from();
+        let added = plan.appended();
+        let replaced_last = plan.replaces();
+        let last_changed = replaced_last
+            && prev_height > 0
+            && self.incoming_last_row_changes(&admitted_rows, leads);
+        let kept_height = prev_height - compact;
+        let new_height = kept_height
+            .checked_add(added)
+            .ok_or_else(|| VolasError::Overflow("frame height overflow on append".into()))?;
+        super::WindowState::admit_origin(self.origin + compact, new_height, self.has_computed())?;
 
-            let commit_into = |target: &mut LiveFrame,
-                               budget: &mut MemoryBudget,
-                               base_height: usize|
-             -> Result<()> {
-                let mut prepared_source = target.prepare_source_append(added, last_changed)?;
-                target
-                    .source
-                    .reserve_append(&mut prepared_source, budget)?;
-                let prepared_frame =
-                    target
-                        .frame
-                        .prepare_row_append(&admitted_rows, leads, &plan, budget)?;
+        let commit_into = |target: &mut LiveFrame,
+                           budget: &mut MemoryBudget,
+                           base_height: usize|
+         -> Result<()> {
+            let mut prepared_source = target.prepare_source_append(added, last_changed)?;
+            target
+                .source
+                .reserve_append(&mut prepared_source, budget)?;
+            let prepared_frame =
                 target
                     .frame
-                    .commit_prepared_rows(&admitted_rows, leads, plan, prepared_frame);
-                target.commit_source_append(prepared_source);
-                if last_changed {
-                    target.invalidate_cached_suffix(target.origin + base_height - 1, STALE_BY_APPEND);
-                } else if replaced_last && base_height > 0 && added == 0 {
-                    target.revisit_computed_forming_row();
-                } else if !target.is_stale_by_write() || !target.has_stale_computed() {
-                    target.stale_by = STALE_BY_APPEND;
-                }
-                Ok(())
-            };
-
-            if compact > 0 {
-                let mut candidate = self.try_clone_in(&mut scope)?;
-                candidate.compact_to(kept_height, &mut scope)?;
-                commit_into(&mut candidate, &mut scope, kept_height)?;
-                *self = candidate;
-            } else {
-                commit_into(self, &mut scope, prev_height)?;
+                    .prepare_row_append(&admitted_rows, leads, &plan, budget)?;
+            target
+                .frame
+                .commit_prepared_rows(&admitted_rows, leads, plan, prepared_frame);
+            target.commit_source_append(prepared_source);
+            if last_changed {
+                target.invalidate_cached_suffix(target.origin + base_height - 1, STALE_BY_APPEND);
+            } else if replaced_last && base_height > 0 && added == 0 {
+                target.revisit_computed_forming_row();
+            } else if !target.is_stale_by_write() || !target.has_stale_computed() {
+                target.stale_by = STALE_BY_APPEND;
             }
-            (prep_bytes, scope.committed())
+            Ok(())
         };
-        let growth = before_drop
-            .saturating_sub(budget.committed())
-            .saturating_sub(prep_bytes);
-        if growth > 0 {
-            budget.charge_persistent(self.frame.height(), growth, "live append")?;
+
+        if compact > 0 {
+            let mut candidate = self.try_clone_in(&mut scope)?;
+            candidate.compact_to(kept_height, &mut scope)?;
+            commit_into(&mut candidate, &mut scope, kept_height)?;
+            *self = candidate;
+        } else {
+            commit_into(self, &mut scope, prev_height)?;
         }
+        drop(admitted_rows);
+        scope.commit();
         Ok(())
     }
 
@@ -264,168 +256,157 @@ impl LiveFrame {
         }
 
         let last = prev_height - 1;
-        let Some((prep_bytes, before_drop)) = ({
-            let mut scope = budget.scope();
-            let before_prep = scope.committed();
-            let first_row = if rows.height() == 1 {
-                Cow::Borrowed(rows)
-            } else {
-                Cow::Owned(rows.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, &mut scope)?)
-            };
-            let mut ops = Vec::with_capacity(first_row.width());
-            let mut needs_convert = false;
-            for (src_idx, (name, src_col)) in first_row
-                .names()
-                .iter()
-                .zip(first_row.columns())
-                .enumerate()
-            {
-                let dst_idx = self.frame.require_column_pos(name)?;
-                if self.frame.columns()[dst_idx].dtype() != src_col.dtype() {
-                    needs_convert = true;
-                }
-                ops.push((dst_idx, src_idx, CombineOp::Replace));
-            }
-            let first_converted = if needs_convert {
-                let mut names = Vec::with_capacity(first_row.width());
-                let mut cols = Vec::with_capacity(first_row.width());
-                for (&(dst_idx, src_idx, _), name) in ops.iter().zip(first_row.names()) {
-                    let target_dtype = self.frame.columns()[dst_idx].dtype();
-                    let src_col = &first_row.columns()[src_idx];
-                    let col = if src_col.dtype() == target_dtype {
-                        src_col.clone()
-                    } else {
-                        let mut mat = MaterializationPlan::new("lossless cast bytes", src_col.len());
-                        let cast = src_col.plan_lossless_cast(target_dtype, &mut mat, Lifetime::Persistent, 0)?;
-                        let mut admitted = mat.admit(&mut scope)?;
-                        let out = cast.execute(&mut admitted)?;
-                        admitted.finish();
-                        out
-                    };
-                    names.push(name.clone());
-                    cols.push(col);
-                }
-                Cow::Owned(DataFrame::new(names, cols, None)?)
-            } else {
-                first_row
-            };
-
-            let last_changed = ops.iter().any(|&(dst_idx, src_idx, _)| {
-                !super::computed::same_cell(
-                    &self.frame.columns()[dst_idx],
-                    last,
-                    &first_converted.columns()[src_idx],
-                    0,
-                )
-            });
-
-            let tail_slice = if rows.height() > 1 {
-                Some(rows.slice_rows_in_budget(1, rows.height(), SliceMode::ReadOnly, &mut scope)?)
-            } else {
-                None
-            };
-            let tail_plan = if let Some(ref tail) = tail_slice {
-                let (from, shown) = (self.retained_start(), self.logical_range().0);
-                Some(self.frame.plan_append_in_window(tail, from, shown, &mut scope)?)
-            } else {
-                None
-            };
-            let prep_bytes = scope.committed().saturating_sub(before_prep);
-            let compact = tail_plan.as_ref().map_or(0, |(_, _, p)| p.compact_from());
-            let actual_added = tail_plan.as_ref().map_or(0, |(_, _, p)| p.appended());
-            if compact == 0 && !last_changed && actual_added == 0 {
-                None
-            } else {
-                let kept_height = prev_height - compact;
-                let new_height = kept_height
-                    .checked_add(actual_added)
-                    .ok_or_else(|| VolasError::Overflow("frame height overflow on folded append".into()))?;
-                super::WindowState::admit_origin(self.origin + compact, new_height, self.has_computed())?;
-
-                struct GrowthGuard<'a>(&'a mut DataFrame, bool);
-                impl Drop for GrowthGuard<'_> {
-                    fn drop(&mut self) {
-                        if self.1 {
-                            self.0.finish_growth();
-                        }
-                    }
-                }
-
-                let commit_folded = |target: &mut LiveFrame,
-                                     scope: &mut volas_core::BudgetScope<'_>,
-                                     target_last: usize|
-                 -> Result<()> {
-                    let mut prepared_source = target.prepare_source_append(actual_added, last_changed)?;
-                    target
-                        .source
-                        .reserve_append(&mut prepared_source, scope)?;
-
-                    let prepared_tail = if let Some((admitted_tail, leads, plan)) = tail_plan {
-                        let prepared_frame =
-                            target
-                                .frame
-                                .prepare_row_append(&admitted_tail, leads, &plan, scope)?;
-                        Some((admitted_tail, leads, plan, prepared_frame))
-                    } else {
-                        None
-                    };
-
-                    let mut guard = GrowthGuard(&mut target.frame, prepared_tail.is_some());
-                    if last_changed {
-                        let fold_values = || {
-                            ops.iter()
-                                .map(|&(_, from, _)| first_converted.columns()[from].fold_value_at(0))
-                        };
-                        let mut mat =
-                            volas_core::MaterializationPlan::new("column write bytes", guard.0.height());
-                        let writes = volas_core::dataframe::FoldTargetPlan::new(
-                            guard.0,
-                            &ops,
-                            fold_values(),
-                            &mut mat,
-                        )?;
-                        let mut admitted = mat.admit(scope)?;
-                        let target_fold = writes.reserve(guard.0, &ops, &mut admitted)?;
-                        // Infallible commit phase: every fallible check and reservation has succeeded.
-                        target_fold.land(fold_values());
-                        admitted.finish();
-                    }
-                    guard.1 = false;
-                    if let Some((admitted_tail, leads, plan, prepared_frame)) = prepared_tail {
-                        guard
-                            .0
-                            .commit_prepared_rows(&admitted_tail, leads, plan, prepared_frame);
-                    }
-                    drop(guard);
-
-                    target.commit_source_append(prepared_source);
-                    if last_changed {
-                        target.invalidate_cached_suffix(target.origin + target_last, STALE_BY_APPEND);
-                    } else if !target.is_stale_by_write() || !target.has_stale_computed() {
-                        target.stale_by = STALE_BY_APPEND;
-                    }
-                    Ok(())
-                };
-
-                if compact > 0 {
-                    let mut candidate = self.try_clone_in(&mut scope)?;
-                    candidate.compact_to(kept_height, &mut scope)?;
-                    commit_folded(&mut candidate, &mut scope, kept_height - 1)?;
-                    *self = candidate;
-                } else {
-                    commit_folded(self, &mut scope, last)?;
-                }
-                Some((prep_bytes, scope.committed()))
-            }
-        }) else {
-            return Ok(());
+        let mut scope = budget.scope();
+        let first_row = if rows.height() == 1 {
+            Cow::Borrowed(rows)
+        } else {
+            Cow::Owned(rows.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, &mut scope)?)
         };
-        let growth = before_drop
-            .saturating_sub(budget.committed())
-            .saturating_sub(prep_bytes);
-        if growth > 0 {
-            budget.charge_persistent(self.frame.height(), growth, "live folded append")?;
+        let mut ops = Vec::with_capacity(first_row.width());
+        let mut needs_convert = false;
+        for (src_idx, (name, src_col)) in first_row
+            .names()
+            .iter()
+            .zip(first_row.columns())
+            .enumerate()
+        {
+            let dst_idx = self.frame.require_column_pos(name)?;
+            if self.frame.columns()[dst_idx].dtype() != src_col.dtype() {
+                needs_convert = true;
+            }
+            ops.push((dst_idx, src_idx, CombineOp::Replace));
         }
+        let first_converted = if needs_convert {
+            let mut names = Vec::with_capacity(first_row.width());
+            let mut cols = Vec::with_capacity(first_row.width());
+            for (&(dst_idx, src_idx, _), name) in ops.iter().zip(first_row.names()) {
+                let target_dtype = self.frame.columns()[dst_idx].dtype();
+                let src_col = &first_row.columns()[src_idx];
+                let col = if src_col.dtype() == target_dtype {
+                    src_col.clone()
+                } else {
+                    let mut mat = MaterializationPlan::new("lossless cast bytes", src_col.len());
+                    let cast = src_col.plan_lossless_cast(target_dtype, &mut mat, Lifetime::Persistent, 0)?;
+                    let mut admitted = mat.admit(&mut scope)?;
+                    let out = cast.execute(&mut admitted)?;
+                    admitted.finish();
+                    out
+                };
+                names.push(name.clone());
+                cols.push(col);
+            }
+            Cow::Owned(DataFrame::new(names, cols, None)?)
+        } else {
+            first_row
+        };
+
+        let last_changed = ops.iter().any(|&(dst_idx, src_idx, _)| {
+            !super::computed::same_cell(
+                &self.frame.columns()[dst_idx],
+                last,
+                &first_converted.columns()[src_idx],
+                0,
+            )
+        });
+
+        let tail_slice = if rows.height() > 1 {
+            Some(rows.slice_rows_in_budget(1, rows.height(), SliceMode::ReadOnly, &mut scope)?)
+        } else {
+            None
+        };
+        let tail_plan = if let Some(ref tail) = tail_slice {
+            let (from, shown) = (self.retained_start(), self.logical_range().0);
+            Some(self.frame.plan_append_in_window(tail, from, shown, &mut scope)?)
+        } else {
+            None
+        };
+        scope.mark_transient();
+        let compact = tail_plan.as_ref().map_or(0, |(_, _, p)| p.compact_from());
+        let actual_added = tail_plan.as_ref().map_or(0, |(_, _, p)| p.appended());
+        if compact == 0 && !last_changed && actual_added == 0 {
+            return Ok(());
+        }
+        let kept_height = prev_height - compact;
+        let new_height = kept_height
+            .checked_add(actual_added)
+            .ok_or_else(|| VolasError::Overflow("frame height overflow on folded append".into()))?;
+        super::WindowState::admit_origin(self.origin + compact, new_height, self.has_computed())?;
+
+        struct GrowthGuard<'a>(&'a mut DataFrame, bool);
+        impl Drop for GrowthGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.finish_growth();
+                }
+            }
+        }
+
+        let commit_folded = |target: &mut LiveFrame,
+                             scope: &mut volas_core::BudgetScope<'_>,
+                             target_last: usize|
+         -> Result<()> {
+            let mut prepared_source = target.prepare_source_append(actual_added, last_changed)?;
+            target
+                .source
+                .reserve_append(&mut prepared_source, scope)?;
+
+            let prepared_tail = if let Some((admitted_tail, leads, plan)) = tail_plan {
+                let prepared_frame =
+                    target
+                        .frame
+                        .prepare_row_append(&admitted_tail, leads, &plan, scope)?;
+                Some((admitted_tail, leads, plan, prepared_frame))
+            } else {
+                None
+            };
+
+            let mut guard = GrowthGuard(&mut target.frame, prepared_tail.is_some());
+            if last_changed {
+                let fold_values = || {
+                    ops.iter()
+                        .map(|&(_, from, _)| first_converted.columns()[from].fold_value_at(0))
+                };
+                let mut mat =
+                    volas_core::MaterializationPlan::new("column write bytes", guard.0.height());
+                let writes = volas_core::dataframe::FoldTargetPlan::new(
+                    guard.0,
+                    &ops,
+                    fold_values(),
+                    &mut mat,
+                )?;
+                let mut admitted = mat.admit(scope)?;
+                let target_fold = writes.reserve(guard.0, &ops, &mut admitted)?;
+                // Infallible commit phase: every fallible check and reservation has succeeded.
+                target_fold.land(fold_values());
+                admitted.finish();
+            }
+            guard.1 = false;
+            if let Some((admitted_tail, leads, plan, prepared_frame)) = prepared_tail {
+                guard
+                    .0
+                    .commit_prepared_rows(&admitted_tail, leads, plan, prepared_frame);
+            }
+            drop(guard);
+
+            target.commit_source_append(prepared_source);
+            if last_changed {
+                target.invalidate_cached_suffix(target.origin + target_last, STALE_BY_APPEND);
+            } else if !target.is_stale_by_write() || !target.has_stale_computed() {
+                target.stale_by = STALE_BY_APPEND;
+            }
+            Ok(())
+        };
+
+        if compact > 0 {
+            let mut candidate = self.try_clone_in(&mut scope)?;
+            candidate.compact_to(kept_height, &mut scope)?;
+            commit_folded(&mut candidate, &mut scope, kept_height - 1)?;
+            *self = candidate;
+        } else {
+            commit_folded(self, &mut scope, last)?;
+        }
+        drop((tail_slice, first_converted));
+        scope.commit();
         Ok(())
     }
 
@@ -573,12 +554,11 @@ impl LiveFrame {
             return Ok(());
         }
         let mut scope = budget.scope();
-        let earliest_changed: Option<usize> = {
-            let mut conv_scope = scope.scope();
+        let earliest_changed: Option<usize> = scope.transient(|conv_scope| -> Result<_> {
             let mut touches_computed = false;
             let mut converted_writes: Vec<(usize, Column)> = Vec::with_capacity(non_empty.len());
             for w in &non_empty {
-                let converted = self.validate_cell_write(w, &mut conv_scope)?;
+                let converted = self.validate_cell_write(w, conv_scope)?;
                 if let Some(name) = self.frame.names().get(w.col) {
                     if self.is_computed(name) {
                         touches_computed = true;
@@ -590,7 +570,7 @@ impl LiveFrame {
             }
 
             if touches_computed {
-                Some(self.origin)
+                Ok(Some(self.origin))
             } else {
                 // Find the net last write per (col, row) and take the earliest row that actually changed.
                 let total_cells: usize = non_empty.iter().map(|w| w.rows.len()).sum();
@@ -623,7 +603,7 @@ impl LiveFrame {
                         last_write.insert((w.col, row), (wi, src_idx));
                     }
                 }
-                last_write
+                Ok(last_write
                     .into_iter()
                     .filter_map(|((col_idx, row), (wi, src_idx))| {
                         let old_col = &self.frame.columns()[col_idx];
@@ -631,9 +611,9 @@ impl LiveFrame {
                         (!super::computed::same_cell(old_col, row, new_col, src_idx))
                             .then_some(self.origin + row)
                     })
-                    .min()
+                    .min())
             }
-        };
+        })?;
 
         let written_cols: Vec<usize> = non_empty.iter().map(|w| w.col).collect();
         let changed = earliest_changed

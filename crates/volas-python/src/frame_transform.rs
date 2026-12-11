@@ -101,12 +101,14 @@ impl PyDataFrame {
                 df.columns(), volas_core::ColumnOp::Interpolate, "interpolated frame bytes",
             );
             let mut budget = volas_core::MemoryBudget::host_default();
-            let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
             let cols = df.columns().iter().enumerate().map(|(pos, col)| {
                 let slot = admitted.slot(pos);
                 col.interpolate_admitted(admitted.plan_mut(), slot).map_err(pyerr)
             }).collect::<PyResult<Vec<_>>>()?;
             admitted.finish();
+            scope.commit();
             cells(df, cols)
         })
     }

@@ -590,9 +590,10 @@ mod tests {
         ).unwrap();
         let mut plan = MaterializationPlan::new("compact PPO KAMA state", 11);
         let slot = plan.push_workspace(0, 64 * 1024);
-        let mut storage = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut storage = plan.admit(&mut _s).unwrap();
         let workspace = storage.workspace(slot).unwrap();
-        storage.finish();
+        storage.finish(); _s.commit();
 
         let prices = Column::f64((0..10).map(|row| 100.0 + row as f64).collect());
         let pass = codec.capture_pass(&[&prices], 40, 0..10, &[], &workspace).unwrap();

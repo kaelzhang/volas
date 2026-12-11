@@ -80,9 +80,11 @@ pub(crate) fn widen_raw_boundary(
             storage.check(source.len(), resident + plan.peak_bytes())?;
         }
         let mut budget = frame.budget();
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let column = cast.execute(&mut admitted)?;
         admitted.finish();
+        scope.commit();
         resident += column.allocated_bytes();
         let mut bytes = frame.alloc(name.len(), "raw checkpoint input name", resident)?;
         bytes.extend_from_slice(name.as_bytes());
@@ -667,28 +669,29 @@ pub(crate) fn replay_anchored_prefix(
 ) -> Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
     let Some(start) = since.checked_sub(df.origin()) else { return Ok(None); };
     let Some(end) = at.checked_add(1).and_then(|end| end.checked_sub(df.origin())) else { return Ok(None); };
-    let (prefix, bytes) = if let Some(storage) = df.storage() {
-        df.slice_data_for_execution(start, end, Some(storage), 0)?
-    } else {
-        let mut slice_scope = budget.scope();
-        let baseline = slice_scope.committed();
-        let sliced = df.data().slice_rows_in_budget(start, end, SliceMode::ReadOnly, &mut slice_scope)?;
-        let bytes = slice_scope.committed().saturating_sub(baseline);
-        (sliced, bytes)
-    };
-    let input = df.sliced(&prefix, start).with_resident(bytes);
-    let schedule = AnchorSchedule::new(node);
-    let stop = last_row.min(at + 1).saturating_sub(since);
-    let (marks, capture) = schedule.range(node, since, since, since, stop);
-    let resident = if input.storage().is_some() { 0 } else { bytes };
-    let peak_resident = resident + terminal_proof_bytes();
-    let admitted = DirectiveExecPlan::prepare(Some(input), node, prefix.height(), ExecMode::WithStates, capture, peak_resident)
-        .admit_replay_in(input, Some(marks), budget)?;
-    let frame = input.with_storage(Some(&admitted.storage))
-        .with_resident(resident + admitted.marks.capacity() as u128 * size_of::<usize>() as u128);
-    let (_, after, _, states) = super::states::execute_planned(frame, node, &admitted.marks, true)?;
-    let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, states)?;
-    finish_anchor_replay(frame, node, anchors, retained, after, last_row, schedule)
+    budget.transient(|budget| {
+        let (prefix, bytes) = if let Some(storage) = df.storage() {
+            df.slice_data_for_execution(start, end, Some(storage), 0)?
+        } else {
+            // Keep `prefix` charged inside `budget` for the lifetime of this transient scope so
+            // `admit_replay_in` sees it in `budget.committed()` without manual arithmetic.
+            let sliced = df.data().slice_rows_in_budget(start, end, SliceMode::ReadOnly, budget)?;
+            (sliced, 0)
+        };
+        let input = df.sliced(&prefix, start).with_resident(bytes);
+        let schedule = AnchorSchedule::new(node);
+        let stop = last_row.min(at + 1).saturating_sub(since);
+        let (marks, capture) = schedule.range(node, since, since, since, stop);
+        let resident = if input.storage().is_some() { 0 } else { bytes };
+        let peak_resident = resident + terminal_proof_bytes();
+        let admitted = DirectiveExecPlan::prepare(Some(input), node, prefix.height(), ExecMode::WithStates, capture, peak_resident)
+            .admit_replay_in(input, Some(marks), budget)?;
+        let frame = input.with_storage(Some(&admitted.storage))
+            .with_resident(resident + admitted.marks.capacity() as u128 * size_of::<usize>() as u128);
+        let (_, after, _, states) = super::states::execute_planned(frame, node, &admitted.marks, true)?;
+        let (anchors, retained) = publish_checkpoints(frame.with_resident(after.as_ref().map_or(0, Vec::capacity) as u128 * 8), node, states)?;
+        finish_anchor_replay(frame, node, anchors, retained, after, last_row, schedule)
+    })
 }
 
 fn finish_anchor_replay(

@@ -1,22 +1,9 @@
-#[cfg(test)]
-use crate::missing;
 use volas_numeric::exact::Csum;
 use crate::pass::StateSink;
 
 // ---------------------------------------------------------------------------
 // Math operators — rolling reductions over a fixed window
 // ---------------------------------------------------------------------------
-
-/// Rolling sum over `period` (TA-Lib SUM), O(n) via a sliding total (TA-Lib's
-/// order: add current, emit, drop trailing), exact ([`Csum`], re-summed whenever it
-/// could not hold its sum) so each window's sum is its own however long the slide —
-/// which is also why it does not depend on `_origin`, the frame's position every kernel
-/// takes. Lookback `period-1`. Window-local: a non-finite row affects only the windows
-/// holding it (see [`crate::guard`]).
-#[cfg(test)]
-pub fn sum(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
-    sum_pass(data, period, _origin, &mut ())
-}
 
 /// A values-only sum that declines when its sliding total needs recovery.
 pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f64>) -> Option<Vec<f64>> {
@@ -28,12 +15,6 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
         unsafe { out.set(row, value) };
     });
     exact.then(|| out.finish())
-}
-
-/// SUM batch pass with terminal-state publication.
-#[cfg(test)]
-pub fn sum_pass(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    sum_pass_with_finiteness(data, period, origin, states).0
 }
 
 /// Rolling sum of internal arithmetic terms that may carry leading warm-up NaNs:
@@ -153,109 +134,6 @@ fn sum_slide(data: &[f64], period: usize, origin: usize, states: &mut impl State
     total.value().is_finite()
 }
 
-/// Absolute index (as a float) of the highest value in each trailing `period`-bar
-/// window (TA-Lib MAXINDEX). A tie reports the latest of the equal highs — when the
-/// running max is rebuilt after the old one leaves as when a fresh bar matches it — so a
-/// value is a function of its window alone (TA-Lib's tracker reports the earliest on a
-/// rebuild, which makes the position depend on when the last rebuild happened; a
-/// documented divergence). Row 0 is at
-/// absolute position `origin` (the frame's), so the positions are the series' own —
-/// the same on a slice or a bounded frame as in the full history. A window holding a
-/// missing value is NaN. Lookback `period-1`.
-#[cfg(test)]
-pub fn maxindex(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    maxindex_with(data, period, origin, false)
-}
-
-/// `maxindex` with a trusted all-finite input fact.
-#[cfg(test)]
-pub fn maxindex_with(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
-    index_extrema_pass::<true, ()>(data, period, origin, complete, &mut ())
-}
-
-/// Absolute index (as a float) of the lowest value in each trailing `period`-bar
-/// window (TA-Lib MININDEX). Mirror of [`maxindex`] (a tie reports the latest of the
-/// equal lows). Row 0 is at absolute position `origin`. A window holding a
-/// missing value is NaN. Lookback `period-1`.
-#[cfg(test)]
-pub fn minindex(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    minindex_with(data, period, origin, false)
-}
-
-/// `minindex` with a trusted all-finite input fact.
-#[cfg(test)]
-pub fn minindex_with(data: &[f64], period: usize, origin: usize, complete: bool) -> Vec<f64> {
-    index_extrema_pass::<false, ()>(data, period, origin, complete, &mut ())
-}
-
-/// Write each arg-extremum once. An incoming value that beats the previous
-/// extreme also beats every retained value, even if that extreme has expired.
-/// The caller requests state publication only for a proven complete input.
-#[cfg(test)]
-pub fn index_extrema_pass<const MAX: bool, S: crate::pass::StateSink>(
-    data: &[f64], period: usize, origin: usize, complete: bool, states: &mut S,
-) -> Vec<f64> {
-    let n = data.len();
-    if period == 0 || period > n || origin.checked_add(n.saturating_sub(1)).is_none() {
-        return vec![f64::NAN; n];
-    }
-    let takes = |candidate, extreme| if MAX { candidate >= extreme } else { candidate <= extreme };
-    let mut out = crate::buf::build_f64(n, |out| {
-        let (warmup, positions) = out.split_at_mut(period - 1);
-        for slot in warmup {
-            slot.write(f64::NAN);
-        }
-        let (mut at, mut extreme) = scan_extreme::<MAX>(&data[..period]);
-        positions[0].write((origin + at) as f64);
-        if complete {
-            states.record(period - 1, n, |out| out.extend_from_slice(&[(origin + at) as f64, extreme]));
-        }
-        for (offset, (slot, &value)) in positions[1..].iter_mut().zip(&data[period..]).enumerate() {
-            let trailing = offset + 1;
-            let today = offset + period;
-            if takes(value, extreme) {
-                (at, extreme) = (today, value);
-            } else if at < trailing {
-                let (found, value) = scan_extreme::<MAX>(&data[trailing..=today]);
-                (at, extreme) = (trailing + found, value);
-            }
-            let position = (origin + at) as f64;
-            slot.write(position);
-            if complete {
-                states.record(today, n, |out| out.extend_from_slice(&[position, extreme]));
-            }
-        }
-    });
-    if !complete { missing::blank_windows(&mut out, data, period); }
-    out
-}
-
-#[inline(always)]
-#[cfg(test)]
-fn scan_extreme<const MAX: bool>(window: &[f64]) -> (usize, f64) {
-    let takes = |candidate, extreme| if MAX { candidate >= extreme } else { candidate <= extreme };
-    // Track interleaved bars independently to shorten the comparison chain.
-    // Within and between the groups the later bar wins a tie.
-    let mut even = (0, window[0]);
-    let mut odd = even;
-    let (pairs, last) = window[1..].as_chunks::<2>();
-    for (i, &[a, b]) in pairs.iter().enumerate() {
-        if takes(a, odd.1) {
-            odd = (2 * i + 1, a);
-        }
-        if takes(b, even.1) {
-            even = (2 * i + 2, b);
-        }
-    }
-    if let &[value] = last {
-        if takes(value, odd.1) {
-            odd = (window.len() - 1, value);
-        }
-    }
-    let (newer, older) = if even.0 > odd.0 { (even, odd) } else { (odd, even) };
-    if takes(newer.1, older.1) { newer } else { older }
-}
-
 /// The length of [`sum`]'s resumable state: the [`Slide`](crate::guard::Slide) of the
 /// total.
 pub(crate) const SUM_STATE: usize = crate::guard::Slide::<1>::STATE;
@@ -343,34 +221,6 @@ pub(super) fn try_sum_row_with_terms<'a>(
     Ok(Some(value))
 }
 
-/// [`sum`]'s state after the rows of `data` (row 0 at absolute position `origin`).
-#[cfg(test)]
-pub fn sum_state(data: &[f64], period: usize, origin: usize) -> volas_core::Result<Option<Vec<f64>>> {
-    if period == 0 || !crate::guard::origin_in_range(origin, data.len()) { return Ok(None); }
-    let init = crate::guard::Slide::<1>::initial(origin);
-    crate::guard::try_state_after(init, data.len(), |row, prev, next| {
-        sum_step_in(data, period, row, prev, next, None, 0)
-    })
-}
-
-/// One row of [`sum`] at `row`, from `state` into `next`.
-#[cfg(test)]
-pub fn sum_step_in(
-    data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64],
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
-) -> volas_core::Result<Option<f64>> {
-    if row >= data.len() {
-        return Ok(None);
-    }
-    try_sum_row_in(period, row, |j| data[j], state, next, workspace, resident)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn sum_state_admits(period: usize, state: &[f64]) -> bool {
-    crate::guard::Slide::<1>::from_state_for(crate::guard::Order::AddReadDrop, period, state).is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,8 +232,8 @@ mod tests {
     fn index_resume_is_bit_identical_to_full() {
         let data = series(120);
         let period = 30usize;
-        let max_full = maxindex(&data, period, 0);
-        let min_full = minindex(&data, period, 0);
+        let max_full = values(crate::indicators::maxindex(&col(&data), period, 0, obs_options(), &mut budget()).unwrap());
+        let min_full = values(crate::indicators::minindex(&col(&data), period, 0, obs_options(), &mut budget()).unwrap());
         let max_k = IndicatorKernel::ExtremeIndex { period, maximum: true };
         let min_k = IndicatorKernel::ExtremeIndex { period, maximum: false };
         for &from in &[period, period + 1, 40, 60, 119] {
@@ -403,8 +253,8 @@ mod tests {
         let period = 30usize;
         let cut = 20usize;
         let sub = &data[cut..];
-        let max_full = maxindex(&data, period, 0);
-        let min_full = minindex(&data, period, 0);
+        let max_full = values(crate::indicators::maxindex(&col(&data), period, 0, obs_options(), &mut budget()).unwrap());
+        let min_full = values(crate::indicators::minindex(&col(&data), period, 0, obs_options(), &mut budget()).unwrap());
         let from_sub = 40usize;
         let head_orig = &data[..cut + from_sub];
         let max_k = IndicatorKernel::ExtremeIndex { period, maximum: true };

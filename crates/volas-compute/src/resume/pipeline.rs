@@ -793,9 +793,10 @@ mod tests {
         let inputs = [&input];
         let mut plan = MaterializationPlan::new("packed scalar checkpoint", rows);
         let slot = plan.push_workspace(0, 1 << 20);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let origin = 200;
         let marks = [64, 65, 66, 126];
         for rsi_period in [1, 2] {
@@ -848,9 +849,10 @@ mod tests {
 
         let mut plan = MaterializationPlan::new("pipeline causal decode", rows);
         let slot = plan.push_workspace(0, 1 << 20);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
         let mut budget = MemoryBudget::host_default();
 
         // Case 1: Difference pipeline (MovingAverageDifference with signal: stages 0 and 1 are sources)

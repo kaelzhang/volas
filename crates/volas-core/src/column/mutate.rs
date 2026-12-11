@@ -17,18 +17,14 @@ impl Column {
     #[doc(hidden)]
     pub fn append_in_budget(&mut self, other: &Column, budget: &mut MemoryBudget) -> Result<()> {
         if self.dtype() != other.dtype() {
-            let growth = {
-                let mut scope = budget.scope();
-                let converted = other
-                    .convert_lossless(self.dtype(), &mut scope)
-                    .map_err(|e| self.append_error(other, e))?;
-                let after_convert = scope.committed();
-                self.append_same_dtype_in_budget(&converted, &mut scope)?;
-                scope.committed().saturating_sub(after_convert)
-            };
-            if growth > 0 {
-                budget.charge_persistent(self.len(), growth, "column growth")?;
-            }
+            let mut scope = budget.scope();
+            let converted = other
+                .convert_lossless(self.dtype(), &mut scope)
+                .map_err(|e| self.append_error(other, e))?;
+            scope.mark_transient();
+            self.append_same_dtype_in_budget(&converted, &mut scope)?;
+            drop(converted);
+            scope.commit();
             return Ok(());
         }
         self.append_same_dtype_in_budget(other, budget)
@@ -363,9 +359,11 @@ impl Column {
                 crate::SharingMode::Owned,
                 crate::Lifetime::Persistent,
             );
-            let mut admitted = mat.admit(&mut budget)?;
+            let mut scope = budget.scope();
+            let mut admitted = mat.admit(&mut scope)?;
             let rebuilt = self.scatter_str_admitted(&writes, &mut admitted, cells_slot, str_slot, val_slot)?;
             admitted.finish();
+            scope.commit();
             *self = rebuilt;
             return Ok(());
         }

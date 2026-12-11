@@ -2,15 +2,6 @@ use volas_numeric::exact::Csum;
 use crate::missing;
 use volas_numeric::wide::Wide;
 
-/// Arnaud Legoux Moving Average (TradingView `ta.alma`): a Gaussian-weighted
-/// window MA. `m = offset·(period-1)` (NOT floored — matching Pine's standard
-/// form), `s = period/sigma`, weight `wᵢ = exp(-(i-m)²/(2s²))` for `i = 0..period`
-/// applied oldest→newest, normalized to sum 1. Lookback `period-1`.
-#[cfg(test)]
-pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
-    alma_with_workspace(close, period, offset, sigma, None).expect("alma allocation")
-}
-
 /// Fallible workspace-admitted version of [`alma`].
 pub(crate) fn alma_with_workspace(
     close: &[f64], period: usize, offset: f64, sigma: f64,
@@ -172,16 +163,16 @@ fn alma_wide(prices: &[f64], weights: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::alma;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 
     #[test]
     fn tiny_price_scan_uses_the_plain_dot_when_each_product_is_normal() {
         // The smallest weight is 1/4, so the first price is below the scan
         // threshold. Its own weight is 3/4 and the resulting product is normal.
         let low = f64::MIN_POSITIVE;
-        let values = super::tiny_prices(vec![f64::NAN; 2], &[2.0 * low, 0.0], &[0.75, 0.25], 4.0 * low);
-        assert!(values[0].is_nan());
-        assert_eq!(values[1].to_bits(), (1.5 * low).to_bits());
+        let out = super::tiny_prices(vec![f64::NAN; 2], &[2.0 * low, 0.0], &[0.75, 0.25], 4.0 * low);
+        assert!(out[0].is_nan());
+        assert_eq!(out[1].to_bits(), (1.5 * low).to_bits());
     }
 
     #[test]
@@ -193,7 +184,7 @@ mod tests {
             let width = 2.0 * scale * scale;
             let relative = ((offset * offset - (1.0 - offset).powi(2)) / width).exp();
             let expected = relative / (1.0 + relative);
-            let actual = alma(&[0.0, 1.0], 2, offset, sigma)[1];
+            let actual = values(crate::indicators::alma(&col(&[0.0, 1.0]), 2, offset, sigma, 0, prop_options(), &mut budget()).unwrap())[1];
             assert!((actual / expected - 1.0).abs() < 2e-13, "{peak}: {actual} != {expected}");
         }
     }
@@ -201,8 +192,8 @@ mod tests {
     #[test]
     fn a_tiny_price_does_not_change_the_recovery_of_a_later_overflowing_window() {
         let prices = [f64::from_bits(1), f64::MAX, f64::MAX];
-        let values = alma(&prices, 2, 0.0, 8.0);
-        assert_eq!(values[2], f64::MAX);
-        assert!(alma(&prices, 4, 0.0, 8.0).iter().all(|x| x.is_nan()));
+        let out = values(crate::indicators::alma(&col(&prices), 2, 0.0, 8.0, 0, prop_options(), &mut budget()).unwrap());
+        assert_eq!(out[2], f64::MAX);
+        assert!(values(crate::indicators::alma(&col(&prices), 4, 0.0, 8.0, 0, prop_options(), &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
     }
 }

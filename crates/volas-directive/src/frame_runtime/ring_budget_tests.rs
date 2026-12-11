@@ -11,9 +11,12 @@ const CACHE: &str = "adaptive";
 fn step_workspace(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
     let mut plan = volas_core::MaterializationPlan::new("cache step", 1);
     let slot = plan.push_workspace(0, bytes);
-    let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
+    scope.commit();
     workspace
 }
 

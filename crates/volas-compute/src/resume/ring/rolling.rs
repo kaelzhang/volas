@@ -301,9 +301,10 @@ mod tests {
         let codec = IndicatorCodec::new(IndicatorKernel::Beta { period: 2 }, options).unwrap();
         let mut plan = MaterializationPlan::new("beta position jump", 1);
         let slot = plan.push_workspace(0, 1 << 20);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let storage = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
 
         let mut live = codec.start(0, &storage).unwrap();
         for row in 0..14 {

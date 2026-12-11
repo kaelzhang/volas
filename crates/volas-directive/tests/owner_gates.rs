@@ -4,7 +4,10 @@ use std::path::Path;
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source};
+use prod_source::{
+    check_budget_committed_arithmetic, check_duplicate_policy_or_clock_tables, collect_rs_files,
+    is_test_file, prod_source,
+};
 use volas_core::{Column, DataFrame};
 use volas_directive::{execute, parse};
 
@@ -167,4 +170,54 @@ fn directive_repeat_executes_through_admitted_compute_owner() {
     for (row, exp) in expected.iter().enumerate() {
         assert_eq!(out.is_valid(row).then_some(values[row]), *exp, "row {row}");
     }
+}
+
+#[test]
+fn budget_accounting_stays_inside_materialization_owner() {
+    let crates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates directory");
+    let mut violations = Vec::new();
+    for crate_name in [
+        "volas-core",
+        "volas-time",
+        "volas-directive",
+        "volas-io",
+        "volas-arrow",
+        "volas-compute",
+        "volas-python",
+        "volas",
+    ] {
+        let src_dir = crates_root.join(crate_name).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
+        for path in files {
+            if is_test_file(&path) {
+                continue;
+            }
+            let rel = path.strip_prefix(crates_root).unwrap_or(&path).display().to_string();
+            let content = fs::read_to_string(&path).expect("read source");
+            violations.extend(check_budget_committed_arithmetic(&rel, &content));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "manual .committed() arithmetic, commit_excluding(), or drop(scope)+charge_persistent outside materialization/:\n{}",
+        violations.join("\n"),
+    );
+
+    let bad = r#"
+        fn bad(budget: &mut MemoryBudget, total: u128) {
+            let mut scope = budget.scope();
+            let after = scope.committed();
+            let g = scope.committed().saturating_sub(after);
+            let r = total.saturating_sub(scope.committed());
+            scope.commit_excluding(g);
+            drop(scope);
+            budget.charge_persistent(1, r, "x").unwrap();
+        }
+    "#;
+    let caught = check_budget_committed_arithmetic("volas-core/src/synthetic.rs", bad);
+    assert_eq!(caught.len(), 5, "expected all 5 anti-patterns caught, got: {caught:?}");
 }

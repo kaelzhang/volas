@@ -113,18 +113,24 @@ fn materialization_plan_dedups_shared_keys_tracks_stages_and_spills_slots() {
         SharingMode::Owned,
         Lifetime::Persistent,
     );
-    assert!(matches!(reject.admit(&mut tight), Err(VolasError::Memory(_))));
+    {
+        let mut scope = tight.scope();
+        assert!(matches!(reject.admit(&mut scope), Err(VolasError::Memory(_))));
+    }
 
     // Exact cap 320 B succeeds and commits only persistent bytes (192 B).
     let mut exact = MemoryBudget::with_cap(Some(320));
-    let mut admitted: AdmittedPlan = plan.admit(&mut exact).unwrap();
-    assert_eq!(exact.committed(), 192);
+    let mut scope = exact.scope();
+    let mut admitted: AdmittedPlan = plan.admit(&mut scope).unwrap();
+    assert_eq!(scope.committed(), 192);
     for (s1, _s2) in first_slots {
         let _ = admitted.alloc_vec::<u64>(s1, 4).unwrap();
     }
     let _ = admitted.alloc_vec::<u64>(t0, 8).unwrap();
     let _ = admitted.alloc_vec::<u64>(t1, 16).unwrap();
     admitted.finish();
+    scope.commit();
+    assert_eq!(exact.committed(), 192);
 }
 
 #[test]
@@ -233,7 +239,8 @@ fn admitted_plan_helpers_alloc_repeat_validity_and_reserve_existing() {
         SharingMode::Owned,
         Lifetime::Persistent,
     );
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let rep = admitted.alloc_repeat(s_rep, 42i64, 8).unwrap();
     assert_eq!(rep, vec![42i64; 8]);
     let val = admitted.alloc_validity_all_missing(s_val, 10).unwrap();
@@ -242,6 +249,7 @@ fn admitted_plan_helpers_alloc_repeat_validity_and_reserve_existing() {
     admitted.reserve_existing(s_res, &mut existing, 16).unwrap();
     assert!(existing.capacity() >= 16);
     admitted.finish();
+    scope.commit();
 }
 
 #[test]
@@ -268,26 +276,34 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     let mut zero_budget = MemoryBudget::with_cap(Some(0));
     let abs_plan = ColumnOpPlan::for_columns(&[bool_col.clone(), bool_col.clone()], ColumnOp::Unary(UnaryOp::Abs), "abs");
     assert_eq!(abs_plan.peak_bytes(), 0);
-    let mut adm = abs_plan.admit(&mut zero_budget).unwrap();
+    let mut zero_scope = zero_budget.scope();
+    let mut adm = abs_plan.admit(&mut zero_scope).unwrap();
     let out = bool_col.abs().unwrap();
     adm.record_output(0, &bool_col, &out);
     adm.record_output(1, &bool_col, &out);
     adm.finish();
+    zero_scope.commit();
 
     // Bool cumsum widens to I64 (8*n persistent + 8*n transient = 16*n).
     let cs_plan = ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum");
     assert_eq!(cs_plan.persistent_bytes(), (n * 8) as u128);
     assert_eq!(cs_plan.peak_bytes(), (n * 16) as u128);
-    assert!(matches!(
-        ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum")
-            .admit(&mut MemoryBudget::with_cap(Some((n * 16 - 1) as u64))),
-        Err(VolasError::Memory(_))
-    ));
+    {
+        let mut small = MemoryBudget::with_cap(Some((n * 16 - 1) as u64));
+        let mut scope = small.scope();
+        assert!(matches!(
+            ColumnOpPlan::for_columns(std::slice::from_ref(&bool_col), ColumnOp::Unary(UnaryOp::CumSum), "cumsum")
+                .admit(&mut scope),
+            Err(VolasError::Memory(_))
+        ));
+    }
     let mut ok_budget = MemoryBudget::with_cap(Some((n * 16) as u64));
-    let mut adm = cs_plan.admit(&mut ok_budget).unwrap();
+    let mut ok_scope = ok_budget.scope();
+    let mut adm = cs_plan.admit(&mut ok_scope).unwrap();
     let cs_out = bool_col.cumsum().unwrap();
     adm.record_output(0, &bool_col, &cs_out);
     adm.finish();
+    ok_scope.commit();
 
     // Clip output dtype rules match Column::clip for all dtypes and NaN bounds.
     assert_eq!(ClipBound::output_dtype(DType::Bool, Some(ClipBound::Float(0.0)), Some(ClipBound::Float(1.0))), Some(DType::Bool));
@@ -314,12 +330,13 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     );
     assert_eq!(clip_plan.persistent_bytes(), (n * 8) as u128);
     assert_eq!(clip_plan.peak_bytes(), (n * 8) as u128);
-    let mut adm = clip_plan
-        .admit(&mut MemoryBudget::with_cap(Some((n * 8) as u64)))
-        .unwrap();
+    let mut clip_budget = MemoryBudget::with_cap(Some((n * 8) as u64));
+    let mut clip_scope = clip_budget.scope();
+    let mut adm = clip_plan.admit(&mut clip_scope).unwrap();
     let clipped = bool_col.clip(Some(ClipBound::Float(0.5)), None).unwrap();
     adm.record_output(0, &bool_col, &clipped);
     adm.finish();
+    clip_scope.commit();
 
     // Diff on nullable I64 includes validity words + transient shift buffer.
     let diff_action = plan_column_op(&i64_col, ColumnOp::Unary(UnaryOp::Diff { n: 1 }));
@@ -412,7 +429,8 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
     let plan = ColumnOpPlan::for_astype(&cols, &cast_targets, 64, "astype test");
     assert!(plan.peak_bytes() >= 64);
     let mut budget = MemoryBudget::with_cap(Some(plan.peak_bytes() as u64));
-    let mut adm = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut adm = plan.admit(&mut scope).unwrap();
     let _ = adm.slot(0);
     let _ = adm.plan_mut();
     for (i, &(pos, dt)) in targets.iter().enumerate() {
@@ -421,7 +439,7 @@ fn astype_str_payload_bytes_is_exact_across_all_dtypes_and_missing_cells() {
         }
     }
     // Claim remaining slots in this synthetic mixed-valid/invalid matrix test.
-    let _ = adm;
+    let _ = (adm, scope);
 }
 
 #[test]
@@ -502,11 +520,13 @@ fn a_full_sharing_table_reuses_its_existing_key_without_growing() {
     plan.push(kind, key(4), Lifetime::Persistent);
     assert_eq!(plan.peak_bytes(), 21);
     let mut budget = MemoryBudget::with_cap(Some(21));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     for slot in slots {
         admitted.claim_external(slot, 3);
     }
     admitted.finish();
+    scope.commit();
 }
 
 #[cfg(debug_assertions)]
@@ -515,7 +535,8 @@ fn a_full_sharing_table_reuses_its_existing_key_without_growing() {
 fn the_debug_audit_rejects_a_slot_past_the_end_of_an_inline_plan() {
     let mut budget = MemoryBudget::with_cap(Some(0));
     let (plan, slot) = MaterializationPlan::single("slot ownership", 0, BufferKind::Overhead { bytes: 0 });
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     admitted.claim_external(slot.offset(1), 0);
 }
 
@@ -533,12 +554,14 @@ fn hash_table_bytes_rounds_the_largest_entry_count_in_u128() {
 fn reserve_existing_reuses_a_vector_that_already_holds_the_spare() {
     let mut budget = MemoryBudget::with_cap(Some(0));
     let (plan, slot) = MaterializationPlan::single("held values", 1, BufferKind::Overhead { bytes: 0 });
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let mut held = Vec::with_capacity(3);
     held.push(7i64);
     let address = held.as_ptr();
     admitted.reserve_existing(slot, &mut held, 2).unwrap();
     admitted.finish();
+    scope.commit();
     assert_eq!(held, [7]);
     assert_eq!(held.as_ptr(), address);
     assert_eq!(budget.committed(), 0);

@@ -28,34 +28,6 @@ pub(crate) fn aroon_down_in(high: &[f64], low: &[f64], period: usize, workspace:
     aroon_line::<false>(low, period, false, Some(workspace))
 }
 
-/// Aroon Up (TA-Lib AROON, up output): NaN while the `period + 1`-bar window holds a
-/// missing high. Lookback `period`.
-#[cfg(test)]
-pub fn aroon_up(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroon_up_with(high, low, period, false)
-}
-
-/// Aroon over inputs whose missing-value fact is already known.
-#[cfg(test)]
-pub fn aroon_up_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    aroon_line::<true>(high, period, complete, None).expect("aroon test allocation")
-}
-
-/// Aroon Down (TA-Lib AROON, down output): NaN while the `period + 1`-bar window holds
-/// a missing low. Lookback `period`.
-#[cfg(test)]
-pub fn aroon_down(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroon_down_with(high, low, period, false)
-}
-
-/// Aroon over inputs whose missing-value fact is already known.
-#[cfg(test)]
-pub fn aroon_down_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    aroon_line::<false>(low, period, complete, None).expect("aroon test allocation")
-}
-
 /// Whether `candidate` takes over from `extreme`: the highest for `UP`, the lowest
 /// otherwise. A tie takes over, so the extreme is always its latest bar.
 #[inline(always)]
@@ -202,21 +174,6 @@ pub(crate) fn aroonosc_in(
     high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     aroonosc_core(high, low, period, false, Some(workspace))
-}
-
-/// Aroon Oscillator (TA-Lib AROONOSC): `factor·(hiIdx − loIdx)` — the algebraic identity
-/// of `aroonUp − aroonDown` that TA-Lib evaluates directly, so it materialises neither
-/// line nor a subtraction pass. NaN while the window holds a missing high or low.
-/// Lookback `period`.
-#[cfg(test)]
-pub fn aroonosc(high: &[f64], low: &[f64], period: usize) -> Vec<f64> {
-    aroonosc_with(high, low, period, false)
-}
-
-/// Aroon Oscillator with a trusted all-finite fact for both inputs.
-#[cfg(test)]
-pub fn aroonosc_with(high: &[f64], low: &[f64], period: usize, complete: bool) -> Vec<f64> {
-    aroonosc_core(high, low, period, complete, None).expect("aroonosc test allocation")
 }
 
 fn aroonosc_core(

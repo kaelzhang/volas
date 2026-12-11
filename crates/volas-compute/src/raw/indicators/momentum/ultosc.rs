@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::guard::state_after;
 use volas_numeric::exact::Csum;
 use volas_numeric::window::SlidingWideSums;
 
@@ -7,40 +5,6 @@ use crate::guard::{all_finite, Order, Slide, Window};
 use crate::missing;
 
 use super::try_difference_window;
-
-/// Ultimate Oscillator (TA-Lib ULTOSC): a weighted blend of buying-pressure / true-
-/// range ratios over three periods. Per bar, BP = `close − min(low, prevClose)` and
-/// TR = the true range; with sliding sums `aₖ/bₖ` over `pₖ` bars, the value is
-/// `100·(4·a₁/b₁ + 2·a₂/b₂ + a₃/b₃)/7` (a term is dropped if its TR-sum is ~0). The
-/// 4/2/1 weights follow argument position, not magnitude. Row 0 is at absolute position
-/// `origin` (term `j`, of bar `j + 1`, at `origin + j`). Default 7/14/28; lookback
-/// = max period. Each period's sums slide window-locally ([`Slide`], see
-/// `crate::guard`), one row at a time exactly as [`ultosc_step`] resumes them.
-#[cfg(test)]
-pub fn ultosc(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    p1: usize,
-    p2: usize,
-    p3: usize,
-    origin: usize,
-) -> Vec<f64> {
-    ultosc_pass(high, low, close, p1, p2, p3, origin, &mut ())
-}
-
-/// Batch computation with terminal-state publication.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn ultosc_pass<S: crate::pass::StateSink>(high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    p1: usize,
-    p2: usize,
-    p3: usize,
-    origin: usize, states: &mut S) -> Vec<f64> {
-    ultosc_pass_with([high, low, close], [p1, p2, p3], origin, false, states)
-}
 
 /// ULTOSC batch computation with a remembered magnitude bound.
 pub fn ultosc_pass_with<S: crate::pass::StateSink>(
@@ -71,10 +35,6 @@ pub fn ultosc_workset(rows: usize, periods: [usize; 3]) -> crate::raw::KernelWor
     let terms = if realizable { rows - 1 } else { 0 };
     crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(rows, terms)
 }
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub const ULTOSC_STATE_WORDS: usize = 3 * Slide::<2>::STATE;
 
 fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
     terms: &[[f64; 2]], bars: [&[f64]; 3], periods: [usize; 3], lookback: usize, origin: usize, states: &mut S,
@@ -221,51 +181,6 @@ fn ultosc_wide<'a>(
         let [bp, tr] = ultosc_values(reads.map(|x| x * scale));
         ultosc_nonfinite_terms(reads[0], reads[1], reads[2], reads[3], bp, tr)
     })
-}
-
-/// [`ultosc`]'s state after the rows (row 0 at absolute position `origin`): its three
-/// periods' [`Slide`]s.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn ultosc_state(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    p1: usize,
-    p2: usize,
-    p3: usize,
-    origin: usize,
-) -> Option<Vec<f64>> {
-    if [p1, p2, p3].contains(&0) { return None; }
-    if !crate::missing::same_len(&[high, low, close]) { return None; }
-    state_after(Slide::<2>::initial(origin).repeat(3), close.len(), |row, prev, next| {
-        ultosc_step(high, low, close, p1, p2, p3, row, prev, next)
-    })
-}
-
-/// One row of [`ultosc`] at `row`, from `state` into `next`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn ultosc_step(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    p1: usize,
-    p2: usize,
-    p3: usize,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return None; }
-    const S: usize = Slide::<2>::STATE;
-    let periods = [p1, p2, p3];
-    if periods.contains(&0) || row >= close.len() || state.len() != 3 * S || next.len() != 3 * S {
-        return None;
-    }
-    ultosc_step_at(periods, row, |i| [high[i], low[i], close[i], close[i - 1]], state, next, None, 0)
-        .ok()
-        .flatten()
 }
 
 pub(crate) fn ultosc_step_at(

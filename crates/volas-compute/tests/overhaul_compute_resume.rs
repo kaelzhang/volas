@@ -16,9 +16,10 @@ fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("compute resume test", 1);
     let slot = plan.push_workspace(0, bytes);
     let mut budget = MemoryBudget::with_cap(Some(bytes as u64));
-    let mut admitted = plan.admit(&mut budget).unwrap();
+    let mut _s = budget.scope();
+    let mut admitted = plan.admit(&mut _s).unwrap();
     let ws = admitted.workspace(slot).unwrap();
-    admitted.finish();
+    admitted.finish(); _s.commit();
     ws
 }
 

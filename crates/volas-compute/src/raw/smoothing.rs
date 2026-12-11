@@ -31,8 +31,6 @@ mod state;
 pub(crate) use stage::Stage;
 pub(crate) use state::ema_values;
 pub use state::SmoothingCodec;
-#[cfg(test)]
-pub use state::SmoothingState;
 pub(crate) use state::Smoothed;
 
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
@@ -250,46 +248,6 @@ impl Wilder {
     }
 }
 
-/// The seed of RSI / CMO's averages (`ta_RSI.c`, `ta_CMO.c`): the first `period`
-/// changes `change(1) ..= change(period)` summed by side in row order, each sum divided
-/// by the period. Returns `(gain, loss)`.
-#[inline]
-#[cfg(test)]
-pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
-    let [gain, loss] = gain_loss_sums(period, &change).map(|sum| sum / period as f64);
-    if gain.is_finite() && loss.is_finite() { (gain, loss) } else { gain_loss_seed_wide(period, change) }
-}
-
-/// The ordered sums before the seed's division.
-#[cfg(test)]
-pub(crate) fn gain_loss_sums(period: usize, change: impl Fn(usize) -> f64) -> [f64; 2] {
-    let (mut gain, mut loss) = (0.0, 0.0);
-    for i in 1..=period {
-        let d = change(i);
-        if d < 0.0 {
-            loss -= d;
-        } else {
-            gain += d;
-        }
-    }
-    [gain, loss]
-}
-
-/// [`gain_loss_seed`] where finite changes carried a side's sum past the range: both
-/// sides keep the sum's exponent ([`volas_numeric::algebra::wide_ordered_mean`]); a non-finite
-/// change keeps its IEEE sums.
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-fn gain_loss_seed_wide(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
-    let side = |up: bool| (1..=period).map(&change).map(move |d| if (d < 0.0) != up { d.abs() } else { 0.0 });
-    if (1..=period).all(|i| change(i).is_finite()) {
-        (volas_numeric::algebra::wide_ordered_mean(side(true), period as f64), volas_numeric::algebra::wide_ordered_mean(side(false), period as f64))
-    } else {
-        (side(true).sum::<f64>() / period as f64, side(false).sum::<f64>() / period as f64)
-    }
-}
-
 /// One step of Wilder's running *sum* `s − s/period + term` (`ta_PLUS_DM.c`,
 /// `ta_DX.c`, `ta_ADX.c`; `period` as `f64`), and at period 1 the term itself —
 /// TA-Lib's one-bar branch has no recurrence. The division stays: `s·(1 − 1/period) +
@@ -321,7 +279,6 @@ mod tests {
         assert_eq!(avg.step(prev, x), ((prev * 2.0) + x) / 3.0);
         assert_eq!(avg.gain_loss::<false>(1.0, 2.0, -0.5), (2.0 / 3.0, 4.5 / 3.0));
         assert_eq!(avg.gain_loss::<false>(1.0, 2.0, 0.5), (2.5 / 3.0, 4.0 / 3.0));
-        assert_eq!(gain_loss_seed(2, |i| [0.0, 1.5, -0.5][i]), (0.75, 0.25));
         assert_eq!(wilder_sum(6.0, 3.0, 1.0), 5.0);
         assert_eq!(wilder_sum(6.0, 1.0, 1.0), 1.0);
         assert!(wilder_sum(f64::INFINITY, 3.0, 1.0).is_nan()); // inf − inf, as TA-Lib
@@ -331,11 +288,14 @@ mod tests {
     /// a non-finite change keeps the IEEE sums.
     #[test]
     fn a_seed_past_the_range_is_formed_in_it() {
-        let big = [0.0, f64::MAX, f64::MAX, -f64::MAX, -f64::MAX];
-        assert_eq!(gain_loss_seed(4, |i| big[i]), (f64::MAX / 2.0, f64::MAX / 2.0));
-        let missing = [0.0, f64::MAX, f64::MAX, f64::NAN];
-        let (gain, loss) = gain_loss_seed(3, |i| missing[i]);
-        assert!(gain.is_nan() && loss == 0.0);
+        use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+        // Two +MAX and two -MAX steps => equal gain/loss averages => RSI = 50.0.
+        let big = [0.0, f64::MAX, 0.0, f64::MAX, 0.0];
+        let rsi = values(crate::indicators::rsi(&col(&big), 4, prop_options(), &mut budget()).unwrap());
+        assert_eq!(rsi[4], 50.0);
+        let missing = [0.0, f64::MAX, 0.0, f64::NAN];
+        let rsi_nan = values(crate::indicators::rsi(&col(&missing), 3, prop_options(), &mut budget()).unwrap());
+        assert!(rsi_nan[3].is_nan());
         let ema = ema(f64::MAX, -f64::MAX, 0.5);
         assert_eq!(ema, 0.0);
         assert_eq!(Weighted::new(0.5).step(f64::MAX, f64::MAX), f64::MAX);

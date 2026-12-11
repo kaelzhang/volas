@@ -10,7 +10,7 @@ use volas_core::IndicatorOptions;
 fn sar_resume_is_bit_identical_to_full() {
     let (high, low, _close) = ohlc(160);
     let (accel, max) = (0.02, 0.2);
-    let full = sar(&high, &low, accel, max);
+    let full = values(crate::indicators::sar(&col(&high), &col(&low), accel, max, obs_options(), &mut budget()).unwrap());
     let kernel = IndicatorKernel::Sar { acceleration: accel, maximum: max };
     for &from in &[2usize, 3, 10, 40, 80, 120, 159] {
         let st = capture_words(kernel.clone(), &[&high[..from], &low[..from]], 0).unwrap();
@@ -33,7 +33,7 @@ fn sarext_resume_is_bit_identical_to_full() {
     let (high, low, _close) = ohlc(160);
     let (offset, ail, al, aml, ais, as_, ams) = (0.1, 0.02, 0.02, 0.2, 0.03, 0.03, 0.25);
     for &start in &[0.0_f64, 1.0, -1.0] {
-        let full = sarext(&high, &low, start, offset, ail, al, aml, ais, as_, ams);
+        let full = values(crate::indicators::sarext(&col(&high), &col(&low), start, offset, ail, al, aml, ais, as_, ams, obs_options(), &mut budget()).unwrap());
         let kernel = IndicatorKernel::SarExt {
             start_value: start, offset_on_reverse: offset,
             long: [ail, al, aml], short: [ais, as_, ams],
@@ -53,7 +53,7 @@ fn sarext_final_state_bootstrap_and_offset() {
     let (high, low, _close) = ohlc(80);
     let (al, aml, as_, ams) = (0.02, 0.2, 0.02, 0.2);
     let bootstrap = |start: f64, offset: f64| -> (Vec<f64>, Vec<f64>) {
-        let full = sarext(&high, &low, start, offset, al, al, aml, as_, as_, ams);
+        let full = values(crate::indicators::sarext(&col(&high), &col(&low), start, offset, al, al, aml, as_, as_, ams, obs_options(), &mut budget()).unwrap());
         let kernel = IndicatorKernel::SarExt {
             start_value: start, offset_on_reverse: offset,
             long: [al, al, aml], short: [as_, as_, ams],
@@ -84,7 +84,8 @@ fn sar_guards_decline() {
     // Capturing 1 bar (during warmup) succeeds and resumes to match full SAR.
     let st1 = capture_words(sar_k.clone(), &[&h[..1], &l[..1]], 0).unwrap();
     let (tail, _) = resume_batch(sar_k, &[&h, &l], 0, 1, &st1).unwrap();
-    assert_bits(&tail, &sar(&h, &l, 0.02, 0.2)[1..], "sar from warmup");
+    let sar_full = values(crate::indicators::sar(&col(&h), &col(&l), 0.02, 0.2, obs_options(), &mut budget()).unwrap());
+    assert_bits(&tail, &sar_full[1..], "sar from warmup");
 
     let ext_k = IndicatorKernel::SarExt {
         start_value: 0.0, offset_on_reverse: 0.0,
@@ -94,7 +95,8 @@ fn sar_guards_decline() {
     assert!(resume_batch(ext_k.clone(), &[&h, &l], 0, 1, &st7).is_err());
     let st1 = capture_words(ext_k.clone(), &[&h[..1], &l[..1]], 0).unwrap();
     let (tail, _) = resume_batch(ext_k, &[&h, &l], 0, 1, &st1).unwrap();
-    assert_bits(&tail, &sarext(&h, &l, 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2)[1..], "sarext from warmup");
+    let ext_full = values(crate::indicators::sarext(&col(&h), &col(&l), 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, obs_options(), &mut budget()).unwrap());
+    assert_bits(&tail, &ext_full[1..], "sarext from warmup");
 }
 
 /// The MA-family and ATR guards.

@@ -94,40 +94,37 @@ fn declined_raw_continuations_preserve_outputs() {
     let mut faults = Vec::new();
     let ws = crate::raw::codec_test_support::workspace();
 
-    check_step("hv_step", &data, |state, next, row| ind::hv_step(&data, 3, 0.5, row, state, next), &mut faults);
-    check_step("accbands_band_step", &data, |state, next, row| ind::accbands_band_step(&data, &data, 3, false, row, state, next), &mut faults);
-    check_step("emv_step", &data, |state, next, row| ind::emv_step(&data, &data, &data, 3, row, state, next), &mut faults);
-    check_step("cmf_step", &data, |state, next, row| ind::cmf_step_in(&data, &data, &data, &data, 3, row, state, next, None, 0).unwrap(), &mut faults);
-    check_step("coppock_step", &data, |state, next, row| ind::coppock_step_in(&data, 3, 3, 3, row, state, next, None, 0).unwrap(), &mut faults);
-    check_step("relative_vigor_step", &data, |state, next, row| ind::relative_vigor_step(&data, &data, &data, &data, 3, false, row, state, next), &mut faults);
-    check_step("dkx_step", &data, |state, next, row| ind::dkx_step(&data, &data, &data, &data, Some(3), row, state, next), &mut faults);
-    check_step("wvad_step", &data, |state, next, row| ind::wvad_step(&data, &data, &data, &data, &data, 3, row, state, next), &mut faults);
-    check_step("vr_step", &data, |state, next, row| ind::vr_step_in(&data, &data, 3, row, state, next, None, 0).unwrap(), &mut faults);
     check_step("mama_resume_one", &data, |state, next, row| ind::mama_resume_one(&data, 0.5, 0.5, false, row, state, next), &mut faults);
-    check_step("sum_step", &data, |state, next, row| ind::sum_step_in(&data, 3, row, state, next, None, 0).unwrap(), &mut faults);
-    check_step("ultosc_step", &data, |state, next, row| ind::ultosc_step(&data, &data, &data, 3, 3, 3, row, state, next), &mut faults);
-    check_step("imi_step", &data, |state, next, row| ind::imi_step(&data, &data, 3, row, state, next), &mut faults);
-    check_step("cci_step", &data, |state, next, row| ind::cci_step_in(&data, &data, &data, 3, row, state, next, None, 0).unwrap(), &mut faults);
-    check_step("cog_step", &data, |state, next, row| ind::cog_step(&data, 3, row, state, next), &mut faults);
-    check_step("linreg_step", &data, |state, next, row| ind::linreg_step(&data, 3, ind::LinregLine::Value, row, state, next), &mut faults);
-    check_step("var_step", &data, |state, next, row| ind::var_step(&data, 3, Some(1.0), row, state, next), &mut faults);
-    check_step("correl_step", &data, |state, next, row| ind::correl_step(&data, &data, 3, row, state, next), &mut faults);
-    check_step("beta_step", &data, |state, next, row| ind::beta_step(&data, &data, 3, row, state, next), &mut faults);
-    check_step("stoch_step", &data, |state, next, row| ind::stoch_step(&data, &data, &data, 3, &[(3, 0), (3, 1)], row, state, next), &mut faults);
-    check_step("stoch_step_complete", &data, |state, next, row| ind::stoch_step_complete(&data, &data, &data, 3, &[(3, 0), (3, 1)], row, state, next), &mut faults);
     check_step("dema_resume_one", &data, |state, next, row| ind::dema_resume_one(&data, 3, row, state, next), &mut faults);
     check_step("tema_resume_one", &data, |state, next, row| ind::tema_resume_one(&data, 3, row, state, next), &mut faults);
     check_step("t3_resume_one", &data, |state, next, row| ind::t3_resume_one(&data, 3, 0.5, row, state, next), &mut faults);
-    check_step("trima_step", &data, |state, next, row| ind::trima_step(&data, 3, row, state, next), &mut faults);
     check_step("kama_resume_one", &data, |state, next, row| ind::kama_resume_one(&data, 3, row, state, next), &mut faults);
     check_step("ema_resume_one", &data, |state, next, row| ind::ema_resume_one(&data, 3, row, state, next), &mut faults);
-    check_step("ma_step", &data, |state, next, row| ind::ma_step(&data, 3, 0, row, state, next), &mut faults);
-    check_step("vwma_step", &data, |state, next, row| ind::vwma_step(&data, &data, 3, row, state, next), &mut faults);
-    check_step("hma_step", &data, |state, next, row| ind::hma_step(&data, 3, row, state, next), &mut faults);
-    check_step("bbi_step", &data, |state, next, row| ind::bbi_step(&data, 3, 3, 3, 3, row, state, next), &mut faults);
 
     for (name, kernel, ops) in [
-        ("crsi", K::ConnorsRsi { rsi_len: 3, streak_len: 3, rank_len: 3 }, 1usize),
+        ("hv", K::HistoricalVolatility { period: 3, annualization: 0.5 }, 1usize),
+        ("accbands", K::AccelerationBand { period: 3, upper: false }, 2),
+        ("emv", K::EaseOfMovement { period: 3 }, 3),
+        ("cmf", K::ChaikinMoneyFlow { period: 3 }, 4),
+        ("coppock", K::Coppock { period: 3, long: 3, short: 3 }, 1),
+        ("rvi", K::RelativeVigor { period: 3, signal: false }, 4),
+        ("dkx", K::FiniteComposition(ind::FiniteComposition::dkx(Some(3)).unwrap()), 4),
+        ("wvad", K::WilliamsVariableAccumulationDistribution { period: 3 }, 5),
+        ("vr", K::VolumeRatio { period: 3 }, 2),
+        ("sum", K::WindowReduction { period: 3, reduction: volas_core::Reduction::Sum }, 1),
+        ("ultosc", K::UltimateOscillator { periods: [3, 3, 3] }, 3),
+        ("imi", K::IntradayMomentum { period: 3 }, 2),
+        ("cci", K::CommodityChannel { period: 3 }, 3),
+        ("cog", K::CenterOfGravity { period: 3 }, 1),
+        ("linreg", K::LinearRegression { period: 3, line: ind::LinregLine::Value }, 1),
+        ("beta", K::Beta { period: 3 }, 2),
+        ("stoch", K::Stochastic { period: 3, stages: [ind::MaStage::new(3, 0), ind::MaStage::new(3, 1)], rsi_period: None }, 3),
+        ("trima", K::MovingAverage(ind::MaStage::new(3, 5).unwrap()), 1),
+        ("sma", K::MovingAverage(ind::MaStage::new(3, 0).unwrap()), 1),
+        ("vwma", K::VolumeWeightedAverage { period: 3 }, 2),
+        ("hma", K::FiniteComposition(ind::FiniteComposition::hma(3).unwrap()), 1),
+        ("bbi", K::FiniteComposition(ind::FiniteComposition::bbi([3, 3, 3, 3]).unwrap()), 1),
+        ("crsi", K::ConnorsRsi { rsi_len: 3, streak_len: 3, rank_len: 3 }, 1),
         ("efi", K::ElderForce { period: 3 }, 2),
         ("mass_index", K::MassIndex { period: 3 }, 2),
         ("tsi", K::Tsi { long: 3, short: 3 }, 1),

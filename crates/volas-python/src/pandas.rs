@@ -818,9 +818,11 @@ fn gather(
     budget.charge_persistent(positions.len(), slots, "gather positions").map_err(pyerr)?;
     let kind = categories.optional_gather_kind(positions.iter().copied());
     let (plan, slot) = MaterializationPlan::single("column values", positions.len(), kind);
-    let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
     let result = categories.optional_gather_admitted(positions.iter().copied(), kind, &mut admitted, slot).map_err(pyerr)?;
     admitted.finish();
+    scope.commit();
     Ok(result)
 }
 

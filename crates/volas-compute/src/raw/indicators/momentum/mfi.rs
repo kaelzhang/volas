@@ -3,27 +3,6 @@ use super::*;
 use volas_core::missing::InputFact;
 use volas_numeric::window::SlidingWideSums;
 
-/// Money Flow Index (TA-Lib MFI): `100·posMF/(posMF+negMF)` over `period`, where each
-/// bar's money flow `tp·volume` (tp = (h+l+c)/3) is signed by `tp`'s direction vs the
-/// prior bar. A window whose flows sum to exactly 0 yields 0 — TA-Lib's result there,
-/// which TA-Lib reaches through an absolute `total < 1.0` threshold instead (a
-/// deliberate divergence: that threshold makes TA-Lib's MFI depend on the volume's
-/// unit; the exact sums make the zero test exact). Row 0 is at absolute
-/// position `origin` (flow `j`, of bar `j + 1`, at `origin + j`). First value at index
-/// `period` (lookback = period). The sliding sums recompute the leaving bar's flow,
-/// which is bit-identical to TA-Lib's stored value.
-#[cfg(test)]
-pub fn mfi(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    period: usize,
-    origin: usize,
-) -> Vec<f64> {
-    mfi_pass(high, low, close, volume, period, origin, &mut ())
-}
-
 /// MFI batch pass with terminal-state publication.
 pub fn mfi_pass<S: crate::pass::StateSink>(
     high: &[f64],
@@ -56,19 +35,6 @@ pub fn mfi_pass_with<S: crate::pass::StateSink>(
         }
         _ => mfi_pass_rows::<false, S>(high, low, close, volume, period, origin, states),
     }
-}
-
-/// MFI on input columns already admitted as finite.
-#[cfg(test)]
-pub fn mfi_complete(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-    period: usize,
-    origin: usize,
-) -> Vec<f64> {
-    mfi_pass_rows::<false, ()>(high, low, close, volume, period, origin, &mut ())
 }
 
 fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(

@@ -34,12 +34,6 @@ fn macd_line_in(
     kernels::ema_diff_seeded_in(close, fast, slow, states)
 }
 
-/// MACD line (DIF).
-#[cfg(test)]
-pub fn macd(close: &[f64], fast: usize, slow: usize) -> Vec<f64> {
-    macd_pass(close, fast, slow, &mut ())
-}
-
 pub(crate) fn macd_pass(
     close: &[f64],
     fast: usize,
@@ -48,12 +42,6 @@ pub(crate) fn macd_pass(
 ) -> Vec<f64> {
     let (fast, slow) = oscillator_periods(fast, slow);
     macd_line_in(close, fast, slow, states)
-}
-
-/// MACD signal line (DEA) — SMA-seeded EMA of the MACD line.
-#[cfg(test)]
-pub fn macd_signal(close: &[f64], fast: usize, slow: usize, signal: usize) -> Vec<f64> {
-    macd_signal_pass(close, fast, slow, signal, &mut ())
 }
 
 pub(crate) fn macd_signal_pass(
@@ -72,12 +60,6 @@ pub(crate) fn macd_signal_pass(
         return macd_signal_scaled(close, line, fast, slow, signal, false);
     }
     macd_signal_line(line, signal)
-}
-
-/// MACD histogram — TA-Lib convention `MACD - signal` (not the stock-pandas `2x`).
-#[cfg(test)]
-pub fn macd_histogram(close: &[f64], fast: usize, slow: usize, signal: usize) -> Vec<f64> {
-    macd_histogram_pass(close, fast, slow, signal, &mut ())
 }
 
 pub(crate) fn macd_histogram_pass(

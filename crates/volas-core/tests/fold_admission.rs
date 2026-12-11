@@ -217,9 +217,11 @@ fn missing_string_fold_fits_only_offsets_and_validity() {
         .unwrap();
     assert_eq!(mat.peak_bytes(), 24);
     let mut budget = MemoryBudget::with_cap(Some(24));
-    let mut admitted = mat.admit(&mut budget).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = mat.admit(&mut scope).unwrap();
     let output = fold.execute(&mut admitted).unwrap();
     admitted.finish();
+    scope.commit();
     let ColumnView::Str(buf, _) = output.view() else {
         unreachable!()
     };
@@ -270,9 +272,12 @@ fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
                 4,
             )
             .unwrap();
-        let mut admitted = mat.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope).unwrap();
         let reduced = fold.execute(&mut admitted).unwrap();
         admitted.finish();
+        scope.commit();
         assert!(!reduced.is_valid(0));
         assert!(reduced.is_valid(1));
         let ColumnView::Str(buf, _) = reduced.view() else {

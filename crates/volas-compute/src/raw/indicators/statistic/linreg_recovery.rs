@@ -1,29 +1,8 @@
-#[cfg(test)]
-use volas_numeric::window::window_lsb_exp_bounds;
 use super::LinregLine;
 use volas_numeric::exact::Csum;
 use volas_numeric::ieee::shift;
 use volas_numeric::window::{lossless_scale_exp, SlidingLinearState};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
-
-/// Reuse ordinary rounding when power-of-two scaling retains every input bit and
-/// the projection resolves at the window's scale. Otherwise read the exact linear form.
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-pub(super) fn read(rows: &[f64], line: LinregLine, k: f64, sum_x: f64, divisor: f64, project: impl FnOnce(f64, f64) -> f64) -> f64 {
-    let p = rows.len() as f64;
-    let scale_exp = lossless_scale_exp(window_lsb_exp_bounds(rows));
-    linreg_recover_read(
-        scale_exp,
-        k,
-        line == LinregLine::Angle,
-        |s| super::linreg_sums_shifted(rows, s),
-        |ks, sy, sxy| super::linreg_fit_of::<false>(p, sum_x, divisor, ks, sy, sxy),
-        project,
-        || exact_projection(rows, line),
-    )
-}
 
 pub(super) fn read_sliding(
     sums: &SlidingLinearState<'_>, period: usize, line: LinregLine, k: f64,
@@ -60,12 +39,7 @@ pub(super) fn read_borrowed(
     )
 }
 
-#[cfg(test)]
-pub(super) fn exact_projection(rows: &[f64], line: LinregLine) -> f64 {
-    exact_projection_rows(rows.iter().copied(), rows.len(), line)
-}
-
-fn exact_projection_rows(rows: impl Iterator<Item = f64>, period: usize, line: LinregLine) -> f64 {
+pub(super) fn exact_projection_rows(rows: impl Iterator<Item = f64>, period: usize, line: LinregLine) -> f64 {
     let (mut sum_y, mut sum_xy) = (WideSum::default(), WideSum::default());
     for (j, value) in rows.enumerate() {
         let w = Wide::of(value);

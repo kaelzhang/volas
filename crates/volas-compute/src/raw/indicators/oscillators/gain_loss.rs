@@ -1,6 +1,4 @@
 use crate::raw::smoothing;
-#[cfg(test)]
-use volas_numeric::scale::lower;
 use volas_numeric::scale::{widened, ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 
@@ -35,32 +33,8 @@ impl GainLoss {
         Some(Self(values))
     }
 
-    #[cfg(test)]
-    pub(super) fn append_state(self, state: &mut Vec<f64>) {
-        let mut words = [0.0; RSI_STATE];
-        self.write_state(&mut words);
-        state.extend(words);
-    }
-
     pub(crate) fn write_state(self, next: &mut [f64]) {
         self.0.write_state(next);
-    }
-
-    /// Seed by side, in the same order as Wilder's original recurrence.
-    #[cfg(test)]
-    pub(super) fn seed(close: &[f64], period: usize) -> Self {
-        let change = |i: usize| close[i] - close[i - 1];
-        let sums = smoothing::gain_loss_sums(period, change);
-        let averages = sums.map(|x| x / period as f64);
-        if !averages.iter().all(|x| x.is_finite()) {
-            let (gain, loss) = smoothing::gain_loss_seed(period, change);
-            return if gain.is_finite() && loss.is_finite() {
-                Self(ScaledState::plain([gain, loss]))
-            } else {
-                Self::wide_seed(&close[..=period], period, [gain, loss])
-            };
-        }
-        Self::ordinary_seed(sums, period)
     }
 
     pub(crate) fn ordinary_seed(sums: [f64; 2], period: usize) -> Self {
@@ -99,18 +73,6 @@ impl GainLoss {
                 ScalePower::LOWERED,
             ))
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[cfg(test)]
-    fn wide_seed(close: &[f64], period: usize, plain: [f64; 2]) -> Self {
-        if crate::missing::any_nan(close) {
-            return Self(ScaledState::plain(plain));
-        }
-        let (gain, loss) =
-            smoothing::gain_loss_seed(period, |i| lower(close[i]) - lower(close[i - 1]));
-        Self(ScaledState::scaled([gain, loss], ScalePower::LOWERED))
     }
 
     #[inline(always)]
@@ -193,46 +155,6 @@ impl GainLoss {
             averages.map(|value| value.scale_pow2(scale.exponent()).value()),
             scale,
         );
-    }
-
-    /// A positive Wilder side can at most halve in a single update. For a
-    /// block within the price band, a new nonzero change is at least one ulp
-    /// of its smallest price, so its contribution after any usize period also
-    /// fits. Take those blocks with the original recurrence in registers.
-    #[cfg(test)]
-    pub(super) fn walk<const BOUNDED: bool>(
-        &mut self,
-        avg: smoothing::Wilder,
-        close: &[f64],
-        mut emit: impl FnMut(usize, Self),
-    ) {
-        const ROWS: usize = 128;
-        const LOW: f64 = f64::from_bits((1023 - 800) << 52);
-        const HIGH: f64 = f64::from_bits((1023 + 500) << 52);
-        for (block, tail) in close[1..].chunks(ROWS).enumerate() {
-            let start = block * ROWS;
-            let mut prior = close[start];
-            let [mut gain, mut loss] = self.0.words();
-            let in_band = |x| x == 0.0 || (LOW..=HIGH).contains(&x);
-            if self.0.scale().is_plain()
-                && in_band(gain)
-                && in_band(loss)
-                && volas_numeric::ieee::within(&close[start..=start + tail.len()], -400, 400)
-            {
-                for (i, &current) in tail.iter().enumerate() {
-                    (gain, loss) = avg.gain_loss::<true>(gain, loss, current - prior);
-                    prior = current;
-                    emit(start + i, Self(ScaledState::plain([gain, loss])));
-                }
-                self.0 = ScaledState::plain([gain, loss]);
-            } else {
-                for (i, &current) in tail.iter().enumerate() {
-                    self.step::<BOUNDED>(avg, current, prior);
-                    prior = current;
-                    emit(start + i, *self);
-                }
-            }
-        }
     }
 
     #[cold]

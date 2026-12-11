@@ -33,7 +33,16 @@ fn every_stage_steps_to_its_batch_average() {
         for matype in 0..=8 {
             for period in [2, 3, 5] {
                 let stage = ind::MaStage::new(period, matype).unwrap();
-                let want = ind::generic_ma(&data, period, matype, 0);
+                let want = crate::raw::indicators::test_support::values(
+                    crate::indicators::generic_ma(
+                        &crate::raw::indicators::test_support::col(&data),
+                        period,
+                        matype,
+                        0,
+                        crate::raw::indicators::test_support::prop_options(),
+                        &mut crate::raw::indicators::test_support::budget(),
+                    ).unwrap(),
+                );
                 let term = |i: usize| data[i];
                 let (mut own, mut chained) = (stage.initial(data.len(), 0).unwrap(), stage.chained_initial(data.len(), 0).unwrap());
                 for row in 0..data.len() {

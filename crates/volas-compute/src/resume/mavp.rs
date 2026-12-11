@@ -567,9 +567,10 @@ mod tests {
         .unwrap();
         let mut plan = MaterializationPlan::new("EMA bank comparison", 10);
         let slot = plan.push_workspace(0, 64 * 1024);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
 
         let prices = [2.0, 2.5, 2.7, 4.5, 2.3, 3.8, 2.9, 4.9];
         let selectors = [3.0, 2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 3.0];
@@ -650,9 +651,10 @@ mod tests {
         .unwrap();
         let mut plan = MaterializationPlan::new("MAVP decode validation", 16);
         let slot = plan.push_workspace(0, 64 * 1024);
-        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let mut _b = MemoryBudget::host_default(); let mut _s = _b.scope();
+        let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
-        admitted.finish();
+        admitted.finish(); _s.commit();
 
         // Warmup record (fewer than max_period - 1 rows).
         let mut state = codec.start(10, &workspace).unwrap();
