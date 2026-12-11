@@ -6,9 +6,9 @@
 mod allocation;
 use allocation::{measure, measure_peak};
 use volas_core::{
-    stats::RankMethod, ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan,
-    ColumnView, DType, DataFrame, MemoryBudget, NanPolicy, Operand, Reduction, ReductionOptions,
-    Scalar, Tz, UnaryOp, VolasError, WindowOutputKind,
+    ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan,
+    ColumnView, DType, DataFrame, MemoryBudget, NanPolicy, Operand, RankMethod, Reduction,
+    ReductionOptions, Scalar, Tz, UnaryOp, VolasError, WindowOutputKind,
 };
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
@@ -176,7 +176,7 @@ fn cumulative_omit_admits_the_actual_bitmap_after_the_lower_bound() {
 
         let mut exact = MemoryBudget::with_cap(Some(peak));
         let result = col.cumulatively_reduce(op, options, &mut exact).unwrap();
-        assert_eq!(result.validity_mask(true), [true, false, true]);
+        assert_eq!(result.validity_mask(true).unwrap(), [true, false, true]);
         assert_eq!(result.get_f64(0), 2.0);
         assert_eq!(result.get_f64(2), last);
         assert_eq!(exact.committed(), col.len() as u128 * size_of::<f64>() as u128 + u128::from(bitmap));
@@ -215,7 +215,7 @@ fn float_transforms_admit_before_checking_integer_precision() {
         assert_eq!(short.committed(), 0);
 
         let mut exact = MemoryBudget::with_cap(Some(8));
-        assert!(matches!(run(&col, &mut exact), Err(VolasError::Overflow(message))
+        assert!(matches!(run(&col, &mut exact), Err(VolasError::PrecisionLoss(message))
             if message.contains("outside the float64-exact range")));
         assert_eq!(exact.committed(), 0);
     }
@@ -287,7 +287,7 @@ fn a_frame_refuses_its_combined_outputs_before_producing_a_column() {
 }
 
 fn same_bits(a: &Column, b: &Column) -> bool {
-    if a.validity_mask(true) != b.validity_mask(true) {
+    if a.validity_mask(true).unwrap() != b.validity_mask(true).unwrap() {
         return false;
     }
     match (a.view(), b.view()) {
@@ -334,11 +334,8 @@ fn a_cell_operand_matches_the_repeated_column_bit_for_bit() {
                 let host = MemoryBudget::host_default;
                 let right = Operand::Cell { cell, reflected: false };
                 let left = Operand::Cell { cell, reflected: true };
-                let expected = |column_result: volas_core::Result<Column>| column_result.and_then(|result| {
-                    if cell.is_valid(0) { Ok(result) } else { Column::na_of(col.dtype(), col.len()) }
-                });
-                same(&name(format!("{op:?}")), col.arith_in_budget(right, op, &mut host()), expected(col.arith_in_budget(Operand::Column(&repeated), op, &mut host())));
-                same(&name(format!("reflected {op:?}")), col.arith_in_budget(left, op, &mut host()), expected(repeated.arith_in_budget(Operand::Column(col), op, &mut host())));
+                same(&name(format!("{op:?}")), col.arith_in_budget(right, op, &mut host()), col.arith_in_budget(Operand::Column(&repeated), op, &mut host()));
+                same(&name(format!("reflected {op:?}")), col.arith_in_budget(left, op, &mut host()), repeated.arith_in_budget(Operand::Column(col), op, &mut host()));
             }
             if !cell.is_valid(0) {
                 continue;

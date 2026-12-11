@@ -207,3 +207,20 @@ def check_period_keys(frame: DataFrame) -> None:
 
 def check_directive_errors_are_value_errors(error: volas.DirectiveError) -> ValueError:
     return error
+
+
+def check_volas_error_hierarchy(
+    dtype_err: volas.DTypeError,
+    unsupported_err: volas.UnsupportedDTypeError,
+    oob_err: volas.OutOfBoundsError,
+    prec_err: volas.PrecisionLossError,
+    invalid_cast_err: volas.InvalidCastValueError,
+    directive_err: volas.DirectiveError,
+) -> tuple[TypeError, volas.DTypeError, OverflowError, ValueError, ValueError, volas.VolasError]:
+    base: volas.VolasError = dtype_err
+    base = unsupported_err
+    base = oob_err
+    base = prec_err
+    base = invalid_cast_err
+    base = directive_err
+    return dtype_err, unsupported_err, oob_err, prec_err, invalid_cast_err, base

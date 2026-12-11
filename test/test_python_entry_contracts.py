@@ -97,16 +97,16 @@ def test_constructor_materializes_uncached_directive_through_projection(window, 
 
 @pytest.mark.parametrize('dtype', ['float64', 'float32', 'complex128', 'U20', 'bool'])
 def test_na_fill_uses_explicit_target_representation(dtype):
+    from volas import errors
     s = DataFrame({'x': [1, None]})['x']
     fill = 0.5
     if dtype == 'U20':
-        with pytest.raises(OverflowError, match='na_value is not exactly representable'):
-            s.to_numpy(dtype=dtype, na_value=fill)
+        np.testing.assert_array_equal(s.to_numpy(dtype=dtype, na_value=fill), np.array(['1', '0.5'], dtype=dtype))
         fill = '0.5'
     elif dtype == 'bool':
-        with pytest.raises(TypeError, match='na_value must be a bool'):
-            s.to_numpy(dtype=dtype, na_value=fill)
-        fill = True
+        with pytest.raises(errors.DTypeError) as ei:
+            s.to_numpy(dtype=dtype, na_value='0.5')
+        assert isinstance(ei.value, TypeError)
     result = s.to_numpy(dtype=dtype, na_value=fill)
     np.testing.assert_array_equal(result, np.array([1, fill], dtype=dtype))
 
@@ -209,13 +209,17 @@ def test_na_fill_never_casts_an_unspecified_missing_payload(source):
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter('error', RuntimeWarning)
+        if isinstance(source[0], str):
+            with pytest.raises(TypeError, match='cannot convert a string column to int64'):
+                DataFrame({'x': source})['x'].to_numpy(dtype='int64', na_value=7)
+            return
         got = DataFrame({'x': source})['x'].to_numpy(dtype='int64', na_value=7)
     assert got.tolist() == [1, 7]
 
 
 def test_na_fill_leaves_present_nan_to_integer_admission():
     source = DataFrame({'x': [1., float('nan')]})['x']
-    with pytest.raises(TypeError, match='the integer dtype cannot represent the value at row 1'):
+    with pytest.raises(ValueError, match='NaN is not exactly representable as int64'):
         source.to_numpy(dtype='int64', na_value=7)
 
 

@@ -1,5 +1,5 @@
 //! pandas-compatible text / HTML rendering for `Series` / `DataFrame` / `Row`,
-//! plus the lower-level CSV cell formatting shared with `to_csv`.
+//! plus `float_format` parsing (CSV serialization lives in `volas-io`).
 //!
 //! The text layout reproduces pandas's console formatting closely (per-column
 //! float decimals, a leading sign-space on numeric / bool / string cells, a
@@ -10,113 +10,37 @@
 
 use pyo3::PyResult;
 use volas_core::ColumnView;
-use volas_core::{datetime::{self, FractionalSeconds}, Column, DataFrame, Index, IndexKind, Series, Tz};
+use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Series, Tz};
+pub(crate) use volas_io::{datetime_precision, MAX_FLOAT_PRECISION};
+use volas_io::{fmt_f64_with, index_label_csv};
 
 /// Default text for the NA singleton across data dtypes.
 pub(crate) const NA_REPR: &str = "<NA>";
 
-// ===========================================================================
-// CSV cell formatting (shared with `DataFrame.to_csv`)
-// ===========================================================================
-
-/// Format the `i`-th cell of a column as a CSV field (`na_rep` for any missing cell).
-pub(crate) fn cell_to_csv(
-    col: &Column,
-    i: usize,
-    na_rep: &str,
-    ff: Option<(Option<usize>, char)>,
-    precision: FractionalSeconds,
-) -> String {
-    if !col.is_valid(i) {
-        return na_rep.to_string();
-    }
-    match col.view() {
-        ColumnView::F64(v, _) if v[i].is_nan() => "NaN".to_string(),
-        ColumnView::F64(v, _) => match ff {
-            Some((prec, kind)) => fmt_f64_with(prec, kind, v[i]),
-            // Default: the shortest round-trippable form that keeps the decimal
-            // point, so `1.0` writes as "1.0" (Rust's `to_string` drops it to "1").
-            None => format!("{:?}", v[i]),
-        },
-        ColumnView::F32(v, _) if v[i].is_nan() => "NaN".to_string(),
-        ColumnView::F32(v, _) => match ff {
-            Some((prec, kind)) => fmt_f64_with(prec, kind, v[i] as f64),
-            None => format!("{:?}", v[i]),
-        },
-        ColumnView::Bool(v, _) => if v[i] { "True" } else { "False" }.to_string(),
-        ColumnView::I64(v, _) => v[i].to_string(),
-        ColumnView::I32(v, _) => v[i].to_string(),
-        ColumnView::Str(v, _) => v.get(i).to_string(),
-        ColumnView::Datetime(v, _) => datetime::format_ns_with_fraction(v[i], precision),
-    }
+fn reserve_text(out: &mut String, bytes: usize, role: &'static str) -> PyResult<()> {
+    reserve_text_in(out, bytes, role, &volas_core::MemoryBudget::host_default())
 }
 
-/// RFC-4180-escape a CSV field: a field containing the separator, a
-/// double-quote, or a line break is wrapped in double quotes with inner quotes
-/// doubled — otherwise volas's own read_csv (or any CSV reader) cannot parse
-/// the file back (silent structural corruption).
-fn csv_escape<'a>(field: &'a str, sep: &str) -> std::borrow::Cow<'a, str> {
-    if field.contains(sep) || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\"")).into()
-    } else {
-        field.into()
-    }
-}
-
-/// Append one CSV record to `out`: its fields escaped ([`csv_escape`]) and joined by
-/// `sep`, then a line break. A record of a single empty field is written `""`: an
-/// empty line is no record to a CSV reader (volas's and pandas's skip it), so the row
-/// would vanish on reading back. A record needs at least one field.
-pub(crate) fn push_csv_record<S: AsRef<str>>(out: &mut String, fields: &[S], sep: &str) -> PyResult<()> {
-    debug_assert!(!fields.is_empty(), "a CSV record has a field");
-    if let [only] = fields {
-        if only.as_ref().is_empty() {
-            reserve_text(out, 3, "CSV bytes")?;
-            out.push_str("\"\"\n");
-            return Ok(());
-        }
-    }
-    for (k, field) in fields.iter().enumerate() {
-        let field = csv_escape(field.as_ref(), sep);
-        reserve_text(out, field.len() + sep.len() + 1, "CSV bytes")?;
-        if k > 0 {
-            out.push_str(sep);
-        }
-        out.push_str(&field);
-    }
-    out.push('\n');
-    Ok(())
-}
-
-pub(crate) fn reserve_text(out: &mut String, bytes: usize, role: &'static str) -> PyResult<()> {
+fn reserve_text_in(
+    out: &mut String,
+    bytes: usize,
+    role: &'static str,
+    budget: &volas_core::MemoryBudget,
+) -> PyResult<()> {
     let capacity = out.capacity();
     if bytes <= capacity - out.len() {
         return Ok(());
     }
-    let needed = out.len() as u128 + bytes as u128;
-    volas_core::admit_bytes(bytes, needed, role).map_err(crate::pyerr)?;
-    let limit = (volas_core::host_memory() as u128).min(isize::MAX as u128);
-    let capacity = (2 * capacity as u128).min(limit).max(needed);
-    let additional = capacity.saturating_sub(out.len() as u128).min(usize::MAX as u128) as usize;
-    volas_core::reserve_row_storage(additional, role, |n| out.try_reserve_exact(n)).map_err(crate::pyerr)
+    let old_cap = capacity as u128;
+    let needed = (out.len() as u128).saturating_add(bytes as u128);
+    let limit = budget.remaining().min(isize::MAX as u128);
+    let max_grown = limit.saturating_sub(old_cap);
+    let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
+    let peak = old_cap.saturating_add(grown);
+    budget.check_transient(bytes, peak, role).map_err(crate::errors::pyerr)?;
+    let additional = grown.saturating_sub(out.len() as u128).min(usize::MAX as u128) as usize;
+    volas_core::reserve_row_storage(additional, role, |n| out.try_reserve_exact(n)).map_err(crate::errors::pyerr)
 }
-
-/// Format the `i`-th index label as a CSV field. An aware datetime label carries
-/// its UTC offset, so every row names its instant (a DST-repeated wall clock stays
-/// two distinct labels) and the file parses back to the same instants.
-pub(crate) fn index_label_csv(index: &Index, i: usize) -> String {
-    match index.kind() {
-        IndexKind::Range { .. } | IndexKind::IntRange(_) => index.label_at(i).as_i64().unwrap().to_string(),
-        IndexKind::Int64(v) => v[i].to_string(),
-        IndexKind::Datetime(v, tz) => datetime::format_ns_offset(v[i], tz),
-        IndexKind::Str(v) => v.get(i).to_owned(),
-    }
-}
-
-/// The most digits after the decimal point a `float_format` may ask for: the count the
-/// smallest float64 (2^-1074) needs to be written exactly, so no value has a digit past
-/// it. A longer field is zero padding only — and one row of it has no bound.
-pub(crate) const MAX_FLOAT_PRECISION: usize = 1074;
 
 /// Parse a printf-style float format `%[.prec](f|e|g)` (the common pandas
 /// `float_format` forms) into `(precision, kind)`; `None` if unrecognized.
@@ -138,44 +62,6 @@ pub(crate) fn parse_float_format(fmt: &str) -> Option<(Option<usize>, char)> {
         None => return None,
     };
     Some((prec, kind))
-}
-
-/// Apply a parsed [`parse_float_format`] spec to `x`.
-fn fmt_f64_with(prec: Option<usize>, kind: char, x: f64) -> String {
-    if !x.is_finite() {
-        return x.to_string();
-    }
-    let p = prec.unwrap_or(6);
-    match kind {
-        'e' => scientific(x, p),
-        'g' => {
-            // printf chooses notation using the exponent AFTER rounding to p
-            // significant digits (e.g. 999.9 at p=3 becomes 1e+03).
-            let p = p.max(1);
-            let rounded = format!("{x:.digits$e}", digits = p - 1);
-            let (mantissa, exponent) = rounded.split_once('e').expect("scientific form");
-            let exponent: i32 = exponent.parse().expect("decimal exponent");
-            if exponent < -4 || exponent >= p as i32 {
-                format!("{}e{exponent:+03}", trim_fraction(mantissa))
-            } else {
-                let decimals = (p as i64 - 1 - i64::from(exponent)).max(0) as usize;
-                trim_fraction(&format!("{x:.decimals$}")).to_string()
-            }
-        }
-        _ => format!("{x:.p$}"),
-    }
-}
-
-/// printf exponents have a sign and at least two digits.
-fn scientific(x: f64, precision: usize) -> String {
-    let raw = format!("{x:.precision$e}");
-    let (mantissa, exponent) = raw.split_once('e').expect("scientific form");
-    let exponent: i32 = exponent.parse().expect("decimal exponent");
-    format!("{mantissa}e{exponent:+03}")
-}
-
-fn trim_fraction(s: &str) -> &str {
-    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
 }
 
 /// pandas clamps min_rows to max_rows; 0 / None mean no explicit limit.
@@ -314,7 +200,7 @@ pub(crate) fn repr_row_truncation(n: usize) -> Option<(usize, usize)> {
 /// index of pure dates renders date-only, like pandas).
 fn is_midnight(ns: i64, tz: &Tz) -> bool {
     let (_, _, _, h, mi, s) = datetime::civil_parts_tz(ns, tz);
-    h == 0 && mi == 0 && s == 0 && ns.rem_euclid(1_000_000_000) == 0
+    h == 0 && mi == 0 && s == 0 && ns.rem_euclid(datetime::NS_PER_SEC) == 0
 }
 
 /// Format a UTC-ns instant as a `YYYY-MM-DD` date in `tz`.
@@ -426,18 +312,6 @@ fn float_cells<T: Copy + Into<f64>>(
             }
         })
         .collect()
-}
-
-/// Common fractional precision for the selected values of a datetime column.
-pub(crate) fn datetime_precision(values: impl Iterator<Item = i64>) -> FractionalSeconds {
-    let mut precision = FractionalSeconds::Seconds;
-    for ns in values {
-        precision = precision.max(FractionalSeconds::for_instant(ns));
-        if precision == FractionalSeconds::Nanoseconds {
-            break;
-        }
-    }
-    precision
 }
 
 /// Format a data column's cells at `rows`, pandas-style: per-column float
@@ -978,4 +852,45 @@ pub(crate) fn render_frame_html(df: &DataFrame) -> PyResult<String> {
     s.push_str("</div>");
     debug_assert_eq!(s.len() as u128, total);
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserve_text_in;
+    use pyo3::exceptions::PyMemoryError;
+    use pyo3::Python;
+    use volas_core::MemoryBudget;
+
+    #[test]
+    fn reserve_text_rejects_reallocation_peak_over_budget() {
+        let budget = MemoryBudget::with_cap(Some(100));
+        let mut out = String::new();
+        out.try_reserve_exact(60).unwrap();
+        out.push_str(&"a".repeat(60));
+        // Growing by 1 byte needs 61 bytes, so reallocating from 60 -> >=61
+        // transiently holds 60 + 61 = 121 bytes, exceeding the 100-byte budget.
+        let err = reserve_text_in(&mut out, 1, "index text bytes", &budget)
+            .expect_err("expected reallocation peak to exceed budget");
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            assert!(
+                err.is_instance_of::<PyMemoryError>(py),
+                "expected MemoryError, got {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn reserve_text_clamps_doubling_growth_to_transient_peak_budget() {
+        let budget = MemoryBudget::with_cap(Some(160));
+        let mut out = String::new();
+        out.try_reserve_exact(64).unwrap();
+        out.push_str(&"a".repeat(64));
+        // Doubling to 128 would transiently hold 64 + 128 = 192 > 160,
+        // while clamping growth to 160 - 64 = 96 fits needed (80) within 160.
+        reserve_text_in(&mut out, 16, "index text bytes", &budget)
+            .expect("clamped growth should fit within transient peak budget");
+        assert!(out.capacity() >= 80);
+        assert!(out.capacity() <= 96, "capacity {} exceeded clamped peak budget", out.capacity());
+    }
 }

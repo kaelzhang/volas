@@ -8,54 +8,111 @@
 //! use the directive forms (`df['ma:20']`, `df['median:30']`, …), which are
 //! the same kernels with caching and O(lookback) per-bar refresh.
 
-use crate::{non_negative, pyerr};
+use crate::convert::PyCount;
+use crate::errors::pyerr;
+use crate::series::PySeries;
+use crate::series_support::{col_to_series, require_aligned};
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{Clock, MemoryBudget, NanPolicy, ReductionOptions, Series};
+use volas_core::{
+    Clock, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Series,
+};
 
-use crate::series::PySeries;
+pub(crate) fn window_err(err: w::WindowError) -> PyErr { crate::errors::val_err(err.to_string()) }
 
-pub(crate) fn window_err(err: w::WindowError) -> PyErr { PyValueError::new_err(err.to_string()) }
+/// Single owner of `rolling(window, min_periods, center, skipna, min_count, nan_policy)`
+/// argument validation shared by `Series.rolling` and `DataFrame.rolling`.
+pub(crate) fn parse_rolling_spec(
+    window: PyCount,
+    min_periods: Option<PyCount>,
+    center: bool,
+    skipna: bool,
+    min_count: PyCount,
+    nan_policy: &str,
+) -> PyResult<WinSpec> {
+    let window = window.into_positive("window")?;
+    let min_periods = match min_periods {
+        Some(m) => m.into_non_negative("min_periods")?,
+        None => window,
+    };
+    w::validate_window(window, min_periods).map_err(window_err)?;
+    let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+    Ok(WinSpec { window, min_periods, center, options })
+}
 
-/// Resolve pandas's four exclusive EW decay spellings to the smoothing factor.
-pub(crate) fn resolve_alpha(
+/// Single owner of `expanding(min_periods, skipna, min_count, nan_policy)`
+/// argument validation shared by `Series.expanding` and `DataFrame.expanding`.
+pub(crate) fn parse_expanding_spec(
+    min_periods: PyCount,
+    skipna: bool,
+    min_count: PyCount,
+    nan_policy: &str,
+) -> PyResult<WinSpec> {
+    let min_periods = min_periods.into_non_negative("min_periods")?;
+    let options = crate::reduction::options(skipna, min_count, nan_policy)?;
+    Ok(WinSpec {
+        window: usize::MAX,
+        min_periods,
+        center: false,
+        options,
+    })
+}
+
+pub(crate) struct EwmSpec {
+    pub(crate) alpha: f64,
+    pub(crate) adjust: bool,
+    pub(crate) clock: Clock,
+    pub(crate) nan_policy: NanPolicy,
+    pub(crate) min_periods: usize,
+}
+
+/// Single owner of `ewm(...)` argument validation shared by `Series.ewm` and
+/// `DataFrame.ewm`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_ewm_spec(
     com: Option<f64>,
     span: Option<f64>,
     halflife: Option<f64>,
     alpha: Option<f64>,
-) -> PyResult<f64> {
-    let given = [com.is_some(), span.is_some(), halflife.is_some(), alpha.is_some()];
-    if given.iter().filter(|&&g| g).count() != 1 {
-        return Err(PyValueError::new_err(
-            "ewm requires exactly one of com / span / halflife / alpha",
-        ));
+    min_periods: PyCount,
+    adjust: bool,
+    ignore_na: bool,
+    nan_policy: &str,
+) -> PyResult<EwmSpec> {
+    let min_periods = min_periods.into_non_negative("min_periods")?;
+    let alpha = w::resolve_alpha(com, span, halflife, alpha).map_err(window_err)?;
+    let nan_policy = crate::reduction::nan_policy(nan_policy)?;
+    Ok(EwmSpec {
+        alpha,
+        adjust,
+        clock: crate::reduction::clock(ignore_na),
+        nan_policy,
+        min_periods,
+    })
+}
+
+pub(crate) fn parse_interpolation(spec: &str) -> PyResult<QuantileInterpolation> {
+    match spec {
+        "linear" => Ok(QuantileInterpolation::Linear),
+        "lower" => Ok(QuantileInterpolation::Lower),
+        "higher" => Ok(QuantileInterpolation::Higher),
+        "nearest" => Ok(QuantileInterpolation::Nearest),
+        "midpoint" => Ok(QuantileInterpolation::Midpoint),
+        other => Err(crate::errors::val_err(format!(
+            "interpolation must be one of linear/lower/higher/nearest/midpoint, got {other:?}"
+        ))),
     }
-    // A NaN or infinite decay degenerates to alpha=0 / NaN — an all-NA or
-    // frozen no-signal column. alpha=0 is already rejected, so the other
-    // spellings must reject their equivalent too.
-    if let Some(c) = com {
-        if !(c >= 0.0 && c.is_finite()) {
-            return Err(PyValueError::new_err("ewm com must be finite and >= 0"));
-        }
-        return Ok(1.0 / (1.0 + c));
-    }
-    if let Some(s) = span {
-        if !(s >= 1.0 && s.is_finite()) {
-            return Err(PyValueError::new_err("ewm span must be finite and >= 1"));
-        }
-        return Ok(2.0 / (s + 1.0));
-    }
-    if let Some(h) = halflife {
-        if !(h > 0.0 && h.is_finite()) {
-            return Err(PyValueError::new_err("ewm halflife must be finite and > 0"));
-        }
-        return Ok(-(-(2.0f64.ln()) / h).exp_m1());
-    }
-    let a = alpha.expect("exactly one spelling is set");
-    w::validate_alpha(a).map_err(window_err)?;
-    Ok(a)
+}
+
+pub(crate) fn parse_window_rank_method(method: &str) -> PyResult<RankMethod> {
+    let parsed = crate::series_transform::parse_rank_method(method).ok_or_else(|| {
+        crate::errors::val_err(format!(
+            "rank method must be 'average', 'min' or 'max', got {method:?}"
+        ))
+    })?;
+    w::validate_rank(parsed).map_err(window_err)?;
+    Ok(parsed)
 }
 
 /// The shared engine: a window specification over one series. `window ==
@@ -68,7 +125,7 @@ pub(crate) struct WinSpec {
 }
 
 impl WinSpec {
-    pub(crate) fn request<'a>(&self, metric: WindowMetric<'a>) -> WindowRequest<'a> {
+    pub(crate) fn request(&self, metric: WindowMetric) -> WindowRequest {
         WindowRequest::Trailing {
             window: self.window,
             min_periods: self.min_periods,
@@ -80,15 +137,20 @@ impl WinSpec {
 }
 
 fn apply(
-    request: WindowRequest<'_>, series: &Series, other: Option<&PySeries>,
+    py: Python<'_>,
+    request: WindowRequest,
+    series: &Series,
+    other: Option<&PySeries>,
 ) -> PyResult<PySeries> {
     let other = other.map(|other| {
-        crate::require_aligned(series.index(), other.inner.index())?;
+        require_aligned(series.index(), other.inner.index())?;
         other.inner.data().require_numeric().map_err(pyerr)?;
         Ok::<_, PyErr>(other.inner.data())
     }).transpose()?;
-    let data = request.run(series.data(), other, &mut MemoryBudget::host_default()).map_err(pyerr)?;
-    crate::col_to_series(series, data)
+    let data = py.detach(|| {
+        request.run(series.data(), other, &mut MemoryBudget::host_default())
+    }).map_err(pyerr)?;
+    col_to_series(series, data)
 }
 
 /// `s.rolling(window)` — fixed-window aggregation (`min_periods` gates each
@@ -119,172 +181,99 @@ pub struct PyEwm {
     pub(crate) min_periods: usize,
 }
 
-#[pymethods]
-impl PyRolling {
-    /// Present-value count per window (pandas `count`); int64, gaps are NA.
-    fn count(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Count), &self.series, None)
-    }
-    /// Distinct present values per window (pandas `nunique`); int64.
-    fn nunique(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Nunique), &self.series, None)
-    }
-    /// Rolling sum (pandas `sum`).
-    fn sum(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Sum), &self.series, None)
-    }
-    /// Rolling mean (pandas `mean`).
-    fn mean(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Mean), &self.series, None)
-    }
-    /// Rolling median (pandas `median`).
-    fn median(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Median), &self.series, None)
-    }
-    /// Rolling minimum (pandas `min`).
-    fn min(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Min), &self.series, None)
-    }
-    /// Rolling maximum (pandas `max`).
-    fn max(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Max), &self.series, None)
-    }
-    /// Rolling sample variance (pandas `var(ddof=1)`).
-    #[pyo3(signature = (ddof = 1))]
-    fn var(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Var(non_negative("ddof", ddof)?)), &self.series, None)
-    }
-    /// Rolling sample standard deviation (pandas `std(ddof=1)`).
-    #[pyo3(signature = (ddof = 1))]
-    fn std(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Std(non_negative("ddof", ddof)?)), &self.series, None)
-    }
-    /// Standard error of the mean (pandas `sem`).
-    #[pyo3(signature = (ddof = 1))]
-    fn sem(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Sem(non_negative("ddof", ddof)?)), &self.series, None)
-    }
-    /// Bias-corrected sample skewness (pandas `skew`; >= 3 present values).
-    fn skew(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Skew), &self.series, None)
-    }
-    /// Bias-corrected excess kurtosis (pandas `kurt`; >= 4 present values).
-    fn kurt(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Kurt), &self.series, None)
-    }
-    /// Rolling quantile (pandas `quantile(q, interpolation='linear')`).
-    #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Quantile { q, interpolation }), &self.series, None)
-    }
-    /// Rank of each row's value within its own window (pandas `rank`).
-    #[pyo3(signature = (method = "average", ascending = true, pct = false))]
-    fn rank(&self, method: &str, ascending: bool, pct: bool) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Rank { method, ascending, pct }), &self.series, None)
-    }
-    /// First present value per window (pandas `first`), dtype-preserving.
-    fn first(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::First), &self.series, None)
-    }
-    /// Last present value per window (pandas `last`), dtype-preserving.
-    fn last(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Last), &self.series, None)
-    }
-    /// Rolling Pearson correlation against another series (pandas `corr`).
-    fn corr(&self, other: &PySeries) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Corr), &self.series, Some(other))
-    }
-    /// Rolling sample covariance against another series (pandas `cov`).
-    #[pyo3(signature = (other, ddof = 1))]
-    fn cov(&self, other: &PySeries, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Cov(non_negative("ddof", ddof)?)), &self.series, Some(other))
-    }
+macro_rules! impl_trailing_series_window {
+    ($ty:ty) => {
+        #[pymethods]
+        impl $ty {
+            /// Present-value count per window (pandas `count`); int64, gaps are NA.
+            fn count(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Count), &self.series, None)
+            }
+            /// Distinct present values per window (pandas `nunique`); int64.
+            fn nunique(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Nunique), &self.series, None)
+            }
+            /// Window sum (pandas `sum`).
+            fn sum(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Sum), &self.series, None)
+            }
+            /// Window mean (pandas `mean`).
+            fn mean(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Mean), &self.series, None)
+            }
+            /// Window median (pandas `median`).
+            fn median(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Median), &self.series, None)
+            }
+            /// Window minimum (pandas `min`).
+            fn min(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Min), &self.series, None)
+            }
+            /// Window maximum (pandas `max`).
+            fn max(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Max), &self.series, None)
+            }
+            /// Window sample variance (pandas `var(ddof=1)`).
+            #[pyo3(signature = (ddof = PyCount::Valid(1)), text_signature = "($self, ddof=1)")]
+            fn var(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_count)] ddof: PyCount) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Var(ddof.into_non_negative("ddof")?)), &self.series, None)
+            }
+            /// Window sample standard deviation (pandas `std(ddof=1)`).
+            #[pyo3(signature = (ddof = PyCount::Valid(1)), text_signature = "($self, ddof=1)")]
+            fn std(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_count)] ddof: PyCount) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Std(ddof.into_non_negative("ddof")?)), &self.series, None)
+            }
+            /// Standard error of the mean (pandas `sem`).
+            #[pyo3(signature = (ddof = PyCount::Valid(1)), text_signature = "($self, ddof=1)")]
+            fn sem(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_count)] ddof: PyCount) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Sem(ddof.into_non_negative("ddof")?)), &self.series, None)
+            }
+            /// Bias-corrected sample skewness (pandas `skew`; >= 3 present values).
+            fn skew(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Skew), &self.series, None)
+            }
+            /// Bias-corrected excess kurtosis (pandas `kurt`; >= 4 present values).
+            fn kurt(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Kurt), &self.series, None)
+            }
+            /// Window quantile (pandas `quantile(q, interpolation='linear')`).
+            #[pyo3(signature = (q, interpolation = "linear"))]
+            fn quantile(&self, py: Python<'_>, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PySeries> {
+                let interpolation = parse_interpolation(interpolation)?;
+                apply(py, self.spec.request(WindowMetric::Quantile { q, interpolation }), &self.series, None)
+            }
+            /// Rank of each row's value within its window (pandas `rank`).
+            #[pyo3(signature = (method = "average", ascending = true, pct = false))]
+            fn rank(&self, py: Python<'_>, method: &str, ascending: bool, pct: bool) -> PyResult<PySeries> {
+                let method = parse_window_rank_method(method)?;
+                apply(py, self.spec.request(WindowMetric::Rank { method, ascending, pct }), &self.series, None)
+            }
+            /// First present value per window (pandas `first`), dtype-preserving.
+            fn first(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::First), &self.series, None)
+            }
+            /// Last present value per window (pandas `last`), dtype-preserving.
+            fn last(&self, py: Python<'_>) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Last), &self.series, None)
+            }
+            /// Window Pearson correlation against another series (pandas `corr`).
+            fn corr(&self, py: Python<'_>, other: &PySeries) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Corr), &self.series, Some(other))
+            }
+            /// Window sample covariance against another series (pandas `cov`).
+            #[pyo3(signature = (other, ddof = PyCount::Valid(1)), text_signature = "($self, other, ddof=1)")]
+            fn cov(&self, py: Python<'_>, other: &PySeries, #[pyo3(from_py_with = crate::convert::extract_count)] ddof: PyCount) -> PyResult<PySeries> {
+                apply(py, self.spec.request(WindowMetric::Cov(ddof.into_non_negative("ddof")?)), &self.series, Some(other))
+            }
+        }
+    };
 }
 
-#[pymethods]
-impl PyExpanding {
-    /// Expanding present-value count; int64.
-    fn count(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Count), &self.series, None)
-    }
-    /// Expanding distinct present values; int64.
-    fn nunique(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Nunique), &self.series, None)
-    }
-    /// Expanding sum.
-    fn sum(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Sum), &self.series, None)
-    }
-    /// Expanding mean.
-    fn mean(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Mean), &self.series, None)
-    }
-    /// Expanding median.
-    fn median(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Median), &self.series, None)
-    }
-    /// Expanding minimum.
-    fn min(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Min), &self.series, None)
-    }
-    /// Expanding maximum.
-    fn max(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Max), &self.series, None)
-    }
-    /// Expanding sample variance (`ddof=1`).
-    #[pyo3(signature = (ddof = 1))]
-    fn var(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Var(non_negative("ddof", ddof)?)), &self.series, None)
-    }
-    /// Expanding sample standard deviation (`ddof=1`).
-    #[pyo3(signature = (ddof = 1))]
-    fn std(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Std(non_negative("ddof", ddof)?)), &self.series, None)
-    }
-    /// Expanding standard error of the mean.
-    #[pyo3(signature = (ddof = 1))]
-    fn sem(&self, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Sem(non_negative("ddof", ddof)?)), &self.series, None)
-    }
-    /// Expanding skewness.
-    fn skew(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Skew), &self.series, None)
-    }
-    /// Expanding excess kurtosis.
-    fn kurt(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Kurt), &self.series, None)
-    }
-    /// Expanding quantile.
-    #[pyo3(signature = (q, interpolation = "linear"))]
-    fn quantile(&self, #[pyo3(from_py_with = crate::convert::extract_real)] q: f64, interpolation: &str) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Quantile { q, interpolation }), &self.series, None)
-    }
-    /// Expanding rank of each row's value within all history so far.
-    #[pyo3(signature = (method = "average", ascending = true, pct = false))]
-    fn rank(&self, method: &str, ascending: bool, pct: bool) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Rank { method, ascending, pct }), &self.series, None)
-    }
-    /// First present value so far, dtype-preserving.
-    fn first(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::First), &self.series, None)
-    }
-    /// Last present value so far, dtype-preserving.
-    fn last(&self) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Last), &self.series, None)
-    }
-    /// Expanding Pearson correlation against another series.
-    fn corr(&self, other: &PySeries) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Corr), &self.series, Some(other))
-    }
-    /// Expanding sample covariance against another series.
-    #[pyo3(signature = (other, ddof = 1))]
-    fn cov(&self, other: &PySeries, #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64) -> PyResult<PySeries> {
-        apply(self.spec.request(WindowMetric::Cov(non_negative("ddof", ddof)?)), &self.series, Some(other))
-    }
-}
+impl_trailing_series_window!(PyRolling);
+impl_trailing_series_window!(PyExpanding);
 
 impl PyEwm {
-    fn apply(&self, metric: EwmMetric, other: Option<&PySeries>) -> PyResult<PySeries> {
+    fn apply(&self, py: Python<'_>, metric: EwmMetric, other: Option<&PySeries>) -> PyResult<PySeries> {
         let request = WindowRequest::Ewm {
             alpha: self.alpha,
             adjust: self.adjust,
@@ -293,38 +282,38 @@ impl PyEwm {
             min_periods: self.min_periods,
             metric,
         };
-        apply(request, &self.series, other)
+        apply(py, request, &self.series, other)
     }
 }
 
 #[pymethods]
 impl PyEwm {
     /// Exponentially-weighted mean (pandas `ewm(...).mean()`).
-    pub(crate) fn mean(&self) -> PyResult<PySeries> {
-        self.apply(EwmMetric::Mean, None)
+    pub(crate) fn mean(&self, py: Python<'_>) -> PyResult<PySeries> {
+        self.apply(py, EwmMetric::Mean, None)
     }
     /// Exponentially-weighted (un-normalized) sum; like pandas, only defined
     /// for `adjust=True`.
-    pub(crate) fn sum(&self) -> PyResult<PySeries> {
-        self.apply(EwmMetric::Sum, None)
+    pub(crate) fn sum(&self, py: Python<'_>) -> PyResult<PySeries> {
+        self.apply(py, EwmMetric::Sum, None)
     }
     /// Exponentially-weighted variance (pandas `var(bias=False)`).
     #[pyo3(signature = (bias = false))]
-    pub(crate) fn var(&self, bias: bool) -> PyResult<PySeries> {
-        self.apply(EwmMetric::Var { bias }, None)
+    pub(crate) fn var(&self, py: Python<'_>, bias: bool) -> PyResult<PySeries> {
+        self.apply(py, EwmMetric::Var { bias }, None)
     }
     /// Exponentially-weighted standard deviation.
     #[pyo3(signature = (bias = false))]
-    pub(crate) fn std(&self, bias: bool) -> PyResult<PySeries> {
-        self.apply(EwmMetric::Std { bias }, None)
+    pub(crate) fn std(&self, py: Python<'_>, bias: bool) -> PyResult<PySeries> {
+        self.apply(py, EwmMetric::Std { bias }, None)
     }
     /// Exponentially-weighted covariance against another series.
     #[pyo3(signature = (other, bias = false))]
-    fn cov(&self, other: &PySeries, bias: bool) -> PyResult<PySeries> {
-        self.apply(EwmMetric::Cov { bias }, Some(other))
+    fn cov(&self, py: Python<'_>, other: &PySeries, bias: bool) -> PyResult<PySeries> {
+        self.apply(py, EwmMetric::Cov { bias }, Some(other))
     }
     /// Exponentially-weighted correlation against another series.
-    fn corr(&self, other: &PySeries) -> PyResult<PySeries> {
-        self.apply(EwmMetric::Corr, Some(other))
+    fn corr(&self, py: Python<'_>, other: &PySeries) -> PyResult<PySeries> {
+        self.apply(py, EwmMetric::Corr, Some(other))
     }
 }

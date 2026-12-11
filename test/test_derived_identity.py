@@ -3,7 +3,7 @@ import pickle
 
 import numpy as np
 import pytest
-from volas import DataFrame
+from volas import DataFrame, errors
 
 
 def bits(actual, expected):
@@ -319,7 +319,7 @@ def test_failed_tf_projection_preserves_source_freshness(form):
     with pytest.raises(ValueError, match='stale'):
         f.to_numpy()
     # The first staged refresh succeeds; the second cannot convert volume losslessly.
-    with pytest.raises(OverflowError):
+    with pytest.raises(errors.PrecisionLossError):
         if form == 'getitem':
             f[['close>open', 'obv']]
         else:

@@ -32,7 +32,7 @@ def test_whole_frame_reduction_classifies_before_mixed_dtype_arithmetic():
     assert int(value) == integer
 
     mixed = volas.DataFrame({"integer": np.array([integer], dtype=np.int64), "float": [0.5]})
-    with pytest.raises(OverflowError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         mixed.sum(axis=None)
 
 

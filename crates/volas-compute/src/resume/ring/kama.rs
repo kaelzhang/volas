@@ -1,9 +1,11 @@
 //! The observation-window activity for Kaufman's adaptive moving average.
 
 use super::{Numerator, Words, read_integer, read_u32, write_integer};
-use crate::raw::indicators::kama_sc_ratio;
+use crate::raw::indicators::{
+    kama_sc, kama_sc_for, kama_sc_wide_values, kama_step_scaled, kama_step_wide,
+};
 use crate::resume::pipeline::Projection;
-use volas_numeric::scale::{Magnitude, ScalePower};
+use volas_numeric::scale::ScalePower;
 use volas_numeric::wide::Wide;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -28,13 +30,9 @@ impl Changes {
 
     fn alpha(self, start: f64, newest: f64, scale: f64) -> f64 {
         let direct = if self.overflow == 0 { self.direct.mean([1, 1]) } else { f64::INFINITY };
-        let distance = (newest - start).abs();
-        let (sum, distance) = if direct.is_finite() && distance.is_finite() {
-            (direct, distance)
-        } else {
-            (self.fitted.mean([1, 1]), (newest * scale - start * scale).abs())
-        };
-        kama_sc_ratio(if sum <= distance { 1.0 } else { distance / sum })
+        kama_sc_for::<false>(newest, start, direct, || {
+            kama_sc(newest * scale - start * scale, self.fitted.mean([1, 1]))
+        })
     }
 }
 
@@ -71,15 +69,7 @@ impl Kama {
                 let elapsed = if self.average.is_some() { elapsed } else { 1 };
                 let previous = self.average.unwrap_or(previous);
                 let alpha = self.changes.alpha(old(expired), newest, scale);
-                let units = self.units.for_step(Magnitude::of(previous), Magnitude::of(newest));
-                let previous = units.convert(previous, self.units);
-                let input = units.input(newest);
-                let value = if elapsed == 1 {
-                    crate::raw::smoothing::ema_blend(previous, input, alpha)
-                } else {
-                    let old = (1.0 - alpha).powf(elapsed as f64);
-                    ((Wide::of(previous) * old + Wide::of(input) * alpha) / (old + alpha)).value()
-                };
+                let (value, units) = kama_step_scaled(previous, self.units, newest, alpha, elapsed);
                 self.average = Some(value);
                 self.units = units;
             }
@@ -110,33 +100,24 @@ impl Kama {
             update(&mut self.changes.direct, newest, previous, 1.0);
             if !self.poisoned && remaining + 1 == span {
                 let start = old(expired)[0];
-                let distance = (newest[0].value() - start.value()).abs();
                 let volatility = self.changes.direct.mean([1, 1]);
-                let efficiency = if distance.is_finite() && volatility.is_finite() {
-                    if volatility <= distance { 1.0 } else { distance / volatility }
-                } else {
-                    let distance = difference(newest[0], start).abs();
-                    let volatility = crate::raw::indicators::wide_window_sum(self.changes.direct);
-                    if volatility <= distance { 1.0 } else { (distance / volatility).value() }
-                };
-                let mut alpha = kama_sc_ratio(efficiency);
-                if self.extended.is_some() && elapsed > 1 {
-                    alpha /= (1.0 - alpha).powf(elapsed as f64) + alpha;
-                }
+                let alpha = kama_sc_for::<false>(newest[0].value(), start.value(), volatility, || {
+                    kama_sc_wide_values(
+                        difference(newest[0], start).abs(),
+                        crate::raw::indicators::wide_window_sum(self.changes.direct),
+                    )
+                });
                 let prior = self.extended.unwrap_or(previous[0]);
-                let input = newest[0];
-                let scale = if !prior.value().is_finite() || !input.value().is_finite() {
-                    ScalePower::LOWERED
-                } else if self.units == ScalePower::LOWERED {
-                    self.units
-                } else {
-                    self.units.for_step(Magnitude::of(prior.at(-self.units.exponent())), Magnitude::of(input.value()))
-                };
-                let value = crate::raw::smoothing::ema_blend(prior.at(-scale.exponent()), input.at(-scale.exponent()), alpha);
-                let next = scale.to_wide(value);
-                self.units = if scale == ScalePower::LOWERED && next.exponent().is_some_and(|e| e < 1012) {
-                    ScalePower::PLAIN
-                } else { scale };
+                let (_, next, units) = kama_step_wide(
+                    prior.at(-self.units.exponent()),
+                    prior.value().is_finite(),
+                    self.units,
+                    |scale| prior.at(-scale.exponent()),
+                    newest[0],
+                    alpha,
+                    if self.extended.is_some() { elapsed } else { 1 },
+                );
+                self.units = units;
                 self.extended = Some(next);
             }
         }

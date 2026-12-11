@@ -8,12 +8,11 @@
 
 use numpy::npyffi::{get_type_object, NpyTypes, PY_ARRAY_API};
 use numpy::{PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use crate::PySeries;
+use crate::series::PySeries;
 
 /// `2^63` as `f64` — exact power of two in every binary floating-point format
 /// (binary64, 80-bit extended, IEEE binary128, double-double).
@@ -128,27 +127,27 @@ impl DeferredError<'_> {
             match self {
                 Self::Ready(err) => Ok(err),
                 Self::MissingLabel(key) => {
-                    Ok(PyKeyError::new_err(format!("label {} not found", key.repr()?)))
+                    Ok(crate::errors::key_err(format!("label {} not found", key.repr()?)))
                 }
-                Self::InvalidDatetimeLabel { key, cause } => Ok(PyKeyError::new_err(format!(
+                Self::InvalidDatetimeLabel { key, cause } => Ok(crate::errors::key_err(format!(
                     "invalid datetime label {}: {}",
                     key.repr()?,
                     cause.value(py)
                 ))),
                 Self::MissingSliceBound { obj, right } => {
                     let side = if right { "right" } else { "left" };
-                    Ok(PyKeyError::new_err(format!(
+                    Ok(crate::errors::key_err(format!(
                         "Cannot get {side} slice bound for non-monotonic index with a \
                          missing label {}. Either sort the index or specify an existing label.",
                         obj.str()?
                     )))
                 }
-                Self::BadSliceBound { kind, obj } => Ok(PyTypeError::new_err(format!(
+                Self::BadSliceBound { kind, obj } => Ok(crate::errors::type_err(format!(
                     "cannot do slice indexing on {kind} index with these indexers [{}] of type {}",
                     obj.str()?,
                     obj.get_type().name()?
                 ))),
-                Self::InvalidDatetimeSliceBound { obj, cause } => Ok(PyTypeError::new_err(format!(
+                Self::InvalidDatetimeSliceBound { obj, cause } => Ok(crate::errors::type_err(format!(
                     "cannot slice a DatetimeIndex with {}: {}",
                     obj.repr()?,
                     cause.value(py)
@@ -213,7 +212,7 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     if is_numpy_scalar(v) {
         return Ok(Some(0));
     }
-    if v.is_instance_of::<crate::PyDataFrame>() {
+    if v.is_instance_of::<crate::frame::PyDataFrame>() {
         return Ok(Some(2));
     }
     if v.is_instance_of::<PySeries>() {
@@ -221,7 +220,7 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     }
     if let Some(ndim) = v.getattr_opt("ndim")? {
         if ndim.is_instance_of::<PyBool>() {
-            return Err(PyTypeError::new_err("ndim must be a non-negative integer"));
+            return Err(crate::errors::type_err("ndim must be a non-negative integer"));
         }
         return ndim.extract::<usize>().map(Some);
     }
@@ -242,7 +241,7 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
             if let Ok(array) = arr.cast::<PyUntypedArray>() {
                 return Ok(Some(array.ndim()));
             }
-            return Err(PyTypeError::new_err(format!(
+            return Err(crate::errors::type_err(format!(
                 "__array__() must return a numpy.ndarray, got {}",
                 arr.get_type().name()?
             )));
@@ -257,7 +256,7 @@ pub(crate) fn rank(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
 /// looks at a kind character itself: what each input kind materializes to — a volas
 /// dtype, a dtype its values decide, or a refusal — is [`Materializes::numpy`]'s.
 ///
-/// [`Materializes::numpy`]: crate::materializes::Materializes::numpy
+/// [`Materializes::numpy`]: Materializes::numpy
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NumpyKind {
     Bool,
@@ -327,9 +326,9 @@ impl NumpyKind {
     /// so a masked one is refused exactly as an unmasked one is, never read as a
     /// missing cell.
     ///
-    /// [`Materializes::numpy`]: crate::materializes::Materializes::numpy
+    /// [`Materializes::numpy`]: Materializes::numpy
     pub(crate) fn no_dtype(self) -> Option<NoDType> {
-        crate::materializes::Materializes::refusal(self)
+        Materializes::refusal(self)
     }
 }
 
@@ -346,11 +345,50 @@ impl NoDType {
     /// The kind's one refusal.
     pub(crate) fn error(self) -> PyErr {
         match self {
-            Self::Complex => crate::coerce::no_complex_dtype(),
-            Self::Timedelta => crate::coerce::no_timedelta_dtype(),
-            Self::Binary => crate::coerce::binary_numpy_dtype_error(),
+            Self::Complex => no_complex_dtype(),
+            Self::Timedelta => no_timedelta_dtype(),
+            Self::Binary => binary_numpy_dtype_error(),
         }
     }
+}
+
+/// The refusal of a NumPy byte-string or void value, array or scalar, masked or not,
+/// alike; it names the kind only, never the stored bytes.
+pub(crate) fn binary_numpy_dtype_error() -> PyErr {
+    crate::pyerr(volas_core::VolasError::UnsupportedDType(
+        "NumPy byte-string and void values hold bytes, and bytes have no volas dtype".into(),
+    ))
+}
+
+pub(crate) fn no_complex_dtype() -> PyErr {
+    crate::pyerr(volas_core::VolasError::UnsupportedDType(
+        "complex values have no volas dtype; take .real / .imag / abs() explicitly".into(),
+    ))
+}
+
+/// The error for a duration (`np.timedelta64`, `datetime.timedelta`) given as a
+/// column value: volas has no timedelta dtype, and a duration is never read as a
+/// bare number of its unit.
+pub(crate) fn no_timedelta_dtype() -> PyErr {
+    crate::pyerr(volas_core::VolasError::UnsupportedDType(
+        "timedelta values have no volas dtype; convert them explicitly, e.g. \
+         arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for \
+         integer counts of the array's unit"
+            .into(),
+    ))
+}
+
+/// A NumPy method called as NumPy's own (`numpy.ndarray.<name>(array, *args)`): what
+/// the array is, never what a subclass's override of `name` makes of it.
+pub(crate) fn ndarray_method<'py>(
+    array: &Bound<'py, PyAny>,
+    name: &str,
+    args: &[Bound<'py, PyAny>],
+    kwargs: Option<&Bound<'py, pyo3::types::PyDict>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = array.py();
+    let call: Vec<Bound<'py, PyAny>> = std::iter::once(array.clone()).chain(args.iter().cloned()).collect();
+    py.get_type::<PyUntypedArray>().getattr(name)?.call(pyo3::types::PyTuple::new(py, call)?, kwargs)
 }
 
 /// The dtype NumPy holds for `v`: a NumPy array's own descriptor, a NumPy scalar's;
@@ -423,7 +461,7 @@ pub(crate) fn label_integer<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bou
         if array.ndim() != 0 {
             return Ok(None);
         }
-        crate::coerce::ndarray_method(key, "item", &[], None)?
+        ndarray_method(key, "item", &[], None)?
     } else {
         numpy_scalar_item(key)?
     };
@@ -506,7 +544,7 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
         if array.ndim() != 0 {
             return Ok(None);
         }
-        crate::coerce::ndarray_method(key, "item", &[], None)?
+        ndarray_method(key, "item", &[], None)?
     } else {
         numpy_scalar_item(key)?
     };
@@ -517,4 +555,118 @@ pub(crate) fn integer_index_label(key: &Bound<'_, PyAny>) -> PyResult<Option<Num
         }));
     }
     wide_numpy_float_label(&item).map(Some)
+}
+
+/// What a 1-D column input materializes to, decided from what it declares before any
+/// value is read — the one owner of "which volas dtype will this input be".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Materializes {
+    /// A column of this dtype.
+    To(volas_core::DType),
+    /// A column whose dtype is decided while it is read: by its values (an `object`
+    /// array, a list), or by the format an import reads.
+    Undecided,
+    /// No column: what the input holds has no volas dtype.
+    Refused(NoDType),
+}
+
+impl Materializes {
+    pub(crate) fn numpy(kind: NumpyKind, itemsize: usize) -> Self {
+        use volas_core::DType;
+        match kind {
+            NumpyKind::Float if itemsize == 4 => Self::To(DType::F32),
+            NumpyKind::Float => Self::To(DType::F64),
+            NumpyKind::Signed if itemsize == 4 => Self::To(DType::I32),
+            NumpyKind::Signed | NumpyKind::Unsigned => Self::To(DType::I64),
+            NumpyKind::Bool => Self::To(DType::Bool),
+            NumpyKind::Instant => Self::To(DType::Datetime),
+            NumpyKind::FixedText | NumpyKind::VarText => Self::To(DType::Utf8),
+            NumpyKind::Object | NumpyKind::Other => Self::Undecided,
+            NumpyKind::Complex => Self::Refused(NoDType::Complex),
+            NumpyKind::Duration => Self::Refused(NoDType::Timedelta),
+            NumpyKind::Bytes | NumpyKind::Void => Self::Refused(NoDType::Binary),
+        }
+    }
+
+    pub(crate) fn refusal(kind: NumpyKind) -> Option<NoDType> {
+        match Self::numpy(kind, 0) {
+            Self::Refused(no) => Some(no),
+            Self::To(_) | Self::Undecided => None,
+        }
+    }
+
+    pub(crate) fn array_like(v: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        use volas_core::DType;
+        if rank(v)?.is_some_and(|rank| rank != 1) {
+            return Ok(None);
+        }
+        let Some(kind) = dtype_kind(v)? else { return Ok(None) };
+        if kind == NumpyKind::Instant {
+            return Ok(Some(Self::To(DType::Datetime)));
+        }
+        if v.getattr("dtype")?.getattr_opt("itemsize")?.is_none() {
+            return Ok(None);
+        }
+        let by_items = |dtype: DType| -> PyResult<Option<Self>> { Ok(Some(Self::To(dtype))) };
+        match kind {
+            NumpyKind::Complex | NumpyKind::Duration | NumpyKind::Bytes | NumpyKind::Void => {
+                Ok(Some(Self::numpy(kind, 0)))
+            }
+            NumpyKind::Instant => Ok(Some(Self::To(DType::Datetime))),
+            NumpyKind::Unsigned => Ok(Some(Self::To(DType::I64))),
+            NumpyKind::Object => Ok(Some(Self::Undecided)),
+            NumpyKind::Signed => by_items(DType::I64),
+            NumpyKind::Float => by_items(DType::F64),
+            NumpyKind::Bool => by_items(DType::Bool),
+            NumpyKind::FixedText | NumpyKind::VarText => by_items(DType::Utf8),
+            NumpyKind::Other => Ok(None),
+        }
+    }
+
+    pub(crate) fn range(len: usize) -> Self {
+        Self::To(if len == 0 { volas_core::DType::F64 } else { volas_core::DType::I64 })
+    }
+
+    pub(crate) fn dtype(self) -> Option<volas_core::DType> {
+        match self {
+            Self::To(dtype) => Some(dtype),
+            Self::Undecided | Self::Refused(_) => None,
+        }
+    }
+
+    pub(crate) fn refuse(self) -> PyResult<()> {
+        match self {
+            Self::Refused(no) => Err(no.error()),
+            Self::To(_) | Self::Undecided => Ok(()),
+        }
+    }
+
+    pub(crate) fn retained_bytes(self, (kind, itemsize): (NumpyKind, usize), len: usize) -> u128 {
+        use volas_core::DType;
+        let n = len as u128;
+        match self {
+            Self::To(DType::F32 | DType::I32) => n.saturating_mul(4),
+            Self::To(DType::F64 | DType::I64 | DType::Datetime) => n.saturating_mul(8),
+            Self::To(DType::Utf8) => {
+                let text = match kind {
+                    NumpyKind::FixedText => n.saturating_mul(itemsize as u128),
+                    NumpyKind::VarText
+                    | NumpyKind::Bool
+                    | NumpyKind::Signed
+                    | NumpyKind::Unsigned
+                    | NumpyKind::Float
+                    | NumpyKind::Complex
+                    | NumpyKind::Instant
+                    | NumpyKind::Duration
+                    | NumpyKind::Bytes
+                    | NumpyKind::Void
+                    | NumpyKind::Object
+                    | NumpyKind::Other => 0,
+                };
+                n.saturating_add(1).saturating_mul(8).saturating_add(text)
+            }
+            Self::To(DType::Bool) | Self::Undecided => n,
+            Self::Refused(_) => 0,
+        }
+    }
 }

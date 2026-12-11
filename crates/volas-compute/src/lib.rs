@@ -9,19 +9,30 @@
 
 #![doc = include_str!("../README.md")]
 
+mod admission;
 mod buf;
 mod column_kernel;
 mod guard;
-pub use guard::decode_state_count;
+mod missing;
+mod pass;
+mod raw;
+mod state_words;
+
 pub mod indicators;
 pub mod kernels;
-pub mod missing;
-pub mod pass;
+pub mod metadata;
 pub mod resume;
-pub use resume::{IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState, write_ring_state};
-#[cfg(test)]
-mod window_scale_tests;
-#[cfg(test)]
-mod window_work;
-pub mod raw;
+pub mod ring;
 pub mod window;
+
+pub use guard::decode_state_count;
+pub use resume::{
+    IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState, RetentionPolicy,
+    write_ring_state,
+};
+pub use state_words::{StateWordArena, StateWordWriter, StateWords};
+
+#[cfg(all(test, volas_test_work))]
+mod window_scale_tests;
+#[cfg(all(test, volas_test_work))]
+mod window_work;

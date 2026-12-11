@@ -2,13 +2,16 @@
 
 use std::ops::Range;
 
-use volas_core::dataframe::{RingLayout, RingNode, RingSeed, RingSnapshot, RingStep, RingTail};
+use crate::ring::{RingLayout, RingNode, RingSeed, RingSnapshot, RingStep, RingTail};
 
 use super::{
     AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Result, SUMMARY,
     Rolling, Sample, WindowKind, WindowSpec, capacity_error, extrema, invalid_state, read_position, write_payload,
 };
-use crate::resume::{BINDING, HEADER, IndicatorCodec, SCHEMA, StageSpec, StageSpecs, read_integer};
+use crate::resume::{
+    BINDING, HEADER, IndicatorCodec, SCHEMA, StageSpec, StageSpecs, StepOutcome, StepResult,
+    into_step_outcome, kernel, read_u32,
+};
 use crate::resume::borrowed::advance_stage;
 use crate::resume::activity::RowInput;
 use crate::resume::direction::Direction;
@@ -208,8 +211,8 @@ impl IndicatorCodec {
     #[allow(clippy::too_many_arguments)]
     pub fn advance_ring(&self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         values: &[Option<f64>], clock: Clock, workspace: &AdmittedWorkspace,
-        resident: u128) -> Result<Option<f64>> {
-        self.advance_input_ring(ring, first_node, absolute, RowInput::Values(values), clock, workspace, resident)
+        resident: u128) -> Result<StepOutcome> {
+        into_step_outcome(self.advance_input_ring(ring, first_node, absolute, RowInput::Values(values), clock, workspace, resident))
     }
 
     /// Stage a borrowed ring update from native numeric slots.
@@ -218,8 +221,8 @@ impl IndicatorCodec {
         &self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         values: &[volas_core::Scalar], clock: Clock, workspace: &AdmittedWorkspace,
         resident: u128,
-    ) -> Result<Option<f64>> {
-        self.advance_input_ring(ring, first_node, absolute, RowInput::Scalars(values), clock, workspace, resident)
+    ) -> Result<StepOutcome> {
+        into_step_outcome(self.advance_input_ring(ring, first_node, absolute, RowInput::Scalars(values), clock, workspace, resident))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -227,14 +230,14 @@ impl IndicatorCodec {
         &self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
         input: RowInput<'_>, clock: Clock, workspace: &AdmittedWorkspace,
         resident: u128,
-    ) -> Result<Option<f64>> {
+    ) -> StepResult<Option<f64>> {
         let slots = self.kernel.inputs();
         input.check_width(slots)?;
         if let Some(period) = self.rating_period() {
             workspace.check(1, resident)?;
             let mut options = self.options;
             options.recursive_clock = clock;
-            return Direction::advance_rating(self, ring, first_node, period, absolute, input, options);
+            return Ok(Direction::advance_rating(self, ring, first_node, period, absolute, input, options)?);
         }
         let nodes = self.nodes().ok_or_else(invalid_state)?;
         let recovery = workspace.remaining_bytes().map_or(0, |bytes| u128::from(bytes).saturating_sub(resident));
@@ -248,13 +251,13 @@ impl IndicatorCodec {
                     active == nodes.prefix(i) + spec.math_width(composition),
                 _ => false,
             };
-            if active != layout.kernel_words && !compact_scalar { return Err(invalid_state()); }
+            if active != layout.kernel_words && !compact_scalar { return Err(invalid_state().into()); }
         }
         workspace.check(1, resident)?;
 
         if self.has_ultimate_close() {
             let close_node = end_node;
-            if ring.kernel_len(close_node) != Some(Rolling::CLOSE_WORDS) { return Err(invalid_state()); }
+            if ring.kernel_len(close_node) != Some(Rolling::CLOSE_WORDS) { return Err(invalid_state().into()); }
             ring.hold_row(close_node)?;
             let close = ring.operands(close_node).ok_or_else(invalid_state)?;
             let (values, next) = Rolling::ultimate_input(absolute, input, clock, self.options.nan_policy, close.prev_kernel)?;
@@ -308,7 +311,7 @@ impl IndicatorCodec {
     #[allow(clippy::too_many_arguments)]
     fn advance_node(&self, ring: &mut RingStep<'_>, index: usize, absolute: usize, observed: bool,
         cursor: Option<IndicatorCursor>, node: NodeSpec<'_>, values: &[Option<f64>],
-        clock: Clock, window_clock: Clock, stage_local: bool, workspace: &AdmittedWorkspace, resident: u128, recovery: u128) -> Result<(IndicatorCursor, Option<Projection>)> {
+        clock: Clock, window_clock: Clock, stage_local: bool, workspace: &AdmittedWorkspace, resident: u128, recovery: u128) -> StepResult<(IndicatorCursor, Option<Projection>)> {
         let newest = Sample::new(absolute, values);
         let window_clock = match node {
             NodeSpec::Window(spec, _) => spec.clock(window_clock),
@@ -337,7 +340,7 @@ impl IndicatorCodec {
             let (header, current) = operands.prev_kernel.split_at(HEADER);
             let (candidate_header, candidate) = operands.next_kernel.split_at_mut(HEADER);
             if header[..BINDING].iter().zip(self.binding).any(|(a, b)| a.to_bits() != b.to_bits()) {
-                return Err(invalid_state());
+                return Err(invalid_state().into());
             }
             let cursor = IndicatorCursor::read(&header[BINDING..]).ok_or_else(invalid_state)?;
             let next_cursor = cursor.candidate(absolute, observed)?;
@@ -385,7 +388,7 @@ impl IndicatorCodec {
                 if operands.positions.len() != operands.count + 1 || old.len > spec.period
                     || operands.tails[..spec.slots].iter().any(Option::is_none)
                 {
-                    return Err(invalid_state());
+                    return Err(invalid_state().into());
                 }
                 let get = |i| borrowed_sample(&operands.tails, operands.positions, start + i, spec.slots)
                     .expect("core ring admits matching position and operand tracks");
@@ -496,38 +499,37 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
     if nodes.is_empty() || nodes.end > snapshot.len() { return Err(invalid_state()); }
     let first = snapshot.node(nodes.start).ok_or_else(invalid_state)?;
     let binding = first.kernel.get(..BINDING).ok_or_else(invalid_state)?;
-    if binding[4] == 14.0 && read_integer(&binding[6..8]) == Some(DirectionalLine::Adxr.tag()) {
+    let tag = read_u32(binding[4]).ok_or_else(invalid_state)?;
+    if tag == kernel::TAG_DIRECTIONAL && kernel::binding_arg(binding, 0) == Some(DirectionalLine::Adxr.tag()) {
         if nodes.len() != 2 || binding[0].to_bits() != SCHEMA.to_bits() { return Err(invalid_state()); }
-        let period = read_integer(&binding[8..10]).filter(|&period| period != 0).ok_or_else(invalid_state)?;
+        let period = kernel::binding_arg(binding, 1).filter(|&period| period != 0).ok_or_else(invalid_state)?;
         let lag = snapshot.node(nodes.start + 1).ok_or_else(invalid_state)?;
         return Direction::snapshot_rating(first, lag, period, words);
     }
-    let count = match binding[4] {
-        7.0 => 2,
-        8.0 => {
-            let min = read_integer(&binding[6..8]).ok_or_else(invalid_state)?;
-            let max = read_integer(&binding[8..10]).ok_or_else(invalid_state)?;
+    let family = kernel::ring_family_descriptor(tag);
+    let count = match family.nodes {
+        kernel::RingNodeCount::Fixed(count) => count,
+        kernel::RingNodeCount::MavpSpan => {
+            let min = kernel::binding_arg(binding, 0).ok_or_else(invalid_state)?;
+            let max = kernel::binding_arg(binding, 1).ok_or_else(invalid_state)?;
             max.checked_sub(min).and_then(|span| span.checked_add(1)).ok_or_else(invalid_state)?
         }
-        12.0 => if read_integer(&binding[14..16]).ok_or_else(invalid_state)? == 0 { 2 } else { 3 },
-        13.0 => {
-            let rsi = read_integer(&binding[10..12]).ok_or_else(invalid_state)?;
-            let smoothing = read_integer(&binding[12..14]).ok_or_else(invalid_state)?;
+        kernel::RingNodeCount::OptionalArg { arg, base } => {
+            base + usize::from(kernel::binding_arg(binding, arg).ok_or_else(invalid_state)? != 0)
+        }
+        kernel::RingNodeCount::Stochastic => {
+            let rsi = kernel::binding_arg(binding, 2).ok_or_else(invalid_state)?;
+            let smoothing = kernel::binding_arg(binding, 3).ok_or_else(invalid_state)?;
             1 + usize::from(rsi != 0) + smoothing
         }
-        15.0 => 2 + usize::from(read_integer(&binding[10..12]).ok_or_else(invalid_state)? != 0),
-        24.0 => 2 + usize::from(read_integer(&binding[12..14]).ok_or_else(invalid_state)? != 0),
-        25.0 => 4,
-        35.0 | 39.0 | 46.0 | 53.0 => 2,
-        _ => 1,
     };
-    let local = if matches!(binding[4], 12.0 | 13.0 | 15.0 | 24.0 | 25.0 | 29.0 | 33.0 | 35.0 | 39.0 | 46.0) { LOCAL } else { 0 };
+    let local = if family.has_local { LOCAL } else { 0 };
     if count != nodes.len() { return Err(invalid_state()); }
     let cursor = IndicatorCursor::read(first.kernel.get(BINDING..HEADER).ok_or_else(invalid_state)?)
         .ok_or_else(invalid_state)?;
-    let prefix = if binding[4] == 8.0 { usize::MAX } else { cursor.range().len() };
-    let scalar_window = (binding[4] == 13.0 && read_integer(&binding[8..10]) == Some(1))
-        .then(|| usize::from(read_integer(&binding[10..12]).is_some_and(|period| period != 0)));
+    let prefix = if family.unbounded_prefix { usize::MAX } else { cursor.range().len() };
+    let scalar_window = (family.has_scalar_window && kernel::binding_arg(binding, 1) == Some(1))
+        .then(|| usize::from(kernel::binding_arg(binding, 2).is_some_and(|period| period != 0)));
     let mut expected = 0usize;
     for (i, index) in nodes.clone().enumerate() {
         let node = snapshot.node(index).ok_or_else(invalid_state)?;
@@ -553,7 +555,7 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
     if expected != words.len() { return Err(invalid_state()); }
     let mut remaining = words;
     for (i, index) in nodes.enumerate() {
-        let node = snapshot.node(index).expect("validated ring node");
+        let node = snapshot.node(index).ok_or_else(invalid_state)?;
         let header = local + if i == 0 { HEADER } else { 0 };
         let scalar_extrema = scalar_window == Some(i);
         let kernel_width = if scalar_extrema { header + SUMMARY } else { node.kernel.len() };
@@ -562,11 +564,11 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
         remaining = if node.layout.slots == 0 {
             tail
         } else {
-            let (spec, _, start) = snapshot_window(&node, header, prefix, scalar_extrema).expect("validated window");
-            let payload_width = spec.word_len(None).expect("validated width") - SUMMARY;
+            let (spec, _, start) = snapshot_window(&node, header, prefix, scalar_extrema)?;
+            let payload_width = spec.word_len(None)?.checked_sub(SUMMARY).ok_or_else(invalid_state)?;
             let (payload, tail) = tail.split_at_mut(payload_width);
             write_payload(spec, |i| {
-                borrowed_sample(&node.tails, node.positions, start + i, spec.slots).expect("validated ring tracks")
+                borrowed_sample(&node.tails, node.positions, start + i, spec.slots).unwrap_or_else(|| Sample::new(0, &[]))
             }, node.count - start, payload);
             tail
         };
@@ -607,7 +609,7 @@ mod tests {
         assert_eq!(seeds[1].positions, &[40.0, 41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0, 48.0, 49.0]);
 
         let mut state = codec.restore(&pass.after, &workspace).unwrap();
-        assert_eq!(codec.advance_row(&mut state, 50, &[Some(110.0)], codec.clock(), &workspace).unwrap(), None);
+        assert_eq!(codec.advance_row(&mut state, 50, &[Some(110.0)], codec.clock(), &workspace).unwrap(), StepOutcome::Value(None));
         assert_eq!(state.word_len(), codec.state_words_for_prefix(11).unwrap());
     }
 }

@@ -19,12 +19,7 @@ pub(crate) enum Value {
 
 impl Value {
     pub(crate) fn truth(self) -> Option<bool> {
-        match self {
-            Self::Int(i) => Some(i != 0),
-            Self::Float(f) => Some(f != 0.0),
-            Self::Bool(b) => b,
-            Self::NA => None,
-        }
+        self.scalar().truth()
     }
 
     pub(crate) fn scalar(self) -> Scalar {
@@ -146,7 +141,10 @@ fn arithmetic_op(op: Op) -> Option<ArithOp> {
 }
 
 fn budget(workspace: Option<&AdmittedWorkspace>) -> MemoryBudget {
-    MemoryBudget::with_cap(workspace.map(|workspace| workspace.remaining_bytes().unwrap_or(0)))
+    match workspace {
+        Some(workspace) => MemoryBudget::with_cap(Some(workspace.remaining_bytes().unwrap_or(0))),
+        None => MemoryBudget::host_default(),
+    }
 }
 
 pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
@@ -159,13 +157,13 @@ pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, workspace: Op
                 if let Some(row) = (0..promoted.len()).find(|&row| {
                     promoted.numeric_scalar_at(row).and_then(neg_numeric).is_err()
                 }) {
-                    return volas_compute::missing::input_error_at_row(error, origin + row);
+                    return volas_compute::resume::input_error_at_row(error, origin + row);
                 }
             }
             error
         });
     }
-    let values = (0..c.len()).map(|i| Ok(at(c, i).expect("numeric operand").truth().map(|truth| !truth)));
+    let values = (0..c.len()).map(|i| Ok(c.truth_at(i).map(|truth| !truth)));
     collect_fixed(c.len(), DType::Bool, c.null_count() != 0, false, workspace, values, Column::bool_with)
 }
 
@@ -182,7 +180,7 @@ pub(crate) fn binary_column(op: Op, l: &Column, r: &Column, origin: usize, works
         }
         // Match the hot step's pairwise precision gate and f64 result dtype.
         let apply = |row| arith_f64(l.numeric_scalar_at(row)?, r.numeric_scalar_at(row)?, op)
-            .map_err(|error| volas_compute::missing::input_error_at_row(error, origin + row));
+            .map_err(|error| volas_compute::resume::input_error_at_row(error, origin + row));
         if l.dtype() == DType::I64 || r.dtype() == DType::I64 {
             let outside = |column: &Column, row| {
                 column.as_i64().is_some_and(|values| !volas_core::numeric::in_f64_domain(values[row]))

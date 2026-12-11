@@ -7,8 +7,8 @@ use crate::format::{
     render_frame, render_frame_html, Dimensions,
     DisplayOpts, NA_REPR,
 };
-#[allow(unused_imports)]
-use crate::*;
+use crate::frame::PyDataFrame;
+use crate::parse_ff;
 
 #[pymethods]
 impl PyDataFrame {
@@ -51,13 +51,13 @@ impl PyDataFrame {
         index: bool,
         na_rep: &str,
         float_format: Option<&str>,
-        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] max_rows: Option<i64>,
-        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] min_rows: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_count)] max_rows: Option<crate::convert::PyCount>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_count)] min_rows: Option<crate::convert::PyCount>,
         show_dimensions: bool,
     ) -> PyResult<String> {
         let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
-        let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;
-        let min_rows = min_rows.map(|n| non_negative("min_rows", n)).transpose()?;
+        let max_rows = max_rows.map(|n| n.into_non_negative("max_rows")).transpose()?;
+        let min_rows = min_rows.map(|n| n.into_non_negative("min_rows")).transpose()?;
         let view = self.read()?;
         let df = view.as_ref();
         let ff = parse_ff(float_format)?;

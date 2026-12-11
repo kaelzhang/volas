@@ -19,7 +19,10 @@ mod tests;
 #[cfg(test)]
 mod tests_rules;
 #[cfg(test)]
-mod tests_tzif;
+pub(crate) mod tests_tzif;
+
+/// Maximum permitted absolute UTC offset in seconds (`|offset| < 86_400`).
+pub const MAX_ABS_OFFSET_SECS: i32 = 86_399;
 
 /// A wall-clock interpretation of the instant axis. Named zones share immutable
 /// rules, so existing values keep their snapshot when the data source changes.
@@ -83,7 +86,7 @@ impl Tz {
     pub fn fixed(secs: i32) -> Result<Tz> {
         match secs {
             0 => Ok(Tz::Utc),
-            s if s.unsigned_abs() < 86_400 => Ok(Tz::Offset(s)),
+            s if s.unsigned_abs() <= MAX_ABS_OFFSET_SECS as u32 => Ok(Tz::Offset(s)),
             s => Err(VolasError::Value(format!("a UTC offset of {s} s is not under a day"))),
         }
     }
@@ -98,6 +101,11 @@ impl Tz {
 
     /// Reuse an interval position across ordered bulk queries.
     pub fn cursor(&self) -> TzCursor<'_> { TzCursor::new(self) }
+
+    /// Decompose one real instant in this zone once for every calendar field.
+    pub fn civil(&self, ns: i64) -> Civil {
+        self.wall(ns)
+    }
 
     pub fn civil_parts(&self, ns: i64) -> (i64, i64, i64, i64, i64, i64) {
         let c = self.civil(ns);
@@ -149,11 +157,11 @@ impl Tz {
     /// Localize an array using interval cursors, keeping fractions and NaT.
     pub fn localize_values(&self, values: &[i64], from: &Tz) -> Result<Vec<i64>> {
         let (mut source, mut target) = (from.cursor(), self.cursor());
-        values.iter().map(|&ns| {
+        crate::stats::try_collect(values.len(), values.iter().map(|&ns| {
             if ns == datetime::NAT { return Ok(ns); }
             let wall = ns as i128 + source.offset_secs_at(ns) as i128 * 1_000_000_000;
             target.localize_wall_ns(wall)
-        }).collect()
+        }))
     }
 
     /// Replace civil fields, keeping the side of a fold when the destination
@@ -304,20 +312,32 @@ pub(crate) fn parse_offset_seconds(s: &str) -> Option<i32> {
     let digits = |f: &str, n: usize| -> Option<i32> {
         (f.len() == n && f.bytes().all(|b| b.is_ascii_digit())).then(|| f.parse().ok())?
     };
-    let fields: Vec<&str> = if rest.contains(':') {
-        rest.split(':').collect()
+    let mut fields = [""; 3];
+    let mut count = 0usize;
+    if rest.contains(':') {
+        for part in rest.split(':') {
+            if count == 3 {
+                return None;
+            }
+            fields[count] = part;
+            count += 1;
+        }
     } else if rest.len() == 1 {
-        vec![rest]
+        fields[0] = rest;
+        count = 1;
     } else if rest.is_ascii() && matches!(rest.len(), 2 | 4 | 6) {
-        (0..rest.len()).step_by(2).map(|i| &rest[i..i + 2]).collect()
+        count = rest.len() / 2;
+        for (i, slot) in fields[..count].iter_mut().enumerate() {
+            *slot = &rest[i * 2..i * 2 + 2];
+        }
     } else {
         return None;
-    };
+    }
     let mut parts = [0i32; 3];
-    for (i, f) in fields.iter().enumerate() {
+    for (i, &f) in fields[..count].iter().enumerate() {
         // the hour may be one digit (`+8`, `+8:30`); every other field is two
         let v = if i == 0 && f.len() == 1 { digits(f, 1) } else { digits(f, 2) };
-        *parts.get_mut(i)? = v?;
+        parts[i] = v?;
     }
     let [h, m, sec] = parts;
     (h < 24 && m < 60 && sec < 60).then_some(sign * (h * 3600 + m * 60 + sec))
@@ -385,7 +405,7 @@ pub fn format_offset(secs: i32, sep: &str) -> String {
     out
 }
 
-fn write_offset(secs: i32, sep: &str, out: &mut String) {
+pub(crate) fn write_offset(secs: i32, sep: &str, out: &mut String) {
     let sign = if secs < 0 { '-' } else { '+' };
     let a = secs.unsigned_abs();
     write!(out, "{sign}{:02}{sep}{:02}", a / 3600, a % 3600 / 60).unwrap();

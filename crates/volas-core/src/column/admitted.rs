@@ -25,7 +25,7 @@ impl<'a> From<&'a Column> for Operand<'a> {
 
 impl Operand<'_> {
     /// The operand's own storage facts (no pairing with the left column).
-    fn shape(self) -> OperandShape {
+    pub(super) fn shape(self) -> OperandShape {
         let (column, cell) = match self {
             Operand::Column(column) => (column, false),
             Operand::Cell { cell, .. } => (cell, true),
@@ -96,11 +96,13 @@ impl Column {
     }
 
     /// The values as float64 for a float64 computation (`op` names it in the
-    /// error): a float64 column is read in place, any other column converted
-    /// once (see [`to_f64_domain`](Self::to_f64_domain)).
+    /// error): a dense (all-valid) float64 column is read in place, any other
+    /// column (including a nullable float64 column) is converted once so missing
+    /// cells read as `NaN` rather than raw storage placeholders (see
+    /// [`to_f64_domain`](Self::to_f64_domain)).
     pub fn f64_domain(&self, op: &str) -> Result<std::borrow::Cow<'_, [f64]>> {
         match &self.data {
-            ColumnData::F64(v, _) => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
+            ColumnValues::F64(v) if !self.validity.has_nulls() => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
             _ => self.to_f64_domain(op).map(std::borrow::Cow::Owned),
         }
     }
@@ -129,7 +131,7 @@ impl Column {
                 col.rank_kernel(method, ascending, pct)
             }),
             UnaryOp::NaMask { present } => self.admitted(operation, budget, |col| {
-                Ok(Column::bool(col.validity_mask(present)))
+                Ok(Column::bool(stats::collect_rows((0..col.len()).map(|i| col.is_valid_in_bounds(i) == present))?))
             }),
         }
     }

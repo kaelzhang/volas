@@ -56,11 +56,39 @@ impl Weights {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Moment {
-    Covariance { bias: bool },
-    Deviation { bias: bool },
-    Correlation,
+/// Closed compile-time moment modes (eliminates invalid `(PAIRED=false, CORRELATION=true)` states).
+trait MomentMode {
+    const PAIRED: bool;
+    const CORRELATION: bool;
+    const DEVIATION: bool;
+}
+
+struct VarianceMode;
+impl MomentMode for VarianceMode {
+    const PAIRED: bool = false;
+    const CORRELATION: bool = false;
+    const DEVIATION: bool = false;
+}
+
+struct DeviationMode;
+impl MomentMode for DeviationMode {
+    const PAIRED: bool = false;
+    const CORRELATION: bool = false;
+    const DEVIATION: bool = true;
+}
+
+struct CovarianceMode;
+impl MomentMode for CovarianceMode {
+    const PAIRED: bool = true;
+    const CORRELATION: bool = false;
+    const DEVIATION: bool = false;
+}
+
+struct CorrelationMode;
+impl MomentMode for CorrelationMode {
+    const PAIRED: bool = true;
+    const CORRELATION: bool = true;
+    const DEVIATION: bool = false;
 }
 
 struct State<T> {
@@ -86,9 +114,9 @@ impl<T: Number> State<T> {
     }
 
     #[inline(always)]
-    fn seed<const PAIRED: bool>(&mut self, x: f64, y: f64) {
+    fn seed<M: MomentMode>(&mut self, x: f64, y: f64) {
         let x = T::from(x);
-        let y = if PAIRED { T::from(y) } else { x };
+        let y = if M::PAIRED { T::from(y) } else { x };
         self.means = [Center::exact(x), Center::exact(y)];
         self.observations = 1;
     }
@@ -106,11 +134,9 @@ impl<T: Number> State<T> {
     }
 
     #[inline(always)]
-    fn observe<const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool>(
-        &mut self, x: f64, y: f64, w: Weights,
-    ) -> bool {
+    fn observe<M: MomentMode, const ADJUST: bool>(&mut self, x: f64, y: f64, w: Weights) -> bool {
         let x = T::from(x);
-        let y = if PAIRED { T::from(y) } else { x };
+        let y = if M::PAIRED { T::from(y) } else { x };
         let [mx, my] = self.means;
         let old = w.decayed_pair(self.weight);
         let new = T::from(w.new);
@@ -118,9 +144,9 @@ impl<T: Number> State<T> {
         let inv = T::from(1.0) / total.0;
         let (old_ratio, new_ratio) = (old.0 * inv, new * inv);
         let dx_exact = mx.exact_deviation(x);
-        let dy_exact = if PAIRED { my.exact_deviation(y) } else { dx_exact };
+        let dy_exact = if M::PAIRED { my.exact_deviation(y) } else { dx_exact };
         let (dx, dy) = (dx_exact.value(), dy_exact.value());
-        if !T::deviations_fit::<PAIRED>(dx, dy) {
+        if !T::deviations_fit::<M>(dx, dy) {
             return false;
         }
         let anchor_value = old.0.le_nonneg(new);
@@ -131,7 +157,7 @@ impl<T: Number> State<T> {
         let weighted_delta = factor * (dx * dy);
         let plain = weighted_prior + weighted_delta;
         self.cov = plain;
-        if PAIRED {
+        if M::PAIRED {
             let old_step = Self::ratio_pair(old, total, old_ratio, inv);
             let new_step = Self::ratio_pair((new, T::default()), total, new_ratio, inv);
             let pair_weight = StepWeights::mul_pair(old_step, new_step);
@@ -147,12 +173,12 @@ impl<T: Number> State<T> {
                 self.cov = self.cross.0 + self.cross.1;
             }
         }
-        if CORRELATION {
+        if M::CORRELATION {
             self.vx = old_ratio * self.vx + factor * (dx * dx);
             self.vy = old_ratio * self.vy + factor * (dy * dy);
         }
         self.means[0] = mx.weighted_step(x, dx_exact, step);
-        if PAIRED {
+        if M::PAIRED {
             self.means[1] = my.weighted_step(y, dy_exact, step);
         }
         self.cross_weight = self.cross_weight * T::from(w.decay.0 * w.decay.0) + old.0 * new;
@@ -179,36 +205,31 @@ impl<T: Number> State<T> {
     }
 
     #[inline]
-    fn read<const PAIRED: bool>(&self, moment: Moment, w: Weights) -> f64 {
+    fn read<M: MomentMode>(&self, bias: bool, w: Weights) -> f64 {
         if self.observations < w.minimum {
             return f64::NAN;
         }
-        match moment {
-            Moment::Correlation => {
-                // The variances come from the same paired observations as the covariance.
-                // Dividing separately keeps the deviation product out of the calculation.
-                if !self.vx.positive() || !self.vy.positive() {
-                    return f64::NAN;
-                }
-                let corr = if self.vx == self.vy { self.cov / self.vx }
-                    else { (self.cov / self.vx.sqrt()) / self.vy.sqrt() };
-                corr.to_float().clamp(-1.0, 1.0)
+        if M::CORRELATION {
+            // The variances come from the same paired observations as the covariance.
+            // Dividing separately keeps the deviation product out of the calculation.
+            if !self.vx.positive() || !self.vy.positive() {
+                return f64::NAN;
             }
-            Moment::Covariance { bias } | Moment::Deviation { bias } => {
-                let cov = if bias {
-                    self.cov
-                } else {
-                    if !self.cross_weight.positive() {
-                        return f64::NAN;
-                    }
-                    let numerator = self.weight.0 * self.weight.0;
-                    let denominator = self.cross_weight + self.cross_weight;
-                    (numerator / denominator) * self.cov
-                };
-                if !PAIRED && matches!(moment, Moment::Deviation { .. }) { cov.sqrt().to_float() }
-                else { cov.to_float() }
-            }
+            let corr = if self.vx == self.vy { self.cov / self.vx }
+                else { (self.cov / self.vx.sqrt()) / self.vy.sqrt() };
+            return corr.to_float().clamp(-1.0, 1.0);
         }
+        let cov = if bias {
+            self.cov
+        } else {
+            if !self.cross_weight.positive() {
+                return f64::NAN;
+            }
+            let numerator = self.weight.0 * self.weight.0;
+            let denominator = self.cross_weight + self.cross_weight;
+            (numerator / denominator) * self.cov
+        };
+        if M::DEVIATION { cov.sqrt().to_float() } else { cov.to_float() }
     }
 }
 
@@ -223,11 +244,11 @@ impl From<State<f64>> for State<Wide> {
 
 volas_numeric::fma_dispatch! {
     #[inline(never)]
-    fn run[const PAIRED: bool, const CORRELATION: bool, const ADJUST: bool]::[PAIRED, CORRELATION, ADJUST](
-        x: &[f64], y: &[f64], w: Weights, moment: Moment, out: &mut [f64],
+    fn run[M: MomentMode, const ADJUST: bool]::[M, ADJUST](
+        x: &[f64], y: &[f64], w: Weights, bias: bool, out: &mut [f64],
     ) {
         if w.new < MIN_MOMENT_WEIGHT {
-            extend::<PAIRED, CORRELATION>(out, x, y, State::new(), w, moment, f64::NAN);
+            extend::<M>(out, x, y, State::new(), w, bias, f64::NAN);
             return;
         }
 
@@ -235,34 +256,34 @@ volas_numeric::fma_dispatch! {
         let mut last = f64::NAN;
         let mut start = 0;
         for (row, ((slot, &xi), &yi)) in out.iter_mut().zip(x).zip(y).enumerate() {
-            let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
+            let present = if M::PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
             if present {
-                state.seed::<PAIRED>(xi, yi);
-                last = state.read::<PAIRED>(moment, w);
+                state.seed::<M>(xi, yi);
+                last = state.read::<M>(bias, w);
                 *slot = last;
                 start = row + 1;
                 break;
             }
-            if is_nan(xi) || (PAIRED && is_nan(yi)) {
+            if is_nan(xi) || (M::PAIRED && is_nan(yi)) {
                 *slot = f64::NAN;
                 start = row + 1;
                 continue;
             }
-            extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, f64::NAN);
+            extend::<M>(&mut out[row..], &x[row..], &y[row..], state.into(), w, bias, f64::NAN);
             return;
         }
 
         for (offset, ((slot, &xi), &yi)) in out[start..].iter_mut().zip(&x[start..]).zip(&y[start..]).enumerate() {
-            let present = if PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
-            if present && (w.decay.0 == 0.0 || !state.near_underflow::<CORRELATION>())
-                && state.observe::<PAIRED, CORRELATION, ADJUST>(xi, yi, w)
+            let present = if M::PAIRED { is_ordinary(xi) & is_ordinary(yi) } else { is_ordinary(xi) };
+            if present && (w.decay.0 == 0.0 || !state.near_underflow::<M>())
+                && state.observe::<M, ADJUST>(xi, yi, w)
             {
-                last = state.read::<PAIRED>(moment, w);
+                last = state.read::<M>(bias, w);
                 *slot = last;
                 continue;
             }
             if !present {
-                if let Some((weight, cross_weight)) = skip_native_gap::<PAIRED>(
+                if let Some((weight, cross_weight)) = skip_native_gap::<M>(
                     xi, yi, state.weight, state.cross_weight, state.observations, w,
                 ) {
                     state.weight = weight;
@@ -272,7 +293,7 @@ volas_numeric::fma_dispatch! {
                 }
             }
             let row = start + offset;
-            extend::<PAIRED, CORRELATION>(&mut out[row..], &x[row..], &y[row..], state.into(), w, moment, last);
+            extend::<M>(&mut out[row..], &x[row..], &y[row..], state.into(), w, bias, last);
             break;
         }
     }
@@ -280,10 +301,10 @@ volas_numeric::fma_dispatch! {
 
 #[cold]
 #[inline(never)]
-fn skip_native_gap<const PAIRED: bool>(
+fn skip_native_gap<M: MomentMode>(
     x: f64, y: f64, weight: (f64, f64), cross_weight: f64, observations: usize, w: Weights,
 ) -> Option<((f64, f64), f64)> {
-    let missing = is_nan(x) || (PAIRED && is_nan(y));
+    let missing = is_nan(x) || (M::PAIRED && is_nan(y));
     if !missing || !gap_fits_native(weight.0, observations, w) {
         return None;
     }
@@ -305,36 +326,62 @@ fn gap_fits_native(weight: f64, observations: usize, w: Weights) -> bool {
 
 impl State<f64> {
     #[inline(always)]
-    fn near_underflow<const CORRELATION: bool>(&self) -> bool {
+    fn near_underflow<M: MomentMode>(&self) -> bool {
         // A nonzero decay is at least 2^-53. Change units while the
         // carried moments still have a full significand before the next step.
         const MOMENT_FLOOR: f64 = f64::from_bits((1023 - 958) << 52);
         volas_numeric::ieee::below_floor(self.cov, MOMENT_FLOOR)
-            | (CORRELATION && (volas_numeric::ieee::below_floor(self.vx, MOMENT_FLOOR) | volas_numeric::ieee::below_floor(self.vy, MOMENT_FLOOR)))
+            | (M::CORRELATION && (volas_numeric::ieee::below_floor(self.vx, MOMENT_FLOOR) | volas_numeric::ieee::below_floor(self.vy, MOMENT_FLOOR)))
     }
 }
 
 #[cold]
 #[inline(never)]
-fn extend<const PAIRED: bool, const CORRELATION: bool>(
-    out: &mut [f64], x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, moment: Moment, mut last: f64,
+fn extend<M: MomentMode>(
+    out: &mut [f64], x: &[f64], y: &[f64], mut state: State<Wide>, w: Weights, bias: bool, mut last: f64,
 ) {
     for ((slot, &x), &y) in out.iter_mut().zip(x).zip(y) {
-        if is_nan(x) || (PAIRED && is_nan(y)) {
+        if is_nan(x) || (M::PAIRED && is_nan(y)) {
             state.skip(w);
             // A gap preserves the previous result while the weights decay.
             *slot = last;
         } else {
             if state.observations == 0 {
-                state.seed::<PAIRED>(x, y);
+                state.seed::<M>(x, y);
             } else if w.adjust {
-                state.observe::<PAIRED, CORRELATION, true>(x, y, w);
+                state.observe::<M, true>(x, y, w);
             } else {
-                state.observe::<PAIRED, CORRELATION, false>(x, y, w);
+                state.observe::<M, false>(x, y, w);
             }
-            last = state.read::<PAIRED>(moment, w);
+            last = state.read::<M>(bias, w);
             *slot = last;
         }
+    }
+}
+
+struct MeanState<T> {
+    mean: T,
+    weight: T,
+    observations: usize,
+}
+
+impl From<MeanState<f64>> for MeanState<Wide> {
+    fn from(s: MeanState<f64>) -> Self {
+        Self { mean: s.mean.into(), weight: s.weight.into(), observations: s.observations }
+    }
+}
+
+impl<T: Number> MeanState<T> {
+    #[inline(always)]
+    fn skip(&mut self, w: Weights) {
+        if w.decays_gap(self.observations) {
+            self.weight = w.decayed(self.weight);
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self, w: Weights) -> f64 {
+        if self.observations >= w.minimum { self.mean.to_float() } else { f64::NAN }
     }
 }
 
@@ -344,67 +391,68 @@ fn mean_into(data: &[f64], w: Weights, out: &mut [f64]) {
         return;
     }
 
-    let (mut mean, mut weight, mut observations) = (f64::NAN, 1.0, 0);
+    let mut state = MeanState { mean: f64::NAN, weight: 1.0, observations: 0 };
     let mut out_value = f64::NAN;
     for (row, &x) in data.iter().enumerate() {
         if !is_nan(x) {
-            observations += 1;
-            if observations == 1 {
-                mean = x;
+            if state.observations == 0 {
+                state.mean = x;
+                state.observations = 1;
             } else {
-                let old = w.decayed(weight);
-                if mean != x {
+                let old = w.decayed(state.weight);
+                if state.mean != x {
                     let new = w.mean_new_weight(old);
-                    let om = old * mean;
+                    let om = old * state.mean;
                     let nx = new * x;
                     let num = om + nx;
                     let next = num / (old + new);
                     if !next.is_finite() {
                         // The weighted sum can overflow even when the mean fits.
-                        mean = volas_numeric::scale::widened([mean, x], 1, |[mean, x]| (old * mean + new * x) / (old + new));
-                    } else if (om.abs() < f64::MIN_POSITIVE && mean != 0.0)
+                        state.mean = volas_numeric::scale::widened(
+                            [state.mean, x], 1, |[mean, x]| (old * mean + new * x) / (old + new),
+                        );
+                    } else if (om.abs() < f64::MIN_POSITIVE && state.mean != 0.0)
                         || (nx.abs() < f64::MIN_POSITIVE && x != 0.0)
                         || (next.abs() < f64::MIN_POSITIVE && num != 0.0)
                     {
-                        extend_mean(&mut out[row..], &data[row..], mean.into(), weight.into(), observations - 1, w, out_value);
+                        extend_mean(&mut out[row..], &data[row..], state.into(), w, out_value);
                         break;
                     } else {
-                        mean = next;
+                        state.mean = next;
                     }
                 }
-                weight = if w.adjust { old + w.new } else { 1.0 };
+                state.observations += 1;
+                state.weight = if w.adjust { old + w.new } else { 1.0 };
             }
-        } else if w.decays_gap(observations) {
-            if !gap_fits_native(weight, observations, w) {
-                extend_mean(&mut out[row..], &data[row..], mean.into(), weight.into(), observations, w, out_value);
+        } else if w.decays_gap(state.observations) {
+            if !gap_fits_native(state.weight, state.observations, w) {
+                extend_mean(&mut out[row..], &data[row..], state.into(), w, out_value);
                 break;
             }
-            weight = w.decayed(weight);
+            state.skip(w);
         }
-        out_value = if observations >= w.minimum { mean } else { f64::NAN };
+        out_value = state.read(w);
         out[row] = out_value;
     }
 }
 
 #[cold]
 #[inline(never)]
-fn extend_mean(out: &mut [f64], data: &[f64], mut mean: Wide, mut weight: Wide, mut observations: usize, w: Weights, mut value: f64) {
+fn extend_mean(out: &mut [f64], data: &[f64], mut state: MeanState<Wide>, w: Weights, mut value: f64) {
     for (slot, &x) in out.iter_mut().zip(data) {
         if is_nan(x) {
-            if w.decays_gap(observations) {
-                weight = w.decayed(weight);
-            }
+            state.skip(w);
         } else {
-            observations += 1;
+            state.observations += 1;
             let x = Wide::from(x);
-            let old = w.decayed(weight);
+            let old = w.decayed(state.weight);
             let new = w.mean_new_weight(old);
             let total = old + new;
-            if mean != x {
-                mean = (old * mean + new * x) / total;
+            if state.mean != x {
+                state.mean = (old * state.mean + new * x) / total;
             }
-            weight = if w.adjust { total } else { Wide::from(1.0) };
-            value = if observations >= w.minimum { mean.to_float() } else { f64::NAN };
+            state.weight = if w.adjust { total } else { Wide::from(1.0) };
+            value = state.read(w);
         }
         *slot = value;
     }
@@ -428,12 +476,11 @@ fn tiny_weight_mean(data: &[f64], w: Weights, out: &mut [f64]) {
     }
 }
 
-fn moments_into<const PAIRED: bool>(x: &[f64], y: &[f64], w: Weights, moment: Moment, out: &mut [f64]) {
-    match (matches!(moment, Moment::Correlation), w.adjust) {
-        (true, true) => run::<PAIRED, true, true>(x, y, w, moment, out),
-        (true, false) => run::<PAIRED, true, false>(x, y, w, moment, out),
-        (false, true) => run::<PAIRED, false, true>(x, y, w, moment, out),
-        (false, false) => run::<PAIRED, false, false>(x, y, w, moment, out),
+fn moments_into<M: MomentMode>(x: &[f64], y: &[f64], w: Weights, bias: bool, out: &mut [f64]) {
+    if w.adjust {
+        run::<M, true>(x, y, w, bias, out);
+    } else {
+        run::<M, false>(x, y, w, bias, out);
     }
 }
 
@@ -461,10 +508,10 @@ pub(super) fn ewm_into(
     match metric {
         EwmMetric::Sum => sum_into(x, alpha, ignore_na, min_periods, out),
         EwmMetric::Mean => mean_into(x, w, out),
-        EwmMetric::Var { bias } => moments_into::<false>(x, x, w, Moment::Covariance { bias }, out),
-        EwmMetric::Std { bias } => moments_into::<false>(x, x, w, Moment::Deviation { bias }, out),
-        EwmMetric::Cov { bias } => moments_into::<true>(x, y, w, Moment::Covariance { bias }, out),
-        EwmMetric::Corr => moments_into::<true>(x, y, w, Moment::Correlation, out),
+        EwmMetric::Var { bias } => moments_into::<VarianceMode>(x, x, w, bias, out),
+        EwmMetric::Std { bias } => moments_into::<DeviationMode>(x, x, w, bias, out),
+        EwmMetric::Cov { bias } => moments_into::<CovarianceMode>(x, y, w, bias, out),
+        EwmMetric::Corr => moments_into::<CorrelationMode>(x, y, w, false, out),
     }
     Ok(())
 }
@@ -595,7 +642,7 @@ fn ewm_sum_recover(data: &[f64], decay: f64, ignore_na: bool, minimum: usize, ou
 }
 
 trait Number: Compensated + PartialEq + From<f64> + Div<Output = Self> {
-    fn deviations_fit<const PAIRED: bool>(dx: Self, dy: Self) -> bool;
+    fn deviations_fit<M: MomentMode>(dx: Self, dy: Self) -> bool;
     fn le_nonneg(self, other: Self) -> bool;
     fn abs(self) -> Self;
     fn sqrt(self) -> Self;
@@ -605,10 +652,10 @@ trait Number: Compensated + PartialEq + From<f64> + Div<Output = Self> {
 
 impl Number for f64 {
     #[inline(always)]
-    fn deviations_fit<const PAIRED: bool>(dx: Self, dy: Self) -> bool {
+    fn deviations_fit<M: MomentMode>(dx: Self, dy: Self) -> bool {
         // Check before forming products: 2^-100 * (2^-450)^2 is still normal.
         const FLOOR: f64 = f64::from_bits((1023 - 450) << 52);
-        !volas_numeric::ieee::below_floor(dx, FLOOR) && (!PAIRED || !volas_numeric::ieee::below_floor(dy, FLOOR))
+        !volas_numeric::ieee::below_floor(dx, FLOOR) && (!M::PAIRED || !volas_numeric::ieee::below_floor(dy, FLOOR))
     }
 
     #[inline(always)]
@@ -622,7 +669,7 @@ impl Number for f64 {
 
 impl Number for Wide {
     #[inline(always)]
-    fn deviations_fit<const PAIRED: bool>(_: Self, _: Self) -> bool { true }
+    fn deviations_fit<M: MomentMode>(_: Self, _: Self) -> bool { true }
 
     fn le_nonneg(self, other: Self) -> bool { self <= other }
     fn abs(self) -> Self { Wide::abs(self) }

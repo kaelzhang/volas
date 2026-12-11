@@ -3,9 +3,8 @@
 //! every dtype; every rejected row set leaves the frame exactly as it was.
 
 use super::*;
-use crate::dataframe::test_publish::Publish;
 use crate::tz::Tz;
-use crate::{Column, DType, History, Index, Reach};
+use crate::{Column, DType, Index};
 
 fn every_dtype(n: usize, at: i64) -> DataFrame {
     let f = |k: usize| (k as i64 + at) as f64;
@@ -28,19 +27,12 @@ fn every_dtype(n: usize, at: i64) -> DataFrame {
 }
 
 /// Everything a rejected mutation must leave as it was.
-fn snapshot(df: &DataFrame) -> (Vec<String>, String, Index, usize, Vec<(String, usize)>) {
-    let mut cursors: Vec<(String, usize)> = df
-        .computed_columns()
-        .into_iter()
-        .map(|(n, m)| (n, m.valid_rows))
-        .collect();
-    cursors.sort();
+fn snapshot(df: &DataFrame) -> (Vec<String>, String, Index, usize) {
     (
         df.names().to_vec(),
         format!("{:?}", df.columns()),
         (**df.index()).clone(),
         df.height(),
-        cursors,
     )
 }
 
@@ -92,7 +84,7 @@ fn a_missing_column_becomes_missing_and_a_mistyped_one_is_rejected_whole() {
     )
     .unwrap();
     let err = df.replace_last_row(&bad, 0).unwrap_err();
-    assert!(matches!(err, VolasError::DType(_)), "{err}");
+    assert!(matches!(err, VolasError::PrecisionLoss(_)), "{err}");
     assert_eq!(snapshot(&df), before);
 }
 
@@ -113,7 +105,7 @@ fn replacing_needs_a_last_row_and_a_source_row() {
     assert_eq!(f, Column::f64(vec![7.0]));
     let mut i = Column::i64(vec![1]);
     let err = i.set_last_from(&Column::f64(vec![1.5]), 0).unwrap_err();
-    assert!(matches!(err, VolasError::DType(_)), "{err}");
+    assert!(matches!(err, VolasError::PrecisionLoss(_)), "{err}");
     assert_eq!(i, Column::i64(vec![1]), "unchanged");
     let mut s = crate::strbuf::StrBuffer::from_vec(vec![]);
     s.set_last("x"); // no-op
@@ -234,7 +226,7 @@ fn a_rejected_column_leaves_every_column_and_the_index_as_they_were() {
         vec![Column::f64(vec![2.5])],
         Index::new(None, crate::IndexKind::Int64(vec![99].into())).unwrap(),
     );
-    assert!(matches!(df.append(&lossy), Err(VolasError::DType(_))));
+    assert!(matches!(df.append(&lossy), Err(VolasError::PrecisionLoss(_))));
     let big = frame(
         &["i32"],
         vec![Column::i64(vec![1 << 40])],
@@ -316,7 +308,6 @@ fn a_rejected_batch_writes_no_row() {
         ],
         Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap(),
     );
-    df.set_computed("x", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
     let before = snapshot(&df);
     let batch = frame(
         &["s", "x"],
@@ -325,66 +316,6 @@ fn a_rejected_batch_writes_no_row() {
     );
     assert!(df.append(&batch).is_err());
     assert_eq!(snapshot(&df), before);
-}
-
-#[test]
-fn cached_directive_columns_are_never_appended() {
-    let mut df = frame(
-        &["open", "close", "ema:12"],
-        vec![Column::f64(vec![1.0]); 3],
-        Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
-    );
-    df.set_computed("ema:12", std::sync::Arc::new(()), Reach { lookback: 12, resume: 0, continuation: 12, history: History::Window }).unwrap();
-    let before = snapshot(&df);
-    let rows = frame(
-        &["close", "ema:12"],
-        vec![Column::f64(vec![2.0]); 2],
-        Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
-    );
-    let err = df.append(&rows).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "value error: cannot append columns ['ema:12']: they are cached directives that this \
-         DataFrame computes itself. Select the data columns first, e.g. \
-         df.append(other[['open', 'close']])."
-    );
-    assert_eq!(snapshot(&df), before);
-    // the data columns alone are appended, the cached one goes stale
-    df.append(&frame(
-        &["close"],
-        vec![Column::f64(vec![2.0])],
-        Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
-    ))
-    .unwrap();
-    assert!(df.has_stale_computed());
-    // looked up from either side: more cached columns than the rows carry, out of order
-    let mut wide = frame(
-        &["a", "b", "c1", "c2"],
-        vec![Column::f64(vec![1.0]); 4],
-        Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
-    );
-    wide.set_computed("c1", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-    wide.set_computed("c2", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-    wide.append(&frame(
-        &["b"],
-        vec![Column::f64(vec![2.0])],
-        Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap(),
-    ))
-    .unwrap();
-    assert!(wide
-        .append(&frame(
-            &["c2"],
-            vec![Column::f64(vec![2.0])],
-            Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap()
-        ))
-        .is_err());
-    assert_eq!(wide.height(), 2);
-    // names are written as Python writes them
-    assert_eq!(
-        py_list(&["a'b", "c\"d'", "e\\\n\u{1}"]),
-        r#"["a'b", 'c"d\'', 'e\\\n\x01']"#
-    );
-    assert_eq!(py_list(&["\r\t"]), r#"['\r\t']"#);
 }
 
 #[test]
@@ -401,102 +332,6 @@ fn an_extra_column_is_rejected() {
         err.to_string().contains("\"y\" is not in the target frame"),
         "{err}"
     );
-}
-
-fn ints(names: &[&str], rows: &[Vec<i64>]) -> DataFrame {
-    let cols = (0..names.len())
-        .map(|j| Column::i64(rows.iter().map(|r| r[j]).collect()))
-        .collect();
-    frame(names, cols, Index::new(None, crate::IndexKind::Range { start: 0, len: rows.len() }).unwrap())
-}
-
-#[test]
-fn a_fold_that_overflows_changes_nothing() {
-    // `high` (max) folds fine, `volume` (sum) overflows: neither is written
-    let ops = [(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)];
-    let mut df = ints(&["high", "volume"], &[vec![1, 1], vec![10, i64::MAX - 5]]);
-    // untracked: the publication is refused and changes nothing
-    assert!(matches!(df.set_computed_states("x", None, None), Err(VolasError::ColumnNotFound(_))));
-    let before = snapshot(&df);
-    let mut fold = crate::dataframe::test_fold::seed_fold(&df, 1, &ops);
-    let bar = ints(&["high", "volume"], &[vec![50, 6]]);
-    assert!(matches!(
-        df.check_forming_fold(1, &bar, 0, &ops, Default::default(), &mut fold).unwrap().land(),
-        Err(VolasError::Overflow(_))
-    ));
-    assert_eq!(snapshot(&df), before);
-    let fits = ints(&["high", "volume"], &[vec![50, 5]]);
-    df.check_forming_fold(1, &fits, 0, &ops, Default::default(), &mut fold).unwrap().land().unwrap();
-    assert_eq!(
-        (df.columns()[0].get_i64(1), df.columns()[1].get_i64(1)),
-        (50, i64::MAX)
-    );
-    // a re-cumulation that overflows changes nothing either
-    let before = snapshot(&df);
-    let period = ints(&["high", "volume"], &[vec![3, i64::MAX], vec![4, 1]]);
-    assert!(df.check_refold_forming_row(1, &period, &ops, Default::default()).unwrap().land().is_err());
-    assert_eq!(snapshot(&df), before);
-    // checked with the re-sent bar standing in for the period's last bar
-    let resent = ints(&["high", "volume"], &[vec![4, 0]]);
-    let mut revised = period;
-    revised.replace_last_row(&resent, 0).unwrap();
-    let mut probe = df.clone();
-    probe.check_refold_forming_row(1, &revised, &ops, Default::default()).unwrap().land().unwrap();
-    assert_eq!(probe.columns()[1].get_i64(1), i64::MAX);
-    let missing = ints(&["high"], &[vec![4]]);
-    assert!(df.check_refold_forming_row(1, &missing, &ops, Default::default()).is_err());
-    let empty = ints(&["high", "volume"], &[]);
-    assert!(df.check_refold_forming_row(1, &empty, &ops, Default::default()).is_ok());
-}
-
-#[test]
-fn refolding_the_forming_row_is_the_period_reduce() {
-    let ops = [
-        (0, 0, CombineOp::Keep),
-        (1, 1, CombineOp::Max),
-        (2, 2, CombineOp::Sum),
-    ];
-    let mut df = DataFrame::new(
-        vec!["first".into(), "max".into(), "sum".into()],
-        vec![
-            Column::f64(vec![0.0, 0.0]),
-            Column::f64(vec![0.0, 9.0]),
-            Column::f64(vec![0.0, 9.0]),
-        ],
-        None,
-    )
-    .unwrap();
-    df.set_computed("sum", std::sync::Arc::new(()), Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window }).unwrap();
-    df.set_computed_states("sum", Some(vec![1.0]), Some(vec![0.5])).unwrap();
-    let period = DataFrame::new(
-        vec!["first".into(), "max".into(), "sum".into()],
-        vec![
-            Column::f64(vec![4.0, 2.0, 3.0]),
-            Column::f64(vec![f64::NAN, 2.0, 1.0]),
-            Column::f64(vec![0.5, 0.25, 0.125]),
-        ],
-        None,
-    )
-    .unwrap();
-    let before = snapshot(&df);
-    let mut revised = period.clone();
-    revised.replace_last_row(&period.slice_data(2, 3).unwrap(), 0).unwrap();
-    let _checked = df.check_refold_forming_row(1, &revised, &ops, Default::default()).unwrap();
-    assert_eq!(snapshot(&df), before); // float / NaN validation leaves cells and cache states alone
-    df.check_refold_forming_row(1, &period, &ops, Default::default()).unwrap().land().unwrap();
-    assert_eq!(df.column("first").unwrap().get_f64(1), 4.0);
-    // A valid NaN propagates through the period maximum.
-    assert!(df.column("max").unwrap().is_valid(1));
-    assert!(df.column("max").unwrap().get_f64(1).is_nan());
-    assert_eq!(df.column("sum").unwrap().get_f64(1), 0.875);
-    // only the forming row went stale; the state before it is the column's state again
-    assert_eq!(df.computed_resume_state("sum"), Some((&[0.5][..], 0)));
-    // a str column folds its first / last in place at the forming (last) row
-    let bars = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["x".into(), "y".into()])], None).unwrap();
-    let mut s = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["a".into()])], None).unwrap();
-    s.check_refold_forming_row(0, &bars, &[(0, 0, CombineOp::Replace)], Default::default()).unwrap().land().unwrap();
-    assert_eq!(s.column("s").unwrap().str_at(0), Some("y"));
-    assert!(s.check_refold_forming_row(0, &bars, &[(0, 0, CombineOp::Max)], Default::default()).is_err()); // unsupported
 }
 
 #[test]

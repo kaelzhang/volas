@@ -10,7 +10,8 @@
 use std::ops::RangeInclusive;
 
 use crate::exact::Csum;
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion};
+use crate::{SpillBudget, SpillExhausted};
 
 use super::charge;
 
@@ -65,31 +66,37 @@ impl NonFinite {
     }
 }
 
-pub struct SlidingShiftedSums<const K: usize> {
+pub struct SlidingShiftedSums<'a, const K: usize> {
+    budget: Option<&'a SpillBudget>,
     active: bool,
     sums: [Csum; K],
-    wide: [WideSum; K],
+    wide: [WideExpansion<'a>; K],
     nonfinite: [NonFinite; K],
 }
 
-impl<const K: usize> Default for SlidingShiftedSums<K> {
+impl<const K: usize> Default for SlidingShiftedSums<'_, K> {
     fn default() -> Self {
-        Self {
-            active: false,
-            sums: [Csum::default(); K],
-            wide: std::array::from_fn(|_| WideSum::default()),
-            nonfinite: [NonFinite::default(); K],
-        }
+        Self::with_budget(None)
     }
 }
 
-impl<const K: usize> SlidingShiftedSums<K> {
+impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
+    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+        Self {
+            budget,
+            active: false,
+            sums: [Csum::default(); K],
+            wide: std::array::from_fn(|_| WideExpansion::with_budget(budget)),
+            nonfinite: [NonFinite::default(); K],
+        }
+    }
+
     /// Update for row `i` covering window `range`.
     ///
-    /// Returns `Some(sums)` bit-identical to `Csum::of_rows` over the window's
-    /// valid rows when every shifted term is finite, or `None` when at least one
+    /// Returns `Ok(Some(sums))` bit-identical to `Csum::of_rows` over the window's
+    /// valid rows when every shifted term is finite, or `Ok(None)` when at least one
     /// valid row's shifted term is non-finite (e.g. `(x - k)²` overflowed).
-    pub fn step(
+    pub fn try_step(
         &mut self,
         anchor: bool,
         full: bool,
@@ -97,12 +104,12 @@ impl<const K: usize> SlidingShiftedSums<K> {
         leaving: Option<[f64; K]>,
         entering: Option<[f64; K]>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> Option<[Csum; K]> {
+    ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         self.step_ordered::<false>(anchor, full, range, leaving, entering, row_terms)
     }
 
-    /// Like [`Self::step`], adding `entering` before subtracting `leaving` (`Order::AddDrop`).
-    pub fn step_add_drop(
+    /// Like [`Self::try_step`], adding `entering` before subtracting `leaving` (`Order::AddDrop`).
+    pub fn try_step_add_drop(
         &mut self,
         anchor: bool,
         full: bool,
@@ -110,7 +117,7 @@ impl<const K: usize> SlidingShiftedSums<K> {
         leaving: Option<[f64; K]>,
         entering: Option<[f64; K]>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> Option<[Csum; K]> {
+    ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         self.step_ordered::<true>(anchor, full, range, leaving, entering, row_terms)
     }
 
@@ -122,7 +129,7 @@ impl<const K: usize> SlidingShiftedSums<K> {
         leaving: Option<[f64; K]>,
         entering: Option<[f64; K]>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> Option<[Csum; K]> {
+    ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         if anchor {
             return self.reanchor(range, row_terms);
         }
@@ -152,33 +159,34 @@ impl<const K: usize> SlidingShiftedSums<K> {
         if self.active {
             charge(1);
             if let Some(old_t) = leaving {
-                self.remove_wide(old_t);
+                self.remove_wide(old_t)?;
             }
             if let Some(new_t) = entering {
-                self.add_wide(new_t);
+                self.add_wide(new_t)?;
             }
             if full && !self.sums.iter().all(Csum::is_exact) {
                 for k in 0..K {
-                    self.sums[k] = self.wide_csum(k);
+                    self.sums[k] = self.try_wide_csum(k)?;
                 }
             }
-            return self.read_wide();
+            return Ok(self.read_wide());
         }
         if full && !self.sums.iter().all(Csum::is_exact) {
             return self.rebuild_wide(range, row_terms);
         }
-        Some(self.sums)
+        Ok(Some(self.sums))
     }
 
     /// Retire a valid outgoing row after reading (for `Order::AddReadDrop` kernels
     /// when the carried state stores the post-drop rows).
-    pub fn retire(&mut self, leaving: [f64; K]) {
+    pub fn try_retire(&mut self, leaving: [f64; K]) -> Result<(), SpillExhausted> {
         for (s, t) in self.sums.iter_mut().zip(leaving) {
             s.sub(t);
         }
         if self.active {
-            self.remove_wide(leaving);
+            self.remove_wide(leaving)?;
         }
+        Ok(())
     }
 
     /// Current per-component sums for O(1) checkpoint and terminal state publication.
@@ -188,12 +196,12 @@ impl<const K: usize> SlidingShiftedSums<K> {
     }
 
     #[inline]
-    fn wide_csum(&self, k: usize) -> Csum {
+    fn try_wide_csum(&self, k: usize) -> Result<Csum, SpillExhausted> {
         if self.nonfinite[k].any() {
-            Csum::from_parts(self.nonfinite[k].special(), 0.0, false)
+            Ok(Csum::from_parts(self.nonfinite[k].special(), 0.0, false))
         } else {
-            let (hi, lo, exact) = self.wide[k].csum_words();
-            Csum::from_parts(hi, lo, exact)
+            let (hi, lo, exact) = self.wide[k].try_csum_words()?;
+            Ok(Csum::from_parts(hi, lo, exact))
         }
     }
 
@@ -201,7 +209,7 @@ impl<const K: usize> SlidingShiftedSums<K> {
         &mut self,
         range: RangeInclusive<usize>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> Option<[Csum; K]> {
+    ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         let mut sums = [Csum::default(); K];
         let mut visited = 0usize;
         for j in range.clone() {
@@ -217,7 +225,7 @@ impl<const K: usize> SlidingShiftedSums<K> {
         if sums.iter().all(Csum::is_exact) {
             self.active = false;
             self.sums = sums;
-            return Some(sums);
+            return Ok(Some(sums));
         }
         self.rebuild_wide(range, row_terms)
     }
@@ -228,47 +236,65 @@ impl<const K: usize> SlidingShiftedSums<K> {
         &mut self,
         range: RangeInclusive<usize>,
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
-    ) -> Option<[Csum; K]> {
-        for w in &mut self.wide {
-            *w = WideSum::default();
-        }
-        self.nonfinite = [NonFinite::default(); K];
+    ) -> Result<Option<[Csum; K]>, SpillExhausted> {
+        let mut wide: [WideExpansion<'a>; K] =
+            std::array::from_fn(|_| WideExpansion::with_budget(self.budget));
+        let mut nonfinite = [NonFinite::default(); K];
         let mut visited = 0usize;
         for j in range {
             visited += 1;
             if let Some(t) = row_terms(j) {
-                self.add_wide(t);
+                for (k, &v) in t.iter().enumerate() {
+                    if v.is_finite() {
+                        wide[k].try_add_bounded(Wide::of(v))?;
+                    } else {
+                        nonfinite[k].add(v);
+                    }
+                }
             }
         }
         charge(visited);
-        for w in &mut self.wide {
+        for w in &mut wide {
             w.compress();
         }
+        let mut sums = [Csum::default(); K];
+        for k in 0..K {
+            sums[k] = if nonfinite[k].any() {
+                Csum::from_parts(nonfinite[k].special(), 0.0, false)
+            } else {
+                let (hi, lo, exact) = wide[k].try_csum_words()?;
+                Csum::from_parts(hi, lo, exact)
+            };
+        }
+        self.wide = wide;
+        self.nonfinite = nonfinite;
         self.active = true;
-        self.sums = std::array::from_fn(|k| self.wide_csum(k));
-        self.read_wide()
+        self.sums = sums;
+        Ok(self.read_wide())
     }
 
     #[inline(always)]
-    fn add_wide(&mut self, t: [f64; K]) {
+    fn add_wide(&mut self, t: [f64; K]) -> Result<(), SpillExhausted> {
         for (k, &v) in t.iter().enumerate() {
             if v.is_finite() {
-                self.wide[k].add_bounded(Wide::of(v));
+                self.wide[k].try_add_bounded(Wide::of(v))?;
             } else {
                 self.nonfinite[k].add(v);
             }
         }
+        Ok(())
     }
 
     #[inline(always)]
-    fn remove_wide(&mut self, t: [f64; K]) {
+    fn remove_wide(&mut self, t: [f64; K]) -> Result<(), SpillExhausted> {
         for (k, &v) in t.iter().enumerate() {
             if v.is_finite() {
-                self.wide[k].add_bounded(Wide::of(-v));
+                self.wide[k].try_add_bounded(Wide::of(-v))?;
             } else {
                 self.nonfinite[k].sub(v);
             }
         }
+        Ok(())
     }
 
     #[inline]

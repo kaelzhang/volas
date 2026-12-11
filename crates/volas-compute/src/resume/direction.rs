@@ -1,13 +1,14 @@
 //! Directional Wilder activity and the ADXR output lag.
 
-use volas_core::dataframe::{RingLayout, RingNode, RingSeed, RingStep, RingTail};
+use crate::ring::{RingLayout, RingNode, RingSeed, RingStep, RingTail};
 
 use super::activity::RowInput;
 use super::{
-    AdmittedWorkspace, BINDING, Clock, HEADER, IndicatorCodec, IndicatorCursor, IndicatorOptions,
-    Result, Words, capacity_error, invalid_state, read_integer, read_position, write_integer,
+    capacity_error, invalid_state, read_integer, read_position, write_integer, AdmittedWorkspace,
+    Clock, IndicatorCodec, IndicatorCursor, IndicatorOptions, Result, Words, BINDING, HEADER,
 };
-use crate::raw::indicators::{DirectionalLine, DirectionalStage};
+use crate::column_kernel::directional::DirectionalStage;
+use crate::raw::indicators::DirectionalLine;
 
 pub(super) struct Direction {
     core: DirectionalStage,
@@ -19,23 +20,41 @@ pub(super) struct Direction {
 
 const COUNT: usize = 2;
 
+struct ParsedDirection<'a> {
+    core: DirectionalStage,
+    capacity: usize,
+    lag: Option<(Words<'a>, usize)>,
+}
+
 impl Direction {
     fn capacity(line: DirectionalLine, period: usize) -> usize {
-        if matches!(line, DirectionalLine::Adxr) { period } else { 0 }
+        if matches!(line, DirectionalLine::Adxr) {
+            period
+        } else {
+            0
+        }
     }
 
-    pub(super) fn sizes(line: DirectionalLine, period: usize, rows: usize) -> Result<(usize, u128)> {
+    pub(super) fn sizes(
+        line: DirectionalLine,
+        period: usize,
+        rows: usize,
+    ) -> Result<(usize, u128)> {
         let count = Self::reachable(line, period, rows);
         let words = if Self::capacity(line, period) == 0 {
             DirectionalStage::WORDS
         } else {
-            DirectionalStage::WORDS.checked_add(lag_words(count)?).ok_or_else(capacity_error)?
+            DirectionalStage::WORDS
+                .checked_add(lag_words(count)?)
+                .ok_or_else(capacity_error)?
         };
         Ok((words, Self::lag_bytes(count)))
     }
 
     pub(super) fn admits_width(period: usize, words: usize) -> bool {
-        let Some(payload) = words.checked_sub(DirectionalStage::WORDS + COUNT) else { return false; };
+        let Some(payload) = words.checked_sub(DirectionalStage::WORDS + COUNT) else {
+            return false;
+        };
         let count = (payload as u128 * 32 / 65) as usize;
         count <= period && lag_words(count).ok() == Some(payload + COUNT)
     }
@@ -47,7 +66,9 @@ impl Direction {
             .min(Self::capacity(line, period))
     }
 
-    fn lag_bytes(count: usize) -> u128 { count as u128 * size_of::<(usize, f64)>() as u128 }
+    fn lag_bytes(count: usize) -> u128 {
+        count as u128 * size_of::<(usize, f64)>() as u128
+    }
 
     pub(super) fn new(line: DirectionalLine, period: usize, rows: usize) -> Self {
         Self {
@@ -59,39 +80,120 @@ impl Direction {
         }
     }
 
-    pub(super) fn restore(
-        line: DirectionalLine, period: usize, words: Words<'_>, cursor: IndicatorCursor,
+    fn parse_header<'a>(
+        line: DirectionalLine,
+        period: usize,
+        words: Words<'a>,
+        cursor: IndicatorCursor,
+    ) -> Result<ParsedDirection<'a>> {
+        if words.len < DirectionalStage::WORDS {
+            return Err(invalid_state());
+        }
+        let core = read_core(line, period, words, cursor).ok_or_else(invalid_state)?;
+        let capacity = Self::capacity(line, period);
+        if capacity == 0 {
+            if words.len != DirectionalStage::WORDS {
+                return Err(invalid_state());
+            }
+            return Ok(ParsedDirection { core, capacity: 0, lag: None });
+        }
+        let (count, latest) = core.rating_endpoint();
+        if count > Self::reachable(line, period, cursor.range().len()) {
+            return Err(invalid_state());
+        }
+        let lag_view = words.sub(DirectionalStage::WORDS, words.len - DirectionalStage::WORDS);
+        if lag_words(count).ok() != Some(lag_view.len)
+            || read_integer(&lag_view.array::<COUNT>(0)) != Some(count)
+        {
+            return Err(invalid_state());
+        }
+        if count != 0 && lag_view.get(COUNT + 2 * count - 1).to_bits() != latest.to_bits() {
+            return Err(invalid_state());
+        }
+        if !(0..count.div_ceil(32)).all(|i| {
+            lag_view.get(COUNT + 2 * count + i).to_bits() == full_bitmap(count - i * 32).to_bits()
+        }) {
+            return Err(invalid_state());
+        }
+        Ok(ParsedDirection { core, capacity, lag: Some((lag_view, count)) })
+    }
+
+    fn walk_lag(
+        lag_view: Words<'_>,
+        count: usize,
+        cursor: IndicatorCursor,
+        mut on_entry: impl FnMut(usize, f64),
+    ) -> Result<()> {
+        let mut prior = None;
+        for i in 0..count {
+            let row = read_position(lag_view.get(COUNT + i)).ok_or_else(invalid_state)?;
+            if !cursor.range().contains(&row)
+                || prior.is_some_and(|previous| row <= previous)
+                || cursor.last_observation.is_none_or(|last| row > last)
+            {
+                return Err(invalid_state());
+            }
+            prior = Some(row);
+            on_entry(row, lag_view.get(COUNT + count + i));
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode(
+        line: DirectionalLine,
+        period: usize,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
         workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
-        let core = read_core(line, period, words, cursor).expect("validated directional activity");
-        let period = Self::capacity(line, period);
-        let count = if period == 0 { 0 } else { core.rating_endpoint().0 };
+        let parsed = Self::parse_header(line, period, words, cursor)?;
+        let Some((lag_view, count)) = parsed.lag else {
+            return Ok(Self {
+                core: parsed.core,
+                lag: Vec::new(),
+                period: 0,
+                scan_lag_bound: 0,
+                next: 0,
+            });
+        };
         let mut lag = workspace.alloc_vec(count, 0)?;
-        for i in 0..count {
-            let at = DirectionalStage::WORDS + COUNT;
-            let row = read_position(words.get(at + i)).expect("validated rating position");
-            lag.push((row, words.get(at + count + i)));
-        }
-        Ok(Self { core, lag, period, scan_lag_bound: 0, next: 0 })
+        Self::walk_lag(lag_view, count, cursor, |row, value| lag.push((row, value)))?;
+        Ok(Self {
+            core: parsed.core,
+            lag,
+            period: parsed.capacity,
+            scan_lag_bound: 0,
+            next: 0,
+        })
     }
 
     pub(super) fn advance(
-        &mut self, absolute: usize, input: RowInput<'_>, options: IndicatorOptions,
+        &mut self,
+        absolute: usize,
+        input: RowInput<'_>,
+        options: IndicatorOptions,
         workspace: &AdmittedWorkspace,
     ) -> Result<(bool, Option<f64>)> {
         workspace.check(1, Self::lag_bytes(self.lag.capacity()))?;
         let mut core = self.core;
         let (observed, mut value) = core.advance(absolute, input, options)?;
         if let Some(adx) = value.filter(|_| self.period != 0) {
-            if read_position(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
+            if read_position(absolute as f64) != Some(absolute) {
+                return Err(invalid_state());
+            }
             if self.lag.len() < self.period {
                 if self.lag.len() == self.lag.capacity() {
                     let needed = self.lag.len() + 1;
-                    let admitted = workspace.remaining_bytes().unwrap_or(0) as u128
-                        / Self::lag_bytes(1);
+                    let admitted =
+                        workspace.remaining_bytes().unwrap_or(0) as u128 / Self::lag_bytes(1);
                     let admitted = usize::try_from(admitted).unwrap_or(usize::MAX);
-                    let capacity = self.lag.capacity().saturating_mul(2)
-                        .min(self.scan_lag_bound).min(admitted).max(needed);
+                    let capacity = self
+                        .lag
+                        .capacity()
+                        .saturating_mul(2)
+                        .min(self.scan_lag_bound)
+                        .min(admitted)
+                        .max(needed);
                     let additional = capacity - self.lag.len();
                     workspace.reserve(&mut self.lag, additional, 0)?;
                 }
@@ -100,7 +202,8 @@ impl Direction {
                 self.lag[self.next] = (absolute, adx);
                 self.next = (self.next + 1) % self.period;
             }
-            value = (self.lag.len() == self.period).then(|| self.lag[self.next])
+            value = (self.lag.len() == self.period)
+                .then(|| self.lag[self.next])
                 .and_then(|prior| rating(prior, absolute, adx, self.period, options.window_clock));
         }
         self.core = core;
@@ -108,9 +211,12 @@ impl Direction {
     }
 
     pub(super) fn word_len(&self) -> usize {
-        DirectionalStage::WORDS + if self.period == 0 { 0 } else {
-            lag_words(self.lag.len()).expect("admitted rating lag")
-        }
+        DirectionalStage::WORDS
+            + if self.period == 0 {
+                0
+            } else {
+                lag_words(self.lag.len()).expect("admitted rating lag")
+            }
     }
 
     pub(super) fn write(&self, words: &mut [f64]) {
@@ -123,44 +229,33 @@ impl Direction {
     }
 
     pub(super) fn inspect(
-        line: DirectionalLine, period: usize, words: Words<'_>, cursor: IndicatorCursor,
+        line: DirectionalLine,
+        period: usize,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
     ) -> bool {
-        if words.len < DirectionalStage::WORDS { return false; }
-        let Some(core) = read_core(line, period, words, cursor) else { return false; };
-        if !matches!(line, DirectionalLine::Adxr) { return words.len == DirectionalStage::WORDS; }
-
-        let (count, latest) = core.rating_endpoint();
-        if count > Self::reachable(line, period, cursor.range().len()) { return false; }
-        let lag = words.sub(DirectionalStage::WORDS, words.len - DirectionalStage::WORDS);
-        if lag_words(count).ok() != Some(lag.len) || read_integer(&lag.array::<COUNT>(0)) != Some(count) {
+        let Ok(parsed) = Self::parse_header(line, period, words, cursor) else {
             return false;
-        }
-        if count != 0 && lag.get(COUNT + 2 * count - 1).to_bits() != latest.to_bits() {
-            return false;
-        }
-        let mut prior = None;
-        for i in 0..count {
-            let Some(row) = read_position(lag.get(COUNT + i)) else { return false; };
-            if !cursor.range().contains(&row)
-                || prior.is_some_and(|previous| row <= previous)
-                || cursor.last_observation.is_none_or(|last| row > last)
-            {
-                return false;
-            }
-            prior = Some(row);
-        }
-        (0..count.div_ceil(32)).all(|i| {
-            lag.get(COUNT + 2 * count + i).to_bits() == full_bitmap(count - i * 32).to_bits()
-        })
+        };
+        let Some((lag_view, count)) = parsed.lag else {
+            return true;
+        };
+        Self::walk_lag(lag_view, count, cursor, |_, _| {}).is_ok()
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance_words(
-        line: DirectionalLine, period: usize, cursor: IndicatorCursor, absolute: usize,
-        input: RowInput<'_>, options: IndicatorOptions, current: Words<'_>, next: &mut [f64],
+        line: DirectionalLine,
+        period: usize,
+        cursor: IndicatorCursor,
+        absolute: usize,
+        input: RowInput<'_>,
+        options: IndicatorOptions,
+        current: Words<'_>,
+        next: &mut [f64],
         workspace: &AdmittedWorkspace,
     ) -> Result<(bool, Option<f64>)> {
-        let mut core = read_core(line, period, current, cursor).expect("validated directional activity");
+        let mut core = read_core(line, period, current, cursor).ok_or_else(invalid_state)?;
         let result = core.advance(absolute, input, options)?;
         workspace.check(1, 0)?;
         core.write(next);
@@ -169,8 +264,16 @@ impl Direction {
 
     pub(super) fn rating_layouts(period: usize, rows: usize) -> [RingLayout; 2] {
         [
-            RingLayout { reach: 0, slots: 0, kernel_words: HEADER + DirectionalStage::WORDS },
-            RingLayout { reach: Self::reachable(DirectionalLine::Adxr, period, rows), slots: 1, kernel_words: 0 },
+            RingLayout {
+                reach: 0,
+                slots: 0,
+                kernel_words: HEADER + DirectionalStage::WORDS,
+            },
+            RingLayout {
+                reach: Self::reachable(DirectionalLine::Adxr, period, rows),
+                slots: 1,
+                kernel_words: 0,
+            },
         ]
     }
 
@@ -178,38 +281,71 @@ impl Direction {
         let (kernel, lag) = words.split_at(HEADER + DirectionalStage::WORDS);
         let count = read_integer(&lag[..COUNT]).ok_or_else(invalid_state)?;
         let mut tails = [None; 8];
-        tails[0] = Some(RingTail::from_snapshot(&lag[COUNT + count..COUNT + 2 * count],
-            &lag[COUNT + 2 * count..])?);
-        out[0] = RingSeed { kernel, ..RingSeed::default() };
-        out[1] = RingSeed { tails, positions: &lag[COUNT..COUNT + count], ..RingSeed::default() };
+        tails[0] = Some(RingTail::from_snapshot(
+            &lag[COUNT + count..COUNT + 2 * count],
+            &lag[COUNT + 2 * count..],
+        )?);
+        out[0] = RingSeed {
+            kernel,
+            ..RingSeed::default()
+        };
+        out[1] = RingSeed {
+            tails,
+            positions: &lag[COUNT..COUNT + count],
+            ..RingSeed::default()
+        };
         Ok(())
     }
 
-    pub(super) fn snapshot_rating(core: RingNode<'_>, lag: RingNode<'_>, period: usize, words: &mut [f64]) -> Result<()> {
+    pub(super) fn snapshot_rating(
+        core: RingNode<'_>,
+        lag: RingNode<'_>,
+        period: usize,
+        words: &mut [f64],
+    ) -> Result<()> {
         let [core_layout, lag_layout] = Self::rating_layouts(period, usize::MAX);
-        if core.layout != core_layout || lag.layout.slots != lag_layout.slots
-            || lag.layout.kernel_words != lag_layout.kernel_words || lag.layout.reach > lag_layout.reach
-            || core.kernel.len() != core_layout.kernel_words || core.count != 0
-            || words.len() != core.kernel.len().checked_add(lag_words(lag.count)?).ok_or_else(capacity_error)?
-            || lag.positions.len() != lag.count || lag.count > lag.layout.reach
+        if core.layout != core_layout
+            || lag.layout.slots != lag_layout.slots
+            || lag.layout.kernel_words != lag_layout.kernel_words
+            || lag.layout.reach > lag_layout.reach
+            || core.kernel.len() != core_layout.kernel_words
+            || core.count != 0
+            || words.len()
+                != core
+                    .kernel
+                    .len()
+                    .checked_add(lag_words(lag.count)?)
+                    .ok_or_else(capacity_error)?
+            || lag.positions.len() != lag.count
+            || lag.count > lag.layout.reach
         {
             return Err(invalid_state());
         }
         let values = lag.tails[0].ok_or_else(invalid_state)?;
-        if (0..lag.count).any(|i| values.get(i).flatten().is_none() || read_position(lag.positions[i]).is_none()) {
+        if (0..lag.count)
+            .any(|i| values.get(i).flatten().is_none() || read_position(lag.positions[i]).is_none())
+        {
             return Err(invalid_state());
         }
         let (kernel, payload) = words.split_at_mut(core.kernel.len());
         kernel.copy_from_slice(core.kernel);
         write_lag(payload, lag.count, |i| {
-            (lag.positions[i] as usize, values.get(i).flatten().expect("validated rating value"))
+            (
+                lag.positions[i] as usize,
+                values.get(i).flatten().expect("validated rating value"),
+            )
         });
         Ok(())
     }
 
     pub(super) fn advance_rating(
-        codec: &IndicatorCodec, ring: &mut RingStep<'_>, index: usize, period: usize,
-        absolute: usize, input: RowInput<'_>, options: IndicatorOptions,
+        codec: &IndicatorCodec,
+        ring: &mut RingStep<'_>,
+        index: usize,
+        period: usize,
+        absolute: usize,
+        input: RowInput<'_>,
+        options: IndicatorOptions,
     ) -> Result<Option<f64>> {
         let tail = index.checked_add(1).ok_or_else(invalid_state)?;
         let [layout, _] = Self::rating_layouts(period, usize::MAX);
@@ -219,16 +355,31 @@ impl Direction {
         ring.hold_row(index)?;
         let core = ring.operands(index).ok_or_else(invalid_state)?;
         let (header, current) = core.prev_kernel.split_at(HEADER);
-        if header[..BINDING].iter().zip(codec.binding).any(|(a, b)| a.to_bits() != b.to_bits()) {
+        if header[..BINDING]
+            .iter()
+            .zip(codec.binding)
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
             return Err(invalid_state());
         }
         let cursor = IndicatorCursor::read(&header[BINDING..]).ok_or_else(invalid_state)?;
         cursor.candidate(absolute, false)?;
         let at = |i| current[i];
-        let mut stage = read_core(DirectionalLine::Adxr, period, Words { at: &at, start: 0, len: current.len() }, cursor)
-            .ok_or_else(invalid_state)?;
+        let mut stage = read_core(
+            DirectionalLine::Adxr,
+            period,
+            Words {
+                at: &at,
+                start: 0,
+                len: current.len(),
+            },
+            cursor,
+        )
+        .ok_or_else(invalid_state)?;
         let (observed, value) = stage.advance(absolute, input, options)?;
-        cursor.candidate(absolute, observed)?.write(&mut core.next_kernel[BINDING..HEADER]);
+        cursor
+            .candidate(absolute, observed)?
+            .write(&mut core.next_kernel[BINDING..HEADER]);
         stage.write(&mut core.next_kernel[HEADER..]);
         let Some(adx) = value else {
             ring.hold_row(tail)?;
@@ -239,15 +390,17 @@ impl Direction {
         ring.push_row(tail, absolute, values)?;
         let back = period - 1;
         Ok(ring.tail_position(tail, back).and_then(|row| {
-            ring.tail_value(tail, 0, back).flatten().and_then(|value| {
-                rating((row, value), absolute, adx, period, options.window_clock)
-            })
+            ring.tail_value(tail, 0, back)
+                .flatten()
+                .and_then(|value| rating((row, value), absolute, adx, period, options.window_clock))
         }))
     }
 }
 
 fn lag_words(period: usize) -> Result<usize> {
-    period.checked_mul(2).and_then(|words| words.checked_add(COUNT + period.div_ceil(32)))
+    period
+        .checked_mul(2)
+        .and_then(|words| words.checked_add(COUNT + period.div_ceil(32)))
         .ok_or_else(capacity_error)
 }
 
@@ -269,10 +422,127 @@ fn write_lag(words: &mut [f64], count: usize, mut get: impl FnMut(usize) -> (usi
     }
 }
 
-fn read_core(line: DirectionalLine, period: usize, words: Words<'_>, cursor: IndicatorCursor) -> Option<DirectionalStage> {
+fn read_core(
+    line: DirectionalLine,
+    period: usize,
+    words: Words<'_>,
+    cursor: IndicatorCursor,
+) -> Option<DirectionalStage> {
     DirectionalStage::read(line, period, words.sub(0, DirectionalStage::WORDS), cursor)
 }
 
 fn rating(prior: (usize, f64), row: usize, value: f64, period: usize, clock: Clock) -> Option<f64> {
     (clock == Clock::Observations || row - prior.0 == period - 1).then_some((value + prior.1) / 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resume::IndicatorKernel;
+    use volas_core::{MaterializationPlan, MemoryBudget, VolasError};
+
+    fn make_workspace(bytes: u128) -> AdmittedWorkspace {
+        let mut plan = MaterializationPlan::new("direction decode test", 16);
+        let slot = plan.push_workspace(0, bytes);
+        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        workspace
+    }
+
+    fn capture_directional_words(
+        line: DirectionalLine,
+        period: usize,
+        rows: usize,
+    ) -> (IndicatorCodec, Vec<f64>) {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Directional { line, period },
+            IndicatorOptions::default(),
+        )
+        .unwrap();
+        let workspace = make_workspace(64 * 1024);
+        let mut state = codec.start(0, &workspace).unwrap();
+        for row in 0..rows {
+            let base = 100.0 + row as f64;
+            let values = [Some(base + 2.0), Some(base - 1.0), Some(base + 0.5)];
+            codec
+                .advance_row(&mut state, row, &values, codec.clock(), &workspace)
+                .unwrap();
+        }
+        let mut words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut words).unwrap();
+        (codec, words)
+    }
+
+    #[test]
+    fn directional_decode_rejects_corrupt_core_without_panicking() {
+        let (codec, mut words) = capture_directional_words(DirectionalLine::Adx, 3, 8);
+        words[HEADER] = f64::NAN;
+        let mut budget = MemoryBudget::host_default();
+        let err = codec.decode_state(&words, &mut budget).err();
+        assert!(matches!(err, Some(VolasError::Value(_))));
+    }
+
+    #[test]
+    fn adxr_decode_rejects_corrupt_lag_payloads_without_panicking() {
+        let (codec, valid) = capture_directional_words(DirectionalLine::Adxr, 3, 12);
+        let lag_start = HEADER + DirectionalStage::WORDS;
+        let count = read_integer(&valid[lag_start..lag_start + COUNT]).unwrap();
+        assert!(
+            count >= 2,
+            "need populated ADXR lag for regression coverage"
+        );
+
+        // 1. Invalid rating position word must return Err instead of panicking in .expect.
+        let mut bad_pos = valid.clone();
+        bad_pos[lag_start + COUNT] = -1.0;
+        let mut budget = MemoryBudget::host_default();
+        assert!(matches!(
+            codec.decode_state(&bad_pos, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // 2. Truncated lag payload (admits_width passes for count=0) must not OOB panic.
+        let mut truncated = valid[..lag_start + COUNT].to_vec();
+        write_integer(0, &mut truncated[lag_start..lag_start + COUNT]);
+        assert!(matches!(
+            codec.decode_state(&truncated, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // 3. Mismatched lag count header.
+        let mut bad_count = valid.clone();
+        write_integer(count - 1, &mut bad_count[lag_start..lag_start + COUNT]);
+        assert!(matches!(
+            codec.decode_state(&bad_count, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // 4. Non-monotonic rating positions.
+        let mut non_mono = valid.clone();
+        non_mono[lag_start + COUNT + 1] = non_mono[lag_start + COUNT];
+        assert!(matches!(
+            codec.decode_state(&non_mono, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // 5. Latest ADX value mismatch.
+        let mut bad_latest = valid.clone();
+        bad_latest[lag_start + COUNT + 2 * count - 1] += 1.0;
+        assert!(matches!(
+            codec.decode_state(&bad_latest, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // 6. Corrupt validity bitmap word.
+        let mut bad_bitmap = valid.clone();
+        *bad_bitmap.last_mut().unwrap() = 0.0;
+        assert!(matches!(
+            codec.decode_state(&bad_bitmap, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // Sanity: valid checkpoint still decodes cleanly.
+        assert!(codec.decode_state(&valid, &mut budget).is_ok());
+    }
 }

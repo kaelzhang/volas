@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use volas_compute::indicators::{CandleColumnPattern, candle_column_pattern};
-use volas_compute::raw::indicators as ind;
+use volas_compute::metadata as ind;
 use volas_time::TimeFrame;
 
 use super::*;
@@ -222,7 +222,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         .lookback(|a| n(a, 0)),
         // increase: run length (>= 1), direction (+1 rising / -1 falling); k steps, each
         // reading a value and its predecessor.
-        ("increase", None) => line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().lookback(|a| n(a, 0)),
+        ("increase", None) => line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().position_clock().lookback(|a| n(a, 0)),
         // Group A non-TA-Lib indicators.
         // psy averages `n` rising flags, each reading a close and the one before it
         ("psy", None) => line(const { &[p(12)] }, &["close"]).lookback(|a| n(a, 0)),
@@ -303,9 +303,12 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // cdp: five intraday levels from the prior bar (no window parameter).
         ("cdp", None | Some("ah" | "nh" | "nl" | "al")) => line(&[], &["high", "low", "close"]).fixed_lookback(1),
         // mike: six support/resistance lines — all required sub-commands, no primary line;
-        // TYP±range is gated by the n-day HH/LL.
-        ("mike", Some("weakr" | "midr" | "strongr" | "weaks" | "mids" | "strongs")) => {
+        // TYP±range is gated by the n-day HH/LL; strongr/strongs depend only on high and low.
+        ("mike", Some("weakr" | "midr" | "weaks" | "mids")) => {
             line(const { &[p_req()] }, &["high", "low", "close"]).lookback(|a| m1(n(a, 0)))
+        }
+        ("mike", Some("strongr" | "strongs")) => {
+            line(const { &[p_req()] }, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0)))
         }
         // keltner: middle = EMA(close) (ema_period only); bands add atr_period + multiplier
         // and also wait for the ATR.
@@ -343,16 +346,16 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // ichimoku: tenkan / kijun / senkou_b periods (the displacement is the kijun
         // period): midpoint lines warm up at period−1; the leading spans add the kijun
         // displacement; the lagging span (chikou = close) has none.
-        ("ichimoku", Some("tenkan")) => line(ICHIMOKU, &["high", "low", "close"]).lookback(|a| m1(n(a, 0))),
-        ("ichimoku", Some("kijun")) => line(ICHIMOKU, &["high", "low", "close"]).lookback(|a| m1(n(a, 1))),
+        ("ichimoku", Some("tenkan")) => line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0))),
+        ("ichimoku", Some("kijun")) => line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 1))),
         // senkou_a averages tenkan and kijun: the longer of the two, displaced.
         ("ichimoku", Some("senkou_a")) => {
-            line(ICHIMOKU, &["high", "low", "close"]).lookback(|a| m1(n(a, 0).max(n(a, 1))) + n(a, 1))
+            line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 0).max(n(a, 1))) + n(a, 1))
         }
         ("ichimoku", Some("senkou_b")) => {
-            line(ICHIMOKU, &["high", "low", "close"]).lookback(|a| m1(n(a, 2)) + n(a, 1))
+            line(ICHIMOKU, &["high", "low", "close"]).read_slots(0..2).lookback(|a| m1(n(a, 2)) + n(a, 1))
         }
-        ("ichimoku", Some("chikou")) => line(ICHIMOKU, &["high", "low", "close"]),
+        ("ichimoku", Some("chikou")) => line(ICHIMOKU, &["high", "low", "close"]).read_slots(2..3),
         // wad: cumulative, no parameters. asi: Wilder's limit-move scaling `t` — the
         // formula divides by it, so it must be strictly positive. Both cumulative
         // (lookback 0), carrying a running line.
@@ -383,7 +386,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         }
         // repeat: consecutive-True run length (>= 1; 0 underflowed the kernel) of its
         // required condition operand.
-        ("repeat", None) => line(const { &[p(1)] }, &[""]).lookback(|a| m1(n(a, 0))),
+        ("repeat", None) => line(const { &[p(1)] }, &[""]).position_clock().lookback(|a| m1(n(a, 0))),
         // change: % change over a window spanning `period` bars — `period` 2 compares with
         // the previous bar; 1 compares a bar with itself (identically 0), 0 underflowed
         // the kernel, so the domain is >= 2.
@@ -496,24 +499,27 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         // pandas-window statistics promoted to directives (single kernel source with the
         // rolling API; full-window semantics — an NA in the window yields NA, like the TA
         // family's warm-up discipline).
-        ("median" | "rank" | "sem", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("median" | "rank" | "sem", None) => line(const { &[p2_req()] }, &["close"]).position_clock().lookback(|a| m1(n(a, 0))),
         // quantile: window, then the quantile level in [0, 1].
-        ("quantile", None) => line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("quantile", None) => line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).position_clock().lookback(|a| m1(n(a, 0))),
         // skew / kurt are undefined below 3 / 4 samples (no all-NA columns).
         ("skew", None) => line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(3) }] },
             &["close"],
         )
+        .position_clock()
         .lookback(|a| m1(n(a, 0))),
         ("kurt", None) => line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(4) }] },
             &["close"],
         )
+        .position_clock()
         .lookback(|a| m1(n(a, 0))),
         // TradingView oscillators / dispersion. cog / rci / dev / mode follow the
         // windowed-stat family (period required, >= 2). iii is pointwise (no arg).
         ("cog", None) => line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("rci" | "dev" | "mode", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("rci", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("dev" | "mode", None) => line(const { &[p2_req()] }, &["close"]).position_clock().lookback(|a| m1(n(a, 0))),
         ("iii", None) => line(&[], &["high", "low", "close", "volume"]),
         // kcw = 2·mult·ATR/EMA, mirroring the keltner band parameters: the EMA warms up at
         // ema_period−1, the ATR at atr_period; it continues their pair of states.

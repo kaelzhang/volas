@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(s("close - OBV"), "close-obv");
         assert_eq!(s("Close + RSI"), "Close+RSI"); // `rsi` needs a period: a column
         let columns = |n: &str| n == "Close";
-        let bound = crate::bind::bind_frame(&parse("Close - OBV").unwrap(), &columns, "").unwrap();
+        let bound = crate::bind::bind_frame(&parse("Close - OBV").unwrap(), &columns).unwrap();
         assert_eq!(stringify(&bound), "Close-obv");
         assert!(crate::bind::uses_bare_command(&bound, "obv") && !crate::bind::uses_bare_command(&bound, "OBV"));
     }

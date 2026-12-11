@@ -2,7 +2,7 @@
 
 ## `to_numpy` / `to_pandas` choose a missing-value representation
 
-A bare NumPy export of a nullable integer or bool column raises `TypeError`.
+A bare NumPy export of a nullable integer or bool column raises `DTypeError` (a `TypeError`).
 A representable `na_value` fills NA in the requested dtype. An object export
 keeps `volas.NA` and the types of valid cells. An ordinary floating array
 represents both NA and valid NaN as NaN.
@@ -24,9 +24,13 @@ ordinary floating arrays.
 [Import and export rules](../docs/interop.md#na-and-nan-at-import-and-export)
 
 `df.fill_into(out, na_value=...)` writes into a preallocated float32 or float64 matrix.
-It checks the float64 domain for integers and datetime epoch nanoseconds before
-writing to either destination dtype. It maps NA to NaN unless `na_value` supplies a fill. A float32 destination then rounds the float64
-result. The export uses no temporary storage that grows with the
+Before writing, it checks that every integer and datetime epoch nanosecond fits the
+destination exactly — every integer within `(±2**24 for float32, ±2**53 for float64)`
+is exact, and outside that range a value raises `PrecisionLossError` (a `ValueError`)
+unless the destination holds it exactly. It maps NA to NaN unless `na_value` supplies a
+fill. A float32 destination
+then rounds each float value to the nearest float32. A finite float outside the
+`float32` range raises `OutOfBoundsError` (an `OverflowError`). The export uses no temporary storage that grows with the
 frame's rows or columns. See the [DataFrame API](../docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array)
 for writable-borrow and column-selection bookkeeping.
 

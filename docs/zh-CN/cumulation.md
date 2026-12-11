@@ -36,7 +36,7 @@ print(csv)
 
 第二条 `00:04` 记录覆盖第一条。
 
-普通 DataFrame 的 datetime 索引必须严格递增且不含 NaT，不能存储上面的重复时间戳；先在原始数据中为每个时间戳保留最终记录，再将 date 提升为索引。Rust 原始细 bar 使用 `RawFineInput::new(names, columns, timestamps, tz, index_name)`：它检查时间非递减且不含 NaT，每组连续相等时间戳保留最后一行，然后构造受检 frame；通过 `Cumulator::from_raw` / `append_raw` 送入累积器。Python 的实时重发通过 `append` 进入，沿既有替换 / 折叠规则保持 frame 标签合法。
+普通 DataFrame 的 datetime 索引必须严格递增且不含 NaT，不能存储上面的重复时间戳；先在原始数据中为每个时间戳保留最终记录，再将 date 提升为索引。Python 的实时重发通过 `append` 进入，沿既有替换 / 折叠规则保持 frame 标签合法；Rust 侧由 `volas_time::FormingBar`（`fold_bar` / `rollover` / `refold`）统一维护实时形成柱。
 
 首条聚合行使用目标索引名。进入下一周期时保留当前聚合的索引名。
 
@@ -106,7 +106,7 @@ with_amount.cumulate('1h', cumulators={'amount': 'sum'})
 
 跨越夏令时切换时，**日内**时间框在这张本地网格上按真实瞬时分桶：回拨（fall-back）重复出现的挂钟小时会成为两根 bar，标签是两个不同的瞬时（2026-11-01 的 `America/New_York` 中，`1h` 时间框有一根 `01:00-04:00` bar 和一根 `01:00-05:00` bar，与 pandas `resample('1h')` 完全一致）；被拨快（spring-forward）跳过的网格点，其 bar 从跳空结束的瞬时开始。没有重复任何网格点的回拨留在同一根 bar 内（那天 `00:00` 的 `2h` bar 跨越三个真实小时）。**日及更粗**的时间框保持本地民用日历：25 小时的回拨日是一根 `1d` bar，标签为当地午夜（午夜本身被跳过时，取当天第一个真实瞬时）。已经开始的一天不会被重新打开：回拨把挂钟拨回到午夜之前时（`America/St_Johns` 在 `2009-11-01 00:01` 拨回 `2009-10-31 23:01`），重复出现的前一晚那段时间属于新的一天，因此按时间顺序的 bar 永远不会退回上一个周期。实时折叠与 `cumulate` 的分桶完全一致。
 
-传给 `DataFrame(data, time_frame=...)` 的各行遵循同一规则：volas 会把每行的标签当作周期起点（它无法校验这一点），因此以周期**终点**标注的数据必须先向前平移一个周期。
+传给 `DataFrame(data, time_frame=...)` 的各行遵循同一规则：volas 要求每行的标签都落在周期网格上。未对齐的行请先用 `df.cumulate(tf)` 重采样。网格上的标签既可能代表 bar 的起点也可能代表终点，因此以周期**终点**标注的数据在构造前必须先向前平移一个周期。
 
 在**实时**流式场景中，不应该每个 tick 都重新累积整段历史。更自然的做法是让当前 5 分钟 bar 保持*正在形成*的状态，并随着更细 bar 到来而更新。**带 tf 的 DataFrame** 正是为此设计：它仍然是普通 DataFrame（读列、跑 directive、切片都一样），只是 `append` 会把更细 bar **折叠**进正在形成的 bar，而不是新增一行。用 `df.cumulate('5m')` 或 `DataFrame(data, time_frame='5m')` 构造后，实时循环只剩下：
 
@@ -213,8 +213,8 @@ df.cumulate(TimeFrame.m5)     # 与 df.cumulate('5m') 相同
 每个桶都按 **frame 所在时区的本地挂钟时间**对齐，但存储仍保持 UTC：日内小时桶（`2h`/`4h`/`6h`/`8h`/`12h`）从本地 `00` 开始，按本地小时步进；`3d` 从该时区下的 Unix 纪元日开始，计算连续 3 个本地民用日的桶（不在月边界重置）；`1w` 按本地民用时间从周一开始。因此日 / 周 bar 会跟随本地交易日，而具名时区会让小时桶具备 DST 意识（重复与被跳过的小时见 [bar 标签是周期起点](#bar-标签是周期起点)）。网格始终属于 **frame 自身**的时区：append 到 tf 感知 frame 的 bar 按其瞬时落到这张网格上，与该 bar 自身索引携带的时区无关。
 
 
-Rust 的 `volas_time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增、不含 NaT，且所有 bar 属于同一网格周期。连续重发的最后一条胜出规则仅属于 `RawFineInput`，普通 frame 不接受重复标签。无效周期输入返回 `VolasError::Value`；`Agg::reduce` 同样拒绝空选择和越界位置。
+Rust 的 `volas_time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增、不含 NaT，且所有 bar 属于同一网格周期；普通 frame 不接受重复标签。无效周期输入返回 `VolasError::Value`；`Agg::reduce` 同样拒绝空选择和越界位置。
 
 空的时间帧在派生及 pickle 往返后仍保留细 bar 的列序、dtype 和时间索引。首次追加按原始 schema 准入，例如源列为 `float32` 时，`count` 的显示列为 `int64`，追加值仍须满足 `float32` 的范围。
 
-Rust 的 `Cumulator::into_parts()` 依次返回输出 frame、可选的 `OpenPeriod`、可选的 `volas_time::PeriodAggregate` 和可选的零行原始种子 frame。
+Rust 侧的实时形成柱状态统一由 `volas_time::FormingBar`（`fold_bar` / `rollover` / `refold`）维护。

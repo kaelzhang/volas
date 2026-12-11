@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use volas_core::{Column, DataFrame, VolasError};
-use volas_directive::exec::{capture, initial_state, replay};
+use volas_directive::exec::{capture, replay};
 use volas_directive::{bind_frame, parse};
 
 thread_local! {
@@ -61,11 +61,11 @@ fn mavp_initial_state_preserves_a_failed_kernel_reservation() {
         None,
     ).unwrap();
     let expression = "mavp:2,3,1@close,periods";
-    let node = bind_frame(&parse(expression).unwrap(), &|name| frame.has_column(name), expression).unwrap();
-    let state = initial_state(&frame, &node, rows, Default::default()).unwrap().expect("initial MAVP state");
+    let node = bind_frame(&parse(expression).unwrap(), &|name| frame.has_column(name)).unwrap();
+    let state = capture(&frame, &node, rows, Default::default()).unwrap().expect("initial MAVP state").state.unwrap();
 
     REJECT_BYTES.set(state.len() * size_of::<f64>());
-    let result = initial_state(&frame, &node, rows, Default::default());
+    let result = capture(&frame, &node, rows, Default::default());
     assert_eq!(REJECT_BYTES.replace(0), 0, "the reservation must reach the allocator");
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
 }

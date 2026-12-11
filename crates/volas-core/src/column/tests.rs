@@ -84,13 +84,21 @@ fn cast_between_dtypes_and_errors() {
     assert!(pv[1].is_nan());
     assert!(Column::str(vec!["a".into()]).cast(DType::F64).is_err());
 
-    // -> I64 (F64 / F32 truncate, Bool / Datetime; Str parses, see below)
+    // -> I64 (F64 / F32 require exact integral values, Bool / Datetime; Str parses, see below)
+    assert!(matches!(
+        Column::f64(vec![2.9]).cast(DType::I64),
+        Err(VolasError::PrecisionLoss(_))
+    ));
+    assert!(matches!(
+        Column::f32(vec![2.9]).cast(DType::I64),
+        Err(VolasError::PrecisionLoss(_))
+    ));
     assert_eq!(
-        Column::f64(vec![2.9]).cast(DType::I64).unwrap(),
+        Column::f64(vec![2.0]).cast(DType::I64).unwrap(),
         Column::i64(vec![2])
     );
     assert_eq!(
-        Column::f32(vec![2.9]).cast(DType::I64).unwrap(),
+        Column::f32(vec![2.0]).cast(DType::I64).unwrap(),
         Column::i64(vec![2])
     );
     assert!(Column::f32(vec![f32::NAN]).cast(DType::I64).is_err()); // non-finite
@@ -263,7 +271,7 @@ fn epoch_to_datetime_and_to_string_vec() {
     let options = |errors| crate::CastTarget::Ingest { unit: "s", format: None, tz: &crate::Tz::Utc, errors, nan_to_na: crate::FloatNaNMode::Preserve };
     let floating = Column::f64(vec![f64::NAN, 2.0]);
     assert!(floating.epoch_to_datetime("s").is_err());
-    assert!(matches!(floating.astype(options(crate::DatetimeParseErrors::Raise)), Err(VolasError::Value(_))));
+    assert!(matches!(floating.astype(options(crate::DatetimeParseErrors::Raise)), Err(VolasError::InvalidCastValue(_))));
     let fnan = floating.astype(options(crate::DatetimeParseErrors::Coerce)).unwrap();
     assert!(!fnan.is_valid(0) && fnan.is_valid(1) && fnan.null_count() == 1);
     let fnan_r = nullable_f64([None, Some(1.5)])
@@ -584,7 +592,6 @@ fn f32_i32_columns() {
     assert_eq!(i.get_f64(0), 3.0);
     assert_eq!(f.slice(0, 2).unwrap(), Column::f32(vec![1.5, 2.5]));
     assert_eq!(i.take(&[2, 0]).unwrap(), Column::i32(vec![4, 3]));
-    assert_eq!(Column::i64(vec![1, 2]).to_f32_vec(), vec![1.0_f32, 2.0]);
     assert_eq!(i.to_string_vec(), vec!["3", "1", "4"]);
     assert!(Column::f32(vec![f32::NAN]).equals(&Column::f32(vec![f32::NAN]))); // NaN == NaN
     let mut a = Column::f32(vec![1.0]);
@@ -796,7 +803,7 @@ fn take_optional_every_dtype() {
 fn str_append_is_amortised_not_quadratic() {
     fn data_ptr(c: &Column) -> *const u8 {
         match c {
-            Column { data: ColumnData::Str(s, _) } => s.buffers().1.as_ptr(),
+            Column { data: ColumnValues::Str(s), .. } => s.buffers().1.as_ptr(),
             _ => unreachable!(),
         }
     }
@@ -903,6 +910,6 @@ fn history_join_rejects_the_first_inexact_integer_above_the_float_boundary() {
     let exact_check = float.check_join_lossless(&Column::i64(vec![integer]));
     assert!(matches!(
         exact_check,
-        Err(crate::VolasError::DType(message)) if message == "9007199254740993 is not exactly representable as F64",
+        Err(crate::VolasError::PrecisionLoss(message)) if message == "9007199254740993 is not exactly representable as float64",
     ));
 }

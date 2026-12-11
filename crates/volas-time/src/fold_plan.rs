@@ -184,10 +184,12 @@ impl<'a> GridLabels<'a> {
 pub(crate) fn row_positions(rows: usize, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
     let mut mat = MaterializationPlan::new(ROLE, rows);
     let slot = words::<usize>(&mut mat, rows);
-    let mut admitted = mat.admit(budget)?;
+    let mut scope = budget.scope();
+    let mut admitted = mat.admit(&mut scope)?;
     let mut positions = admitted.alloc_vec(slot, rows)?;
     positions.extend(0..rows);
     admitted.finish();
+    scope.commit();
     Ok(positions)
 }
 
@@ -196,7 +198,7 @@ pub(crate) fn row_positions(rows: usize, budget: &mut MemoryBudget) -> Result<Ve
 pub(crate) fn defer_overflow<T>(value: std::result::Result<T, FrameFoldError>) -> Result<Option<T>> {
     match value {
         Ok(value) => Ok(Some(value)),
-        Err(FrameFoldError::Reduction(VolasError::Overflow(_))) => Ok(None),
+        Err(FrameFoldError::Reduction(VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

@@ -15,7 +15,10 @@ pub struct WorkspaceSlot {
 
 impl WorkspaceSlot {
     pub(super) fn new(persistent: (PlanSlot, u128), transient: (PlanSlot, u128)) -> Self {
-        Self { persistent, transient }
+        Self {
+            persistent,
+            transient,
+        }
     }
 }
 
@@ -31,12 +34,15 @@ pub struct AdmittedWorkspace {
 
 impl AdmittedWorkspace {
     /// Host headroom for transient scratch, with no state credit ledger to allocate.
-    pub(crate) fn host_scratch(role: &'static str, resident: u128) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn host_scratch(role: &'static str, resident: u128) -> Result<Self> {
         let budget = super::MemoryBudget::host_default();
         budget.check_transient(1, resident, role)?;
         Ok(Self {
-            role, remaining: Some((budget.remaining() - resident) as u64),
-            state_capacity: None, state_budget: None,
+            role,
+            remaining: Some((budget.remaining() - resident) as u64),
+            state_capacity: None,
+            state_budget: None,
         })
     }
 
@@ -57,13 +63,21 @@ impl AdmittedWorkspace {
     }
 
     /// Bound a child materialization plan and its incremental allocations together.
-    pub(crate) fn memory_budget(&self, count: usize, live_bytes: u128) -> Result<super::MemoryBudget> {
+    #[doc(hidden)]
+    pub fn memory_budget(&self, count: usize, live_bytes: u128) -> Result<super::MemoryBudget> {
         self.check(count, live_bytes)?;
-        Ok(super::MemoryBudget::with_cap(Some((self.capacity() - live_bytes) as u64)))
+        Ok(super::MemoryBudget::with_cap(Some(
+            (self.capacity() - live_bytes) as u64,
+        )))
     }
 
-    pub(super) fn state_capacity(&self, role: &'static str) -> Result<&super::state::StateShare<super::state::Capacity>> {
-        self.state_capacity.as_ref().ok_or_else(|| reservation_error(1, role))
+    pub(super) fn state_capacity(
+        &self,
+        role: &'static str,
+    ) -> Result<&super::state::StateShare<super::state::Capacity>> {
+        self.state_capacity
+            .as_ref()
+            .ok_or_else(|| reservation_error(1, role))
     }
 
     pub(super) fn state_budget(&self) -> Option<&super::state::StateShare<super::state::Capacity>> {
@@ -72,32 +86,52 @@ impl AdmittedWorkspace {
 
     /// Reserve a disjoint, single-use state allocation grant.
     #[doc(hidden)]
-    pub fn state_credit(&self, role: &'static str, resident: u128, bytes: u128) -> Result<super::StateCredit> {
+    pub fn state_credit(
+        &self,
+        role: &'static str,
+        resident: u128,
+        bytes: u128,
+    ) -> Result<super::StateCredit> {
         super::StateCredit::reserve(role, resident, bytes, self)
     }
 
     /// Pass the remaining workspace to an operation while these bytes are live.
     pub fn with_resident(&self, live_bytes: u128) -> Self {
         let remaining = self.remaining.and_then(|remaining| {
-            u128::from(remaining).checked_sub(live_bytes).map(|bytes| bytes as u64)
+            u128::from(remaining)
+                .checked_sub(live_bytes)
+                .map(|bytes| bytes as u64)
         });
-        Self { remaining, ..self.clone() }
+        Self {
+            remaining,
+            ..self.clone()
+        }
     }
 
     /// Check a concurrent allocation against this workspace's admitted capacity.
     pub fn check(&self, count: usize, bytes: u128) -> Result<()> {
-        if self.remaining.is_none_or(|remaining| bytes > u128::from(remaining)) {
+        if self
+            .remaining
+            .is_none_or(|remaining| bytes > u128::from(remaining))
+        {
             return Err(reservation_error(count, self.role));
         }
         Ok(())
     }
 
     /// Reserve a buffer with its sibling buffers still live in the workspace.
-    pub fn reserve<T>(&self, values: &mut Vec<T>, additional: usize, live_bytes: u128) -> Result<()> {
+    pub fn reserve<T>(
+        &self,
+        values: &mut Vec<T>,
+        additional: usize,
+        live_bytes: u128,
+    ) -> Result<()> {
         let count = values.len().saturating_add(additional);
         let bytes = (count.max(values.capacity()) as u128).saturating_mul(size_of::<T>() as u128);
         self.check(count, live_bytes.saturating_add(bytes))?;
-        values.try_reserve_exact(additional).map_err(|_| reservation_error(count, self.role))
+        values
+            .try_reserve_exact(additional)
+            .map_err(|_| reservation_error(count, self.role))
     }
 
     /// Allocate a vector with a fallible exact reservation.
@@ -230,16 +264,32 @@ impl AdmittedPlan {
         self.conditional_workspace(slot, 0)
     }
 
-    pub(super) fn conditional_workspace(&mut self, slot: WorkspaceSlot, headroom: u128) -> Result<AdmittedWorkspace> {
-        let ((persistent_slot, persistent), (transient_slot, transient)) = (slot.persistent, slot.transient);
-        let capacity = u64::try_from(persistent.saturating_add(transient).saturating_add(headroom))
-            .expect("admitted within host memory");
+    pub(super) fn conditional_workspace(
+        &mut self,
+        slot: WorkspaceSlot,
+        headroom: u128,
+    ) -> Result<AdmittedWorkspace> {
+        let ((persistent_slot, persistent), (transient_slot, transient)) =
+            (slot.persistent, slot.transient);
+        let capacity = u64::try_from(
+            persistent
+                .saturating_add(transient)
+                .saturating_add(headroom),
+        )
+        .expect("admitted within host memory");
         let state_capacity = super::state::StateShare::try_new(
-            super::state::Capacity::new(capacity, 0), None, self.role,
+            super::state::Capacity::new(capacity, 0),
+            None,
+            self.role,
         )?;
         self.charge_slot(persistent_slot, persistent);
         self.charge_slot(transient_slot, transient);
-        Ok(AdmittedWorkspace { role: self.role, remaining: Some(capacity), state_capacity: Some(state_capacity), state_budget: None })
+        Ok(AdmittedWorkspace {
+            role: self.role,
+            remaining: Some(capacity),
+            state_capacity: Some(state_capacity),
+            state_budget: None,
+        })
     }
 
     /// Account for state allocations as they materialize in this workspace.
@@ -247,7 +297,9 @@ impl AdmittedPlan {
     /// come solely from the physical state owners.
     #[doc(hidden)]
     pub fn workspace_in_state_budget(
-        &mut self, slot: WorkspaceSlot, budget: &mut super::MemoryBudget,
+        &mut self,
+        slot: WorkspaceSlot,
+        budget: &mut super::MemoryBudget,
     ) -> Result<AdmittedWorkspace> {
         let mut workspace = self.workspace(slot)?;
         workspace.state_budget = Some(budget.state_capacity(self.role)?);
@@ -255,10 +307,7 @@ impl AdmittedPlan {
     }
 
     #[inline]
-    pub(super) fn new(
-        role: &'static str,
-        #[cfg(debug_assertions)] slots: SmallSlots<8>,
-    ) -> Self {
+    pub(super) fn new(role: &'static str, #[cfg(debug_assertions)] slots: SmallSlots<8>) -> Self {
         Self {
             role,
             #[cfg(debug_assertions)]
@@ -273,7 +322,10 @@ impl AdmittedPlan {
             let idx = slot.0 as usize;
             let len = self.slots.len();
             let entry = self.slots.get_mut(idx).unwrap_or_else(|| {
-                panic!("AdmittedPlan({}): invalid PlanSlot({idx}) (len={len})", self.role)
+                panic!(
+                    "AdmittedPlan({}): invalid PlanSlot({idx}) (len={len})",
+                    self.role
+                )
             });
             assert!(
                 !entry.zero_copy || actual_bytes == 0,
@@ -296,7 +348,8 @@ impl AdmittedPlan {
         }
     }
 
-    pub(crate) fn share<T>(&mut self, slot: PlanSlot, value: T) -> Result<super::state::StateShare<T>> {
+    #[doc(hidden)]
+    pub fn share<T>(&mut self, slot: PlanSlot, value: T) -> Result<super::state::StateShare<T>> {
         self.charge_slot(slot, super::state::share_bytes::<T>() as u128);
         super::state::StateShare::try_new(value, None, self.role)
     }
@@ -306,6 +359,10 @@ impl AdmittedPlan {
     pub fn alloc_vec<T>(&mut self, slot: PlanSlot, capacity: usize) -> Result<Vec<T>> {
         let bytes = (capacity as u128).saturating_mul(std::mem::size_of::<T>() as u128);
         self.charge_slot(slot, bytes);
+        #[cfg(test)]
+        if should_fail_alloc_vec() {
+            return Err(reservation_error(capacity, self.role));
+        }
         let mut values = Vec::new();
         values
             .try_reserve_exact(capacity)
@@ -315,7 +372,12 @@ impl AdmittedPlan {
 
     /// Redeem a `Vec<T>` filled with `count` copies of `value`.
     #[inline]
-    pub fn alloc_repeat<T: Copy>(&mut self, slot: PlanSlot, value: T, count: usize) -> Result<Vec<T>> {
+    pub fn alloc_repeat<T: Copy>(
+        &mut self,
+        slot: PlanSlot,
+        value: T,
+        count: usize,
+    ) -> Result<Vec<T>> {
         let mut values = self.alloc_vec(slot, count)?;
         values.resize(count, value);
         Ok(values)
@@ -354,16 +416,14 @@ impl AdmittedPlan {
     }
 
     /// Redeem inline validity for a known warm-up prefix and a fully valid suffix.
-    pub fn alloc_validity_with_missing_prefix(&mut self, slot: PlanSlot, len: usize, missing: usize) -> Result<Validity> {
+    pub fn alloc_validity_with_missing_prefix(
+        &mut self,
+        slot: PlanSlot,
+        len: usize,
+        missing: usize,
+    ) -> Result<Validity> {
         self.charge_slot(slot, 0);
         Ok(Validity::missing_prefix(len, missing))
-    }
-
-    /// Publish the values already allocated under the result slot without
-    /// another allocation. The first clone or export can share the values in place.
-    pub fn publish_f64_with_missing_prefix(&mut self, slot: PlanSlot, values: Vec<f64>, missing: usize) -> Result<crate::Column> {
-        let validity = self.alloc_validity_with_missing_prefix(slot, values.len(), missing)?;
-        crate::Column::from_f64_buffer(crate::Buffer::from_unique_vec(values), validity)
     }
 
     /// Redeem a [`Validity`] bitmap built from `iter` (`true` = present) for `len` cells.
@@ -378,7 +438,11 @@ impl AdmittedPlan {
     }
 
     /// Redeem a validity bitmap whose flags arrive in consecutive batches.
-    pub fn alloc_validity_builder(&mut self, slot: PlanSlot, len: usize) -> Result<ValidityBuilder> {
+    pub fn alloc_validity_builder(
+        &mut self,
+        slot: PlanSlot,
+        len: usize,
+    ) -> Result<ValidityBuilder> {
         let storage = self.alloc_repeat::<u64>(slot, 0, words_for(len))?;
         Ok(ValidityBuilder::new(storage, len))
     }
@@ -418,4 +482,40 @@ impl AdmittedPlan {
         #[cfg(debug_assertions)]
         self.slots.verify_all_consumed(self.role);
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_ALLOC_VEC_COUNTDOWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn should_fail_alloc_vec() -> bool {
+    FAIL_ALLOC_VEC_COUNTDOWN.with(|cell| match cell.get() {
+        Some(0) => {
+            cell.set(None);
+            true
+        }
+        Some(n) => {
+            cell.set(Some(n - 1));
+            false
+        }
+        None => false,
+    })
+}
+
+#[cfg(test)]
+pub(crate) struct FailAllocVecGuard;
+
+#[cfg(test)]
+impl Drop for FailAllocVecGuard {
+    fn drop(&mut self) {
+        FAIL_ALLOC_VEC_COUNTDOWN.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_alloc_vec(skip: usize) -> FailAllocVecGuard {
+    FAIL_ALLOC_VEC_COUNTDOWN.with(|cell| cell.set(Some(skip)));
+    FailAllocVecGuard
 }

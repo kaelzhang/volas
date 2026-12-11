@@ -77,7 +77,7 @@ def test_frame_reductions_keep_integers_exact():
     # a mixed frame is float64: exact integers convert, inexact ones raise
     mixed = volas.DataFrame({"a": [2**60, 0], "f": [1.5, 2.0]})
     assert mixed.max().to_list() == [2.0**60, 2.0]
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         volas.DataFrame({"a": [B, 0], "f": [1.5, 2.0]}).max()
     na = volas.DataFrame({"a": np.ma.array(np.array([0, 0], dtype="int64"), mask=[True, True]), "b": [1, 2]})
     assert na["a"].dtype == "int64"
@@ -94,9 +94,9 @@ def test_fills_keep_large_integers_exact():
     m = _s([True, False])
     assert s.where(m, B).to_list() == [1, B]
     assert s.mask(m, B).to_list() == [B, volas.NA]
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _s([1.0, None]).fillna(B)  # into float64: inexact raises
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _s([B, None]).fillna(0.5)  # promoting the int column to float64 is inexact
     assert _s([1.0, None]).fillna(2**60).to_list() == [1.0, 2.0**60]
     assert _s([1.0, float("nan")]).fillna(B).isnan().to_list() == [False, True]
@@ -121,7 +121,7 @@ def test_fills_keep_large_integers_exact():
     ],
 )
 def test_float64_math_past_2_53_raises(op):
-    with pytest.raises(OverflowError, match="2\\^53"):
+    with pytest.raises(ValueError, match="2\\^53"):
         op(_s([B, 1, 2]))
 
 
@@ -134,7 +134,7 @@ def test_float64_math_past_2_53_raises(op):
     ],
 )
 def test_frame_float64_math_past_2_53_raises(op):
-    with pytest.raises(OverflowError, match="2\\^53"):
+    with pytest.raises(ValueError, match="2\\^53"):
         op(volas.DataFrame({"a": [B, 1, 2]}))
 
 

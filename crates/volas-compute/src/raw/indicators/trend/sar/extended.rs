@@ -1,11 +1,15 @@
 //! Extended SAR parameters, stop projection, and checkpoint state.
 
+#[cfg(test)]
+use volas_core::missing::INPUT_MAGNITUDE_LIMIT;
 use volas_numeric::wide::Wide;
 
 use super::{
-    INPUT_MAGNITUDE_LIMIT, Trail, bounded_nonunit_acceleration, bounded_prices_in_state,
-    non_negative_finite, project_stop, proven_rows, sar_limit, sar_starts_long,
+    Trail,
+    non_negative_finite, project_stop, sar_limit, sar_starts_long,
 };
+#[cfg(test)]
+use super::{bounded_nonunit_acceleration, bounded_prices_in_state, proven_rows};
 
 /// Parabolic SAR Extended (TA-Lib SAREXT). As [`super::sar`], but with separate long/short
 /// acceleration (init/step/max), an optional start value (`>0` forces an initial long at
@@ -15,6 +19,7 @@ use super::{
 /// `start_value` must be finite; `offset_on_reverse` and all acceleration parameters must
 /// be finite and non-negative, otherwise every output row is NaN.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn sarext(
     high: &[f64],
     low: &[f64],
@@ -34,8 +39,8 @@ pub fn sarext(
 }
 
 /// SAREXT with a cached proof that both input columns are within `INPUT_MAGNITUDE_LIMIT`.
-#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn sarext_with(
     high: &[f64],
     low: &[f64],
@@ -56,8 +61,8 @@ pub fn sarext_with(
 }
 
 /// Produce SAREXT values and the continuation states of that same pass.
-#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn sarext_pass_with<S: crate::pass::StateSink>(
     high: &[f64],
     low: &[f64],
@@ -86,6 +91,7 @@ pub fn sarext_pass_with<S: crate::pass::StateSink>(
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn sarext_capture_rows(
     high: &[f64],
     low: &[f64],
@@ -118,118 +124,8 @@ fn sarext_capture_rows(
 // `offset_on_reverse` and the long/short accel step/cap still are. A resume at `from < 2` falls
 // back (`None`), as does `*_final_state` when `n < 2`.
 
-/// Final SAREXT state `[direction, af_long, af_short, ep, sar, prev_high, prev_low]` after a full
-/// [`sarext`] compute, or `None` when `n < 2`. Replays [`sarext`]'s exact recurrence and captures
-/// the loop variables as of the last bar (`n-1`) — the entering state for bar `n`.
-#[allow(clippy::too_many_arguments)]
-pub fn sarext_final_state(
-    high: &[f64],
-    low: &[f64],
-    start_value: f64,
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-) -> Option<Vec<f64>> {
-    sarext_final_state_with(
-        high, low, start_value, offset_on_reverse, accel_init_long, accel_long,
-        accel_max_long, accel_init_short, accel_short, accel_max_short, false,
-    )
-}
-
-/// Capture SAREXT state with the same input proof as [`sarext_with`].
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn sarext_final_state_with(
-    high: &[f64],
-    low: &[f64],
-    start_value: f64,
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-    bounded: bool,
-) -> Option<Vec<f64>> {
-    if high.len() != low.len() || high.len() < 2 {
-        return None;
-    }
-    let p = SarextParams::admit_with_start(
-        start_value, offset_on_reverse, accel_init_long, accel_long, accel_max_long,
-        accel_init_short, accel_short, accel_max_short,
-    )?;
-    let mut st = sarext_seed([high[0], low[0]], [high[1], low[1]], start_value, &p);
-    sarext_rows([high, low], 1, &mut st, &p, bounded, |_, _| {})?;
-    Some(st.to_vec())
-}
-
-/// Resume [`sarext`] from `state = [direction, af_long, af_short, ep, sar, prev_high, prev_low]`
-/// (as of row `from - 1`) over rows `[from, n)`, bit-identical to a full recompute. `None` at
-/// `from < 2`. `start_value` is omitted (it only steers the bar-1 bootstrap, never re-run here).
-/// Reads only `high/low[from..]`; the prior bar's extremes come from the carried state.
-#[allow(clippy::too_many_arguments)]
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn sarext_resume(
-    high: &[f64],
-    low: &[f64],
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    sarext_resume_with(
-        high, low, offset_on_reverse, accel_init_long, accel_long, accel_max_long,
-        accel_init_short, accel_short, accel_max_short, from, state, out, false,
-    )
-}
-
-/// Resume SAREXT with an input range proof and check the carried stop separately.
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn sarext_resume_with(
-    high: &[f64],
-    low: &[f64],
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-    bounded: bool,
-) -> Option<Vec<f64>> {
-    if high.len() != low.len() || from < 2 || from > high.len() {
-        return None;
-    }
-    let p = SarextParams::admit(
-        offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
-        accel_short, accel_max_short,
-    )?;
-    let mut st = read_sarext_state_in::<false>(state)?;
-    let at = out.len();
-    out.reserve(high.len().saturating_sub(from));
-    if sarext_rows([high, low], from, &mut st, &p, bounded, |_, value| out.push(value)).is_none() {
-        out.truncate(at);
-        return None;
-    }
-    Some(st.to_vec())
-}
-
 #[inline(always)]
+#[cfg(test)]
 fn sarext_rows(
     [high, low]: [&[f64]; 2],
     from: usize,
@@ -302,6 +198,7 @@ impl SarextParams {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn admit_with_start(
         start_value: f64,
         offset_on_reverse: f64,
@@ -321,6 +218,7 @@ impl SarextParams {
         )
     }
 
+    #[cfg(test)]
     fn proves_projection(&self) -> bool {
         self.offset_on_reverse <= INPUT_MAGNITUDE_LIMIT
             && bounded_nonunit_acceleration(self.accel_max_long)
@@ -386,6 +284,7 @@ fn sarext_update<const PROVEN: bool>(
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn sarext_advance_proven(
     st: &mut [f64; 7], [new_high, new_low]: [f64; 2], bar: Trail, p: &SarextParams,
 ) -> f64 {
@@ -472,41 +371,6 @@ fn sarext_project_wide(
     Some((stop.value(), direction, next))
 }
 
-/// Scalar single-row twin of [`sarext_resume`]: the signed SAREXT value at `row` from
-/// `state` `[direction, af_long, af_short, ep, sar, prev_high, prev_low]` (as of `row - 1`),
-/// the state as of `row` written into `next`, no allocation — the same [`sarext_step`] as
-/// the Vec kernel. Mirrors the `from < 2` bootstrap guard.
-#[allow(clippy::too_many_arguments)]
-pub fn sarext_resume_one(
-    high: &[f64],
-    low: &[f64],
-    offset_on_reverse: f64,
-    accel_init_long: f64,
-    accel_long: f64,
-    accel_max_long: f64,
-    accel_init_short: f64,
-    accel_short: f64,
-    accel_max_short: f64,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if high.len() != low.len() || row < 2 || row >= high.len() {
-        return None;
-    }
-    let p = SarextParams::admit(
-        offset_on_reverse, accel_init_long, accel_long, accel_max_long, accel_init_short,
-        accel_short, accel_max_short,
-    )?;
-    let mut st = read_sarext_state_in::<false>(state)?;
-    let Ok(out) = <&mut [f64; 7]>::try_from(next) else {
-        return None;
-    };
-    let value = sarext_step(&mut st, high[row], low[row], &p)?;
-    *out = st;
-    Some(value)
-}
-
 pub(super) fn read_sarext_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 7]> {
     let st @ [direction, af_long, af_short, ep, sar, prev_high, prev_low] = <[f64; 7]>::try_from(state).ok()?;
     let stop_ok = if matches!(direction, 0.0 | 1.0) {
@@ -522,10 +386,6 @@ pub(super) fn read_sarext_state_in<const COMPLETE: bool>(state: &[f64]) -> Optio
         && (!COMPLETE || (ep.is_finite() && prev_high.is_finite() && prev_low.is_finite()));
     valid.then_some(st)
 }
-
-#[doc(hidden)]
-pub fn sarext_state_admits(state: &[f64]) -> bool { read_sarext_state_in::<true>(state).is_some() }
-
 
 #[cfg(test)]
 mod tests {

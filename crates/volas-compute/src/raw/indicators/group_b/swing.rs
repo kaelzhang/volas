@@ -1,5 +1,6 @@
 //! ASI, Wilder's Accumulative Swing Index: the swing increment and its running total.
 
+#[cfg(test)]
 use crate::pass::StateSink;
 use volas_numeric::algebra::ratio_needs_recovery;
 use volas_numeric::wide::{Wide, WideSum};
@@ -82,17 +83,20 @@ fn asi_parts<const WITHIN_BAND: bool>([o, h, l, c, op, cp]: [f64; 6]) -> (f64, f
 /// ASI Accumulative Swing Index (Wilder, 振动升降指标), cumulative: `ASI = Σ SI`, with the
 /// Swing Index per [`asi_si`]. `t` is Wilder's limit-move parameter. Source: J. Welles Wilder,
 /// *New Concepts in Technical Trading Systems*.
+#[cfg(test)]
 pub fn asi(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64) -> Vec<f64> {
     asi_pass(open, high, low, close, t, &mut ())
 }
 
 /// Calculate ASI and publish the requested continuation states from the same fold.
+#[cfg(test)]
 pub fn asi_pass(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64, states: &mut impl StateSink) -> Vec<f64> {
     if !crate::missing::same_len(&[open, high, low, close]) { return Vec::new(); }
     asi_totals(open, high, low, close, t, states).0
 }
 
 /// ASI's batch pass, with an overflow witness in its running total.
+#[cfg(test)]
 fn asi_totals(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64, states: &mut impl StateSink) -> (Vec<f64>, [f64; 2]) {
     let n = close.len();
     let (open, high, low) = (&open[..n], &high[..n], &low[..n]);
@@ -110,6 +114,7 @@ fn asi_totals(open: &[f64], high: &[f64], low: &[f64], close: &[f64], t: f64, st
     }
 }
 
+#[cfg(test)]
 fn asi_fold<const WITHIN_BAND: bool>([open, high, low, close]: [&[f64]; 4], t: f64, states: &mut impl StateSink) -> (Vec<f64>, [f64; 2]) {
     let n = close.len();
     let bars = |i: usize| [open[i], high[i], low[i], close[i], open[i - 1], close[i - 1]];
@@ -140,6 +145,7 @@ fn asi_fold<const WITHIN_BAND: bool>([open, high, low, close]: [&[f64]; 4], t: f
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn asi_totals_wide(mut out: Vec<f64>, bars: impl Fn(usize) -> [f64; 6], t: f64, open: &[f64], close: &[f64], states: &mut impl StateSink) -> (Vec<f64>, [f64; 2]) {
     let n = out.len();
     let mut state = [0.0; 2];
@@ -170,88 +176,4 @@ fn asi_add_wide(state: &mut [f64; 2], bars: [f64; 6], t: f64, increment: f64) ->
     let sum = Wide::from_words(*state).unwrap_or(Wide::NAN) + term;
     *state = sum.try_words().unwrap_or([sum.value(), 0.0]);
     sum.value()
-}
-
-/// `[asi, exponent, prev_close, prev_open]` after a full [`asi`] — `None` for an empty series.
-pub fn asi_final_state(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    t: f64,
-) -> Option<Vec<f64>> {
-    if !crate::missing::same_len(&[open, high, low, close]) { return None; }
-    let n = close.len();
-    if n == 0 {
-        return None;
-    }
-    let [total, exponent] = asi_totals(open, high, low, close, t, &mut ()).1;
-    Some(vec![total, exponent, close[n - 1], open[n - 1]])
-}
-
-fn asi_decode<const COMPLETE: bool>(state: &[f64]) -> Option<[f64; 4]> {
-    let &[value, power, pc, po] = state else { return None };
-    let ok = if COMPLETE {
-        Wide::admits_words([value, power]) && pc.is_finite() && po.is_finite()
-    } else {
-        Wide::from_words([value, power]).is_some()
-    };
-    ok.then_some([value, power, pc, po])
-}
-
-/// Resume [`asi`] from `[asi_{from-1}, exponent, close_{from-1}, open_{from-1}]` over `[from, n)`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-#[allow(clippy::too_many_arguments)] // one parameter per input, state and output sink
-pub fn asi_resume(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    t: f64,
-    from: usize,
-    state: &[f64; 4],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || !crate::missing::same_len(&[open, high, low, close]) {
-        return None;
-    }
-    let [value, power, mut pc, mut po] = asi_decode::<false>(state)?;
-    let mut total = [value, power];
-    out.reserve(close.len().saturating_sub(from));
-    for i in from..close.len() {
-        out.push(asi_add(&mut total, [open[i], high[i], low[i], close[i], po, pc], t));
-        pc = close[i];
-        po = open[i];
-    }
-    Some(vec![total[0], total[1], pc, po])
-}
-
-/// Continue ASI for one row, writing its running total and previous prices into `next`.
-#[allow(clippy::too_many_arguments)]
-pub fn asi_resume_one(
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    t: f64,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if row == 0 || next.len() != 4 || row >= close.len()
-        || !crate::missing::same_len(&[open, high, low, close]) {
-        return None;
-    }
-    let [value, power, pc, po] = asi_decode::<false>(state)?;
-    let (o, c) = (open[row], close[row]);
-    let mut total = [value, power];
-    let value = asi_add(&mut total, [o, high[row], low[row], c, po, pc], t);
-    next.copy_from_slice(&[total[0], total[1], c, o]);
-    Some(value)
-}
-
-#[doc(hidden)]
-pub fn asi_state_admits(state: &[f64]) -> bool {
-    asi_decode::<true>(state).is_some()
 }

@@ -9,10 +9,11 @@
 mod matrix;
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
-use volas_core::{Checkpoint, DataFrame, MemoryBudget};
+use volas_core::{DataFrame, MemoryBudget};
+use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::types::{Ast, Continuation};
 
-use volas_directive::exec::{execute_resume, capture, initial_state, replay};
+use volas_directive::exec::{execute_resume, capture, replay};
 use volas_directive::parse;
 
 const ROWS: usize = 120;
@@ -38,7 +39,13 @@ fn broken(state: &[f64]) -> Vec<Vec<f64>> {
 }
 
 fn point(frame: &DataFrame, node: &Ast, end: usize, words: &[f64]) -> Checkpoint {
-    checkpoints::raw_state(frame, node, frame.origin(), frame.origin() + end, words)
+    checkpoints::standalone_state(frame, node, 0, end, words)
+}
+
+fn state_words(frame: &DataFrame, node: &Ast, end: usize) -> Option<Vec<f64>> {
+    capture(frame, node, end.min(frame.height()), Default::default())
+        .unwrap()
+        .and_then(|cp| cp.state.map(|s| s.to_vec()))
 }
 
 fn valid(node: &Ast, checkpoint: &Checkpoint) -> bool {
@@ -69,7 +76,7 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
     for line in &matrix::lines() {
         for text in matrix::variants(line) {
             let node = parse(&text).unwrap();
-            let Some(state) = initial_state(&frame, &node, CUT, Default::default()).unwrap() else { continue };
+            let Some(state) = state_words(&frame, &node, CUT) else { continue };
             lines += 1;
             for words in broken(&state) {
                 tried += 1;
@@ -77,7 +84,7 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
                     let _ = execute_resume(&frame, &node, &point(&frame, &node, CUT, &words), CUT..ROWS, 0, Default::default(), &mut volas_core::MemoryBudget::host_default());
                     let kept = refuse_without_publication(&frame, &node, &words);
                     let cp = point(&frame, &node, CUT, &words);
-                    let _ = replay(&frame, &node, &cp, ROWS, frame.origin());
+                    let _ = replay(&frame, &node, &cp, ROWS, 0);
                     kept
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -99,10 +106,10 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
 #[test]
 fn a_pair_of_states_is_not_read_out_of_one() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
-    let one = initial_state(&frame, &parse("keltner").unwrap(), CUT, Default::default()).unwrap().unwrap();
+    let one = state_words(&frame, &parse("keltner").unwrap(), CUT).unwrap();
     for text in ["keltner.upper", "keltner.lower", "kcw"] {
         let node = parse(text).unwrap();
-        assert_ne!(initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap().len(), one.len(), "{text}");
+        assert_ne!(state_words(&frame, &node, CUT).unwrap().len(), one.len(), "{text}");
         assert!(execute_resume(&frame, &node, &point(&frame, &node, CUT, &one), CUT..ROWS, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{text}: resumed from one state");
         let foreign = point(&frame, &node, CUT, &one);
         assert!(execute_resume(&frame, &node, &foreign, CUT..CUT + 1, 0, Default::default(),
@@ -150,7 +157,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
         for line in &matrix::lines() {
             for text in matrix::variants(line) {
                 let node = parse(&text).unwrap();
-                let Some(state) = initial_state(&data.frame, &node, CUT, Default::default()).unwrap() else { continue };
+                let Some(state) = state_words(&data.frame, &node, CUT) else { continue };
                 let own = state.len().saturating_sub(payload_start(&node));
                 lines += 1;
                 for len in (0..=14).chain([own.saturating_sub(1), own, own + 1, own + 7, 2 * own + 3]) {
@@ -161,7 +168,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
                             let _ = execute_resume(&data.frame, &node, &point(&data.frame, &node, CUT, &words), CUT..ROWS, 0, Default::default(), &mut volas_core::MemoryBudget::host_default());
                             let kept = refuse_without_publication(&data.frame, &node, &words);
                             let cp = point(&data.frame, &node, CUT, &words);
-                            let _ = replay(&data.frame, &node, &cp, ROWS, data.frame.origin());
+                            let _ = replay(&data.frame, &node, &cp, ROWS, 0);
                             kept
                         };
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -191,7 +198,7 @@ fn a_rejected_step_preserves_the_output_words() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let mut failures = Vec::new();
     let ema = parse("ema:3").unwrap();
-    let state = initial_state(&frame, &ema, CUT, Default::default()).unwrap().unwrap();
+    let state = state_words(&frame, &ema, CUT).unwrap();
     if !refuse_without_publication(&frame, &ema, &reshaped(&ema, &state, 2, 0.0).unwrap()) {
         failures.push("ema:3: a kernel part of two words".to_owned());
     }
@@ -199,7 +206,7 @@ fn a_rejected_step_preserves_the_output_words() {
     for text in ["ema:5@(ema:3)", "ma:5@(ema:3)", "ema:3-ema:5", "ema:4@(rsi:3)+sar", "rsi:5@(ema:4@(close+open))",
                  "ema:5@(kama:4)", "atr:4@(ema:2@high),low,close", "ema:3@(ema:2@(ema:2))"] {
         let node = parse(text).unwrap();
-        let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+        let state = state_words(&frame, &node, CUT).unwrap();
         let original = point(&frame, &node, CUT, &state);
         if execute_resume(&frame, &node, &original, CUT..CUT + 1, 0, Default::default(),
             &mut MemoryBudget::host_default()).unwrap().is_none() {
@@ -255,7 +262,7 @@ fn a_chain_cursor_must_hold_at_least_one_row() {
 fn a_missing_row_cannot_resume_a_kernel_of_the_wrong_shape() {
     let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("ema:3").unwrap();
-    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+    let state = state_words(&frame, &node, CUT).unwrap();
     let broken = reshaped(&node, &state, 1, 2.0).unwrap();
     let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT] = f64::NAN;
@@ -268,7 +275,7 @@ fn a_missing_row_cannot_resume_a_kernel_of_the_wrong_shape() {
 fn a_missing_row_cannot_step_a_kernel_of_the_wrong_shape() {
     let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("ema:3").unwrap();
-    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+    let state = state_words(&frame, &node, CUT).unwrap();
     let broken = reshaped(&node, &state, 1, 2.0).unwrap();
     let mut close = frame.column("close").unwrap().to_f64_vec().unwrap();
     close[CUT] = f64::NAN;
@@ -284,7 +291,7 @@ fn a_missing_row_cannot_step_a_kernel_of_the_wrong_shape() {
 fn an_all_missing_tail_still_admits_the_variable_period_kernel() {
     let mut frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("mavp:2,10,1@close,volume").unwrap();
-    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+    let state = state_words(&frame, &node, CUT).unwrap();
     let mut broken = state.clone();
     broken[6] = -1.0;
     assert!(!valid(&node, &point(&frame, &node, CUT, &broken)));
@@ -319,10 +326,10 @@ fn an_invalid_variable_period_cursor_cannot_restart_from_the_origin() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     for text in ["mavp:2,10,1@close,volume", "ema:2@(mavp:2,10,1@close,volume)"] {
         let node = parse(text).unwrap();
-        let mut state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+        let mut state = state_words(&frame, &node, CUT).unwrap();
         state[0] = -1.0;
         assert!(!valid(&node, &point(&frame, &node, CUT, &state)));
-        assert!(execute_resume(&frame, &node, &point(&frame, &node, CUT, &state), CUT..ROWS, frame.origin(), Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{text}");
+        assert!(execute_resume(&frame, &node, &point(&frame, &node, CUT, &state), CUT..ROWS, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{text}");
     }
 }
 
@@ -333,13 +340,12 @@ fn an_idle_finite_window_accepts_missing_tail_rows() {
     close[19] = f64::NAN;
     frame.set_column("close", volas_core::Column::f64(close)).unwrap();
     let node = parse("ma:5").unwrap();
-    let state = initial_state(&frame, &node, 20, Default::default()).unwrap().unwrap();
+    let state = state_words(&frame, &node, 20).unwrap();
     let prefix = frame.slice_data(0, 20).unwrap();
-    let empty = checkpoints::retained(&prefix, 20);
     assert!(!valid(&node, &point(&frame, &node, CUT, &state)));
-    let point = point(&frame, &node, 20, &state);
+    let point = point(&prefix, &node, 20, &state);
     assert!(valid(&node, &point));
-    let (values, next) = execute_resume(&empty, &node, &point, std::ops::Range::default(), 0,
+    let (values, next) = execute_resume(&prefix, &node, &point, 20..20, 0,
         Default::default(), &mut MemoryBudget::host_default()).unwrap().unwrap();
     assert!(values.is_empty());
     assert_eq!(next.binding(), point.binding());
@@ -350,7 +356,7 @@ fn an_idle_finite_window_accepts_missing_tail_rows() {
 fn an_idle_step_admits_only_its_own_kernel() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
     let node = parse("wma:5").unwrap();
-    let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+    let state = state_words(&frame, &node, CUT).unwrap();
     assert!(execute_resume(&frame, &node, &point(&frame, &node, CUT, &state), CUT..CUT, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     let unrelated = reshaped(&node, &state, 1, 999.0).unwrap();
     assert!(!valid(&node, &point(&frame, &node, CUT, &unrelated)));
@@ -363,7 +369,7 @@ fn a_stateless_kernel_never_carries_kernel_words() {
     for text in ["avgprice", "medprice", "typprice", "wclprice", "tr", "bop",
                  "mom:3", "roc:3", "rocp:3", "rocr:3", "rocr100:3"] {
         let node = parse(text).unwrap();
-        let state = initial_state(&frame, &node, CUT, Default::default()).unwrap().unwrap();
+        let state = state_words(&frame, &node, CUT).unwrap();
         assert!(valid(&node, &point(&frame, &node, CUT, &state)), "{text}");
         let unrelated = reshaped(&node, &state, 1, 0.0).unwrap();
         assert!(!valid(&node, &point(&frame, &node, CUT, &unrelated)), "{text}");
@@ -383,11 +389,12 @@ fn an_early_mavp_chain_cursor_cannot_restart_a_later_suffix() {
 #[test]
 fn raw_checkpoint_replay_requires_the_full_prefix_even_with_an_empty_tail() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
+    let _live = LiveFrame::new(frame.clone()).unwrap();
     let node = parse("ema:5").unwrap();
     let raw = frame.column("close").unwrap().clone();
-    let valid = Checkpoint::with_raw(checkpoints::binding(&frame, &node, 0, 20), vec![("close".into(), raw.slice(0, 20).unwrap())]).unwrap();
+    let valid = Checkpoint::with_raw(checkpoints::standalone_binding(&frame, &node, 0, 20), vec![("close".into(), raw.slice(0, 20).unwrap())]).unwrap();
     assert!(replay(&frame, &node, &valid, 21, 0).unwrap().is_some());
-    let short = Checkpoint::with_raw(checkpoints::binding(&frame, &node, 16, 20), vec![("close".into(), raw.slice(16, 20).unwrap())]).unwrap();
+    let short = Checkpoint::with_raw(checkpoints::standalone_binding(&frame, &node, 16, 20), vec![("close".into(), raw.slice(16, 20).unwrap())]).unwrap();
     for end in [20, 21] {
         assert!(replay(&frame, &node, &short, end, 0).unwrap().is_none(), "{end}");
     }
@@ -403,8 +410,7 @@ fn a_rebuilt_mavp_chain_keeps_seeds_for_later_periods() {
     let node = parse("mavp:2,10,1@close,periods+ema:3").unwrap();
     let early = capture(&frame, &node, 90, Default::default()).unwrap().unwrap();
     let (_, boundary) = execute_resume(&frame, &node, &early, 90..100, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
-    let retained = checkpoints::retained(&frame, 90);
-    let (tail, _) = execute_resume(&retained, &node, &boundary, 10..retained.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+    let (tail, _) = execute_resume(&frame, &node, &boundary, 100..frame.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     let full = volas_directive::exec::execute(&frame, &node, Default::default()).unwrap();
     assert_eq!(tail.to_f64_vec().unwrap(), full.to_f64_vec().unwrap()[100..]);
 }

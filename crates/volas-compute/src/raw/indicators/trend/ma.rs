@@ -1,21 +1,29 @@
 //! Moving averages: SMA / EMA / SMMA / WMA / BBI, with the EMA / SMMA state-carry
 //! resumes (their steps are [`smoothing`]'s, shared with the cascade and MACD families).
 
+#[cfg(test)]
+use super::MaStage;
+#[cfg(test)]
+use crate::guard::{all_finite, own_sums, state_after, Order, Window};
+#[cfg(test)]
+pub use crate::raw::smoothing::SmoothingState;
 mod wma;
 
+use crate::guard::Slide;
+use crate::guard::{RowGuard, Unguarded};
+use crate::missing;
+use crate::raw::kernels;
 use volas_numeric::exact::{Accumulator, Csum};
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
-use crate::guard::{all_finite, own_sums, state_after, Order, Slide, Window};
-use crate::guard::{RowGuard, Unguarded};
-use crate::missing;
-use super::MaStage;
-use crate::raw::kernels;
 
 mod alma;
 mod hma;
+#[cfg(test)]
 pub use alma::alma;
-pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_state_len, hma_step, hma_workset};
+pub(crate) use alma::alma_with_workspace;
+#[cfg(test)]
+pub use hma::{hma, hma_pass, hma_state, hma_state_admits, hma_state_len, hma_step};
 
 /// Simple moving average; row 0 is at absolute position `origin` (see
 /// [`volas_numeric::exact`]).
@@ -24,8 +32,8 @@ pub fn ma(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     kernels::sma(close, period, origin)
 }
 
-pub use crate::raw::smoothing::{SmoothingCodec, SmoothingLayout, SmoothingState};
 pub(crate) use crate::raw::smoothing::Smoothed;
+pub use crate::raw::smoothing::SmoothingCodec;
 
 /// Exponential moving average (TA-Lib: SMA-seeded, `k = 2/(period+1)`).
 pub fn ema(close: &[f64], period: usize) -> Vec<f64> {
@@ -41,18 +49,14 @@ pub fn ema_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, states:
 }
 
 /// Smoothed moving average (Wilder's RMA: SMA-seeded, `alpha = 1/period`).
+#[cfg(test)]
 pub fn smma(close: &[f64], period: usize) -> Vec<f64> {
     SmoothingCodec::wilder(period).pass(close, &mut ())
 }
 
 /// Freeze the final seeded EMA activity for a later Rust continuation.
-pub fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
+pub(crate) fn ema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     capture_smoothing(SmoothingCodec::ema(period), data)
-}
-
-/// Freeze the final seeded Wilder activity for a later Rust continuation.
-pub fn smma_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
-    capture_smoothing(SmoothingCodec::wilder(period), data)
 }
 
 fn capture_smoothing(codec: SmoothingCodec, data: &[f64]) -> Option<Vec<f64>> {
@@ -62,34 +66,9 @@ fn capture_smoothing(codec: SmoothingCodec, data: &[f64]) -> Option<Vec<f64>> {
     Some(snapshot)
 }
 
-/// Restore an EMA snapshot, append the requested suffix and freeze the final activity.
-pub fn ema_resume(data: &[f64], period: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    continue_smoothing(SmoothingCodec::ema(period), data.get(from..)?, state, out)
-}
-
-/// Restore a Wilder snapshot, append the requested suffix and freeze the final activity.
-pub fn smma_resume(data: &[f64], period: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    continue_smoothing(SmoothingCodec::wilder(period), data.get(from..)?, state, out)
-}
-
-fn continue_smoothing(codec: SmoothingCodec, data: &[f64], state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    let mut live = codec.restore(state)?;
-    let start = out.len();
-    out.resize(start + data.len(), 0.0);
-    codec.advance_rows(&mut live, data, &mut out[start..]);
-    let mut snapshot = Vec::with_capacity(SmoothingCodec::WORDS);
-    live.snapshot_into(&mut snapshot);
-    Some(snapshot)
-}
-
 /// Restore, advance and freeze an EMA at an explicit one-row snapshot boundary.
-pub fn ema_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+pub(crate) fn ema_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     step_smoothing(SmoothingCodec::ema(period), *data.get(row)?, state, next)
-}
-
-/// Restore, advance and freeze a Wilder average at an explicit one-row snapshot boundary.
-pub fn smma_resume_one(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    step_smoothing(SmoothingCodec::wilder(period), *data.get(row)?, state, next)
 }
 
 fn step_smoothing(codec: SmoothingCodec, price: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
@@ -98,14 +77,8 @@ fn step_smoothing(codec: SmoothingCodec, price: f64, state: &[f64], next: &mut [
     live.write_snapshot(next).then_some(value)
 }
 
-#[doc(hidden)]
 pub fn ema_state_admits(state: &[f64]) -> bool {
     SmoothingCodec::ema(1).restore(state).is_some()
-}
-
-#[doc(hidden)]
-pub fn smma_state_admits(state: &[f64]) -> bool {
-    SmoothingCodec::wilder(1).restore(state).is_some()
 }
 
 /// Weighted moving average — linearly increasing weights `1..=period`, the newest
@@ -114,6 +87,7 @@ pub fn smma_state_admits(state: &[f64]) -> bool {
 /// weighted terms exact products — [`wma_slide`]), so a window's average is its own
 /// however long the slide — which is also why it does not depend on `_origin`, the
 /// frame's position every kernel takes. Lookback `period-1`.
+#[cfg(test)]
 pub fn wma(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
     wma_pass(data, period, _origin, &mut ())
 }
@@ -121,7 +95,7 @@ pub fn wma(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
 /// WMA batch pass with terminal-state publication.
 pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin: usize, states: &mut S) -> Vec<f64> {
     let n = data.len();
-    if period == 0 { return vec![f64::NAN; n]; }
+    if period == 0 { return states.output(n, f64::NAN).unwrap_or_default(); }
     if period > n {
         if S::CAPTURE {
             let mut prev = wma_initial();
@@ -132,7 +106,7 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
                 std::mem::swap(&mut prev, &mut next);
             }
         }
-        return vec![f64::NAN; n];
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
     // Skip a leading-NaN warm-up prefix (derived inputs — e.g. the stochastic %K line —
     // warm up with NaN): compute from the first finite value onward, mirroring sma/ema.
@@ -148,7 +122,7 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
                 std::mem::swap(&mut prev, &mut next);
             }
         }
-        return vec![f64::NAN; n];
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
     let (values, finite) = wma_with::<Unguarded, S>(&data[start..], period, states, start, n, None)
         .expect("unrestricted WMA pass");
@@ -157,8 +131,13 @@ pub fn wma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, _origin:
     } else {
         wma_nonfinite(data, period, states, start)
     };
+    if values.is_empty() {
+        return Vec::new();
+    }
     if start == 0 { values } else {
-        let mut out = vec![f64::NAN; n];
+        let Some(mut out) = states.output(n, f64::NAN) else {
+            return Vec::new();
+        };
         out[start..].copy_from_slice(&values);
         out
     }
@@ -202,10 +181,10 @@ fn wma_publish_prefix<S: crate::pass::StateSink>(states: &mut S, start: usize, l
 
 /// Dense finite WMA within the caller's already-admitted output and spill headroom.
 pub(crate) fn wma_finite_in(data: &[f64], period: usize, budget: &SpillBudget) -> Result<Vec<f64>, SpillExhausted> {
-    let (values, finite) = wma_with::<Unguarded, ()>(data, period, &mut (), 0, data.len(), Some(budget))?;
+    let (mut values, finite) = wma_with::<Unguarded, ()>(data, period, &mut (), 0, data.len(), Some(budget))?;
     if finite { return Ok(values); }
-    drop(values);
-    Ok(wma::wma_finite_wide(data, period))
+    values.clear();
+    Ok(wma::wma_finite_wide(data, period, values))
 }
 
 volas_numeric::fma_dispatch! {
@@ -214,7 +193,7 @@ volas_numeric::fma_dispatch! {
 /// directly on its own rows.
 fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period: usize, states: &mut S, start: usize, len: usize, budget: Option<&SpillBudget>) -> Result<(Vec<f64>, bool), SpillExhausted> {
     let n = data.len();
-    let mut out = crate::buf::OutBuf::warmup(n, period - 1);
+    let Some(mut out) = states.output(n, f64::NAN) else { return Ok((Vec::new(), true)); };
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut guard = G::default();
@@ -257,12 +236,12 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
             wma_seed(&mut sum, &mut wsum, j, data[j]);
         }
         if !exact(&sum, &wsum) && j + 1 == period && reanchor(&guard, &mut sum, &mut wsum, j)? {
-            return Ok((Vec::new(), false));
+            return Ok((out, false));
         }
     }
     states.record(start + period - 1, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     // SAFETY: both callers admit `1 <= period <= n`, so row `period - 1` is inside the buffer.
-    unsafe { out.set(period - 1, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN }) };
+    out[period - 1] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[..period].iter().copied()) } else { f64::NAN };
     // Slide: dropping the oldest (weight 1) raises every retained weight by one.
     for i in period..n {
         let entering = data[i];
@@ -271,18 +250,17 @@ fn wma_with[G: RowGuard, S: crate::pass::StateSink]::[G, S](data: &[f64], period
         let went_out = guard.leave(!crate::missing::is_nan(leaving));
         wma_slide(&mut sum, &mut wsum, pf, came_in.then_some(entering), went_out.then_some(leaving));
         if !exact(&sum, &wsum) && reanchor(&guard, &mut sum, &mut wsum, i)? {
-            return Ok((Vec::new(), false));
+            return Ok((out, false));
         }
         // SAFETY: `i < n`, the buffer's length.
-        unsafe { out.set(i, if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN }) };
+        out[i] = if guard.clean() { wma_mean(&wsum, denom, guard.counts(false), data[i + 1 - period..=i].iter().copied()) } else { f64::NAN };
         states.record(start + i, len, |out| Slide::append_components(out, [sum, wsum], guard.bad(), period));
     }
     let unguarded = guard.counts(false);
     if unguarded && !(finite && sum.value().is_finite()) {
         // An input NaN may carry the debug buffer's unwritten-slot marker.
-        return Ok((Vec::new(), false));
+        return Ok((out, false));
     }
-    let out = out.finish();
     let finite = !unguarded || crate::guard::finite_means(&out, period - 1);
     Ok((out, finite))
 }
@@ -367,10 +345,10 @@ volas_numeric::fma_dispatch! {
 /// [`wma_sums`] over an [`Accumulator`].
 fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &impl Fn(f64) -> bool) -> [A; 2] {
     let (mut sum, mut wsum) = (A::default(), A::default());
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     let mut visited = 0usize;
     for (j, x) in rows.enumerate() {
-        #[cfg(test)]
+        #[cfg(all(test, volas_test_work))]
         {
             visited += 1;
         }
@@ -378,7 +356,7 @@ fn wma_sums_in[A: Accumulator]::[A](rows: impl Iterator<Item = f64>, admit: &imp
             wma_seed(&mut sum, &mut wsum, j, x);
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_work(visited);
     [sum, wsum]
 }
@@ -420,22 +398,26 @@ fn wma_slide(sum: &mut Csum, wsum: &mut Csum, pf: f64, entering: Option<f64>, le
 /// Σ(volume, n)` over each trailing `period` window. A window whose volume sums
 /// to zero yields `NaN` (no weight). Row 0 is at absolute position `origin`. Lookback
 /// `period-1`. O(n) sliding, exact sums ([`Csum`]).
+#[cfg(test)]
 pub fn vwma(close: &[f64], volume: &[f64], period: usize, origin: usize) -> Vec<f64> {
     vwma_pass(close, volume, period, origin, &mut ())
 }
 
 /// VWMA batch pass with terminal-state publication.
+#[cfg(test)]
 pub fn vwma_pass(close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     vwma_pass_with(close, volume, period, origin, false, states)
 }
 
 /// Batch VWMA with an optional proof that each input is inside the magnitude band.
+#[cfg(test)]
 pub fn vwma_pass_with(close: &[f64], volume: &[f64], period: usize, origin: usize, within_band: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     if close.len() != volume.len() { return Vec::new(); }
     if within_band { vwma_rows::<true>(close, volume, period, origin, states) }
     else { vwma_rows::<false>(close, volume, period, origin, states) }
 }
 
+#[cfg(test)]
 fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
     if period == 0 || period > n || origin.checked_add(n).is_none() {
@@ -445,9 +427,7 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
     let mut pv = Csum::default(); // Σ close·volume
     let mut vv = Csum::default(); // Σ volume
     let volume = &volume[..n];
-    let reanchor = |i| {
-        Csum::of_rows((i + 1 - period..=i).map(|j| [close[j] * volume[j], volume[j]]))
-    };
+    let reanchor = |i| Csum::of_rows((i + 1 - period..=i).map(|j| [close[j] * volume[j], volume[j]]));
     for (i, (&c, &v)) in close[..period].iter().zip(&volume[..period]).enumerate() {
         let entering = c * v;
         if !BANDED && volas_numeric::algebra::product_needs_recovery(entering, c, v) {
@@ -465,7 +445,9 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
             // SAFETY: `i < period <= n`, the buffer's length.
             unsafe { out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact())) };
         }
-        states.record(i, n, |out| Slide::append_components(out, [pv, vv], 0, origin + i + 1));
+        states.record(i, n, |out| {
+            Slide::append_components(out, [pv, vv], 0, origin + i + 1)
+        });
     }
     let mut start = period;
     while start < n {
@@ -493,13 +475,16 @@ fn vwma_rows<const BANDED: bool>(close: &[f64], volume: &[f64], period: usize, o
             // SAFETY: `i` indexes `close[start..end]`, so `i < n`, the buffer's length.
             unsafe { out.set(i, vwma_settled(close, volume, period, i, [pv.value(), vv.value()], vv.is_exact())) };
         }
-        states.record(end - 1, n, |out| Slide::append_components(out, [pv, vv], 0, origin + end));
+        states.record(end - 1, n, |out| {
+            Slide::append_components(out, [pv, vv], 0, origin + end)
+        });
         start = end;
     }
     out.finish()
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn vwma_terms(close: f64, volume: f64) -> [f64; 2] {
     [volas_numeric::algebra::checked_product(close, volume), volume]
 }
@@ -507,6 +492,7 @@ fn vwma_terms(close: f64, volume: f64) -> [f64; 2] {
 // Keep admission and window-local IEEE recovery out of the numerical loop's body.
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, mut out: crate::buf::OutBuf, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let n = close.len();
     states.restart();
@@ -521,6 +507,7 @@ fn vwma_nonfinite(close: &[f64], volume: &[f64], period: usize, origin: usize, m
 /// Read a full window. A finite, nonzero quotient proves both sums are finite.
 /// Even an exact pair of accumulator words can round to infinity when read.
 #[inline(always)]
+#[cfg(test)]
 fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, [pv, vv]: [f64; 2], exact_volume: bool) -> f64 {
     let value = pv / vv;
     if value != 0.0 && value.is_finite() {
@@ -532,6 +519,7 @@ fn vwma_settled(close: &[f64], volume: &[f64], period: usize, i: usize, [pv, vv]
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn vwma_recover_value(close: &[f64], volume: &[f64], period: usize, i: usize, vv: f64, value: f64, exact_volume: bool) -> f64 {
     if value == 0.0 && vv.is_finite() {
         value
@@ -545,6 +533,7 @@ fn vwma_recover_value(close: &[f64], volume: &[f64], period: usize, i: usize, vv
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn vwma_wide(close: &[f64], volume: &[f64], period: usize, i: usize) -> f64 {
     vwma_recover_window((i + 1 - period..=i).map(|j| (close[j], volume[j])))
 }
@@ -562,39 +551,98 @@ pub(crate) fn vwma_recover_window(rows: impl Iterator<Item = (f64, f64)> + Clone
 
 /// Symmetrically-Weighted Moving Average (TradingView `ta.swma`): fixed 4-bar
 /// window, weights `[1/6, 2/6, 2/6, 1/6]` (oldest→newest). Lookback 3.
+#[cfg(test)]
 pub fn swma(close: &[f64]) -> Vec<f64> {
     swma_with(close, false)
 }
 
 /// SWMA with prices known finite and within the input magnitude limit.
+#[cfg(test)]
 pub fn swma_with(close: &[f64], bounded: bool) -> Vec<f64> {
+    swma_with_workspace(close, bounded, None).expect("swma allocation")
+}
+
+/// Fallible workspace-admitted version of [`swma_with`].
+pub(crate) fn swma_with_workspace(
+    close: &[f64], bounded: bool,
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
     if close.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
-        swma_series::<true>(close, bounded)
+        swma_series::<true>(close, bounded, workspace)
     } else {
-        swma_series::<false>(close, bounded)
+        swma_series::<false>(close, bounded, workspace)
     }
 }
 
-fn swma_series<const SMALL: bool>(close: &[f64], bounded: bool) -> Vec<f64> {
+fn swma_series<const SMALL: bool>(
+    close: &[f64], bounded: bool,
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    let n = close.len();
+    let start = 3.min(n);
+    let mut out = match workspace {
+        Some(workspace) => workspace.alloc_vec(n, 0)?,
+        None => volas_core::reserve_rows(n, "swma output")?,
+    };
+    out.resize(start, f64::NAN);
     let rows = |i: usize| [close[i - 3], close[i - 2], close[i - 1], close[i]];
-    volas_numeric::algebra::compose(close.len(), 3, bounded, |i| swma_mean::<SMALL>(rows(i)), |i| {
-        let window = rows(i);
-        if window.iter().all(|x| x.is_finite()) {
-            volas_numeric::algebra::symmetric_four_mean_wide(window, swma_mean::<false>)
-        } else {
-            f64::NAN
+    let mut recover = false;
+    for i in start..n {
+        let value = swma_mean::<SMALL>(rows(i));
+        recover |= !bounded && !value.is_finite();
+        out.push(value);
+    }
+    if recover {
+        for (offset, slot) in out[start..].iter_mut().enumerate() {
+            if !slot.is_finite() {
+                let window = rows(start + offset);
+                *slot = if window.iter().all(|x| x.is_finite()) {
+                    symmetric_four_mean_wide(window, swma_mean::<false>)
+                } else {
+                    f64::NAN
+                };
+            }
         }
-    })
+    }
+    Ok(out)
 }
 
 #[inline(always)]
 fn swma_mean<const SMALL: bool>(rows: [f64; 4]) -> f64 {
-    volas_numeric::algebra::symmetric_four_mean(rows, |[a, b, c, d]| {
+    symmetric_four_mean(rows, |[a, b, c, d]| {
         let value = a / 6.0 + b * 2.0 / 6.0 + c * 2.0 / 6.0 + d / 6.0;
         if SMALL && value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR && rows.iter().any(|x| x.abs() < 6.0 * f64::MIN_POSITIVE && *x != 0.0) {
             swma_small(rows)
         } else { value }
     }, f64::is_finite)
+}
+
+#[inline(always)]
+pub(crate) fn symmetric_four_mean(
+    rows: [f64; 4],
+    plain: impl Fn([f64; 4]) -> f64,
+    can_cancel: impl Fn(f64) -> bool,
+) -> f64 {
+    let [a, b, c, d] = rows;
+    let value = plain(rows);
+    let sign = (-0.0f64).to_bits();
+    if ((a.to_bits() ^ d.to_bits()) == sign) & ((b.to_bits() ^ c.to_bits()) == sign) & can_cancel(value) {
+        0.0
+    } else {
+        value
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn symmetric_four_mean_wide(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
+    if rows.iter().all(|x| x.is_finite()) && rows.iter().any(|&x| x > 0.0) && rows.iter().any(|&x| x < 0.0) {
+        let terms = [1.0, 2.0, 2.0, 1.0].into_iter().zip(rows)
+            .map(|(w, x)| volas_numeric::wide::Wide::of(w) * volas_numeric::wide::Wide::of(x));
+        volas_numeric::wide::wide_mean(terms, 6).value()
+    } else {
+        volas_numeric::algebra::fitted_value::<6, 4>(rows, plain)
+    }
 }
 
 #[cold]
@@ -606,16 +654,19 @@ fn swma_small(rows: [f64; 4]) -> f64 {
     }).value()
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub const BBI_STATE_WORDS: usize = super::finite_linear::BBI_WORDS;
 
 /// Bull and Bear Index (`mean of ma:a, ma:b, ma:c, ma:d`); row 0 at absolute position
 /// `origin`.
+#[cfg(test)]
 pub fn bbi(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize) -> Vec<f64> {
     bbi_pass(close, a, b, c, d, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn bbi_pass<S: crate::pass::StateSink>(close: &[f64], a: usize, b: usize, c: usize, d: usize, origin: usize, states: &mut S) -> Vec<f64> {
     let rows = close.len();
     let periods = [a, b, c, d];
@@ -742,11 +793,13 @@ pub fn mavp_period(value: f64, min_period: usize, max_period: usize) -> Option<u
 
 /// [`ma`]'s state after the rows of `close` (row 0 at absolute position `origin`) —
 /// see [`MaStage`].
+#[cfg(test)]
 pub fn ma_state(close: &[f64], period: usize, matype: usize, origin: usize) -> Option<Vec<f64>> {
     MaStage::new(period, matype)?.state(close.len(), origin, |j| close[j])
 }
 
 /// One row of [`ma`] (of `matype`) at `row`, from `state` into `next`.
+#[cfg(test)]
 pub fn ma_step(
     close: &[f64],
     period: usize,
@@ -762,15 +815,16 @@ pub fn ma_step(
 }
 
 /// [`vwma`]'s state (row 0 at absolute position `origin`): the [`Slide`] of `[Σc·v, Σv]`.
+#[cfg(test)]
 pub fn vwma_state(close: &[f64], volume: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     if period == 0 { return None; }
     if close.len() != volume.len() { return None; }
-    state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
-        vwma_step(close, volume, period, row, prev, next)
-    })
+    state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| vwma_step(close, volume, period, row, prev, next),
+    )
 }
 
 /// One row of [`vwma`] at `row`, from `state` into `next`.
+#[cfg(test)]
 pub fn vwma_step(
     close: &[f64],
     volume: &[f64],
@@ -794,13 +848,9 @@ pub fn vwma_step(
     Some(value)
 }
 
-/// [`bbi`]'s state after the rows of `close`.
-pub fn bbi_state(close: &[f64], a: usize, b: usize, c: usize, d: usize, _origin: usize) -> Option<Vec<f64>> {
-    super::FiniteComposition::bbi([a, b, c, d])?.capture(close.len(), |_, j| close.get(j).copied())
-}
-
 /// One row of [`bbi`] at `row`, from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn bbi_step(
     close: &[f64],
     a: usize,
@@ -814,15 +864,17 @@ pub fn bbi_step(
     super::FiniteComposition::bbi([a, b, c, d])?.slice_step(row, |_, j| close.get(j).copied(), state, next)
 }
 
-#[doc(hidden)]
+#[cfg(test)]
 pub fn ma_state_admits(period: usize, matype: usize, state: &[f64]) -> bool {
     super::MaStage::new(period, matype).is_some_and(|stage| stage.admits_state(state))
 }
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn vwma_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<2>::from_state_for(Order::AddDrop, period, state).is_some()
 }
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn bbi_state_admits(periods: [usize; 4], state: &[f64]) -> bool {
     super::FiniteComposition::bbi(periods).is_some_and(|composition| composition.admits(state))
 }
@@ -908,9 +960,11 @@ mod tests {
         for data in [vec![f64::NAN; 8], vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, 2.0, 3.0, f64::INFINITY, 4.0]] {
             let mut states = crate::pass::States::with_marks(vec![2, 4, 6]);
             wma_pass(&data, 2, 0, &mut states);
-            let expected = |end| state_after(wma_initial(), end, |row, prev, next| {
+            let expected = |end| {
+                state_after(wma_initial(), end, |row, prev, next| {
                 wma_row(2, row, &|j| data[j], prev, next)
-            }).unwrap();
+            }).unwrap()
+            };
             for end in [2, 4, 6] {
                 assert_eq!(states.points.at(end), Some(expected(end).as_slice()));
             }

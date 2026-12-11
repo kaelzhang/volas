@@ -3,18 +3,14 @@
 use std::ops::{Add, Mul, Neg, Sub};
 
 use super::ExactExpansion;
+use crate::ieee::{compensated_add, mean_of_words, shift, two_diff, two_prod, two_sum};
 use crate::partials::ordinary;
+use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
-use crate::ieee::{compensated_add, mean_of_words, two_diff, two_prod, two_sum};
 
 /// Error-free two-word primitives shared by native `f64` and wide-exponent numbers.
 pub trait Compensated:
-    Copy
-    + Default
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Mul<Output = Self>
-    + Neg<Output = Self>
+    Copy + Default + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Neg<Output = Self>
 {
     fn two_sum(a: Self, b: Self) -> (Self, Self);
     fn two_diff(a: Self, b: Self) -> (Self, Self);
@@ -39,6 +35,52 @@ impl Compensated for f64 {
     }
 
     #[inline(always)]
+    fn mul_add(a: Self, b: Self, c: Self) -> Self {
+        a.mul_add(b, c)
+    }
+}
+
+impl Compensated for Wide {
+    fn two_sum(a: Self, b: Self) -> (Self, Self) {
+        if a.is_zero() {
+            let (asig, _) = a.parts();
+            let (bsig, bpow) = b.parts();
+            return (Self::new(asig + bsig, bpow), Self::default());
+        }
+        if b.is_zero() {
+            return (a, Self::default());
+        }
+        let (big, small) = if a.parts().1 >= b.parts().1 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (big_sig, big_pow) = big.parts();
+        let (small_sig, small_pow) = small.parts();
+        let diff = big_pow.saturating_sub(small_pow);
+        if diff > 54 {
+            return (big, small);
+        }
+        let aligned = shift(small_sig, -(diff as i32));
+        let (sum, error) = two_sum(big_sig, aligned);
+        (Self::new(sum, big_pow), Self::new(error, big_pow))
+    }
+
+    fn two_diff(a: Self, b: Self) -> (Self, Self) {
+        Self::two_sum(a, -b)
+    }
+
+    #[cold]
+    fn two_prod(a: Self, b: Self) -> (Self, Self) {
+        let (asig, apow) = a.parts();
+        let (bsig, bpow) = b.parts();
+        let p = asig * bsig;
+        let e = asig.mul_add(bsig, -p);
+        let exp = apow.saturating_add(bpow);
+        (Self::new(p, exp), Self::new(e, exp))
+    }
+
+    #[cold]
     fn mul_add(a: Self, b: Self, c: Self) -> Self {
         a.mul_add(b, c)
     }
@@ -114,7 +156,12 @@ impl<T: Compensated> StepWeights<T> {
         let rem = T::mul_add(-r, total_low, T::mul_add(-r, total_high, w_hi) + w_lo);
         let r_lo = rem * inv_total;
         let (step_high, step_low) = if anchor_value { (-r, -r_lo) } else { (r, r_lo) };
-        Self { anchor_value, old_ratio, step_high, step_low }
+        Self {
+            anchor_value,
+            old_ratio,
+            step_high,
+            step_low,
+        }
     }
 }
 
@@ -134,13 +181,19 @@ impl<T> Center<T> {
     where
         T: Default,
     {
-        Self { high: value, low: T::default() }
+        Self {
+            high: value,
+            low: T::default(),
+        }
     }
 
     /// Convert both words into a wider representation without rounding.
     #[inline(always)]
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Center<U> {
-        Center { high: f(self.high), low: f(self.low) }
+        Center {
+            high: f(self.high),
+            low: f(self.low),
+        }
     }
 }
 
@@ -171,7 +224,11 @@ impl<T: Compensated> Center<T> {
     #[inline(always)]
     pub fn exact_deviation(self, value: T) -> ExactDeviation<T> {
         let (diff, err) = T::two_diff(value, self.high);
-        ExactDeviation { diff, err, rounded: diff + (err - self.low) }
+        ExactDeviation {
+            diff,
+            err,
+            rounded: diff + (err - self.low),
+        }
     }
 
     /// Advance a two-word weighted centre toward `value` from its unrounded
@@ -195,7 +252,10 @@ impl Center {
     pub fn from_sum((high, low): (f64, f64), count: f64) -> Self {
         let rounded = mean_of_words((high, low), count);
         let residual = (-rounded).mul_add(count, high) + low;
-        Self { high: rounded, low: residual * (1.0 / count) }
+        Self {
+            high: rounded,
+            low: residual * (1.0 / count),
+        }
     }
 
     /// Build the center from a sample in source order. Use the complete
@@ -207,7 +267,8 @@ impl Center {
 
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of(
-        values: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+        values: impl Iterator<Item = f64> + Clone,
+        budget: Option<&SpillBudget>,
     ) -> Result<Self, SpillExhausted> {
         let [center] = Self::try_of_rows(values.map(|value| [value]), budget)?;
         Ok(center)
@@ -215,13 +276,9 @@ impl Center {
 
     /// Compute centers over the same rows in one pass, as in pairwise moments.
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    pub fn of_rows<const N: usize>(rows: impl Iterator<Item = [f64; N]> + Clone) -> [Self; N] {
-        ordinary(Self::try_of_rows(rows, None))
-    }
-
-    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of_rows<const N: usize>(
-        rows: impl Iterator<Item = [f64; N]> + Clone, budget: Option<&SpillBudget>,
+        rows: impl Iterator<Item = [f64; N]> + Clone,
+        budget: Option<&SpillBudget>,
     ) -> Result<[Self; N], SpillExhausted> {
         let mut count = 0;
         let mut sums = [(0.0, 0.0, true); N];
@@ -279,7 +336,8 @@ impl Center {
 #[cold]
 #[inline(never)]
 fn sum_words(
-    values: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
+    values: impl Iterator<Item = f64>,
+    budget: Option<&SpillBudget>,
 ) -> Result<(f64, f64), SpillExhausted> {
     let mut sum = ExactExpansion::with_budget(budget);
     for value in values {
@@ -320,7 +378,7 @@ mod tests {
 
     #[test]
     fn center_of_rows_powers_and_map_preserve_exact_residuals() {
-        let [cx, cy] = Center::of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter());
+        let [cx, cy] = Center::try_of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter(), None).unwrap();
         assert_eq!((cx.high(), cx.low()), (2.0, 0.0));
         assert_eq!(cy.deviation(30.0), 10.0);
         let mapped = cx.map(|v| v * 2.0);

@@ -5,8 +5,11 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use volas_core::{Column, DType, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Scalar, Series};
 
-use crate::*;
+use crate::convert::{label_to_py, np_scalar_to_py, scalar_to_numpy};
+use crate::errors::pyerr;
 use crate::reduction::{self, Axis, NumpyArgs, Of};
+use crate::series::PySeries;
+use crate::series_support::{describe_labels, require_aligned};
 
 fn series_args(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<()> {
     reduction::over(Of::Series, name, axis, numpy).map(|_| ())
@@ -16,9 +19,10 @@ impl PySeries {
     fn reduce_value(
         &self, py: Python<'_>, operation: Reduction, other: Option<&Column>, options: ReductionOptions,
     ) -> PyResult<Py<PyAny>> {
-        let result = self.inner.data()
-            .reduce(operation, other, options, &mut MemoryBudget::host_default())
-            .map_err(pyerr)?;
+        let data = self.inner.data();
+        let result = py.detach(|| {
+            data.reduce(operation, other, options, &mut MemoryBudget::host_default())
+        }).map_err(pyerr)?;
         if other.is_some() {
             scalar_to_numpy(py, result)
         } else {
@@ -53,7 +57,7 @@ impl PySeries {
 #[pymethods]
 impl PySeries {
     /// Compute the arithmetic mean.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn mean(
         &self,
@@ -63,7 +67,7 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("mean", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -72,7 +76,7 @@ impl PySeries {
     }
 
     /// Sum the participating values.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn sum(
         &self,
@@ -82,7 +86,7 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("sum", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -91,7 +95,7 @@ impl PySeries {
     }
 
     /// Multiply the participating values.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn prod(
         &self,
@@ -101,7 +105,7 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("prod", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -110,7 +114,7 @@ impl PySeries {
     }
 
     /// Find the smallest participating value.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn min(
         &self,
@@ -120,14 +124,14 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("min", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let col = self.inner.data();
         if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
-            let pos = reduction::extreme_position(col, false, options, &mut MemoryBudget::host_default())?;
+            let pos = col.arg_extreme_with_options(false, options).map_err(pyerr)?;
             return match pos {
                 Some(row) => np_scalar_to_py(py, col, row),
                 None => Ok(crate::scalar::na(py)),
@@ -137,7 +141,7 @@ impl PySeries {
     }
 
     /// Find the largest participating value.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn max(
         &self,
@@ -147,14 +151,14 @@ impl PySeries {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("max", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let col = self.inner.data();
         if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
-            let pos = reduction::extreme_position(col, true, options, &mut MemoryBudget::host_default())?;
+            let pos = col.arg_extreme_with_options(true, options).map_err(pyerr)?;
             return match pos {
                 Some(row) => np_scalar_to_py(py, col, row),
                 None => Ok(crate::scalar::na(py)),
@@ -164,7 +168,7 @@ impl PySeries {
     }
 
     /// Compute variance with the given degrees-of-freedom correction.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = crate::convert::PyCount::Valid(1), keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn var(
         &self,
@@ -172,19 +176,19 @@ impl PySeries {
         axis: Axis,
         dtype: Option<&Bound<'_, PyAny>>,
         out: Option<&Bound<'_, PyAny>>,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] ddof: crate::convert::PyCount,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("var", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.reduce_value(py, Reduction::Var { ddof: non_negative("ddof", ddof)? }, None, options)
+        self.reduce_value(py, Reduction::Var { ddof: ddof.into_non_negative("ddof")? }, None, options)
     }
 
     /// Compute the standard deviation with the given degrees-of-freedom correction.
-    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Cells, dtype = None, out = None, ddof = crate::convert::PyCount::Valid(1), keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=None, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn std(
         &self,
@@ -192,24 +196,24 @@ impl PySeries {
         axis: Axis,
         dtype: Option<&Bound<'_, PyAny>>,
         out: Option<&Bound<'_, PyAny>>,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] ddof: crate::convert::PyCount,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         series_args("std", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.reduce_value(py, Reduction::Std { ddof: non_negative("ddof", ddof)? }, None, options)
+        self.reduce_value(py, Reduction::Std { ddof: ddof.into_non_negative("ddof")? }, None, options)
     }
 
     /// Compute the median of the participating values.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn median(
         &self,
         py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -217,12 +221,12 @@ impl PySeries {
     }
 
     /// Compute the standard error of the mean.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn sem(
         &self,
         py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -230,12 +234,12 @@ impl PySeries {
     }
 
     /// Compute sample skewness.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn skew(
         &self,
         py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -243,12 +247,12 @@ impl PySeries {
     }
 
     /// Compute sample excess kurtosis.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn kurt(
         &self,
         py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -256,13 +260,13 @@ impl PySeries {
     }
 
     /// Compute Pearson correlation from paired observations.
-    #[pyo3(signature = (other, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (other, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, other, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn corr(
         &self,
         py: Python<'_>,
         other: &PySeries,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -271,13 +275,13 @@ impl PySeries {
     }
 
     /// Compute covariance from paired observations.
-    #[pyo3(signature = (other, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (other, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, other, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn cov(
         &self,
         py: Python<'_>,
         other: &PySeries,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -286,13 +290,13 @@ impl PySeries {
     }
 
     /// Compute the requested quantile.
-    #[pyo3(signature = (q = 0.5, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (q = 0.5, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, q=0.5, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn quantile(
         &self,
         py: Python<'_>,
         #[pyo3(from_py_with = crate::convert::extract_real)] q: f64,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -300,18 +304,16 @@ impl PySeries {
     }
 
     /// Return the label of the first maximum.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn idxmax(
         &self,
         py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let pos = reduction::extreme_position(
-            self.inner.data(), true, options, &mut MemoryBudget::host_default(),
-        )?;
+        let pos = self.inner.data().arg_extreme_with_options(true, options).map_err(pyerr)?;
         match pos {
             Some(row) => label_to_py(py, self.inner.index(), row),
             None => Ok(crate::scalar::na(py)),
@@ -319,18 +321,16 @@ impl PySeries {
     }
 
     /// Return the label of the first minimum.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn idxmin(
         &self,
         py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        let pos = reduction::extreme_position(
-            self.inner.data(), false, options, &mut MemoryBudget::host_default(),
-        )?;
+        let pos = self.inner.data().arg_extreme_with_options(false, options).map_err(pyerr)?;
         match pos {
             Some(row) => label_to_py(py, self.inner.index(), row),
             None => Ok(crate::scalar::na(py)),
@@ -338,11 +338,11 @@ impl PySeries {
     }
 
     /// Summarize the numeric data with counts, moments, and quantiles.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn describe(
         &self,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PySeries> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
@@ -354,10 +354,7 @@ impl PySeries {
     pub(crate) fn any(
         &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
     ) -> PyResult<Py<PyAny>> {
-        series_args("any", &axis, NumpyArgs { dtype: None, out, keepdims })?;
-        let col = self.inner.data();
-        col.require_numeric().map_err(pyerr)?;
-        reduction::box_truth(py, reduction::truth((0..col.len()).map(|row| col.truth_at(row)), true, skipna))
+        self.reduce_bool(py, "any", Reduction::Any, &axis, NumpyArgs { dtype: None, out, keepdims }, skipna)
     }
 
     /// Return whether all participating values are true.
@@ -365,10 +362,7 @@ impl PySeries {
     pub(crate) fn all(
         &self, py: Python<'_>, axis: Axis, out: Option<&Bound<'_, PyAny>>, keepdims: bool, skipna: bool,
     ) -> PyResult<Py<PyAny>> {
-        series_args("all", &axis, NumpyArgs { dtype: None, out, keepdims })?;
-        let col = self.inner.data();
-        col.require_numeric().map_err(pyerr)?;
-        reduction::box_truth(py, reduction::truth((0..col.len()).map(|row| col.truth_at(row)), false, skipna))
+        self.reduce_bool(py, "all", Reduction::All, &axis, NumpyArgs { dtype: None, out, keepdims }, skipna)
     }
 
     /// Count valid cells, including floating-point NaN.
@@ -389,5 +383,30 @@ impl PySeries {
     /// Count distinct values, using one key for valid NaNs.
     pub(crate) fn nunique(&self) -> PyResult<usize> {
         self.inner.data().nunique().map_err(pyerr)
+    }
+}
+
+impl PySeries {
+    fn reduce_bool(
+        &self,
+        py: Python<'_>,
+        op: &'static str,
+        reduction: Reduction,
+        axis: &Axis,
+        args: NumpyArgs<'_, '_>,
+        skipna: bool,
+    ) -> PyResult<Py<PyAny>> {
+        series_args(op, axis, args)?;
+        let col = self.inner.data();
+        col.require_numeric().map_err(pyerr)?;
+        let options = ReductionOptions {
+            skipna,
+            min_count: 0,
+            nan_policy: volas_core::NanPolicy::Propagate,
+        };
+        let result = py.detach(|| {
+            col.reduce(reduction, None, options, &mut MemoryBudget::host_default())
+        }).map_err(pyerr)?;
+        scalar_to_numpy(py, result)
     }
 }

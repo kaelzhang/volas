@@ -1,0 +1,250 @@
+//! Bounded-window compaction, warm-up observation, and carried-state checkpointing
+//! on [`LiveFrame`].
+
+use volas_core::{MemoryBudget, Result, VolasError};
+
+use super::{CheckpointRef, CompactionCheckpoint, ComputedMeta, LiveFrame};
+
+impl LiveFrame {
+    /// Seal any recursive cached column whose history started before this frame's
+    /// retained rows and that carries a terminal state without an explicit checkpoint.
+    pub fn checkpoint_carried_states(&mut self) -> Result<()> {
+        let origin = self.origin;
+        let held = origin.saturating_sub(self.lead_rows());
+        let targets: Vec<String> = self
+            .computed
+            .iter()
+            .filter(|(name, meta)| {
+                meta.reach.history.recursive()
+                    && meta.since < held
+                    && self.computed_checkpoint(name.as_ref()).is_none()
+            })
+            .map(|(name, _)| name.as_ref().to_owned())
+            .collect();
+        for name in targets {
+            let cp = crate::exec_resume::history::checkpoint_cached(self, &name)?;
+            self.set_computed_checkpoint(&name, cp.ok_or(None))?;
+        }
+        Ok(())
+    }
+
+    /// Compact the head of this frame down to the last `keep` rows, moving every
+    /// recursive column's checkpoint to the new head atomically before dropping rows.
+    ///
+    /// On any error (including memory admission failure), `self` is completely unchanged.
+    pub fn compact_to(&mut self, keep: usize, budget: &mut MemoryBudget) -> Result<()> {
+        let height = self.frame.height();
+        if keep >= height {
+            return Ok(());
+        }
+        let start = height - keep;
+        let kept = keep;
+        let origin = self.origin;
+        let head = origin + start;
+        let col_index_bytes = self.frame.slice_footprint(start, height, kept, true);
+        budget.check_transient(kept, col_index_bytes, "frame slice bytes")?;
+
+        // Fast zero-allocation path when every column compacts in place, the index
+        // needs no buffer copy, and no computed/checkpoint metadata exists.
+        if col_index_bytes == 0
+            && self.computed.is_empty()
+            && self.lead.is_none()
+            && self.frame.can_compact_in_place(start, height, kept)
+        {
+            let mut scope = budget.scope();
+            let source = self.source_for_selection(&self.computed, head, kept, 0, &mut scope)?;
+            self.frame.compact_in_place_fast(start, height)?;
+            self.origin = head;
+            self.source = source.with_live_tail();
+            scope.commit();
+            return Ok(());
+        }
+
+        let held = origin.saturating_sub(self.lead_rows());
+        let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
+        let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
+        for (name_arc, meta) in &self.computed {
+            if !meta.reach.history.recursive() || meta.since >= head {
+                continue;
+            }
+            let name = name_arc.as_ref();
+            let end = head + meta.reach.resume - origin;
+            let at = origin + end - 1;
+            if let Some(point) = self.computed_pending_checkpoint(name, at) {
+                let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
+                if raw_start.is_none_or(|s| s >= head) {
+                    volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                        updates.try_reserve(n)
+                    })?;
+                    updates.push((name.to_owned(), CompactionCheckpoint::PromotePending { at }));
+                    continue;
+                }
+            }
+            if let Some(why) = self.computed_history_lost(name) {
+                volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                    updates.try_reserve(n)
+                })?;
+                updates.push((
+                    name.to_owned(),
+                    CompactionCheckpoint::Set(Err(Some(why.clone()))),
+                ));
+                continue;
+            }
+            if let Some(cp) = self.computed_checkpoint(name) {
+                if cp.at >= at {
+                    let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, cp)?;
+                    if raw_start.is_none_or(|s| s >= head) {
+                        continue;
+                    }
+                }
+            }
+            if self
+                .reusable_retention_checkpoint(
+                    meta,
+                    None,
+                    head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
+                    held,
+                    earliest,
+                )
+                .is_some()
+            {
+                continue;
+            }
+            let checkpoint_at = self
+                .computed_checkpoint(name)
+                .map_or(at, |cp| cp.at.max(at));
+            let checkpoint = match crate::replay::checkpoint_for_retention_in(
+                self,
+                name,
+                checkpoint_at,
+                head,
+                budget,
+            ) {
+                Ok(None) if checkpoint_at != at => {
+                    crate::replay::checkpoint_for_retention_in(self, name, at, head, budget)
+                }
+                result => result,
+            };
+            let checkpoint = match checkpoint {
+                Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
+                    Err(Some(error))
+                }
+                Err(error) => return Err(error),
+                Ok(Some(cp)) => Ok(cp),
+                Ok(None) => match self.computed_history_lost(name) {
+                    Some(why) => Err(Some(why.clone())),
+                    None => {
+                        match crate::exec::execute_in(
+                            &self.frame,
+                            &meta.directive,
+                            meta.options,
+                            budget,
+                        ) {
+                            Ok(_) => Err(None),
+                            Err(
+                                error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_)),
+                            ) => Err(Some(error)),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                },
+            };
+            volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                updates.try_reserve(n)
+            })?;
+            updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
+        }
+
+        let next_computed = self.prepare_continued_columns(start, height, updates, budget)?;
+        let mut mat = volas_core::MaterializationPlan::new("frame slice bytes", kept);
+        let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
+        let can_reuse = |pos: usize| !lead_plan.shares_column(pos, self, &next_computed);
+        let is_cached_float = |pos: usize| {
+            next_computed.contains_key(self.frame.names()[pos].as_str())
+                && matches!(
+                    self.frame.columns()[pos].dtype(),
+                    volas_core::DType::F32 | volas_core::DType::F64
+                )
+        };
+        let (index_slot, first_col_slot) =
+            self.frame
+                .plan_compact_tail(start, height, kept, can_reuse, is_cached_float, &mut mat);
+
+        let mut scope = budget.scope();
+        let source = self
+            .source_for_selection(&next_computed, head, kept, lead_plan.rows(), &mut scope)?
+            .with_live_tail();
+        let mut admitted = mat.admit(&mut scope)?;
+        let (index, replacements) = self.frame.prepare_compact_tail(
+            start,
+            height,
+            kept,
+            can_reuse,
+            is_cached_float,
+            &mut admitted,
+            index_slot,
+            first_col_slot,
+        )?;
+        let lead = self.execute_lead_before(lead_plan, &next_computed, &mut admitted)?;
+        admitted.finish();
+
+        // Commit phase: every fallible allocation has succeeded; nothing below can fail.
+        self.frame
+            .commit_compact_tail(start, height, index, replacements);
+        self.replace_computed(next_computed);
+        self.lead = lead;
+        self.origin = head;
+        self.source = source;
+        scope.commit();
+        Ok(())
+    }
+
+    pub(super) fn reusable_retention_checkpoint(
+        &self,
+        meta: &ComputedMeta,
+        mut own: Option<CheckpointRef>,
+        mut anchor: Option<CheckpointRef>,
+        held: usize,
+        earliest: usize,
+    ) -> Option<(CheckpointRef, usize)> {
+        loop {
+            let take_own = own.as_ref().is_some_and(|cp| {
+                anchor
+                    .as_ref()
+                    .is_none_or(|p| p.position() <= cp.position())
+            });
+            let candidate = if take_own { own.take() } else { anchor.take() };
+            let point = candidate.filter(|cp| cp.position() + 1 >= earliest)?;
+            let at = point.position();
+            if take_own || self.validate_checkpoint(meta, &point).is_ok() {
+                if let Ok(raw_start) =
+                    crate::replay::checkpoint_raw_start(&meta.directive, &point)
+                {
+                    let end = at + 1;
+                    if raw_start.is_none_or(|s| (held.max(meta.since)..=end).contains(&s)) {
+                        let raw_rows = raw_start.map_or(0, |s| end - s);
+                        return Some((point, raw_rows));
+                    }
+                }
+            }
+            if !take_own {
+                anchor = at.checked_sub(1).and_then(|at| meta.anchors.nearest(at));
+            }
+        }
+    }
+
+    /// Refresh each cold stale computed column on a windowed frame so its warm-up
+    /// position is recorded before compaction can drop the rows it reads.
+    /// Returns `true` if any column was published.
+    pub fn observe_warmup(&mut self) -> bool {
+        let Some(w) = self.window.as_ref() else {
+            return false;
+        };
+        let window = crate::frame_runtime::CacheWindow {
+            retained_start: self.retained_start(),
+            visible_start: self.logical_range().0,
+            capacity: w.capacity(),
+        };
+        crate::frame_runtime::observe_cold(self, Some(window))
+    }
+}

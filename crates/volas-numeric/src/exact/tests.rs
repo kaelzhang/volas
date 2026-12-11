@@ -1,31 +1,24 @@
 use super::*;
+use crate::wide::expansion_power;
 
 #[test]
 fn exact_slice_mean_divides_before_narrowing() {
-    let xs = [f64::MAX, f64::MAX];
-    assert_eq!(Exact::sum_slice(&xs), f64::INFINITY);
-    assert_eq!(Exact::mean_slice(&xs), f64::MAX);
-    assert!(Exact::mean_slice(&[]).is_nan());
-}
-
-#[test]
-fn wide_total_preserves_an_overflowed_exponent() {
     let mut sum = Exact::default();
     sum.add(f64::MAX);
-    assert_eq!(sum.total_wide(), Wide::of(f64::MAX));
     sum.add(f64::MAX);
-    assert_eq!(sum.total_wide(), Wide::of(f64::MAX).scale_pow2(1));
-    sum.add(f64::INFINITY);
-    assert_eq!(sum.total_wide(), Wide::of(f64::INFINITY));
+    assert_eq!(sum.clone().total(), f64::INFINITY);
+    assert_eq!(sum.mean(2), f64::MAX);
+    assert!(Exact::default().mean(0).is_nan());
 }
 
 #[test]
-fn slice_dot_cancels_individually_overflowing_products() {
-    let xs = [f64::MAX, f64::MAX, 1.0];
-    let ys = [2.0, -2.0, f64::from_bits(1)];
-    assert_eq!(Exact::dot_slice(&xs, &ys).to_bits(), 1);
+fn exact_dot_cancels_individually_overflowing_products() {
+    let mut sum = Exact::default();
+    for (&x, &y) in [f64::MAX, f64::MAX, 1.0].iter().zip(&[2.0, -2.0, f64::from_bits(1)]) {
+        sum.add_product(x, y);
+    }
+    assert_eq!(sum.total().to_bits(), 1);
 }
-use crate::wide::expansion_power;
 
 #[test]
 fn divides_an_exact_expansion_at_float64_rounding_boundaries() {

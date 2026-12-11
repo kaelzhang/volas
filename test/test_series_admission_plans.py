@@ -34,6 +34,7 @@ ROWS = 2_000_000
 # admission tests, on both masked and unmasked fixtures.)
 INPUTS = {
     "float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5"),
+    "whole float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64)"),
     "nan float": ("pa.float64()", "vals = np.arange(N, dtype=np.float64); vals *= 0.5; vals[3::7] = np.nan"),
     "int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64)"),
     "two-digit int": ("pa.int64()", "vals = np.arange(N, dtype=np.int64); vals += 1 << 30"),
@@ -70,7 +71,7 @@ CASES = [
     ("float", "s.expanding().sum()"),
     ("float", "s.ewm(span=3).mean()"),
     ("float", "s.interpolate()"),
-    ("float", "s.astype('int64')"),
+    ("whole float", "s.astype('int64')"),
     ("float", "volas.to_datetime(s, unit='ns')"),
     ("int", "s.astype('float64')"),
     ("int", "s // 3"),

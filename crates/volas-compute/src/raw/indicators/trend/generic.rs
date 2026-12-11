@@ -52,6 +52,7 @@ impl MaKind {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn compute(self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
         match self {
             Self::Finite(FiniteKind::Sma) => super::ma(data, period, origin),
@@ -75,13 +76,23 @@ impl RecursiveKind {
     }
 
     pub(super) fn compute(self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
+        self.compute_in(data, period, origin, &mut ())
+    }
+
+    pub(super) fn compute_in<S: crate::pass::StateSink>(
+        self,
+        data: &[f64],
+        period: usize,
+        origin: usize,
+        states: &mut S,
+    ) -> Vec<f64> {
         match self {
-            Self::Ema => super::ema(data, period),
-            Self::Dema => super::dema(data, period),
-            Self::Tema => super::tema(data, period),
-            Self::Kama => super::kama(data, period, origin),
-            Self::Mama => crate::raw::indicators::mama(data, 0.5, 0.05).0,
-            Self::T3 => super::t3(data, period, 0.7),
+            Self::Ema => super::ema_pass(data, period, states),
+            Self::Dema => super::dema_pass(data, period, states),
+            Self::Tema => super::tema_pass(data, period, states),
+            Self::Kama => super::kama_pass(data, period, origin, states),
+            Self::Mama => crate::raw::indicators::mama_pass(data, 0.5, 0.05, false, states),
+            Self::T3 => super::t3_pass(data, period, 0.7, states),
         }
     }
 }
@@ -104,6 +115,7 @@ pub fn generic_ma_lookback(period: usize, matype: usize) -> usize {
 /// position `origin`). MAMA returns its primary line with `TA_MA`'s fixed 0.5 / 0.05
 /// limits, T3 its fixed volume factor 0.7. An unknown type code gives all-NaN (the
 /// directive layer rejects it when binding).
+#[cfg(test)]
 pub fn generic_ma(data: &[f64], period: usize, matype: usize, origin: usize) -> Vec<f64> {
     match MaKind::new(period, matype) {
         Some(kind) => kind.compute(data, period, origin),
@@ -113,7 +125,6 @@ pub fn generic_ma(data: &[f64], period: usize, matype: usize, origin: usize) -> 
 
 /// PPO and BIAS use the same percentage and zero-base rules in a batch and in
 /// each continuation step. A fast average still warming up stays NaN.
-#[doc(hidden)]
 #[inline(always)]
 pub fn percent_oscillator<const BOUNDED: bool>(fast: f64, slow: f64) -> f64 {
     if slow == 0.0 && !fast.is_nan() {
@@ -129,7 +140,7 @@ pub fn percent_oscillator<const BOUNDED: bool>(fast: f64, slow: f64) -> f64 {
 /// Replace the fast generic MA with the oscillator. Bounded inputs to those
 /// stages leave ample headroom for their difference. Averages of different
 /// lengths are rejected before any row is replaced.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn percent_oscillator_in_place(fast: &mut [f64], slow: &[f64], bounded: bool) -> volas_core::Result<()> {
     paired_averages(fast, slow)?;
     percent_oscillator_rows(fast, slow, bounded);
@@ -137,6 +148,7 @@ pub fn percent_oscillator_in_place(fast: &mut [f64], slow: &[f64], bounded: bool
 }
 
 /// Reject a fast and slow average of different lengths.
+#[cfg(test)]
 pub(super) fn paired_averages(fast: &[f64], slow: &[f64]) -> volas_core::Result<()> {
     if fast.len() == slow.len() { return Ok(()); }
     Err(volas_core::VolasError::Shape(format!(

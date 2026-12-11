@@ -8,8 +8,8 @@
 
 use std::time::Instant;
 
-use volas_compute::raw::indicators as ind;
-use volas_core::{Column, DataFrame};
+use volas_compute::indicators as ind;
+use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget};
 use volas_directive::{execute, parse};
 
 const DIRECTIVES: &[&str] = &[
@@ -89,23 +89,24 @@ fn main() {
         .unwrap_or(20_000);
     let df = make_df(1999);
 
-    // raw kernel slices (borrowed, no per-call clone) to isolate kernel cost from
-    // the directive layer's overhead (spec validation + input clone + result copy).
-    let close = df.column("close").unwrap().as_f64().unwrap().to_vec();
-    let high = df.column("high").unwrap().as_f64().unwrap().to_vec();
-    let low = df.column("low").unwrap().as_f64().unwrap().to_vec();
+    // public column indicators to isolate kernel cost from the directive layer's
+    // overhead (spec validation + dispatch).
+    let close = df.column("close").unwrap();
+    let high = df.column("high").unwrap();
+    let low = df.column("low").unwrap();
+    let opts = IndicatorOptions::default();
     let kernel = |d: &str| -> Option<f64> {
         Some(match d {
-            "ma:20" => median_us(iters, || ind::ma(&close, 20, 0)),
-            "ema:12" => median_us(iters, || ind::ema(&close, 12)),
-            "macd" => median_us(iters, || ind::macd(&close, 12, 26)),
-            "macd.signal" => median_us(iters, || ind::macd_signal(&close, 12, 26, 9)),
-            "boll.upper" => median_us(iters, || ind::boll_upper(&close, 20, 2.0, 0)),
-            "bbw" => median_us(iters, || ind::bbw(&close, 20, 0)),
-            "rsi:14" => median_us(iters, || ind::rsi(&close, 14)),
-            "atr:14" => median_us(iters, || ind::atr(&high, &low, &close, 14)),
-            "llv:10" => median_us(iters, || ind::llv(&low, 10)),
-            "hhv:10" => median_us(iters, || ind::hhv(&high, 10)),
+            "ma:20" => median_us(iters, || ind::ma(close, 20, 0, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "ema:12" => median_us(iters, || ind::ema(close, 12, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "macd" => median_us(iters, || ind::macd(close, 12, 26, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "macd.signal" => median_us(iters, || ind::macd_signal(close, 12, 26, 9, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "boll.upper" => median_us(iters, || ind::boll_upper(close, 20, 2.0, 0, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "bbw" => median_us(iters, || ind::bbw(close, 20, 0, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "rsi:14" => median_us(iters, || ind::rsi(close, 14, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "atr:14" => median_us(iters, || ind::atr(high, low, close, 14, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "llv:10" => median_us(iters, || ind::llv(low, 10, opts, &mut MemoryBudget::host_default()).unwrap()),
+            "hhv:10" => median_us(iters, || ind::hhv(high, 10, opts, &mut MemoryBudget::host_default()).unwrap()),
             _ => return None,
         })
     };

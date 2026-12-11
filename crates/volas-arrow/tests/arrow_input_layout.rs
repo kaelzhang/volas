@@ -20,7 +20,7 @@ use arrow_data::ArrayData;
 use arrow_schema::ffi::Flags;
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    column_from_c_capsules_with, column_from_c_data_with, frame_from_c_stream_with, FFI_ArrowArray, FFI_ArrowSchema,
+    column_from_c_capsules_with, frame_from_c_stream_with, FFI_ArrowArray, FFI_ArrowSchema,
     ImportOptions,
 };
 use volas_core::Column;
@@ -117,14 +117,29 @@ fn decimal_imports(format: &str) -> ([Result<f64, String>; 3], usize) {
         assert!(!column.is_valid(1), "{format}: the missing cell stays missing");
         column.get_f64(0)
     });
-    let (array, _) = to_ffi(&decimals(format).to_data()).unwrap();
+    let (mut array, _) = to_ffi(&decimals(format).to_data()).unwrap();
+    let sch = schema(format);
     // SAFETY: a live array arrow-rs just exported, read under a live schema of its width.
-    let column = unsafe { column_from_c_data_with(array, &schema(format), COPY) }.map_err(|e| e.to_string());
+    let column = unsafe {
+        column_from_c_capsules_with(
+            (&mut array as *mut FFI_ArrowArray).cast(),
+            (&sch as *const FFI_ArrowSchema).cast(),
+            COPY,
+        )
+    }
+    .map_err(|e| e.to_string());
     let keyed = DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![Some(0), Some(1)]), decimals(format)).unwrap();
-    let (array, _) = to_ffi(&keyed.to_data()).unwrap();
+    let (mut array, _) = to_ffi(&keyed.to_data()).unwrap();
     let keys = FFI_ArrowSchema::try_new("i", vec![], Some(schema(format))).unwrap();
     // SAFETY: as above, the keys' schema holding the decimal's.
-    let dictionary = unsafe { column_from_c_data_with(array, &keys, COPY) }.map_err(|e| e.to_string());
+    let dictionary = unsafe {
+        column_from_c_capsules_with(
+            (&mut array as *mut FFI_ArrowArray).cast(),
+            (&keys as *const FFI_ArrowSchema).cast(),
+            COPY,
+        )
+    }
+    .map_err(|e| e.to_string());
     let (stream, requested) = import_stream(format, vec![batch(decimals(format).to_data())], COPY);
     ([first(column), first(dictionary), first(stream.map(|mut columns| columns.swap_remove(0)))], requested)
 }
@@ -229,9 +244,16 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     let peak = 16 * 5 + str_column_bytes(&expected);
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
-        let (array, schema) = to_ffi(&window).unwrap();
+        let (mut array, schema) = to_ffi(&window).unwrap();
         // SAFETY: a live C-Data pair over buffers this test keeps alive.
-        let column = unsafe { column_from_c_data_with(array, &schema, options(Some(peak as u64))) }.unwrap();
+        let column = unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
+                (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
+                options(Some(peak as u64)),
+            )
+        }
+        .unwrap();
         assert_eq!(cells(&column), expected, "copy={copy}");
         let (mut array, schema) = to_ffi(&window).unwrap();
         // SAFETY: as above, handed over as the capsule payloads it would be.
@@ -244,18 +266,34 @@ fn eight_aligned_view_imports_with_and_without_copy() {
         }
         .unwrap();
         assert_eq!(cells(&column), expected, "copy={copy}, capsules");
-        let (array, schema) = to_ffi(&window).unwrap();
+        let (mut array, schema) = to_ffi(&window).unwrap();
         // SAFETY: as above.
-        let error = unsafe { column_from_c_data_with(array, &schema, options(Some(peak as u64 - 1))) }.unwrap_err();
+        let error = unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
+                (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
+                options(Some(peak as u64 - 1)),
+            )
+        }
+        .unwrap_err();
         assert!(error.to_string().contains(&over(peak)), "{error}");
     }
 
     // only the window is copied: never the whole views buffer
     let long = StringViewArray::from_iter_values((0..4096).map(|i| format!("a value past twelve bytes, number {i}")));
     let narrow = eight_aligned(&long).slice(2000, 3);
-    let (array, schema) = to_ffi(&narrow).unwrap();
+    let (mut array, schema) = to_ffi(&narrow).unwrap();
     // SAFETY: as above.
-    let (column, _, allocated) = allocation::measure(|| unsafe { column_from_c_data_with(array, &schema, COPY) }.unwrap());
+    let (column, _, allocated) = allocation::measure(|| {
+        unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
+                (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
+                COPY,
+            )
+        }
+        .unwrap()
+    });
     assert_eq!(cells(&column)[0], Some("a value past twelve bytes, number 2000"));
     assert!(allocated < 16 * 4096 / 4, "{allocated} bytes allocated for a 3-row window");
 
@@ -275,13 +313,27 @@ fn eight_aligned_view_imports_with_and_without_copy() {
     let peak = 16 * 3 + str_column_bytes(&expected);
     for copy in [false, true] {
         let options = |max_bytes| ImportOptions { copy, max_bytes, ..COPY };
-        let (array, schema) = to_ffi(&dictionary).unwrap();
+        let (mut array, schema) = to_ffi(&dictionary).unwrap();
         // SAFETY: as above.
-        let column = unsafe { column_from_c_data_with(array, &schema, options(Some(peak as u64))) }.unwrap();
+        let column = unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
+                (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
+                options(Some(peak as u64)),
+            )
+        }
+        .unwrap();
         assert_eq!(cells(&column), expected, "copy={copy}, dictionary");
-        let (array, schema) = to_ffi(&dictionary).unwrap();
+        let (mut array, schema) = to_ffi(&dictionary).unwrap();
         // SAFETY: as above.
-        let error = unsafe { column_from_c_data_with(array, &schema, options(Some(peak as u64 - 1))) }.unwrap_err();
+        let error = unsafe {
+            column_from_c_capsules_with(
+                (&mut array as *mut FFI_ArrowArray).cast::<c_void>(),
+                (&schema as *const FFI_ArrowSchema).cast::<c_void>(),
+                options(Some(peak as u64 - 1)),
+            )
+        }
+        .unwrap_err();
         assert!(error.to_string().contains(&over(peak)), "{error}");
     }
 

@@ -235,7 +235,7 @@ const fn session_minutes(n: usize) -> Arg {
 /// How a command's value at a row depends on the rows before it — the history class,
 /// one structural fact per bound output line, read by every consumer: the missing-row
 /// rule, the refresh's window recompute, resume dispatch and slice continuation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum History {
     /// A function of a fixed trailing window of its inputs whose computation carries
     /// nothing across windows: recomputing the window is exact.
@@ -244,34 +244,27 @@ pub enum History {
     /// series (a sliding sum, sum of squares, weighted sum, …): a refresh resumes it from
     /// the kernel's state rather than recomputing its last window.
     Accumulating,
+    /// A finite window whose values are counted from the history's start without
+    /// carrying a recursive state across windows.
+    Counted,
     /// Each value depends on every row before it (EMA / Wilder smoothing, cumulative
     /// lines, the Hilbert transform, SAR, …): it runs on the complete rows of its inputs
-    /// (see `volas_compute::missing`).
+    /// (see `volas_compute::resume`).
     Recursive,
 }
 
-/// How a class-3 line's history is kept by a frame that does not hold all of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keep {
-    /// By the state its resume continues from: a checkpoint of that state replays it.
-    State,
-    /// By its window: its values are a function of a trailing window of its rows.
-    Window,
-}
+impl History {
+    pub fn class(self) -> u8 {
+        match self {
+            History::Window => 1,
+            History::Accumulating => 2,
+            History::Counted | History::Recursive => 3,
+        }
+    }
 
-/// A line's history class (how its value depends on the rows before it): class 1
-/// depends on a trailing window, class 2 on a running accumulator over a trailing window,
-/// class 3 on every row before — a recursion, a cumulative line or an unbounded count,
-/// with how it is kept. A bounded window computes a class-1 directive on request and the
-/// others only when declared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryClass {
-    /// Class 1.
-    Window,
-    /// Class 2.
-    Accumulator,
-    /// Class 3.
-    Recursion(Keep),
+    pub fn recursive(self) -> bool {
+        matches!(self, History::Recursive)
+    }
 }
 
 /// What continuing a cached column after new rows runs, beyond a recompute.
@@ -378,10 +371,12 @@ pub struct CommandSpec {
     reads_past: bool,
     resume_before: usize,
     resume_inputs: Option<Lookback>,
-    /// A count over its window (`increase`): class 3, kept by its window.
-    counted: bool,
     resume: Resume,
     projected_difference: bool,
+    /// Fixed position-clock window (ignores `Clock::Observations`).
+    position_clock: bool,
+    /// Subset of `series` slots actually read by this sub-command (`None` = all slots).
+    read_slots: Option<(u8, std::num::NonZeroU8)>,
     /// The recursive command a line runs as under the given arguments, with its
     /// arguments — `ma` at a recursive MA type is exactly that average's command.
     runs_as: Option<RunsAs>,
@@ -404,9 +399,10 @@ impl CommandSpec {
             reads_past: false,
             resume_before: 0,
             resume_inputs: None,
-            counted: false,
             resume: Resume::Recompute,
             projected_difference: false,
+            position_clock: false,
+            read_slots: None,
             runs_as: None,
         }
     }
@@ -459,7 +455,7 @@ impl CommandSpec {
 
     /// A count over its window: class 3, kept by its window.
     pub(crate) fn counted(mut self) -> Self {
-        self.counted = true;
+        self.history = HistoryRule::Fixed(History::Counted);
         self
     }
 
@@ -484,7 +480,7 @@ impl CommandSpec {
     pub(crate) fn projects_difference(&self, args: &[ArgValue]) -> bool {
         self.projected_difference && match self.history {
             HistoryRule::Averages(slots, _) => slots.iter().all(|&(period, matype)| {
-                volas_compute::raw::indicators::MaStage::new(args[period].as_usize(), args[matype].as_usize())
+                volas_compute::metadata::MaStage::new(args[period].as_usize(), args[matype].as_usize())
                     .is_some_and(|stage| stage.reach() != 0)
             }),
             HistoryRule::Fixed(_) => true,
@@ -497,12 +493,29 @@ impl CommandSpec {
         self
     }
 
-    pub(crate) fn uses_mama_stage(&self, args: &[ArgValue]) -> bool {
-        match self.history {
-            HistoryRule::Averages(slots, _) => slots.iter().any(|&(period, kind)| {
-                args[period].as_usize() > 1 && args[kind].as_usize() == 7
-            }),
-            HistoryRule::Fixed(_) => false,
+    /// Its finite window always counts physical row positions.
+    pub(crate) fn position_clock(mut self) -> Self {
+        self.position_clock = true;
+        self
+    }
+
+    /// Declare the subset of `series` slots read by this sub-command.
+    pub(crate) fn read_slots(mut self, slots: std::ops::Range<usize>) -> Self {
+        let start = u8::try_from(slots.start).expect("slot index fits u8");
+        let end = std::num::NonZeroU8::new(u8::try_from(slots.end).expect("slot end fits u8"))
+            .expect("read_slots range is non-empty");
+        self.read_slots = Some((start, end));
+        self
+    }
+
+    pub(crate) fn uses_position_clock(&self) -> bool {
+        self.position_clock
+    }
+
+    pub(crate) fn read_slots_range(&self) -> std::ops::Range<usize> {
+        match self.read_slots {
+            Some((start, end)) => usize::from(start)..usize::from(end.get()),
+            None => 0..self.series.len(),
         }
     }
 
@@ -512,25 +525,10 @@ impl CommandSpec {
             HistoryRule::Fixed(h) => h,
             HistoryRule::Averages(slots, otherwise) => {
                 let recursive = slots.iter().any(|&(p, m)| {
-                    volas_compute::raw::indicators::is_recursive_generic_ma(args[p].as_usize(), args[m].as_usize())
+                    volas_compute::metadata::is_recursive_generic_ma(args[p].as_usize(), args[m].as_usize())
                 });
                 if recursive { History::Recursive } else { otherwise }
             }
-        }
-    }
-
-    /// The history class under the bound arguments `args` ([`HistoryClass`]): a
-    /// count over its window is class 3 kept by its window; a recursion is class 3, kept
-    /// by its continuation state; a running accumulator class 2;
-    /// a pure window class 1.
-    pub fn history_class(&self, args: &[ArgValue]) -> HistoryClass {
-        if self.counted {
-            return HistoryClass::Recursion(Keep::Window);
-        }
-        match self.history(args) {
-            History::Recursive => HistoryClass::Recursion(Keep::State),
-            History::Accumulating => HistoryClass::Accumulator,
-            History::Window => HistoryClass::Window,
         }
     }
 

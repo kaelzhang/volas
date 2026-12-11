@@ -1,0 +1,775 @@
+use crate::{pass::{KernelPass, States, ValueSink}, raw::indicators as raw};
+use raw::cmf_step_in;
+use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
+use volas_core::VolasError;
+
+fn workspace(cap: u64) -> AdmittedWorkspace {
+    let mut plan = MaterializationPlan::new("kernel recovery", 1);
+    let slot = plan.push_workspace(0, 0);
+    let (admitted, workspace) = plan.admit_with_conditional_workspace(
+        &mut MemoryBudget::with_cap(Some(cap)), slot,
+    ).unwrap();
+    admitted.finish();
+    workspace
+}
+
+fn check_bits(actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len());
+    for (row, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        assert!(actual.is_nan() && expected.is_nan() || actual.to_bits() == expected.to_bits(), "row {row}");
+    }
+}
+
+#[test]
+fn finite_mean_recovery_reports_the_request_memory_error() {
+    let stage = raw::MaStage::new(3, 5).unwrap();
+    let ring = [f64::INFINITY; 3];
+    let wide = [2.0; 3];
+    let resident = size_of_val(&ring) as u128 + size_of_val(&wide) as u128;
+    let cap = (resident + raw::FiniteMeanRecovery::storage_bytes(stage).unwrap()) as u64;
+    assert!(matches!(
+        stage.wide_finite_mean_in(&ring, &wide, 1023, Some(workspace(cap - 1)), resident),
+        Err(VolasError::Memory(_))
+    ));
+    let result = stage.wide_finite_mean_in(&ring, &wide, 1023, Some(workspace(cap)), resident)
+        .unwrap().unwrap();
+    assert_eq!(result.at(1023), 2.0);
+}
+
+#[test]
+fn restoring_a_window_pass_reports_refusal_and_captures_points() {
+    let prices = (0..72).map(|i| 2.0_f64.powi(-1020 + (i % 35) * 60)).collect::<Vec<_>>();
+    let period = 36;
+    let rows = prices.len();
+    let result_bytes = rows as u128 * size_of::<f64>() as u128;
+    let expected = raw::sum(&prices, period, 0);
+
+    let width = raw::sum_state(&prices[..2], period, 0).unwrap().unwrap().len();
+    let mut refused = States::try_with_workspace(vec![period], width, Some(workspace(result_bytes as u64 + 512))).unwrap();
+    let output = raw::sum_pass(&prices, period, 0, &mut refused);
+    assert!(matches!(refused.take_error(), Err(VolasError::Memory(_))));
+    assert!(output.is_empty());
+    assert!(refused.before.is_none() && refused.after.is_none() && refused.points.is_empty());
+
+    let capture = KernelPass::try_run_in(&[period], width, Some(workspace(1 << 20)), |sink| {
+        volas_core::Column::f64(raw::sum_pass(&prices, period, 0, sink))
+    }).unwrap().unwrap();
+    check_bits(capture.values.as_f64().unwrap(), &expected);
+    assert!(capture.points.at(period).is_some());
+}
+
+#[test]
+fn cmf_step_reports_memory_separately_from_state_decline() {
+    let high = [2.0; 4];
+    let low = [0.0; 4];
+    let close = [0.5, 1.25, 1.5, 0.5];
+    let volume = [f64::MAX; 4];
+    let period = 3;
+    let row = 2;
+    let state = raw::cmf_state(&high[..row], &low[..row], &close[..row], &volume[..row], period, 0).unwrap().unwrap();
+    let short = workspace(1024);
+    let mut next = [37.0; raw::CMF_STATE_WORDS];
+    let before = next;
+    assert!(matches!(cmf_step_in(
+        &high, &low, &close, &volume, period, row, &state, &mut next, Some(&short), 8,
+    ), Err(VolasError::Memory(_))));
+    assert_eq!(next, before);
+    assert_eq!(cmf_step_in(
+        &high, &low, &close, &volume, period, row, &[], &mut next, Some(&short), 8,
+    ).unwrap(), None);
+    assert_eq!(next, before);
+
+    let ample = workspace(1 << 20);
+    let actual = cmf_step_in(&high, &low, &close, &volume, period, row, &state, &mut next, Some(&ample), 8)
+        .unwrap().unwrap();
+    let expected = raw::cmf(&high, &low, &close, &volume, period, 0);
+    assert_eq!(actual.to_bits(), expected[row].to_bits());
+}
+
+#[test]
+fn ordinary_warmup_can_publish_missing_values_and_terminal_states() {
+    let close = [1.0, 2.0, 1.0, 2.0];
+    let volume = [1.0; 4];
+    let captured = KernelPass::run(|sink| volas_core::Column::f64(raw::vr_pass(&close, &volume, 3, 0, sink))).unwrap();
+    let values = captured.values.as_f64().unwrap();
+    assert!(values[..3].iter().all(|value| value.is_nan()));
+    assert!(values[3].is_finite());
+    check_bits(values, &raw::vr(&close, &volume, 3, 0));
+    assert_eq!(captured.after.len(), raw::VR_STATE_WORDS);
+}
+
+#[test]
+fn cmf_partial_window_admits_the_money_flow_term_before_publishing() {
+    let high = [f64::MAX; 2];
+    let low = [-f64::MAX; 2];
+    let close = [1.0; 2];
+    let volume = [f64::MAX; 2];
+    let period = 2;
+    let state = raw::cmf_state(&[], &[], &[], &[], period, 0).unwrap().unwrap();
+    let run = |cap, next: &mut [f64]| {
+        cmf_step_in(&high, &low, &close, &volume, period, 0, &state, next, Some(&workspace(cap)), 0)
+    };
+    let mut next = [37.0; raw::CMF_STATE_WORDS];
+    let before = next;
+    assert!(matches!(run(0, &mut next), Err(VolasError::Memory(_))));
+    assert_eq!(next, before);
+    assert!(run(1 << 20, &mut next).unwrap().unwrap().is_nan());
+    let reference = raw::cmf_state(&high[..1], &low[..1], &close[..1], &volume[..1], period, 0).unwrap().unwrap();
+    check_bits(&next, &reference);
+
+    // Three structural columns fit, and no full window reaches the ratio ring.
+    let cap = 3 * high.len() as u64 * size_of::<f64>() as u64;
+    let output = ValueSink::run(Some(workspace(cap)), |sink| {
+        Ok(raw::cmf_pass(&high, &low, &close, &volume, period + 1, 0, sink))
+    });
+    assert!(matches!(output, Err(VolasError::Memory(_))));
+}
+
+#[test]
+fn vr_step_admits_its_sma_recovery_before_publishing() {
+    let close = [0.0, 1.0, 0.0, 0.0, 1.0];
+    let volume = [0.0, f64::MAX, f64::MAX / 4.0, f64::MAX / 4.0, f64::MAX];
+    let period = 4;
+    let row = 4;
+    let state = raw::vr_state(&close[..row], &volume[..row], period, 0).unwrap().unwrap();
+    let run = |cap, next: &mut [f64]| {
+        crate::raw::indicators::vr_step_in(&close, &volume, period, row, &state, next, Some(&workspace(cap)), 0)
+    };
+    let mut next = [37.0; raw::VR_STATE_WORDS];
+    let before = next;
+    assert!(matches!(run(0, &mut next), Err(VolasError::Memory(_))));
+    assert_eq!(next, before);
+    let actual = run(1 << 20, &mut next).unwrap().unwrap();
+    let expected = raw::vr(&close, &volume, period, 0);
+    assert!(expected[row].is_finite());
+    assert_eq!(actual.to_bits(), expected[row].to_bits());
+}
+
+#[test]
+fn window_admission_prices_scratch_before_learning_float_facts() {
+    use crate::window::{WindowMetric, WindowRequest};
+    use volas_core::{Column, NanPolicy, ReductionOptions};
+
+    let request = |min_periods| WindowRequest::Trailing {
+        window: 32,
+        min_periods,
+        center: false,
+        metric: WindowMetric::Median,
+        options: ReductionOptions { nan_policy: NanPolicy::Raise, ..Default::default() },
+    };
+    let quote = request(2).peak_bytes(&Column::f64(vec![1.0; 64]), None).unwrap();
+    let source = Column::f64(vec![f64::NAN; 64]);
+    assert!(source.known_input_fact().is_none());
+    let mut budget = MemoryBudget::with_cap(Some(u64::try_from(quote - 1).unwrap()));
+    assert!(matches!(request(33).run(&source, None, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(request(2).run(&source, None, &mut budget), Err(VolasError::Memory(_))));
+    assert!(source.known_input_fact().is_none());
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn promoted_sum_and_variance_boxes_stay_charged_until_drop() {
+    use volas_numeric::{SpillBudget, SpillExhausted};
+    use volas_numeric::wide::WideExpansion;
+    use volas_numeric::window::{SlidingSumState, UnanchoredVariance};
+
+    let values = [f64::from_bits(1), f64::MAX];
+    let row = |i| values[i];
+    let box_bytes = size_of::<WideExpansion<'_>>() as u128;
+    let budget = SpillBudget::new(box_bytes - 1);
+    let mut sum = SlidingSumState::with_budget(Some(&budget));
+    assert_eq!(sum.try_step(1, 2, 2, &row), Err(SpillExhausted));
+    assert_eq!(budget.live_bytes(), 0);
+    budget.set_limit(box_bytes).unwrap();
+    sum.try_step(1, 2, 2, &row).unwrap();
+    assert_eq!(budget.live_bytes(), box_bytes);
+    drop(sum);
+    assert_eq!(budget.live_bytes(), 0);
+
+    let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+    budget.set_limit(2 * box_bytes - 1).unwrap();
+    assert_eq!(variance.try_advance(1, 2, 2, &row), Err(SpillExhausted));
+    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(variance.count(), 0);
+    budget.set_limit(2 * box_bytes).unwrap();
+    variance.try_advance(1, 2, 2, &row).unwrap();
+    assert_eq!(budget.live_bytes(), 2 * box_bytes);
+    drop(variance);
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+fn minimal_admitted_cap(
+    mut run: impl FnMut(&mut MemoryBudget) -> volas_core::Result<volas_core::Column>,
+) -> u64 {
+    let (mut low, mut high) = (0u64, 64 * 1024);
+    assert!(run(&mut MemoryBudget::with_cap(Some(high))).is_ok());
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if run(&mut MemoryBudget::with_cap(Some(mid))).is_ok() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
+#[test]
+fn mavp_dense_wma_and_sma_recovery_respect_request_budget() {
+    use crate::{IndicatorCodec, IndicatorKernel};
+    use volas_core::{Column, IndicatorOptions};
+
+    let base: Vec<f64> = (-1000..=1000)
+        .step_by(71)
+        .map(|exp| 2.0_f64.powi(exp))
+        .chain([f64::MAX, f64::MAX])
+        .collect();
+    let period = base.len();
+    let mut input = base;
+    input.extend([-f64::MAX, -f64::MAX, 0.0, 1.0]);
+    let ordinary = Column::f64(vec![1.0; input.len()]);
+    let spanning = Column::f64(input.clone());
+    let selectors = Column::f64(vec![period as f64; input.len()]);
+
+    for matype in [2, 0] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Mavp { min_period: period - 1, max_period: period, matype },
+            IndicatorOptions::default(),
+        )
+        .unwrap();
+        let cap = minimal_admitted_cap(|budget| codec.column(&[&ordinary, &selectors], 0, budget));
+        let mut tight = MemoryBudget::with_cap(Some(cap));
+        assert!(
+            matches!(codec.column(&[&spanning, &selectors], 0, &mut tight), Err(VolasError::Memory(_))),
+            "MAVP matype {matype} recovery must fail under tight budget {cap}"
+        );
+        assert_eq!(tight.committed(), 0);
+
+        let output = codec
+            .column(&[&spanning, &selectors], 0, &mut MemoryBudget::with_cap(Some(64 * 1024)))
+            .unwrap();
+        let expected = raw::generic_ma(&input, period, matype, 0);
+        assert_eq!(output.null_count(), period - 1);
+        check_bits(&output.as_f64().unwrap()[period - 1..], &expected[period - 1..]);
+    }
+}
+
+#[test]
+fn dense_sma_and_vr_recovery_respect_request_budget() {
+    use crate::{indicators, kernels};
+    use volas_core::{Column, IndicatorOptions};
+
+    let base: Vec<f64> = (-1000..=1000)
+        .step_by(71)
+        .map(|exp| 2.0_f64.powi(exp))
+        .chain([f64::MAX, f64::MAX])
+        .collect();
+    let period = base.len();
+    let mut input = base.clone();
+    input.extend([-f64::MAX, -f64::MAX, 0.0, 1.0]);
+
+    let out_of_band_exact = Column::f64(vec![2.0_f64.powi(1000); input.len()]);
+    let spanning = Column::f64(input.clone());
+    let sma_cap = minimal_admitted_cap(|budget| {
+        kernels::sma(&out_of_band_exact, period, 0, IndicatorOptions::default(), budget)
+    });
+    let mut tight = MemoryBudget::with_cap(Some(sma_cap));
+    assert!(matches!(
+        kernels::sma(&spanning, period, 0, IndicatorOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+    let sma_out = kernels::sma(
+        &spanning, period, 0, IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(64 * 1024)),
+    )
+    .unwrap();
+    let expected_sma = raw::ma(&input, period, 0);
+    assert_eq!(sma_out.null_count(), period - 1);
+    check_bits(&sma_out.as_f64().unwrap()[period - 1..], &expected_sma[period - 1..]);
+
+    let close_vals: Vec<f64> = (1..=input.len()).map(|i| i as f64).collect();
+    let close = Column::f64(close_vals.clone());
+    let ordinary_vol = Column::f64(vec![1.0; input.len()]);
+    let mut spanning_vol_vals = base;
+    spanning_vol_vals.extend([1.0, 2.0, 3.0, 4.0]);
+    let spanning_vol = Column::f64(spanning_vol_vals.clone());
+    let vr_cap = minimal_admitted_cap(|budget| {
+        indicators::vr(&close, &ordinary_vol, period, 0, IndicatorOptions::default(), budget)
+    });
+    let mut tight = MemoryBudget::with_cap(Some(vr_cap));
+    assert!(matches!(
+        indicators::vr(&close, &spanning_vol, period, 0, IndicatorOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+    let vr_out = indicators::vr(
+        &close, &spanning_vol, period, 0, IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(64 * 1024)),
+    )
+    .unwrap();
+    let expected_vr = raw::vr(&close_vals, &spanning_vol_vals, period, 0);
+    assert_eq!(vr_out.null_count(), period);
+    check_bits(&vr_out.as_f64().unwrap()[period..], &expected_vr[period..]);
+}
+
+#[test]
+fn batch_entries_cmf_and_cci_non_dense_recovery_respect_request_budget() {
+    use crate::indicators;
+    use volas_core::{Column, IndicatorOptions};
+
+    let base: Vec<f64> = (-1000..=1000)
+        .step_by(71)
+        .map(|exp| 2.0_f64.powi(exp))
+        .chain([f64::MAX, f64::MAX])
+        .collect();
+    let period = base.len();
+    let len = period + 4;
+
+    let high = Column::f64(vec![2.0; len]);
+    let low = Column::f64(vec![1.0; len]);
+    let close = Column::f64(vec![1.5; len]);
+    let ordinary_vol = Column::f64(vec![1.0; len]);
+    let mut spanning_vol_vals = base.clone();
+    spanning_vol_vals.extend([1.0, 2.0, 3.0, 4.0]);
+    let spanning_vol = Column::f64(spanning_vol_vals.clone());
+    let cmf_cap = minimal_admitted_cap(|budget| {
+        indicators::cmf(&high, &low, &close, &ordinary_vol, period, 0, IndicatorOptions::default(), budget)
+    });
+    let mut tight = MemoryBudget::with_cap(Some(cmf_cap));
+    assert!(matches!(
+        indicators::cmf(&high, &low, &close, &spanning_vol, period, 0, IndicatorOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+    let cmf_out = indicators::cmf(
+        &high, &low, &close, &spanning_vol, period, 0, IndicatorOptions::default(),
+        &mut MemoryBudget::with_cap(Some(64 * 1024)),
+    )
+    .unwrap();
+    let expected_cmf = raw::cmf(
+        high.as_f64().unwrap(), low.as_f64().unwrap(), close.as_f64().unwrap(),
+        &spanning_vol_vals, period, 0,
+    );
+    check_bits(&cmf_out.as_f64().unwrap()[period - 1..], &expected_cmf[period - 1..]);
+
+    let mut ordinary_nan_vals = vec![f64::NAN];
+    ordinary_nan_vals.extend(vec![1.0; len]);
+    let ordinary_nan = Column::f64(ordinary_nan_vals);
+    let mut spanning_nan_vals = vec![f64::NAN];
+    spanning_nan_vals.extend(base);
+    spanning_nan_vals.extend([-f64::MAX, -f64::MAX, 0.0, 1.0]);
+    let spanning_nan = Column::f64(spanning_nan_vals);
+    let cci_cap = minimal_admitted_cap(|budget| {
+        indicators::cci(
+            &ordinary_nan, &ordinary_nan, &ordinary_nan, period, 0, IndicatorOptions::default(), budget,
+        )
+    });
+    let mut tight = MemoryBudget::with_cap(Some(cci_cap));
+    assert!(matches!(
+        indicators::cci(
+            &spanning_nan, &spanning_nan, &spanning_nan, period, 0, IndicatorOptions::default(), &mut tight,
+        ),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::cci(
+        &spanning_nan, &spanning_nan, &spanning_nan, period, 0, IndicatorOptions::default(),
+        &mut MemoryBudget::with_cap(Some(64 * 1024)),
+    )
+    .is_ok());
+}
+
+#[test]
+fn moving_average_difference_dense_recovery_respects_request_budget() {
+    use crate::{IndicatorCodec, IndicatorKernel};
+    use volas_core::{Column, IndicatorOptions};
+
+    // Wide exponent span exceeding Partials::INLINE (16 * 53 = 848 bits) so exact
+    // recovery spills beyond inline stack storage and must respect the request budget.
+    let base: Vec<f64> = (-1000..=1000)
+        .step_by(71)
+        .map(|exp| 2.0_f64.powi(exp))
+        .chain([f64::MAX, f64::MAX])
+        .collect();
+    let slow_period = base.len();
+    let fast_period = slow_period - 2;
+    let mut input = base;
+    input.extend([-f64::MAX, -f64::MAX, 0.0, 1.0]);
+    let ordinary = Column::f64(vec![1.0; input.len()]);
+    let spanning = Column::f64(input);
+
+    for matype in [2usize, 5, 0] {
+        // Pair a finite MA with a recursive EMA so the kernel stays MovingAverageDifference
+        // (and runs contiguous_difference -> admitted_generic_ma) instead of folding into
+        // FiniteComposition.
+        let fast = raw::MaStage::new(fast_period, matype).unwrap();
+        let slow = raw::MaStage::ema(slow_period);
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::MovingAverageDifference { fast, slow, signal: None, histogram: false },
+            IndicatorOptions::default(),
+        )
+        .unwrap();
+        let cap = minimal_admitted_cap(|budget| codec.column(&[&ordinary], 0, budget));
+        let mut under = MemoryBudget::with_cap(Some(cap - 1));
+        assert!(
+            matches!(codec.column(&[&ordinary], 0, &mut under), Err(VolasError::Memory(_))),
+            "MovingAverageDifference matype {matype} dense path must fail below cap {cap}"
+        );
+        assert_eq!(under.committed(), 0);
+        let mut tight = MemoryBudget::with_cap(Some(cap));
+        assert!(
+            matches!(codec.column(&[&spanning], 0, &mut tight), Err(VolasError::Memory(_))),
+            "MovingAverageDifference matype {matype} recovery must fail under tight budget {cap}"
+        );
+        assert_eq!(tight.committed(), 0);
+
+        let ample = codec
+            .column(&[&spanning], 0, &mut MemoryBudget::with_cap(Some(128 * 1024)))
+            .unwrap();
+        assert_eq!(ample.len(), spanning.len());
+    }
+}
+
+#[test]
+fn mfi_dense_nonfinite_and_wide_recovery_respect_request_budget() {
+    use crate::indicators;
+    use volas_core::{Column, IndicatorOptions};
+
+    let period = 20;
+    let n = 28;
+    let ord_h = Column::f64((0..n).map(|i| 102.0 + i as f64).collect());
+    let ord_l = Column::f64((0..n).map(|i| 98.0 + i as f64).collect());
+    let ord_c = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
+    let ord_v = Column::f64(vec![10.0; n]);
+
+    // First bar negative forces mfi_nonfinite; 20 distinct wide exponents force
+    // SlidingWideSums to spill past Partials::INLINE (16 words = 512 B > 320 B ring).
+    let mut span_h = vec![-1.0];
+    let mut span_l = vec![-1.0];
+    let mut span_c = vec![-1.0];
+    for i in 1..n {
+        let val = 2.0_f64.powi(-950 + ((i - 1) % 20) as i32 * 100);
+        span_h.push(val);
+        span_l.push(val);
+        span_c.push(val);
+    }
+    let span_v = vec![1.0; n];
+    let sh = Column::f64(span_h.clone());
+    let sl = Column::f64(span_l.clone());
+    let sc = Column::f64(span_c.clone());
+    let sv = Column::f64(span_v.clone());
+
+    let cap = minimal_admitted_cap(|budget| {
+        indicators::mfi(&ord_h, &ord_l, &ord_c, &ord_v, period, 0, IndicatorOptions::default(), budget)
+    });
+    let mut under = MemoryBudget::with_cap(Some(cap - 1));
+    assert!(matches!(
+        indicators::mfi(&ord_h, &ord_l, &ord_c, &ord_v, period, 0, IndicatorOptions::default(), &mut under),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(under.committed(), 0);
+
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(
+        indicators::mfi(&sh, &sl, &sc, &sv, period, 0, IndicatorOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+
+    let ample = indicators::mfi(
+        &sh, &sl, &sc, &sv, period, 0, IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(128 * 1024)),
+    )
+    .unwrap();
+    let expected = raw::mfi(&span_h, &span_l, &span_c, &span_v, period, 0);
+    assert!((0..period).all(|row| !ample.is_valid(row)));
+    assert!((period..n).all(|row| ample.is_valid(row)));
+    check_bits(&ample.as_f64().unwrap()[period..], &expected[period..]);
+}
+
+#[test]
+fn ultosc_and_imi_wide_recovery_respect_request_budget() {
+    use crate::indicators;
+    use volas_core::{Column, IndicatorOptions};
+
+    let n = 30;
+    let ord_h = Column::f64(vec![102.0; n]);
+    let ord_l = Column::f64(vec![98.0; n]);
+    let ord_c = Column::f64(vec![100.0; n]);
+
+    let span_vals: Vec<f64> = (0..n).map(|i| 2.0_f64.powi(-950 + (i % 22) as i32 * 90)).collect();
+    let zero = Column::f64(vec![0.0; n]);
+    let span = Column::f64(span_vals);
+
+    let ultosc_cap = minimal_admitted_cap(|budget| {
+        indicators::ultosc(&ord_h, &ord_l, &ord_c, 18, 20, 22, 0, IndicatorOptions::default(), budget)
+    });
+    let mut tight = MemoryBudget::with_cap(Some(ultosc_cap));
+    assert!(matches!(
+        indicators::ultosc(&span, &zero, &span, 18, 20, 22, 0, IndicatorOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::ultosc(
+        &span, &zero, &span, 18, 20, 22, 0, IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(128 * 1024)),
+    )
+    .is_ok());
+
+    let imi_n = 24;
+    let imi_ord_o = Column::f64(vec![100.0; imi_n]);
+    let imi_ord_c = Column::f64(vec![101.0; imi_n]);
+    let imi_zero = Column::f64(vec![0.0; imi_n]);
+    let imi_span = Column::f64((0..imi_n).map(|i| 2.0_f64.powi(-950 + (i % 20) as i32 * 100)).collect());
+    let imi_cap = minimal_admitted_cap(|budget| {
+        indicators::imi(&imi_ord_o, &imi_ord_c, 20, 0, IndicatorOptions::default(), budget)
+    });
+    let mut tight = MemoryBudget::with_cap(Some(imi_cap));
+    assert!(matches!(
+        indicators::imi(&imi_zero, &imi_span, 20, 0, IndicatorOptions::default(), &mut tight),
+        Err(VolasError::Memory(_))
+    ));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::imi(
+        &imi_zero, &imi_span, 20, 0, IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(128 * 1024)),
+    )
+    .is_ok());
+}
+
+#[test]
+fn group_wide_ring_recoveries_respect_request_budget() {
+    use crate::indicators;
+    use volas_core::{Column, IndicatorOptions};
+
+    let n = 32;
+    let period = 20;
+    let ord_h = Column::f64(vec![102.0; n]);
+    let ord_l = Column::f64(vec![98.0; n]);
+    let ord_c = Column::f64(vec![100.0; n]);
+    let ord_o = Column::f64(vec![99.0; n]);
+
+    let hi_max = Column::f64(vec![1e308; n]);
+    let lo_neg = Column::f64(vec![-1e308; n]);
+    let opts = IndicatorOptions::default();
+
+    // Vortex
+    let cap = minimal_admitted_cap(|b| indicators::vortex(&ord_h, &ord_l, &ord_c, period, true, 0, opts, b));
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(indicators::vortex(&hi_max, &lo_neg, &hi_max, period, true, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::vortex(&hi_max, &lo_neg, &hi_max, period, true, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+
+    // BRAR AR & BR
+    let cap = minimal_admitted_cap(|b| indicators::brar_ar(&ord_o, &ord_h, &ord_l, period, 0, opts, b));
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(indicators::brar_ar(&lo_neg, &hi_max, &lo_neg, period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::brar_ar(&lo_neg, &hi_max, &lo_neg, period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+
+    let cap = minimal_admitted_cap(|b| indicators::brar_br(&ord_h, &ord_l, &ord_c, period, 0, opts, b));
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(indicators::brar_br(&hi_max, &lo_neg, &lo_neg, period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::brar_br(&hi_max, &lo_neg, &lo_neg, period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+
+    // CHOP
+    let cap = minimal_admitted_cap(|b| indicators::chop(&ord_h, &ord_l, &ord_c, period, 0, opts, b));
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(indicators::chop(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::chop(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+
+    // TTM Squeeze momentum & on
+    let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_momentum(&ord_h, &ord_l, &ord_c, period, 0, opts, b));
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+
+    let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_on(&ord_h, &ord_l, &ord_c, period, 2.0, 1.5, 0, opts, b));
+    let mut tight = MemoryBudget::with_cap(Some(cap));
+    assert!(matches!(indicators::ttm_squeeze_on(&hi_max, &lo_neg, &hi_max, period, 2.0, 1.5, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert_eq!(tight.committed(), 0);
+    assert!(indicators::ttm_squeeze_on(&hi_max, &lo_neg, &hi_max, period, 2.0, 1.5, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+}
+
+#[test]
+fn pass_output_respects_workspace_cap() {
+    let data: Vec<f64> = (1..=32).map(|i| 10.0 + i as f64).collect();
+    let other: Vec<f64> = (1..=32).map(|i| 20.0 + (i * 3 % 11) as f64).collect();
+    let tight = || Some(workspace(16));
+
+    assert!(matches!(
+        ValueSink::run(tight(), |sink| Ok(raw::linreg_pass_with(
+            &data,
+            4,
+            raw::LinregLine::Value,
+            0,
+            false,
+            sink
+        ))),
+        Err(VolasError::Memory(_))
+    ));
+    assert!(matches!(
+        ValueSink::run(tight(), |sink| Ok(raw::stddev_pass(&data, 4, 1.0, 0, sink))),
+        Err(VolasError::Memory(_))
+    ));
+    assert!(matches!(
+        ValueSink::run(tight(), |sink| Ok(raw::correl_pass(
+            &data, &other, 4, 0, sink
+        ))),
+        Err(VolasError::Memory(_))
+    ));
+    assert!(matches!(
+        ValueSink::run(tight(), |sink| Ok(raw::beta_pass(
+            &data, &other, 4, 0, sink
+        ))),
+        Err(VolasError::Memory(_))
+    ));
+    assert!(matches!(
+        ValueSink::run(tight(), |sink| Ok(raw::wma_pass(&data, 4, 0, sink))),
+        Err(VolasError::Memory(_))
+    ));
+}
+
+#[test]
+fn squeeze_selected_residuals_respect_workspace_cap() {
+    let len = 32usize;
+    let period = 4usize;
+    let high: Vec<f64> = (0..len).map(|i| 105.0 + i as f64).collect();
+    let low: Vec<f64> = (0..len).map(|i| 95.0 + i as f64).collect();
+    let close: Vec<f64> = (0..len).map(|i| 100.0 + i as f64).collect();
+    let positions: Vec<usize> = (0..len).map(|i| i * 2).collect();
+    let delta_live = (3 * len * size_of::<f64>()) as u64;
+    let tight = workspace(delta_live + 16);
+    assert!(matches!(
+        raw::ttm_squeeze_momentum_selected_with_workspace(
+            [&high, &low, &close],
+            period,
+            0,
+            &positions,
+            Some(&tight)
+        ),
+        Err(VolasError::Memory(_))
+    ));
+}
+
+#[test]
+fn van_herk_respects_workspace_cap() {
+    let data: Vec<f64> = (0..64).map(|i| 10.0 + i as f64).collect();
+    let period = 16usize;
+    let out_only = (data.len() * size_of::<f64>()) as u64;
+    let tight = workspace(out_only + 8);
+    assert!(matches!(
+        crate::raw::kernels::rolling_max_in(&data, period, Some(&tight)),
+        Err(VolasError::Memory(_))
+    ));
+    assert!(matches!(
+        crate::raw::kernels::rolling_min_in(&data, period, Some(&tight)),
+        Err(VolasError::Memory(_))
+    ));
+    let sufficient = workspace(out_only + (period * size_of::<f64>()) as u64 + 64);
+    assert!(crate::raw::kernels::rolling_max_in(&data, period, Some(&sufficient)).is_ok());
+    assert!(crate::raw::kernels::rolling_min_in(&data, period, Some(&sufficient)).is_ok());
+}
+
+#[test]
+fn squeeze_wide_recovery_respects_spill_budget() {
+    use volas_numeric::wide::WideExpansion;
+    use volas_numeric::window::SlidingWideSum;
+
+    let len = 48usize;
+    let period = 20usize;
+    // 20 distinct exponent buckets 60 bits apart (> INLINE_WORDS=16), with top bucket
+    // near 2^1020 so 4*n*close overflows f64 and triggers squeeze_momentum_wide.
+    let close: Vec<f64> = (0..len)
+        .map(|i| 2.0_f64.powi(1020 - 60 * ((i % period) as i32)))
+        .collect();
+    let high: Vec<f64> = close.to_vec();
+    let low: Vec<f64> = close.iter().map(|&c| c * 0.5).collect();
+
+    // Compute exact floor before WideExpansion heap spills:
+    // hh + ll + delta + linreg out (4 * len * 8) + deque slots + close_sum compact ring + 64 bytes slack.
+    let base_live = (4 * len * size_of::<f64>()) as u64;
+    let deque_bytes = (period * size_of::<Option<WideExpansion<'static>>>()) as u64;
+    let ring_bytes = SlidingWideSum::compact_storage(period).unwrap() as u64;
+    let tight = workspace(base_live + deque_bytes + ring_bytes + 64);
+    assert!(
+        matches!(
+            raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, Some(&tight)),
+            Err(VolasError::Memory(_))
+        ),
+        "squeeze_momentum_wide must enforce SpillBudget on residual/total/ages heap spills"
+    );
+
+    let generous = workspace(1 << 20);
+    let out =
+        raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, Some(&generous))
+            .expect("generous workspace must succeed");
+    assert_eq!(out.len(), len);
+    assert!(out[len - 1].is_finite());
+}
+
+#[test]
+fn beta_recovery_respects_spill_budget() {
+    let len = 48usize;
+    let period = 20usize;
+    let x: Vec<f64> = (0..len)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 1e308 })
+        .collect();
+    let y: Vec<f64> = (0..len).map(|i| 1.0 + i as f64 * 0.25).collect();
+
+    let out_bytes = (len * size_of::<f64>()) as u64;
+    let tight = Some(workspace(out_bytes + 1024));
+    assert!(
+        matches!(
+            ValueSink::run(tight, |sink| Ok(raw::beta_pass(&x, &y, period, 0, sink))),
+            Err(VolasError::Memory(_))
+        ),
+        "beta_pass recovery must enforce SpillBudget on SlidingBetaState"
+    );
+
+    let generous = Some(workspace(1 << 20));
+    let out = ValueSink::run(generous, |sink| Ok(raw::beta_pass(&x, &y, period, 0, sink)))
+        .expect("generous workspace must succeed");
+    assert_eq!(out.len(), len);
+    assert!(out[len - 1].is_finite());
+}
+
+#[test]
+fn linreg_nonfinite_recovery_respects_spill_budget() {
+    let len = 48usize;
+    let period = 20usize;
+    let data: Vec<f64> = (0..len)
+        .map(|i| 2.0_f64.powi(1020 - 60 * ((i % period) as i32)))
+        .collect();
+
+    let out_bytes = (len * size_of::<f64>()) as u64;
+    let tight = Some(workspace(out_bytes + 64));
+    assert!(
+        matches!(
+            ValueSink::run(tight, |sink| Ok(raw::linreg_pass_with(
+                &data,
+                period,
+                raw::LinregLine::Value,
+                0,
+                false,
+                sink
+            ))),
+            Err(VolasError::Memory(_))
+        ),
+        "linreg_nonfinite must enforce SpillBudget on SlidingLinearState"
+    );
+
+    let generous = Some(workspace(1 << 20));
+    let out = ValueSink::run(generous, |sink| {
+        Ok(raw::linreg_pass_with(
+            &data,
+            period,
+            raw::LinregLine::Value,
+            0,
+            false,
+            sink,
+        ))
+    })
+    .expect("generous workspace must succeed");
+    assert_eq!(out.len(), len);
+    assert!(out[len - 1].is_finite());
+}

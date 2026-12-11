@@ -60,8 +60,8 @@ def test_missing_payload_never_casts(entry, error_mode, values, dtype, fill, exp
                                         ('float16', .5), ('int64', 2**53 + 1)])
 def test_all_missing_converts_only_fill(entry, values, dtype, fill):
     frame = DataFrame({'x': values})
-    # String -> numeric is a deliberate Frame contract, even with all NA.
-    if entry == 'frame' and isinstance(values, np.ma.MaskedArray) and values.dtype.kind == 'U' and dtype in ('float16', 'int64'):
+    # String -> numeric is refused across all entries, even with all NA.
+    if isinstance(values, np.ma.MaskedArray) and values.dtype.kind == 'U' and dtype in ('float16', 'int64'):
         with pytest.raises(TypeError, match='string column'):
             export(frame, entry, dtype, fill)
         return
@@ -80,7 +80,7 @@ def test_all_missing_converts_only_fill(entry, values, dtype, fill):
 @pytest.mark.parametrize('entry', ['frame', 'series', 'exec'])
 def test_valid_overflow_and_invalid_fill_still_raise(entry):
     with np.errstate(all='raise'):
-        with pytest.raises(OverflowError, match='not exactly representable'):
+        with pytest.raises(OverflowError, match='out of the float16 range'):
             export(DataFrame({'x': [2**63 - 1, None]}), entry, 'float16', 0)
         with pytest.raises((ValueError, TypeError)):
             export(DataFrame({'x': [1, None]}), entry, 'int64', 'invalid')
@@ -98,8 +98,7 @@ def test_arbitrary_integer_missing_bits_never_affect_export(entry, dtype):
     with warnings.catch_warnings(), np.errstate(all='raise'):
         warnings.simplefilter('error')
         if dtype in ('S', 'U'):
-            with pytest.raises(OverflowError, match='na_value is not exactly representable'):
-                export(frame, entry, dtype, 0)
+            np.testing.assert_array_equal(export(frame, entry, dtype, 0), np.array(np.where(mask, 0, 1), dtype=dtype))
         got = export(frame, entry, dtype, fill)
     expected = np.array(np.where(mask, 0, 1), dtype=dtype)
     np.testing.assert_array_equal(got, expected)

@@ -313,7 +313,7 @@ impl<'a> Strftime<'a> {
             return Err(invalid());
         }
         let off = tz.offset_secs_at(ns);
-        if off.unsigned_abs() >= 86_400 {
+        if off.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
             return Err(invalid());
         }
         let mut total = self.width.fixed_bytes;

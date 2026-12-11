@@ -346,6 +346,7 @@ impl<const K: usize> Slide<K> {
     /// [`row`](Self::row) for a shifted second moment: its window is also re-summed at
     /// every anchor position (full or still filling), where its shift changes (see
     /// [`volas_numeric::exact::shift_row`]).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn row_shifted(
         &mut self,
@@ -402,14 +403,11 @@ impl<const K: usize> Slide<K> {
 }
 
 /// Decode a carried-state count word, such as a row count, a length or a position.
-/// Returns `None` unless `word` is a whole number in `0..=2⁵³`.
-///
-/// This checks the stored `f64` value. If the original integer was rounded to `f64`
-/// before decoding, the original value cannot be recovered. On targets with a
-/// narrower `usize`, the decoded count saturates at `usize::MAX`.
+/// Returns `None` unless `word` is a canonical unsigned integer in `0..=2⁵³`
+/// (rejecting `-0.0`, NaN, infinities, negative and fractional values).
 #[inline]
 pub fn decode_state_count(word: f64) -> Option<usize> {
-    ((0.0..=volas_core::numeric::F64_EXACT_INT as f64).contains(&word) && word.fract() == 0.0).then_some(word as usize)
+    volas_numeric::state_words::decode_unsigned(word)
 }
 
 /// Whether a frame holds the rows a carried window state reads at `row` (the frame's
@@ -432,16 +430,19 @@ pub(crate) fn all_finite<const K: usize>(t: [f64; K]) -> ([f64; K], bool) {
 /// loses exactness. Rows excluded by the slide guard contribute zero.
 #[cold]
 #[inline(never)]
-pub(crate) fn recover_slide_sums<const K: usize>(
-    wide: &mut Option<volas_numeric::window::SlidingWideSums<K>>, period: usize, row: usize,
+pub(crate) fn try_recover_slide_sums<'a, const K: usize>(
+    wide: &mut Option<volas_numeric::window::SlidingWideSums<'a, K>>,
+    period: usize,
+    row: usize,
+    budget: Option<&'a volas_numeric::SpillBudget>,
     term: impl Fn(usize) -> ([f64; K], bool),
-) -> [Csum; K] {
-    let wide = wide.get_or_insert_with(|| volas_numeric::window::SlidingWideSums::new(period));
-    wide.step_values(row, |i| {
+) -> Result<[Csum; K], volas_numeric::SpillExhausted> {
+    let wide = wide.get_or_insert_with(|| volas_numeric::window::SlidingWideSums::with_budget(period, budget));
+    wide.try_step_values(row, |i| {
         let (terms, admitted) = term(i);
         if admitted { terms } else { [0.0; K] }
-    });
-    wide.csum_states()
+    })?;
+    wide.try_csum_states()
 }
 
 /// The careful path of a kernel built on trailing sums of `K` per-row terms (row 0 at
@@ -449,6 +450,7 @@ pub(crate) fn recover_slide_sums<const K: usize>(
 /// running ones for a clean window, the window's own sums when it holds a row with a
 /// non-finite term. A non-finite term therefore reaches exactly the windows holding it.
 /// `emit` is called for every `i` in `period-1..n`, in order, after `order`'s update.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(crate) fn window_sums_pass<const K: usize>(
@@ -512,25 +514,6 @@ pub(crate) fn try_state_after<E>(
     }
     Ok(Some(prev))
 }
-
-/// Walk a carried state over new rows. A refused step rolls back the entire append.
-macro_rules! append_state_rows {
-    ($state:expr, $out:ident, $item:pat in $rows:expr, |$prev:ident, $next:ident| $step:expr, $finish:expr) => {{
-        let mut $prev = $state;
-        let mut $next = $prev.clone();
-        let at = $out.len();
-        for $item in $rows {
-            let Some(value) = $step else {
-                $out.truncate(at);
-                return None;
-            };
-            $out.push(value);
-            std::mem::swap(&mut $prev, &mut $next);
-        }
-        $finish
-    }};
-}
-pub(crate) use append_state_rows;
 
 /// Shift a ring of the last `ring.len()` values of a stage's output by one row: drop the
 /// oldest, append `newest` (the ring as of the next row, written into `next`).

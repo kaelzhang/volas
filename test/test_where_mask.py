@@ -136,7 +136,7 @@ def test_int_series_assignment_keeps_int64():
 
 def test_int_series_assignment_na_keeps_int_dtype():
     z = _si([1, 2, 3, 4])
-    with pytest.raises(TypeError, match="NaN is not exactly representable as int64"):
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int64"):
         z[z > 2] = float("nan")
     assert z.to_list() == [1, 2, 3, 4]
     z[z > 2] = volas.NA
@@ -148,7 +148,7 @@ def test_int_series_assignment_na_keeps_int_dtype():
 
 def test_int_series_lossy_assignment_raises():
     z = _si([1, 2, 3, 4])
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         z[z > 2] = 2.5  # non-integral cannot fit int64 -> raise (no silent upcast)
 
 
@@ -169,7 +169,7 @@ def test_frame_mixed_dtype_row_assignment_keeps_per_column():
 
 def test_frame_lossy_row_assignment_raises_and_leaves_frame_unchanged():
     d = volas.DataFrame({"i": np.array([1, 2, 3], dtype=np.int64), "f": [1.0, 2.0, 3.0]})
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         d[d["i"] > 1] = 0.5  # lossy for the int column
     # atomic: nothing was written
     assert d["i"].dtype == "int64"

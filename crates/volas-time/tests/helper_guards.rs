@@ -1,5 +1,5 @@
-use volas_core::{Column, DataFrame, Index, ReductionOptions, Tz};
-use volas_time::{aggregate_period, Agg, AggSpec, Cumulator, RawFineInput, TimeFrame};
+use volas_core::{Column, DataFrame, Index, IndexKind, ReductionOptions, Tz};
+use volas_time::{aggregate_period, Agg, AggSpec, Cumulator, TimeFrame};
 
 #[test]
 fn empty_reduction_returns_a_missing_cell() {
@@ -34,11 +34,20 @@ fn one_period_aggregator_rejects_unordered_and_missing_timestamps() {
 
 #[test]
 fn one_period_aggregator_keeps_last_duplicate_and_grid_label() {
-    let input = RawFineInput::new(vec!["open".into(), "close".into()],
-        vec![Column::f64(vec![1.,2.,3.]),Column::f64(vec![10.,20.,30.])],
-        vec![60_000_000_000,60_000_000_000,120_000_000_000], Tz::Utc, None).unwrap();
-    let out = Cumulator::from_raw(&input, TimeFrame::Min5, AggSpec::ohlcv()).unwrap().into_frame().unwrap();
-    assert_eq!(out.column("open").unwrap().to_f64_vec().unwrap(),[2.]);
-    assert_eq!(out.column("close").unwrap().to_f64_vec().unwrap(),[30.]);
-    assert_eq!(out.index().to_column().unwrap().to_f64_vec().unwrap(),[0.]);
+    let bar = |ts: i64, open: f64, close: f64| {
+        DataFrame::new(
+            vec!["open".into(), "close".into()],
+            vec![Column::f64(vec![open]), Column::f64(vec![close])],
+            Some(Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap()),
+        )
+        .unwrap()
+    };
+    let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
+    cum.append(&bar(60_000_000_000, 1., 10.)).unwrap();
+    cum.append(&bar(60_000_000_000, 2., 20.)).unwrap();
+    cum.append(&bar(120_000_000_000, 3., 30.)).unwrap();
+    let out = cum.into_frame().unwrap();
+    assert_eq!(out.column("open").unwrap().to_f64_vec().unwrap(), [2.]);
+    assert_eq!(out.column("close").unwrap().to_f64_vec().unwrap(), [30.]);
+    assert_eq!(out.index().to_column().unwrap().to_f64_vec().unwrap(), [0.]);
 }

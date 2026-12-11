@@ -71,14 +71,19 @@ def test_unknown_condition_does_not_admit_replacement_and_bool_accepts_zero_one(
     where_condition = volas.DataFrame({"flag": [True, None, True]})
     mask_condition = ~where_condition["flag"]
 
-    class Untouched:
-        def __index__(self):
-            raise AssertionError("replacement was read at an unknown condition")
+    class InvalidFill:
+        pass
 
     expected = [True, volas.NA, True]
-    assert frame["flag"].where(where_condition["flag"], Untouched()).to_list() == expected
-    assert frame["flag"].mask(mask_condition, Untouched()).to_list() == expected
-    assert frame.where(where_condition, Untouched())["flag"].to_list() == expected
+    assert frame["flag"].where(where_condition["flag"], True).to_list() == expected
+    assert frame["flag"].mask(mask_condition, True).to_list() == expected
+    assert frame.where(where_condition, True)["flag"].to_list() == expected
+    with pytest.raises(TypeError):
+        frame["flag"].where(where_condition["flag"], InvalidFill())
+    with pytest.raises(TypeError):
+        frame["flag"].mask(mask_condition, InvalidFill())
+    with pytest.raises(TypeError):
+        frame.where(where_condition, InvalidFill())
 
     condition = volas.DataFrame({"flag": [False, None, True]})
     assert frame.where(condition, 0)["flag"].to_list() == [False, volas.NA, True]
@@ -91,7 +96,8 @@ def test_where_and_mask_only_align_replacements_when_selected():
     keep = volas.DataFrame({"keep": [True, None]})["keep"]
     unaligned = volas.DataFrame({"value": [3.0, 4.0]}, index=[10, 11])["value"]
     for method, condition in [(source.where, keep), (source.mask, ~keep)]:
-        assert method(condition, unaligned).to_list() == [1.0, volas.NA]
+        with pytest.raises(ValueError):
+            method(condition, unaligned)
         assert method(condition, "unused").to_list() == [1.0, volas.NA]
         with pytest.raises(ValueError):
             method(~condition, unaligned)

@@ -1,67 +1,66 @@
-//! Contiguous row-selection and tail-compaction plans for [`DataFrame`].
+//! Contiguous row-selection plans for [`DataFrame`].
 
 use std::sync::Arc;
 
-use crate::column::{Column, ColumnData};
-use crate::error::{Result, VolasError};
-use crate::seeded_hash::SeededHashMap;
+use crate::column::Column;
+use crate::dtype::DType;
+use crate::error::Result;
+use crate::materialization::MemoryBudget;
 
-use super::derive::{CompactionCheckpoint, Replay};
-use super::{CheckpointPhase, CheckpointRef, ComputedMeta, DataFrame, ANCHOR_SPACING};
-
-struct HistoryPoint {
-    checkpoint: CheckpointRef,
-    raw_rows: usize,
-}
-
-enum NearbyHistory {
-    Point(HistoryPoint),
-    Start,
-}
+use super::{DataFrame, SliceMode};
 
 impl DataFrame {
-    /// The rows `[start, end)` as a continuation of this frame's series (see `derive`
-    /// docs): every cached column stays cached; a recursion's end states are recovered
-    /// lazily through `Replay::continuation` when the column first continues.
-    ///
-    /// The rows are a **value copy**, not a view into this frame's buffers: a selection is
-    /// an independent frame, so selecting the recent tail of a long history does not pin
-    /// the whole history alive. What it keeps of the rows before it is bounded by its
-    /// cached columns' reach (the lead).
-    pub fn rows(&self, start: usize, end: usize, replay: &dyn Replay) -> Result<DataFrame> {
-        self.copied_rows(start, end, replay, false)
+    /// Materialize rows `[start, end)` as an independent table copy with the
+    /// requested [`SliceMode`] layout, admitted against host physical memory.
+    pub fn slice_rows(&self, start: usize, end: usize, mode: SliceMode) -> Result<DataFrame> {
+        self.slice_rows_in_budget(start, end, mode, &mut MemoryBudget::host_default())
     }
 
-    /// Metadata and bounded history follow one derivation rule. Read-mostly row
-    /// copies pool their values; a live retention owns each mutable float column
-    /// directly, so the next append never copies that pool out again.
-    fn copied_rows(&self, start: usize, end: usize, replay: &dyn Replay, live: bool) -> Result<DataFrame> {
+    /// Materialize rows `[start, end)` as an independent table copy with the
+    /// requested [`SliceMode`] layout, admitted against `budget`.
+    ///
+    /// [`SliceMode::ReadOnly`] may pool all-valid `F64` columns into one shared
+    /// contiguous slab with no trailing spare capacity; [`SliceMode::LiveAppend`]
+    /// gives every column its own mutable buffer with 1x trailing spare capacity.
+    pub fn slice_rows_in_budget(
+        &self,
+        start: usize,
+        end: usize,
+        mode: SliceMode,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
+        if mode == SliceMode::ReadOnly && start == 0 && end == self.height {
+            return self.same_schema(self.columns.clone(), Arc::clone(&self.index));
+        }
         let kept = end - start;
-        let spare = if live { kept } else { 0 };
+        let spare = match mode {
+            SliceMode::ReadOnly => 0,
+            SliceMode::LiveAppend => kept,
+        };
         let col_index_bytes = self.slice_footprint(start, end, spare, false);
-        let mut budget = crate::MemoryBudget::host_default();
         budget.check_transient(kept, col_index_bytes, "frame slice bytes")?;
-        let computed = self.continued_columns(start, end, replay)?;
-        let use_float_slab = !live
-            && end > start
+
+        let use_float_slab = mode == SliceMode::ReadOnly
+            && kept > 0
             && self.width() > 1
-            && self.columns.iter().all(|c| matches!(c, Column { data: ColumnData::F64(_, valid) } if !valid.has_nulls()));
+            && self
+                .columns
+                .iter()
+                .all(|c| c.dtype() == DType::F64 && !c.has_missing());
+
         let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
         let index_slot = mat.push(
             self.index.slice_buffer_kind(start, end),
             crate::SharingMode::Owned,
             crate::Lifetime::Persistent,
         );
+
         if use_float_slab {
-            let rows = end - start;
-            let lead_rows = self.copied_slab_lead_rows(start, &computed);
-            let raw = self.width() - computed.len();
-            let total = rows
+            let total = kept
                 .checked_mul(self.width())
-                .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
-                .ok_or_else(|| crate::materialization::reservation_error(rows, "float slab values"))?;
+                .ok_or_else(|| crate::materialization::reservation_error(kept, "float slab values"))?;
             let slab_slot = mat.push(
                 crate::BufferKind::RawWords {
                     count: total,
@@ -70,255 +69,186 @@ impl DataFrame {
                 crate::SharingMode::Owned,
                 crate::Lifetime::Persistent,
             );
-            let lead_plan = if lead_rows == 0 {
-                Some(self.plan_lead_before(start, &computed, &mut mat)?)
-            } else {
-                None
-            };
-            let planned_lead = lead_plan.as_ref().map_or(lead_rows, super::lead::LeadBeforePlan::rows);
-            let source = self.source_for_selection(&computed, self.origin + start, kept, planned_lead, &mut budget)?;
-            let mut admitted = mat.admit(&mut budget)?;
-            let (columns, copied_lead) = if lead_rows > 0 && self.first_computed == Some(raw) {
-                let (cols, lead) = self.copy_float_prefix_rows_admitted(
-                    start..end,
-                    raw,
-                    lead_rows,
-                    total,
-                    &mut admitted,
-                    slab_slot,
-                )?;
-                (cols, Some(lead))
-            } else {
-                let mut values = admitted.alloc_vec::<f64>(slab_slot, total)?;
-                for col in &self.columns {
-                    values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
-                }
-                let (owner, lead) = self.finish_copied_slab_lead(start, &computed, lead_rows, values);
-                let cols = self
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, col)| {
-                        let range = i * rows..(i + 1) * rows;
-                        let buffer = crate::buffer::Buffer::from_shared_known_range(
-                            Arc::clone(&owner),
-                            range,
-                            col.known_has_nan() == Some(false),
-                            col.known_input_fact(),
-                        )
-                        .expect("copied slab range");
-                        Column { data: ColumnData::F64(buffer, crate::Validity::dense()) }
-                    })
-                    .collect();
-                (cols, lead)
-            };
+            let mut scope = budget.scope();
+            let mut admitted = mat.admit(&mut scope)?;
+            let mut values = admitted.alloc_vec::<f64>(slab_slot, total)?;
+            for col in &self.columns {
+                values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
+            }
+            let owner = Arc::new(values);
+            let columns: Vec<Column> = self
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    let range = i * kept..(i + 1) * kept;
+                    let buffer = crate::buffer::Buffer::from_shared_known_range(
+                        Arc::clone(&owner),
+                        range,
+                        col.known_has_nan() == Some(false),
+                        col.known_input_fact(),
+                    )
+                    .expect("copied slab range");
+                    Column::from_f64_buffer(buffer, crate::Validity::dense())
+                        .expect("copied slab column")
+                })
+                .collect();
             let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
-            let lead = match copied_lead {
-                Some(lead) => Some(lead),
-                None => self.execute_lead_before(
-                    lead_plan.expect("lead planned when slab carries no lead"),
-                    &computed,
-                    &mut admitted,
-                )?,
-            };
             admitted.finish();
-            let mut df = self.same_schema_from_source(columns, index, self.origin + start, source);
-            df.stale_by = self.stale_by;
-            df.replace_computed(computed);
-            df.lead = lead;
-            df.first_computed = self.first_computed;
+            let df = self.same_schema(columns, index)?;
+            scope.commit();
             #[cfg(debug_assertions)]
             df.debug_check();
             return Ok(df);
         }
+
         let first_col_slot = mat.next_slot();
-        let reserve_validity = |pos: usize| {
-            spare != 0 && computed.contains_key(self.names[pos].as_str())
-                && matches!(self.columns[pos].dtype(), crate::DType::F32 | crate::DType::F64)
-        };
-        for (pos, c) in self.columns.iter().enumerate() {
-            let kind = if reserve_validity(pos) {
-                let capacity = kept.saturating_add(spare);
-                let values = if c.dtype() == crate::DType::F64 {
-                    crate::Buffer::<f64>::live_slice_bytes(capacity)
-                } else {
-                    crate::Buffer::<f32>::live_slice_bytes(capacity)
-                };
-                crate::BufferKind::Overhead {
-                    bytes: values + crate::Validity::live_slice_bytes(kept, spare),
-                }
-            } else {
-                c.slice_buffer_kind(start, end, spare)
-            };
+        for c in &self.columns {
             mat.push(
-                kind,
+                c.slice_buffer_kind(start, end, spare),
                 crate::SharingMode::Owned,
                 crate::Lifetime::Persistent,
             );
         }
-        let lead_plan = self.plan_lead_before(start, &computed, &mut mat)?;
-        let source = self.source_for_selection(&computed, self.origin + start, kept, lead_plan.rows(), &mut budget)?;
-        let source = if live { source.with_live_tail() } else { source };
-        let mut admitted = mat.admit(&mut budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = mat.admit(&mut scope)?;
         let columns: Vec<Column> = self
             .columns
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let slot = first_col_slot.offset(i);
-                if reserve_validity(i) {
-                    c.slice_cached_float_admitted(start, end, spare, &mut admitted, slot)
-                } else {
-                    c.slice_with_spare_admitted(start, end, spare, &mut admitted, slot)
-                }
+                c.slice_with_spare_admitted(start, end, spare, &mut admitted, first_col_slot.offset(i))
             })
             .collect::<Result<Vec<_>>>()?;
         let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
-        let lead = self.execute_lead_before(lead_plan, &computed, &mut admitted)?;
         admitted.finish();
-        let mut df = self.same_schema_from_source(columns, index, self.origin + start, source);
-        df.stale_by = self.stale_by;
-        df.replace_computed(computed);
-        df.lead = lead;
-        df.first_computed = self.first_computed;
+        let df = self.same_schema(columns, index)?;
+        scope.commit();
         #[cfg(debug_assertions)]
         df.debug_check();
         Ok(df)
     }
 
-    fn continued_columns(
+    /// Whether every column can compact `[start, end)` with `spare` in place without allocating.
+    #[doc(hidden)]
+    pub fn can_compact_in_place(&self, start: usize, end: usize, spare: usize) -> bool {
+        self.columns
+            .iter()
+            .all(|c| c.can_compact_in_place(start, end, spare))
+    }
+
+    /// Fast zero-allocation in-place compaction when all columns compact in place and
+    /// index slicing needs no buffer copy.
+    #[doc(hidden)]
+    pub fn compact_in_place_fast(&mut self, start: usize, end: usize) -> Result<()> {
+        let index = self.index.try_slice(start, end)?;
+        for column in &mut self.columns {
+            column.compact_in_place(start, end);
+        }
+        match Arc::get_mut(&mut self.index) {
+            Some(current) => *current = index,
+            None => self.index = Arc::new(index),
+        }
+        self.height = end - start;
+        #[cfg(debug_assertions)]
+        self.debug_check();
+        Ok(())
+    }
+
+    /// Plan index and column storage for compacting `[start, end)` with `spare` capacity.
+    #[doc(hidden)]
+    pub fn plan_compact_tail(
         &self,
         start: usize,
         end: usize,
-        replay: &dyn Replay,
-    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
-        self.continued_columns_with(start, end, replay, Vec::new())
-    }
-
-    fn continued_columns_with(
-        &self,
-        start: usize,
-        end: usize,
-        replay: &dyn Replay,
-        checkpoints: Vec<(String, CompactionCheckpoint)>,
-    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
-        let mut staged = if checkpoints.is_empty() {
-            None
-        } else {
-            let mut map = SeededHashMap::default();
-            crate::reserve_row_storage(checkpoints.len(), "compaction checkpoints", |n| map.try_reserve(n))?;
-            for (name, update) in checkpoints {
-                map.insert(name, update);
-            }
-            Some(map)
-        };
-        let mut computed = SeededHashMap::default();
-        if !self.computed.is_empty() {
-            crate::reserve_row_storage(self.computed.len(), "computed metadata", |n| computed.try_reserve(n))?;
-        }
-        for (name, meta) in &self.computed {
-            let update = staged.as_mut().and_then(|map| map.remove(name.as_ref()));
-            let continued = self.continued_with(name, meta, start, end, replay, update)?;
-            computed.insert(name.clone(), continued);
-        }
-        Ok(computed)
-    }
-
-    /// The last `rows` rows, as a bounded window keeps them when it drops its older ones:
-    /// the contiguous selection ending at the last row. End states follow the
-    /// last valid rows, and replay can seal a boundary when needed.
-    pub fn retain_tail(&self, rows: usize, replay: &dyn Replay) -> Result<DataFrame> {
-        self.copied_rows(self.height.saturating_sub(rows), self.height, replay, true)
-    }
-
-    /// Drop older live rows, reusing uniquely owned column capacity.
-    #[doc(hidden)]
-    pub fn compact_tail(&mut self, rows: usize, replay: &dyn Replay) -> Result<()> {
-        self.compact_tail_with_checkpoints(rows, replay, Vec::new())
-    }
-
-    /// Drop older live rows while atomically applying staged checkpoint updates.
-    /// Every admission check and allocation completes before any column or frame
-    /// metadata is mutated, so an error leaves the frame unchanged.
-    #[doc(hidden)]
-    pub fn compact_tail_with_checkpoints(
-        &mut self,
-        rows: usize,
-        replay: &dyn Replay,
-        checkpoints: Vec<(String, CompactionCheckpoint)>,
-    ) -> Result<()> {
-        let end = self.height;
-        let start = end.saturating_sub(rows);
-        if start == 0 {
-            return Ok(());
-        }
+        spare: usize,
+        can_reuse: impl Fn(usize) -> bool,
+        reserve_live_bitmap: impl Fn(usize) -> bool,
+        mat: &mut crate::MaterializationPlan,
+    ) -> (crate::PlanSlot, crate::PlanSlot) {
         let kept = end - start;
-        let col_index_bytes = self.slice_footprint(start, end, kept, true);
-        let mut budget = crate::MemoryBudget::host_default();
-        budget.check_transient(kept, col_index_bytes, "frame slice bytes")?;
-        // Fast zero-allocation path when every column compacts in place, the index
-        // needs no buffer copy, and no computed/checkpoint metadata exists.
-        if col_index_bytes == 0
-            && self.computed.is_empty()
-            && checkpoints.is_empty()
-            && self.lead.is_none()
-            && self.columns.iter().all(|c| c.can_compact_in_place(start, end, kept))
-        {
-            let source = self.source_for_selection(&self.computed, self.origin + start, kept, 0, &mut budget)?;
-            let index = self.index.try_slice(start, end)?;
-            for column in &mut self.columns {
-                column.compact_in_place(start, end);
-            }
-            match Arc::get_mut(&mut self.index) {
-                Some(current) => *current = index,
-                None => self.index = Arc::new(index),
-            }
-            self.height = kept;
-            self.origin += start;
-            self.source = source.with_live_tail();
-            #[cfg(debug_assertions)]
-            self.debug_check();
-            return Ok(());
-        }
-        let computed = self.continued_columns_with(start, end, replay, checkpoints)?;
-        let mut mat = crate::MaterializationPlan::new("frame slice bytes", kept);
         let index_slot = mat.push(
             self.index.slice_buffer_kind(start, end),
             crate::SharingMode::Owned,
             crate::Lifetime::Persistent,
         );
-        let lead_plan = self.plan_lead_before(start, &computed, &mut mat)?;
-        let source = self.source_for_selection(&computed, self.origin + start, kept, lead_plan.rows(), &mut budget)?;
         let first_col_slot = mat.next_slot();
         for (pos, column) in self.columns.iter().enumerate() {
-            if !lead_plan.shares_column(pos, self, &computed) && column.can_compact_in_place(start, end, kept) {
+            if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
                 mat.push(
                     crate::BufferKind::Overhead { bytes: 0 },
                     crate::SharingMode::ZeroCopy,
                     crate::Lifetime::Persistent,
                 );
+            } else if reserve_live_bitmap(pos) {
+                let capacity = kept.saturating_add(spare);
+                let elem_bytes = if column.dtype() == DType::F64 {
+                    size_of::<f64>() as u128
+                } else {
+                    size_of::<f32>() as u128
+                };
+                mat.push(
+                    crate::BufferKind::Overhead {
+                        bytes: capacity as u128 * elem_bytes
+                            + crate::Validity::live_slice_bytes(kept, spare),
+                    },
+                    crate::SharingMode::Owned,
+                    crate::Lifetime::Persistent,
+                );
             } else {
                 mat.push(
-                    column.slice_buffer_kind(start, end, kept),
+                    column.slice_buffer_kind(start, end, spare),
                     crate::SharingMode::Owned,
                     crate::Lifetime::Persistent,
                 );
             }
         }
-        let mut admitted = mat.admit(&mut budget)?;
-        let lead = self.execute_lead_before(lead_plan, &computed, &mut admitted)?;
-        let index = self.index.try_slice_admitted(start, end, &mut admitted, index_slot)?;
-        let mut replacements: Vec<(usize, Column)> = Vec::new();
+        (index_slot, first_col_slot)
+    }
+
+    /// Allocate index and non-reusable replacement columns for compacting `[start, end)`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_compact_tail(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        can_reuse: impl Fn(usize) -> bool,
+        reserve_live_bitmap: impl Fn(usize) -> bool,
+        admitted: &mut crate::AdmittedPlan,
+        index_slot: crate::PlanSlot,
+        first_col_slot: crate::PlanSlot,
+    ) -> Result<(crate::Index, CompactReplacements)> {
+        let index = self
+            .index
+            .try_slice_admitted(start, end, admitted, index_slot)?;
+        let mut replacements = CompactReplacements::new();
         for (pos, column) in self.columns.iter().enumerate() {
-            if let Some(replacement) =
-                column.prepare_compact_admitted(start, end, kept, &mut admitted, first_col_slot.offset(pos))?
-            {
-                crate::reserve_row_storage(1, "compacted columns", |n| replacements.try_reserve(n))?;
-                replacements.push((pos, replacement));
+            let slot = first_col_slot.offset(pos);
+            let replacement = if can_reuse(pos) && column.can_compact_in_place(start, end, spare) {
+                None
+            } else if reserve_live_bitmap(pos) {
+                Some(column.slice_live_float_admitted(start, end, spare, admitted, slot)?)
+            } else {
+                Some(column.slice_with_spare_admitted(start, end, spare, admitted, slot)?)
+            };
+            if let Some(replacement) = replacement {
+                replacements.push(pos, replacement)?;
             }
         }
-        admitted.finish();
-        // Commit phase: every fallible allocation has succeeded; nothing below can fail.
+        Ok((index, replacements))
+    }
+
+    /// Commit prepared tail compaction without allocating.
+    #[doc(hidden)]
+    pub fn commit_compact_tail(
+        &mut self,
+        start: usize,
+        end: usize,
+        index: crate::Index,
+        replacements: CompactReplacements,
+    ) {
         let mut next_replacement = replacements.into_iter().peekable();
         for (pos, column) in self.columns.iter_mut().enumerate() {
             if let Some((_, replacement)) = next_replacement.next_if(|&(idx, _)| idx == pos) {
@@ -331,211 +261,140 @@ impl DataFrame {
             Some(current) => *current = index,
             None => self.index = Arc::new(index),
         }
-        self.replace_computed(computed);
-        self.lead = lead;
-        self.height = kept;
-        self.origin += start;
-        self.source = source.with_live_tail();
+        self.height = end - start;
         #[cfg(debug_assertions)]
         self.debug_check();
-        Ok(())
+    }
+}
+
+/// Staged replacement columns for [`DataFrame::commit_compact_tail`], kept inline
+/// for up to 4 columns to avoid heap churn on small frames.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
+pub enum CompactReplacements {
+    Inline {
+        len: usize,
+        items: [Option<(usize, Column)>; 4],
+    },
+    Heap(Vec<(usize, Column)>),
+}
+
+impl CompactReplacements {
+    fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [None, None, None, None],
+        }
     }
 
-    pub(super) fn source_for_selection(
-        &self, computed: &SeededHashMap<Arc<str>, ComputedMeta>, origin: usize, height: usize, lead: usize,
-        budget: &mut crate::MemoryBudget,
-    ) -> Result<super::generation::SourceDirectory> {
-        let hidden = computed.values().flat_map(|meta| meta.checkpoint.iter().chain(&meta.pending))
-            .map(|point| point.source_rows());
-        self.source.select(origin - lead..origin + height, hidden, budget)
-    }
-
-    /// Cached column `name` (`meta`) as the selection `[start, end)` of this frame keeps
-    /// it: its valid rows, its states as of its last valid row there (this frame's, when
-    /// it is the same row), and the nearest point of its history before the rows it holds.
-    fn continued_with(
-        &self,
-        name: &str,
-        meta: &ComputedMeta,
-        start: usize,
-        end: usize,
-        replay: &dyn Replay,
-        update: Option<CompactionCheckpoint>,
-    ) -> Result<ComputedMeta> {
-        let capture_failed = matches!(&update, Some(CompactionCheckpoint::Set(Err(_))));
-        let (override_cp, clear_pending, override_lost) = match update {
-            None => (None, false, None),
-            Some(CompactionCheckpoint::PromotePending { at }) => {
-                match meta.pending.as_ref().filter(|p| p.position() == at) {
-                    Some(promoted) => {
-                        self.validate_checkpoint(meta, promoted)?;
-                        (Some(Some(promoted.clone())), true, Some(None))
+    fn push(&mut self, pos: usize, col: Column) -> Result<()> {
+        match self {
+            Self::Inline { len, items } if *len < 4 => {
+                items[*len] = Some((pos, col));
+                *len += 1;
+                Ok(())
+            }
+            Self::Inline { len, items } => {
+                let mut vec = Vec::new();
+                crate::reserve_row_storage(*len + 1, "compacted columns", |n| vec.try_reserve(n))?;
+                for slot in items.iter_mut().take(*len) {
+                    if let Some(item) = slot.take() {
+                        vec.push(item);
                     }
-                    None => (None, false, None),
                 }
+                vec.push((pos, col));
+                *self = Self::Heap(vec);
+                Ok(())
             }
-            Some(CompactionCheckpoint::Set(Ok(cp))) => {
-                self.validate_checkpoint(meta, &cp)?;
-                let replaces_pending = meta.pending.as_ref()
-                    .is_some_and(|pending| pending.position() == cp.at);
-                (Some(Some(CheckpointRef::try_from(cp)?)), replaces_pending, Some(None))
-            }
-            Some(CompactionCheckpoint::Set(Err(why))) => (Some(None), false, Some(why)),
-        };
-        let effective_cp: Option<&CheckpointRef> = match &override_cp {
-            Some(cp) => cp.as_ref(),
-            None => meta.checkpoint.as_ref(),
-        };
-        let first = self.origin + start;
-        let held_end = self.origin + end;
-        let valid = meta.valid_rows.saturating_sub(start).min(end - start);
-        let last = first + valid; // one past the selection's last valid row
-        let own = self.computed_state_binding(name, false).is_some()
-            && meta.resume_ready(self.origin) && self.origin + meta.valid_rows == last && valid > 0;
-        // a checkpoint is replayed from over the rows after it: kept when the selection
-        // holds them (its rows, whatever its output cursor says)
-        let covers = |at: usize| (first..=held_end).contains(&(at + 1));
-        let effective_cp = effective_cp.filter(|point| self.validate_checkpoint(meta, point).is_ok());
-        let kept = match effective_cp.filter(|cp| covers(cp.position())) {
-            Some(point) => self.retained_history_point(meta, point.clone(), replay)?,
-            None => None,
-        };
-        // a recursion carried by its state whose history starts before the selection: what
-        // every recompute of its rows replays from — the nearest point of its history
-        // before the selection (a checkpoint of this frame's, one of its anchors, or the
-        // history's start), kept with the raw rows it needs in the lead, when it is within
-        // `ANCHOR_SPACING` rows; else its checkpoint at the selection's boundary, replayed
-        // now (forming the anchors it passes)
-        let carried = meta.reach.history.recursive() && meta.since < first;
-        // A staged failure already resolved this boundary. The retained anchors
-        // and endpoints are still checked, but capturing the boundary again can
-        // propagate the same calculation error out of an otherwise valid drop.
-        let boundary_needed = carried && kept.is_none() && !capture_failed;
-        let anchor_end = last.min(held_end.saturating_sub(1));
-        let (mut anchors, nearest) = meta.anchors.selection(
-            first, anchor_end, boundary_needed.then(|| first - 1),
-        )?;
-        let history = if boundary_needed {
-            match self.nearest_history(meta, effective_cp, first, nearest, replay)? {
-                Some(NearbyHistory::Point(point)) => Some(point),
-                Some(NearbyHistory::Start) => None,
-                None => {
-                    let boundary = match replay.boundary(self, name, start)? {
-                        Some(point) => {
-                            self.validate_checkpoint(meta, &point)?;
-                            self.retained_history_point(meta, CheckpointRef::try_from(point)?, replay)?
-                        }
-                        None => None,
-                    };
-                    // Replay may publish new anchors on the selected rows.
-                    anchors = meta.anchors.bounded(first, anchor_end)?;
-                    boundary
-                }
-            }
-        } else {
-            kept
-        };
-        // the states as of its last valid row: this frame's when it is the same row; else
-        // none — a continuation of the column computes them from what the selection keeps
-        let (state, before) = match own {
-            true => (meta.state.clone(), meta.state_before_last.clone()),
-            false => (None, None),
-        };
-        // the state before describes the row before the last, which must be held (the
-        // boundary checkpoint stands for the row before the first)
-        let before = before.filter(|_| state.is_some() && last - 1 > first);
-        let state_bindings = meta.state_bindings.clone().filter(|_| state.is_some());
-        let checkpoint_raw_rows = history.as_ref().map_or(0, |point| point.raw_rows);
-        let checkpoint = self.selection_point(history.map(|point| point.checkpoint), held_end, end > start)?;
-        let pending = if clear_pending {
-            None
-        } else {
-            let point = meta.pending.as_ref().filter(|point| {
-                covers(point.position()) && self.validate_checkpoint(meta, point).is_ok()
-            }).cloned();
-            self.selection_point(point, held_end, end > start)?
-        };
-        Ok(ComputedMeta {
-            directive: Arc::clone(&meta.directive),
-            reach: meta.reach,
-            options: meta.options,
-            binding_key: meta.binding_key.clone(),
-            state_bindings,
-            valid_rows: valid,
-            state,
-            state_before_last: before,
-            since: meta.since,
-            checkpoint,
-            checkpoint_raw_rows,
-            anchors,
-            pending,
-            lost: match override_lost {
-                Some(lost) => lost,
-                None => meta.lost.clone(),
-            },
-            first_present: meta.first_present_before(held_end),
-        })
-    }
-
-    pub(super) fn selection_point(
-        &self, point: Option<CheckpointRef>, end: usize, has_rows: bool,
-    ) -> Result<Option<CheckpointRef>> {
-        let Some(point) = point else { return Ok(None); };
-        let phase = if has_rows && point.binding().covered.end == end { CheckpointPhase::Forming } else { CheckpointPhase::Closed };
-        if point.binding().phase == phase { return Ok(Some(point)); }
-        let mut point = point.into_owned()?;
-        point.set_phase(phase)?;
-        Ok(Some(CheckpointRef::try_from(point)?))
-    }
-
-    /// The nearest recoverable point of the history within `ANCHOR_SPACING` rows of
-    /// `first`, or the history's start when that is held and nearby.
-    fn nearest_history(
-        &self,
-        meta: &ComputedMeta,
-        checkpoint: Option<&CheckpointRef>,
-        first: usize,
-        mut anchor: Option<CheckpointRef>,
-        replay: &dyn Replay,
-    ) -> Result<Option<NearbyHistory>> {
-        let held = self.origin - self.lead_rows();
-        let earliest = held.max(first.saturating_sub(ANCHOR_SPACING));
-        let mut own = checkpoint.filter(|cp| cp.position() < first);
-        loop {
-            let take_own = own.is_some_and(|cp| {
-                anchor.as_ref().is_none_or(|point| point.position() <= cp.position())
-            });
-            let candidate = if take_own { own.take().cloned() } else { anchor.take() };
-            let Some(point) = candidate.filter(|cp| cp.position() + 1 >= earliest) else { break; };
-            let at = point.position();
-            if take_own || self.validate_checkpoint(meta, &point).is_ok() {
-                if let Some(point) = self.retained_history_point(meta, point, replay)? {
-                    return Ok(Some(NearbyHistory::Point(point)));
-                }
-            }
-            if !take_own {
-                anchor = at.checked_sub(1).and_then(|at| meta.anchors.nearest(at));
+            Self::Heap(vec) => {
+                crate::reserve_row_storage(1, "compacted columns", |n| vec.try_reserve(n))?;
+                vec.push((pos, col));
+                Ok(())
             }
         }
-        Ok((meta.since >= earliest).then_some(NearbyHistory::Start))
     }
 
-    fn retained_history_point(
-        &self, meta: &ComputedMeta, checkpoint: CheckpointRef, replay: &dyn Replay,
-    ) -> Result<Option<HistoryPoint>> {
-        let raw_start = match replay.checkpoint_raw_start(&meta.directive, &checkpoint) {
-            Ok(start) => start,
-            Err(VolasError::Value(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let held = self.origin - self.lead_rows();
-        let end = checkpoint.position() + 1;
-        if raw_start.is_some_and(|start| !(held.max(meta.since)..=end).contains(&start)) {
-            return Ok(None);
+    fn into_iter(self) -> CompactReplacementsIter {
+        match self {
+            Self::Inline { len, items } => CompactReplacementsIter::Inline { idx: 0, len, items },
+            Self::Heap(vec) => CompactReplacementsIter::Heap(vec.into_iter()),
         }
-        Ok(Some(HistoryPoint {
-            checkpoint,
-            raw_rows: raw_start.map_or(0, |start| end - start),
-        }))
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum CompactReplacementsIter {
+    Inline {
+        idx: usize,
+        len: usize,
+        items: [Option<(usize, Column)>; 4],
+    },
+    Heap(std::vec::IntoIter<(usize, Column)>),
+}
+
+impl Iterator for CompactReplacementsIter {
+    type Item = (usize, Column);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { idx, len, items } => {
+                if *idx < *len {
+                    let item = items[*idx].take();
+                    *idx += 1;
+                    item
+                } else {
+                    None
+                }
+            }
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_budget_rollback {
+    use super::*;
+    use crate::error::VolasError;
+    use crate::materialization::fail_next_alloc_vec;
+
+    #[test]
+    fn slice_rows_in_budget_rolls_back_budget_on_post_admit_alloc_failure() {
+        let df_slab = DataFrame::new(
+            vec!["a".into(), "b".into()],
+            vec![
+                Column::f64(vec![1.0, 2.0, 3.0]),
+                Column::f64(vec![4.0, 5.0, 6.0]),
+            ],
+            None,
+        )
+        .unwrap();
+        let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+        {
+            let _guard = fail_next_alloc_vec(0);
+            let err = df_slab
+                .slice_rows_in_budget(0, 2, SliceMode::ReadOnly, &mut budget)
+                .unwrap_err();
+            assert!(matches!(err, VolasError::Memory(_)));
+        }
+        assert_eq!(
+            budget.committed(),
+            0,
+            "float slab path leaked committed budget"
+        );
+
+        let df_general =
+            DataFrame::new(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], None).unwrap();
+        {
+            let _guard = fail_next_alloc_vec(0);
+            let err = df_general
+                .slice_rows_in_budget(0, 2, SliceMode::LiveAppend, &mut budget)
+                .unwrap_err();
+            assert!(matches!(err, VolasError::Memory(_)));
+        }
+        assert_eq!(
+            budget.committed(),
+            0,
+            "general slice path leaked committed budget"
+        );
     }
 }

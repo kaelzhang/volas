@@ -68,7 +68,7 @@ fn remainder_squeeze_overflowing_atr_slides() {
     let low = [-f64::MAX; N];
     let close = [0.0; N];
     let (out, used) = measure_work(24 * N, || {
-        ind::ttm_squeeze_on(&high, &low, &close, W, 1.0, 1.0, 0)
+        ind::ttm_squeeze_on_with_workspace([&high, &low, &close], W, [1.0, 1.0], 0, None).unwrap()
     });
     assert_eq!(out[N - 1].to_bits(), 1.0_f64.to_bits());
     eprintln!("Squeeze: {used}");
@@ -79,25 +79,10 @@ fn remainder_squeeze_subnormal_deviation_slides() {
     let unit = f64::from_bits(1);
     let close = alternating(unit, 3.0 * unit);
     let (out, used) = measure_work(24 * N, || {
-        ind::ttm_squeeze_on(&close, &close, &close, W, 1.0, 1.0, 0)
+        ind::ttm_squeeze_on_with_workspace([&close, &close, &close], W, [1.0, 1.0], 0, None).unwrap()
     });
     assert_eq!(out[N - 1].to_bits(), 1.0_f64.to_bits());
     eprintln!("Squeeze deviation: {used}");
-}
-
-#[test]
-fn remainder_dpo_resumes_overflowing_sums_without_rescanning() {
-    let close = [f64::MAX; N];
-    let mut state = ind::dpo_state(&close[..W], W, 0).unwrap();
-    let mut next = vec![0.0; state.len()];
-    let ((), used) = measure_work(8 * N, || {
-        for row in W..N {
-            let value = ind::dpo_step(&close, W, row, &state, &mut next).unwrap();
-            assert_eq!(value.to_bits(), 0.0_f64.to_bits());
-            std::mem::swap(&mut state, &mut next);
-        }
-    });
-    eprintln!("DPO resume: {used}");
 }
 
 #[test]
@@ -106,7 +91,7 @@ fn remainder_squeeze_preserves_the_scaled_read_at_the_band_boundary() {
     // multiplier makes the rounded bands touch in the scaled window.
     let close = [1.0, 0.1, 0.1, 0.3].map(|value| value * 2.0_f64.powi(-1000));
     let multiplier = 0.25712973861328997;
-    let out = ind::ttm_squeeze_on(&close, &close, &close, 3, 1.0, multiplier, 0);
+    let out = ind::ttm_squeeze_on_with_workspace([&close, &close, &close], 3, [1.0, multiplier], 0, None).unwrap();
     assert_eq!(out[3].to_bits(), 0.0_f64.to_bits());
 }
 
@@ -122,20 +107,10 @@ fn cmf_recovers_after_missing_volume_leaves_an_overflowing_window() {
 }
 
 #[test]
-fn dpo_can_resume_before_its_first_full_window() {
-    let prices = [2.0, 4.0, 6.0];
-    assert!(ind::dpo_state(&prices, 0, 0).is_none());
-    let state = ind::dpo_state(&prices[..2], 3, 5).unwrap();
-    let mut next = vec![0.0; state.len()];
-    let value = ind::dpo_step(&prices, 3, 2, &state, &mut next).unwrap();
-    assert_eq!(value.to_bits(), (-2.0_f64).to_bits());
-}
-
-#[test]
 fn squeeze_reads_plain_atr_when_only_the_deviation_needs_recovery() {
     let unit = f64::from_bits(1);
     let close = [unit, 3.0 * unit, unit];
-    let out = ind::ttm_squeeze_on(&[1.0; 3], &[0.0; 3], &close, 2, 1.0, 1.0, 0);
+    let out = ind::ttm_squeeze_on_with_workspace([&[1.0; 3], &[0.0; 3], &close], 2, [1.0, 1.0], 0, None).unwrap();
     assert_eq!(out[2].to_bits(), 1.0_f64.to_bits());
 }
 

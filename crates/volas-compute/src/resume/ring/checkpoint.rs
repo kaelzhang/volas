@@ -97,7 +97,7 @@ impl WindowSpec {
         let mut flat = 0;
         let mut prev = None;
         for i in 0..math.len {
-            let sample = self.read_sample(words, width, i);
+            let Some(sample) = self.try_read_sample(words, width, i) else { return false; };
             if matches!(self.kind, WindowKind::LaggedPair)
                 && (sample.values[0].is_some() || sample.values[1].is_some())
                 && Self::deferred(sample).is_none()
@@ -130,7 +130,7 @@ impl WindowSpec {
             || latest.is_some_and(|latest| Some(latest) != cursor.last_observation)
             || cursor.last_observation.zip(last).is_some_and(|(observed, last)| observed > last)
             || (latest.is_none() && math.len != 0
-                && cursor.last_observation.is_some_and(|observed| observed >= positions.get(0) as usize))
+                && cursor.last_observation.zip(read_position(positions.get(0))).is_some_and(|(observed, first)| observed >= first))
             || (math.len == 0 && cursor.last_observation.is_some())
         {
             return false;
@@ -155,8 +155,9 @@ impl WindowSpec {
                 }
             }
             kind if kind.extreme_minimum().is_some() => {
+                let Some(minimum) = kind.extreme_minimum() else { return false; };
                 let get = |i| self.read_sample(words, width, i);
-                if !extrema::inspect(auxiliary, self.extent, kind.extreme_minimum().expect("extreme window"), math.len, 0, get) {
+                if !extrema::inspect(auxiliary, self.extent, minimum, math.len, 0, get) {
                     return false;
                 }
             }
@@ -206,15 +207,19 @@ impl WindowSpec {
         }
     }
 
-    pub(super) fn read_sample(self, words: Words<'_>, width: usize, i: usize) -> Sample {
-        let row = read_position(words.get(width + i)).expect("validated ring position");
+    pub(super) fn try_read_sample(self, words: Words<'_>, width: usize, i: usize) -> Option<Sample> {
+        let row = read_position(words.get(width + i))?;
         let mut sample = Sample::new(row, &[]);
         for (slot, target) in sample.values[..self.slots].iter_mut().enumerate() {
             let base = self.payload(width, slot);
             let bits = words.get(base + self.extent + i / 32) as u32;
             if bits & (1 << (i % 32)) != 0 { *target = Some(words.get(base + i)); }
         }
-        sample
+        Some(sample)
+    }
+
+    pub(super) fn read_sample(self, words: Words<'_>, width: usize, i: usize) -> Sample {
+        self.try_read_sample(words, width, i).unwrap_or_else(|| Sample::new(0, &[]))
     }
 }
 
@@ -244,33 +249,46 @@ impl Window {
         if !close.is_empty() { close.copy_from_slice(&self.prior_close); }
     }
 
-    pub(in crate::resume) fn read(&mut self, spec: WindowSpec, words: Words<'_>) {
-        self.math = Math::read(spec, words).expect("validated window activity");
+    pub(in crate::resume) fn decode(
+        spec: WindowSpec,
+        composition: Option<&FiniteComposition>,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
+        workspace: &super::AdmittedWorkspace,
+    ) -> super::Result<Self> {
+        if !spec.inspect(words, cursor, composition) {
+            return Err(super::invalid_state());
+        }
+        let mut window = Self::new(spec, composition, workspace)?;
+        window.math = Math::read(spec, words).ok_or_else(super::invalid_state)?;
         let summary = spec.math_width(None);
         if !spec.kind.indexed_extrema() {
-            words.sub(spec.auxiliary_offset(), spec.auxiliary_width()).copy(self.auxiliary.fixed_mut());
+            words.sub(spec.auxiliary_offset(), spec.auxiliary_width()).copy(window.auxiliary.fixed_mut());
         }
-        words.sub(summary, self.width).copy(&mut self.composition);
-        for i in 0..self.math.len {
-            self.rows.push(spec.read_sample(words, summary + self.width, i));
+        words.sub(summary, window.width).copy(&mut window.composition);
+        for i in 0..window.math.len {
+            window.rows.push(spec.try_read_sample(words, summary + window.width, i).ok_or_else(super::invalid_state)?);
         }
         if spec.close_words() != 0 {
-            self.prior_close = words.array(words.len - Rolling::CLOSE_WORDS);
+            window.prior_close = words.array(words.len - Rolling::CLOSE_WORDS);
         }
         if spec.kind.indexed_extrema() {
-            let [mut high, mut low] = self.auxiliary.pair_mut(spec.queue_words());
-            let first = self.math.seen - self.math.len + 1;
+            let [mut high, mut low] = window.auxiliary.pair_mut(spec.queue_words());
+            let first = window.math.seen.checked_sub(window.math.len)
+                .and_then(|start| start.checked_add(1))
+                .ok_or_else(super::invalid_state)?;
             let read = |_: &extrema::QueueWords<'_, '_>, id| {
-                self.rows.sample(id - first).values[0].expect("retained scalar")
+                window.rows.sample(id - first).values[0].unwrap_or(f64::NAN)
             };
-            for i in 0..self.math.len {
-                let value = self.rows.sample(i).values[0];
+            for i in 0..window.math.len {
+                let value = window.rows.sample(i).values[0];
                 high.advance_indexed(spec.extent, false, first, first + i, value, read)
-                    .expect("already admitted scalar queue");
+                    .map_err(|_| super::invalid_state())?;
                 low.advance_indexed(spec.extent, true, first, first + i, value, read)
-                    .expect("already admitted scalar queue");
+                    .map_err(|_| super::invalid_state())?;
             }
         }
+        Ok(window)
     }
 }
 

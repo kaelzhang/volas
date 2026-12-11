@@ -5,47 +5,36 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple};
-use volas_core::dataframe::{
-    BoundStateWords, CheckpointBinding, CheckpointPhase, GenerationSpan, SourceGeneration,
-    SourceHistory, StateBuffer,
-};
-use volas_core::{
-    Carried, Checkpoint, Clock, Column, ComputedContinuation, DType, IndicatorOptions, NanPolicy,
-    StateWords, VolasError,
-};
+use volas_compute::StateWords;
+use volas_core::{Clock, Column, DType, ErrorKind, IndicatorOptions, NanPolicy, VolasError};
 use volas_directive::exec::{validate_checkpoint_record, validate_state_record_by};
+use volas_directive::live::{
+    BoundStateWords, Carried, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedContinuation,
+    GenerationSpan, LiveContinuation, SourceGeneration, SourceHistory, StateBuffer,
+};
 use volas_directive::Ast;
 
-use crate::pyerr;
-use crate::pickle::{entry, error_state, malformed, named_columns, ErrorKind};
+use crate::errors::pyerr;
 use crate::numpy_array::from_vec;
+use crate::pickle::{
+    entry, error_state, malformed, named_columns, read_count, read_count_value, read_optional_count,
+};
 use crate::pickle_admit::{materialize_plain, ColumnPlan, NumpyView, PickleBudget};
 use crate::sequence::sequence_iter;
 
 pub(crate) fn nan_policy_name(value: NanPolicy) -> &'static str {
-    match value {
-        NanPolicy::Propagate => "propagate",
-        NanPolicy::Omit => "omit",
-        NanPolicy::Raise => "raise",
-    }
+    value.as_str()
 }
 
 fn clock_name(clock: Clock) -> &'static str {
-    match clock {
-        Clock::Observations => "observations",
-        Clock::Positions => "positions",
-    }
+    clock.state_name()
 }
 
 fn read_clock(value: &Bound<'_, PyAny>) -> PyResult<Clock> {
-    match value.extract::<&str>()? {
-        "observations" => Ok(Clock::Observations),
-        "positions" => Ok(Clock::Positions),
-        _ => Err(malformed("unknown indicator clock")),
-    }
+    Clock::parse_state_name(value.extract::<&str>()?)
+        .ok_or_else(|| malformed("unknown indicator clock"))
 }
 
 fn write_options(py: Python<'_>, options: IndicatorOptions) -> PyResult<Bound<'_, PyDict>> {
@@ -73,7 +62,11 @@ fn read_source(value: &Bound<'_, PyAny>) -> PyResult<SourceGeneration> {
     if tuple.len() != 3 {
         return Err(malformed("invalid source generation"));
     }
-    let word = |i| tuple.get_item(i)?.cast_exact::<PyInt>()?.extract::<u64>();
+    let word = |i| -> PyResult<u64> {
+        let int = tuple.get_item(i)?.cast_exact::<PyInt>()?.clone();
+        int.extract::<u64>()
+            .map_err(|_| malformed("invalid source generation"))
+    };
     SourceGeneration::from_words([word(0)?, word(1)?, word(2)?]).map_err(pyerr)
 }
 
@@ -85,7 +78,11 @@ pub(crate) fn write_source_history<'py>(
         py,
         history.spans.iter().map(|span| {
             let [namespace_hi, namespace_lo, serial] = span.generation.words();
-            (span.rows.start, span.rows.end, (namespace_hi, namespace_lo, serial))
+            (
+                span.rows.start,
+                span.rows.end,
+                (namespace_hi, namespace_lo, serial),
+            )
         }),
     )
 }
@@ -108,9 +105,17 @@ pub(crate) fn read_source_history(
     // Indexed reads keep the count bounded even if an integer conversion changes the list.
     for i in 0..count {
         let item = list.get_item(i)?;
-        let (start, end, source): (usize, usize, Bound<'_, PyAny>) =
-            item.cast_exact::<PyTuple>()?.extract()?;
-        spans.push(GenerationSpan { rows: start..end, generation: read_source(&source)? });
+        let tuple = item.cast_exact::<PyTuple>()?;
+        if tuple.len() != 3 {
+            return Err(malformed("invalid source history entry"));
+        }
+        let start = read_count_value(&tuple.get_item(0)?, "source_history")?;
+        let end = read_count_value(&tuple.get_item(1)?, "source_history")?;
+        let source = tuple.get_item(2)?;
+        spans.push(GenerationSpan {
+            rows: start..end,
+            generation: read_source(&source)?,
+        });
     }
     if list.len() != count {
         return Err(malformed("source history mutated while unpickling"));
@@ -139,7 +144,10 @@ fn write_binding<'py>(
     Ok(out)
 }
 
-fn read_binding(value: &Bound<'_, PyAny>, budget: &mut PickleBudget) -> PyResult<CheckpointBinding> {
+fn read_binding(
+    value: &Bound<'_, PyAny>,
+    budget: &mut PickleBudget,
+) -> PyResult<CheckpointBinding> {
     let value = value.cast_exact::<PyDict>()?;
     if value.len() != 6 {
         return Err(malformed("invalid checkpoint binding record"));
@@ -152,7 +160,12 @@ fn read_binding(value: &Bound<'_, PyAny>, budget: &mut PickleBudget) -> PyResult
         "checkpoint binding",
     )?;
     let covered = entry(value, "covered")?;
-    let (start, end) = covered.cast_exact::<PyTuple>()?.extract::<(usize, usize)>()?;
+    let covered = covered.cast_exact::<PyTuple>()?;
+    if covered.len() != 2 {
+        return Err(malformed("invalid checkpoint binding covered"));
+    }
+    let start = read_count_value(&covered.get_item(0)?, "covered")?;
+    let end = read_count_value(&covered.get_item(1)?, "covered")?;
     let phase = match entry(value, "phase")?.extract::<&str>()? {
         "closed" => CheckpointPhase::Closed,
         "forming" => CheckpointPhase::Forming,
@@ -162,7 +175,7 @@ fn read_binding(value: &Bound<'_, PyAny>, budget: &mut PickleBudget) -> PyResult
         key: Arc::from(key.to_str()?),
         options: read_options(&entry(value, "options")?)?,
         source: read_source(&entry(value, "source")?)?,
-        history_start: entry(value, "history_start")?.extract()?,
+        history_start: read_count(value, "history_start")?,
         covered: start..end,
         phase,
     })
@@ -187,52 +200,48 @@ pub(crate) fn write_computed<'py>(
     out.set_item("valid_rows", column.valid_rows)?;
     out.set_item("since", column.since)?;
     out.set_item("first_present", column.first_present)?;
-    out.set_item("state", column.state.map(|state| write_endpoint(py, state)).transpose()?)?;
+    out.set_item(
+        "state",
+        column
+            .state
+            .map(|state| write_endpoint(py, state))
+            .transpose()?,
+    )?;
     out.set_item(
         "state_before_last",
-        column.state_before_last.map(|state| write_endpoint(py, state)).transpose()?,
+        column
+            .state_before_last
+            .map(|state| write_endpoint(py, state))
+            .transpose()?,
     )?;
-    let checkpoint = column.checkpoint.map(|point| {
-        let record = PyDict::new(py);
-        record.set_item("binding", write_binding(py, point.binding())?)?;
-        if let Some(words) = checkpoint_words {
-            record.set_item("kind", "state")?;
-            record.set_item("state", from_vec(py, words)?)?;
-        } else {
-            record.set_item("kind", "raw")?;
-            record.set_item("columns", named_columns(py, &point.raw)?)?;
-        }
-        Ok::<_, PyErr>(record)
-    }).transpose()?;
+    let checkpoint = column
+        .checkpoint
+        .map(|point| {
+            let record = PyDict::new(py);
+            record.set_item("binding", write_binding(py, point.binding())?)?;
+            if let Some(words) = checkpoint_words {
+                record.set_item("kind", "state")?;
+                record.set_item("state", from_vec(py, words)?)?;
+            } else {
+                record.set_item("kind", "raw")?;
+                record.set_item("columns", named_columns(py, &point.raw)?)?;
+            }
+            Ok::<_, PyErr>(record)
+        })
+        .transpose()?;
     out.set_item("checkpoint", checkpoint)?;
-    out.set_item("lost", column.lost.as_ref().map(error_state))?;
+    out.set_item("lost", column.lost.as_ref().map(error_state).transpose()?)?;
     Ok(out)
 }
-
-/// The largest integer a float64 state word represents without rounding (`2^53`).
-const F64_EXACT_INT: u64 = 1u64 << 53;
 
 /// Check that `(origin, height)` fits absolute row addressing and, when the frame
 /// carries cached directives, the float64-exact row limit (`2^53`).
 pub(crate) fn admit_origin_range(origin: usize, height: usize, carried: bool) -> PyResult<usize> {
-    let refuse = || {
-        PyValueError::new_err(format!(
-            "the frame's continuation is not its own: {height} rows at position {origin}"
-        ))
-    };
-    let end = origin.checked_add(height).ok_or_else(refuse)?;
-    if carried && (end as u64) > F64_EXACT_INT {
-        return Err(refuse());
-    }
-    Ok(end)
+    LiveContinuation::admit_origin_range(origin, height, carried).map_err(pyerr)
 }
 
 pub(crate) fn admit_retained_start(origin: usize, lead_rows: usize) -> PyResult<usize> {
-    origin.checked_sub(lead_rows).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "the frame's continuation is not its own: {lead_rows} rows before row 0, at position {origin}; the lead starts before the source history"
-        ))
-    })
+    LiveContinuation::admit_retained_start(origin, lead_rows).map_err(pyerr)
 }
 
 /// Indexed preflight over the original array, with copying deferred to materialization.
@@ -254,9 +263,11 @@ impl<'py> StateWordsPlan<'py> {
         holder_bytes: u128,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let invalid = |reason: &str| PyValueError::new_err(format!(
+        let invalid = |reason: &str| {
+            crate::errors::val_err(format!(
             "the frame's continuation is not its own: {field:?} of the cached column {column:?}: {reason}"
-        ));
+        ))
+        };
         let view = NumpyView::<f64>::inspect(&array)?
             .ok_or_else(|| invalid("the state words are not a 1-D float64 array"))?;
         let len = view.len();
@@ -268,12 +279,19 @@ impl<'py> StateWordsPlan<'py> {
                 other => pyerr(other),
             })?;
         drop(view);
-        Ok(Self { binding, array, len })
+        Ok(Self {
+            binding,
+            array,
+            len,
+        })
     }
 
     fn materialize(self) -> PyResult<BoundStateWords> {
         let words = materialize_plain::<f64>(&self.array, self.len, "the state words", "float64")?;
-        Ok(BoundStateWords { binding: self.binding, words })
+        Ok(BoundStateWords {
+            binding: self.binding,
+            words,
+        })
     }
 }
 
@@ -291,11 +309,10 @@ impl<'py> LostPlan<'py> {
         else {
             return Ok(None);
         };
-        let kind = ErrorKind::parse(kind_py.to_str()?)?;
+        let kind_str = kind_py.to_str()?;
+        let kind = ErrorKind::parse(kind_str)
+            .ok_or_else(|| malformed(&format!("error kind {kind_str:?}")))?;
         let msg_bytes = crate::sequence::Utf8Counter::default().count(&message)? as u128;
-        if matches!(kind, ErrorKind::SafeRescaleNotApplicable) && msg_bytes != 0 {
-            return Err(malformed("safe_rescale_not_applicable must have an empty message"));
-        }
         let bytes = std::mem::size_of::<VolasError>() as u128 + msg_bytes;
         budget.charge(1, bytes, "lost error")?;
         Ok(Some(Self { kind, message }))
@@ -305,7 +322,7 @@ impl<'py> LostPlan<'py> {
         let text = self.message.to_str()?;
         let mut owned = String::new();
         volas_core::reserve_row_storage(text.len(), "lost error", |n| owned.try_reserve_exact(n))
-            .map_err(crate::pyerr)?;
+            .map_err(pyerr)?;
         owned.push_str(text);
         Ok(self.kind.into_error(owned))
     }
@@ -324,7 +341,7 @@ impl<'py> RawPlan<'py> {
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let refuse = || {
-            PyValueError::new_err(format!(
+            crate::errors::val_err(format!(
                 "the frame's continuation is not its own: \"checkpoint.raw\" of the cached column \"{column}\""
             ))
         };
@@ -361,7 +378,8 @@ impl<'py> RawPlan<'py> {
         if pairs.is_empty() {
             budget.charge(
                 raw_rows,
-                volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows).peak_bytes(),
+                volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows)
+                    .peak_bytes(),
                 "checkpoint raw rows",
             )?;
             return Ok(RawPlan(Vec::new()));
@@ -377,14 +395,18 @@ impl<'py> RawPlan<'py> {
         }
         budget.require_workspace(
             raw_rows,
-            volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows).peak_bytes(),
+            volas_directive::exec::DirectiveExecPlan::raw_replay_working_plan(node, raw_rows)
+                .peak_bytes(),
             "checkpoint raw rows",
         )?;
         Ok(RawPlan(planned))
     }
 
     fn materialize(self) -> PyResult<Vec<(String, Column)>> {
-        self.0.into_iter().map(|(name, col)| Ok((name, col.materialize()?))).collect()
+        self.0
+            .into_iter()
+            .map(|(name, col)| Ok((name, col.materialize()?)))
+            .collect()
     }
 }
 
@@ -404,9 +426,10 @@ impl<'py> LeadPlan<'py> {
             return match items.next() {
                 None => Ok(LeadPlan(Vec::new())),
                 Some(pair) => {
-                    let (name_py, _) = pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
+                    let (name_py, _) =
+                        pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
                     let name_str = name_py.to_str()?;
-                    Err(PyValueError::new_err(format!(
+                    Err(crate::errors::val_err(format!(
                         "the frame's continuation is not its own: rows of \"{name_str}\" before row 0"
                     )))
                 }
@@ -415,10 +438,11 @@ impl<'py> LeadPlan<'py> {
         let mut seen = HashSet::with_capacity(history_dtypes.len());
         let mut planned = Vec::new();
         for pair in items {
-            let (name_py, col_obj) = pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
+            let (name_py, col_obj) =
+                pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
             let name_str = name_py.to_str()?;
             if !history_dtypes.contains_key(name_str) || seen.contains(name_str) {
-                return Err(PyValueError::new_err(format!(
+                return Err(crate::errors::val_err(format!(
                     "the frame's continuation is not its own: rows of \"{name_str}\" before row 0"
                 )));
             }
@@ -426,7 +450,7 @@ impl<'py> LeadPlan<'py> {
             seen.insert(name.clone());
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
         }
-        let unheld_bytes = volas_core::Continuation::unheld_lead_bytes(
+        let unheld_bytes = LiveContinuation::unheld_lead_bytes(
             lead_rows,
             !history_dtypes.is_empty(),
             history_dtypes
@@ -438,31 +462,35 @@ impl<'py> LeadPlan<'py> {
         if unheld_bytes > 0 {
             budget.charge(lead_rows, unheld_bytes, "lead rows")?;
         }
-        volas_core::admit_rows(lead_rows).map_err(crate::pyerr)?;
+        volas_core::admit_rows(lead_rows).map_err(pyerr)?;
         for (name, plan) in &planned {
             if plan.len() != lead_rows {
-                return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: rows of \"{name}\" before row 0"
-                )));
+                return Err(pyerr(LiveContinuation::refuse(format!(
+                    "rows of \"{name}\" before row 0"
+                ))));
             }
             let target_dtype = history_dtypes[name.as_str()];
             if let Err(error) = Column::history_join_dtype(plan.dtype(), target_dtype) {
-                return Err(PyValueError::new_err(format!(
-                    "the frame's continuation is not its own: \"lead\" rows of \"{name}\": {error}"
-                )));
+                return Err(pyerr(LiveContinuation::refuse_lead_error(name, &error)));
             }
         }
         Ok(LeadPlan(planned))
     }
 
     pub(crate) fn materialize(self) -> PyResult<Vec<(String, Column)>> {
-        self.0.into_iter().map(|(name, col)| Ok((name, col.materialize()?))).collect()
+        self.0
+            .into_iter()
+            .map(|(name, col)| Ok((name, col.materialize()?)))
+            .collect()
     }
 }
 
 enum CheckpointPlan<'py> {
     State(StateWordsPlan<'py>),
-    Raw { binding: CheckpointBinding, columns: RawPlan<'py> },
+    Raw {
+        binding: CheckpointBinding,
+        columns: RawPlan<'py>,
+    },
 }
 
 impl CheckpointPlan<'_> {
@@ -473,7 +501,8 @@ impl CheckpointPlan<'_> {
                 Checkpoint::with_state(binding, StateWords::try_from(words).map_err(pyerr)?)
             }
             Self::Raw { binding, columns } => Checkpoint::with_raw(binding, columns.materialize()?),
-        }.map_err(pyerr)
+        }
+        .map_err(pyerr)
     }
 }
 
@@ -507,7 +536,7 @@ impl<'py> ComputedPlan<'py> {
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let refuse = |why: String| {
-            PyValueError::new_err(format!("the frame's continuation is not its own: {why}"))
+            crate::errors::val_err(format!("the frame's continuation is not its own: {why}"))
         };
         let field = |what: &str| refuse(format!("\"{what}\" of the cached column \"{name}\""));
 
@@ -526,9 +555,9 @@ impl<'py> ComputedPlan<'py> {
             size_of::<Arc<str>>() as u128 + key.len() as u128,
             "computed binding key",
         )?;
-        let valid_rows: usize = entry(state, "valid_rows")?.extract()?;
-        let since: usize = entry(state, "since")?.extract()?;
-        let first_present: Option<usize> = entry(state, "first_present")?.extract()?;
+        let valid_rows = read_count(state, "valid_rows")?;
+        let since = read_count(state, "since")?;
+        let first_present = read_optional_count(state, "first_present")?;
         let lost = LostPlan::admit(&entry(state, "lost")?, budget)?;
 
         if valid_rows > height || since > origin {
@@ -540,41 +569,52 @@ impl<'py> ComputedPlan<'py> {
             return Err(field("first_present"));
         }
 
-        let admit_binding = |value: &Bound<'_, PyAny>, field_name: &str, budget: &mut PickleBudget| {
-            let binding = read_binding(value, budget)?;
-            let expected_phase = if height > 0 && binding.covered.end == held_end {
-                CheckpointPhase::Forming
-            } else {
-                CheckpointPhase::Closed
+        let admit_binding =
+            |value: &Bound<'_, PyAny>, field_name: &str, budget: &mut PickleBudget| {
+                let binding = read_binding(value, budget)?;
+                let expected_phase = if height > 0 && binding.covered.end == held_end {
+                    CheckpointPhase::Forming
+                } else {
+                    CheckpointPhase::Closed
+                };
+                if binding.key.as_ref() != key
+                    || binding.options != options
+                    || binding.history_start != since
+                    || binding.covered.start != since
+                    || binding.covered.is_empty()
+                    || binding.covered.end > held_end
+                    || binding.phase != expected_phase
+                    || !source_history.proves(&binding)
+                {
+                    return Err(field(field_name));
+                }
+                Ok(binding)
             };
-            if binding.key.as_ref() != key || binding.options != options
-                || binding.history_start != since || binding.covered.start != since
-                || binding.covered.is_empty() || binding.covered.end > held_end
-                || binding.phase != expected_phase || !source_history.proves(&binding)
-            {
-                return Err(field(field_name));
-            }
-            Ok(binding)
-        };
-        let endpoint = |field_name: &str, expected_end: Option<usize>, budget: &mut PickleBudget| {
-            let record = entry(state, field_name)?;
-            if record.is_none() {
-                return Ok(None);
-            }
-            let record = record.cast_exact::<PyDict>()?;
-            if record.len() != 2 {
-                return Err(field(field_name));
-            }
-            let binding = admit_binding(&entry(record, "binding")?, field_name, budget)?;
-            if expected_end != Some(binding.covered.end) {
-                return Err(field(field_name));
-            }
-            let plan = StateWordsPlan::admit(
-                entry(record, "words")?, binding, node, (key, options, since),
-                (&name, field_name), StateBuffer::FROZEN_HEADER_BYTES as u128, budget,
-            )?;
-            Ok(Some(plan))
-        };
+        let endpoint =
+            |field_name: &str, expected_end: Option<usize>, budget: &mut PickleBudget| {
+                let record = entry(state, field_name)?;
+                if record.is_none() {
+                    return Ok(None);
+                }
+                let record = record.cast_exact::<PyDict>()?;
+                if record.len() != 2 {
+                    return Err(field(field_name));
+                }
+                let binding = admit_binding(&entry(record, "binding")?, field_name, budget)?;
+                if expected_end != Some(binding.covered.end) {
+                    return Err(field(field_name));
+                }
+                let plan = StateWordsPlan::admit(
+                    entry(record, "words")?,
+                    binding,
+                    node,
+                    (key, options, since),
+                    (&name, field_name),
+                    StateBuffer::FROZEN_HEADER_BYTES as u128,
+                    budget,
+                )?;
+                Ok(Some(plan))
+            };
         let carried = endpoint("state", (valid_rows > 0).then_some(end), budget)?;
         let previous_end = (carried.is_some() && valid_rows > 1).then(|| end - 1);
         let state_before_last = endpoint("state_before_last", previous_end, budget)?;
@@ -589,20 +629,31 @@ impl<'py> ComputedPlan<'py> {
                 if point.len() != 3 {
                     return Err(field("checkpoint"));
                 }
-                let binding = admit_binding(&entry(point, "binding")?, "checkpoint.binding", budget)?;
+                let binding =
+                    admit_binding(&entry(point, "binding")?, "checkpoint.binding", budget)?;
                 let kind = entry(point, "kind")?;
                 Some(match kind.extract::<&str>()? {
                     "state" => {
                         let state = StateWordsPlan::admit(
-                            entry(point, "state")?, binding, node, (key, options, since),
-                            (&name, "checkpoint.state"), StateWords::OWNED_HEADER_BYTES, budget,
+                            entry(point, "state")?,
+                            binding,
+                            node,
+                            (key, options, since),
+                            (&name, "checkpoint.state"),
+                            StateWords::OWNED_HEADER_BYTES,
+                            budget,
                         )?;
                         CheckpointPlan::State(state)
                     }
                     "raw" => {
                         let rows = binding.covered.len();
                         let columns = RawPlan::admit(
-                            &entry(point, "columns")?, node, rows, &name, history_dtypes, budget,
+                            &entry(point, "columns")?,
+                            node,
+                            rows,
+                            &name,
+                            history_dtypes,
+                            budget,
                         )?;
                         CheckpointPlan::Raw { binding, columns }
                     }
@@ -631,7 +682,10 @@ impl<'py> ComputedPlan<'py> {
             .state_before_last
             .map(StateWordsPlan::materialize)
             .transpose()?;
-        let checkpoint = self.checkpoint.map(CheckpointPlan::materialize).transpose()?;
+        let checkpoint = self
+            .checkpoint
+            .map(CheckpointPlan::materialize)
+            .transpose()?;
         let lost = self.lost.map(LostPlan::materialize).transpose()?;
         Ok(ComputedContinuation {
             name: self.name,
@@ -653,12 +707,25 @@ impl<'py> ComputedPlan<'py> {
 pub(crate) fn admits_carried(node: &Ast, carried: Carried<'_>) -> bool {
     match carried {
         Carried::State { binding, words } => validate_state_record_by(
-            node, &binding.key, binding.options, binding.history_start, binding, words.len(),
+            node,
+            &binding.key,
+            binding.options,
+            binding.history_start,
+            binding,
+            words.len(),
             |i| words[i],
-        ).is_ok(),
+        )
+        .is_ok(),
         Carried::Checkpoint(point) => {
             let binding = point.binding();
-            validate_checkpoint_record(node, &binding.key, binding.options, binding.history_start, point).is_ok()
+            validate_checkpoint_record(
+                node,
+                &binding.key,
+                binding.options,
+                binding.history_start,
+                point,
+            )
+            .is_ok()
         }
     }
 }

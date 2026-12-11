@@ -10,8 +10,9 @@ Expected conversions:
     unparseable token (`# pandas`); volas must too (a guard, not a crash).
   * <anything> -> str — stringify is defined in outcome (ok, dtype=str) but the
     exact string *format* is a volas design choice; value deferred.
-  * numeric -> bool (owner ruling 2026-06-12) — pandas-nullable truthiness:
-    nonzero -> True (including infinity and valid NaN), zero -> False, NA stays NA.
+  * numeric -> bool (unambiguous conversion rule) — nonzero -> True (including
+    infinity), zero -> False, NA stays NA; valid float NaN raises
+    InvalidCastValueError.
   * str -> bool (owner ruling) — no parse policy: raises.
   * datetime <-> numeric (owner-approved disposition) — the exact-ns channels
     are kept (i64 -> datetime epoch-ns and datetime -> i64 exact ns). Float
@@ -82,7 +83,7 @@ def test_astype_matrix(src, dst, n):
     if src in ("f64", "f32") and dst in ("i64", "i32") and n in ("N1", "N2"):
         valid_nan = A._typed(src, [1.0, float("nan"), 3.0] if n == "N1" else [float("nan")] * 3)
         assert valid_nan.isna().to_list() == [False] * 3
-        with pytest.raises(TypeError, match="NaN"):
+        with pytest.raises(ValueError, match="NaN"):
             valid_nan.astype(A._DTYPE_STR[dst])
     if src == "f64" and dst == "datetime":
         with pytest.raises(TypeError, match=r"need int64\)"):

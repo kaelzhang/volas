@@ -26,15 +26,40 @@
 //! a NaN for good, so the pass's final value tells it, and the pass is run again with the tested
 //! steps — the same bits wherever the plain arithmetic held.
 
+mod stage;
 mod state;
+pub(crate) use stage::Stage;
 pub(crate) use state::ema_values;
-pub use state::{SmoothingCodec, SmoothingLayout, SmoothingState};
+pub use state::SmoothingCodec;
+#[cfg(test)]
+pub use state::SmoothingState;
 pub(crate) use state::Smoothed;
 
 /// TA-Lib's EMA factor `PER_TO_K(period) = 2 / (period + 1)`.
 #[inline(always)]
 pub(crate) fn ema_k(period: usize) -> f64 {
     2.0 / (period as f64 + 1.0)
+}
+
+/// Position-clock gap decay in wide precision.
+#[inline]
+pub(crate) fn position_decay_wide(
+    previous: volas_numeric::wide::Wide,
+    term: volas_numeric::wide::Wide,
+    alpha: f64,
+    elapsed: usize,
+    scale_term: bool,
+) -> volas_numeric::wide::Wide {
+    let old = (1.0 - alpha).powf(elapsed as f64);
+    let incoming = if scale_term { term * alpha } else { term };
+    (previous * old + incoming) / (old + alpha)
+}
+
+/// Position-clock gap decay in plain f64 precision for bounded values.
+#[inline]
+pub(crate) fn position_decay_f64(previous: f64, term: f64, alpha: f64, elapsed: usize) -> f64 {
+    let old = (1.0 - alpha).powf(elapsed as f64);
+    (previous * old + term * alpha) / (old + alpha)
 }
 
 /// IEEE outcomes for non-finite operands of a weighted recurrence.
@@ -229,12 +254,14 @@ impl Wilder {
 /// changes `change(1) ..= change(period)` summed by side in row order, each sum divided
 /// by the period. Returns `(gain, loss)`.
 #[inline]
+#[cfg(test)]
 pub(crate) fn gain_loss_seed(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
     let [gain, loss] = gain_loss_sums(period, &change).map(|sum| sum / period as f64);
     if gain.is_finite() && loss.is_finite() { (gain, loss) } else { gain_loss_seed_wide(period, change) }
 }
 
 /// The ordered sums before the seed's division.
+#[cfg(test)]
 pub(crate) fn gain_loss_sums(period: usize, change: impl Fn(usize) -> f64) -> [f64; 2] {
     let (mut gain, mut loss) = (0.0, 0.0);
     for i in 1..=period {
@@ -253,6 +280,7 @@ pub(crate) fn gain_loss_sums(period: usize, change: impl Fn(usize) -> f64) -> [f
 /// change keeps its IEEE sums.
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn gain_loss_seed_wide(period: usize, change: impl Fn(usize) -> f64) -> (f64, f64) {
     let side = |up: bool| (1..=period).map(&change).map(move |d| if (d < 0.0) != up { d.abs() } else { 0.0 });
     if (1..=period).all(|i| change(i).is_finite()) {

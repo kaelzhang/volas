@@ -122,7 +122,7 @@ fn a_single_row_resume_rejects_nonnumeric_columns_even_at_missing_rows() {
         let frame = DataFrame::new(vec!["x".into()], vec![Column::na_of(dtype, 12).unwrap()], None).unwrap();
         assert!(matches!(
             execute(&frame, &node, Default::default()),
-            Err(VolasError::Value(message)) if message.contains("directive operand must be a numeric column")
+            Err(VolasError::DType(message)) if message.contains("directive operand must be a numeric column")
         ), "{dtype}");
         let got = execute_resume(
             &frame, &node, &state, 11..12, 0, Default::default(), &mut MemoryBudget::host_default(),
@@ -137,4 +137,73 @@ fn negating_a_float_chain_keeps_single_row_resume() {
     for directive in ["-(ema:2)", "-(ema:2 + ema:3)"] {
         check(directive, &data, &data);
     }
+}
+
+#[test]
+fn nonnumeric_directive_operands_raise_dtype_error() {
+    use volas_core::{DType, VolasError};
+
+    for dtype in [DType::Utf8, DType::Datetime] {
+        let frame = DataFrame::new(
+            vec!["x".into(), "y".into()],
+            vec![Column::na_of(dtype, 4).unwrap(), Column::f64(vec![1.0; 4])],
+            None,
+        )
+        .unwrap();
+        for expr in ["ma:2@x", "-x", "x + y", "y + x"] {
+            let node = parse(expr).unwrap();
+            assert!(
+                matches!(
+                    execute(&frame, &node, Default::default()),
+                    Err(VolasError::DType(message))
+                        if message.contains("directive operand must be a numeric column")
+                ),
+                "{dtype} {expr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn execution_data_errors_keep_their_domain_variants() {
+    use volas_core::{IndicatorOptions, NanPolicy, VolasError};
+
+    let with_nan = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![1.0, f64::NAN, 3.0])],
+        None,
+    )
+    .unwrap();
+    let raise_opts = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
+    for expr in ["ma:2", "ema:2"] {
+        let node = parse(expr).unwrap();
+        assert!(
+            matches!(
+                execute(&with_nan, &node, raise_opts),
+                Err(VolasError::Value(message)) if message.contains("NaN")
+            ),
+            "{expr}"
+        );
+    }
+
+    let without_close = DataFrame::new(
+        vec!["open".into()],
+        vec![Column::f64(vec![1.0, 2.0, 3.0])],
+        None,
+    )
+    .unwrap();
+    let node = parse("ma:2").unwrap();
+    assert!(matches!(
+        execute(&without_close, &node, Default::default()),
+        Err(VolasError::Directive(message)) if message == "column \"close\" not found"
+    ));
+
+    let unknown_bare = parse("not_a_col_or_cmd").unwrap();
+    assert!(matches!(
+        execute(&without_close, &unknown_bare, Default::default()),
+        Err(VolasError::Directive(message)) if message.contains("not_a_col_or_cmd")
+    ));
+
+    assert!(matches!(parse("ma:0"), Err(VolasError::Directive(_))));
+    assert!(matches!(parse("no_such_indicator:2"), Err(VolasError::Directive(_))));
 }

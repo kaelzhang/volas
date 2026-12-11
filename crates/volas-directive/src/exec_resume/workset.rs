@@ -26,7 +26,7 @@ fn direct_window_input<'a>(frame: Frame<'a>, cmd: &Command<Bound>, rows: usize) 
 /// use the structural bound until their values exist.
 pub(super) fn window_scratch(df: Option<Frame<'_>>, cmd: &Command<Bound>, rows: usize) -> Option<u128> {
     let options = df.map_or_else(IndicatorOptions::default, Frame::options);
-    let Some(request) = crate::exec::cycle::window_request(&cmd.name, &cmd.args.values, options) else {
+    let Some(request) = crate::exec::special::window_request(&cmd.name, &cmd.args.values, options) else {
         return Some(0);
     };
     let source = df.and_then(|frame| direct_window_input(frame, cmd, rows));

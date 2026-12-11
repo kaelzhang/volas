@@ -40,7 +40,7 @@ fn spell(value: &ArgValue, rng: &mut Rng) -> String {
 /// that is a command bound as that command.
 fn identity(text: &str) -> Option<(String, Option<String>, Vec<String>)> {
     let node = parse(text).ok()?;
-    let node = bind_frame(&node, &|_| false, text).ok()?;
+    let node = bind_frame(&node, &|_| false).ok()?;
     let cmd = match node.node() {
         Node::Command(c) => c,
         _ => return None,

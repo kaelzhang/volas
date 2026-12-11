@@ -18,7 +18,6 @@ use std::ffi::{c_void, CStr};
 use std::ptr;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyBufferError;
 use pyo3::ffi;
 use pyo3::prelude::*;
 use volas_core::{Buffer, Column, ColumnView, Element};
@@ -71,7 +70,7 @@ fn dl_parts(col: &Column, copy: bool) -> DlParts {
         return Err(unsupported(col.dtype().name()));
     }
     if col.has_missing() {
-        return Err(PyBufferError::new_err("cannot export a column with missing values via DLPack"));
+        return Err(crate::errors::buffer_err("cannot export a column with missing values via DLPack"));
     }
     let export = DlExport { copy };
     match view {
@@ -91,8 +90,10 @@ impl DlExport {
     fn parts<T: Element + Clone + Send + Sync + 'static>(self, buffer: &Buffer<T>, code: u8, bits: u8) -> DlParts {
         let owned;
         let b = if self.copy {
-            crate::numpy_array::admit_copy(buffer.len(), size_of::<T>(), "DLPack copy cells")?;
-            owned = Buffer::from_vec(buffer.to_vec());
+            let mut copy = volas_core::reserve_rows(buffer.len(), "DLPack copy cells")
+                .map_err(crate::errors::pyerr)?;
+            copy.extend_from_slice(buffer);
+            owned = Buffer::from_vec(copy);
             &owned
         } else {
             buffer
@@ -102,7 +103,7 @@ impl DlExport {
     }
 }
 fn unsupported(dtype: &str) -> PyErr {
-    PyBufferError::new_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))
+    crate::errors::buffer_err(format!("cannot export a {dtype} column via DLPack (only numeric / bool dtypes are supported)"))
 }
 
 /// The `__dlpack__` payload: a `"dltensor(_versioned)"` PyCapsule over the column.
@@ -119,13 +120,13 @@ pub(crate) fn column_to_dlpack<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     if let Some(dev) = dl_device {
         if dev != DEVICE_CPU {
-            return Err(PyBufferError::new_err(format!(
+            return Err(crate::errors::buffer_err(format!(
                 "volas exports DLPack on CPU ({DEVICE_CPU:?}) only; cannot honor device {dev:?}"
             )));
         }
     }
     if stream {
-        return Err(PyBufferError::new_err(
+        return Err(crate::errors::buffer_err(
             "volas's CPU DLPack export takes no stream (pass stream=None)",
         ));
     }
@@ -134,7 +135,7 @@ pub(crate) fn column_to_dlpack<'py>(
     // writable alias into volas's buffer (bypassing copy-on-write). Force a copy on that
     // path; if the consumer explicitly forbade copying, we cannot serve it safely.
     if !versioned && copy == Some(false) {
-        return Err(PyBufferError::new_err(
+        return Err(crate::errors::buffer_err(
             "cannot lend a zero-copy DLPack view to a pre-1.0 consumer (no read-only flag); \
              negotiate max_version >= (1, 0), or drop copy=False",
         ));
@@ -160,5 +161,36 @@ pub(crate) fn column_to_dlpack<'py>(
             return Err(PyErr::fetch(py));
         }
         Bound::from_owned_ptr_or_err(py, cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+
+    #[test]
+    fn dlpack_copy_returns_memory_error_when_allocator_refuses_copy_buffer() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let len = 1024;
+            let col = Column::f64(vec![1.5; len]);
+            let (result, fired) = crate::entry_budget::refuse_next_layout(
+                len * size_of::<f64>(),
+                align_of::<f64>(),
+                || dl_parts(&col, true),
+            );
+            assert!(fired);
+            let Err(err) = result else {
+                panic!("expected PyMemoryError when allocator refuses DLPack copy buffer");
+            };
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+
+            let (ptr, dtype, copied_len, _keepalive) = dl_parts(&col, true).unwrap();
+            assert_eq!(copied_len, len);
+            assert_eq!((dtype.code, dtype.bits, dtype.lanes), (KDL_FLOAT, 64, 1));
+            assert!(!ptr.is_null());
+            assert_ne!(ptr.cast_const(), col.as_f64().unwrap().as_ptr().cast());
+        });
     }
 }

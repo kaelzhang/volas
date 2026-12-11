@@ -173,8 +173,12 @@ def test_a_checkpoint_outside_the_history_and_the_rows_is_refused():
         return dict(kind='raw', binding=binding,
                     columns=[('close', ('float64', SERIES[start:min(stop, end)].copy(), None))])
 
-    with pytest.raises(OverflowError, match='too big to convert'):
+    with pytest.raises(ValueError, match='invalid volas pickle: covered out of range'):
         volas_rs._unpickle(with_column(state, checkpoint=checkpoint(2**64 - 1, 0)))
+    with pytest.raises(ValueError, match='invalid volas pickle: origin out of range'):
+        volas_rs._unpickle({**state, 'origin': -1})
+    with pytest.raises(ValueError, match='invalid volas pickle: valid_rows out of range'):
+        volas_rs._unpickle(with_column(state, valid_rows=2**64))
     for changed, start, at in [(column, 0, 2**64 - 2), (column, 0, end), (shifted, since, since - 1)]:
         with pytest.raises(ValueError, match=rf'{NOT_OWN}: "checkpoint\.binding" of the cached column "ema:5"'):
             volas_rs._unpickle({**state, 'computed': [dict(changed, checkpoint=checkpoint(at, start))]})
@@ -182,6 +186,24 @@ def test_a_checkpoint_outside_the_history_and_the_rows_is_refused():
         assert volas_rs._unpickle(
             {**state, 'computed': [dict(shifted, checkpoint=checkpoint(at, since))]},
         ).is_computed('ema:5')
+
+
+def test_tampered_range_and_integer_range_index_out_of_range_raise_value_error():
+    range_state = state_of(DataFrame({'x': [1.0, 2.0]}))
+    assert range_state['index']['kind'] == 'range'
+    for field, bad_val in (('start', 2**64), ('len', 2**64)):
+        bad_index = {**range_state['index'], field: bad_val}
+        with pytest.raises(ValueError, match=f'invalid volas pickle: {field} out of range') as ei:
+            volas_rs._unpickle({**range_state, 'index': bad_index})
+        assert not isinstance(ei.value, OverflowError)
+
+    int_range_state = state_of(DataFrame({'x': [1.0, 2.0, 3.0, 4.0]}).iloc[::2])
+    assert int_range_state['index']['kind'] == 'integer_range'
+    for field, bad_val in (('start', 2**64), ('step', 2**130), ('len', -1)):
+        bad_index = {**int_range_state['index'], field: bad_val}
+        with pytest.raises(ValueError, match=f'invalid volas pickle: {field} out of range') as ei:
+            volas_rs._unpickle({**int_range_state, 'index': bad_index})
+        assert not isinstance(ei.value, OverflowError)
 
 
 def test_raw_checkpoint_rows_are_admitted_only_as_the_history_up_to_the_checkpoint():

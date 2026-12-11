@@ -21,5 +21,5 @@ def build(entry, source, target, missing, filled):
     obj = frame if entry == 'frame' else frame['x']
     kwargs = {'dtype': target}
     if filled:
-        kwargs['na_value'] = 0
+        kwargs['na_value'] = np.datetime64(0, 'ns') if np.dtype(target).kind == 'M' else 0
     return lambda: obj.to_numpy(**kwargs)

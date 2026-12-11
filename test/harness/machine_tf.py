@@ -155,7 +155,7 @@ class TfMachine(FrameMachine):
                                 else np.full(len(bar), 0.5))
             return bar
 
-        expect = TypeError if kind == 'dtype' else ValueError
+        expect = (TypeError, ValueError) if kind == 'dtype' else ValueError
         self.attempt(lambda: self.df.append(rejected_bar()), expect_error=expect,
                      label=f'fold rejected {kind}')
 
@@ -182,9 +182,9 @@ class TfMachine(FrameMachine):
         col = data.draw(st.sampled_from([c for c in coarse.columns if coarse.dtype(c) in ('float64', 'int64')]))
         last = len(self.df) - 1
         pos = last if forming else data.draw(st.integers(0, last))
-        value = data.draw(st.sampled_from([0.0, -1.5, 101.25, np.nan] if coarse.dtype(col) == 'float64'
+        value = data.draw(st.sampled_from([0.0, -1.5, 101.25, volas.NA] if coarse.dtype(col) == 'float64'
                                           else [0, -7, 12345]))
-        stored = None if isinstance(value, float) and np.isnan(value) else value
+        stored = None if value is volas.NA else value
         j = self.df.columns.index(col)
         label = self.df.index[pos]
         if self.df.tz is not None:

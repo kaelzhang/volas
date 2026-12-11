@@ -96,7 +96,7 @@ trap restore EXIT
 # cargo-llvm-cov runs the workspace unit/integration tests under instrumentation
 # and emits LCOV in one self-contained step (its own target dir + profiles).
 echo ">> cargo test coverage..."
-"$PYTHON" scripts/build_env.py --set MallocPreScribble=1 --set MALLOC_PERTURB_=170 -- cargo llvm-cov --workspace --exclude volas-python --quiet \
+"$PYTHON" scripts/build_env.py --rust-checks test_work --set MallocPreScribble=1 --set MALLOC_PERTURB_=170 -- cargo llvm-cov --workspace --exclude volas-python --quiet \
     --lcov --output-path "$PROF_DIR/cargo.lcov" \
     --ignore-filename-regex 'volas-python'
 

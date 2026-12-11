@@ -1,9 +1,9 @@
 //! Shared warm-up activity for the MAVP stage bank.
 
 use super::{
-    AdmittedWorkspace, BINDING, Body, Clock, Column, IndicatorCursor, IndicatorOptions, MaStage,
-    NanPolicy, Result, Stage, StageSpecs, StageState, Words, capacity_error, invalid_state, read_integer, read_position,
-    write_integer,
+    capacity_error, invalid_state, read_integer, read_position, wire, write_integer,
+    AdmittedWorkspace, Body, Clock, Column, IndicatorCursor, IndicatorOptions, MaStage, NanPolicy,
+    Result, Stage, StageSpecs, StageState, StepResult, Words, BINDING,
 };
 use crate::raw::smoothing::{ema_blend_plain, ema_k};
 use std::ops::Range;
@@ -14,7 +14,7 @@ pub use covered::{MavpQuote, MavpSource, MavpStepQuote};
 // The schema word binds MA type, clocks, NaN policy and the row layout.
 // Four pairs bind the period bounds and the absolute physical span.
 const HEADER: usize = 9;
-const SCHEMA: u32 = 765_000;
+const SCHEMA: u32 = wire::SCHEMA_MAVP_WARMUP_BASE;
 
 #[derive(Clone, Copy)]
 struct Observation {
@@ -28,14 +28,24 @@ pub(super) struct Warmup {
 }
 
 fn parameters(specs: StageSpecs) -> (usize, usize, usize) {
-    let StageSpecs::Mavp { min_period, max_period, matype } = specs else { unreachable!("MAVP bank") };
+    let StageSpecs::Mavp {
+        min_period,
+        max_period,
+        matype,
+    } = specs
+    else {
+        unreachable!("MAVP bank")
+    };
     (min_period, max_period, matype)
 }
 
 // Install the bank at the endpoint whose next row can produce its first value.
 pub(super) fn warmup_rows(specs: StageSpecs) -> usize {
     let (_, max, matype) = parameters(specs);
-    MaStage::new(max, matype).expect("validated MAVP bank").lookback().max(1)
+    MaStage::new(max, matype)
+        .expect("validated MAVP bank")
+        .lookback()
+        .max(1)
 }
 
 pub(super) fn can_seed_early(specs: StageSpecs, options: IndicatorOptions) -> bool {
@@ -44,13 +54,14 @@ pub(super) fn can_seed_early(specs: StageSpecs, options: IndicatorOptions) -> bo
 }
 
 fn schema(matype: usize, options: IndicatorOptions, sparse: bool) -> u32 {
-    let nan = match options.nan_policy { NanPolicy::Propagate => 0, NanPolicy::Omit => 1, NanPolicy::Raise => 2 };
-    let clocks = u32::from(options.recursive_clock == Clock::Positions)
-        + 2 * u32::from(options.window_clock == Clock::Positions);
-    SCHEMA + (matype as u32 * 12 + nan * 4 + clocks) * 2 + u32::from(sparse)
+    SCHEMA + (matype as u32 * 12 + wire::options_code(options)) * 2 + u32::from(sparse)
 }
 
-fn write_header(specs: StageSpecs, options: IndicatorOptions, cursor: IndicatorCursor, sparse: bool,
+fn write_header(
+    specs: StageSpecs,
+    options: IndicatorOptions,
+    cursor: IndicatorCursor,
+    sparse: bool,
     words: &mut [f64],
 ) {
     let (min, max, matype) = parameters(specs);
@@ -82,16 +93,25 @@ fn positive_plain(value: f64) -> bool {
 }
 
 impl<'a> DenseEma<'a> {
-    pub(super) fn new(specs: StageSpecs, inputs: &[&'a Column], origin: usize, rows: Range<usize>,
+    pub(super) fn new(
+        specs: StageSpecs,
+        inputs: &[&'a Column],
+        origin: usize,
+        rows: Range<usize>,
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<Self>> {
         let (min, max, kind) = parameters(specs);
-        if kind != 1 || min < 2 || max < 3 || rows.len() < max
+        if kind != 1
+            || min < 2
+            || max < 3
+            || rows.len() < max
             || inputs.iter().any(|col| col.validity().has_nulls())
         {
             return Ok(None);
         }
-        let (Some(prices), Some(selectors)) = (inputs[0].as_f64(), inputs[1].as_f64()) else { return Ok(None); };
+        let (Some(prices), Some(selectors)) = (inputs[0].as_f64(), inputs[1].as_f64()) else {
+            return Ok(None);
+        };
         let absolute = origin + rows.start;
         let prices = &prices[rows.clone()];
         let selectors = &selectors[rows];
@@ -105,9 +125,19 @@ impl<'a> DenseEma<'a> {
         values.resize(count, 0.0);
         let mut factors = workspace.alloc_vec(count, values.capacity() as u128 * 8)?;
         factors.extend((min..=max).map(ema_k));
-        let mut seeds = workspace.alloc_vec(count, (values.capacity() + factors.capacity()) as u128 * 8)?;
+        let mut seeds =
+            workspace.alloc_vec(count, (values.capacity() + factors.capacity()) as u128 * 8)?;
         seeds.resize(count, 0.0);
-        Ok(Some(Self { specs, prices, selectors, position: 0, origin: absolute, values, factors, seeds }))
+        Ok(Some(Self {
+            specs,
+            prices,
+            selectors,
+            position: 0,
+            origin: absolute,
+            values,
+            factors,
+            seeds,
+        }))
     }
 
     pub(super) fn step(&mut self) -> Option<f64> {
@@ -135,16 +165,27 @@ impl<'a> DenseEma<'a> {
 
     pub(super) fn cursor(&self) -> IndicatorCursor {
         let next_row = self.origin + self.position;
-        IndicatorCursor { history_start: self.origin, next_row,
-            last_observation: (self.position != 0).then(|| next_row - 1) }
+        IndicatorCursor {
+            history_start: self.origin,
+            next_row,
+            last_observation: (self.position != 0).then(|| next_row - 1),
+        }
     }
 
     pub(super) fn word_len(&self) -> usize {
-        if self.position < warmup_rows(self.specs) { HEADER + self.position }
-        else { super::HEADER + self.values.len() * Stage::WORDS }
+        if self.position < warmup_rows(self.specs) {
+            HEADER + self.position
+        } else {
+            super::HEADER + self.values.len() * Stage::WORDS
+        }
     }
 
-    pub(super) fn write(&self, binding: &[f64; BINDING], options: IndicatorOptions, words: &mut [f64]) {
+    pub(super) fn write(
+        &self,
+        binding: &[f64; BINDING],
+        options: IndicatorOptions,
+        words: &mut [f64],
+    ) {
         let cursor = self.cursor();
         if self.position < warmup_rows(self.specs) {
             write_header(self.specs, options, cursor, false, words);
@@ -153,7 +194,10 @@ impl<'a> DenseEma<'a> {
         }
         words[..BINDING].copy_from_slice(binding);
         cursor.write(&mut words[BINDING..super::HEADER]);
-        for (index, record) in words[super::HEADER..].chunks_exact_mut(Stage::WORDS).enumerate() {
+        for (index, record) in words[super::HEADER..]
+            .chunks_exact_mut(Stage::WORDS)
+            .enumerate()
+        {
             self.stage(index).write(record);
         }
     }
@@ -161,16 +205,28 @@ impl<'a> DenseEma<'a> {
     fn stage(&self, index: usize) -> Stage {
         let (min, max, _) = parameters(self.specs);
         let period = min + index;
-        Stage::dense_ema(period, self.origin + self.position - 1,
-            self.position - (max - period), self.seeds[index], self.values[index])
+        Stage::dense_ema(
+            period,
+            self.origin + self.position - 1,
+            self.position - (max - period),
+            self.seeds[index],
+            self.values[index],
+        )
     }
 
     pub(super) fn into_bank(self, workspace: &AdmittedWorkspace) -> Result<Body> {
-        let resident = (self.values.capacity() + self.factors.capacity() + self.seeds.capacity()) as u128 * 8;
-        let mut bank = self.specs.start_bank(usize::MAX, &workspace.with_resident(resident))?;
-        let Body::Bank { stages, .. } = &mut bank else { unreachable!("EMA stage bank") };
+        let resident =
+            (self.values.capacity() + self.factors.capacity() + self.seeds.capacity()) as u128 * 8;
+        let mut bank = self
+            .specs
+            .start_bank(usize::MAX, &workspace.with_resident(resident))?;
+        let Body::Bank { stages, .. } = &mut bank else {
+            unreachable!("EMA stage bank")
+        };
         for (index, stage) in stages.iter_mut().enumerate() {
-            let StageState::Smooth(cascade) = stage else { unreachable!("EMA stage") };
+            let StageState::Smooth(cascade) = stage else {
+                unreachable!("EMA stage")
+            };
             cascade[0] = self.stage(index);
         }
         Ok(bank)
@@ -179,8 +235,10 @@ impl<'a> DenseEma<'a> {
 
 impl Warmup {
     pub(super) fn max_words(rows: usize) -> Result<usize> {
-        rows.checked_mul(3).and_then(|words| words.checked_add(HEADER))
-            .filter(|&words| words <= isize::MAX as usize / size_of::<f64>()).ok_or_else(capacity_error)
+        rows.checked_mul(3)
+            .and_then(|words| words.checked_add(HEADER))
+            .filter(|&words| words <= isize::MAX as usize / size_of::<f64>())
+            .ok_or_else(capacity_error)
     }
 
     pub(super) fn peak_bytes(rows: usize) -> u128 {
@@ -192,50 +250,97 @@ impl Warmup {
         words.len != 0 && (f64::from(SCHEMA)..f64::from(SCHEMA + 216)).contains(&words.get(0))
     }
 
-    pub(super) fn inspect(specs: StageSpecs, options: IndicatorOptions, words: Words<'_>) -> Result<(IndicatorCursor, Words<'_>)> {
+    pub(super) fn read_header<'a>(
+        specs: StageSpecs,
+        options: IndicatorOptions,
+        words: Words<'a>,
+    ) -> Result<(usize, usize, bool, Words<'a>, usize)> {
         let (min, max, matype) = parameters(specs);
         let invalid = invalid_state;
-        if words.len < HEADER || read_integer(&words.array::<2>(1)) != Some(min)
-            || read_integer(&words.array::<2>(3)) != Some(max) {
+        if words.len < HEADER
+            || read_integer(&words.array::<2>(1)) != Some(min)
+            || read_integer(&words.array::<2>(3)) != Some(max)
+        {
             return Err(invalid());
         }
         let tag = words.get(0);
         let sparse = tag == f64::from(schema(matype, options, true));
-        if !sparse && tag != f64::from(schema(matype, options, false)) { return Err(invalid()); }
+        if !sparse && tag != f64::from(schema(matype, options, false)) {
+            return Err(invalid());
+        }
         let history_start = read_integer(&words.array::<2>(5)).ok_or_else(invalid)?;
         let next_row = read_integer(&words.array::<2>(7)).ok_or_else(invalid)?;
         let span = next_row.checked_sub(history_start).ok_or_else(invalid)?;
         let body = words.sub(HEADER, words.len - HEADER);
         let stride = if sparse { 3 } else { 1 };
         let count = body.len / stride;
-        if !body.len.is_multiple_of(stride) || count >= warmup_rows(specs)
-            || count > span || sparse == (count == span) {
+        if !body.len.is_multiple_of(stride)
+            || count >= warmup_rows(specs)
+            || count > span
+            || sparse == (count == span)
+        {
             return Err(invalid());
         }
+        Ok((history_start, next_row, sparse, body, count))
+    }
+
+    fn walk_observations(
+        specs: StageSpecs,
+        options: IndicatorOptions,
+        body: Words<'_>,
+        rows: std::ops::Range<usize>,
+        sparse: bool,
+        count: usize,
+        mut on_obs: impl FnMut(Observation),
+    ) -> Result<IndicatorCursor> {
         let mut last_observation = None;
         for i in 0..count {
-            let seen = observation(body, history_start, sparse, i).ok_or_else(invalid)?;
-            if !(history_start..next_row).contains(&seen.row)
+            let seen = observation(body, rows.start, sparse, i).ok_or_else(invalid_state)?;
+            if !rows.contains(&seen.row)
                 || last_observation.is_some_and(|last| last >= seen.row)
                 || (needs_position(specs) && read_position(seen.row as f64) != Some(seen.row))
                 || (seen.value.is_nan() && options.nan_policy != NanPolicy::Propagate)
-                || (seen.value.is_infinite() && can_seed_early(specs, options)) {
-                return Err(invalid());
+                || (seen.value.is_infinite() && can_seed_early(specs, options))
+            {
+                return Err(invalid_state());
             }
             last_observation = Some(seen.row);
+            on_obs(seen);
         }
-        Ok((IndicatorCursor { history_start, next_row, last_observation }, body))
+        Ok(IndicatorCursor {
+            history_start: rows.start,
+            next_row: rows.end,
+            last_observation,
+        })
     }
 
-    pub(super) fn restore(record: Words<'_>, cursor: IndicatorCursor, workspace: &AdmittedWorkspace) -> Result<Self> {
-        let sparse = !(record.get(0) as u32 - SCHEMA).is_multiple_of(2);
-        let body = record.sub(HEADER, record.len - HEADER);
-        let stride = if sparse { 3 } else { 1 };
-        let mut observations = workspace.alloc_vec(body.len / stride, 0)?;
-        for i in 0..body.len / stride {
-            observations.push(observation(body, cursor.history_start, sparse, i).expect("preflight validated MAVP observation"));
-        }
-        Ok(Self { observations })
+    pub(super) fn inspect(
+        specs: StageSpecs,
+        options: IndicatorOptions,
+        words: Words<'_>,
+    ) -> Result<(IndicatorCursor, Words<'_>)> {
+        let (history_start, next_row, sparse, body, count) =
+            Self::read_header(specs, options, words)?;
+        let cursor = Self::walk_observations(
+            specs, options, body, history_start..next_row, sparse, count, |_| {},
+        )?;
+        Ok((cursor, body))
+    }
+
+    pub(super) fn decode(
+        specs: StageSpecs,
+        options: IndicatorOptions,
+        words: Words<'_>,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<(IndicatorCursor, Self)> {
+        let (history_start, next_row, sparse, body, count) =
+            Self::read_header(specs, options, words)?;
+        let mut observations = workspace.alloc_vec(count, 0)?;
+        let cursor = Self::walk_observations(
+            specs, options, body, history_start..next_row, sparse, count,
+            |seen| observations.push(seen),
+        )?;
+        Ok((cursor, Self { observations }))
     }
 
     pub(super) fn word_len(&self, cursor: IndicatorCursor) -> usize {
@@ -246,11 +351,21 @@ impl Warmup {
         self.observations.len() != cursor.range().len()
     }
 
-    pub(super) fn write(&self, specs: StageSpecs, options: IndicatorOptions, cursor: IndicatorCursor, words: &mut [f64]) {
+    pub(super) fn write(
+        &self,
+        specs: StageSpecs,
+        options: IndicatorOptions,
+        cursor: IndicatorCursor,
+        words: &mut [f64],
+    ) {
         let sparse = self.sparse(cursor);
         write_header(specs, options, cursor, sparse, words);
         if sparse {
-            for (seen, slot) in self.observations.iter().zip(words[HEADER..].chunks_exact_mut(3)) {
+            for (seen, slot) in self
+                .observations
+                .iter()
+                .zip(words[HEADER..].chunks_exact_mut(3))
+            {
                 write_integer(seen.row, &mut slot[..2]);
                 slot[2] = seen.value;
             }
@@ -263,44 +378,95 @@ impl Warmup {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
-        &mut self, specs: StageSpecs, cursor: IndicatorCursor, next: IndicatorCursor, values: &[Option<f64>],
-        observed: bool, clock: Clock, options: IndicatorOptions, workspace: &AdmittedWorkspace,
-    ) -> Result<(Option<Body>, Option<f64>)> {
+        &mut self,
+        specs: StageSpecs,
+        cursor: IndicatorCursor,
+        next: IndicatorCursor,
+        values: &[Option<f64>],
+        observed: bool,
+        clock: Clock,
+        options: IndicatorOptions,
+        workspace: &AdmittedWorkspace,
+    ) -> StepResult<(Option<Body>, Option<f64>)> {
         let row = next.next_row - 1;
         let position = needs_position(specs);
-        if position && (observed || options.window_clock == Clock::Positions)
-            && read_position(row as f64) != Some(row) {
-            return Err(invalid_state());
+        if position
+            && (observed || options.window_clock == Clock::Positions)
+            && read_position(row as f64) != Some(row)
+        {
+            return Err(invalid_state().into());
         }
-        if !observed { return Ok((None, None)); }
-        let value = if values[1].is_some_and(f64::is_nan) { f64::NAN } else { values[0].expect("joint MAVP observation") };
+        if !observed {
+            return Ok((None, None));
+        }
+        let value = if values[1].is_some_and(f64::is_nan) {
+            f64::NAN
+        } else {
+            values[0].expect("joint MAVP observation")
+        };
         let limit = warmup_rows(specs);
         let resident = self.observations.capacity() as u128 * size_of::<Observation>() as u128;
-        if self.observations.len() + 1 == limit || (value.is_infinite() && can_seed_early(specs, options)) {
+        if self.observations.len() + 1 == limit
+            || (value.is_infinite() && can_seed_early(specs, options))
+        {
             let (min, max, matype) = parameters(specs);
             let gaps = if options.window_clock == Clock::Positions {
-                if matches!(matype, 0 | 2 | 5) { max } else { usize::from(min == 1) }
-            } else { 0 };
+                if matches!(matype, 0 | 2 | 5) {
+                    max
+                } else {
+                    usize::from(min == 1)
+                }
+            } else {
+                0
+            };
             let mut bank = specs.start_bank(usize::MAX, &workspace.with_resident(resident))?;
             let aligned = !(value.is_infinite() && can_seed_early(specs, options));
             let mut prior = IndicatorCursor::new(cursor.history_start);
             for (count, seen) in self.observations.iter().enumerate() {
                 replay_gaps(&mut bank, specs, &mut prior, seen.row, gaps, clock, options)?;
-                warm_bank(&mut bank, specs, prior, seen.row, count, seen.value, clock, options, aligned)?;
+                warm_bank(
+                    &mut bank, specs, prior, seen.row, count, seen.value, clock, options, aligned,
+                )?;
                 prior = prior.candidate(seen.row, true)?;
             }
             replay_gaps(&mut bank, specs, &mut prior, row, gaps, clock, options)?;
-            let output = if self.observations.len() < MaStage::new(max, matype).expect("MAVP stage").lookback() {
-                warm_bank(&mut bank, specs, cursor, row, self.observations.len(), value, clock, options, aligned)?;
+            let output = if self.observations.len()
+                < MaStage::new(max, matype).expect("MAVP stage").lookback()
+            {
+                warm_bank(
+                    &mut bank,
+                    specs,
+                    cursor,
+                    row,
+                    self.observations.len(),
+                    value,
+                    clock,
+                    options,
+                    aligned,
+                )?;
                 None
             } else {
-                bank.advance_bank(specs, values, true, row, clock, options, cursor, Some(workspace))?
+                bank.advance_bank(
+                    specs,
+                    values,
+                    true,
+                    row,
+                    clock,
+                    options,
+                    cursor,
+                    Some(workspace),
+                )?
             };
             return Ok((Some(bank), output));
         }
 
         if self.observations.len() == self.observations.capacity() {
-            let capacity = self.observations.len().saturating_mul(2).max(1).min(limit - 1);
+            let capacity = self
+                .observations
+                .len()
+                .saturating_mul(2)
+                .max(1)
+                .min(limit - 1);
             let additional = capacity - self.observations.len();
             workspace.reserve(&mut self.observations, additional, resident)?;
         }
@@ -310,10 +476,20 @@ impl Warmup {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn warm_bank(bank: &mut Body, specs: StageSpecs, cursor: IndicatorCursor, row: usize, count: usize,
-    price: f64, clock: Clock, options: IndicatorOptions, aligned: bool,
+fn warm_bank(
+    bank: &mut Body,
+    specs: StageSpecs,
+    cursor: IndicatorCursor,
+    row: usize,
+    count: usize,
+    price: f64,
+    clock: Clock,
+    options: IndicatorOptions,
+    aligned: bool,
 ) -> Result<()> {
-    let Body::Bank { stages, .. } = bank else { unreachable!("MAVP warm-up bank"); };
+    let Body::Bank { stages, .. } = bank else {
+        unreachable!("MAVP warm-up bank");
+    };
     for (index, stage) in stages.iter_mut().enumerate() {
         if !aligned || count >= covered::alignment(specs, index) {
             stage.advance(specs.at(index), cursor, row, Some(price), clock, options)?;
@@ -322,11 +498,22 @@ fn warm_bank(bank: &mut Body, specs: StageSpecs, cursor: IndicatorCursor, row: u
     Ok(())
 }
 
-fn observation(body: Words<'_>, history_start: usize, sparse: bool, i: usize) -> Option<Observation> {
+fn observation(
+    body: Words<'_>,
+    history_start: usize,
+    sparse: bool,
+    i: usize,
+) -> Option<Observation> {
     if sparse {
-        Some(Observation { row: read_integer(&body.array::<2>(i * 3))?, value: body.get(i * 3 + 2) })
+        Some(Observation {
+            row: read_integer(&body.array::<2>(i * 3))?,
+            value: body.get(i * 3 + 2),
+        })
     } else {
-        Some(Observation { row: history_start.checked_add(i)?, value: body.get(i) })
+        Some(Observation {
+            row: history_start.checked_add(i)?,
+            value: body.get(i),
+        })
     }
 }
 
@@ -335,10 +522,26 @@ fn needs_position(specs: StageSpecs) -> bool {
     min == 1 || matches!(matype, 0 | 2 | 5 | 6)
 }
 
-fn replay_gaps(bank: &mut Body, specs: StageSpecs, prior: &mut IndicatorCursor, until: usize, gap_limit: usize,
-    clock: Clock, options: IndicatorOptions) -> Result<()> {
+fn replay_gaps(
+    bank: &mut Body,
+    specs: StageSpecs,
+    prior: &mut IndicatorCursor,
+    until: usize,
+    gap_limit: usize,
+    clock: Clock,
+    options: IndicatorOptions,
+) -> StepResult<()> {
     for row in prior.next_row.max(until.saturating_sub(gap_limit))..until {
-        bank.advance_bank(specs, &[None, None], false, row, clock, options, *prior, None)?;
+        bank.advance_bank(
+            specs,
+            &[None, None],
+            false,
+            row,
+            clock,
+            options,
+            *prior,
+            None,
+        )?;
         *prior = prior.candidate(row, false)?;
     }
     Ok(())
@@ -353,7 +556,15 @@ mod tests {
     #[test]
     fn dense_ema_captures_the_same_words_as_each_owned_transition() {
         let options = IndicatorOptions::default();
-        let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: 2, max_period: 5, matype: 1 }, options).unwrap();
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Mavp {
+                min_period: 2,
+                max_period: 5,
+                matype: 1,
+            },
+            options,
+        )
+        .unwrap();
         let mut plan = MaterializationPlan::new("EMA bank comparison", 10);
         let slot = plan.push_workspace(0, 64 * 1024);
         let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
@@ -367,13 +578,27 @@ mod tests {
         let start = 23;
         let rows = 0..prices.len();
         let marks = (1..=prices.len()).collect::<Vec<_>>();
-        let captured = codec.capture_pass(&[&data, &periods], start, rows.clone(), &marks, &workspace).unwrap();
+        let captured = codec
+            .capture_pass(&[&data, &periods], start, rows.clone(), &marks, &workspace)
+            .unwrap();
         let mut owned = codec.start(start, &workspace).unwrap();
         for (row, (end, record)) in rows.zip(captured.points.iter()) {
-            let value = codec.advance_row(&mut owned, start + row, &[Some(prices[row]), Some(selectors[row])],
-                codec.clock(), &workspace).unwrap();
+            let super::super::StepOutcome::Value(value) = codec
+                .advance_row(
+                    &mut owned,
+                    start + row,
+                    &[Some(prices[row]), Some(selectors[row])],
+                    codec.clock(),
+                    &workspace,
+                )
+                .unwrap()
+            else {
+                panic!("unexpected rescale decline");
+            };
             assert_eq!(captured.values.is_valid(row), value.is_some());
-            if let Some(value) = value { assert_eq!(captured.values.get_f64(row).to_bits(), value.to_bits()); }
+            if let Some(value) = value {
+                assert_eq!(captured.values.get_f64(row).to_bits(), value.to_bits());
+            }
             let mut words = vec![0.0; owned.word_len()];
             codec.write_words(&owned, &mut words).unwrap();
             assert_eq!(end, start + row + 1);
@@ -381,15 +606,100 @@ mod tests {
             assert_eq!(bits(record), bits(&words), "row {row}");
         }
         let mut restored = codec.restore(&captured.after, &workspace).unwrap();
-        let mut captured = codec.capture(&[&data, &periods], start, 0..prices.len(), &workspace).unwrap();
+        let mut captured = codec
+            .capture(&[&data, &periods], start, 0..prices.len(), &workspace)
+            .unwrap();
         for (offset, price) in [5.1, -2.4, 10.1].into_iter().enumerate() {
             let step = |state: &mut super::super::IndicatorState| {
-                codec.advance_row(state, start + prices.len() + offset, &[Some(price), Some(5.0)],
-                    codec.clock(), &workspace).unwrap().map(f64::to_bits)
+                let super::super::StepOutcome::Value(value) = codec
+                    .advance_row(
+                        state,
+                        start + prices.len() + offset,
+                        &[Some(price), Some(5.0)],
+                        codec.clock(),
+                        &workspace,
+                    )
+                    .unwrap()
+                else {
+                    panic!("unexpected rescale decline");
+                };
+                value.map(f64::to_bits)
             };
             let expected = step(&mut owned);
             assert_eq!(step(&mut restored), expected);
             assert_eq!(step(&mut captured), expected);
         }
+    }
+
+    #[test]
+    fn mavp_warmup_and_covered_decode_validate_single_pass() {
+        use volas_core::VolasError;
+
+        let options = IndicatorOptions {
+            nan_policy: NanPolicy::Raise,
+            ..IndicatorOptions::default()
+        };
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::Mavp {
+                min_period: 2,
+                max_period: 5,
+                matype: 1,
+            },
+            options,
+        )
+        .unwrap();
+        let mut plan = MaterializationPlan::new("MAVP decode validation", 16);
+        let slot = plan.push_workspace(0, 64 * 1024);
+        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+
+        // Warmup record (fewer than max_period - 1 rows).
+        let mut state = codec.start(10, &workspace).unwrap();
+        for (i, price) in [10.0, 11.0, 12.0].into_iter().enumerate() {
+            codec
+                .advance_row(
+                    &mut state,
+                    10 + i,
+                    &[Some(price), Some(3.0)],
+                    codec.clock(),
+                    &workspace,
+                )
+                .unwrap();
+        }
+        let mut warmup_words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut warmup_words).unwrap();
+        let mut budget = MemoryBudget::host_default();
+        assert!(codec.decode_state(&warmup_words, &mut budget).is_ok());
+
+        // Corrupt warmup record: NaN observation under Raise policy.
+        let mut bad_warmup = warmup_words.clone();
+        bad_warmup[HEADER] = f64::NAN;
+        assert!(matches!(
+            codec.decode_state(&bad_warmup, &mut budget),
+            Err(VolasError::Value(_))
+        ));
+
+        // Covered record.
+        let prices = Column::f64(vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
+        let selectors = Column::f64(vec![2.0, 2.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
+        let source = MavpSource {
+            prices: &prices,
+            selectors: &selectors,
+            coverage: 0..7,
+            keep_from: 3,
+        };
+        let pass = codec
+            .capture_mavp_pass(&source, 0..7, &[], &workspace)
+            .unwrap();
+        assert!(codec.decode_state(&pass.after, &mut budget).is_ok());
+
+        // Corrupt covered record: truncate trailing lane word.
+        let mut bad_covered = pass.after.clone();
+        bad_covered.pop();
+        assert!(matches!(
+            codec.decode_state(&bad_covered, &mut budget),
+            Err(VolasError::Value(_))
+        ));
     }
 }

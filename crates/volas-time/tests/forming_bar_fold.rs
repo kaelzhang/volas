@@ -1,0 +1,298 @@
+use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_time::{Agg, AggSpec, FoldOutcome, FormingBar, TimeFrame};
+
+fn dt_index(ts: &[i64]) -> Index {
+    Index::new(None, IndexKind::Datetime(ts.to_vec().into(), Tz::Utc)).unwrap()
+}
+
+fn bar_f64(ts: i64, names: &[&str], vals: &[f64]) -> DataFrame {
+    DataFrame::new(
+        names.iter().map(|s| (*s).to_owned()).collect(),
+        vals.iter().map(|&v| Column::f64(vec![v])).collect(),
+        Some(dt_index(&[ts])),
+    )
+    .unwrap()
+}
+
+fn bar_i64(ts: i64, names: &[&str], vals: &[i64]) -> DataFrame {
+    DataFrame::new(
+        names.iter().map(|s| (*s).to_owned()).collect(),
+        vals.iter().map(|&v| Column::i64(vec![v])).collect(),
+        Some(dt_index(&[ts])),
+    )
+    .unwrap()
+}
+
+#[test]
+fn fold_forming_row_combines_in_place() {
+    let mut budget = MemoryBudget::host_default();
+    let seed = bar_f64(0, &["high", "vol"], &[2.0, 20.0]);
+    let spec = AggSpec::new(
+        Agg::Last,
+        [("high".into(), Agg::Max), ("vol".into(), Agg::Sum)],
+    );
+    let mut fb = FormingBar::from_bars(seed, TimeFrame::Hour1, spec, &mut budget).unwrap();
+
+    let bar = bar_f64(1, &["high", "vol"], &[5.0, 3.0]);
+    match fb.fold_bar(&bar, 0, &mut budget).unwrap() {
+        FoldOutcome::Updated {
+            row,
+            replaced_last_fine,
+        } => {
+            assert!(!replaced_last_fine);
+            assert_eq!(row.column("high").unwrap().get_f64(0), 5.0); // max(2, 5)
+            assert_eq!(row.column("vol").unwrap().get_f64(0), 23.0); // 20 + 3
+        }
+        FoldOutcome::RolledOver { .. } => panic!("expected same-period update"),
+    }
+
+    // Re-folding over unchanged open bars keeps the exact values.
+    let refolded = fb.refold(&mut budget).unwrap();
+    assert_eq!(refolded.column("high").unwrap().get_f64(0), 5.0);
+    assert_eq!(refolded.column("vol").unwrap().get_f64(0), 23.0);
+}
+
+#[test]
+fn a_fold_that_overflows_changes_nothing() {
+    let mut budget = MemoryBudget::host_default();
+    let spec = AggSpec::new(
+        Agg::Last,
+        [("high".into(), Agg::Max), ("volume".into(), Agg::Sum)],
+    );
+    let seed = bar_i64(0, &["high", "volume"], &[1, i64::MAX - 5]);
+    let mut fb =
+        FormingBar::from_bars(seed.clone(), TimeFrame::Hour1, spec.clone(), &mut budget).unwrap();
+
+    // `high` (max) folds fine, `volume` (sum) overflows: neither is written.
+    let overflow_bar = bar_i64(1, &["high", "volume"], &[50, 6]);
+    assert!(matches!(
+        fb.fold_bar(&overflow_bar, 0, &mut budget),
+        Err(VolasError::Overflow(_))
+    ));
+    assert!(fb.bars().unwrap().equals(&seed));
+    assert_eq!(fb.last_ts(), Some(0));
+
+    // A bar that fits succeeds cleanly.
+    let fits = bar_i64(1, &["high", "volume"], &[50, 5]);
+    match fb.fold_bar(&fits, 0, &mut budget).unwrap() {
+        FoldOutcome::Updated {
+            row,
+            replaced_last_fine,
+        } => {
+            assert!(!replaced_last_fine);
+            assert_eq!(
+                (
+                    row.column("high").unwrap().as_i64().unwrap()[0],
+                    row.column("volume").unwrap().as_i64().unwrap()[0]
+                ),
+                (50, i64::MAX)
+            );
+        }
+        FoldOutcome::RolledOver { .. } => panic!("expected same-period update"),
+    }
+
+    // A re-cumulation (same-timestamp revision) that overflows changes nothing either.
+    let period = DataFrame::new(
+        vec!["high".into(), "volume".into()],
+        vec![Column::i64(vec![3, 4]), Column::i64(vec![i64::MAX, 0])],
+        Some(dt_index(&[0, 1])),
+    )
+    .unwrap();
+    let mut fb2 =
+        FormingBar::from_cumulated(TimeFrame::Hour1, spec, Some(period.clone()), None).unwrap();
+    let bad_rev = bar_i64(1, &["high", "volume"], &[4, 1]);
+    assert!(matches!(
+        fb2.fold_bar(&bad_rev, 0, &mut budget),
+        Err(VolasError::Overflow(_))
+    ));
+    assert!(fb2.bars().unwrap().equals(&period));
+
+    // Re-sent bar that does not overflow succeeds.
+    let ok_rev = bar_i64(1, &["high", "volume"], &[4, 0]);
+    match fb2.fold_bar(&ok_rev, 0, &mut budget).unwrap() {
+        FoldOutcome::Updated {
+            row,
+            replaced_last_fine,
+        } => {
+            assert!(replaced_last_fine);
+            assert_eq!(row.column("volume").unwrap().as_i64().unwrap()[0], i64::MAX);
+        }
+        FoldOutcome::RolledOver { .. } => panic!("expected revision"),
+    }
+}
+
+#[test]
+fn fold_forming_row_over_the_only_nan() {
+    let mut budget = MemoryBudget::host_default();
+    let spec = AggSpec::new(Agg::Last, Vec::new());
+    let seed = bar_f64(0, &["x"], &[f64::NAN]);
+    assert!(seed.column("x").unwrap().has_nan());
+    let mut fb = FormingBar::from_bars(seed, TimeFrame::Hour1, spec, &mut budget).unwrap();
+
+    // A missing aggregate stays missing through a fold; re-cumulating the period
+    // (its re-sent bar) writes the value and clears the fact.
+    let next = bar_f64(1, &["x"], &[5.0]);
+    match fb.fold_bar(&next, 0, &mut budget).unwrap() {
+        FoldOutcome::Updated { row, .. } => {
+            assert!(row.column("x").unwrap().has_nan());
+        }
+        FoldOutcome::RolledOver { .. } => panic!("expected update"),
+    }
+    let mut fb_resent = FormingBar::from_bars(
+        bar_f64(0, &["x"], &[f64::NAN]),
+        TimeFrame::Hour1,
+        AggSpec::new(Agg::Last, Vec::new()),
+        &mut budget,
+    )
+    .unwrap();
+    let rev = bar_f64(0, &["x"], &[5.0]);
+    match fb_resent.fold_bar(&rev, 0, &mut budget).unwrap() {
+        FoldOutcome::Updated {
+            row,
+            replaced_last_fine,
+        } => {
+            assert!(replaced_last_fine);
+            assert_eq!(row.column("x").unwrap().get_f64(0), 5.0);
+            assert!(!row.column("x").unwrap().has_nan());
+        }
+        FoldOutcome::RolledOver { .. } => panic!("expected revision"),
+    }
+}
+
+#[test]
+fn fold_forming_row_writing_a_nan() {
+    let mut budget = MemoryBudget::host_default();
+    for agg in [Agg::Last, Agg::Sum] {
+        let spec = AggSpec::new(agg, Vec::new());
+        let seed = bar_f64(0, &["x"], &[1.0]);
+        assert!(!seed.column("x").unwrap().has_nan());
+        let mut fb = FormingBar::from_bars(seed, TimeFrame::Hour1, spec, &mut budget).unwrap();
+        let incoming = bar_f64(1, &["x"], &[f64::NAN]);
+        match fb.fold_bar(&incoming, 0, &mut budget).unwrap() {
+            FoldOutcome::Updated { row, .. } => {
+                assert!(row.column("x").unwrap().has_nan(), "agg={agg:?}");
+            }
+            FoldOutcome::RolledOver { .. } => panic!("expected update"),
+        }
+    }
+}
+
+#[test]
+fn prepared_fold_checks_each_destination_before_reducing_the_next() {
+    for names in [["close", "volume"], ["volume", "close"]] {
+        for replace in [false, true] {
+            let mut budget = MemoryBudget::host_default();
+            let make = |ts: i64, close: i64, volume: i64| {
+                let vals = names.map(|n| if n == "close" { close } else { volume });
+                bar_i64(ts, &names, &vals)
+            };
+            let base = make(0, 1 << 53, i64::MAX);
+            let spec = AggSpec::new(Agg::Sum, Vec::new());
+            let mut fb =
+                FormingBar::from_bars(base.clone(), TimeFrame::Hour1, spec, &mut budget).unwrap();
+            if replace {
+                let zero = make(1, 0, 0);
+                fb.fold_bar(&zero, 0, &mut budget).unwrap();
+            }
+            let ts = 1;
+            let snapshot_bars = fb.bars().unwrap().try_clone().unwrap();
+
+            // Check that both precision loss on `close` (above 2^53) and overflow on `volume`
+            // are checked atomically in column order before committing.
+            for _ in 0..2 {
+                let incoming = make(ts, 1, 1);
+                let committed = budget.committed();
+                let mut probe = fb.clone();
+                let err = probe
+                    .fold_batch_checked(&incoming, &Tz::Utc, None, &mut budget, |name, val| {
+                        if name == "close" && val.unsigned_abs() > (1u64 << 53) {
+                            Err(VolasError::PrecisionLoss(format!(
+                                "column {name:?} exceeds f64 exact integer"
+                            )))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .unwrap_err();
+                if names[0] == "close" {
+                    assert!(
+                        matches!(err, VolasError::PrecisionLoss(ref m) if m.contains("close"))
+                            || matches!(err, VolasError::Overflow(_)),
+                        "{err}"
+                    );
+                } else {
+                    assert!(matches!(err, VolasError::Overflow(_)), "{err}");
+                }
+                assert!(fb.bars().unwrap().equals(&snapshot_bars));
+                assert_eq!(budget.committed(), committed);
+            }
+
+            // A legal incoming bar succeeds cleanly.
+            let ok_bar = make(ts, -1, 0);
+            let (rows, replaces_forming) = fb
+                .fold_batch_checked(&ok_bar, &Tz::Utc, None, &mut budget, |name, val| {
+                    if name == "close" && val.unsigned_abs() > (1u64 << 53) {
+                        Err(VolasError::PrecisionLoss(format!(
+                            "column {name:?} exceeds f64 exact integer"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap();
+            assert!(replaces_forming);
+            assert_eq!(
+                rows.column("close").unwrap().as_i64().unwrap()[0],
+                (1 << 53) - 1
+            );
+            assert_eq!(
+                rows.column("volume").unwrap().as_i64().unwrap()[0],
+                i64::MAX
+            );
+        }
+    }
+}
+
+#[test]
+fn defer_non_memory_propagates_memory_and_defers_other_errors() {
+    let mut budget = MemoryBudget::host_default();
+    let spec = AggSpec::new(Agg::Last, Vec::new());
+    let seed = bar_i64(0, &["x"], &[1]);
+    let before = seed.try_clone().unwrap();
+
+    // 1. Memory error during lossless cast in `follow` propagates as VolasError::Memory.
+    let mut fb_mem =
+        FormingBar::from_bars(seed.clone(), TimeFrame::Hour1, spec.clone(), &mut budget).unwrap();
+    let after_f64 = bar_f64(0, &["x"], &[1.0]);
+    let mut zero_budget = MemoryBudget::with_cap(Some(0));
+    let mem_err = fb_mem.follow(Some(&before), Some(&after_f64), None, &mut zero_budget);
+    assert!(matches!(mem_err, Err(VolasError::Memory(_))), "{mem_err:?}");
+
+    // 2. Non-memory cast failure (e.g. I64 -> Utf8) is deferred: follow succeeds and sets refold_next / replaces open bars.
+    let mut fb_defer =
+        FormingBar::from_bars(seed.clone(), TimeFrame::Hour1, spec.clone(), &mut budget).unwrap();
+    let after_str = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::str(vec!["hello".into()])],
+        Some(dt_index(&[0])),
+    )
+    .unwrap();
+    fb_defer
+        .follow(Some(&before), Some(&after_str), None, &mut budget)
+        .unwrap();
+    assert_eq!(
+        fb_defer.bars().unwrap().column("x").unwrap().dtype(),
+        volas_core::DType::Utf8
+    );
+
+    // 3. Valid lossless cast (I64 -> F64) with sufficient budget succeeds and retains bars.
+    let mut fb_ok = FormingBar::from_bars(seed, TimeFrame::Hour1, spec, &mut budget).unwrap();
+    fb_ok
+        .follow(Some(&before), Some(&after_f64), None, &mut budget)
+        .unwrap();
+    assert_eq!(
+        fb_ok.bars().unwrap().column("x").unwrap().dtype(),
+        volas_core::DType::F64
+    );
+    assert_eq!(fb_ok.bars().unwrap().column("x").unwrap().get_f64(0), 1.0);
+}

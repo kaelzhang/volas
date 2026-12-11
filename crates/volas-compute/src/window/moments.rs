@@ -15,7 +15,7 @@ pub(super) const DIRECT_ROWS: usize = 256;
 fn direct<const KURTOSIS: bool, const FINITE: bool>(
     rows: &[f64], present: &mut Vec<f64>, normalized: &mut Vec<f64>, minimum: usize, budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     super::tests::count_statistic_work(rows.len());
     if !FINITE && crate::missing::any_nan(rows) {
         present.clear();

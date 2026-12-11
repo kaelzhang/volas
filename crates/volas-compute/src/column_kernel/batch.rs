@@ -6,21 +6,10 @@ use std::ops::Range;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{AdmittedPlan, Clock, Column, IndicatorOptions, MemoryBudget, PlanSlot, Result, VolasError};
 
-use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs};
+use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
 
-use super::{admit, contiguous_input, contiguous_input_bytes, is_dense_float, output, run};
-
-#[derive(Clone, Copy)]
-pub(crate) enum Footprint {
-    Trailing(usize),
-}
-
-impl Footprint {
-    pub(crate) fn lookback(self) -> usize {
-        let Self::Trailing(before) = self;
-        before
-    }
-}
+use super::{admit, contiguous_input, contiguous_input_bytes, output, run};
+use crate::missing::is_dense_float;
 
 pub(crate) enum Layout<'a> {
     Positions(Range<usize>),
@@ -108,32 +97,31 @@ impl Lines for Option<Vec<f64>> {
 /// Generic kernels receive equal-length operands. Output readiness depends on
 /// the span or seed, and each output is projected onto the original labels.
 pub(crate) fn evaluate<const N: usize, T: Lines>(
-    inputs: [&Column; N], footprint: Footprint, options: IndicatorOptions, budget: &mut MemoryBudget,
+    inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace) -> Result<T>,
 ) -> Result<T::Columns> {
-    evaluate_with_layout(inputs, footprint, None, options, budget, |inputs, workspace, _| kernel(inputs, workspace))
+    evaluate_with_layout(inputs, lookback, None, origin, options, budget, |inputs, workspace, _| kernel(inputs, workspace))
 }
 
 /// A position window can read different lag ranges from its operands.
 pub(crate) fn evaluate_with_support<const N: usize>(
     inputs: [&Column; N], lookback: usize, lags: [&[(usize, usize)]; N],
-    options: IndicatorOptions, budget: &mut MemoryBudget,
+    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace) -> Result<Vec<f64>>,
 ) -> Result<Column> {
-    evaluate_with_layout(inputs, Footprint::Trailing(lookback), Some(lags), options, budget,
+    evaluate_with_layout(inputs, lookback, Some(lags), origin, options, budget,
         |inputs, workspace, _| kernel(inputs, workspace))
 }
 
 pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
-    inputs: [&Column; N], footprint: Footprint, support: Option<[&[(usize, usize)]; N]>,
-    options: IndicatorOptions, budget: &mut MemoryBudget,
+    inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
+    origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
     kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<T>,
 ) -> Result<T::Columns> {
     let len = inputs[0].len();
-    let lookback = footprint.lookback();
     let clock = KernelClock::Window { span: lookback.saturating_add(1) };
     if inputs.iter().all(|input| is_dense_float(input)) {
-        validate_inputs(&inputs, &(0..len), clock, volas_core::NanPolicy::Propagate)?;
+        validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
         let staging: u128 = inputs.iter().map(|input| contiguous_input_bytes(input)).sum();
         let output_bytes = len as u128 * T::COUNT as u128 * size_of::<f64>() as u128;
         return admit(len, T::COUNT, staging + output_bytes, budget, |workspace, admitted, first| {
@@ -149,7 +137,7 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
             })
         });
     }
-    run(&inputs, clock, options, T::COUNT, budget, |plan, workspace, admitted, first| {
+    run(&inputs, origin, clock, options, T::COUNT, budget, |plan, workspace, admitted, first| {
         let layout = if options.window_clock == Clock::Positions {
             Layout::Positions(0..len)
         } else {

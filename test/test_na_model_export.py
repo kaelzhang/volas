@@ -7,7 +7,7 @@ import pickle
 import numpy as np
 import pytest
 
-from volas import NA, DataFrame, DirectiveValueError, Series, read_csv
+from volas import NA, DataFrame, DirectiveValueError, Series, errors, read_csv
 
 
 BIG = 2**53 + 1
@@ -93,16 +93,15 @@ def test_mixed_dense_frame_and_row_export_as_typed_objects():
 
 
 def test_explicit_numeric_conversion_and_filler_are_lossless():
-    with pytest.raises(OverflowError):
+    with pytest.raises(errors.PrecisionLossError):
         series_of([BIG]).to_numpy(dtype="float64")
     with pytest.raises(OverflowError):
         series_of([128]).to_numpy(dtype="int8")
     with pytest.raises(OverflowError):
         series_of([1, NA], dtype="int64").to_numpy(dtype="uint8", na_value=-1)
-    with pytest.raises(OverflowError):
+    with pytest.raises(errors.PrecisionLossError):
         series_of([1.5]).to_numpy(dtype="int64")
-    with pytest.raises(OverflowError):
-        series_of([123]).to_numpy(dtype="U2")
+    np.testing.assert_array_equal(series_of([123]).to_numpy(dtype="U2"), np.array([123]).astype("U2"))
     as_text = series_of(["ab", NA], dtype="str").to_numpy(dtype="U", na_value="missing")
     assert as_text.tolist() == ["ab", "missing"]
 
@@ -112,7 +111,7 @@ def test_pandas_numpy_nullable_integer_promotion_reports_overflow():
     series = series_of([BIG, NA], dtype="int64")
     frame = DataFrame({"x": series})
     for source in (series, frame):
-        with pytest.raises(OverflowError):
+        with pytest.raises(errors.PrecisionLossError):
             source.to_pandas(dtype_backend="numpy")
 
 
@@ -120,7 +119,7 @@ def test_fill_into_checks_every_column_and_filler_before_writing():
     frame = DataFrame({"x": mixed_float(), "y": [1, 2, BIG]})
     destination = np.full((3, 2), -123.0)[:, ::-1]
     expected = destination.copy()
-    with pytest.raises(OverflowError):
+    with pytest.raises(errors.PrecisionLossError):
         frame.fill_into(destination, na_value=0)
     np.testing.assert_array_equal(destination, expected)
     with pytest.raises(TypeError):
@@ -129,6 +128,109 @@ def test_fill_into_checks_every_column_and_filler_before_writing():
     frame.fill_into(destination[:, :1], columns=["x"], na_value=17)
     np.testing.assert_array_equal(destination[:, 0], [1.5, 17.0, np.nan])
     np.testing.assert_array_equal(destination[:, 1], expected[:, 1])
+
+
+def test_float64_exports_round_to_narrower_float_targets():
+    frame = DataFrame({"x": [0.1, 1.3, NA]})
+    expected_f32 = np.array([[np.float32(0.1)], [np.float32(1.3)], [np.nan]], dtype=np.float32)
+    expected_f16 = np.array([[np.float16(0.1)], [np.float16(1.3)], [np.nan]], dtype=np.float16)
+
+    got_f32 = frame.to_numpy(dtype="float32")
+    assert got_f32.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(got_f32, expected_f32)
+    np.testing.assert_array_equal(np.asarray(frame, dtype="float32"), expected_f32)
+    np.testing.assert_array_equal(frame["x"].to_numpy(dtype="float32"), expected_f32[:, 0])
+    np.testing.assert_array_equal(frame.exec("x", dtype="float32"), expected_f32[:, 0])
+
+    got_f16 = frame.to_numpy(dtype="float16")
+    assert got_f16.dtype == np.dtype("float16")
+    np.testing.assert_array_equal(got_f16, expected_f16)
+    np.testing.assert_array_equal(frame["x"].to_numpy(dtype="float16"), expected_f16[:, 0])
+
+    out = np.full((3, 1), -1.0, dtype=np.float32)
+    frame.fill_into(out)
+    assert out[0, 0] == np.float32(0.1)
+    np.testing.assert_array_equal(out, expected_f32)
+
+    # Exact integer endpoints succeed for float32; integers outside the float32
+    # mantissa width raise PrecisionLossError on every export path.
+    exact_f32 = DataFrame({"i": [2**24, NA]})
+    out_exact = np.full((2, 1), -1.0, dtype=np.float32)
+    exact_f32.fill_into(out_exact)
+    np.testing.assert_array_equal(
+        out_exact, np.array([[np.float32(2**24)], [np.nan]], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        exact_f32.to_numpy(dtype="float32"),
+        np.array([[np.float32(2**24)], [np.nan]], dtype=np.float32),
+    )
+
+    inexact_f32 = DataFrame({"i": [2**24 + 1, NA]})
+    out_i = np.full((2, 1), -1.0, dtype=np.float32)
+    with pytest.raises(errors.PrecisionLossError, match="is not exactly representable as float32"):
+        inexact_f32.fill_into(out_i)
+    np.testing.assert_array_equal(out_i, [[-1.0], [-1.0]])
+    for fn in (
+        lambda: inexact_f32.to_numpy(dtype="float32"),
+        lambda: inexact_f32["i"].to_numpy(dtype="float32"),
+        lambda: inexact_f32.exec("i", dtype="float32"),
+        lambda: inexact_f32["i"].astype("float32"),
+    ):
+        with pytest.raises(errors.PrecisionLossError) as ei:
+            fn()
+        assert isinstance(ei.value, ValueError)
+
+    wide_bad = DataFrame({"i": [BIG]})
+    out_bad = np.full((1, 1), -1.0, dtype=np.float32)
+    with pytest.raises(errors.PrecisionLossError, match="is not exactly representable as float32"):
+        wide_bad.fill_into(out_bad)
+    np.testing.assert_array_equal(out_bad, [[-1.0]])
+
+
+def test_integer_to_float_width_exactness_and_negative_zero_to_int():
+    # float16: 2**11 succeeds, 2**11 + 1 raises PrecisionLossError, > 65504 raises OutOfBoundsError
+    np.testing.assert_array_equal(
+        DataFrame({"i": [2**11]}).to_numpy(dtype="float16"),
+        np.array([[np.float16(2**11)]], dtype=np.float16),
+    )
+    with pytest.raises(errors.PrecisionLossError):
+        DataFrame({"i": [2**11 + 1]}).to_numpy(dtype="float16")
+    with pytest.raises(errors.OutOfBoundsError):
+        DataFrame({"i": [70000]}).to_numpy(dtype="float16")
+
+    # int32 -> float32 checks 24-bit exactness too
+    s_i32 = DataFrame({"i": np.array([2**24 + 1], dtype=np.int32)})["i"]
+    with pytest.raises(errors.PrecisionLossError):
+        s_i32.to_numpy(dtype="float32")
+    with pytest.raises(errors.PrecisionLossError):
+        DataFrame({"i": [1, NA]}).to_numpy(dtype="float32", na_value=2**24 + 1)
+
+    # cell write of inexact integer into float32 raises PrecisionLossError
+    f32_col = DataFrame({"x": np.array([1.0], dtype=np.float32)})["x"]
+    with pytest.raises(errors.PrecisionLossError):
+        f32_col[0] = 2**24 + 1
+
+    # float64 -> float32 of a float value keeps IEEE nearest rounding
+    np.testing.assert_array_equal(
+        DataFrame({"x": [0.1]}).to_numpy(dtype="float32"),
+        np.array([[np.float32(0.1)]], dtype=np.float32),
+    )
+
+    # -0.0 -> integer converts to 0 on astype and export alike
+    for target in ("int64", "int32"):
+        assert DataFrame({"x": [-0.0]})["x"].astype(target).to_list() == [0]
+        np.testing.assert_array_equal(
+            DataFrame({"x": [-0.0]}).to_numpy(dtype=target),
+            np.array([[0]], dtype=target),
+        )
+        np.testing.assert_array_equal(
+            DataFrame({"x": [1, NA]}).to_numpy(dtype=target, na_value=-0.0),
+            np.array([[1], [0]], dtype=target),
+        )
+    np.testing.assert_array_equal(
+        DataFrame({"x": [-0.0]}).to_numpy(dtype="uint8"),
+        np.array([[0]], dtype=np.uint8),
+    )
 
 
 def test_exec_uses_shared_numpy_admission_and_nan_policy():

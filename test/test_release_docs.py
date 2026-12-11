@@ -97,9 +97,16 @@ def test_migration_guide_covers_breaking_changes(section, details):
 @pytest.mark.parametrize(("area", "details"), [
     ("`volas_compute` resume functions", (
         "`(Vec<f64>, Vec<f64>)`",
-        "`raw::indicators::*_resume` takes `&[f64; N]` and returns `Option<Vec<f64>>`",
-        "`indicators::*_resume` keeps a slice and also returns `Option<Vec<f64>>`",
-        "`tsi_resume_with`", "`out: &mut Vec<f64>`",
+        "`volas_compute::{raw, pass, missing}`",
+        "no longer public",
+        "`volas_compute::indicators::*`",
+        "`volas_compute::kernels::*`",
+        "`IndicatorOptions`",
+        "`MemoryBudget`",
+        "`volas_compute::IndicatorCodec`",
+        "`advance_row`",
+        "`advance_words`",
+        "`write_words`",
     )),
     ("Rust directive execution", (
         "`execute_refresh`", "`execute_resume_one`", "`execute_resume_one_node`",
@@ -108,17 +115,20 @@ def test_migration_guide_covers_breaking_changes(section, details):
         "source-bound checkpoint", "memory budget", "nullable column",
         "`Ok(None)`", "`Err(VolasError::Memory(_))`",
     )),
-    ("Raw input extents and continuation outputs", (
-        "unequal input lengths", "empty output", "`tr_at`", "`stoch_fastk_at`", "`NaN`",
-        "`None`", "`out` and `next` untouched",
+    ("Indicator input extents and continuation outputs", (
+        "shorter column", "equal-length columns", "valid row bounds",
+        "`volas_compute::indicators::*`", "`volas_compute::IndicatorCodec`",
+        "`Err`", "without mutating caller buffers",
     )),
     ("Rust computed columns", (
-        "`set_computed(&mut self, name: &str, directive: Directive, reach: Reach) -> Result<()>`",
-        "`set_computed_column`", "`volas_directive::lookback::reach`", "`Ok(())`", "`VolasError::Overflow`",
-        "`DataFrame::check_computed_positions`",
+        "`volas_directive::LiveFrame`",
+        "`LiveFrame::set_computed(&mut self, name: &str, directive: Ast, reach: Reach) -> Result<()>`",
+        "`volas_directive::lookback::reach`", "`Ok(())`", "`VolasError::Overflow`",
+        "`LiveFrame::install_computed`", "`LiveFrame::publish_computed`",
+        "`LiveFrame::advance_computed`", "`LiveFrame::refresh_cached`",
     )),
     ("Core table and error APIs", (
-        "`Column::join_lossless`",
+        "`Column::{neg, concat, top_positions, join_lossless}`",
     )),
     ("Names of cumulative indexes", (
         "The first aggregate row uses the destination index name",

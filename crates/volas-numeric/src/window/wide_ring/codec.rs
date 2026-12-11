@@ -1,6 +1,6 @@
 //! Window frames store physical FIFO slots followed by the finite sum's state.
 
-use crate::state_words::{decode_u64, decode_unsigned, encode_u64};
+use crate::state_words::{decode_u64, decode_unsigned_bounded, encode_u64};
 
 use super::{
     COMPACT_TERMS, MAX_COUNT, SlidingWideSum, Wide, WideWindowError, admitted, finite_term,
@@ -13,7 +13,7 @@ const VALUE_WORDS: usize = 3;
 const RECORD_WORDS: usize = 6;
 
 fn count(word: f64, max: usize) -> Result<usize, WideWindowError> {
-    decode_unsigned(word, (max as u64).min(MAX_COUNT))
+    decode_unsigned_bounded(word, (max as u64).min(MAX_COUNT))
         .map(|count| count as usize)
         .ok_or(WideWindowError::Invalid)
 }
@@ -31,7 +31,7 @@ fn record_words(record: Record) -> [f64; RECORD_WORDS] {
     [first_lo, first_hi, len_lo, len_hi, bits_lo, bits_hi]
 }
 
-fn checked_len(len: usize, count: usize, sparse: bool) -> Option<usize> {
+pub(super) fn checked_len(len: usize, count: usize, sparse: bool) -> Option<usize> {
     HEADER.checked_add(VALUE_WORDS.checked_mul(len)?)?
         .checked_add(count.checked_mul(if sparse { RECORD_WORDS } else { VALUE_WORDS })?)
 }
@@ -49,7 +49,7 @@ impl SlidingWideSum {
         }
     }
 
-    fn expansion_count(&self) -> usize {
+    pub(super) fn expansion_count(&self) -> usize {
         if self.sparse.is_active() {
             let mut count = 0;
             self.sparse.records(|_| count += 1);
@@ -57,11 +57,6 @@ impl SlidingWideSum {
         } else {
             self.sum.word_count()
         }
-    }
-
-    /// The current frame length without padding the unused FIFO or expansion capacity.
-    pub fn encoded_len(&self) -> usize {
-        checked_len(self.len(), self.expansion_count(), self.sparse.is_active()).unwrap()
     }
 
     /// Write the entire frame in caller-owned storage. A wrong-size buffer
@@ -159,7 +154,7 @@ impl SlidingWideSum {
             }
             terms[index] = term;
             previous_power = power;
-            self.add_finite(-term, None);
+            self.add_finite(-term);
             charge(1);
         }
         if !self.sum.is_empty() {

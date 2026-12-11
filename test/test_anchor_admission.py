@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import volas
+from test.export_peak_measurement import measuring_child_env
 
 RSS_LIMIT_BYTES = 384 * 1024 * 1024
 
@@ -22,7 +23,7 @@ def watchdog_environment(tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
     # The watchdog includes interpreter startup. Build private bytecode once so
     # compiling pandas and NumPy source is outside the cache measurement even
     # when the caller selects an empty PYTHONPYCACHEPREFIX.
-    env = {**os.environ, "PYTHONPYCACHEPREFIX": str(tmp_path_factory.mktemp("anchor-bytecode"))}
+    env = measuring_child_env({"PYTHONPYCACHEPREFIX": str(tmp_path_factory.mktemp("anchor-bytecode"))})
     warm = {key: value for key, value in env.items() if key != "PYTHONDONTWRITEBYTECODE"}
     subprocess.run(
         [sys.executable, "-c", "import numpy.testing, pandas, volas"],

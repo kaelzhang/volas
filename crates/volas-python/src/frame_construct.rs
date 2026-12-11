@@ -1,23 +1,34 @@
 //! `DataFrame` construction, the windowing setup, and frame-level accessors
 //! (timezone, shape, index, dtypes, the `.iloc`/`.loc`/`.iat`/`.at` accessors).
 
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{CmpOp, DataFrame, Derivation, FloatNaNMode, IndicatorOptions, ReductionOptions, Tz};
+use volas_core::{
+    CmpOp, DataFrame, FloatNaNMode, IndicatorOptions, ReductionOptions, Tz, VolasError,
+};
+use volas_directive::live::{Derivation, LiveFrame, TfDerivation};
+use volas_time::FormingBar;
 
+use crate::coerce::parse_cast_target;
+use crate::convert::index_values;
+use crate::errors::pyerr;
+use crate::frame::PyDataFrame;
+use crate::frame_bounded::{Bounds, LookbackBound};
+use crate::frame_index::{DataFrameAt, DataFrameILoc, DataFrameIat, DataFrameLoc};
+use crate::scalar::tz_from_py;
 use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
-#[allow(unused_imports)]
-use crate::*;
 
 #[pymethods]
 impl PyDataFrame {
     // Constructor — the user-facing argument list & usage live in the class
     // docstring (pyo3 does not surface a `#[new]` doc comment to Python).
     #[new]
-    #[pyo3(signature = (data, columns = None, index = None, time_frame = None, cumulators = None, dtype = None, window = None, max_lookback = None, *, nan_to_na = None,
-        nan_policy = "propagate", ignore_na = true, window_basis = "observations", skipna = true, min_count = 1
-    ))]
+    #[pyo3(
+        signature = (data, columns = None, index = None, time_frame = None, cumulators = None, dtype = None, window = None, max_lookback = None, *, nan_to_na = None,
+            nan_policy = "propagate", ignore_na = true, window_basis = "observations", skipna = true, min_count = crate::convert::PyCount::Valid(1)
+        ),
+        text_signature = "(data, columns=None, index=None, time_frame=None, cumulators=None, dtype=None, window=None, max_lookback=None, *, nan_to_na=None, nan_policy='propagate', ignore_na=True, window_basis='observations', skipna=True, min_count=1)"
+    )]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         data: &Bound<'_, PyAny>,
@@ -26,14 +37,14 @@ impl PyDataFrame {
         time_frame: Option<&Bound<'_, PyAny>>,
         cumulators: Option<&Bound<'_, PyDict>>,
         dtype: Option<&str>,
-        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] window: Option<i128>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_count)] window: Option<crate::convert::PyCount>,
         max_lookback: Option<LookbackBound>,
         nan_to_na: Option<bool>,
         nan_policy: &str,
         ignore_na: bool,
         window_basis: &str,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
     ) -> PyResult<Self> {
         let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
         // The windowing arguments are checked before any data is read.
@@ -43,7 +54,7 @@ impl PyDataFrame {
         let mut bounds = crate::frame_bounded::bounds(window, max_lookback, indicator_options)?;
         let defaults = IndicatorOptions::default();
         if time_frame.is_none() && (!skipna || reduction_options.min_count != ReductionOptions::default().min_count) {
-            return Err(PyValueError::new_err("non-default skipna or min_count requires time_frame"));
+            return Err(crate::errors::val_err("non-default skipna or min_count requires time_frame"));
         }
         let require_directive = indicator_options.recursive_clock != defaults.recursive_clock
             || indicator_options.window_clock != defaults.window_clock
@@ -58,144 +69,36 @@ impl PyDataFrame {
         // pandas DataFrame is deliberately NOT accepted here — use `DataFrame.from_pandas`, which keeps
         // volas pandas-free at import. To build a DatetimeIndex from a column, parse it with
         // `to_datetime` then `set_index` (or use `read_csv`).
+        let spec = BuildSpec {
+            index,
+            dtype,
+            has_window: window.is_some(),
+            time_frame,
+            cumulators,
+            float_mode,
+            reduction_options,
+            bounds,
+        };
         let Ok(cell) = source else {
             let Ok(dict) = data.cast::<PyDict>() else {
-                return Err(PyTypeError::new_err(
+                return Err(crate::errors::type_err(
                     "DataFrame(data): data must be a dict of columns or a volas DataFrame \
                      (for a pandas DataFrame use DataFrame.from_pandas)",
                 ));
             };
-            let (names, raw_values) = match &columns {
-                None => {
-                    let items = crate::sequence::dict_items(dict);
-                    let mut names = Vec::with_capacity(items.len());
-                    let mut values = Vec::with_capacity(items.len());
-                    for entry in items {
-                        let (k, v) = entry?;
-                        names.push(k.extract::<String>()?);
-                        values.push(v);
-                    }
-                    (names, values)
-                }
-                Some(cols) => {
-                    // Snapshot the whole dict once in C before any lookup or conversion
-                    // so key `__eq__` or value callbacks cannot mutate later lookups.
-                    let items = crate::sequence::dict_items(dict);
-                    let mut entries = volas_core::SeededHashMap::with_capacity_and_hasher(
-                        items.len(),
-                        Default::default(),
-                    );
-                    for entry in items {
-                        let (k, v) = entry?;
-                        if let Ok(key) = k.extract::<String>() {
-                            entries.entry(key).or_insert(v);
-                        }
-                    }
-                    let mut values = Vec::with_capacity(cols.len());
-                    for name in cols {
-                        let v = entries.get(name).ok_or_else(|| {
-                            PyKeyError::new_err(format!("column \"{name}\" not found"))
-                        })?;
-                        values.push(v.clone());
-                    }
-                    (cols.clone(), values)
-                }
-            };
-            let cast_target = dtype.map(parse_cast_target).transpose()?;
-            // every input is planned within the frame's budget: what a plan holds until its
-            // column is built counts while every input before it is built
-            let (col_plans, index_plan) = crate::frame_budget::FrameBudget::plan(&raw_values, index, cast_target, &names, float_mode)?;
-            let (vcols, labels, used) = crate::frame_budget::materialize_plans(col_plans, index_plan, cast_target, &names)?;
-            // Fresh columns have no source to stage: the frame is built once, in
-            // the place it is returned in.
-            let df = DataFrame::new(names, vcols, None).map_err(pyerr)?;
-            return Self::assemble_planned(
-                df,
-                None,
-                index.zip(labels),
-                cast_target,
-                used,
-                time_frame,
-                cumulators,
-                reduction_options,
-                bounds,
-            );
+            return Self::from_dict_source(dict, columns.as_deref(), spec);
         };
         if let Some(cols) = columns {
-            // Only projection can write to the source cache. Take a shared-buffer
-            // snapshot and release the source borrow before running Python assembly
-            // callbacks (such as `index=`). A callback can write equal values,
-            // so only an unchanged source revision permits cache publication.
-            let (revision, mut staged) = {
-                let source = cell.try_borrow()?;
-                if index.is_some() || dtype.is_some() || window.is_some() || time_frame.is_some() {
-                    source.read()?;
-                }
-                let staged = source.remask_for_construction(float_mode)?;
-                let revision = (staged.is_none() && indicator_options == defaults).then(|| source.revision());
-                (revision, match staged {
-                    Some(staged) => staged,
-                    None => source.copy()?,
-                })
-            };
-            let inner = staged.project_staged(&cols, Some(indicator_options))?;
-            if require_directive && !inner.names().iter().any(|name| staged.inner.is_computed(name)) {
-                crate::frame_bounded::require_directive_declaration(&mut bounds)?;
-            }
-            let (projected_inner, projected_tf) = if time_frame.is_some() || index.is_some() || dtype.is_some() {
-                Self::validate_schema(&inner)?;
-                let tf = if time_frame.is_some() { None } else { staged.tf.clone() };
-                (inner, tf)
-            } else {
-                let projected = staged.derive_frame(inner, Derivation::NewSeries, TfDerivation::Project)?;
-                (projected.inner, projected.tf)
-            };
-            let cache = staged.into_projection_cache().zip(revision);
-            let result = Self::assemble(projected_inner, projected_tf, index, dtype, time_frame, cumulators, reduction_options, bounds)?;
-            if let Some((cache, revision)) = cache {
-                let mut source = cell.try_borrow_mut()?;
-                if source.revision() == revision {
-                    source.install_projection_cache(cache);
-                }
-            }
-            return Ok(result);
+            return Self::from_frame_projection(
+                cell,
+                &cols,
+                indicator_options,
+                defaults,
+                require_directive,
+                spec,
+            );
         }
-        // Every other derivation only reads the source; release the borrow before
-        // `Self::assemble` so Python callbacks on `index=` / `time_frame=` see it.
-        let (df, tf) = {
-            let source = cell.try_borrow()?;
-            let remasked = source.remask_for_construction(float_mode)?;
-            let source = remasked.as_ref().unwrap_or(&source);
-            if index.is_none()
-                && dtype.is_none()
-                && window.is_none()
-                && time_frame.is_none()
-                && cumulators.is_none()
-            {
-                // `DataFrame(other)` takes exactly one snapshot, including
-                // window, staleness and time-frame continuation state.
-                return source.copy();
-            }
-            let df = if index.is_some() || dtype.is_some() {
-                // Re-labelled or re-typed: a new series of the visible rows' data columns.
-                let view = source.read()?;
-                view.derive_data(Derivation::NewSeries)?
-            } else if source.window.is_some() {
-                // A windowed source exposes only its visible rows (never its hidden margin or
-                // uncompacted prefix); contiguous derivation preserves any cached columns' lead
-                // and checkpoints through volas-core.
-                let view = source.read()?;
-                view.derive_data(Derivation::Continue)?
-            } else {
-                if window.is_some() || time_frame.is_some() {
-                    // Re-windowing or re-framing an unbounded source reads its rows.
-                    source.read()?;
-                }
-                source.inner.try_clone().map_err(pyerr)?
-            };
-            (df, if time_frame.is_some() { None } else { source.tf.clone() })
-        };
-        Self::assemble(df, tf, index, dtype, time_frame, cumulators, reduction_options, bounds)
+        Self::from_frame_source(cell, spec)
     }
 
     /// The DatetimeIndex timezone name (`"UTC"` / `"+08:00"` /
@@ -204,7 +107,7 @@ impl PyDataFrame {
     /// axis and a UTC-anchored one are different states.
     #[getter]
     pub(crate) fn tz(&self) -> Option<String> {
-        match self.inner.index().tz() {
+        match self.inner.frame().index().tz() {
             Tz::Naive => None,
             other => Some(other.name()),
         }
@@ -215,8 +118,12 @@ impl PyDataFrame {
     /// data was ingested without a tz. Returns a new frame.
     pub(crate) fn tz_localize(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
-        let inner = self.read()?.tz_localize(tzv.clone()).map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rezone(&|bars| bars.tz_localize(tzv.clone())))
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let inner = self.read()?.tz_localize(Some(tzv.clone()), &mut budget).map_err(pyerr)?;
+        self.derive_new_series(inner, TfDerivation::Rezone(&|bars| {
+            let mut b = volas_core::MemoryBudget::host_default();
+            bars.tz_localize(Some(tzv.clone()), &mut b)
+        }))
     }
 
     /// Tag the index's zone directly (interop-internal): `from_pandas` imports a
@@ -224,7 +131,7 @@ impl PyDataFrame {
     /// attached without the naive-guard that protects user-facing `tz_convert`.
     pub(crate) fn _set_index_tz(&self, py: Python<'_>, tz: &str) -> PyResult<PyDataFrame> {
         let tzv = crate::timezone::parse(py, tz)?;
-        self.derive_frame(self.read()?.set_index_tz(tzv).map_err(pyerr)?, Derivation::NewSeries, TfDerivation::Drop)
+        self.derive_new_series(self.read()?.set_index_tz(tzv).map_err(pyerr)?, TfDerivation::Drop)
     }
 
     /// Change the index display / matching tz without moving any instant (pandas
@@ -232,7 +139,7 @@ impl PyDataFrame {
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_convert(tzv.clone()).map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rezone(&|bars| bars.tz_convert(tzv.clone())))
+        self.derive_new_series(inner, TfDerivation::Rezone(&|bars| bars.tz_convert(tzv.clone())))
     }
 
     /// The column names, in order.
@@ -241,7 +148,7 @@ impl PyDataFrame {
     ///     list[str]
     #[getter]
     pub(crate) fn columns(&self) -> Vec<String> {
-        self.inner.names().to_vec()
+        self.inner.frame().names().to_vec()
     }
 
     /// The frame dimensions as ``(n_rows, n_columns)`` (pandas ``shape``).
@@ -250,7 +157,7 @@ impl PyDataFrame {
     ///     tuple[int, int]
     #[getter]
     pub(crate) fn shape(&self) -> (usize, usize) {
-        (self.logical_range().1, self.inner.width())
+        (self.logical_range().1, self.inner.frame().width())
     }
 
     /// Whether every declared directive (``max_lookback=[...]``) in a windowed frame
@@ -262,7 +169,7 @@ impl PyDataFrame {
     ///     bool
     #[getter]
     pub(crate) fn ready(&self) -> bool {
-        self.window.as_ref().is_none_or(|window| self.warmed(window))
+        self.inner.is_warmed()
     }
 
     /// The physical row count actually retained (at most twice the retention: the window
@@ -271,7 +178,7 @@ impl PyDataFrame {
     /// bounded across unbounded appends.
     #[getter]
     pub(crate) fn _physical_height(&self) -> usize {
-        self.inner.height()
+        self.inner.frame().height()
     }
 
     /// The row index as a NumPy array (``datetime64[ns]`` for a DatetimeIndex,
@@ -281,7 +188,7 @@ impl PyDataFrame {
     ///     numpy.ndarray
     #[getter]
     pub(crate) fn index<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        index_values(py, &self.meta().labels().index())
+        index_values(py, &*self.meta().labels().index()?)
     }
 
     // The indexers hold a live reference to this frame (`Py<PyDataFrame>`), not a
@@ -362,7 +269,7 @@ impl PyDataFrame {
 
     /// `name in df` — whether a column exists (exact name or equivalent directive spelling).
     pub(crate) fn __contains__(&self, key: &Bound<'_, PyAny>) -> bool {
-        key.extract::<&str>().is_ok_and(|name| Self::column_position(&self.inner, name).is_ok())
+        key.extract::<&str>().is_ok_and(|name| self.live_column_position(name).is_ok())
     }
 
     #[classattr]
@@ -372,14 +279,14 @@ impl PyDataFrame {
 
     /// `for x in df` — iterate the column names (pandas semantics).
     pub(crate) fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let names = PyList::new(py, self.inner.names())?;
+        let names = PyList::new(py, self.inner.frame().names())?;
         Ok(names.try_iter()?.into_any().unbind())
     }
 
     /// Guard the ambiguous `if df:` footgun: a DataFrame has no single truth
     /// value (pandas-style).
     pub(crate) fn __bool__(&self) -> PyResult<bool> {
-        Err(PyValueError::new_err(
+        Err(crate::errors::val_err(
             "The truth value of a DataFrame is ambiguous — use len(df) or an explicit reduction",
         ))
     }
@@ -399,14 +306,154 @@ impl PyDataFrame {
     #[getter]
     pub(crate) fn dtypes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        for (name, col) in self.inner.names().iter().zip(self.inner.columns()) {
+        let frame = self.inner.frame();
+        for (name, col) in frame.names().iter().zip(frame.columns()) {
             d.set_item(name, col.dtype().to_string())?;
         }
         Ok(d)
     }
 }
 
+struct BuildSpec<'a, 'py> {
+    index: Option<&'a Bound<'py, PyAny>>,
+    dtype: Option<&'a str>,
+    has_window: bool,
+    time_frame: Option<&'a Bound<'py, PyAny>>,
+    cumulators: Option<&'a Bound<'py, PyDict>>,
+    float_mode: Option<FloatNaNMode>,
+    reduction_options: ReductionOptions,
+    bounds: Option<Bounds>,
+}
+
 impl PyDataFrame {
+    fn from_dict_source(
+        dict: &Bound<'_, PyDict>,
+        columns: Option<&[String]>,
+        spec: BuildSpec<'_, '_>,
+    ) -> PyResult<Self> {
+        let (names, raw_values) = match columns {
+            None => {
+                let items = crate::sequence::dict_items(dict);
+                let mut names = Vec::with_capacity(items.len());
+                let mut values = Vec::with_capacity(items.len());
+                for entry in items {
+                    let (k, v) = entry?;
+                    names.push(k.extract::<String>()?);
+                    values.push(v);
+                }
+                (names, values)
+            }
+            Some(cols) => {
+                let items = crate::sequence::dict_items(dict);
+                let mut entries = volas_core::SeededHashMap::with_capacity_and_hasher(
+                    items.len(),
+                    Default::default(),
+                );
+                for entry in items {
+                    let (k, v) = entry?;
+                    if let Ok(key) = k.extract::<String>() {
+                        entries.entry(key).or_insert(v);
+                    }
+                }
+                let mut values = Vec::with_capacity(cols.len());
+                for name in cols {
+                    let v = entries
+                        .get(name)
+                        .ok_or_else(|| pyerr(VolasError::ColumnNotFound(name.to_string())))?;
+                    values.push(v.clone());
+                }
+                (cols.to_vec(), values)
+            }
+        };
+        let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
+        let (col_plans, index_plan) =
+            crate::frame_budget::FrameBudget::plan(&raw_values, spec.index, cast_target, &names, spec.float_mode)?;
+        let (vcols, labels, used) =
+            crate::frame_budget::materialize_plans(col_plans, index_plan, cast_target, &names)?;
+        let df = LiveFrame::new(DataFrame::new(names, vcols, None).map_err(pyerr)?).map_err(pyerr)?;
+        Self::assemble_planned(df, None, labels, cast_target, used, spec)
+    }
+
+    fn from_frame_projection(
+        cell: &Bound<'_, PyDataFrame>,
+        cols: &[String],
+        indicator_options: IndicatorOptions,
+        defaults: IndicatorOptions,
+        require_directive: bool,
+        mut spec: BuildSpec<'_, '_>,
+    ) -> PyResult<Self> {
+        let (revision, mut staged) = {
+            let source = cell.try_borrow()?;
+            if spec.index.is_some() || spec.dtype.is_some() || spec.has_window || spec.time_frame.is_some() {
+                source.read()?;
+            }
+            let staged = source.remask_for_construction(spec.float_mode)?;
+            let revision = (staged.is_none() && indicator_options == defaults).then(|| source.revision());
+            (
+                revision,
+                match staged {
+                    Some(staged) => staged,
+                    None => source.copy()?,
+                },
+            )
+        };
+        let inner = staged.project_staged(cols, Some(indicator_options))?;
+        if require_directive && !inner.names().iter().any(|name| staged.inner.is_computed(name)) {
+            crate::frame_bounded::require_directive_declaration(&mut spec.bounds)?;
+        }
+        let (projected_inner, projected_tf) = if spec.time_frame.is_some() || spec.index.is_some() || spec.dtype.is_some() {
+            let live = LiveFrame::new(inner).map_err(pyerr)?;
+            volas_directive::live::namespace::validate_schema(&live).map_err(pyerr)?;
+            let tf = if spec.time_frame.is_some() { None } else { staged.tf.clone() };
+            (live, tf)
+        } else {
+            let projected = staged.derive_new_series(inner, TfDerivation::Project)?;
+            (projected.inner, projected.tf)
+        };
+        let cache = staged.into_projection_cache().zip(revision);
+        let result = Self::assemble(projected_inner, projected_tf, spec)?;
+        if let Some((cache, revision)) = cache {
+            let mut source = cell.try_borrow_mut()?;
+            if source.revision() == revision {
+                source.install_projection_cache(cache);
+            }
+        }
+        Ok(result)
+    }
+
+    fn from_frame_source(
+        cell: &Bound<'_, PyDataFrame>,
+        spec: BuildSpec<'_, '_>,
+    ) -> PyResult<Self> {
+        let (df, tf) = {
+            let source = cell.try_borrow()?;
+            let remasked = source.remask_for_construction(spec.float_mode)?;
+            let source = remasked.as_ref().unwrap_or(&source);
+            if spec.index.is_none()
+                && spec.dtype.is_none()
+                && !spec.has_window
+                && spec.time_frame.is_none()
+                && spec.cumulators.is_none()
+            {
+                return source.copy();
+            }
+            let df = if spec.index.is_some() || spec.dtype.is_some() {
+                let view = source.read()?;
+                view.derive_data(Derivation::NewSeries)?
+            } else if source.inner.window().is_some() {
+                let view = source.read()?;
+                view.derive_data(Derivation::Continue)?
+            } else {
+                if spec.has_window || spec.time_frame.is_some() {
+                    source.read()?;
+                }
+                source.inner.try_clone().map_err(pyerr)?
+            };
+            (df, if spec.time_frame.is_some() { None } else { source.tf.clone() })
+        };
+        Self::assemble(df, tf, spec)
+    }
+
     /// Reclassifying source values creates a new series of bars. Its derived
     /// directives bind to the reclassified values and leave the caller's cache alone.
     fn remask_for_construction(&self, mode: Option<FloatNaNMode>) -> PyResult<Option<Self>> {
@@ -415,16 +462,17 @@ impl PyDataFrame {
         }
         let view = self.read()?;
         let (start, len) = view.range();
-        let mut remask = volas_core::reserve_rows(self.inner.width(), "NaN column flags").map_err(pyerr)?;
-        for (pos, col) in self.inner.columns().iter().enumerate() {
+        let frame = self.inner.frame();
+        let mut remask = volas_core::reserve_rows(frame.width(), "NaN column flags").map_err(pyerr)?;
+        for (pos, col) in frame.columns().iter().enumerate() {
             if !self.inner.is_computed_at(pos) {
-                remask.push(col.dtype().is_float() && (start..start + len).any(|row| is_nan_at(col, row)));
+                remask.push(col.dtype().is_float() && (start..start + len).any(|row| col.is_nan_at(row)));
             }
         }
         if !remask.iter().any(|&has_nan| has_nan) {
             return Ok(None);
         }
-        let data = view.derive_data(Derivation::NewSeries)?;
+        let data = view.derive_data(Derivation::NewSeries)?.into_frame();
         let mut budget = volas_core::MemoryBudget::host_default();
         let columns = data.columns().iter().zip(remask).map(|(col, has_nan)| {
             if has_nan {
@@ -435,116 +483,95 @@ impl PyDataFrame {
         }).collect::<PyResult<Vec<_>>>()?;
         let inner = DataFrame::new(data.names().to_vec(), columns, Some(data.index().as_ref().clone()))
             .map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel).map(Some)
+        self.derive_new_series(inner, TfDerivation::Relabel).map(Some)
     }
 
     /// Assemble a derived frame with explicit labels, dtype and lifecycle settings.
-    #[allow(clippy::too_many_arguments)]
     fn assemble(
-        df: DataFrame,
-        tf: Option<Box<TfState>>,
-        index: Option<&Bound<'_, PyAny>>,
-        dtype: Option<&str>,
-        time_frame: Option<&Bound<'_, PyAny>>,
-        cumulators: Option<&Bound<'_, PyDict>>,
-        reduction_options: ReductionOptions,
-        bounds: Option<crate::frame_bounded::Bounds>,
+        df: LiveFrame,
+        tf: Option<Box<FormingBar>>,
+        spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
-        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], index, None, &[], None)?;
-        let cast_target = dtype.map(parse_cast_target).transpose()?;
+        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], spec.index, None, &[], None)?;
+        let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
         let (_, labels, used) = crate::frame_budget::materialize_plans(
             Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),
             index_plan,
             None,
             &[],
         )?;
-        Self::assemble_planned(
-            df,
-            tf,
-            index.zip(labels),
-            cast_target,
-            used,
-            time_frame,
-            cumulators,
-            reduction_options,
-            bounds,
-        )
+        Self::assemble_planned(df, tf, labels, cast_target, used, spec)
     }
 
-    /// The frame of `df` (with a source's time-frame state `tf`) given its `index=`
-    /// labels, built within the frame's budget ([`materialize_plans`]: `used_bytes` the
-    /// bytes its columns and labels use), and the constructor's `dtype` / `time_frame` /
-    /// window arguments.
-    ///
-    /// [`materialize_plans`]: crate::frame_budget::materialize_plans
-    #[allow(clippy::too_many_arguments)]
     fn assemble_planned(
-        df: DataFrame,
-        tf: Option<Box<TfState>>,
-        index: Option<(&Bound<'_, PyAny>, Column)>,
+        df: LiveFrame,
+        tf: Option<Box<FormingBar>>,
+        labels: Option<volas_core::Column>,
         cast_target: Option<volas_core::CastTarget<'static>>,
         used_bytes: u128,
-        time_frame: Option<&Bound<'_, PyAny>>,
-        cumulators: Option<&Bound<'_, PyDict>>,
-        reduction_options: ReductionOptions,
-        bounds: Option<crate::frame_bounded::Bounds>,
+        spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
+        let index = spec.index.zip(labels);
+        let time_frame = spec.time_frame;
+        let cumulators = spec.cumulators;
+        let reduction_options = spec.reduction_options;
+        let bounds = spec.bounds;
         let has_index = index.is_some();
-        // an explicit `index=` attaches row labels at construction (pandas
-        // `DataFrame(data, index=...)`): a list / array of int64, str or datetime labels,
-        // keyed like set_index keys them (a re-sent row replaces the one before; any
-        // other repeated label raises). Aware labels (a frame's own `.index`) keep their
-        // zone.
         let df = match index {
             None => df,
             Some((ix, col)) => {
                 let tz = crate::convert::labels_zone(ix)?.unwrap_or(Tz::Naive);
-                if df.width() == 0 && df.height() == 0 {
-                    // a frame of no columns is as tall as its index (pandas
-                    // `DataFrame({}, index=[...])`): the labels are its rows
+                let tabular = df.into_frame();
+                let labelled = if tabular.width() == 0 && tabular.height() == 0 {
                     let index = volas_core::Index::from_column_tz(&col, tz).map_err(pyerr)?;
                     DataFrame::new(Vec::new(), Vec::new(), Some(index)).map_err(pyerr)?
                 } else {
-                    df.with_labels(&col, tz, None).map_err(pyerr)?
-                }
+                    tabular.with_labels(&col, tz, None).map_err(pyerr)?
+                };
+                LiveFrame::new(labelled).map_err(pyerr)?
             }
         };
-        // `dtype=` casts every column through the same dtype and admission owner as `astype`.
         let df = match cast_target {
             None => df,
             Some(target) => {
-                // a new series: its data columns cast (a cached one is not carried)
-                let base = df.derive_data(0, df.height(), Derivation::NewSeries).map_err(pyerr)?;
-                let targets: Vec<(usize, volas_core::CastTarget)> = (0..base.width()).map(|pos| (pos, target)).collect();
-                base.cast_columns(&targets, used_bytes).map_err(pyerr)?
+                let base = df.data_slice(0, df.frame().height()).map_err(pyerr)?;
+                let targets: Vec<(usize, volas_core::CastTarget)> =
+                    (0..base.width()).map(|pos| (pos, target)).collect();
+                let cast = base.cast_columns(&targets, used_bytes).map_err(pyerr)?;
+                LiveFrame::new(cast).map_err(pyerr)?
             }
         };
-        // A `time_frame` makes this a cumulating frame: the given rows are bars at that
-        // frame (not re-aggregated), each labelled with its period start; the last one is
-        // the forming bar — the first entry of the open period — so a later finer bar in
-        // its period folds into it. Requires a DatetimeIndex (build one with `set_index`).
         if let Some(tf_obj) = time_frame {
             let frame = resolve_time_frame(tf_obj)?;
-            let spec = build_agg_spec_for(cumulators, &df)?.with_reduction_options(reduction_options);
-            let tf = TfState::seeded(frame, spec, &df)?;
-            let mut df = df;
-            tf.type_empty_display(&mut df)?;
-            return Self::from_parts(df, Some(Box::new(tf)), None).bounded(bounds);
+            let data = df.data_frame().map_err(pyerr)?;
+            let spec = build_agg_spec_for(cumulators, &data, |_| false)?.with_reduction_options(reduction_options);
+            let tf = FormingBar::seeded(frame, spec, &data).map_err(pyerr)?;
+            let df = if data.height() == 0 {
+                let mut tabular = if df.has_computed() {
+                    data.into_owned()
+                } else {
+                    drop(data);
+                    df.into_frame()
+                };
+                tf.type_empty_display(&mut tabular).map_err(pyerr)?;
+                LiveFrame::new(tabular).map_err(pyerr)?
+            } else {
+                drop(data);
+                df
+            };
+            return Self::from_parts(df, Some(Box::new(tf))).bounded(bounds);
         }
         if cumulators.is_some() {
-            return Err(PyValueError::new_err("cumulators requires time_frame"));
+            return Err(crate::errors::val_err("cumulators requires time_frame"));
         }
-        // Re-labelled or re-typed rows of a time-frame frame are bars that the open
-        // period's fine bars no longer describe: the frame is the time-frame frame of its
-        // new rows, the last one the forming bar, checked as the `time_frame` argument
-        // checks its seed.
         let tf = match tf {
             Some(mut t) if has_index || cast_target.is_some() => {
-                *t = t.reseeded(&df)?;
+                let data = df.data_frame().map_err(pyerr)?;
+                *t = t.reseeded(&data).map_err(pyerr)?;
                 Some(t)
             }
             tf => tf,
         };
-        Self::from_parts(df, tf, None).bounded(bounds)
+        Self::from_parts(df, tf).bounded(bounds)
     }
 }

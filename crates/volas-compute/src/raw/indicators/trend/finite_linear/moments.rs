@@ -100,18 +100,18 @@ impl PowerSums {
         }
     }
 
-    pub(crate) fn read(words: crate::resume::Words<'_>, kurtosis: bool) -> Option<Self> {
+    pub(crate) fn read(words: crate::state_words::Words<'_>, kurtosis: bool) -> Option<Self> {
         let mut sums = Self::default();
         let mut offset = 0;
         for (i, total) in [&mut sums.first, &mut sums.second, &mut sums.third, &mut sums.fourth]
             .into_iter().take(3 + usize::from(kurtosis)).enumerate()
         {
-            let sign = crate::resume::read_u32(words.get(offset))?;
+            let sign = crate::state_words::read_u32(words.get(offset))?;
             offset += 1;
             if sign > 1 { return None; }
             for word in &mut total.magnitude.0[..Self::words_for(i + 1)] {
-                *word = u64::from(crate::resume::read_u32(words.get(offset))?)
-                    | (u64::from(crate::resume::read_u32(words.get(offset + 1))?) << 32);
+                *word = u64::from(crate::state_words::read_u32(words.get(offset))?)
+                    | (u64::from(crate::state_words::read_u32(words.get(offset + 1))?) << 32);
                 offset += 2;
             }
             total.negative = sign != 0;

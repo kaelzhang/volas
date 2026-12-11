@@ -9,8 +9,8 @@ pub(super) struct ValidatedLabels {
 }
 
 impl ValidatedLabels {
-    pub(super) fn check(kind: IndexKind) -> Result<Self> {
-        let order = validate_labels(&kind)?;
+    pub(super) fn check_in_budget(kind: IndexKind, budget: &crate::MemoryBudget) -> Result<Self> {
+        let order = validate_labels(&kind, budget)?;
         Ok(Self { kind, order })
     }
 
@@ -101,14 +101,17 @@ impl ValidatedSlice<'_> {
         }
     }
 
-    pub(super) fn to_index(&self, name: Option<String>) -> Result<Index> {
-        let mut budget = crate::MemoryBudget::host_default();
+    pub(super) fn to_index_in_budget(
+        &self,
+        name: Option<String>,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<Index> {
         let (plan, slot) = crate::MaterializationPlan::single(
             self.role(),
             self.len(),
             self.buffer_kind(),
         );
-        let mut admitted = plan.admit(&mut budget)?;
+        let mut admitted = plan.admit(budget)?;
         let out = self.to_index_admitted(name, &mut admitted, slot)?;
         admitted.finish();
         Ok(out)
@@ -182,8 +185,9 @@ impl ValidatedSlice<'_> {
     }
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) enum AppendMode {
+pub enum AppendMode {
     Extend,
     Rows { from: usize, shown: usize },
     NewRows,
@@ -191,17 +195,21 @@ pub(crate) enum AppendMode {
 
 /// Kind admission borrows its exact target until routing consumes it. Conversion
 /// of incoming values does not change these source labels.
-pub(crate) struct IndexInput<'target, 'rows> {
+#[doc(hidden)]
+pub struct IndexInput<'target, 'rows> {
     target: &'target Index,
     rows: &'rows Index,
 }
 /// Checked positional continuation, consumed only by the frame's append owner.
-pub(crate) struct RangeStep { len: usize, added: usize }
-pub(crate) struct Replacement { _private: () }
+#[doc(hidden)]
+pub struct RangeStep { len: usize, added: usize }
+#[doc(hidden)]
+pub struct Replacement { _private: () }
 
 /// The minimal proof for a row operation: replacements have no appended labels
 /// or capacity work. Only a genuine appended tail needs the general plan.
-pub(crate) enum RowPlan<'a> {
+#[doc(hidden)]
+pub enum RowPlan<'a> {
     Range(RangeStep),
     Replacement(Replacement),
     Append(AppendTail<'a>),
@@ -209,8 +217,9 @@ pub(crate) enum RowPlan<'a> {
 /// A general row tail, sealed by Index's row router. A replacement carried by
 /// this type always has appended rows; zero-growth replacements use their own
 /// proof. Other modules cannot wrap an arbitrary generic Index plan as a tail.
+#[doc(hidden)]
 #[repr(transparent)]
-pub(crate) struct AppendTail<'a> { plan: AppendPlan<'a> }
+pub struct AppendTail<'a> { plan: AppendPlan<'a> }
 impl<'a> AppendTail<'a> {
     #[inline]
     pub(crate) fn as_plan(&self) -> &AppendPlan<'a> { &self.plan }
@@ -226,9 +235,17 @@ pub(crate) enum PreparedIndex {
 }
 
 impl RowPlan<'_> {
-    pub(crate) fn appended(&self) -> usize { match self { Self::Range(s) => s.added, Self::Replacement(_) => 0, Self::Append(p) => p.plan.appended() } }
-    pub(crate) fn compact_from(&self) -> usize { match self { Self::Append(p) => p.plan.compact_from(), _ => 0 } }
-    pub(crate) fn replaces(&self) -> bool { match self { Self::Replacement(_) => true, Self::Append(p) => p.plan.replaces(), _ => false } }
+    #[doc(hidden)]
+    pub fn appended(&self) -> usize { match self { Self::Range(s) => s.added, Self::Replacement(_) => 0, Self::Append(p) => p.plan.appended() } }
+    #[doc(hidden)]
+    pub fn replaces(&self) -> bool { match self { Self::Replacement(_) => true, Self::Append(p) => p.plan.replaces(), _ => false } }
+    #[doc(hidden)]
+    pub fn compact_from(&self) -> usize {
+        match self {
+            Self::Append(p) => p.plan.compact_from(),
+            _ => 0,
+        }
+    }
 }
 impl<'rows> IndexInput<'_, 'rows> {
     pub(crate) fn range_step(&self) -> Result<Option<RangeStep>> {
@@ -245,7 +262,8 @@ impl<'rows> IndexInput<'_, 'rows> {
         self.target.same_label(self.target.len() - 1, self.rows, 0)
     }
 
-    pub(crate) fn row_plan(self, from: usize, shown: usize) -> Result<RowPlan<'rows>> {
+    #[doc(hidden)]
+    pub fn row_plan(self, from: usize, shown: usize) -> Result<RowPlan<'rows>> {
         if let Some(step) = self.range_step()? { return Ok(RowPlan::Range(step)); }
         if self.rows.len() == 1 {
             let replaces = self.same_last();
@@ -263,7 +281,8 @@ impl<'rows> IndexInput<'_, 'rows> {
 /// Proof that the appended portion is disjoint from all retained labels. Only
 /// this module constructs one. Frame admission holds it until its single commit;
 /// it never re-routes or rechecks individual labels after writing values.
-pub(crate) struct AppendPlan<'a> {
+#[doc(hidden)]
+pub struct AppendPlan<'a> {
     labels: ValidatedSlice<'a>,
     replaces: bool,
     compact: usize,
@@ -272,8 +291,11 @@ pub(crate) struct AppendPlan<'a> {
 
 impl AppendPlan<'_> {
     pub(crate) fn replaces(&self) -> bool { self.replaces }
-    pub(crate) fn compact_from(&self) -> usize { self.compact }
-    pub(crate) fn appended(&self) -> usize { self.labels.len() }
+    pub(crate) fn appended(&self) -> usize { self.labels.len()
+    }
+    pub(crate) fn compact_from(&self) -> usize {
+        self.compact
+    }
 }
 
 impl Index {
@@ -285,7 +307,8 @@ impl Index {
 
     /// Exact [`crate::BufferKind`] for slicing `[start, end)` of this index.
     #[inline]
-    pub(crate) fn slice_buffer_kind(&self, start: usize, end: usize) -> crate::BufferKind {
+    #[doc(hidden)]
+    pub fn slice_buffer_kind(&self, start: usize, end: usize) -> crate::BufferKind {
         let start = start.min(self.len());
         let end = end.max(start).min(self.len());
         match &self.kind {
@@ -314,7 +337,8 @@ impl Index {
     }
 
     /// Fallible `[start, end)` slice redeemed from `admitted` under `slot`.
-    pub(crate) fn try_slice_admitted(
+    #[doc(hidden)]
+    pub fn try_slice_admitted(
         &self,
         start: usize,
         end: usize,
@@ -325,15 +349,29 @@ impl Index {
             .to_index_admitted(self.name.clone(), admitted, slot)
     }
 
-    /// Fallible `[start, end)` slice, preserving name and timezone.
-    pub(crate) fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
-        self.validated_slice(start, end).to_index(self.name.clone())
+    /// Fallible `[start, end)` slice admitted against `budget`.
+    pub fn try_slice_in_budget(
+        &self,
+        start: usize,
+        end: usize,
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<Index> {
+        self.validated_slice(start, end)
+            .to_index_in_budget(self.name.clone(), budget)
+    }
+
+    /// Fallible `[start, end)` slice admitted against host physical memory.
+    pub fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
+        self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::host_default())
     }
 
     pub(super) fn validated_slice(&self, start: usize, end: usize) -> ValidatedSlice<'_> {
         let start = start.min(self.len());
         let end = end.max(start).min(self.len());
-        let subset_order = |order: LabelOrder| if end - start <= 1 { LabelOrder::EMPTY } else { order };
+        let subset_order = |order: LabelOrder| {
+            if end - start <= 1 { LabelOrder::EMPTY } else { order
+            }
+        };
         let (labels, order) = match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let labels = self.range_labels().unwrap().slice(start, end);
@@ -356,11 +394,13 @@ impl Index {
         ValidatedSlice { labels, order }
     }
 
-    pub(crate) fn plan_append<'a>(&self, other: &'a Index, mode: AppendMode) -> Result<AppendPlan<'a>> {
+    #[doc(hidden)]
+    pub fn plan_append<'a>(&self, other: &'a Index, mode: AppendMode) -> Result<AppendPlan<'a>> {
         self.admit_input(other)?.plan(mode)
     }
 
-    pub(crate) fn admit_input<'t, 'r>(&'t self, other: &'r Index) -> Result<IndexInput<'t, 'r>> {
+    #[doc(hidden)]
+    pub fn admit_input<'t, 'r>(&'t self, other: &'r Index) -> Result<IndexInput<'t, 'r>> {
         self.check_append(other)?;
         Ok(IndexInput { target: self, rows: other })
     }
@@ -369,6 +409,25 @@ impl Index {
         let replaces = matches!(mode, AppendMode::Rows { .. }) && !other.is_unlabelled()
             && !self.is_empty() && !other.is_empty() && self.same_label(self.len() - 1, other, 0);
         self.plan_routed(other, mode, replaces)
+    }
+
+    pub(super) fn continuation_clash(&self, k: usize, rows: std::ops::Range<usize>) -> Option<i64> {
+        if self.order.increasing || k == 0 {
+            return None;
+        }
+        match &self.kind {
+            IndexKind::Int64(labels) => {
+                let next = continuation(labels, k).ok()?;
+                let end = next + (k - 1) as i64;
+                labels.get(rows)?.iter().find(|&&l| l >= next && l <= end).copied()
+            }
+            IndexKind::IntRange(labels) => {
+                let next = continuation_from(labels.last(), k).ok()?;
+                if rows.start > rows.end || rows.end > labels.len() { return None; }
+                labels.slice(rows.start, rows.end).first_overlap(RangeLabels::unit(next, k))
+            }
+            _ => None,
+        }
     }
 
     fn plan_routed<'a>(&self, other: &'a Index, mode: AppendMode, replaces: bool) -> Result<AppendPlan<'a>> {
@@ -469,7 +528,8 @@ impl Index {
             let position = self.order.find(held.as_slice(), &label);
             return (position.is_some_and(|i| i < from), position.filter(|&i| i >= from).map(|i| (i, label)));
         }
-        let Some(last) = incoming.last() else { return (false, None) };
+        let Some(last) = incoming.last() else { return (false, None);
+        };
         let (lo, hi) = (incoming.at(0).min(last), incoming.at(0).max(last));
         let (begin, end) = if self.order.increasing {
             (held.partition_point(|&label| label < lo), held.partition_point(|&label| label <= hi))
@@ -491,10 +551,18 @@ impl Index {
         match (&self.kind, &other.kind) {
             (IndexKind::Str(a), IndexKind::Str(b)) => a.get(at) == b.get(row),
             (IndexKind::Datetime(a, _), IndexKind::Datetime(b, _)) | (IndexKind::Int64(a), IndexKind::Int64(b)) => a[at] == b[row],
-            (IndexKind::Range { start: a, .. }, IndexKind::Range { start: b, .. }) => *a as i128 + at as i128 == *b as i128 + row as i128,
-            (IndexKind::Range { start, .. }, IndexKind::Int64(b)) => *start as i128 + at as i128 == b[row] as i128,
-            (IndexKind::Int64(a), IndexKind::Range { start, .. }) => a[at] as i128 == *start as i128 + row as i128,
-            (IndexKind::IntRange(_), _) | (_, IndexKind::IntRange(_)) => self.label_at(at) == other.label_at(row),
+            (IndexKind::Range { start: a, .. }, IndexKind::Range { start: b, .. }) => {
+                *a as i128 + at as i128 == *b as i128 + row as i128
+            }
+            (IndexKind::Range { start, .. }, IndexKind::Int64(b)) => {
+                *start as i128 + at as i128 == b[row] as i128
+            }
+            (IndexKind::Int64(a), IndexKind::Range { start, .. }) => {
+                a[at] as i128 == *start as i128 + row as i128
+            }
+            (IndexKind::IntRange(_), _) | (_, IndexKind::IntRange(_)) => {
+                self.label_at(at) == other.label_at(row)
+            }
             _ => false,
         }
     }
@@ -537,8 +605,12 @@ impl Index {
             (IndexKind::Range { .. }, Labels::Range { unlabelled: true, .. }) => true,
             (IndexKind::Datetime(a, _), Labels::Datetime(_, _))
             | (IndexKind::Int64(a), Labels::Int64(_))
-            | (IndexKind::Int64(a), Labels::Range { .. }) => added == 0 || a.is_reserved_from(a.len(), added),
-            (IndexKind::Str(a), Labels::Str(b)) => added == 0 || a.is_growth_prepared(added, b.byte_len(), false),
+            | (IndexKind::Int64(a), Labels::Range { .. }) => {
+                added == 0 || a.is_reserved_from(a.len(), added)
+            }
+            (IndexKind::Str(a), Labels::Str(b)) => {
+                added == 0 || a.is_growth_prepared(added, b.byte_len(), false)
+            }
             (IndexKind::Range { .. } | IndexKind::IntRange(_), _) => false,
             _ => unreachable!("kind admitted"), // LCOV_EXCL_LINE
         }
@@ -548,7 +620,9 @@ impl Index {
         match &self.kind {
             IndexKind::Datetime(_, _) => "datetime index labels",
             IndexKind::Str(_) => "string index labels",
-            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => "integer index labels",
+            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
+                "integer index labels"
+            }
         }
     }
 
@@ -612,7 +686,9 @@ impl Index {
             (IndexKind::Datetime(a, _), Labels::Datetime(_, _)) => {
                 if added > 0 {
                     a.try_reserve_from_admitted(a.len(), added, admitted, slot)
-                        .map_err(|_| crate::materialization::reservation_error(added, "datetime index labels"))?;
+                        .map_err(|_| {
+                            crate::materialization::reservation_error(added, "datetime index labels")
+                        })?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
@@ -620,14 +696,18 @@ impl Index {
             | (IndexKind::Int64(a), Labels::Range { .. }) => {
                 if added > 0 {
                     a.try_reserve_from_admitted(a.len(), added, admitted, slot)
-                        .map_err(|_| crate::materialization::reservation_error(added, "integer index labels"))?;
+                        .map_err(|_| {
+                            crate::materialization::reservation_error(added, "integer index labels")
+                        })?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
             (IndexKind::Str(a), Labels::Str(b)) => {
                 if added > 0 {
                     a.prepare_growth_admitted(added, b.byte_len(), false, admitted, slot)
-                        .map_err(|_| crate::materialization::reservation_error(added, "string index labels"))?;
+                        .map_err(|_| {
+                            crate::materialization::reservation_error(added, "string index labels")
+                        })?;
                 }
                 Ok(PreparedIndex::InPlace)
             }
@@ -637,7 +717,9 @@ impl Index {
                 let cap = crate::materialization::growth_capacity(len, len + added);
                 let mut values = admitted
                     .alloc_vec::<i64>(slot, cap)
-                    .map_err(|_| crate::materialization::reservation_error(cap, "integer index labels"))?;
+                    .map_err(|_| {
+                    crate::materialization::reservation_error(cap, "integer index labels")
+                })?;
                 values.extend(held.iter());
                 Ok(PreparedIndex::Materialized(values))
             }
@@ -687,7 +769,9 @@ impl Index {
                 let held = kind.range_labels().unwrap();
                 let mut values = match prepared {
                     PreparedIndex::Materialized(values) => values,
-                    PreparedIndex::InPlace => unreachable!("range materialization prepares a buffer"), // LCOV_EXCL_LINE
+                    PreparedIndex::InPlace => {
+                        unreachable!("range materialization prepares a buffer")
+                    } // LCOV_EXCL_LINE
                 };
                 let (tail_order, first) = match labels {
                     Labels::Int64(v) => { values.extend_from_slice(v); (plan.labels.order, v.first().copied()) }
@@ -773,7 +857,9 @@ impl Index {
             IndexLabels::Range(range) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
-                    .map_err(|_| crate::materialization::reservation_error(rows, "integer index labels"))?;
+                    .map_err(|_| {
+                    crate::materialization::reservation_error(rows, "integer index labels")
+                })?;
                 range.extend_at(&mut labels, idx.iter().copied());
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
@@ -781,7 +867,9 @@ impl Index {
             IndexLabels::Int64(v) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
-                    .map_err(|_| crate::materialization::reservation_error(rows, "integer index labels"))?;
+                    .map_err(|_| {
+                    crate::materialization::reservation_error(rows, "integer index labels")
+                })?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::of(labels.as_slice());
                 (IndexKind::Int64(labels.into()), order)
@@ -789,14 +877,18 @@ impl Index {
             IndexLabels::Datetime(v, tz) => {
                 let mut labels = admitted
                     .alloc_vec::<i64>(slot, rows)
-                    .map_err(|_| crate::materialization::reservation_error(rows, "datetime index labels"))?;
+                    .map_err(|_| {
+                    crate::materialization::reservation_error(rows, "datetime index labels")
+                })?;
                 labels.extend(idx.iter().map(|&i| v[i]));
                 let order = LabelOrder::ascending(labels.len());
                 (IndexKind::Datetime(labels.into(), tz.clone()), order)
             }
             IndexLabels::Str(values) => {
                 let payload = usize::try_from(str_payload)
-                    .map_err(|_| crate::materialization::reservation_error(rows, "string index labels"))?;
+                    .map_err(|_| {
+                    crate::materialization::reservation_error(rows, "string index labels")
+                })?;
                 let mut builder = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
                 for &i in idx {
                     builder.push(values.get(i));
@@ -849,14 +941,18 @@ fn has_duplicate_positions(idx: &[usize], domain: usize) -> Result<bool> {
 }
 
 fn note_overlap(position: Option<usize>, compact: &mut usize, from: usize, shown: usize, mode: AppendMode, kind: &str, text: impl FnOnce() -> String) -> Result<()> {
-    let Some(position) = position else { return Ok(()) };
+    let Some(position) = position else { return Ok(());
+    };
     if position < from { *compact = from; return Ok(()); }
     if matches!(mode, AppendMode::Extend) { return Err(duplicate_label_error(kind)); }
-    Err(VolasError::Value(if position < shown {
-        format!("cannot append label {}: an earlier row with that label is still retained in the window's hidden margin (max_lookback)", text())
+    Err(if position < shown {
+        VolasError::value_conflict(crate::ValueConflict::RetainedInHiddenMargin { label: text() })
     } else {
-        format!("cannot append a row labelled {}: an earlier row has that label (only the last row can be replaced)", text())
-    }))
+        VolasError::Value(format!(
+            "cannot append a row labelled {}: an earlier row has that label (only the last row can be replaced)",
+            text()
+        ))
+    })
 }
 
 fn joined_order<T: Ord + ?Sized>(a: LabelOrder, last: Option<&T>, b: LabelOrder, first: Option<&T>, a_empty: bool, b_empty: bool) -> LabelOrder {

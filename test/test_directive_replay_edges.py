@@ -358,7 +358,7 @@ def test_zero_origin_raw_warmup_checkpoint_guards_inexact_int64_writes():
 
     for op in (_set_col, _set_iat, _set_at, _set_iloc, _set_loc, _set_rowmask, _set_cellmask, _append_new):
         frame = restored.copy()
-        with pytest.raises(TypeError, match=r'9007199254740993 is not exactly representable as (?:float64|F64)'):
+        with pytest.raises(ValueError, match=r'9007199254740993 is not exactly representable as (?:float64|F64)'):
             op(frame)
         assert frame['x'].to_list() == [1, 2, 3]
         assert pickle.loads(pickle.dumps(frame)).equals(restored)
@@ -381,7 +381,7 @@ def test_zero_origin_raw_warmup_checkpoint_guards_inexact_int64_writes():
     cache = st_m['computed'][0]
     cache['checkpoint'] = raw_checkpoint_for(st_m, cache, 2, history)
     rm = rec_m(st_m)
-    with pytest.raises(TypeError, match='9007199254740993 is not exactly representable as float64'):
+    with pytest.raises(ValueError, match='9007199254740993 is not exactly representable as float64'):
         rm.append(DataFrame({'x': [inexact], 'y': [4]}))
     assert rm['x'].to_list() == [1, 2, 3]
 
@@ -393,7 +393,7 @@ def test_zero_origin_raw_warmup_checkpoint_guards_inexact_int64_writes():
     cache = st_i['computed'][0]
     cache['checkpoint'] = raw_checkpoint_for(st_i, cache, 2, history)
     ri = rec_i(st_i)
-    with pytest.raises(TypeError, match='9007199254740993 is not exactly representable as float64'):
+    with pytest.raises(ValueError, match='9007199254740993 is not exactly representable as float64'):
         ri.append(DataFrame({'x': [inexact]}, index=[30]))
     assert ri['x'].to_list() == [1, 2, 3]
     assert pickle.loads(pickle.dumps(ri)).equals(ri)
@@ -414,13 +414,13 @@ def test_zero_origin_raw_warmup_checkpoint_guards_inexact_int64_writes():
     st_tf_history = [('x', ('int64', np.array([1], dtype=np.int64), None))]
     cache['checkpoint'] = raw_checkpoint_for(st_tf, cache, 1, st_tf_history)
     tfr_single = rec_tf(st_tf)
-    with pytest.raises(TypeError, match='9007199254740993 is not exactly representable as float64'):
+    with pytest.raises(ValueError, match='9007199254740993 is not exactly representable as float64'):
         tfr_single.append(DataFrame({'x': [(1 << 53) - 1]}, index=[Timestamp('2024-01-01 09:36:00')]))
     assert tfr_single['x'].to_list() == [1, 2]
     assert pickle.loads(pickle.dumps(tfr_single)).equals(tfr_single)
 
     tfr_batch = rec_tf(st_tf)
-    with pytest.raises(TypeError, match='9007199254740993 is not exactly representable as float64'):
+    with pytest.raises(ValueError, match='9007199254740993 is not exactly representable as float64'):
         tfr_batch.append(DataFrame(
             {'x': [(1 << 53) - 2, 1]},
             index=[Timestamp('2024-01-01 09:36:00'), Timestamp('2024-01-01 09:37:00')],

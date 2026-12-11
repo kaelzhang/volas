@@ -156,6 +156,27 @@ impl WindowSpec {
                 else if this.exact_width != 0 { math.exact[0].mean([math.len, 1]) }
                 else { crate::raw::indicators::exact_linear_window(rows().map(|value| (value, 1)), [math.len, 1]) }
             };
+            let pair_moments = || {
+                let x = math.sums[0].words();
+                let y = math.sums[2].words();
+                let centered = [
+                    comoment(count, x, x, &[math.sums[1], math.sums[5]]),
+                    comoment(count, y, y, &[math.sums[3], math.sums[6]]),
+                    comoment(count, x, y, &[math.sums[4], math.sums[7]]),
+                ];
+                if centered[..2].iter().copied().all(volas_numeric::ieee::trusted)
+                    && volas_numeric::ieee::trusted(centered[2].abs())
+                    && math.sums.iter().all(Csum::is_exact)
+                {
+                    centered.map(Wide::of)
+                } else {
+                    let pairs = (0..math.len).map(|i| {
+                        let values = get(i).values;
+                        (values[0].expect("full pair"), values[1].expect("full pair"))
+                    });
+                    crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len)
+                }
+            };
             Some(match this.kind {
                 WindowKind::CommodityChannel | WindowKind::RelativeVigor { .. } => unreachable!("price bar window"),
                 WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::LaggedPair => {
@@ -191,24 +212,7 @@ impl WindowSpec {
                 }
                 WindowKind::Correlation => {
                     if nonfinite { return Some(f64::NAN); }
-                    let pairs = (0..math.len).map(|i| {
-                        let values = get(i).values;
-                        (values[0].expect("full pair"), values[1].expect("full pair"))
-                    });
-                    let x = math.sums[0].words();
-                    let y = math.sums[2].words();
-                    let centered = [
-                        comoment(count, x, x, &[math.sums[1], math.sums[5]]),
-                        comoment(count, y, y, &[math.sums[3], math.sums[6]]),
-                        comoment(count, x, y, &[math.sums[4], math.sums[7]]),
-                    ];
-                    let moments = if centered[..2].iter().copied().all(volas_numeric::ieee::trusted)
-                        && centered[2].is_finite() && math.sums.iter().all(Csum::is_exact)
-                    {
-                        centered.map(Wide::of)
-                    } else {
-                        crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len)
-                    };
+                    let moments = pair_moments();
                     if moments[0].is_zero() || moments[1].is_zero() { 0.0 }
                     else { volas_numeric::moments::correlation_wide(moments) }
                 }
@@ -340,13 +344,20 @@ impl WindowSpec {
                     Reduction::Cov { ddof } => {
                         if ddof >= math.len { return None; }
                         if nonfinite { f64::NAN } else {
-                            let centered = comoment(count, math.sums[0].words(), math.sums[2].words(), &math.sums[4..5]);
-                            if centered.is_finite() && [0, 2, 4].iter().all(|&i| math.sums[i].is_exact()) {
+                            let centered = comoment(
+                                count,
+                                math.sums[0].words(),
+                                math.sums[2].words(),
+                                &[math.sums[4], math.sums[7]],
+                            );
+                            if volas_numeric::ieee::trusted(centered.abs())
+                                && [0, 2, 4, 7].iter().all(|&i| math.sums[i].is_exact())
+                            {
                                 (centered / count) / (math.len - ddof) as f64
                             } else {
                                 let pairs = (0..math.len).map(|i| {
                                     let values = get(i).values;
-                                    (values[0].unwrap(), values[1].unwrap())
+                                    (values[0].expect("full pair"), values[1].expect("full pair"))
                                 });
                                 let [_, _, xy] = crate::raw::indicators::exact_pair_moments::<false>(pairs, math.len);
                                 (xy / Wide::of(count) / Wide::of((math.len - ddof) as f64)).value()
@@ -356,24 +367,7 @@ impl WindowSpec {
                     Reduction::Corr => {
                         if math.len < 2 { return None; }
                         if nonfinite { f64::NAN } else {
-                            let x = math.sums[0].words();
-                            let y = math.sums[2].words();
-                            let centered = [
-                                comoment(count, x, x, &[math.sums[1], math.sums[5]]),
-                                comoment(count, y, y, &math.sums[3..4]),
-                                comoment(count, x, y, &math.sums[4..5]),
-                            ];
-                            if centered.iter().all(|value| value.is_finite()) && math.sums[..6].iter().all(Csum::is_exact) {
-                                volas_numeric::moments::correlation_wide(centered.map(Wide::of))
-                            } else {
-                                let pairs = (0..math.len).map(|i| {
-                                    let values = get(i).values;
-                                    (values[0].unwrap(), values[1].unwrap())
-                                });
-                                volas_numeric::moments::correlation_wide(
-                                    crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len),
-                                )
-                            }
+                            volas_numeric::moments::correlation_wide(pair_moments())
                         }
                     }
                     Reduction::Skew | Reduction::Kurt => {

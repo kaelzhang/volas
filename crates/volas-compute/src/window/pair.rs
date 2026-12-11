@@ -26,7 +26,7 @@ fn direct_at[const FINITE: bool]::[FINITE](
     normalized: &mut Vec<(f64, f64)>,
     budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     super::tests::count_statistic_work(i + 1 - start);
     let rows = x[start..=i].iter().copied().zip(y[start..=i].iter().copied());
     if FINITE {

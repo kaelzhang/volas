@@ -7,11 +7,11 @@ mod checkpoints;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use volas_core::{Checkpoint, Column, DataFrame, VolasError};
+use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::exec::{
-    capture_states, execute, execute_for_cache, execute_resume, execute_with_states,
-    execute_with_states_and_anchors, initial_state,
+    capture, execute, execute_for_cache, execute_resume, execute_with_states_and_anchors,
 };
+use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::{checkpoint_at, parse};
 
 const HUGE_ROWS: usize = (1usize << 53) - 10;
@@ -107,7 +107,6 @@ fn cached_exec_recursive_and_marks_refuse_huge_zero_col_frame() {
     ] {
         let node = parse(expr).unwrap();
         assert_memory_error(execute_for_cache(&huge, &node, Default::default()), expr);
-        assert_memory_error(execute_with_states(&huge, &node, Default::default()), expr);
         assert_memory_error(execute_with_states_and_anchors(&huge, &node, Default::default()), expr);
     }
 
@@ -141,7 +140,6 @@ fn cached_exec_nonrecursive_and_formulas_propagate_memory_error() {
     ] {
         let node = parse(expr).unwrap();
         assert_memory_error(execute_for_cache(&huge, &node, Default::default()), expr);
-        assert_memory_error(execute_with_states(&huge, &node, Default::default()), expr);
         assert_memory_error(execute_with_states_and_anchors(&huge, &node, Default::default()), expr);
         assert_memory_error(execute(&huge, &node, Default::default()), expr);
     }
@@ -166,8 +164,8 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
     }
 
     let chain = parse("ma:5@(ema:5@(1))").unwrap();
-    assert!(matches!(initial_state(&huge, &chain, huge.height(), Default::default()), Err(VolasError::Memory(_))));
-    assert!(matches!(capture_states(&huge, &chain, Default::default()), Err(VolasError::Memory(_))));
+    assert!(matches!(capture(&huge, &chain, huge.height(), Default::default()), Err(VolasError::Memory(_))));
+    assert!(matches!(execute_with_states_and_anchors(&huge, &chain, Default::default()), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -182,25 +180,23 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
     let origin = (1usize << 53) - 20;
     let small = zero_col_frame(10);
     let col = execute(&small, &node, Default::default()).unwrap();
-    let mut cached = small.clone();
-    let key = volas_directive::exec::checkpoint_key(&node, |_| None).unwrap();
-    cached.set_computed_column(expr, col.clone(), std::sync::Arc::new((*node).clone()), reach,
-        key, Default::default()).unwrap();
+    let mut cached = LiveFrame::new(small.clone()).unwrap();
+    checkpoints::install_words(&mut cached, expr, &node, col.clone(), [None, None], Vec::new());
     let mut carried = cached.continuation().unwrap();
     carried.origin = origin;
     carried.computed[0].since = 0;
     carried.computed[0].valid_rows = 10;
     carried.computed[0].state = None;
     carried.computed[0].state_before_last = None;
-    let full = zero_col_frame(origin + 10);
+    let full = LiveFrame::new(zero_col_frame(origin + 10)).unwrap();
     carried.source_history = full.continuation().unwrap().source_history;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(checkpoints::binding(&full, &node, 0, origin), Vec::new()).unwrap());
 
-    let base = DataFrame::new(vec![expr.to_string()], vec![col.clone()], None).unwrap();
+    let base = LiveFrame::new(DataFrame::new(vec![expr.to_string()], vec![col.clone()], None).unwrap()).unwrap();
     assert_memory_error(
         base.with_continuation(
             carried.clone(),
-            |_| Ok((std::sync::Arc::new((*node).clone()), reach)),
+            |_| Ok(((*node).clone(), reach)),
             |_, _| true,
         ),
         "oversized zero-column raw checkpoint refused at continuation restore",
@@ -208,14 +204,14 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
 
     let over_work = usize::try_from(volas_core::host_memory()).unwrap() / 24 + 16;
     carried.origin = over_work;
-    let full = zero_col_frame(over_work + 10);
+    let full = LiveFrame::new(zero_col_frame(over_work + 10)).unwrap();
     carried.source_history = full.continuation().unwrap().source_history;
     carried.computed[0].checkpoint = Some(Checkpoint::with_raw(checkpoints::binding(&full, &node, 0, over_work), Vec::new()).unwrap());
-    let base2 = DataFrame::new(vec![expr.to_string()], vec![col], None).unwrap();
+    let base2 = LiveFrame::new(DataFrame::new(vec![expr.to_string()], vec![col], None).unwrap()).unwrap();
     let frame = base2
         .with_continuation(
             carried,
-            |_| Ok((std::sync::Arc::new((*node).clone()), reach)),
+            |_| Ok(((*node).clone(), reach)),
             |_, _| true,
         )
         .expect("zero-column raw checkpoint within single-column budget");
@@ -280,10 +276,10 @@ fn ordinary_zero_column_and_typed_directives_keep_exact_behavior() {
     assert_eq!(execute_for_cache(&typed, &parse("ema:5@i").unwrap(), Default::default()).unwrap().0.len(), 12);
     assert!(matches!(
         execute_for_cache(&df, &parse("ema:5").unwrap(), Default::default()),
-        Err(VolasError::ColumnNotFound(_))
+        Err(VolasError::Directive(message)) if message == "column \"close\" not found"
     ));
     assert!(matches!(
         execute(&df, &parse("close").unwrap(), Default::default()),
-        Err(VolasError::Value(_))
+        Err(VolasError::Directive(_))
     ));
 }

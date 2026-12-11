@@ -214,7 +214,7 @@ def test_empty_32bit_series_and_unsupported_numpy_scalars():
     s_i64 = DataFrame({"x": [0]})["x"]
     assert (s_i64 + np.uint64(2**63)).dtype == "float64"
     assert (s_i64 + np.uint64(2**63)).to_list() == [float(2**63)]
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _ = s_i64 + np.uint64(2**63 + 1)
 
 

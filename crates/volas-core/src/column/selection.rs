@@ -3,9 +3,9 @@
 use crate::{Column, DType, Result};
 use crate::materialization::MemoryBudget;
 
-use super::{ColumnData, Numeric, Validity};
+use super::{ColumnValues, Validity};
 use crate::materialization::{AdmittedPlan, BufferKind, MaterializationPlan, PlanSlot, ValiditySpec};
-use crate::numeric::{binary_supertype, f64_to_f32_in_range, fits, i64_to_f32_exact, i64_to_f64_exact};
+use crate::numeric::{binary_supertype, exact_into, fits, ExactTarget, ExactValue};
 use crate::VolasError;
 
 #[derive(Clone, Copy)]
@@ -84,6 +84,7 @@ impl<'a> Selection<'a> {
             }
         };
         check_shape(source, &replacement)?;
+        check_domain(source.dtype(), &replacement)?;
         let target = target_dtype(source, &replacement, predicate())?;
         let retained = price(source, &replacement, target, predicate())?;
         Ok(Self { source, keep, replacement, target, retained, replace_nan })
@@ -132,6 +133,25 @@ fn check_shape(source: &Column, replacement: &Replacement<'_>) -> Result<()> {
     }
 }
 
+fn check_domain(source: DType, replacement: &Replacement<'_>) -> Result<()> {
+    let other = match replacement {
+        Replacement::Missing => return Ok(()),
+        Replacement::Text(_) => DType::Utf8,
+        Replacement::Cell(other) | Replacement::Aligned(other) => other.dtype(),
+    };
+    let compatible = match (source, other) {
+        (DType::Utf8, DType::Utf8) | (DType::Datetime, DType::Datetime) => true,
+        (DType::Utf8, _) | (_, DType::Utf8) | (DType::Datetime, _) | (_, DType::Datetime) => false,
+        _ => true,
+    };
+    if !compatible {
+        return Err(VolasError::DType(format!(
+            "cannot replace a {source} column with {other} values"
+        )));
+    }
+    Ok(())
+}
+
 fn target_dtype(source: &Column, replacement: &Replacement<'_>, mut keep: impl FnMut(usize) -> Option<bool>) -> Result<DType> {
     let dtype = source.dtype();
     let selected = (0..source.len()).find_map(|row| {
@@ -143,9 +163,6 @@ fn target_dtype(source: &Column, replacement: &Replacement<'_>, mut keep: impl F
     });
     let Some(cell) = selected else { return Ok(dtype) };
     let cell = match cell { Cell::Float32(value) => Cell::Float(f64::from(value)), cell => cell };
-    if matches!(replacement, Replacement::Text(_)) {
-        return Ok(DType::Utf8);
-    }
     if dtype == DType::Bool || dtype.is_float() && !matches!(replacement, Replacement::Aligned(_)) {
         return Ok(dtype);
     }
@@ -206,22 +223,16 @@ impl<'a> Cell<'a> {
             return Self::Missing;
         }
         match &column.data {
-            ColumnData::Str(v, _) => Self::Text(v.get(i)),
-            ColumnData::Datetime(v, _) => Self::Instant(v[i]),
-            ColumnData::F64(v, _) => Self::Float(v[i]),
-            ColumnData::F32(v, _) => Self::Float32(v[i]),
-            ColumnData::Bool(v, _) => Self::Bool(v[i]),
-            ColumnData::I64(..) | ColumnData::I32(..) => Self::Int(column.get_i64(i)),
+            ColumnValues::Str(v) => Self::Text(v.get(i)),
+            ColumnValues::Datetime(v) => Self::Instant(v[i]),
+            ColumnValues::F64(v) => Self::Float(v[i]),
+            ColumnValues::F32(v) => Self::Float32(v[i]),
+            ColumnValues::Bool(v) => Self::Bool(v[i]),
+            ColumnValues::I64(_) | ColumnValues::I32(_) => Self::Int(column.get_i64(i)),
         }
     }
 
     fn cast(self, target: DType) -> Result<Self> {
-        let inexact = |value: &dyn std::fmt::Display| {
-            VolasError::DType(format!("{value} is not exactly representable as {target}"))
-        };
-        let range = |value: &dyn std::fmt::Display| {
-            VolasError::Overflow(format!("{value} is out of the {target} range"))
-        };
         Ok(match (self, target) {
             (Self::Missing, _) | (Self::Text(_), DType::Utf8)
             | (Self::Instant(_), DType::Datetime) | (Self::Bool(_), DType::Bool)
@@ -232,23 +243,21 @@ impl<'a> Cell<'a> {
             (Self::Float(value), DType::Bool) if value == 0.0 || value == 1.0 => Self::Bool(value == 1.0),
             (Self::Bool(value), target) if target.is_numeric() => Self::Int(i64::from(value)).cast(target)?,
             (Self::Int(value), DType::I32) => {
-                i32::try_from(value).map_err(|_| range(&value))?;
+                exact_into(ExactValue::Int(i128::from(value)), ExactTarget::I32)?;
                 self
             }
             (Self::Int(value), DType::F64) => {
-                Self::Float(i64_to_f64_exact(value).ok_or_else(|| inexact(&value))?)
+                Self::Float(exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F64)?.as_f64())
             }
             (Self::Int(value), DType::F32) => {
-                Self::Float32(i64_to_f32_exact(value).ok_or_else(|| inexact(&value))?)
+                Self::Float32(exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F32)?.as_f32())
             }
             (Self::Float(value), DType::F32) => {
-                Self::Float32(f64_to_f32_in_range(value).ok_or_else(|| range(&value))?)
+                Self::Float32(exact_into(ExactValue::Float(value), ExactTarget::F32)?.as_f32())
             }
             (Self::Float(value), DType::I32 | DType::I64) => {
-                if value.fract() != 0.0 {
-                    return Err(inexact(&value));
-                }
-                Self::Int(i64::try_from_f64(value).ok_or_else(|| range(&value))?).cast(target)?
+                let exact = ExactTarget::from_dtype(target).expect("integer selection target");
+                Self::Int(exact_into(ExactValue::Float(value), exact)?.as_i64())
             }
             _ => return Err(VolasError::DType(format!("cannot store selected values in a {target} column"))),
         })
@@ -343,7 +352,7 @@ fn build<'a, I: Iterator<Item = Cell<'a>>>(
                     _ => unreachable!("selected string cell"),
                 });
             }
-            Column { data: ColumnData::Str(output.finish(), valid) }
+            Column { data: ColumnValues::Str(output.finish()), validity: valid }
         }
     })
 }
@@ -353,10 +362,12 @@ impl Column {
         match self.known_has_nan() {
             Some(false) => {
                 check_shape(self, &replacement)?;
+                check_domain(self.dtype(), &replacement)?;
                 return Ok(self.clone());
             }
             Some(true) => {
                 check_shape(self, &replacement)?;
+                check_domain(self.dtype(), &replacement)?;
                 // Any replacement of a valid NaN requires a new column, and
                 // neither promotion nor UTF-8 offsets can make its rows narrower.
                 let lower = storage(self.dtype(), self.len(), false, 0);
@@ -397,5 +408,38 @@ impl Column {
             admitted,
             slot,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_cell_cast_infinities_to_ints_raise_overflow() {
+        assert!(matches!(
+            Cell::Float(f64::INFINITY).cast(DType::I64),
+            Err(VolasError::Overflow(ref msg)) if msg == "inf is out of the int64 range"
+        ));
+        assert!(matches!(
+            Cell::Float(f64::NEG_INFINITY).cast(DType::I64),
+            Err(VolasError::Overflow(ref msg)) if msg == "-inf is out of the int64 range"
+        ));
+        assert!(matches!(
+            Cell::Float(f64::INFINITY).cast(DType::I32),
+            Err(VolasError::Overflow(ref msg)) if msg == "inf is out of the int32 range"
+        ));
+        assert!(matches!(
+            Cell::Float32(f32::NEG_INFINITY).cast(DType::I32),
+            Err(VolasError::Overflow(ref msg)) if msg == "-inf is out of the int32 range"
+        ));
+        assert!(matches!(
+            Cell::Float(f64::NAN).cast(DType::I64),
+            Err(VolasError::InvalidCastValue(ref msg)) if msg == "NaN is not exactly representable as int64"
+        ));
+        assert!(matches!(
+            Cell::Float(2.5).cast(DType::I32),
+            Err(VolasError::PrecisionLoss(ref msg)) if msg == "2.5 is not exactly representable as int32"
+        ));
     }
 }

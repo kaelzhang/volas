@@ -6,26 +6,30 @@
 
 mod cascade;
 pub(super) mod finite_linear;
+#[cfg(test)]
+pub(crate) use finite_linear::measure_finite_composition_work;
 pub use finite_linear::FiniteComposition;
+pub(crate) use finite_linear::{
+    exact_linear_window, exact_pair_moments, exact_window_moment, PowerSums,
+};
 pub(crate) use finite_linear::{mixed_average_difference, wide_window_sum};
-pub(crate) use finite_linear::{exact_linear_window, exact_pair_moments, exact_window_moment, PowerSums};
-#[cfg(any(debug_assertions, feature = "test-work"))]
-pub use finite_linear::measure_finite_composition_work;
 mod generic;
 mod stage;
-pub use stage::{FiniteMeanRecovery, MaSnapshots, MaStage, RecursivePpo, finite_ppo_in_place, finite_ppo_row};
+#[cfg(test)]
+pub use stage::{finite_ppo_in_place, FiniteMeanRecovery};
+pub use stage::{MaStage, RecursivePpo};
 mod kama;
 mod ma;
 mod macd;
 mod sar;
-mod volatility;
+pub(crate) mod volatility;
 
 pub use cascade::*;
 pub use generic::*;
 pub use kama::*;
 pub use ma::*;
 pub use macd::*;
-pub use sar::*;
+pub(crate) use sar::*;
 pub use volatility::*;
 
 #[cfg(test)]

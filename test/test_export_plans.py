@@ -322,26 +322,52 @@ def test_a_plan_names_only_a_catalog_export():
 
 
 def test_an_export_reads_the_allocator_at_every_admission():
-    # A first export prices pymalloc; tracemalloc started afterwards wraps the
-    # allocator in hooks the model does not know, so the next export refuses.
+    # Boxed exports price Python objects analytically and remain admitted under
+    # tracemalloc with the same exact results and analytic budget charge.
     out = run_child(textwrap.dedent("""
-        import tracemalloc, numpy as np, volas
-        s = volas.DataFrame({"x": np.arange(1000) * 0.5})["x"]
-        s.to_list()
+        import json, tracemalloc, numpy as np, volas
+        n = 1000
+        s = volas.DataFrame({"x": np.arange(n) * 0.5})["x"]
+        expected = [i * 0.5 for i in range(n)]
+        exports = {
+            "to_list": (lambda: s.to_list(), lambda: s._export_plan("to_list")),
+            "items": (lambda: s.items(), lambda: s._export_plan("items")),
+            "to_dict": (lambda: s.to_dict(), lambda: s._export_plan("to_dict")),
+            "to_numpy_object": (lambda: s.to_numpy(dtype="object").tolist(), lambda: s._export_plan("to_numpy_object")),
+            "index": (lambda: s.index.tolist(), lambda: s._export_plan("index")),
+        }
+        before_plans = {name: plan() for name, (_, plan) in exports.items()}
+        before_values = {name: export() for name, (export, _) in exports.items()}
         tracemalloc.start()
-        for export in ("s.to_list()", "s.items()", "s.to_dict()", "s.to_numpy(dtype='object')", "s.index"):
-            try:
-                eval(export)
-            except RuntimeError as error:
-                print(export, "RuntimeError", error)
-            else:
-                print(export, "admitted")
+        traced_plans = {name: plan() for name, (_, plan) in exports.items()}
+        traced_values = {name: export() for name, (export, _) in exports.items()}
         tracemalloc.stop()
-        s.to_list()
-        print("stopped admitted")
+        after_plan = s._export_plan("to_list")
+        after_list = s.to_list()
+        print(json.dumps({
+            "n": n,
+            "before_plans": before_plans,
+            "traced_plans": traced_plans,
+            "after_plan": after_plan,
+            "values_match": traced_values == before_values,
+            "to_list_exact": traced_values["to_list"] == expected and after_list == expected,
+            "items_exact": traced_values["items"] == list(enumerate(expected)),
+            "to_dict_exact": traced_values["to_dict"] == dict(enumerate(expected)),
+            "to_numpy_object_exact": traced_values["to_numpy_object"] == expected,
+            "index_exact": traced_values["index"] == list(range(n)),
+        }))
     """))
-    lines = out.splitlines()
-    for line in lines[:4]:
-        assert "RuntimeError cannot price Python objects from the interpreter's custom allocator" in line, out
-    # A range index exports native ints: no object is priced.
-    assert lines[4] == "s.index admitted" and lines[5] == "stopped admitted", out
+    result = json.loads(out.splitlines()[-1])
+    assert result["values_match"], result
+    assert result["to_list_exact"], result
+    assert result["items_exact"], result
+    assert result["to_dict_exact"], result
+    assert result["to_numpy_object_exact"], result
+    assert result["index_exact"], result
+    assert result["traced_plans"] == result["before_plans"], result
+    assert result["after_plan"] == result["before_plans"]["to_list"], result
+    # Each boxed export prices its 1000 float boxes analytically above the bare pointer array.
+    for name in ("to_list", "items", "to_dict", "to_numpy_object"):
+        assert result["traced_plans"][name] > result["n"] * 8, (name, result)
+    # A range index exports native ints: no Python object is boxed.
+    assert result["traced_plans"]["index"] == result["n"] * 8, result

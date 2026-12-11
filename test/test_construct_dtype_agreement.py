@@ -126,7 +126,7 @@ BINARY_ERROR = 'NumPy byte-string and void values hold bytes, and bytes have no 
     # a dtype with no item size decides nothing: the values are read as any sequence's
     (_SequenceArrayLike([1, 2], _KindOnly()), ('int64', [1, 2])),
     # a declared byte-string dtype is refused by its kind, before any item is read
-    (_SequenceArrayLike([b'a'], np.dtype('S1')), ('TypeError', BINARY_ERROR)),
+    (_SequenceArrayLike([b'a'], np.dtype('S1')), ('UnsupportedDTypeError', BINARY_ERROR)),
     # an array-like that is no sequence holds no column values
     (_ArrayLike([1, 2], np.dtype('i8')), ('TypeError', VALUE_ERROR)),
 ], ids=['int64', 'float64', 'text', 'kind-only', 'bytes', 'not-a-sequence'])
@@ -134,8 +134,9 @@ def test_another_array_like_reads_as_its_dtype_decides(source, want):
     def frame():
         return volas.DataFrame({'a': source})
     kind, value = want
-    assert _outcome(frame) == (kind, value if kind == 'TypeError' else repr(value))
-    if kind != 'TypeError':
+    is_error = kind in ('TypeError', 'UnsupportedDTypeError')
+    assert _outcome(frame) == (kind, value if is_error else repr(value))
+    if not is_error:
         assert _outcome(lambda: volas.DataFrame({'a': source}, dtype='str')) == \
             _outcome(lambda: frame().astype({'a': 'str'}))
 

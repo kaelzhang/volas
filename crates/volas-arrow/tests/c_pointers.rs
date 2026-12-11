@@ -13,7 +13,10 @@ use arrow_array::{
     RecordBatchIterator, StringArray, StructArray,
 };
 use arrow_schema::{DataType, Field};
-use volas_arrow::{column_from_c_capsules, frame_from_c_stream, FFI_ArrowArray, FFI_ArrowSchema};
+use volas_arrow::{
+    column_from_c_capsules_with, frame_from_c_stream_with, FFI_ArrowArray, FFI_ArrowSchema,
+    ImportOptions,
+};
 use volas_core::Column;
 
 /// The C ABI `ArrowSchema` (the Arrow C Data Interface's stable layout).
@@ -63,7 +66,7 @@ fn c_data(array: ArrayRef) -> (Box<FFI_ArrowArray>, Box<FFI_ArrowSchema>) {
 
 fn import(array: *mut FFI_ArrowArray, schema: *const FFI_ArrowSchema) -> String {
     // SAFETY: each test hands live structs (or their bitwise copies) over.
-    match unsafe { column_from_c_capsules(array.cast(), schema.cast()) } {
+    match unsafe { column_from_c_capsules_with(array.cast(), schema.cast(), ImportOptions::default()) } {
         Ok(col) => format!("imported {col:?}"),
         Err(e) => e.to_string(),
     }
@@ -182,7 +185,7 @@ fn stream(batch: RecordBatch, schema: fn(*mut RawSchema), tamper: fn(*mut RawArr
 
 fn read(mut s: FFI_ArrowArrayStream) -> String {
     // SAFETY: a live stream owned by the test.
-    match unsafe { frame_from_c_stream((&mut s as *mut FFI_ArrowArrayStream).cast()) } {
+    match unsafe { frame_from_c_stream_with((&mut s as *mut FFI_ArrowArrayStream).cast(), ImportOptions::default()) } {
         Ok((names, cols, height)) => format!("imported {names:?} {cols:?} {height}"),
         Err(e) => e.to_string(),
     }
@@ -198,15 +201,15 @@ fn untouched_batch(_: *mut RawArray) {}
 #[test]
 fn a_null_or_misaligned_stream_is_refused() {
     // SAFETY: a null pointer is refused before any read.
-    let error = unsafe { frame_from_c_stream(std::ptr::null_mut()) }.unwrap_err().to_string();
+    let error = unsafe { frame_from_c_stream_with(std::ptr::null_mut(), ImportOptions::default()) }.unwrap_err().to_string();
     assert!(error.contains("released"), "{error}");
     let mut s = stream(batch(), untouched_schema, untouched_batch);
     let shifted = misaligned(&s);
     // SAFETY: the bitwise copy is refused before any read; `s` keeps ownership.
-    let error = unsafe { frame_from_c_stream(shifted.cast()) }.unwrap_err().to_string();
+    let error = unsafe { frame_from_c_stream_with(shifted.cast(), ImportOptions::default()) }.unwrap_err().to_string();
     assert!(error.contains("not aligned"), "{error}");
     // SAFETY: `s` is live and owned by the test.
-    assert!(unsafe { frame_from_c_stream((&mut s as *mut FFI_ArrowArrayStream).cast()) }.is_ok());
+    assert!(unsafe { frame_from_c_stream_with((&mut s as *mut FFI_ArrowArrayStream).cast(), ImportOptions::default()) }.is_ok());
 }
 
 #[test]

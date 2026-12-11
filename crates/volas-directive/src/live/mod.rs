@@ -1,0 +1,747 @@
+//! Live directive execution aggregate root ([`LiveFrame`]), checkpoint history,
+//! bounded window retention, and directive namespace ownership.
+
+use std::sync::Arc;
+
+use volas_core::{
+    Column, DataFrame, IndicatorOptions, MaterializationPlan, MemoryBudget, Result, SeededHashMap,
+    SliceMode, VolasError,
+};
+
+use crate::types::Ast;
+
+mod advance;
+mod compact;
+mod computed;
+mod derive;
+mod generation;
+mod history;
+mod lead;
+mod mutate;
+pub mod namespace;
+mod publish;
+mod snapshot;
+mod state_binding;
+mod state_buffer;
+mod window;
+
+pub use self::advance::CacheSession;
+pub use self::computed::StaleComputed;
+pub use self::derive::{Derivation, TfDerivation};
+pub use self::generation::{GenerationSpan, SourceGeneration, SourceHistory};
+pub use self::history::{
+    Anchors, CarriedStates, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef,
+    CompactionCheckpoint, History, Reach, ANCHOR_CHUNK_POINTS, ANCHOR_SPACING,
+};
+pub(crate) use self::lead::{lead_frame_in, lead_frame_metadata_bytes};
+pub use self::publish::{CachePublication, CacheStates, RawCheckpointRebind};
+pub use self::snapshot::{BoundStateWords, Carried, ComputedContinuation, LiveContinuation};
+pub use self::state_buffer::{StateBuffer, StateSnapshot};
+pub use self::window::{BoundRejection, WindowState};
+
+pub(super) const STALE_BY_APPEND: &str = "an append";
+pub(super) const STALE_BY_WRITE: &str = "a column write";
+
+/// Metadata for a materialized (cached) directive column.
+#[derive(Debug)]
+#[repr(align(16))]
+pub struct ComputedMeta {
+    /// Concrete bound directive AST (no `Arc<dyn Any>`).
+    pub directive: Arc<Ast>,
+    /// Rows this column reads around its own.
+    pub reach: Reach,
+    /// Participation and clock options of the bound directive.
+    pub options: IndicatorOptions,
+    pub(super) binding_key: Arc<str>,
+    state_bindings: Option<state_binding::StateProofs>,
+    pub valid_rows: usize,
+    pub state: Option<StateBuffer>,
+    pub state_before_last: Option<StateBuffer>,
+    pub since: usize,
+    pub(super) checkpoint: Option<CheckpointRef>,
+    pub(super) checkpoint_raw_rows: usize,
+    pub(super) pending: Option<CheckpointRef>,
+    pub(super) anchors: Anchors,
+    pub(super) lost: Option<VolasError>,
+    pub(super) first_present: Option<usize>,
+}
+
+/// Concrete live frame combining a pure tabular [`DataFrame`] with cached directive
+/// metadata, source generations, lead history, and optional bounded window retention.
+pub struct LiveFrame {
+    pub(super) frame: DataFrame,
+    pub(super) computed: SeededHashMap<Arc<str>, ComputedMeta>,
+    pub(super) first_computed: Option<usize>,
+    pub(super) origin: usize,
+    pub(super) stale_by: &'static str,
+    lead: Option<lead::Lead>,
+    pub(super) raw_checkpoints: usize,
+    source: generation::SourceDirectory,
+    pub(super) window: Option<WindowState>,
+}
+
+impl Clone for LiveFrame {
+    fn clone(&self) -> Self {
+        self.try_clone()
+            .expect("LiveFrame::clone failed to fork continuation state")
+    }
+}
+
+impl LiveFrame {
+    /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
+    pub fn new(frame: DataFrame) -> Result<Self> {
+        let source = generation::SourceDirectory::new(0..frame.height())?;
+        Ok(Self {
+            frame,
+            computed: SeededHashMap::default(),
+            first_computed: None,
+            origin: 0,
+            stale_by: STALE_BY_APPEND,
+            lead: None,
+            raw_checkpoints: 0,
+            source,
+            window: None,
+        })
+    }
+
+    /// Wrap a pure tabular [`DataFrame`] with a bounded [`WindowState`].
+    pub fn with_window(frame: DataFrame, window: WindowState) -> Result<Self> {
+        let mut live = Self::new(frame)?;
+        live.window = Some(window);
+        Ok(live)
+    }
+
+    /// Number of rows currently held by the underlying frame.
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.frame.height()
+    }
+
+    /// Number of columns currently held by the underlying frame.
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.frame.width()
+    }
+
+    /// Fallible clone sharing copy-on-write column buffers and forking continuation state.
+    pub fn try_clone(&self) -> Result<Self> {
+        self.try_clone_in(&mut MemoryBudget::host_default())
+    }
+
+    pub(crate) fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut computed = SeededHashMap::default();
+        for (k, v) in &self.computed {
+            computed.insert(Arc::clone(k), v.forked_in(self.origin, budget)?);
+        }
+        Ok(Self {
+            frame: self.frame.try_clone()?,
+            computed,
+            first_computed: self.first_computed,
+            origin: self.origin,
+            stale_by: self.stale_by,
+            lead: self.lead.clone(),
+            raw_checkpoints: self.raw_checkpoints,
+            source: self.source.fork(),
+            window: self.window.clone(),
+        })
+    }
+
+    /// Install a bounded [`WindowState`] on this live frame, recording any
+    /// already-cached computed columns as declared if `window.declared()` is empty.
+    pub fn set_window(&mut self, mut window: WindowState) {
+        if window.declared().is_empty() && !self.computed.is_empty() {
+            let cached: Vec<String> = self
+                .frame
+                .names()
+                .iter()
+                .filter(|n| self.is_computed(n))
+                .cloned()
+                .collect();
+            window.set_declared(cached);
+        }
+        self.window = Some(window);
+    }
+
+    /// Record a canonical declared column name on this frame's bounded window.
+    pub fn declare_window_column(&mut self, canonical: String) {
+        if let Some(window) = &mut self.window {
+            window.add_declared(canonical);
+        }
+    }
+
+    /// Keep only window declarations whose cached column is still computed on this frame.
+    pub fn prune_window_declarations(&mut self) {
+        let Some(mut window) = self.window.take() else {
+            return;
+        };
+        window.retain_declared(|name| self.is_computed(name));
+        self.window = Some(window);
+    }
+
+    /// Visible `(start, len)` row range within the physical frame.
+    #[inline]
+    pub fn logical_range(&self) -> (usize, usize) {
+        match &self.window {
+            Some(w) => w.logical_range(self.frame.height()),
+            None => (0, self.frame.height()),
+        }
+    }
+
+    /// Physical start row of the currently retained window and lookback margin.
+    #[inline]
+    pub fn retained_start(&self) -> usize {
+        self.window.as_ref().map_or(0, |w| {
+            self.frame.height().saturating_sub(w.window_and_margin())
+        })
+    }
+
+    /// Whether every declared column on a bounded window has warmed up by the first
+    /// visible row (always `true` for an unbounded frame).
+    pub fn is_warmed(&self) -> bool {
+        let Some(w) = &self.window else {
+            return true;
+        };
+        let first_visible = self.origin + self.logical_range().0;
+        w.declared()
+            .iter()
+            .all(|name| self.computed_warmed_at(name, first_visible))
+    }
+
+    #[inline]
+    pub fn frame(&self) -> &DataFrame {
+        &self.frame
+    }
+
+    #[inline]
+    pub fn into_frame(self) -> DataFrame {
+        self.frame
+    }
+
+    #[inline]
+    pub fn origin(&self) -> usize {
+        self.origin
+    }
+
+    #[inline]
+    pub fn window(&self) -> Option<&WindowState> {
+        self.window.as_ref()
+    }
+
+    #[inline]
+    pub fn has_computed(&self) -> bool {
+        !self.computed.is_empty()
+    }
+
+    #[inline]
+    pub fn is_computed(&self, name: &str) -> bool {
+        self.computed.contains_key(name)
+    }
+
+    #[inline]
+    pub fn is_computed_at(&self, pos: usize) -> bool {
+        self.frame
+            .names()
+            .get(pos)
+            .is_some_and(|name| self.computed.contains_key(name.as_str()))
+    }
+
+    pub(super) fn check_computed_positions(&self) -> Result<()> {
+        WindowState::admit_origin(self.origin, self.frame.height(), true)?;
+        Ok(())
+    }
+
+    pub(super) fn set_computed_column(
+        &mut self,
+        name: &str,
+        values: Column,
+        directive: Ast,
+        reach: Reach,
+        binding_key: Arc<str>,
+        options: IndicatorOptions,
+    ) -> Result<()> {
+        self.check_computed_positions()?;
+        if let Some(pos) = self.frame.column_pos(name) {
+            self.replace_column_role(
+                pos,
+                name,
+                Some(values),
+                Some((directive, reach, binding_key, options)),
+                0,
+            )
+        } else {
+            self.frame.set_column(name, values)?;
+            self.record_computed(name, (directive, reach, binding_key, options));
+            Ok(())
+        }
+    }
+
+    fn source_for_selection(
+        &self,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+        origin: usize,
+        height: usize,
+        lead_rows: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<generation::SourceDirectory> {
+        let retained = origin.saturating_sub(lead_rows)..origin + height;
+        let hidden = computed
+            .values()
+            .flat_map(|meta| meta.checkpoint.iter().chain(&meta.pending))
+            .map(|point| point.source_rows());
+        self.source.select(retained, hidden, budget)
+    }
+
+    /// Derive a contiguous slice `[start, end)` continuing this frame's series.
+    pub fn slice_rows(&self, start: usize, end: usize) -> Result<Self> {
+        self.slice_rows_in_budget(start, end, &mut MemoryBudget::host_default())
+    }
+
+    /// Derive a contiguous slice `[start, end)` continuing this frame's series within `budget`.
+    pub fn slice_rows_in_budget(
+        &self,
+        start: usize,
+        end: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        self.slice_rows_with_updates(start, end, Vec::new(), budget)
+    }
+
+    pub(super) fn prepare_continued_columns(
+        &self,
+        start: usize,
+        end: usize,
+        updates: Vec<(String, CompactionCheckpoint)>,
+        budget: &mut MemoryBudget,
+    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
+        let new_origin = self.origin + start;
+        let new_height = end - start;
+
+        let mut update_map: Option<SeededHashMap<String, CompactionCheckpoint>> =
+            if updates.is_empty() {
+                None
+            } else {
+                let mut map = SeededHashMap::default();
+                volas_core::reserve_row_storage(updates.len(), "compaction checkpoints", |n| {
+                    map.try_reserve(n)
+                })?;
+                for (name, update) in updates {
+                    map.insert(name, update);
+                }
+                Some(map)
+            };
+
+        let held = self.origin.saturating_sub(self.lead_rows());
+        let earliest = held.max(new_origin.saturating_sub(ANCHOR_SPACING));
+        let mut next_computed = SeededHashMap::default();
+        if !self.computed.is_empty() {
+            volas_core::reserve_row_storage(self.computed.len(), "computed metadata", |n| {
+                next_computed.try_reserve(n)
+            })?;
+        }
+        for (name, meta) in &self.computed {
+            let valid = meta.valid_rows.saturating_sub(start).min(new_height);
+            let mut record = meta.forked_in(self.origin, budget)?;
+            record.valid_rows = valid;
+            if self.origin + meta.valid_rows != new_origin + valid || valid == 0 {
+                record.state = None;
+                record.state_before_last = None;
+                record.state_bindings = None;
+            } else if valid == 1 {
+                record.state_before_last = None;
+            }
+            let (anchors, anchor) = if new_height > 0 {
+                meta.anchors.selection_in(
+                    new_origin,
+                    new_origin + new_height,
+                    new_origin.checked_sub(1),
+                    budget,
+                )?
+            } else {
+                (Anchors::default(), None)
+            };
+            record.anchors = anchors;
+            record.checkpoint = self.selection_point_in(
+                record
+                    .checkpoint
+                    .filter(|p| p.position() < new_origin + new_height),
+                new_origin + new_height,
+                new_height > 0,
+                budget,
+            )?;
+            if let Some(update) = update_map
+                .as_mut()
+                .and_then(|map| map.remove(name.as_ref()))
+            {
+                match update {
+                    CompactionCheckpoint::PromotePending { at } => {
+                        let promoted = match record
+                            .pending
+                            .as_ref()
+                            .filter(|p| p.position() == at)
+                            .cloned()
+                        {
+                            Some(point) => Some(point),
+                            None => match self.computed_pending_checkpoint(name.as_ref(), at) {
+                                Some(cp) => Some(CheckpointRef::admit_owned(
+                                    cp.try_clone_in(budget)?,
+                                    0,
+                                    budget,
+                                )?),
+                                None => None,
+                            },
+                        };
+                        if let Some(point) = promoted {
+                            let raw_rows = if point.has_raw_rows() {
+                                point.raw_rows_in_lead(Some(held))
+                            } else {
+                                crate::replay::checkpoint_raw_start(&meta.directive, &point)?
+                                    .map_or(0, |s| (point.position() + 1).saturating_sub(s))
+                            };
+                            record.checkpoint_raw_rows = raw_rows;
+                            record.checkpoint = Some(point);
+                            record.pending = None;
+                            record.lost = None;
+                        }
+                    }
+                    CompactionCheckpoint::Set(Ok(cp)) => {
+                        let raw_rows = if cp.has_raw_rows() {
+                            cp.raw_rows_in_lead(Some(held))
+                        } else {
+                            crate::replay::checkpoint_raw_start(&meta.directive, &cp)?
+                                .map_or(0, |s| (cp.at + 1).saturating_sub(s))
+                        };
+                        record.checkpoint_raw_rows = raw_rows;
+                        record.checkpoint = Some(CheckpointRef::admit_owned(cp, 0, budget)?);
+                        record.pending = None;
+                        record.lost = None;
+                    }
+                    CompactionCheckpoint::Set(Err(why)) => {
+                        record.checkpoint = None;
+                        record.checkpoint_raw_rows = 0;
+                        record.pending = None;
+                        record.lost = why;
+                    }
+                }
+            } else if start > 0
+                && new_height > 0
+                && meta.reach.history.recursive()
+                && meta.since < new_origin
+            {
+                let own = record
+                    .checkpoint
+                    .as_ref()
+                    .filter(|cp| cp.position() < new_origin)
+                    .cloned();
+                if let Some((point, raw_rows)) =
+                    self.reusable_retention_checkpoint(meta, own, anchor, held, earliest)
+                {
+                    record.checkpoint_raw_rows = raw_rows;
+                    record.checkpoint = Some(point);
+                } else if meta.since < earliest {
+                    match crate::replay::checkpoint_for_retention_in(
+                        self,
+                        name,
+                        new_origin - 1,
+                        new_origin,
+                        budget,
+                    ) {
+                        Ok(Some(cp)) => {
+                            let raw_rows = if cp.has_raw_rows() {
+                                cp.raw_rows_in_lead(Some(held))
+                            } else {
+                                crate::replay::checkpoint_raw_start(&meta.directive, &cp)?
+                                    .map_or(0, |s| (cp.at + 1) - s)
+                            };
+                            record.checkpoint_raw_rows = raw_rows;
+                            record.checkpoint = Some(CheckpointRef::admit_owned(cp, 0, budget)?);
+                        }
+                        Ok(None) => {}
+                        Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
+                            record.checkpoint = None;
+                            record.checkpoint_raw_rows = 0;
+                            record.pending = None;
+                            record.lost = Some(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            record.pending = self.selection_point_in(
+                record
+                    .pending
+                    .filter(|p| p.position() < new_origin + new_height),
+                new_origin + new_height,
+                new_height > 0,
+                budget,
+            )?;
+            record.first_present = record.first_present_before(new_origin + new_height);
+            next_computed.insert(Arc::clone(name), record);
+        }
+        Ok(next_computed)
+    }
+
+    pub(super) fn slice_rows_with_updates(
+        &self,
+        start: usize,
+        end: usize,
+        updates: Vec<(String, CompactionCheckpoint)>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let height = self.frame.height();
+        let start = start.min(height);
+        let end = end.clamp(start, height);
+        let new_origin = self.origin + start;
+        let new_height = end - start;
+
+        let next_computed = self.prepare_continued_columns(start, end, updates, budget)?;
+
+        let use_float_slab = new_height > 0
+            && self.frame.width() > 1
+            && self
+                .frame
+                .columns()
+                .iter()
+                .all(|c| c.dtype() == volas_core::DType::F64 && !c.has_missing());
+
+        if use_float_slab {
+            let lead_rows = self.copied_slab_lead_rows(start, &next_computed);
+            let raw = self.frame.width() - next_computed.len();
+            let total = new_height
+                .checked_mul(self.frame.width())
+                .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
+                .ok_or_else(|| {
+                    volas_core::materialization::reservation_error(new_height, "float slab values")
+                })?;
+            let mut mat = MaterializationPlan::new("frame slice bytes", new_height);
+            let index_slot = mat.push(
+                self.frame.index().slice_buffer_kind(start, end),
+                volas_core::SharingMode::Owned,
+                volas_core::Lifetime::Persistent,
+            );
+            let slab_slot = mat.push(
+                volas_core::BufferKind::RawWords {
+                    count: total,
+                    elem_bytes: std::mem::size_of::<f64>(),
+                },
+                volas_core::SharingMode::Owned,
+                volas_core::Lifetime::Persistent,
+            );
+            let lead_plan = if lead_rows == 0 {
+                Some(self.plan_lead_before(start, &next_computed, &mut mat)?)
+            } else {
+                None
+            };
+            let planned_lead = lead_plan
+                .as_ref()
+                .map_or(lead_rows, lead::LeadBeforePlan::rows);
+            let mut scope = budget.scope();
+            let source = self.source_for_selection(
+                &next_computed,
+                new_origin,
+                new_height,
+                planned_lead,
+                &mut scope,
+            )?;
+            let mut admitted = mat.admit(&mut scope)?;
+            let (columns, copied_lead) = if lead_rows > 0 && self.first_computed == Some(raw) {
+                let (cols, lead) = self.copy_float_prefix_rows_admitted(
+                    start..end,
+                    raw,
+                    lead_rows,
+                    total,
+                    &mut admitted,
+                    slab_slot,
+                )?;
+                (cols, Some(lead))
+            } else {
+                let mut values = admitted.alloc_vec::<f64>(slab_slot, total)?;
+                for col in self.frame.columns() {
+                    values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
+                }
+                let (owner, lead) =
+                    self.finish_copied_slab_lead(start, &next_computed, lead_rows, values);
+                let cols = self
+                    .frame
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| {
+                        let range = i * new_height..(i + 1) * new_height;
+                        let buffer = volas_core::Buffer::from_shared_known_range(
+                            Arc::clone(&owner),
+                            range,
+                            col.known_has_nan() == Some(false),
+                            col.known_input_fact(),
+                        )
+                        .expect("copied slab range");
+                        Column::from_f64_buffer(buffer, volas_core::Validity::dense())
+                            .expect("copied slab column")
+                    })
+                    .collect();
+                (cols, lead)
+            };
+            let index =
+                self.frame
+                    .index()
+                    .try_slice_admitted(start, end, &mut admitted, index_slot)?;
+            let lead = match copied_lead {
+                Some(lead) => Some(lead),
+                None => self.execute_lead_before(
+                    lead_plan.expect("lead planned when slab carries no lead"),
+                    &next_computed,
+                    &mut admitted,
+                )?,
+            };
+            admitted.finish();
+            let sliced = self.frame.same_schema(columns, index)?;
+            scope.commit();
+            let mut live = Self {
+                frame: sliced,
+                computed: SeededHashMap::default(),
+                first_computed: self.first_computed,
+                origin: new_origin,
+                stale_by: self.stale_by,
+                lead,
+                raw_checkpoints: 0,
+                source,
+                window: None,
+            };
+            live.replace_computed(next_computed);
+            return Ok(live);
+        }
+
+        let mut mat = MaterializationPlan::new("live slice lead", new_height);
+        let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
+        let lead_rows = lead_plan.rows();
+
+        // Admit the combined visible slice and lead history footprint before allocating either.
+        let slice_bytes = self.frame.slice_footprint(start, end, 0, false);
+        budget.check_transient(
+            new_height,
+            slice_bytes.saturating_add(mat.peak_bytes()),
+            "frame slice bytes",
+        )?;
+
+        let mut scope = budget.scope();
+        let sliced =
+            self.frame
+                .slice_rows_in_budget(start, end, SliceMode::ReadOnly, &mut scope)?;
+        let mut admitted = mat.admit(&mut scope)?;
+        let lead = self.execute_lead_before(lead_plan, &next_computed, &mut admitted)?;
+        admitted.finish();
+
+        let source = self.source_for_selection(
+            &next_computed,
+            new_origin,
+            new_height,
+            lead_rows,
+            &mut scope,
+        )?;
+        scope.commit();
+
+        let mut live = Self {
+            frame: sliced,
+            computed: SeededHashMap::default(),
+            first_computed: None,
+            origin: new_origin,
+            stale_by: self.stale_by,
+            lead,
+            raw_checkpoints: 0,
+            source,
+            window: None,
+        };
+        live.replace_computed(next_computed);
+        live.refresh_first_computed();
+        Ok(live)
+    }
+
+    /// Compact the head of a windowed frame once physical height reaches `drop_bound()`.
+    pub fn compact_tail(&mut self, budget: &mut MemoryBudget) -> Result<()> {
+        let Some(window) = self.window.as_ref() else {
+            return Ok(());
+        };
+        if self.frame.height() < window.drop_bound() {
+            return Ok(());
+        }
+        let capacity = window.capacity();
+        self.compact_to(capacity, budget)
+    }
+
+    /// Refresh stale cached columns on this live frame.
+    pub fn refresh_cached(
+        &mut self,
+        only: Option<&str>,
+        window: Option<crate::frame_runtime::CacheWindow>,
+    ) -> (bool, Result<()>) {
+        crate::frame_runtime::refresh_cached(self, only, window)
+    }
+
+    /// Replay a cached directive column from its retained checkpoint or frame history.
+    pub fn replay_cached(
+        &mut self,
+        name: &str,
+        node: &Ast,
+        range: (usize, usize, usize),
+        pending: Option<usize>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        crate::frame_runtime::replay_cached_live(self, name, node, range, pending, budget)
+    }
+
+    /// Evaluate and install a directive as a cached computed column on this live frame.
+    pub fn install_computed(
+        &mut self,
+        name: &str,
+        ast: Ast,
+        options: IndicatorOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        crate::frame_runtime::install_computed_live(self, name, ast, options, budget)
+    }
+
+    /// Execute a bound directive over `data` starting at `self.origin() + offset`.
+    pub fn execute_at(
+        &self,
+        data: &DataFrame,
+        offset: usize,
+        node: &Ast,
+        options: IndicatorOptions,
+        resident: u128,
+    ) -> Result<Column> {
+        let bound = crate::bind::bind_for_execution(data, node)?;
+        crate::exec::execute_frame(
+            crate::operands::Frame::from(data)
+                .with_origin(self.origin + offset)
+                .with_proof(self)
+                .with_options(options),
+            &bound,
+            resident,
+        )
+    }
+}
+
+#[cfg(test)]
+mod budget_propagation_tests {
+    use super::*;
+
+    #[test]
+    fn install_computed_honors_caller_budget() {
+        let df = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64((0..32).map(|i| 100.0 + i as f64).collect())],
+            None,
+        )
+        .unwrap();
+        let mut live = LiveFrame::new(df).unwrap();
+        let ast = (*crate::parse("ema:5").unwrap()).clone();
+        let mut tight = MemoryBudget::with_cap(Some(1));
+        let err = live
+            .install_computed("ema:5", ast, IndicatorOptions::default(), &mut tight)
+            .expect_err("install_computed must honor caller MemoryBudget");
+        assert!(
+            matches!(err, VolasError::Memory(_)),
+            "expected Memory error, got {err:?}"
+        );
+        assert!(!live.is_computed("ema:5"));
+    }
+}

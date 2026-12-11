@@ -1,10 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use std::sync::Arc;
-
 use volas_core::{Column, DataFrame};
-use volas_directive::{parse, frame_runtime::{PreparedCache, advance_cached}};
+use volas_directive::{advance_cached, live::LiveFrame, parse, PreparedCache};
 
 struct Counter;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -57,21 +55,21 @@ fn allocations(d: &str, height: usize) -> usize {
             (0..height as i64).collect::<Vec<_>>().into(), volas_core::Tz::Utc,
         )).unwrap()),
     ).unwrap();
-    let mut frame = df.slice_data(0, height - 2).unwrap();
-    let node = Arc::new(volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.has_column(name), d).unwrap());
+    let mut frame = LiveFrame::new(df.slice_data(0, height - 2).unwrap()).unwrap();
+    let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&frame, &node, d, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
-    frame.append(&df.slice_data(height - 2, height - 1).unwrap()).unwrap();
+    frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap()).unwrap();
     assert!(advance_cached(&mut frame, d, &node, (height - 2, 0), None).unwrap().is_some());
     let incoming = df.slice_data(height - 1, height).unwrap();
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     for _ in 0..1000 {
-        frame.append(&incoming).unwrap();
+        frame.append_rows(&incoming).unwrap();
         ENABLED.store(true, Ordering::Relaxed);
         let step = advance_cached(&mut frame, d, &node, (height - 1, 0), None);
         ENABLED.store(false, Ordering::Relaxed);
         assert!(step.unwrap().is_some(), "{d}");
-        let value = frame.column(d).unwrap().slice(height - 1, height).unwrap();
+        let value = frame.frame().column(d).unwrap().slice(height - 1, height).unwrap();
         assert!(value.equals(&expected.slice(height - 1, height).unwrap()), "{d}");
     }
     ALLOCS.load(Ordering::Relaxed)

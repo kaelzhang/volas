@@ -117,21 +117,25 @@ impl Macd {
         let mut output = line.map(|line| line.value);
         if let Some(signal) = &mut next.signal {
             output = None;
-            if let Some(line) =
-                line.filter(|line| !line.value.is_nan() || options.nan_policy != NanPolicy::Omit)
-            {
-                super::classify(&[Some(line.value)], options.nan_policy)?;
-                if let Some(value) = signal.advance(absolute, line.value, clock) {
-                    output = Some(if histogram {
-                        let signal = project(*signal, value);
-                        if line.is_extended() || signal.is_extended() {
-                            line.difference(signal).value
-                        } else {
-                            line.value - value
-                        }
+            if let Some(line) = line {
+                if super::classify(&[Some(line.value)], options.nan_policy)? {
+                    let step = if line.is_extended() {
+                        signal.advance_wide(absolute, line.signal_value(), clock)
                     } else {
-                        value
-                    });
+                        signal.advance(absolute, line.value, clock)
+                    };
+                    if let Some(value) = step {
+                        output = Some(if histogram {
+                            let signal = project(*signal, value);
+                            if line.is_extended() || signal.is_extended() {
+                                line.difference(signal).value
+                            } else {
+                                line.value - value
+                            }
+                        } else {
+                            value
+                        });
+                    }
                 }
             }
         }
@@ -178,7 +182,12 @@ impl Macd {
             return None;
         }
         let signal = if let Some(period) = signal {
-            let stage = stage(period, 2)?;
+            let stage = Stage::read_extended(
+                SmoothingCodec::ema(period),
+                &words.array::<{ Stage::WORDS }>(2 * width),
+                &cursor.range(),
+                false,
+            )?;
             if stage.last_observation() > cursor.last_observation
                 || (remaining != 0 && stage.last_observation().is_some())
             {

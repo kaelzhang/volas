@@ -8,7 +8,7 @@ import tracemalloc
 import numpy as np
 import pytest
 
-from volas import NA, DataFrame
+from volas import NA, DataFrame, errors
 
 NAT = -(2**63)
 FLOATS = [0.0, 1.0, -1.0, 1.5, -1.5, 0.4, -0.4, np.nan, np.inf, -np.inf, 1e18, 9.2233720368547748e18,
@@ -52,12 +52,12 @@ def _cells(frame):
 
 def _conversion_error(kind, frame, missing, target):
     source = kind.split('-')[0]
-    if source in ('float64', 'float32'):
+    if source in ('float64', 'float32', 'bool'):
         return TypeError if target == 'datetime64[ns]' else None
     values = INSTANTS if source == 'datetime' else _cells(frame)
     valid = [int(v) for v, gone in zip(values, missing) if not gone]
     if target == 'float64':
-        return OverflowError if any(int(float(v)) != v for v in valid) else None
+        return ValueError if any(int(float(v)) != v for v in valid) else None
     return OverflowError if NAT in valid else None
 
 
@@ -105,7 +105,8 @@ def _same_bits(got, expected):
 @pytest.mark.parametrize('fill', [None, 3], ids=['default', 'fill'])
 def test_native_target_cells_follow_the_owner_rule(entry, kind, target, fill):
     frame, missing = _column(kind)
-    kwargs = {'dtype': target} if fill is None else {'dtype': target, 'na_value': fill}
+    na_val = None if fill is None else (np.datetime64(fill, 'ns') if target == 'datetime64[ns]' else fill)
+    kwargs = {'dtype': target} if na_val is None else {'dtype': target, 'na_value': na_val}
     error = _conversion_error(kind, frame, missing, target)
     if error:
         with pytest.raises(error):
@@ -137,9 +138,9 @@ def test_native_target_is_decided_by_the_descriptor_not_its_spelling(spelling, n
 def test_missing_instant_is_nan_in_every_float_target(entry, target):
     stamps = np.array(['2024-01-01', 'NaT', '2024-01-03'], dtype='M8[ns]')
     if target == 'float32':
-        with pytest.raises(OverflowError, match='not exactly representable'):
+        with pytest.raises(errors.PrecisionLossError):
             _export(DataFrame({'x': stamps}), entry, dtype=target)
-        stamps = np.array([2**60, NAT, 2**61], dtype='int64').view('M8[ns]')
+        stamps = np.array([1 << 24, NAT, 1 << 20], dtype='int64').view('M8[ns]')
     got = _export(DataFrame({'x': stamps}), entry, dtype=target).ravel()
     assert got.dtype == np.dtype(target)
     assert np.isnan(got[1]) and not np.isnan(got[[0, 2]]).any()
@@ -152,7 +153,12 @@ def test_missing_instant_is_nan_in_every_float_target(entry, target):
 @pytest.mark.parametrize('fill', [None, 5], ids=['default', 'fill'])
 def test_floating_source_is_refused_in_every_temporal_target(entry, source, target, fill):
     frame = DataFrame({'x': np.array([1.5, np.inf, -np.inf, np.nan, -2.0], dtype=source)})
-    kwargs = {'dtype': target} if fill is None else {'dtype': target, 'na_value': fill}
+    dt = np.dtype(target)
+    unit = np.datetime_data(dt)
+    na_val = None if fill is None else (
+        np.timedelta64(fill, unit) if dt.kind == 'm' else np.datetime64(fill, unit)
+    )
+    kwargs = {'dtype': target} if na_val is None else {'dtype': target, 'na_value': na_val}
     assert frame['x'].notna().to_list() == [True] * 5
     with pytest.raises(TypeError, match='floating values cannot be exported'):
         _export(frame, entry, **kwargs)
@@ -170,9 +176,10 @@ def test_mixed_frame_writes_each_column_from_its_own_storage():
                        'n': np.array([3, -3, 0, 9], dtype='int32')})
     for target in ('float64', 'datetime64[ns]'):
         for fill in (None, 0):
-            kwargs = {'dtype': target} if fill is None else {'dtype': target, 'na_value': fill}
+            na_val = None if fill is None else (np.datetime64(fill, 'ns') if target == 'datetime64[ns]' else fill)
+            kwargs = {'dtype': target} if na_val is None else {'dtype': target, 'na_value': na_val}
             if target == 'float64':
-                with pytest.raises(OverflowError, match='not exactly representable'):
+                with pytest.raises(ValueError, match='not exactly representable'):
                     frame.to_numpy(**kwargs)
                 replacements = {
                     'i': [1, None, 2**53, -9],
@@ -181,7 +188,7 @@ def test_mixed_frame_writes_each_column_from_its_own_storage():
             else:
                 with pytest.raises(TypeError, match='floating values cannot be exported'):
                     frame.to_numpy(**kwargs)
-                replacements = {'f': [1, None, 2, -9], 's': [1, None, 2, -9]}
+                replacements = {'f': [1, None, 2, -9], 's': [1, None, 2, -9], 'b': [1, 0, 1, 0]}
             compatible = DataFrame({
                 name: replacements[name] if name in replacements else frame[name]
                 for name in frame.columns
@@ -215,8 +222,10 @@ def test_native_export_shapes_cover_empty_and_windowed_frames(target):
 
 def test_text_columns_keep_their_numpy_conversion_and_frame_refusal():
     frame = DataFrame({'x': ['1.5', None, '2']})
-    np.testing.assert_array_equal(frame['x'].to_numpy(dtype='float64'), np.array([1.5, np.nan, 2.0]))
-    np.testing.assert_array_equal(frame['x'].to_numpy(dtype='float64', na_value=0), np.array([1.5, 0.0, 2.0]))
+    with pytest.raises(TypeError, match='cannot convert a string column to float64'):
+        frame['x'].to_numpy(dtype='float64')
+    with pytest.raises(TypeError, match='cannot convert a string column to float64'):
+        frame['x'].to_numpy(dtype='float64', na_value=0)
     with pytest.raises(TypeError, match='cannot convert a string column to float64'):
         frame.to_numpy(dtype='float64')
     with pytest.raises(TypeError, match='cannot convert a string column to datetime64'):
@@ -229,7 +238,7 @@ def test_native_fill_errors_come_from_the_target_and_only_for_missing_cells():
     holes = DataFrame({'x': [1.0, None]})
     with pytest.raises(TypeError):
         holes.to_numpy(dtype='float64', na_value='x')
-    with pytest.raises(ValueError, match='Error parsing datetime string'):
+    with pytest.raises(errors.DTypeError):
         holes['x'].astype('int64').to_numpy(dtype='datetime64[ns]', na_value='x')
 
 

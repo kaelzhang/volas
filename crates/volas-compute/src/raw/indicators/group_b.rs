@@ -8,7 +8,7 @@ use crate::{guard::Slide, missing};
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::SlidingWideSum;
-use crate::window::scratch::{QuotientRecovery, recovery_capacity};
+use crate::admission::{QuotientRecovery, admit_wide_rings, recovery_capacity};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
@@ -18,11 +18,13 @@ mod rvi;
 mod levels;
 mod swing;
 mod squeeze;
+mod channels;
 pub use levels::*;
-pub use swing::*;
-pub use squeeze::*;
+pub(crate) use swing::*;
+pub(crate) use squeeze::*;
 pub use resume::*;
 pub use rvi::*;
+pub use channels::*;
 use resume::vr_volumes;
 
 /// The ratio `Σa / Σb` of two `n`-bar window sums read as their means `a`, `b` times
@@ -79,15 +81,19 @@ fn normal_ratio_operands<const PERCENT: bool>(values: &[[f64; 2]], first: usize)
 }
 
 #[cold]
-fn ratio_of_terms(
-    sums: &mut Option<[SlidingWideSum; 2]>,
-    period: usize,
-    row: usize,
-    scale: f64,
+#[allow(clippy::too_many_arguments)]
+fn try_ratio_of_terms(
+    sums: &mut Option<[SlidingWideSum; 2]>, period: usize, row: usize, scale: f64,
+    workspace: Option<&AdmittedWorkspace>, live: u128, recovery_bytes: &mut u128, role: &'static str,
     terms: impl Fn(usize) -> [Wide; 2],
-) -> f64 {
-    let rings = sums.get_or_insert_with(|| std::array::from_fn(|_| SlidingWideSum::new(period)));
-    read_ratio(rings, row, scale, terms).expect("unbudgeted ratio recovery")
+) -> volas_core::Result<f64> {
+    if sums.is_none() {
+        let (rings, bytes) = admit_wide_rings::<2>(period, workspace, live + *recovery_bytes, role)?;
+        *recovery_bytes += bytes;
+        *sums = Some(rings);
+    }
+    read_ratio(sums.as_mut().expect("admitted ratio rings"), row, scale, terms)
+        .map_err(|_| volas_core::VolasError::Memory(format!("cannot reserve {role}")))
 }
 
 fn read_ratio(
@@ -102,16 +108,17 @@ fn read_ratio(
 /// Vortex Indicator (+VI / −VI): `+VM = |high − prev low|`, `−VM = |low − prev high|`;
 /// `+VI = Σₙ(+VM) / Σₙ(TR)`, `−VI = Σₙ(−VM) / Σₙ(TR)`. `plus` selects the +VI line.
 /// Source: StockCharts ChartSchool / Wikipedia — Vortex Indicator.
-pub fn vortex(high: &[f64], low: &[f64], close: &[f64], n: usize, plus: bool, origin: usize) -> Vec<f64> {
-    vortex_with([high, low, close], n, plus, origin, false)
-}
-
-/// Vortex from prices with an optional proof that inputs are finite.
-pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
+pub(crate) fn vortex_with_workspace(
+    [high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool,
+    workspace: Option<&AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let len = high.len();
     let (current, prior) = if plus { (high, low) } else { (low, high) };
-    let mut terms = Vec::with_capacity(len);
+    let mut terms = match workspace {
+        Some(workspace) => workspace.alloc_vec(len, 0)?,
+        None => volas_core::reserve_rows(len, "vortex terms")?,
+    };
     if len != 0 {
         terms.push([f64::NAN; 2]);
     }
@@ -126,11 +133,21 @@ pub fn vortex_with([high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin
             super::tr_at(high, low, close, i),
         ]));
     }
-    let means = kernels::sma_internal_pair(&terms, n, origin, 1, &mut (), |pair| pair);
+    let terms_live = terms.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+    let means = crate::pass::ValueSink::run(workspace.map(|w| w.with_resident(terms_live)), |sink| {
+        Ok(kernels::sma_internal_pair(&terms, n, origin, 1, sink, |pair| pair))
+    })?;
     if !normal_ratio_operands::<false>(&means, n) && !vortex_terms_in_range(&terms) {
-        return vortex_settle(means, terms, [high, low, close], n, plus);
+        return vortex_settle(means, terms, [high, low, close], n, plus, workspace);
     }
-    means.into_iter().map(|[vm, tr]| sum_ratio::<false>(vm, tr, n)).collect()
+    drop(terms);
+    let means_live = means.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+    let mut out = match workspace {
+        Some(workspace) => workspace.alloc_vec(means.len(), means_live)?,
+        None => volas_core::reserve_rows(means.len(), "vortex output")?,
+    };
+    out.extend(means.into_iter().map(|[vm, tr]| sum_ratio::<false>(vm, tr, n)));
+    Ok(out)
 }
 
 #[cold]
@@ -144,27 +161,32 @@ fn vortex_terms_in_range(terms: &[[f64; 2]]) -> bool {
 
 #[cold]
 #[inline(never)]
-fn vortex_settle(means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool) -> Vec<f64> {
+fn vortex_settle(
+    means: Vec<[f64; 2]>, terms: Vec<[f64; 2]>, [high, low, close]: [&[f64]; 3], n: usize, plus: bool,
+    workspace: Option<&AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
     // A missing term makes its whole window missing. In a complete window
     // the same NaN can come from normalizing finite sum words past MAX.
+    let live = (means.capacity() + terms.capacity()) as u128 * 16 + means.len() as u128 * 8;
     let mut last_missing = 0;
     let mut sums = None;
     let mut fitted = None;
+    let mut recovery_bytes = 0u128;
     means.into_iter().zip(terms).enumerate().map(|(i, ([vm, tr], [movement, range]))| {
         if movement.is_nan() || range.is_nan() {
             last_missing = i;
         }
         if n == 0 || i < n || i - n < last_missing {
-            f64::NAN
+            Ok(f64::NAN)
         } else if !(vm.is_finite() && tr.is_finite()) {
-            vortex_wide([high, low, close], i, n, plus, &mut fitted)
+            try_vortex_wide([high, low, close], i, n, plus, &mut fitted, workspace, live, &mut recovery_bytes)
         } else if ratio_operands_need_tail_recovery(vm, tr) {
-            ratio_of_terms(&mut sums, n, i, 1.0, |j| {
+            try_ratio_of_terms(&mut sums, n, i, 1.0, workspace, live, &mut recovery_bytes, "vortex recovery", |j| {
                 [vortex_movement(high, low, j, plus, 1.0), super::tr_scaled([high[j], low[j], close[j - 1]], 1.0)]
                     .map(Wide::of)
             })
         } else {
-            sum_ratio::<false>(vm, tr, n)
+            Ok(sum_ratio::<false>(vm, tr, n))
         }
     }).collect()
 }
@@ -177,41 +199,51 @@ fn vortex_movement(high: &[f64], low: &[f64], i: usize, plus: bool, scale: f64) 
 
 #[cold]
 #[inline(never)]
-fn vortex_wide(
-    [high, low, close]: [&[f64]; 3],
-    row: usize,
-    n: usize,
-    plus: bool,
-    sums: &mut Option<[SlidingWideSum; 2]>,
-) -> f64 {
-    use volas_numeric::algebra::fit;
-    let scale = fit(n.saturating_mul(2));
-    let [vm, tr] = sums.get_or_insert_with(|| std::array::from_fn(|_| SlidingWideSum::new(n)));
-    vm.step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale)));
-    tr.step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale)));
+#[allow(clippy::too_many_arguments)]
+fn try_vortex_wide(
+    [high, low, close]: [&[f64]; 3], row: usize, n: usize, plus: bool,
+    sums: &mut Option<[SlidingWideSum; 2]>, workspace: Option<&AdmittedWorkspace>,
+    live: u128, recovery_bytes: &mut u128,
+) -> volas_core::Result<f64> {
+    let scale = volas_numeric::algebra::fit(n.saturating_mul(2));
+    if sums.is_none() {
+        let (rings, bytes) = admit_wide_rings::<2>(n, workspace, live + *recovery_bytes, "vortex recovery")?;
+        *recovery_bytes += bytes;
+        *sums = Some(rings);
+    }
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve vortex recovery".into());
+    let [vm, tr] = sums.as_mut().expect("admitted vortex rings");
+    vm.try_step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale))).map_err(memory)?;
+    tr.try_step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale))).map_err(memory)?;
     let mean = |sum: &SlidingWideSum| {
         let (hi, lo, exact) = sum.finite_expansion().expect("compact input domain").csum_words();
         volas_numeric::exact::Csum::from_parts(hi, lo, exact).mean(n as f64)
     };
-    sum_ratio::<false>(mean(vm), mean(tr), n)
+    Ok(sum_ratio::<false>(mean(vm), mean(tr), n))
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
-pub fn brar_ar(open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    if !crate::missing::same_len(&[open, high, low]) { return Vec::new(); }
-    brar::<false>(high.len(), n, origin, |i| [high[i], low[i], open[i]])
+pub(crate) fn brar_ar_with_workspace(
+    open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize, workspace: Option<&AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[open, high, low]) { return Ok(Vec::new()); }
+    brar_with_workspace::<false>(high.len(), n, origin, workspace, |i| [high[i], low[i], open[i]])
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
-pub fn brar_br(high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    brar::<true>(high.len(), n, origin, |i| [high[i], low[i], close[i - 1]])
+pub(crate) fn brar_br_with_workspace(
+    high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, workspace: Option<&AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+    brar_with_workspace::<true>(high.len(), n, origin, workspace, |i| [high[i], low[i], close[i - 1]])
 }
 
-fn brar<const CLAMP: bool>(len: usize, n: usize, origin: usize, prices: impl Fn(usize) -> [f64; 3]) -> Vec<f64> {
+fn brar_with_workspace<const CLAMP: bool>(
+    len: usize, n: usize, origin: usize, workspace: Option<&AdmittedWorkspace>, prices: impl Fn(usize) -> [f64; 3],
+) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
     let inputs: Vec<_> = (0..len).map(|i| {
         if i < start { return [f64::NAN; 2]; }
@@ -220,27 +252,32 @@ fn brar<const CLAMP: bool>(len: usize, n: usize, origin: usize, prices: impl Fn(
         [missing::term(&[high, base], clamp(high - base)), missing::term(&[base, low], clamp(base - low))]
     }).collect();
     let means = kernels::sma_internal_pair(&inputs, n, origin, start, &mut (), |pair| pair);
+    drop(inputs);
     if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
-        return means.into_iter().map(|[a, b]| sum_ratio::<false>(a, b, n) * 100.0).collect();
+        return Ok(means.into_iter().map(|[a, b]| sum_ratio::<false>(a, b, n) * 100.0).collect());
     }
-    brar_settle::<CLAMP>(means, n, prices)
+    brar_settle::<CLAMP>(means, n, workspace, prices)
 }
 
 #[cold]
 #[inline(never)]
-fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl Fn(usize) -> [f64; 3]) -> Vec<f64> {
+fn brar_settle<const CLAMP: bool>(
+    means: Vec<[f64; 2]>, n: usize, workspace: Option<&AdmittedWorkspace>, prices: impl Fn(usize) -> [f64; 3],
+) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
+    let live = means.capacity() as u128 * 16 + means.len() as u128 * 8;
     let mut sums = None;
+    let mut recovery_bytes = 0u128;
     means.into_iter().enumerate().map(|(i, [a, b])| {
         if a.is_finite() && b.is_finite() && !ratio_operands_need_tail_recovery(a, b) {
-            return sum_ratio::<true>(a, b, n);
+            return Ok(sum_ratio::<true>(a, b, n));
         }
         if n == 0 || i + 1 < n || i + 1 - n < start {
-            return f64::NAN;
+            return Ok(f64::NAN);
         }
         // Form the differences before any fitting can erase their tiny
         // remainder, and retain their exponents through the two sums.
-        ratio_of_terms(&mut sums, n, i, 100.0, |j| {
+        try_ratio_of_terms(&mut sums, n, i, 100.0, workspace, live, &mut recovery_bytes, "brar recovery", |j| {
             let [high, low, base] = prices(j);
             let delta = |a, b| {
                 if missing::is_nan(a) || missing::is_nan(b) {
@@ -259,11 +296,13 @@ fn brar_settle<const CLAMP: bool>(means: Vec<[f64; 2]>, n: usize, prices: impl F
 /// VR 成交量比率 = `(UVS + ½·PVS) / (DVS + ½·PVS) × 100` over `n` bars, where UVS / DVS / PVS
 /// are the summed volumes of up- / down- / flat-close days (vs the prior close).
 /// Source: MBA智库 — 成交量比率 (VR).
+#[cfg(test)]
 pub fn vr(close: &[f64], volume: &[f64], n: usize, origin: usize) -> Vec<f64> {
     vr_pass(close, volume, n, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn vr_pass<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
     vr_pass_with(close, volume, n, origin, false, states)
 }
@@ -287,8 +326,8 @@ pub fn vr_pass_with<S: crate::pass::StateSink>(close: &[f64], volume: &[f64], n:
             } else {
                 resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, workspace.as_ref(), live)
             }?;
-            if wide.is_some() {
-                *recovery_bytes = 2 * SlidingWideSum::compact_storage(n).expect("admitted ring size") as u128;
+            if let Some(rings) = &wide {
+                *recovery_bytes = rings.iter().map(|ring| ring.storage_bytes() as u128).sum();
             }
             Ok(result)
         },
@@ -343,10 +382,7 @@ fn vr_wide(
     let memory = || volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
     if sums.is_none() {
         // A sum of two binary64 volumes, one halved, remains in the compact domain.
-        let bytes = SlidingWideSum::compact_storage(n).ok_or_else(memory)?;
-        recovery_capacity(workspace, live + 2 * bytes as u128, n, "volume ratio recovery")?;
-        let ring = || SlidingWideSum::try_new(n, bytes).map_err(|_| memory());
-        *sums = Some([ring()?, ring()?]);
+        *sums = Some(admit_wide_rings::<2>(n, workspace, live, "volume ratio recovery")?.0);
     }
     read_ratio(sums.as_mut().expect("admitted ratio rings"), row, 100.0, |i| {
         let [up, down, flat] = vr_volumes::<false>(close, volume, i);
@@ -357,6 +393,7 @@ fn vr_wide(
 
 /// Coppock Curve = `WMA_w(ROC_long + ROC_short)`, `ROC_p = (C / C₋ₚ − 1) × 100`.
 /// Source: StockCharts ChartSchool / Wikipedia — Coppock Curve.
+#[cfg(test)]
 pub fn coppock(close: &[f64], w: usize, roc_long: usize, roc_short: usize, origin: usize) -> Vec<f64> {
     coppock_pass(close, w, roc_long, roc_short, origin, &mut ())
 }
@@ -424,25 +461,30 @@ fn coppock_recover(
 
 /// DKX 多空线 = `WMA(MID, 20)`, `MID = (3·C + L + O + H) / 6`. The fixed 20-period linear
 /// weights 20…1 are exactly TA-Lib WMA's. Source: 百度百科 / 东方财富 — 多空线 (DKX).
+#[cfg(test)]
 pub fn dkx(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize) -> Vec<f64> {
     dkx_pass(open, high, low, close, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn dkx_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
     dkx_series([open, high, low, close], None, origin, states)
 }
 
 /// MADKX = `SMA_m(DKX)`, the DKX signal line. Source: 百度百科 / 东方财富 — 多空线 (DKX).
+#[cfg(test)]
 pub fn dkx_ma(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, origin: usize) -> Vec<f64> {
     dkx_ma_pass(open, high, low, close, m, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn dkx_ma_pass<S: crate::pass::StateSink>(open: &[f64], high: &[f64], low: &[f64], close: &[f64], m: usize, origin: usize, states: &mut S) -> Vec<f64> {
     dkx_series([open, high, low, close], Some(m), origin, states)
 }
 
+#[cfg(test)]
 fn dkx_series<S: crate::pass::StateSink>(
     [open, high, low, close]: [&[f64]; 4], ma: Option<usize>, _origin: usize,
     states: &mut S,
@@ -455,17 +497,19 @@ fn dkx_series<S: crate::pass::StateSink>(
     let Some(operator) = super::FiniteComposition::dkx(ma) else {
         return states.output(rows, f64::NAN).unwrap_or_default();
     };
-    operator.series(rows, |slot, row| [close, low, open, high][slot].get(row).copied(), states)
+    operator.series(rows, |slot, row| [open, high, low, close][slot].get(row).copied(), states)
 }
 
 /// The output column; the finite projection holds its working state inline.
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn dkx_workset(rows: usize, _ma: Option<usize>, _capture: bool) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::values(rows)
 }
 
 /// WVAD 威廉变异离散量 = `Σₙ( (C − O) / (H − L) · V )`, a bar without range adding 0 (AD's
 /// convention, not 0/0). Source: 通达信 / MBA智库 — WVAD.
+#[cfg(test)]
 pub fn wvad(
     open: &[f64],
     high: &[f64],
@@ -502,53 +546,91 @@ pub fn wvad_pass_with<S: crate::pass::StateSink>(open: &[f64],
     if !crate::missing::same_len(&[open, high, low, close, volume]) { return Vec::new(); }
     use volas_core::missing::InputFact;
     let len = close.len();
+    let workspace = states.workspace();
+    let resident = states.resident_bytes();
     let w = if fact == Some(InputFact::WithinBand) {
         missing::map_terms(len, 0, true, |i| [open[i], high[i], low[i], close[i], volume[i]],
             |_, rows| resume::wvad_plain::<true>(rows))
     } else {
-        wvad_flows(open, high, low, close, volume).0
+        match wvad_flows(open, high, low, close, volume, workspace.as_ref(), resident) {
+            Ok((flows, _)) => flows,
+            Err(err) => {
+                states.allocation_failed(err);
+                return Vec::new();
+            }
+        }
     };
-    super::math_ops::sum_pass_with_finiteness(&w, n, origin, states).0
+    states.with_resident(w.capacity() as u128 * 8, |states| {
+        super::math_ops::sum_pass_with_finiteness(&w, n, origin, states).0
+    })
 }
 
 /// Write the ordinary flows, then check suspicious outputs against their volume.
 #[inline(never)]
-fn wvad_flows(open: &[f64], high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> (Vec<f64>, bool) {
+fn wvad_flows(
+    open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    volume: &[f64],
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    resident: u128,
+) -> volas_core::Result<(Vec<f64>, bool)> {
     let len = close.len();
-    let mut flows = close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]).zip(&volume[..len])
-        .map(|((((&c, &o), &h), &l), &v)| resume::wvad_plain::<true>([o, h, l, c, v]))
-        .collect::<Vec<_>>();
+    let mut flows = match workspace {
+        Some(ws) => ws.alloc_vec(len, resident)?,
+        None => Vec::with_capacity(len),
+    };
+    flows.extend(
+        close.iter().zip(&open[..len]).zip(&high[..len]).zip(&low[..len]).zip(&volume[..len])
+            .map(|((((&c, &o), &h), &l), &v)| resume::wvad_plain::<true>([o, h, l, c, v])),
+    );
+    let live = resident.saturating_add(flows.capacity() as u128 * 8);
+    let err = std::cell::RefCell::new(None);
     let bounded = volas_numeric::algebra::repair_ratio_products::<true>(&mut flows, 0, f64::MAX, |i, value| {
+        if err.borrow().is_some() {
+            return value;
+        }
         if volas_numeric::algebra::ratio_product_needs_repair(value, volume[i]) {
-            resume::wvad_term(open, high, low, close, volume, i)
+            match resume::wvad_term([open, high, low, close, volume], i, workspace, live) {
+                Ok(repaired) => repaired,
+                Err(e) => {
+                    *err.borrow_mut() = Some(e);
+                    f64::NAN
+                }
+            }
         } else {
             value
         }
     });
-    (flows, bounded)
+    if let Some(err) = err.into_inner() {
+        return Err(err);
+    }
+    Ok((flows, bounded))
 }
 
 /// WAD Williams Accumulation/Distribution (威廉多空力度线), cumulative: on an up close
 /// `+= C − min(prev C, L)`, on a down close `+= C − max(prev C, H)`, otherwise unchanged.
 /// Distinct from TA-Lib's AD. Source: Larry Williams / Tulip Indicators — Williams A/D.
+#[cfg(test)]
 pub fn wad(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
     wad_with(high, low, close, false)
 }
 
 /// WAD with all prices known bounded when `bounded` is true.
-pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Vec<f64> {
+#[cfg(test)]
+pub fn wad_with(high: &[f64], low: &[f64], close: &[f64], _bounded: bool) -> Vec<f64> {
     if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    wad_totals(high, low, close, bounded).0
-}
-
-/// WAD's batch pass and its total as of the last row ([`volas_numeric::scale::totals`]).
-fn wad_totals(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> (Vec<f64>, Total) {
     let n = close.len();
-    let (high, low) = (&high[..n], &low[..n]);
-    let step = |i: usize| wad_step(high[i], low[i], close[i], close[i - 1]);
-    volas_numeric::scale::totals(n, 0.0, bounded, step, |acc, i| {
-        wad_add(acc, high[i], low[i], close[i], close[i - 1]);
-    })
+    let mut out = Vec::with_capacity(n);
+    if n == 0 { return out; }
+    let mut acc = Total::of(0.0);
+    out.push(0.0);
+    for i in 1..n {
+        wad_add(&mut acc, high[i], low[i], close[i], close[i - 1]);
+        out.push(acc.value());
+    }
+    out
 }
 
 /// One WAD increment vs the prior close.
@@ -565,7 +647,7 @@ fn wad_reference(h: f64, l: f64, prev_c: f64, rising: bool) -> f64 {
 }
 
 #[inline(always)]
-pub(super) fn wad_add(acc: &mut Total, h: f64, l: f64, c: f64, prev_c: f64) {
+pub(crate) fn wad_add(acc: &mut Total, h: f64, l: f64, c: f64, prev_c: f64) {
     let increment = wad_step(h, l, c, prev_c);
     if increment.is_finite() {
         acc.add(increment);
@@ -580,215 +662,9 @@ fn wad_add_wide(acc: &mut Total, price: f64, reference: f64) {
     acc.advance(|[total], scale| [total + (price * scale - reference * scale)]);
 }
 
-/// `[wad, prev_close]` after a full [`wad`] — `None` for an empty series.
-pub fn wad_final_state(high: &[f64], low: &[f64], close: &[f64]) -> Option<Vec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return None; }
-    let n = close.len();
-    if n == 0 {
-        return None;
-    }
-    Some(wad_totals(high, low, close, false).1.state_with(&[close[n - 1]]))
-}
-
-fn wad_decode<const COMPLETE: bool>(state: &[f64]) -> Option<(Total, f64)> {
-    if state.len() != Total::WORDS + 1 { return None; }
-    let acc = Total::from_upper_state_in::<COMPLETE>(state)?;
-    let prev = state[Total::WORDS];
-    if COMPLETE && !prev.is_finite() { return None; }
-    Some((acc, prev))
-}
-
-/// Resume [`wad`] from `[wad_{from-1}, close_{from-1}]` over `[from, n)`, bit-identical to a
-/// full recompute.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn wad_resume(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    from: usize,
-    state: &[f64; Total::WORDS + 1],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if from == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len() { return None; }
-    let (mut acc, mut prev) = wad_decode::<false>(state)?;
-    out.reserve(close.len().saturating_sub(from));
-    for i in from..close.len() {
-        wad_add(&mut acc, high[i], low[i], close[i], prev);
-        out.push(acc.value());
-        prev = close[i];
-    }
-    Some(acc.state_with(&[prev]))
-}
-
-/// Which MIKE support / resistance line to emit.
-#[derive(Clone, Copy)]
-pub enum MikeLine {
-    WeakR,
-    MidR,
-    StrongR,
-    WeakS,
-    MidS,
-    StrongS,
-}
-
-/// MIKE 麦克支撑压力: `TYP = (H+L+C)/3`, `HH`/`LL` = n-day high-of-high / low-of-low.
-/// Resistance WEKR = TYP+(TYP−LL), MIDR = TYP+(HH−LL), STOR = 2·HH−LL; support mirrors them:
-/// WEKS = TYP−(HH−TYP), MIDS = TYP−(HH−LL), STOS = 2·LL−HH. Source: 百度百科 / MBA智库 — 麦克指标.
-pub fn mike(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine) -> Vec<f64> { mike_with(high, low, close, n, line, false) }
-
-/// MIKE using the caller's all-finite fact (`true` requires finite inputs).
-pub fn mike_with(high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let start = n.saturating_sub(1).min(high.len());
-    let complete = complete && (1..=high.len()).contains(&n);
-    let (hh, ll) = match line {
-        MikeLine::WeakR => (Vec::new(), super::llv(low, n)),
-        MikeLine::WeakS => (super::hhv(high, n), Vec::new()),
-        _ => kernels::rolling_max_min(high, low, n),
-    };
-    let both = |i| [hh[i], ll[i]];
-    match line {
-        MikeLine::WeakR => mike_level([high, low, close], start, complete, |i| [0.0, ll[i]], [2., 2., 2., 0., -3.], line),
-        MikeLine::MidR => mike_level([high, low, close], start, complete, both, [1., 1., 1., 3., -3.], line),
-        MikeLine::StrongR => mike_strong(&hh, &ll, n),
-        MikeLine::WeakS => mike_level([high, low, close], start, complete, |i| [hh[i], 0.0], [2., 2., 2., -3., 0.], line),
-        MikeLine::MidS => mike_level([high, low, close], start, complete, both, [1., 1., 1., -3., 3.], line),
-        MikeLine::StrongS => mike_strong(&ll[..hh.len()], &hh, n),
-    }
-}
-
-fn mike_level(
-    [high, low, close]: [&[f64]; 3], start: usize, complete: bool,
-    extremes: impl Fn(usize) -> [f64; 2], weights: [f64; 5], line: MikeLine,
-) -> Vec<f64> {
-    volas_numeric::algebra::compose_rows(high.len(), start, |i| {
-        let [a, b] = extremes(i);
-        let values = [high[i], low[i], close[i], a, b];
-        if values.iter().all(|&value| value == 0.0) {
-            let typical = (values[0] + values[1] + values[2]) / 3.0;
-            return match line {
-                MikeLine::WeakR => typical + (typical - b),
-                MikeLine::MidR => typical + (a - b),
-                MikeLine::WeakS => typical - (a - typical),
-                MikeLine::MidS => typical - (a - b),
-                MikeLine::StrongR | MikeLine::StrongS => unreachable!(),
-            };
-        }
-        super::trend::finite_linear::project_with(values.into_iter().zip(weights), 3.0, complete)
-    })
-}
-
-/// A strong MIKE line: double one extreme and subtract the other. Keep the
-/// ordinary loop vectorizable and fit the operands only for non-finite outputs.
-fn mike_strong(first: &[f64], second: &[f64], period: usize) -> Vec<f64> {
-    let n = first.len();
-    let start = period.saturating_sub(1).min(n);
-    let mut finite = missing::Finiteness::default();
-    let mut out = Vec::with_capacity(n);
-    out.resize(start, f64::NAN);
-    let rows = first[start..].iter().zip(&second[start..n]);
-    out.extend(rows.map(|(&a, &b)| {
-        let value = mike_strong_value(a, b);
-        finite.record(value);
-        value
-    }));
-    if !finite.all_finite() {
-        volas_numeric::algebra::settle(&mut out, start, |i| volas_numeric::algebra::fitted_value::<3, 2>(
-            [first[i], second[i]], |[a, b]| mike_strong_value(a, b)));
-    }
-    out
-}
-
-#[inline(always)]
-fn mike_strong_value(a: f64, b: f64) -> f64 {
-    2.0 * a - b
-}
-
-/// Stochastic Momentum Index (Blau / LazyBear): `HH`/`LL` = k-day high/low; `D = C − (HH+LL)/2`,
-/// `Ds = EMA_d(EMA_d(D))`, `Dhl = EMA_d(EMA_d(HH−LL))`; `SMI = Ds / (Dhl/2) × 100`. The short
-/// double-EMA smoothing keeps it effectively finite-memory. Source: William Blau / LazyBear — SMI.
-pub fn stoch_momentum(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize) -> Vec<f64> {
-    stoch_momentum_pass(high, low, close, k, d, None, &mut ())
-}
-
-/// SMI signal line = `EMA_signal(SMI)`. Source: William Blau / LazyBear — SMI.
-pub fn stoch_momentum_signal(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    k: usize,
-    d: usize,
-    signal: usize,
-) -> Vec<f64> {
-    stoch_momentum_pass(high, low, close, k, d, Some(signal), &mut ())
-}
-
-/// Shift a series forward by `k` bars: `out[i] = x[i-k]` (NaN for the first `k`). Used to
-/// displace Ichimoku's leading spans to the bar where they are read (a causal, leading-NaN
-/// line — the future projection beyond the data is a charting concern, not a value one).
-fn shift_forward(x: &[f64], k: usize) -> Vec<f64> {
-    (0..x.len()).map(|i| if i >= k { x[i - k] } else { f64::NAN }).collect()
-}
-
-/// Which Ichimoku line to emit.
-#[derive(Clone, Copy)]
-pub enum IchimokuLine {
-    Tenkan,
-    Kijun,
-    SenkouA,
-    SenkouB,
-    Chikou,
-}
-
-/// Ichimoku Cloud. Tenkan = `(HH_t + LL_t)/2`, Kijun = `(HH_k + LL_k)/2`; Senkou A =
-/// `(Tenkan+Kijun)/2` and Senkou B = `(HH_sb + LL_sb)/2`, each displaced forward `kijun`
-/// bars to the bar where they apply; Chikou = the close (the lagging span — plotted `kijun`
-/// bars back, returned causally so it never depends on a future bar). Source: StockCharts /
-/// Fidelity — Ichimoku Cloud.
-pub fn ichimoku(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    tenkan: usize,
-    kijun: usize,
-    senkou_b: usize,
-    line: IchimokuLine,
-) -> Vec<f64> {
-    ichimoku_with(high, low, close, tenkan, kijun, senkou_b, line, false)
-}
-
-/// Ichimoku with an admitted Chikou copy (`true` requires finite inputs).
-#[allow(clippy::too_many_arguments)]
-pub fn ichimoku_with(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    tenkan: usize,
-    kijun: usize,
-    senkou_b: usize,
-    line: IchimokuLine,
-    complete: bool,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    let midpoint = |period| super::midprice(high, low, period);
-    match line {
-        IchimokuLine::Tenkan => midpoint(tenkan),
-        IchimokuLine::Kijun => midpoint(kijun),
-        IchimokuLine::SenkouA => {
-            let (mut th, tl) = kernels::rolling_max_min(high, low, tenkan);
-            let (kh, kl) = kernels::rolling_max_min(high, low, kijun);
-            for (i, high) in th.iter_mut().enumerate() {
-                *high = volas_numeric::algebra::mean_of_four_extrema([*high, tl[i], kh[i], kl[i]]);
-            }
-            shift_forward(&th, kijun)
-        }
-        IchimokuLine::SenkouB => shift_forward(&midpoint(senkou_b), kijun),
-        IchimokuLine::Chikou => missing::map_terms(close.len(), 0, complete, |i| [close[i]], |_, [c]| c),
-    }
-}
-
 /// Supertrend (TradingView): `hl2 ± mult·ATR` bands tightened into a trailing line.
 /// With `want_direction`, emit the `+1` or `−1` trend.
+#[cfg(test)]
 pub fn supertrend(
     high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64, want_direction: bool,
 ) -> Vec<f64> {
@@ -796,165 +672,32 @@ pub fn supertrend(
         .pass([high, low, close], false, &mut ())
 }
 
-/// Capture the trailing bands, trend, last close and ATR continuation word.
-pub fn supertrend_final_state(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
-) -> Option<Vec<f64>> {
-    super::VolatilityCodec::supertrend(period, mult, false).raw_state([high, low, close])
-}
-
-/// Resume Supertrend from its trailing bands and ATR continuation word.
-#[allow(clippy::too_many_arguments)]
-pub fn supertrend_resume(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
-    want_direction: bool, from: usize, state: &[f64], out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    super::VolatilityCodec::supertrend(period, mult, want_direction)
-        .raw_resume([high, low, close], from, state, out)
-}
-
-
-/// Scalar single-row twin of [`wad_resume`]: the cumulative Williams A/D at `row`
-/// continued from `state = [wad_{row-1}, scale_lo, scale_hi, close_{row-1}]`, the state as of `row` written
-/// into `next` without allocation. Batch and scalar continuation use the same
-/// increment and total update. `None` at row zero, a mismatched state or an out-of-range row.
-pub fn wad_resume_one(
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return None; }
-    if row == 0 || next.len() != Total::WORDS + 1 || row >= close.len() {
-        return None;
-    }
-    let (mut acc, prev) = wad_decode::<false>(state)?;
-    wad_add(&mut acc, high[row], low[row], close[row], prev);
-    acc.write_state_with(&[close[row]], next);
-    Some(acc.value())
-}
-
-/// Advance Supertrend and the underlying ATR by one row.
-#[allow(clippy::too_many_arguments)]
-pub fn supertrend_resume_one(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, mult: f64,
-    want_direction: bool, row: usize, state: &[f64], next: &mut [f64],
-) -> Option<f64> {
-    super::VolatilityCodec::supertrend(period, mult, want_direction)
-        .raw_step([high, low, close], row, state, next)
-}
-
-#[doc(hidden)]
-pub fn wad_state_admits(state: &[f64]) -> bool {
-    wad_decode::<true>(state).is_some()
-}
-
-#[doc(hidden)]
-pub fn supertrend_state_admits(state: &[f64]) -> bool {
-    super::VolatilityCodec::supertrend(1, 0.0, false).decode::<true>(state, 0.0).is_some()
-}
-
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::raw::indicators::test_support::*;
-
-    /// The cumulative `*_final_state` guards decline on an empty series (no first bar to seed).
-    #[test]
-    fn a_declined_keltner_resume_removes_the_ema_rows_it_appended() {
-        let close = [10.0, 11.0, 12.0];
-        let mut out = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
-        let before: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
-        assert!(super::super::keltner_band_resume(&close, &close, &close, 2, 2, 2.0, true, 0, &[9.0, 1.0], &mut out).is_none());
-        assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), before);
-    }
+mod wvad_admission_tests {
+    use super::resume;
+    use volas_core::{MaterializationPlan, MemoryBudget, VolasError};
 
     #[test]
-    fn cumulative_final_state_declines_on_empty() {
-        assert!(wad_final_state(&[], &[], &[]).is_none());
-        assert!(asi_final_state(&[], &[], &[], &[], 3.0).is_none());
-    }
-
-    /// wad / asi resume, fed the carried state of a full compute over the head `[0, from)`,
-    /// reproduces the tail of a full compute over the whole input — bit-for-bit.
-    #[test]
-    fn cumulative_resume_is_bit_identical_to_full() {
-        let (high, low, close) = ohlc(160);
-        let open: Vec<f64> = close.iter().map(|c| c - 0.3).collect();
-        let wad_full = wad(&high, &low, &close);
-        let asi_full = asi(&open, &high, &low, &close, 3.0);
-        for &from in &[1usize, 2, 40, 80, 159] {
-            let st = wad_final_state(&high[..from], &low[..from], &close[..from]).unwrap();
-            let mut tail = Vec::new();
-            wad_resume(&high, &low, &close, from, st.as_slice().try_into().unwrap(), &mut tail);
-            assert_bits(&tail, &wad_full[from..], "wad");
-
-            let st =
-                asi_final_state(&open[..from], &high[..from], &low[..from], &close[..from], 3.0)
-                    .unwrap();
-            let mut tail = Vec::new();
-            asi_resume(&open, &high, &low, &close, 3.0, from, st.as_slice().try_into().unwrap(), &mut tail).unwrap();
-            assert_bits(
-                &tail,
-                &asi_full[from..],
-                "asi",
-            );
-        }
-    }
-
-    /// Supertrend blanks before its ATR seeds, and its resume reproduces a full recompute
-    /// bit-for-bit — including the recursive band-tightening and trend flips.
-    #[test]
-    fn supertrend_resume_and_guards() {
-        let (high, low, close) = ohlc(160);
-        // Too-short frame: the ATR never seeds → an all-NaN line and no carried state.
-        assert!(supertrend(&high[..5], &low[..5], &close[..5], 10, 3.0, false)
-            .iter()
-            .all(|x| x.is_nan()));
-        assert!(supertrend_final_state(&high[..5], &low[..5], &close[..5], 10, 3.0).is_none());
-
-        let line_full = supertrend(&high, &low, &close, 10, 3.0, false);
-        let dir_full = supertrend(&high, &low, &close, 10, 3.0, true);
-        for &from in &[11usize, 20, 80, 159] {
-            let st = supertrend_final_state(&high[..from], &low[..from], &close[..from], 10, 3.0)
-                .unwrap();
-            let mut line = Vec::new();
-            let _ = supertrend_resume(&high, &low, &close, 10, 3.0, false, from, &st, &mut line).unwrap();
-            assert_bits(&line, &line_full[from..], "supertrend");
-            let mut dir = Vec::new();
-            let _ = supertrend_resume(&high, &low, &close, 10, 3.0, true, from, &st, &mut dir).unwrap();
-            assert_bits(&dir, &dir_full[from..], "supertrend.direction");
-        }
-    }
-
-    #[test]
-    fn mike_lines_agree_with_their_scalar_support_and_resistance_formulas() {
-        let high = [8.0];
-        let low = [3.0];
-        let close = [4.0];
-        let cases = [
-            (MikeLine::WeakR, 7.0), (MikeLine::MidR, 10.0), (MikeLine::StrongR, 13.0),
-            (MikeLine::WeakS, 2.0), (MikeLine::MidS, 0.0), (MikeLine::StrongS, -2.0),
-        ];
-        for (line, expected) in cases {
-            let typical = 5.0;
-            let (hi, lo) = (high[0], low[0]);
-            let scalar = match line {
-                MikeLine::WeakR => 2.0 * typical - lo,
-                MikeLine::MidR => typical + hi - lo,
-                MikeLine::StrongR => mike_strong_value(hi, lo),
-                MikeLine::WeakS => 2.0 * typical - hi,
-                MikeLine::MidS => typical - hi + lo,
-                MikeLine::StrongS => mike_strong_value(lo, hi),
-            };
-            assert_eq!(scalar, expected);
-            assert_eq!(mike(&high, &low, &close, 1, line), [expected]);
-        }
+    fn wvad_wide_respects_admitted_workspace() {
+        let mut plan = MaterializationPlan::new("zero workspace", 1);
+        let slot = plan.push_workspace(0, 0);
+        let mut admitted = plan.admit(&mut MemoryBudget::host_default()).unwrap();
+        let tight = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        let err = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1e308], Some(&tight), 0);
+        assert!(
+            matches!(err, Err(VolasError::Memory(_))),
+            "expected Memory error for wvad_wide under zero workspace, got {err:?}"
+        );
+        let ok = resume::wvad_wide([-1e308, 1e308, 0.0, 1e308, 1.0], None, 0).unwrap();
+        assert_eq!(ok, 2.0);
     }
 }
 
 mod smi;
+
+#[cfg(test)]
 pub use smi::*;

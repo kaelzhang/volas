@@ -1,8 +1,12 @@
-use crate::guard::{all_finite, Order, Slide, Window};
+use crate::guard::Slide;
+#[cfg(test)]
+use crate::guard::{all_finite, Order, Window};
+#[cfg(test)]
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Result, VolasError};
 use volas_numeric::exact::{Center, Csum};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
 use volas_numeric::{SpillBudget, SpillExhausted};
-use volas_core::{Result, VolasError, materialization::AdmittedWorkspace};
 
 #[inline(always)]
 fn cci_low_limit(period: usize) -> f64 {
@@ -14,12 +18,20 @@ fn cci_low_limit(period: usize) -> f64 {
 /// deviation of `tp` from its average. A zero numerator or zero deviation yields 0
 /// (TA-Lib's guard). Row 0 is at absolute position `origin`. Lookback `period-1`.
 /// O(n·period), as in TA-Lib.
+#[cfg(test)]
 pub fn cci(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     cci_pass(high, low, close, period, origin, &mut ())
 }
 
 /// CCI batch pass with terminal-state publication.
-pub fn cci_pass(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+pub fn cci_pass(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
     cci_pass_with(high, low, close, period, origin, false, states)
 }
 
@@ -49,18 +61,26 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, or
 }
 
 /// The typical prices and CCI output.
-#[doc(hidden)]
 pub fn cci_workset(rows: usize, period: usize) -> crate::raw::KernelWorkset {
-    let terms = if (1..=rows).contains(&period) { rows } else { 0 };
+    let terms = if (1..=rows).contains(&period) {
+        rows
+    } else {
+        0
+    };
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, terms)
 }
 
-#[doc(hidden)]
 pub const CCI_STATE_WORDS: usize = Slide::<1>::STATE;
 
 /// CCI's sliding pass over the typical prices `tp`, using the certified deviation where possible.
 #[inline(always)]
-fn cci_slide(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn cci_slide(
+    bars: [&[f64]; 3],
+    tp: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
     let n = tp.len();
     // The window mean is a sliding sum (add the entering bar, drop the leaving one) — O(1)
     // per bar instead of re-summing the window. The mean-absolute-deviation still scans the
@@ -70,9 +90,13 @@ fn cci_slide(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states
     let mut sum = Csum::default();
     for (i, &x) in tp[..period - 1].iter().enumerate() {
         sum.add(x);
-        states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
+        states.record(i, n, |out| {
+            Slide::append_components(out, [sum], 0, origin + i + 1)
+        });
     }
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
+    let Some(mut out) = states.output(n, f64::NAN) else {
+        return Vec::new();
+    };
     let mut clean = true;
     for i in (period - 1)..n {
         sum.add(tp[i]);
@@ -81,14 +105,17 @@ fn cci_slide(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states
         // the sum, rescale the center, or compute the full exact deviation.
         let prices = tp[i + 1 - period..=i].iter().copied();
         let Some(value) = (sum.is_exact() && center.high().is_finite())
-            .then(|| cci_parts(prices, center, period)).flatten()
+            .then(|| cci_parts(prices, center, period))
+            .flatten()
         else {
             clean = false;
             break;
         };
         out[i] = value;
         sum.sub(tp[i + 1 - period]);
-        states.record(i, n, |out| Slide::append_components(out, [sum], 0, origin + i + 1));
+        states.record(i, n, |out| {
+            Slide::append_components(out, [sum], 0, origin + i + 1)
+        });
     }
     if clean && sum.value().is_finite() {
         return out;
@@ -111,11 +138,11 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, st
     let workspace = states.workspace();
     let recovery = |live| {
         if scratch.get().is_none() {
-            let grant = crate::window::scratch::sum_recovery_budget(tp, period, workspace.as_ref(), live)?;
+            let grant = crate::admission::sum_recovery_budget(tp, period, workspace.as_ref(), live)?;
             let _ = scratch.set(grant);
         }
         let budget = scratch.get().expect("admitted deviation recovery");
-        let limit = crate::window::scratch::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
+        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
         budget.set_limit(limit).map_err(recovery_memory)?;
         Ok::<_, VolasError>(Some(budget))
     };
@@ -200,6 +227,7 @@ fn recovery_memory(_: SpillExhausted) -> VolasError {
 
 /// The typical price `(high + low + close) / 3` at `i`.
 #[inline]
+#[cfg(test)]
 fn typical(high: &[f64], low: &[f64], close: &[f64], i: usize) -> f64 {
     typical_checked([high[i], low[i], close[i]])
 }
@@ -258,7 +286,11 @@ fn cci_value_with<E>(
     if !center.high().is_finite() || !((period as f64) * (peak + center.high().abs())).is_finite() {
         let unit = volas_numeric::window::window_max_exp(prices.clone());
         let center = scaled_center(unit)?;
-        if let Some(value) = cci_parts(prices.map(|p| volas_numeric::ieee::shift(p, -unit)), center, period) {
+        if let Some(value) = cci_parts(
+            prices.map(|p| volas_numeric::ieee::shift(p, -unit)),
+            center,
+            period,
+        ) {
             return Ok(value);
         }
     }
@@ -268,10 +300,14 @@ fn cci_value_with<E>(
 /// Project CCI when both the centered numerator and deviation sum are trustworthy.
 #[inline(always)]
 fn cci_parts(
-    prices: impl DoubleEndedIterator<Item = f64> + Clone, center: Center, period: usize,
+    prices: impl DoubleEndedIterator<Item = f64> + Clone,
+    center: Center,
+    period: usize,
 ) -> Option<f64> {
-    let num = center.exact_deviation(prices.clone().next_back().unwrap()).value();
-    let sum = crate::window::checked_absolute_deviations(prices, center)?;
+    let num = center
+        .exact_deviation(prices.clone().next_back().unwrap())
+        .value();
+    let sum = crate::raw::kernels::checked_absolute_deviations(prices, center)?;
     let total = sum.value();
     if cci_parts_trusted(num, total, center, period) && total >= cci_low_limit(period) {
         Some(num / (0.015 * sum.mean(period as f64)))
@@ -281,17 +317,31 @@ fn cci_parts(
 }
 
 /// [`cci`]'s state after the rows: the [`Slide`] of the typical-price sum.
-pub fn cci_state(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize) -> volas_core::Result<Option<Vec<f64>>> {
-    if period == 0 { return Ok(None); }
-    if !crate::missing::same_len(&[high, low, close]) { return Ok(None); }
-    crate::guard::try_state_after(Slide::<1>::initial(origin), close.len(), |row, prev, next| {
-        cci_step_in(high, low, close, period, row, prev, next, None, 0)
-    })
+#[cfg(test)]
+pub fn cci_state(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+    origin: usize,
+) -> volas_core::Result<Option<Vec<f64>>> {
+    if period == 0 {
+        return Ok(None);
+    }
+    if !crate::missing::same_len(&[high, low, close]) {
+        return Ok(None);
+    }
+    crate::guard::try_state_after(
+        Slide::<1>::initial(origin),
+        close.len(),
+        |row, prev, next| cci_step_in(high, low, close, period, row, prev, next, None, 0),
+    )
 }
 
 volas_numeric::fma_dispatch! {
 /// One row of [`cci`] at `row` (add, read, drop), from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn cci_step_in(
     high: &[f64], low: &[f64], close: &[f64], period: usize, row: usize,
     state: &[f64], next: &mut [f64], workspace: Option<&AdmittedWorkspace>, resident: u128,
@@ -307,7 +357,7 @@ pub fn cci_step_in(
     let scratch = std::cell::OnceCell::new();
     let recovery = || {
         if scratch.get().is_none() {
-            let limit = crate::window::scratch::sum_recovery_limit(period, workspace, resident)?;
+            let limit = crate::admission::sum_recovery_limit(period, workspace, resident)?;
             let _ = scratch.set(SpillBudget::new(limit));
         }
         Ok::<_, VolasError>(scratch.get())
@@ -340,7 +390,8 @@ pub fn cci_step_in(
 }
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn cci_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<1>::from_state_for(Order::AddReadDrop, period, state).is_some()
 }
@@ -403,32 +454,43 @@ pub(crate) fn cci_borrowed(
 #[cold]
 #[inline(never)]
 fn cci_exact_window<'a>(
-    [high, low, close]: [&[f64]; 3], rows: std::ops::RangeInclusive<usize>,
+    [high, low, close]: [&[f64]; 3],
+    rows: std::ops::RangeInclusive<usize>,
     budget: impl FnOnce() -> Result<Option<&'a SpillBudget>>,
 ) -> Result<f64> {
     cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, budget)
 }
 
 fn cci_exact_window_with<'a>(
-    bar: impl Fn(usize) -> [f64; 3], rows: std::ops::RangeInclusive<usize>,
+    bar: impl Fn(usize) -> [f64; 3],
+    rows: std::ops::RangeInclusive<usize>,
     budget: impl FnOnce() -> Result<Option<&'a SpillBudget>>,
 ) -> Result<f64> {
-    if rows.clone().any(|j| bar(j).iter().any(|value| !value.is_finite())) {
+    if rows
+        .clone()
+        .any(|j| bar(j).iter().any(|value| !value.is_finite()))
+    {
         return Ok(f64::NAN);
     }
     let last = bar(*rows.end());
-    if rows.clone().all(|j| bar(j) == last) { return Ok(0.0); }
+    if rows.clone().all(|j| bar(j) == last) {
+        return Ok(0.0);
+    }
     cci_exact_deviation(bar, rows, budget()?).map_err(recovery_memory)
 }
 
 fn cci_exact_deviation(
-    bar: impl Fn(usize) -> [f64; 3], rows: std::ops::RangeInclusive<usize>, budget: Option<&SpillBudget>,
+    bar: impl Fn(usize) -> [f64; 3],
+    rows: std::ops::RangeInclusive<usize>,
+    budget: Option<&SpillBudget>,
 ) -> std::result::Result<f64, SpillExhausted> {
     let last = *rows.end();
     let pf = rows.clone().count() as f64;
     let mut total = WideExpansion::with_budget(budget);
     for j in rows.clone() {
-        for value in bar(j) { total.try_add_f64(value)?; }
+        for value in bar(j) {
+            total.try_add_f64(value)?;
+        }
     }
     let mut neg_total = WideExpansion::with_budget(budget);
     neg_total.try_add_signed_sum(&total, -1.0)?;
@@ -438,7 +500,9 @@ fn cci_exact_deviation(
     let p_wide = Wide::of(pf);
     for j in rows {
         let mut dev = neg_total.try_clone()?;
-        for value in bar(j) { dev.try_add_float_product(p_wide, Wide::of(value))?; }
+        for value in bar(j) {
+            dev.try_add_float_product(p_wide, Wide::of(value))?;
+        }
         let sign = if dev.is_negative() { -1.0 } else { 1.0 };
         sum_dev.try_add_signed_sum(&dev, sign)?;
         if j == last {
@@ -452,5 +516,7 @@ fn cci_exact_deviation(
     numerator.try_add_scaled(&num, pf)?;
     let mut denominator = WideExpansion::with_budget(budget);
     denominator.try_add_scaled(&sum_dev, 0.015)?;
-    Ok(numerator.try_divided_by_exact_ref(&denominator)?.expect("positive deviation denominator"))
+    Ok(numerator
+        .try_divided_by_exact_ref(&denominator)?
+        .expect("positive deviation denominator"))
 }

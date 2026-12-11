@@ -75,7 +75,7 @@ fn captured_crsi_matches_value_only_for_rank_and_seed_edges() {
 
 #[test]
 fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
-    let mut points = KernelPoints::try_with_budget(3, 8).unwrap();
+    let mut points = KernelPoints::try_with_workspace(3, 8, None).unwrap();
     assert!(points.is_empty());
     points.try_capture(512, 2, |out| out.extend_from_slice(&[1.0, f64::NAN])).unwrap();
     points.try_capture_if(1024, 1, |out| { out.push(99.0); false }).unwrap();
@@ -104,7 +104,7 @@ fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
 fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_errors() {
     let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
     assert!(matches!(
-        KernelPoints::try_with_budget(1, over_words),
+        KernelPoints::try_with_workspace(1, over_words, None),
         Err(volas_core::VolasError::Memory(msg)) if msg.contains("physical memory")
     ));
     let mut points = KernelPoints::default();
@@ -113,7 +113,7 @@ fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_error
         points.try_reserve_exact(1, over_words),
         Err(volas_core::VolasError::Memory(_))
     ));
-    let mut rows_only_grow = KernelPoints::try_with_budget(1, 4).unwrap();
+    let mut rows_only_grow = KernelPoints::try_with_workspace(1, 4, None).unwrap();
     rows_only_grow.rows = Vec::new();
     rows_only_grow.try_capture(1, 1, |out| out.push(1.0)).unwrap();
     assert!(matches!(
@@ -152,17 +152,30 @@ fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_error
     already_failed.adopt_errors(&[&mark_fail]);
     assert_eq!(already_failed.take_error().unwrap_err(), volas_core::VolasError::Memory("first".into()));
 
-    let err = KernelPass::try_run_marked(&[1], over_words, |_| volas_core::Column::f64(Vec::new())).err().unwrap();
-    assert!(matches!(err, volas_core::VolasError::Memory(_)));
-    let err = KernelPass::try_run_marked(&[1], 1, |s| volas_core::Column::f64({
-        assert!(!s.reserve_points(1, over_words));
-        Vec::new()
-    }))
-    .err()
-    .unwrap();
-    assert!(matches!(err, volas_core::VolasError::Memory(_)));
+    assert!(matches!(
+        States::try_with_marks(vec![1], over_words),
+        Err(volas_core::VolasError::Memory(_))
+    ));
+    let mut states = States::try_with_marks(vec![1], 1).unwrap();
+    assert!(!states.reserve_points(1, over_words));
+    assert!(matches!(states.take_error(), Err(volas_core::VolasError::Memory(_))));
     let mut nop = ();
     assert!(nop.reserve_points(1, 1));
     nop.adopt_errors(&[&()]);
     nop.record_sized(0, 1, 1, |_| {});
+}
+
+#[test]
+fn recursive_stage_ignores_marks_outside_the_pass() {
+    use crate::raw::indicators::MaStage;
+    let mut sink = States::with_marks(vec![0, 2, usize::MAX]);
+    let stage = MaStage::new(3, 1).unwrap();
+    assert_eq!(
+        stage.pass(&[1., 2., 3., 4.], 0, &mut sink).unwrap()[2..],
+        [2., 3.]
+    );
+    assert_eq!(
+        sink.points.iter().map(|(end, _)| end).collect::<Vec<_>>(),
+        [2]
+    );
 }

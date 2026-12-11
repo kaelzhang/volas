@@ -6,8 +6,6 @@
 //! [`overflow`] error in every build profile, never a wrap (pandas /
 //! NumPy) and never a debug-only panic.
 
-#[cfg(test)]
-use crate::column::ColumnData;
 use crate::column::Column;
 use crate::dtype::DType;
 use crate::error::VolasError;
@@ -150,11 +148,7 @@ impl Numeric for i32 {
     }
     #[inline]
     fn try_from_f64(x: f64) -> Option<Self> {
-        if x.is_finite() && x.fract() == 0.0 && x >= i32::MIN as f64 && x <= i32::MAX as f64 {
-            Some(x as i32)
-        } else {
-            None
-        }
+        exact_into(ExactValue::Float(x), ExactTarget::I32).ok().map(ExactConverted::as_i32)
     }
     #[inline]
     fn checked_add(self, other: Self) -> Option<Self> {
@@ -193,13 +187,7 @@ impl Numeric for i64 {
     }
     #[inline]
     fn try_from_f64(x: f64) -> Option<Self> {
-        // Lossless only: finite, integral, and within [-2^63, 2^63). `i64::MAX as
-        // f64` rounds up to 2^63, so the upper bound must be exclusive.
-        if x.is_finite() && x.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) {
-            Some(x as i64)
-        } else {
-            None
-        }
+        exact_into(ExactValue::Float(x), ExactTarget::I64).ok().map(ExactConverted::as_i64)
     }
     #[inline]
     fn checked_add(self, other: Self) -> Option<Self> {
@@ -273,35 +261,350 @@ pub fn in_f64_domain(x: i64) -> bool {
 
 /// The error a float64-domain operation raises for an integer past 2^53.
 pub fn outside_f64_domain(x: i64, op: &str) -> VolasError {
-    VolasError::Overflow(format!(
+    VolasError::PrecisionLoss(format!(
         "{op}: the int64 value {x} is outside the float64-exact range |x| <= 2^53, so \
          a float64 result would not be exact"
     ))
 }
 
+/// A numeric value tested for exact conversion into an [`ExactTarget`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExactValue {
+    Int(i128),
+    Float(f64),
+}
+
+/// A fixed-width numeric target dtype for exact conversion checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactTarget {
+    Signed { bits: u16 },
+    Unsigned { bits: u16 },
+    Float16,
+    F32,
+    F64,
+    /// Extended-precision float (e.g. 80-bit or 128-bit `longdouble`), which
+    /// holds every `i64` exactly.
+    FloatWide,
+    Bool,
+}
+
+impl ExactTarget {
+    pub const I32: Self = Self::Signed { bits: 32 };
+    pub const I64: Self = Self::Signed { bits: 64 };
+
+    /// Map a volas numeric [`DType`] to its [`ExactTarget`].
+    #[inline]
+    pub fn from_dtype(dtype: DType) -> Option<Self> {
+        match dtype {
+            DType::I32 => Some(Self::I32),
+            DType::I64 => Some(Self::I64),
+            DType::F32 => Some(Self::F32),
+            DType::F64 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    /// Inclusive `(min, max)` bounds for an integer target (up to 64 bits).
+    #[inline]
+    pub fn integer_bounds(self) -> Option<(i128, i128)> {
+        match self {
+            Self::Signed { bits } if (1..=64).contains(&bits) => {
+                let half = 1_i128 << (bits - 1);
+                Some((-half, half - 1))
+            }
+            Self::Unsigned { bits } if (1..=64).contains(&bits) => {
+                Some((0, (1_i128 << bits) - 1))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ExactTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signed { bits } => write!(f, "int{bits}"),
+            Self::Unsigned { bits } => write!(f, "uint{bits}"),
+            Self::Float16 => f.write_str("float16"),
+            Self::F32 => f.write_str("float32"),
+            Self::F64 => f.write_str("float64"),
+            Self::FloatWide => f.write_str("floating dtype"),
+            Self::Bool => f.write_str("bool"),
+        }
+    }
+}
+
+/// The converted numeric value returned by [`exact_into`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExactConverted {
+    Int(i128),
+    F32(f32),
+    F64(f64),
+    Bool(bool),
+}
+
+impl ExactConverted {
+    #[inline]
+    pub fn as_i128(self) -> i128 {
+        match self {
+            Self::Int(n) => n,
+            _ => unreachable!("expected integer exact conversion result"),
+        }
+    }
+
+    #[inline]
+    pub fn as_i64(self) -> i64 {
+        self.as_i128() as i64
+    }
+
+    #[inline]
+    pub fn as_i32(self) -> i32 {
+        self.as_i128() as i32
+    }
+
+    #[inline]
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::F32(x) => x,
+            _ => unreachable!("expected float32 exact conversion result"),
+        }
+    }
+
+    #[inline]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::F64(x) => x,
+            Self::F32(x) => f64::from(x),
+            _ => unreachable!("expected float64 exact conversion result"),
+        }
+    }
+
+    #[inline]
+    pub fn as_bool(self) -> bool {
+        match self {
+            Self::Bool(b) => b,
+            _ => unreachable!("expected bool exact conversion result"),
+        }
+    }
+}
+
+/// Significant bit span of `|value|`: the minimum mantissa width needed to
+/// represent `value` exactly in IEEE binary floating point.
+#[inline]
+pub fn int_bits(value: i128) -> u32 {
+    let bits = value.unsigned_abs();
+    if bits == 0 {
+        0
+    } else {
+        u128::BITS - bits.leading_zeros() - bits.trailing_zeros()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_cast(value: &dyn std::fmt::Display, target: ExactTarget) -> VolasError {
+    VolasError::InvalidCastValue(format!("{value} is not exactly representable as {target}"))
+}
+
+#[cold]
+#[inline(never)]
+fn err_overflow(value: &dyn std::fmt::Display, target: ExactTarget) -> VolasError {
+    VolasError::Overflow(format!("{value} is out of the {target} range"))
+}
+
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn err_precision_loss(value: &dyn std::fmt::Display, target: ExactTarget) -> VolasError {
+    VolasError::PrecisionLoss(format!("{value} is not exactly representable as {target}"))
+}
+
+/// Losslessly convert an IEEE 754 binary16 bit pattern to `f64`
+/// (preserving `NaN`, `±inf`, `±0.0`, subnormals, and normals).
+#[inline]
+pub fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = u64::from((bits >> 15) & 1) << 63;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    match exp {
+        0 => {
+            if frac == 0 {
+                f64::from_bits(sign)
+            } else {
+                // Subnormal: (-1)^sign * frac * 2^-24
+                let shift = frac.leading_zeros() - 21; // 1..=10
+                let norm_frac = u64::from((frac << shift) & 0x3ff) << 42;
+                let norm_exp = u64::from(1023 - 14 - shift) << 52;
+                f64::from_bits(sign | norm_exp | norm_frac)
+            }
+        }
+        0x1f => {
+            if frac == 0 {
+                f64::from_bits(sign | (0x7ff_u64 << 52))
+            } else {
+                // Quiet NaN preserving sign and payload bits.
+                f64::from_bits(sign | (0x7ff_u64 << 52) | (1_u64 << 51) | (u64::from(frac) << 42))
+            }
+        }
+        _ => {
+            let f64_exp = u64::from(exp + (1023 - 15)) << 52;
+            let f64_frac = u64::from(frac) << 42;
+            f64::from_bits(sign | f64_exp | f64_frac)
+        }
+    }
+}
+
+/// The single owner of exact value-to-target conversion and error classification:
+/// - `NaN` → integer raises `VolasError::InvalidCastValue`;
+/// - `±inf` or an out-of-range value raises `VolasError::Overflow`;
+/// - a fractional float → integer or an integer outside the float target's
+///   exact mantissa width (`float16` 11 bits, `float32` 24 bits, `float64` 53 bits)
+///   raises `VolasError::PrecisionLoss`;
+/// - `-0.0` → integer converts to `0`;
+/// - a finite float → narrower float uses IEEE nearest rounding (overflowing
+///   the narrower float's finite range raises `VolasError::Overflow`).
+#[inline]
+pub fn exact_into(value: ExactValue, target: ExactTarget) -> crate::Result<ExactConverted> {
+    const FLOAT16_MAX_INT: u128 = 65_504;
+    const FLOAT16_MAX_FLOAT: f64 = 65_504.0;
+    match (value, target) {
+        (ExactValue::Int(n), ExactTarget::Signed { .. } | ExactTarget::Unsigned { .. }) => {
+            let (min, max) = target.integer_bounds().expect("integer target has bounds");
+            if (min..=max).contains(&n) {
+                Ok(ExactConverted::Int(n))
+            } else {
+                Err(err_overflow(&n, target))
+            }
+        }
+        (ExactValue::Float(x), ExactTarget::Signed { .. } | ExactTarget::Unsigned { .. }) => {
+            if x.is_nan() {
+                return Err(err_invalid_cast(&x, target));
+            }
+            if x.is_infinite() {
+                return Err(err_overflow(&x, target));
+            }
+            if x.fract() != 0.0 {
+                return Err(err_precision_loss(&x, target));
+            }
+            // Any integral float outside [-2^63, 2^64) is outside every <=64-bit
+            // signed/unsigned integer target.
+            if !(-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&x) {
+                return Err(err_overflow(&x, target));
+            }
+            let n = x as i128; // -0.0 becomes 0
+            let (min, max) = target.integer_bounds().expect("integer target has bounds");
+            if (min..=max).contains(&n) {
+                Ok(ExactConverted::Int(n))
+            } else {
+                Err(err_overflow(&x, target))
+            }
+        }
+        (ExactValue::Int(n), ExactTarget::Float16) => {
+            if n.unsigned_abs() > FLOAT16_MAX_INT {
+                Err(err_overflow(&n, target))
+            } else if int_bits(n) > 11 {
+                Err(err_precision_loss(&n, target))
+            } else {
+                Ok(ExactConverted::F32(n as f32))
+            }
+        }
+        (ExactValue::Int(n), ExactTarget::F32) => {
+            if int_bits(n) > 24 {
+                Err(err_precision_loss(&n, target))
+            } else {
+                Ok(ExactConverted::F32(n as f32))
+            }
+        }
+        (ExactValue::Int(n), ExactTarget::F64) => {
+            if int_bits(n) > 53 {
+                Err(err_precision_loss(&n, target))
+            } else {
+                Ok(ExactConverted::F64(n as f64))
+            }
+        }
+        (ExactValue::Int(n), ExactTarget::FloatWide) => {
+            if int_bits(n) > 64 {
+                Err(err_precision_loss(&n, target))
+            } else {
+                Ok(ExactConverted::F64(n as f64))
+            }
+        }
+        (ExactValue::Float(x), ExactTarget::Float16) => {
+            if x.is_finite() && x.abs() > FLOAT16_MAX_FLOAT {
+                Err(err_overflow(&x, target))
+            } else {
+                Ok(ExactConverted::F32(x as f32))
+            }
+        }
+        (ExactValue::Float(x), ExactTarget::F32) => {
+            let f = x as f32;
+            if f.is_finite() || !x.is_finite() {
+                Ok(ExactConverted::F32(f))
+            } else {
+                Err(err_overflow(&x, target))
+            }
+        }
+        (ExactValue::Float(x), ExactTarget::F64 | ExactTarget::FloatWide) => {
+            Ok(ExactConverted::F64(x))
+        }
+        (ExactValue::Float(x), ExactTarget::Bool) => {
+            if x.is_nan() {
+                Err(VolasError::InvalidCastValue("cannot convert NaN to bool".into()))
+            } else {
+                Ok(ExactConverted::Bool(x != 0.0))
+            }
+        }
+        (ExactValue::Int(n), ExactTarget::Bool) => Ok(ExactConverted::Bool(n != 0)),
+    }
+}
+
+/// Exactness check for an integer outside `i128` converted to a floating target.
+/// `as_f64` is `Some(f)` when the integer fits in finite `f64`, and
+/// `roundtrip_f64` reports whether `f` equals the integer exactly.
+pub fn exact_wide_int_to_float(
+    as_f64: Option<f64>,
+    roundtrip_f64: bool,
+    target: ExactTarget,
+    display: &dyn std::fmt::Display,
+) -> crate::Result<f64> {
+    let f = match target {
+        ExactTarget::F64 | ExactTarget::FloatWide => match as_f64 {
+            Some(f) if f.is_finite() => f,
+            _ => return Err(err_overflow(display, target)),
+        },
+        ExactTarget::F32 => match as_f64 {
+            Some(f) if (f as f32).is_finite() => f,
+            _ => return Err(err_overflow(display, target)),
+        },
+        ExactTarget::Float16
+        | ExactTarget::Signed { .. }
+        | ExactTarget::Unsigned { .. }
+        | ExactTarget::Bool => {
+            return Err(err_overflow(display, target));
+        }
+    };
+    let narrow_ok = !matches!(target, ExactTarget::F32) || f64::from(f as f32) == f;
+    if !(narrow_ok && roundtrip_f64) {
+        return Err(err_precision_loss(display, target));
+    }
+    Ok(f)
+}
+
+/// Exactness refusal for an integer whose magnitude exceeds `i128` (or a
+/// fixed-width integer target).
+#[cold]
+#[inline(never)]
+pub fn exact_wide_int_overflow(
+    target: ExactTarget,
+    display: &dyn std::fmt::Display,
+) -> VolasError {
+    err_overflow(display, target)
+}
+
 /// `x` as an `f64` when the conversion is exact (it round-trips), else `None`.
-/// `2^63` is the one float whose saturating cast back reads as
-/// `i64::MAX`, so it is excluded explicitly.
 #[inline]
 pub fn i64_to_f64_exact(x: i64) -> Option<f64> {
-    let f = x as f64;
-    (f != 9_223_372_036_854_775_808.0 && f as i64 == x).then_some(f)
-}
-
-/// `x` as an `f32` when the conversion is exact, else `None`.
-#[inline]
-pub fn i64_to_f32_exact(x: i64) -> Option<f32> {
-    let f = x as f32;
-    (f != 9_223_372_036_854_775_808.0 && f as i64 == x).then_some(f)
-}
-
-/// A float64 narrowed to float32: precision rounds to the nearest float32 (the
-/// float dtype's own semantics), but a finite value past the float32 range is
-/// `None` — it would become `±inf`. `NaN` / `±inf` carry over.
-#[inline]
-pub fn f64_to_f32_in_range(x: f64) -> Option<f32> {
-    let f = x as f32;
-    (f.is_finite() || !x.is_finite()).then_some(f)
+    exact_into(ExactValue::Int(i128::from(x)), ExactTarget::F64).ok().map(ExactConverted::as_f64)
 }
 
 /// Exact order of an integer against a float, `None` when the float is `NaN`:
@@ -378,7 +681,7 @@ mod tests {
         assert_eq!(f32::try_from_f64(0.1).map(|x| x.is_finite()), Some(true)); // rounds, still fits
         assert_eq!(Numeric::checked_add(3.0_f32, 4.0), Some(7.0));
         assert_eq!(Numeric::checked_abs(-2.0_f32), Some(2.0));
-        assert!(matches!(f32::into_column(vec![1.0_f32]), Column { data: ColumnData::F32(_, _) }));
+        assert_eq!(f32::into_column(vec![1.0_f32]).dtype(), DType::F32);
         // i32: no missing, checked, range-checked try_from
         assert_eq!(i32::DTYPE, DType::I32);
         assert!(!5_i32.is_nan_value());
@@ -389,7 +692,7 @@ mod tests {
         assert_eq!(Numeric::checked_abs(i32::MIN), None);
         assert_eq!(Numeric::checked_sub(7_i32, 10), Some(-3));
         assert_eq!(Numeric::checked_mul(3_i32, 4), Some(12));
-        assert!(matches!(i32::into_column(vec![1_i32]), Column { data: ColumnData::I32(_, _) }));
+        assert_eq!(i32::into_column(vec![1_i32]).dtype(), DType::I32);
     }
 
     #[test]
@@ -414,5 +717,83 @@ mod tests {
         assert!(fits(I32, 3.0) && !fits(I32, 1e20)); // out of i32 range
         assert!(fits(F64, 2.5) && fits(F32, 2.5)); // any float fits a float dtype
         assert!(!fits(Bool, 1.0));
+    }
+
+    #[test]
+    fn exact_into_classifies_all_numeric_targets() {
+        // Float -> integer: -0.0 -> 0, NaN -> InvalidCastValue, inf/range -> Overflow, fraction -> PrecisionLoss
+        assert_eq!(exact_into(ExactValue::Float(5.0), ExactTarget::I64).unwrap().as_i64(), 5);
+        assert_eq!(exact_into(ExactValue::Float(-0.0), ExactTarget::I64).unwrap().as_i64(), 0);
+        assert_eq!(exact_into(ExactValue::Float(-0.0), ExactTarget::I32).unwrap().as_i32(), 0);
+        assert_eq!(exact_into(ExactValue::Float(-0.0), ExactTarget::Unsigned { bits: 8 }).unwrap().as_i128(), 0);
+        assert!(matches!(
+            exact_into(ExactValue::Float(f64::INFINITY), ExactTarget::I64),
+            Err(VolasError::Overflow(ref msg)) if msg == "inf is out of the int64 range"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Float(f64::NEG_INFINITY), ExactTarget::I32),
+            Err(VolasError::Overflow(ref msg)) if msg == "-inf is out of the int32 range"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Float(1e20), ExactTarget::I64),
+            Err(VolasError::Overflow(ref msg)) if msg == "100000000000000000000 is out of the int64 range"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Float(f64::NAN), ExactTarget::I64),
+            Err(VolasError::InvalidCastValue(ref msg)) if msg == "NaN is not exactly representable as int64"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Float(2.5), ExactTarget::I64),
+            Err(VolasError::PrecisionLoss(ref msg)) if msg == "2.5 is not exactly representable as int64"
+        ));
+        assert_eq!(exact_into(ExactValue::Float(-7.0), ExactTarget::I32).unwrap().as_i32(), -7);
+        assert!(matches!(
+            exact_into(ExactValue::Float(3e9), ExactTarget::I32),
+            Err(VolasError::Overflow(ref msg)) if msg == "3000000000 is out of the int32 range"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Float(f64::NAN), ExactTarget::I32),
+            Err(VolasError::InvalidCastValue(ref msg)) if msg == "NaN is not exactly representable as int32"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Float(2.5), ExactTarget::I32),
+            Err(VolasError::PrecisionLoss(ref msg)) if msg == "2.5 is not exactly representable as int32"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Int(-1), ExactTarget::Unsigned { bits: 8 }),
+            Err(VolasError::Overflow(ref msg)) if msg == "-1 is out of the uint8 range"
+        ));
+
+        // Integer -> float targets: width-specific exactness
+        assert_eq!(exact_into(ExactValue::Int(1 << 11), ExactTarget::Float16).unwrap().as_f32(), 2048.0);
+        assert!(matches!(
+            exact_into(ExactValue::Int((1 << 11) + 1), ExactTarget::Float16),
+            Err(VolasError::PrecisionLoss(ref msg)) if msg == "2049 is not exactly representable as float16"
+        ));
+        assert!(matches!(
+            exact_into(ExactValue::Int(65_505), ExactTarget::Float16),
+            Err(VolasError::Overflow(ref msg)) if msg == "65505 is out of the float16 range"
+        ));
+        assert_eq!(exact_into(ExactValue::Int(1 << 24), ExactTarget::F32).unwrap().as_f32(), 16_777_216.0);
+        assert!(matches!(
+            exact_into(ExactValue::Int((1 << 24) + 1), ExactTarget::F32),
+            Err(VolasError::PrecisionLoss(ref msg)) if msg == "16777217 is not exactly representable as float32"
+        ));
+        assert_eq!(exact_into(ExactValue::Int(1 << 53), ExactTarget::F64).unwrap().as_f64(), 9_007_199_254_740_992.0);
+        assert!(matches!(
+            exact_into(ExactValue::Int((1 << 53) + 1), ExactTarget::F64),
+            Err(VolasError::PrecisionLoss(ref msg)) if msg == "9007199254740993 is not exactly representable as float64"
+        ));
+
+        // Float -> narrower float: nearest rounding in range, overflow outside range
+        assert_eq!(exact_into(ExactValue::Float(0.1), ExactTarget::F32).unwrap().as_f32(), 0.1_f32);
+        assert!(matches!(
+            exact_into(ExactValue::Float(1e300), ExactTarget::F32),
+            Err(VolasError::Overflow(ref msg)) if *msg == format!("{} is out of the float32 range", 1e300_f64)
+        ));
+        assert!(matches!(
+            exact_wide_int_overflow(ExactTarget::I64, &"1234567890123456789012345678901234567890"),
+            VolasError::Overflow(ref msg) if msg == "1234567890123456789012345678901234567890 is out of the int64 range"
+        ));
     }
 }

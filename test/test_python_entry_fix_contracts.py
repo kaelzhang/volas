@@ -22,35 +22,34 @@ def export_text(df, entry, dtype, fill):
                                          ([None, 'longer valid'], 'NA'), ([None, None], 'missing')])
 def test_unsized_text_export_sizes_valid_values_and_fill(entry, dtype, values, fill):
     df = DataFrame({'x': values})
-    if not isinstance(fill, str) or dtype.startswith('S'):
-        with pytest.raises(OverflowError, match='na_value is not exactly representable'):
-            export_text(df, entry, dtype, fill)
-    fill = str(fill)
-    got = export_text(df, entry, dtype, fill.encode('ascii') if dtype.startswith('S') else fill)
-    expected = np.array([str(fill) if v is None else str(v) for v in values], dtype=dtype)
+    raw_fill = fill
+    if not isinstance(fill, str):
+        fill = str(fill)
+    expected = np.array([fill if v is None else str(v) for v in values], dtype=dtype)
     source = df['x'].dtype
     resolved = np.empty(0, dtype='object' if source == 'str' else source).astype(dtype).dtype
     expected = expected.astype(np.result_type(resolved, expected.dtype))
     if entry == 'frame':
         expected = expected.reshape(-1, 1)
-    np.testing.assert_array_equal(got, expected)
-    assert got.dtype == expected.dtype
+    fills = (fill, fill.encode('ascii')) if dtype.startswith('S') else (fill,)
+    if raw_fill is not fill:
+        fills = (raw_fill,) + fills
+    for candidate in fills:
+        got = export_text(df, entry, dtype, candidate)
+        np.testing.assert_array_equal(got, expected)
+        assert got.dtype == expected.dtype
 
 
 @pytest.mark.parametrize('entry', ['frame', 'series', 'exec'])
 @pytest.mark.parametrize('dtype', ['U2', 'S2'])
 def test_fixed_width_text_export_keeps_requested_width(entry, dtype):
     df = DataFrame({'x': ['abcd', None]})
-    fill = b'na' if dtype.startswith('S') else 'na'
-    with pytest.raises(OverflowError, match='a value does not fit'):
-        export_text(df, entry, dtype, fill)
-    df = DataFrame({'x': ['ab', None]})
-    with pytest.raises(OverflowError, match='na_value is not exactly representable'):
-        export_text(df, entry, dtype, b'missing' if dtype.startswith('S') else 'missing')
-    got = export_text(df, entry, dtype, fill)
-    expected = np.array(['ab', 'na'], dtype=dtype)
-    np.testing.assert_array_equal(got.reshape(-1), expected)
-    assert got.dtype == expected.dtype
+    fills = ['na', 'missing'] + ([b'na', b'missing'] if dtype.startswith('S') else [])
+    for fill in fills:
+        got = export_text(df, entry, dtype, fill)
+        expected = np.array(['abcd', fill if isinstance(fill, str) else fill.decode('ascii')], dtype=dtype)
+        np.testing.assert_array_equal(got.reshape(-1), expected)
+        assert got.dtype == expected.dtype
 
 
 @pytest.mark.parametrize('source', ['plain', 'window', 'tf'])

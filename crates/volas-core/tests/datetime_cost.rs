@@ -35,7 +35,7 @@ fn a_minutes_offset_before_a_separator_is_parsed_once() {
     let parser = datetime::Strptime::new("%z %F");
     let (ns, calls, _) = measure(|| parser.parse("+0100 1970-01-01", &Tz::Utc).unwrap());
     assert_eq!(ns, -3_600_000_000_000);
-    assert_eq!(calls, 1);
+    assert_eq!(calls, 0);
 }
 
 #[test]

@@ -32,10 +32,15 @@ fn immutable_groups_validate_every_position_count_and_source_height() {
 #[test]
 fn immutable_position_slice_reduces_after_complete_admission() {
     let src = Column::i64(vec![2, 3]);
-    let mut out = Column::i64(vec![10]);
-    out.check_reduction(0, CombineOp::Sum, &src, &[1, 0]).unwrap().land().unwrap();
+    let out = RowGroups::single(&[1, 0], src.len())
+        .unwrap()
+        .reduce(&src, CombineOp::Sum)
+        .unwrap();
     assert_eq!(out.as_i64().unwrap(), &[5]);
     let rows: &[usize] = &[0];
-    out.check_reduction(0, CombineOp::Sum, &src, rows).unwrap().land().unwrap();
+    let out = RowGroups::single(rows, src.len())
+        .unwrap()
+        .reduce(&src, CombineOp::Sum)
+        .unwrap();
     assert_eq!(out.as_i64().unwrap(), &[2]);
 }

@@ -1,7 +1,6 @@
 //! Index owns construction and derivation invariants before a frame can exist.
 use super::*;
 use crate::DataFrame;
-use crate::dataframe::NoReplay;
 
 fn frame(kind: IndexKind) -> Result<DataFrame> {
     let index = Index::new(None, kind)?;
@@ -59,8 +58,6 @@ fn take_rechecks_labels_before_constructing_a_frame() {
     for positions in invalid {
         assert!(datetime.index().take(positions).is_err());
         assert!(datetime.take(positions).is_err());
-        assert!(datetime.take_data(positions).is_err());
-        assert!(datetime.select_rows(positions, &NoReplay).is_err());
     }
     assert!(datetime.take(&[0, 2]).unwrap().index().is_strict_datetime());
     assert!(Index::new(None, crate::IndexKind::Range { start: 0, len: 2 }).unwrap().take(&[0, 0]).is_err());
@@ -118,14 +115,14 @@ fn range_extension_checks_overflow_without_mutating() {
 #[test]
 fn contiguous_slices_inherit_valid_labels_and_clamp_bounds() {
     let datetime = Index::new(None, IndexKind::Datetime(vec![1, 2, 3].into(), Tz::Utc)).unwrap();
-    assert_eq!(datetime.slice(usize::MAX, 0).len(), 0);
-    assert_eq!(datetime.slice(0, usize::MAX), datetime);
-    assert!(datetime.slice(1, 0).is_strict_datetime());
+    assert_eq!(datetime.try_slice(usize::MAX, 0).unwrap().len(), 0);
+    assert_eq!(datetime.try_slice(0, usize::MAX).unwrap(), datetime);
+    assert!(datetime.try_slice(1, 0).unwrap().is_strict_datetime());
     let last = Index::new(None, IndexKind::Range { start: i64::MAX, len: 1 }).unwrap();
-    assert!(last.slice(1, 1).is_empty());
-    assert!(last.slice(usize::MAX, 0).is_empty());
+    assert!(last.try_slice(1, 1).unwrap().is_empty());
+    assert!(last.try_slice(usize::MAX, 0).unwrap().is_empty());
     let frame = frame(IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
-    assert!(frame.select_rows(&[usize::MAX, 0], &NoReplay).is_err());
+    assert!(frame.take(&[usize::MAX, 0]).is_err());
 }
 
 #[test]
@@ -236,18 +233,15 @@ fn decreasing_string_prefix_does_not_hide_late_duplicate_labels() {
 }
 
 #[test]
-fn range_append_column_capacity_error_preserves_frame_and_caches() {
+fn range_append_column_capacity_error_preserves_frame() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let mut target = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.])], None).unwrap();
-    target.set_computed("x", std::sync::Arc::new("x".to_string()), crate::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::History::Window }).unwrap();
     let before = target.clone();
     let result = target.append(&rows);
-    assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
+    assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
     assert!(target.equals(&before));
     assert_eq!((target.height(), target.index().len()), (1, 1));
     assert!(std::sync::Arc::ptr_eq(target.index(), before.index()));
-    assert_eq!(target.has_stale_computed(), before.has_stale_computed());
-    assert_eq!(target.computed_since("x"), before.computed_since("x"));
     assert_eq!(target.series("x").unwrap().len(), 1);
     assert_eq!(target.index().len(), target.series("x").unwrap().len());
 }

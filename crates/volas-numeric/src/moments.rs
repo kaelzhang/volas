@@ -150,14 +150,6 @@ fn restore_product_scale(value: f64, x: f64, y: f64) -> f64 {
 /// powers up to the fourth representable. Otherwise the caller supplies recovery
 /// in the same statistic's units and with its own empty or constant semantics.
 #[inline(always)]
-pub fn scale_free(
-    xs: &[f64], moments: impl Fn(&[f64]) -> (f64, f64), read: impl Fn(f64, f64) -> f64,
-    recover: impl FnOnce() -> f64,
-) -> f64 {
-    ordinary(try_scale_free(xs, |rows| Ok(moments(rows)), read, || Ok(recover())))
-}
-
-#[inline(always)]
 pub fn try_scale_free(
     xs: &[f64], moments: impl Fn(&[f64]) -> Result<(f64, f64), SpillExhausted>,
     read: impl Fn(f64, f64) -> f64, recover: impl FnOnce() -> Result<f64, SpillExhausted>,
@@ -193,15 +185,8 @@ pub fn skew(v: &[f64]) -> f64 {
 
 /// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
 /// [`skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
-#[doc(hidden)]
-pub fn skew_present(xs: &[f64]) -> f64 {
-    skew_present_with_scratch(xs, &mut Vec::new())
-}
-
-/// Read skewness with reusable storage for a normalized sample.
-#[doc(hidden)]
-pub fn skew_present_with_scratch(xs: &[f64], normalized: &mut Vec<f64>) -> f64 {
-    ordinary(try_skew_present_with_scratch(xs, normalized, None))
+fn skew_present(xs: &[f64]) -> f64 {
+    ordinary(try_skew_present_with_scratch(xs, &mut Vec::new(), None))
 }
 
 crate::fma_dispatch! {
@@ -324,12 +309,12 @@ pub fn kurt(v: &[f64]) -> f64 {
         let adj = 3.0 * (nf - 1.0).powi(2) / ((nf - 2.0) * (nf - 3.0));
         num / den - adj
     };
-    scale_free(&xs, moments, read, || {
+    ordinary(try_scale_free(&xs, |rows| Ok(moments(rows)), read, || {
         let scale = sample_scale(xs.iter().copied());
         let normalized: Vec<_> = xs.iter().map(|x| x / scale).collect();
         let (m2, m4) = moments(&normalized);
-        if m2 == 0.0 { 0.0 } else { read(m2, m4) }
-    })
+        Ok(if m2 == 0.0 { 0.0 } else { read(m2, m4) })
+    }))
 }
 }
 
@@ -352,13 +337,10 @@ pub fn cov(x: &[f64], y: &[f64], ddof: usize) -> f64 {
         return f64::NAN;
     }
     let rows = p.iter().copied();
-    covariance_from(deviation_products(rows.clone()), n - ddof, false, || recover_covariance(rows, n, n - ddof))
-}
-
-/// The ordinary cross sum in source order, or NaN when cancellation needs recovery.
-#[doc(hidden)]
-pub fn deviation_products(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> f64 {
-    ordinary(try_deviation_products(pairs, None))
+    let sum = ordinary(try_deviation_products(rows.clone(), None));
+    covariance_from(sum, n - ddof, false, || {
+        ordinary(try_recover_covariance_with_scratch(rows, n, n - ddof, &mut Vec::new(), None))
+    })
 }
 
 crate::fma_dispatch! {
@@ -391,9 +373,8 @@ fn trusted_cross(sum: f64) -> bool {
 
 /// Read a cross sum, whether reduced in row order or maintained by a slide.
 /// A certified zero from exact, in-range products needs no recovery.
-#[doc(hidden)]
 #[inline]
-pub fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
+pub(crate) fn covariance_from(sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
     ordinary(try_covariance_from(sum, dof, exact_zero, || Ok(recover())))
 }
 
@@ -401,22 +382,6 @@ pub fn try_covariance_from(
     sum: f64, dof: usize, exact_zero: bool, recover: impl FnOnce() -> Result<f64, SpillExhausted>,
 ) -> Result<f64, SpillExhausted> {
     if exact_zero || trusted_cross(sum) { Ok(sum / dof as f64) } else { recover() }
-}
-
-#[cold]
-#[inline(never)]
-#[doc(hidden)]
-pub fn recover_covariance(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize) -> f64 {
-    recover_covariance_with_scratch(pairs, n, dof, &mut Vec::new())
-}
-
-#[cold]
-#[inline(never)]
-#[doc(hidden)]
-pub fn recover_covariance_with_scratch(
-    pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize, normalized: &mut Vec<(f64, f64)>,
-) -> f64 {
-    ordinary(try_recover_covariance_with_scratch(pairs, n, dof, normalized, None))
 }
 
 pub fn try_recover_covariance_with_scratch(
@@ -472,13 +437,10 @@ pub fn corr(x: &[f64], y: &[f64]) -> f64 {
         return f64::NAN;
     }
     let rows = p.iter().copied();
-    correlation_from(deviation_sums(rows.clone()), false, || recover_correlation(rows, n))
-}
-
-/// The two squared sums and the cross sum, all formed around the same centers.
-#[doc(hidden)]
-pub fn deviation_sums(pairs: impl Iterator<Item = (f64, f64)> + Clone) -> [f64; 3] {
-    ordinary(try_deviation_sums(pairs, None))
+    let sums = ordinary(try_deviation_sums(rows.clone(), None));
+    correlation_from(sums, false, || {
+        ordinary(try_recover_correlation_with_scratch(rows, n, &mut Vec::new(), None))
+    })
 }
 
 crate::fma_dispatch! {
@@ -511,9 +473,8 @@ pub(crate) fn read_correlation([sxx, syy, sxy]: [f64; 3], exact_zero: bool) -> O
 
 /// Read a correlation from ordinary or sliding sums with the same cross-sum
 /// reliability check as covariance.
-#[doc(hidden)]
 #[inline]
-pub fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
+pub(crate) fn correlation_from(sums: [f64; 3], exact_zero: bool, recover: impl FnOnce() -> f64) -> f64 {
     ordinary(try_correlation_from(sums, exact_zero, || Ok(recover())))
 }
 
@@ -524,22 +485,6 @@ pub fn try_correlation_from(
         Some(value) => Ok(value),
         None => recover(),
     }
-}
-
-#[cold]
-#[inline(never)]
-#[doc(hidden)]
-pub fn recover_correlation(pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize) -> f64 {
-    recover_correlation_with_scratch(pairs, n, &mut Vec::new())
-}
-
-#[cold]
-#[inline(never)]
-#[doc(hidden)]
-pub fn recover_correlation_with_scratch(
-    pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, normalized: &mut Vec<(f64, f64)>,
-) -> f64 {
-    ordinary(try_recover_correlation_with_scratch(pairs, n, normalized, None))
 }
 
 pub fn try_recover_correlation_with_scratch(
@@ -580,7 +525,7 @@ pub fn scaled(rows: impl Iterator<Item = f64>) -> (Vec<f64>, f64) {
 /// Normalize an already staged sample by its largest binade.
 #[doc(hidden)]
 pub fn scale_in_place(rows: &mut [f64]) -> f64 {
-    #[cfg(any(test, feature = "test-work"))]
+    #[cfg(any(test, volas_test_work))]
     crate::exact::work::count_work(rows.len());
     let scale = sample_scale(rows.iter().copied());
     for row in rows {

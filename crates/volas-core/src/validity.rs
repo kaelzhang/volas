@@ -392,25 +392,20 @@ impl Validity {
 
     pub(crate) fn allocated_bytes(&self) -> u128 {
         self.packed().map_or(0, |bitmap| {
-            crate::column::capacity::buffer_allocated_bytes(&bitmap.full)
-                + size_of::<u64>() as u128
+            bitmap.full.allocated_bytes() + size_of::<u64>() as u128
         })
     }
 
     #[cfg(test)]
     pub(crate) fn all_missing(len: usize) -> Result<Self> {
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "validity words",
             len,
             crate::BufferKind::Overhead {
                 bytes: crate::ValiditySpec::Bitmap { rows: len }.bytes(),
             },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let out = admitted.alloc_validity_all_missing(slot, len)?;
-        admitted.finish();
-        Ok(out)
+            |admitted, slot| admitted.alloc_validity_all_missing(slot, len),
+        )
     }
 
     pub(crate) fn from_all_missing_words(words: Vec<u64>, len: usize) -> Self {
@@ -590,7 +585,7 @@ impl Validity {
         if self.is_unmasked_storage() && !missing {
             return Ok(0);
         }
-        let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
+        let total = len.checked_add(added).ok_or_else(crate::materialization::capacity_error)?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed() {
             let Some((from, add)) = arc.growth_range(total) else { return Ok(0); };
@@ -651,16 +646,12 @@ impl Validity {
     /// staged all-valid `Arc<Bitmap>` ready to install in O(1) at commit.
     pub(crate) fn stage_scatter(&mut self, len: usize, from: usize, missing: bool) -> Result<Option<Arc<Bitmap>>> {
         let bytes = self.scatter_growth_bytes(len, from, missing)?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "validity words",
             len,
             crate::BufferKind::Overhead { bytes },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let out = self.stage_scatter_admitted(len, from, missing, &mut admitted, slot)?;
-        admitted.finish();
-        Ok(out)
+            |admitted, slot| self.stage_scatter_admitted(len, from, missing, admitted, slot),
+        )
     }
 
     pub(crate) fn stage_scatter_admitted(
@@ -683,7 +674,9 @@ impl Validity {
         let target = words_for(len);
         admitted.claim_external(slot, self.new_bitmap_bytes(target));
         let mut words = Vec::new();
-        words.try_reserve_exact(target).map_err(crate::column::capacity::allocation_error)?;
+        words
+            .try_reserve_exact(target)
+            .map_err(|_| crate::materialization::reservation_error(target, "validity words"))?;
         Ok(Some(Arc::new(self.build_writable_bitmap(words, len))))
     }
 
@@ -706,16 +699,12 @@ impl Validity {
     #[cfg(test)]
     pub(crate) fn prepare_growth(&mut self, len: usize, added: usize, missing: bool) -> Result<()> {
         let bytes = self.growth_bytes(len, added, missing)?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "validity words",
             len.saturating_add(added),
             crate::BufferKind::Overhead { bytes },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        self.prepare_growth_admitted(len, added, missing, &mut admitted, slot)?;
-        admitted.finish();
-        Ok(())
+            |admitted, slot| self.prepare_growth_admitted(len, added, missing, admitted, slot),
+        )
     }
 
     /// Reserve a possible first missing bit, keeping all existing bits intact: room
@@ -730,7 +719,7 @@ impl Validity {
         slot: crate::PlanSlot,
     ) -> Result<()> {
         if self.is_unmasked_storage() && !missing { return Ok(()); }
-        let total = len.checked_add(added).ok_or_else(crate::column::capacity::capacity_error)?;
+        let total = len.checked_add(added).ok_or_else(crate::materialization::capacity_error)?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed_mut() {
             let bitmap = Arc::make_mut(arc);
@@ -743,12 +732,9 @@ impl Validity {
         let target = crate::materialization::growth_capacity(words_for(len), full + 1);
         admitted.claim_external(slot, self.new_bitmap_bytes(target));
         let mut words = Vec::new();
-        if self.has_inline_missing_prefix() {
-            words.try_reserve_exact(target)
-        } else {
-            words.try_reserve(target)
-        }
-        .map_err(crate::column::capacity::allocation_error)?;
+        words
+            .try_reserve_exact(target)
+            .map_err(|_| crate::materialization::reservation_error(target, "validity words"))?;
         let mut bitmap = self.build_writable_bitmap(words, len);
         bitmap.split_tail();
         self.0 = ValidityStorage::Packed(Arc::new(bitmap));
@@ -831,7 +817,7 @@ impl Validity {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let version = *bitmap.fact_version.get_or_init(|| {
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < (u64::MAX >> (crate::buffer::FLOAT_FACT_BITS + 1))).then_some(id + 1)
+                (id < (crate::buffer::MAX_FACT_VERSION >> 1)).then_some(id + 1)
             }).unwrap_or(0)
         });
         (version != 0).then_some(version * 2)

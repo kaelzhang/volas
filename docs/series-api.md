@@ -142,6 +142,7 @@ data raises `ValueError`, as in [`DataFrame.from_arrow`](dataframe-api.md#datafr
 - **name?** `str | None = None` the name for the resulting `Series`.
 - **copy** keyword-only `bool = False`. `True` takes an owned snapshot. Arrow data is immutable: the producer and every alias must never write borrowed memory while imported objects or views survive. Conversion layouts still copy.
 - **max_bytes** keyword-only `SupportsIndex | None = None`. The most bytes the import may materialize, read and bounded as in [`DataFrame.from_arrow`](dataframe-api.md#dataframefrom_arrow).
+- **nan_to_na** keyword-only `bool | None = None`. Default (`None` or `False`) preserves valid Arrow floating-point `NaN`; `True` converts valid floating-point `NaN` to NA. Source nulls stay NA. See [NA and NaN at import and export](interop.md#na-and-nan-at-import-and-export).
 
 <!-- doc-example: setup
 import pyarrow as pa
@@ -154,7 +155,7 @@ s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 ## series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
 Dense numeric and bool columns keep their width and dtype. A bare export of a
-nullable integer or bool column raises `TypeError`. You can fill NA in the
+nullable integer or bool column raises `DTypeError` (a `TypeError`). You can fill NA in the
 requested dtype with `na_value`, or preserve it using `dtype="object"`. A fill
 only affects NA. An ordinary floating array represents both NA and valid NaN
 as NaN. Datetime exports use `NaT` for missing instants.
@@ -165,7 +166,7 @@ A bare string export preserves `volas.NA` in its object array.
 from volas import DataFrame, NA
 
 s = DataFrame({'qty': [2**53 + 1, None]})['qty']
-s.to_numpy()                           # TypeError
+s.to_numpy()                           # DTypeError (TypeError)
 s.to_numpy(dtype='int64', na_value=0)  # array([9007199254740993, 0])
 assert s.to_numpy(dtype='object')[1] is NA
 ```
@@ -180,8 +181,10 @@ Export to a `pandas.Series` — the single-column form of
 [`df.to_pandas`](dataframe-api.md#dfto_pandasdtype_backendnumpy_nullable---pandasdataframe),
 with the same backends (`'numpy_nullable'`, `'numpy'` and `'pyarrow'`). It
 keeps the index in its own zone and preserves the Series name. The `'numpy'`
-backend raises `OverflowError` when a nullable integer column contains a value
-outside `±2**53` and must be promoted to float64. pandas is imported lazily.
+backend raises `PrecisionLossError` (a `ValueError`) when a nullable integer column
+must be promoted to float64 and contains a value that `float64` cannot hold exactly
+(every integer within `±2**53` is exact; outside, values like `2**53 + 1` raise
+while exact values such as `2**60` are accepted). pandas is imported lazily.
 
 <!-- doc-example: illustrative -->
 ```py

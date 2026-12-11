@@ -7,19 +7,20 @@
 mod chinese_readme {}
 
 pub use volas_core::{
-    Clock, Column, ColumnView, DType, DataFrame, FloatNaNMode, Index, IndexKind, IndicatorOptions,
-    Label, MemoryBudget, NanPolicy, Placement, QuantileInterpolation, RankMethod, Reduction,
-    ReductionOptions, Replacement, Result, RowGroups, Scalar, Series, SliceBound, SortOptions, Tz,
-    Validity, VolasError,
+    Clock, Column, ColumnView, DType, DataFrame, DuplicateKeep, FloatNaNMode, Index, IndexKind,
+    IndicatorOptions, Label, MemoryBudget, NanPolicy, Placement, QuantileInterpolation, RankMethod,
+    Reduction, ReductionOptions, Replacement, Result, RowGroups, Scalar, Series, SliceBound,
+    SliceMode, SortOptions, Tz, Validity, VolasError,
 };
-pub use volas_io::{read_csv, ReadCsvOptions};
+pub use volas_directive::LiveFrame;
+pub use volas_io::{read_csv, write_csv, write_csv_path, ReadCsvOptions, WriteCsvOptions};
 pub use volas_time::TimeFrame;
 
 /// The directive engine: parse a directive string (e.g. `"ma:20"`, `"macd.signal"`,
 /// `"close > open"`) into an [`Ast`](volas_directive::Ast), then [`execute`](directive::execute) it
 /// against a [`DataFrame`] to get a [`Column`].
 pub mod directive {
-    pub use volas_directive::{execute, lookback::lookback, parse, stringify, Ast, Op};
+    pub use volas_directive::{execute, lookback::lookback, parse, stringify, Ast, LiveFrame, Op};
 }
 
 /// Technical indicators and numeric windows over checked columns.
@@ -59,10 +60,6 @@ pub mod compute {
             ttm_squeeze_on, typprice, ultosc, var, vortex, vr, vwma, wad, wclprice, willr, wma,
             wvad,
         };
-
-        /// Compute the rolling high with an optional finite-input fast-path hint.
-        /// The column's validity and values determine whether the fast path is available.
-        pub use volas_compute::indicators::hhv_with;
     }
 
     /// Column primitives for moving averages, extrema and differences.
@@ -77,7 +74,7 @@ pub mod compute {
     pub mod window {
         pub use volas_compute::window::{
             EwmMetric, WindowError, WindowMetric, WindowRequest, corr, count, cov, dev,
-            edge_positions, ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var, kurt, max,
+            ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var, kurt, max,
             mean, median, min, mode, nunique, quantile, rank, sem, skew, std, sum, validate_alpha,
             validate_quantile, validate_rank, validate_window, var,
         };
@@ -88,8 +85,8 @@ pub mod compute {
 /// [`TimeFrame`].
 pub mod time {
     pub use volas_time::{
-        aggregate_period, cumulate, Agg, AggSpec, AggSpecSnapshot, Cumulator, OpenPeriod,
-        RawFineInput, TimeFrame,
+        aggregate_period, cumulate, Agg, AggSpec, AggSpecSnapshot, Cumulator, FoldOutcome,
+        FormingBar, TimeFrame,
     };
 }
 
@@ -98,9 +95,8 @@ pub mod time {
 /// ```compile_fail,E0603
 /// use volas::{Column, Validity};
 /// let _ = Column {
-///     data: volas_core::column::ColumnData::I64(
-///         vec![1].into(), Validity::from_valid_iter(2, [true, false]).unwrap()
-///     ),
+///     data: volas_core::column::ColumnValues::I64(vec![1].into()),
+///     validity: Validity::from_valid_iter(2, [true, false]).unwrap(),
 /// };
 /// ```
 ///
@@ -128,7 +124,7 @@ mod invariant_examples {}
 /// use volas::{Column, DataFrame};
 /// let mut dst = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
 /// let src = DataFrame::new(vec!["x".into()], vec![Column::str(vec!["bad".into()])], None).unwrap();
-/// let commit = DataFrame::commit_prepared_rows;
+/// let commit = DataFrame::commit_rows;
 /// let _ = (commit, &mut dst, &src);
 /// ```
 mod write_admission_examples {}
@@ -153,30 +149,21 @@ mod folded_admission_examples {}
 /// ```
 mod cell_admission_examples {}
 
-/// Running aggregate restarts also require their checked admission.
+/// Forming-bar state is private, so callers must use its checked fold and rollover methods.
 ///
 /// ```compile_fail,E0616
-/// use volas::{Column, DataFrame, Index, IndexKind, TimeFrame, Tz};
-/// use volas::time::{AggSpec, Cumulator};
-/// let make_bar = |ts| DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])],
-///     Some(Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap())).unwrap();
-/// let bar = make_bar(1);
-/// let spec = AggSpec::ohlcv();
-/// let (_, _, aggregate, _) = Cumulator::from_frame(&bar, TimeFrame::Min1, spec.clone()).unwrap().into_parts().unwrap();
-/// let mut aggregate = aggregate.unwrap();
-/// let mut restart = aggregate.check_restart(&make_bar(60_000_000_001), &spec).unwrap();
-/// restart.current = bar;
-/// restart.land();
+/// use volas::{Column, DataFrame, Index, IndexKind, MemoryBudget, TimeFrame, Tz};
+/// use volas::time::{AggSpec, FormingBar};
+/// let bar = DataFrame::new(
+///     vec!["close".into()],
+///     vec![Column::i64(vec![1])],
+///     Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap()),
+/// ).unwrap();
+/// let mut budget = MemoryBudget::host_default();
+/// let forming = FormingBar::from_bars(bar, TimeFrame::Min1, AggSpec::ohlcv(), &mut budget).unwrap();
+/// let _ = forming.time_frame;
 /// ```
 mod aggregate_admission_examples {}
-
-/// Forming-row commits cannot be called without their checked position plan.
-///
-/// ```compile_fail,E0423
-/// use volas_core::dataframe::FormingFold;
-/// let _ = FormingFold;
-/// ```
-mod forming_admission_examples {}
 
 /// Admitted cell commits are private; standalone Column callers use checked writes.
 ///

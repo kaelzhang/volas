@@ -6,17 +6,18 @@
 //! differences add the next old difference, while the highest reads only
 //! the nonzero coefficients of Q. Incoming values update all d terms.
 
+use super::{cascade::trima_windows, generic::FiniteKind, MaStage};
 use volas_core::Result;
-use volas_numeric::{exact::Csum, wide::{Wide, WideSum}};
-use super::{MaStage, cascade::trima_windows, generic::FiniteKind};
+use volas_numeric::{exact::Csum, wide::{Wide, WideSum},
+};
 
 mod integer;
 mod moments;
 mod polynomial;
 mod trima;
 
-use integer::{Coeff, Divisor, Dyadic, SUM_BITS, SUM_WORDS, Uint};
-pub(crate) use moments::{PowerSums, exact_pair_moments, exact_window_moment};
+use integer::{Coeff, Divisor, Dyadic, Uint, SUM_BITS, SUM_WORDS};
+pub(crate) use moments::{exact_pair_moments, exact_window_moment, PowerSums};
 use polynomial::{Kernel, Polynomial};
 pub(super) use trima::TrimaNumerator;
 
@@ -58,11 +59,11 @@ pub(crate) fn project_with(
 
 const ORDER: usize = 4;
 pub(crate) fn mixed_average_difference(
-    fast: (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>),
-    slow: (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>),
+    fast: (f64, Option<(crate::raw::exact_average::Numerator, [usize; 2])>),
+    slow: (f64, Option<(crate::raw::exact_average::Numerator, [usize; 2])>),
 ) -> (f64, Wide, Wide) {
-    use crate::resume::exact_average::REMAINDER_BITS;
-    let integer = |(rounded, exact): (f64, Option<(crate::resume::exact_average::Numerator, [usize; 2])>)| {
+    use crate::raw::exact_average::REMAINDER_BITS;
+    let integer = |(rounded, exact): (f64, Option<(crate::raw::exact_average::Numerator, [usize; 2])>)| {
         if let Some((numerator, factors)) = exact {
             let (negative, magnitude) = numerator.magnitude();
             let mut divisor = Divisor::from_word(factors[0] as u64);
@@ -84,7 +85,9 @@ pub(crate) fn mixed_average_difference(
     numerator.add(&b.scaled(&a_divisor.shifted(0), true));
     let divisor = a_divisor.mul(&b_divisor);
     let rounded = numerator.round_with_remainder_bits(&divisor, REMAINDER_BITS);
-    let project_wide = |numerator: Dyadic| numerator.round_wide(&divisor).scale_pow2(-(REMAINDER_BITS as i64));
+    let project_wide = |numerator: Dyadic| {
+        numerator.round_wide(&divisor).scale_pow2(-(REMAINDER_BITS as i64))
+    };
     let wide = if rounded.is_infinite() { project_wide(numerator) } else { Wide::of(rounded) };
     let residual = if rounded.is_finite() {
         numerator.add_product_shifted(-rounded, &Coeff::new(divisor, false), REMAINDER_BITS);
@@ -99,10 +102,10 @@ pub(crate) fn mixed_average_difference(
     (rounded, residual, wide)
 }
 
-pub(crate) fn wide_window_sum(numerator: crate::resume::exact_average::Numerator) -> Wide {
+pub(crate) fn wide_window_sum(numerator: crate::raw::exact_average::Numerator) -> Wide {
     let (negative, magnitude) = numerator.magnitude();
     Dyadic::new(Uint(magnitude).shifted(0), negative).round_wide(&Divisor::ONE)
-        .scale_pow2(-(crate::resume::exact_average::REMAINDER_BITS as i64))
+        .scale_pow2(-(crate::raw::exact_average::REMAINDER_BITS as i64))
 }
 
 /// Recover an integer-weighted window's exact quotient without heap storage.
@@ -129,6 +132,8 @@ pub(crate) fn exact_linear_window(
 // units. The centered numerator multiplies by the count twice.
 const HEADER: usize = 5;
 const WIDE_WORDS: usize = 1 + 2 * SUM_WORDS;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) const BBI_WORDS: usize = HEADER + WIDE_WORDS;
 
 fn write_count(target: &mut [f64], count: u64) {
@@ -339,7 +344,6 @@ fn certify_quotient(hi: f64, lo: f64, divisor: f64) -> Option<f64> {
 
 /// Exact finite convolution and the checkpoint layout used to continue it.
 /// The raw source callback uses slots in source order and absolute row positions.
-#[doc(hidden)]
 #[derive(Clone)]
 pub struct FiniteComposition {
     parameters: [usize; 9],
@@ -432,7 +436,7 @@ impl FiniteComposition {
         Self::new(combined, 1, [3, a, b, c, d, 0, 0, 0, 0])
     }
 
-    /// DKX over the close, low, open and high slots in that order.
+    /// DKX over the open, high, low and close slots in standard OHLC order.
     pub fn dkx(outer: Option<usize>) -> Option<Self> {
         let mut kernel = Kernel::average(FiniteKind::Wma, 20)?;
         if let Some(outer) = outer {
@@ -483,14 +487,17 @@ impl LinearComposition {
 
     #[inline(always)]
     fn add(&self, state: &mut Checkpoint, j: usize, values: [f64; 4], weight: &Coeff) {
-        state.accumulate(j, values[0], weight);
         if self.sources == 4 {
-            // Read the four original dyadics in DKX's source order: C, L, O, H.
+            // Read the four original dyadics from standard [O, H, L, C] slots
+            // in DKX's accumulation order: C, C, C, L, O, H.
+            state.accumulate(j, values[3], weight);
+            state.accumulate(j, values[3], weight);
+            state.accumulate(j, values[3], weight);
+            state.accumulate(j, values[2], weight);
             state.accumulate(j, values[0], weight);
+            state.accumulate(j, values[1], weight);
+        } else {
             state.accumulate(j, values[0], weight);
-            for value in &values[1..] {
-                state.accumulate(j, *value, weight);
-            }
         }
     }
 
@@ -502,7 +509,7 @@ impl LinearComposition {
         let magnitude = if self.sources == 1 {
             incoming[0].abs()
         } else {
-            3.0 * incoming[0].abs() + incoming[1..].iter().map(|x| x.abs()).sum::<f64>()
+            3.0 * incoming[3].abs() + incoming[2].abs() + incoming[0].abs() + incoming[1].abs()
         };
         if self.incoming[..self.order].iter().all(|weight| {
             weight.narrow().is_some_and(|weight| magnitude * weight.abs() <= f64::MAX / 2.0)
@@ -740,6 +747,7 @@ impl FiniteComposition {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::raw::indicators) fn capture(&self, rows: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<Vec<f64>> {
         let mut state = vec![0.0; self.state_words()];
         if let Some(last) = rows.checked_sub(1) {
@@ -748,6 +756,7 @@ impl FiniteComposition {
         Some(state)
     }
 
+    #[cfg(test)]
     pub(in crate::raw::indicators) fn slice_step(
         &self, row: usize, at: impl Fn(usize, usize) -> Option<f64>, previous: &[f64], next: &mut [f64],
     ) -> Option<f64> {
@@ -766,27 +775,32 @@ impl FiniteComposition {
     }
 }
 
-#[cfg(any(debug_assertions, feature = "test-work"))]
+#[cfg(test)]
 thread_local! {
     static WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
 }
 
 #[inline]
 fn count_work(reads: usize, rebuilds: usize, copies: usize) {
-    #[cfg(any(debug_assertions, feature = "test-work"))]
+    #[cfg(test)]
     WORK.with(|work| {
         if let Some([r, b, c]) = work.get() {
             work.set(Some([r + reads, b + rebuilds, c + copies]));
         }
     });
-    #[cfg(not(any(debug_assertions, feature = "test-work")))]
+    #[cfg(volas_test_work)]
+    if reads != 0 {
+        volas_numeric::exact::work::count_projection_reads(reads);
+    }
+    #[cfg(not(any(test, volas_test_work)))]
     let _ = (reads, rebuilds, copies);
+    #[cfg(all(not(test), volas_test_work))]
+    let _ = (rebuilds, copies);
 }
 
 /// Measure scalar reads, exact-state promotions, and checkpoint words copied.
-#[cfg(any(debug_assertions, feature = "test-work"))]
-#[doc(hidden)]
-pub fn measure_finite_composition_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
+#[cfg(test)]
+pub(crate) fn measure_finite_composition_work<T>(f: impl FnOnce() -> T) -> (T, [usize; 3]) {
     struct Restore(Option<[usize; 3]>);
     impl Drop for Restore {
         fn drop(&mut self) { WORK.set(self.0); }

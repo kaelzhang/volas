@@ -1,0 +1,122 @@
+use std::io::Cursor;
+
+use volas_core::{Column, DataFrame, Index, MemoryBudget, Tz, Validity, VolasError};
+use volas_io::{
+    frame_to_csv_string, read_csv, read_csv_table_from_reader, write_csv, write_csv_path,
+    DateParse, ReadCsvOptions, WriteCsvOptions,
+};
+
+#[test]
+fn write_csv_streams_to_disk_and_roundtrips_with_read_csv() {
+    let valid_f = Validity::from_valid_iter(3, [true, false, true]).unwrap();
+    let df = DataFrame::new(
+        vec!["id".into(), "price".into(), "note".into()],
+        vec![
+            Column::i64(vec![10, 20, 30]),
+            Column::f64_with(vec![1.5, 0.0, 3.0], valid_f).unwrap(),
+            Column::str(vec!["plain".into(), "a,b".into(), "say \"hi\"".into()]),
+        ],
+        Some(
+            Index::from_column(&Column::i64(vec![100, 200, 300]))
+                .unwrap()
+                .with_name(Some("row".into())),
+        ),
+    )
+    .unwrap();
+
+    let path = std::env::temp_dir().join("volas_io_overhaul_stream.csv");
+    let opts = WriteCsvOptions::default();
+    write_csv_path(&df, &path, &opts).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text,
+        "row,id,price,note\n100,10,1.5,plain\n200,20,,\"a,b\"\n300,30,3.0,\"say \"\"hi\"\"\"\n"
+    );
+
+    let back = read_csv(&path, &ReadCsvOptions::default()).unwrap();
+    assert_eq!(back.height(), 3);
+    assert_eq!(back.column("id").unwrap().as_i64().unwrap(), &[10, 20, 30]);
+    assert!(!back.column("price").unwrap().is_valid(1));
+    assert_eq!(back.column("note").unwrap().str_at(1), Some("a,b"));
+    assert_eq!(back.column("note").unwrap().str_at(2), Some("say \"hi\""));
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn write_csv_handles_formatting_options_and_single_empty_field() {
+    let df = DataFrame::new(
+        vec!["val".into()],
+        vec![Column::str(vec!["".into(), "x".into()])],
+        None,
+    )
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let opts = WriteCsvOptions {
+        sep: b',',
+        na_rep: "",
+        float_format: None,
+        header: true,
+        index: false,
+        columns: None,
+    };
+    write_csv(&df, &mut buf, &opts).unwrap();
+    assert_eq!(String::from_utf8(buf).unwrap(), "val\n\"\"\nx\n");
+
+    let nums = DataFrame::new(
+        vec!["x".into()],
+        vec![Column::f64(vec![1.23456, f64::NAN])],
+        None,
+    )
+    .unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let s = frame_to_csv_string(
+        &nums,
+        &WriteCsvOptions {
+            sep: b';',
+            na_rep: "MISSING",
+            float_format: Some((Some(2), 'f')),
+            header: true,
+            index: false,
+            columns: None,
+        },
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(s, "x\n1.23\nNaN\n");
+
+    // Empty frame with index=false and 0 columns is rejected.
+    let empty = DataFrame::new(vec![], vec![], None).unwrap();
+    let err = frame_to_csv_string(
+        &empty,
+        &WriteCsvOptions { index: false, ..WriteCsvOptions::default() },
+        &mut budget,
+    )
+    .unwrap_err();
+    assert!(matches!(err, VolasError::Value(_)), "{err:?}");
+
+    // Tight budget rejects frame_to_csv_string with VolasError::Memory.
+    let mut tiny = MemoryBudget::with_cap(Some(1));
+    let mem_err = frame_to_csv_string(&nums, &WriteCsvOptions::default(), &mut tiny).unwrap_err();
+    assert!(matches!(mem_err, VolasError::Memory(_)), "{mem_err:?}");
+}
+
+#[test]
+fn missing_index_column_fails_fast_before_typing_columns() {
+    // Column "t" contains an invalid date token; asking for a non-existent index column
+    // must fail immediately with ColumnNotFound rather than failing while parsing "t".
+    let csv = b"t,v\nnot-a-date,1\n";
+    let table = read_csv_table_from_reader(
+        Cursor::new(&csv[..]),
+        &ReadCsvOptions::default(),
+        MemoryBudget::host_default(),
+    )
+    .unwrap();
+    let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
+    let err = table.into_frame(&dates, Some(("no_such_index", Tz::Utc))).unwrap_err();
+    assert!(
+        matches!(err, VolasError::ColumnNotFound(ref name) if name == "no_such_index"),
+        "expected fast ColumnNotFound for missing index, got {err:?}",
+    );
+}

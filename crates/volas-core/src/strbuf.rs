@@ -222,8 +222,7 @@ impl StrBuffer {
     }
 
     pub(crate) fn allocated_bytes(&self) -> u128 {
-        use crate::column::capacity::buffer_allocated_bytes;
-        buffer_allocated_bytes(&self.offsets) + buffer_allocated_bytes(&self.data)
+        self.offsets.allocated_bytes() + self.data.allocated_bytes()
     }
 
     /// Exact offset + UTF-8 byte footprint of this buffer.
@@ -263,8 +262,7 @@ impl StrBuffer {
     pub fn slice(&self, start: usize, end: usize) -> Result<StrBuffer> {
         let count = end - start;
         let payload_bytes = self.slice_payload_bytes(start, end);
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "string bytes",
             count,
             crate::BufferKind::StrColumn {
@@ -274,11 +272,8 @@ impl StrBuffer {
                 spare_bytes: 0,
                 validity: crate::ValiditySpec::None,
             },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let out = self.slice_admitted(start, end, &mut admitted, slot)?;
-        admitted.finish();
-        Ok(out)
+            |admitted, slot| self.slice_admitted(start, end, admitted, slot),
+        )
     }
 
     /// A contiguous sub-range `[start, end)` redeemed from `admitted` under `slot`.
@@ -508,8 +503,9 @@ impl StrBufferBuilder {
         let _offsets_len = n
             .checked_add(1)
             .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        let data_len = usize::try_from(data_bytes)
+            .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
+        crate::materialization::with_single_admitted(
             "string bytes",
             n,
             crate::BufferKind::StrColumn {
@@ -519,13 +515,8 @@ impl StrBufferBuilder {
                 spare_bytes: 0,
                 validity: crate::ValiditySpec::None,
             },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let data_len = usize::try_from(data_bytes)
-            .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
-        let builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
-        admitted.finish();
-        Ok(builder)
+            |admitted, slot| admitted.alloc_str_builder(slot, n, 0, data_len, 0),
+        )
     }
 
     pub(crate) fn try_with_capacities_admitted(n: usize, data_len: usize) -> Result<Self> {
@@ -551,24 +542,13 @@ impl StrBufferBuilder {
         self.data.extend_from_slice(s.as_bytes());
         self.offsets.push(self.data.len() as i64);
     }
-    /// Append one cell after admitting the cumulative offset + UTF-8 byte total
-    /// against the host's physical memory and reserving growth fallibly.
+    /// Append one cell after admitting the doubling reallocation peak for both
+    /// offsets and UTF-8 bytes against the host's physical memory.
     #[inline]
     pub fn try_push(&mut self, s: &str) -> Result<()> {
-        let next_offsets = self
-            .offsets
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(self.offsets.len(), "string offsets"))?;
-        let next_data = (self.data.len() as u128).saturating_add(s.len() as u128);
-        let total = (next_offsets as u128)
-            .saturating_mul(std::mem::size_of::<i64>() as u128)
-            .saturating_add(next_data);
-        crate::admit_bytes(next_offsets - 1, total, "string bytes")?;
-        crate::reserve_row_storage(1, "string offsets", |k| self.offsets.try_reserve(k))?;
-        crate::reserve_row_storage(s.len(), "string bytes", |k| self.data.try_reserve(k))?;
-        self.push(s);
-        Ok(())
+        let budget = crate::MemoryBudget::host_default();
+        let live_bytes = self.capacity_bytes();
+        self.try_push_in_budget(s, &budget, live_bytes)
     }
 
     /// Bytes reserved for the offsets and UTF-8 data, including spare capacity.
@@ -612,8 +592,12 @@ fn reserve_streaming<T>(
     let required = len.checked_add(additional)
         .ok_or_else(|| crate::materialization::reservation_error(additional, role))?;
     if required > values.capacity() {
-        let target = required.max(values.capacity().saturating_mul(2));
-        budget.check_transient(target, live_bytes + target as u128 * std::mem::size_of::<T>() as u128, role)?;
+        let target = crate::materialization::growth_capacity(values.capacity(), required);
+        budget.check_transient(
+            target,
+            live_bytes.saturating_add((target as u128).saturating_mul(std::mem::size_of::<T>() as u128)),
+            role,
+        )?;
         crate::reserve_row_storage(target - len, role, |n| values.try_reserve_exact(n))?;
     }
     Ok(())

@@ -4,9 +4,23 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
-use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget};
+use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_directive::live::Checkpoint;
 use volas_directive::Ast;
 use volas_directive::{exec, parse};
+
+fn execute_with_states(
+    df: &DataFrame,
+    node: &Ast,
+    options: volas_core::IndicatorOptions,
+) -> volas_core::Result<exec::WithStates> {
+    let (col, after, before, _) = exec::execute_with_states_and_anchors(df, node, options)?;
+    Ok((col, after, before))
+}
+
+fn raw_state(df: &DataFrame, node: &Ast, since: usize, end: usize, words: &[f64]) -> Checkpoint {
+    checkpoints::standalone_state(df, node, since, end, words)
+}
 
 fn frame(close: Vec<f64>) -> DataFrame {
     DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap()
@@ -41,10 +55,10 @@ fn eval_incremental(close: &[f64], expr: &str, cut: usize) -> Vec<Option<f64>> {
     let node = parse(expr).unwrap();
     let df_full = frame(close.to_vec());
     let df_head = df_full.slice_data(0, cut).unwrap();
-    let (head_col, state, _) = exec::execute_with_states(&df_head, &node, Default::default()).unwrap();
+    let (head_col, state, _) = execute_with_states(&df_head, &node, Default::default()).unwrap();
     let mut vals: Vec<_> = (0..head_col.len()).map(|row| cell(&head_col, row)).collect();
     let words = state.unwrap_or_else(|| panic!("{expr} carried state after cut={cut}"));
-    let mut state = checkpoints::raw_state(&df_full, &node, 0, cut, &words);
+    let mut state = raw_state(&df_full, &node, 0, cut, &words);
     assert!(valid(&node, &state));
     for row in cut..close.len() {
         let (col, next_state) = exec::execute_resume(&df_full, &node, &state, row..row + 1, 0, Default::default(), &mut MemoryBudget::host_default()).unwrap()
@@ -121,7 +135,7 @@ fn macdext_and_dma_ama_survive_intermediate_line_overflow() {
         .map(|v| v * 1024.0)
         .collect();
     let got_sig_b = eval_batch(&xs_sig, "macdext.histogram:1,0,40,0,3,4");
-    let (got_sig_s, _, _) = exec::execute_with_states(&frame(xs_sig.clone()), &parse("macdext.histogram:1,0,40,0,3,4").unwrap(), Default::default())
+    let (got_sig_s, _, _) = execute_with_states(&frame(xs_sig.clone()), &parse("macdext.histogram:1,0,40,0,3,4").unwrap(), Default::default())
     .unwrap();
     let got_sig_i = eval_incremental(&xs_sig, "macdext.histogram:1,0,40,0,3,4", 80);
     for row in 80..xs_sig.len() {
@@ -139,7 +153,7 @@ fn macdext_and_dma_ama_survive_intermediate_line_overflow() {
     let scaled_d: Vec<f64> = xs_d.iter().map(|&x| x / 1024.0).collect();
     let exp_d = eval_batch(&scaled_d, "dma.ama:1,3,2")[11] * 1024.0;
     assert_close(eval_batch(&xs_d, "dma.ama:1,3,2")[11], exp_d, 1e-12, "dma.ama batch");
-    let (dma_s, _, _) = exec::execute_with_states(&frame(xs_d.to_vec()), &parse("dma.ama:1,3,2").unwrap(), Default::default()).unwrap();
+    let (dma_s, _, _) = execute_with_states(&frame(xs_d.to_vec()), &parse("dma.ama:1,3,2").unwrap(), Default::default()).unwrap();
     assert_close(cell(&dma_s, 11).unwrap(), exp_d, 1e-12, "dma.ama states");
     assert_close(eval_incremental(&xs_d, "dma.ama:1,3,2", 10)[11].unwrap(), exp_d, 1e-12, "dma.ama inc");
 }
@@ -175,7 +189,7 @@ fn apo_ppo_and_macdext_handle_overshooting_ma_legs() {
         let ref_s = eval_batch(&xs_s, cmd)[row];
         let exact = if deg == 1 { ref_s * 1024.0 } else { ref_s };
         let got_b = eval_batch(&xs, cmd)[row];
-        let (got_s, _, _) = exec::execute_with_states(&frame(xs.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
+        let (got_s, _, _) = execute_with_states(&frame(xs.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_i = eval_incremental(&xs, cmd, 20)[row];
         assert_close(got_b, exact, 1e-12, &format!("{cmd} batch row {row}"));
         assert_close(cell(&got_s, row).unwrap(), exact, 1e-12, &format!("{cmd} states row {row}"));
@@ -193,10 +207,10 @@ fn finite_ppo_and_bias_do_not_zero_subnormal_slow_ma() {
         assert_close(got_b, want, 1e-12, &format!("{cmd} batch"));
         let df_head = frame(vec![0.0]);
         let node = parse(cmd).unwrap();
-        let (_, state, _) = exec::execute_with_states(&df_head, &node, Default::default()).unwrap();
+        let (_, state, _) = execute_with_states(&df_head, &node, Default::default()).unwrap();
         if let Some(state) = state {
             let full = frame(xs.to_vec());
-            let point = checkpoints::raw_state(&full, &node, 0, 1, &state);
+            let point = raw_state(&full, &node, 0, 1, &state);
             let (one, _) = exec::execute_resume(&full, &node, &point, 1..2, 0,
                 Default::default(), &mut MemoryBudget::host_default()).unwrap().unwrap();
             assert!(one.is_valid(0));
@@ -221,7 +235,7 @@ fn chain_on_empty_frame_publishes_no_zero_span_state() {
             empty.clone()
         };
         let node = parse(expr).unwrap();
-        let (_, after, before) = exec::execute_with_states(&df, &node, Default::default()).unwrap();
+        let (_, after, before) = execute_with_states(&df, &node, Default::default()).unwrap();
         assert!(after.is_none(), "{expr}: empty frame must publish no chain state");
         assert!(before.is_none(), "{expr}: empty frame must publish no prior chain state");
     }
@@ -260,7 +274,7 @@ fn composed_mas_preserve_tiny_prefix_before_later_extreme() {
         let want = eval_batch(&head, cmd)[row];
         assert!(want.is_finite() && want != 0.0, "{cmd}: fixture prefix row {row} must be finite nonzero, got {want:e}");
         let got_b = eval_batch_column(&full, cmd);
-        let (got_s, _, _) = exec::execute_with_states(&frame(full.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
+        let (got_s, _, _) = execute_with_states(&frame(full.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_i = eval_incremental(&full, cmd, head.len());
         assert_eq!(cell(&got_b, row).unwrap().to_bits(), want.to_bits(), "{cmd}: batch prefix row {row}");
         assert_eq!(cell(&got_s, row).unwrap().to_bits(), want.to_bits(), "{cmd}: cached prefix row {row}");
@@ -310,7 +324,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
         assert!(want_last.is_finite() && want_last != 0.0, "{cmd}: expected nonzero small tail, got {want_last:e}");
 
         let got_b = eval_batch_column(&data, cmd);
-        let (got_s, _, _) = exec::execute_with_states(&frame(data.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
+        let (got_s, _, _) = execute_with_states(&frame(data.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_i = eval_incremental(&data, cmd, 5);
         assert_eq!(cell(&got_b, data.len() - 1).unwrap().to_bits(), want_last.to_bits(), "{cmd}: batch recovery");
         assert_eq!(cell(&got_s, data.len() - 1).unwrap().to_bits(), want_last.to_bits(), "{cmd}: states recovery");
@@ -349,7 +363,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     for cmd in ["macdext.signal:1,0,3,0,2,1", "macdext.histogram:1,0,3,0,2,1"] {
         let node = parse(cmd).unwrap();
         let got_b = eval_batch_column(&rec_data, cmd);
-        let (got_s, state_after, _) = exec::execute_with_states(&frame(rec_data.clone()), &node, Default::default()).unwrap();
+        let (got_s, state_after, _) = execute_with_states(&frame(rec_data.clone()), &node, Default::default()).unwrap();
         let got_i = eval_incremental(&rec_data, cmd, 5);
         for (i, incremental) in got_i.into_iter().enumerate() {
             assert!(
@@ -367,7 +381,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
         let mut ext = rec_data.clone();
         ext.push(m + 2.0 * q);
         let source = frame(ext.clone());
-        let prior = checkpoints::raw_state(&source, &node, 0, rec_data.len(), &st);
+        let prior = raw_state(&source, &node, 0, rec_data.len(), &st);
         assert!(valid(&node, &prior));
         let (res, _) = exec::execute_resume(&source, &node, &prior, rec_data.len()..ext.len(), 0,
             Default::default(), &mut MemoryBudget::host_default()).unwrap().unwrap();
@@ -383,12 +397,12 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     let mama_cmd = "macdext.signal:1,0,10,0,2,7";
     let mama_node = parse(mama_cmd).unwrap();
     let mama_b = eval_batch_column(&mama_rec, mama_cmd);
-    let (_, mama_st, _) = exec::execute_with_states(&frame(mama_rec.clone()), &mama_node, Default::default()).unwrap();
+    let (_, mama_st, _) = execute_with_states(&frame(mama_rec.clone()), &mama_node, Default::default()).unwrap();
     let mama_i = eval_incremental(&mama_rec, mama_cmd, 45);
     assert!(cell(&mama_b, mama_rec.len() - 1).unwrap().is_finite());
     let mama_st = mama_st.unwrap();
     let source = frame(mama_rec.clone());
-    let prior = checkpoints::raw_state(&source, &mama_node, 0, mama_rec.len(), &mama_st);
+    let prior = raw_state(&source, &mama_node, 0, mama_rec.len(), &mama_st);
     assert!(valid(&mama_node, &prior));
     assert_eq!(&mama_st[mama_st.len() - 2..], &[0.0, 0.0], "MAMA composite must return to unit scale");
     for (i, incremental) in mama_i.into_iter().enumerate() {
@@ -404,7 +418,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     assert!(eval_incremental(&nan_after_inf, "dma.ama:1,3,2", 4)[4].is_some_and(f64::is_nan));
 
     // Anchor capture on a long clean series exercises the smoothed-composite anchor transform.
-    let clean_long: Vec<f64> = (0..volas_core::dataframe::ANCHOR_SPACING + 20)
+    let clean_long: Vec<f64> = (0..volas_directive::live::ANCHOR_SPACING + 20)
         .map(|i| 100.0 + (i % 7) as f64)
         .collect();
     let (_, _, _, anchors) = exec::execute_with_states_and_anchors(&frame(clean_long), &parse("macdext.signal:1,0,3,0,2,0").unwrap(), Default::default())
@@ -418,29 +432,29 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
 
     // State admission rejects tampered wide_ring words for finite smoothers and bad scale words for recursive ones.
     let dma_node = parse("dma.ama:1,3,2").unwrap();
-    let (_, dma_state, _) = exec::execute_with_states(&frame(data.clone()), &dma_node, Default::default()).unwrap();
+    let (_, dma_state, _) = execute_with_states(&frame(data.clone()), &dma_node, Default::default()).unwrap();
     let dma_state = dma_state.unwrap();
     let mut ext_data = data.clone();
     ext_data.push(m);
     let ext_data = frame(ext_data);
-    let point = checkpoints::raw_state(&ext_data, &dma_node, 0, data.len(), &dma_state);
+    let point = raw_state(&ext_data, &dma_node, 0, data.len(), &dma_state);
     assert!(valid(&dma_node, &point));
     let mut bad_wide = dma_state.to_vec();
     // The last validity word belongs to the weighted signal's input window.
     *bad_wide.last_mut().unwrap() = f64::from(u32::MAX);
-    let bad_wide = checkpoints::raw_state(&ext_data, &dma_node, 0, data.len(), &bad_wide);
+    let bad_wide = raw_state(&ext_data, &dma_node, 0, data.len(), &bad_wide);
     assert!(!valid(&dma_node, &bad_wide));
     assert!(exec::execute_resume(&ext_data, &dma_node, &bad_wide, data.len()..data.len() + 1, 0,
         Default::default(), &mut MemoryBudget::host_default()).unwrap().is_none());
 
     let rec_node = parse("macdext.signal:1,0,3,0,2,1").unwrap();
-    let (_, rec_state, _) = exec::execute_with_states(&frame(rec_data.clone()), &rec_node, Default::default()).unwrap();
+    let (_, rec_state, _) = execute_with_states(&frame(rec_data.clone()), &rec_node, Default::default()).unwrap();
     let mut bad_scale = rec_state.unwrap().to_vec();
     *bad_scale.last_mut().unwrap() = 99.5;
     let mut ext_rec = rec_data.clone();
     ext_rec.push(m);
     let ext_rec = frame(ext_rec);
-    let bad_scale = checkpoints::raw_state(&ext_rec, &rec_node, 0, rec_data.len(), &bad_scale);
+    let bad_scale = raw_state(&ext_rec, &rec_node, 0, rec_data.len(), &bad_scale);
     assert!(!valid(&rec_node, &bad_scale));
     assert!(exec::execute_resume(&ext_rec, &rec_node, &bad_scale, rec_data.len()..rec_data.len() + 1, 0,
         Default::default(), &mut MemoryBudget::host_default()).unwrap().is_none());
@@ -491,7 +505,7 @@ fn finite_ppo_and_bias_preserve_scaling_invariance_under_subnormal_cancellation_
         let last = base.len() - 1;
         let want = eval_batch(&scaled, cmd)[last];
         let got_batch = eval_batch(base, cmd)[last];
-        let (got_states, _, _) = exec::execute_with_states(&frame(base.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
+        let (got_states, _, _) = execute_with_states(&frame(base.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_cached = cell(&got_states, last).unwrap();
         // Prepend one warm-up row so the head frame reaches full lookback and carries state
         // before stepping onto the cancellation / MIN_POSITIVE row.
@@ -522,7 +536,7 @@ fn finite_ppo_and_bias_preserve_scaling_invariance_under_subnormal_cancellation_
     for cmd in ["ppo:2,4,0", "bias:4", "ppo:2,4,2", "ppo:2,6,5", "ppo:1,1,0"] {
         let want = eval_batch_column(&seq_scaled, cmd);
         let got_b = eval_batch_column(&seq, cmd);
-        let (got_s, _, _) = exec::execute_with_states(&frame(seq.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
+        let (got_s, _, _) = execute_with_states(&frame(seq.clone()), &parse(cmd).unwrap(), Default::default()).unwrap();
         let got_i = eval_incremental(&seq, cmd, 6);
         for (row, incremental) in got_i.into_iter().enumerate() {
             let w = cell(&want, row);

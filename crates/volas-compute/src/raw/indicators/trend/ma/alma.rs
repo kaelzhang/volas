@@ -6,16 +6,34 @@ use volas_numeric::wide::Wide;
 /// window MA. `m = offset·(period-1)` (NOT floored — matching Pine's standard
 /// form), `s = period/sigma`, weight `wᵢ = exp(-(i-m)²/(2s²))` for `i = 0..period`
 /// applied oldest→newest, normalized to sum 1. Lookback `period-1`.
+#[cfg(test)]
 pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
+    alma_with_workspace(close, period, offset, sigma, None).expect("alma allocation")
+}
+
+/// Fallible workspace-admitted version of [`alma`].
+pub(crate) fn alma_with_workspace(
+    close: &[f64], period: usize, offset: f64, sigma: f64,
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let mut out = vec![f64::NAN; n];
+    let mut out = match workspace {
+        Some(workspace) => workspace.alloc_vec(n, 0)?,
+        None => volas_core::reserve_rows(n, "alma output")?,
+    };
+    out.resize(n, f64::NAN);
     if period == 0 || period > n {
-        return out;
+        return Ok(out);
     }
     let m = offset * (period - 1) as f64;
     let s = period as f64 / sigma;
     let width = 2.0 * s * s;
-    let mut w = vec![0.0; period];
+    let out_live = out.capacity() as u128 * size_of::<f64>() as u128;
+    let mut w = match workspace {
+        Some(workspace) => workspace.alloc_vec(period, out_live)?,
+        None => volas_core::reserve_rows(period, "alma weights")?,
+    };
+    w.resize(period, 0.0);
     let mut norm = Csum::default();
     for (i, wi) in w.iter_mut().enumerate() {
         let d = i as f64 - m;
@@ -39,7 +57,12 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
     let smallest = w.iter().copied().fold(f64::INFINITY, f64::min);
     if smallest < f64::MIN_POSITIVE || (raw_underflow && !shifted) {
         let nearest = nearest_distance(m, period);
-        let weights: Vec<_> = w.iter().enumerate().map(|(i, &weight)| {
+        let live = out_live + w.capacity() as u128 * size_of::<f64>() as u128;
+        let mut weights = match workspace {
+            Some(workspace) => workspace.alloc_vec(period, live)?,
+            None => volas_core::reserve_rows(period, "alma wide weights")?,
+        };
+        weights.extend(w.iter().enumerate().map(|(i, &weight)| {
             let d = i as f64 - m;
             let log = if shifted { relative_log_weight(d.abs(), nearest, s) } else { -(d * d) / width };
             if weight >= f64::MIN_POSITIVE && log >= f64::MIN_POSITIVE.ln() {
@@ -55,21 +78,21 @@ pub fn alma(close: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
             } else {
                 Wide::new((log + 1536.0 * std::f64::consts::LN_2).exp(), -1536)
             }
-        }).collect();
+        }));
         for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
             *value = weighted_window(prices, weights.iter().copied());
         }
-        return out;
+        return Ok(out);
     }
     let floor = f64::MIN_POSITIVE / smallest;
     if close.iter().any(|x| x.abs() < floor && *x != 0.0) {
-        return tiny_prices(out, close, &w, floor);
+        return Ok(tiny_prices(out, close, &w, floor));
     }
     for (value, prices) in out[start..].iter_mut().zip(close.windows(period)) {
         let plain = dot(prices, &w);
         *value = if plain.is_finite() { plain } else { alma_wide(prices, &w) };
     }
-    out
+    Ok(out)
 }
 
 #[inline(always)]

@@ -1,8 +1,12 @@
 //! Stochastic momentum's two double-EMA cascades and optional signal EMA.
-use volas_numeric::scale::{ScalePower, Magnitude};
-use crate::raw::indicators::{MaStage, SmoothingCodec};
 
+#[cfg(test)]
+use volas_numeric::scale::{ScalePower, Magnitude};
+#[cfg(test)]
+use crate::raw::indicators::{MaStage, SmoothingCodec};
+#[cfg(test)]
 use volas_numeric::ieee::near_decay;
+#[cfg(test)]
 fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
     let mut state = Vec::new();
     for p in std::iter::repeat_n(d, PRICE_STAGES).chain(signal) { state.extend(MaStage::ema(p).initial(rows, 0)?); }
@@ -10,60 +14,28 @@ fn initial(d: usize, signal: Option<usize>, rows: usize) -> Option<Vec<f64>> {
     Some(state)
 }
 
+#[cfg(test)]
 const PRICE_STAGES: usize = 4;
 
-/// Capture by feeding the identical HH/LL-derived inputs from row `k-1`. Each EMA
-/// seeds at its first non-NaN input, including the second cascade and signal stages.
-/// Returns `None` until the supplied rows can hold the recursive seeds.
-pub fn stoch_momentum_final_state(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>) -> Option<Vec<f64>> {
-    let n = close.len();
-    if high.len() != n || low.len() != n || !MaStage::ema(d).can_capture(n)
-        || signal.is_some_and(|p| !MaStage::ema(p).can_capture(n))
-    {
-        return None;
-    }
-    crate::guard::state_after(initial(d, signal, n)?, n, |row, prev, next| {
-        step(high, low, close, k, d, signal, row, prev, next)
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn step(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if k == 0 || d == 0 || signal == Some(0) {
-        return None;
-    }
-    let prices = if row + 1 < k {
-        [f64::NAN; 3]
-    } else {
-        let window = row + 1 - k..=row;
-        let (h, l) = (&high[window.clone()], &low[window]);
-        let hh = extremum(h, f64::NEG_INFINITY, f64::max);
-        let ll = extremum(l, f64::INFINITY, f64::min);
-        [close[row], hh, ll]
-    };
-    step_prices(prices, d, signal, row, state, next)
-}
-
-fn extremum(rows: &[f64], start: f64, reduce: fn(f64, f64) -> f64) -> f64 {
-    if crate::missing::any_nan(rows) { f64::NAN }
-    else { rows.iter().copied().fold(start, reduce) }
-}
-
 #[inline(always)]
+#[cfg(test)]
 fn differences([close, high, low]: [f64; 3]) -> [f64; 2] {
     [volas_numeric::algebra::doubled_minus_midpoint(close, high, low), high - low]
 }
 
+#[cfg(test)]
 fn midpoint_deltas<const BOUNDED: bool>(close: &[f64], high: &[f64], low: &[f64]) -> Vec<f64> {
     close.iter().zip(high).zip(low)
         .map(|((&c, &h), &l)| volas_numeric::algebra::doubled_minus_midpoint_with::<BOUNDED>(c, h, l))
         .collect()
 }
 
+#[cfg(test)]
 fn price_and_signal_words(price_stage: usize, signal: Option<usize>) -> usize {
     price_stage.saturating_mul(PRICE_STAGES).saturating_add(signal.map_or(0, |p| MaStage::ema(p).state_len()))
 }
 
+#[cfg(test)]
 fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     debug_assert!(stoch_momentum_state_admits(d, signal, state) && next.len() == state.len());
     let ema = MaStage::ema(d);
@@ -112,6 +84,7 @@ fn step_prices(prices: [f64; 3], d: usize, signal: Option<usize>, row: usize, st
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn step_at_scale(
     prices: [f64; 3], values: [f64; 2], ema: MaStage, signal: Option<usize>, row: usize,
     state: &[f64], next: &mut [f64], scale: ScalePower, desired: ScalePower, identity: bool,
@@ -149,6 +122,7 @@ fn step_at_scale(
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let len = ema.state_len();
     let end = state.len() - ScalePower::WORDS;
@@ -173,6 +147,7 @@ fn step_lowered(prices: [f64; 3], ema: MaStage, signal: Option<usize>, row: usiz
 }
 
 /// Only the EMA activity remains live after the seed.
+#[cfg(test)]
 fn change_units(stages: &mut [f64], ema: MaStage, from: ScalePower, to: ScalePower) -> Option<()> {
     for stage in stages.chunks_exact_mut(ema.state_len()) {
         if ema.ema_activity(stage).is_some() {
@@ -183,6 +158,7 @@ fn change_units(stages: &mut [f64], ema: MaStage, from: ScalePower, to: ScalePow
     Some(())
 }
 
+#[cfg(test)]
 fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     let len = ema.state_len();
     for (i, value) in values.iter_mut().enumerate() {
@@ -197,36 +173,21 @@ fn step_cascades(mut values: [f64; 2], ema: MaStage, signal: Option<usize>, row:
 }
 
 #[inline]
+#[cfg(test)]
 fn ratio(numerator: f64, width: f64) -> f64 {
     volas_numeric::algebra::ratio_product(numerator, width, 100.0)
 }
 
-/// Append only the new rows, carrying all EMA stages (including partially seeded ones).
-#[allow(clippy::too_many_arguments)]
-pub fn stoch_momentum_resume(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    if k == 0 || from > close.len() || high.len() != close.len() || low.len() != close.len()
-        || !stoch_momentum_state_admits(d, signal, state)
-    {
-        return None;
-    }
-    if from == close.len() {
-        return Some(state.to_vec());
-    }
-    crate::guard::append_state_rows!(
-        state.to_vec(), out, row in from..close.len(),
-        |prev, next| step(high, low, close, k, d, signal, row, &prev, &mut next),
-        Some(prev)
-    )
-}
-
 /// Batch SMI composition; each smoothing kernel publishes its own terminal state.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn stoch_momentum_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, states: &mut S) -> Vec<f64> {
     stoch_momentum_pass_with(high, low, close, k, d, signal, false, states)
 }
 
 /// Batch SMI with a bound on all prices when the caller has already proved one.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], k: usize, d: usize, signal: Option<usize>, bounded: bool, states: &mut S) -> Vec<f64> {
     if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
     let n = close.len();
@@ -297,6 +258,7 @@ pub fn stoch_momentum_pass_with<S: crate::pass::StateSink>(high: &[f64], low: &[
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<usize>, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
     let Some(mut state) = initial(d, signal, close.len()) else { return vec![f64::NAN; close.len()]; };
     let mut next = state.clone();
@@ -309,19 +271,20 @@ fn wide_series(hh: &[f64], ll: &[f64], close: &[f64], d: usize, signal: Option<u
     }).collect()
 }
 
+#[cfg(test)]
 fn stoch_momentum_scale_admits(words: &[f64]) -> bool {
     ScalePower::decode(words).is_some_and(|s| s == ScalePower::LOWERED || s.is_decay())
 }
 
 /// Exact word length of a stochastic-momentum checkpoint state.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn stoch_momentum_state_len(d: usize, signal: Option<usize>) -> Option<usize> {
     (d > 0 && signal != Some(0))
         .then(|| price_and_signal_words(MaStage::ema(d).state_len(), signal).checked_add(ScalePower::WORDS))?
 }
 
 /// Validate the layout, stage words and common price scale of a stochastic-momentum checkpoint.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn stoch_momentum_state_admits(d: usize, signal: Option<usize>, state: &[f64]) -> bool {
     let Some(expected) = stoch_momentum_state_len(d, signal) else { return false; };
     let stage = MaStage::ema(d);

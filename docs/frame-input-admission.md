@@ -154,9 +154,9 @@ Text that exists only once a conversion makes it (`tolist()`, `to_numpy()`, a Nu
 physical memory; more raises `MemoryError` before it is copied.
 
 A value a column's declared dtype does not hold — text in an array-like declaring
-float64 — raises `TypeError` naming the declared dtype, and the frame's column; a
-missing cell stays missing in the declared dtype, an inexact number is a dtype error,
-and one past the dtype's range an `OverflowError`.
+float64 — raises `DTypeError` (a `TypeError`) naming the declared dtype, and the frame's column; a
+missing cell stays missing in the declared dtype, an inexact number raises `PrecisionLossError`
+(a `ValueError`), and one past the dtype's range raises `OutOfBoundsError` (an `OverflowError`).
 
 A datetime or unsigned array-like assigned outside a frame's plan (`df[key] = values`)
 is read the same way: `.values`, or what its `__array__` hands NumPy, that is no NumPy

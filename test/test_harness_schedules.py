@@ -193,5 +193,5 @@ def test_a_lossy_coarse_volume_beside_a_missing_price_is_an_error():
     rows[1]['open'] = None
     ledger = Ledger(schema)
     ledger.append(rows, index)
-    assert reference(clean, directive, schema.columns) == (None, OverflowError)
-    assert reference(ledger, directive, schema.columns) == (None, OverflowError)
+    assert reference(clean, directive, schema.columns) == (None, volas.errors.PrecisionLossError)
+    assert reference(ledger, directive, schema.columns) == (None, volas.errors.PrecisionLossError)

@@ -22,16 +22,41 @@ fn row_major_export_allocates_only_the_destination() {
 }
 
 #[test]
+fn row_major_and_column_exports_accept_exact_wide_integers() {
+    for value in [1_i64 << 60, i64::MIN] {
+        let column = Column::i64_from_options([Some(value), None]);
+        assert!(column.check_f64_export(0..2, Some("trade_id")).is_ok());
+        let vec = column.to_f64_vec().unwrap();
+        assert_eq!(vec[0], value as f64);
+        assert!(vec[1].is_nan());
+        let df = DataFrame::new(vec!["trade_id".into()], vec![column], None).unwrap();
+        let (values, _, _) = df.to_row_major_f64().unwrap();
+        assert_eq!(values[0], value as f64);
+        assert!(values[1].is_nan());
+    }
+}
+
+#[test]
 fn row_major_and_column_exports_reject_out_of_domain_int64() {
     for value in [(1 << 53) + 1, (1 << 60) + 1] {
         for column in [
             Column::i64(vec![value, 3]),
             Column::i64_from_options([Some(value), None]),
         ] {
-            assert!(matches!(column.to_f64_vec(), Err(VolasError::DType(_))));
+            assert!(matches!(column.to_f64_vec(), Err(VolasError::PrecisionLoss(_))));
+            assert!(matches!(
+                column.check_f64_export(0..2, Some("trade_id")),
+                Err(VolasError::PrecisionLoss(ref message))
+                    if message == &format!("column \"trade_id\": {value} is not exactly representable as float64")
+            ));
+            assert!(matches!(
+                column.check_f64_export(0..2, None),
+                Err(VolasError::PrecisionLoss(ref message))
+                    if message == &format!("{value} is not exactly representable as float64")
+            ));
             let df = DataFrame::new(vec!["trade_id".into()], vec![column], None).unwrap();
-            assert!(matches!(df.to_row_major_f64(), Err(VolasError::DType(message))
-                if message.contains("trade_id") && message.contains(&value.to_string())));
+            assert!(matches!(df.to_row_major_f64(), Err(VolasError::PrecisionLoss(message))
+                if message == format!("column \"trade_id\": {value} is not exactly representable as float64")));
         }
     }
 }
@@ -50,10 +75,9 @@ fn row_major_export_ignores_out_of_range_missing_payload() {
 fn checked_float_exports_reject_out_of_domain_datetime_nanoseconds() {
     let epoch = (1 << 53) + 1;
     let column = Column::datetime(vec![epoch]).unwrap();
-    assert!(matches!(column.to_f64_vec(), Err(VolasError::DType(_))));
-    assert!(matches!(column.clone().into_f64_vec(), Err(VolasError::DType(_))));
+    assert!(matches!(column.to_f64_vec(), Err(VolasError::PrecisionLoss(_))));
     let df = DataFrame::new(vec!["when".into()], vec![column], None).unwrap();
-    assert!(matches!(df.to_row_major_f64(), Err(VolasError::DType(message))
+    assert!(matches!(df.to_row_major_f64(), Err(VolasError::PrecisionLoss(message))
         if message.contains("when") && message.contains(&epoch.to_string())));
     assert_eq!(df.to_row_major_i64().unwrap(), (vec![epoch], 1, 1));
 }

@@ -1,6 +1,6 @@
 //! Time frames and their period grid.
 
-use volas_core::{Result, Tz, VolasError};
+use volas_core::{DataFrame, IndexKind, Result, Tz, VolasError};
 
 /// An OHLCV sampling period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ impl TimeFrame {
     }
 
     /// A borrowed interval cursor for ordered bulk bucketing.
-    pub fn period_cursor(self, tz: &Tz) -> PeriodCursor<'_> {
+    pub(crate) fn period_cursor(self, tz: &Tz) -> PeriodCursor<'_> {
         PeriodCursor { tf: self, zone: tz, cursor: tz.cursor() }
     }
 
@@ -247,16 +247,40 @@ pub enum Span {
 
 /// Reuses the time-zone interval while bucketing ordered instants. The cursor
 /// borrows the immutable snapshot held by the frame or open period.
-pub struct PeriodCursor<'a> {
+pub(crate) struct PeriodCursor<'a> {
     tf: TimeFrame,
     zone: &'a Tz,
     cursor: volas_core::tz::TzCursor<'a>,
 }
 
 impl PeriodCursor<'_> {
-    pub fn period_start(&mut self, ns: i64) -> Result<i64> {
+    pub(crate) fn period_start(&mut self, ns: i64) -> Result<i64> {
         self.tf.period_start_with(ns, self.zone, &mut self.cursor)
     }
+}
+
+pub(crate) fn period_key(period: &DataFrame, tf: TimeFrame, tz: &Tz) -> Result<i64> {
+    let ts: &[i64] = match period.index().kind() {
+        IndexKind::Datetime(v, _) if !v.is_empty() => v,
+        IndexKind::Datetime(..) => {
+            return Err(VolasError::Value("cumulation period has no bars".into()))
+        }
+        _ => {
+            return Err(VolasError::Value(
+                "cumulation period must have a DatetimeIndex".into(),
+            ))
+        }
+    };
+    let mut cursor = tf.period_cursor(tz);
+    let start_ns = cursor.period_start(ts[0])?;
+    for &ns in &ts[1..] {
+        if cursor.period_start(ns)? != start_ns {
+            return Err(VolasError::Value(
+                "cumulation period contains multiple periods".into(),
+            ));
+        }
+    }
+    Ok(start_ns)
 }
 
 #[cfg(test)]

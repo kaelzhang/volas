@@ -1,11 +1,8 @@
 //! Connors RSI: two Wilder pairs, the signed streak and a finite ROC rank window.
 use volas_numeric::ieee::finite_parts;
-use crate::raw::{indicators::oscillators::{GainLoss, RSI_STATE, gain_loss_final_pair}, smoothing};
-use volas_core::{Result, materialization::AdmittedWorkspace};
-
-const STREAK: usize = 2 * RSI_STATE;
 
 /// CRSI alone owns the signed-streak word after the two RSI continuations.
+#[cfg(test)]
 fn append_streak(streak: &[f64], end: usize, state: &mut Vec<f64>) { state.push(streak[end - 1]); }
 
 pub(crate) fn streak_next(prior: f64, current: f64, streak: f64) -> f64 {
@@ -15,6 +12,7 @@ pub(crate) fn streak_next(prior: f64, current: f64, streak: f64) -> f64 {
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> (Vec<f64>, Vec<f64>) {
     let resident = states.resident_bytes();
     let (a, rsi_close) = states.with_resident(resident, |states| {
@@ -38,6 +36,7 @@ fn rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: 
 // Capturing child arenas are finished before the independent rank loop. Keeping
 // their stack frame separate lets that numerical loop use the value-only layout.
 #[inline(never)]
+#[cfg(test)]
 fn captured_rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> (Vec<f64>, Vec<f64>) {
     use super::super::oscillators::rsi_pair_pass;
     if rank_len > 0 && close.len() > rsi_len.max(streak_len).max(rank_len.saturating_add(1)) {
@@ -58,6 +57,7 @@ fn captured_rsi_pairs<S: crate::pass::StateSink>(close: &[f64], streak: &[f64], 
 /// PercentRank(1-period ROC%, rank_len) )`, where `streak` is the signed run length of
 /// consecutive up / down closes and PercentRank is the share of the prior `rank_len` ROC
 /// values strictly below the current one. Source: Connors Research / TradingView.
+#[cfg(test)]
 pub fn crsi(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize) -> Vec<f64> {
     crsi_pass(close, rsi_len, streak_len, rank_len, &mut ())
 }
@@ -89,12 +89,13 @@ fn crsi_reports_when_only_one_rsi_line_fits() {
 }
 
 /// CRSI batch composition publishes its two Wilder pairs and terminal streak.
+#[cfg(test)]
 pub fn crsi_pass<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, states: &mut S) -> Vec<f64> {
     crsi_pass_with(close, rsi_len, streak_len, rank_len, false, states)
 }
 
 /// CRSI batch composition with a recorded price bound for its close RSI.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn crsi_pass_with<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, streak_len: usize, rank_len: usize, bounded: bool, states: &mut S) -> Vec<f64> {
     let len = close.len();
     let resident = states.resident_bytes();
@@ -149,86 +150,10 @@ pub fn crsi_pass_with<S: crate::pass::StateSink>(close: &[f64], rsi_len: usize, 
 }
 
 
-/// [close RSI state, streak RSI state, last streak]. Both RSI seeds
-/// include row 0; the streak starts at zero, exactly as in the full computation.
-pub fn crsi_final_state(close: &[f64], rp: usize, sp: usize, rank: usize) -> Option<Vec<f64>> {
-    try_crsi_final_state(close, rp, sp, rank, None, 0).ok().flatten()
-}
-
-#[doc(hidden)]
-pub fn try_crsi_final_state(
-    close: &[f64], rp: usize, sp: usize, rank: usize,
-    workspace: Option<AdmittedWorkspace>, live_bytes: u128,
-) -> Result<Option<Vec<f64>>> {
-    if rp == 0 || sp == 0 || rank == 0 || close.len() <= rp.max(sp).max(rank.saturating_add(1)) {
-        return Ok(None);
-    }
-    let mut streak = reserve(close.len(), workspace.as_ref(), live_bytes)?;
-    streak.resize(close.len(), 0.0);
-    for i in 1..close.len() { streak[i] = streak_next(close[i - 1], close[i], streak[i - 1]); }
-    let Some(a) = gain_loss_final_pair(close, rp) else { return Ok(None); };
-    let Some(b) = gain_loss_final_pair(&streak, sp) else { return Ok(None); };
-    let mut state = reserve(STREAK + 1, workspace.as_ref(), live_bytes + streak.capacity() as u128 * 8)?;
-    state.resize(STREAK + 1, 0.0);
-    CrsiState { close: a, streak_rsi: b, streak: streak[streak.len() - 1] }.write(&mut state);
-    Ok(Some(state))
-}
-
-fn reserve(count: usize, workspace: Option<&AdmittedWorkspace>, live_bytes: u128) -> Result<Vec<f64>> {
-    match workspace {
-        Some(workspace) => workspace.alloc_vec(count, live_bytes),
-        None => volas_core::reserve_rows(count, "CRSI buffer"),
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CrsiState {
-    close: GainLoss,
-    streak_rsi: GainLoss,
-    streak: f64,
-}
-
-impl CrsiState {
-    fn from_state_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
-        if state.len() != STREAK + 1 { return None; }
-        let close = GainLoss::from_state_in::<COMPLETE>(&state[..RSI_STATE])?;
-        let streak_rsi = GainLoss::from_state_in::<true>(&state[RSI_STATE..STREAK])?;
-        let streak = state[STREAK];
-        if !streak.is_finite() || streak.fract() != 0.0 { return None; }
-        Some(Self { close, streak_rsi, streak })
-    }
-
-    fn write(self, next: &mut [f64]) {
-        self.close.write_state(&mut next[..RSI_STATE]);
-        self.streak_rsi.write_state(&mut next[RSI_STATE..STREAK]);
-        next[STREAK] = self.streak;
-    }
-
-    #[inline]
-    fn step(&mut self, close: &[f64], rp: smoothing::Wilder, sp: smoothing::Wilder, rank: usize, row: usize) -> f64 {
-        let prior_streak = self.streak;
-        self.streak = streak_next(close[row - 1], close[row], prior_streak);
-        self.close.step::<false>(rp, close[row], close[row - 1]);
-        self.streak_rsi.step::<false>(sp, self.streak, prior_streak);
-        let ratio = |i: usize| close[i] / close[i - 1];
-        let prank = percent_rank(close, row, rank, ratio(row), (row - rank..row).map(ratio));
-        (self.close.rsi::<false>() + self.streak_rsi.rsi::<false>() + prank) / 3.0
-    }
-}
-
-/// One allocation-free row of CRSI. The rank reads the preceding `rank` one-bar
-/// returns; their comparisons and arithmetic order are the full kernel's.
-pub fn crsi_resume_one(close: &[f64], rp: usize, sp: usize, rank: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if rp == 0 || sp == 0 || rank == 0 || next.len() != STREAK + 1 || row <= rank || row >= close.len() { return None; }
-    let mut crsi = CrsiState::from_state_in::<false>(state)?;
-    let value = crsi.step(close, smoothing::Wilder::new(rp), smoothing::Wilder::new(sp), rank, row);
-    crsi.write(next);
-    Some(value)
-}
-
 /// A rounded strict ordering is reliable. Equal projections can conceal
 /// different finite ratios, including at zero and infinity.
 #[inline(always)]
+#[cfg(test)]
 fn percent_rank(close: &[f64], row: usize, rank: usize, current: f64, history: impl Iterator<Item = f64>) -> f64 {
     let [p, x] = [close[row - 1], close[row]];
     let below = history.zip(close[row - rank - 1..row].array_windows())
@@ -271,43 +196,6 @@ fn ratio_tie_below(a: f64, b: f64, c: f64, d: f64, rounded: f64) -> bool {
     };
     let (ad, bc) = (product(a, d), product(c, b));
     if negative_left { ad > bc } else { ad < bc }
-}
-
-/// Append CRSI's new rows and return the same state.
-pub fn crsi_resume(close: &[f64], rp: usize, sp: usize, rank: usize, from: usize, state: &[f64], out: &mut Vec<f64>) -> Option<Vec<f64>> {
-    try_crsi_resume(close, rp, sp, rank, from, state, out, None, 0).ok().flatten()
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn try_crsi_resume(
-    close: &[f64], rp: usize, sp: usize, rank: usize, from: usize, state: &[f64], out: &mut Vec<f64>,
-    workspace: Option<AdmittedWorkspace>, live_bytes: u128,
-) -> Result<Option<Vec<f64>>> {
-    if rp == 0 || sp == 0 || rank == 0 || from <= rank || from > close.len() {
-        return Ok(None);
-    }
-    let Some(mut crsi) = CrsiState::from_state_in::<false>(state) else { return Ok(None); };
-    let live = live_bytes + size_of_val(state) as u128;
-    let additional = close.len() - from;
-    let mut next = reserve(STREAK + 1, workspace.as_ref(), live + out.capacity() as u128 * 8)?;
-    if let Some(workspace) = workspace {
-        workspace.reserve(out, additional, live + next.capacity() as u128 * 8)?;
-    } else {
-        volas_core::reserve_row_storage(additional, "CRSI values", |n| out.try_reserve_exact(n))?;
-    }
-    let (rp_avg, sp_avg) = (smoothing::Wilder::new(rp), smoothing::Wilder::new(sp));
-    for row in from..close.len() {
-        out.push(crsi.step(close, rp_avg, sp_avg, rank, row));
-    }
-    next.resize(STREAK + 1, 0.0);
-    crsi.write(&mut next);
-    Ok(Some(next))
-}
-
-#[doc(hidden)]
-pub fn crsi_state_admits(state: &[f64]) -> bool {
-    CrsiState::from_state_in::<true>(state).is_some()
 }
 
 #[cfg(test)]
@@ -354,8 +242,10 @@ mod publication_tests {
                         let actual = crsi_pass(&data, rp, sp, rank, &mut states);
                         assert_eq!(bits(&actual), bits(&crsi(&data, rp, sp, rank)), "CRSI: {case}");
                         for (end, state) in states.points.iter() {
-                            if let Some(prefix) = crsi_final_state(&data[..end], rp, sp, rank) {
-                                assert_eq!(bits(state), bits(&prefix), "prefix{end}: {case}");
+                            let mut prefix = sink(&[]);
+                            crsi_pass(&data[..end], rp, sp, rank, &mut prefix);
+                            if let Some(after) = prefix.after.as_deref() {
+                                assert_eq!(bits(state), bits(after), "prefix{end}: {case}");
                             } else {
                                 // A raw RSI pair can be seeded while the finite rank
                                 // is still warming; the framing owner retains seed rows.

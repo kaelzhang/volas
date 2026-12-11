@@ -113,7 +113,7 @@ def test_dtype_int64_over_datetime_is_exact_epoch_ns():
 
 
 def test_dtype_float64_over_datetime_rejects_precision_loss():
-    with pytest.raises(OverflowError, match="value at row 0 is not exactly representable"):
+    with pytest.raises(ValueError, match="is not exactly representable as float64"):
         _dt_ns().to_numpy(dtype="float64")
     arr = _dt_ns().to_numpy(dtype="int64")
     assert arr.shape == (2, 1) and arr.ravel().tolist() == [NS123, NS456]
@@ -151,22 +151,26 @@ def test_every_object_spelling_keeps_typed_cells(spelling):
     assert arr.ravel().tolist() == [1.5, 2.25]
 
 
-def test_bool_target_requires_exact_boolean_values():
-    with pytest.raises(OverflowError, match="not an exact integer"):
-        DataFrame({"a": [0.5, -0.5, 0.0]}).to_numpy(dtype="bool")
-    with pytest.raises(OverflowError, match="not an exact integer"):
-        DataFrame({"a": [-0.5, 0.0]}).to_numpy(dtype="bool")
-    arr = DataFrame({"a": [1.0, 0.0]}).to_numpy(dtype="bool")
-    assert arr.ravel().tolist() == [True, False]
+def test_bool_target_follows_float_truthiness_and_refuses_nan():
+    from volas import errors
+    arr = DataFrame({"a": [0.5, -0.5, 0.0, -0.0]}).to_numpy(dtype="bool")
+    assert arr.ravel().tolist() == [True, True, False, False]
+    with pytest.raises(errors.InvalidCastValueError) as ei:
+        DataFrame({"a": [1.0, float("nan")]}).to_numpy(dtype="bool")
+    assert isinstance(ei.value, ValueError)
 
 
 def test_bool_target_over_missing_raises_like_an_integer_target():
+    from volas import errors
     with pytest.raises(TypeError, match="missing"):
         DataFrame({"a": [1, None]}).to_numpy(dtype="bool")
     with pytest.raises(TypeError, match="missing"):
         DataFrame({"a": [1, None]})["a"].to_numpy(dtype="bool")
-    with pytest.raises(TypeError, match="na_value must be a bool"):
-        DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value=0)
+    with pytest.raises(errors.DTypeError) as ei:
+        DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value="False")
+    assert isinstance(ei.value, TypeError)
+    filled_int = DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value=0)
+    assert filled_int.ravel().tolist() == [True, False]
     filled = DataFrame({"a": [1, None]}).to_numpy(dtype="bool", na_value=False)
     assert filled.ravel().tolist() == [True, False]
 

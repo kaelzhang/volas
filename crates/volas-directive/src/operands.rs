@@ -4,12 +4,23 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, DataFrame, IndicatorOptions, Result, VolasError};
+use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Result, VolasError};
 
 use crate::exec::{evaluate_node, operand, require_numeric};
+use crate::live::LiveFrame;
 use crate::types::{BoundNode, Node, Number};
 
 pub(crate) const SLOTS: usize = 8;
+
+/// Error for a column a directive needs (explicit or default) that is absent from the frame.
+pub(crate) fn missing_column(name: &str) -> VolasError {
+    VolasError::Directive(VolasError::ColumnNotFound(name.into()).to_string())
+}
+
+/// Look up an input column a directive needs, mapping absence to `VolasError::Directive`.
+pub(crate) fn input_column<'a>(df: &'a DataFrame, name: &str) -> Result<&'a Column> {
+    df.column(name).map_err(|_| missing_column(name))
+}
 
 /// Earlier slot with the same typed literal, including the sign of float zero.
 pub(crate) fn repeated_literal(series: &[BoundNode], slot: usize) -> Option<usize> {
@@ -26,7 +37,8 @@ pub(crate) fn repeated_literal(series: &[BoundNode], slot: usize) -> Option<usiz
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
     data: &'a DataFrame,
-    proof: &'a DataFrame,
+    origin: usize,
+    proof: Option<&'a LiveFrame>,
     slots: &'a [Column],
     offset: usize,
     chain_stage: bool,
@@ -41,6 +53,22 @@ impl<'a> From<&'a DataFrame> for Frame<'a> {
     }
 }
 
+impl<'a> From<&'a LiveFrame> for Frame<'a> {
+    fn from(live: &'a LiveFrame) -> Self {
+        Self {
+            data: live.frame(),
+            origin: live.origin(),
+            proof: Some(live),
+            slots: &[],
+            offset: 0,
+            chain_stage: false,
+            storage: None,
+            resident: 0,
+            options: IndicatorOptions::default(),
+        }
+    }
+}
+
 impl std::ops::Deref for Frame<'_> {
     type Target = DataFrame;
 
@@ -51,12 +79,12 @@ impl std::ops::Deref for Frame<'_> {
 
 impl<'a> Frame<'a> {
     pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column]) -> Self {
-        Self { data, proof: data, slots, offset: 0, chain_stage: false, storage: None, resident: 0, options: IndicatorOptions::default() }
+        Self { data, origin: 0, proof: None, slots, offset: 0, chain_stage: false, storage: None, resident: 0, options: IndicatorOptions::default() }
     }
 
     pub(crate) fn with_storage<'b>(self, storage: Option<&'b AdmittedWorkspace>) -> Frame<'b>
     where 'a: 'b {
-        Frame { data: self.data, proof: self.proof, slots: self.slots, offset: self.offset, chain_stage: self.chain_stage, storage, resident: 0, options: self.options }
+        Frame { data: self.data, origin: self.origin, proof: self.proof, slots: self.slots, offset: self.offset, chain_stage: self.chain_stage, storage, resident: 0, options: self.options }
     }
 
     pub(crate) fn inherit_storage<'b>(self, source: Frame<'b>) -> Frame<'b>
@@ -80,6 +108,14 @@ impl<'a> Frame<'a> {
 
     pub(crate) fn storage(self) -> Option<AdmittedWorkspace> {
         self.storage.map(|storage| storage.with_resident(self.resident))
+    }
+
+    /// Single memory-budget entry point for directive execution.
+    pub(crate) fn budget(self) -> MemoryBudget {
+        match self.storage() {
+            Some(workspace) => MemoryBudget::with_cap(Some(workspace.remaining_bytes().unwrap_or(0))),
+            None => MemoryBudget::host_default(),
+        }
     }
 
     pub(crate) fn resident(self) -> u128 { self.resident }
@@ -119,11 +155,21 @@ impl<'a> Frame<'a> {
         }
     }
 
-    pub(crate) fn sliced<'b>(self, data: &'b DataFrame) -> Frame<'b>
+    pub(crate) fn sliced<'b>(self, data: &'b DataFrame, start: usize) -> Frame<'b>
     where
         'a: 'b,
     {
-        Frame { data, proof: self.proof, slots: self.slots, offset: self.offset + (data.origin() - self.data.origin()), chain_stage: self.chain_stage, storage: self.storage, resident: self.resident, options: self.options }
+        Frame {
+            data,
+            origin: self.origin + start,
+            proof: self.proof,
+            slots: self.slots,
+            offset: self.offset + start,
+            chain_stage: self.chain_stage,
+            storage: self.storage,
+            resident: self.resident,
+            options: self.options,
+        }
     }
 
     pub(crate) fn in_chain(mut self) -> Self {
@@ -141,11 +187,31 @@ impl<'a> Frame<'a> {
         Some((self.slots.get(slot)?, self.offset))
     }
 
+    pub(crate) fn origin(self) -> usize { self.origin }
+
+    pub(crate) fn with_origin(mut self, origin: usize) -> Self {
+        self.origin = origin;
+        self
+    }
+
     pub(crate) fn data(self) -> &'a DataFrame { self.data }
 
-    pub(crate) fn proof(self) -> &'a DataFrame { self.proof }
+    pub(crate) fn proof(self) -> Option<&'a LiveFrame> { self.proof }
 
-    pub(crate) fn with_proof(mut self, proof: &'a DataFrame) -> Self {
+    pub(crate) fn is_computed_at(self, pos: usize) -> bool {
+        self.proof.is_some_and(|live| live.is_computed_at(pos))
+    }
+
+    pub(crate) fn check_computed_positions(self) -> Result<()> {
+        self.proof.map_or(Ok(()), LiveFrame::check_computed_positions)
+    }
+
+    pub(crate) fn with_proof(mut self, proof: &'a LiveFrame) -> Self {
+        self.proof = Some(proof);
+        self
+    }
+
+    pub(crate) fn with_proof_opt(mut self, proof: Option<&'a LiveFrame>) -> Self {
         self.proof = proof;
         self
     }
@@ -205,7 +271,7 @@ impl<'a> Operands<'a> {
             let window = self.df.slice_data(self.start, self.end)?;
             let _ = self.window.set(window);
         }
-        Ok(self.df.sliced(self.window.get().expect("operand range initialized")).inherit_storage(budgeted))
+        Ok(self.df.sliced(self.window.get().expect("operand range initialized"), self.start).inherit_storage(budgeted))
     }
 
     pub(crate) fn column(&self, slot: usize, default: &str) -> Result<Cow<'_, Column>> {
@@ -227,8 +293,8 @@ impl<'a> Operands<'a> {
     /// Resolve a typed operand and the first row of its requested range.
     pub(crate) fn input_in(&self, slot: usize, default: &str, resident: u128) -> Result<(Cow<'_, Column>, usize)> {
         let (input, start) = match operand(self.series, slot) {
-            Some(Node::Data(name)) => (self.df.column(name)?, self.start),
-            Some(Node::Name(name)) if self.df.has_column(name) => (self.df.column(name)?, self.start),
+            Some(Node::Data(name)) => (input_column(&self.df, name)?, self.start),
+            Some(Node::Name(name)) if self.df.has_column(name) => (input_column(&self.df, name)?, self.start),
             Some(Node::Command(cmd)) if let Some(slot) = cmd.args.slot => {
                 let (column, offset) = self.df.slot(slot);
                 (column, offset + self.start)
@@ -240,14 +306,30 @@ impl<'a> Operands<'a> {
                 return Ok((Cow::Owned(column), 0));
             }
             None if default.is_empty() => {
-                return Err(VolasError::Value(format!("series argument #{slot} is required")));
+                return Err(VolasError::Directive(format!("series argument #{slot} is required")));
             }
-            None => (self.df.column(default)?, self.start),
+            None => (input_column(&self.df, default)?, self.start),
         };
         require_numeric(input)?;
         if start.checked_add(self.len()).is_none_or(|end| end > input.len()) {
             return Err(VolasError::Shape(format!("series argument #{slot} does not cover the requested rows")));
         }
         Ok((Cow::Borrowed(input), start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use volas_core::{Column, DataFrame, VolasError};
+
+    use super::input_column;
+
+    #[test]
+    fn input_column_maps_missing_to_directive_error() {
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])], None)
+            .expect("frame");
+        assert!(input_column(&df, "close").is_ok());
+        let err = input_column(&df, "missing").unwrap_err();
+        assert!(matches!(err, VolasError::Directive(ref msg) if msg.contains("missing")));
     }
 }

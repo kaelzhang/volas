@@ -1,6 +1,7 @@
 //! Live ATR and its observers, shared by batch evaluation and continuation.
 
 use super::{ATR_WORDS, Atr, atr_fold_with, atr_walk, band_value};
+#[cfg(test)]
 use crate::pass::StateSink;
 use crate::raw::smoothing::{SmoothingCodec, Smoothed, Wilder};
 use volas_core::{Result, VolasError};
@@ -8,11 +9,8 @@ use std::cmp::Ordering;
 use volas_numeric::algebra::midpoint;
 use volas_numeric::wide::{Wide, WideSum};
 
-mod channel;
-pub(crate) use channel::ChannelActivity;
-
 #[derive(Clone, Copy)]
-enum Projection {
+pub(crate) enum Projection {
     Atr,
     Natr,
     Band(f64, bool),
@@ -25,6 +23,16 @@ pub struct VolatilityCodec {
     atr_period: usize,
     ema_period: usize,
     projection: Projection,
+}
+
+impl VolatilityCodec {
+    pub(crate) fn atr_period(self) -> usize {
+        self.atr_period
+    }
+
+    pub(crate) fn projection(self) -> Projection {
+        self.projection
+    }
 }
 
 /// The line an activity projects, with the parameters and the live average or
@@ -83,7 +91,7 @@ impl Threshold {
     #[cold]
     #[inline(never)]
     fn wide(atr: Atr, [high, low]: [f64; 2], width: Wide, mult: f64) -> Self {
-        #[cfg(test)]
+        #[cfg(all(test, volas_test_work))]
         volas_numeric::exact::work::count_statistic_work(1);
         if !high.is_finite() || !low.is_finite() || !width.is_finite() || !mult.is_finite() {
             return Self { rounded: band_value(atr, midpoint(high, low), mult), side: Ordering::Equal };
@@ -284,7 +292,7 @@ impl VolatilityCodec {
         self.atr_period > 0 && (!self.channel() || self.ema_period > 0)
     }
 
-    fn ema(self) -> SmoothingCodec {
+    pub(crate) fn ema(self) -> SmoothingCodec {
         SmoothingCodec::ema(self.ema_period)
     }
 
@@ -328,7 +336,8 @@ impl VolatilityCodec {
         VolatilityState { atr_period: self.atr_period, ema_period: self.ema_period, atr, prior, live }
     }
 
-    pub fn pass<S: StateSink>(self, bars: [&[f64]; 3], bounded: bool, sink: &mut S) -> Vec<f64> {
+    #[cfg(test)]
+    pub(crate) fn pass<S: StateSink>(self, bars: [&[f64]; 3], bounded: bool, sink: &mut S) -> Vec<f64> {
         if !aligned(bars) { return Vec::new(); }
         let n = bars[2].len();
         let Some(mut values) = sink.output(n, f64::NAN) else { return Vec::new(); };
@@ -511,36 +520,6 @@ impl VolatilityCodec {
         };
         Some(self.state(Atr::from_state_in::<COMPLETE>(atr)?, prior, live))
     }
-
-    pub(in crate::raw::indicators) fn raw_state(self, bars: [&[f64]; 3]) -> Option<Vec<f64>> {
-        Some(self.capture(bars)?.raw_snapshot())
-    }
-
-    pub(in crate::raw::indicators) fn raw_resume(
-        self, bars: [&[f64]; 3], from: usize, words: &[f64], out: &mut Vec<f64>,
-    ) -> Option<Vec<f64>> {
-        if !aligned(bars) || !self.valid() || from == 0 || from > bars[2].len() { return None; }
-        let prior = bars[2][from - 1];
-        let mut live = self.decode::<false>(words, prior)?;
-        out.reserve(bars[2].len() - from);
-        live.advance_rows(bars.map(|values| &values[from..]), prior, |_, value| out.push(value));
-        Some(live.raw_snapshot())
-    }
-
-    pub(in crate::raw::indicators) fn raw_step(
-        self, [high, low, close]: [&[f64]; 3], row: usize, words: &[f64], next: &mut [f64],
-    ) -> Option<f64> {
-        if !self.valid() || row == 0 || row >= close.len() || !aligned([high, low, close])
-            || next.len() != self.word_len()
-        {
-            return None;
-        }
-        let prior = close[row - 1];
-        let mut live = self.decode::<false>(words, prior)?;
-        let value = live.observe(prior, [high[row], low[row], close[row]]);
-        live.encode(next);
-        Some(value)
-    }
 }
 
 impl VolatilityState {
@@ -655,13 +634,6 @@ impl VolatilityState {
         self.write_bound_words(bound);
         words.extend_from_slice(bound);
     }
-
-    /// The unbound words of this activity.
-    fn raw_snapshot(&self) -> Vec<f64> {
-        let mut words = vec![0.0; self.codec().word_len()];
-        self.encode(&mut words);
-        words
-    }
 }
 
 #[inline]
@@ -676,7 +648,7 @@ fn walk_atr(
 }
 
 #[inline]
-fn channel_band(atr: Atr, ema: Smoothed, multiplier: f64) -> f64 {
+pub(crate) fn channel_band(atr: Atr, ema: Smoothed, multiplier: f64) -> f64 {
     if ema.scaled().scale().is_plain() {
         band_value(atr, ema.value(), multiplier)
     } else {

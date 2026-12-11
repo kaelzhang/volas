@@ -12,13 +12,16 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
-use volas_core::{BufferKind, Column, DType, FloatNaNMode, TextCastCell, TextCastPrice, Validity, ValiditySpec};
+use volas_core::numeric::{exact_into, i64_to_f64_exact, ExactConverted, ExactTarget, ExactValue};
+use volas_core::{
+    BufferKind, Column, DType, FloatNaNMode, TextCastCell, TextCastPrice, Validity, ValiditySpec,
+};
 
 use super::{admit_str_column_builder, str_column_bytes, Utf8Counter};
 use crate::array_like::{py_int_range, PyIntRange};
-use crate::cell_scalar::CellScalar;
+use crate::cell_scalar::{normalize_cell, NormalizedCell};
+use crate::errors::pyerr;
 use crate::frame_input::Planned;
-use crate::pyerr;
 
 /// One cell as its column reads it.
 #[derive(Clone, Copy, PartialEq)]
@@ -96,7 +99,11 @@ pub(crate) struct CellLayout<'py> {
 impl Class {
     /// The class of an exact builtin, read in place; `None` for any other object.
     #[inline]
-    fn exact<'py>(item: &Bound<'py, PyAny>, utf8: &mut Utf8Counter<'py>, text: &mut u128) -> PyResult<Option<Self>> {
+    fn exact<'py>(
+        item: &Bound<'py, PyAny>,
+        utf8: &mut Utf8Counter<'py>,
+        text: &mut u128,
+    ) -> PyResult<Option<Self>> {
         if let Ok(x) = item.cast_exact::<PyFloat>() {
             return Ok(Some(Self::Float(x.value())));
         }
@@ -117,54 +124,32 @@ impl Class {
     }
 }
 
-/// Normalize a cell that is no exact builtin by its own protocol, once: a 0-d NumPy array
-/// read as its scalar (a masked one missing), then by its [`CellScalar`] source — text,
-/// a bool, a missing value or instant, or a number: a `float` (a subclass, NumPy's
-/// float64) its value, any other number its integer protocol when it has one, else its
-/// float protocol. An element kind volas has no dtype for, a `Decimal`, a container or
-/// any other object is refused as its column refuses it.
-fn normalize<'py>(item: &Bound<'py, PyAny>, utf8: &mut Utf8Counter<'py>, text: &mut u128) -> PyResult<(Class, Held<'py>)> {
-    let scalar = crate::coerce::normalize_list_cell(item)?;
-    let value = scalar.as_ref().unwrap_or(item);
-    if let Some(class) = Class::exact(value, utf8, text)? {
-        let held = match class {
-            Class::Text => Held::Text(value.cast::<PyString>()?.clone()),
-            Class::Wide => Held::Wide(value.cast::<PyInt>()?.clone()),
-            other => Held::Value(other),
-        };
-        return Ok((class, held));
-    }
-    let cell = CellScalar::of(value)?;
-    if cell.is_missing_instant() {
-        return Ok((Class::MissingInstant, Held::Value(Class::MissingInstant)));
-    }
-    if cell.is_missing_symbol() {
-        return Ok((Class::Missing, Held::Value(Class::Missing)));
-    }
-    if let Some(flag) = cell.bool_value() {
-        return Ok((Class::Bool(flag), Held::Value(Class::Bool(flag))));
-    }
-    if cell.is_text() {
-        let s = cell.text()?.expect("a text source has text").clone();
-        *text = text.saturating_add(utf8.count(&s)? as u128);
-        return Ok((Class::Text, Held::Text(s)));
-    }
-    if cell.is_instant() {
-        let class = Class::Instant(crate::scalar::parse_ts(value)?);
-        return Ok((class, Held::Value(class)));
-    }
-    if let Ok(x) = value.cast::<PyFloat>() {
-        return Ok((Class::Float(x.value()), Held::Value(Class::Float(x.value()))));
-    }
-    if let Some(integer) = crate::convert::index_integer(value)? {
-        return Ok(match py_int_range(&integer) {
+/// Normalize a cell that is no exact builtin by its own protocol, once, via
+/// [`normalize_cell`](crate::cell_scalar::normalize_cell).
+fn normalize<'py>(
+    item: &Bound<'py, PyAny>,
+    utf8: &mut Utf8Counter<'py>,
+    text: &mut u128,
+) -> PyResult<(Class, Held<'py>)> {
+    match normalize_cell(item)? {
+        NormalizedCell::Missing => Ok((Class::Missing, Held::Value(Class::Missing))),
+        NormalizedCell::MissingInstant(_) => {
+            Ok((Class::MissingInstant, Held::Value(Class::MissingInstant)))
+        }
+        NormalizedCell::Bool(flag) => Ok((Class::Bool(flag), Held::Value(Class::Bool(flag)))),
+        NormalizedCell::Float(x) => Ok((Class::Float(x), Held::Value(Class::Float(x)))),
+        NormalizedCell::Text(s) => {
+            *text = text.saturating_add(utf8.count(&s)? as u128);
+            Ok((Class::Text, Held::Text(s)))
+        }
+        NormalizedCell::Instant(value) => {
+            let class = Class::Instant(crate::scalar::parse_ts(&value)?);
+            Ok((class, Held::Value(class)))
+        }
+        NormalizedCell::Int(integer) => Ok(match py_int_range(&integer) {
             PyIntRange::Exact(x) => (Class::Int(x), Held::Value(Class::Int(x))),
             PyIntRange::BelowMin | PyIntRange::AboveMax => (Class::Wide, Held::Wide(integer)),
-        });
-    }
-    match crate::cell_scalar::float_operand(value)? {
-        Some(x) => Ok((Class::Float(x), Held::Value(Class::Float(x)))),
-        None => Err(crate::coerce::column_value_error()),
+        }),
     }
 }
 
@@ -213,7 +198,7 @@ impl Seen {
         }
         if self.floats || self.nan || !numbers {
             if let Some(x) = self.inexact.filter(|_| self.ints) {
-                return Err(pyerr(volas_core::VolasError::DType(format!("{x} is not exactly representable as float64"))));
+                exact_into(ExactValue::Int(i128::from(x)), ExactTarget::F64).map_err(pyerr)?;
             }
             return Ok((DType::F64, none));
         }
@@ -221,26 +206,96 @@ impl Seen {
     }
 }
 
-/// `x` as the float64 that holds it exactly.
-fn i64_to_f64_exact(x: i64) -> Option<f64> {
-    let f = x as f64;
-    ((-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) && f as i64 == x).then_some(f)
+/// Incremental single-pass accumulator for [`CellLayout`], used both by
+/// [`CellLayout::read`] and by [`super::held_rows_with_layout`] so pending
+/// sequences are classified in the same pass that reads them.
+pub(crate) struct CellLayoutAccumulator<'py> {
+    rows: usize,
+    mode: FloatNaNMode,
+    seen: Seen,
+    utf8: Utf8Counter<'py>,
+    text_bytes: u128,
+    held: Vec<HeldCell<'py>>,
+}
+
+impl<'py> CellLayoutAccumulator<'py> {
+    pub(crate) fn new(mode: FloatNaNMode) -> Self {
+        Self {
+            rows: 0,
+            mode,
+            seen: Seen::default(),
+            utf8: Utf8Counter::default(),
+            text_bytes: 0,
+            held: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, item: &Bound<'py, PyAny>) -> PyResult<()> {
+        let at = self.rows;
+        self.rows += 1;
+        if let Some(class) = Class::exact(item, &mut self.utf8, &mut self.text_bytes)? {
+            self.seen.add(class, self.mode);
+            return Ok(());
+        }
+        let (class, normalized) = normalize(item, &mut self.utf8, &mut self.text_bytes)?;
+        self.seen.add(class, self.mode);
+        if self.held.len() == self.held.capacity() {
+            let count = self.held.len() + 1;
+            let bytes =
+                (count as u128).saturating_mul(2 * std::mem::size_of::<HeldCell<'_>>() as u128);
+            volas_core::admit_bytes(count, bytes, "normalized column cells").map_err(pyerr)?;
+            volas_core::reserve_row_storage(
+                count.max(self.held.capacity()),
+                "normalized column cells",
+                |n| self.held.try_reserve(n),
+            )
+            .map_err(pyerr)?;
+        }
+        self.held.push(HeldCell {
+            at,
+            item: item.clone(),
+            held: normalized,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> PyResult<CellLayout<'py>> {
+        let (dtype, masked) = self.seen.select()?;
+        Ok(CellLayout {
+            rows: self.rows,
+            dtype,
+            masked,
+            mode: self.mode,
+            text_bytes: self.text_bytes,
+            held: self.held,
+        })
+    }
 }
 
 impl<'py> CellLayout<'py> {
     /// Classify `rows` cells, each once, the hold of the cells no exact builtin is
     /// admitted as it grows, and decide their column.
     pub(crate) fn read(
-        cells: impl Iterator<Item = Bound<'py, PyAny>>, rows: usize, mode: FloatNaNMode,
+        cells: impl Iterator<Item = Bound<'py, PyAny>>,
+        rows: usize,
+        mode: FloatNaNMode,
     ) -> PyResult<Self> {
         let (seen, text_bytes, held) = classify(cells, mode)?;
         let (dtype, masked) = seen.select()?;
-        Ok(Self { rows, dtype, masked, mode, text_bytes, held })
+        Ok(Self {
+            rows,
+            dtype,
+            masked,
+            mode,
+            text_bytes,
+            held,
+        })
     }
 
     /// Whether a cell of `class` is missing in the column.
     fn is_missing(&self, class: Class) -> bool {
-        matches!(class, Class::Missing | Class::MissingInstant) || matches!(class, Class::Float(x) if self.mode.is_na(x))
+        matches!(class, Class::Missing | Class::MissingInstant)
+            || matches!(class, Class::Float(x) if self.mode.is_na(x))
     }
 
     /// The dtype of the column the cells build.
@@ -258,7 +313,13 @@ impl<'py> CellLayout<'py> {
                 } else {
                     ValiditySpec::None
                 };
-                BufferKind::FixedColumn { dtype, rows: self.rows, spare: 0, validity }.bytes()
+                BufferKind::FixedColumn {
+                    dtype,
+                    rows: self.rows,
+                    spare: 0,
+                    validity,
+                }
+                .bytes()
             }
         }
     }
@@ -270,7 +331,10 @@ impl<'py> CellLayout<'py> {
 
     /// The exact text a cast of the column to `str` writes, read from the cells and the
     /// hold. Cells changed since they were read keep the cast's upper bound.
-    pub(crate) fn text_price(&self, cells: impl Iterator<Item = Bound<'py, PyAny>>) -> PyResult<Option<TextCastPrice>> {
+    pub(crate) fn text_price(
+        &self,
+        cells: impl Iterator<Item = Bound<'py, PyAny>>,
+    ) -> PyResult<Option<TextCastPrice>> {
         if self.dtype == DType::Utf8 {
             return Ok(None);
         }
@@ -326,7 +390,11 @@ impl<'py> CellLayout<'py> {
     /// against the `planned` source's priced bytes. Cells of a mutable list changed since
     /// they were classified are classified again and build the column they now decide,
     /// refused once it holds more bytes than the `planned` source was admitted at.
-    pub(crate) fn build<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: impl Fn() -> I, planned: Planned) -> PyResult<Column> {
+    pub(crate) fn build<I: Iterator<Item = Bound<'py, PyAny>>>(
+        &self,
+        cells: impl Fn() -> I,
+        planned: Planned,
+    ) -> PyResult<Column> {
         if let Some(planned) = planned {
             planned.admit_cells(self.rows, self.column_bytes(), self.held_bytes())?;
         }
@@ -338,34 +406,46 @@ impl<'py> CellLayout<'py> {
             let held = planned.budget().held.saturating_add(changed.held_bytes());
             planned.admit_cells(changed.rows, changed.column_bytes(), held)?;
         }
-        changed.build_planned(&cells, planned)?.ok_or_else(crate::coerce::column_value_error)
+        changed
+            .build_planned(&cells, planned)?
+            .ok_or_else(crate::coerce::column_value_error)
     }
 
     /// [`build`](Self::build) by the classification made; `None` once a cell is not
     /// what it was classified as.
-    fn build_planned<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: &impl Fn() -> I, planned: Planned) -> PyResult<Option<Column>> {
+    fn build_planned<I: Iterator<Item = Bound<'py, PyAny>>>(
+        &self,
+        cells: &impl Fn() -> I,
+        planned: Planned,
+    ) -> PyResult<Option<Column>> {
         let n = self.rows;
         let valid = || -> PyResult<Option<Validity>> {
-            if !self.masked { return Ok(Some(Validity::dense())); }
+            if !self.masked {
+                return Ok(Some(Validity::dense()));
+            }
             let mut outcome: PyResult<bool> = Ok(true);
-            let validity = Validity::from_valid_iter(n, self.values(cells()).map(|value| match value {
-                Ok(Some(class)) => !self.is_missing(class),
-                Ok(None) => {
-                    outcome = Ok(false);
-                    false
-                }
-                Err(error) => {
-                    outcome = Err(error);
-                    false
-                }
-            }))
+            let validity = Validity::from_valid_iter(
+                n,
+                self.values(cells()).map(|value| match value {
+                    Ok(Some(class)) => !self.is_missing(class),
+                    Ok(None) => {
+                        outcome = Ok(false);
+                        false
+                    }
+                    Err(error) => {
+                        outcome = Err(error);
+                        false
+                    }
+                }),
+            )
             .map_err(pyerr)?;
             Ok(outcome?.then_some(validity))
         };
         match self.dtype {
             DType::Utf8 => self.build_text(cells, planned),
             DType::Datetime => {
-                let mut out = volas_core::reserve_rows::<i64>(n, "datetime values").map_err(pyerr)?;
+                let mut out =
+                    volas_core::reserve_rows::<i64>(n, "datetime values").map_err(pyerr)?;
                 for value in self.values(cells()) {
                     out.push(match value? {
                         Some(Class::Instant(ns)) => ns,
@@ -373,8 +453,12 @@ impl<'py> CellLayout<'py> {
                         _ => return Ok(None),
                     });
                 }
-                let Some(validity) = valid()? else { return Ok(None) };
-                Column::datetime_with(out, validity).map(Some).map_err(pyerr)
+                let Some(validity) = valid()? else {
+                    return Ok(None);
+                };
+                Column::datetime_with(out, validity)
+                    .map(Some)
+                    .map_err(pyerr)
             }
             DType::Bool => {
                 let mut out = volas_core::reserve_rows::<bool>(n, "bool values").map_err(pyerr)?;
@@ -388,8 +472,12 @@ impl<'py> CellLayout<'py> {
                 if !self.masked {
                     return Ok(Some(Column::bool(out)));
                 }
-                let Some(validity) = valid()? else { return Ok(None) };
-                Column::from_bool_buffer(volas_core::Buffer::from_vec(out), validity).map(Some).map_err(pyerr)
+                let Some(validity) = valid()? else {
+                    return Ok(None);
+                };
+                Column::from_bool_buffer(volas_core::Buffer::from_vec(out), validity)
+                    .map(Some)
+                    .map_err(pyerr)
             }
             DType::I64 => {
                 let mut out = volas_core::reserve_rows::<i64>(n, "int64 values").map_err(pyerr)?;
@@ -404,11 +492,16 @@ impl<'py> CellLayout<'py> {
                 if !self.masked {
                     return Ok(Some(Column::i64(out)));
                 }
-                let Some(validity) = valid()? else { return Ok(None) };
-                Column::from_i64_buffer(volas_core::Buffer::from_vec(out), validity).map(Some).map_err(pyerr)
+                let Some(validity) = valid()? else {
+                    return Ok(None);
+                };
+                Column::from_i64_buffer(volas_core::Buffer::from_vec(out), validity)
+                    .map(Some)
+                    .map_err(pyerr)
             }
             DType::F64 | DType::F32 | DType::I32 => {
-                let mut out = volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
+                let mut out =
+                    volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
                 for value in self.values(cells()) {
                     out.push(match value? {
                         Some(class) if self.masked && self.is_missing(class) => 0.0,
@@ -421,7 +514,9 @@ impl<'py> CellLayout<'py> {
                         _ => return Ok(None),
                     });
                 }
-                let Some(validity) = valid()? else { return Ok(None) };
+                let Some(validity) = valid()? else {
+                    return Ok(None);
+                };
                 Column::f64_with(out, validity).map(Some).map_err(pyerr)
             }
         }
@@ -431,26 +526,40 @@ impl<'py> CellLayout<'py> {
     /// `Some(None)` for a missing cell (a float `NaN` too), `None` for a cell that is not
     /// what was classified.
     fn text_of(
-        &self, item: &Bound<'py, PyAny>,
+        &self,
+        item: &Bound<'py, PyAny>,
         at: usize,
         held: &mut std::iter::Peekable<std::slice::Iter<'_, HeldCell<'py>>>,
     ) -> Option<Option<Bound<'py, PyString>>> {
         match held.next_if(|cell| cell.at == at) {
             Some(cell) if !cell.item.is(item) => None,
-            Some(HeldCell { held: Held::Text(s), .. }) => Some(Some(s.clone())),
+            Some(HeldCell {
+                held: Held::Text(s),
+                ..
+            }) => Some(Some(s.clone())),
             Some(cell) => match cell.class() {
                 Class::Missing | Class::MissingInstant => Some(None),
                 Class::Float(x) if self.mode.is_na(x) => Some(None),
                 _ => None,
             },
-            None if item.is_none() || item.cast_exact::<PyFloat>().is_ok_and(|x| self.mode.is_na(x.value())) => Some(None),
+            None if item.is_none()
+                || item
+                    .cast_exact::<PyFloat>()
+                    .is_ok_and(|x| self.mode.is_na(x.value())) =>
+            {
+                Some(None)
+            }
             None => item.cast_exact::<PyString>().ok().map(|s| Some(s.clone())),
         }
     }
 
     /// A string column: its text counted again (a mutable list's cells may have
     /// changed), admitted against the priced bytes, then copied once.
-    fn build_text<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: &impl Fn() -> I, planned: Planned) -> PyResult<Option<Column>> {
+    fn build_text<I: Iterator<Item = Bound<'py, PyAny>>>(
+        &self,
+        cells: &impl Fn() -> I,
+        planned: Planned,
+    ) -> PyResult<Option<Column>> {
         let (mut data, mut nulls, mut utf8) = (0u128, false, Utf8Counter::default());
         let mut held = self.held.iter().peekable();
         for (at, item) in cells().enumerate() {
@@ -472,15 +581,18 @@ impl<'py> CellLayout<'py> {
         let validity = if nulls {
             let mut held = self.held.iter().peekable();
             let mut changed = false;
-            let validity = Validity::from_valid_iter(self.rows, cells().enumerate().map(|(at, item)| {
-                match self.text_of(&item, at, &mut held) {
-                    Some(text) => text.is_some(),
-                    None => {
-                        changed = true;
-                        false
-                    }
-                }
-            }))
+            let validity = Validity::from_valid_iter(
+                self.rows,
+                cells()
+                    .enumerate()
+                    .map(|(at, item)| match self.text_of(&item, at, &mut held) {
+                        Some(text) => text.is_some(),
+                        None => {
+                            changed = true;
+                            false
+                        }
+                    }),
+            )
             .map_err(pyerr)?;
             if changed {
                 return Ok(None);
@@ -489,33 +601,23 @@ impl<'py> CellLayout<'py> {
         } else {
             Validity::dense()
         };
-        Column::from_str_buffer(builder.finish(), validity).map(Some).map_err(pyerr)
+        Column::from_str_buffer(builder.finish(), validity)
+            .map(Some)
+            .map_err(pyerr)
     }
 }
 
 /// Classify every cell once: an exact builtin in place, any other normalized into the
 /// hold, admitted against the host's memory as it grows.
-fn classify<'py>(cells: impl Iterator<Item = Bound<'py, PyAny>>, mode: FloatNaNMode) -> PyResult<(Seen, u128, Vec<HeldCell<'py>>)> {
-    let mut seen = Seen::default();
-    let (mut utf8, mut text) = (Utf8Counter::default(), 0u128);
-    let mut held: Vec<HeldCell<'py>> = Vec::new();
-    for (at, item) in cells.enumerate() {
-        if let Some(class) = Class::exact(&item, &mut utf8, &mut text)? {
-            seen.add(class, mode);
-            continue;
-        }
-        let (class, normalized) = normalize(&item, &mut utf8, &mut text)?;
-        seen.add(class, mode);
-        if held.len() == held.capacity() {
-            let count = held.len() + 1;
-            let bytes = (count as u128).saturating_mul(2 * std::mem::size_of::<HeldCell<'_>>() as u128);
-            volas_core::admit_bytes(count, bytes, "normalized column cells").map_err(pyerr)?;
-            volas_core::reserve_row_storage(count.max(held.capacity()), "normalized column cells", |n| held.try_reserve(n))
-                .map_err(pyerr)?;
-        }
-        held.push(HeldCell { at, item, held: normalized });
+fn classify<'py>(
+    cells: impl Iterator<Item = Bound<'py, PyAny>>,
+    mode: FloatNaNMode,
+) -> PyResult<(Seen, u128, Vec<HeldCell<'py>>)> {
+    let mut builder = CellLayoutAccumulator::new(mode);
+    for item in cells {
+        builder.push(&item)?;
     }
-    Ok((seen, text, held))
+    Ok((builder.seen, builder.text_bytes, builder.held))
 }
 
 /// The `rows` cells `cells()` yields (a fresh pass each call) read as values of the declared `dtype` (int64, float64, bool or
@@ -523,7 +625,7 @@ fn classify<'py>(cells: impl Iterator<Item = Bound<'py, PyAny>>, mode: FloatNaNM
 /// missing in the declared dtype, a bool or a number converted exactly into a numeric
 /// dtype (an inexact value a dtype error, one past its range an overflow), any other
 /// value the declared dtype does not hold refused naming that dtype
-/// ([`crate::coerce::DeclaredValueError`]) — an empty sequence an empty column of the
+/// (`volas.errors.DTypeError`) — an empty sequence an empty column of the
 /// declared dtype. A string column is admitted against the `planned` source's bytes.
 pub(crate) fn declared_column<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
     cells: impl Fn() -> I,
@@ -533,7 +635,12 @@ pub(crate) fn declared_column<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
 ) -> PyResult<Column> {
     let mode = planned.map_or(FloatNaNMode::Preserve, |source| source.mode());
     let (seen, text_bytes, held) = classify(cells(), mode)?;
-    let refuse = |found: &str| crate::coerce::DeclaredValueError::new_err(format!("declared {dtype} values cannot hold {found}"));
+    let refuse = |found: &str| {
+        let err =
+            volas_core::VolasError::DType(format!("declared {dtype} values cannot hold {found}"))
+                .with_optional_column(planned.and_then(|source| source.column_name()));
+        pyerr(err)
+    };
     let found = if seen.texts {
         Some("text")
     } else if seen.instants {
@@ -541,21 +648,42 @@ pub(crate) fn declared_column<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
     } else {
         None
     };
-    let layout = CellLayout { rows, dtype, masked: seen.missing || seen.nat, mode, text_bytes, held };
+    let layout = CellLayout {
+        rows,
+        dtype,
+        masked: seen.missing || seen.nat,
+        mode,
+        text_bytes,
+        held,
+    };
     if let Some(planned) = planned {
         planned.admit_cells(rows, layout.column_bytes(), layout.held_bytes())?;
     }
     match dtype {
-        DType::Utf8 if seen.bools || seen.ints || seen.floats || seen.nan || seen.wide || seen.instants => {
-            Err(refuse(if seen.instants { "a datetime" } else if seen.bools { "a bool" } else { "a number" }))
+        DType::Utf8
+            if seen.bools || seen.ints || seen.floats || seen.nan || seen.wide || seen.instants =>
+        {
+            Err(refuse(if seen.instants {
+                "a datetime"
+            } else if seen.bools {
+                "a bool"
+            } else {
+                "a number"
+            }))
         }
-        DType::Utf8 => layout.build_text(&cells, planned)?.ok_or_else(crate::coerce::column_value_error),
+        DType::Utf8 => layout
+            .build_text(&cells, planned)?
+            .ok_or_else(crate::coerce::column_value_error),
         DType::I64 | DType::F64 | DType::Bool => match found {
             Some(found) => Err(refuse(found)),
-            None if dtype == DType::Bool && (seen.ints || seen.floats || seen.nan || seen.wide) => Err(refuse("a number")),
+            None if dtype == DType::Bool && (seen.ints || seen.floats || seen.nan || seen.wide) => {
+                Err(refuse("a number"))
+            }
             None => layout.build_declared_numbers(cells),
         },
-        DType::I32 | DType::F32 | DType::Datetime => unreachable!("a declared item read is int64, float64, bool or str"), // LCOV_EXCL_LINE
+        DType::I32 | DType::F32 | DType::Datetime => {
+            unreachable!("a declared item read is int64, float64, bool or str")
+        } // LCOV_EXCL_LINE
     }
 }
 
@@ -580,24 +708,35 @@ impl Declared {
 impl<'py> CellLayout<'py> {
     /// The declared numeric or bool column, each present cell converted by the lossless
     /// rule, each missing one missing.
-    fn build_declared_numbers<I: Iterator<Item = Bound<'py, PyAny>>>(&self, cells: impl Fn() -> I) -> PyResult<Column> {
+    fn build_declared_numbers<I: Iterator<Item = Bound<'py, PyAny>>>(
+        &self,
+        cells: impl Fn() -> I,
+    ) -> PyResult<Column> {
         let n = self.rows;
-        let inexact = |x: &dyn std::fmt::Display, to: DType| {
-            pyerr(volas_core::VolasError::DType(format!("{x} is not exactly representable as {to}")))
-        };
         let mut held = self.held.iter().peekable();
         let values = match self.dtype {
             DType::F64 => {
-                let mut out = volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
+                let mut out =
+                    volas_core::reserve_rows::<f64>(n, "float64 values").map_err(pyerr)?;
                 for (at, item) in cells().enumerate() {
                     let cell = held.next_if(|cell| cell.at == at);
                     out.push(match class_of(cell, &item)? {
                         class if self.is_missing(class) => 0.0,
                         Class::Float(x) => x,
                         Class::Bool(b) => f64::from(u8::from(b)),
-                        Class::Int(x) => i64_to_f64_exact(x).ok_or_else(|| inexact(&x, DType::F64))?,
-                        Class::Wide => crate::cell_scalar::wide_integer_as_float(&held_wide(cell, &item)?, DType::F64)?,
-                        Class::Text | Class::Instant(_) | Class::Missing | Class::MissingInstant => {
+                        Class::Int(x) => {
+                            exact_into(ExactValue::Int(i128::from(x)), ExactTarget::F64)
+                                .map(ExactConverted::as_f64)
+                                .map_err(pyerr)?
+                        }
+                        Class::Wide => crate::cell_scalar::wide_integer_as_float(
+                            &held_wide(cell, &item)?,
+                            DType::F64,
+                        )?,
+                        Class::Text
+                        | Class::Instant(_)
+                        | Class::Missing
+                        | Class::MissingInstant => {
                             return Err(crate::coerce::column_value_error());
                         }
                     });
@@ -612,14 +751,20 @@ impl<'py> CellLayout<'py> {
                         class if self.is_missing(class) => 0,
                         Class::Int(x) => x,
                         Class::Bool(b) => i64::from(b),
-                        Class::Float(x) if x.fract() == 0.0 => <i64 as volas_core::Numeric>::try_from_f64(x)
-                            .ok_or_else(|| pyerr(volas_core::VolasError::Overflow(format!("{x} is out of the int64 range"))))?,
-                        Class::Float(x) => return Err(inexact(&x, DType::I64)),
+                        Class::Float(x) => exact_into(ExactValue::Float(x), ExactTarget::I64)
+                            .map(ExactConverted::as_i64)
+                            .map_err(pyerr)?,
                         Class::Wide => {
                             let wide = held_wide(cell, &item)?;
-                            return Err(pyo3::exceptions::PyOverflowError::new_err(format!("{wide} is out of the int64 range")));
+                            return Err(pyerr(volas_core::numeric::exact_wide_int_overflow(
+                                ExactTarget::I64,
+                                &wide,
+                            )));
                         }
-                        Class::Text | Class::Instant(_) | Class::Missing | Class::MissingInstant => {
+                        Class::Text
+                        | Class::Instant(_)
+                        | Class::Missing
+                        | Class::MissingInstant => {
                             return Err(crate::coerce::column_value_error());
                         }
                     });
@@ -645,15 +790,18 @@ impl<'py> CellLayout<'py> {
         // the missing rows, read again where they are: no row-sized flags beside the values
         let mut held = self.held.iter().peekable();
         let mut error = None;
-        let validity = Validity::from_valid_iter(n, cells().enumerate().map(|(at, item)| {
-            match class_of(held.next_if(|cell| cell.at == at), &item) {
-                Ok(class) => !self.is_missing(class),
-                Err(e) => {
-                    error.get_or_insert(e);
-                    false
+        let validity = Validity::from_valid_iter(
+            n,
+            cells().enumerate().map(|(at, item)| {
+                match class_of(held.next_if(|cell| cell.at == at), &item) {
+                    Ok(class) => !self.is_missing(class),
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        false
+                    }
                 }
-            }
-        }))
+            }),
+        )
         .map_err(pyerr)?;
         match error {
             Some(error) => Err(error),
@@ -668,14 +816,21 @@ fn class_of<'py>(cell: Option<&HeldCell<'py>>, item: &Bound<'py, PyAny>) -> PyRe
     match cell {
         Some(cell) if !cell.item.is(item) => Err(crate::coerce::column_value_error()),
         Some(cell) => Ok(cell.class()),
-        None => Class::exact(item, &mut Utf8Counter::default(), &mut 0)?.ok_or_else(crate::coerce::column_value_error),
+        None => Class::exact(item, &mut Utf8Counter::default(), &mut 0)?
+            .ok_or_else(crate::coerce::column_value_error),
     }
 }
 
 /// The integer past int64 a held cell (or the exact `int` `item`) holds.
-fn held_wide<'py>(cell: Option<&HeldCell<'py>>, item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> {
+fn held_wide<'py>(
+    cell: Option<&HeldCell<'py>>,
+    item: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyInt>> {
     match cell {
-        Some(HeldCell { held: Held::Wide(wide), .. }) => Ok(wide.clone()),
+        Some(HeldCell {
+            held: Held::Wide(wide),
+            ..
+        }) => Ok(wide.clone()),
         _ => Ok(item.cast::<PyInt>()?.clone()),
     }
 }

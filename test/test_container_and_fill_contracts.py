@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import DataFrame, Timestamp
+from volas import DataFrame, Timestamp, errors
 
 
 @pytest.mark.parametrize(("operation", "error", "message"), [
@@ -151,7 +151,7 @@ def test_fill_rejects_integer_that_only_fits_float64_exactly(is_series, operatio
     replace = DataFrame({"x": [True]})
     obj, keep, replace = (frame["x"], keep["x"], replace["x"]) if is_series else (frame, keep, replace)
     value = make_value(big)
-    with pytest.raises(TypeError, match=rf"{value} is not exactly representable as float32"):
+    with pytest.raises(ValueError, match=rf"{value} is not exactly representable as float32"):
         fill(obj, operation, value, keep, replace)
     filled = fill(obj, operation, 2**64, keep, replace)
     filled = filled if is_series else filled["x"]
@@ -178,8 +178,9 @@ def test_numpy_datetime_fill_preserves_timestamp_instant(target, dtype, zone):
         return frame.to_numpy(**options).ravel()
 
     if dtype == "datetime64[us]":
-        with pytest.raises(OverflowError, match="na_value is not exactly representable"):
+        with pytest.raises(errors.PrecisionLossError, match="na_value is not exactly representable") as ei:
             export(stamp)
+        assert isinstance(ei.value, ValueError)
         stamp = Timestamp("2020-01-02 09:30:00.000001", tz=zone)
     result = export(stamp)
     assert result[1] == np.datetime64(stamp.value, "ns").astype(dtype or "datetime64[ns]")
@@ -308,7 +309,7 @@ def test_float32_clip_promotes_for_inexact_integer_bound():
 
 def test_clip_rejects_inexact_float64_bound():
     frame = DataFrame({"x": [0.0]})
-    with pytest.raises(TypeError, match="9007199254740993 is not exactly representable as float64"):
+    with pytest.raises(ValueError, match="9007199254740993 is not exactly representable as float64"):
         frame.clip(lower=2**53 + 1)
 
 
@@ -413,7 +414,7 @@ def test_wide_integer_fill_reads_index_once():
 
 def test_all_false_series_assignment_rejects_fraction_for_integer():
     series = DataFrame({"x": [1]})["x"]
-    with pytest.raises(TypeError):
+    with pytest.raises(errors.PrecisionLossError):
         operator.setitem(series, [False], 2.5)
     assert series.to_list() == [1]
 

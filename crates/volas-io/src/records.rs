@@ -7,23 +7,18 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use csv_core::{ReadRecordResult, Reader, ReaderBuilder};
-use volas_core::materialization::{hashmap_table_bytes, hashset_table_bytes};
-use volas_core::{reserve_row_storage, MemoryBudget, Result, VolasError};
+use volas_core::{hashtable_bytes, reserve_row_storage, MemoryBudget, Result, VolasError};
 
-use crate::{ReadCsvOptions, DEFAULT_NA_VALUES};
+use crate::read::{ReadCsvOptions, DEFAULT_NA_VALUES};
 
 const CHUNK: usize = 8 * 1024;
 
-// The core table price includes a control byte per bucket. Allow for the
-// mirrored control group beyond the last bucket as well.
-const CONTROL_TAIL: u128 = 16;
-
 pub(super) fn map_bytes<K, V>(count: usize) -> u128 {
-    hashmap_table_bytes::<K, V>(count) + if count == 0 { 0 } else { CONTROL_TAIL }
+    hashtable_bytes(count, size_of::<(K, V)>())
 }
 
 pub(super) fn set_bytes<K>(count: usize) -> u128 {
-    hashset_table_bytes::<K>(count) + if count == 0 { 0 } else { CONTROL_TAIL }
+    hashtable_bytes(count, size_of::<K>())
 }
 
 pub(super) fn vec_bytes<T>(values: &Vec<T>) -> u128 {
@@ -80,7 +75,13 @@ impl Live {
     }
 
     pub(super) fn release(&mut self, bytes: u128) {
-        self.bytes -= bytes;
+        debug_assert!(
+            self.bytes >= bytes,
+            "CSV live byte accounting underflow: {} < {}",
+            self.bytes,
+            bytes
+        );
+        self.bytes = self.bytes.saturating_sub(bytes);
     }
 }
 

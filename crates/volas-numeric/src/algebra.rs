@@ -3,9 +3,10 @@
 use std::cmp::Ordering;
 
 use crate::exact::{Center, Csum, Exact};
+use crate::ieee::{BAND_LIMIT, binade, shift, two_sum};
 use crate::scale::widened;
-use crate::ieee::{shift, two_sum, BAND_LIMIT};
-use crate::wide::{wide_mean, Wide, WideSum};
+use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::SpillExhausted;
 
 const INFINITE: u64 = f64::INFINITY.to_bits();
 
@@ -42,13 +43,6 @@ fn doubled_minus_midpoint_wide(value: f64, a: f64, b: f64) -> f64 {
     sum.divided_by(Wide::of(1.0))
 }
 
-/// Difference of arithmetic midpoints, rounded as a scalar only after subtraction.
-/// Use [`midpoint_diff_wide`] if a later operation needs a subnormal residual.
-#[inline(always)]
-pub fn midpoint_diff(high: f64, low: f64, prior_high: f64, prior_low: f64) -> f64 {
-    midpoint_diff_for_ratio(high, low, prior_high, prior_low).0
-}
-
 /// A midpoint difference and whether its scalar rounding preserves the usable
 /// numerator for a later ratio. The flag is true for a proven zero or a
 /// normal difference whose halving did not cross the subnormal boundary.
@@ -69,7 +63,7 @@ pub fn midpoint_diff_for_ratio(
     )
 }
 
-/// [`midpoint_diff`] reusing the two sums and their residuals. `WITHIN_BAND`
+/// Midpoint difference reusing the two sums and their residuals. `WITHIN_BAND`
 /// requires all four operands to be in the finite input band.
 #[inline(always)]
 pub fn midpoint_diff_from_pairs<const WITHIN_BAND: bool>(
@@ -164,40 +158,19 @@ fn relative_change_overflow(current: f64, prior: f64, difference: f64) -> f64 {
     }
 }
 
-/// Difference from a mean given the exact sum of `count` finite values.
+/// Difference from a mean given the exact sum of `count` finite values,
+/// forwarding `sum.budget()` so expansion spills stay within the caller's allowance.
 #[cold]
-pub fn value_minus_mean(value: f64, sum: &WideSum, count: usize) -> f64 {
-    mean_difference(value, Wide::of(count as f64), 0, |num| {
-        num.add_signed_sum(sum, -1.0)
-    })
-}
-
-/// Difference from the midpoint of two means given their exact sums and a
-/// common sample count.
-#[cold]
-pub fn value_minus_midpoint_mean(
+pub fn try_value_minus_mean(
     value: f64,
-    sum_hi: &WideSum,
-    sum_lo: &WideSum,
+    sum: &WideExpansion<'_>,
     count: usize,
-) -> f64 {
-    mean_difference(value, Wide::new(count as f64, 1), 0, |num| {
-        num.add_signed_sum(sum_hi, -1.0);
-        num.add_signed_sum(sum_lo, -1.0);
-    })
-}
-
-#[cold]
-fn mean_difference(
-    value: f64,
-    divisor: Wide,
-    shift_pow2: i32,
-    subtract: impl FnOnce(&mut WideSum),
-) -> f64 {
-    let mut num = WideSum::default();
-    num.add_float_product(divisor, Wide::of(value));
-    subtract(&mut num);
-    num.divided_by(divisor.scale_pow2(-i64::from(shift_pow2)))
+) -> Result<f64, SpillExhausted> {
+    let divisor = Wide::of(count as f64);
+    let mut num = WideExpansion::with_budget(sum.budget());
+    num.try_add_float_product(divisor, Wide::of(value))?;
+    num.try_add_signed_sum(sum, -1.0)?;
+    num.try_divided_by(divisor)
 }
 
 /// Exact `value - mean(window)` using the window sum's two-word center, falling
@@ -212,58 +185,6 @@ pub fn value_minus_window_mean(value: f64, sum: &Csum, period: usize, recover: i
         return recover();
     }
     delta
-}
-
-/// Exact `value - ((high + low) / 2 + mean(window)) / 2` without rounding the
-/// midpoint, the window mean, or their outer average before subtracting.
-#[inline(always)]
-pub fn value_minus_window_midpoint_mean(
-    value: f64,
-    high: f64,
-    low: f64,
-    sum: &Csum,
-    period: usize,
-    recover: impl FnOnce() -> f64,
-) -> f64 {
-    let (m_sum, m_err) = two_sum(high, low);
-    let (mid_hi, mid_lo) = (m_sum * 0.5, m_err * 0.5);
-    let sma = Center::from_sum(sum.words(), period as f64);
-    let (c_sum, c_err) = two_sum(mid_hi, sma.high());
-    let center_hi = c_sum * 0.5;
-    let center_lo = (c_err + (mid_lo + sma.low())) * 0.5;
-    let delta = (value - center_hi) - center_lo;
-    let residual = c_err.abs() + mid_lo.abs() + sma.low().abs();
-    if !delta.is_finite() || !sum.is_exact() || (residual != 0.0 && delta.abs() <= 16.0 * residual)
-    {
-        return recover();
-    }
-    delta
-}
-
-/// Exact `(value - ((high + low) / 2 + mean(window)) / 2) * 2^shift_pow2`
-/// computed in one unrounded expansion: `(4n·value - n·high - n·low - 2·Σwindow) / (4n)`.
-#[cold]
-#[inline(never)]
-pub fn value_minus_window_midpoint_mean_wide(
-    value: f64,
-    high: f64,
-    low: f64,
-    period: usize,
-    sum: &WideSum,
-    shift_pow2: i32,
-) -> f64 {
-    if !value.is_finite()
-        || !high.is_finite()
-        || !low.is_finite()
-    {
-        return f64::NAN;
-    }
-    let nf = period as f64;
-    mean_difference(value, Wide::new(nf, 2), shift_pow2, |num| {
-        num.add_float_product(Wide::of(-nf), Wide::of(high));
-        num.add_float_product(Wide::of(-nf), Wide::of(low));
-        num.add_scaled_bounded(sum, -2.0);
-    })
 }
 
 /// Exact comparison of `cur[0] + cur[1] + cur[2]` against `prev[0] + prev[1] + prev[2]`
@@ -309,64 +230,6 @@ pub fn ratio_product(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-/// Apply a weight and a factor to a ratio in that order. Keep the exponent
-/// through both multiplications if the quotient or weighted term leaves the
-/// normal range.
-#[inline]
-pub fn weighted_ratio_product(num: f64, den: f64, weight: f64, factor: f64) -> f64 {
-    let ratio = num / den;
-    let term = ratio * weight;
-    if !ratio_needs_recovery(ratio, num, den) && !product_needs_recovery(term, ratio, weight) {
-        term * factor
-    } else {
-        (wide_weighted_ratio(num, den, weight) * Wide::of(factor)).value()
-    }
-}
-
-#[inline]
-fn wide_weighted_ratio(num: f64, den: f64, weight: f64) -> Wide {
-    (Wide::of(num) / Wide::of(den)) * Wide::of(weight)
-}
-
-/// Apply a factor to a weighted average of ratios, omitting zero divisors.
-/// Keep the ordinary weighting order until a nonzero quotient loses precision.
-#[inline]
-pub fn weighted_average_ratio_product(
-    terms: [(f64, f64, f64); 3],
-    divisor: f64,
-    factor: f64,
-) -> f64 {
-    let mut sum = 0.0;
-    let mut tiny = false;
-    for (a, b, weight) in terms {
-        if b != 0.0 {
-            let ratio = a / b;
-            let term = weight * ratio;
-            tiny |= ratio_needs_recovery(ratio, a, b) || product_needs_recovery(term, weight, ratio);
-            sum += term;
-        }
-    }
-    if tiny {
-        wide_weighted_average_ratio_product(terms, divisor, factor)
-    } else {
-        ratio_product(sum, divisor, factor)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn wide_weighted_average_ratio_product(
-    terms: [(f64, f64, f64); 3],
-    divisor: f64,
-    factor: f64,
-) -> f64 {
-    let weighted = terms
-        .into_iter()
-        .filter(|&(_, b, _)| b != 0.0)
-        .map(|(a, b, weight)| wide_weighted_ratio(a, b, weight));
-    ((wide_mean(weighted, 1) / Wide::of(divisor)) * Wide::of(factor)).value()
-}
-
 /// Mark a quotient that may have lost precision before multiplication. The
 /// batch caller repairs marked and nonfinite products from the original row.
 #[inline(always)]
@@ -375,25 +238,6 @@ pub fn checked_ratio_product(a: f64, b: f64, c: f64) -> f64 {
     let product = ratio * c;
     let lost_precision = ratio_needs_recovery(ratio, a, b) || product_needs_recovery(product, ratio, c);
     std::hint::select_unpredictable(lost_precision, f64::NAN, product)
-}
-
-/// A percentage with the zero-denominator convention used by RSV and ROCR100.
-#[inline(always)]
-fn plain_percentage(a: f64, b: f64) -> f64 {
-    std::hint::select_unpredictable(b != 0.0, a / b * 100.0, 0.0)
-}
-
-/// Write percentages in IEEE order and recover the exceptional rows.
-pub fn percentages(
-    start: usize,
-    pairs: impl ExactSizeIterator<Item = (f64, f64)>,
-    recover: impl Fn(usize) -> f64,
-) -> Vec<f64> {
-    let mut out = Vec::with_capacity(start + pairs.len());
-    out.resize(start, f64::NAN);
-    out.extend(pairs.map(|(a, b)| plain_percentage(a, b)));
-    repair_ratio_products::<false>(&mut out, start, 100.0, |i, _| recover(i));
-    out
 }
 
 /// A product strictly larger in magnitude than MIN_POSITIVE times the
@@ -518,7 +362,7 @@ fn loses_normal_range(result: f64, a: f64, b: f64) -> bool {
 /// The new quotients and their product are normal before restoring the scale.
 pub fn scaled_ratio_product(a: f64, b: f64, c: f64, d: f64, factor: f64) -> f64 {
     let parts = |x: f64| {
-        let scale = crate::moments::sample_scale(std::iter::once(x));
+        let scale = if x == 0.0 { 1.0 } else { binade(x.abs()) };
         (x / scale, (scale.to_bits() >> 52) as i32 - 1023)
     };
     let (a, ae) = parts(a);
@@ -543,60 +387,18 @@ pub fn mean<R: Iterator<Item = (f64, f64)>>(sum: &crate::exact::Csum, n: f64, ro
 #[inline(never)]
 pub fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
     let mut sum = Exact::default();
-    #[cfg(any(test, feature = "test-work"))]
+    #[cfg(any(test, volas_test_work))]
     let mut visited = 0usize;
     for (w, v) in rows {
-        #[cfg(any(test, feature = "test-work"))]
+        #[cfg(any(test, volas_test_work))]
         {
             visited += 1;
         }
         sum.add_product(w, v);
     }
-    #[cfg(any(test, feature = "test-work"))]
+    #[cfg(any(test, volas_test_work))]
     crate::exact::work::count_work(visited);
     sum.divided_by(Wide::of(n))
-}
-
-/// A pass of a composition over rows `0..n` — a linear form of its operands (an
-/// average, a pivot level, a weighted mean), non-finite wherever an operand is —
-/// missing (NaN) in the warm-up rows before `start` and `plain(i)`, its expression,
-/// from there. The values are their own witness, followed as a maximum of their
-/// magnitudes beside the writes (no extra pass, no per-row branch); only a pass that
-/// wrote a value that is not finite forms those values again by `wide(i)` ([`settle`]).
-/// Wherever the plain value is finite it is the result, bit for bit. The batch form of a
-/// composition whose scalar form tests each value.
-#[inline(always)]
-pub fn compose(n: usize, start: usize, bounded: bool, plain: impl Fn(usize) -> f64, wide: impl Fn(usize) -> f64) -> Vec<f64> {
-    if bounded { compose_rows(n, start, plain) } else { compose_top(n, start, plain, wide).0 }
-}
-
-/// [`compose`], and the largest magnitude of its plain values from `start` (`+inf` where
-/// one was not finite) — a bound its caller's later arithmetic on them may rest on.
-#[inline(always)]
-pub fn compose_top(n: usize, start: usize, plain: impl Fn(usize) -> f64, wide: impl Fn(usize) -> f64) -> (Vec<f64>, f64) {
-    // This explicit bound also proves every row's index from `start` in range.
-    if start >= n {
-        return (vec![f64::NAN; n], 0.0);
-    }
-    let mut maximum = 0_u64;
-    let mut out = compose_rows(n, start, |i| {
-        let value = plain(i);
-        maximum = maximum.max(value.abs().to_bits());
-        value
-    });
-    if maximum >= f64::INFINITY.to_bits() {
-        settle(&mut out, start, wide);
-        return (out, f64::INFINITY);
-    }
-    (out, f64::from_bits(maximum))
-}
-
-#[inline(always)]
-pub fn compose_rows(n: usize, start: usize, value: impl FnMut(usize) -> f64) -> Vec<f64> {
-    let mut out = Vec::with_capacity(n);
-    out.extend(std::iter::repeat_n(f64::NAN, start.min(n)));
-    out.extend((start..n).map(value));
-    out
 }
 
 /// The values from `start` of a pass that wrote one that is not finite, formed again
@@ -633,31 +435,6 @@ pub fn midpoint_with<const BOUNDED: bool>(a: f64, b: f64) -> f64 {
 #[inline(never)]
 fn midpoint_halves(a: f64, b: f64) -> f64 {
     a * 0.5 + b * 0.5
-}
-
-/// The center of two ranges, with the four extrema in the same units.
-#[inline]
-pub fn mean_of_four_extrema([a, b, c, d]: [f64; 4]) -> f64 {
-    let (a_hi, a_lo) = two_sum(a, b);
-    let (b_hi, b_lo) = two_sum(c, d);
-    let (hi, lo) = two_sum(a_hi, b_hi);
-    if a_lo == 0.0 && b_lo == 0.0 && lo == 0.0 && hi.is_finite() {
-        return hi * 0.25;
-    }
-    if ![a, b, c, d].iter().all(|x| x.is_finite()) {
-        return midpoint(midpoint(a, b), midpoint(c, d));
-    }
-    exact_mean_of_four(a, b, c, d)
-}
-
-#[cold]
-#[inline(never)]
-fn exact_mean_of_four(a: f64, b: f64, c: f64, d: f64) -> f64 {
-    let mut sum = WideSum::default();
-    for value in [a, b, c, d] {
-        sum.add(Wide::of(value));
-    }
-    sum.divided_by_wide(Wide::of(4.0))
 }
 
 /// Mean of an ordered sum that exceeded float64. Carry the exponent of
@@ -739,40 +516,6 @@ pub fn read_span(reads: [f64; 3], delta: f64, width: f64, read: impl Fn(f64, f64
 #[inline(always)]
 pub fn fitted_value<const TERMS: usize, const K: usize>(reads: [f64; K], f: impl Fn([f64; K]) -> f64) -> f64 {
     f(fitted::<TERMS, K>(reads)) * const { 1.0 / fit(TERMS) }
-}
-
-/// Preserve exact cancellation of opposite equal-weight terms in a finite
-/// symmetric mean. Compare their bits to leave constant signed zeros alone.
-#[inline(always)]
-pub fn symmetric_four_mean(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64,
-    can_cancel: impl Fn(f64) -> bool) -> f64 {
-    let [a, b, c, d] = rows;
-    let value = plain(rows);
-    let sign = (-0.0f64).to_bits();
-    if ((a.to_bits() ^ d.to_bits()) == sign) & ((b.to_bits() ^ c.to_bits()) == sign) & can_cancel(value) {
-        0.0
-    } else {
-        value
-    }
-}
-
-/// Recover a four-term symmetric mean after an intermediate overflows.
-#[cold]
-#[inline(never)]
-pub fn symmetric_four_mean_wide(rows: [f64; 4], plain: impl Fn([f64; 4]) -> f64) -> f64 {
-    recover_weighted_mean(rows, [1., 2., 2., 1.], 6, |rows| fitted_value::<6, 4>(rows, plain))
-}
-
-/// Recover cancellation before rounding the weighted mean. A one-sided
-/// window keeps the rounding order of its fitted expression.
-#[cold]
-pub fn recover_weighted_mean<const K: usize>(rows: [f64; K], weights: [f64; K], divisor: usize,
-    fitted: impl FnOnce([f64; K]) -> f64) -> f64 {
-    if rows.iter().all(|x| x.is_finite()) && rows.iter().any(|&x| x > 0.0) && rows.iter().any(|&x| x < 0.0) {
-        mean_of(weights.into_iter().zip(rows), divisor as f64)
-    } else {
-        fitted(rows)
-    }
 }
 
 #[cfg(test)]

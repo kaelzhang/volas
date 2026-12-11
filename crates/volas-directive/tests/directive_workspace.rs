@@ -155,8 +155,8 @@ fn window_directives_use_admitted_scratch() {
     let close = source.as_f64().unwrap();
     for (expr, metric) in [
         ("median:37", Median),
-        ("quantile:37,0.4", Quantile { q: 0.4, interpolation: "linear" }),
-        ("rank:37", Rank { method: "max", ascending: true, pct: true }),
+        ("quantile:37,0.4", Quantile { q: 0.4, interpolation: volas_core::QuantileInterpolation::Linear }),
+        ("rank:37", Rank { method: volas_core::RankMethod::Max, ascending: true, pct: true }),
         ("skew:37", Skew),
         ("kurt:37", Kurt),
         ("sem:37", Sem(1)),
@@ -291,7 +291,7 @@ fn complete_short_k_checkpoints_have_measured_bounds() {
 
 #[test]
 fn nonrecursive_capture_honors_uniform_width() {
-    use volas_core::dataframe::StateWordArena;
+    use volas_compute::StateWordArena;
     use volas_core::materialization::MaterializationPlan;
 
     let data = frame(4096, false, None);
@@ -314,7 +314,7 @@ fn nonrecursive_capture_honors_uniform_width() {
         for (end, words) in [(data.height(), &*after), (data.height() - 1, &*before)].into_iter().chain(
             points.iter().map(|point| (point.at + 1, point.state.as_deref().unwrap())),
         ) {
-            let expected = volas_directive::exec::initial_state(&data, &node, end, Default::default()).unwrap().unwrap();
+            let expected = volas_directive::exec::capture(&data, &node, end, Default::default()).unwrap().unwrap().state.unwrap();
             assert_eq!(words.len(), width, "{expression} at {end}");
             assert!(words.iter().map(|word| word.to_bits()).eq(expected.iter().map(|word| word.to_bits())),
                 "{expression} at {end}");

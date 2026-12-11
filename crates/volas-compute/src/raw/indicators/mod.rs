@@ -10,10 +10,10 @@
 
 mod bands;
 mod candles;
-mod directional;
-mod group_a;
-mod group_b;
-mod hilbert;
+pub(crate) mod directional;
+pub(crate) mod group_a;
+pub(crate) mod group_b;
+pub(crate) mod hilbert;
 mod math_ops;
 mod momentum;
 mod oscillators;
@@ -22,8 +22,8 @@ pub(crate) mod statistic;
 mod stochastic;
 mod tools;
 mod transform;
-mod trend;
-mod volume;
+pub(crate) mod trend;
+pub(crate) mod volume;
 
 pub use bands::*;
 pub use candles::*;
@@ -31,12 +31,12 @@ pub use directional::*;
 pub use group_a::*;
 pub use group_b::*;
 pub use hilbert::*;
-pub use math_ops::*;
+pub(crate) use math_ops::*;
 pub use momentum::*;
 pub use oscillators::*;
 pub use kdj::*;
 pub use statistic::*;
-pub use stochastic::*;
+pub(crate) use stochastic::*;
 pub use tools::*;
 pub use transform::*;
 pub use trend::*;
@@ -136,37 +136,60 @@ mod tests {
         assert!((r[29] - 100.0).abs() < 1e-9);
     }
 
+    fn bool_options(col: &volas_core::Column) -> Vec<Option<bool>> {
+        let values = col.as_bool().expect("bool column");
+        (0..col.len()).map(|i| col.is_valid(i).then_some(values[i])).collect()
+    }
+
     #[test]
     fn style_and_repeat() {
+        use volas_core::{Column, MemoryBudget};
         let (t, f) = (Some(true), Some(false));
         assert_eq!(style(Style::Bullish, &[1.0, 2.0, f64::NAN], &[2.0, 1.0, 3.0]), vec![t, f, None]);
         assert_eq!(style(Style::Bearish, &[1.0, 2.0], &[2.0, 1.0]), vec![f, t]);
+        let run = |vals: &[Option<bool>], k: usize| {
+            let mut budget = MemoryBudget::with_cap(None);
+            let col = Column::bool_from_options(vals.to_vec());
+            bool_options(&crate::indicators::repeat(&col, k, &mut budget).unwrap())
+        };
         // Kleene AND over the window: the first row's window reaches before the start
-        let r = repeat(&[t, t, t, f], 2);
-        assert_eq!(r, vec![None, t, t, f]);
-        assert_eq!(repeat(&[f, t, None, t], 2), vec![f, f, None, None]);
-        assert_eq!(repeat(&[t, None], 1), vec![t, None]);
-        assert_eq!(repeat(&[t, f], 0), vec![None, None]); // no window
+        assert_eq!(run(&[t, t, t, f], 2), vec![None, t, t, f]);
+        assert_eq!(run(&[f, t, None, t], 2), vec![f, f, None, None]);
+        assert_eq!(run(&[t, None], 1), vec![t, None]);
+        assert_eq!(run(&[t, f], 0), vec![None, None]); // no window
     }
 
     #[test]
     fn increase_is_the_kleene_and_of_its_steps() {
+        use volas_core::{Column, IndicatorOptions, MemoryBudget, Validity};
         let (t, f) = (Some(true), Some(false));
-        let x = [1.0, 2.0, 3.0, 2.0, f64::NAN, 5.0, 6.0];
-        assert_eq!(increase(&x, 1, 1), vec![None, t, t, f, None, None, t]);
-        assert_eq!(increase(&x, 2, 1), vec![None, None, t, f, f, None, None]);
-        assert_eq!(increase(&x, 1, -1), vec![None, f, f, t, None, None, f]);
-        assert_eq!(increase(&[1.0, 2.0], 1, 0), vec![None, f]); // no direction holds
+        let x = Column::f64_with(
+            vec![1.0, 2.0, 3.0, 2.0, 0.0, 5.0, 6.0],
+            Validity::from_valid_iter(7, [true, true, true, true, false, true, true]).unwrap(),
+        ).unwrap();
+        let run = |col: &Column, k: usize, dir: i32| {
+            let mut budget = MemoryBudget::with_cap(None);
+            bool_options(&crate::indicators::increase(col, k, dir, IndicatorOptions::default(), &mut budget).unwrap())
+        };
+        assert_eq!(run(&x, 1, 1), vec![None, t, t, f, None, None, t]);
+        assert_eq!(run(&x, 2, 1), vec![None, None, t, f, f, None, None]);
+        assert_eq!(run(&x, 1, -1), vec![None, f, f, t, None, None, f]);
+        let pair = Column::f64(vec![1.0, 2.0]);
+        assert_eq!(run(&pair, 1, 0), vec![None, f]); // no direction holds
     }
 
     #[test]
     fn nan_delta_and_oversized_windows() {
+        use volas_core::{Column, IndicatorOptions, MemoryBudget};
         // rsi skips NaN deltas (the `continue` branch)
         let r = rsi(&[1.0, f64::NAN, 3.0, 4.0, 5.0], 2);
         assert_eq!(r.len(), 5);
         // increase / repeat are missing while the window exceeds the rows so far
-        assert_eq!(increase(&[1.0, 2.0], 5, 1), vec![None, None]);
-        assert_eq!(repeat(&[Some(true), Some(true)], 5), vec![None, None]);
+        let mut budget = MemoryBudget::with_cap(None);
+        let pair = Column::f64(vec![1.0, 2.0]);
+        assert_eq!(bool_options(&crate::indicators::increase(&pair, 5, 1, IndicatorOptions::default(), &mut budget).unwrap()), vec![None, None]);
+        let trues = Column::bool_from_options(vec![Some(true), Some(true)]);
+        assert_eq!(bool_options(&crate::indicators::repeat(&trues, 5, &mut budget).unwrap()), vec![None, None]);
     }
 
     /// Zero-denominator / flat-data branches (no range, no variance, no directional
@@ -267,3 +290,16 @@ mod tests {
         assert!(t3(&f, 10, 0.7).iter().all(|x| x.is_nan())); // 6*(period-1) >= n
     }
 }
+
+#[cfg(test)]
+mod complete_input_extents_tests;
+#[cfg(test)]
+mod kernel_numerics_and_stage_tests;
+#[cfg(test)]
+mod nonfinite_terms_tests;
+#[cfg(test)]
+mod numerics_tests;
+#[cfg(test)]
+mod parameter_guards_tests;
+#[cfg(test)]
+mod range_scale_tests;

@@ -8,11 +8,10 @@
 //! returns a new scalar or Series in its own dtype, so any other value raises rather
 //! than being silently ignored.
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-#[allow(unused_imports)]
-use crate::*;
+use crate::convert::scalar_to_numpy;
+use crate::errors::pyerr;
 
 /// The `axis` argument of a reduction as given: read without judging it, so the
 /// error for an axis the object cannot reduce over names the object and the method
@@ -38,7 +37,7 @@ impl<'py> FromPyObject<'_, 'py> for Axis {
         // Text axis names are unsupported and retain the method-specific diagnostic.
         if !ob.is_instance_of::<pyo3::types::PyString>() {
             let integer = crate::convert::integer_argument(&ob, "axis")?;
-            match applies(integer.extract::<i64>())? {
+            match crate::convert::try_py_int_i64(&integer) {
                 Some(0) => return Ok(Axis::Index),
                 Some(1) => return Ok(Axis::Columns),
                 _ => {}
@@ -63,7 +62,9 @@ pub(crate) enum Of {
     Series,
     /// A frame; `every_cell` when the reduction is defined over every cell (pandas 3
     /// refuses `axis=None` for `count`, `nunique`, `idxmax`, `idxmin`, `quantile`).
-    DataFrame { every_cell: bool },
+    DataFrame {
+        every_cell: bool,
+    },
 }
 
 /// The NumPy arguments a reduction is given (`None` where it takes no such argument).
@@ -82,7 +83,9 @@ pub(crate) fn over(of: Of, name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) ->
         Of::DataFrame { .. } => "DataFrame",
     };
     let unsupported = |what: &str| {
-        PyValueError::new_err(format!("the '{what}' parameter is not supported by {owner}.{name}()"))
+        crate::errors::val_err(format!(
+            "the '{what}' parameter is not supported by {owner}.{name}()"
+        ))
     };
     for (given, what) in [(numpy.dtype, "dtype"), (numpy.out, "out")] {
         if given.is_some_and(|v| !v.is_none()) {
@@ -92,14 +95,16 @@ pub(crate) fn over(of: Of, name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) ->
     if numpy.keepdims {
         return Err(unsupported("keepdims"));
     }
-    let no_axis = |repr: &str| PyValueError::new_err(format!("No axis named {repr} for object type {owner}"));
+    let no_axis = |repr: &str| {
+        crate::errors::val_err(format!("No axis named {repr} for object type {owner}"))
+    };
     match (of, axis) {
         (Of::Series, Axis::Cells | Axis::Index) => Ok(Over::EachColumn),
         (Of::Series, Axis::Columns) => Err(no_axis("1")),
         (Of::DataFrame { .. }, Axis::Index) => Ok(Over::EachColumn),
         (Of::DataFrame { every_cell: true }, Axis::Cells) => Ok(Over::EveryCell),
         (Of::DataFrame { every_cell: false }, Axis::Cells) => Err(no_axis("None")),
-        (Of::DataFrame { every_cell }, Axis::Columns) => Err(PyValueError::new_err(format!(
+        (Of::DataFrame { every_cell }, Axis::Columns) => Err(crate::errors::val_err(format!(
             "DataFrame.{name}() reduces each column (axis=0){}; a row-wise reduction (axis=1) is not supported",
             if every_cell { " or every cell (axis=None)" } else { "" }
         ))),
@@ -108,44 +113,54 @@ pub(crate) fn over(of: Of, name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) ->
 }
 
 pub(crate) fn nan_policy(value: &str) -> PyResult<volas_core::NanPolicy> {
-    use volas_core::NanPolicy;
-    match value {
-        "propagate" => Ok(NanPolicy::Propagate),
-        "omit" => Ok(NanPolicy::Omit),
-        "raise" => Ok(NanPolicy::Raise),
-        _ => Err(PyValueError::new_err(format!(
-            "nan_policy must be 'propagate', 'omit' or 'raise', got {value:?}"
-        ))),
-    }
+    volas_core::NanPolicy::parse(value).map_err(pyerr)
 }
 
-pub(crate) fn options(skipna: bool, min_count: i64, policy: &str) -> PyResult<volas_core::ReductionOptions> {
+pub(crate) fn options(
+    skipna: bool,
+    min_count: crate::convert::PyCount,
+    policy: &str,
+) -> PyResult<volas_core::ReductionOptions> {
     Ok(volas_core::ReductionOptions {
         skipna,
-        min_count: non_negative("min_count", min_count)?,
+        min_count: min_count.into_non_negative("min_count")?,
         nan_policy: nan_policy(policy)?,
     })
 }
 
 pub(crate) fn nan_mode(nan_to_na: Option<bool>) -> Option<volas_core::FloatNaNMode> {
     use volas_core::FloatNaNMode;
-    nan_to_na.map(|enabled| if enabled { FloatNaNMode::AsNA } else { FloatNaNMode::Preserve })
+    nan_to_na.map(|enabled| {
+        if enabled {
+            FloatNaNMode::AsNA
+        } else {
+            FloatNaNMode::Preserve
+        }
+    })
 }
 
 pub(crate) fn clock(ignore_na: bool) -> volas_core::Clock {
-    if ignore_na { volas_core::Clock::Observations } else { volas_core::Clock::Positions }
+    if ignore_na {
+        volas_core::Clock::Observations
+    } else {
+        volas_core::Clock::Positions
+    }
 }
 
 pub(crate) fn indicator_options(
-    policy: &str, ignore_na: bool, window_basis: &str,
+    policy: &str,
+    ignore_na: bool,
+    window_basis: &str,
 ) -> PyResult<volas_core::IndicatorOptions> {
     use volas_core::{Clock, IndicatorOptions};
     let window_clock = match window_basis {
         "observations" => Clock::Observations,
         "rows" => Clock::Positions,
-        _ => return Err(PyValueError::new_err(format!(
-            "window_basis must be 'observations' or 'rows', got {window_basis:?}"
-        ))),
+        _ => {
+            return Err(crate::errors::val_err(format!(
+                "window_basis must be 'observations' or 'rows', got {window_basis:?}"
+            )))
+        }
     };
     Ok(IndicatorOptions {
         nan_policy: nan_policy(policy)?,
@@ -155,53 +170,18 @@ pub(crate) fn indicator_options(
 }
 
 pub(crate) fn quantile(q: f64) -> PyResult<volas_core::Reduction> {
-    crate::series::validate_quantile(q)?;
+    volas_core::validate_quantile(q).map_err(pyerr)?;
     Ok(volas_core::Reduction::Quantile {
         q,
         interpolation: volas_core::QuantileInterpolation::Linear,
     })
 }
 
-pub(crate) fn truth(
-    values: impl IntoIterator<Item = Option<bool>>, want_any: bool, skipna: bool,
-) -> Option<bool> {
-    let mut unknown = false;
-    for value in values {
-        match value {
-            Some(value) if value == want_any => return Some(value),
-            None => unknown = true,
-            _ => {}
-        }
-    }
-    (skipna || !unknown).then_some(!want_any)
-}
-
-pub(crate) fn box_truth(py: Python<'_>, value: Option<bool>) -> PyResult<Py<PyAny>> {
-    let value = value.map_or(volas_core::Scalar::NA(volas_core::DType::Bool), volas_core::Scalar::Bool);
-    scalar_to_numpy(py, value)
-}
-
-pub(crate) fn extreme_position(
-    col: &volas_core::Column,
-    want_max: bool,
-    options: volas_core::ReductionOptions,
-    budget: &mut volas_core::MemoryBudget,
-) -> PyResult<Option<usize>> {
-    col.arg_extreme_with_options(want_max, options, budget).map_err(pyerr)
-}
-
-pub(crate) fn cumulative(
-    col: &volas_core::Column,
-    operation: volas_core::Reduction,
-    options: volas_core::ReductionOptions,
-    budget: &mut volas_core::MemoryBudget,
-) -> PyResult<volas_core::Column> {
-    col.cumulatively_reduce(operation, options, budget).map_err(pyerr)
-}
-
 /// Box one Series-domain reduction, preserving the input float width.
 pub(crate) fn box_reduced(
-    py: Python<'_>, source: volas_core::DType, value: volas_core::Scalar,
+    py: Python<'_>,
+    source: volas_core::DType,
+    value: volas_core::Scalar,
 ) -> PyResult<Py<PyAny>> {
     use volas_core::{DType, Scalar};
     let value = match (source, value) {

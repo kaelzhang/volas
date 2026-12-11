@@ -6,13 +6,27 @@ ROOT = Path(__file__).resolve().parents[1]
 RESUME = ROOT / "crates/volas-directive/src/exec_resume"
 
 
+def _fn_body(source: str, signature: str) -> str:
+    start = source.index(signature)
+    brace = source.index("{", start)
+    depth = 0
+    for idx in range(brace, len(source)):
+        if source[idx] == "{":
+            depth += 1
+        elif source[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : idx + 1]
+    raise AssertionError(f"unclosed function body for {signature}")
+
+
 def test_checkpoint_capture_prices_the_allocations_at_their_owners():
     planner = (RESUME / "plan.rs").read_text()
     anchors = (RESUME / "anchor_plan.rs").read_text()
     states = (RESUME / "states.rs").read_text()
     recurrence = (RESUME / "recurrence.rs").read_text()
     planning = planner + anchors
-    arms = re.split(r"^ {8}(?=\()", recurrence, flags=re.MULTILINE)
+    arms = re.split(r'^\s*(?=\(")', recurrence, flags=re.MULTILINE)
 
     violations = []
     # Every formerly specialized capture now resolves through the typed
@@ -32,6 +46,7 @@ def test_checkpoint_capture_prices_the_allocations_at_their_owners():
         ("state_words_for_prefix", planner),
         ("peak_state_bytes_for_prefix", planner),
         ("uniform_capture_bytes", planner),
+        ("indicator_scratch_bytes", planner),
     ]:
         if f"{owner}(" not in source:
             violations.append(f"capture planning must call {owner}")
@@ -43,7 +58,7 @@ def test_checkpoint_capture_prices_the_allocations_at_their_owners():
         if re.search(pattern, planning):
             violations.append(reason)
 
-    cache_plan = states.split("fn cache_plan", 1)[1].split("fn scheduled_marks", 1)[0]
+    cache_plan = _fn_body(states, "fn cache_plan")
     if re.search(r"\.range\s*\(", cache_plan):
         violations.append("scheduled cache builds the general anchor estimate eagerly")
     if "cache_range(" not in cache_plan or not re.search(

@@ -1,10 +1,9 @@
 //! Typed aggregation over checked column positions.
 
 use super::*;
-use crate::column::reduce::{NumericFold, Reduction as NumericReduction, ReductionOptions};
+use crate::column::reduce::{classify, NumericFold, Reduction as NumericReduction, ReductionOptions, Row};
 use crate::{
-    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, NanPolicy, PlanSlot, SharingMode,
-    ValiditySpec,
+    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, PlanSlot, SharingMode, ValiditySpec,
 };
 use super::groups::FoldStorage;
 
@@ -131,7 +130,8 @@ impl Column {
                 .map(|count| FoldValue::Number(Scalar::I64(count)))
                 .map_err(|_| crate::numeric::overflow(DType::I64, "a time-frame count"));
         }
-        reduce_cells(self.dtype(), op, options, rows.map(|row| Ok(self.fold_value_at(row))), budget)
+        let mut rows = rows;
+        reduce_cells(self.dtype(), op, options, |_| rows.next().map(|row| Ok(self.fold_value_at(row))), budget)
     }
 
     /// UTF-8 capacity for the value selected from an admitted row range.
@@ -178,18 +178,19 @@ impl Column {
         self.str_at(row).map(str::len)
     }
 
-    pub(crate) fn fold_value_at(&self, row: usize) -> FoldValue<'_> {
+    #[doc(hidden)]
+    pub fn fold_value_at(&self, row: usize) -> FoldValue<'_> {
         if !self.is_valid_in_bounds(row) {
             return FoldValue::Missing;
         }
         match &self.data {
-            ColumnData::F64(values, _) => FoldValue::Number(Scalar::F64(values[row])),
-            ColumnData::F32(values, _) => FoldValue::Number(Scalar::F32(values[row])),
-            ColumnData::I64(values, _) => FoldValue::Number(Scalar::I64(values[row])),
-            ColumnData::I32(values, _) => FoldValue::Number(Scalar::I32(values[row])),
-            ColumnData::Bool(values, _) => FoldValue::Number(Scalar::Bool(values[row])),
-            ColumnData::Datetime(values, _) => FoldValue::Datetime(values[row]),
-            ColumnData::Str(values, _) => FoldValue::Text(values.get(row)),
+            ColumnValues::F64(values) => FoldValue::Number(Scalar::F64(values[row])),
+            ColumnValues::F32(values) => FoldValue::Number(Scalar::F32(values[row])),
+            ColumnValues::I64(values) => FoldValue::Number(Scalar::I64(values[row])),
+            ColumnValues::I32(values) => FoldValue::Number(Scalar::I32(values[row])),
+            ColumnValues::Bool(values) => FoldValue::Number(Scalar::Bool(values[row])),
+            ColumnValues::Datetime(values) => FoldValue::Datetime(values[row]),
+            ColumnValues::Str(values) => FoldValue::Text(values.get(row)),
         }
     }
 
@@ -207,12 +208,14 @@ impl Column {
     }
 
     /// Initialize a cell from one observation using the default participation rules.
+    #[cfg(test)]
     pub(crate) fn init_at(&mut self, row: usize, op: CombineOp, src: &Column, src_row: usize) -> Result<()> {
         self.reduce_into(row, op, src, [src_row])
     }
 
     /// Fold an observation into the destination cell using the default participation rules.
     #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn combine_at(
         &mut self,
         row: usize,
@@ -251,7 +254,7 @@ impl Column {
         self.check_row(row)?;
         let dtype = self.dtype();
         if op == CombineOp::Count && dtype != DType::I64 {
-            return Err(VolasError::DType("count requires an I64 destination".into()));
+            return Err(VolasError::DType("count requires an int64 destination".into()));
         }
         if !op.supports(dtype) {
             return Err(op.unsupported(dtype));
@@ -281,15 +284,18 @@ impl Column {
                 .map(|value| FoldValue::Number(Scalar::I64(value)))
                 .ok_or_else(|| crate::numeric::overflow(DType::I64, "a time-frame count"));
         }
-        let prefix = (!restart).then(|| Ok(self.fold_value_at(row)));
+        let mut prefix = (!restart).then(|| Ok(self.fold_value_at(row)));
+        let mut cells = cells;
+        let dtype = self.dtype();
         reduce_cells(
-            self.dtype(), op, ReductionOptions::default(),
-            prefix.into_iter().chain(cells.map(|(src, row)| input_for(self.dtype(), src, row))),
+            dtype, op, ReductionOptions::default(),
+            |b| prefix.take().or_else(|| cells.next().map(|(src, row)| input_for(dtype, src, row, b))),
             budget,
         )
     }
 
     /// Reduce raw source rows once with the default participation rules.
+    #[cfg(test)]
     pub(crate) fn reduce_into(
         &mut self,
         row: usize,
@@ -310,7 +316,7 @@ impl Column {
                 dtype,
                 op,
                 ReductionOptions::default(),
-                rows.map(|row| input_for(dtype, src, row)),
+                |b| rows.next().map(|row| input_for(dtype, src, row, b)),
                 &mut MemoryBudget::host_default(),
             )?
         };
@@ -320,59 +326,39 @@ impl Column {
     pub(crate) fn write_fold_value(&mut self, row: usize, value: FoldValue<'_>) -> Result<()> {
         let len = self.len();
         if let FoldValue::Missing = value {
-            if let ColumnData::Str(values, _) = &mut self.data {
+            if let ColumnValues::Str(values) = &mut self.data {
                 values.try_set_last("")?;
             }
-            let valid = match &mut self.data {
-                ColumnData::F64(_, valid) | ColumnData::F32(_, valid) | ColumnData::Datetime(_, valid)
-                | ColumnData::I64(_, valid) | ColumnData::I32(_, valid) | ColumnData::Bool(_, valid)
-                | ColumnData::Str(_, valid) => valid,
-            };
-            valid.set_in_bounds(row, len, false);
+            self.validity.set_in_bounds(row, len, false);
             return Ok(());
         }
-        let valid = match (&mut self.data, value) {
-            (ColumnData::F64(values, valid), FoldValue::Number(Scalar::F64(value))) => {
-                values.set(row, value);
-                valid
-            }
-            (ColumnData::F32(values, valid), FoldValue::Number(Scalar::F32(value))) => {
-                values.set(row, value);
-                valid
-            }
-            (ColumnData::I64(values, valid), FoldValue::Number(Scalar::I64(value))) => {
-                values.put(row, value);
-                valid
-            }
-            (ColumnData::I32(values, valid), FoldValue::Number(Scalar::I32(value))) => {
-                values.put(row, value);
-                valid
-            }
-            (ColumnData::Datetime(values, valid), FoldValue::Datetime(value)) => {
-                values.put(row, value);
-                valid
-            }
-            (ColumnData::Bool(values, valid), FoldValue::Number(Scalar::Bool(value))) => {
-                values.put(row, value);
-                valid
-            }
-            (ColumnData::Str(values, valid), FoldValue::Text(text)) => {
-                values.try_set_last(text)?;
-                valid
-            }
+        match (&mut self.data, value) {
+            (ColumnValues::F64(values), FoldValue::Number(Scalar::F64(value))) => values.set(row, value),
+            (ColumnValues::F32(values), FoldValue::Number(Scalar::F32(value))) => values.set(row, value),
+            (ColumnValues::I64(values), FoldValue::Number(Scalar::I64(value))) => values.put(row, value),
+            (ColumnValues::I32(values), FoldValue::Number(Scalar::I32(value))) => values.put(row, value),
+            (ColumnValues::Datetime(values), FoldValue::Datetime(value)) => values.put(row, value),
+            (ColumnValues::Bool(values), FoldValue::Number(Scalar::Bool(value))) => values.put(row, value),
+            (ColumnValues::Str(values), FoldValue::Text(text)) => values.try_set_last(text)?,
             _ => unreachable!("fold output has the target dtype"),
-        };
-        valid.set_in_bounds(row, len, true);
+        }
+        self.validity.set_in_bounds(row, len, true);
         Ok(())
     }
 }
 
-fn input_for(dtype: DType, source: &Column, row: usize) -> Result<FoldValue<'_>> {
+fn input_for<'a>(
+    dtype: DType,
+    source: &'a Column,
+    row: usize,
+    budget: &mut MemoryBudget,
+) -> Result<FoldValue<'a>> {
     source.check_row(row)?;
     if source.dtype() == dtype {
         return Ok(source.fold_value_at(row));
     }
-    let converted = source.slice(row, row + 1)?.convert_lossless(dtype)?;
+    let mut scope = budget.scope();
+    let converted = source.slice(row, row + 1)?.convert_lossless(dtype, &mut scope)?;
     Ok(match converted.fold_value_at(0) {
         FoldValue::Number(value) => FoldValue::Number(value),
         FoldValue::Missing => FoldValue::Missing,
@@ -380,10 +366,12 @@ fn input_for(dtype: DType, source: &Column, row: usize) -> Result<FoldValue<'_>>
     })
 }
 
-pub(crate) type FoldValue<'a> = FoldCellValue<&'a str>;
+#[doc(hidden)]
+pub type FoldValue<'a> = FoldCellValue<&'a str>;
 
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) enum FoldCellValue<T> {
+pub enum FoldCellValue<T> {
     Missing,
     Number(Scalar),
     Datetime(i64),
@@ -391,16 +379,9 @@ pub(crate) enum FoldCellValue<T> {
 }
 
 impl<T> FoldCellValue<T> {
-    pub(crate) fn is_valid(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_valid(&self) -> bool {
         !matches!(self, Self::Missing)
-    }
-
-    fn is_nan(&self) -> bool {
-        match self {
-            Self::Number(Scalar::F32(value)) => value.is_nan(),
-            Self::Number(Scalar::F64(value)) => value.is_nan(),
-            _ => false,
-        }
     }
 
     fn try_map_text<U>(self, convert: impl FnOnce(T) -> Result<U>) -> Result<FoldCellValue<U>> {
@@ -414,7 +395,8 @@ impl<T> FoldCellValue<T> {
 }
 
 impl FoldValue<'_> {
-    pub(crate) fn text_bytes(self) -> usize {
+    #[doc(hidden)]
+    pub fn text_bytes(self) -> usize {
         match self {
             Self::Text(text) => text.len(),
             _ => 0,
@@ -447,9 +429,11 @@ impl FoldValue<'_> {
     fn materialize(self, dtype: DType, budget: &mut MemoryBudget) -> Result<Column> {
         let mut plan = MaterializationPlan::new("column values", 1);
         let slot = self.plan_output(dtype, &mut plan);
-        let mut admitted = plan.admit(budget)?;
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let result = self.write_output(dtype, &mut admitted, slot)?;
         admitted.finish();
+        scope.commit();
         Ok(result)
     }
 }
@@ -470,7 +454,7 @@ fn reduce_cells<'a>(
     dtype: DType,
     op: CombineOp,
     options: ReductionOptions,
-    cells: impl IntoIterator<Item = Result<FoldValue<'a>>>,
+    mut next_cell: impl FnMut(&mut MemoryBudget) -> Option<Result<FoldValue<'a>>>,
     budget: &mut MemoryBudget,
 ) -> Result<FoldValue<'a>> {
     if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
@@ -478,20 +462,21 @@ fn reduce_cells<'a>(
         let mut sum = volas_numeric::exact::SliceSum::default();
         budget.check_transient(1, sum_workspace(dtype, operation), "exact reduction accumulator")?;
         let mut fold = FoldAccumulator::temporary(dtype, operation, options, &mut sum)?;
-        for cell in cells {
+        while let Some(cell) = next_cell(budget) {
             fold.push(numeric_value(dtype, cell?), budget)?;
         }
         return numeric_result(dtype, fold.finish()?);
     }
     let mut scope = budget.scope();
     let mut fold = ColumnFold::new(dtype, op, options, &mut scope)?;
-    for cell in cells {
+    while let Some(cell) = next_cell(&mut scope) {
         fold.push(cell?, &mut scope, |text, _| Ok(text))?;
     }
     fold.finish()
 }
 
-pub(crate) fn numeric_value<T>(dtype: DType, value: FoldCellValue<T>) -> Scalar {
+#[doc(hidden)]
+pub fn numeric_value<T>(dtype: DType, value: FoldCellValue<T>) -> Scalar {
     match value {
         FoldCellValue::Missing => Scalar::NA(dtype),
         FoldCellValue::Number(value) => value,
@@ -499,7 +484,8 @@ pub(crate) fn numeric_value<T>(dtype: DType, value: FoldCellValue<T>) -> Scalar 
     }
 }
 
-pub(crate) fn numeric_result<T>(dtype: DType, value: Scalar) -> Result<FoldCellValue<T>> {
+#[doc(hidden)]
+pub fn numeric_result<T>(dtype: DType, value: Scalar) -> Result<FoldCellValue<T>> {
     Ok(match value {
         Scalar::NA(_) => FoldCellValue::Missing,
         Scalar::I64(value) if dtype == DType::I32 => {
@@ -511,13 +497,15 @@ pub(crate) fn numeric_result<T>(dtype: DType, value: Scalar) -> Result<FoldCellV
 }
 
 /// Participation and accumulator state before applying the output threshold.
-pub(crate) enum ColumnFold<T> {
+#[doc(hidden)]
+pub enum ColumnFold<T> {
     Count(i64),
     Numeric { dtype: DType, fold: NumericFold },
     Selection(Selection<T>),
 }
 
-pub(crate) struct Selection<T> {
+#[doc(hidden)]
+pub struct Selection<T> {
     op: CombineOp,
     options: ReductionOptions,
     observed: usize,
@@ -527,7 +515,8 @@ pub(crate) struct Selection<T> {
 }
 
 impl<T> ColumnFold<T> {
-    pub(crate) fn new(dtype: DType, op: CombineOp, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn new(dtype: DType, op: CombineOp, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Self> {
         Ok(if op == CombineOp::Count {
             Self::Count(0)
         } else if let Some(operation) = op.numeric_reduction().filter(|_| dtype.is_numeric()) {
@@ -537,7 +526,8 @@ impl<T> ColumnFold<T> {
         })
     }
 
-    pub(crate) fn push<U>(
+    #[doc(hidden)]
+    pub fn push<U>(
         &mut self,
         value: FoldCellValue<U>,
         budget: &mut MemoryBudget,
@@ -558,7 +548,8 @@ impl<T> ColumnFold<T> {
         }
     }
 
-    pub(crate) fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self>
+    #[doc(hidden)]
+    pub fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self>
     where
         T: Clone,
     {
@@ -576,7 +567,8 @@ impl<T> ColumnFold<T> {
         })
     }
 
-    pub(crate) fn finish(&self) -> Result<FoldCellValue<T>>
+    #[doc(hidden)]
+    pub fn finish(&self) -> Result<FoldCellValue<T>>
     where
         T: Clone,
     {
@@ -596,7 +588,8 @@ impl<T> ColumnFold<T> {
     }
 
     /// Retain the selected text even when the visible value is below threshold.
-    pub(crate) fn try_map_text<U>(self, convert: impl FnOnce(T) -> Result<U>) -> Result<ColumnFold<U>> {
+    #[doc(hidden)]
+    pub fn try_map_text<U>(self, convert: impl FnOnce(T) -> Result<U>) -> Result<ColumnFold<U>> {
         Ok(match self {
             Self::Count(count) => ColumnFold::Count(count),
             Self::Numeric { dtype, fold } => ColumnFold::Numeric { dtype, fold },
@@ -614,21 +607,24 @@ impl<T> ColumnFold<T> {
 
 impl<T> Selection<T> {
     fn push<U>(&mut self, value: FoldCellValue<U>, convert: impl FnOnce(U) -> Result<T>) -> Result<()> {
-        if !value.is_valid() {
-            self.missing = true;
-            return Ok(());
-        }
-        if value.is_nan() {
-            match self.options.nan_policy {
-                NanPolicy::Omit => return Ok(()),
-                NanPolicy::Raise => return Err(VolasError::Value("aggregation contains a valid NaN".into())),
-                NanPolicy::Propagate => {
-                    let FoldCellValue::Number(nan) = value else { unreachable!("NaN is numeric") };
-                    self.nan.get_or_insert(nan);
-                    self.observed += 1;
-                    return Ok(());
-                }
+        let class = match &value {
+            FoldCellValue::Missing => Row::NA,
+            FoldCellValue::Number(scalar) => classify(*scalar, self.options.nan_policy)?,
+            FoldCellValue::Datetime(_) | FoldCellValue::Text(_) => Row::Value,
+        };
+        match class {
+            Row::NA => {
+                self.missing = true;
+                return Ok(());
             }
+            Row::Omitted => return Ok(()),
+            Row::NaN => {
+                let FoldCellValue::Number(nan) = value else { unreachable!("NaN is numeric") };
+                self.nan.get_or_insert(nan);
+                self.observed += 1;
+                return Ok(());
+            }
+            Row::Infinite | Row::Value => {}
         }
         self.observed += 1;
         let select = match (self.op, &self.selected, &value) {
@@ -645,7 +641,8 @@ impl<T> Selection<T> {
 }
 
 impl<T: AsRef<str>> FoldCellValue<T> {
-    pub(crate) fn as_fold_value(&self) -> FoldValue<'_> {
+    #[doc(hidden)]
+    pub fn as_fold_value(&self) -> FoldValue<'_> {
         match self {
             Self::Missing => FoldValue::Missing,
             Self::Number(value) => FoldValue::Number(*value),
@@ -687,7 +684,7 @@ impl FoldOutput<'_> {
                     FoldValue::Missing => None,
                     _ => unreachable!("fold result has the planned dtype"),
                 })?;
-                Column { data: ColumnData::$variant(Buffer::from_vec(values), validity) }
+                Column { data: ColumnValues::$variant(Buffer::from_vec(values)), validity }
             }};
         }
 
@@ -717,7 +714,7 @@ impl FoldOutput<'_> {
                     builder.push(text);
                     validity.set_in_bounds(row, rows, value.is_valid());
                 }
-                Column { data: ColumnData::Str(builder.finish(), validity) }
+                Column { data: ColumnValues::Str(builder.finish()), validity }
             }
         })
     }

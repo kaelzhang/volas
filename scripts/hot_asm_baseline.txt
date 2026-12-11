@@ -5,9 +5,8 @@
 # The outer column span includes all back edges to the reviewed loop header.
 CheckpointFold::candidate max 537
 CheckpointFold::candidate column-span 305
-BucketReplay::replay_bucket_columns max 837
-BucketReplay::replay_bucket_columns column-span 591
-PreparedCheckpoint::land_forming max 1338
+FormingBar::fold_bar_inner max 837
+PreparedCheckpoint::land_checked max 1338
 combine_at max 495
 rolling_max max 306
 rolling_min max 306

@@ -39,14 +39,14 @@ empty input. The typed request takes a budget for output and scratch storage.
 
 ```rust
 use volas_compute::window;
-use volas_core::{Clock, Column, MemoryBudget, NanPolicy, VolasError};
+use volas_core::{Clock, Column, MemoryBudget, NanPolicy, QuantileInterpolation, VolasError};
 
 let data = Column::f64(vec![1.0, 3.0]);
 let mut budget = MemoryBudget::host_default();
 let mean = window::ewm_mean(&data, 0.5, false, Clock::Positions, 0, NanPolicy::Propagate, &mut budget).unwrap();
 assert_eq!(mean.as_f64().unwrap(), &[1.0, 2.0]);
 assert!(matches!(
-    window::quantile(&data, 2, 1, f64::INFINITY, "linear", Default::default(), &mut budget),
+    window::quantile(&data, 2, 1, f64::INFINITY, QuantileInterpolation::Linear, Default::default(), &mut budget),
     Err(VolasError::Value(_))
 ));
 ```

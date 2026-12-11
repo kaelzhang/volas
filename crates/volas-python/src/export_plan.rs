@@ -16,6 +16,7 @@
 
 mod alloc;
 
+#[cfg(test)]
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
@@ -92,8 +93,7 @@ pub(crate) struct ExportPlan {
     cells: usize,
 }
 
-/// A listed buffer, to release it.
-#[derive(Clone, Copy)]
+/// A listed buffer, affine (move-only) so it can be released at most once.
 pub(crate) struct Listed(usize);
 
 impl ExportPlan {
@@ -122,7 +122,8 @@ impl ExportPlan {
     /// pointers, then the objects (`objects` bytes). The pointers are returned;
     /// the objects stay held by whatever the array hands them to.
     pub(crate) fn object_array(&mut self, cells: usize, objects: u128) -> Listed {
-        self.boxed_array(cells, objects)[0]
+        let [pointers, _] = self.boxed_array(cells, objects);
+        pointers
     }
 
     /// An object array of `cells` boxed cells whose objects die with it (a
@@ -139,12 +140,13 @@ impl ExportPlan {
         for step in &self.steps {
             match *step {
                 Step::Build(_, bytes) => {
-                    held += bytes;
+                    held = held.saturating_add(bytes);
                     peak = peak.max(held);
                 }
                 Step::Release(at) => {
                     if let Step::Build(_, bytes) = self.steps[at] {
-                        held -= bytes;
+                        debug_assert!(held >= bytes, "export plan released more bytes than held");
+                        held = held.saturating_sub(bytes);
                     }
                 }
             }
@@ -178,7 +180,7 @@ pub(crate) struct Build {
 
 /// The error of an export that departs from its plan: a defect, never data.
 fn drift(what: String) -> PyErr {
-    PyRuntimeError::new_err(format!("export departs from its admitted plan: {what}"))
+    crate::errors::runtime_err(format!("export departs from its admitted plan: {what}"))
 }
 
 impl Build {
@@ -237,9 +239,9 @@ pub(crate) trait Catalog: Copy + 'static {
             .iter()
             .copied()
             .find(|export| export.name() == name)
-            .ok_or_else(|| PyValueError::new_err(format!("no export {name:?} has a plan here")))?;
+            .ok_or_else(|| crate::errors::val_err(format!("no export {name:?} has a plan here")))?;
         if filled && !export.fills() {
-            return Err(PyValueError::new_err(format!("{name} takes no na_value")));
+            return Err(crate::errors::val_err(format!("{name} takes no na_value")));
         }
         Ok(export)
     }
@@ -249,8 +251,8 @@ pub(crate) trait Catalog: Copy + 'static {
     fn requested(name: &str, filled: bool, typed: bool) -> PyResult<Self> {
         let export = Self::named(name, filled)?;
         match (export.typed(), typed) {
-            (false, true) => Err(PyValueError::new_err(format!("{name} takes no dtype"))),
-            (true, false) => Err(PyValueError::new_err(format!("{name} needs its dtype"))),
+            (false, true) => Err(crate::errors::val_err(format!("{name} takes no dtype"))),
+            (true, false) => Err(crate::errors::val_err(format!("{name} needs its dtype"))),
             _ => Ok(export),
         }
     }
@@ -452,6 +454,7 @@ mod tests {
 
     #[test]
     fn a_build_takes_only_the_buffers_its_plan_lists() {
+        crate::entry_budget::initialize();
         Python::attach(|py| {
             let (mask, float) = (numpy::dtype::<bool>(py), numpy::dtype::<f64>(py));
             let mut plan = ExportPlan::new(3);
@@ -495,6 +498,7 @@ mod tests {
         assert_eq!(SeriesExport::named("to_numpy", true).unwrap(), SeriesExport::Numpy);
         assert_eq!(FrameExport::named("exec_object", true).unwrap(), FrameExport::ExecObject);
         assert_eq!(FrameExport::requested("exec_dtype", true, true).unwrap(), FrameExport::ExecDtype);
+        crate::entry_budget::initialize();
         Python::attach(|py| {
             for refused in [SeriesExport::named("exec", false).err(), SeriesExport::named("items", true).err(), FrameExport::named("index", true).err()] {
                 assert!(refused.unwrap().is_instance_of::<PyValueError>(py));

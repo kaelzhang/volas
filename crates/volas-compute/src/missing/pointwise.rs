@@ -42,6 +42,32 @@ pub(crate) fn map_terms<const K: usize>(
     })
 }
 
+/// Fallible workspace-admitted version of [`map_terms`].
+#[inline(always)]
+pub(crate) fn map_terms_in<const K: usize>(
+    len: usize,
+    warmup: usize,
+    complete: bool,
+    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    live: u128,
+    reads: impl Fn(usize) -> [f64; K],
+    value: impl Fn(usize, [f64; K]) -> f64,
+) -> volas_core::Result<Vec<f64>> {
+    let mut out = match workspace {
+        Some(workspace) => workspace.alloc_vec(len, live)?,
+        None => volas_core::reserve_rows(len, "pointwise indicator terms")?,
+    };
+    if warmup >= len {
+        out.resize(len, f64::NAN);
+        return Ok(out);
+    }
+    fill_terms(&mut out, len, warmup, complete, reads, |i, inputs| {
+        let witness = inputs.into_iter().reduce(|a, b| a + b).unwrap_or(0.0);
+        (value(i, inputs), witness)
+    });
+    Ok(out)
+}
+
 #[inline(always)]
 fn map_terms_impl<const K: usize>(
     len: usize,
@@ -54,8 +80,21 @@ fn map_terms_impl<const K: usize>(
     if warmup >= len {
         return vec![f64::NAN; len];
     }
-    let start = warmup;
     let mut out = Vec::with_capacity(len);
+    fill_terms(&mut out, len, warmup, complete, reads, value_and_witness);
+    out
+}
+
+#[inline(always)]
+fn fill_terms<const K: usize>(
+    out: &mut Vec<f64>,
+    len: usize,
+    warmup: usize,
+    complete: bool,
+    reads: impl Fn(usize) -> [f64; K],
+    value_and_witness: impl Fn(usize, [f64; K]) -> (f64, f64),
+) {
+    let start = warmup;
     out.extend(std::iter::repeat_n(f64::NAN, start));
     let mut missing = false;
     if complete {
@@ -68,9 +107,8 @@ fn map_terms_impl<const K: usize>(
         }));
     }
     if missing {
-        repair_terms(&mut out, start, reads);
+        repair_terms(out, start, reads);
     }
-    out
 }
 
 #[cold]

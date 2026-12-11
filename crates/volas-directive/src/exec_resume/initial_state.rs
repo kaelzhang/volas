@@ -2,6 +2,7 @@
 
 use crate::operands::{Frame, Operands};
 use crate::types::Ast;
+#[cfg(test)]
 use volas_core::DataFrame;
 
 /// The carried state of `node` as of `df`'s row `end - 1` (`end` at most the frame's
@@ -10,12 +11,14 @@ use volas_core::DataFrame;
 /// finite stage cannot yet have reached its first output.
 ///
 /// Typed kernels retain the same seed and activity used by their column pass.
+#[cfg(test)]
 pub fn initial_state(df: &DataFrame, node: &Ast, end: usize, options: volas_core::IndicatorOptions) -> volas_core::Result<Option<Vec<f64>>> {
     let node = crate::bind::bind_for_execution(df, node)?;
     initial_state_in(Frame::from(df).with_options(options), &node, end)
 }
 
-pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
+#[cfg(test)]
+pub(crate) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
     let end = end.min(df.height());
     let unmet = |cmd: &crate::types::Command<crate::types::Bound>| {
         let args = &cmd.args;
@@ -37,7 +40,7 @@ pub(super) fn initial_state_in(df: Frame<'_>, node: &Ast, end: usize) -> volas_c
 }
 
 /// An explicit checkpoint can preserve a bounded finite seed during warm-up.
-pub(super) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
+pub(crate) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_core::Result<Option<Vec<f64>>> {
     crate::exec::validate_clocks(df, node.node())?;
     let end = end.min(df.height());
     if end == 0 || !super::states::can_carry_prefix(node, df.options(), Some(end)) { return Ok(None); }
@@ -46,7 +49,7 @@ pub(super) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_cor
     }).transpose()?;
     let df = df.with_fallback_storage(storage.as_ref());
     if super::chain::chained(node) {
-        return super::chain::capture(df, node, end, false);
+        return super::chain::capture(df, node, end);
     }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let cmd = super::bound(cmd);

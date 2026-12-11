@@ -56,14 +56,19 @@ def test_series_operator_documentation_links_to_one_rule():
 
     migration = _section(
         "docs/migration-3-to-4.md",
-        "### Python-object exports refuse an allocator they cannot price",
+        "### Python-object exports price boxed memory analytically",
     )
     now = re.search(r"^- Now: [^\n]+(?:\n {2}[^\n]+)*", migration, re.MULTILINE)
     assert now
+    now_text = " ".join(now[0].split())
     assert re.search(
-        r"Explicit dtype export of a text column raises `RuntimeError` .*?"
-        r"while `tracemalloc` is active",
-        " ".join(now[0].split()),
+        r"analytical boxed-object size estimates \(`sys\.getsizeof`",
+        now_text,
+    )
+    assert re.search(
+        r"Exports work under any Python allocator, including while `tracemalloc` "
+        r"is active and under CPython 3\.13's `mimalloc`",
+        now_text,
     )
     assert _section(target, heading).strip()
 

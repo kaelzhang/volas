@@ -9,11 +9,11 @@ fn column(df: &DataFrame, name: &str, row: usize) -> Option<Scalar> {
 }
 
 pub(super) fn evaluate(
-    df: &DataFrame, node: &BoundNode, row: usize,
+    df: &DataFrame, origin: usize, node: &BoundNode, row: usize,
     slots: &impl Fn(usize, usize) -> Option<Option<f64>>,
 ) -> Result<Option<Value>> {
-    let eval = |n, r| evaluate(df, n, r, slots);
-    let at_row = |error| super::recurrence::row_error(error, df.origin() + row);
+    let eval = |n, r| evaluate(df, origin, n, r, slots);
+    let at_row = |error| super::recurrence::row_error(error, origin + row);
     Ok(Some(match node {
         Node::Scalar(Number::Int(i)) => Value::Int(*i),
         Node::Scalar(Number::Float(f)) => Value::Float(*f),
@@ -41,12 +41,12 @@ pub(super) fn evaluate(
 
 /// The shared allocation-free operand reader for Own and Chain plans.
 pub(super) fn operand(
-    df: &DataFrame, cmd: &crate::types::Command<crate::types::Bound>,
+    df: &DataFrame, origin: usize, cmd: &crate::types::Command<crate::types::Bound>,
     slot: usize, default: &str, row: usize, slots: &impl Fn(usize, usize) -> Option<Option<f64>>,
 ) -> Result<Option<Scalar>> {
     match crate::exec::operand(&cmd.series, slot) {
         Some(Node::Data(name) | Node::Name(name)) if df.has_column(name) => Ok(column(df, name, row)),
-        Some(n) => evaluate(df, n, row, slots).map(|value| value.map(Value::scalar)),
+        Some(n) => evaluate(df, origin, n, row, slots).map(|value| value.map(Value::scalar)),
         None => Ok(column(df, default, row)),
     }
 }

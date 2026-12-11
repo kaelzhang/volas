@@ -33,7 +33,7 @@ fn datetime_to_integer_plans_share_values_and_validity() {
         let integers = input.astype_in_budget(target, &mut budget).unwrap();
         assert_eq!(integers.as_i64().unwrap().as_ptr(), input.as_datetime().unwrap().as_ptr());
         assert_eq!(integers.as_i64().unwrap(), input.as_datetime().unwrap());
-        assert_eq!(integers.validity_mask(true), input.validity_mask(true));
+        assert_eq!(integers.validity_mask(true).unwrap(), input.validity_mask(true).unwrap());
         assert_eq!(budget.committed(), 0);
     }
 }
@@ -47,7 +47,7 @@ fn epoch_cast_admits_values_and_validity_before_committing() {
         let want_valid = epochs.iter().map(|&epoch| epoch != NAT).collect::<Vec<_>>();
         let stamps = timestamps(epochs.clone());
         let ints = stamps.astype_in_budget(to_int, &mut MemoryBudget::with_cap(Some(values_bytes))).unwrap();
-        assert_eq!(ints.validity_mask(true), want_valid);
+        assert_eq!(ints.validity_mask(true).unwrap(), want_valid);
         for (row, &epoch) in epochs.iter().enumerate() {
             if want_valid[row] {
                 assert_eq!(ints.as_i64().unwrap()[row], epoch);
@@ -106,7 +106,7 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     assert!(frame.columns().iter().map(Column::storage_identity).eq(before.iter().copied()));
     assert_eq!(out.columns()[0].as_i64().unwrap(), &[1, 2]);
     assert_eq!(out.columns()[1].as_i64().unwrap()[0], 3);
-    assert_eq!(out.columns()[1].validity_mask(true), [true, false]);
+    assert_eq!(out.columns()[1].validity_mask(true).unwrap(), [true, false]);
 
     let epochs = DataFrame::new(
         vec!["first".into(), "second".into()],
@@ -122,7 +122,7 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     ));
     assert!(matches!(epochs.cast_columns(&targets, host - peak), Err(VolasError::Overflow(_))));
     assert_eq!(epochs.columns()[0].dtype(), DType::I64);
-    assert_eq!(epochs.columns()[0].validity_mask(true), [true, false]);
+    assert_eq!(epochs.columns()[0].validity_mask(true).unwrap(), [true, false]);
     assert_eq!(epochs.columns()[1].as_i64().unwrap(), &[2, i64::MAX]);
 }
 
@@ -192,7 +192,7 @@ fn integer_and_boolean_text_prices_match_written_cells() {
         let target = CastTarget::DType(DType::Utf8);
         let out = col.astype(target).unwrap();
         assert_eq!(target.action(&col).unwrap().persistent_bytes(), out.storage_bytes());
-        assert_eq!(out.validity_mask(true), col.validity_mask(true));
+        assert_eq!(out.validity_mask(true).unwrap(), col.validity_mask(true).unwrap());
         let whole = text_cast_price(cells.iter().copied());
         assert_eq!(whole.payload_bytes, expected.iter().flatten().map(|text| text.len() as u128).sum::<u128>());
         assert_eq!(whole.has_missing, expected.iter().any(Option::is_none));

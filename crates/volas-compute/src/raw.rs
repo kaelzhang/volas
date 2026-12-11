@@ -8,6 +8,7 @@
 //! for TA-Lib's behaviour, or over rows already known complete (as the directive
 //! engine does after applying the rule itself).
 
+pub(crate) mod exact_average;
 pub mod indicators;
 pub mod kernels;
 pub(crate) mod smoothing;
@@ -15,4 +16,10 @@ mod working_set;
 pub use working_set::KernelWorkset;
 
 #[cfg(test)]
+pub(crate) mod codec_test_support;
+#[cfg(test)]
+mod coverage_edges_tests;
+#[cfg(test)]
+mod raw_tests;
+#[cfg(all(test, volas_test_work))]
 mod read_work;

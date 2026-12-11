@@ -48,9 +48,9 @@ fn order_is_computed_for_every_kind() {
 #[test]
 fn derived_indexes_recompute_their_order() {
     let ix = int(&[3, 0, 1, 2]);
-    assert_eq!(order(&ix.slice(1, 4)), (true, false));
+    assert_eq!(order(&ix.try_slice(1, 4).unwrap()), (true, false));
     assert_eq!(order(&ix.take(&[0, 1]).unwrap()), (false, true));
-    assert_eq!(order(&Index::new(None, crate::IndexKind::Range { start: 0, len: 5 }).unwrap().slice(2, 4)), (true, false));
+    assert_eq!(order(&Index::new(None, crate::IndexKind::Range { start: 0, len: 5 }).unwrap().try_slice(2, 4).unwrap()), (true, false));
     let mut grown = int(&[1, 2]);
     grown.extend(&int(&[0])).unwrap();
     assert_eq!(order(&grown), (false, false));

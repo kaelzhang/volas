@@ -680,15 +680,11 @@ dependencies = [
 [[package]]
 name = "volas-numeric"
 version = "3.0.4"
-dependencies = [
- "num-bigint",
-]
 
 [[package]]
 name = "volas-python"
 version = "3.0.4"
 dependencies = [
- "libc",
  "ndarray",
  "numpy",
  "pyo3",
@@ -697,7 +693,6 @@ dependencies = [
  "volas-core",
  "volas-directive",
  "volas-io",
- "volas-numeric",
  "volas-time",
 ]
 

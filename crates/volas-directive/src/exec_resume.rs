@@ -13,15 +13,26 @@
 use std::borrow::Cow;
 
 use crate::bind::bind_bare;
-use crate::complete::BoundCommand;
-use crate::spec::Resume;
-use crate::types::{Ast, Bound, BoundNode, Command, Node};
+use crate::spec::{CommandSpec, Resume};
+use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node};
 use states::can_carry;
+
+/// A bound command: canonical name / sub, typed arguments, `@` series, its line's spec.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundCommand<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) sub: Option<&'a str>,
+    pub(crate) args: &'a [ArgValue],
+    pub(crate) series: &'a [BoundNode],
+    pub(crate) spec: &'a CommandSpec,
+}
 
 // A declined continuation is distinct from a failed allocation.
 macro_rules! continued {
     ($value:expr) => {{
-        let Some(value) = $value else { return Ok(None); };
+        let Some(value) = $value else {
+            return Ok(None);
+        };
         value
     }};
 }
@@ -31,33 +42,53 @@ mod chain;
 pub(crate) mod plan;
 pub(crate) use chain::plan as continuation_for;
 pub(crate) mod history;
+pub(crate) mod initial_state;
+mod mavp;
 pub(crate) mod window_context;
-mod initial_state;
-pub(crate) mod mavp;
-pub(crate) use mavp::values as mavp_values;
-pub(crate) mod prefix;
-pub(crate) mod resume;
-pub(crate) mod scalar;
-pub(crate) mod recurrence;
-mod states;
-pub(crate) mod state;
-mod row;
-mod workset;
-#[cfg(all(test, debug_assertions))]
+pub(crate) use mavp::{required_raw_from, values as mavp_values};
+#[cfg(all(test, volas_test_work))]
 mod projection_read_tests;
+pub(crate) mod recurrence;
+pub(crate) mod resume;
+mod row;
+pub(crate) mod state;
+mod states;
 #[cfg(test)]
 mod working_set_tests;
-pub use history::{capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns, checkpoints, validate_checkpoint_record, replay, replay_live, replay_raw};
-pub(crate) use history::propagate_memory;
+mod workset;
 pub use history::inputs_present;
+pub(crate) use history::propagate_memory;
+pub use history::{
+    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns, checkpoints,
+    replay, replay_live, validate_checkpoint_record,
+};
+#[cfg(test)]
 pub use initial_state::initial_state;
-pub use state::validate_state_record_by;
-pub use resume::execute_resume;
-pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
 pub(crate) use recurrence::typed_values;
-pub use states::{capture_states, execute_with_states, execute_with_states_and_anchors, execute_with_states_and_anchors_in, execute_for_cache, TerminalStates, WithCheckpoints, WithStates};
+pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
+pub use resume::execute_resume;
+pub use state::validate_state_record_by;
 pub use states::execute_for_live_cache;
+pub(crate) use states::execute_for_live_cache_in;
+#[cfg(test)]
+pub use states::execute_with_states;
+pub use states::{
+    execute_for_cache, execute_with_states_and_anchors, execute_with_states_and_anchors_in,
+    TerminalStates, WithCheckpoints, WithStates,
+};
 pub(crate) use states::{freeze_endpoints, publication_endpoints};
+
+/// True when any continuation stage in `node` uses a covered-prefix retention policy.
+pub(crate) fn uses_covered_prefix(node: &Ast) -> bool {
+    match node.continuation() {
+        crate::types::Continuation::Own(cmd) => recurrence::kernel(&bound(cmd))
+            .ok()
+            .flatten()
+            .is_some_and(|k| k.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix),
+        crate::types::Continuation::Chain(chain) => chain.nodes.iter().any(uses_covered_prefix),
+        crate::types::Continuation::None => false,
+    }
+}
 
 /// The bound command run by a continuation, including a bare command name.
 fn as_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
@@ -89,20 +120,36 @@ fn resume_of(cmd: &Command<Bound>) -> Resume {
 /// merely because its inputs contain a missing row.
 fn window_start(cmd: &Command<Bound>, row: usize) -> usize {
     let lookback = operand_lookback(cmd);
-    let warm = if lookback == 0 { 0 } else { crate::lookback::warm_span(lookback) };
+    let warm = if lookback == 0 {
+        0
+    } else {
+        crate::lookback::warm_span(lookback)
+    };
     row.saturating_sub(warm)
 }
 
 fn operand_lookback(cmd: &Command<Bound>) -> usize {
-    cmd.series.iter().map(crate::lookback::lookback_node).max().unwrap_or(0)
+    cmd.series
+        .iter()
+        .map(crate::lookback::lookback_node)
+        .max()
+        .unwrap_or(0)
 }
 
 use window_context::needs_observation_prefix;
 
-fn holds_operands(df: &volas_core::DataFrame, node: &Ast, from: usize, since: usize, options: volas_core::IndicatorOptions) -> bool {
-    let full_prefix = (df.origin() == since).then_some(from);
-    states::can_carry_prefix(node, options, full_prefix) && from >= crate::lookback::first_real_row(df.origin(), since, || match node.continuation() {
-        crate::types::Continuation::Own(cmd) => operand_lookback(cmd),
-        _ => node.resume_inputs(),
-    })
+fn holds_operands(
+    origin: usize,
+    node: &Ast,
+    from: usize,
+    since: usize,
+    options: volas_core::IndicatorOptions,
+) -> bool {
+    let full_prefix = (origin == since).then_some(from);
+    states::can_carry_prefix(node, options, full_prefix)
+        && from
+            >= crate::lookback::first_real_row(origin, since, || match node.continuation() {
+                crate::types::Continuation::Own(cmd) => operand_lookback(cmd),
+                _ => node.resume_inputs(),
+            })
 }

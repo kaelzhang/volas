@@ -1,6 +1,6 @@
-use volas_compute::raw::indicators as raw;
-use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
-use volas_core::dataframe::RingSeed;
+use volas_compute::indicators;
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
+use volas_compute::ring::RingSeed;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Validity, VolasError};
 
@@ -15,6 +15,19 @@ fn workspace(bytes: u128) -> AdmittedWorkspace {
 
 fn bits(value: Option<f64>) -> Option<u64> {
     value.map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() })
+}
+
+fn unwrap_value(outcome: StepOutcome) -> Option<f64> {
+    match outcome {
+        StepOutcome::Value(v) => v,
+        StepOutcome::RescaleDeclined => panic!("unexpected rescale decline"),
+    }
+}
+
+fn col_to_f64(col: Column) -> Vec<f64> {
+    (0..col.len())
+        .map(|i| if col.is_valid(i) { col.get_f64(i) } else { f64::NAN })
+        .collect()
 }
 
 fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], expected: &[f64]) {
@@ -46,7 +59,9 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
         if ring_nodes == 0 {
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(mark).then(|| col.get_f64(mark))).collect();
             let mut next = vec![0.0; words.len()];
-            let value = codec.advance_words(words, &mut next, absolute, &values, codec.clock(), &workspace(0)).unwrap();
+            let value = unwrap_value(
+                codec.advance_words(words, &mut next, absolute, &values, codec.clock(), &workspace(0)).unwrap(),
+            );
             let fresh = codec.capture(inputs, ORIGIN, 0..mark + 1, &storage).unwrap();
             let mut expected = vec![0.0; fresh.word_len()];
             codec.write_words(&fresh, &mut expected).unwrap();
@@ -59,7 +74,9 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
         }
         for row in mark..rows {
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(row).then(|| col.get_f64(row))).collect();
-            let value = codec.advance_row(&mut live, ORIGIN + row, &values, codec.clock(), &storage).unwrap();
+            let value = unwrap_value(
+                codec.advance_row(&mut live, ORIGIN + row, &values, codec.clock(), &storage).unwrap(),
+            );
             assert_eq!(bits(value), bits(pass.values.is_valid(row).then(|| pass.values.get_f64(row))), "{name} row {row}");
         }
         let mut after = vec![0.0; live.word_len()];
@@ -83,17 +100,18 @@ fn missing_indicator_codecs_match_batch_and_restore_every_anchor() {
     let [c, h, l, o, v] = [&close, &high, &low, &open, &volume].map(|x| Column::f64(x.clone()));
     let period = 5;
     let options = IndicatorOptions::default();
+    let mut b = MemoryBudget::host_default();
     let cases = [
-        (IndicatorKernel::Kst, vec![&c], raw::kst(&close, 17)),
-        (IndicatorKernel::Tsi { long: 6, short: 3 }, vec![&c], raw::tsi(&close, 6, 3)),
-        (IndicatorKernel::Trix { period }, vec![&c], raw::trix(&close, period)),
-        (IndicatorKernel::AccelerationBand { period, upper: true }, vec![&h, &l], raw::accbands_upper(&high, &low, period, 17)),
-        (IndicatorKernel::AccelerationBand { period, upper: false }, vec![&h, &l], raw::accbands_lower(&high, &low, period, 17)),
-        (IndicatorKernel::IntradayMomentum { period }, vec![&o, &c], raw::imi(&open, &close, period, 17)),
-        (IndicatorKernel::EaseOfMovement { period }, vec![&h, &l, &v], raw::emv(&high, &low, &volume, period, 17)),
-        (IndicatorKernel::UltimateOscillator { periods: [3, 5, 7] }, vec![&h, &l, &c], raw::ultosc(&high, &low, &close, 3, 5, 7, 17)),
-        (IndicatorKernel::WilliamsVariableAccumulationDistribution { period }, vec![&o, &h, &l, &c, &v], raw::wvad(&open, &high, &low, &close, &volume, period, 17)),
-        (IndicatorKernel::Beta { period }, vec![&c, &o], raw::beta(&close, &open, period, 17)),
+        (IndicatorKernel::Kst, vec![&c], col_to_f64(indicators::kst(&c, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::Tsi { long: 6, short: 3 }, vec![&c], col_to_f64(indicators::tsi(&c, 6, 3, options, &mut b).unwrap())),
+        (IndicatorKernel::Trix { period }, vec![&c], col_to_f64(indicators::trix(&c, period, options, &mut b).unwrap())),
+        (IndicatorKernel::AccelerationBand { period, upper: true }, vec![&h, &l], col_to_f64(indicators::accbands_upper(&h, &l, period, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::AccelerationBand { period, upper: false }, vec![&h, &l], col_to_f64(indicators::accbands_lower(&h, &l, period, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::IntradayMomentum { period }, vec![&o, &c], col_to_f64(indicators::imi(&o, &c, period, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::EaseOfMovement { period }, vec![&h, &l, &v], col_to_f64(indicators::emv(&h, &l, &v, period, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::UltimateOscillator { periods: [3, 5, 7] }, vec![&h, &l, &c], col_to_f64(indicators::ultosc(&h, &l, &c, 3, 5, 7, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::WilliamsVariableAccumulationDistribution { period }, vec![&o, &h, &l, &c, &v], col_to_f64(indicators::wvad(&o, &h, &l, &c, &v, period, 17, options, &mut b).unwrap())),
+        (IndicatorKernel::Beta { period }, vec![&c, &o], col_to_f64(indicators::beta(&c, &o, period, 17, options, &mut b).unwrap())),
     ];
     let names = ["KST", "TSI", "TRIX", "acceleration upper", "acceleration lower", "IMI", "EMV", "ultimate oscillator", "WVAD", "beta"];
     for ((kernel, inputs, expected), name) in cases.into_iter().zip(names) {
@@ -114,7 +132,10 @@ fn ema_oscillators_keep_a_fixed_record_while_unseeded() {
         let pass = codec.capture_pass(&[&column], 19, 0..8, &[1, 4, 7], &workspace(8192)).unwrap();
         assert_eq!(pass.values.null_count(), 8);
         let mut live = codec.restore(&pass.after, &workspace(0)).unwrap();
-        assert_eq!(codec.advance_row(&mut live, 27, &[Some(2.0)], Clock::Observations, &workspace(0)).unwrap(), None);
+        assert_eq!(
+            codec.advance_row(&mut live, 27, &[Some(2.0)], Clock::Observations, &workspace(0)).unwrap(),
+            StepOutcome::Value(None),
+        );
         let mut corrupted = pass.after;
         *corrupted.last_mut().unwrap() = f64::INFINITY;
         assert!(codec.restore(&corrupted, &workspace(0)).is_err());
@@ -147,10 +168,15 @@ fn ema_oscillators_resume_decay_and_scale_changes_with_their_batch_bits() {
     let subnormal = [vec![2.0_f64.powi(-1022); 7], vec![0.0; 60], vec![2.0_f64.powi(-600)]].concat();
     let mut momentum = vec![1.0; 1200];
     momentum[..2].copy_from_slice(&[0.0, 10.0]);
+    let opts = IndicatorOptions::default();
+    let mut b = MemoryBudget::host_default();
+    let imp_col = Column::f64(impulse.clone());
+    let sub_col = Column::f64(subnormal.clone());
+    let mom_col = Column::f64(momentum.clone());
     for (kernel, input, expected, from) in [
-        (IndicatorKernel::Trix { period: 2 }, &impulse, raw::trix(&impulse, 2), 1597),
-        (IndicatorKernel::Trix { period: 3 }, &subnormal, raw::trix(&subnormal, 3), 66),
-        (IndicatorKernel::Tsi { long: 3, short: 3 }, &momentum, raw::tsi(&momentum, 3, 3), 1197),
+        (IndicatorKernel::Trix { period: 2 }, &impulse, col_to_f64(indicators::trix(&imp_col, 2, opts, &mut b).unwrap()), 1597),
+        (IndicatorKernel::Trix { period: 3 }, &subnormal, col_to_f64(indicators::trix(&sub_col, 3, opts, &mut b).unwrap()), 66),
+        (IndicatorKernel::Tsi { long: 3, short: 3 }, &momentum, col_to_f64(indicators::tsi(&mom_col, 3, 3, opts, &mut b).unwrap()), 1197),
     ] {
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
         let column = Column::f64(input.clone());
@@ -159,7 +185,9 @@ fn ema_oscillators_resume_decay_and_scale_changes_with_their_batch_bits() {
         codec.write_words(&live, &mut words).unwrap();
         live = codec.restore(&words, &workspace(0)).unwrap();
         for row in from..input.len() {
-            let value = codec.advance_row(&mut live, row, &[Some(input[row])], Clock::Observations, &workspace(0)).unwrap();
+            let value = unwrap_value(
+                codec.advance_row(&mut live, row, &[Some(input[row])], Clock::Observations, &workspace(0)).unwrap(),
+            );
             assert_eq!(bits(value), bits(Some(expected[row])), "row {row}");
         }
     }
@@ -176,8 +204,9 @@ fn trix_uses_the_carried_denominator_at_the_maximum_decay_scale() {
     let mut words = vec![0.0; current.word_len()];
     codec.write_words(&current, &mut words).unwrap();
     let [lo, hi] = ScalePower::from_exponent(ScalePower::MAX_EXPONENT).encode();
-    let body = words.len() - 30;
-    for stage in words[body..].chunks_exact_mut(10) {
+    let stage_words = (words.len() - 31) / 3;
+    let body = words.len() - 3 * stage_words;
+    for stage in words[body..].chunks_exact_mut(stage_words) {
         assert_eq!(stage[0], 1.0);
         assert_eq!(stage[5], 0.0);
         stage[4] = 2.0_f64.powi(-500);
@@ -186,7 +215,7 @@ fn trix_uses_the_carried_denominator_at_the_maximum_decay_scale() {
     }
     let mut restored = codec.restore(&words, &storage).unwrap();
     let value = codec.advance_row(&mut restored, 90, &[Some(91.0)], Clock::Observations, &storage).unwrap();
-    assert_eq!(value, Some(f64::INFINITY));
+    assert_eq!(value, StepOutcome::Value(Some(f64::INFINITY)));
     words[body + 5] += f64::from(ScalePower::BLOCK);
     assert!(codec.restore(&words, &storage).is_err());
 }

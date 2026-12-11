@@ -2,17 +2,17 @@
 
 use std::ops::Range;
 
+mod codec;
+
 use super::{parameters, Observation};
 use crate::resume::pipeline::{self, Update};
 use crate::resume::{
-    capacity_error, invalid_state, read_integer, write_integer, AdmittedWorkspace, Body, Clock,
-    Column, IndicatorCodec, IndicatorCursor, IndicatorOptions, IndicatorState, KernelPass,
-    KernelPoints, MaStage, MaterializationPlan, MemoryBudget, NanPolicy, Result, RowInput,
+    capacity_error, invalid_state, read_integer, write_integer, AdmittedWorkspace, Clock, Column,
+    IndicatorCodec, IndicatorCursor, IndicatorOptions, MaStage, NanPolicy, Result, RowInput,
     StageSpec, StageSpecs, StageState, Words, HEADER,
 };
-use volas_core::{BufferKind, DType, ValiditySpec};
 
-const SCHEMA: f64 = 765_216.0;
+const SCHEMA: f64 = crate::resume::wire::SCHEMA_MAVP_COVERED;
 const RECORD: usize = HEADER + 8;
 const OBSERVATION_WORDS: usize = 3;
 
@@ -225,7 +225,8 @@ impl Covered {
         for lane in &mut self.lanes {
             let spec = specs.at(lane.index);
             let (candidate, projection) =
-                pipeline::preview(&lane.state, spec, cursor, row, &[price], options)?;
+                pipeline::preview(&lane.state, spec, cursor, row, &[price], options)
+                    .map_err(crate::resume::StepError::into_volas_error)?;
             if let (Update::Window(spec, _), StageState::Window(window)) =
                 (&candidate, &mut lane.state)
             {
@@ -346,12 +347,17 @@ impl Covered {
         words.len != 0 && words.get(0).to_bits() == SCHEMA.to_bits()
     }
 
-    pub(in crate::resume) fn inspect(
+    #[allow(clippy::too_many_arguments)]
+    fn walk_prefix(
         codec: &IndicatorCodec,
-        specs: StageSpecs,
         words: Words<'_>,
-    ) -> Result<(IndicatorCursor, usize)> {
-        let (cursor, count, run, retained_to, kept) = read_header(codec, words)?;
+        cursor: IndicatorCursor,
+        count: usize,
+        run: usize,
+        retained_to: usize,
+        kept: usize,
+        mut on_obs: impl FnMut(Observation),
+    ) -> Result<()> {
         let mut previous = None;
         for i in 0..kept {
             let seen = read_observation(words, i).ok_or_else(invalid_state)?;
@@ -363,6 +369,7 @@ impl Covered {
                 return Err(invalid_state());
             }
             previous = Some(seen.row);
+            on_obs(seen);
         }
         if (cursor.last_observation.is_some_and(|row| row < retained_to)
             && (count != kept || previous != cursor.last_observation))
@@ -370,58 +377,73 @@ impl Covered {
         {
             return Err(invalid_state());
         }
+        Ok(())
+    }
 
+    fn walk_lanes(
+        specs: StageSpecs,
+        cursor: IndicatorCursor,
+        words: Words<'_>,
+        kept: usize,
+        count: usize,
+        mut on_lane: impl FnMut(usize, StageSpec, Words<'_>) -> Result<()>,
+    ) -> Result<()> {
         let mut offset = RECORD + kept * OBSERVATION_WORDS;
         let mut previous = None;
         let (_, max, kind) = parameters(specs);
-        if offset < words.len && count <= MaStage::new(max, kind).expect("MAVP stage").lookback() {
+        let max_lookback = MaStage::new(max, kind).ok_or_else(invalid_state)?.lookback();
+        if offset < words.len && count <= max_lookback {
             return Err(invalid_state());
         }
         while offset < words.len {
             let (index, spec, width) = read_lane(specs, cursor, words, offset)?;
-            if previous.is_some_and(|old| index <= old)
-                || !spec.inspect(words.sub(offset + 2, width), cursor)
-            {
+            if previous.is_some_and(|old| index <= old) {
                 return Err(invalid_state());
             }
+            on_lane(index, spec, words.sub(offset + 2, width))?;
             previous = Some(index);
             offset += 2 + width;
         }
+        Ok(())
+    }
+
+    pub(in crate::resume) fn inspect(
+        codec: &IndicatorCodec,
+        specs: StageSpecs,
+        words: Words<'_>,
+    ) -> Result<(IndicatorCursor, usize)> {
+        let (cursor, count, run, retained_to, kept) = read_header(codec, words)?;
+        Self::walk_prefix(codec, words, cursor, count, run, retained_to, kept, |_| {})?;
+        Self::walk_lanes(specs, cursor, words, kept, count, |_, spec, lane| {
+            spec.inspect(lane, cursor).then_some(()).ok_or_else(invalid_state)
+        })?;
         Ok((cursor, retained_to))
     }
 
-    pub(in crate::resume) fn restore(
+    pub(in crate::resume) fn decode(
         codec: &IndicatorCodec,
         specs: StageSpecs,
         words: Words<'_>,
         workspace: &AdmittedWorkspace,
-    ) -> Result<Self> {
+    ) -> Result<(IndicatorCursor, Self)> {
         let (cursor, count, run, retained_to, kept) = read_header(codec, words)?;
         let mut state = Self::new(cursor.history_start);
         state.count = count;
         state.run = run;
         state.retained_to = retained_to;
         state.prefix = workspace.alloc_vec(kept, 0)?;
-        for i in 0..kept {
-            state
-                .prefix
-                .push(read_observation(words, i).expect("inspected retained prices"));
-        }
-        let mut offset = RECORD + kept * OBSERVATION_WORDS;
-        while offset < words.len {
-            let (index, spec, width) = read_lane(specs, cursor, words, offset)?;
+        Self::walk_prefix(codec, words, cursor, count, run, retained_to, kept, |seen| {
+            state.prefix.push(seen);
+        })?;
+        Self::walk_lanes(specs, cursor, words, kept, count, |index, spec, lane| {
             let resident = state.resident();
             let needed = state.lanes.len() + 1;
             Self::reserve(&mut state.lanes, needed, workspace, resident)?;
-            let mut activity = spec.start(&workspace.with_resident(state.resident()))?;
-            activity.read(spec, words.sub(offset + 2, width), cursor);
-            state.lanes.push(Lane {
-                index,
-                state: activity,
-            });
-            offset += 2 + width;
-        }
-        Ok(state)
+            let activity = spec.decode(lane, cursor, &workspace.with_resident(state.resident()))?;
+            state.lanes.push(Lane { index, state: activity });
+            Ok(())
+        })?;
+        Ok((cursor, state))
     }
 }
 
@@ -567,310 +589,10 @@ fn quote_scratch_words(specs: StageSpecs, rows: usize) -> usize {
     rows.saturating_sub(warm).min(specs.len())
 }
 
-impl IndicatorCodec {
-    fn mavp_specs(&self) -> Result<StageSpecs> {
-        self.kernel
-            .stage_specs()
-            .filter(|specs| matches!(specs, StageSpecs::Mavp { .. }))
-            .ok_or_else(invalid_state)
-    }
-
-    /// First raw row still required to resume a validated covered record.
-    pub fn mavp_retained_to(&self, len: usize, word_at: impl Fn(usize) -> f64) -> Result<usize> {
-        let words = Words {
-            at: &word_at,
-            start: 0,
-            len,
-        };
-        let (_, retained_to) = Covered::inspect(self, self.mavp_specs()?, words)?;
-        Ok(retained_to)
-    }
-
-    /// Scratch for the selector scan, admitted separately from captured activity.
-    pub fn mavp_quote_scratch_bytes(&self, rows: usize) -> Result<u128> {
-        Ok(quote_scratch_words(self.mavp_specs()?, rows) as u128 * size_of::<usize>() as u128)
-    }
-
-    /// Price a fresh covered pass, using absolute endpoint marks.
-    pub fn quote_mavp(
-        &self,
-        source: &MavpSource<'_>,
-        rows: Range<usize>,
-        marks: &[usize],
-        workspace: &AdmittedWorkspace,
-    ) -> Result<MavpQuote> {
-        let specs = self.mavp_specs()?;
-        source.validate()?;
-        if rows.start < source.coverage.start
-            || rows.end > source.coverage.end
-            || rows.start > rows.end
-            || marks.windows(2).any(|pair| pair[0] >= pair[1])
-            || marks
-                .iter()
-                .any(|&mark| mark <= rows.start || mark > rows.end)
-        {
-            return Err(invalid_state());
-        }
-        let mut lanes = workspace.alloc_vec(quote_scratch_words(specs, rows.len()), 0)?;
-        let mut marks = marks.iter().copied().peekable();
-        let mut quote = MavpQuote {
-            after_words: RECORD,
-            before_words: RECORD,
-            point_words: 0,
-            peak_state_bytes: 0,
-            retained_price_bytes: 0,
-        };
-        let mut retained = 0;
-        let mut count = 0;
-        let mut run = 0;
-        for row in rows.clone() {
-            if let Some(input) = source.observation(row, self.options.nan_policy)? {
-                count += 1;
-                run += 1;
-                retained += usize::from(row < source.keep_from);
-                if ready(specs, self.options, count, run) {
-                    if let Some(index) = Covered::selection(specs, input) {
-                        if let Err(at) = lanes.binary_search(&index) {
-                            lanes.insert(at, index);
-                        }
-                    }
-                }
-            } else {
-                run = 0;
-            }
-            let prefix = row + 1 - rows.start;
-            let mark = marks.next_if_eq(&(row + 1)).is_some();
-            if mark || rows.end - row <= 2 {
-                let width = record_words(specs, prefix, retained, lanes.iter().copied())?;
-                if mark {
-                    quote.point_words = quote
-                        .point_words
-                        .checked_add(width)
-                        .ok_or_else(capacity_error)?;
-                }
-                if row + 1 == rows.end {
-                    quote.after_words = width;
-                } else if rows.end - row == 2 {
-                    quote.before_words = width;
-                }
-            }
-        }
-        quote.peak_state_bytes = activity_bytes(specs, rows.len(), lanes.into_iter())
-            + self.mavp_quote_scratch_bytes(rows.len())?;
-        quote.retained_price_bytes = retained_price_bytes(retained);
-        Ok(quote)
-    }
-
-    /// Capture values and state words with dormant periods recoverable from
-    /// covered raw inputs and the separately priced retained prefix.
-    pub fn capture_mavp_pass(
-        &self,
-        source: &MavpSource<'_>,
-        rows: Range<usize>,
-        marks: &[usize],
-        workspace: &AdmittedWorkspace,
-    ) -> Result<KernelPass> {
-        let specs = self.mavp_specs()?;
-        let quote = self.quote_mavp(source, rows.clone(), marks, workspace)?;
-        let points =
-            KernelPoints::uniform_capture_bytes(marks.len(), 0).1 + quote.point_words as u128 * 8;
-        let terminals = (quote.after_words as u128 + quote.before_words as u128) * 8;
-        let column = BufferKind::FixedColumn {
-            dtype: DType::F64,
-            rows: rows.len(),
-            spare: 0,
-            validity: ValiditySpec::Bitmap { rows: rows.len() },
-        };
-        let output_bytes =
-            column.bytes() + column.vec_column_owner_bytes().expect("fixed F64 output");
-        let activity = quote.peak_state_bytes + quote.retained_price_bytes;
-        workspace.check(rows.len(), output_bytes + points + terminals + activity)?;
-        let (plan, slot) = MaterializationPlan::single("MAVP values", rows.len(), column);
-        let mut budget = MemoryBudget::with_cap(Some(output_bytes as u64));
-        let mut storage = plan.admit(&mut budget)?;
-        let mut values = storage.alloc_vec(slot, rows.len())?;
-        let mut validity = storage.alloc_validity_builder(slot, rows.len())?;
-        let mut points = KernelPoints::try_with_reserved_workspace(
-            marks.len(),
-            quote.point_words,
-            Some(workspace.with_resident(output_bytes + terminals + activity)),
-        )?;
-        let row_storage = workspace.with_resident(
-            output_bytes
-                + terminals
-                + KernelPoints::uniform_capture_bytes(marks.len(), 0).1
-                + quote.point_words as u128 * 8,
-        );
-        let mut state = Covered::new(rows.start);
-        let mut cursor = IndicatorCursor::new(rows.start);
-        let mut before = workspace.alloc_vec(quote.before_words, output_bytes)?;
-        before.resize(quote.before_words, 0.0);
-        let mut after = workspace.alloc_vec(
-            quote.after_words,
-            output_bytes + quote.before_words as u128 * 8,
-        )?;
-        after.resize(quote.after_words, 0.0);
-        if rows.is_empty() {
-            state.write(specs, &self.binding, cursor, &mut before);
-        }
-        let mut requested = marks.iter().copied().peekable();
-        for row in rows.clone() {
-            if row + 1 == rows.end {
-                state.write(specs, &self.binding, cursor, &mut before);
-            }
-            let (next, value) =
-                state.advance(specs, cursor, row, source, self.options, &row_storage)?;
-            cursor = next;
-            values.push(value.unwrap_or_default());
-            validity.extend([value.is_some()]);
-            if requested.next_if_eq(&cursor.next_row).is_some() {
-                let width = state.word_len(specs, cursor);
-                points.try_capture(cursor.next_row, width, |words| {
-                    let start = words.len();
-                    words.resize(start + width, 0.0);
-                    state.write(specs, &self.binding, cursor, &mut words[start..]);
-                })?;
-            }
-        }
-        state.write(specs, &self.binding, cursor, &mut after);
-        let values = Column::f64_with(values, validity.finish())?;
-        storage.finish();
-        Ok(KernelPass {
-            values,
-            before,
-            after,
-            points,
-        })
-    }
-
-    /// Advance a covered checkpoint from the absolute row at its cursor.
-    /// The supplied raw operands must cover every previously unretained row.
-    pub fn advance_mavp(
-        &self,
-        state: &mut IndicatorState,
-        source: &MavpSource<'_>,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Option<f64>> {
-        self.require_state(state)?;
-        source.validate()?;
-        let specs = self.mavp_specs()?;
-        let Body::MavpCovered(activity) = &mut state.body else {
-            return Err(invalid_state());
-        };
-        let (cursor, value) = activity.advance(
-            specs,
-            state.cursor,
-            state.cursor.next_row,
-            source,
-            self.options,
-            workspace,
-        )?;
-        state.cursor = cursor;
-        Ok(value)
-    }
-
-    /// Quote the successor at the current cursor, including any dormant period
-    /// first selected there and newly covered rows that are about to be dropped.
-    pub fn quote_mavp_step(
-        &self,
-        state: &IndicatorState,
-        source: &MavpSource<'_>,
-    ) -> Result<MavpStepQuote> {
-        self.require_state(state)?;
-        source.validate()?;
-        let specs = self.mavp_specs()?;
-        let Body::MavpCovered(activity) = &state.body else {
-            return Err(invalid_state());
-        };
-        let cursor = state.cursor;
-        let input = source.observation(cursor.next_row, self.options.nan_policy)?;
-        let next = cursor.candidate(cursor.next_row, input.is_some())?;
-        let rows = next.range().len();
-        let count = activity.count + usize::from(input.is_some());
-        let run = if input.is_some() { activity.run + 1 } else { 0 };
-        let new_lane = input
-            .filter(|_| ready(specs, self.options, count, run))
-            .and_then(|input| Covered::selection(specs, input))
-            .filter(|index| {
-                activity
-                    .lanes
-                    .binary_search_by_key(index, |lane| lane.index)
-                    .is_err()
-            });
-        let (_, retained) = activity.retention(source, next.next_row, self.options.nan_policy)?;
-        let lanes = || activity.lanes.iter().map(|lane| lane.index).chain(new_lane);
-        let words = record_words(specs, rows, retained, lanes())?;
-        let current_prefix = activity.prefix.capacity() as u128 * size_of::<Observation>() as u128;
-        let peak_state_bytes =
-            activity.resident() - current_prefix + activity_bytes(specs, rows, lanes());
-        Ok(MavpStepQuote {
-            words,
-            peak_state_bytes,
-            retained_price_bytes: current_prefix + retained_price_bytes(retained),
-        })
-    }
-
-    /// Price eviction at the current cursor, without selecting or advancing a lane.
-    pub fn quote_mavp_retention(
-        &self,
-        state: &IndicatorState,
-        source: &MavpSource<'_>,
-    ) -> Result<MavpStepQuote> {
-        self.require_state(state)?;
-        source.validate()?;
-        let specs = self.mavp_specs()?;
-        let Body::MavpCovered(activity) = &state.body else {
-            return Err(invalid_state());
-        };
-        let (_, retained) =
-            activity.retention(source, state.cursor.next_row, self.options.nan_policy)?;
-        let capacity = activity.prefix.capacity();
-        let observation_bytes = size_of::<Observation>() as u128;
-        let current_prefix = capacity as u128 * observation_bytes;
-        let additional = if retained > capacity {
-            grown_capacity(capacity, retained) as u128 * observation_bytes
-        } else {
-            0
-        };
-        let words = record_words(
-            specs,
-            state.cursor.range().len(),
-            retained,
-            activity.lanes.iter().map(|lane| lane.index),
-        )?;
-        Ok(MavpStepQuote {
-            words,
-            peak_state_bytes: activity.resident() - current_prefix,
-            retained_price_bytes: current_prefix + additional,
-        })
-    }
-
-    /// Preserve the prices needed to replay dormant stages before raw eviction.
-    /// The cursor and the mathematical stages retain their current endpoints.
-    pub fn retain_mavp_prefix(
-        &self,
-        state: &mut IndicatorState,
-        source: &MavpSource<'_>,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<()> {
-        self.require_state(state)?;
-        source.validate()?;
-        let Body::MavpCovered(activity) = &mut state.body else {
-            return Err(invalid_state());
-        };
-        let (end, count) =
-            activity.retention(source, state.cursor.next_row, self.options.nan_policy)?;
-        let resident = activity.resident();
-        Covered::reserve(&mut activity.prefix, count, workspace, resident)?;
-        activity.retain(source, end, self.options.nan_policy);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resume::IndicatorKernel;
+    use crate::resume::{IndicatorKernel, MaterializationPlan, MemoryBudget};
 
     fn workspace(bytes: u128) -> AdmittedWorkspace {
         let mut plan = MaterializationPlan::new("covered MAVP test", 1);
@@ -951,48 +673,28 @@ mod tests {
                 ..Default::default()
             };
             for matype in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
+                if clock == Clock::Positions && matype == 7 {
+                    let k = IndicatorKernel::Mavp { min_period: 2, max_period: 8, matype };
+                    assert!(matches!(IndicatorCodec::new(k, options), Err(volas_core::VolasError::Value(_))));
+                    continue;
+                }
                 let codec = codec(8, matype, options);
-                let full_price = Column::f64(prices.clone());
-                let full_selector = Column::f64(selectors.clone());
-                let source = MavpSource {
-                    prices: &full_price,
-                    selectors: &full_selector,
-                    coverage: origin..end,
-                    keep_from: origin,
-                };
-                let full = codec
-                    .capture_mavp_pass(&source, origin..end, &[], &workspace)
-                    .unwrap();
-                let prefix = codec
-                    .capture_mavp_pass(&source, origin..end - 1, &[], &workspace)
-                    .unwrap();
+                let (full_price, full_selector) = (Column::f64(prices.clone()), Column::f64(selectors.clone()));
+                let source = MavpSource { prices: &full_price, selectors: &full_selector, coverage: origin..end, keep_from: origin };
+                let full = codec.capture_mavp_pass(&source, origin..end, &[], &workspace).unwrap();
+                let prefix = codec.capture_mavp_pass(&source, origin..end - 1, &[], &workspace).unwrap();
                 let mut state = codec.restore(&prefix.after, &workspace).unwrap();
-                let dropping = MavpSource {
-                    keep_from: origin + 55,
-                    ..source
-                };
-                codec
-                    .retain_mavp_prefix(&mut state, &dropping, &workspace)
-                    .unwrap();
+                let dropping = MavpSource { keep_from: origin + 55, ..source };
+                codec.retain_mavp_prefix(&mut state, &dropping, &workspace).unwrap();
                 let mut record = vec![0.0; state.word_len()];
                 codec.write_words(&state, &mut record).unwrap();
                 assert_eq!(record.len() - prefix.after.len(), 55 * OBSERVATION_WORDS);
                 let mut state = codec.restore(&record, &workspace).unwrap();
-                let tail_price = Column::f64(prices[55..].to_vec());
-                let tail_selector = Column::f64(selectors[55..].to_vec());
-                let tail = MavpSource {
-                    prices: &tail_price,
-                    selectors: &tail_selector,
-                    coverage: origin + 55..end,
-                    keep_from: origin + 55,
-                };
+                let (tail_price, tail_selector) = (Column::f64(prices[55..].to_vec()), Column::f64(selectors[55..].to_vec()));
+                let tail = MavpSource { prices: &tail_price, selectors: &tail_selector, coverage: origin + 55..end, keep_from: origin + 55 };
                 let quote = codec.quote_mavp_step(&state, &tail).unwrap();
                 let stepped = codec.advance_mavp(&mut state, &tail, &workspace).unwrap();
-                assert_eq!(
-                    stepped.map(f64::to_bits),
-                    Some(full.values.get_f64(prices.len() - 1).to_bits()),
-                    "type {matype}"
-                );
+                assert_eq!(stepped.map(f64::to_bits), Some(full.values.get_f64(prices.len() - 1).to_bits()), "type {matype}");
                 assert_eq!(state.word_len(), quote.words);
             }
         }

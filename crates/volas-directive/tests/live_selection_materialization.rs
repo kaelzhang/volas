@@ -1,0 +1,206 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use volas_core::{Column, DType, DataFrame, VolasError};
+use volas_directive::live::{
+    GenerationSpan, History, LiveContinuation, LiveFrame, Reach, SourceGeneration, SourceHistory,
+};
+use volas_directive::parse;
+
+thread_local! {
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static TOTAL: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static REFUSED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+struct Counting;
+
+fn record(bytes: usize) {
+    if ACTIVE.try_with(Cell::get).unwrap_or(false) {
+        TOTAL.with(|v| {
+            let (calls, size) = v.get();
+            v.set((calls + 1, size + bytes));
+        });
+    }
+}
+
+fn refuse(size: usize, align: usize) -> bool {
+    REFUSED
+        .try_with(|target| {
+            if target.get() == Some((size, align)) {
+                target.set(None);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        if refuse(layout.size(), layout.align()) {
+            return std::ptr::null_mut();
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        if refuse(layout.size(), layout.align()) {
+            return std::ptr::null_mut();
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record(size);
+        if refuse(size, layout.align()) {
+            return std::ptr::null_mut();
+        }
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    TOTAL.with(|v| v.set((0, 0)));
+    ACTIVE.with(|v| v.set(true));
+    let out = f();
+    ACTIVE.with(|v| v.set(false));
+    let (calls, bytes) = TOTAL.with(Cell::get);
+    (out, calls, bytes)
+}
+
+fn refuse_next_layout<T>(size: usize, align: usize, f: impl FnOnce() -> T) -> (T, bool) {
+    assert!(REFUSED
+        .with(|target| target.replace(Some((size, align))))
+        .is_none());
+    let result = f();
+    let fired = REFUSED.with(|target| target.replace(None)).is_none();
+    (result, fired)
+}
+
+fn rolling_frame() -> LiveFrame {
+    let mut frame = LiveFrame::new(
+        DataFrame::new(
+            vec!["price".into(), "ma".into()],
+            vec![
+                Column::f64(vec![5., 7., 11.]),
+                Column::f64(vec![5., 6., 9.]),
+            ],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    frame
+        .set_computed(
+            "ma",
+            (*parse("price").unwrap()).clone(),
+            Reach {
+                lookback: 1,
+                resume: 0,
+                continuation: 1,
+                history: History::Window,
+            },
+        )
+        .unwrap();
+    frame
+}
+
+#[test]
+fn selection_reports_a_refused_shared_slab_before_exposing_its_columns() {
+    let frame = rolling_frame();
+    // Two visible values and one preceding raw value share one 24-byte slab.
+    let (result, fired) = refuse_next_layout(24, 8, || frame.slice_rows(1, 2));
+    assert!(fired);
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(
+        frame.frame().column("price").unwrap().as_f64().unwrap(),
+        &[5., 7., 11.]
+    );
+    let (selected, _, _) = measure(|| frame.slice_rows(1, 2).unwrap());
+    assert_eq!((selected.height(), selected.lead_rows()), (1, 1));
+}
+
+#[test]
+fn selection_reports_a_refused_older_lead_after_reserving_visible_values() {
+    let first = rolling_frame().slice_rows(1, 3).unwrap();
+    // Refuse the 8-byte older one-row lead allocation after visible values are reserved.
+    let (result, fired) = refuse_next_layout(8, 8, || first.slice_rows(0, 2));
+    assert!(fired);
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert_eq!(
+        first.frame().column("price").unwrap().as_f64().unwrap(),
+        &[7., 11.]
+    );
+    let selected = first.slice_rows(0, 2).unwrap();
+    assert_eq!((selected.origin(), selected.lead_rows()), (1, 1));
+}
+
+#[test]
+fn lead_uses_dtype_specific_missing_cells_for_columns_without_history() {
+    let frame = LiveFrame::new(
+        DataFrame::new(
+            vec![
+                "held".into(),
+                "price".into(),
+                "instant".into(),
+                "tag".into(),
+            ],
+            vec![
+                Column::i64(vec![4]),
+                Column::f32(vec![0.25]),
+                Column::datetime(vec![42]).unwrap(),
+                Column::str(vec!["é".into()]),
+            ],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .with_continuation(
+        LiveContinuation {
+            source_history: SourceHistory {
+                spans: vec![GenerationSpan {
+                    rows: 0..2,
+                    generation: SourceGeneration::from_words([0, 0, 1]).unwrap(),
+                }],
+            },
+            origin: 1,
+            stale_by_write: false,
+            lead_rows: 1,
+            lead: vec![("held".into(), Column::i64(vec![2]))],
+            computed: vec![],
+        },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+
+    let led = frame.led(&frame, 1).unwrap();
+    assert_eq!(led.origin(), 0);
+    assert_eq!(
+        led.frame().column("held").unwrap().as_i64().unwrap(),
+        &[2, 4]
+    );
+    let price = led.frame().column("price").unwrap();
+    assert_eq!(price.dtype(), DType::F32);
+    assert!(!price.is_valid(0) && price.is_valid(1));
+    assert_eq!(price.get_f64(1), 0.25);
+    let instant = led.frame().column("instant").unwrap();
+    assert!(!instant.is_valid(0) && instant.is_valid(1));
+    assert_eq!(instant.as_datetime().unwrap()[1], 42);
+    let tag = led.frame().column("tag").unwrap();
+    assert!(!tag.is_valid(0));
+    assert!(tag.is_valid(1));
+    assert_eq!((tag.str_at(0), tag.str_at(1)), (Some(""), Some("é")));
+}

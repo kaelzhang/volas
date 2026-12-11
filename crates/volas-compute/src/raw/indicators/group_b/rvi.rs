@@ -2,13 +2,14 @@
 
 use super::resume;
 use crate::guard::Slide;
+use crate::raw::kernels::SMA_STATE;
 use volas_numeric::algebra::{ratio_needs_recovery, WEIGHTED_FLOOR};
 use volas_numeric::quotient::QuotientSum;
 use volas_numeric::wide::{Wide, WideSum};
-use crate::raw::kernels::SMA_STATE;
 
 /// Relative Vigor Index = `SMAₙ(swma4(C − O)) / SMAₙ(swma4(H − L))`.
 /// Source: Fidelity / MetaTrader — Relative Vigor Index.
+#[cfg(test)]
 pub fn relative_vigor(
     open: &[f64],
     high: &[f64],
@@ -21,48 +22,80 @@ pub fn relative_vigor(
 }
 
 /// Batch computation with terminal-state publication.
-pub fn relative_vigor_pass<S: crate::pass::StateSink>(open: &[f64],
+pub fn relative_vigor_pass<S: crate::pass::StateSink>(
+    open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize, states: &mut S) -> Vec<f64> {
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
     relative_vigor_pass_with(open, high, low, close, n, origin, false, states)
 }
 
 /// Batch pass whose original prices are inside the magnitude band when `bounded` is true.
 #[allow(clippy::too_many_arguments)]
-pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(open: &[f64],
+pub fn relative_vigor_pass_with<S: crate::pass::StateSink>(
+    open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
-    relative_vigor_batch([open, high, low, close], n, origin, Some(bounded), false, states)
+    origin: usize,
+    bounded: bool,
+    states: &mut S,
+) -> Vec<f64> {
+    relative_vigor_batch(
+        [open, high, low, close],
+        n,
+        origin,
+        Some(bounded),
+        false,
+        states,
+    )
 }
 
 /// Materialize an RVI line and its continuation states with the caller's range proof.
-#[doc(hidden)]
 pub fn relative_vigor_batch<S: crate::pass::StateSink>(
-    prices @ [open, high, low, close]: [&[f64]; 4], n: usize, origin: usize, band: Option<bool>,
-    signal: bool, states: &mut S,
+    prices @ [open, high, low, close]: [&[f64]; 4],
+    n: usize,
+    origin: usize,
+    band: Option<bool>,
+    signal: bool,
+    states: &mut S,
 ) -> Vec<f64> {
-    if !crate::missing::same_len(&prices) { return Vec::new(); }
+    if !crate::missing::same_len(&prices) {
+        return Vec::new();
+    }
     let rows = close.len();
     let Some(slide) = Slide::<1>::for_unshifted::<S>(origin, rows).filter(|_| n > 0) else {
         return states.output(rows, f64::NAN).unwrap_or_default();
     };
     let mut previous = [0.0; 2 * SMA_STATE + 3];
     let mut next = [0.0; 2 * SMA_STATE + 3];
-    for leg in previous[..2 * SMA_STATE].chunks_exact_mut(SMA_STATE) { slide.write_state(leg); }
+    for leg in previous[..2 * SMA_STATE].chunks_exact_mut(SMA_STATE) {
+        slide.write_state(leg);
+    }
     let words = resume::rvi_state_len(signal);
-    crate::raw::working_set::row_pass(rows, states, &mut previous[..words], &mut next[..words], 0, |row, prev, next| {
-        if band == Some(true) {
-            resume::relative_vigor_row::<true>(open, high, low, close, n, signal, row, prev, next)
-        } else {
-            resume::relative_vigor_row::<false>(open, high, low, close, n, signal, row, prev, next)
-        }
-    })
+    crate::raw::working_set::row_pass(
+        rows,
+        states,
+        &mut previous[..words],
+        &mut next[..words],
+        0,
+        |row, prev, next| {
+            if band == Some(true) {
+                resume::relative_vigor_row::<true>(
+                    open, high, low, close, n, signal, row, prev, next,
+                )
+            } else {
+                resume::relative_vigor_row::<false>(
+                    open, high, low, close, n, signal, row, prev, next,
+                )
+            }
+        },
+    )
 }
 
 #[inline]
@@ -70,13 +103,21 @@ pub(super) fn rvi_ratio([num, den]: [f64; 2], prices: [&[f64]; 4], n: usize, row
     if n == 0 || row < n.saturating_add(2) {
         return f64::NAN;
     }
-    rvi_project_ratio([num, den], || rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row))
+    rvi_project_ratio([num, den], || {
+        rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row)
+    })
 }
 
 #[inline(always)]
-fn rvi_project_ratio([num, den]: [f64; 2], recover: impl FnOnce() -> Option<(WideSum, WideSum)>) -> f64 {
+fn rvi_project_ratio(
+    [num, den]: [f64; 2],
+    recover: impl FnOnce() -> Option<(WideSum, WideSum)>,
+) -> f64 {
     let ratio = num / den;
-    if !num.is_finite() || !den.is_finite() || num.abs() <= WEIGHTED_FLOOR || den.abs() <= WEIGHTED_FLOOR
+    if !num.is_finite()
+        || !den.is_finite()
+        || num.abs() <= WEIGHTED_FLOOR
+        || den.abs() <= WEIGHTED_FLOOR
         || ratio_needs_recovery(ratio, num, den)
     {
         recover().map_or(ratio, |(num, den)| QuotientSum::ratio_of_sums(num, den))
@@ -86,7 +127,11 @@ fn rvi_project_ratio([num, den]: [f64; 2], recover: impl FnOnce() -> Option<(Wid
 }
 
 #[cold]
-fn rvi_wide_parts_with(bar: impl Fn(usize) -> [f64; 4], n: usize, row: usize) -> Option<(WideSum, WideSum)> {
+fn rvi_wide_parts_with(
+    bar: impl Fn(usize) -> [f64; 4],
+    n: usize,
+    row: usize,
+) -> Option<(WideSum, WideSum)> {
     let (mut num, mut den) = (WideSum::default(), WideSum::default());
     for i in row + 1 - n..=row {
         for (lag, weight) in [1.0, 2.0, 2.0, 1.0].into_iter().enumerate() {
@@ -108,22 +153,31 @@ pub(super) fn rvi_signal_wide(rows: [f64; 4], prices: [&[f64]; 4], n: usize, row
 }
 
 #[cold]
-fn rvi_signal_wide_with(rows: [f64; 4], n: usize, row: usize, bar: impl Fn(usize) -> [f64; 4]) -> f64 {
+fn rvi_signal_wide_with(
+    rows: [f64; 4],
+    n: usize,
+    row: usize,
+    bar: impl Fn(usize) -> [f64; 4],
+) -> f64 {
     if rows.iter().all(|v| v.is_finite()) {
         return resume::swma4_wide(rows);
     }
+    let spill = crate::admission::admit_wide_spill(n, None, 0, "rvi quotient recovery")
+        .expect("rvi quotient recovery budget");
     let mut sum = QuotientSum::default();
     for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
         let weight = Wide::of(weight);
         if value.is_finite() {
             sum.add_product(Wide::of(value), weight);
         } else if let Some((num, den)) = rvi_wide_parts_with(&bar, n, row - lag) {
-            sum.add_weighted_sum_ratio(num, den, weight);
+            sum.try_add_weighted_sum_ratio_in(num, den, weight, &spill)
+                .expect("rvi quotient recovery within budget");
         } else {
             return resume::swma4_wide(rows);
         }
     }
-    sum.divided_by(Wide::of(6.0))
+    sum.divided_by(Wide::of(6.0), Some(&spill))
+        .expect("rvi quotient recovery within budget")
 }
 
 volas_numeric::fma_dispatch! {
@@ -159,6 +213,7 @@ pub(crate) fn rvi_borrowed(n: usize, signal: bool, bar: impl Fn(usize) -> [f64; 
 }
 
 /// RVI signal line = `swma4(RVI)`. Source: Fidelity / MetaTrader — Relative Vigor Index.
+#[cfg(test)]
 pub fn relative_vigor_signal(
     open: &[f64],
     high: &[f64],
@@ -171,22 +226,36 @@ pub fn relative_vigor_signal(
 }
 
 /// Batch computation with terminal-state publication.
-pub fn relative_vigor_signal_pass<S: crate::pass::StateSink>(open: &[f64],
+pub fn relative_vigor_signal_pass<S: crate::pass::StateSink>(
+    open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize, states: &mut S) -> Vec<f64> {
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
     relative_vigor_signal_pass_with(open, high, low, close, n, origin, false, states)
 }
 
 /// Batch pass with its original prices known bounded when `bounded` is true.
 #[allow(clippy::too_many_arguments)]
-pub fn relative_vigor_signal_pass_with<S: crate::pass::StateSink>(open: &[f64],
+pub fn relative_vigor_signal_pass_with<S: crate::pass::StateSink>(
+    open: &[f64],
     high: &[f64],
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize, bounded: bool, states: &mut S) -> Vec<f64> {
-    relative_vigor_batch([open, high, low, close], n, origin, Some(bounded), true, states)
+    origin: usize,
+    bounded: bool,
+    states: &mut S,
+) -> Vec<f64> {
+    relative_vigor_batch(
+        [open, high, low, close],
+        n,
+        origin,
+        Some(bounded),
+        true,
+        states,
+    )
 }

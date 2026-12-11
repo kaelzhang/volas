@@ -478,7 +478,7 @@ def test_an_unreadable_input_beside_missing_rows_is_the_same_error(directive, ba
     """Other inputs missing rows change nothing: the command raises the error it raises
     on complete rows, both on first read and after the columns have been scanned."""
     want = _error(lambda: DataFrame(_with_unreadable(bad, big=[7])).exec(directive))
-    assert want[0] is OverflowError, want
+    assert want[0] is volas.errors.PrecisionLossError, want
     for missing in ([0], [100], [N - 1]):
         df = DataFrame(_with_unreadable(bad, missing, big=[7]))
         assert _error(lambda: df.exec(directive)) == want, missing
@@ -495,7 +495,7 @@ def test_a_refresh_over_an_unreadable_new_row_is_the_same_error(directive, bad, 
     live = _plain_frame(data, slice(0, seed))
     live[directive]
     want = _error(lambda: _plain_frame(data, slice(0, seed + bars)).exec(directive))
-    assert want[0] is OverflowError, want
+    assert want[0] is volas.errors.PrecisionLossError, want
 
     def refresh():
         live.append(_plain_frame(data, slice(seed, seed + bars)))

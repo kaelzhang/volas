@@ -212,7 +212,7 @@ impl Rolling {
             Rolling::IntradayMomentum(period) => raw::imi_step_at(period, row, |j| {
                 let [open, close, ..] = bar(j);
                 [open, close]
-            }, current, candidate),
+            }, current, candidate, workspace, resident)?,
             Rolling::EaseOfMovement(period) => raw::emv_step_at(period, row, |j| {
                 let [high, low, volume, ..] = bar(j);
                 let [prior_high, prior_low, ..] = bar(j - 1);
@@ -221,7 +221,7 @@ impl Rolling {
             Rolling::UltimateOscillator(periods) => raw::ultosc_step_at(periods, row + 1, |j| {
                 let [high, low, close, prior, ..] = bar(j - 1);
                 [high, low, close, prior]
-            }, current, candidate),
+            }, current, candidate, workspace, resident)?,
             Rolling::WilliamsVariableAccumulationDistribution(period) => raw::wvad_step_at(period, row, |j| {
                 let [open, high, low, close, volume, ..] = bar(j);
                 [open, high, low, close, volume]
@@ -313,8 +313,12 @@ mod tests {
         let mut fresh = codec.start(40, &storage).unwrap();
         for (row, x) in (40..43).zip([3.0, 4.0, 5.0]) {
             let bar = [Some(1.0 + x * x), Some(2.0 + x)];
-            let actual = codec.advance_row(&mut live, row, &bar, clock, &storage).unwrap();
-            let expected = codec.advance_row(&mut fresh, row, &bar, clock, &storage).unwrap();
+            let crate::resume::StepOutcome::Value(actual) = codec.advance_row(&mut live, row, &bar, clock, &storage).unwrap() else {
+                panic!("unexpected rescale decline");
+            };
+            let crate::resume::StepOutcome::Value(expected) = codec.advance_row(&mut fresh, row, &bar, clock, &storage).unwrap() else {
+                panic!("unexpected rescale decline");
+            };
             assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits), "row {row}");
             assert_eq!(actual.is_some(), row == 42);
         }

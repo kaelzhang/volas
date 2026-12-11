@@ -148,10 +148,13 @@ def test_astype_datetime_idempotent():
 
 
 def test_astype_mixed_datetime_and_numeric():
-    out = DataFrame({'t': [1609770600], 'n': [1.5]}).astype({'t': 'datetime64[s]', 'n': 'int'})
+    out = DataFrame({'t': [1609770600], 'n': [1.0]}).astype({'t': 'datetime64[s]', 'n': 'int'})
     assert out['t'].dtype == 'datetime64[ns]'
     assert out['n'].dtype == 'int64'
     assert out['n'].to_numpy()[0] == 1
+    from volas.errors import PrecisionLossError
+    with pytest.raises(PrecisionLossError):
+        DataFrame({'t': [1609770600], 'n': [1.5]}).astype({'t': 'datetime64[s]', 'n': 'int'})
 
 
 def test_astype_non_datetime_only_still_works():
@@ -165,7 +168,7 @@ def test_astype_datetime_on_bool_raises():
 
 
 def test_astype_unknown_dtype_raises():
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         DataFrame({'a': [1.0]}).astype({'a': 'complex128'})
 
 

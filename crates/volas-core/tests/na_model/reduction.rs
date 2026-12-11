@@ -1,7 +1,7 @@
 use super::{mask, scalars};
 use volas_core::{
-    reduce_scalars, Column, DType, MemoryBudget, NanPolicy, NumericFold, Reduction, ReductionOptions,
-    Scalar, VolasError,
+    reduce_scalars, Column, CombineOp, DType, MemoryBudget, NanPolicy, NumericFold, Reduction,
+    ReductionOptions, Scalar, VolasError,
 };
 
 #[test]
@@ -17,13 +17,13 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
     let min_zero = ReductionOptions { min_count: 0, ..defaults };
 
     for source in [&text, &dates] {
-        assert_eq!(source.arg_extreme_with_options(false, min_two, &mut budget).unwrap(), Some(1));
-        assert_eq!(source.arg_extreme_with_options(true, defaults, &mut budget).unwrap(), Some(4));
-        assert_eq!(source.arg_extreme_with_options(true, skip_none, &mut budget).unwrap(), None);
-        assert_eq!(source.arg_extreme_with_options(false, min_five, &mut budget).unwrap(), None);
+        assert_eq!(source.arg_extreme_with_options(false, min_two).unwrap(), Some(1));
+        assert_eq!(source.arg_extreme_with_options(true, defaults).unwrap(), Some(4));
+        assert_eq!(source.arg_extreme_with_options(true, skip_none).unwrap(), None);
+        assert_eq!(source.arg_extreme_with_options(false, min_five).unwrap(), None);
         for rows in [0, 2] {
             let empty = Column::na_of(source.dtype(), rows).unwrap();
-            assert_eq!(empty.arg_extreme_with_options(true, min_zero, &mut budget).unwrap(), None);
+            assert_eq!(empty.arg_extreme_with_options(true, min_zero).unwrap(), None);
             let cumulative = empty.cumulatively_reduce(Reduction::Min, min_zero, &mut budget).unwrap();
             assert_eq!(cumulative.dtype(), source.dtype());
             assert_eq!(cumulative.null_count(), rows);
@@ -32,12 +32,12 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
         let minimum = source.cumulatively_reduce(Reduction::Min, min_two, &mut budget).unwrap();
         let expected = source.take_optional(&[None, Some(1), None, Some(1), Some(1)]).unwrap();
         assert_eq!(minimum.dtype(), source.dtype());
-        assert_eq!(minimum.validity_mask(true), [false, true, false, true, true]);
+        assert_eq!(minimum.validity_mask(true).unwrap(), [false, true, false, true, true]);
         assert!(minimum.equals(&expected));
         let maximum = source.cumulatively_reduce(Reduction::Max, skip_none, &mut budget).unwrap();
         let expected = source.take_optional(&[Some(0), Some(0), None, None, None]).unwrap();
         assert_eq!(maximum.dtype(), source.dtype());
-        assert_eq!(maximum.validity_mask(true), [true, true, false, false, false]);
+        assert_eq!(maximum.validity_mask(true).unwrap(), [true, true, false, false, false]);
         assert!(maximum.equals(&expected));
 
         let mut tight = MemoryBudget::with_cap(Some(0));
@@ -49,26 +49,26 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
 #[test]
 fn extreme_positions_respect_numeric_nan_policy_and_first_ties() {
     let source = Column::f64(vec![2.0, f64::NAN, 2.0, 1.0]);
-    let mut budget = MemoryBudget::with_cap(Some(0));
     let defaults = ReductionOptions::default();
-    assert_eq!(source.arg_extreme_with_options(true, defaults, &mut budget).unwrap(), None);
+    assert_eq!(source.arg_extreme_with_options(true, defaults).unwrap(), None);
     let omit = ReductionOptions { nan_policy: NanPolicy::Omit, ..defaults };
-    assert_eq!(source.arg_extreme_with_options(true, omit, &mut budget).unwrap(), Some(0));
+    assert_eq!(source.arg_extreme_with_options(true, omit).unwrap(), Some(0));
     let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..defaults };
-    assert!(matches!(source.arg_extreme_with_options(true, raise, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(source.arg_extreme_with_options(true, raise), Err(VolasError::Value(_))));
 }
 
 #[test]
-fn arg_extreme_matches_default_options_on_valid_nan() {
+fn arg_extreme_with_options_propagates_valid_nan_and_ignores_masked_nan() {
     let with_nan = Column::f64(vec![2.0, f64::NAN, 3.0]);
     let with_nan_f32 = Column::f32(vec![2.0, f32::NAN, 3.0]);
     let masked = Column::f64_with(vec![f64::NAN, 2.0, 3.0], mask(&[false, true, true])).unwrap();
-    assert_eq!(with_nan.arg_extreme(true), None);
-    assert_eq!(with_nan.arg_extreme(false), None);
-    assert_eq!(with_nan_f32.arg_extreme(true), None);
-    assert_eq!(with_nan_f32.arg_extreme(false), None);
-    assert_eq!(masked.arg_extreme(true), Some(2));
-    assert_eq!(masked.arg_extreme(false), Some(1));
+    let defaults = ReductionOptions::default();
+    assert_eq!(with_nan.arg_extreme_with_options(true, defaults).unwrap(), None);
+    assert_eq!(with_nan.arg_extreme_with_options(false, defaults).unwrap(), None);
+    assert_eq!(with_nan_f32.arg_extreme_with_options(true, defaults).unwrap(), None);
+    assert_eq!(with_nan_f32.arg_extreme_with_options(false, defaults).unwrap(), None);
+    assert_eq!(masked.arg_extreme_with_options(true, defaults).unwrap(), Some(2));
+    assert_eq!(masked.arg_extreme_with_options(false, defaults).unwrap(), Some(1));
 }
 
 #[test]
@@ -254,9 +254,24 @@ fn scalar_reductions_promote_participants_and_check_required_conversions() {
     assert_eq!(reduce_scalars(&mixed, Reduction::Median, options, &mut budget).unwrap(), Scalar::F64(5.25));
     assert_eq!(budget.committed(), 0);
     let large = [Scalar::I64(i64::MAX), Scalar::F32(1.0)];
-    assert!(matches!(reduce_scalars(&large, Reduction::Sum, options, &mut budget), Err(VolasError::Overflow(_))));
+    assert!(matches!(reduce_scalars(&large, Reduction::Sum, options, &mut budget), Err(VolasError::PrecisionLoss(_))));
     assert_eq!(reduce_scalars(&large, Reduction::Min, options, &mut budget).unwrap(), Scalar::F64(1.0));
-    assert!(matches!(reduce_scalars(&large, Reduction::Max, options, &mut budget), Err(VolasError::Overflow(_))));
+    assert!(matches!(reduce_scalars(&large, Reduction::Max, options, &mut budget), Err(VolasError::PrecisionLoss(_))));
     let identity = ReductionOptions { min_count: 0, ..options };
     assert_eq!(reduce_scalars(&[Scalar::NA(DType::F32)], Reduction::Prod, identity, &mut budget).unwrap(), Scalar::F32(1.0));
+}
+
+#[test]
+fn selection_and_numeric_folds_report_same_raise_error_on_valid_nan() {
+    let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    let expected = VolasError::Value("reduction input contains NaN".into());
+    for source in [Column::f64(vec![1.0, f64::NAN, 3.0]), Column::f32(vec![1.0, f32::NAN, 3.0])] {
+        let first_err = source.reduce_selection(CombineOp::Keep, &[0, 1, 2], raise).unwrap_err();
+        let last_err = source.reduce_selection(CombineOp::Replace, &[0, 1, 2], raise).unwrap_err();
+        let max_err = source.reduce_selection(CombineOp::Max, &[0, 1, 2], raise).unwrap_err();
+        assert_eq!(first_err, expected);
+        assert_eq!(last_err, expected);
+        assert_eq!(max_err, expected);
+        assert_eq!(first_err, max_err);
+    }
 }

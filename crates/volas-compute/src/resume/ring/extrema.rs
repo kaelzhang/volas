@@ -1,6 +1,6 @@
 //! The monotone deque stored with a rolling minimum or maximum checkpoint.
 
-use volas_core::dataframe::RingStep;
+use crate::ring::RingStep;
 
 use super::{Clock, Math, Reduction, Result, Sample, WindowKind, WindowSpec, Words, read_position};
 
@@ -97,10 +97,17 @@ impl QueueWords<'_, '_> {
     fn advance_entries(&mut self, width: usize, period: usize, minimum: bool, first: usize,
         row: usize, value: Option<f64>, read: impl Fn(&Self, usize) -> f64,
     ) -> Result<()> {
-        let mut head = self.read(0) as usize;
-        let mut len = self.read(1) as usize;
-        while len != 0 && (self.read(index(width, period, head, 0)) as usize) < first {
-            self.write_slot(width, index(width, period, head, 0), 0.0, 0.0)?;
+        let mut head = read_position(self.read(0))
+            .filter(|&head| head < period.max(1))
+            .ok_or_else(super::super::invalid_state)?;
+        let mut len = read_position(self.read(1))
+            .filter(|&len| len <= period)
+            .ok_or_else(super::super::invalid_state)?;
+        while len != 0 {
+            let at = index(width, period, head, 0);
+            let pos = read_position(self.read(at)).ok_or_else(super::super::invalid_state)?;
+            if pos >= first { break; }
+            self.write_slot(width, at, 0.0, 0.0)?;
             head = (head + 1) % period;
             len -= 1;
         }
@@ -111,6 +118,7 @@ impl QueueWords<'_, '_> {
                 self.write_slot(width, at, 0.0, 0.0)?;
                 len -= 1;
             }
+            if len >= period { return Err(super::super::invalid_state()); }
             self.write_slot(width, index(width, period, head, len), row as f64, value)?;
             len += 1;
         }
@@ -141,6 +149,7 @@ pub(super) fn project(
     if math.nans != 0 { return Some(f64::NAN); }
     let field = if matches!(spec.kind, WindowKind::ExtremeIndex(_)) { 2 } else { 3 };
     debug_assert!(word(1) > 0.0);
+    debug_assert!(read_position(word(0)).is_some_and(|head| head < spec.period.max(1)));
     let value = word(field + 2 * word(0) as usize);
     Some(if field == 2 { value } else { crate::raw::kernels::canonical_zero(value) })
 }
@@ -198,11 +207,13 @@ pub(super) fn project_pair(
 
 pub(super) fn front(word: impl Fn(usize) -> f64) -> f64 {
     debug_assert!(word(1) > 0.0);
+    debug_assert!(read_position(word(0)).is_some());
     word(3 + 2 * word(0) as usize)
 }
 
 pub(super) fn indexed_front(word: impl Fn(usize) -> f64) -> usize {
     debug_assert!(word(1) > 0.0);
+    debug_assert!(read_position(word(0)).is_some());
     word(2 + word(0) as usize) as usize
 }
 
@@ -210,11 +221,15 @@ pub(super) fn preview_front(words: &[f64], period: usize, first: usize, incoming
     indexed_value: Option<impl Fn(usize) -> f64>,
 ) -> f64 {
     let width = entry_width(indexed_value.is_some());
-    let head = words[0] as usize;
-    let len = words[1] as usize;
+    let Some(head) = read_position(words[0]).filter(|&head| head < period.max(1)) else {
+        return incoming;
+    };
+    let Some(len) = read_position(words[1]).filter(|&len| len <= period) else {
+        return incoming;
+    };
     for offset in 0..len {
         let at = index(width, period, head, offset);
-        let position = words[at] as usize;
+        let Some(position) = read_position(words[at]) else { return incoming; };
         if position >= first {
             let old = indexed_value.as_ref().map_or_else(|| words[at + 1], |value| value(position));
             return if better(incoming, old, minimum) { incoming } else { old };

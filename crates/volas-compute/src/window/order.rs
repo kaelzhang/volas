@@ -83,18 +83,25 @@ impl<'a> Total<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrderMode {
+    Plain,
+    Mode,
+    Dev,
+}
+
 #[inline]
-fn order_present<const DEV: bool>(value: f64) -> bool {
-    if DEV { value.is_finite() } else { !value.is_nan() }
+fn order_present(mode: OrderMode, value: f64) -> bool {
+    if mode == OrderMode::Dev { value.is_finite() } else { !value.is_nan() }
 }
 
 impl Order<'_> {
-    fn load<const MODE: bool, const DEV: bool>(&mut self, data: &[f64]) {
+    fn load(&mut self, mode: OrderMode, data: &[f64]) {
         self.values.clear();
-        self.values.extend(data.iter().copied().filter(|&x| order_present::<DEV>(x))
-            .map(|x| if MODE { x + 0.0 } else { x }));
+        self.values.extend(data.iter().copied().filter(|&x| order_present(mode, x))
+            .map(|x| if mode == OrderMode::Mode { x + 0.0 } else { x }));
         self.values.sort_unstable_by(|a, b| {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(1);
             a.total_cmp(b)
         });
@@ -103,11 +110,11 @@ impl Order<'_> {
         let size = 2 * self.leaves;
         self.counts.clear();
         self.counts.resize(size, 0);
-        if MODE {
+        if mode == OrderMode::Mode {
             self.modes.clear();
             self.modes.resize(size, 0);
         }
-        if DEV {
+        if mode == OrderMode::Dev {
             self.sums.clear();
             self.sums.resize_with(size, Total::default);
         }
@@ -129,12 +136,12 @@ impl Order<'_> {
     }
 
     #[inline(always)]
-    fn update<const MODE: bool, const DEV: bool>(&mut self, x: f64, enter: bool) -> Result<()> {
-        let key = if MODE { x + 0.0 } else { x };
+    fn update(&mut self, mode: OrderMode, x: f64, enter: bool) -> Result<()> {
+        let key = if mode == OrderMode::Mode { x + 0.0 } else { x };
         let i = self
             .values
             .binary_search_by(|probe| {
-                #[cfg(test)]
+                #[cfg(all(test, volas_test_work))]
                 super::tests::count_statistic_work(1);
                 probe.total_cmp(&key)
             })
@@ -146,20 +153,20 @@ impl Order<'_> {
         } else {
             *count -= 1;
         }
-        if MODE {
+        if mode == OrderMode::Mode {
             self.modes[node] = node;
         }
-        if DEV {
+        if mode == OrderMode::Dev {
             self.sums[node] = Total::repeated(x, *count, self.budget)?;
         }
         while node > 1 {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(1);
             node /= 2;
             let left = 2 * node;
             let right = left + 1;
             self.counts[node] = self.counts[left] + self.counts[right];
-            if MODE {
+            if mode == OrderMode::Mode {
                 let a = self.modes[left];
                 let b = self.modes[right];
                 self.modes[node] = if self.counts[a] >= self.counts[b] {
@@ -168,7 +175,7 @@ impl Order<'_> {
                     b
                 };
             }
-            if DEV {
+            if mode == OrderMode::Dev {
                 self.sums[node] = Total::join(&self.sums[left], &self.sums[right], self.budget)?;
             }
         }
@@ -186,7 +193,7 @@ impl Order<'_> {
     pub(super) fn select(&self, mut index: usize) -> f64 {
         let mut node = 1;
         while node < self.leaves {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(1);
             node *= 2;
             let left = self.counts[node];
@@ -204,7 +211,7 @@ impl Order<'_> {
         let gap = n % 2;
         let mut node = 1;
         while node < self.leaves {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(1);
             node *= 2;
             let left = self.counts[node];
@@ -225,7 +232,7 @@ impl Order<'_> {
     fn midpoint_between(&self, left: usize) -> f64 {
         let (mut lo, mut hi) = (left, left + 1);
         while lo < self.leaves {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(2);
             lo = 2 * lo + usize::from(self.counts[2 * lo + 1] != 0);
             hi = 2 * hi + usize::from(self.counts[2 * hi] == 0);
@@ -239,7 +246,7 @@ impl Order<'_> {
         &self, include: impl Fn(f64) -> bool, mut visit: impl FnMut(usize) -> std::result::Result<(), E>,
     ) -> std::result::Result<usize, E> {
         let end = self.values.partition_point(|&x| {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(1);
             include(x)
         });
@@ -250,7 +257,7 @@ impl Order<'_> {
         let mut node = self.leaves + end;
         let mut n = 0;
         while node > 1 {
-            #[cfg(test)]
+            #[cfg(all(test, volas_test_work))]
             super::tests::count_statistic_work(1);
             if node % 2 == 1 {
                 n += self.counts[node - 1];
@@ -294,9 +301,7 @@ fn scratch_sizes(rows: usize, window: usize) -> (usize, usize) {
     (coordinates, coordinates.next_power_of_two() * 2)
 }
 
-fn bytes<T>(len: usize) -> u128 {
-    len as u128 * size_of::<T>() as u128
-}
+use super::operation::bytes;
 
 pub(super) fn scratch_bytes(rows: usize, window: usize, mode: bool) -> u128 {
     let (coordinates, nodes) = scratch_sizes(rows, window);
@@ -341,7 +346,8 @@ impl<'a> DevStorage<'a> {
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-pub(super) fn slide_into<const MODE: bool, const DEV: bool>(
+pub(super) fn slide_into(
+    mode: OrderMode,
     data: &[f64],
     window: usize,
     minimum: usize,
@@ -350,12 +356,13 @@ pub(super) fn slide_into<const MODE: bool, const DEV: bool>(
     order: Order<'_>,
 ) -> Vec<f64> {
     let mut read = read;
-    try_slide_into::<MODE, DEV>(data, window, minimum, |order, i| Ok(read(order, i)), out, order)
+    try_slide_into(mode, data, window, minimum, |order, i| Ok(read(order, i)), out, order)
         .expect("ordinary order storage can grow")
 }
 
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn try_slide_into<const MODE: bool, const DEV: bool>(
+fn try_slide_into(
+    mode: OrderMode,
     data: &[f64],
     window: usize,
     minimum: usize,
@@ -369,18 +376,18 @@ fn try_slide_into<const MODE: bool, const DEV: bool>(
     for start in (0..data.len()).step_by(block_size) {
         let end = start.saturating_add(block_size).min(data.len());
         let first = win_start(start, window);
-        order.load::<MODE, DEV>(&data[first..end]);
+        order.load(mode, &data[first..end]);
         for &x in &data[first..start] {
-            if order_present::<DEV>(x) {
-                order.update::<MODE, DEV>(x, true)?;
+            if order_present(mode, x) {
+                order.update(mode, x, true)?;
             }
         }
         for (i, &x) in data[..end].iter().enumerate().skip(start) {
-            if i > start && i >= window && order_present::<DEV>(data[i - window]) {
-                order.update::<MODE, DEV>(data[i - window], false)?;
+            if i > start && i >= window && order_present(mode, data[i - window]) {
+                order.update(mode, data[i - window], false)?;
             }
-            if order_present::<DEV>(x) {
-                order.update::<MODE, DEV>(x, true)?;
+            if order_present(mode, x) {
+                order.update(mode, x, true)?;
             }
             out.push(if order.len() < minimum {
                 f64::NAN
@@ -398,7 +405,7 @@ pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64
     let budget = order.budget;
     let mut direct_at = |i| {
         let rows = &data[win_start(i, window)..=i];
-        #[cfg(test)]
+        #[cfg(all(test, volas_test_work))]
         super::tests::count_statistic_work(rows.len());
         present.clear();
         present.extend(rows.iter().copied().filter(|&x| !is_nan(x)));
@@ -414,7 +421,7 @@ pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64
         }
         return Ok(out);
     }
-    try_slide_into::<false, true>(data, window, minimum, |order, i| {
+    try_slide_into(OrderMode::Dev, data, window, minimum, |order, i| {
         if i - win_start(i, window) < super::moments::DIRECT_ROWS {
             direct_at(i)
         } else {

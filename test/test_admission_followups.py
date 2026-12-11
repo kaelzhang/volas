@@ -169,7 +169,7 @@ def test_from_pandas_extension_and_index_over_host_refused_before_allocating(cas
     )
     # a float64 index is refused by its dtype before any admission or value
     float_index = case_name in ("sparse_float64_index_only", "floating_array_index_only")
-    refusal = "RAISED TypeError: cannot use a float64 column as an index" if float_index else "RAISED MemoryError:"
+    refusal = "RAISED DTypeError: cannot use a float64 column as an index" if float_index else "RAISED MemoryError:"
     assert out.startswith(refusal), f"{case_name}: {out}"
 
 
@@ -203,7 +203,7 @@ def test_a_column_with_no_volas_dtype_is_refused_before_earlier_columns_are_read
         f"run(lambda: volas.DataFrame({{'a': first, 'b': {refused}}}))\n"
     )
     out, peak = _run_guarded(body, rss_limit_mib=512)
-    assert out.startswith("RAISED TypeError:"), out
+    assert out.startswith("RAISED UnsupportedDTypeError:"), out
     assert peak < 512 << 20
 
 
@@ -631,5 +631,5 @@ run(lambda: volas.to_datetime(np.broadcast_to(np.float32(1), (H // 12 + 1000,)),
     out, _ = _run_guarded(body, rss_limit_mib=420)
     lines = out.splitlines()
     assert len(lines) == 3, out
-    assert all(line.startswith("RAISED TypeError: cannot read a bool column") for line in lines[:2]), out
+    assert all(line.startswith("RAISED DTypeError: cannot read a bool column") for line in lines[:2]), out
     assert lines[2].startswith("RAISED MemoryError:"), out

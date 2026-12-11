@@ -115,7 +115,7 @@ comparison orders integers exactly — `2**53 + 1 > 2**53`. A whole-number liter
 past int64 that no float64 holds exactly is a `DirectiveSyntaxError`, never a
 rounded value. The
 arithmetic operators and every indicator compute in float64, so an int64 operand
-past `±2**53` (whose float64 image is not its value) raises `OverflowError` instead
+past `±2**53` (whose float64 image is not its value) raises `PrecisionLossError` (a `ValueError`) instead
 of computing from a rounded input. Unary `-` negates an integer exactly (as an int64:
 an integer zero has no sign, so `-(0)` is `0` like the literal `-0`), and a float in
 float64 (`-0.0` keeps its sign). Leading-dot zeros follow the same rule.
@@ -241,8 +241,11 @@ values. Projections and window declarations use this canonical name too.
 
 ## Error handling
 
-Directive problems raise typed exceptions. Both subclass `DirectiveError` and the
-built-in `ValueError`, so existing `except ValueError` handling keeps working.
+Directive problems raise typed exceptions. Both `DirectiveSyntaxError` and
+`DirectiveValueError` subclass `DirectiveError`, which inherits from both the
+built-in `ValueError` and `volas.errors.VolasError` (see
+[Errors](functions.md#errors)), so existing `except ValueError` handling keeps
+working alongside `except VolasError`.
 
 ```py
 from volas import DirectiveSyntaxError, DirectiveValueError

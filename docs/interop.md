@@ -59,15 +59,14 @@ frame's matrix, a Series' 1-D copy, an `index` array, the missing-value masks a
 `na_value` fill writes through, and a DLPack copy. `to_list`, `to_dict`,
 `items`, `to_numpy(dtype='object')`, a text column's or a mixed frame's default
 `to_numpy()` and a string `index` check the Python objects they create first,
-priced as the interpreter's allocator lays them out. That allocator is read at
-each export: pymalloc and the system allocator, with or without the debug hooks
-(`-X dev`, `PYTHONMALLOC=debug` or `malloc_debug`). Any other allocator raises
-`RuntimeError` from these exports instead of guessing: while `tracemalloc` is
-tracing (`tracemalloc.start()`, `-X tracemalloc`, `PYTHONTRACEMALLOC`), or under
-`PYTHONMALLOC=mimalloc`. Explicit dtype export of a text column raises
-`RuntimeError` when it needs Python objects and the active allocator cannot be
-priced, including while `tracemalloc` is active. Direct fixed-width conversions
-that need no Python boxes are unaffected.
+pricing those Python objects and their allocator overhead analytically against
+the host's physical-memory budget. They work under any active allocator —
+including `tracemalloc` (`tracemalloc.start()`, `-X tracemalloc`,
+`PYTHONTRACEMALLOC`) and `PYTHONMALLOC=mimalloc` — and raise `MemoryError` if
+the estimated export exceeds the budget. Direct fixed-width conversions that
+need no Python boxes write cell by cell without allocating Python objects (for
+example, a text column exported to a native-order `'U'` dtype, or to an `'S'`
+dtype when its cells are ASCII).
 
 ## NA and NaN at import and export
 
@@ -197,7 +196,7 @@ pass). As the Arrow PyCapsule Interface's
 [schema requests](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html#schema-requests)
 allow, volas always exports its native types and the consumer casts: a request is
 honoured best-effort when it is another representation of the same data, and raises
-`ValueError` ("incompatible Arrow requested_schema: …") when it is not. A frame request
+`DTypeError` (a `TypeError`, `"incompatible Arrow requested_schema: …"`) when it is not. A frame request
 must be a struct with one field per column, named as the columns in their order; each
 field's (or a Series request's) type must be a flat Arrow type volas reads that
 represents the column's values — any numeric type for a number column, `bool` for a
@@ -217,7 +216,7 @@ name).
 
 **Arrow import contract.** Arrow data is immutable. `Series.from_arrow(array)`
 and `DataFrame.from_arrow(table)` default to `copy=False`, borrowing matching
-native numeric (`int32` / `int64` / `float32` / `float64`) and dense ns-datetime
+native numeric (`int32` / `int64` / `float32` / `float64`) and ns-datetime
 buffers. **The producer and every alias must never write borrowed memory while
 any imported object or view survives.** This includes finite-value changes;
 volas cannot detect external writes or invalidate their caches.
@@ -265,13 +264,14 @@ The remaining repacks are:
 - **`bool`** — volas stores one byte per value, Arrow one *bit*;
 - the **null bitmap** (one bit per row) when the column has NA;
 - on **import only**: a `string_view` (materialised to contiguous bytes), a coarser-than-ns timestamp
-  (rescaled), a `Decimal128` / `Decimal256` (→ the nearest `f64`, **lossy** past ~15 digits —
+  (rescaled; unit conversion overflow or a valid value hitting the `i64::MIN` `NaT` sentinel raises
+  `OutOfBoundsError`, an `OverflowError`), a `Decimal128` / `Decimal256` (→ the nearest `f64`, **lossy** past ~15 digits —
   keep prices as strings for exactness), a narrow / unsigned integer (→ `i64`; a `UInt64` past
-  `i64::MAX` has no lossless image and raises), a dictionary / categorical column (decoded
+  `i64::MAX` has no lossless image and raises `OutOfBoundsError`, an `OverflowError`), a dictionary / categorical column (decoded
   to its values), a typeless `Null` column (→ an all-NA `f64` column), or a
-  `Date32` / `Date64` (→ ns datetime). Any other Arrow type raises `ValueError` naming
+  `Date32` / `Date64` (→ ns datetime). Any other Arrow type raises `UnsupportedDTypeError` (a `TypeError`) naming
   its C format (for example `unsupported Arrow column format "w:64"`) before any of
-  its buffers is read; a stream whose schema is not a struct of columns is refused too.
+  its buffers is read; a stream whose schema is not a struct of columns raises `ValueError`.
 
 **NA at the boundary.** Arrow carries NA in the null bitmap and valid NaN in
 the floating data buffer. DLPack accepts dense floating columns with valid NaN
@@ -281,7 +281,7 @@ but rejects NA. An integer NumPy target needs a representable fill for NA.
 df = DataFrame({'qty': [1, None, 3]})
 -->
 ```py
-df['qty'].to_numpy(dtype='int64')                # TypeError when any value is NA (pandas-aligned)
+df['qty'].to_numpy(dtype='int64')                # DTypeError (TypeError) when any value is NA (pandas-aligned)
 df['qty'].to_numpy(dtype='int64', na_value=0)    # or fill the holes with na_value
 pa.array(df['qty'])                              # lossless: keeps int64 + the null bitmap
 ```
@@ -372,7 +372,7 @@ raise `ValueError` as they do for Series. Use Arrow for borrowed frame columns.
 Homogeneous numeric and bool frames keep their dtype. Float32 and float64 each
 keep their width. A datetime-only frame uses `datetime64[ns]`. A supported mixed
 frame uses typed object cells. A bare export of nullable integer or bool data
-raises `TypeError`. For example, an integer export can supply a fill with
+raises `DTypeError` (a `TypeError`). For example, an integer export can supply a fill with
 `to_numpy(dtype="int64", na_value=0)`; an object export can keep `volas.NA`.
 An ordinary floating array represents both NA and valid NaN as NaN.
 
@@ -390,13 +390,42 @@ assert integer.to_numpy(dtype='object')[1] is NA
 
 Explicit dtype conversion reads valid values in their native representation and
 checks that the target admits them. A dtype without a missing representation
-requires a representable `na_value`. A fill changes only NA slots. Use
+requires a representable `na_value`. A fill changes only NA slots. Exporting a
+string column to a numeric or bool target (or from a frame or row to a temporal
+target; `Series.to_numpy` and `exec` parse string columns via NumPy for temporal
+targets), exporting a datetime column to a `timedelta64` target, exporting a
+float or bool column to a `datetime64` or `timedelta64` target, or passing a
+`str` `na_value` for a numeric or temporal target (or an `int` `na_value` for a
+temporal target) raises `DTypeError` (a `TypeError`).
+An integer or datetime epoch nanosecond count goes into a float target
+(`float64`, `float32`, `float16`) only if the target holds it exactly — every
+integer within `±2**53` (`float64`), `±2**24` (`float32`), or `±2**11`
+(`float16`) is exact; within the target's finite range, values needing more than
+53 / 24 / 11 significant bits raise `PrecisionLossError` (a `ValueError`) unless
+the target holds them exactly (for example, `2**60` → `float64` is accepted
+while `2**53 + 1` raises), whereas an integer exceeding the `float16` finite
+range (`±65504`) raises `OutOfBoundsError` (an `OverflowError`) — and
+non-integer floats exported to an integer target also raise `PrecisionLossError`
+(`ValueError`). A finite float past the `float32` or `float16` range raises
+`OutOfBoundsError` (an `OverflowError`), while an in-range float rounds to the
+nearest representable value. A valid `NaN` converted or exported to an integer
+or `bool` target (including `astype('bool')` and `to_numpy(dtype='bool')`)
+raises `InvalidCastValueError` (a `ValueError`); `±inf` to an integer target or
+fixed-width magnitude overflow raises `OutOfBoundsError` (an `OverflowError`).
+See [Errors](functions.md#errors). Use
 `to_masked_array()` on a frame or Series for a NumPy result with mask and data,
 or use Arrow for per-column buffers and validity.
 
-For a `datetime64` result, a volas `Timestamp` used as `na_value` supplies its
-UTC epoch nanoseconds. NumPy converts that instant to the exported unit. Object
-exports keep the `Timestamp` object.
+For a `datetime64` target, `na_value` accepts `Timestamp`, `np.datetime64`,
+`datetime.datetime` (naive as UTC; timezone-aware converted to its UTC instant),
+or `datetime.date`, scaled exactly to the target unit (a sub-unit remainder
+raises `PrecisionLossError`, out-of-range values raise `OutOfBoundsError`, and
+`str`, `int`, or other types raise `DTypeError`). For a `timedelta64` target,
+`na_value` accepts `np.timedelta64` or `datetime.timedelta`, scaled exactly to
+the target unit (calendar/fixed unit-family mismatches — including cross-family
+`NaT` — and non-duration types such as `str` or `int` raise `DTypeError`,
+sub-unit remainders raise `PrecisionLossError`, and out-of-range values raise
+`OutOfBoundsError`). Object exports keep the `Timestamp` object.
 
 With an explicit NumPy dtype and `na_value`, only valid slots are converted, and `na_value`
 is filled in the target array. Missing payloads cannot cause conversion errors
@@ -414,10 +443,19 @@ matrix participates in explicit casts.
 For Frame, Series and `exec`, unsized text dtypes (`'U'`, `'str'`, `'S'`) infer
 their width from NumPy's valid-slot conversion, widened to fit the fill.
 The resolved dtype is retained before allocation: generic `datetime64` / `M`
-and `timedelta64` / `m` keep a datetime source's unit, and `V` / `V0` keep
-its native itemsize. All-missing columns resolve from an empty array of the
-source dtype without reading missing payloads. Explicit widths such as `'U2'`
-keep the requested width, including NumPy's truncation behavior.
+keeps a datetime source's `ns` unit (whereas exporting a datetime column to
+`timedelta64` / `m`, or a float or bool column to `datetime64` / `timedelta64`,
+raises `DTypeError` before reading any row), and `V` / `V0`
+keep its native itemsize. All-missing columns resolve from an empty array of the
+source dtype without reading missing payloads. Explicit widths such as `'U2'` or `'S2'`
+keep the requested width and truncate longer values and `na_value` like NumPy;
+`'S'` targets accept `bytes` or ASCII `str` for `na_value` and raise
+`InvalidCastValueError` (`ValueError`) on non-ASCII text. Integer columns
+exported to `bool` (`'?'`) follow NumPy truthiness (`0` → `False`, nonzero →
+`True`), a valid floating-point `NaN` raises `InvalidCastValueError`
+(`ValueError`) on both `astype('bool')` and `to_numpy(dtype='bool')`, and a
+`bool` target's `na_value` accepts `bool`, `int`, or `float` by
+truthiness while refusing `str` and other types with `DTypeError` (`TypeError`).
 
 
 **Timezone.** Arrow tables have no *index*, so the frame's index — and its timezone — is

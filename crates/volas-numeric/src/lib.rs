@@ -17,4 +17,4 @@ pub mod window;
 
 mod partials;
 pub use partials::{SpillBudget, SpillExhausted};
-mod state_words;
+pub mod state_words;

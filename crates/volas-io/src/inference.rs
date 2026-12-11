@@ -4,13 +4,12 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use volas_core::numeric::i64_to_f64_exact;
-use volas_core::{Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity};
+use volas_core::{
+    Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity, BUFFER_OWNER_BYTES,
+    VALIDITY_OWNER_BYTES,
+};
 
 use crate::records::{vec_bytes, Live};
-use crate::BUFFER_OWNER;
-
-// The nullable layout holds a shared bitmap in addition to its word buffer.
-const VALIDITY_OWNER: u128 = (16 * size_of::<usize>()) as u128;
 
 enum Candidate {
     Pending,
@@ -196,7 +195,8 @@ pub(super) fn input_validity(n: usize, missing: bool, live: &mut Live, bits: imp
     if !missing {
         return Ok(Validity::dense());
     }
-    let bytes = n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER + VALIDITY_OWNER;
+    let bytes =
+        n.div_ceil(64) as u128 * size_of::<u64>() as u128 + BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES;
     live.retain(n, bytes, "CSV validity")?;
     Validity::from_valid_iter(n, bits)
 }
@@ -217,7 +217,7 @@ pub(super) fn infer_column_in_budget(
         Candidate::Int { values, .. } => {
             let values = values?;
             let valid = token_validity(&cells, na, missing, live)?;
-            live.retain(1, BUFFER_OWNER, "CSV integer buffer owner")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV integer buffer owner")?;
             Column::i64_with(values, valid)?
         }
         Candidate::Float(values) => {
@@ -227,19 +227,19 @@ pub(super) fn infer_column_in_budget(
             });
             let needs_mask = missing || (mode == FloatNaNMode::AsNA && present().any(|valid| !valid));
             let valid = input_validity(n, needs_mask, live, present())?;
-            live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV float buffer owner")?;
             Column::f64_with(values, valid)?
         }
         Candidate::Pending => {
             let valid = token_validity(&cells, na, missing, live)?;
             let values = candidate_values(live, n, n, 0.0, "CSV float values")?;
-            live.retain(1, BUFFER_OWNER, "CSV float buffer owner")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV float buffer owner")?;
             Column::f64_with(values, valid)?
         }
         Candidate::Bool(values) => {
             let values = values?;
             let valid = token_validity(&cells, na, missing, live)?;
-            live.retain(1, BUFFER_OWNER, "CSV boolean buffer owner")?;
+            live.retain(1, BUFFER_OWNER_BYTES, "CSV boolean buffer owner")?;
             Column::bool_with(values, valid)?
         }
         Candidate::Text => {
@@ -248,7 +248,7 @@ pub(super) fn infer_column_in_budget(
                 return Column::from_str_buffer(cells, valid);
             }
             let payload = cells.buffers().1.len() - dropped_bytes;
-            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER;
+            let bytes = (n as u128 + 1) * size_of::<i64>() as u128 + payload as u128 + 2 * BUFFER_OWNER_BYTES;
             live.retain(n, bytes, "CSV rewritten text")?;
             let mut rewritten = StrBufferBuilder::try_with_capacities(n, payload)?;
             for (i, cell) in cells.iter().enumerate() {
@@ -266,7 +266,7 @@ pub(super) fn infer_column_in_budget(
 mod tests {
     use std::cell::RefCell;
 
-    use crate::{build_na_set, infer_column, ReadCsvOptions};
+    use crate::read::{build_na_set, infer_column, ReadCsvOptions};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Phase {

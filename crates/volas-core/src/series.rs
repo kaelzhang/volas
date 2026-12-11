@@ -131,23 +131,32 @@ impl Series {
         Ok(result)
     }
 
-    /// Rows where `mask` is `true`, as a new Series (pandas `s[bool_mask]`).
-    /// Surviving index labels are preserved (a `RangeIndex` becomes `Int64`).
-    pub fn filter_mask(&self, mask: &[bool]) -> Result<Series> {
-        if mask.len() != self.len() {
-            return Err(VolasError::Shape(format!(
-                "boolean mask length {} != series length {}",
-                mask.len(),
-                self.len()
-            )));
-        }
-        let idx: Vec<usize> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &b)| if b { Some(i) } else { None })
-            .collect();
-        let index = Arc::new(self.index.take(&idx)?);
-        Series::new(self.name.clone(), self.data.take(&idx)?, index)
+    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
+    /// timezone when `tz` is `None`), returning a new Series.
+    pub fn tz_localize(&self, tz: Option<crate::Tz>, budget: &mut MemoryBudget) -> Result<Series> {
+        let index = self.index.tz_localize(tz, budget)?;
+        Series::new(self.name.clone(), self.data.clone(), Arc::new(index))
+    }
+
+    /// Change an aware `DatetimeIndex`'s display timezone without moving any
+    /// instant (pandas `tz_convert`), returning a new Series.
+    pub fn tz_convert(&self, tz: crate::Tz) -> Result<Series> {
+        let index = self.index.tz_convert(tz)?;
+        Series::new(self.name.clone(), self.data.clone(), Arc::new(index))
+    }
+
+    /// Decompose a `datetime64[ns]` Series into an ISO calendar `DataFrame`
+    /// with `year`, `week`, and `day` `int64` columns sharing this Series's index.
+    pub fn dt_isocalendar(&self, budget: &mut MemoryBudget) -> Result<crate::DataFrame> {
+        let mut scope = budget.scope();
+        let [year, week, day] = self.data.dt_isocalendar(&mut scope)?;
+        let df = crate::DataFrame::new(
+            vec!["year".to_string(), "week".to_string(), "day".to_string()],
+            vec![year, week, day],
+            Some(self.index.as_ref().clone()),
+        )?;
+        scope.commit();
+        Ok(df)
     }
 }
 
@@ -233,16 +242,30 @@ mod tests {
     }
 
     #[test]
-    fn filter_mask_keeps_true_rows_and_labels() {
+    fn tz_localize_respects_budget_on_unordered_dst_rollback() {
+        let tz = crate::Tz::parse("America/New_York").unwrap();
+        // 2023-11-05 05:00 UTC (01:00 EDT), 05:30 UTC (01:30 EDT), 06:15 UTC (01:15 EST)
+        // Stripping tz produces local wall-clock timestamps that fold backwards (unordered).
+        let base_utc_ns: i64 = 1_699_160_400_000_000_000;
+        let ts = vec![
+            base_utc_ns,
+            base_utc_ns + 1_800_000_000_000,
+            base_utc_ns + 4_500_000_000_000,
+        ];
+        let idx = Index::new(None, crate::IndexKind::Datetime(ts.into(), tz)).unwrap();
         let s = Series::new(
             Some("v".into()),
-            Column::f64(vec![10.0, 20.0, 30.0]),
-            Arc::new(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap()),
-        ).unwrap();
-        let sub = s.filter_mask(&[false, true, true]).unwrap();
-        assert_eq!(sub.data.to_f64_vec().unwrap(), vec![20.0, 30.0]);
-        // RangeIndex -> the surviving original labels (1, 2)
-        assert_eq!(sub.index.label_at(0), Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().label_at(1));
-        assert!(s.filter_mask(&[true, false]).is_err()); // length mismatch
+            Column::f64(vec![1.0, 2.0, 3.0]),
+            Arc::new(idx),
+        )
+        .unwrap();
+        // Enough for the 3*8 = 24 B shifted timestamps, too tight for the uniqueness hash table.
+        let mut budget = MemoryBudget::with_cap(Some(32));
+        let err = s.tz_localize(None, &mut budget).unwrap_err();
+        assert!(
+            matches!(err, VolasError::Memory(_)),
+            "expected Memory error, got {err:?}"
+        );
+        assert_eq!(budget.committed(), 0);
     }
 }

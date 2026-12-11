@@ -50,6 +50,19 @@ def test_frame_cumulative_extremes_admit_non_default_outputs_together(host_cap_l
             """,
             id="frame_duplicated_equal_rows_shared",
         ),
+        pytest.param(
+            "frame_mode_shared_stays_bounded",
+            """
+            s = volas.DataFrame({"c": ["a" * CELL_LEN, "z"]})["c"]
+            df = volas.DataFrame({f"c{i}": s for i in range(ROWS)})
+            m = df.mode()
+            assert len(m) == 1
+            assert len(m.columns) == ROWS
+            assert m["c0"].iloc[0] == "a" * CELL_LEN
+            assert m[f"c{ROWS - 1}"].iloc[0] == "a" * CELL_LEN
+            """,
+            id="frame_mode_shared",
+        ),
     ],
 )
 def test_shared_column_read_ops_stay_bounded_when_output_fits_memory(case_name, body):
@@ -339,20 +352,6 @@ def test_shared_column_read_ops_stay_bounded_when_output_fits_memory(case_name, 
                 raise AssertionError("expected MemoryError")
             """,
             id="frame_sort_index_shared",
-        ),
-        pytest.param(
-            "frame_mode_shared_refused",
-            """
-            s = volas.DataFrame({"c": ["a" * CELL_LEN, "z"]})["c"]
-            df = volas.DataFrame({f"c{i}": s for i in range(ROWS)})
-            try:
-                df.mode()
-            except MemoryError as exc:
-                assert "physical memory" in str(exc), str(exc)
-            else:
-                raise AssertionError("expected MemoryError")
-            """,
-            id="frame_mode_shared",
         ),
         pytest.param(
             "frame_iloc_mask_assign_shared_refused",

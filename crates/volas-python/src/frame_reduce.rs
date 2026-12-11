@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use volas_core::{
-    BufferKind, Column, DType, DataFrame, Index, IndexKind, MaterializationPlan, MemoryBudget,
-    Reduction, ReductionOptions, Scalar, Series, Validity, VolasError, reduce_scalars,
+    Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series,
 };
 
-use crate::*;
+use crate::convert::scalar_to_numpy;
+use crate::errors::pyerr;
+use crate::frame::{reduces, PyDataFrame};
 use crate::reduction::{self, Axis, NumpyArgs, Of, Over};
+use crate::series::PySeries;
+use crate::series_support::describe_labels;
 
 fn every_cell(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<Over> {
     reduction::over(Of::DataFrame { every_cell: true }, name, axis, numpy)
@@ -33,44 +36,30 @@ impl PyDataFrame {
         &self, py: Python<'_>, over: Over, operation: Reduction, options: ReductionOptions,
     ) -> PyResult<Py<PyAny>> {
         match over {
-            Over::EachColumn => boxed(py, self.reduce_columns(operation, options)?),
+            Over::EachColumn => boxed(py, self.reduce_columns(py, operation, options)?),
             Over::EveryCell => {
                 let view = self.read()?;
-                let columns = view.columns().iter().filter(|col| reduces(col));
-                let count = columns.clone().count().checked_mul(view.height()).ok_or_else(|| {
-                    pyerr(VolasError::Memory("whole-frame reduction input length overflow".into()))
-                })?;
-                let mut budget = MemoryBudget::host_default();
-                let (plan, slot) = MaterializationPlan::single(
-                    "whole-frame reduction input",
-                    count,
-                    BufferKind::RawWords { count, elem_bytes: std::mem::size_of::<Scalar>() },
-                );
-                let mut admitted = plan.admit(&mut budget).map_err(pyerr)?;
-                let mut values = admitted.alloc_vec(slot, count).map_err(pyerr)?;
-                for col in columns {
-                    for row in 0..col.len() {
-                        values.push(col.numeric_scalar_at(row).map_err(pyerr)?);
-                    }
-                }
-                admitted.finish();
-                let value = reduce_scalars(&values, operation, options, &mut budget).map_err(pyerr)?;
+                let value = py
+                    .detach(|| view.reduce_all(operation, options, &mut MemoryBudget::host_default()))
+                    .map_err(pyerr)?;
                 scalar_to_numpy(py, value)
             }
         }
     }
 
-    fn reduce_columns(&self, operation: Reduction, options: ReductionOptions) -> PyResult<PySeries> {
+    fn reduce_columns(&self, py: Python<'_>, operation: Reduction, options: ReductionOptions) -> PyResult<PySeries> {
         let view = self.read()?;
-        let mut budget = MemoryBudget::host_default();
-        let mut names = Vec::new();
-        let mut values = Vec::new();
-        for (name, col) in view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col)) {
-            let value = col.reduce(operation, None, options, &mut budget).map_err(pyerr)?;
-            names.push(name.clone());
-            values.push((value.dtype(), value));
-        }
-        named_values(names, Column::from_scalars(&values).map_err(pyerr)?)
+        py.detach(|| {
+            let mut budget = MemoryBudget::host_default();
+            let mut names = Vec::new();
+            let mut values = Vec::new();
+            for (name, col) in view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col)) {
+                let value = col.reduce(operation, None, options, &mut budget).map_err(pyerr)?;
+                names.push(name.clone());
+                values.push((value.dtype(), value));
+            }
+            named_values(names, Column::from_scalars(&values).map_err(pyerr)?)
+        })
     }
 
     fn count_slots(&self, op: &str, axis: &Axis, count: fn(&Column) -> usize) -> PyResult<PySeries> {
@@ -83,83 +72,65 @@ impl PyDataFrame {
 
     fn bool_result(&self, py: Python<'_>, over: Over, want_any: bool, skipna: bool) -> PyResult<Py<PyAny>> {
         let view = self.read()?;
-        let columns = view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col));
-        let column_truth = |col: &Column| {
-            reduction::truth((0..col.len()).map(|row| col.truth_at(row)), want_any, skipna)
+        let op = if want_any { Reduction::Any } else { Reduction::All };
+        let options = ReductionOptions {
+            skipna,
+            min_count: 0,
+            nan_policy: volas_core::NanPolicy::Propagate,
         };
         match over {
-            Over::EveryCell => reduction::box_truth(
-                py, reduction::truth(columns.map(|(_, col)| column_truth(col)), want_any, skipna),
-            ),
+            Over::EveryCell => {
+                let result = py.detach(|| {
+                    let mut budget = MemoryBudget::host_default();
+                    let mut col_results = Vec::new();
+                    for col in view.columns().iter().filter(|col| reduces(col)) {
+                        col_results
+                            .push(col.reduce(op, None, options, &mut budget).map_err(pyerr)?);
+                    }
+                    volas_core::reduce_scalars(&col_results, op, options, &mut budget)
+                        .map_err(pyerr)
+                })?;
+                scalar_to_numpy(py, result)
+            }
             Over::EachColumn => {
-                let mut names = Vec::new();
-                let mut values = Vec::new();
-                for (name, col) in columns {
-                    names.push(name.clone());
-                    values.push((DType::Bool, column_truth(col).map_or(Scalar::NA(DType::Bool), Scalar::Bool)));
-                }
-                boxed(py, named_values(names, Column::from_scalars(&values).map_err(pyerr)?)?)
+                let series = py.detach(|| {
+                    let mut budget = MemoryBudget::host_default();
+                    let mut names = Vec::new();
+                    let mut values = Vec::new();
+                    for (name, col) in view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col)) {
+                        let s = col.reduce(op, None, options, &mut budget).map_err(pyerr)?;
+                        names.push(name.clone());
+                        values.push((DType::Bool, s));
+                    }
+                    named_values(names, Column::from_scalars(&values).map_err(pyerr)?)
+                })?;
+                boxed(py, series)
             }
         }
     }
 
     /// Label values follow the index's dtype, including exact epoch nanoseconds.
-    fn idx_extreme(&self, want_max: bool, options: ReductionOptions) -> PyResult<PySeries> {
+    fn idx_extreme(&self, py: Python<'_>, want_max: bool, options: ReductionOptions) -> PyResult<PySeries> {
         let view = self.read()?;
-        let mut budget = MemoryBudget::host_default();
-        let mut positions = volas_core::reserve_rows(view.width(), "extreme row positions").map_err(pyerr)?;
-        for col in view.columns() {
-            positions.push(reduction::extreme_position(col, want_max, options, &mut budget)?);
-        }
-        let validity = Validity::from_valid_iter(positions.len(), positions.iter().map(Option::is_some)).map_err(pyerr)?;
-        let index = view.index();
-        let labels = match index.kind() {
-            IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-                let mut values = volas_core::reserve_rows(positions.len(), "extreme integer labels").map_err(pyerr)?;
-                values.extend(positions.iter().map(|p| p.map_or(0, |row| index.label_at(row).as_i64().unwrap())));
-                Column::i64_with(values, validity)
-            }
-            IndexKind::Datetime(values, _) => {
-                let mut instants = volas_core::reserve_rows(positions.len(), "extreme datetime labels").map_err(pyerr)?;
-                instants.extend(positions.iter().map(|p| p.map_or(0, |row| values[row])));
-                Column::datetime_with(instants, validity)
-            }
-            IndexKind::Str(values) => {
-                let labels = volas_core::StrBuffer::try_from_slices(positions.iter().map(|p| p.map_or("", |row| values.get(row))))
-                    .map_err(pyerr)?;
-                Column::from_str_buffer(labels, validity)
-            }
-        }.map_err(pyerr)?;
-        named_values(view.names().to_vec(), labels)
+        let inner = py
+            .detach(|| view.idx_extreme(want_max, options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        Ok(PySeries { inner })
     }
 
-    fn pairwise(&self, operation: Reduction, options: ReductionOptions) -> PyResult<PyDataFrame> {
+    fn pairwise(&self, py: Python<'_>, operation: Reduction, options: ReductionOptions) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let (names, sources): (Vec<_>, Vec<_>) = view.names().iter().cloned().zip(view.columns())
-            .filter(|(_, col)| reduces(col)).unzip();
-        let width = sources.len();
-        let mut budget = MemoryBudget::host_default();
-        let bytes = volas_core::ColumnOpPlan::for_fixed_output(DType::F64, width, true, "pairwise output")
-            .peak_bytes().saturating_mul(width as u128);
-        budget.charge_persistent(width, bytes, "pairwise output").map_err(pyerr)?;
-        let mut columns = Vec::with_capacity(width);
-        for right in &sources {
-            let mut values = volas_core::reserve_rows(width, "pairwise reduction results").map_err(pyerr)?;
-            for left in &sources {
-                let value = left.reduce(operation, Some(*right), options, &mut budget).map_err(pyerr)?;
-                values.push((DType::F64, value));
-            }
-            columns.push(Column::from_scalars(&values).map_err(pyerr)?);
-        }
-        let index = Index::new(None, IndexKind::Str(names.clone().into())).map_err(pyerr)?;
-        PyDataFrame::plain(DataFrame::new(names, columns, Some(index)).map_err(pyerr)?)
+        let inner = py
+            .detach(|| view.pairwise(operation, options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        PyDataFrame::plain(inner)
     }
 }
 
 #[pymethods]
 impl PyDataFrame {
     /// Sum the participating values.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn sum(
         &self,
@@ -169,7 +140,7 @@ impl PyDataFrame {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("sum", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -178,7 +149,7 @@ impl PyDataFrame {
     }
 
     /// Multiply the participating values.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn prod(
         &self,
@@ -188,7 +159,7 @@ impl PyDataFrame {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("prod", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -197,7 +168,7 @@ impl PyDataFrame {
     }
 
     /// Compute the arithmetic mean.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn mean(
         &self,
@@ -207,7 +178,7 @@ impl PyDataFrame {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("mean", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -216,7 +187,7 @@ impl PyDataFrame {
     }
 
     /// Find the smallest participating value.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn min(
         &self,
@@ -226,7 +197,7 @@ impl PyDataFrame {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("min", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -235,7 +206,7 @@ impl PyDataFrame {
     }
 
     /// Find the largest participating value.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn max(
         &self,
@@ -245,7 +216,7 @@ impl PyDataFrame {
         out: Option<&Bound<'_, PyAny>>,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("max", &axis, NumpyArgs { dtype, out, keepdims })?;
@@ -254,7 +225,7 @@ impl PyDataFrame {
     }
 
     /// Compute variance with the given degrees-of-freedom correction.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = crate::convert::PyCount::Valid(1), keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn var(
         &self,
@@ -262,19 +233,19 @@ impl PyDataFrame {
         axis: Axis,
         dtype: Option<&Bound<'_, PyAny>>,
         out: Option<&Bound<'_, PyAny>>,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] ddof: crate::convert::PyCount,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("var", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.reduce_result(py, over, Reduction::Var { ddof: non_negative("ddof", ddof)? }, options)
+        self.reduce_result(py, over, Reduction::Var { ddof: ddof.into_non_negative("ddof")? }, options)
     }
 
     /// Compute the standard deviation with the given degrees-of-freedom correction.
-    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = 1, keepdims = false, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, dtype = None, out = None, ddof = crate::convert::PyCount::Valid(1), keepdims = false, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, dtype=None, out=None, ddof=1, keepdims=False, *, skipna=True, min_count=1, nan_policy='propagate')")]
     #[expect(clippy::too_many_arguments, reason = "the public Python signature binds these arguments separately")]
     pub(crate) fn std(
         &self,
@@ -282,25 +253,25 @@ impl PyDataFrame {
         axis: Axis,
         dtype: Option<&Bound<'_, PyAny>>,
         out: Option<&Bound<'_, PyAny>>,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] ddof: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] ddof: crate::convert::PyCount,
         keepdims: bool,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("std", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.reduce_result(py, over, Reduction::Std { ddof: non_negative("ddof", ddof)? }, options)
+        self.reduce_result(py, over, Reduction::Std { ddof: ddof.into_non_negative("ddof")? }, options)
     }
 
     /// Compute the median of the participating values.
-    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn median(
         &self,
         py: Python<'_>,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("median", &axis, NumpyArgs::default())?;
@@ -309,13 +280,13 @@ impl PyDataFrame {
     }
 
     /// Compute the standard error of the mean.
-    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn sem(
         &self,
         py: Python<'_>,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("sem", &axis, NumpyArgs::default())?;
@@ -324,13 +295,13 @@ impl PyDataFrame {
     }
 
     /// Compute sample skewness.
-    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn skew(
         &self,
         py: Python<'_>,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("skew", &axis, NumpyArgs::default())?;
@@ -339,13 +310,13 @@ impl PyDataFrame {
     }
 
     /// Compute sample excess kurtosis.
-    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn kurt(
         &self,
         py: Python<'_>,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<Py<PyAny>> {
         let over = every_cell("kurt", &axis, NumpyArgs::default())?;
@@ -354,105 +325,113 @@ impl PyDataFrame {
     }
 
     /// Compute the requested quantile.
-    #[pyo3(signature = (q = 0.5, axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, q=0.5, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (q = 0.5, axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, q=0.5, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn quantile(
         &self,
+        py: Python<'_>,
         #[pyo3(from_py_with = crate::convert::extract_real)] q: f64,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PySeries> {
         per_column("quantile", &axis)?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.reduce_columns(reduction::quantile(q)?, options)
+        self.reduce_columns(py, reduction::quantile(q)?, options)
     }
 
     /// Return the label of the first maximum.
-    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn idxmax(
         &self,
+        py: Python<'_>,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PySeries> {
         per_column("idxmax", &axis)?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.idx_extreme(true, options)
+        self.idx_extreme(py, true, options)
     }
 
     /// Return the label of the first minimum.
-    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = 1, nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
+    #[pyo3(signature = (axis = Axis::Index, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, /, axis=0, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn idxmin(
         &self,
+        py: Python<'_>,
         axis: Axis,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PySeries> {
         per_column("idxmin", &axis)?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.idx_extreme(false, options)
+        self.idx_extreme(py, false, options)
     }
 
     /// Compute Pearson correlation from paired observations.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn corr(
         &self,
+        py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PyDataFrame> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.pairwise(Reduction::Corr, options)
+        self.pairwise(py, Reduction::Corr, options)
     }
 
     /// Compute covariance from paired observations.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn cov(
         &self,
+        py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PyDataFrame> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.pairwise(Reduction::Cov { ddof: 1 }, options)
+        self.pairwise(py, Reduction::Cov { ddof: 1 }, options)
     }
 
     /// Summarize the numeric data with counts, moments, and quantiles.
-    #[pyo3(signature = (*, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn describe(
         &self,
+        py: Python<'_>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PyDataFrame> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let view = self.read()?;
-        let df = view.as_ref();
-        let mut names = Vec::new();
-        let mut cols = Vec::new();
-        for (position, (name, col)) in df.names().iter().zip(df.columns()).enumerate() {
-            if reduces(col) {
-                let s = PySeries {
-                    inner: df.series_at(position),
-                };
-                names.push(name.clone());
-                cols.push(s.describe_with(options)?.inner.into_data());
+        py.detach(|| {
+            let df = view.as_ref();
+            let mut names = Vec::new();
+            let mut cols = Vec::new();
+            for (position, (name, col)) in df.names().iter().zip(df.columns()).enumerate() {
+                if reduces(col) {
+                    let s = PySeries {
+                        inner: df.series_at(position),
+                    };
+                    names.push(name.clone());
+                    cols.push(s.describe_with(options)?.inner.into_data());
+                }
             }
-        }
-        // No numeric columns (empty / str-only / datetime-only frame) -> a 0x0
-        // frame, consistent with corr / cov — not an 8-row describe index over zero
-        // columns, which the core rejects as a height mismatch. volas describe is
-        // numeric-only (pandas would return object-column stats here instead).
-        let index = if cols.is_empty() {
-            Index::new(None, volas_core::IndexKind::Str(Vec::<String>::new().into())).map_err(pyerr)?
-        } else {
-            Index::new(None, volas_core::IndexKind::Str(describe_labels().into())).map_err(pyerr)?
-        };
-        let inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
-        PyDataFrame::plain(inner)
+            // No numeric columns (empty / str-only / datetime-only frame) -> a 0x0
+            // frame, consistent with corr / cov — not an 8-row describe index over zero
+            // columns, which the core rejects as a height mismatch. volas describe is
+            // numeric-only (pandas would return object-column stats here instead).
+            let index = if cols.is_empty() {
+                Index::new(None, volas_core::IndexKind::Str(Vec::<String>::new().into())).map_err(pyerr)?
+            } else {
+                Index::new(None, volas_core::IndexKind::Str(describe_labels().into())).map_err(pyerr)?
+            };
+            let inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
+            PyDataFrame::plain(inner)
+        })
     }
 
 
@@ -494,27 +473,10 @@ impl PyDataFrame {
 
     /// Per-column count of distinct present values (pandas `df.nunique()`).
     #[pyo3(signature = (axis = Axis::Index), text_signature = "($self, /, axis=0)")]
-    pub(crate) fn nunique(&self, axis: Axis) -> PyResult<PySeries> {
+    pub(crate) fn nunique(&self, py: Python<'_>, axis: Axis) -> PyResult<PySeries> {
         per_column("nunique", &axis)?;
         let view = self.read()?;
-        let df = view.as_ref();
-        let names: Vec<String> = df.names().to_vec();
-        let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, i64> = Default::default();
-        let mut counts = volas_core::reserve_rows(df.width(), "nunique counts").map_err(pyerr)?;
-        for c in df.columns() {
-            let id = c.storage_identity();
-            let count = match cache.get(&id) {
-                Some(&cached) => cached,
-                None => {
-                    let computed = c.nunique().map_err(pyerr)? as i64;
-                    cache.insert(id, computed);
-                    computed
-                }
-            };
-            counts.push(count);
-        }
-        Ok(PySeries {
-            inner: Series::new(None, Column::i64(counts), Arc::new(Index::new(None, volas_core::IndexKind::Str(names.into())).map_err(pyerr)?)).map_err(pyerr)?,
-        })
+        let inner = py.detach(|| view.nunique(&mut MemoryBudget::host_default())).map_err(pyerr)?;
+        Ok(PySeries { inner })
     }
 }

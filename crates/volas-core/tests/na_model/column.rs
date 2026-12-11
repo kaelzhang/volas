@@ -3,8 +3,8 @@ use volas_core::column::selection::{Keep, Selection};
 use volas_core::{
     arith_f64, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, ArithOp, BinOp, BoolOp,
     CastTarget, CellKey, CmpOp, Column, ColumnView, DType, DatetimeParseErrors, FloatNaNMode,
-    MemoryBudget, Operand, Placement, RankMethod, Replacement, Scalar, SortOptions, Tz, Validity,
-    ValiditySpec, VolasError,
+    MemoryBudget, Operand, Placement, RankMethod, ReductionOptions, Replacement, Scalar,
+    SortOptions, Tz, Validity, ValiditySpec, VolasError,
 };
 
 #[test]
@@ -30,7 +30,7 @@ fn datetime_missing_is_typed_and_epoch_validation_respects_the_mask() {
     assert!(missing.validity().bitmap().is_some());
     assert!(matches!(Column::datetime(vec![i64::MIN]), Err(VolasError::Overflow(_))));
     let masked = Column::datetime_with(vec![i64::MIN, 42], mask(&[false, true])).unwrap();
-    assert_eq!(masked.arg_extreme(true), Some(1));
+    assert_eq!(masked.arg_extreme_with_options(true, ReductionOptions::default()).unwrap(), Some(1));
     assert!(volas_core::Index::from_column(&masked).is_err());
 }
 
@@ -157,7 +157,7 @@ fn scalar_f64_arithmetic_checks_precision_only_for_present_pairs() {
         let column_error = Column::i64(vec![value])
             .arith_in_budget((&Column::f64(vec![0.0])).into(), op, &mut MemoryBudget::host_default())
             .unwrap_err();
-        assert!(matches!(column_error, VolasError::Overflow(_)));
+        assert!(matches!(column_error, VolasError::PrecisionLoss(_)));
         assert_eq!(arith_f64(integer, zero, op).unwrap_err(), column_error);
         assert_eq!(arith_f64(zero, integer, op).unwrap_err(), column_error);
         assert_eq!(arith_f64(integer, missing, op).unwrap(), Scalar::NA(DType::F64));
@@ -200,7 +200,7 @@ fn comparison_budget_includes_the_bitmap_when_it_must_be_built() {
     let rhs = Column::f64(vec![0.0]);
     let mut shared = MemoryBudget::with_cap(Some(65));
     let result = source.compare_in_budget(Operand::Cell { cell: &rhs, reflected: false }, CmpOp::Eq, &mut shared).unwrap();
-    assert_eq!(result.validity_mask(true), source.validity_mask(true));
+    assert_eq!(result.validity_mask(true).unwrap(), source.validity_mask(true).unwrap());
     assert_eq!(shared.committed(), 65);
 
     let rhs = Column::f64_with(vec![0.0; 65], Validity::from_valid_iter(65, (0..65).map(|i| i != 0)).unwrap()).unwrap();
@@ -218,8 +218,8 @@ fn missing_scalar_short_circuits_promotion_in_both_directions() {
             for op in [ArithOp::Div, ArithOp::FloorDiv, ArithOp::Bin(BinOp::Add)] {
                 let mut budget = MemoryBudget::host_default();
                 let out = source.arith_in_budget(Operand::Cell { cell: &missing, reflected }, op, &mut budget).unwrap();
-                assert_eq!(out.dtype(), source.dtype());
-                assert_eq!(scalars(&out), [Scalar::NA(source.dtype())]);
+                assert_eq!(out.dtype(), DType::F64);
+                assert_eq!(scalars(&out), [Scalar::NA(DType::F64)]);
             }
         }
     }
@@ -272,7 +272,7 @@ fn diff_xors_booleans_and_only_integral_native_epochs_cast() {
     let dt = before.astype(target).unwrap();
     assert_eq!(dt.dtype(), DType::Datetime);
     assert_eq!(dt.as_datetime().unwrap()[0], exact);
-    assert_eq!(dt.validity_mask(true), [true, false]);
+    assert_eq!(dt.validity_mask(true).unwrap(), [true, false]);
 }
 
 #[test]
@@ -290,7 +290,7 @@ fn datetime_ingest_applies_parse_policy_per_text_cell() {
 
     let parsed = source.astype_in_budget(target(DatetimeParseErrors::Coerce), &mut budget).unwrap();
     assert_eq!(parsed.dtype(), DType::Datetime);
-    assert_eq!(parsed.validity_mask(true), [true, false, false, false, false, true]);
+    assert_eq!(parsed.validity_mask(true).unwrap(), [true, false, false, false, false, true]);
     assert_eq!(parsed.as_datetime().unwrap()[0], 86_400_000_000_000);
     assert_eq!(parsed.as_datetime().unwrap()[5], 172_800_000_000_000);
     assert_eq!(source.str_at(1), Some("bad date"));
@@ -308,7 +308,7 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
         let values_bytes = (rows * size_of::<i64>()) as u64;
         let peak = u128::from(values_bytes) + (ValiditySpec::Bitmap { rows }).bytes();
         let mut budget = MemoryBudget::host_default();
-        assert!(matches!(source.astype_in_budget(target(Raise, Preserve), &mut budget), Err(VolasError::Value(_))));
+        assert!(matches!(source.astype_in_budget(target(Raise, Preserve), &mut budget), Err(VolasError::InvalidCastValue(_))));
         assert_eq!(budget.committed(), 0);
 
         for cast in [target(Coerce, Preserve), target(Raise, AsNA)] {
@@ -320,7 +320,7 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
             assert_eq!(tight.committed(), 0);
             let mut exact = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap()));
             let parsed = source.astype_in_budget(cast, &mut exact).unwrap();
-            assert_eq!(parsed.validity_mask(true), [true, false]);
+            assert_eq!(parsed.validity_mask(true).unwrap(), [true, false]);
             assert_eq!(parsed.as_datetime().unwrap()[0], 1_500_000_000);
             assert!(source.is_valid(1));
         }
@@ -328,7 +328,7 @@ fn datetime_ingest_prices_new_bitmap_and_keeps_dtype_and_range_errors() {
 
     let cast = target(Coerce, Preserve);
     let hidden = Column::f64_with(vec![f64::MAX, 1.0], mask(&[false, true])).unwrap();
-    assert_eq!(hidden.astype(target(Raise, Preserve)).unwrap().validity_mask(true), [false, true]);
+    assert_eq!(hidden.astype(target(Raise, Preserve)).unwrap().validity_mask(true).unwrap(), [false, true]);
     assert!(matches!(Column::f64(vec![1.0, f64::MAX]).astype(cast), Err(VolasError::Overflow(_))));
     assert!(matches!(Column::bool(vec![true]).astype(cast), Err(VolasError::DType(_))));
     let invalid_unit = CastTarget::Ingest { unit: "days", format: None, tz: &Tz::Utc, errors: Coerce, nan_to_na: AsNA };
@@ -415,7 +415,7 @@ fn sort_placement_top_and_rank_keep_special_slots_distinct() {
     }
     assert_eq!(source.top_positions(100, true).unwrap(), [4, 0, 2]);
     let rank = source.rank(RankMethod::Dense, true, true).unwrap();
-    assert_eq!(rank.validity_mask(true), [true, true, true, false, true, true]);
+    assert_eq!(rank.validity_mask(true).unwrap(), [true, true, true, false, true, true]);
     assert_eq!(rank.nan_count(), 2);
     assert_eq!(scalars(&rank.take(&[0, 2, 4]).unwrap()), [Scalar::F64(1.0), Scalar::F64(1.0), Scalar::F64(0.5)]);
 }
@@ -436,10 +436,10 @@ fn predicates_fill_and_join_keep_na_nan_and_infinity_distinct() {
     let filled = source.fill_nan_in_budget(Replacement::Cell(&Column::f64(vec![7.0])), &mut budget).unwrap();
     assert_eq!(scalars(&filled), [Scalar::F64(7.0), Scalar::NA(DType::F64), Scalar::F64(f64::INFINITY), Scalar::F64(2.0)]);
     let forwarded = source.fill_dir(true).unwrap();
-    assert_eq!(forwarded.validity_mask(true), [true; 4]);
+    assert_eq!(forwarded.validity_mask(true).unwrap(), [true; 4]);
     assert_eq!(forwarded.nan_count(), 2);
     let joined = Column::concat(&[&source, &filled]).unwrap();
-    assert_eq!(joined.validity_mask(true), [true, false, true, true, true, false, true, true]);
+    assert_eq!(joined.validity_mask(true).unwrap(), [true, false, true, true, true, false, true, true]);
     assert_eq!(joined.nan_count(), 1);
 }
 

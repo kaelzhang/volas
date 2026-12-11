@@ -1,7 +1,6 @@
 //! Inline and heap storage shared by exact floating-point expansions.
 mod budget;
 
-use std::collections::TryReserveError;
 use std::ops::{Deref, DerefMut};
 
 pub use budget::{SpillBudget, SpillExhausted};
@@ -189,13 +188,13 @@ impl<T: Copy> Partials<'static, T> {
         self.push_reserved(x);
     }
 
-    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), TryReserveError> {
+    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), SpillExhausted> {
         if capacity > self.capacity() {
             if let Some(words) = &mut self.spill {
-                return words.try_reserve_exact(capacity - words.len());
+                return words.try_reserve_exact(capacity - words.len()).map_err(|_| SpillExhausted);
             }
             let mut words = Vec::new();
-            words.try_reserve_exact(capacity)?;
+            words.try_reserve_exact(capacity).map_err(|_| SpillExhausted)?;
             words.extend_from_slice(self);
             self.spill = Some(words);
         }
@@ -232,6 +231,91 @@ pub(crate) fn grow_native(
         x = hi;
     }
     Ok(NativeGrowth::Finite { retained: i, tail: x })
+}
+
+/// Add a finite `f64` to a native expansion. Returns `Ok(false)` without modifying
+/// `partials` if the sum would overflow `f64`.
+pub(crate) fn try_add_native(
+    partials: &mut Partials<'_, f64>,
+    x: f64,
+) -> Result<bool, SpillExhausted> {
+    // An expansion is nonoverlapping, so twice the largest magnitude
+    // bounds all its words. Preview where a sum or storage may overflow.
+    let needs_preview = partials.len() == partials.capacity()
+        || x.abs() > f64::MAX / 4.0
+        || partials
+            .last()
+            .is_some_and(|word| word.abs() > f64::MAX / 4.0);
+    if needs_preview {
+        match grow_native(partials, x, |_, _, _| Ok(()))? {
+            NativeGrowth::Finite { retained, .. } => partials.try_grow_to(retained + 1)?,
+            NativeGrowth::Overflow { .. } => return Ok(false),
+        }
+    }
+    let NativeGrowth::Finite { retained, tail } =
+        grow_native(partials, x, |words, index, term| {
+            words[index] = term;
+            Ok(())
+        })?
+    else {
+        unreachable!("native sum fits before updating the expansion");
+    };
+    partials.truncate(retained);
+    partials.push_reserved(tail);
+    Ok(true)
+}
+
+/// `fsum`'s final rounding of the expansion `p` (round-half-even included):
+/// `(hi, n, lo)` with `sum(p) = hi + lo + sum(p[..n])` exactly and `hi` the
+/// correctly rounded sum.
+pub(crate) fn round_native(p: &[f64]) -> (f64, usize, f64) {
+    let Some((&top, below)) = p.split_last() else {
+        return (0.0, 0, 0.0);
+    };
+    let mut n = below.len();
+    let mut hi = top;
+    let mut lo = 0.0;
+    while n > 0 {
+        let x = hi;
+        n -= 1;
+        let y = p[n];
+        hi = x + y;
+        lo = y - (hi - x);
+        if lo != 0.0 {
+            break;
+        }
+    }
+    // Half-even fix-up: a tie in the last add that the lower words break.
+    if n > 0 && ((lo < 0.0 && p[n - 1] < 0.0) || (lo > 0.0 && p[n - 1] > 0.0)) {
+        let y = lo * 2.0;
+        let x = hi + y;
+        if y == x - hi {
+            hi = x;
+            lo -= y;
+        }
+    }
+    (hi, n, lo)
+}
+
+/// Canonical `(hi, lo, exact)` words of a finite native expansion.
+pub(crate) fn try_narrow_words(
+    partials: &[f64],
+    budget: Option<&SpillBudget>,
+) -> Result<(f64, f64, bool), SpillExhausted> {
+    let (hi, n, rest) = round_native(partials);
+    let mut r = Partials::new(budget);
+    for &w in partials[..n].iter().chain([&rest]) {
+        let grown = try_add_native(&mut r, w)?;
+        debug_assert!(grown, "residual of a finite native expansion fits in f64");
+    }
+    let (mut lo, ..) = round_native(&r);
+    let grown = try_add_native(&mut r, -lo)?;
+    debug_assert!(grown, "subtracting rounded residual fits in f64");
+    let exact = r.iter().all(|&w| w == 0.0);
+    if hi + lo != hi {
+        lo = f64::from_bits(lo.to_bits() - 1); // one ulp toward zero
+    }
+    Ok((hi, lo, exact))
 }
 
 #[cfg(test)]

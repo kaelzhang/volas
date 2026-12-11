@@ -1,0 +1,383 @@
+use std::fs;
+use std::path::Path;
+
+#[path = "../../test-support/prod_source.rs"]
+mod prod_source;
+
+use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source};
+use volas_compute::indicators::{self, IchimokuLine, MikeLine};
+use volas_compute::window::{WindowMetric, WindowRequest};
+use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+
+fn check_ignored_workspace_in_entries(rel: &str, source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = prod_source(source);
+    let lines: Vec<&str> = stripped.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") { continue; }
+        if trimmed.contains("evaluate(") || trimmed.contains("evaluate_with_support(") {
+            let header_end = (idx + 6).min(lines.len());
+            if let Some(offset) = lines[idx..header_end].iter().position(|l| l.contains(", _|")) {
+                let body_end = (idx + offset + 6).min(lines.len());
+                if lines[idx + offset..body_end].iter().any(|l| l.contains("raw::")) {
+                    violations.push(format!("{rel}:{}: ignored workspace before raw:: call: {trimmed}", idx + 1));
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn check_local_float_key_definitions(rel: &str, source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = prod_source(source);
+    for (idx, line) in stripped.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") { continue; }
+        if trimmed.contains("fn value_key(") || trimmed.contains("fn float_key(") {
+            violations.push(format!("{rel}:{}: local float key definition: {trimmed}", idx + 1));
+        }
+    }
+    violations
+}
+
+#[test]
+fn prod_source_strips_only_cfg_test_items_and_preserves_trailing_prod_code() {
+    let src = r#"
+fn before() {}
+
+#[cfg(test)]
+mod tests {
+    fn value_key(x: f64) -> u64 { x.to_bits() }
+}
+
+fn value_key(x: f64) -> u64 { x.to_bits() }
+
+#[cfg(test)]
+mod external_tests;
+
+fn float_key(x: f64) -> u64 { x.to_bits() }
+"#;
+    let found = check_local_float_key_definitions("synthetic.rs", src);
+    assert_eq!(found.len(), 2, "expected trailing prod functions to be scanned, got: {found:?}");
+}
+
+#[test]
+fn prod_source_shared_lexeme_and_signature_sample_set() {
+    let src = r###"
+pub fn before<'a>(s: &'a str) -> char { '{' }
+
+#[cfg(test)]
+mod tests {
+    // { unmatched open brace in line comment
+    /* { unmatched open brace in /* nested */ block comment */
+    fn lexemes<'a, 'b>(s: &'a str, t: &'b str) -> [char; 4] {
+        let _open = '{';
+        let _raw = r#"{ unmatched open brace in raw string"#;
+        let _ = fn_leak_a();
+        ['{', '\'', '\\', '\u{7d}']
+    }
+}
+
+#[cfg(test)]
+fn f() -> [u8; 3] {
+    let _ = fn_leak_b();
+    [1, 2, 3]
+}
+
+#[cfg(test)]
+mod external_tests;
+
+pub fn after<'a>(s: &'a str) -> char { '}' }
+"###;
+    let stripped = prod_source(src);
+    assert!(stripped.contains("pub fn before<'a>"), "before missing:\n{stripped}");
+    assert!(stripped.contains("pub fn after<'a>"), "after missing:\n{stripped}");
+    assert!(!stripped.contains("fn_leak_a"), "mod tests leaked:\n{stripped}");
+    assert!(!stripped.contains("fn_leak_b"), "cfg(test) fn returning [u8; 3] leaked:\n{stripped}");
+    assert!(!stripped.contains("external_tests"), "cfg(test) mod; leaked:\n{stripped}");
+    assert_eq!(stripped.matches('\n').count(), src.matches('\n').count(), "line count drifted");
+}
+
+#[test]
+fn indicator_entries_check_workspace_before_raw_calls() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/indicators");
+    let mut files = Vec::new();
+    collect_rs_files(&dir, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) { continue; }
+        let rel = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
+        let content = fs::read_to_string(&path).expect("read source");
+        violations.extend(check_ignored_workspace_in_entries(&rel, &content));
+    }
+    assert!(violations.is_empty(), "workspace admission violations:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn workspace_check_gate_catches_ignored_workspace() {
+    let bad = "evaluate([high, low], lookback, options, budget, |[high, low], _| {\n    Ok(raw::mike(high, low, high, n, line))\n})";
+    let found = check_ignored_workspace_in_entries("synthetic.rs", bad);
+    assert_eq!(found.len(), 1, "expected gate to flag ignored workspace, got: {found:?}");
+
+    let multiline = "evaluate(\n    [high, low],\n    lookback,\n    options,\n    budget,\n    |[high, low], _| {\n        Ok(raw::mike(high, low, high, n, line))\n    },\n)";
+    let found_ml = check_ignored_workspace_in_entries("synthetic.rs", multiline);
+    assert_eq!(found_ml.len(), 1, "expected gate to flag multiline ignored workspace, got: {found_ml:?}");
+}
+
+#[test]
+fn no_duplicate_nan_policy_or_clock_encoding_tables() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&dir, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) { continue; }
+        let rel = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
+        let content = fs::read_to_string(&path).expect("read source");
+        violations.extend(check_duplicate_policy_or_clock_tables(&rel, &content));
+    }
+    assert!(violations.is_empty(), "duplicate encoding table violations:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn encoding_table_gate_catches_literal_maps() {
+    let bad = r#"
+        let a = match p { NanPolicy::Propagate => 0, NanPolicy::Omit => 1, NanPolicy::Raise => 2 };
+        let b = match s { "propagate" => NanPolicy::Propagate, _ => NanPolicy::Omit };
+        let c = match ck { Clock::Observations => 0.0, Clock::Positions => 1.0 };
+    "#;
+    let found = check_duplicate_policy_or_clock_tables("synthetic.rs", bad);
+    assert_eq!(found.len(), 3, "expected gate to flag all 3 encoding tables, got: {found:?}");
+}
+
+#[test]
+fn compute_reuses_core_float_key() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&dir, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) { continue; }
+        let rel = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
+        let content = fs::read_to_string(&path).expect("read source");
+        violations.extend(check_local_float_key_definitions(&rel, &content));
+    }
+    assert!(violations.is_empty(), "local float key violations:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn float_key_gate_catches_local_definition() {
+    let bad = "fn value_key(x: f64) -> u64 { x.to_bits() }";
+    let found = check_local_float_key_definitions("synthetic.rs", bad);
+    assert_eq!(found.len(), 1, "expected gate to flag local value_key, got: {found:?}");
+}
+
+fn pivot_doc_comment(source: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let fn_idx = lines.iter().position(|line| line.trim_start().starts_with("pub fn pivot("))?;
+    let mut i = fn_idx;
+    while i > 0 && lines[i - 1].trim_start().starts_with("#[") {
+        i -= 1;
+    }
+    let end = i;
+    while i > 0 && lines[i - 1].trim_start().starts_with("///") {
+        i -= 1;
+    }
+    (i < end).then(|| lines[i..end].join("\n"))
+}
+
+fn check_pivot_doc_comment(source: &str) -> Vec<String> {
+    let Some(doc) = pivot_doc_comment(source) else {
+        return vec!["missing /// doc comment on pub fn pivot".into()];
+    };
+    let mut violations = Vec::new();
+    if doc.contains("non-causal") {
+        violations.push("pivot doc comment must not claim non-causal".into());
+    }
+    if !doc.contains("causal") {
+        violations.push("pivot doc comment must describe causal confirmation".into());
+    }
+    if !doc.contains("back-fill") {
+        violations.push("pivot doc comment must explain no back-fill".into());
+    }
+    violations
+}
+
+#[test]
+fn pivot_doc_comment_describes_causal_confirmation() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/raw/indicators/oscillators.rs");
+    let content = fs::read_to_string(&path).expect("read oscillators.rs");
+    let violations = check_pivot_doc_comment(&content);
+    assert!(violations.is_empty(), "pivot doc violations:\n{}", violations.join("\n"));
+
+    let bad = "/// non-causal pivot.\n#[cfg(test)]\npub fn pivot() {}";
+    assert!(!check_pivot_doc_comment(bad).is_empty(), "expected gate to flag non-causal doc comment");
+}
+
+#[test]
+fn repeat_column_entry_matches_expected_truths_and_enforces_memory_budget() {
+    let truths = vec![Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)];
+    let bool_col = Column::bool_from_options(truths);
+    let cases: &[(usize, &[Option<bool>])] = &[
+        (0, &[None, None, None, None, None, None, None]),
+        (1, &[Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)]),
+        (2, &[None, Some(true), None, None, Some(false), Some(false), Some(true)]),
+        (3, &[None, None, None, None, Some(false), Some(false), Some(false)]),
+    ];
+    for &(period, expected) in cases {
+        let mut budget = MemoryBudget::with_cap(None);
+        let actual = indicators::repeat(&bool_col, period, &mut budget).expect("repeat bool");
+        let values = actual.as_bool().expect("bool output");
+        assert_eq!(actual.len(), expected.len());
+        for (row, exp) in expected.iter().enumerate() {
+            let got = actual.is_valid(row).then_some(values[row]);
+            assert_eq!(got, *exp, "period={period} row={row}");
+        }
+    }
+
+    let ints = Column::i64(vec![1, 2, 0, 3, 4]);
+    let mut budget = MemoryBudget::with_cap(None);
+    let actual = indicators::repeat(&ints, 2, &mut budget).expect("repeat i64");
+    let expected = [None, Some(true), Some(false), Some(false), Some(true)];
+    let values = actual.as_bool().expect("bool output");
+    for (row, exp) in expected.iter().enumerate() {
+        assert_eq!(actual.is_valid(row).then_some(values[row]), *exp, "i64 row={row}");
+    }
+
+    let floats = Column::f64_with(
+        vec![f64::NAN, f64::INFINITY, -0.0, 1.0, 0.0, 2.0],
+        volas_core::Validity::from_valid_iter(6, [true, true, true, true, false, true]).unwrap(),
+    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(None);
+    let actual = indicators::repeat(&floats, 1, &mut budget).expect("repeat f64");
+    let values = actual.as_bool().expect("bool output");
+    for (row, &val) in values.iter().enumerate() {
+        assert_eq!(actual.is_valid(row).then_some(val), floats.truth_at(row), "f64 row={row}");
+    }
+
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let err = indicators::repeat(&bool_col, 2, &mut tight).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    assert_eq!(tight.committed(), 0);
+}
+
+#[test]
+fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
+    let n = 64;
+    let high = Column::f64((0..n).map(|i| 105.0 + i as f64).collect());
+    let low = Column::f64((0..n).map(|i| 95.0 + i as f64).collect());
+    let close = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
+    let options = IndicatorOptions::default();
+
+    for line in [MikeLine::WeakR, MikeLine::MidR, MikeLine::StrongR] {
+        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
+        let err = indicators::mike(&high, &low, &close, 5, line, 0, options, &mut tight).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "mike {line:?}: expected Memory error, got {err:?}");
+        assert_eq!(tight.committed(), 0);
+
+        let mut ok_budget = MemoryBudget::with_cap(None);
+        let col = indicators::mike(&high, &low, &close, 5, line, 0, options, &mut ok_budget).expect("mike ok");
+        assert_eq!(col.len(), n);
+    }
+
+    for line in [IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
+        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
+        let err = indicators::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut tight).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "ichimoku {line:?}: expected Memory error, got {err:?}");
+        assert_eq!(tight.committed(), 0);
+
+        let mut ok_budget = MemoryBudget::with_cap(None);
+        let col = indicators::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut ok_budget)
+            .expect("ichimoku ok");
+        assert_eq!(col.len(), n);
+    }
+}
+
+#[test]
+fn mfi_dense_path_respects_budget_through_value_sink() {
+    let n = 32;
+    let high_v: Vec<f64> = (0..n).map(|i| 102.0 + (i as f64 * 0.3).sin()).collect();
+    let low_v: Vec<f64> = (0..n).map(|i| 98.0 + (i as f64 * 0.3).sin()).collect();
+    let close_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).cos()).collect();
+    let vol_v: Vec<f64> = (0..n).map(|i| 1000.0 + i as f64 * 10.0).collect();
+
+    let high = Column::f64(high_v);
+    let low = Column::f64(low_v);
+    let close = Column::f64(close_v);
+    let volume = Column::f64(vol_v);
+
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let err = indicators::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut tight).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    assert_eq!(tight.committed(), 0);
+
+    let mut ok_budget = MemoryBudget::with_cap(None);
+    let col = indicators::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut ok_budget)
+        .expect("mfi ok");
+    assert_eq!(col.len(), n);
+    for row in 0..5 { assert!(!col.is_valid(row), "expected warmup NA at row {row}"); }
+    for row in 5..n {
+        assert!(col.is_valid(row), "expected valid MFI at row {row}");
+        let v = col.get_f64(row);
+        assert!((0.0..=100.0).contains(&v), "MFI out of range at row {row}: {v}");
+    }
+}
+
+#[test]
+fn adosc_raise_reports_canonical_indicator_input_row_error() {
+    let high = Column::f64(vec![2.0, 2.0, 2.0, 2.0]);
+    let low = Column::f64(vec![1.0, 1.0, 1.0, 1.0]);
+    let close = Column::f64(vec![2.0, 1.0, 1.5, 1.5]);
+    let volume = Column::f64(vec![f64::INFINITY, f64::INFINITY, 1.0, 1.0]);
+    let options = IndicatorOptions { nan_policy: NanPolicy::Raise,..IndicatorOptions::default() };
+    let mut budget = MemoryBudget::with_cap(None);
+    let err = indicators::adosc(&high, &low, &close, &volume, 2, 3, options, &mut budget).unwrap_err();
+    assert!(
+        matches!(err, VolasError::Value(ref msg) if msg == "NaN in an indicator input at row 1"),
+        "expected canonical row error, got {err:?}",
+    );
+}
+
+#[test]
+fn window_nunique_canonicalizes_distinct_nan_payloads() {
+    let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+    let col = Column::f64(vec![nan_a, nan_b, 1.0]);
+    let request = WindowRequest::Trailing {
+        window: 3,
+        min_periods: 1,
+        center: false,
+        metric: WindowMetric::Nunique,
+        options: ReductionOptions { skipna: true, min_count: 1, nan_policy: NanPolicy::Propagate },
+    };
+    let mut budget = MemoryBudget::with_cap(None);
+    let out = request.run(&col, None, &mut budget).expect("nunique");
+    assert_eq!(out.as_i64().expect("i64 output"), &[1, 1, 2]);
+}
+
+#[test]
+fn asm_baseline_gates_probe_ma_and_probe_ema() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/asm_baseline.txt");
+    let baseline = fs::read_to_string(&path).expect("read scripts/asm_baseline.txt");
+    for probe in ["probe_ma", "probe_ema"] {
+        assert!(baseline.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(probe) && fields.next() == Some("exact")
+                && fields.next().and_then(|count| count.parse::<usize>().ok()).is_some_and(|count| count > 0)
+                && fields.next().is_none()
+        }), "missing assembly gate {probe}");
+    }
+}
+
+#[test]
+fn sma_value_sink_has_a_production_assembly_gate() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/hot_asm_inventory.txt");
+    let inventory = fs::read_to_string(&path).expect("read scripts/hot_asm_inventory.txt");
+    assert!(inventory.lines().any(|line| {
+        let mut fields = line.split('|');
+        fields.next() == Some("volas-compute") && fields.next() == Some("sma_value_kernel")
+            && fields.next() == Some("max")
+    }));
+}

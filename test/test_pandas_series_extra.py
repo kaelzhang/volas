@@ -67,7 +67,7 @@ def test_astype_numeric():
 
 
 def test_astype_int_with_non_finite_raises():
-    with pytest.raises(TypeError, match="NaN"):
+    with pytest.raises(ValueError, match="NaN"):
         _s([1.0, nan, 3.0]).astype("int64")
     with pytest.raises(OverflowError, match="int64"):
         _s([1.0, float("inf"), 3.0]).astype("int64")

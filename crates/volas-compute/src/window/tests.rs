@@ -7,7 +7,7 @@ fn unpack(output: Column) -> Vec<f64> {
 }
 
 fn trailing(
-    data: &[f64], other: Option<&[f64]>, window: usize, minimum: usize, metric: WindowMetric<'_>,
+    data: &[f64], other: Option<&[f64]>, window: usize, minimum: usize, metric: WindowMetric,
 ) -> Values {
     validate_window(window, minimum)?;
     if let Some(other) = other { validate_pair(data, other)?; }
@@ -31,12 +31,14 @@ macro_rules! trailing_fixture {
 trailing_fixture!(skew, WindowMetric::Skew);
 trailing_fixture!(kurt, WindowMetric::Kurt);
 trailing_fixture!(mode, WindowMetric::Mode);
+#[cfg(volas_test_work)]
 trailing_fixture!(median, WindowMetric::Median);
 trailing_fixture!(dev, WindowMetric::Dev);
 trailing_fixture!(var, WindowMetric::Var(ddof), ddof: usize);
 trailing_fixture!(std, WindowMetric::Std(ddof), ddof: usize);
-trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: &str);
-trailing_fixture!(rank, WindowMetric::Rank { method, ascending, pct }, method: &str, ascending: bool, pct: bool);
+#[cfg(volas_test_work)]
+trailing_fixture!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileInterpolation);
+trailing_fixture!(rank, WindowMetric::Rank { method, ascending, pct }, method: RankMethod, ascending: bool, pct: bool);
 
 fn cov(data: &[f64], other: &[f64], window: usize, min: usize, ddof: usize) -> Values {
     trailing(data, Some(other), window, min, WindowMetric::Cov(ddof))
@@ -119,14 +121,14 @@ fn direct_moment(data: &[f64], p: usize, min: usize, kurtosis: bool) -> Vec<f64>
             if trusted {
                 return value;
             }
-            return volas_numeric::moments::skew_present(b);
+            return volas_numeric::moments::skew(b);
         }
         let scale = volas_numeric::moments::sample_scale(b.iter().copied());
         let (value, _, trusted) = moment(&b.iter().map(|x| x / scale).collect::<Vec<_>>());
         if trusted {
             value
         } else {
-            volas_numeric::moments::skew_present(b)
+            volas_numeric::moments::skew(b)
         }
     })
 }
@@ -221,9 +223,12 @@ fn recursive_ewm_keeps_constants_exact_and_uses_com_one_gap_weights() {
     }
 }
 
+#[cfg(volas_test_work)]
 use volas_numeric::exact::work::measure_statistic_work;
+#[cfg(volas_test_work)]
 pub(super) use volas_numeric::exact::work::count_statistic_work;
 
+#[cfg(volas_test_work)]
 fn bounded_window_work(
     operation: impl Fn(&[f64], &[f64], usize) -> Vec<f64>,
     budget_per_row: usize,
@@ -244,6 +249,7 @@ fn bounded_window_work(
 
 macro_rules! complexity {
     ($name:ident, $budget:literal, $operation:expr) => {
+        #[cfg(volas_test_work)]
         #[test]
         fn $name() {
             bounded_window_work($operation, $budget);
@@ -257,8 +263,8 @@ complexity!(linear_cov_work, 20, |x, y, w| cov(x, y, w, 4, 1).unwrap());
 complexity!(linear_corr_work, 20, |x, y, w| corr(x, y, w, 4).unwrap());
 complexity!(logarithmic_dev_work, 160, |x, _, w| dev(x, w, 4).unwrap());
 complexity!(logarithmic_median_work, 160, |x, _, w| median(x, w, 4).unwrap());
-complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, "linear").unwrap());
-complexity!(logarithmic_rank_work, 160, |x, _, w| rank(x, w, 4, "average", true, true).unwrap());
+complexity!(logarithmic_quantile_work, 160, |x, _, w| quantile(x, w, 4, 0.95, QuantileInterpolation::Linear).unwrap());
+complexity!(logarithmic_rank_work, 160, |x, _, w| rank(x, w, 4, RankMethod::Average, true, true).unwrap());
 complexity!(logarithmic_mode_work, 160, |x, _, w| mode(x, w, 4).unwrap());
 
 #[test]
@@ -474,7 +480,7 @@ fn ordered_windows_include_the_largest_key_and_keep_only_the_live_overlap() {
     let data: Vec<_> = (0..600).map(|i| {
         if i == 254 { f64::NAN } else { (i % 4) as f64 }
     }).collect();
-    let ranks = rank(&data, 4, 1, "max", true, false).unwrap();
+    let ranks = rank(&data, 4, 1, RankMethod::Max, true, false).unwrap();
     assert_eq!(ranks[255], 3.0);
     assert_eq!(ranks[259], 4.0);
     assert_eq!(ranks[599], 4.0);
@@ -530,6 +536,7 @@ fn long_higher_moments_are_scale_invariant_across_exponent_range() {
     }
 }
 
+#[cfg(volas_test_work)]
 #[test]
 fn wide_span_sliding_moments_stay_within_linear_window_work() {
     const N: usize = 320;

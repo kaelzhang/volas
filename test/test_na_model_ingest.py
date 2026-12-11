@@ -118,7 +118,7 @@ def test_only_the_real_pandas_missing_singleton_is_recognized():
     assert volas.DataFrame({"x": [integer(value), pd.NA]})["x"].to_list() == [value, volas.NA]
     with pytest.raises(TypeError):
         volas.DataFrame({"x": [1, spoof()]})
-    with pytest.raises(TypeError, match="exactly representable"):
+    with pytest.raises(ValueError, match="exactly representable"):
         volas.DataFrame({"x": [integer(value), np.nan]})
     with pytest.raises(TypeError):
         volas.DataFrame({"x": [pd.Timestamp(1), np.nan]})

@@ -6,8 +6,8 @@ use volas_numeric::wide::Wide;
 
 use volas_core::{Clock, Result, VolasError};
 
+use super::Stage;
 use crate::pass::StateSink;
-use crate::column_kernel::average::Stage;
 use crate::raw::kernels::sma_seed;
 
 use super::{ema_blend_plain, ema_identity, ema_k, Wilder};
@@ -21,14 +21,17 @@ pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut
     if period <= 1 {
         return ema_short(data, period, states);
     }
-    let Some(mut out) = states.output(data.len(), f64::NAN) else { return Vec::new(); };
+    let Some(mut out) = states.output(data.len(), f64::NAN) else {
+        return Vec::new();
+    };
     let Some((row, seed)) = sma_seed(data, period) else {
         return out;
     };
     let mut previous = seed;
     let mut smallest = seed.abs();
     let factor = ema_k(period);
-    *out.get_mut(row).expect("EMA seed row belongs to the output") = seed;
+    *out.get_mut(row)
+        .expect("EMA seed row belongs to the output") = seed;
     let seeded = row + 1;
     for i in seeded..data.len() {
         previous = ema_blend_plain(previous, data[i], factor);
@@ -40,7 +43,10 @@ pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut
     }
     // A seed past the first period skipped a valid NaN. Rebuild from the
     // true warmup boundary, as well as after overflow or near underflow.
-    if seeded != period || previous.abs().to_bits() >= f64::INFINITY.to_bits() || !ScalePower::ordinary_input(smallest) {
+    if seeded != period
+        || previous.abs().to_bits() >= f64::INFINITY.to_bits()
+        || !ScalePower::ordinary_input(smallest)
+    {
         repair_ema(data, period, &mut out);
     }
     out
@@ -61,7 +67,9 @@ fn ema_block(mut previous: f64, factor: f64, data: &[f64], output: &mut [f64]) -
 
 #[inline(never)]
 fn ema_short<S: StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    let Some(mut out) = states.output(data.len(), f64::NAN) else { return Vec::new(); };
+    let Some(mut out) = states.output(data.len(), f64::NAN) else {
+        return Vec::new();
+    };
     if period == 1 {
         for (slot, &price) in out.iter_mut().zip(data) {
             *slot = ema_identity(price);
@@ -74,7 +82,9 @@ fn ema_short<S: StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f
 #[inline(never)]
 fn repair_ema(data: &[f64], period: usize, out: &mut [f64]) {
     let codec = SmoothingCodec::ema(period);
-    let Some((row, mut live)) = codec.start(data) else { return; };
+    let Some((row, mut live)) = codec.start(data) else {
+        return;
+    };
     out[row] = live.value();
     codec.advance_checked_block(&mut live, &data[row + 1..], &mut out[row + 1..]);
 }
@@ -208,7 +218,9 @@ impl SmoothingCodec {
     pub fn write_bound(self, state: SmoothingState, words: &mut [f64]) -> Result<()> {
         if words.len() != Self::BOUND_WORDS {
             return Err(VolasError::Shape(format!(
-                "a bound smoothing snapshot has {} words, not {}", Self::BOUND_WORDS, words.len()
+                "a bound smoothing snapshot has {} words, not {}",
+                Self::BOUND_WORDS,
+                words.len()
             )));
         }
         self.admit(&state)?;
@@ -221,7 +233,11 @@ impl SmoothingCodec {
     /// Activity this codec's rule and period captured, or a typed rejection.
     #[inline(always)]
     fn admit(self, state: &SmoothingState) -> Result<()> {
-        if state.codec.same_binding(self) { Ok(()) } else { Err(foreign_activity()) }
+        if state.codec.same_binding(self) {
+            Ok(())
+        } else {
+            Err(foreign_activity())
+        }
     }
 
     fn binding(self) -> [f64; 2] {
@@ -260,10 +276,17 @@ impl SmoothingCodec {
     /// Continue a bound activity across an explicit number of physical rows.
     /// Gaps alone do not call this transition. The continuation owner passes
     /// the distance from the last observation on the next participating row.
-    pub fn advance_positions(self, state: &mut SmoothingState, price: f64, elapsed: usize) -> Result<f64> {
+    pub fn advance_positions(
+        self,
+        state: &mut SmoothingState,
+        price: f64,
+        elapsed: usize,
+    ) -> Result<f64> {
         self.admit(state)?;
         if elapsed == 0 {
-            return Err(VolasError::Value("the observation must advance the row position".into()));
+            return Err(VolasError::Value(
+                "the observation must advance the row position".into(),
+            ));
         }
         if elapsed == 1 {
             return Ok(self.step(&mut state.live, price));
@@ -302,7 +325,11 @@ impl SmoothingCodec {
     /// An unadjusted position-clock average uses a decayed old weight
     /// and the original new weight, normalized by their sum.
     pub(crate) fn advance_across_gap(
-        self, state: &mut Smoothed, price: f64, alpha: f64, elapsed: usize,
+        self,
+        state: &mut Smoothed,
+        price: f64,
+        alpha: f64,
+        elapsed: usize,
     ) -> f64 {
         if alpha == 1.0 {
             *state = Smoothed::plain(self.identity(price));
@@ -315,10 +342,10 @@ impl SmoothingCodec {
     }
 
     fn weighted_gap(state: Smoothed, price: Wide, alpha: f64, elapsed: usize) -> Smoothed {
-        let old = (1.0 - alpha).powf(elapsed as f64);
         let [previous] = state.0.wide_values();
-        let weighted = previous * old + price * alpha;
-        Smoothed::from_wide(weighted / (old + alpha))
+        Smoothed::from_wide(super::position_decay_wide(
+            previous, price, alpha, elapsed, true,
+        ))
     }
 
     #[inline(always)]
@@ -369,7 +396,9 @@ impl SmoothingCodec {
     /// Dense, admitted inputs share the periodic seed and the block transition.
     pub(crate) fn dense_values(self, data: &[f64], output: &mut [f64]) {
         if self.period == 1 {
-            for (&price, slot) in data.iter().zip(output) { *slot = self.identity(price); }
+            for (&price, slot) in data.iter().zip(output) {
+                *slot = self.identity(price);
+            }
         } else if let Some(seed) = data.get(..self.period) {
             let mean = seed.iter().sum::<f64>() / self.period as f64;
             let mut live = Smoothed::plain(mean);
@@ -379,12 +408,14 @@ impl SmoothingCodec {
     }
 
     /// Compute values and explicitly requested snapshots in the same pass.
-    pub fn pass<S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
+    pub(crate) fn pass<S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
         self.run::<false, S>(data, states)
     }
 
     /// Compute values and capture snapshots tied to this bound directive.
-    pub fn bound_pass<S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn bound_pass<S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
         self.run::<true, S>(data, states)
     }
 
@@ -448,7 +479,12 @@ impl SmoothingCodec {
             let mut from = 0;
             while from < data.len() {
                 let end = states.next_end(from + 1, data.len());
-                self.record::<BOUND, S>(states, end - 1, data.len(), Smoothed::plain(output[end - 1]));
+                self.record::<BOUND, S>(
+                    states,
+                    end - 1,
+                    data.len(),
+                    Smoothed::plain(output[end - 1]),
+                );
                 from = end;
             }
         }
@@ -458,10 +494,17 @@ impl SmoothingCodec {
     /// Advance consecutive rows with one activity and one caller-owned output span.
     /// An output of another length than `data` or activity of another rule or
     /// period is rejected before the activity or any output row changes.
-    pub fn advance_block(self, state: &mut SmoothingState, data: &[f64], output: &mut [f64]) -> Result<()> {
+    pub fn advance_block(
+        self,
+        state: &mut SmoothingState,
+        data: &[f64],
+        output: &mut [f64],
+    ) -> Result<()> {
         if data.len() != output.len() {
             return Err(VolasError::Shape(format!(
-                "{} smoothing rows cannot fill an output of {} rows", data.len(), output.len()
+                "{} smoothing rows cannot fill an output of {} rows",
+                data.len(),
+                output.len()
             )));
         }
         self.admit(state)?;
@@ -475,9 +518,11 @@ impl SmoothingCodec {
         let next = if self.period > 1 && live.0.scale().is_plain() {
             match self.rule {
                 Rule::Ema(factor) => ema_block(previous, factor, data, output),
-                Rule::Wilder(average) if super::weighted_prices_in_range(
-                    std::iter::once(previous).chain(data.iter().copied()),
-                ) => {
+                Rule::Wilder(average)
+                    if super::weighted_prices_in_range(
+                        std::iter::once(previous).chain(data.iter().copied()),
+                    ) =>
+                {
                     let mut prev = previous;
                     for (&price, result) in data.iter().zip(output.iter_mut()) {
                         prev = average.plain(prev, price);
@@ -508,7 +553,9 @@ impl SmoothingCodec {
 
 #[cold]
 fn foreign_activity() -> VolasError {
-    VolasError::Value("the smoothing activity was captured by a codec of another rule or period".into())
+    VolasError::Value(
+        "the smoothing activity was captured by a codec of another rule or period".into(),
+    )
 }
 
 // The high scale word has room for the activity tag without changing the
@@ -556,9 +603,7 @@ impl Smoothed {
         Self::decode_in::<false>(words)
     }
 
-    pub(crate) fn decode_in<const EXTENDED: bool>(
-        words: &[f64],
-    ) -> Option<Self> {
+    pub(crate) fn decode_in<const EXTENDED: bool>(words: &[f64]) -> Option<Self> {
         let [value, low, high] = <[f64; SmoothingCodec::WORDS]>::try_from(words).ok()?;
         if value.to_bits() == 0 && low.to_bits() == 0 {
             let special = match high {
@@ -585,9 +630,11 @@ impl Smoothed {
                 && scale.exponent() % i64::from(ScalePower::LOWER_BITS) == 0
                 && (960..=1023).contains(&volas_numeric::ieee::unbiased_exponent(value)?);
             let raised = scale.is_decay()
-                && (!EXTENDED || (-899..=-388).contains(&volas_numeric::ieee::unbiased_exponent(value)?));
+                && (!EXTENDED
+                    || (-899..=-388).contains(&volas_numeric::ieee::unbiased_exponent(value)?));
             (raised || scale == ScalePower::LOWERED || extended)
-                && value.is_finite() && value != 0.0
+                && value.is_finite()
+                && value != 0.0
         };
         valid.then_some(Self(scaled))
     }

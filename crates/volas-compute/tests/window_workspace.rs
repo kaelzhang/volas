@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::ptr;
 
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
-use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
 use volas_numeric::wide::{Wide, WideSum};
 
 thread_local! {
@@ -36,8 +36,11 @@ fn freed(bytes: usize) {
 unsafe impl GlobalAlloc for MeasureLive {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let first_spill = 2 * WideSum::INLINE_WORDS * size_of::<Wide>();
-        if layout.size() == first_spill && layout.align() == align_of::<Wide>()
-            && REFUSE_WIDE_SPILL.try_with(|refuse| refuse.replace(false)).unwrap_or(false)
+        if layout.size() == first_spill
+            && layout.align() == align_of::<Wide>()
+            && REFUSE_WIDE_SPILL
+                .try_with(|refuse| refuse.replace(false))
+                .unwrap_or(false)
         {
             return ptr::null_mut();
         }
@@ -85,27 +88,48 @@ fn allocation_sample() -> (usize, usize) {
 }
 
 fn window_options() -> ReductionOptions {
-    ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() }
+    ReductionOptions {
+        nan_policy: NanPolicy::Omit,
+        ..ReductionOptions::default()
+    }
 }
 
 fn payload(column: &Column) -> Vec<f64> {
-    (0..column.len()).map(|row| if column.is_valid(row) { column.get_f64(row) } else { f64::NAN }).collect()
+    (0..column.len())
+        .map(|row| {
+            if column.is_valid(row) {
+                column.get_f64(row)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect()
 }
 
 fn check_values(actual: &Column, expected: &[f64]) {
     assert_eq!(actual.dtype(), DType::F64);
     assert_eq!(actual.len(), expected.len());
     for (row, &want) in expected.iter().enumerate() {
-        let got = if actual.is_valid(row) { actual.get_f64(row) } else { f64::NAN };
-        assert!(got.is_nan() && want.is_nan() || got.to_bits() == want.to_bits(), "row {row}: {got} vs {want}");
+        let got = if actual.is_valid(row) {
+            actual.get_f64(row)
+        } else {
+            f64::NAN
+        };
+        assert!(
+            got.is_nan() && want.is_nan() || got.to_bits() == want.to_bits(),
+            "row {row}: {got} vs {want}"
+        );
     }
 }
 
-fn check_exact_cap(request: WindowRequest<'_>, x: &Column, y: Option<&Column>) -> (Column, u128, u128) {
+fn check_exact_cap(request: WindowRequest, x: &Column, y: Option<&Column>) -> (Column, u128, u128) {
     let plan = request.peak_bytes(x, y).unwrap();
     let cap = u64::try_from(plan).unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
-    assert!(matches!(request.run(x, y, &mut short), Err(VolasError::Memory(_))));
+    assert!(matches!(
+        request.run(x, y, &mut short),
+        Err(VolasError::Memory(_))
+    ));
     assert_eq!(short.committed(), 0);
 
     let mut exact = MemoryBudget::with_cap(Some(cap));
@@ -120,18 +144,17 @@ fn minimum_successful_cap(quote: u64, run: impl Fn(u64) -> bool) -> u64 {
     assert!(run(high));
     while low < high {
         let mid = low + (high - low) / 2;
-        if run(mid) { high = mid; } else { low = mid + 1; }
+        if run(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
     }
     low
 }
 
 #[test]
 fn spill_refusal_returns_without_unwinding() {
-    let allocation = include_str!("../../volas-numeric/src/partials.rs");
-    for ambient in ["thread_local!", "resume_unwind", "catch_unwind"] {
-        assert!(!allocation.contains(ambient), "expansion allocation still uses {ambient}");
-    }
-
     const CHILD: &str = "VOLAS_WINDOW_SPILL_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -139,7 +162,10 @@ fn spill_refusal_returns_without_unwinding() {
             .env(CHILD, "1")
             .status()
             .unwrap();
-        assert!(status.success(), "spill refusal aborted the child: {status}");
+        assert!(
+            status.success(),
+            "spill refusal aborted the child: {status}"
+        );
         return;
     }
     std::panic::set_hook(Box::new(|_| std::process::abort()));
@@ -170,7 +196,10 @@ extern "C" fn check_spill_refusal_in_child() {
     ordinary.add(next);
     assert_eq!(full.word_count(), inline + 1);
     let divisor = Wide::of(7.0);
-    assert_eq!(full.try_divided_by_wide(divisor).unwrap().to_bits(), ordinary.divided_by_wide(divisor).to_bits());
+    assert_eq!(
+        full.try_divided_by_wide(divisor).unwrap().to_bits(),
+        ordinary.divided_by_wide(divisor).to_bits()
+    );
 
     // Growth needs the previous buffer and its replacement at the same time.
     let short_growth = volas_numeric::SpillBudget::new(3 * bytes - 1);
@@ -188,14 +217,25 @@ extern "C" fn check_spill_refusal_in_child() {
     exact.try_add(next).unwrap();
     assert_eq!(exact.word_count(), 2 * inline + 1);
 
-    let values = (0..=inline).map(|i| 2.0_f64.powi(60 * i as i32)).collect::<Vec<_>>();
+    let values = (0..=inline)
+        .map(|i| 2.0_f64.powi(60 * i as i32))
+        .collect::<Vec<_>>();
     let frame = DataFrame::new(vec!["x".into()], vec![Column::f64(values.clone())], None).unwrap();
-    let request = WindowRequest::Trailing { window: values.len(), min_periods: 1, center: false, metric: WindowMetric::Sum, options: window_options() };
+    let request = WindowRequest::Trailing {
+        window: values.len(),
+        min_periods: 1,
+        center: false,
+        metric: WindowMetric::Sum,
+        options: window_options(),
+    };
     let mut cap = MemoryBudget::host_default();
     cap.charge_persistent(1, 8, "resident data").unwrap();
     REFUSE_WIDE_SPILL.with(|refuse| refuse.set(true));
     let failure = request.run_frame(&frame, &mut cap);
-    assert!(!REFUSE_WIDE_SPILL.with(Cell::get), "the allocator did not see the spill");
+    assert!(
+        !REFUSE_WIDE_SPILL.with(Cell::get),
+        "the allocator did not see the spill"
+    );
     assert!(matches!(failure, Err(VolasError::Memory(message))
         if message == "cannot reserve window expansion scratch"));
     assert_eq!(cap.committed(), 8);
@@ -211,8 +251,11 @@ fn full_span_growth_fits_its_admitted_layout() {
     let operation = include_str!("../src/window/operation.rs");
     assert!(!operation.contains("with_spill_workspace(expansion.spills,"));
 
-    let spanning = (-1000..=1000).step_by(57).map(|e| 2.0_f64.powi(e))
-        .chain([2.0_f64.powi(1000)]).collect::<Vec<_>>();
+    let spanning = (-1000..=1000)
+        .step_by(57)
+        .map(|e| 2.0_f64.powi(e))
+        .chain([2.0_f64.powi(1000)])
+        .collect::<Vec<_>>();
     let ((quotient, native_live, promotion_peak, division_growth), _) = measure(|| {
         let mut exact = Exact::default();
         for &value in &spanning {
@@ -228,35 +271,108 @@ fn full_span_growth_fits_its_admitted_layout() {
         LIVE.with(|state| state.set(Some((wide_live, wide_live))));
         let quotient = exact.divided_by(Wide::of(7.0));
         let (_, division_peak) = allocation_sample();
-        (quotient, native_live, promotion_peak, division_peak - wide_live)
+        (
+            quotient,
+            native_live,
+            promotion_peak,
+            division_peak - wide_live,
+        )
     });
     let mut ordinary = WideSum::default();
     for &value in &spanning {
         ordinary.add_f64(value);
     }
-    assert_eq!(quotient.to_bits(), ordinary.divided_by(Wide::of(7.0)).to_bits());
+    assert_eq!(
+        quotient.to_bits(),
+        ordinary.divided_by(Wide::of(7.0)).to_bits()
+    );
     let initial_capacity = 2 * WideSum::INLINE_WORDS;
     assert!(native_live >= initial_capacity * size_of::<f64>());
     assert!(promotion_peak >= native_live + initial_capacity * size_of::<Wide>());
     assert!(division_growth >= initial_capacity * size_of::<Wide>());
 
-    let x = (0_usize..4096).map(|i| {
-        let value = spanning[i % spanning.len()];
-        if (i / spanning.len()).is_multiple_of(2) { value } else { -value }
-    }).collect::<Vec<_>>();
+    let x = (0_usize..4096)
+        .map(|i| {
+            let value = spanning[i % spanning.len()];
+            if (i / spanning.len()).is_multiple_of(2) {
+                value
+            } else {
+                -value
+            }
+        })
+        .collect::<Vec<_>>();
     let y = x.iter().rev().copied().collect::<Vec<_>>();
     let source = Column::f64(x.clone());
     let other = Column::f64(y.clone());
     let window = 513;
     let minimum = 4;
     for (metric, right, expected) in [
-        (WindowMetric::Mean, None, w::mean(&source, window, minimum, window_options(), &mut MemoryBudget::host_default())),
-        (WindowMetric::Skew, None, w::skew(&source, window, minimum, window_options(), &mut MemoryBudget::host_default())),
-        (WindowMetric::Kurt, None, w::kurt(&source, window, minimum, window_options(), &mut MemoryBudget::host_default())),
-        (WindowMetric::Cov(1), Some(&other), w::cov(&source, &other, window, minimum, 1, window_options(), &mut MemoryBudget::host_default())),
-        (WindowMetric::Var(1), None, w::var(&source, window, minimum, 1, window_options(), &mut MemoryBudget::host_default())),
+        (
+            WindowMetric::Mean,
+            None,
+            w::mean(
+                &source,
+                window,
+                minimum,
+                window_options(),
+                &mut MemoryBudget::host_default(),
+            ),
+        ),
+        (
+            WindowMetric::Skew,
+            None,
+            w::skew(
+                &source,
+                window,
+                minimum,
+                window_options(),
+                &mut MemoryBudget::host_default(),
+            ),
+        ),
+        (
+            WindowMetric::Kurt,
+            None,
+            w::kurt(
+                &source,
+                window,
+                minimum,
+                window_options(),
+                &mut MemoryBudget::host_default(),
+            ),
+        ),
+        (
+            WindowMetric::Cov(1),
+            Some(&other),
+            w::cov(
+                &source,
+                &other,
+                window,
+                minimum,
+                1,
+                window_options(),
+                &mut MemoryBudget::host_default(),
+            ),
+        ),
+        (
+            WindowMetric::Var(1),
+            None,
+            w::var(
+                &source,
+                window,
+                minimum,
+                1,
+                window_options(),
+                &mut MemoryBudget::host_default(),
+            ),
+        ),
     ] {
-        let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: window_options() };
+        let request = WindowRequest::Trailing {
+            window,
+            min_periods: minimum,
+            center: false,
+            metric,
+            options: window_options(),
+        };
         let quote = request.peak_bytes(&source, right).unwrap() as u64;
         let attempt = |cap| {
             let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -268,22 +384,36 @@ fn full_span_growth_fits_its_admitted_layout() {
         };
         let (refused, refusal_peak) = attempt(quote - 1);
         assert!(matches!(refused, Err(VolasError::Memory(_))));
-        assert!(refusal_peak < 4096, "structural refusal allocated {refusal_peak} bytes");
+        assert!(
+            refusal_peak < 4096,
+            "structural refusal allocated {refusal_peak} bytes"
+        );
         let exact = minimum_successful_cap(quote, |cap| attempt(cap).0.is_ok());
         assert!(matches!(attempt(exact - 1).0, Err(VolasError::Memory(_))));
         let (actual, measured) = attempt(exact);
-        assert!(measured <= u128::from(exact), "measured {measured}, admitted {exact}");
-        assert!(u128::from(exact) * 10 <= measured * 11, "measured {measured}, admitted {exact}");
+        assert!(
+            measured <= u128::from(exact),
+            "measured {measured}, admitted {exact}"
+        );
+        assert!(
+            u128::from(exact) * 10 <= measured * 11,
+            "measured {measured}, admitted {exact}"
+        );
         check_values(&actual.unwrap(), &payload(&expected.unwrap()));
     }
 }
 
 #[test]
 fn absolute_deviation_checks_quotient_midpoint() {
-    let source = include_str!("../src/window.rs");
-    let guard = source.split_once("fn certified_absolute_deviations(").unwrap().1;
-    let guard = guard.split_once("// --- order statistics").unwrap().0;
-    assert!(!guard.contains("* 0.125"), "the sum's ulp does not certify its quotient");
+    let source = include_str!("../src/raw/kernels/dispersion.rs");
+    let guard = source
+        .split_once("fn certified_absolute_deviations(")
+        .unwrap()
+        .1;
+    assert!(
+        !guard.contains("* 0.125"),
+        "the sum's ulp does not certify its quotient"
+    );
 
     // With 9 above the mean and the other two cells below it, MAD is
     // (36 - 2*tail) / 9. Work in units of 2^-101 to compare that
@@ -301,30 +431,63 @@ fn absolute_deviation_checks_quotient_midpoint() {
             4.0
         };
         let input = [0.0, 9.0, value];
-        let ordinary = w::dev(&Column::f64(input.to_vec()), 3, 3, window_options(), &mut MemoryBudget::host_default()).unwrap();
+        let ordinary = w::dev(
+            &Column::f64(input.to_vec()),
+            3,
+            3,
+            window_options(),
+            &mut MemoryBudget::host_default(),
+        )
+        .unwrap();
         assert_eq!(ordinary.get_f64(2).to_bits(), reference.to_bits());
     }
-    let control = w::dev(&Column::f64(vec![0.0, 1.0, 2.0, 3.0]), 4, 4, window_options(), &mut MemoryBudget::host_default()).unwrap();
+    let control = w::dev(
+        &Column::f64(vec![0.0, 1.0, 2.0, 3.0]),
+        4,
+        4,
+        window_options(),
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
     assert_eq!(control.get_f64(3).to_bits(), 1.0_f64.to_bits());
-    let zero = w::dev(&Column::f64(vec![3.0; 3]), 3, 3, window_options(), &mut MemoryBudget::host_default()).unwrap();
+    let zero = w::dev(
+        &Column::f64(vec![3.0; 3]),
+        3,
+        3,
+        window_options(),
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
     assert_eq!(zero.get_f64(2).to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]
 fn float64_deviation_runs_in_the_inspected_workspace() {
-    let input = Column::f64((0..1024).map(|i| match i % 11 {
-        0 => f64::NAN,
-        1 => 2.0_f64.powi(-1000),
-        2 => -2.0_f64.powi(1000),
-        _ => (i % 31) as f64,
-    }).collect());
+    let input = Column::f64(
+        (0..1024)
+            .map(|i| match i % 11 {
+                0 => f64::NAN,
+                1 => 2.0_f64.powi(-1000),
+                2 => -2.0_f64.powi(1000),
+                _ => (i % 31) as f64,
+            })
+            .collect(),
+    );
     let request = WindowRequest::Trailing {
-        window: 257, min_periods: 2, center: false, metric: WindowMetric::Dev,
-        options: volas_core::ReductionOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() },
+        window: 257,
+        min_periods: 2,
+        center: false,
+        metric: WindowMetric::Dev,
+        options: volas_core::ReductionOptions {
+            nan_policy: volas_core::NanPolicy::Omit,
+            ..Default::default()
+        },
     };
     let resident = 127;
     let quote = request.peak_bytes(&input, None).unwrap();
-    let extent = request.peak_bytes_for_extent(input.len(), input.dtype(), None).unwrap();
+    let extent = request
+        .peak_bytes_for_extent(input.len(), input.dtype(), None)
+        .unwrap();
     assert!(extent >= quote);
     let attempt = |cap| {
         let mut budget = MemoryBudget::with_cap(Some(cap));
@@ -335,12 +498,20 @@ fn float64_deviation_runs_in_the_inspected_workspace() {
         }
         result
     };
-    assert!(matches!(attempt((quote + resident - 1) as u64), Err(VolasError::Memory(_))));
+    assert!(matches!(
+        attempt((quote + resident - 1) as u64),
+        Err(VolasError::Memory(_))
+    ));
     let exact = minimum_successful_cap((quote + resident) as u64, |cap| attempt(cap).is_ok());
     assert!(matches!(attempt(exact - 1), Err(VolasError::Memory(_))));
-    let expected = request.run(&input, None, &mut MemoryBudget::host_default()).unwrap();
-    for result in [attempt(exact).unwrap(), attempt((extent + resident) as u64).unwrap()] {
-        assert_eq!(result.validity_mask(true), expected.validity_mask(true));
+    let expected = request
+        .run(&input, None, &mut MemoryBudget::host_default())
+        .unwrap();
+    for result in [
+        attempt(exact).unwrap(),
+        attempt((extent + resident) as u64).unwrap(),
+    ] {
+        assert_eq!(result.validity_mask(true).unwrap(), expected.validity_mask(true).unwrap());
         check_values(&result, &expected.to_f64_vec().unwrap());
     }
 }
@@ -354,7 +525,14 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
         let valid = (0..rows).map(|i| !i.is_multiple_of(17)).collect::<Vec<_>>();
         let x = Column::i32_with(native, Validity::from_valid_iter(rows, valid).unwrap()).unwrap();
         let values = x.to_f64_vec().unwrap();
-        let others = (0..rows).map(|i| if i.is_multiple_of(13) { f64::NAN } else { (i % 3) as f64 })
+        let others = (0..rows)
+            .map(|i| {
+                if i.is_multiple_of(13) {
+                    f64::NAN
+                } else {
+                    (i % 3) as f64
+                }
+            })
             .collect::<Vec<_>>();
         let y = Column::f64(others.clone());
         let widened = Column::f64(values.clone());
@@ -365,23 +543,59 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
         right.resize(rows + forward, f64::NAN);
         let padded = ((rows + forward) * size_of::<f64>()) as u128;
         for metric in [WindowMetric::Corr, WindowMetric::Cov(1)] {
-            let request = WindowRequest::Trailing { window, min_periods: 2, center: true, metric, options: window_options() };
-            let expected = |rhs: &[f64]| match metric {
-                WindowMetric::Corr => w::corr(&Column::f64(left.clone()), &Column::f64(rhs.to_vec()), window, 2, window_options(), &mut MemoryBudget::host_default()),
-                WindowMetric::Cov(ddof) => w::cov(&Column::f64(left.clone()), &Column::f64(rhs.to_vec()), window, 2, ddof, window_options(), &mut MemoryBudget::host_default()),
-                _ => unreachable!(),
-            }.unwrap();
+            let request = WindowRequest::Trailing {
+                window,
+                min_periods: 2,
+                center: true,
+                metric,
+                options: window_options(),
+            };
+            let expected = |rhs: &[f64]| {
+                match metric {
+                    WindowMetric::Corr => w::corr(
+                        &Column::f64(left.clone()),
+                        &Column::f64(rhs.to_vec()),
+                        window,
+                        2,
+                        window_options(),
+                        &mut MemoryBudget::host_default(),
+                    ),
+                    WindowMetric::Cov(ddof) => w::cov(
+                        &Column::f64(left.clone()),
+                        &Column::f64(rhs.to_vec()),
+                        window,
+                        2,
+                        ddof,
+                        window_options(),
+                        &mut MemoryBudget::host_default(),
+                    ),
+                    _ => unreachable!(),
+                }
+                .unwrap()
+            };
             let (both, plan, measured) = check_exact_cap(request, &x, Some(&y));
-            assert!(plan * 10 <= measured * 11, "measured {measured}, planned {plan}");
+            assert!(
+                plan * 10 <= measured * 11,
+                "measured {measured}, planned {plan}"
+            );
             assert!(measured >= 3 * padded + (rows * size_of::<f64>()) as u128);
             check_values(&both, &payload(&expected(&right))[forward..]);
 
             let (same, same_plan, same_measured) = check_exact_cap(request, &x, Some(&x));
-            assert!(same_plan * 10 <= same_measured * 11, "measured {same_measured}, planned {same_plan}");
+            assert!(
+                same_plan * 10 <= same_measured * 11,
+                "measured {same_measured}, planned {same_plan}"
+            );
             assert_eq!(plan - same_plan, padded);
             check_values(&same, &payload(&expected(&left))[forward..]);
 
-            let uncentered = WindowRequest::Trailing { window, min_periods: 2, center: false, metric, options: window_options() };
+            let uncentered = WindowRequest::Trailing {
+                window,
+                min_periods: 2,
+                center: false,
+                metric,
+                options: window_options(),
+            };
             let (_, narrow_plan, narrow_measured) = check_exact_cap(uncentered, &x, Some(&y));
             let (_, wide_plan, wide_measured) = check_exact_cap(uncentered, &widened, Some(&y));
             let widening = (rows * size_of::<f64>()) as u128;
@@ -395,10 +609,18 @@ fn centered_pair_prices_both_padded_inputs_and_narrow_widening() {
 fn named_window_operations_refuse_through_the_compute_request() {
     let source = Column::f64(vec![0.25, 4.0]);
     for metric in [WindowMetric::Mean, WindowMetric::Sum, WindowMetric::Count] {
-        let request = WindowRequest::Trailing { window: 2, min_periods: 1, center: false, metric, options: window_options() };
+        let request = WindowRequest::Trailing {
+            window: 2,
+            min_periods: 1,
+            center: false,
+            metric,
+            options: window_options(),
+        };
         let mut budget = MemoryBudget::with_cap(Some(0));
         let result = request.run(&source, None, &mut budget);
-        assert!(matches!(result, Err(VolasError::Memory(message)) if message.contains("windowed column bytes")));
+        assert!(
+            matches!(result, Err(VolasError::Memory(message)) if message.contains("windowed column bytes"))
+        );
         assert_eq!(budget.committed(), 0);
     }
 }

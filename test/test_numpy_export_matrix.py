@@ -13,7 +13,7 @@ import warnings
 import numpy as np
 import pytest
 
-from volas import DataFrame, NA, Timestamp
+from volas import DataFrame, NA, Timestamp, errors
 
 
 @dataclass
@@ -117,26 +117,44 @@ def check_exact_numeric(source, values, target):
     if source.kind == 'U':
         return
     numeric = values.view('i8') if source.kind == 'M' else values
-    if target.kind in 'biu':
-        lower, upper = (0, 1) if target.kind == 'b' else (np.iinfo(target).min, np.iinfo(target).max)
+    if target.kind == 'b':
+        if source.kind in 'ib':
+            return
+        if source.kind == 'f':
+            for value in numeric.tolist():
+                if np.isnan(value):
+                    raise ValueError('nan bool source')
+            return
+        if source.kind == 'M':
+            raise TypeError('datetime has no bool meaning')
+    if target.kind in 'iu':
+        lower, upper = np.iinfo(target).min, np.iinfo(target).max
         for value in numeric.tolist():
             if source.kind == 'f':
+                if np.isnan(value):
+                    raise ValueError('nan integer source')
                 if not np.isfinite(value):
-                    raise TypeError('nonfinite integer source')
-                if value != int(value) or (value == 0 and np.signbit(value)):
-                    raise OverflowError('fraction or signed zero')
+                    raise OverflowError('infinite integer source')
+                if value != int(value):
+                    raise ValueError('fractional float to integer')
             if not lower <= int(value) <= upper:
                 raise OverflowError('integer range')
     elif target.kind in 'fc':
-        precision = np.finfo(target)
+        finfo = np.finfo(target)
+        max_finite = int(finfo.max)
+        max_float = float(finfo.max)
+        mantissa_bits = finfo.nmant + 1
         for value in numeric.tolist():
-            if abs(value) > float(precision.max):
-                raise OverflowError('floating range')
             if isinstance(value, int):
-                if int(target.type(value).real) != value:
-                    raise OverflowError('integer precision')
-            elif isinstance(value, float) and target.type(value).real != value:
-                raise OverflowError('floating precision')
+                if abs(value) > max_finite:
+                    raise OverflowError('integer outside float range')
+                if value != 0:
+                    mag = abs(value)
+                    sig_bits = mag.bit_length() - (mag & -mag).bit_length() + 1
+                    if sig_bits > mantissa_bits:
+                        raise ValueError('integer precision')
+            elif isinstance(value, float) and np.isfinite(value) and abs(value) > max_float:
+                raise OverflowError('float outside target range')
 
 
 def reference(columns, dtype, filled, frame):
@@ -145,16 +163,16 @@ def reference(columns, dtype, filled, frame):
         if not filled and any(s.kind in 'ib' and s.mask.any() for s in columns):
             raise TypeError('nullable integer or boolean needs an explicit export')
         typed = len({s.native.dtype for s in columns}) == 1 and columns[0].kind != 'U'
+        if typed and filled and any(s.mask.any() for s in columns) and columns[0].kind in 'bM':
+            typed = False
         arrays = [s.native.copy() if typed else s.objects() for s in columns]
         for s, array in zip(columns, arrays):
             if filled and s.mask.any():
-                if typed and s.kind in 'bM':
-                    raise TypeError('native bool or datetime requires a fill of its own kind')
                 array[s.mask] = fill
         return np.column_stack(arrays) if frame else arrays[0]
 
     target = np.dtype(dtype)
-    if frame and target.kind in 'biufcMm' and any(s.kind == 'U' for s in columns):
+    if (target.kind in 'biufc' or (frame and target.kind in 'Mm')) and any(s.kind == 'U' for s in columns):
         raise TypeError('string column has no numeric meaning')
     arrays, holes = [], []
     for s in columns:
@@ -162,6 +180,10 @@ def reference(columns, dtype, filled, frame):
             raise TypeError('target needs a fill for NA')
         if s.kind == 'f' and target.kind in 'Mm':
             raise TypeError('floating values have no temporal unit')
+        if s.kind == 'b' and target.kind in 'Mm':
+            raise TypeError('boolean values cannot be exported as datetime or timedelta')
+        if s.kind == 'M' and target.kind == 'm':
+            raise TypeError('datetime values cannot be exported as timedelta')
         # The oracle converts native valid slots; it never calls default() for
         # explicit targets. Missing representations are independent source data.
         native = s.objects() if target.kind == 'O' else s.native
@@ -170,6 +192,9 @@ def reference(columns, dtype, filled, frame):
         values = native[~s.mask] if s.mask.any() else native
         if target.kind in 'biufc':
             check_exact_numeric(s, values, target)
+        if target.kind == 'S' and s.kind == 'U':
+            if any(not value.isascii() for value in values):
+                raise errors.InvalidCastValueError('non-ASCII text into bytes target')
         arrays.append(values)
         if filled:
             holes.append(None)
@@ -190,20 +215,31 @@ def reference(columns, dtype, filled, frame):
     else:
         resolved = target
     for a, s in zip(arrays, columns):
-        if resolved.kind == 'S' and s.kind == 'U':
-            if any(len(value.encode('utf-8')) > resolved.itemsize for value in a):
-                raise OverflowError('text truncation')
-        elif resolved.kind in 'US':
-            units = resolved.itemsize // (4 if resolved.kind == 'U' else 1)
-            if any(len(value) > units for value in a.astype(resolved.kind)):
-                raise OverflowError('text truncation')
         if s.kind == 'M' and resolved.kind == 'M' and np.any(a.astype(resolved).astype('M8[ns]') != a):
-            raise TypeError('datetime loses its original precision')
+            if np.datetime_data(resolved)[0] in ('ps', 'fs', 'as'):
+                raise OverflowError('datetime overflows finer unit')
+            raise ValueError('datetime loses its original precision')
 
     if filled and resolved.kind != 'O' and any(s.mask.any() for s in columns):
+        if resolved.kind == 'S' and isinstance(fill, str) and not fill.isascii():
+            raise errors.InvalidCastValueError('non-ASCII fill into bytes target')
+        if (
+            resolved.kind in 'Mm'
+            and isinstance(fill, (np.datetime64, np.timedelta64))
+            and not np.isnat(fill)
+            and np.datetime_data(resolved)[0] != 'generic'
+        ):
+            unit = np.datetime_data(resolved)[0]
+            if resolved.kind == 'm' and unit in ('Y', 'M'):
+                raise TypeError('nonlinear timedelta unit')
+            src_dtype = 'M8[ns]' if resolved.kind == 'M' else 'm8[ns]'
+            if fill.astype(resolved).astype(src_dtype) != fill:
+                if unit in ('ps', 'fs', 'as'):
+                    raise OverflowError('temporal fill overflows finer unit')
+                raise ValueError('temporal fill loses its original precision')
         entered = np.empty(1, dtype=resolved)
         entered[0] = fill
-        if resolved.kind in 'UST' and entered.item() != fill:
+        if resolved.kind == 'T' and entered.item() != fill:
             raise OverflowError('fill is not exactly representable')
         fill = entered[0]
 

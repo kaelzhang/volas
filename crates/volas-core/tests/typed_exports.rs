@@ -2,7 +2,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use allocation::measure;
-use volas_core::{Buffer, Column, ColumnExport, ColumnBorrowExport, DataFrame, Index, Series, StrBuffer, Validity};
+use volas_core::{Buffer, Column, ColumnExport, DataFrame, Index, Series, StrBuffer, Validity};
 
 struct Adopt;
 impl ColumnExport for Adopt {
@@ -16,29 +16,16 @@ impl ColumnExport for Adopt {
     fn datetime(self, v: Buffer<i64>, valid: &Validity) -> Column { Column::from_datetime_buffer(v, valid.clone()).unwrap() }
 }
 
-impl ColumnBorrowExport for Adopt {
-    type Output = Column;
-    fn f64(self, v: &Buffer<f64>, valid: &Validity) -> Column { Column::from_f64_buffer(v.clone(), valid.clone()).unwrap() }
-    fn f32(self, v: &Buffer<f32>, valid: &Validity) -> Column { Column::from_f32_buffer(v.clone(), valid.clone()).unwrap() }
-    fn i64(self, v: &Buffer<i64>, valid: &Validity) -> Column { Column::from_i64_buffer(v.clone(), valid.clone()).unwrap() }
-    fn i32(self, v: &Buffer<i32>, valid: &Validity) -> Column { Column::from_i32_buffer(v.clone(), valid.clone()).unwrap() }
-    fn bool(self, v: &Buffer<bool>, valid: &Validity) -> Column { Column::from_bool_buffer(v.clone(), valid.clone()).unwrap() }
-    fn str(self, v: &StrBuffer, valid: &Validity) -> Column { Column::from_str_buffer(v.clone(), valid.clone()).unwrap() }
-    fn datetime(self, v: &Buffer<i64>, valid: &Validity) -> Column { Column::from_datetime_buffer(v.clone(), valid.clone()).unwrap() }
-}
-
 #[test]
 fn typed_exports_dispatch_all_types_without_allocating_or_changing_validity() {
     for col in [Column::f64(vec![1., 2.]), Column::f32(vec![1., 2.]),
         Column::i64_from_options([Some(1), None]), Column::i32(vec![1, 2]),
         Column::bool_from_options([None, Some(true)]),
         Column::str_from_options([Some("x".into()), None]), Column::datetime_with(vec![1, 0], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap()] {
-        let (borrowed, calls, bytes) = measure(|| col.export(Adopt));
-        assert_eq!((calls, bytes), (0, 0));
-        assert_eq!(borrowed, col);
+        let expected = col.clone();
         let (moved, calls, bytes) = measure(|| col.into_export(Adopt));
         assert_eq!((calls, bytes), (0, 0));
-        assert_eq!(moved, borrowed);
+        assert_eq!(moved, expected);
     }
 }
 

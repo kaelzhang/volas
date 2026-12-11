@@ -3,9 +3,9 @@
 
 use pyo3::prelude::*;
 
-use crate::format::{render_series, NA_REPR};
-#[allow(unused_imports)]
-use crate::*;
+use crate::format::{render_series, repr_row_truncation, NA_REPR};
+use crate::parse_ff;
+use crate::series::PySeries;
 
 #[pymethods]
 impl PySeries {
@@ -14,7 +14,7 @@ impl PySeries {
     /// `Name: <name>, dtype: <dtype>` footer), truncating to 5 head + 5 tail rows
     /// past 60 (`display.max_rows` / `min_rows`). `str` and `repr` are identical.
     pub(crate) fn __repr__(&self) -> PyResult<String> {
-        let truncate = if self.inner.len() > 60 { Some((5, 5)) } else { None };
+        let truncate = repr_row_truncation(self.inner.len());
         render_series(&self.inner, NA_REPR, None, truncate, true)
     }
 
@@ -29,9 +29,9 @@ impl PySeries {
         &self,
         na_rep: &str,
         float_format: Option<&str>,
-        #[pyo3(from_py_with = crate::convert::extract_optional_integer)] max_rows: Option<i64>,
+        #[pyo3(from_py_with = crate::convert::extract_optional_count)] max_rows: Option<crate::convert::PyCount>,
     ) -> PyResult<String> {
-        let max_rows = max_rows.map(|n| non_negative("max_rows", n)).transpose()?;
+        let max_rows = max_rows.map(|n| n.into_non_negative("max_rows")).transpose()?;
         let ff = parse_ff(float_format)?;
         let truncate = crate::format::row_truncation(self.inner.len(), max_rows, None);
         render_series(&self.inner, na_rep, ff, truncate, false)

@@ -1,0 +1,372 @@
+//! Shared Rust source preprocessor, lexer, and traversal helpers for static
+//! ownership gates.
+//!
+//! Strips every item annotated with `#[cfg(test)]` (balanced `{ ... }` block or
+//! top-level `;`-terminated item) while preserving line numbers and leaving
+//! subsequent production code intact.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    i += 2;
+    while i + 1 < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 {
+        bytes.len()
+    } else {
+        i
+    }
+}
+
+fn skip_string(bytes: &[u8], mut i: usize) -> usize {
+    // Assumes bytes[i] == b'"'
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
+    let r_pos = if bytes.get(i) == Some(&b'r') {
+        i
+    } else if matches!(bytes.get(i), Some(b'b' | b'c')) && bytes.get(i + 1) == Some(&b'r') {
+        i + 1
+    } else {
+        return None;
+    };
+    if i > 0 && is_ident_continue(bytes[i - 1]) {
+        return None;
+    }
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut count = 0;
+            while count < hashes && bytes.get(k) == Some(&b'#') {
+                count += 1;
+                k += 1;
+            }
+            if count == hashes {
+                return Some(k);
+            }
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let mut j = i + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j += 2;
+        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'\'') {
+            return Some(j + 1);
+        }
+        return None;
+    }
+    let ch = std::str::from_utf8(&bytes[j..]).ok()?.chars().next()?;
+    let after = j + ch.len_utf8();
+    if ch != '\'' && ch != '\n' && bytes.get(after) == Some(&b'\'') {
+        Some(after + 1)
+    } else {
+        None
+    }
+}
+
+fn skip_lexeme(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        return Some(skip_line_comment(bytes, i));
+    }
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        return Some(skip_block_comment(bytes, i));
+    }
+    if let Some(end) = skip_raw_string(bytes, i) {
+        return Some(end);
+    }
+    if bytes[i] == b'"' {
+        return Some(skip_string(bytes, i));
+    }
+    if let Some(end) = skip_char_literal(bytes, i) {
+        return Some(end);
+    }
+    None
+}
+
+fn push_blank_newlines(out: &mut String, slice: &str) {
+    for b in slice.bytes() {
+        if b == b'\n' {
+            out.push('\n');
+        }
+    }
+}
+
+fn is_cfg_test_attr(rest: &str) -> Option<usize> {
+    let rest_bytes = rest.as_bytes();
+    if !rest.starts_with("#[") {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut k = 2;
+    while k < rest_bytes.len() && depth > 0 {
+        match rest_bytes[k] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        k += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let inner: String = rest[2..k - 1]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    (inner == "cfg(test)").then_some(k)
+}
+
+/// Strip every item annotated with `#[cfg(test)]` (balanced braces or top-level
+/// trailing semicolon) while preserving line numbers and leaving production code
+/// that appears *after* a mid-file `#[cfg(test)]` item intact.
+pub fn prod_source(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        if let Some(end) = skip_lexeme(bytes, i) {
+            out.push_str(&content[i..end]);
+            i = end;
+            continue;
+        }
+        if let Some(attr_len) = is_cfg_test_attr(&content[i..]) {
+            let start = i;
+            i += attr_len;
+            let mut brace_depth = 0usize;
+            let mut bracket_depth = 0usize;
+            let mut paren_depth = 0usize;
+            let mut saw_brace = false;
+            while i < n {
+                if let Some(end) = skip_lexeme(bytes, i) {
+                    i = end;
+                    continue;
+                }
+                match bytes[i] {
+                    b'{' => {
+                        saw_brace = true;
+                        brace_depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        i += 1;
+                        if saw_brace && brace_depth == 0 {
+                            break;
+                        }
+                    }
+                    b'[' => {
+                        bracket_depth += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'(' => {
+                        paren_depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    b';' if !saw_brace && bracket_depth == 0 && paren_depth == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            push_blank_newlines(&mut out, &content[start..i]);
+            continue;
+        }
+        let ch = content[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token<'a> {
+    Ident(&'a str),
+    Punct(u8),
+}
+
+pub fn tokenize_rust(source: &str) -> Vec<(usize, Token<'_>)> {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut tokens = Vec::new();
+    let mut line = 1usize;
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let end = skip_block_comment(bytes, i);
+            line += bytes[i..end].iter().filter(|&&b| b == b'\n').count();
+            i = end;
+            continue;
+        }
+        if let Some(end) = skip_raw_string(bytes, i) {
+            line += bytes[i..end].iter().filter(|&&b| b == b'\n').count();
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"'
+            || (matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'"'))
+        {
+            let q = if bytes[i] == b'"' { i } else { i + 1 };
+            let end = skip_string(bytes, q);
+            line += bytes[i..end].iter().filter(|&&b| b == b'\n').count();
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+            if let Some(end) = skip_char_literal(bytes, i + 1) {
+                i = end;
+                continue;
+            }
+        }
+        if let Some(end) = skip_char_literal(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
+        {
+            let start = i + 2;
+            i = start + 1;
+            while i < n && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            tokens.push((line, Token::Ident(&source[start..i])));
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < n && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            tokens.push((line, Token::Ident(&source[start..i])));
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            tokens.push((line, Token::Punct(bytes[i])));
+        }
+        i += 1;
+    }
+    tokens
+}
+
+pub fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source directory") {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+pub fn is_test_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name == "tests.rs" || name.ends_with("_tests.rs")
+}
+
+pub fn check_duplicate_policy_or_clock_tables(rel: &str, source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let stripped = prod_source(source);
+    for (idx, line) in stripped.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains("NanPolicy::Propagate => 0") {
+            violations.push(format!("{rel}:{}: duplicate NanPolicy code table: {trimmed}", idx + 1));
+        }
+        if trimmed.contains("\"propagate\" =>") {
+            violations.push(format!("{rel}:{}: duplicate NanPolicy string table: {trimmed}", idx + 1));
+        }
+        if trimmed.contains("Clock::Observations => 0") {
+            violations.push(format!("{rel}:{}: duplicate Clock code table: {trimmed}", idx + 1));
+        }
+    }
+    violations
+}

@@ -123,9 +123,9 @@ CONVERSIONS = {
     'series fill': lambda df: df['a'].fillna(Floats()),
     'frame fill': lambda df: df.fillna(Floats()),
     'where fill': lambda df: df['a'].where(df['a'] > 1, Floats()),
-    'mask fill': lambda df: df['a'].mask(df['a'] > 1, Floats()),
+    'mask fill': lambda df: df['a'].mask(df['a'] > 5, Floats()),
     'frame where fill': lambda df: df.where(df.isna(), Floats()),
-    'frame mask fill': lambda df: df.mask(df.notna(), Floats()),
+    'frame mask fill': lambda df: df.mask(df.isna(), Floats()),
     'frame key': lambda df: df[Iterates()],
     'series key': lambda df: df['a'][Iterates()],
     'loc row key': lambda df: df.loc[Iterates()],
@@ -231,36 +231,23 @@ IGNORED_FILLS = {
     'frame mask fill': lambda df, v: df.mask(df.isna(), v),
 }
 
-SELECTING_FILLS = {
-    'where fill': lambda df, v: df['a'].where(df['a'] > 1, v),
-    'mask fill': lambda df, v: df['a'].mask(df['a'] > 1, v),
-    'frame where fill': lambda df, v: df.where(df.isna(), v),
-    'frame mask fill': lambda df, v: df.mask(df.notna(), v),
-}
-
-
 @pytest.mark.parametrize('name', IGNORED_FILLS)
-def test_fill_validation_respects_whether_condition_selects_a_replacement(name):
+def test_a_value_that_is_no_fill_raises_even_when_no_cell_is_filled(name):
+    # a frame without holes / a condition that keeps every cell fills nothing, yet
+    # the value is still read: whether it is a fill at all does not depend on the data
     df = _frame()
-    unused = IGNORED_FILLS[name]
-    validate = SELECTING_FILLS.get(name, unused)
-    values = 'a' if name.startswith('frame') else slice(None)
-    if name in SELECTING_FILLS:
-        assert unused(df, object())[values].to_list() == [1.0, 2.0]
-        assert unused(df, Floats())[values].to_list() == [1.0, 2.0]
     with pytest.raises(TypeError, match='fill must be'):
-        validate(df, object())
+        IGNORED_FILLS[name](df, object())
     with pytest.raises(Boom):
-        validate(df, Floats())
-    assert unused(df, 0.0)[values].to_list() == [1.0, 2.0]
+        IGNORED_FILLS[name](df, Floats())
+    assert IGNORED_FILLS[name](df, 0.0)['a' if name.startswith('frame') else slice(None)].to_list() == [1.0, 2.0]
 
 
-def test_where_aligns_a_series_replacement_only_when_selected():
+def test_a_misaligned_series_fill_raises_even_when_no_cell_is_filled():
     s = _frame()['a']
     other = DataFrame({'a': [5.0, 6.0]}, index=[7, 8])['a']
-    assert s.where(s > 0, other).to_list() == [1.0, 2.0]
     with pytest.raises(ValueError, match='different indexes'):
-        s.where(s > 1, other)
+        s.where(s > 0, other)
     with pytest.raises(ValueError, match='different indexes'):
         s.fillna(other)
 

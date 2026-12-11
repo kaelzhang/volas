@@ -2,9 +2,10 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use volas_core::{Checkpoint, CheckpointBinding, Column, DataFrame, DType, IndicatorOptions, Result, VolasError};
+use volas_core::{Column, DataFrame, DType, IndicatorOptions, Result, VolasError};
 
-use crate::exec_resume::{as_command, mavp, state};
+use crate::exec_resume::{as_command, required_raw_from, state};
+use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase, LiveFrame, SourceGeneration};
 use crate::operands::Frame;
 use crate::types::{Ast, BoundNode, Node};
 
@@ -31,7 +32,11 @@ pub(super) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bo
 
 /// Whether the retained schema contains every physical input of the bound directive.
 pub fn inputs_present(node: &Ast, frame: &DataFrame) -> bool {
-    all_columns(node.node(), &mut |name| frame.has_column(name))
+    inputs_present_in(node, |name| frame.has_column(name))
+}
+
+pub(crate) fn inputs_present_in(node: &Ast, mut has: impl FnMut(&str) -> bool) -> bool {
+    all_columns(node.node(), &mut has)
 }
 
 /// Identity of a bound directive and its ordered resolved input schema.
@@ -42,7 +47,7 @@ pub fn checkpoint_key(node: &Ast, source_dtype: impl Fn(&str) -> Option<DType>) 
     }
 
     fn source(key: &mut String, name: &str, dtype: &impl Fn(&str) -> Option<DType>) -> Result<()> {
-        let dtype = dtype(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+        let dtype = dtype(name).ok_or_else(|| crate::operands::missing_column(name))?;
         field(key, "data");
         field(key, name);
         field(key, &dtype.to_string());
@@ -104,16 +109,20 @@ pub fn checkpoint_key(node: &Ast, source_dtype: impl Fn(&str) -> Option<DType>) 
     Ok(key.into())
 }
 
-pub(crate) fn key_for(frame: &DataFrame, node: &Ast) -> Result<Arc<str>> {
+pub(crate) fn key_for(frame: &LiveFrame, node: &Ast) -> Result<Arc<str>> {
     checkpoint_key(node, |name| {
-        (!frame.is_computed(name)).then(|| frame.column(name).ok().map(Column::dtype)).flatten()
+        (!frame.is_computed(name)).then(|| frame.frame().column(name).ok().map(Column::dtype)).flatten()
     })
+}
+
+pub(crate) fn key_for_data(frame: &DataFrame, node: &Ast) -> Result<Arc<str>> {
+    checkpoint_key(node, |name| frame.column(name).ok().map(Column::dtype))
 }
 
 pub(crate) fn source_binding(
     frame: Frame<'_>, node: &Ast, since: usize, end: usize,
 ) -> Result<CheckpointBinding> {
-    binding_for_key(frame, since, end, || key_for(frame.data(), node))
+    binding_for_key(frame, since, end, || key_for_data(frame.data(), node))
 }
 
 pub(super) fn binding_for_key(
@@ -121,19 +130,45 @@ pub(super) fn binding_for_key(
 ) -> Result<CheckpointBinding> {
     let end = frame.origin().checked_add(end)
         .ok_or_else(|| VolasError::Value("checkpoint end is out of range".into()))?;
-    frame.proof().checkpoint_binding(key()?, frame.options(), since, end)
+    if let Some(proof) = frame.proof() {
+        return proof.checkpoint_binding(key()?, frame.options(), since, end);
+    }
+    let height = frame.height();
+    let frame_end = frame.origin().checked_add(height)
+        .ok_or_else(|| VolasError::Value("checkpoint end is out of range".into()))?;
+    if since >= end || end > frame_end {
+        return Err(VolasError::Value("checkpoint range is outside source history".into()));
+    }
+    Ok(CheckpointBinding {
+        key: key()?,
+        options: frame.options(),
+        source: SourceGeneration::standalone(),
+        history_start: since,
+        covered: since..end,
+        phase: if height > 0 && end == frame_end { CheckpointPhase::Forming } else { CheckpointPhase::Closed },
+    })
 }
 
 pub(crate) fn applicable(
     frame: Frame<'_>, node: &Ast, since: usize, point: &Checkpoint,
 ) -> Result<bool> {
-    if !frame.proof().proves_checkpoint(point.binding()) {
+    let proven = match frame.proof() {
+        Some(proof) => proof.proves_checkpoint(point.binding()),
+        None => {
+            let binding = point.binding();
+            binding.source == SourceGeneration::standalone()
+                && binding.covered.start == binding.history_start
+                && !binding.covered.is_empty()
+                && binding.covered.end <= frame.origin().saturating_add(frame.height())
+        }
+    };
+    if !proven {
         return Ok(false);
     }
-    let key = key_for(frame.data(), node)?;
+    let key = key_for_data(frame.data(), node)?;
     match validate_checkpoint_record(node, &key, frame.options(), since, point) {
         Ok(()) => {
-            let needs = point.state.as_deref().map(|words| mavp::required_raw_from(node, frame.options(), words))
+            let needs = point.state.as_deref().map(|words| required_raw_from(node, frame.options(), words))
                 .transpose()?.flatten();
             Ok(needs.is_none_or(|start| frame.origin() <= start))
         }

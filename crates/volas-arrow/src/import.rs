@@ -90,7 +90,18 @@ impl Imported {
         }
     }
 
-    fn data_type(&self) -> &DataType {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn null_count(&self) -> usize {
+        match self {
+            Self::Readable(src) => src.null_count(),
+            Self::Unaligned { data, .. } => data.null_count(),
+        }
+    }
+
+    pub(crate) fn data_type(&self) -> &DataType {
         match self {
             Self::Readable(src) => src.data_type(),
             Self::Unaligned { data, .. } => data.data_type(),
@@ -105,7 +116,7 @@ impl Imported {
     }
 
     pub(crate) fn needs_validity(&self, mode: FloatNaNMode) -> Result<bool, ArrowError> {
-        chunks::needs_validity_data(&self.data(), mode)
+        chunks::needs_validity(self, mode)
     }
 
     pub(crate) fn data(&self) -> Cow<'_, ArrayData> {
@@ -153,6 +164,47 @@ pub(crate) fn import_bytes(columns: &[Imported], options: ImportOptions) -> Resu
     let batches = [columns];
     let planned = plan(&batches, 0, options)?;
     Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
+}
+
+/// Exact `(peak, retained)` byte budget for materializing a single- or multi-chunk
+/// owned Arrow column, including variable-length text, dictionaries, validity, and
+/// per-chunk alignment scratch.
+pub(crate) fn owned_column_bytes(
+    inputs: &[crate::ArrowInput],
+    options: ImportOptions,
+) -> Result<(u128, u128), ArrowError> {
+    if inputs.is_empty() {
+        return Ok((0, 0));
+    }
+    let first_dtype = inputs[0].imported().data_type();
+    for input in &inputs[1..] {
+        if input.imported().data_type() != first_dtype {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Arrow column chunks have mismatched types: {first_dtype:?} vs {:?}",
+                input.imported().data_type()
+            )));
+        }
+    }
+    let height = inputs.iter().fold(0usize, |rows, input| rows.saturating_add(input.rows()));
+    let owned = Owned::plan(
+        first_dtype,
+        height,
+        inputs.iter().map(|input| input.imported()),
+        options.nan_to_na,
+    )?;
+    let mut buffers = MaterializationPlan::new("Arrow import", height);
+    buffers.push(owned.storage(), SharingMode::Owned, Lifetime::Persistent);
+    if let Some(scratch) = inputs
+        .iter()
+        .filter_map(|input| match input.imported() {
+            Imported::Readable(_) => None,
+            Imported::Unaligned { copies, .. } => Some(*copies),
+        })
+        .max()
+    {
+        buffers.push_workspace(0, scratch);
+    }
+    Ok((buffers.peak_bytes(), buffers.persistent_bytes()))
 }
 
 /// Import at least one batch into one column each (`rows` is the planned height
@@ -433,5 +485,105 @@ mod tests {
         let null_dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8]), null_values).unwrap();
         let null_dict_unaligned = Imported::Unaligned { data: null_dict.to_data(), copies: 0 };
         assert!(null_dict_unaligned.needs_validity(FloatNaNMode::Preserve).unwrap());
+    }
+
+    #[test]
+    fn planning_writing_and_borrowing_agree_on_presence_for_dict_null_and_nan_as_na() {
+        use std::sync::Arc;
+        use arrow_array::types::Int8Type;
+        use arrow_array::{DictionaryArray, Float32Array, Float64Array, Int8Array, NullArray};
+
+        let check = |src: &ArrayRef, mode: FloatNaNMode, expected: &[bool]| {
+            let expected_mask = expected.iter().any(|&v| !v);
+            let readable = Imported::Readable(src.clone());
+            let unaligned = Imported::Unaligned { data: src.to_data(), copies: 0 };
+            assert_eq!(readable.needs_validity(mode).unwrap(), expected_mask);
+            assert_eq!(unaligned.needs_validity(mode).unwrap(), expected_mask);
+
+            let row_present: Vec<bool> = (0..src.len()).map(|i| chunks::present(src, i, mode)).collect();
+            assert_eq!(row_present, expected);
+
+            for copy in [false, true] {
+                let col = column_from_arrow_with(
+                    src,
+                    ImportOptions { copy, max_bytes: None, nan_to_na: mode },
+                )
+                .unwrap();
+                assert_eq!(col.len(), expected.len());
+                assert_eq!(col.validity().has_nulls(), expected_mask);
+                let actual: Vec<bool> = (0..col.len()).map(|i| col.is_valid(i)).collect();
+                assert_eq!(actual, expected);
+            }
+        };
+
+        // Float64 with NaN, including sliced window excluding the NaN.
+        let f64_full: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64, f64::NAN, 3.0]));
+        check(&f64_full, FloatNaNMode::AsNA, &[true, false, true]);
+        check(&f64_full, FloatNaNMode::Preserve, &[true, true, true]);
+        let f64_tail = f64_full.slice(2, 1);
+        check(&f64_tail, FloatNaNMode::AsNA, &[true]);
+        let f64_finite: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64, 2.0]));
+        check(&f64_finite, FloatNaNMode::AsNA, &[true, true]);
+
+        // Float32 with NaN and all-finite.
+        let f32_nan: ArrayRef = Arc::new(Float32Array::from(vec![1.0_f32, f32::NAN]));
+        check(&f32_nan, FloatNaNMode::AsNA, &[true, false]);
+        check(&f32_nan, FloatNaNMode::Preserve, &[true, true]);
+        let f32_finite: ArrayRef = Arc::new(Float32Array::from(vec![1.0_f32, 2.0]));
+        check(&f32_finite, FloatNaNMode::AsNA, &[true, true]);
+
+        // Null-typed arrays (non-empty and empty).
+        let null_two: ArrayRef = Arc::new(NullArray::new(2));
+        check(&null_two, FloatNaNMode::Preserve, &[false, false]);
+        check(&null_two, FloatNaNMode::AsNA, &[false, false]);
+        let null_empty: ArrayRef = Arc::new(NullArray::new(0));
+        check(&null_empty, FloatNaNMode::Preserve, &[]);
+        check(&null_empty, FloatNaNMode::AsNA, &[]);
+
+        // Dictionary over Float64 with referenced vs unreferenced NaN.
+        let f64_dict_values: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64, f64::NAN]));
+        let f64_dict_ref_nan: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 1]), f64_dict_values.clone()).unwrap(),
+        );
+        check(&f64_dict_ref_nan, FloatNaNMode::AsNA, &[true, false]);
+        check(&f64_dict_ref_nan, FloatNaNMode::Preserve, &[true, true]);
+        let f64_dict_unref_nan: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 0]), f64_dict_values).unwrap(),
+        );
+        check(&f64_dict_unref_nan, FloatNaNMode::AsNA, &[true, true]);
+
+        // Dictionary over Float32 with referenced NaN.
+        let f32_dict_values: ArrayRef = Arc::new(Float32Array::from(vec![1.0_f32, f32::NAN]));
+        let f32_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 1]), f32_dict_values).unwrap(),
+        );
+        check(&f32_dict, FloatNaNMode::AsNA, &[true, false]);
+        check(&f32_dict, FloatNaNMode::Preserve, &[true, true]);
+
+        // Dictionary over NullArray.
+        let null_dict_values: ArrayRef = Arc::new(NullArray::new(1));
+        let null_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 0]), null_dict_values).unwrap(),
+        );
+        check(&null_dict, FloatNaNMode::Preserve, &[false, false]);
+        check(&null_dict, FloatNaNMode::AsNA, &[false, false]);
+
+        // Dictionary with null key, null leaf value, and nested dictionary with null inner key.
+        let valid_leaf: ArrayRef = Arc::new(Float64Array::from(vec![10.0_f64, 20.0]));
+        let dict_null_key: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![Some(0i8), None]), valid_leaf).unwrap(),
+        );
+        check(&dict_null_key, FloatNaNMode::AsNA, &[true, false]);
+
+        let nullable_leaf: ArrayRef = Arc::new(Float64Array::from(vec![Some(10.0_f64), None]));
+        let dict_null_leaf: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 1]), nullable_leaf).unwrap(),
+        );
+        check(&dict_null_leaf, FloatNaNMode::Preserve, &[true, false]);
+
+        let nested_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![0i8, 1]), dict_null_key).unwrap(),
+        );
+        check(&nested_dict, FloatNaNMode::Preserve, &[true, false]);
     }
 }

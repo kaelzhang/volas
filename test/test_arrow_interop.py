@@ -34,7 +34,7 @@ def test_to_numpy_int_dtype_on_na_raises():
 
 
 def test_to_numpy_float_nan_to_int_raises():
-    with pytest.raises(TypeError, match="cannot represent the value at row 1"):
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int64"):
         s([1.0, float("nan")]).to_numpy(dtype="int64")
 
 
@@ -201,17 +201,23 @@ INCOMPATIBLE = "incompatible Arrow requested_schema"
 )
 def test_series_arrow_rejects_incompatible_requested_schema(direct, values, dtype, reason):
     series = s(values)
-    with pytest.raises(ValueError, match=f"{INCOMPATIBLE}: the series \\({reason}"):
+    with pytest.raises(volas.errors.DTypeError, match=f"{INCOMPATIBLE}: the series \\({reason}") as exc:
         if direct:
             series.__arrow_c_array__(dtype.__arrow_c_schema__())
         else:
             pa.array(series, type=dtype)
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
 
 
 def test_datetime_series_arrow_rejects_a_non_timestamp_request():
     series = volas.DataFrame({"t": pd.to_datetime(["2024-01-01", "2024-01-02"])})["t"]
-    with pytest.raises(ValueError, match=INCOMPATIBLE + r".*datetime64\[ns\].*cannot cast to Int64"):
+    with pytest.raises(volas.errors.DTypeError, match=INCOMPATIBLE + r".*datetime64\[ns\].*cannot cast to Int64") as exc:
         pa.array(series, type=pa.int64())
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
     native = pa.Array._import_from_c_capsule(*series.__arrow_c_array__(pa.timestamp("us").__arrow_c_schema__()))
     assert native.type == pa.timestamp("ns", tz="UTC")
 
@@ -232,17 +238,23 @@ def test_datetime_series_arrow_rejects_a_non_timestamp_request():
 def test_frame_arrow_rejects_incompatible_requested_schema(direct, fields, reason):
     df = volas.DataFrame({"a": [1, 2], "b": [1.5, 2.5]})
     schema = pa.schema(fields)
-    with pytest.raises(ValueError, match=f"{INCOMPATIBLE}: {reason}"):
+    with pytest.raises(volas.errors.DTypeError, match=f"{INCOMPATIBLE}: {reason}") as exc:
         if direct:
             df.__arrow_c_stream__(schema.__arrow_c_schema__())
         else:
             pa.table(df, schema=schema)
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
 
 
 def test_frame_arrow_rejects_a_non_struct_requested_schema():
     df = volas.DataFrame({"a": [1, 2]})
-    with pytest.raises(ValueError, match=INCOMPATIBLE + ': a frame exports a struct of its columns, not the format "l"'):
+    with pytest.raises(volas.errors.DTypeError, match=INCOMPATIBLE + ': a frame exports a struct of its columns, not the format "l"') as exc:
         df.__arrow_c_stream__(pa.int64().__arrow_c_schema__())
+    assert isinstance(exc.value, TypeError)
+    assert isinstance(exc.value, volas.errors.VolasError)
+    assert "Schema error:" not in str(exc.value)
 
 
 def test_arrow_requested_schema_must_be_a_schema_capsule():

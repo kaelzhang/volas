@@ -27,7 +27,7 @@ fn binding_decides_the_existing_continuation_cases() {
         };
         assert_eq!(actual, kind, "{source}");
     }
-    let ast = bind_frame(&parse("obv").unwrap(), &|_| false, "obv").unwrap();
+    let ast = bind_frame(&parse("obv").unwrap(), &|_| false).unwrap();
     assert!(matches!(ast.continuation(), Continuation::Own(_)));
     let Node::Command(c) = ast.node() else { unreachable!() };
     assert_eq!(c.args.bare(), Some("obv"));

@@ -56,14 +56,17 @@ def test_saying_what_a_missing_cell_is_exports_it():
     # a float fill into a float target: NaN stays NaN (never coerced through a bool)
     got = s.to_numpy(dtype='float64', na_value=np.nan)
     assert np.isnan(got[:2]).all() and got[2:].tolist() == [1.0, 0.0, 1.0]
-    with pytest.raises(TypeError):
-        s.to_numpy(na_value=-1)
+    got = s.to_numpy(na_value=-1)  # a non-bool fill keeps every cell as it is
+    assert got.dtype == object and got.tolist() == [-1, -1, True, False, True]
     got = s.to_numpy(dtype='object', na_value=-1)
     assert got.dtype == object and got.tolist() == [-1, -1, True, False, True]
     assert s.to_numpy(na_value=np.bool_(True)).tolist() == [True, True, True, False, True]
     with pytest.raises(TypeError, match='dtype bool'):
         s.to_numpy(dtype='bool')
-    timestamps = s.to_numpy(dtype='datetime64[ns]')
+    with pytest.raises(volas.errors.DTypeError):
+        s.to_numpy(dtype='datetime64[ns]')
+    ints = volas.DataFrame({'n': [None, None, 1, 0, 1]})['n']
+    timestamps = ints.to_numpy(dtype='datetime64[ns]')
     assert timestamps.dtype == np.dtype('datetime64[ns]')
     assert np.isnat(timestamps).tolist() == [True, True, False, False, False]
     assert timestamps[2:].view('int64').tolist() == [1, 0, 1]
@@ -98,3 +101,66 @@ def test_a_frame_export_never_carries_a_truthy_nan_for_a_bool():
     col = df.to_pandas()['close>ma:3']  # the canonical cached name
     assert str(col.dtype) == 'boolean' and col.isna().tolist()[:2] == [True, True]
     assert pd.isna(col.iloc[0])
+
+
+def test_na_value_without_dtype_picks_exact_target_across_bool_and_int_entries():
+    df = _frame()
+    sig = df[SIGNAL]
+
+    # Bool Series and exec with non-bool na_value export object holding both exact values.
+    for got in (sig.to_numpy(na_value=-1), df.exec(SIGNAL, na_value=-1)):
+        assert got.dtype == np.dtype('object')
+        assert got.tolist() == [-1, -1, True, False, True]
+        assert type(got[2]) is bool and type(got[0]) is int
+
+    # Homogeneous bool DataFrame and Row follow the same rule.
+    bool_df = volas.DataFrame({'a': [True, None], 'b': [False, None]})
+    mat = bool_df.to_numpy(na_value=-1)
+    assert mat.dtype == np.dtype('object')
+    assert mat.tolist() == [[True, False], [-1, -1]]
+    row = bool_df.iloc[1].to_numpy(na_value=-1)
+    assert row.dtype == np.dtype('object')
+    assert row.tolist() == [-1, -1]
+
+    # Int64 Series / DataFrame / exec: exact float64 when in range, object when > 2**53 or non-numeric.
+    small = volas.DataFrame({'n': [1, None, 3]})
+    for got in (small['n'].to_numpy(na_value=0.5), small.exec('n', na_value=0.5)):
+        assert got.dtype == np.float64
+        assert got.tolist() == [1.0, 0.5, 3.0]
+    assert small.to_numpy(na_value=0.5).dtype == np.float64
+    assert small.to_numpy(na_value=0.5).tolist() == [[1.0], [0.5], [3.0]]
+
+    big = 2**53 + 1
+    wide = volas.DataFrame({'n': [big, None, 3]})
+    for got in (wide['n'].to_numpy(na_value=0.5), wide.exec('n', na_value=0.5)):
+        assert got.dtype == np.dtype('object')
+        assert got.tolist() == [big, 0.5, 3]
+        assert type(got[0]) is int and got[0] == big
+    wide_mat = wide.to_numpy(na_value='missing')
+    assert wide_mat.dtype == np.dtype('object')
+    assert wide_mat.tolist() == [[big], ['missing'], [3]]
+
+    # Int32 Series / DataFrame: promotes to int64 / float64 / object as needed to stay exact.
+    narrow = volas.DataFrame({'n': [1, None, 3]}, dtype='int32')
+    promoted_i64 = narrow['n'].to_numpy(na_value=2**40)
+    assert promoted_i64.dtype == np.int64
+    assert promoted_i64.tolist() == [1, 2**40, 3]
+    promoted_f64 = narrow['n'].to_numpy(na_value=0.5)
+    assert promoted_f64.dtype == np.float64
+    assert promoted_f64.tolist() == [1.0, 0.5, 3.0]
+    promoted_obj = narrow.to_numpy(na_value='missing')
+    assert promoted_obj.dtype == np.dtype('object')
+    assert promoted_obj.tolist() == [[1], ['missing'], [3]]
+
+    # Bare exports without dtype or na_value still raise TypeError.
+    for export in (
+        bool_df.to_numpy,
+        lambda: np.asarray(bool_df),
+        wide['n'].to_numpy,
+        lambda: np.asarray(wide['n']),
+        lambda: wide.exec('n'),
+        narrow['n'].to_numpy,
+        lambda: np.asarray(narrow),
+    ):
+        with pytest.raises(TypeError):
+            export()

@@ -23,6 +23,7 @@
 //! running the suite, and `cargo miri test` in CI, for three independent,
 //! luck-free guards against an unwritten slot.
 
+#[cfg(test)]
 use std::mem::MaybeUninit;
 
 /// A NaN with a recognisable payload — never a legitimate indicator value (warm-up
@@ -37,6 +38,7 @@ const POISON: f64 = f64::from_bits(0x7ff8_0000_dead_beef);
 ///
 /// Single-write (no prefill-then-overwrite double pass), and no `set_len`-on-uninit
 /// hazard: debug builds poison the slots and assert all were overwritten.
+#[cfg(test)]
 #[inline]
 pub(crate) fn build_f64(n: usize, fill: impl FnOnce(&mut [MaybeUninit<f64>])) -> Vec<f64> {
     let mut v = Vec::<f64>::with_capacity(n);
@@ -86,6 +88,7 @@ pub(crate) struct OutBuf {
 impl OutBuf {
     /// `[0, warm)` is NaN; `[warm, n)` must each be written once via [`set`]/[`ptr`]
     /// before [`finish`].
+    #[cfg(test)]
     #[inline]
     pub(crate) fn warmup(n: usize, warm: usize) -> Self {
         let warm = warm.min(n);
@@ -167,6 +170,7 @@ impl OutBuf {
     /// The raw buffer pointer, for a hand-tuned kernel that walks the output. The caller
     /// must write every valid slot `[warm, n)` via `*p.add(i) = ..` (a raw store, sound
     /// for the uninitialised `f64` region) before [`finish`].
+    #[cfg(test)]
     #[inline]
     pub(crate) fn ptr(&mut self) -> *mut f64 {
         self.v.as_mut_ptr()

@@ -80,7 +80,7 @@ rsv:<period>@<high>,<low>,<close>
 
 Calculates the raw stochastic value, which is often used to calculate KDJ:
 `100·(close − LLV(low, period)) / (HHV(high, period) − LLV(low, period))`, `0` for a flat
-range. The rows before the first full window are NaN (warm-up).
+range. The rows before the first full window are NA (warm-up).
 
 - **period** `int` (required)
 - **high?** `str='high'` The column name for high prices.

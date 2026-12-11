@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use volas_core::dataframe::StateWordWriter;
+use crate::state_words::StateWordWriter;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Result, VolasError};
 

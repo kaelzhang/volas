@@ -34,6 +34,35 @@ pub enum Reduction {
     Quantile { q: f64, interpolation: QuantileInterpolation },
     Corr,
     Cov { ddof: usize },
+    /// Three-valued Kleene OR reduction (honors [`ReductionOptions::skipna`]).
+    Any,
+    /// Three-valued Kleene AND reduction (honors [`ReductionOptions::skipna`]).
+    All,
+}
+
+/// Validate a quantile parameter `q` in `[0.0, 1.0]`.
+#[inline]
+pub fn validate_quantile(q: f64) -> Result<()> {
+    if !(0.0..=1.0).contains(&q) {
+        return Err(VolasError::Value("q must be in [0, 1]".into()));
+    }
+    Ok(())
+}
+
+fn kleene_truth(values: impl IntoIterator<Item = Option<bool>>, want_any: bool, skipna: bool) -> Scalar {
+    let mut unknown = false;
+    for value in values {
+        match value {
+            Some(v) if v == want_any => return Scalar::Bool(v),
+            None => unknown = true,
+            _ => {}
+        }
+    }
+    if skipna || !unknown {
+        Scalar::Bool(!want_any)
+    } else {
+        Scalar::NA(DType::Bool)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +86,10 @@ impl Column {
         let paired = matches!(operation, Reduction::Corr | Reduction::Cov { .. });
         if paired != other.is_some() {
             return Err(VolasError::Shape("incorrect number of reduction operands".into()));
+        }
+        if matches!(operation, Reduction::Any | Reduction::All) {
+            let want_any = matches!(operation, Reduction::Any);
+            return Ok(kleene_truth((0..self.len()).map(|row| self.truth_at(row)), want_any, options.skipna));
         }
         if let Some(other) = other {
             self.require_same_len(other)?;
@@ -145,7 +178,6 @@ impl Column {
         &self,
         want_max: bool,
         options: ReductionOptions,
-        _budget: &mut MemoryBudget,
     ) -> Result<Option<usize>> {
         let operation = if want_max { Reduction::Max } else { Reduction::Min };
         let mut participation = Participation::default();
@@ -347,7 +379,7 @@ fn reduction_values_bytes(count: usize) -> u128 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Row {
+pub(super) enum Row {
     NA,
     Omitted,
     NaN,
@@ -355,7 +387,7 @@ enum Row {
     Value,
 }
 
-fn classify(value: Scalar, policy: NanPolicy) -> Result<Row> {
+pub(super) fn classify(value: Scalar, policy: NanPolicy) -> Result<Row> {
     let float = match value {
         Scalar::NA(_) => return Ok(Row::NA),
         Scalar::F64(value) => value,
@@ -448,17 +480,18 @@ impl Participation {
 
 fn check_operation(operation: Reduction) -> Result<()> {
     if let Reduction::Quantile { q, .. } = operation {
-        if !(0.0..=1.0).contains(&q) {
-            return Err(VolasError::Value("quantile must be between zero and one".into()));
-        }
+        validate_quantile(q)?;
     }
     Ok(())
 }
 
 fn result_dtype(source: DType, operation: Reduction) -> DType {
     match operation {
-        Reduction::Sum | Reduction::Prod if matches!(source, DType::I32 | DType::Bool) => DType::I64,
+        Reduction::Sum | Reduction::Prod if matches!(source, DType::I32 | DType::Bool) => {
+            DType::I64
+        }
         Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max => source,
+        Reduction::Any | Reduction::All => DType::Bool,
         _ => DType::F64,
     }
 }
@@ -475,12 +508,18 @@ fn as_f64(value: Scalar) -> Result<f64> {
     })
 }
 
-/// Reduce heterogeneous numeric values using the participating inputs' common dtype.
-/// When none participate, use the common numeric dtype of the skipped inputs, or F64.
+/// Reduce heterogeneous numeric values using the participating inputs' common dtype,
+/// or apply three-valued Kleene `Any` / `All` reduction over scalar truth values.
+/// For numeric reductions when none participate, use the common numeric dtype of the
+/// skipped inputs, or F64.
 pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Scalar> {
     check_operation(reduction)?;
     if matches!(reduction, Reduction::Corr | Reduction::Cov { .. }) {
         return Err(VolasError::Shape("paired reduction requires two operands".into()));
+    }
+    if matches!(reduction, Reduction::Any | Reduction::All) {
+        let want_any = matches!(reduction, Reduction::Any);
+        return Ok(kleene_truth(values.iter().map(Scalar::truth), want_any, options.skipna));
     }
 
     let mut participation = Participation::default();
@@ -530,7 +569,7 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
         (Scalar::I32(value), DType::I64) => Scalar::I64(i64::from(value)),
         (Scalar::I64(value), DType::F64) => {
             Scalar::F64(crate::numeric::i64_to_f64_exact(value).ok_or_else(|| {
-                VolasError::Overflow(format!("reduction: {value} is not exactly representable as float64"))
+                VolasError::PrecisionLoss(format!("reduction: {value} is not exactly representable as float64"))
             })?)
         }
         (value @ (Scalar::Bool(_) | Scalar::I32(_) | Scalar::F32(_)), DType::F64) => {
@@ -610,7 +649,9 @@ impl NumericFold {
         let mut scope = budget.scope();
         scope.charge_persistent(1, bytes, ROLE)?;
         let state = match &self.state {
-            FoldState::Sum(sum) => FoldState::Sum(crate::materialization::try_box((**sum).clone(), ROLE)?),
+            FoldState::Sum(sum) => {
+                FoldState::Sum(crate::materialization::try_box((**sum).clone(), ROLE)?)
+            }
             FoldState::Product(product) => FoldState::Product(product.clone()),
             FoldState::Integer(acc) => FoldState::Integer(*acc),
             FoldState::Extreme(best) => FoldState::Extreme(*best),
@@ -628,7 +669,8 @@ impl NumericFold {
 
     /// Trial a floating sum in stack storage and reuse the retired branch only
     /// when the caller has committed its admitted output.
-    pub(crate) fn reuse_sum_branch(
+    #[doc(hidden)]
+    pub fn reuse_sum_branch(
         &self,
         next: &mut Self,
         value: Scalar,
@@ -680,6 +722,11 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         }
         if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
             return Err(VolasError::Shape("paired reduction requires two operands".into()));
+        }
+        if matches!(operation, Reduction::Any | Reduction::All) {
+            return Err(VolasError::Value(
+                "boolean reduction is not a numeric fold".into(),
+            ));
         }
         let dtype = result_dtype(source_dtype, operation);
         let state = match operation {
@@ -735,7 +782,9 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                     // Charge space for the buffered values and the statistics' working copy.
                     scope.charge_persistent(values.len() + 1, reduction_values_bytes(increment), "reduction values")?;
                     values.try_reserve_exact(increment)
-                        .map_err(|_| crate::materialization::reservation_error(values.len(), "reduction values"))?;
+                        .map_err(|_| {
+                        crate::materialization::reservation_error(values.len(), "reduction values")
+                    })?;
                     scope.commit();
                 }
                 values.push(value);
@@ -751,7 +800,9 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         Ok(match &self.state {
             FoldState::Sum(sum) if self.dtype == DType::F32 => Scalar::F32(sum.total_f32()),
             FoldState::Sum(sum) => Scalar::F64(sum.total()),
-            FoldState::Product(product) if self.dtype == DType::F32 => Scalar::F32(product.total_f32()),
+            FoldState::Product(product) if self.dtype == DType::F32 => {
+                Scalar::F32(product.total_f32())
+            }
             FoldState::Product(product) => Scalar::F64(product.total()),
             FoldState::Integer(acc) => {
                 let x = acc.ok_or_else(|| crate::numeric::overflow(self.dtype, "reduction"))?;
@@ -788,7 +839,9 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                     QuantileInterpolation::Lower => left,
                     QuantileInterpolation::Higher => right,
                     QuantileInterpolation::Nearest => sorted[position.round_ties_even() as usize],
-                    QuantileInterpolation::Midpoint => volas_numeric::algebra::midpoint(left, right),
+                    QuantileInterpolation::Midpoint => {
+                        volas_numeric::algebra::midpoint(left, right)
+                    }
                     QuantileInterpolation::Linear => moments::sorted_quantile(&sorted, q),
                 }
             }
@@ -799,5 +852,105 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
 
     pub fn count(&self) -> usize {
         self.participation.count
+    }
+}
+
+#[cfg(test)]
+mod tests_numeric_fold {
+    use super::*;
+
+    #[test]
+    fn numeric_fold_rejects_boolean_kleene_reductions_without_panicking() {
+        let mut budget = MemoryBudget::host_default();
+        for op in [Reduction::Any, Reduction::All] {
+            let err =
+                match NumericFold::new(DType::Bool, op, ReductionOptions::default(), &mut budget) {
+                    Ok(_) => {
+                        panic!("NumericFold::new must reject {op:?} instead of panicking in finish")
+                    }
+                    Err(err) => err,
+                };
+            assert!(
+                matches!(err, VolasError::Value(_)),
+                "unexpected error for {op:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reduce_scalars_kleene_any_and_all_match_three_valued_logic() {
+        let mut budget = MemoryBudget::host_default();
+        let skip = ReductionOptions {
+            skipna: true,
+            min_count: 0,
+            nan_policy: NanPolicy::Propagate,
+        };
+        let keep = ReductionOptions {
+            skipna: false,
+            min_count: 0,
+            nan_policy: NanPolicy::Propagate,
+        };
+
+        assert_eq!(
+            reduce_scalars(&[], Reduction::Any, skip, &mut budget).unwrap(),
+            Scalar::Bool(false)
+        );
+        assert_eq!(
+            reduce_scalars(&[], Reduction::All, skip, &mut budget).unwrap(),
+            Scalar::Bool(true)
+        );
+        assert_eq!(
+            reduce_scalars(&[], Reduction::Any, keep, &mut budget).unwrap(),
+            Scalar::Bool(false)
+        );
+        assert_eq!(
+            reduce_scalars(&[], Reduction::All, keep, &mut budget).unwrap(),
+            Scalar::Bool(true)
+        );
+
+        let na = Scalar::NA(DType::Bool);
+        assert_eq!(
+            reduce_scalars(
+                &[Scalar::Bool(false), na],
+                Reduction::Any,
+                skip,
+                &mut budget
+            )
+            .unwrap(),
+            Scalar::Bool(false)
+        );
+        assert_eq!(
+            reduce_scalars(
+                &[Scalar::Bool(false), na],
+                Reduction::Any,
+                keep,
+                &mut budget
+            )
+            .unwrap(),
+            na
+        );
+        assert_eq!(
+            reduce_scalars(&[Scalar::Bool(true), na], Reduction::Any, keep, &mut budget).unwrap(),
+            Scalar::Bool(true)
+        );
+
+        assert_eq!(
+            reduce_scalars(&[Scalar::Bool(true), na], Reduction::All, skip, &mut budget).unwrap(),
+            Scalar::Bool(true)
+        );
+        assert_eq!(
+            reduce_scalars(&[Scalar::Bool(true), na], Reduction::All, keep, &mut budget).unwrap(),
+            na
+        );
+        assert_eq!(
+            reduce_scalars(
+                &[Scalar::Bool(false), na],
+                Reduction::All,
+                keep,
+                &mut budget
+            )
+            .unwrap(),
+            Scalar::Bool(false)
+        );
     }
 }

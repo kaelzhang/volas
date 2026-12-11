@@ -3,13 +3,16 @@
 //! otherwise element by element at its byte strides and in its byte order, straight
 //! into the one output its caller admits.
 
-use numpy::{Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{
+    Element, PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1,
+    PyUntypedArray, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 
 use volas_core::{text_cast_price, FloatNaNMode, TextCastCell, TextCastPrice};
 
 use crate::array_like::NumpyKind;
-use crate::pyerr;
+use crate::errors::pyerr;
 
 /// A NumPy element type every bit pattern of which is a value of the type — what Rust
 /// may read out of a foreign buffer as it is. `bool` is not one (a byte other than 0 /
@@ -33,7 +36,12 @@ pub(crate) trait Plain: Element + Copy {
 
 /// Whether `dtype` stores its values in the byte order other than this machine's.
 pub(crate) fn is_other_byte_order(dtype: &Bound<'_, PyArrayDescr>) -> bool {
-    dtype.byteorder() == if cfg!(target_endian = "little") { b'>' } else { b'<' }
+    dtype.byteorder()
+        == if cfg!(target_endian = "little") {
+            b'>'
+        } else {
+            b'<'
+        }
 }
 
 macro_rules! plain {
@@ -69,19 +77,23 @@ bits!(i64, i32, i16, i8, u64, u32, u16, u8);
 plain!(f64 => Float, f32 => Float, i64 => Signed, i32 => Signed, i16 => Signed, i8 => Signed, u64 => Unsigned, u32 => Unsigned, u16 => Unsigned, u8 => Unsigned);
 
 /// A 1-D NumPy array admitted into Rust as `T` values: the only way NumPy data reaches
-/// Rust in this crate ([`numpy_input`]). Its values are read **where NumPy says they
-/// are** — the array's own buffer as a `[T]` when it is one (contiguous, aligned,
-/// native order), otherwise element by element at the array's byte strides and in its
-/// byte order ([`Strided`]) — straight into whatever the caller builds from them: no
-/// intermediate copy is ever made, so the one output the caller admits is all that
-/// is live. No Python method of the array (a subclass may override `copy`, `astype`,
-/// `view`, `__array__` …) takes part.
+/// Rust in this crate ([`numpy_input`] and [`NumpyInput::from_untyped`]). Its values are
+/// read **where NumPy says they are** — the array's own buffer as a `[T]` when it is one
+/// (contiguous, aligned, native order), otherwise element by element at the array's byte
+/// strides and in its byte order ([`Strided`]) — straight into whatever the caller builds
+/// from them: no intermediate copy is ever made, so the one output the caller admits is
+/// all that is live. No Python method of the array (a subclass may override `copy`,
+/// `astype`, `view`, `__array__` …) takes part.
 pub(crate) struct NumpyInput<'py, T: Plain> {
     layout: Layout,
-    /// An array of native `T`, borrowed for reading while its values are read.
-    _reading: Option<PyReadonlyArray1<'py, T>>,
-    /// An array in the other byte order, held while its values are read.
-    _swapped: Option<Bound<'py, PyUntypedArray>>,
+    /// Active borrow/liveness guard held for the duration of the read.
+    _guard: Guard<'py, T>,
+}
+
+#[allow(dead_code)] // RAII borrow/liveness guard kept alive while `layout.data` is read.
+enum Guard<'py, T: Element> {
+    Typed(PyReadonlyArray1<'py, T>),
+    Untyped(ReadGuard<'py>),
 }
 
 /// Where an admitted array's elements are: `len` of them from `data`, `stride` bytes
@@ -93,6 +105,33 @@ struct Layout {
     stride: isize,
     swapped: bool,
     regular: bool,
+}
+
+impl Layout {
+    /// Element `i < len`, read unaligned where NumPy says it is, in this machine's order.
+    #[inline]
+    fn at<T: Plain>(&self, i: usize) -> T {
+        assert!(
+            i < self.len,
+            "strided index {i} out of bounds for length {}",
+            self.len
+        );
+        // SAFETY: `i < self.len`, `(self.len - 1) * self.stride` fits in `isize`
+        // (`check_stride_range`), `itemsize == size_of::<T>()`, and the owning
+        // `NumpyInput` holds the live array guard. `T: Plain` accepts any bit pattern
+        // and is read without assuming alignment.
+        let value = unsafe {
+            self.data
+                .offset(i as isize * self.stride)
+                .cast::<T>()
+                .read_unaligned()
+        };
+        if self.swapped {
+            value.swapped()
+        } else {
+            value
+        }
+    }
 }
 
 /// An admitted array's values in its logical order: its own buffer as a slice, or read
@@ -116,13 +155,7 @@ impl<T: Plain> Strided<'_, T> {
     /// Element `i < len`, read unaligned where NumPy says it is, in this machine's order.
     #[inline]
     fn at(&self, i: usize) -> T {
-        let Layout { data, len, stride, swapped, .. } = self.layout;
-        debug_assert!(i < len);
-        // SAFETY: element `i < len` lies inside the live array [`numpy_input`] admitted
-        // and holds while this borrow of it lives; every bit pattern is a `T` (`Plain`),
-        // read without assuming alignment.
-        let value = unsafe { data.offset(i as isize * stride).cast::<T>().read_unaligned() };
-        if swapped { value.swapped() } else { value }
+        self.layout.at(i)
     }
 
     /// Every value mapped by `f` into `out`, through a counted loop (no per-element
@@ -155,7 +188,57 @@ impl<T: Plain> Iterator for Strided<'_, T> {
 
 impl<T: Plain> ExactSizeIterator for Strided<'_, T> {}
 
-impl<T: Plain> NumpyInput<'_, T> {
+impl<'py, T: Plain> NumpyInput<'py, T> {
+    /// Admit a 1-D NumPy array of `T` (native or byte-swapped); `None` for any other value.
+    pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
+        numpy_input(v)
+    }
+
+    /// Admit any 1-D `PyUntypedArray` whose item width matches `size_of::<T>()`,
+    /// validating rank, itemsize, and stride addressability and acquiring a read guard.
+    pub(crate) fn from_untyped(array: &Bound<'py, PyUntypedArray>, source: &str) -> PyResult<Self> {
+        if array.ndim() != 1 {
+            return Err(crate::errors::val_err(format!(
+                "{source} must be a 1-D NumPy array, got {}-D",
+                array.ndim()
+            )));
+        }
+        let dtype = array.dtype();
+        let expected = std::mem::size_of::<T>();
+        if dtype.itemsize() != expected {
+            return Err(crate::errors::val_err(format!(
+                "{source} itemsize {} does not match expected width {expected}",
+                dtype.itemsize()
+            )));
+        }
+        let len = array.len();
+        let stride = array.strides()[0];
+        check_stride_range(len, stride, source)?;
+        let guard = ReadGuard::acquire(array)?;
+        let swapped = is_other_byte_order(&dtype);
+        // SAFETY: `array` is a live 1-D NumPy array held by `guard`; `ndim == 1`,
+        // `itemsize == size_of::<T>()`, and `check_stride_range` have all succeeded.
+        let data = unsafe {
+            (*array.as_array_ptr())
+                .fields
+                .data
+                .cast::<u8>()
+                .cast_const()
+        };
+        let regular = !swapped && regular(data.cast::<T>(), len, stride);
+        let layout = Layout {
+            data,
+            len,
+            stride,
+            swapped,
+            regular,
+        };
+        Ok(Self {
+            layout,
+            _guard: Guard::Untyped(guard),
+        })
+    }
+
     /// The number of values.
     pub(crate) fn len(&self) -> usize {
         self.layout.len
@@ -165,14 +248,43 @@ impl<T: Plain> NumpyInput<'_, T> {
     pub(crate) fn values(&self) -> NumpyValues<'_, T> {
         let layout = self.layout;
         if !layout.regular {
-            return NumpyValues::Strided(Strided { layout, next: 0, _input: std::marker::PhantomData });
+            return NumpyValues::Strided(Strided {
+                layout,
+                next: 0,
+                _input: std::marker::PhantomData,
+            });
         }
         if layout.len == 0 {
             return NumpyValues::Regular(&[]); // no element: no pointer to vouch for
         }
         // SAFETY: admission saw a contiguous array of `len` aligned native `T` at
         // `data` (`regular`), borrowed for reading for as long as `self` lives.
-        NumpyValues::Regular(unsafe { std::slice::from_raw_parts(layout.data.cast::<T>(), layout.len) })
+        NumpyValues::Regular(unsafe {
+            std::slice::from_raw_parts(layout.data.cast::<T>(), layout.len)
+        })
+    }
+
+    /// The values as a contiguous native slice when aligned and tightly packed.
+    pub(crate) fn as_slice(&self) -> Option<&[T]> {
+        match self.values() {
+            NumpyValues::Regular(slice) => Some(slice),
+            NumpyValues::Strided(_) => None,
+        }
+    }
+
+    /// Element `i < len`, bounds-checked and byte-swapped when needed.
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> T {
+        self.layout.at(i)
+    }
+
+    /// Iterate over every element in logical order.
+    pub(crate) fn iter(&self) -> Strided<'_, T> {
+        Strided {
+            layout: self.layout,
+            next: 0,
+            _input: std::marker::PhantomData,
+        }
     }
 
     /// The values mapped by `f` into one output, admitted first ([`numpy_values`]).
@@ -185,11 +297,19 @@ impl<T: Plain> NumpyInput<'_, T> {
 
     /// The values mapped by `f` into one output, admitted first ([`numpy_values`]); the
     /// first value `f` refuses ends the read with its error.
-    pub(crate) fn try_map<U>(&self, what: &'static str, mut f: impl FnMut(T) -> PyResult<U>) -> PyResult<Vec<U>> {
+    pub(crate) fn try_map<U>(
+        &self,
+        what: &'static str,
+        mut f: impl FnMut(T) -> PyResult<U>,
+    ) -> PyResult<Vec<U>> {
         let mut out = volas_core::reserve_rows(self.len(), what).map_err(pyerr)?;
         match self.values() {
-            NumpyValues::Regular(values) => values.iter().try_for_each(|&v| f(v).map(|u| out.push(u)))?,
-            NumpyValues::Strided(mut values) => values.try_for_each(|v| f(v).map(|u| out.push(u)))?,
+            NumpyValues::Regular(values) => {
+                values.iter().try_for_each(|&v| f(v).map(|u| out.push(u)))?
+            }
+            NumpyValues::Strided(mut values) => {
+                values.try_for_each(|v| f(v).map(|u| out.push(u)))?
+            }
         }
         Ok(out)
     }
@@ -208,39 +328,124 @@ impl<T: Plain> NumpyInput<'_, T> {
 /// than two elements). NumPy guarantees neither (a field of a packed record, a buffer
 /// read at an odd offset), and a Rust reference to anything else is undefined behaviour.
 fn regular<T>(data: *const T, len: usize, stride: isize) -> bool {
-    (data as usize).is_multiple_of(std::mem::align_of::<T>()) && (len < 2 || stride == std::mem::size_of::<T>() as isize)
+    (data as usize).is_multiple_of(std::mem::align_of::<T>())
+        && (len < 2 || stride == std::mem::size_of::<T>() as isize)
 }
 
 /// The `len` values `fill` reads out of a NumPy array, admitted against the host's memory
 /// and reserved fallibly first (`MemoryError` naming the bytes, [`volas_core::reserve_rows`]):
 /// an array's length is no proof of memory — a zero-stride array declares any length.
-fn numpy_values<T>(len: usize, what: &'static str, fill: impl FnOnce(&mut Vec<T>)) -> PyResult<Vec<T>> {
+fn numpy_values<T>(
+    len: usize,
+    what: &'static str,
+    fill: impl FnOnce(&mut Vec<T>),
+) -> PyResult<Vec<T>> {
     let mut out = volas_core::reserve_rows(len, what).map_err(pyerr)?;
     fill(&mut out);
     Ok(out)
+}
+
+/// Guard that `(len - 1) * stride` fits in `isize` before any strided pointer
+/// arithmetic is performed on a 1-D NumPy array.
+pub(crate) fn check_stride_range(len: usize, stride: isize, source: &str) -> PyResult<()> {
+    let last = isize::try_from(len.saturating_sub(1)).ok();
+    if last.and_then(|last| last.checked_mul(stride)).is_none() {
+        return Err(crate::errors::val_err(format!(
+            "{source} stride exceeds the addressable range"
+        )));
+    }
+    Ok(())
+}
+
+/// Active read-borrow guard for a 1-D NumPy array, acquiring `rust-numpy`'s
+/// `try_readonly()` whenever the array has a native `Element` type.
+#[allow(dead_code)] // RAII borrow guards held alive for the duration of strided reads
+enum ReadGuard<'py> {
+    F64(PyReadonlyArray1<'py, f64>),
+    F32(PyReadonlyArray1<'py, f32>),
+    I64(PyReadonlyArray1<'py, i64>),
+    I32(PyReadonlyArray1<'py, i32>),
+    Int16(PyReadonlyArray1<'py, i16>),
+    Int8(PyReadonlyArray1<'py, i8>),
+    U64(PyReadonlyArray1<'py, u64>),
+    U32(PyReadonlyArray1<'py, u32>),
+    U16(PyReadonlyArray1<'py, u16>),
+    U8(PyReadonlyArray1<'py, u8>),
+    Bool(PyReadonlyArray1<'py, bool>),
+    /// Byte-swapped, `float16`, or `datetime64` arrays that have no native
+    /// `rust-numpy::Element` impl; held alive for the duration of the read.
+    Untyped(Bound<'py, PyUntypedArray>),
+}
+
+impl<'py> ReadGuard<'py> {
+    fn acquire(array: &Bound<'py, PyUntypedArray>) -> PyResult<Self> {
+        if let Ok(a) = array.cast::<PyArray1<f64>>() {
+            return Ok(Self::F64(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<f32>>() {
+            return Ok(Self::F32(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<i64>>() {
+            return Ok(Self::I64(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<i32>>() {
+            return Ok(Self::I32(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<i16>>() {
+            return Ok(Self::Int16(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<i8>>() {
+            return Ok(Self::Int8(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<u64>>() {
+            return Ok(Self::U64(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<u32>>() {
+            return Ok(Self::U32(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<u16>>() {
+            return Ok(Self::U16(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<u8>>() {
+            return Ok(Self::U8(a.try_readonly()?));
+        }
+        if let Ok(a) = array.cast::<PyArray1<bool>>() {
+            return Ok(Self::Bool(a.try_readonly()?));
+        }
+        Ok(Self::Untyped(array.clone()))
+    }
 }
 
 /// A 1-D NumPy array of `T` values — native, or in the other byte order — admitted
 /// into Rust ([`NumpyInput`]); `None` for any other value. The array's dtype, shape,
 /// start and strides are read from the array object itself, never through Python;
 /// nothing is read or copied until the caller reads the values.
-pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Option<NumpyInput<'py, T>>> {
+pub(crate) fn numpy_input<'py, T: Plain>(
+    v: &Bound<'py, PyAny>,
+) -> PyResult<Option<NumpyInput<'py, T>>> {
     if let Ok(array) = v.cast::<PyArray1<T>>() {
         let reading = array.try_readonly()?;
         let (data, len, stride) = (array.data().cast_const(), array.len(), array.strides()[0]);
-        let layout = Layout { data: data.cast::<u8>(), len, stride, swapped: false, regular: regular(data, len, stride) };
-        return Ok(Some(NumpyInput { layout, _reading: Some(reading), _swapped: None }));
+        check_stride_range(len, stride, "NumPy array")?;
+        let layout = Layout {
+            data: data.cast::<u8>(),
+            len,
+            stride,
+            swapped: false,
+            regular: regular(data, len, stride),
+        };
+        return Ok(Some(NumpyInput {
+            layout,
+            _guard: Guard::Typed(reading),
+        }));
     }
-    let Ok(array) = v.cast::<PyUntypedArray>() else { return Ok(None) };
+    let Ok(array) = v.cast::<PyUntypedArray>() else {
+        return Ok(None);
+    };
     if !T::swapped_layout(array) {
         return Ok(None);
     }
-    // SAFETY: the data pointer of a live NumPy array object, held while its values are
-    // read; its own description says `len` items of the size of `T` lie `stride` bytes
-    // apart from it, and nothing runs Python (or writes the array) while they are read.
-    let data = unsafe { (*array.as_array_ptr()).fields.data.cast::<u8>().cast_const() };
-    let layout = Layout { data, len: array.len(), stride: array.strides()[0], swapped: true, regular: false };
-    Ok(Some(NumpyInput { layout, _reading: None, _swapped: Some(array.clone()) }))
+    NumpyInput::from_untyped(array, "NumPy array").map(Some)
 }
 
 /// A 1-D NumPy bool array's values (`None` for any other value), read **by value**: a
@@ -249,13 +454,10 @@ pub(crate) fn numpy_input<'py, T: Plain>(v: &Bound<'py, PyAny>) -> PyResult<Opti
 /// holding any other byte is undefined behaviour — so the buffer is never seen as
 /// `&[bool]`: it is read as the bytes it is, at the array's own byte stride.
 pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
-    let Ok(array) = v.cast::<PyArray1<bool>>() else { return Ok(None) };
-    let _reading = array.try_readonly()?;
-    let (data, len, stride) = (array.data().cast::<u8>().cast_const(), array.len(), array.strides()[0]);
-    let layout = Layout { data, len, stride, swapped: false, regular: regular(data, len, stride) };
-    // the bytes as they are (a byte holds any bit pattern, a Rust `bool` does not),
-    // borrowed for reading while `_reading` lives
-    let bytes = NumpyInput::<u8> { layout, _reading: None, _swapped: None };
+    let Ok(array) = v.cast::<PyArray1<bool>>() else {
+        return Ok(None);
+    };
+    let bytes = NumpyInput::<u8>::from_untyped(array.as_untyped(), "NumPy array")?;
     bytes.map("NumPy values", |b| b != 0).map(Some)
 }
 
@@ -264,20 +466,34 @@ pub(crate) fn numpy_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<Vec<bool>>> {
 /// writes with), read where they are and holding none of the text; `None` for values
 /// read otherwise (a datetime's unit, an unsigned past int64, a float NumPy holds at
 /// another width), which keep the cast's upper bound.
-pub(crate) fn numpy_text_price(v: &Bound<'_, PyAny>, mode: FloatNaNMode) -> PyResult<Option<TextCastPrice>> {
-    fn read<T: Plain>(v: &Bound<'_, PyAny>, cell: impl Fn(T) -> TextCastCell) -> PyResult<Option<TextCastPrice>> {
+pub(crate) fn numpy_text_price(
+    v: &Bound<'_, PyAny>,
+    mode: FloatNaNMode,
+) -> PyResult<Option<TextCastPrice>> {
+    fn read<T: Plain>(
+        v: &Bound<'_, PyAny>,
+        cell: impl Fn(T) -> TextCastCell,
+    ) -> PyResult<Option<TextCastPrice>> {
         Ok(numpy_input::<T>(v)?.map(|input| match input.values() {
             NumpyValues::Regular(values) => text_cast_price(values.iter().map(|&x| cell(x))),
             NumpyValues::Strided(values) => text_cast_price(values.map(cell)),
         }))
     }
     if let Some(price) = read::<f64>(v, |x| {
-        if mode.is_na(x) { TextCastCell::Missing } else { TextCastCell::F64(x) }
+        if mode.is_na(x) {
+            TextCastCell::Missing
+        } else {
+            TextCastCell::F64(x)
+        }
     })? {
         return Ok(Some(price));
     }
     if let Some(price) = read::<f32>(v, |x| {
-        if mode.is_na(x) { TextCastCell::Missing } else { TextCastCell::F32(x) }
+        if mode.is_na(x) {
+            TextCastCell::Missing
+        } else {
+            TextCastCell::F32(x)
+        }
     })? {
         return Ok(Some(price));
     }
@@ -297,13 +513,14 @@ pub(crate) fn numpy_text_price(v: &Bound<'_, PyAny>, mode: FloatNaNMode) -> PyRe
         }
     }
     // a bool array is read by byte value, as its column reads it ([`numpy_bools`])
-    let Ok(array) = v.cast::<PyArray1<bool>>() else { return Ok(None) };
-    let _reading = array.try_readonly()?;
-    let (data, len, stride) = (array.data().cast::<u8>().cast_const(), array.len(), array.strides()[0]);
-    let layout = Layout { data, len, stride, swapped: false, regular: regular(data, len, stride) };
-    let bytes = NumpyInput::<u8> { layout, _reading: None, _swapped: None };
+    let Ok(array) = v.cast::<PyArray1<bool>>() else {
+        return Ok(None);
+    };
+    let bytes = NumpyInput::<u8>::from_untyped(array.as_untyped(), "NumPy array")?;
     Ok(Some(match bytes.values() {
-        NumpyValues::Regular(values) => text_cast_price(values.iter().map(|&b| TextCastCell::Bool(b != 0))),
+        NumpyValues::Regular(values) => {
+            text_cast_price(values.iter().map(|&b| TextCastCell::Bool(b != 0)))
+        }
         NumpyValues::Strided(values) => text_cast_price(values.map(|b| TextCastCell::Bool(b != 0))),
     }))
 }

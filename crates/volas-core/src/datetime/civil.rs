@@ -4,8 +4,6 @@
 
 use std::fmt;
 
-use crate::tz::Tz;
-
 /// A valid proleptic-Gregorian wall clock, with a nanosecond fraction.
 ///
 /// Civil clocks deliberately have a wider range than datetime64[ns]: an offset
@@ -21,13 +19,6 @@ pub struct Civil {
     hour: u8,
     minute: u8,
     second: u8,
-}
-
-impl Tz {
-    /// Decompose one real instant in this zone once for every calendar field.
-    pub fn civil(&self, ns: i64) -> Civil {
-        self.wall(ns)
-    }
 }
 
 /// Whether a proleptic-Gregorian year has 366 days.

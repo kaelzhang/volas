@@ -7,9 +7,12 @@ use volas_core::{
     Series,
 };
 
-#[allow(unused_imports)]
-use crate::*;
+use crate::convert::{borrowed, label_to_py, scalar_to_py};
+use crate::errors::pyerr;
 use crate::export_plan::{Buffer as Planned, ExportPlan};
+use crate::numpy_export::column_to_numpy_with;
+use crate::series::PySeries;
+use crate::series_support::indexes_equal;
 
 #[pymethods]
 impl PySeries {
@@ -17,7 +20,7 @@ impl PySeries {
     /// Export the values as a NumPy array. A floating array represents missing
     /// values as NaN. An object array preserves the NA singleton.
     /// A nullable integer or boolean column raises `TypeError` if both `dtype`
-    /// and `na_value` are omitted. An inexact numeric cast raises `OverflowError`.
+    /// and `na_value` are omitted. An inexact numeric cast raises `PrecisionLossError` (`ValueError`).
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
         &self,
@@ -53,7 +56,7 @@ impl PySeries {
     /// pair. A `requested_schema` capsule is honoured best-effort: one the values can be
     /// represented in (any numeric type for a number column, any string encoding for
     /// `str`, any timestamp for datetime, a dictionary of those) gets the native dtype,
-    /// which the consumer casts; an incompatible one raises `ValueError`.
+    /// which the consumer casts; an incompatible one raises `DTypeError` (a `TypeError`).
     #[pyo3(signature = (requested_schema = None))]
     pub(crate) fn __arrow_c_array__<'py>(
         &self,
@@ -68,6 +71,7 @@ impl PySeries {
     /// `copy=False` borrows matching buffers; `copy=True` takes an owned snapshot; the producer and every alias must never write
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`; `name` labels it.
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
+    /// By default (`nan_to_na=None` or `False`), valid floating-point `NaN` is preserved as a value distinct from `volas.NA`; pass `nan_to_na=True` to convert valid `NaN` to `volas.NA`.
     #[staticmethod]
     #[pyo3(signature = (data, name = None, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None, nan_to_na = None), text_signature = "(data, name=None, *, copy=False, max_bytes=None, nan_to_na=None)")]
     pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, name: Option<String>, copy: bool, max_bytes: Option<crate::arrow::MaxBytes>, nan_to_na: Option<bool>) -> PyResult<PySeries> {
@@ -79,7 +83,9 @@ impl PySeries {
     /// The default `'numpy_nullable'` and the `'pyarrow'` backend preserve exact
     /// integers and distinguish NA from valid floating-point NaN.
     /// `'numpy'` writes both floating-point states as NaN and promotes integers
-    /// with NA to float64, raising `OverflowError` for present integers outside ±2⁵³.
+    /// with NA to float64, raising `PrecisionLossError` (`ValueError`) for a present
+    /// integer that float64 cannot represent exactly (every integer within ±2⁵³ is
+    /// exact; outside, values like `2**60` are accepted while `2**53 + 1` raises).
     #[pyo3(signature = (dtype_backend = "numpy_nullable"))]
     pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
         crate::pandas_export::series_to_pandas(py, &self.inner, dtype_backend)
@@ -183,16 +189,17 @@ impl PySeries {
             SeriesExport::Numpy => crate::numpy_export::default_plan(py, col, na_value.as_ref())?,
             SeriesExport::NumpyObject | SeriesExport::NumpyDtype => {
                 let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
-                let explicit = crate::numpy_export::explicit_export(py, std::slice::from_ref(col), col.len(), &dtype, na_value.as_ref(), false)?;
-                return explicit.peak(std::slice::from_ref(col));
+                let names = crate::numpy_export::ColumnNames::Single(self.inner.name());
+                let explicit = crate::numpy_export::explicit_export(py, std::slice::from_ref(col), names, col.len(), &dtype, na_value.as_ref(), false)?;
+                return explicit.peak(std::slice::from_ref(col), names);
             }
             SeriesExport::Index => crate::convert::index_plan(py, self.inner.index())?,
             SeriesExport::Masked => crate::numpy_export::masked_plan(py, std::slice::from_ref(col), col.len(), false)?,
             SeriesExport::Pandas | SeriesExport::PandasNumpy | SeriesExport::PandasArrow => {
                 let backend = match export {
-                    SeriesExport::PandasNumpy => crate::convert::PandasBackend::Numpy,
-                    SeriesExport::PandasArrow => crate::convert::PandasBackend::PyArrow,
-                    _ => crate::convert::PandasBackend::NumpyNullable,
+                    SeriesExport::PandasNumpy => crate::pandas_export::PandasBackend::Numpy,
+                    SeriesExport::PandasArrow => crate::pandas_export::PandasBackend::PyArrow,
+                    _ => crate::pandas_export::PandasBackend::NumpyNullable,
                 };
                 crate::pandas_export::series_plan(py, &self.inner, backend)?
             }

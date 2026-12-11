@@ -74,7 +74,7 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, u128) {
 }
 
 fn check(
-    request: WindowRequest<'_>, x: &Column, y: Option<&Column>, expected: &[f64], dtype: DType,
+    request: WindowRequest, x: &Column, y: Option<&Column>, expected: &[f64], dtype: DType,
 ) {
     let peak = request.peak_bytes(x, y).unwrap();
     let cap = u64::try_from(peak).unwrap();
@@ -124,18 +124,27 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
         (Mode, w::mode(&x, window, minimum, opts, &mut budget), DType::F64),
         (Nunique, w::nunique(&x, window, minimum, opts, &mut budget), DType::I64),
         (
-            Quantile { q: 0.3, interpolation: "linear" },
-            w::quantile(&x, window, minimum, 0.3, "linear", opts, &mut budget), DType::F64,
+            Quantile { q: 0.3, interpolation: volas_core::QuantileInterpolation::Linear },
+            w::quantile(&x, window, minimum, 0.3, volas_core::QuantileInterpolation::Linear, opts, &mut budget), DType::F64,
         ),
     ];
     for (metric, expected, dtype) in unpaired {
         let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
         check(request, &x, None, &expected.unwrap().to_f64_vec().unwrap(), dtype);
     }
-    let valid = values.iter().map(|v| v.is_finite()).collect::<Vec<_>>();
     for (metric, last) in [(First, false), (Last, true)] {
-        let positions = w::edge_positions(&valid, window, minimum, last).unwrap();
-        let expected = positions.into_iter().map(|i| i.map_or(f64::NAN, |i| values[i])).collect::<Vec<_>>();
+        let expected = (0..values.len())
+            .map(|row| {
+                let start = (row + 1).saturating_sub(window);
+                let mut valid_indices = (start..=row).filter(|&i| values[i].is_finite());
+                let count = valid_indices.clone().count();
+                if count < minimum {
+                    return f64::NAN;
+                }
+                let idx = if last { valid_indices.next_back() } else { valid_indices.next() };
+                idx.map_or(f64::NAN, |i| values[i])
+            })
+            .collect::<Vec<_>>();
         let request = WindowRequest::Trailing { window, min_periods: minimum, center: false, metric, options: opts };
         check(request, &x, None, &expected, DType::F64);
     }
@@ -149,7 +158,7 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
     }
 
     let forward = N - N / 2 - 1;
-    let trailing = w::rank(&x, N, minimum, "average", true, false, opts, &mut budget)
+    let trailing = w::rank(&x, N, minimum, volas_core::RankMethod::Average, true, false, opts, &mut budget)
         .unwrap().to_f64_vec().unwrap();
     let mut expected = trailing[forward..].to_vec();
     let target = values[N - 1];
@@ -160,7 +169,7 @@ fn trailing_windows_admit_result_and_kernel_workspace_at_the_measured_peak() {
     }
     let request = WindowRequest::Trailing {
         window: N, center: true, min_periods: minimum,
-        metric: Rank { method: "average", ascending: true, pct: false }, options: opts,
+        metric: Rank { method: volas_core::RankMethod::Average, ascending: true, pct: false }, options: opts,
     };
     check(request, &x, None, &expected, DType::F64);
     for (metric, expected, dtype) in [
@@ -314,4 +323,33 @@ fn spill_grant_covers_clones_and_releases_finished_expansions() {
     };
     assert_eq!(kernel((initial_spill + copy - 1) as u128), Err(volas_numeric::SpillExhausted));
     assert_eq!(kernel((initial_spill + copy) as u128), Ok(words));
+}
+
+#[test]
+fn sem_borrowed_sliding_reduction_uses_zero_extra_workspace() {
+    const N: usize = 16_384;
+    const PERIOD: usize = 37;
+    let values = (0..N).map(|i| 100.0 + (i as f64) * 0.25).collect::<Vec<_>>();
+    let validity = Validity::from_valid_iter(N, (0..N).map(|row| row != 40)).unwrap();
+    let source = Column::f64_with(values, validity).unwrap();
+    let options = ReductionOptions { min_count: PERIOD, ..Default::default() };
+    let sem = WindowRequest::Trailing {
+        window: PERIOD, min_periods: PERIOD, center: false,
+        metric: WindowMetric::Sem(1), options,
+    };
+    let output_only = WindowRequest::Trailing {
+        window: PERIOD, min_periods: PERIOD, center: false,
+        metric: WindowMetric::Count, options,
+    };
+    let guessed = output_only.peak_bytes(&source, None).unwrap();
+    let actual = sem.peak_bytes(&source, None).unwrap();
+    assert_eq!(actual, guessed, "ordinary SEM over an F64 column needs zero workspace beyond output");
+    let cap = u64::try_from(actual).unwrap();
+    let (refused, refusal_peak) = measure(|| sem.run(&source, None, &mut MemoryBudget::with_cap(Some(cap - 1))));
+    assert!(matches!(refused, Err(VolasError::Memory(_))));
+    assert!(refusal_peak < guessed, "refusal must precede the output allocation");
+    let (result, measured) = measure(|| sem.run(&source, None, &mut MemoryBudget::with_cap(Some(cap))));
+    let result = result.unwrap();
+    assert!(measured <= actual, "measured {measured} > actual {actual}");
+    assert!((0..PERIOD - 1).chain(40..40 + PERIOD).all(|row| !result.is_valid(row)));
 }

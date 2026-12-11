@@ -270,9 +270,9 @@ def test_a_sequence_iterating_once_is_built(items, dtype):
 
 # -- one refusal for every element kind volas has no dtype for -----------------------------
 
-COMPLEX = 'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
-BYTES = 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
-TIMEDELTA = ("TypeError: timedelta values have no volas dtype; convert them explicitly, e.g. "
+COMPLEX = 'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+BYTES = 'UnsupportedDTypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'
+TIMEDELTA = ("UnsupportedDTypeError: timedelta values have no volas dtype; convert them explicitly, e.g. "
              "arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for integer counts "
              "of the array's unit")
 

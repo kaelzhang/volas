@@ -238,13 +238,20 @@ df.to_numpy()                    # 2-D ndarray (rows x columns)
 
 `np.asarray(df, dtype=...)` follows the same dtype and missing-value rules as
 `df.to_numpy()`. The NumPy export allocates, so `copy=False` raises `ValueError`.
-A bare export of nullable int or bool raises `TypeError`. An ordinary float
+A bare export of nullable int or bool raises `DTypeError` (a `TypeError`). An ordinary float
 array merges NA and valid NaN. `to_masked_array()` preserves the two states.
 [Import and export rules](https://github.com/kaelzhang/volas/blob/main/docs/interop.md#na-and-nan-at-import-and-export)
 Homogeneous non-string matrices keep their native dtype, and mixed columns export as
-`object` (an empty frame exports as `float64`). An explicit `dtype='float64'` export
-raises `OverflowError` for integers outside `±2**53`; use `dtype='int64'` or `dtype='object'`
-to keep large integers exact.
+`object` (an empty frame exports as `float64`). An explicit float export (`float64`, `float32`, `float16`) accepts an integer or
+datetime value only if the target holds it exactly: every integer within `±2**53`
+(`float64`), `±2**24` (`float32`), or `±2**11` (`float16`) is exact; within the
+target's finite range, values needing more than 53 / 24 / 11 significant bits
+raise `PrecisionLossError` (a `ValueError`) unless the target holds them exactly
+(for example, `2**60` fits `float64`, while `2**53 + 1` raises), whereas an
+integer exceeding the `float16` finite range (`±65504`) or a finite float past
+the `float32` or `float16` range raises `OutOfBoundsError` (an `OverflowError`);
+in-range floats round to the nearest representable value. Use `dtype='int64'` or
+`dtype='object'` to keep large integers exact.
 
 Floating-point `sum` and `cumsum` round exact totals to the result dtype.
 `prod` and `cumprod` retain the binary exponent across overflowing or
@@ -255,8 +262,12 @@ preallocated float32 or float64 array, with no temporary storage that grows
 with the frame's rows or columns. With exact labels in a built-in list or tuple,
 the only export allocation registers the writable NumPy borrow. Equivalent
 directive spellings can allocate during parsing, and other supported sequences
-are snapshotted once. Integer values and datetime epoch nanoseconds outside
-`±2**53` raise before `fill_into` writes any cell. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
+are snapshotted once. Every integer or datetime epoch nanosecond count within
+`±2**53` (`float64`) or `±2**24` (`float32`) is exact; outside that range, a value
+raises `PrecisionLossError` (a `ValueError`) unless the destination holds it exactly,
+before `fill_into` writes any cell. A finite float written to `float32` rounds to the
+nearest representable value, or raises `OutOfBoundsError` (an `OverflowError`) if it
+exceeds the `float32` range. See the [DataFrame API](https://github.com/kaelzhang/volas/blob/main/docs/dataframe-api.md#fill_intoout-columnsnone--write-into-a-preallocated-array).
 
 [Cumulation](https://github.com/kaelzhang/volas/blob/main/docs/cumulation.md) accepts empty datetime frames and applies the
 requested aggregation rules. At the same time frame, an identical effective spec
@@ -273,7 +284,7 @@ DatetimeIndex partial-date selections raise `OverflowError` if either period
 endpoint is outside the nanosecond range. A slice bound in a skipped or
 repeated local hour reports the DST reason. See [date label slicing](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection).
 `to_datetime` accepts 32- and 64-bit numeric epochs and explicit formats with
-omitted calendar fields, fractions with omitted seconds, or signed epoch seconds. See [datetime conversion](https://github.com/kaelzhang/volas/blob/main/docs/functions.md#to_datetimeobj-unitns-formatnone---series).
+omitted calendar fields, fractions with omitted seconds, or signed epoch seconds. See [datetime conversion](https://github.com/kaelzhang/volas/blob/main/docs/functions.md#to_datetimeobj-unitns-formatnone--errorsraise-nan_to_nanone---series).
 Zero-column frames retain their row count. Range-based slicing keeps labels implicit,
 and operations that require row storage raise `MemoryError` if it cannot be reserved.
 A length an input declares without memory behind it — a `range`, a zero-stride NumPy
@@ -347,7 +358,9 @@ Series assigned through `.loc` or `.iloc` must have the same labels as the selec
 rows, in order. Single-row selection yields a typed, read-only mapping.
 
 Explicit NumPy `na_value` fills use the requested dtype, with each source column retaining its time unit
-and native representation until the common target is resolved. See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
+and native representation until the common target is resolved; temporal targets admit only matching
+timestamp or duration `na_value` types scaled exactly (refusing `str`/`int` fills, `datetime` →
+`timedelta64` exports, and `float`/`bool` → `datetime64`/`timedelta64` exports with `DTypeError`). See [selection](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#indexing--selection)
 and [interop](https://github.com/kaelzhang/volas/blob/main/docs/interop.md).
 
 Whole-column means retain small terms exposed by cancellation after a finite sum

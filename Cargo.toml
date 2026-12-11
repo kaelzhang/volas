@@ -35,7 +35,16 @@ volas-time = { path = "crates/volas-time", version = "3.0.4" }
 volas-io = { path = "crates/volas-io", version = "3.0.4" }
 volas-arrow = { path = "crates/volas-arrow", version = "3.0.4" }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(volas_test_work)'] }
+
 [profile.release]
 lto = true
 codegen-units = 1
 opt-level = 3
+
+# The anchor-admission tests replay multi-million-row recursive workloads under a
+# 20 s watchdog; unoptimised test builds cannot meet it. Keep `cargo test` and
+# every gate on one optimisation level instead of an environment override.
+[profile.test]
+opt-level = 1

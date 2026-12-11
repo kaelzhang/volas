@@ -3,24 +3,21 @@
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{
     AdmittedPlan, BufferKind, Column, DType, IndicatorOptions, MaterializationPlan, MemoryBudget,
-    PlanSlot, Result, ValiditySpec, VolasError,
+    PlanSlot, Result, ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
 };
 
-use crate::missing::{KernelClock, KernelRow, ObservationPlan, classify_row, validate_inputs};
+use crate::missing::{KernelClock, KernelRow, ObservationPlan, classify_row, validate_inputs_at};
 
 pub(crate) mod average;
 pub(crate) mod batch;
+pub(crate) mod directional;
+pub(crate) mod gain_loss;
+pub(crate) mod hilbert;
+pub(crate) mod row_input;
 pub(crate) mod technical;
+pub(crate) mod volatility_channel;
+pub(crate) mod volume;
 
-/// Borrow an uninterrupted finite float64 input without inspecting each row.
-pub(crate) fn is_dense_float(input: &Column) -> bool {
-    input.dtype().is_float() && !input.validity().has_nulls()
-        && input.input_fact() <= volas_core::missing::InputFact::Finite
-}
-
-pub(crate) fn dense_f64(input: &Column) -> Option<&[f64]> {
-    is_dense_float(input).then(|| input.as_f64()).flatten()
-}
 
 pub(crate) fn contiguous_input<'a>(
     input: &'a Column, workspace: &AdmittedWorkspace, live: u128,
@@ -62,7 +59,8 @@ pub(crate) fn try_dense_batch_output(
         values
     };
     values[..missing].fill(0.0);
-    let column = admitted.publish_f64_with_missing_prefix(slot, values, missing)?;
+    let column =
+        Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, missing)?;
     admitted.finish();
     scope.commit();
     Ok(Some(column))
@@ -106,7 +104,8 @@ pub(crate) fn dense_output(
         }
     };
     values[..missing].fill(0.0);
-    let column = result.publish_f64_with_missing_prefix(result_slot, values, missing)?;
+    let column =
+        Column::from_admitted_f64_with_missing_prefix(&mut result, result_slot, values, missing)?;
     result.finish();
     admitted.finish();
     scope.commit();
@@ -115,13 +114,14 @@ pub(crate) fn dense_output(
 
 pub(crate) fn period(value: usize) -> Result<()> {
     if value == 0 {
-        return Err(VolasError::Value("period must be positive".into()));
+        return Err(VolasError::Value("rolling window must be >= 1".into()));
     }
     Ok(())
 }
 
 pub(crate) fn run<T>(
     inputs: &[&Column],
+    origin: usize,
     clock: KernelClock,
     options: IndicatorOptions,
     output_count: usize,
@@ -130,7 +130,7 @@ pub(crate) fn run<T>(
 ) -> Result<T> {
     let len = inputs.first().map_or(0, |input| input.len());
     let range = 0..len;
-    validate_inputs(inputs, &range, clock, options.nan_policy)?;
+    validate_inputs_at(inputs, &range, origin, clock, options.nan_policy)?;
     admit(len, output_count, ObservationPlan::scratch_bytes(len), budget, |workspace, admitted, first| {
         let observations = ObservationPlan::classify(range, workspace, |row| classify_row(inputs, row, options.nan_policy))?;
         let workspace = workspace.with_resident(observations.allocated_bytes());
@@ -146,7 +146,8 @@ pub(crate) fn admit<T>(
     calculate: impl FnOnce(&AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
 ) -> Result<T> {
     let role = "indicator column bytes";
-    let bookkeeping = (32 + 8 * output_count as u128) * size_of::<usize>() as u128;
+    let bookkeeping =
+        32 * size_of::<usize>() as u128 + output_count as u128 * (BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES);
     let output = BufferKind::FixedColumn {
         dtype: DType::F64,
         rows: len,
@@ -185,12 +186,13 @@ pub(crate) fn output(
 
 pub(crate) fn pointwise<const N: usize>(
     inputs: [&Column; N],
+    origin: usize,
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
     evaluate: impl Fn([f64; N]) -> f64,
 ) -> Result<Column> {
     let len = inputs[0].len();
-    run(&inputs, KernelClock::Pointwise, options, 1, budget, |rows, _, admitted, slot| {
+    run(&inputs, origin, KernelClock::Pointwise, options, 1, budget, |rows, _, admitted, slot| {
         output(admitted, slot, len, (0..len).map(|row| match rows.row(row) {
             KernelRow::Gap => None,
             KernelRow::NaN => Some(f64::NAN),

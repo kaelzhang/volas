@@ -16,8 +16,10 @@ mod moved_tests {
 
     #[test]
     fn an_all_zero_window_needs_no_binary_shift_for_its_center() {
-        let (power, center) = crate::window::window_scaled_center([-0.0, 0.0].into_iter(), 2.0);
-        assert_eq!(power, 0);
+        let rows = [-0.0, 0.0];
+        let mut sum = crate::window::SlidingSum::default();
+        sum.step(1, 2, rows.len(), &|i| rows[i]);
+        let center = sum.try_scaled_center_at(0, 2.0).unwrap();
         assert_eq!(center.deviation(0.0).to_bits(), 0.0_f64.to_bits());
     }
 
@@ -113,7 +115,7 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
             1 => -1e308,
             _ => 1e-308,
         };
-        ring.push_f64(value);
+        ring.push(Wide::of(value));
         assert!(ring.finite_expansion().expect("compact input domain").word_count() <= 64);
         if i >= 5 {
             assert_eq!(ring.total(), Wide::of(2e-308));
@@ -149,14 +151,18 @@ fn variance_read_passes_zero_when_the_moment_is_zero() {
 
 #[test]
 fn zero_window_has_a_zero_center_in_unscaled_units() {
-    let (power, center) = crate::window::window_scaled_center([0.0, -0.0].into_iter(), 2.0);
-    assert_eq!((power, center.high().to_bits(), center.low().to_bits()), (0, 0, 0));
+    let rows = [0.0, -0.0];
+    let mut sum = crate::window::SlidingSum::default();
+    sum.step(1, 2, rows.len(), &|i| rows[i]);
+    let center = sum.try_scaled_center_at(0, 2.0).unwrap();
+    assert_eq!((center.high().to_bits(), center.low().to_bits()), (0, 0));
 }
 
 #[test]
 fn zero_period_wide_repair_leaves_the_missing_output_intact() {
     let mut values = [f64::NAN];
-    crate::window::repair_wide_means(&mut values, 0, |_| panic!("zero period reads no input"));
+    let budget = crate::SpillBudget::new(0);
+    crate::window::try_repair_wide_means(&mut values, 0, &budget, |_| panic!("zero period reads no input")).unwrap();
     assert!(values[0].is_nan());
 }
 
@@ -173,14 +179,15 @@ fn wide_ring_reads_a_requested_row_only_on_its_first_step() {
 
 #[test]
 fn wide_ring_keeps_negative_zero_until_a_positive_zero_enters() {
+    use crate::wide::Wide;
     use crate::window::SlidingWideSum;
 
     let mut ring = SlidingWideSum::new(2);
-    ring.push_f64(-0.0);
-    ring.push_f64(-0.0);
+    ring.push(Wide::of(-0.0));
+    ring.push(Wide::of(-0.0));
     assert_eq!(ring.total().value().to_bits(), (-0.0_f64).to_bits());
     assert_eq!(ring.mean().value().to_bits(), (-0.0_f64).to_bits());
-    ring.push_f64(0.0);
+    ring.push(Wide::of(0.0));
     assert_eq!(ring.total().value().to_bits(), 0);
     assert_eq!(ring.mean().value().to_bits(), 0);
 }

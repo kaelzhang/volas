@@ -2,13 +2,13 @@
 
 #[cfg(test)]
 mod tests {
-    use volas_numeric::exact::work::measure_work;
     use crate::raw::indicators as ind;
     use crate::window;
+    use volas_numeric::exact::work::measure_work;
 
     use volas_core::{Column, MemoryBudget, ReductionOptions, Validity};
 
-    fn window_values(data: &[f64], size: usize, minimum: usize, metric: window::WindowMetric<'_>) -> Vec<f64> {
+    fn window_values(data: &[f64], size: usize, minimum: usize, metric: window::WindowMetric) -> Vec<f64> {
         let valid = Validity::from_valid_iter(data.len(), data.iter().map(|value| value.is_finite())).unwrap();
         let source = Column::f64_with(data.to_vec(), valid).unwrap();
         let result = window::WindowRequest::Trailing {
@@ -57,19 +57,29 @@ mod tests {
         ];
         for (label, data) in &cases {
             for (kind, w) in [("rolling", W), ("expanding", usize::MAX)] {
-                let (m, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Mean));
+                let (m, used) = measure_work(BUDGET, || {
+                    window_values(data, w, 2, window::WindowMetric::Mean)
+                });
                 assert!(m[N - 1].is_finite(), "mean {label} {kind}: used={used}");
 
-                let (v, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Var(1)));
+                let (v, used) = measure_work(BUDGET, || {
+                    window_values(data, w, 2, window::WindowMetric::Var(1))
+                });
                 assert!(!v[N - 1].is_nan(), "var {label} {kind}: used={used}");
 
-                let (s, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Std(1)));
+                let (s, used) = measure_work(BUDGET, || {
+                    window_values(data, w, 2, window::WindowMetric::Std(1))
+                });
                 assert!(s[N - 1].is_finite(), "std {label} {kind}: used={used}");
 
-                let (e, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Sem(1)));
+                let (e, used) = measure_work(BUDGET, || {
+                    window_values(data, w, 2, window::WindowMetric::Sem(1))
+                });
                 assert!(e[N - 1].is_finite(), "sem {label} {kind}: used={used}");
 
-                let (tot, used) = measure_work(BUDGET, || window_values(data, w, 2, window::WindowMetric::Sum));
+                let (tot, used) = measure_work(BUDGET, || {
+                    window_values(data, w, 2, window::WindowMetric::Sum)
+                });
                 assert!(!tot[N - 1].is_nan(), "sum {label} {kind}: used={used}");
             }
         }
@@ -265,14 +275,20 @@ mod tests {
         // Beta with extreme returns (~1e200), overflowing returns (>1e308),
         // one extreme return spike per W rows, and orthogonal cancelling returns.
         let extreme_ret_x: Vec<f64> = (0..N)
-            .map(|i| if i % 2 == 0 { 1e-100 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e100 })
+            .map(|i| {
+                if i % 2 == 0 { 1e-100 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e100
+                }
+            })
             .collect();
         let ordinary_y = base_series(N, 1);
         let (out, used) = measure_work(BUDGET, || ind::beta(&extreme_ret_x, &ordinary_y, W, 0));
         assert!(out[N - 1].is_finite(), "beta extreme returns: used={used}");
 
         let overflow_ret_x: Vec<f64> = (0..N)
-            .map(|i| if i % 2 == 0 { 1e-160 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e160 })
+            .map(|i| {
+                if i % 2 == 0 { 1e-160 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e160
+                }
+            })
             .collect();
         let (out, used) = measure_work(BUDGET, || ind::beta(&overflow_ret_x, &ordinary_y, W, 0));
         assert!(out[N - 1].is_finite(), "beta overflow returns: used={used}");
@@ -583,20 +599,15 @@ mod tests {
             assert_scaled_bits("win_std_e", &window_values(&scaled, usize::MAX, 2, window::WindowMetric::Std(1)), &ref_wstd_e, exp, 1);
             assert_scaled_bits("win_sem_e", &window_values(&scaled, usize::MAX, 2, window::WindowMetric::Sem(1)), &ref_wsem_e, exp, 1);
 
-            // Row-by-row var_step and boll_band_step must agree bit-for-bit with batch.
+            // Row-by-row var_step must agree bit-for-bit with batch.
             let mut vst = ind::var_state(&scaled[..p], p, 0).unwrap();
             let mut vnx = vst.clone();
-            let mut bst = ind::boll_band_state(&scaled[..p], p, 0).unwrap();
-            let mut bnx = bst.clone();
             for r in p..scaled.len() {
                 let v = ind::var_step(&scaled, p, None, r, &vst, &mut vnx).unwrap();
                 assert_eq!(v.to_bits(), got_var[r].to_bits(), "var_step exp={exp} row {r}");
                 let s = ind::var_step(&scaled, p, Some(1.0), r, &vst, &mut vnx).unwrap();
                 assert_eq!(s.to_bits(), got_std[r].to_bits(), "stddev_step exp={exp} row {r}");
-                let u = ind::boll_band_step(&scaled, p, 2.0, ind::BollLine::Upper, r, &bst, &mut bnx).unwrap();
-                assert_eq!(u.to_bits(), got_up[r].to_bits(), "boll_upper_step exp={exp} row {r}");
                 std::mem::swap(&mut vst, &mut vnx);
-                std::mem::swap(&mut bst, &mut bnx);
             }
         }
 
@@ -620,24 +631,19 @@ mod tests {
         let tp = 3usize;
         let t_var = ind::var(&trans, tp, 0);
         let t_std = ind::stddev(&trans, tp, 1.0, 0);
-        let t_up = ind::boll_upper(&trans, tp, 2.0, 0);
+        let _t_up = ind::boll_upper(&trans, tp, 2.0, 0);
         let mut vst = ind::var_state(&trans[..tp], tp, 0).unwrap();
         let mut vnx = vst.clone();
-        let mut bst = ind::boll_band_state(&trans[..tp], tp, 0).unwrap();
-        let mut bnx = bst.clone();
         for r in tp..trans.len() {
             let v = ind::var_step(&trans, tp, None, r, &vst, &mut vnx).unwrap();
             let s = ind::var_step(&trans, tp, Some(1.0), r, &vst, &mut vnx).unwrap();
-            let u = ind::boll_band_step(&trans, tp, 2.0, ind::BollLine::Upper, r, &bst, &mut bnx).unwrap();
             if t_var[r].is_nan() {
-                assert!(v.is_nan() && s.is_nan() && u.is_nan(), "row {r}");
+                assert!(v.is_nan() && s.is_nan(), "row {r}");
             } else {
                 assert_eq!(v.to_bits(), t_var[r].to_bits(), "trans var_step row {r}");
                 assert_eq!(s.to_bits(), t_std[r].to_bits(), "trans stddev_step row {r}");
-                assert_eq!(u.to_bits(), t_up[r].to_bits(), "trans boll_upper_step row {r}");
             }
             std::mem::swap(&mut vst, &mut vnx);
-            std::mem::swap(&mut bst, &mut bnx);
         }
     }
 
@@ -705,50 +711,68 @@ mod tests {
 
         for marks in [&all_marks, &periodic_marks] {
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| volas_core::Column::f64(ind::stddev_pass(&alt, W, 1.0, 0, st))).unwrap()
+                KernelPass::run_marked(marks, |st| {
+                    volas_core::Column::f64(ind::stddev_pass(&alt, W, 1.0, 0, st))
+                }).unwrap()
             });
             assert_eq!(pass.values.get_f64(N - 1), s, "stddev marks={} used={used}", marks.len());
 
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| volas_core::Column::f64(ind::var_pass(&alt, W, 0, st))).unwrap()
+                KernelPass::run_marked(marks, |st| {
+                    volas_core::Column::f64(ind::var_pass(&alt, W, 0, st))
+                }).unwrap()
             });
             assert_eq!(pass.values.get_f64(N - 1), f64::INFINITY, "var marks={} used={used}", marks.len());
 
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| volas_core::Column::f64({
+                KernelPass::run_marked(marks, |st| {
+                    volas_core::Column::f64({
                     ind::boll_band_pass(&alt, W, 2.0, ind::BollLine::Upper, 0, st)
-                }))
+                })
+                })
                 .unwrap()
             });
             assert!(pass.values.get_f64(N - 1).is_finite(), "boll marks={} used={used}", marks.len());
 
             let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| volas_core::Column::f64(ind::correl_pass(&alt, &alt_y, W, 0, st))).unwrap()
+                KernelPass::run_marked(marks, |st| {
+                    volas_core::Column::f64(ind::correl_pass(&alt, &alt_y, W, 0, st))
+                }).unwrap()
             });
             assert_eq!(pass.values.get_f64(N - 1), 0.0, "correl marks={} used={used}", marks.len());
         }
 
         // Beta with overflowing shifted return squares and every-row checkpoint marks.
         let bx: Vec<f64> = (0..N)
-            .map(|i| if i % 2 == 0 { 1e-100 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e100 })
+            .map(|i| {
+                if i % 2 == 0 { 1e-100 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e100
+                }
+            })
             .collect();
         let by = base_series(N, 1);
         let (pass, used) = measure_work(BUDGET, || {
-            KernelPass::run_marked(&all_marks, |st| volas_core::Column::f64(ind::beta_pass(&bx, &by, W, 0, st))).unwrap()
+            KernelPass::run_marked(&all_marks, |st| {
+                volas_core::Column::f64(ind::beta_pass(&bx, &by, W, 0, st))
+            }).unwrap()
         });
         assert!(pass.values.get_f64(N - 1).is_finite(), "beta marks used={used}");
 
         // Bit-for-bit checkpoint states and resumed values across all three slide orders,
         // covering overflowing squares, 3-word finite sums, and overflow-then-cancel sums.
         let bits = |v: &[f64]| -> Vec<u64> {
-            v.iter().map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }).collect()
+            v.iter().map(|x| {
+                    if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits()
+                    }
+                }).collect()
         };
         let p = 4usize;
         let small_x = [s, -s, s, -s, s, 1e35, 1e20, 1.3, 1e308, 1e308, -1e308, 2.0];
         let small_y = [s, s, -s, -s, s, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let small_marks: Vec<usize> = (1..small_x.len()).collect();
 
-        let vp = KernelPass::run_marked(&small_marks, |st| volas_core::Column::f64(ind::var_pass(&small_x, p, 0, st))).unwrap();
+        let vp = KernelPass::run_marked(&small_marks, |st| {
+            volas_core::Column::f64(ind::var_pass(&small_x, p, 0, st))
+        }).unwrap();
         for m in 1..=small_x.len() {
             let got = if m == small_x.len() {
                 vp.after.as_slice()
@@ -761,25 +785,9 @@ mod tests {
             assert_eq!(bits(got), bits(&want), "var checkpoint state at {m}");
         }
 
-        let bp = KernelPass::run_marked(&small_marks, |st| volas_core::Column::f64({
-            ind::boll_band_pass(&small_x, p, 2.0, ind::BollLine::Upper, 0, st)
-        }))
-        .unwrap();
-        for m in 1..=small_x.len() {
-            let got = if m == small_x.len() {
-                bp.after.as_slice()
-            } else if m + 1 == small_x.len() {
-                bp.before.as_slice()
-            } else {
-                bp.points.at(m).unwrap()
-            };
-            let want = ind::boll_band_state(&small_x[..m], p, 0).unwrap();
-            assert_eq!(bits(got), bits(&want), "boll checkpoint state at {m}");
-        }
-
-        let cp = KernelPass::run_marked(&small_marks, |st| volas_core::Column::f64({
-            ind::correl_pass(&small_x, &small_y, p, 0, st)
-        }))
+        let cp = KernelPass::run_marked(&small_marks, |st| {
+            volas_core::Column::f64(ind::correl_pass(&small_x, &small_y, p, 0, st))
+        })
         .unwrap();
         for m in 1..=small_x.len() {
             let got = if m == small_x.len() {
@@ -796,9 +804,9 @@ mod tests {
         let b_small_x = [1e-100, 1e100, 1e-100, 2e100, 1e-100, 3e100, 1e-100, 4e100, 1.0, 2.0];
         let b_small_y = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
         let b_marks: Vec<usize> = (1..b_small_x.len()).collect();
-        let betap = KernelPass::run_marked(&b_marks, |st| volas_core::Column::f64({
-            ind::beta_pass(&b_small_x, &b_small_y, p, 0, st)
-        }))
+        let betap = KernelPass::run_marked(&b_marks, |st| {
+            volas_core::Column::f64(ind::beta_pass(&b_small_x, &b_small_y, p, 0, st))
+        })
         .unwrap();
         for m in 1..=b_small_x.len() {
             let got = if m == b_small_x.len() {

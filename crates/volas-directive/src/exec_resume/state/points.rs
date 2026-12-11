@@ -1,5 +1,4 @@
-use volas_core::StateWords;
-use volas_core::dataframe::{StateWordArena, StateWordWriter};
+use volas_compute::{StateWordArena, StateWordWriter, StateWords};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
 
 /// Framed continuation snapshots share immutable word chunks. The byte layout

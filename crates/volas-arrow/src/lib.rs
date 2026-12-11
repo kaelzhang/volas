@@ -47,15 +47,11 @@ mod stream;
 
 pub use export::{ColumnExportPlan, column_to_arrow};
 pub use ffi::{
-    ArrowInput, column_from_c_capsules, column_from_c_capsules_with, column_from_c_data,
-    column_from_c_data_with, column_to_c_data, column_to_c_schema,
+    ArrowInput, column_from_c_capsules_with, column_to_c_data, column_to_c_schema, schema_dtype,
 };
 pub use import::{column_from_arrow, column_from_arrow_with, ImportOptions};
-pub use request::{check_column_request, check_frame_request};
-pub use stream::{
-    columns_from_c_stream, columns_from_c_stream_with, columns_to_c_stream,
-    frame_from_c_stream, frame_from_c_stream_with, frame_to_c_stream,
-};
+pub use request::{check_column_request, check_frame_request, owned_column_budget};
+pub use stream::{frame_from_c_stream, frame_from_c_stream_with, frame_to_c_stream, take_c_stream};
 // Re-exported so the Python layer wraps these in PyCapsules without depending on
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
 pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
@@ -80,7 +76,7 @@ fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<
 
 /// An import allocation the host refused, within the import's budget.
 fn refused(error: volas_core::VolasError) -> arrow_schema::ArrowError {
-    arrow_schema::ArrowError::MemoryError(error.to_string())
+    arrow_schema::ArrowError::MemoryError(error.detail().into_owned())
 }
 
 /// View an imported Arrow primitive slice as a zero-copy buffer. Keep the typed
@@ -412,9 +408,16 @@ mod tests {
             { let values = vec![1_000, i64::MIN, 3_000]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() },
         ];
         for col in &cols {
-            let (array, schema) = column_to_c_data(col).unwrap();
+            let (mut array, schema) = column_to_c_data(col).unwrap();
             // SAFETY: `array`/`schema` are a fresh, valid C-Data pair from `to_ffi`.
-            let back = unsafe { column_from_c_data(array, &schema).unwrap() };
+            let back = unsafe {
+                column_from_c_capsules_with(
+                    &mut array as *mut FFI_ArrowArray as *mut std::ffi::c_void,
+                    &schema as *const FFI_ArrowSchema as *const std::ffi::c_void,
+                    ImportOptions::default(),
+                )
+                .unwrap()
+            };
             // Check the floating-point payload in the valid NaN slot.
             if matches!(col.view(), ColumnView::F64(_, _)) {
                 assert!(back.is_valid(1) && back.as_f64().unwrap()[1].is_nan());
@@ -431,22 +434,26 @@ mod tests {
             Column::i64_with(vec![1, 2, 3], na_at(3, &[1])).unwrap(),
             Column::str_with(vec!["x".into(), "y".into(), "z".into()], Validity::dense()).unwrap(),
         ];
-        let mut stream = columns_to_c_stream(&names, &cols).unwrap();
+        let mut stream = frame_to_c_stream(&names, &cols, 3).unwrap();
         // SAFETY: `stream` is a fresh, valid C-Stream; the import moves it out.
-        let (got_names, got_cols) = unsafe {
-            columns_from_c_stream(&mut stream as *mut _ as *mut std::ffi::c_void)
+        let (got_names, got_cols, got_height) = unsafe {
+            frame_from_c_stream_with(
+                &mut stream as *mut _ as *mut std::ffi::c_void,
+                ImportOptions::default(),
+            )
         }
         .unwrap();
         assert_eq!(got_names, names);
         assert_eq!(got_cols, cols);
+        assert_eq!(got_height, 3);
     }
 
     #[test]
     fn c_stream_export_rejects_names_it_cannot_carry() {
         let cols = vec![Column::f64(vec![1.0])];
-        let err = columns_to_c_stream(&["a\0b".to_string()], &cols).err().unwrap();
+        let err = frame_to_c_stream(&["a\0b".to_string()], &cols, 1).err().unwrap();
         assert!(err.to_string().contains("NUL"), "{err}");
-        let err = columns_to_c_stream(&[], &cols).err().unwrap();
+        let err = frame_to_c_stream(&[], &cols, 1).err().unwrap();
         assert!(err.to_string().contains("0 names for 1 columns"), "{err}");
     }
 
@@ -466,9 +473,10 @@ mod tests {
         // SAFETY: `array`/`schema` are a fresh, valid C-Data pair; the import moves `array`
         // out of its slot (leaving it empty/released) and borrows `schema`.
         let back = unsafe {
-            column_from_c_capsules(
+            column_from_c_capsules_with(
                 &mut array as *mut FFI_ArrowArray as *mut std::ffi::c_void,
                 &schema as *const FFI_ArrowSchema as *const std::ffi::c_void,
+                ImportOptions::default(),
             )
             .unwrap()
         };
@@ -671,7 +679,12 @@ mod tests {
         // SAFETY: `no_next` ignores its arguments.
         assert_eq!(unsafe { no_next(std::ptr::null_mut(), std::ptr::null_mut()) }, 23);
         // SAFETY: a live C-Stream struct whose callbacks are defined above.
-        let err = unsafe { columns_from_c_stream(&mut stream as *mut _ as *mut std::ffi::c_void) };
+        let err = unsafe {
+            frame_from_c_stream_with(
+                &mut stream as *mut _ as *mut std::ffi::c_void,
+                ImportOptions::default(),
+            )
+        };
         assert!(err.unwrap_err().to_string().contains("stream error code 22"));
     }
 }

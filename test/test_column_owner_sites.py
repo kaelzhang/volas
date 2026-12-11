@@ -110,15 +110,15 @@ def test_equality_never_reads_a_missing_payload():
 
 def test_assigning_values_converts_losslessly():
     df = volas.DataFrame({'f': [0.0, 0.0], 'g': np.array([0.0, 0.0], dtype='float32'), 'n': [0, 0]})
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.iloc[0:2, 0] = np.array([BIG, 1], dtype='int64')
     with pytest.raises(OverflowError, match='out of the float32 range'):
         df.iloc[0:2, 1] = np.array([1e300, 1.0])
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.iloc[0:2, 2] = np.array([2.5, 1.0])
     assert df['f'].to_list() == [0.0, 0.0] and df['n'].to_list() == [0, 0]
     df.iloc[0:2, 0] = np.array([2**53, 1], dtype='int64')  # exact: stored
-    with pytest.raises(TypeError, match='NaN is not exactly representable as int64'):
+    with pytest.raises(ValueError, match='NaN is not exactly representable as int64'):
         df.iloc[0:2, 2] = np.array([2.0, np.nan])
     assert df['n'].to_list() == [0, 0]
     df.iloc[0:2, 2] = np.ma.array([2.0, np.nan], mask=[False, True])
@@ -132,9 +132,9 @@ def test_a_frame_append_converts_losslessly_like_a_dict_append():
     df.append({'n': 4.0, 'f': 5})
     assert df['n'].dtype == 'int64' and df['n'].to_list() == [1, 2, 3, 4]
     assert df['f'].to_list() == [0.5, 1.5, 4.0, 5.0]
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.append(volas.DataFrame({'n': [2.5], 'f': [1.0]}))
-    with pytest.raises(TypeError, match='not exactly representable'):
+    with pytest.raises(ValueError, match='not exactly representable'):
         df.append(volas.DataFrame({'n': [5], 'f': np.array([BIG], dtype='int64')}))
 
 
@@ -143,7 +143,7 @@ def test_a_replacing_row_converts_losslessly():
     df = volas.DataFrame({'time': idx, 'n': np.array([1, 2], dtype='int64')}).set_index('time')
     df.append(volas.DataFrame({'time': idx[1:], 'n': [7.0]}).set_index('time'))
     assert len(df) == 2 and df['n'].to_list() == [1, 7]
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         df.append(volas.DataFrame({'time': idx[1:], 'n': [7.5]}).set_index('time'))
 
 
@@ -218,7 +218,7 @@ def test_every_frame_reduction_keeps_bool_columns():
 @pytest.mark.parametrize('op', ['corr', 'cov', 'sem', 'skew', 'kurt'])
 def test_float64_statistics_raise_past_2_53(op):
     df = volas.DataFrame({'n': np.array([BIG, 1, 2], dtype='int64'), 'x': [1.0, 2.0, 3.0]})
-    with pytest.raises(OverflowError, match='2\\^53'):
+    with pytest.raises(volas.errors.PrecisionLossError, match='2\\^53'):
         getattr(df, op)()
     getattr(volas.DataFrame({'n': np.array([2**53, 1, 2], dtype='int64')}), op)()
 
@@ -239,7 +239,7 @@ def test_directive_integers_compare_exactly():
 @pytest.mark.parametrize('d', ['n - 1', 'n * 2', 'n / 2', '-(n * 1)', 'ma:1@n', 'sum:1@n', 'minmax.max:1@n'])
 def test_directive_float64_math_raises_past_2_53(d):
     df = volas.DataFrame({'n': np.array([BIG, 1], dtype='int64'), 'close': [1.0, 2.0]})
-    with pytest.raises(OverflowError, match='2\\^53'):
+    with pytest.raises(volas.errors.PrecisionLossError, match='2\\^53'):
         df.exec(d)
     small = volas.DataFrame({'n': np.array([2**53, 1], dtype='int64'), 'close': [1.0, 2.0]})
     small.exec(d)

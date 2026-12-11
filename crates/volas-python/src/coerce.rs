@@ -2,26 +2,17 @@
 
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use volas_core::{datetime, CastTarget, Column, DType, FloatNaNMode, Validity};
 
-#[allow(unused_imports)]
-use crate::*;
-use crate::array_like::NumpyKind;
+use crate::array_like::ndarray_method;
+use crate::array_like::{Materializes, NumpyKind};
+use crate::errors::pyerr;
 use crate::frame_input::{check_planned, Planned, PyColumnPlan};
-use crate::materializes::Materializes;
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
 use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, LIST_SLOT};
-
-pyo3::create_exception!(
-    volas_rs,
-    DeclaredValueError,
-    PyTypeError,
-    "A value its column's declared dtype does not hold: a `TypeError` naming that dtype, \
-     named by its column where a frame builds one."
-);
 
 /// Genuine NumPy time scalars, separate from any container with a time dtype.
 pub(crate) fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
@@ -31,7 +22,7 @@ pub(crate) fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResu
 }
 
 pub(crate) fn numpy_time_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<(String, i64)> {
-    dtype.py().import("numpy")?.call_method1("datetime_data", (dtype,))?.extract()
+    crate::scalar::numpy_module(dtype.py())?.call_method1("datetime_data", (dtype,))?.extract()
 }
 
 /// Read a datetime array in its native unit. Pandas Series and DatetimeIndex
@@ -103,7 +94,7 @@ const ASARRAY: &str = "numpy.asarray()";
 /// [`PlannedSource::check_values`]: crate::frame_input::PlannedSource::check_values
 fn asarray<'py>(obj: &Bound<'py, PyAny>, dtype: Option<&Bound<'py, PyAny>>, planned: Planned) -> PyResult<Bound<'py, PyAny>> {
     let source = asarray_source(obj, planned)?;
-    obj.py().import("numpy")?.call_method1("asanyarray", (source, dtype))
+    crate::scalar::numpy_module(obj.py())?.call_method1("asanyarray", (source, dtype))
 }
 
 /// The NumPy array of element kind `kind` the conversion `conversion` of an unplanned
@@ -120,7 +111,7 @@ fn converted_values<'a, 'py>(
     if values.is_exact_instance_of::<PyUntypedArray>() && NumpyKind::of_dtype(&array.dtype()) == kind {
         return Ok(array);
     }
-    Err(PyValueError::new_err(format!(
+    Err(crate::errors::val_err(format!(
         "{what} array-like's {conversion} returned a {} of dtype {}, not {what} NumPy array",
         values.get_type().fully_qualified_name()?,
         array.dtype().str()?
@@ -165,19 +156,6 @@ pub(crate) fn base_ndarray<'py>(array: &Bound<'py, PyAny>) -> PyResult<Bound<'py
     ndarray_method(array, "view", &[array.py().get_type::<PyUntypedArray>().into_any()], None)
 }
 
-/// A NumPy method called as NumPy's own (`numpy.ndarray.<name>(array, *args)`): what
-/// the array is, never what a subclass's override of `name` makes of it.
-pub(crate) fn ndarray_method<'py>(
-    array: &Bound<'py, PyAny>,
-    name: &str,
-    args: &[Bound<'py, PyAny>],
-    kwargs: Option<&Bound<'py, pyo3::types::PyDict>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py = array.py();
-    let call: Vec<Bound<'py, PyAny>> = std::iter::once(array.clone()).chain(args.iter().cloned()).collect();
-    py.get_type::<PyUntypedArray>().getattr(name)?.call(pyo3::types::PyTuple::new(py, call)?, kwargs)
-}
-
 /// A NumPy datetime64 / timedelta64 SCALAR of `kind` as `(unit, count, raw)` —
 /// its raw count in its native unit (`NaT` is `i64::MIN`); `None` for any other
 /// object. The core unit owner then scales `raw` (checked).
@@ -210,11 +188,15 @@ pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
         // boundary rather than silently aliasing it to str (which would stringify
         // numbers and reintroduce the object vocabulary into the API).
         "object" | "O" => {
-            return Err(PyValueError::new_err(
-                "volas has no object dtype; use \"str\" for text columns",
-            ))
+            return Err(crate::pyerr(volas_core::VolasError::UnsupportedDType(
+                "volas has no object dtype; use \"str\" for text columns".into(),
+            )))
         }
-        _ => return Err(PyValueError::new_err(format!("unknown dtype {s:?}"))),
+        _ => {
+            return Err(crate::pyerr(volas_core::VolasError::UnsupportedDType(format!(
+                "unknown dtype {s:?}"
+            ))))
+        }
     })
 }
 
@@ -222,13 +204,12 @@ pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
 /// not a datetime dtype. Bare `datetime` / `datetime64` / `datetime64[ns]` mean
 /// nanoseconds; `datetime64[s|ms|us]` carry their own unit (pandas-aligned).
 pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
-    match s {
-        "datetime" | "datetime64" | "datetime64[ns]" => Some("ns"),
-        "datetime64[s]" => Some("s"),
-        "datetime64[ms]" => Some("ms"),
-        "datetime64[us]" => Some("us"),
-        _ => None,
+    if matches!(s, "datetime" | "datetime64") {
+        return volas_core::datetime::TimeUnit::NANOSECOND.epoch_unit_str();
     }
+    let unit = s.strip_prefix("datetime64[")?.strip_suffix(']')?;
+    volas_core::datetime::TimeUnit::parse_epoch(unit)
+        .and_then(volas_core::datetime::TimeUnit::epoch_unit_str)
 }
 
 /// Parse a pandas-style `astype` dtype string into the core cast target shared by
@@ -275,7 +256,7 @@ impl CoerceDepth {
     pub(crate) fn descend(self) -> PyResult<Self> {
         let next = self.0.saturating_add(1);
         if next > MAX_COERCE_DEPTH {
-            return Err(PyValueError::new_err(format!("column conversion exceeded maximum nesting depth ({MAX_COERCE_DEPTH})")));
+            return Err(crate::errors::val_err(format!("column conversion exceeded maximum nesting depth ({MAX_COERCE_DEPTH})")));
         }
         Ok(Self(next))
     }
@@ -283,7 +264,7 @@ impl CoerceDepth {
 
 /// Require an exact Python `list` from an external conversion method (e.g. `tolist()`).
 pub(crate) fn expect_list<'a, 'py>(raw: &'a Bound<'py, PyAny>, source: &str) -> PyResult<&'a Bound<'py, PyList>> {
-    raw.cast_exact::<PyList>().map_err(|_| PyTypeError::new_err(format!("{source} must return a list")))
+    raw.cast_exact::<PyList>().map_err(|_| crate::errors::type_err(format!("{source} must return a list")))
 }
 
 /// A NumPy masked array (`numpy.ma.MaskedArray`): its mask marks missing cells,
@@ -298,7 +279,7 @@ pub(crate) fn expect_list<'a, 'py>(raw: &'a Bound<'py, PyAny>, source: &str) -> 
 pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
 
     match crate::masked_array::MaskedArrayPlan::inspect(v, FloatNaNMode::Preserve)? {
-        Some(plan) => plan.build(CoerceDepth::ROOT, volas_core::host_memory()).map(Some),
+        Some(plan) => plan.build(CoerceDepth::ROOT, volas_core::host_memory(), None).map(Some),
         None => Ok(None),
     }
 }
@@ -321,7 +302,16 @@ pub(crate) fn applies<T>(converted: PyResult<T>) -> PyResult<Option<T>> {
 
 /// Inspect, admit and materialize a single column using the shared source plans.
 pub(crate) fn pyany_to_column(v: &Bound<'_, PyAny>, mode: Option<FloatNaNMode>) -> PyResult<Column> {
-    crate::frame_budget::materialize_input(PyColumnPlan::inspect(v, mode)?)
+    pyany_to_column_named(v, mode, None)
+}
+
+/// Inspect, admit and materialize a single named column using the shared source plans.
+pub(crate) fn pyany_to_column_named(
+    v: &Bound<'_, PyAny>,
+    mode: Option<FloatNaNMode>,
+    column_name: Option<&str>,
+) -> PyResult<Column> {
+    crate::frame_budget::materialize_input_named(PyColumnPlan::inspect(v, mode)?, column_name)
 }
 
 /// A `range`'s integers, read directly (an empty one is an empty float64 column:
@@ -414,7 +404,7 @@ impl ValuesRoute {
                     return Err(column_rank_error());
                 }
                 if NumpyKind::of_dtype(&converted.dtype()) != NumpyKind::Unsigned {
-                    return Err(PyTypeError::new_err(
+                    return Err(crate::errors::type_err(
                         "unsigned array-like must convert to a 1-D unsigned NumPy array",
                     ));
                 }
@@ -503,7 +493,7 @@ pub(crate) fn list_to_column(list: &Bound<'_, PyList>, planned: Planned) -> PyRe
 pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Ok(array) = item.cast::<PyUntypedArray>() else { return Ok(None) };
     if array.ndim() != 0 {
-        return Err(PyTypeError::new_err("column list elements must be scalars"));
+        return Err(crate::errors::type_err("column list elements must be scalars"));
     }
     crate::cell_scalar::normalize_numpy_scalar(array).map(Some)
 }
@@ -550,15 +540,11 @@ fn narrow_signed_column<T: Plain + Into<i64>>(array: &Bound<'_, PyUntypedArray>)
     Ok(Column::i64(input.map("NumPy values", Into::into)?))
 }
 
-/// The refusal of a NumPy byte-string or void value, array or scalar, masked or not,
-/// alike; it names the kind only, never the stored bytes.
-pub(crate) fn binary_numpy_dtype_error() -> PyErr {
-    PyTypeError::new_err("NumPy byte-string and void values hold bytes, and bytes have no volas dtype")
-}
-
 /// The refusal of a `bytes`, `bytearray` or `memoryview` given as column values.
 pub(crate) fn binary_column_error() -> PyErr {
-    PyTypeError::new_err("bytes have no volas dtype; decode them to str, or pass a list of integers")
+    crate::pyerr(volas_core::VolasError::UnsupportedDType(
+        "bytes have no volas dtype; decode them to str, or pass a list of integers".into(),
+    ))
 }
 
 /// Widen a 1-D unsigned NumPy array (`uint8`/`uint16`/`uint32`/`uint64`) into an
@@ -580,35 +566,27 @@ fn unsigned_ndarray_column(array: &Bound<'_, PyUntypedArray>) -> PyResult<Column
     Ok(Column::i64(values))
 }
 
-pub(crate) fn no_complex_dtype() -> PyErr {
-    PyTypeError::new_err("complex values have no volas dtype; take .real / .imag / abs() explicitly")
-}
-
-/// The error for a duration (`np.timedelta64`, `datetime.timedelta`) given as a
-/// column value: volas has no timedelta dtype, and a duration is never read as a
-/// bare number of its unit.
-pub(crate) fn no_timedelta_dtype() -> PyErr {
-    PyTypeError::new_err(
-        "timedelta values have no volas dtype; convert them explicitly, e.g. \
-         arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for \
-         integer counts of the array's unit",
-    )
-}
-
 /// The error for an integer past int64 (volas has no uint64 / big-int dtype).
 pub(crate) fn int64_overflow() -> PyErr {
-    PyOverflowError::new_err(
-        "integer does not fit int64 (volas has no uint64); pass floats explicitly \
-         if lossy float64 is acceptable",
+    crate::pyerr(
+        volas_core::numeric::exact_wide_int_overflow(
+            volas_core::numeric::ExactTarget::I64,
+            &"integer",
+        )
+        .with_message(
+            "integer does not fit int64 (volas has no uint64); pass floats explicitly \
+             if lossy float64 is acceptable"
+                .into(),
+        ),
     )
 }
 
 pub(crate) fn column_rank_error() -> PyErr {
-    PyTypeError::new_err("column values must be a 1-D array")
+    crate::errors::type_err("column values must be a 1-D array")
 }
 
 pub(crate) fn column_value_error() -> PyErr {
-    PyTypeError::new_err(
+    crate::errors::type_err(
         "column values must be a 1-D numeric array, a list of numbers, or a list of strings",
     )
 }

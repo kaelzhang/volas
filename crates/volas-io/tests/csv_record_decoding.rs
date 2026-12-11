@@ -141,8 +141,12 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
     let prefix = format!("x\n{}", "12\n".repeat(4094));
     for (tail, typing_bytes) in [("no", 64 * 1024), ("12", 64 * 1024), (".5", 64 * 1024), (".5", 80 * 1024)] {
         let input = format!("{prefix}{tail}\n");
-        let mut table = read_csv_table_from_reader(input.as_bytes(), &options, MemoryBudget::with_cap(Some(CAP))).unwrap();
-        table.charge_option_bytes(1, u128::from(CAP - typing_bytes), "fixture bytes").unwrap();
+        let table = read_csv_table_from_reader(
+            input.as_bytes(),
+            &options,
+            MemoryBudget::with_cap(Some(typing_bytes)),
+        )
+        .unwrap();
         let result = table.into_frame(&[], None);
         match (tail, result) {
             ("no", Ok(frame)) => {

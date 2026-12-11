@@ -7,7 +7,7 @@ use super::{ColumnPlan, DType, PandasColumnPlan, PandasInspectCtx};
 
 #[test]
 fn native_nullable_materialization_uses_exact_byte_caps() {
-    Python::initialize();
+    crate::entry_budget::initialize();
     Python::attach(|py| {
         let pd = py.import("pandas").unwrap();
         let ctx = PandasInspectCtx::new(&pd).unwrap();
@@ -38,9 +38,9 @@ def make(dtype, rows, missing):
                 let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None).unwrap();
                 let validity_bound = rows.div_ceil(64) * 8;
                 let cap = rows * width + if missing { validity_bound } else { 0 };
-                let col = inspect().materialize(cap).unwrap();
+                let col = inspect().materialize(cap, None).unwrap();
                 if cap > 0 {
-                    let error = inspect().materialize(cap - 1).unwrap_err();
+                    let error = inspect().materialize(cap - 1, None).unwrap_err();
                     assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
                 }
                 let budget = inspect().budget();
@@ -64,7 +64,7 @@ def make(dtype, rows, missing):
 
 #[test]
 fn missing_native_mask_is_refused_before_public_conversion() {
-    Python::initialize();
+    crate::entry_budget::initialize();
     Python::attach(|py| {
         let pd = py.import("pandas").unwrap();
         let ctx = PandasInspectCtx::new(&pd).unwrap();
@@ -94,7 +94,7 @@ arr.tolist = public_values
 
         let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
         for (plan, cap) in [(short, peak - 1), (enough, peak)] {
-            let error = plan.build(cap).unwrap_err();
+            let error = plan.build(cap, None).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), "pandas masked array is missing its _mask buffer");
             assert_eq!(calls.len().unwrap(), 0);
@@ -104,7 +104,7 @@ arr.tolist = public_values
 
 #[test]
 fn nullable_float_override_admits_a_bitmap_and_preserves_dense_nan_by_default() {
-    Python::initialize();
+    crate::entry_budget::initialize();
     Python::attach(|py| {
         let pd = py.import("pandas").unwrap();
         let ctx = PandasInspectCtx::new(&pd).unwrap();
@@ -120,14 +120,65 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
         let array = module.getattr("source").unwrap();
         let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode).unwrap();
 
-        let dense = inspect(None).materialize(8).unwrap();
+        let dense = inspect(None).materialize(8, None).unwrap();
         assert_eq!(dense.na_count(), 0);
         assert_eq!(dense.nan_count(), 1);
-        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(15).unwrap_err();
+        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(15, None).unwrap_err();
         assert!(error.is_instance_of::<PyMemoryError>(py));
-        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(16).unwrap();
+        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(16, None).unwrap();
         assert_eq!(masked.na_count(), 1);
         assert_eq!(masked.nan_count(), 0);
         assert_eq!(masked.get_f64(1), f64::INFINITY);
     });
+}
+
+#[test]
+fn check_export_owns_the_complete_dtype_matrix() {
+    use crate::export_target::{check_export, ExportFamily};
+    use volas_core::VolasError;
+
+    for family in [
+        ExportFamily::Float,
+        ExportFamily::Integer,
+        ExportFamily::Bool,
+    ] {
+        assert!(matches!(
+            check_export(DType::Utf8, family, false),
+            Err(VolasError::DType(_))
+        ));
+        assert!(matches!(
+            check_export(DType::Utf8, family, true),
+            Err(VolasError::DType(_))
+        ));
+    }
+    for family in [ExportFamily::Instant, ExportFamily::Duration] {
+        assert!(check_export(DType::Utf8, family, false).is_ok());
+        assert!(matches!(
+            check_export(DType::Utf8, family, true),
+            Err(VolasError::DType(_))
+        ));
+        assert!(matches!(
+            check_export(DType::F64, family, false),
+            Err(VolasError::DType(_))
+        ));
+        assert!(matches!(
+            check_export(DType::F32, family, false),
+            Err(VolasError::DType(_))
+        ));
+        assert!(matches!(
+            check_export(DType::Bool, family, false),
+            Err(VolasError::DType(_))
+        ));
+    }
+    assert!(matches!(
+        check_export(DType::Datetime, ExportFamily::Duration, false),
+        Err(VolasError::DType(_))
+    ));
+    assert!(matches!(
+        check_export(DType::Datetime, ExportFamily::Bool, false),
+        Err(VolasError::DType(_))
+    ));
+    assert!(check_export(DType::Datetime, ExportFamily::Instant, true).is_ok());
+    assert!(check_export(DType::I64, ExportFamily::Instant, true).is_ok());
+    assert!(check_export(DType::Bool, ExportFamily::Bool, true).is_ok());
 }

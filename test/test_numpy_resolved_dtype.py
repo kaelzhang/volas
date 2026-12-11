@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, errors
 
 
 def export(frame, entry, dtype, fill):
@@ -36,6 +36,10 @@ def test_generic_time_retains_source_unit(entry, all_missing, dtype):
     values = source.copy()
     values[mask] = 'NaT'
     fill = np.datetime64(7, 'ns') if np.dtype(dtype).kind == 'M' else np.timedelta64(7, 'ns')
+    if np.dtype(dtype).kind == 'm':
+        with pytest.raises(errors.DTypeError):
+            export(DataFrame({'x': values}), entry, dtype, fill)
+        return
     converted = source[~mask].astype(dtype)
     expected = np.empty(2, dtype=converted.dtype)
     expected[~mask] = converted
@@ -71,17 +75,15 @@ def test_unsized_text_retains_resolved_width_and_fits_fill(entry, all_missing, d
     # All explicit entry points retain the same native source array.
     native = source
     frame = DataFrame({'x': np.ma.array(source, mask=mask)})
-    if np.dtype(dtype).kind == 'S':
-        with pytest.raises(OverflowError, match='na_value is not exactly representable'):
-            export(frame, entry, dtype, fill)
-        fill = fill.encode('ascii')
     converted = native[~mask].astype(dtype)
     resolved = np.result_type(converted.dtype, np.asarray(fill, dtype=dtype).dtype)
     expected = np.empty(2, dtype=resolved)
     expected[~mask] = converted
     expected[mask] = fill
-    got = export(frame, entry, dtype, fill)
-    assert_metadata_and_data(got, expected)
+    fills = (fill, fill.encode('ascii')) if np.dtype(dtype).kind == 'S' else (fill,)
+    for candidate in fills:
+        got = export(frame, entry, dtype, candidate)
+        assert_metadata_and_data(got, expected)
 
 
 # Sweep every scalar target kind registered by the installed NumPy, plus byte
@@ -127,8 +129,11 @@ def test_complex_fills_check_both_components(entry):
     actual = export(frame, entry, 'complex64', fill)
     assert_metadata_and_data(actual, np.array([3, fill], dtype='complex64'))
     rounded = np.complex128(complex(1.25, 1.0 + 2**-40))
-    with pytest.raises(OverflowError, match='na_value is not exactly representable'):
-        export(frame, entry, 'complex64', rounded)
+    got_rounded = export(frame, entry, 'complex64', rounded)
+    assert_metadata_and_data(got_rounded, np.array([3, rounded], dtype='complex64'))
+    for overflow_fill in (np.complex128(complex(1e300, 1.25)), np.complex128(complex(1.25, 1e300))):
+        with pytest.raises(errors.OutOfBoundsError, match='out of the float32 range'):
+            export(frame, entry, 'complex64', overflow_fill)
 
 
 @pytest.mark.parametrize('integer_dtype,float_dtype', [('int64', 'float64'), ('int32', 'float32'), ('int64', 'float32')])

@@ -82,7 +82,7 @@ fn string_index_construction_and_ops() {
     assert_eq!(ix.len(), 4);
     assert!(!ix.is_empty());
     assert_eq!(ix.label_at(2), Label::Str("c".into()));
-    assert_eq!(ix.slice(1, 3), str_index(&["b", "c"]));
+    assert_eq!(ix.try_slice(1, 3).unwrap(), str_index(&["b", "c"]));
     assert_eq!(ix.take(&[3, 0]).unwrap(), str_index(&["d", "a"]));
 }
 
@@ -164,7 +164,7 @@ fn unlabelled_rows_continue_unique_checked_integer_labels() {
     ix.extend(&Index::new(None, crate::IndexKind::Range { start: 0, len: 1 }).unwrap()).unwrap(); // 21: past the largest, no scan needed
     assert_eq!(ix.to_i64_labels().unwrap().last(), Some(&21));
     // derived indexes keep their own largest label
-    assert_eq!(ix.slice(0, 4).continuation_clash(4, 0..4), Some(9));
+    assert_eq!(ix.try_slice(0, 4).unwrap().continuation_clash(4, 0..4), Some(9));
     assert_eq!(ix.take(&[0, 1]).unwrap().continuation_clash(1, 0..2), None);
     // other kinds, no rows, and an overflowing continuation find no clash here
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().continuation_clash(1, 0..3), None);
@@ -240,7 +240,7 @@ fn name_set_and_propagates_through_ops() {
     // an unnamed index reports None
     assert_eq!(Index::new(None, crate::IndexKind::Range { start: 0, len: 3 }).unwrap().name(), None);
     // the name rides through identity-preserving ops
-    assert_eq!(ix.slice(0, 2).name(), Some("date"));
+    assert_eq!(ix.try_slice(0, 2).unwrap().name(), Some("date"));
     assert_eq!(ix.take(&[0, 2]).unwrap().name(), Some("date"));
     assert_eq!(ix.clone().with_tz(Tz::Offset(28800)).name(), Some("date"));
     // extend keeps the growing index's name
@@ -277,15 +277,15 @@ fn index_kind_branch_coverage() {
     ));
     // slice over the non-range kinds.
     assert_eq!(
-        Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap().slice(0, 2),
+        Index::new(None, crate::IndexKind::Int64(vec![1, 2, 3].into())).unwrap().try_slice(0, 2).unwrap(),
         Index::new(None, crate::IndexKind::Int64(vec![1, 2].into())).unwrap()
     );
     assert!(matches!(
-        Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().slice(0, 1).kind,
+        Index::new(None, crate::IndexKind::Datetime(vec![1, 2].into(), Tz::Utc)).unwrap().try_slice(0, 1).unwrap().kind,
         IndexKind::Datetime(_, _)
     ));
     assert_eq!(
-        Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().slice(1, 2),
+        Index::new(None, crate::IndexKind::Str(["a", "b"].into_iter().collect())).unwrap().try_slice(1, 2).unwrap(),
         Index::new(None, crate::IndexKind::Str(["b"].into_iter().collect())).unwrap()
     );
     // argsort lexicographically over a string index.
@@ -317,7 +317,7 @@ fn label_eq_value_semantics() {
 #[test]
 fn a_sliced_range_keeps_its_start_and_its_labels() {
     // a slice of positions stays positional, from its start (pandas RangeIndex)
-    let tail = Index::new(None, crate::IndexKind::Range { start: 0, len: 10 }).unwrap().slice(7, 10);
+    let tail = Index::new(None, crate::IndexKind::Range { start: 0, len: 10 }).unwrap().try_slice(7, 10).unwrap();
     assert!(matches!(tail.kind(), IndexKind::Range { start: 7, len: 3 }));
     assert_eq!(tail.label_at(0), Label::I64(7));
     assert_eq!(tail.position_of(&Label::I64(9)), Some(2));

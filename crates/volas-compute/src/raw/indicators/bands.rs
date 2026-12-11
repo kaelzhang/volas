@@ -1,5 +1,7 @@
 
-use crate::guard::{state_after, Order, Slide};
+#[cfg(test)]
+use crate::guard::state_after;
+use crate::guard::{Order, Slide};
 use crate::raw::kernels;
 use volas_numeric::wide::Wide;
 
@@ -8,16 +10,19 @@ use volas_numeric::wide::Wide;
 // ---------------------------------------------------------------------------
 
 /// Bollinger middle band (= MA).
+#[cfg(test)]
 pub fn boll(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     kernels::sma(close, period, origin)
 }
 
 /// Bollinger upper band (`ma + times * std`, population std).
+#[cfg(test)]
 pub fn boll_upper(close: &[f64], period: usize, times: f64, origin: usize) -> Vec<f64> {
     boll_band_pass(close, period, times, BollLine::Upper, origin, &mut ())
 }
 
 /// Bollinger lower band (`ma - times * std`, population std).
+#[cfg(test)]
 pub fn boll_lower(close: &[f64], period: usize, times: f64, origin: usize) -> Vec<f64> {
     boll_band_pass(close, period, times, BollLine::Lower, origin, &mut ())
 }
@@ -68,6 +73,7 @@ pub(crate) fn project_bollinger(
 }
 
 /// Bollinger Band Width (`4 * std / ma`).
+#[cfg(test)]
 pub fn bbw(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     boll_band_pass(close, period, 0.0, BollLine::Width, origin, &mut ())
 }
@@ -91,11 +97,13 @@ pub fn bbw_value(mean: f64, std: f64) -> f64 {
 /// Historical Volatility: the sample (ddof = 1) standard deviation of the one-bar log
 /// returns `ln(close_t / close_{t-1})` over `period` bars, times `annualization` — the
 /// square root of the bars per year, which the caller derives from the bar's time frame.
+#[cfg(test)]
 pub fn hv(close: &[f64], period: usize, annualization: f64, origin: usize) -> Vec<f64> {
     hv_pass(close, period, annualization, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn hv_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, annualization: f64, origin: usize, states: &mut S) -> Vec<f64> {
     let live = states.resident_bytes();
     let Some(mut returns) = crate::pass::scratch::<f64>(states, close.len(), live) else { return Vec::new(); };
@@ -106,21 +114,23 @@ pub fn hv_pass<S: crate::pass::StateSink>(close: &[f64], period: usize, annualiz
 }
 
 /// Historical volatility's return column and output.
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn hv_workset(rows: usize) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub const HV_STATE_WORDS: usize = kernels::MEAN_STD_STATE;
 
 /// An outer band's unsmoothed terms and output.
-#[doc(hidden)]
 pub fn accbands_workset(rows: usize) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, rows)
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub const ACCBANDS_STATE_WORDS: usize = kernels::SMA_STATE;
 
 /// The raw (pre-SMA) Acceleration Band edge for each bar: `high·(1 + 4·(h-l)/(h+l))`
@@ -203,33 +213,59 @@ pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], 
     });
     drop(raw);
     if !finite {
-        volas_numeric::window::repair_wide_means(&mut out, period, |i| accband_wide(high[i], low[i], upper));
+        let workspace = states.workspace();
+        let live = crate::pass::output_resident(states, &out);
+        match crate::admission::admit_wide_spill(period, workspace.as_ref(), live, "accbands recovery") {
+            Ok(spill) => {
+                if volas_numeric::window::try_repair_wide_means(
+                    &mut out,
+                    period,
+                    &spill,
+                    |i| accband_wide(high[i], low[i], upper),
+                ).is_err() {
+                    states.allocation_failed(volas_core::VolasError::Memory(
+                        "cannot reserve accbands recovery".into(),
+                    ));
+                    return Vec::new();
+                }
+            }
+            Err(error) => {
+                states.allocation_failed(error);
+                return Vec::new();
+            }
+        }
     }
     out
 }
 
 /// Acceleration Bands middle (TA-Lib ACCBANDS middle) — the SMA of close, identical
 /// to the Bollinger middle band. Lookback `period-1`.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn accbands_middle(close: &[f64], period: usize, origin: usize) -> Vec<f64> {
     kernels::sma(close, period, origin)
 }
 
 /// Acceleration Bands upper (TA-Lib ACCBANDS upper) — SMA of the raw upper edge.
+#[cfg(test)]
 pub fn accbands_upper(high: &[f64], low: &[f64], period: usize, origin: usize) -> Vec<f64> {
     accbands_upper_pass(high, low, period, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn accbands_upper_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     accbands_band_pass(high, low, period, origin, true, false, states)
 }
 
 /// Acceleration Bands lower (TA-Lib ACCBANDS lower) — SMA of the raw lower edge.
+#[cfg(test)]
 pub fn accbands_lower(high: &[f64], low: &[f64], period: usize, origin: usize) -> Vec<f64> {
     accbands_lower_pass(high, low, period, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
+#[cfg(test)]
 pub fn accbands_lower_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
     accbands_band_pass(high, low, period, origin, false, false, states)
 }
@@ -250,55 +286,12 @@ pub enum BollLine {
     Width,
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub const BOLL_STATE_WORDS: usize = kernels::MEAN_STD_STATE + 1;
 
-/// The rolling dispersion and exact constant-run witness after the rows of `close`.
-pub fn boll_band_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if period == 0 { return None; }
-    let mut initial = Slide::<2>::initial(origin);
-    initial.push(0.0);
-    state_after(initial, close.len(), |row, prev, next| {
-        boll_band_step(close, period, 2.0, BollLine::Width, row, prev, next)
-    })
-}
-
-/// One row of the Bollinger `line` (band multiple `times`) at `row`, from `state` into
-/// `next`.
-pub fn boll_band_step(
-    close: &[f64],
-    period: usize,
-    times: f64,
-    line: BollLine,
-    row: usize,
-    state: &[f64],
-    next: &mut [f64],
-) -> Option<f64> {
-    if period == 0 || row >= close.len() || state.len() != BOLL_STATE_WORDS || next.len() != BOLL_STATE_WORDS {
-        return None;
-    }
-    let read = |j: usize| {
-        #[cfg(test)]
-        volas_numeric::exact::work::count_statistic_work(1);
-        close[j]
-    };
-    let (words, witness) = state.split_at(kernels::MEAN_STD_STATE);
-    let mut slide = Slide::<2>::from_state(words)?.counting(Order::AddDrop, period, row, |j| !crate::missing::is_nan(read(j)))?;
-    let run = crate::guard::decode_state_count(witness[0]).filter(|&run| run <= period.min(slide.pos()))?;
-    let run = kernels::flat_run_length(close, row, run, period);
-    let flat = run == period;
-    let (ma, std) = kernels::mean_std_row(&mut slide, period, 0, row, flat, read);
-    slide.write_state(&mut next[..kernels::MEAN_STD_STATE]);
-    next[kernels::MEAN_STD_STATE] = run as f64;
-    Some(if !flat && boll_needs_wide(ma, std, times, line) {
-        kernels::project_dispersion_wide(close, period, row, &mut None,
-            |m, s| boll_project_wide(m, s, times, line))
-    } else {
-        boll_project(ma, std, times, line)
-    })
-}
-
 /// The one-bar log return of `close` at `i` that [`hv`] takes the deviation of.
+#[cfg(test)]
 fn log_return(close: &[f64], i: usize) -> f64 {
     if i == 0 { f64::NAN } else { log_return_value(close[i], close[i - 1]) }
 }
@@ -319,6 +312,7 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
 
 /// [`hv`]'s state after the rows of `close`: the deviation's [`Slide`] of `[Σr, Σr²]`
 /// (shifted, see [`kernels::mean_std_row`]).
+#[cfg(test)]
 pub fn hv_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     if period <= 1 { return None; }
     state_after(Slide::<2>::initial(origin), close.len(), |row, prev, next| {
@@ -327,6 +321,7 @@ pub fn hv_state(close: &[f64], period: usize, origin: usize) -> Option<Vec<f64>>
 }
 
 /// One row of [`hv`] at `row`, from `state` into `next`.
+#[cfg(test)]
 pub fn hv_step(
     close: &[f64],
     period: usize,
@@ -346,6 +341,7 @@ pub fn hv_step(
 
 /// [`accbands_upper`] / [`accbands_lower`]'s state after the rows: the SMA's of the raw
 /// edge (the middle band is [`super::ma_state`]'s).
+#[cfg(test)]
 pub fn accbands_band_state(
     high: &[f64],
     low: &[f64],
@@ -363,6 +359,7 @@ pub fn accbands_band_state(
 volas_numeric::fma_dispatch! {
 /// One row of the upper (`upper`) or lower acceleration band at `row`, from `state` into
 /// `next`.
+#[cfg(test)]
 pub fn accbands_band_step(
     high: &[f64],
     low: &[f64],
@@ -395,17 +392,18 @@ pub(crate) fn accbands_step_at(
     })
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn boll_band_state_admits(period: usize, state: &[f64]) -> bool {
     let Some((word, words)) = state.split_last() else { return false; };
     let Some(slide) = Slide::<2>::from_state_for(Order::AddDrop, period, words) else { return false; };
     crate::guard::decode_state_count(*word).is_some_and(|run| run <= period.min(slide.pos()))
 }
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn hv_state_admits(period: usize, state: &[f64]) -> bool {
     period > 1 && Slide::<2>::from_state_for(Order::AddDrop, period, state).is_some()
 }
-#[doc(hidden)]
 pub fn accbands_band_state_admits(period: usize, state: &[f64]) -> bool {
     Slide::<1>::from_state_for(Order::AddDrop, period, state).is_some()
 }

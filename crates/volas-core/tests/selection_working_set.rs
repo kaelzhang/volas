@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use volas_core::column::selection::{Keep, Replacement, Selection};
-use volas_core::{Column, Index, IndexKind, MemoryBudget, Series, VolasError};
-use volas_core::strbuf::StrBuffer;
+use volas_core::{Column, Index, IndexKind, MemoryBudget, Series, StrBuffer, VolasError};
 
 #[test]
 fn scalar_fill_admits_exact_bytes_and_preserves_wide_integers() {

@@ -11,18 +11,89 @@
 //! the available ILP, so a measured `f64x2` SIMD variant came out 1.00x — explicit
 //! SIMD buys nothing here.
 
-use std::num::NonZeroUsize;
-use volas_numeric::exact::shift_row;
+#[cfg(test)]
 use crate::guard::{Order, Slide, Window};
-use crate::missing;
-use volas_numeric::wide::{Wide, WideSum};
 use crate::raw::smoothing;
+use std::num::NonZeroUsize;
+#[cfg(test)]
+use volas_numeric::exact::shift_row;
+use volas_numeric::wide::{Wide, WideSum};
 
 pub(crate) mod clock;
+mod extrema;
 mod sma;
+pub(crate) use dispersion::{certified_absolute_deviations, checked_absolute_deviations};
+pub(crate) use extrema::{
+    canonical_zero, flat_run_length, rolling_max_in, rolling_max_min_in, rolling_min_in,
+    SlidingExtrema,
+};
+#[cfg(test)]
+pub(super) use extrema::{rolling_extrema, rolling_max_min_into};
+#[cfg(test)]
+pub use extrema::{rolling_max, rolling_min};
+pub use extrema::rolling_max_min;
+pub(crate) use sma::{
+    mean_from_sum, sma_internal_pair, sma_internal_pass, sma_row, sma_slid_pass,
+    sma_step, try_window_sum_careful, SMA_STATE,
+};
 pub use sma::{sma, sma_pass};
-pub(crate) use sma::{sma_in_band, sma_sink_kernel};
-pub(crate) use sma::{mean_from_sum, sma_internal_pair, sma_row, sma_slid_pass, sma_step, sma_internal, sma_internal_pass, SMA_STATE};
+pub(crate) use sma::{sma_in_band, sma_value_kernel};
+
+/// Rolling non-finite counters shared by careful sliding sum/mean/dispersion kernels.
+#[derive(Default)]
+pub(super) struct NonFiniteCounts {
+    total: usize,
+    nan: usize,
+    pos_inf: usize,
+    neg_inf: usize,
+}
+
+impl NonFiniteCounts {
+    #[inline]
+    pub(super) fn add(&mut self, x: f64) {
+        self.total += 1;
+        if x.is_nan() {
+            self.nan += 1;
+        } else if x.is_sign_positive() {
+            self.pos_inf += 1;
+        } else {
+            self.neg_inf += 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, x: f64) {
+        self.total -= 1;
+        if x.is_nan() {
+            self.nan -= 1;
+        } else if x.is_sign_positive() {
+            self.pos_inf -= 1;
+        } else {
+            self.neg_inf -= 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_any(&self) -> bool {
+        self.total != 0
+    }
+
+    #[inline]
+    pub(super) fn total(&self) -> usize {
+        self.total
+    }
+
+    #[inline]
+    pub(super) fn sum_value(&self) -> f64 {
+        if self.nan > 0 || (self.pos_inf > 0 && self.neg_inf > 0) {
+            f64::NAN
+        } else if self.pos_inf > 0 {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+}
 
 /// The seed of an SMA-seeded smoother over `data` (TA-Lib's EMA / Wilder shape): the row
 /// of its `period`-th present (non-NaN) value and the mean of the first `period` present
@@ -54,27 +125,54 @@ pub(crate) fn sma_seed(data: &[f64], period: usize) -> Option<(usize, f64)> {
 #[inline]
 fn seed_mean(sum: f64, data: &[f64], last: usize, period: usize) -> f64 {
     let mean = sum / period as f64;
-    if mean.is_finite() { mean } else { seed_mean_wide(data, last, period) }
+    if mean.is_finite() {
+        mean
+    } else {
+        seed_mean_wide(data, last, period)
+    }
 }
 
 /// [`seed_mean`] of a sum that is not finite, out of line.
 #[cold]
 #[inline(never)]
 fn seed_mean_wide(data: &[f64], last: usize, period: usize) -> f64 {
-    volas_numeric::algebra::wide_ordered_mean(data[..=last].iter().copied().filter(|x| !x.is_nan()), period as f64)
+    volas_numeric::algebra::wide_ordered_mean(
+        data[..=last].iter().copied().filter(|x| !x.is_nan()),
+        period as f64,
+    )
 }
 
 /// SMA-seeded EMA used inside the MACD kernel. The compact standalone
 /// moving average carries its activity through the smoothing codec.
 #[inline]
-fn sma_seeded(data: &[f64], period: usize, step: Seeded) -> Vec<f64> {
-    if period == 0 { return vec![f64::NAN; data.len()]; }
-    if period == 1 { return data.iter().copied().map(smoothing::ema_identity).collect(); }
-    let mut out = vec![f64::NAN; data.len()];
-    let Some((seed_row, seed)) = sma_seed(data, period) else { return out; };
+fn sma_seeded_in(
+    data: &[f64],
+    period: usize,
+    step: Seeded,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
+    let Some(mut out) = states.output(data.len(), f64::NAN) else {
+        return Vec::new();
+    };
+    if period == 0 {
+        return out;
+    }
+    if period == 1 {
+        for (dst, &x) in out.iter_mut().zip(data) {
+            *dst = smoothing::ema_identity(x);
+        }
+        return out;
+    }
+    let Some((seed_row, seed)) = sma_seed(data, period) else {
+        return out;
+    };
     out[seed_row] = seed;
     let mut prev = seed;
-    for (price, slot) in data[seed_row + 1..].iter().copied().zip(&mut out[seed_row + 1..]) {
+    for (price, slot) in data[seed_row + 1..]
+        .iter()
+        .copied()
+        .zip(&mut out[seed_row + 1..])
+    {
         prev = smoothing::ema_blend_plain(prev, price, step.0);
         *slot = prev;
     }
@@ -103,20 +201,7 @@ fn ema_tested(data: &[f64], step: Seeded, mut prev: f64, out: &mut [f64]) {
     }
 }
 
-/// The value of [`sma_seeded`] at the last row of `data` — the carried state of an
-/// SMA-seeded smoother after a full computation — or `None` before it seeds. The same
-/// seed ([`sma_seed`]) and the same `step`, so it is the full computation's last value
-/// bit for bit.
-pub(crate) fn sma_seeded_last(data: &[f64], period: usize, step: Seeded) -> Option<f64> {
-    let (si, seed) = sma_seed(data, period)?;
-    if period == 1 {
-        return data.last().copied().map(smoothing::ema_identity);
-    }
-    Some(data[si + 1..].iter().fold(seed, |prev, &x| step.step(prev, x)))
-}
-
-/// The EMA step over `period` ([`smoothing::ema`]) for [`sma_seeded`] /
-/// [`sma_seeded_last`].
+/// The EMA step over `period` ([`smoothing::ema`]) for [`sma_seeded`].
 #[inline]
 pub(crate) fn ema_step(period: usize) -> Seeded {
     Seeded(smoothing::ema_k(period))
@@ -126,6 +211,7 @@ pub(crate) fn ema_step(period: usize) -> Seeded {
 /// `out[i] = ((out[i-1]·(period−1)) + x[i]) / period` ([`smoothing::Wilder`]),
 /// SMA-seeded. The division stays on the recurrence, as in TA-Lib's source.
 #[inline]
+#[cfg(test)]
 pub fn wilder(data: &[f64], period: usize) -> Vec<f64> {
     smoothing::SmoothingCodec::wilder(period).pass(data, &mut ())
 }
@@ -138,25 +224,48 @@ pub fn wilder(data: &[f64], period: usize) -> Vec<f64> {
 /// Bit-identical to two [`ema_seeded`] calls minus each other for `fast <= slow`.
 /// A zero period or `fast > slow` yields NaN at every row.
 #[inline]
+#[cfg(test)]
 pub fn ema_diff_seeded(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
-    let out = ema_diff_with::<false>(data, fast, slow);
+    ema_diff_seeded_in(data, fast, slow, &mut ())
+}
+
+#[inline]
+pub(crate) fn ema_diff_seeded_in(
+    data: &[f64],
+    fast: usize,
+    slow: usize,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
+    let Some(mut out) = states.output(data.len(), f64::NAN) else {
+        return Vec::new();
+    };
+    ema_diff_into::<false>(data, fast, slow, &mut out);
     // an overflow stays in an EMA for good: the last difference tells it
-    if out.last().is_none_or(|v| v.is_finite()) { out } else { ema_diff_tested(data, fast, slow) }
+    if !out.last().is_none_or(|v| v.is_finite()) {
+        out.fill(f64::NAN);
+        ema_diff_tested_into(data, fast, slow, &mut out);
+    }
+    out
 }
 
 #[cold]
 #[inline(never)]
-fn ema_diff_tested(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
-    ema_diff_with::<true>(data, fast, slow)
+fn ema_diff_tested_into(data: &[f64], fast: usize, slow: usize, out: &mut [f64]) {
+    ema_diff_into::<true>(data, fast, slow, out);
 }
 
 #[inline(always)]
-fn ema_diff_with<const TESTED: bool>(data: &[f64], fast: usize, slow: usize) -> Vec<f64> {
-    let ema = |prev: f64, x: f64, k: f64| if TESTED { smoothing::ema(prev, x, k) } else { smoothing::ema_plain(prev, x, k) };
+fn ema_diff_into<const TESTED: bool>(data: &[f64], fast: usize, slow: usize, out: &mut [f64]) {
+    let ema = |prev: f64, x: f64, k: f64| {
+        if TESTED {
+            smoothing::ema(prev, x, k)
+        } else {
+            smoothing::ema_plain(prev, x, k)
+        }
+    };
     let n = data.len();
-    let mut out = vec![f64::NAN; n];
     if fast == 0 || fast > slow || n == 0 {
-        return out;
+        return;
     }
     let kf = smoothing::ema_k(fast);
     let ks = smoothing::ema_k(slow);
@@ -182,13 +291,13 @@ fn ema_diff_with<const TESTED: bool>(data: &[f64], fast: usize, slow: usize) -> 
         } // LCOV_EXCL_LINE
     }
     let (Some(sf), Some(ss)) = (sf_idx, ss_idx) else {
-        return out;
+        return;
     };
     let src = data;
-    let dst = &mut out;
+    let dst = out;
     let mut pf = seed_mean(sf_sum, data, sf, fast); // fast EMA at its seed `sf`
-                                       // Warm the fast EMA up to the slow seed (the slow EMA is not valid yet, so the
-                                       // difference stays NaN until `ss`).
+                                                    // Warm the fast EMA up to the slow seed (the slow EMA is not valid yet, so the
+                                                    // difference stays NaN until `ss`).
     for &x in &src[sf + 1..=ss] {
         pf = ema(pf, x, kf);
     }
@@ -201,15 +310,24 @@ fn ema_diff_with<const TESTED: bool>(data: &[f64], fast: usize, slow: usize) -> 
         ps = ema(ps, x, ks);
         dst[i] = pf - ps;
     }
-    out
 }
 
 /// Exponential moving average, TA-Lib arithmetic: `out[i] = ((x[i] − out[i-1])·k) +
 /// out[i-1]` with `k = 2/(period+1)` ([`smoothing::ema`]), SMA-seeded (TA-Lib's default
 /// EMA seeding).
 #[inline]
+#[cfg(test)]
 pub fn ema_seeded(data: &[f64], period: usize) -> Vec<f64> {
-    sma_seeded(data, period, ema_step(period))
+    ema_seeded_in(data, period, &mut ())
+}
+
+#[inline]
+pub(crate) fn ema_seeded_in(
+    data: &[f64],
+    period: usize,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
+    sma_seeded_in(data, period, ema_step(period), states)
 }
 
 /// Traverse the SMA-seeded stages once, passing each stage's current value to
@@ -257,15 +375,25 @@ fn cascade_warmup<const S: usize, V: Copy, A: Default>(
 /// Warm up equal-period stages with the ordinary row-order floating-point
 /// sum. An overflow switches that seed to wide arithmetic.
 pub(crate) fn cascade_warmup_f64<const S: usize>(
-    data: &[f64], period: usize, bounded: bool, step: impl Fn(f64, f64) -> f64,
+    data: &[f64],
+    period: usize,
+    bounded: bool,
+    step: impl Fn(f64, f64) -> f64,
 ) -> Option<(usize, [f64; S])> {
-    let start = if bounded { 0 } else { data.iter().position(|x| !x.is_nan())? };
+    let start = if bounded {
+        0
+    } else {
+        data.iter().position(|x| !x.is_nan())?
+    };
     let lookback = period.checked_sub(1)?.checked_mul(S)?.checked_add(start)?;
     if lookback >= data.len() {
         return None;
     }
     let (row, stages) = cascade_warmup(
-        data[start..].iter().copied(), [period; S], 0.0, f64::is_nan,
+        data[start..].iter().copied(),
+        [period; S],
+        0.0,
+        f64::is_nan,
         |(sum, wide): &mut (f64, Option<Wide>), x, period, ready| {
             let next = *sum + x;
             if let Some(wide) = wide {
@@ -290,11 +418,16 @@ pub(crate) fn cascade_warmup_f64<const S: usize>(
 /// Retain an exact seed sum through cancellation.
 #[cold]
 pub(crate) fn cascade_warmup_wide<const S: usize>(
-    values: impl IntoIterator<Item = Wide>, periods: [usize; S], weighted: bool,
+    values: impl IntoIterator<Item = Wide>,
+    periods: [usize; S],
+    weighted: bool,
 ) -> Option<(usize, [Wide; S])> {
     let factors = periods.map(smoothing::ema_k);
     cascade_warmup(
-        values, periods, Wide::of(0.0), Wide::is_nan,
+        values,
+        periods,
+        Wide::of(0.0),
+        Wide::is_nan,
         |(sum, exact): &mut (Wide, WideSum), x, period, ready| {
             *sum = *sum + x;
             if x.is_finite() {
@@ -325,7 +458,11 @@ pub(crate) fn cascade_warmup_wide<const S: usize>(
 /// consuming the previous stage's *current* output, with `step`. The one lattice step of
 /// every cascade's full computation, capture and resumes.
 #[inline(always)]
-pub(crate) fn cascade_step<const S: usize>(e: &mut [f64; S], x: f64, step: impl Fn(f64, f64) -> f64) {
+pub(crate) fn cascade_step<const S: usize>(
+    e: &mut [f64; S],
+    x: f64,
+    step: impl Fn(f64, f64) -> f64,
+) {
     let mut x = x;
     for stage in e.iter_mut() {
         *stage = step(*stage, x);
@@ -361,7 +498,10 @@ pub fn ema_cascade<const S: usize>(data: &[f64], period: usize) -> Vec<f64> {
     ema_cascade_with_state::<S>(data, period).0
 }
 
-pub(crate) fn ema_cascade_with_state<const S: usize>(data: &[f64], period: usize) -> (Vec<f64>, Option<[f64; S]>) {
+pub(crate) fn ema_cascade_with_state<const S: usize>(
+    data: &[f64],
+    period: usize,
+) -> (Vec<f64>, Option<[f64; S]>) {
     let n = data.len();
     let mut out = vec![f64::NAN; n];
     let k = smoothing::ema_k(period);
@@ -384,7 +524,9 @@ pub(crate) fn ema_cascade_with_state<const S: usize>(data: &[f64], period: usize
 /// [`ema_cascade`], so the captured stages are bit-identical.
 pub fn ema_cascade_final<const S: usize>(data: &[f64], period: usize) -> Option<[f64; S]> {
     let k = smoothing::ema_k(period);
-    cascade_final(data, period, move |prev: f64, x: f64| smoothing::ema(prev, x, k))
+    cascade_final(data, period, move |prev: f64, x: f64| {
+        smoothing::ema(prev, x, k)
+    })
 }
 
 /// Advance an `S`-deep EMA cascade one bar from the carried stage vector `e` (each stage
@@ -427,182 +569,16 @@ pub fn ewma_with_init(data: &[f64], period: usize, init: f64) -> Vec<f64> {
     result
 }
 
-/// An extremum's zero is `+0`. Two equal values with different bits are only `+0` and
-/// `−0`, and which of them a path keeps depends on the path (the van Herk sweep, the fused
-/// pair, the trackers of `hhv` and the stochastics, a per-row window — and a missing value
-/// elsewhere in the series may change which one runs). Every path settles the tie here, so
-/// they all give the same bits. `x + 0.0` is `x` for every other value.
-#[inline(always)]
-pub(crate) fn canonical_zero(x: f64) -> f64 {
-    x + 0.0
-}
-
-/// van Herk / Gil-Werman sliding window reduction (min or max) in O(n) for
-/// NaN-free data: per-block prefix and suffix extrema, then each length-`period`
-/// window's extremum is `reduce(suffix[start], prefix[end])`. ~3 compares per
-/// element, fully sequential (cache-friendly), with no per-window rescan — so it
-/// has none of the O(n·period) worst case of a track-and-rescan. `reduce` is
-/// monomorphised (inlined); `ident` is its identity (`+∞` for min, `−∞` for max).
-#[inline]
-fn van_herk(
-    src: &[f64],
-    period: usize,
-    out: &mut [f64],
-    reduce: impl Fn(f64, f64) -> f64,
-    ident: f64,
-) {
-    let n = src.len();
-    let mut prefix = vec![0.0f64; n];
-    let mut suffix = vec![0.0f64; n];
-    let mut s = 0;
-    while s < n {
-        let e = (s + period).min(n);
-        let mut m = ident;
-        for i in s..e {
-            m = reduce(m, src[i]);
-            prefix[i] = m;
-        }
-        let mut m = ident;
-        for i in (s..e).rev() {
-            m = reduce(m, src[i]);
-            suffix[i] = m;
-        }
-        s = e;
-    }
-    for i in (period - 1)..n {
-        out[i] = canonical_zero(reduce(suffix[i + 1 - period], prefix[i]));
-    }
-}
-
-/// Fused rolling max of `high` and rolling min of `low` over `period` in a single van
-/// Herk traversal. Hold only the preceding block's suffix extrema, and combine them
-/// with the current block's running prefix extrema. The scratch stays proportional to
-/// the period; the two output columns are written directly. A window holding a missing
-/// value is NaN (the reduction itself steps
-/// over it, then [`missing::blank_windows`] blanks the windows holding it). Bit-identical
-/// to [`rolling_max`] and [`rolling_min`] — min/max are exact and order-independent.
-pub fn rolling_max_min(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, Vec<f64>) {
-    let n = high.len();
-    if n != low.len() { return (Vec::new(), Vec::new()); }
-    let mut hh = vec![f64::NAN; n];
-    let mut ll = vec![f64::NAN; n];
-    if period == 0 || period > n {
-        return (hh, ll);
-    }
-    let mut suffix = vec![(f64::NEG_INFINITY, f64::INFINITY); period];
-    rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
-    (hh, ll)
-}
-
-pub(super) fn rolling_max_min_into(
-    high: &[f64], low: &[f64], period: usize, hh: &mut [f64], ll: &mut [f64],
-    suffix: &mut [(f64, f64)],
-) {
-    rolling_extrema(high, low, period, suffix, |row, max, min| {
-        hh[row] = max;
-        ll[row] = min;
-    });
-    missing::blank_windows(hh, high, period);
-    missing::blank_windows(ll, low, period);
-}
-
-/// Visit each full window's extrema before the caller applies its missing-value rule.
-pub(super) fn rolling_extrema(
-    high: &[f64], low: &[f64], period: usize, suffix: &mut [(f64, f64)],
-    mut emit: impl FnMut(usize, f64, f64),
-) {
-    let identity = (f64::NEG_INFINITY, f64::INFINITY);
-    let merge = |(max, min): (f64, f64), (h, l)| (max.max(h), min.min(l));
-    // At a block's last row the window lies entirely in that block.
-    // The final suffix slot stays at the identity to cover that case.
-    let mut previous = (&high[..period], &low[..period]);
-    let (max, min) = previous.0.iter().copied().zip(previous.1.iter().copied()).fold(identity, merge);
-    emit(period - 1, canonical_zero(max), canonical_zero(min));
-    let mut row = period;
-    for (high, low) in high[period..].chunks(period).zip(low[period..].chunks(period)) {
-        let preceding = previous.0[1..].iter().copied().zip(previous.1[1..].iter().copied());
-        let mut running = identity;
-        for (slot, prices) in suffix[..period - 1].iter_mut().zip(preceding).rev() {
-            running = merge(running, prices);
-            *slot = running;
-        }
-        let mut prefix = identity;
-        let prices = high.iter().copied().zip(low.iter().copied());
-        for (&suffix, prices) in suffix.iter().zip(prices) {
-            prefix = merge(prefix, prices);
-            let (max, min) = merge(prefix, suffix);
-            emit(row, canonical_zero(max), canonical_zero(min));
-            row += 1;
-        }
-        previous = (high, low);
-    }
-}
-
-/// A rolling extremum (`reduce` / its identity `ident`) over `period`: the O(n) van Herk
-/// sweep, its zero made `+0` ([`canonical_zero`]), then every window holding a missing
-/// value blanked (each window's prefix / suffix reads only its own rows, so a missing
-/// value reaches only those windows). A strided view is gathered first. Inlined into
-/// [`rolling_min`] / [`rolling_max`] (the hot-path gate counts their bodies).
-#[inline(always)]
-fn rolling_extremum(
-    data: &[f64],
-    period: usize,
-    reduce: impl Fn(f64, f64) -> f64,
-    ident: f64,
-) -> Vec<f64> {
-    let n = data.len();
-    let mut result = vec![f64::NAN; n];
-    if period == 0 || period > n {
-        return result;
-    }
-    let src = data;
-    let dst = &mut result;
-    van_herk(src, period, dst, reduce, ident);
-    missing::blank_windows(dst, src, period);
-    result
-}
-
-/// Rolling minimum over `period` (NaN while the window holds a missing value).
-///
-/// O(n) van Herk sliding extremum — no deque, no indirect reads, and unlike a
-/// track-and-rescan it never degrades to O(n·period).
-pub fn rolling_min(data: &[f64], period: usize) -> Vec<f64> {
-    rolling_extremum(data, period, f64::min, f64::INFINITY)
-}
-
-/// Rolling maximum over `period` (NaN while the window holds a missing value) — the
-/// mirror of [`rolling_min`].
-pub fn rolling_max(data: &[f64], period: usize) -> Vec<f64> {
-    rolling_extremum(data, period, f64::max, f64::NEG_INFINITY)
-}
-
 /// The length of [`mean_std_row`]'s resumable state: the [`Slide`] of `[Σx, Σ(x − K)²]`.
+#[cfg(test)]
 pub(crate) const MEAN_STD_STATE: usize = Slide::<2>::STATE;
-
-/// Length of the trailing run of equal finite values, capped at the window.
-#[inline(always)]
-pub(crate) fn flat_run_length(data: &[f64], row: usize, previous: usize, period: usize) -> usize {
-    #[cfg(test)]
-    volas_numeric::exact::work::count_statistic_work(1);
-    let value = data[row];
-    if !value.is_finite() {
-        0
-    } else if previous != 0 && row > 0 && {
-        #[cfg(test)]
-        volas_numeric::exact::work::count_statistic_work(1);
-        value.to_bits() == data[row - 1].to_bits()
-    } {
-        previous.saturating_add(1).min(period)
-    } else {
-        1
-    }
-}
 
 volas_numeric::fma_dispatch! {
 /// The window statistics of [`rolling_mean_std`] at row `i` of `data`, resumed from
 /// `slide` (`[Σx, Σ(x − K)²]` over the window's finite rows, `K` the value at the
 /// window's anchor row — [`shift_row`]): `(mean, std)`.
 #[inline]
+#[cfg(test)]
 pub(crate) fn mean_std_row(
     slide: &mut Slide<2>,
     period: usize,
@@ -631,10 +607,11 @@ pub(crate) fn mean_std_row(
 }
 
 mod dispersion;
-pub use dispersion::*;
+pub(crate) use dispersion::*;
 
 /// First difference (`data[i] - data[i-1]`).
 #[inline]
+#[cfg(test)]
 pub fn diff(data: &[f64]) -> Vec<f64> {
     let n = data.len();
     let mut result = vec![f64::NAN; n];
@@ -721,7 +698,6 @@ mod tests {
     // Independent naive (re-scan-every-window) oracles. The fast sliding /
     // van Herk kernels MUST match these 1:1 (NaN-aware), including interior NaNs
     // that slide through a window — the case real OHLCV parity data never hits.
-
 
     fn naive_sma(d: &[f64], p: usize) -> Vec<f64> {
         let n = d.len();
@@ -948,7 +924,12 @@ mod tests {
         let got = rolling_std(&d, 3, 1, 0).to_vec();
         assert!(got[4..7].iter().all(|v| v.is_nan()));
         for i in 7..12 {
-            assert!((got[i] - clean[i]).abs() < 1e-12, "row {i}: {} vs {}", got[i], clean[i]);
+            assert!(
+                (got[i] - clean[i]).abs() < 1e-12,
+                "row {i}: {} vs {}",
+                got[i],
+                clean[i]
+            );
         }
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&got[..4]), bits(&clean[..4]));

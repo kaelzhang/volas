@@ -1,10 +1,10 @@
 //! The generic moving-average stage: finite sums and recursive kernels share one
 //! compositional interface. Recursive warm-up retains only the seed window; after
 //! seeding, the existing kernel resumes over a fixed complete tail.
+use super::generic::{FiniteKind, MaKind, RecursiveKind};
+use super::ma::{wma_initial, wma_row, Smoothed, SmoothingCodec, WMA_STATE};
 use crate::guard::{ring_push, state_after, Order, Slide};
 use crate::raw::kernels;
-use super::generic::{FiniteKind, MaKind, RecursiveKind};
-use super::ma::{wma_initial, wma_row, SmoothingCodec, Smoothed, WMA_STATE};
 
 mod bank;
 mod chained;
@@ -12,10 +12,10 @@ mod finite_ppo;
 mod ppo;
 mod snapshots;
 mod wide_mean;
-pub use wide_mean::FiniteMeanRecovery;
-pub use finite_ppo::{finite_ppo_in_place, finite_ppo_row};
+#[cfg(test)]
+pub use finite_ppo::finite_ppo_in_place;
 pub use ppo::RecursivePpo;
-pub use snapshots::MaSnapshots;
+pub use wide_mean::FiniteMeanRecovery;
 
 /// A moving average of any TA-Lib MA type (0 through 8) as a resumable stage over any series, for the commands composed of them
 /// (`ma`, `apo`, `ppo`, `macdext`, `bias`, `dma`, `mavp`, the stochastics). Its step is
@@ -100,23 +100,25 @@ impl MaStage {
 
     /// The batch kernel publishes the exact states used by `step`, including
     /// partially seeded recursive stages.
-    pub fn pass<S: crate::pass::StateSink>(&self, data: &[f64], origin: usize, states: &mut S) -> Option<Vec<f64>> {
+    pub(crate) fn pass<S: crate::pass::StateSink>(&self, data: &[f64], origin: usize, states: &mut S) -> Option<Vec<f64>> {
         Some(match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, origin, states),
             MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, origin, states),
-            MaKind::Finite(FiniteKind::Trima) => super::trima_pass(data, self.period, origin, states),
+            MaKind::Finite(FiniteKind::Trima) => {
+                super::trima_pass(data, self.period, origin, states)
+            }
             MaKind::Recursive(kind) => return kind.pass(data, self.period, states),
         })
     }
 
     /// Peak storage of a value-only batch, including its result.
     pub(crate) fn contiguous_bytes(self, rows: usize) -> u128 {
-        let buffers = match self.kind {
-            MaKind::Finite(FiniteKind::Trima) => return super::trima_workset(rows, self.period, None).peak_bytes,
-            MaKind::Recursive(RecursiveKind::Mama) => 2,
-            MaKind::Finite(_) | MaKind::Recursive(_) => 1,
-        };
-        rows as u128 * buffers * size_of::<f64>() as u128
+        match self.kind {
+            MaKind::Finite(FiniteKind::Trima) => {
+                super::trima_workset(rows, self.period, None).peak_bytes
+            }
+            MaKind::Finite(_) | MaKind::Recursive(_) => rows as u128 * size_of::<f64>() as u128,
+        }
     }
 
     /// The length of its state.
@@ -154,11 +156,6 @@ impl MaStage {
         }
     }
 
-    /// A chained capture also stores the finite stage's input ring.
-    pub(in crate::raw::indicators) fn can_capture_chained(&self, rows: usize) -> bool {
-        self.reach() <= rows && self.can_capture(rows)
-    }
-
     /// How many rows before the current one its step reads (a stage over another
     /// stage's output keeps that many of them).
     pub fn reach(&self) -> usize {
@@ -185,8 +182,12 @@ impl MaStage {
     ) -> Option<f64> {
         if self.period == 0 || row == usize::MAX { return None; }
         match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => kernels::sma_step(self.period, row, term, state, next),
-            MaKind::Finite(FiniteKind::Trima) => super::trima_row(self.period, row, &term, state, next),
+            MaKind::Finite(FiniteKind::Sma) => {
+                kernels::sma_step(self.period, row, term, state, next)
+            }
+            MaKind::Finite(FiniteKind::Trima) => {
+                super::trima_row(self.period, row, &term, state, next)
+            }
             MaKind::Finite(FiniteKind::Wma) if state.len() == WMA_STATE && next.len() == WMA_STATE => {
                 wma_row(self.period, row, &term, state, next)
             }
@@ -223,7 +224,8 @@ impl MaStage {
     /// inputs through the stage's state. `None` for a finite stage or words of another
     /// length.
     pub fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
-        let MaKind::Recursive(kind) = self.kind else { return None };
+        let MaKind::Recursive(kind) = self.kind else { return None;
+        };
         let len = kind.kernel_len() + 1;
         if self.period == 0 || own.len() != len || next.len() != len || tail.len() != self.carried_inputs() {
             return None;
@@ -298,19 +300,23 @@ impl MaStage {
     #[cold]
     #[inline(never)]
     pub fn admits_own(&self, own: &[f64]) -> bool {
-        let MaKind::Recursive(kind) = self.kind else { return false };
+        let MaKind::Recursive(kind) = self.kind else { return false;
+        };
         kind.admit_own(self.period, own).is_some()
     }
 
     /// Validate the carried words of a standalone moving-average stage.
-    #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn admits_state(&self, state: &[f64]) -> bool {
+    pub(crate) fn admits_state(&self, state: &[f64]) -> bool {
         if self.period == 0 || state.len() != self.state_len() { return false; }
         match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::from_state_for(Order::AddDrop, self.period, state).is_some(),
-            MaKind::Finite(FiniteKind::Wma) => super::ma::read_wma_state(self.period, state).is_some(),
+            MaKind::Finite(FiniteKind::Sma) => {
+                Slide::<1>::from_state_for(Order::AddDrop, self.period, state).is_some()
+            }
+            MaKind::Finite(FiniteKind::Wma) => {
+                super::ma::read_wma_state(self.period, state).is_some()
+            }
             MaKind::Finite(FiniteKind::Trima) => super::cascade::trima_admits(self.period, state),
             MaKind::Recursive(kind) => {
                 let (own, tail) = state.split_at(1 + kind.kernel_len());
@@ -421,7 +427,9 @@ impl MaStage {
         }
         match (kind, state) {
             (RecursiveKind::Dema, [_, e1, e2, ..]) => super::cascade::dema_wide_value(*e1, *e2),
-            (RecursiveKind::Tema, [_, e1, e2, e3, ..]) => super::cascade::tema_wide_value(*e1, *e2, *e3),
+            (RecursiveKind::Tema, [_, e1, e2, e3, ..]) => {
+                super::cascade::tema_wide_value(*e1, *e2, *e3)
+            }
             (RecursiveKind::T3, [_, e0, e1, e2, e3, e4, e5, ..]) => {
                 super::cascade::t3_wide_value(self.period, 0.7, &[*e0, *e1, *e2, *e3, *e4, *e5])
             }
@@ -489,10 +497,9 @@ impl MaStage {
 
     /// Shift every price-valued word in a recursive stage's state by `2^shift`, keeping counts,
     /// positions, and dimensionless filter parameters unchanged.
-    #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn scale_chained_state(&self, state: &[f64], shift: i32) -> Option<Vec<f64>> {
+    pub(crate) fn scale_chained_state(&self, state: &[f64], shift: i32) -> Option<Vec<f64>> {
         let MaKind::Recursive(kind) = self.kind else { return None; };
         if !self.admits_chained(state) {
             return None;
@@ -538,7 +545,10 @@ impl MaStage {
         let (own, ring) = state.split_at(len);
         let (n_own, n_ring) = next.split_at_mut(len);
         // the series at row j: `ring` holds rows `row-reach .. row-1`, oldest first
-        let at = |j: usize| if j == row { newest } else { ring[reach - (row - j)] };
+        let at = |j: usize| {
+            if j == row { newest } else { ring[reach - (row - j)]
+            }
+        };
         let value = self.step(row, at, own, n_own)?;
         ring_push(ring, newest, n_ring);
         Some(value)
@@ -547,7 +557,9 @@ impl MaStage {
     /// The state after the rows `0..n` of `term`, row 0 at absolute position `origin`.
     /// A period-sized seed is allocated only when those rows can hold it.
     pub fn state(&self, n: usize, origin: usize, term: impl Fn(usize) -> f64) -> Option<Vec<f64>> {
-        state_after(self.initial(n, origin)?, n, |row, prev, next| self.step(row, &term, prev, next))
+        state_after(self.initial(n, origin)?, n, |row, prev, next| {
+            self.step(row, &term, prev, next)
+        })
     }
 }
 
@@ -568,9 +580,7 @@ impl StepRows<'_> {
     fn seed(&self) -> std::borrow::Cow<'_, [f64]> {
         match self {
             Self::Contiguous(data) => std::borrow::Cow::Borrowed(&data[1..]),
-            Self::Append(prior, newest) => {
-                std::borrow::Cow::Owned(prior[1..].iter().copied().chain(std::iter::once(*newest)).collect())
-            }
+            Self::Append(prior, newest) => std::borrow::Cow::Owned(prior[1..].iter().copied().chain(std::iter::once(*newest)).collect()),
         }
     }
 }
@@ -692,8 +702,12 @@ impl RecursiveKind {
                 Self::Tema => super::tema_resume_one(&[newest], p, 0, prev, kernel),
                 Self::T3 => super::t3_resume_one(&[newest], p, 0.7, 0, prev, kernel),
                 Self::Kama => match rows {
-                    StepRows::Contiguous(tail) => super::kama_resume_one(tail, p, seed, prev, kernel),
-                    StepRows::Append(prior, newest) => super::kama::kama_append(prior, newest, prev, kernel),
+                    StepRows::Contiguous(tail) => {
+                        super::kama_resume_one(tail, p, seed, prev, kernel)
+                    }
+                    StepRows::Append(prior, newest) => {
+                        super::kama::kama_append(prior, newest, prev, kernel)
+                    }
                 },
                 Self::Mama => {
                     use crate::raw::indicators::hilbert::{mama_resume_one, MAMA_LOOKBACK};
@@ -747,10 +761,15 @@ impl RecursiveKind {
             // the suffix and restore the warm-up positions.
             if let NaNRows::After(start) = &rows {
                 if self.skips_leading_nan() && data[..*start].iter().all(|v| v.is_nan()) {
-                    return Some(self.compute(data, p, 0));
+                    return Some(self.compute_in(data, p, 0, states));
                 }
             }
-            return Some(rows.scatter(data.len(), self.compute(&rows.gather(data), p, 0)));
+            let gathered = rows.gather(data);
+            let values = self.compute_in(&gathered, p, 0, states);
+            if values.len() != gathered.len() {
+                return None;
+            }
+            return Some(rows.scatter(data.len(), values));
         }
         let marks = states.marks();
         let terminal = data.len().saturating_sub(1);
@@ -772,7 +791,7 @@ impl RecursiveKind {
             states.with_resident(values.capacity() as u128 * 8 + snapshots.allocated_bytes(), |states| {
                 let mut result = Ok(());
                 states.record_sized(end - 1, data.len(), width, |out| {
-                    result = volas_core::dataframe::StateWordWriter::new(out, width)
+                    result = crate::state_words::StateWordWriter::new(out, width)
                         .and_then(|mut writer| snapshots.write(end, &mut writer));
                 });
                 if let Err(err) = result { states.allocation_failed(err); }
@@ -813,14 +832,14 @@ mod nonfinite_tests {
                     for (row, price) in prices.into_iter().enumerate() {
                         let got = codec.advance_row(&mut state, row, &[Some(price)], Clock::Observations, &workspace).unwrap();
                         match (column.is_valid(row), got) {
-                            (true, Some(value)) => {
+                            (true, crate::resume::StepOutcome::Value(Some(value))) => {
                                 let batch = column.get_f64(row);
                                 assert!(batch.to_bits() == value.to_bits() || batch.is_nan() && value.is_nan());
                                 if row >= lane.max(2) {
                                     assert!(value == nonfinite || value.is_nan() && nonfinite.is_nan());
                                 }
                             }
-                            (false, None) => assert!(row < 2),
+                            (false, crate::resume::StepOutcome::Value(None)) => assert!(row < 2),
                             response => panic!("unexpected row {row}: {response:?}"),
                         }
                     }
@@ -885,7 +904,9 @@ mod leading_missing_tests {
                         stepped.push(stage.step(row, |i| data[i], &state, &mut next).unwrap());
                         std::mem::swap(&mut state, &mut next);
                     }
-                    let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
+                    let bits = |v: &[f64]| {
+                        v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>()
+                    };
                     assert!(stepped.iter().any(|x| !x.is_nan()), "matype {matype} period {period}: no value");
                     assert_eq!(bits(&plain), bits(&stepped), "matype {matype} period {period} prefix {prefix}: value-only pass");
                     assert_eq!(bits(&captured), bits(&stepped), "matype {matype} period {period} prefix {prefix}: capturing pass");

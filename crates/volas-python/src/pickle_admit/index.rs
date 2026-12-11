@@ -1,15 +1,15 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use volas_core::{datetime::NAT, DType, Index, IndexKind, Tz};
-use volas_time::AggSpec;
+use volas_time::{AggSpec, FormingBar};
 
 use super::{
     materialize_plain, materialize_str_buffer, require_unchanged, scan_order, scan_str_sequence,
     LabelScan, NumpyView, PickleBudget, StrScan,
 };
-use crate::pickle::{entry, malformed, tz_from_state};
+use crate::errors::pyerr;
+use crate::pickle::{entry, malformed, read_count, read_i128, read_i64, tz_from_state};
 use crate::sequence::Utf8Counter;
-use crate::{pyerr, TfState};
 
 enum IndexPlanKind<'py> {
     Ready(Index),
@@ -23,37 +23,48 @@ fn owned_opt_str(name: Option<Bound<'_, PyString>>) -> PyResult<Option<String>> 
 }
 
 /// A pickled index validated and charged to [`PickleBudget`] before copying its labels.
-pub(crate) struct IndexPlan<'py>(IndexPlanKind<'py>);
+pub(crate) struct IndexPlan<'py> {
+    kind: IndexPlanKind<'py>,
+    extra_fields: bool,
+}
 
 impl<'py> IndexPlan<'py> {
     pub(crate) fn admit(state: &Bound<'py, PyAny>, budget: &mut PickleBudget) -> PyResult<Self> {
-        let state = state.cast::<PyDict>()?;
+        let state = state.cast_exact::<PyDict>()?;
         let name: Option<Bound<'py, PyString>> = entry(state, "name")?.extract()?;
         if let Some(n) = &name {
             budget.charge(1, Utf8Counter::default().count(n)? as u128, "index name")?;
         }
         let kind_py: Bound<'py, PyString> = entry(state, "kind")?.extract()?;
-        match kind_py.to_str()? {
+        let kind = kind_py.to_str()?;
+        let expected_fields = match kind {
+            "range" | "datetime" => 4,
+            "integer_range" => 5,
+            "int64" | "str" => 3,
+            other => return Err(malformed(&format!("index kind {other:?}"))),
+        };
+        let extra_fields = state.len() != expected_fields;
+        let plan_kind = match kind {
             "range" => {
                 let idx = Index::new(
                     owned_opt_str(name)?,
                     IndexKind::Range {
-                        start: entry(state, "start")?.extract()?,
-                        len: entry(state, "len")?.extract()?,
+                        start: read_i64(state, "start")?,
+                        len: read_count(state, "len")?,
                     },
                 )
                 .map_err(pyerr)?;
-                Ok(IndexPlan(IndexPlanKind::Ready(idx)))
+                IndexPlanKind::Ready(idx)
             }
             "integer_range" => {
                 let idx = Index::integer_range(
                     owned_opt_str(name)?,
-                    entry(state, "start")?.extract()?,
-                    entry(state, "step")?.extract()?,
-                    entry(state, "len")?.extract()?,
+                    read_i64(state, "start")?,
+                    read_i128(state, "step")?,
+                    read_count(state, "len")?,
                 )
                 .map_err(pyerr)?;
-                Ok(IndexPlan(IndexPlanKind::Ready(idx)))
+                IndexPlanKind::Ready(idx)
             }
             "int64" => {
                 let array = entry(state, "labels")?;
@@ -79,7 +90,7 @@ impl<'py> IndexPlan<'py> {
                         )?;
                     }
                 }
-                Ok(IndexPlan(IndexPlanKind::Int64 { name, array, len }))
+                IndexPlanKind::Int64 { name, array, len }
             }
             "str" => {
                 let (scan, order) = scan_str_sequence(entry(state, "labels")?, "index labels", true, budget)?;
@@ -97,7 +108,7 @@ impl<'py> IndexPlan<'py> {
                         )?;
                     }
                 }
-                Ok(IndexPlan(IndexPlanKind::Str { name, scan }))
+                IndexPlanKind::Str { name, scan }
             }
             "datetime" => {
                 // A dict lookup can run a colliding key's `__eq__`, and parsing a zone runs
@@ -122,14 +133,22 @@ impl<'py> IndexPlan<'py> {
                     Index::new(None, IndexKind::Datetime(first_bad.into(), tz.clone()))
                         .map_err(pyerr)?;
                 }
-                Ok(IndexPlan(IndexPlanKind::Datetime { name, array, len, tz }))
+                IndexPlanKind::Datetime { name, array, len, tz }
             }
-            other => Err(malformed(&format!("index kind {other:?}"))),
+            other => return Err(malformed(&format!("index kind {other:?}"))),
+        };
+        Ok(IndexPlan { kind: plan_kind, extra_fields })
+    }
+
+    pub(crate) fn check_fields(&self) -> PyResult<()> {
+        if self.extra_fields {
+            return Err(malformed("invalid index record fields"));
         }
+        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
-        match &self.0 {
+        match &self.kind {
             IndexPlanKind::Ready(idx) => idx.len(),
             IndexPlanKind::Int64 { len, .. } | IndexPlanKind::Datetime { len, .. } => *len,
             IndexPlanKind::Str { scan, .. } => scan.len,
@@ -138,12 +157,12 @@ impl<'py> IndexPlan<'py> {
 
     /// Validate the main frame's period labels without copying them.
     pub(crate) fn admit_tf_labels(&self, time_frame: volas_time::TimeFrame) -> PyResult<Option<(&Tz, Option<i64>)>> {
-        match &self.0 {
+        match &self.kind {
             IndexPlanKind::Datetime { array, len, tz, .. } => {
                 let view = NumpyView::<i64>::inspect(array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
                 require_unchanged(view.len(), *len)?;
-                Ok(Some((tz, TfState::admit_labels(time_frame, tz, view.iter())?)))
+                Ok(Some((tz, FormingBar::admit_labels(time_frame, tz, view.iter()).map_err(pyerr)?)))
             }
             _ => Ok(None),
         }
@@ -153,7 +172,6 @@ impl<'py> IndexPlan<'py> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_open_timestamps(
         &self,
-        tf: &TfState,
         spec: &AggSpec,
         data_names: &[String],
         data_dtypes: &[DType],
@@ -163,25 +181,44 @@ impl<'py> IndexPlan<'py> {
         open_names: &[String],
         open_dtypes: &[DType],
     ) -> PyResult<()> {
-        match &self.0 {
+        match &self.kind {
             IndexPlanKind::Datetime { array, len, tz, .. } => {
                 let view = NumpyView::<i64>::inspect(array)?
                     .ok_or_else(|| malformed("the index labels are not a 1-D int64 array"))?;
                 require_unchanged(view.len(), *len)?;
-                tf.admit_restored_open_meta(
-                    spec, data_names, data_dtypes, main_tz, time_frame, forming,
-                    open_names, open_dtypes, Some(tz), view.iter(),
-                )
+                let meta = volas_time::RestoredOpenMeta {
+                    spec,
+                    data_names,
+                    data_dtypes,
+                    main_tz,
+                    time_frame,
+                    forming_key: forming,
+                    open_names,
+                    open_dtypes,
+                    open_tz: Some(tz),
+                };
+                FormingBar::admit_restored_open_meta(&meta, view.iter()).map_err(pyerr)
             }
-            _ => tf.admit_restored_open_meta(
-                spec, data_names, data_dtypes, main_tz, time_frame, forming,
-                open_names, open_dtypes, None, std::iter::empty(),
-            ),
+            _ => {
+                let meta = volas_time::RestoredOpenMeta {
+                    spec,
+                    data_names,
+                    data_dtypes,
+                    main_tz,
+                    time_frame,
+                    forming_key: forming,
+                    open_names,
+                    open_dtypes,
+                    open_tz: None,
+                };
+                FormingBar::admit_restored_open_meta(&meta, std::iter::empty()).map_err(pyerr)
+            }
         }
     }
 
     pub(crate) fn materialize(self) -> PyResult<Index> {
-        match self.0 {
+        self.check_fields()?;
+        match self.kind {
             IndexPlanKind::Ready(idx) => Ok(idx),
             IndexPlanKind::Int64 { name, array, len } => {
                 let labels = materialize_plain::<i64>(&array, len, "the index labels", "int64")?;

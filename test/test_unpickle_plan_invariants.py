@@ -504,7 +504,6 @@ def test_valid_lost_empty_tf_and_non_regular_indexes_round_trip():
     st = dict(df.__reduce__()[1][0])
     kinds = ('column', 'dtype', 'shape', 'index', 'key', 'value', 'overflow', 'memory', 'parse')
     errors = [(kind, f'lost-{kind}') for kind in kinds]
-    errors.append(('safe_rescale_not_applicable', ''))
     for error in errors:
         c0 = dict(st['computed'][0], checkpoint=None, lost=error)
         restored_lost = volas_rs._unpickle({**st, 'computed': [c0]})
@@ -515,9 +514,12 @@ def test_valid_lost_empty_tf_and_non_regular_indexes_round_trip():
     bad_lost = dict(st['computed'][0], checkpoint=None, lost=('bogus', 'nope'))
     with pytest.raises(ValueError, match='error kind'):
         volas_rs._unpickle({**st, 'computed': [bad_lost]})
-    bad_lost = dict(st['computed'][0], checkpoint=None, lost=('safe_rescale_not_applicable', 'extra'))
-    with pytest.raises(ValueError, match='safe_rescale_not_applicable must have an empty message'):
-        volas_rs._unpickle({**st, 'computed': [bad_lost]})
+    for bad_msg in ('', 'extra'):
+        bad_lost = dict(st['computed'][0], checkpoint=None, lost=('safe_rescale_not_applicable', bad_msg))
+        with pytest.raises(ValueError) as exc_info:
+            volas_rs._unpickle({**st, 'computed': [bad_lost]})
+        assert type(exc_info.value) is ValueError
+        assert str(exc_info.value) == 'invalid volas pickle: error kind "safe_rescale_not_applicable"'
 
     # Empty int64 index round-trips cleanly via zero-copy scan_order.
     empty_i64 = volas.DataFrame({'x': np.array([], dtype=np.float64)}, index=np.array([], dtype=np.int64))

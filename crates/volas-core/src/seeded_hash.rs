@@ -20,14 +20,37 @@ pub type SeededHashSet<K> = HashSet<K, SeededHashBuilder>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fxhash::{FxHashMap, FxHasher};
     use std::cell::Cell;
-    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
     const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
+    /// Local unseeded FxHasher baseline used only to verify collision resistance.
+    #[derive(Default)]
+    struct UnseededFxHasher(u64);
+
+    impl Hasher for UnseededFxHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, mut bytes: &[u8]) {
+            while bytes.len() >= 8 {
+                let word = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+                bytes = &bytes[8..];
+            }
+            for &b in bytes {
+                self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_SEED);
+            }
+        }
+    }
+
+    type UnseededFxMap<K, V> = HashMap<K, V, BuildHasherDefault<UnseededFxHasher>>;
+
     /// Deterministic construction of `n` distinct 16-byte printable ASCII strings
-    /// that all collide to the exact same 64-bit `FxHasher` output.
+    /// that all collide to the exact same 64-bit unseeded FxHasher output.
     fn fxhash_colliding_names(n: usize) -> Vec<String> {
         let target: u64 = 0x6161_6161_6161_6161;
         let is_ascii_ident = |w: u64| {
@@ -59,9 +82,8 @@ mod tests {
                 }
             }
         }
-        // Verify all generated keys really collide under FxHasher.
         let fx_of = |s: &str| {
-            let mut h = FxHasher::default();
+            let mut h = UnseededFxHasher::default();
             s.hash(&mut h);
             h.finish()
         };
@@ -104,10 +126,10 @@ mod tests {
     fn fxhash_colliding_names_do_not_degenerate_seeded_map() {
         let names = fxhash_colliding_names(64);
 
-        // Baseline: FxHashMap suffers quadratic probe-chain comparisons on these keys.
+        // Baseline: unseeded FxHash suffers quadratic probe-chain comparisons on these keys.
         EQ_COUNT.with(|c| c.set(0));
-        let mut fx_map: FxHashMap<CountedKey<'_>, usize> =
-            FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+        let mut fx_map: UnseededFxMap<CountedKey<'_>, usize> =
+            UnseededFxMap::with_capacity_and_hasher(names.len(), Default::default());
         for (i, name) in names.iter().enumerate() {
             fx_map.insert(CountedKey(name), i);
         }
@@ -147,26 +169,18 @@ mod tests {
 
     #[test]
     fn dataframe_name_index_handles_fxhash_collisions_and_indexed_ops() {
-        use crate::{Column, DType, DataFrame, History, Reach};
-        use std::collections::HashMap;
-        use std::sync::Arc;
+        use crate::{Column, DType, DataFrame};
 
         let names = fxhash_colliding_names(16);
         let cols: Vec<Column> = (0..names.len()).map(|i| Column::f64(vec![i as f64])).collect();
-        let mut df = DataFrame::new(names.clone(), cols, None).unwrap();
-        let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Window };
-        df.set_computed(&names[15], Arc::new(()), reach).unwrap();
-        assert!(!df.is_computed_at(0));
-        assert!(df.is_computed_at(15));
+        let df = DataFrame::new(names.clone(), cols, None).unwrap();
 
-        let dropped = df.drop_columns(&[names[1].clone(), "absent".to_string()], |_, _| true).unwrap();
+        let dropped = df.drop_columns(&[names[1].clone(), "absent".to_string()]).unwrap();
         assert_eq!(dropped.width(), 15);
         assert!(!dropped.has_column(&names[1]));
-        assert!(dropped.is_computed(&names[15]));
 
         let cast = df.astype(&HashMap::from([(names[0].clone(), DType::F32)])).unwrap();
         assert_eq!(cast.column(&names[0]).unwrap().dtype(), DType::F32);
-        assert!(df.astype(&HashMap::from([(names[15].clone(), DType::F32)])).is_err());
 
         let reset = df.reset_index(Some("idx")).unwrap();
         assert!(reset.has_column("idx"));

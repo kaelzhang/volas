@@ -9,7 +9,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 use volas_core::{Column, ColumnView};
 
-use crate::{columns_to_numpy_with, PyDataFrame};
+use crate::frame::PyDataFrame;
+use crate::numpy_export::columns_to_numpy_with;
 
 unsafe extern "C" {
     fn budget_initialize_python();
@@ -79,6 +80,7 @@ fn explicit_export_queries_missing_only_when_needed() {
                         let output = columns_to_numpy_with(
                             py,
                             std::slice::from_ref(&col),
+                            crate::numpy_export::ColumnNames::Single(None),
                             3,
                             pyo3::types::PyString::new(py, dtype).as_any(),
                             filled.then_some(&fill),
@@ -87,7 +89,15 @@ fn explicit_export_queries_missing_only_when_needed() {
                         if matches!(dtype, "datetime64[ns]" | "timedelta64[ns]") {
                             assert!(output.unwrap_err().to_string().contains("floating values"));
                         } else {
-                            assert_eq!(output.unwrap().getattr("size").unwrap().extract::<usize>().unwrap(), 3);
+                            assert_eq!(
+                                output
+                                    .unwrap()
+                                    .getattr("size")
+                                    .unwrap()
+                                    .extract::<usize>()
+                                    .unwrap(),
+                                3
+                            );
                         }
                         assert_eq!(
                             values.known_has_nan(),
@@ -99,34 +109,76 @@ fn explicit_export_queries_missing_only_when_needed() {
             }
             for filled in [false, true] {
                 for missing in [false, true] {
-                    let col = { let values = vec![1, if missing { i64::MIN } else { 2 }, 3]; let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() };
-                    for dtype in ["float64", "datetime64[ns]", "timedelta64[ns]", "U", "object"] {
+                    let col = {
+                        let values = vec![1, if missing { i64::MIN } else { 2 }, 3];
+                        let valid = volas_core::Validity::from_valid_iter(
+                            values.len(),
+                            values.iter().map(|&value| value != i64::MIN),
+                        )
+                        .unwrap();
+                        Column::datetime_with(values, valid).unwrap()
+                    };
+                    for dtype in [
+                        "float64",
+                        "datetime64[ns]",
+                        "timedelta64[ns]",
+                        "U",
+                        "object",
+                    ] {
                         let fill = if dtype == "U" {
                             pyo3::types::PyString::new(py, "missing").into_any()
+                        } else if dtype == "datetime64[ns]" {
+                            py.import("numpy")
+                                .unwrap()
+                                .call_method1("datetime64", (0i64, "ns"))
+                                .unwrap()
                         } else {
                             0i64.into_pyobject(py).unwrap().into_any()
                         };
                         let out = columns_to_numpy_with(
                             py,
                             std::slice::from_ref(&col),
+                            crate::numpy_export::ColumnNames::Single(None),
                             3,
                             pyo3::types::PyString::new(py, dtype).as_any(),
                             filled.then_some(&fill),
                             frame,
                         );
-                        if dtype == "U" && missing && !filled {
+                        if dtype == "timedelta64[ns]" {
+                            assert!(out
+                                .unwrap_err()
+                                .to_string()
+                                .contains("datetime values cannot be exported as timedelta"));
+                        } else if dtype == "U" && missing && !filled {
                             assert!(out.unwrap_err().to_string().contains("missing"));
                         } else {
-                            assert_eq!(out.unwrap().getattr("size").unwrap().extract::<usize>().unwrap(), 3);
+                            assert_eq!(
+                                out.unwrap()
+                                    .getattr("size")
+                                    .unwrap()
+                                    .extract::<usize>()
+                                    .unwrap(),
+                                3
+                            );
                         }
                     }
                 }
             }
             // IEEE NaN fails the integer value check while the stored NaN fact stays unknown.
             let col = Column::f64(vec![1., f64::NAN, 3.]);
-            let result =
-                columns_to_numpy_with(py, std::slice::from_ref(&col), 3, pyo3::types::PyString::new(py, "int64").as_any(), None, frame);
-            assert!(result.unwrap_err().to_string().contains("cannot represent the value at row 1"));
+            let result = columns_to_numpy_with(
+                py,
+                std::slice::from_ref(&col),
+                crate::numpy_export::ColumnNames::Single(None),
+                3,
+                pyo3::types::PyString::new(py, "int64").as_any(),
+                None,
+                frame,
+            );
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("not exactly representable as int64"));
             let ColumnView::F64(values, _) = col.view() else {
                 unreachable!()
             };
@@ -173,7 +225,8 @@ if kind == 'stale':
                     .as_any()
                     .extract::<PyRefMut<PyDataFrame>>()
                     .unwrap()
-                    .copy().unwrap()
+                    .copy()
+                    .unwrap()
             });
             assert!(
                 calls > 0 && bytes > 0,
@@ -189,13 +242,29 @@ if kind == 'stale':
             );
             let (copied, actual_calls, actual_bytes) = allocation::measure(|| {
                 PyDataFrame::new(
-                    source.as_any(), None, None, None, None, None, None, None,
-                    None, "propagate", true, "observations", true, 1,
-                ).unwrap()
+                    source.as_any(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "propagate",
+                    true,
+                    "observations",
+                    true,
+                    crate::convert::PyCount::Valid(1),
+                )
+                .unwrap()
             });
             assert_eq!((actual_calls, actual_bytes), (calls, bytes), "kind={kind}");
             eprintln!("{kind}: copy=({calls}, {bytes}), constructor=({actual_calls}, {actual_bytes}), two copies=({twice_calls}, {twice_bytes})");
-            assert_eq!(copied.inner.names(), reference.inner.names());
+            assert_eq!(
+                copied.inner.frame().names(),
+                reference.inner.frame().names()
+            );
             assert_eq!(copied.inner.height(), reference.inner.height());
         }
     });
@@ -208,7 +277,9 @@ fn fill_into_allocates_only_the_numpy_borrow() {
         let module = PyModule::new(py, "volas_rs").unwrap();
         crate::volas_rs(&module).unwrap();
         let scope = PyDict::new(py);
-        scope.set_item("DataFrame", module.getattr("DataFrame").unwrap()).unwrap();
+        scope
+            .set_item("DataFrame", module.getattr("DataFrame").unwrap())
+            .unwrap();
         py.run(
             c"
 import numpy as np
@@ -222,10 +293,18 @@ def make_case(source, dest, windowed, rows, width):
 ",
             Some(&scope),
             None,
-        ).unwrap();
+        )
+        .unwrap();
         let make_case = scope.get_item("make_case").unwrap().unwrap();
         let mut failures = Vec::new();
-        for source in ["float64", "float32", "int64", "int32", "bool", "datetime64[ns]"] {
+        for source in [
+            "float64",
+            "float32",
+            "int64",
+            "int32",
+            "bool",
+            "datetime64[ns]",
+        ] {
             for dest in ["float32", "float64"] {
                 for windowed in [false, true] {
                     // Compare the two axes independently, for each column-selection mode.
@@ -234,17 +313,36 @@ def make_case(source, dest, windowed, rows, width):
                         let (fill, out, list, tuple) = make_case
                             .call1((source, dest, windowed, rows, width))
                             .unwrap()
-                            .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>()
+                            .extract::<(
+                                Bound<'_, PyAny>,
+                                Bound<'_, PyAny>,
+                                Bound<'_, PyAny>,
+                                Bound<'_, PyAny>,
+                            )>()
                             .unwrap();
-                        let selections = [("default", None), ("list", Some(&list)), ("tuple", Some(&tuple))];
-                        for ((selection, columns), baseline) in selections.into_iter().zip(&mut baseline) {
+                        let selections = [
+                            ("default", None),
+                            ("list", Some(&list)),
+                            ("tuple", Some(&tuple)),
+                        ];
+                        for ((selection, columns), baseline) in
+                            selections.into_iter().zip(&mut baseline)
+                        {
                             let args = (&out, columns);
                             fill.call1(args).unwrap();
                             let (_, borrow_calls, borrow_bytes) = allocation::measure(|| {
                                 if dest == "float32" {
-                                    drop(crate::numpy_output::numpy_output::<f32>(&out, "out").unwrap().unwrap());
+                                    drop(
+                                        crate::numpy_output::numpy_output::<f32>(&out, "out")
+                                            .unwrap()
+                                            .unwrap(),
+                                    );
                                 } else {
-                                    drop(crate::numpy_output::numpy_output::<f64>(&out, "out").unwrap().unwrap());
+                                    drop(
+                                        crate::numpy_output::numpy_output::<f64>(&out, "out")
+                                            .unwrap()
+                                            .unwrap(),
+                                    );
                                 }
                             });
                             let (result, calls, bytes) = allocation::measure(|| fill.call1(args));
@@ -275,7 +373,9 @@ fn unpickle_refusal_allocates_no_payload_buffers() {
         let module = PyModule::new(py, "volas_rs").unwrap();
         crate::volas_rs(&module).unwrap();
         let scope = PyDict::new(py);
-        scope.set_item("DataFrame", module.getattr("DataFrame").unwrap()).unwrap();
+        scope
+            .set_item("DataFrame", module.getattr("DataFrame").unwrap())
+            .unwrap();
         py.run(
             c"
 import os, numpy as np
@@ -354,7 +454,11 @@ cases['zero_col_checkpoint_raw'] = {
                 allocation::measure(|| crate::pickle::_unpickle(py, payload));
             assert!(result.is_err(), "{name}: expected refusal");
             // Never copy the 4 MB or 32 MB payload buffers before rejecting.
-            let ceiling = if name == "over_budget_columns" { 2 * 1024 * 1024 } else { 256 * 1024 };
+            let ceiling = if name == "over_budget_columns" {
+                2 * 1024 * 1024
+            } else {
+                256 * 1024
+            };
             assert!(
                 bytes < ceiling,
                 "{name}: refusal allocated {bytes} bytes (ceiling {ceiling})"

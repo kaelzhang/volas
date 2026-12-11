@@ -5,12 +5,12 @@ mod checkpoints;
 
 use std::ops::Range;
 
-use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
-use volas_directive::{exec::{execute, execute_resume}, parse};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_directive::{exec::{execute, execute_resume, execute_with_states_and_anchors}, live::{Checkpoint, LiveFrame}, parse};
 use volas_directive::exec::{capture, checkpoint_key, replay};
 
 fn resume(df: &DataFrame, node: &volas_directive::Ast, point: &Checkpoint, rows: Range<usize>) -> Result<Option<(Column, Checkpoint)>> {
-    execute_resume(df, node, point, rows, df.origin(), Default::default(), &mut MemoryBudget::host_default())
+    execute_resume(df, node, point, rows, 0, Default::default(), &mut MemoryBudget::host_default())
 }
 
 fn frame() -> DataFrame {
@@ -67,7 +67,7 @@ fn a_warmup_checkpoint_keeps_bounded_state_without_raw_columns() {
     let cp = capture(&df, &node, 2, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&checkpoints::retained(&df, 2), &node, &cp, 58, df.origin()).unwrap().unwrap();
+    let (got, next) = replay(&df, &node, &cp, df.height(), 0).unwrap().unwrap();
     let full = execute(&df, &node, Default::default()).unwrap();
     assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         full.to_f64_vec().unwrap()[2..].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
@@ -104,7 +104,7 @@ fn a_chain_declines_an_impossible_retained_span() {
 #[test]
 fn an_empty_history_has_no_terminal_states() {
     let df = frame().slice_data(0, 0).unwrap();
-    let (values, after, before) = volas_directive::exec::execute_with_states(&df, &parse("ema:3").unwrap(), Default::default()).unwrap();
+    let (values, after, before, _) = execute_with_states_and_anchors(&df, &parse("ema:3").unwrap(), Default::default()).unwrap();
     assert_eq!(values.len(), 0);
     assert!(after.is_none() && before.is_none());
 }
@@ -130,7 +130,7 @@ fn finite_warmup_checkpoints_keep_typed_operand_state_for_replay() {
         let cp = capture(&df, &node, 2, Default::default()).unwrap().unwrap();
         assert!(cp.state.is_some());
         assert!(cp.raw.is_empty());
-        let (got, _) = replay(&checkpoints::retained(&df, 2), &node, &cp, 58, df.origin()).unwrap().unwrap();
+        let (got, _) = replay(&df, &node, &cp, df.height(), 0).unwrap().unwrap();
         let full = execute(&df, &node, Default::default()).unwrap();
         for i in 0..got.len() {
             assert_eq!(got.is_valid(i), full.is_valid(i + 2), "{text} at {i}");
@@ -147,8 +147,9 @@ fn cog_resume_declines_a_foreign_node_header() {
     let node = parse("cog:3").unwrap();
     // Two carried rows instead of the command's three, with a correctly framed buffer.
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 1., 10., 20., 0., 0., 0.];
+    let live = LiveFrame::new(df.clone()).unwrap();
     let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
-    let binding = df.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
+    let binding = live.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
     let point = Checkpoint::with_state(binding, words.to_vec().try_into().unwrap()).unwrap();
     assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
     assert_eq!(point.state.as_deref().unwrap(), &words);
@@ -157,10 +158,11 @@ fn cog_resume_declines_a_foreign_node_header() {
 #[test]
 fn batch_resume_checks_command_header_even_for_a_shorter_valid_kernel_tail() {
     let df = frame();
+    let live = LiveFrame::new(df.clone()).unwrap();
     let node = parse("cog:3").unwrap();
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 0., 10., 20., 0., 0., 0.];
     let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
-    let binding = df.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
+    let binding = live.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
     let point = Checkpoint::with_state(binding, words.to_vec().try_into().unwrap()).unwrap();
     assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
 }

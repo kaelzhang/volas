@@ -64,230 +64,180 @@ fn assert_bits(a: &[f64], b: &[f64], what: &str) {
     }
 }
 
-/// A resume that starts under an output's warm-up mask (reachable once missing rows
-/// shift the gathered bar index down) emits NaN there, as the full compute does, and
-/// the full values past it.
 #[test]
 fn ht_resume_under_the_mask_is_nan_like_the_full_compute() {
+    use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::IndicatorKernel;
     let price = series(120);
-    let from = 20; // past PERIOD_START, under LB_PERIOD
-    let head = &price[..from];
-    let st = ht_core_state(head).unwrap();
-    let mut tail = Vec::new();
-    ht_dcperiod_resume(&price, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &ht_dcperiod(&price)[from..], "dcperiod");
-    let mut tail = Vec::new();
-    ht_phasor_resume(&price, true, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &ht_phasor(&price).1[from..], "phasor");
-    let st = mama_state(head, 0.5, 0.05).unwrap();
-    let mut tail = Vec::new();
-    mama_resume(&price, 0.5, 0.05, false, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &mama(&price, 0.5, 0.05).0[from..], "mama");
-    let from = 40; // past PHASE_START, under LB_PHASE
-    let st = ht_dcphase_state(&price[..from]).unwrap();
-    let mut tail = Vec::new();
-    ht_dcphase_resume(&price, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &ht_dcphase(&price)[from..], "dcphase");
-    let mut tail = Vec::new();
-    ht_sine_resume(&price, true, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &ht_sine(&price).1[from..], "sine");
-    // the trendline family's raw-price window needs `from >= SMOOTH_PRICE_SIZE`
-    let from = 55; // under LB_PHASE
-    let st = ht_trendline_state(&price[..from]).unwrap();
-    let mut tail = Vec::new();
-    ht_trendline_resume(&price, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &ht_trendline(&price)[from..], "trendline");
-    let st = ht_trendmode_state(&price[..from]).unwrap();
-    let mut tail = Vec::new();
-    ht_trendmode_resume(&price, from, &st, &mut tail).unwrap();
-    assert_bits(&tail, &ht_trendmode(&price)[from..], "trendmode");
-}
-
-/// Every HT resume, fed the carried state of a full compute over `price[..from]`,
-/// must reproduce the tail of a full compute over all of `price` — bit-for-bit.
-/// This is the kernel-level twin of `test_mutation_parity`'s append/slice oracle.
-#[test]
-fn ht_resume_is_bit_identical_to_full() {
-    let price = series(250);
-    // `from` values spanning a fresh resume just past lookback, an even and an odd
-    // bar (the core alternates), and a generic large offset.
-    for &from in &[64usize, 65, 100, 200, 249] {
-        let head = &price[..from];
-
-        // DCPERIOD / PHASOR (core-only state).
-        let st = ht_core_state(head).unwrap();
-        let mut v = Vec::new();
-        let _ = ht_dcperiod_resume(&price, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_dcperiod(&price)[from..], "dcperiod");
-        let mut v = Vec::new();
-        let _ = ht_phasor_resume(&price, false, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_phasor(&price).0[from..], "phasor.inphase");
-        let mut v = Vec::new();
-        let _ = ht_phasor_resume(&price, true, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_phasor(&price).1[from..], "phasor.quadrature");
-
-        // DCPHASE / SINE (core + DC-phase ring).
-        let st = ht_dcphase_state(head).unwrap();
-        let mut v = Vec::new();
-        let _ = ht_dcphase_resume(&price, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_dcphase(&price)[from..], "dcphase");
-        let st = ht_sine_state(head).unwrap();
-        let mut v = Vec::new();
-        let _ = ht_sine_resume(&price, false, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_sine(&price).0[from..], "sine.sine");
-        let mut v = Vec::new();
-        let _ = ht_sine_resume(&price, true, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_sine(&price).1[from..], "sine.leadsine");
-
-        // TRENDLINE / TRENDMODE (core + iTrend triple [+ DC-phase / counters]).
-        let st = ht_trendline_state(head).unwrap();
-        let mut v = Vec::new();
-        let _ = ht_trendline_resume(&price, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_trendline(&price)[from..], "trendline");
-        let st = ht_trendmode_state(head).unwrap();
-        let mut v = Vec::new();
-        let _ = ht_trendmode_resume(&price, from, &st, &mut v).unwrap();
-        assert_bits(&v, &ht_trendmode(&price)[from..], "trendmode");
-
-        // MAMA / FAMA (core + [mama, fama, prev_phase]).
-        let st = mama_state(head, 0.5, 0.05).unwrap();
-        let mut v = Vec::new();
-        let _ = mama_resume(&price, 0.5, 0.05, false, from, &st, &mut v).unwrap();
-        assert_bits(&v, &mama(&price, 0.5, 0.05).0[from..], "mama");
-        let mut v = Vec::new();
-        let _ = mama_resume(&price, 0.5, 0.05, true, from, &st, &mut v).unwrap();
-        assert_bits(&v, &mama(&price, 0.5, 0.05).1[from..], "mama.fama");
+    for (from, line, second, expected, label) in [
+        (20usize, HilbertLine::DcPeriod, false, ht_dcperiod(&price), "dcperiod"),
+        (20, HilbertLine::Phasor, true, ht_phasor(&price).1, "phasor"),
+        (20, HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, mama(&price, 0.5, 0.05).0, "mama"),
+        (40, HilbertLine::DcPhase, false, ht_dcphase(&price), "dcphase"),
+        (40, HilbertLine::Sine, true, ht_sine(&price).1, "sine"),
+        (55, HilbertLine::TrendLine, false, ht_trendline(&price), "trendline"),
+        (55, HilbertLine::TrendMode, false, ht_trendmode(&price), "trendmode"),
+    ] {
+        let kernel = IndicatorKernel::Hilbert { line, second };
+        let st = capture_words(kernel.clone(), &[&price[..from]], 0).unwrap();
+        let (tail, _) = resume_batch(kernel, &[&price], 0, from, &st).unwrap();
+        assert_bits(&tail, &expected[from..], label);
     }
 }
 
-/// Chained resumes (append one bar at a time, threading the returned state) must
-/// also stay bit-identical — the live-tick pattern, where each fulfill resumes
-/// from the previous fulfill's carried state.
+#[test]
+fn ht_resume_is_bit_identical_to_full() {
+    use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::IndicatorKernel;
+    let price = series(250);
+    let cases = [
+        (HilbertLine::DcPeriod, false, ht_dcperiod(&price), "dcperiod"),
+        (HilbertLine::Phasor, false, ht_phasor(&price).0, "phasor.inphase"),
+        (HilbertLine::Phasor, true, ht_phasor(&price).1, "phasor.quadrature"),
+        (HilbertLine::DcPhase, false, ht_dcphase(&price), "dcphase"),
+        (HilbertLine::Sine, false, ht_sine(&price).0, "sine.sine"),
+        (HilbertLine::Sine, true, ht_sine(&price).1, "sine.leadsine"),
+        (HilbertLine::TrendLine, false, ht_trendline(&price), "trendline"),
+        (HilbertLine::TrendMode, false, ht_trendmode(&price), "trendmode"),
+        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, mama(&price, 0.5, 0.05).0, "mama"),
+        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, true, mama(&price, 0.5, 0.05).1, "mama.fama"),
+    ];
+    for &from in &[64usize, 65, 100, 200, 249] {
+        let head = &price[..from];
+        for (line, second, full, label) in &cases {
+            let kernel = IndicatorKernel::Hilbert { line: *line, second: *second };
+            let st = capture_words(kernel.clone(), &[head], 0).unwrap();
+            let (tail, _) = resume_batch(kernel, &[&price], 0, from, &st).unwrap();
+            assert_bits(&tail, &full[from..], label);
+        }
+    }
+}
+
 #[test]
 fn ht_resume_chains_bit_identical() {
+    use crate::raw::codec_test_support::{capture_words, resume_one};
+    use crate::IndicatorKernel;
     let price = series(160);
     let full = ht_dcphase(&price);
-    let mut state = ht_dcphase_state(&price[..150]).unwrap();
-    // Collect each single-bar chained result, then compare the whole tail with the
-    // bit-exact oracle (which reads both operands unconditionally on the happy path).
+    let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPhase, second: false };
+    let mut state = capture_words(kernel.clone(), &[&price[..150]], 0).unwrap();
     let mut chained = Vec::with_capacity(price.len() - 150);
     for from in 150..price.len() {
-        let mut v = Vec::new();
-        let st = ht_dcphase_resume(&price[..from + 1], from, &state, &mut v).unwrap();
-        assert_eq!(v.len(), 1);
-        chained.push(v[0]);
+        let (v, st) = resume_one(kernel.clone(), &[&price[..from + 1]], 0, from, &state).unwrap();
+        chained.push(v);
         state = st;
     }
     assert_bits(&chained, &full[150..], "chained dcphase");
 }
 
-/// Resume guards: at/under the core warm-up every HT resume declines (`None` →
-/// caller falls back); the price-windowed trendline / trendmode additionally
-/// decline before a full dominant-cycle window is visible.
 #[test]
-fn ht_resume_declines_below_warmup() {
+fn ht_resume_declines_misaligned_row_and_resumes_from_warmup() {
+    use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::IndicatorKernel;
     let price = series(120);
-    let st = ht_core_state(&price).unwrap();
-    assert!(ht_dcperiod_resume(&price, PERIOD_START, &st, &mut Vec::new()).is_none());
-    assert!(ht_phasor_resume(&price, false, PERIOD_START, &st, &mut Vec::new()).is_none());
-    let st = ht_dcphase_state(&price).unwrap();
-    assert!(ht_dcphase_resume(&price, PHASE_START, &st, &mut Vec::new()).is_none());
-    assert!(ht_sine_resume(&price, true, PHASE_START, &st, &mut Vec::new()).is_none());
-    // Trendline / trendmode need `from >= SMOOTH_PRICE_SIZE` for the raw-price window.
-    let st = ht_trendline_state(&price).unwrap();
-    assert!(ht_trendline_resume(&price, SMOOTH_PRICE_SIZE - 1, &st, &mut Vec::new()).is_none());
-    let st = ht_trendmode_state(&price).unwrap();
-    assert!(ht_trendmode_resume(&price, SMOOTH_PRICE_SIZE - 1, &st, &mut Vec::new()).is_none());
-    // Under-warm-up series carry no state at all.
-    let tiny = series(PERIOD_START);
-    assert!(ht_core_state(&tiny).is_none());
-    assert!(mama_state(&tiny, 0.5, 0.05).is_none());
-    // The phase family's recurrence starts later, at PHASE_START.
-    let tiny = series(PHASE_START);
-    assert!(ht_dcphase_state(&tiny).is_none());
-    assert!(ht_trendline_state(&tiny).is_none());
-    assert!(ht_trendmode_state(&tiny).is_none());
+    for (line, second, full, cut) in [
+        (HilbertLine::DcPeriod, false, ht_dcperiod(&price), PERIOD_START),
+        (HilbertLine::Phasor, false, ht_phasor(&price).0, PERIOD_START),
+        (HilbertLine::DcPhase, false, ht_dcphase(&price), PHASE_START),
+        (HilbertLine::Sine, true, ht_sine(&price).1, PHASE_START),
+        (HilbertLine::TrendLine, false, ht_trendline(&price), SMOOTH_PRICE_SIZE - 1),
+        (HilbertLine::TrendMode, false, ht_trendmode(&price), SMOOTH_PRICE_SIZE - 1),
+    ] {
+        let kernel = IndicatorKernel::Hilbert { line, second };
+        let st_full = capture_words(kernel.clone(), &[&price], 0).unwrap();
+        assert!(resume_batch(kernel.clone(), &[&price], 0, cut, &st_full).is_err());
+        let st_warm = capture_words(kernel.clone(), &[&price[..cut]], 0).unwrap();
+        let (tail, _) = resume_batch(kernel, &[&price], 0, cut, &st_warm).unwrap();
+        assert_bits(&tail, &full[cut..], "warmup resume");
+    }
 }
 
-/// Defensive state-length guards: every HT resume bails (`None`) when handed a state
-/// shorter than its layout needs — a truncated `HtCore` (`deserialize`), or a core that
-/// deserializes but lacks the trailing per-output rings/scalars. `from` is past each
-/// resume's warm-up so the length check (not the warm-up check) is what declines.
 #[test]
 fn ht_resume_declines_on_short_state() {
+    use crate::raw::codec_test_support::resume_batch;
+    use crate::IndicatorKernel;
     let price = series(120);
-
-    // The setup cannot extract a fixed-size core from this state.
     let stub = vec![0.0; CORE_STATE_LEN - 1];
-    assert!(ht_dcperiod_resume(&price, 20, &stub, &mut Vec::new()).is_none());
-
-    // A bare core (exactly CORE_STATE_LEN) is missing the per-output tail.
     let core_only = vec![0.0; CORE_STATE_LEN];
-    // DCPHASE / SINE need CORE_STATE_LEN + DCPHASE_STATE_LEN.
-    assert!(ht_dcphase_resume(&price, 40, &core_only, &mut Vec::new()).is_none());
-    assert!(ht_sine_resume(&price, false, 40, &core_only, &mut Vec::new()).is_none());
-    // TRENDLINE needs CORE_STATE_LEN + 3; `from >= SMOOTH_PRICE_SIZE` so the
-    // warm-up guard passes and the length guard is what fires.
-    assert!(ht_trendline_resume(&price, SMOOTH_PRICE_SIZE, &core_only, &mut Vec::new()).is_none());
-    // TRENDMODE needs exactly CORE_STATE_LEN + DCPHASE_STATE_LEN + 3 + 4.
-    assert!(ht_trendmode_resume(&price, SMOOTH_PRICE_SIZE, &core_only, &mut Vec::new()).is_none());
-    // MAMA / FAMA need CORE_STATE_LEN + 3.
-    assert!(mama_resume(&price, 0.5, 0.05, false, 20, &core_only, &mut Vec::new()).is_none());
+    for (line, second, from, bad) in [
+        (HilbertLine::DcPeriod, false, 20usize, &stub[..]),
+        (HilbertLine::DcPhase, false, 40, &core_only[..]),
+        (HilbertLine::Sine, false, 40, &core_only[..]),
+        (HilbertLine::TrendLine, false, SMOOTH_PRICE_SIZE, &core_only[..]),
+        (HilbertLine::TrendMode, false, SMOOTH_PRICE_SIZE, &core_only[..]),
+        (HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, false, 20, &core_only[..]),
+    ] {
+        let kernel = IndicatorKernel::Hilbert { line, second };
+        assert!(resume_batch(kernel, &[&price], 0, from, bad).is_err());
+    }
 }
 
 #[test]
 fn dcperiod_single_row_matches_the_batch_resume_state() {
+    use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
+    use crate::{IndicatorCodec, IndicatorKernel};
+    use volas_core::{Clock, IndicatorOptions};
+    let kernel = IndicatorKernel::Hilbert { line: HilbertLine::DcPeriod, second: false };
+    let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
+    let ws = workspace();
     for scale in [1.0, 2f64.powi(-800), 2f64.powi(1001)] {
         let prices: Vec<_> = series(120).into_iter().map(|x| x * scale).collect();
         let row = prices.len() - 1;
-        let state = ht_core_state(&prices[..row]).unwrap();
-        let mut out = Vec::new();
-        let expected = ht_dcperiod_resume(&prices, row, &state, &mut out).unwrap();
-        let mut next = vec![0.0; state.len()];
-        let value = ht_dcperiod_resume_one(&prices, row, &state, &mut next).unwrap();
+        let state = capture_words(kernel.clone(), &[&prices[..row]], 0).unwrap();
+        let (out, expected) = resume_batch(kernel.clone(), &[&prices], 0, row, &state).unwrap();
+        let (value, next) = resume_one(kernel.clone(), &[&prices], 0, row, &state).unwrap();
         assert_eq!(value.to_bits(), out[0].to_bits());
         assert_bits(&next, &expected, "single-row state");
-        assert!(ht_dcperiod_resume_one(&prices, row + 1, &state, &mut next).is_none());
-        assert!(ht_dcperiod_resume_one(&prices, row, &state, &mut next[..1]).is_none());
+        assert!(resume_one(kernel.clone(), &[&prices], 0, row + 1, &state).is_err());
+        let mut short = [0.0; 1];
+        assert!(codec.advance_words(&state, &mut short, row, &[Some(prices[row])], Clock::Observations, &ws).is_err());
     }
 }
 
-/// A carried state no computation wrote — a ring cursor or DC-phase index out of its
-/// ring, a parity not 0 / 1 — is refused by every resume, never used to index.
 #[test]
 fn a_forged_state_is_refused() {
+    use crate::raw::codec_test_support::{capture_words, resume_batch};
+    use crate::IndicatorKernel;
     let price = series(120);
     let head = &price[..80];
+    const HEADER: usize = 31;
     let forge = |mut st: Vec<f64>, at: usize, v: f64| {
-        st[at] = v;
+        st[HEADER + at] = v;
         st
     };
-    let core = ht_core_state(head).unwrap();
+    let dc_k = IndicatorKernel::Hilbert { line: HilbertLine::DcPeriod, second: false };
+    let ph_k = IndicatorKernel::Hilbert { line: HilbertLine::Phasor, second: true };
+    let dcp_k = IndicatorKernel::Hilbert { line: HilbertLine::DcPhase, second: false };
+    let sin_k = IndicatorKernel::Hilbert { line: HilbertLine::Sine, second: false };
+    let tl_k = IndicatorKernel::Hilbert { line: HilbertLine::TrendLine, second: false };
+    let tm_k = IndicatorKernel::Hilbert { line: HilbertLine::TrendMode, second: false };
+    let mama_k = IndicatorKernel::Hilbert { line: HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 }, second: false };
+
+    let core = capture_words(dc_k.clone(), &[head], 0).unwrap();
+    let ph_core = capture_words(ph_k.clone(), &[head], 0).unwrap();
+    // HilbertActivity layout after HEADER: [seen, status, used, prices[50], input_scale[2], ...core...]
+    let off = 3 + SMOOTH_PRICE_SIZE + 2;
     for (at, v) in [(3, 3.0), (3, 1e9), (3, -1.0), (3, 0.5), (3, f64::NAN), (4, 0.5), (4, 2.0)] {
-        let st = forge(core.clone(), at, v);
-        assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "cursor {at}={v}");
-        assert!(ht_phasor_resume(&price, true, 80, &st, &mut Vec::new()).is_none());
+        assert!(resume_batch(dc_k.clone(), &[&price], 0, 80, &forge(core.clone(), off + at, v)).is_err(), "cursor {at}={v}");
+        assert!(resume_batch(ph_k.clone(), &[&price], 0, 80, &forge(ph_core.clone(), off + at, v)).is_err());
     }
     for (at, v) in [(CORE_STATE_LEN - 3, 2.0), (CORE_STATE_LEN - 2, -1101.0), (CORE_STATE_LEN - 2, 0.5),
         (CORE_STATE_LEN - 2, f64::NAN), (CORE_STATE_LEN - 1, 1.0)] {
-        let st = forge(core.clone(), at, v);
-        assert!(ht_dcperiod_resume(&price, 80, &st, &mut Vec::new()).is_none(), "scale word {at}={v}");
+        assert!(resume_batch(dc_k.clone(), &[&price], 0, 80, &forge(core.clone(), off + at, v)).is_err(), "scale word {at}={v}");
     }
-    let mama_st = forge(mama_state(head, 0.5, 0.05).unwrap(), 3, 7.0);
-    assert!(mama_resume(&price, 0.5, 0.05, false, 80, &mama_st, &mut Vec::new()).is_none());
-    let tl = forge(ht_trendline_state(head).unwrap(), 3, 4.0);
-    assert!(ht_trendline_resume(&price, 80, &tl, &mut Vec::new()).is_none());
-    // the DC-phase ring index sits right after the core and the phase
-    let dc = ht_dcphase_state(head).unwrap();
+    let mama_st = forge(capture_words(mama_k.clone(), &[head], 0).unwrap(), off + 3, 7.0);
+    assert!(resume_batch(mama_k, &[&price], 0, 80, &mama_st).is_err());
+    let tl = forge(capture_words(tl_k.clone(), &[head], 0).unwrap(), off + 3, 4.0);
+    assert!(resume_batch(tl_k, &[&price], 0, 80, &tl).is_err());
+    let dc = capture_words(dcp_k.clone(), &[head], 0).unwrap();
+    let sin = capture_words(sin_k.clone(), &[head], 0).unwrap();
     for v in [50.0, 1e12, -2.0, 1.5] {
-        let st = forge(dc.clone(), CORE_STATE_LEN + 1, v);
-        assert!(ht_dcphase_resume(&price, 80, &st, &mut Vec::new()).is_none(), "dc idx {v}");
-        assert!(ht_sine_resume(&price, false, 80, &st, &mut Vec::new()).is_none());
+        assert!(resume_batch(dcp_k.clone(), &[&price], 0, 80, &forge(dc.clone(), off + CORE_STATE_LEN + 1, v)).is_err(), "dc idx {v}");
+        assert!(resume_batch(sin_k.clone(), &[&price], 0, 80, &forge(sin.clone(), off + CORE_STATE_LEN + 1, v)).is_err());
     }
-    let tm = forge(ht_trendmode_state(head).unwrap(), CORE_STATE_LEN + 1, 99.0);
-    assert!(ht_trendmode_resume(&price, 80, &tm, &mut Vec::new()).is_none());
-    // a well-formed state still resumes
-    assert!(ht_dcphase_resume(&price, 80, &dc, &mut Vec::new()).is_some());
+    let tm = forge(capture_words(tm_k.clone(), &[head], 0).unwrap(), off + CORE_STATE_LEN + 1, 99.0);
+    assert!(resume_batch(tm_k, &[&price], 0, 80, &tm).is_err());
+    assert!(resume_batch(dcp_k, &[&price], 0, 80, &dc).is_ok());
 }
 
 #[test]

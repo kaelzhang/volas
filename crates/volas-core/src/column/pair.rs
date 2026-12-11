@@ -63,14 +63,14 @@ impl<'a> Pair<'a> {
         a: &[T],
         b: &[T],
         valid: &Validity,
-        paired: impl FnOnce(&[T], &[T]) -> Vec<U>,
+        paired: impl FnOnce(&[T], &[T]) -> Result<Vec<U>>,
         f: impl Fn(T, T) -> U,
-    ) -> Vec<U> {
+    ) -> Result<Vec<U>> {
         if valid.has_nulls() {
             return with_rows!(self, |li, ri| {
-                (0..self.rows).map(|i| {
+                stats::collect_rows((0..self.rows).map(|i| {
                     if valid.is_valid_in_bounds(i) { f(a[li(i)], b[ri(i)]) } else { U::default() }
-                }).collect()
+                }))
             });
         }
         match self.cell {
@@ -81,7 +81,7 @@ impl<'a> Pair<'a> {
     }
 
     /// IEEE `+ - *`, with the operator chosen once outside the row loop.
-    fn float_binary<T>(&self, a: &[T], b: &[T], op: BinOp, valid: &Validity) -> Vec<T>
+    fn float_binary<T>(&self, a: &[T], b: &[T], op: BinOp, valid: &Validity) -> Result<Vec<T>>
     where
         T: Copy + Default + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
     {
@@ -90,7 +90,7 @@ impl<'a> Pair<'a> {
 
     fn paired_values<T: Copy, U: Default>(
         &self, a: &[T], b: &[T], valid: &Validity, f: impl Fn(T, T) -> U,
-    ) -> Vec<U> {
+    ) -> Result<Vec<U>> {
         self.floats(a, b, valid, |a, b| float_output(a, b, &f), &f)
     }
 
@@ -133,10 +133,10 @@ impl<'a> Pair<'a> {
         let valid = self.nulls()?;
         let (l, r) = (self.left, self.right);
         match (op, dtype, &l.data, &r.data) {
-            (ArithOp::Bin(op), DType::Bool, ColumnData::Bool(a, _), ColumnData::Bool(b, _)) => {
+            (ArithOp::Bin(op), DType::Bool, ColumnValues::Bool(a), ColumnValues::Bool(b)) => {
                 let values = match op {
-                    BinOp::Add => self.paired_values(a, b, &valid, |x, y| x || y),
-                    BinOp::Mul => self.paired_values(a, b, &valid, |x, y| x && y),
+                    BinOp::Add => self.paired_values(a, b, &valid, |x, y| x || y)?,
+                    BinOp::Mul => self.paired_values(a, b, &valid, |x, y| x && y)?,
                     BinOp::Sub => unreachable!("Boolean subtraction is rejected before arithmetic"),
                 };
                 Ok(Column::bool_masked(values, valid))
@@ -150,16 +150,16 @@ impl<'a> Pair<'a> {
                 Ok(Column::i32_masked(out, valid))
             }
             (ArithOp::FloorDiv, DType::I64 | DType::I32, _, _) => self.integer_floordiv(dtype, valid),
-            (ArithOp::Bin(op), DType::F32, ColumnData::F32(a, _), ColumnData::F32(b, _)) =>
-                Column::f32_with(self.float_binary(a, b, op, &valid), valid),
-            (ArithOp::Div, DType::F64, ColumnData::F32(a, _), ColumnData::F32(b, _)) =>
-                Column::f64_with(self.paired_values(a, b, &valid, |x, y| f64::from(x) / f64::from(y)), valid),
+            (ArithOp::Bin(op), DType::F32, ColumnValues::F32(a), ColumnValues::F32(b)) =>
+                Column::f32_with(self.float_binary(a, b, op, &valid)?, valid),
+            (ArithOp::Div, DType::F64, ColumnValues::F32(a), ColumnValues::F32(b)) =>
+                Column::f64_with(self.paired_values(a, b, &valid, |x, y| f64::from(x) / f64::from(y))?, valid),
             (_, DType::F64, _, _) => {
                 let (left, right) = self.float64_operands(op, &valid)?;
                 let values = match op {
-                    ArithOp::Bin(op) => self.float_binary(&left, &right, op, &valid),
-                    ArithOp::Div => self.paired_values(&left, &right, &valid, std::ops::Div::div),
-                    ArithOp::FloorDiv => self.floats(&left, &right, &valid, float_floordiv_slice, float_floordiv),
+                    ArithOp::Bin(op) => self.float_binary(&left, &right, op, &valid)?,
+                    ArithOp::Div => self.paired_values(&left, &right, &valid, std::ops::Div::div)?,
+                    ArithOp::FloorDiv => self.floats(&left, &right, &valid, float_floordiv_slice, float_floordiv)?,
                 };
                 Column::f64_with(values, valid)
             }
@@ -188,7 +188,7 @@ impl<'a> Pair<'a> {
                     return Err(outside_f64_domain(value, name));
                 }
             }
-            Ok(Cow::Owned((0..rows).map(|i| if present(i) { column.get_f64(i) } else { 0.0 }).collect()))
+            Ok(Cow::Owned(stats::collect_rows((0..rows).map(|i| if present(i) { column.get_f64(i) } else { 0.0 }))?))
         };
         Ok((values(self.left, CellSide::Left)?, values(self.right, CellSide::Right)?))
     }
@@ -253,25 +253,26 @@ impl<'a> Pair<'a> {
             self.left.require_same_len(self.right)?;
         }
         let (a, b, n) = (self.left, self.right, self.rows);
-        let numeric_like = |c: &Column| c.dtype().is_numeric() || matches!(c, Column { data: ColumnData::Bool(..) });
-        with_rows!(self, |li, ri| Ok(match (&a.data, &b.data) {
-            (ColumnData::F64(x, xv), ColumnData::F64(y, yv)) => mapped_orders(n, &map, |i| {
+        let (xv, yv) = (&a.validity, &b.validity);
+        let numeric_like = |c: &Column| c.dtype().is_numeric() || matches!(c.data, ColumnValues::Bool(_));
+        with_rows!(self, |li, ri| match (&a.data, &b.data) {
+            (ColumnValues::F64(x), ColumnValues::F64(y)) => mapped_orders(n, &map, |i| {
                 (xv.is_valid_in_bounds(li(i)) && yv.is_valid_in_bounds(ri(i))).then(|| x[li(i)].partial_cmp(&y[ri(i)])).flatten()
             }),
-            (ColumnData::F32(x, xv), ColumnData::F32(y, yv)) => mapped_orders(n, &map, |i| {
+            (ColumnValues::F32(x), ColumnValues::F32(y)) => mapped_orders(n, &map, |i| {
                 (xv.is_valid_in_bounds(li(i)) && yv.is_valid_in_bounds(ri(i))).then(|| x[li(i)].partial_cmp(&y[ri(i)])).flatten()
             }),
-            (ColumnData::Str(x, xv), ColumnData::Str(y, yv)) => mapped_orders(n, &map, |i| {
+            (ColumnValues::Str(x), ColumnValues::Str(y)) => mapped_orders(n, &map, |i| {
                 let (p, q) = (li(i), ri(i));
                 // SAFETY: `p` / `q` are rows of their columns: `i < n` and the
                 // operands were checked to pair `n` rows (or to be one cell).
                 (xv.is_valid(p) && yv.is_valid(q)).then(|| unsafe { x.get_unchecked(p).cmp(y.get_unchecked(q)) })
             }),
-            (ColumnData::Datetime(x, xv), ColumnData::Datetime(y, yv)) => mapped_orders(n, &map, |i| {
+            (ColumnValues::Datetime(x), ColumnValues::Datetime(y)) => mapped_orders(n, &map, |i| {
                 let (p, q) = (li(i), ri(i));
                 (xv.is_valid_in_bounds(p) && yv.is_valid_in_bounds(q)).then(|| x[p].cmp(&y[q]))
             }),
-            (ColumnData::Bool(x, xv), ColumnData::Bool(y, yv)) => mapped_orders(n, &map, |i| {
+            (ColumnValues::Bool(x), ColumnValues::Bool(y)) => mapped_orders(n, &map, |i| {
                 (xv.is_valid(li(i)) && yv.is_valid(ri(i))).then(|| x[li(i)].cmp(&y[ri(i)]))
             }),
             _ if numeric_like(a) && numeric_like(b) => match (a.dtype().is_float(), b.dtype().is_float()) {
@@ -288,14 +289,12 @@ impl<'a> Pair<'a> {
                         .flatten()
                 }),
             },
-            _ => {
-                return Err(VolasError::DType(format!(
-                    "cannot compare a {} column with a {} column",
-                    a.dtype(),
-                    b.dtype()
-                )))
-            }
-        }))
+            _ => Err(VolasError::DType(format!(
+                "cannot compare a {} column with a {} column",
+                a.dtype(),
+                b.dtype()
+            ))),
+        })
     }
 }
 
@@ -304,9 +303,9 @@ impl Column {
     /// place; a narrower integer or bool column is widened into one buffer.
     fn i64_values(&self) -> Result<Cow<'_, [i64]>> {
         Ok(match &self.data {
-            ColumnData::I64(v, _) => Cow::Borrowed(v.as_slice()),
-            ColumnData::I32(v, _) => Cow::Owned(map_rows(v, i64::from)),
-            ColumnData::Bool(v, _) => Cow::Owned(map_rows(v, i64::from)),
+            ColumnValues::I64(v) => Cow::Borrowed(v.as_slice()),
+            ColumnValues::I32(v) => Cow::Owned(map_rows(v, i64::from)?),
+            ColumnValues::Bool(v) => Cow::Owned(map_rows(v, i64::from)?),
             _ => Cow::Owned(self.as_i64_vec()?),
         })
     }
@@ -314,16 +313,16 @@ impl Column {
     /// The values as `i32` (an `I32` column in place, a bool column as 0 / 1).
     fn i32_values(&self) -> Result<Cow<'_, [i32]>> {
         Ok(match &self.data {
-            ColumnData::I32(v, _) => Cow::Borrowed(v.as_slice()),
-            ColumnData::Bool(v, _) => Cow::Owned(map_rows(v, i32::from)),
+            ColumnValues::I32(v) => Cow::Borrowed(v.as_slice()),
+            ColumnValues::Bool(v) => Cow::Owned(map_rows(v, i32::from)?),
             _ => Cow::Owned(self.as_i32_vec()?),
         })
     }
 }
 
 /// `f` of every row into an exactly sized buffer.
-fn map_rows<T: Copy, U>(values: &[T], f: impl Fn(T) -> U) -> Vec<U> {
-    let mut out = Vec::with_capacity(values.len());
+fn map_rows<T: Copy, U>(values: &[T], f: impl Fn(T) -> U) -> Result<Vec<U>> {
+    let mut out = crate::reserve_rows(values.len(), "column values")?;
     out.extend(values.iter().map(|&x| f(x)));
-    out
+    Ok(out)
 }

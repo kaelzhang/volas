@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import DataFrame
+from volas import DataFrame, errors
 from test.harness.continuation import raw_checkpoint_for
 
 
@@ -40,7 +40,7 @@ def test_rejected_publish_then_identical_retry_keeps_checkpoints(mode):
     live, stamp = held_history(mode)
     before = live.copy()
     for _ in range(2):
-        with pytest.raises(TypeError, match='close'):
+        with pytest.raises(errors.PrecisionLossError, match='close'):
             live.append(incoming(stamp, 1))
         assert live['close'].to_list() == [2**53]
         assert live.equals(before)
@@ -54,7 +54,7 @@ def test_rejected_publish_then_identical_retry_keeps_checkpoints(mode):
 @pytest.mark.parametrize('mode', ['refold', 'fold', 'resend'])
 def test_rejected_publish_then_legal_correction_keeps_checkpoints(mode):
     live, stamp = held_history(mode)
-    with pytest.raises(TypeError, match='close'):
+    with pytest.raises(errors.PrecisionLossError, match='close'):
         live.append(incoming(stamp, 1))
     live.append(incoming(stamp, -1))
     assert live['close'].to_list() == [9007199254740991]
@@ -64,7 +64,7 @@ def test_rejected_publish_then_legal_correction_keeps_checkpoints(mode):
 
 @pytest.mark.parametrize('mode', ['refold', 'fold', 'resend'])
 @pytest.mark.parametrize('order,error', [
-    (('close', 'volume'), TypeError), (('volume', 'close'), OverflowError),
+    (('close', 'volume'), errors.PrecisionLossError), (('volume', 'close'), OverflowError),
 ])
 def test_publish_validates_all_columns_in_destination_order(mode, order, error):
     live, stamp = held_history(mode, order)
@@ -87,7 +87,7 @@ def test_multibar_publish_validates_history_before_committing_any_bar(mode):
     bars = DataFrame({'close': np.array([-2, 3], dtype='int64'),
                       'volume': np.array([0, 0], dtype='int64')}, index=stamps)
     for _ in range(2):
-        with pytest.raises(TypeError, match='close'):
+        with pytest.raises(errors.PrecisionLossError, match='close'):
             live.append(bars)
         assert live['close'].to_list() == [2**53]
         assert live.equals(before)
@@ -98,7 +98,7 @@ def test_multibar_publish_validates_history_before_committing_any_bar(mode):
 
 def test_failed_resend_does_not_become_the_next_prefix():
     live, stamp = held_history('resend')
-    with pytest.raises(TypeError, match='close'):
+    with pytest.raises(errors.PrecisionLossError, match='close'):
         live.append(incoming(stamp, 1))
     later = stamp + pd.Timedelta(minutes=1)
     live.append(incoming(later, -1))
@@ -151,7 +151,7 @@ def test_multibar_fold_checks_each_intermediate_value_against_raw_history():
     before = pickle.dumps(live)
     bars = DataFrame({'close': [0, 1, -2], 'volume': [0, 0, 0]},
                      index=pd.date_range(stamp + pd.Timedelta(minutes=1), periods=3, freq='min'))
-    with pytest.raises(TypeError, match='9007199254740993 is not exactly representable as float64'):
+    with pytest.raises(ValueError, match='9007199254740993 is not exactly representable as float64'):
         live.append(bars)
     assert pickle.dumps(live) == before
     live.append(incoming(stamp + pd.Timedelta(minutes=2), -1))

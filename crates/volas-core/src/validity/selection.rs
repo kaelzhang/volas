@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use crate::buffer::Buffer;
 use crate::error::Result;
 
-use super::{Bitmap, MissingPrefix, Validity, ValidityStorage, fill_present, words_for};
+use super::{fill_present, words_for, Bitmap, MissingPrefix, Validity, ValidityStorage};
 
 impl MissingPrefix {
     fn slice(self, start: usize, end: usize) -> Validity {
@@ -83,14 +83,18 @@ impl Validity {
         let len = end - start;
         let full_capacity = words_for(len + spare).saturating_sub(1);
         let bytes = Self::live_slice_bytes(len, spare);
-        let words_bytes = if full_capacity == 0 { 0 } else { (full_capacity + 1) as u128 * size_of::<u64>() as u128 };
+        let words_bytes = if full_capacity == 0 {
+            0
+        } else {
+            (full_capacity + 1) as u128 * size_of::<u64>() as u128
+        };
         admitted.claim_external(slot, bytes - words_bytes);
         let mut bm = if full_capacity == 0 {
             let last = match self.bitmap() {
                 None => u64::MAX.checked_shr((64 - len) as u32).unwrap_or(0),
-                Some(bm) => (start..end).enumerate().fold(0, |word, (bit, row)| {
-                    word | (u64::from(bm.get(row)) << bit)
-                }),
+                Some(bm) => (start..end)
+                    .enumerate()
+                    .fold(0, |word, (bit, row)| word | (u64::from(bm.get(row)) << bit)),
             };
             Bitmap {
                 full: Buffer::empty(),

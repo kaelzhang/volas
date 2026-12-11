@@ -443,9 +443,15 @@ def test_an_assignment_converts_the_hidden_rows_exactly_or_raises():
     w = volas.DataFrame({'n': np.arange(6, dtype='int64'), 'f': [0.5] * 6}, window=2, max_lookback=2)
     w['n'] = [1.5, 2.5]  # int hidden rows convert to float exactly
     assert w.dtypes['n'] == 'float64' and w['n'].to_list() == [1.5, 2.5]
-    with pytest.raises(TypeError, match="cannot assign int64 values to column 'f' of a windowed frame"):
+    with pytest.raises(volas.errors.PrecisionLossError, match="cannot assign int64 values to column 'f' of a windowed frame") as ei:
         w['f'] = np.array([1, 2], dtype='int64')
+    assert isinstance(ei.value, ValueError)
     assert w['f'].to_list() == [0.5, 0.5]
+    wide = volas.DataFrame({'big': np.array([1 << 40] * 6, dtype='int64')}, window=2, max_lookback=2)
+    with pytest.raises(volas.errors.OutOfBoundsError, match="cannot assign int32 values to column 'big' of a windowed frame") as ei:
+        wide['big'] = np.array([1, 2], dtype='int32')
+    assert isinstance(ei.value, OverflowError)
+    assert wide['big'].to_list() == [1 << 40, 1 << 40]
     with pytest.raises(ValueError, match=r'length of values \(3\) does not match the window length \(2\)'):
         w['f'] = [1.0, 2.0, 3.0]
 
@@ -531,8 +537,9 @@ def test_a_narrowing_assignment_must_hold_the_hidden_rows_exactly(time_frame):
         rows(bars(100), 0, 100), window=4, max_lookback=['ema:5', 'ma:5'], time_frame=time_frame,
     )
     v32 = np.array([101.1, 101.2, 101.3, 101.4], dtype=np.float32)
-    with pytest.raises(TypeError, match="cannot assign float32 values to column 'close'"):
+    with pytest.raises(volas.errors.PrecisionLossError, match="cannot assign float32 values to column 'close'") as ei:
         w['close'] = v32
+    assert isinstance(ei.value, ValueError)
     assert w.dtypes['close'] == 'float64'
     # hidden values a float32 holds exactly are kept
     exact = volas.DataFrame(

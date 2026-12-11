@@ -53,12 +53,12 @@ fn scalar_windows(
     work("wide sums", n, || {
         let mut sums = SlidingWideSums::new(period);
         for i in 0..n {
-            sums.step_values(i, |j| [data[j], data[j].abs()]);
+            sums.try_step_values(i, |j| [data[j], data[j].abs()]).unwrap();
             for k in 0..2 {
                 assert!(sums.sum(k).unwrap().word_count() <= 64);
             }
             if read {
-                emit(i, "wide sums", sums.values().map(f64::to_bits).to_vec());
+                emit(i, "wide sums", sums.try_values().unwrap().map(f64::to_bits).to_vec());
             }
         }
     });
@@ -76,14 +76,15 @@ fn scalar_windows(
         let term = |i| Some([data[i]]);
         for i in 0..n {
             let start = (i + 1).saturating_sub(period);
-            sums.step(
+            sums.try_step(
                 i % period == 0,
                 i + 1 >= period,
                 start..=i,
                 i.checked_sub(period).and_then(term),
                 term(i),
                 term,
-            );
+            )
+            .unwrap();
             if read {
                 emit(
                     i,
@@ -96,33 +97,33 @@ fn scalar_windows(
     work("variance", n, || {
         let mut variance = SlidingVariance::new(n);
         for i in period - 1..n {
-            variance.step(i, period, &row);
+            variance.try_step(i, period, &row).unwrap();
             if read {
-                let (mean, moment) = variance.mean_and_moment();
+                let (mean, moment) = variance.try_mean_and_moment().unwrap();
                 emit(i, "variance", wide_bits([mean, moment]));
             }
         }
     });
     work("anchored variance", n, || {
-        let mut variance = SlidingVariance::anchored(0);
+        let mut variance = SlidingVariance::anchored(0, None);
         for i in period - 1..n {
-            variance.step(i, period, &row);
+            variance.try_step(i, period, &row).unwrap();
             if read {
-                let (mean, std) = variance.read_mean_std(0);
+                let (mean, std) = variance.try_read_mean_std(0).unwrap();
                 emit(
                     i,
                     "anchored variance",
                     vec![
                         mean.to_bits(),
                         std.to_bits(),
-                        variance.read_var_stat(Some(1.0)).to_bits(),
+                        variance.try_read_var_stat(Some(1.0)).unwrap().to_bits(),
                     ],
                 );
             }
         }
     });
     work("weighted mean", n, || {
-        let mut sum = SlidingWma::default();
+        let mut sum = SlidingWmaState::default();
         for i in period - 1..n {
             sum.step(i, period, data);
             if read {
@@ -131,9 +132,9 @@ fn scalar_windows(
         }
     });
     work("linear sums", n, || {
-        let mut sum = SlidingLinear::default();
+        let mut sum = SlidingLinearState::default();
         for i in period - 1..n {
-            sum.step(i, period, data);
+            sum.try_step(i, period, data).unwrap();
             if read {
                 emit(
                     i,
@@ -194,24 +195,24 @@ fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str
         for i in period - 1..n {
             let anchor = shift_row(i, i, period);
             let k = (data[anchor], other[anchor]);
-            correlation.advance_passthrough(i, period, data, &other, k);
+            correlation.try_advance_passthrough(i, period, data, &other, k).unwrap();
             emit(
                 i,
                 "correlation",
-                vec![correlation.step(i, period, data, &other, k).to_bits()],
+                vec![correlation.try_step(i, period, data, &other, k).unwrap().to_bits()],
             );
         }
     });
     work("beta", n, || {
-        let mut beta = SlidingBeta::default();
+        let mut beta = SlidingBetaState::default();
         let plain = |i: usize| (data[i], -data[i], true);
         let wide = |i: usize| (Quotient::of(data[i]), Quotient::of(-data[i]));
         for i in period - 1..n {
-            beta.advance_passthrough(i, period, n, &plain, &wide);
+            beta.try_advance_passthrough(i, period, n, &plain, &wide).unwrap();
             emit(
                 i,
                 "beta",
-                vec![beta.step(i, period, n, &plain, &wide).to_bits()],
+                vec![beta.try_step(i, period, n, &plain, &wide).unwrap().to_bits()],
             );
         }
     });
@@ -246,7 +247,7 @@ fn sliding_owners_bound_work_across_threshold_oscillations() {
             rows[W - 1 + i] = 2.0_f64.powi(2 * i as i32 + if i % 2 == 0 { 299 } else { 301 });
         }
     }
-    let mut variance = SlidingVariance::anchored(0);
+    let mut variance = SlidingVariance::anchored(0, None);
     for i in 0..64 {
         assert_eq!(
             unbiased_exponent(data[W - 1 + i]).unwrap() - unbiased_exponent(data[i]).unwrap(),
@@ -254,10 +255,10 @@ fn sliding_owners_bound_work_across_threshold_oscillations() {
         );
         let end = W - 1 + i;
         let anchor = data[shift_row(end, end, W)];
-        variance.step(end, W, &|j| data[j]);
+        variance.try_step(end, W, &|j| data[j]).unwrap();
         let direct = window_shifted_var_stat(data[i..=end].iter().copied(), anchor, W, Some(1.0));
         assert_eq!(
-            variance.read_var_stat(Some(1.0)).to_bits(),
+            variance.try_read_var_stat(Some(1.0)).unwrap().to_bits(),
             direct.to_bits(),
             "span at row {end}"
         );
@@ -340,17 +341,17 @@ fn variance_replays_skipped_rows_and_supports_both_reads() {
     let data = [0.0, 2.0, 4.0, 6.0, 8.0];
     let row = |i| data[i];
     let mut ordinary = SlidingVariance::new(data.len());
-    ordinary.step(2, 3, &row);
-    ordinary.step(4, 3, &row);
-    assert_eq!(ordinary.read_mean_std(1), (6.0, 2.0));
+    ordinary.try_step(2, 3, &row).unwrap();
+    ordinary.try_step(4, 3, &row).unwrap();
+    assert_eq!(ordinary.try_read_mean_std(1).unwrap(), (6.0, 2.0));
     assert_eq!(
-        ordinary.read_var_stat(None).to_bits(),
+        ordinary.try_read_var_stat(None).unwrap().to_bits(),
         (8.0_f64 / 3.0).to_bits()
     );
 
-    let mut anchored = SlidingVariance::anchored(0);
-    anchored.step(4, 3, &row);
-    let (mean, moment) = anchored.mean_and_moment();
+    let mut anchored = SlidingVariance::anchored(0, None);
+    anchored.try_step(4, 3, &row).unwrap();
+    let (mean, moment) = anchored.try_mean_and_moment().unwrap();
     assert_eq!((mean, moment), (Wide::of(6.0), Wide::of(24.0)));
 }
 
@@ -358,10 +359,10 @@ fn variance_replays_skipped_rows_and_supports_both_reads() {
 fn wide_channels_retire_missing_rows_independently() {
     let data = [[f64::NAN, 1.0], [2.0, 3.0], [4.0, 5.0]];
     let mut wide = SlidingWideSums::new(2);
-    wide.step_values(1, |i| data[i]);
-    assert!(wide.values()[0].is_nan());
-    assert_eq!(wide.values()[1], 4.0);
-    wide.step_values(2, |i| data[i]);
-    assert_eq!(wide.values(), [6.0, 8.0]);
-    assert!(SlidingWideSums::<1>::from_finite_checkpoint(2, 3, &[]).is_none());
+    wide.try_step_values(1, |i| data[i]).unwrap();
+    assert!(wide.try_values().unwrap()[0].is_nan());
+    assert_eq!(wide.try_values().unwrap()[1], 4.0);
+    wide.try_step_values(2, |i| data[i]).unwrap();
+    assert_eq!(wide.try_values().unwrap(), [6.0, 8.0]);
+    assert!(SlidingWideSums::<'static, 1>::try_from_finite_checkpoint(2, 3, &[], None).unwrap().is_none());
 }

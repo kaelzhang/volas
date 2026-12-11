@@ -1,14 +1,21 @@
 //! Typed indicator activity and the current mathematical checkpoint format.
 
-use std::ops::Range;
-
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, Reduction, Result, Scalar, VolasError};
+use volas_core::{
+    Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, Reduction, Result, Scalar, VolasError,
+};
 
-use crate::column_kernel::average::Stage;
-use crate::pass::{KernelPass, KernelPoints};
-use crate::raw::indicators::{BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, GainLossActivity, GainLossCodec, HilbertActivity, HilbertLine, KdjLine, MaStage, RecursivePpo, VolatilityCodec};
-use crate::raw::smoothing::SmoothingCodec;
+use crate::column_kernel::gain_loss::{GainLossActivity, GainLossCodec};
+use crate::column_kernel::hilbert::HilbertActivity;
+pub use crate::missing::{input_error_at_row, observation_end};
+pub use crate::pass::{KernelPass, KernelPoints};
+use crate::raw::indicators::{BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, HilbertLine, KdjLine, MaStage,
+    RecursivePpo, VolatilityCodec,
+};
+use crate::raw::smoothing::{SmoothingCodec, Stage};
+use crate::state_words::{
+    read_integer, read_optional_row, read_u32, write_integer, write_optional_row, zero, Words,
+};
 
 pub(crate) mod activity;
 mod batch;
@@ -16,7 +23,6 @@ mod borrowed;
 mod classic;
 mod direction;
 mod ema_oscillator;
-pub(crate) mod exact_average;
 mod kernel;
 mod mavp;
 pub use mavp::{MavpQuote, MavpSource, MavpStepQuote};
@@ -24,17 +30,86 @@ mod pipeline;
 mod ring;
 mod smoothing;
 mod stage;
+mod state;
 mod stochastic_momentum;
+use state::StageSpecs;
 mod volatility;
-pub use ring::write_ring_state;
 use activity::{Activity, RowInput};
 use borrowed::classify;
-use direction::Direction;
 use classic::Streak;
-use ring::{Window, WindowKind, WindowSpec};
+use direction::Direction;
 use pipeline::{Pipeline, PipelineSpec, Projection};
-use volatility::VolatilityActivity;
+pub use ring::write_ring_state;
+use ring::{Window, WindowKind, WindowSpec};
 use stochastic_momentum::Momentum;
+use volatility::VolatilityActivity;
+
+/// Outcome of advancing an indicator checkpoint by one row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepOutcome {
+    Value(Option<f64>),
+    RescaleDeclined,
+}
+
+#[derive(Debug)]
+pub(super) enum StepError {
+    Error(VolasError),
+    RescaleDeclined,
+}
+
+impl StepError {
+    pub(super) fn into_volas_error(self) -> VolasError {
+        match self {
+            Self::Error(error) => error,
+            Self::RescaleDeclined => VolasError::Value("safe rescale not applicable".into()),
+        }
+    }
+}
+
+impl From<VolasError> for StepError {
+    fn from(error: VolasError) -> Self {
+        Self::Error(error)
+    }
+}
+
+pub(super) type StepResult<T> = std::result::Result<T, StepError>;
+
+pub(super) fn into_step_outcome(result: StepResult<Option<f64>>) -> Result<StepOutcome> {
+    match result {
+        Ok(value) => Ok(StepOutcome::Value(value)),
+        Err(StepError::RescaleDeclined) => Ok(StepOutcome::RescaleDeclined),
+        Err(StepError::Error(error)) => Err(error),
+    }
+}
+
+pub(super) mod wire {
+    use super::{invalid_state, IndicatorCursor, IndicatorOptions, Result, Words, BINDING, HEADER};
+
+    pub(super) const SCHEMA_GENERAL: f64 = 764_544.0;
+    pub(super) const SCHEMA_MAVP_WARMUP_BASE: u32 = 765_000;
+    pub(super) const SCHEMA_MAVP_COVERED: f64 = 765_216.0;
+
+    pub(super) fn options_code(options: IndicatorOptions) -> u32 {
+        u32::from(options.nan_policy.code()) * 4
+            + u32::from(options.recursive_clock.code())
+            + 2 * u32::from(options.window_clock.code())
+    }
+
+    pub(super) fn read_standard_header(binding: &[f64; BINDING], words: Words<'_>) -> Result<IndicatorCursor> {
+        if words.len < HEADER {
+            return Err(invalid_state());
+        }
+        if binding.iter().enumerate().any(|(i, word)| word.to_bits() != words.get(i).to_bits()) {
+            return Err(invalid_state());
+        }
+        IndicatorCursor::read(&words.array::<7>(BINDING)).ok_or_else(invalid_state)
+    }
+
+    pub(super) fn write_standard_header(binding: &[f64; BINDING], cursor: IndicatorCursor, out: &mut [f64]) {
+        out[..BINDING].copy_from_slice(binding);
+        cursor.write(&mut out[BINDING..HEADER]);
+    }
+}
 
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant, reason = "retain inline storage without an additional heap allocation")]
@@ -111,18 +186,14 @@ pub struct IndicatorState {
     body: Body,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndicatorCursor {
-    pub history_start: usize,
-    pub next_row: usize,
-    pub last_observation: Option<usize>,
-}
+pub use crate::column_kernel::row_input::IndicatorCursor;
+pub use kernel::RetentionPolicy;
 
 fn mass_cascade() -> SmoothingCodec { SmoothingCodec::ema(crate::raw::indicators::MASS_EMA_PERIOD) }
 
 const MAMA_STAGE: HilbertLine = HilbertLine::Mama { fast_limit: 0.5, slow_limit: 0.05 };
 
-const SCHEMA: f64 = 764_544.0;
+const SCHEMA: f64 = wire::SCHEMA_GENERAL;
 const BINDING: usize = 24;
 const HEADER: usize = BINDING + 7;
 
@@ -169,108 +240,13 @@ fn capacity_error() -> VolasError {
     VolasError::Memory("indicator state capacity overflows".into())
 }
 
-pub(super) fn zero(words: &[f64]) -> bool {
-    words.iter().all(|word| word.to_bits() == 0)
-}
-
-pub(super) fn write_integer(value: usize, words: &mut [f64]) {
-    let value = value as u64;
-    words.copy_from_slice(&[f64::from(value as u32), f64::from((value >> 32) as u32)]);
-}
-
-pub(super) fn read_u32(word: f64) -> Option<u32> {
-    let value = word as u32;
-    (f64::from(value).to_bits() == word.to_bits()).then_some(value)
-}
-
-pub(super) fn read_integer(words: &[f64]) -> Option<usize> {
-    let lo = u64::from(read_u32(words[0])?);
-    let hi = u64::from(read_u32(words[1])?);
-    usize::try_from(lo | hi << 32).ok()
-}
-
-pub(super) fn write_optional_row(row: Option<usize>, words: &mut [f64]) {
-    words[0] = if row.is_some() { 1.0 } else { 0.0 };
-    write_integer(row.unwrap_or(0), &mut words[1..]);
-}
-
-pub(super) fn read_optional_row(words: &[f64]) -> Option<Option<usize>> {
-    let row = read_integer(&words[1..])?;
-    match read_u32(words[0])? {
-        0 if row == 0 => Some(None),
-        1 => Some(Some(row)),
-        _ => None,
-    }
-}
-
 fn clock_word(clock: Clock) -> f64 {
-    match clock { Clock::Observations => 0.0, Clock::Positions => 1.0 }
+    f64::from(clock.code())
 }
 
 fn read_position(word: f64) -> Option<usize> {
     // The core ring's position track uses canonical, exactly representable positions.
     crate::decode_state_count(word).filter(|&n| (n as f64).to_bits() == word.to_bits())
-}
-
-impl IndicatorCursor {
-    fn new(history_start: usize) -> Self {
-        Self { history_start, next_row: history_start, last_observation: None }
-    }
-
-    fn candidate(self, absolute: usize, observed: bool) -> Result<Self> {
-        if absolute < self.next_row {
-            return Err(VolasError::Value("indicator rows must advance".into()));
-        }
-        let next_row = absolute.checked_add(1).ok_or_else(invalid_state)?;
-        let last_observation = if observed { Some(absolute) } else { self.last_observation };
-        Ok(Self { next_row, last_observation, ..self })
-    }
-
-    pub(crate) fn range(self) -> Range<usize> { self.history_start..self.next_row }
-
-    fn write(self, words: &mut [f64]) {
-        write_integer(self.history_start, &mut words[..2]);
-        write_integer(self.next_row, &mut words[2..4]);
-        write_optional_row(self.last_observation, &mut words[4..7]);
-    }
-
-    fn read(words: &[f64]) -> Option<Self> {
-        let history_start = read_integer(&words[..2])?;
-        let next_row = read_integer(&words[2..4])?;
-        let last_observation = read_optional_row(&words[4..7])?;
-        let cursor = Self { history_start, next_row, last_observation };
-        (history_start <= next_row
-            && last_observation.is_none_or(|row| cursor.range().contains(&row))).then_some(cursor)
-    }
-}
-
-/// A fixed-width, indexable view over the sole checkpoint representation.
-#[derive(Clone, Copy)]
-pub(crate) struct Words<'a> {
-    at: &'a dyn Fn(usize) -> f64,
-    start: usize,
-    pub(crate) len: usize,
-}
-
-impl Words<'_> {
-    pub(crate) fn get(self, at: usize) -> f64 { (self.at)(self.start + at) }
-
-    pub(crate) fn sub(self, start: usize, len: usize) -> Self {
-        debug_assert!(start <= self.len && len <= self.len - start);
-        Self { start: self.start + start, len, ..self }
-    }
-
-    pub(crate) fn array<const N: usize>(self, start: usize) -> [f64; N] {
-        std::array::from_fn(|i| self.get(start + i))
-    }
-
-    pub(crate) fn is_zero(self) -> bool {
-        (0..self.len).all(|i| self.get(i).to_bits() == 0)
-    }
-
-    pub(crate) fn copy(self, out: &mut [f64]) {
-        for (i, word) in out.iter_mut().enumerate() { *word = self.get(i); }
-    }
 }
 
 impl IndicatorCodec {
@@ -326,7 +302,7 @@ impl IndicatorCodec {
         if let Some(spec) = self.kernel.window() {
             return Ok(Body::Window(Window::new(spec.for_prefix(rows), self.kernel.composition(), workspace)?));
         }
-        if let IndicatorKernel::Volatility(codec) = self.kernel {
+        if let Some(codec) = self.kernel.volatility() {
             return Ok(Body::Volatility(VolatilityActivity::new(codec, rows, workspace)?));
         }
         let specs = self.kernel.stage_specs().ok_or_else(invalid_state)?;
@@ -334,45 +310,119 @@ impl IndicatorCodec {
         if matches!(specs, StageSpecs::Mavp { .. }) { return Ok(Body::MavpWarmup(mavp::Warmup::default())); }
         specs.start_bank(rows, workspace)
     }
-    pub fn restore(&self, words: &[f64], workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+    /// Single-pass fallible decode of a serialized checkpoint under `budget`.
+    pub fn decode_state(&self, words: &[f64], budget: &mut MemoryBudget) -> Result<IndicatorState> {
         let at = |i| words[i];
         let reader = Words { at: &at, start: 0, len: words.len() };
-        if let IndicatorKernel::Smoothing(codec) = self.kernel {
+        if let Some(codec) = self.kernel.smoothing() {
             let (cursor, stage) = smoothing::read(codec, self.options, reader)?;
             return Ok(self.assemble(cursor, Body::Stage(StageState::Smooth([stage; 6]))));
         }
-        let (cursor, body) = self.inspect(reader)?;
+        let peak_bytes = self.decode_peak_bytes(reader)?;
+        let mut plan = MaterializationPlan::new("indicator state decode", 1);
+        let slot = plan.push_workspace(0, peak_bytes);
+        let mut admitted = plan.admit(budget)?;
+        let workspace = admitted.workspace(slot)?;
+        admitted.finish();
+        self.decode_in(words, &workspace)
+    }
+
+    pub fn restore(&self, words: &[f64], workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+        self.decode_in(words, workspace)
+    }
+
+    fn decode_peak_bytes(&self, reader: Words<'_>) -> Result<u128> {
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
             if mavp::covered::Covered::is_record(reader) {
-                let state = mavp::covered::Covered::restore(self, specs, reader, workspace)?;
+                return self.peak_state_bytes();
+            }
+            if mavp::Warmup::is_record(reader) {
+                let (history_start, next_row, ..) = mavp::Warmup::read_header(specs, self.options, reader)?;
+                return self.peak_state_bytes_for_prefix(next_row - history_start);
+            }
+            return self.peak_state_bytes();
+        }
+        let cursor = wire::read_standard_header(&self.binding, reader)?;
+        self.peak_state_bytes_for_prefix(cursor.range().len())
+    }
+
+    fn decode_in(&self, words: &[f64], workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
+        let at = |i| words[i];
+        let reader = Words { at: &at, start: 0, len: words.len() };
+        if let Some(codec) = self.kernel.smoothing() {
+            let (cursor, stage) = smoothing::read(codec, self.options, reader)?;
+            return Ok(self.assemble(cursor, Body::Stage(StageState::Smooth([stage; 6]))));
+        }
+        if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
+            if mavp::covered::Covered::is_record(reader) {
+                let (cursor, state) = mavp::covered::Covered::decode(self, specs, reader, workspace)?;
                 return Ok(self.assemble(cursor, Body::MavpCovered(state)));
             }
             if mavp::Warmup::is_record(reader) {
-                let warmup = mavp::Warmup::restore(reader, cursor, workspace)?;
+                let (cursor, warmup) = mavp::Warmup::decode(specs, self.options, reader, workspace)?;
                 return Ok(self.assemble(cursor, Body::MavpWarmup(warmup)));
             }
-            workspace.check(1, self.peak_state_bytes()?)?;
-            let mut state = self.assemble(cursor, specs.start_bank(usize::MAX, workspace)?);
-            state.body.read(&self.kernel, body, cursor);
-            return Ok(state);
         }
-        if let IndicatorKernel::Directional { line, period } = self.kernel {
-            return Ok(self.assemble(cursor, Body::Direction(Direction::restore(line, period, body, cursor, workspace)?)));
-        }
-        let rows = if matches!(self.kernel, IndicatorKernel::Volatility(codec) if !codec.channel()) {
-            if body.get(0) == 0.0 { read_integer(&body.array::<2>(1)).expect("validated seed count") } else { 0 }
-        } else { cursor.range().len() };
-        let mut state = self.assemble(cursor, self.start_body(rows, workspace)?);
-        state.body.read(&self.kernel, body, cursor);
-        Ok(state)
+        let (cursor, body) = self.read_header_and_body(reader)?;
+        let decoded = if Activity::width(&self.kernel).is_some() {
+            Body::Activity(Activity::read(&self.kernel, body, cursor).ok_or_else(invalid_state)?)
+        } else if let Some(spec) = PipelineSpec::of(&self.kernel) {
+            Body::Pipeline(Pipeline::decode(spec, body, cursor, workspace)?)
+        } else if let IndicatorKernel::Directional { line, period } = self.kernel {
+            Body::Direction(Direction::decode(line, period, body, cursor, workspace)?)
+        } else if let Some(spec) = self.kernel.window() {
+            let spec = spec.for_prefix(cursor.range().len());
+            Body::Window(Window::decode(spec, self.kernel.composition(), body, cursor, workspace)?)
+        } else if let Some(codec) = self.kernel.volatility() {
+            Body::Volatility(VolatilityActivity::decode(codec, body, cursor, workspace)?)
+        } else {
+            let specs = self.kernel.stage_specs().ok_or_else(invalid_state)?;
+            match specs {
+                StageSpecs::One(spec) => Body::Stage(spec.decode(body, cursor, workspace)?),
+                StageSpecs::Mavp { .. } => {
+                    workspace.check(1, self.peak_state_bytes()?)?;
+                    specs.decode_bank(usize::MAX, body, cursor, workspace)?
+                }
+                StageSpecs::Ppo(_) => {
+                    specs.decode_bank(cursor.range().len(), body, cursor, workspace)?
+                }
+            }
+        };
+        Ok(self.assemble(cursor, decoded))
     }
 
     pub fn inspect_words(&self, len: usize, word_at: impl Fn(usize) -> f64) -> Result<IndicatorCursor> {
         let words = Words { at: &word_at, start: 0, len };
-        if let IndicatorKernel::Smoothing(codec) = self.kernel {
+        if let Some(codec) = self.kernel.smoothing() {
             return smoothing::read(codec, self.options, words).map(|(cursor, _)| cursor);
         }
         self.inspect(words).map(|(cursor, _)| cursor)
+    }
+
+    fn read_header_and_body<'a>(&self, words: Words<'a>) -> Result<(IndicatorCursor, Words<'a>)> {
+        if words.len < HEADER {
+            return Err(invalid_state());
+        }
+        let prefix_sized = self.kernel.is_variable_width()
+            && !matches!(
+                self.kernel,
+                IndicatorKernel::Mavp { .. } | IndicatorKernel::Directional { line: DirectionalLine::Adxr, .. }
+            );
+        let valid_width = if let IndicatorKernel::Directional { line: DirectionalLine::Adxr, period } = self.kernel {
+            Direction::admits_width(period, words.len - HEADER)
+        } else if let Some(codec) = self.kernel.volatility().filter(|codec| !codec.channel()) {
+            VolatilityActivity::admits_width(codec, words.len - HEADER)
+        } else {
+            prefix_sized || words.len == self.kernel.sizes()?.0
+        };
+        if !valid_width {
+            return Err(invalid_state());
+        }
+        let cursor = wire::read_standard_header(&self.binding, words)?;
+        if prefix_sized && words.len != self.state_words_for_prefix(cursor.range().len())? {
+            return Err(invalid_state());
+        }
+        Ok((cursor, words.sub(HEADER, words.len - HEADER)))
     }
 
     fn inspect<'a>(&self, words: Words<'a>) -> Result<(IndicatorCursor, Words<'a>)> {
@@ -384,27 +434,7 @@ impl IndicatorCodec {
                 return mavp::Warmup::inspect(specs, self.options, words);
             }
         }
-        if words.len < HEADER { return Err(invalid_state()); }
-        let variable_width = self.kernel.window().is_some()
-            || matches!(self.kernel, IndicatorKernel::RecursivePpo(_))
-            || PipelineSpec::of(&self.kernel).is_some_and(PipelineSpec::has_window)
-            || matches!(self.kernel, IndicatorKernel::Volatility(codec) if !codec.channel());
-        let valid_width = match self.kernel {
-            IndicatorKernel::Directional { line: DirectionalLine::Adxr, period } =>
-                Direction::admits_width(period, words.len - HEADER),
-            IndicatorKernel::Volatility(codec) if !codec.channel() =>
-                VolatilityActivity::admits_width(codec, words.len - HEADER),
-            _ => variable_width || words.len == self.kernel.sizes()?.0,
-        };
-        if !valid_width { return Err(invalid_state()); }
-        if self.binding.iter().enumerate().any(|(i, word)| word.to_bits() != words.get(i).to_bits()) {
-            return Err(invalid_state());
-        }
-        let cursor = IndicatorCursor::read(&words.array::<7>(BINDING)).ok_or_else(invalid_state)?;
-        let body = words.sub(HEADER, words.len - HEADER);
-        if variable_width && words.len != self.state_words_for_prefix(cursor.range().len())? {
-            return Err(invalid_state());
-        }
+        let (cursor, body) = self.read_header_and_body(words)?;
         let valid = if Activity::width(&self.kernel).is_some() {
             Activity::read(&self.kernel, body, cursor).is_some()
         } else if let Some(spec) = PipelineSpec::of(&self.kernel) {
@@ -414,7 +444,7 @@ impl IndicatorCodec {
             Direction::inspect(line, period, body, cursor)
         } else if let Some(spec) = self.kernel.window() {
             spec.for_prefix(cursor.range().len()).inspect(body, cursor, self.kernel.composition())
-        } else if let IndicatorKernel::Volatility(codec) = self.kernel {
+        } else if let Some(codec) = self.kernel.volatility() {
             VolatilityActivity::inspect(codec, body, cursor)
         } else {
             let specs = self.kernel.stage_specs().ok_or_else(invalid_state)?;
@@ -452,26 +482,10 @@ impl IndicatorCodec {
             if rows == 0 || (rows < limit && !mavp::can_seed_early(specs, self.options)) { return Ok(cold); }
             return Ok(cold.max(self.kernel.sizes()?.0));
         }
-        if let IndicatorKernel::Directional { line, period } = self.kernel {
-            let (words, _) = Direction::sizes(line, period, rows)?;
-            return words.checked_add(HEADER).ok_or_else(capacity_error);
+        if self.kernel.smoothing().is_some() || self.kernel.volatility().is_some_and(VolatilityCodec::channel) {
+            return self.kernel.sizes().map(|(words, _)| words);
         }
-        if let Some(spec) = self.kernel.window() {
-            return spec.for_prefix(rows).word_len(self.kernel.composition())?
-                .checked_add(HEADER).ok_or_else(capacity_error);
-        }
-        if let Some(spec) = PipelineSpec::of(&self.kernel) {
-            return spec.sizes(rows)?.0.checked_add(HEADER).ok_or_else(capacity_error);
-        }
-        if let Some(specs @ StageSpecs::Ppo(_)) = self.kernel.stage_specs() {
-            return specs.sizes(rows)?.0.checked_add(HEADER).ok_or_else(capacity_error);
-        }
-        if let IndicatorKernel::Volatility(codec) = self.kernel {
-            if !codec.channel() {
-                return VolatilityActivity::word_len(codec, rows)?.checked_add(HEADER).ok_or_else(capacity_error);
-            }
-        }
-        self.kernel.sizes().map(|(words, _)| words)
+        self.kernel.prefix_body_sizes(rows)?.0.checked_add(HEADER).ok_or_else(capacity_error)
     }
 
     pub fn peak_state_bytes(&self) -> Result<u128> {
@@ -487,69 +501,57 @@ impl IndicatorCodec {
             let bank = if can_seed { self.kernel.sizes()?.1 } else { 0 };
             return Ok(cold + bank);
         }
-        if let IndicatorKernel::Directional { line, period } = self.kernel {
-            return Direction::sizes(line, period, rows).map(|(_, bytes)| bytes);
+        if self.kernel.smoothing().is_some() || self.kernel.volatility().is_some_and(VolatilityCodec::channel) {
+            return self.kernel.sizes().map(|(_, bytes)| bytes);
         }
-        if let Some(spec) = self.kernel.window() {
-            return Ok(spec.for_prefix(rows).live_bytes(self.kernel.composition()));
-        }
-        if let Some(spec) = PipelineSpec::of(&self.kernel) {
-            return spec.sizes(rows).map(|(_, bytes)| bytes);
-        }
-        if let Some(specs @ StageSpecs::Ppo(_)) = self.kernel.stage_specs() {
-            return specs.sizes(rows).map(|(_, bytes)| bytes);
-        }
-        if let IndicatorKernel::Volatility(codec) = self.kernel {
-            if !codec.channel() { return Ok(VolatilityActivity::peak_bytes(codec, rows)); }
-        }
-        self.kernel.sizes().map(|(_, bytes)| bytes)
+        self.kernel.prefix_body_sizes(rows).map(|(_, bytes)| bytes)
     }
 
     pub fn advance_row(&self, state: &mut IndicatorState, absolute: usize, values: &[Option<f64>],
-        clock: Clock, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
+        clock: Clock, workspace: &AdmittedWorkspace) -> Result<StepOutcome> {
         self.require_state(state)?;
         self.check_live_step(state, workspace)?;
-        state.step(absolute, values, clock, Some(workspace))
+        into_step_outcome(state.step(absolute, values, clock, Some(workspace)))
     }
 
     /// Advance from native numeric slots, validating a slot only when the kernel reads it.
     pub fn advance_scalar_row(
         &self, state: &mut IndicatorState, absolute: usize, values: &[Scalar],
         clock: Clock, workspace: &AdmittedWorkspace,
-    ) -> Result<Option<f64>> {
+    ) -> Result<StepOutcome> {
         self.require_state(state)?;
         self.check_live_step(state, workspace)?;
-        state.step_input(absolute, RowInput::Scalars(values), clock, Some(workspace))
+        into_step_outcome(state.step_input(absolute, RowInput::Scalars(values), clock, Some(workspace)))
     }
 
     /// Advance a kernel with no rolling layout, using caller-owned checkpoint storage.
     ///
     /// The current words are read-only and any error leaves the candidate untouched.
     pub fn advance_words(&self, current: &[f64], candidate: &mut [f64], absolute: usize,
-        values: &[Option<f64>], clock: Clock, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
-        self.advance_input_words(current, candidate, absolute, RowInput::Values(values), clock, workspace)
+        values: &[Option<f64>], clock: Clock, workspace: &AdmittedWorkspace) -> Result<StepOutcome> {
+        into_step_outcome(self.advance_input_words(current, candidate, absolute, RowInput::Values(values), clock, workspace))
     }
 
     /// Advance borrowed words from native numeric slots without eager float conversion.
     pub fn advance_scalar_words(
         &self, current: &[f64], candidate: &mut [f64], absolute: usize,
         values: &[Scalar], clock: Clock, workspace: &AdmittedWorkspace,
-    ) -> Result<Option<f64>> {
-        self.advance_input_words(current, candidate, absolute, RowInput::Scalars(values), clock, workspace)
+    ) -> Result<StepOutcome> {
+        into_step_outcome(self.advance_input_words(current, candidate, absolute, RowInput::Scalars(values), clock, workspace))
     }
 
     fn advance_input_words(
         &self, current: &[f64], candidate: &mut [f64], absolute: usize,
         input: RowInput<'_>, clock: Clock, workspace: &AdmittedWorkspace,
-    ) -> Result<Option<f64>> {
+    ) -> StepResult<Option<f64>> {
         input.check_width(self.kernel.inputs())?;
-        if (current.len() != candidate.len() && !matches!(self.kernel, IndicatorKernel::Volatility(codec) if !codec.channel()))
+        if (current.len() != candidate.len() && self.kernel.volatility().is_none_or(VolatilityCodec::channel))
             || self.ring_node_count()? != 0 {
-            return Err(invalid_state());
+            return Err(invalid_state().into());
         }
         let at = |i| current[i];
         let words = Words { at: &at, start: 0, len: current.len() };
-        if let IndicatorKernel::Smoothing(codec) = self.kernel {
+        if let Some(codec) = self.kernel.smoothing() {
             let (cursor, stage) = smoothing::read(codec, self.options, words)?;
             let values = input.joint(1, self.options.nan_policy)?;
             let next = cursor.candidate(absolute, values[0].is_some())?;
@@ -571,8 +573,7 @@ impl IndicatorCodec {
             let next = cursor.candidate(absolute, observed)?;
             workspace.check(1, 0)?;
             activity.write(&mut candidate[HEADER..], next);
-            candidate[..BINDING].copy_from_slice(&self.binding);
-            next.write(&mut candidate[BINDING..HEADER]);
+            wire::write_standard_header(&self.binding, next, candidate);
             return Ok(result);
         }
         if let IndicatorKernel::Directional { line, period } = self.kernel {
@@ -582,8 +583,7 @@ impl IndicatorCodec {
             let (observed, result) = Direction::advance_words(line, period, cursor, absolute, input,
                 options, indexed_body, &mut candidate[HEADER..], workspace)?;
             let next = cursor.candidate(absolute, observed)?;
-            candidate[..BINDING].copy_from_slice(&self.binding);
-            next.write(&mut candidate[BINDING..HEADER]);
+            wire::write_standard_header(&self.binding, next, candidate);
             return Ok(result);
         }
         if let Some(spec) = PipelineSpec::of(&self.kernel) {
@@ -593,8 +593,7 @@ impl IndicatorCodec {
             let (observed, result) = spec.advance_words(cursor, absolute, input, options,
                 &current[HEADER..], &mut candidate[HEADER..], workspace)?;
             let next = cursor.candidate(absolute, observed)?;
-            candidate[..BINDING].copy_from_slice(&self.binding);
-            next.write(&mut candidate[BINDING..HEADER]);
+            wire::write_standard_header(&self.binding, next, candidate);
             return Ok(result);
         }
         let body = &current[HEADER..];
@@ -603,13 +602,13 @@ impl IndicatorCodec {
         let values = &values[..slots];
         let observed = values.iter().all(Option::is_some);
         let next_cursor = cursor.candidate(absolute, observed)?;
-        if matches!(self.kernel, IndicatorKernel::Volatility(_))
+        if self.kernel.volatility().is_some()
             && candidate.len() != self.state_words_for_prefix(next_cursor.range().len())?
         {
-            return Err(invalid_state());
+            return Err(invalid_state().into());
         }
         let next_body = &mut candidate[HEADER..];
-        let result = if let IndicatorKernel::Volatility(codec) = self.kernel {
+        let result = if let Some(codec) = self.kernel.volatility() {
             if observed {
                 let bars = std::array::from_fn(|i| values[i].expect("joint volatility observation"));
                 let elapsed = crate::raw::kernels::clock::elapsed(clock, absolute, cursor.last_observation, 1);
@@ -623,7 +622,7 @@ impl IndicatorCodec {
         } else {
             let specs = self.kernel.stage_specs().ok_or_else(invalid_state)?;
             workspace.check(1, 0)?;
-            let process = |destination: &mut [f64]| {
+            let process = |destination: &mut [f64]| -> StepResult<Option<f64>> {
                 let mut offset = 0;
                 specs.advance(values, observed, |_, spec, value| {
                     let width = spec.word_len().expect("admitted stage width");
@@ -643,8 +642,7 @@ impl IndicatorCodec {
                 process(next_body)?
             }
         };
-        candidate[..BINDING].copy_from_slice(&self.binding);
-        next_cursor.write(&mut candidate[BINDING..HEADER]);
+        wire::write_standard_header(&self.binding, next_cursor, candidate);
         Ok(result)
     }
 
@@ -656,266 +654,11 @@ impl IndicatorCodec {
     fn check_live_step(&self, state: &IndicatorState, workspace: &AdmittedWorkspace) -> Result<()> {
         let bytes = match state.body {
             Body::MavpWarmup(_) | Body::MavpCovered(_) | Body::Direction(_) | Body::Window(_) | Body::Pipeline(_) | Body::Volatility(_) => 0,
-            Body::Bank { .. } => self.peak_state_bytes_for_prefix(state.cursor.range().len().saturating_add(1))?,
+            Body::Bank { .. } => {
+                self.peak_state_bytes_for_prefix(state.cursor.range().len().saturating_add(1))?
+            }
             _ => self.peak_state_bytes()?,
         };
         workspace.check(1, bytes)
-    }
-}
-
-impl IndicatorState {
-    pub fn cursor(&self) -> IndicatorCursor { self.cursor }
-
-    pub fn word_len(&self) -> usize {
-        match &self.body {
-            Body::MavpWarmup(warmup) => warmup.word_len(self.cursor),
-            Body::MavpCovered(activity) => activity.word_len(self.kernel.stage_specs().expect("MAVP stages"), self.cursor),
-            _ if matches!(self.kernel, IndicatorKernel::Smoothing(_)) => smoothing::WORDS,
-            _ => HEADER + self.body.word_len(&self.kernel, self.cursor),
-        }
-    }
-
-    pub fn advance(&mut self, absolute: usize, value: Option<f64>, clock: Clock) -> Result<Option<f64>> {
-        self.step(absolute, &[value], clock, None)
-    }
-
-    fn step_columns(&mut self, inputs: &[&Column], origin: usize, row: usize, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
-        let absolute = origin + row;
-        self.step_input(absolute, RowInput::Columns { inputs, row }, self.kernel.clock(self.options), Some(workspace))
-            .map_err(|error| crate::missing::input_error_at_row(error, absolute))
-    }
-
-    fn step(&mut self, absolute: usize, values: &[Option<f64>], clock: Clock, workspace: Option<&AdmittedWorkspace>) -> Result<Option<f64>> {
-        self.step_input(absolute, RowInput::Values(values), clock, workspace)
-    }
-
-    fn step_input(
-        &mut self, absolute: usize, input: RowInput<'_>, clock: Clock, workspace: Option<&AdmittedWorkspace>,
-    ) -> Result<Option<f64>> {
-        let slots = self.kernel.inputs();
-        input.check_width(slots)?;
-        if matches!(self.body, Body::MavpCovered(_)) { return Err(invalid_state()); }
-        if matches!(self.body, Body::Activity(_) | Body::Pipeline(_) | Body::Direction(_)) {
-            let mut options = self.options;
-            options.recursive_clock = clock;
-            return self.step_activity(absolute, input, options, workspace);
-        }
-        if let (IndicatorKernel::UltimateOscillator { .. }, Body::Window(window)) = (&self.kernel, &mut self.body) {
-            let spec = self.kernel.window().expect("ultimate oscillator window");
-            let options = IndicatorOptions { window_clock: clock, ..self.options };
-            let (cursor, result) = window.advance_ultimate(spec, self.cursor, absolute, input, options, workspace)?;
-            self.cursor = cursor;
-            return Ok(result);
-        }
-        let values = if let (Some(rolling), Body::Window(window)) = (self.kernel.rolling(), &self.body) {
-            let has_price = window.has_price(rolling.prior_prices());
-            rolling.input(input, has_price, clock, self.options.nan_policy)?
-        } else {
-            input.joint(slots, self.options.nan_policy)?
-        };
-        let values = &values[..slots];
-        let observed = values.iter().all(Option::is_some);
-        let cursor = self.cursor.candidate(absolute, observed)?;
-        let result = if let Body::MavpWarmup(warmup) = &mut self.body {
-            let specs = self.kernel.stage_specs().expect("MAVP stage specification");
-            let (bank, value) = warmup.advance(specs, self.cursor, cursor, values, observed,
-                clock, self.options, workspace.expect("multi-input indicator has workspace"))?;
-            if let Some(bank) = bank { self.body = bank; }
-            value
-        } else {
-            self.body.advance(&self.kernel, values, observed, absolute, clock, self.options, self.cursor, workspace)?
-        };
-        self.cursor = cursor;
-        Ok(result)
-    }
-
-    fn step_activity(&mut self, absolute: usize, row: RowInput<'_>, options: IndicatorOptions, workspace: Option<&AdmittedWorkspace>) -> Result<Option<f64>> {
-        self.cursor.candidate(absolute, false)?;
-        let (observed, result) = match &mut self.body {
-            Body::Activity(activity) => activity.advance(&self.kernel, self.cursor, absolute, row, options, workspace)?,
-            Body::Direction(direction) => direction.advance(absolute, row, options, workspace.expect("directional workspace"))?,
-            Body::Pipeline(pipeline) => {
-                let spec = PipelineSpec::of(&self.kernel).expect("pipeline specification");
-                pipeline.advance(spec, self.cursor, absolute, row, options, workspace)?
-            }
-            _ => unreachable!("stage-local operand state"),
-        };
-        self.cursor = self.cursor.candidate(absolute, observed)?;
-        Ok(result)
-    }
-
-    fn write(&self, words: &mut [f64]) {
-        if let Body::MavpCovered(activity) = &self.body {
-            activity.write(self.kernel.stage_specs().expect("MAVP stages"), &self.binding, self.cursor, words);
-            return;
-        }
-        if let Body::MavpWarmup(warmup) = &self.body {
-            warmup.write(self.kernel.stage_specs().expect("MAVP stage specification"), self.options, self.cursor, words);
-            return;
-        }
-        if let IndicatorKernel::Smoothing(codec) = self.kernel {
-            let Body::Stage(StageState::Smooth(stages)) = &self.body else { unreachable!("smoothing stage") };
-            smoothing::write(codec, self.options, self.cursor, &stages[0], words);
-            return;
-        }
-        words[..BINDING].copy_from_slice(&self.binding);
-        self.cursor.write(&mut words[BINDING..HEADER]);
-        self.body.write(&self.kernel, &mut words[HEADER..], self.cursor);
-    }
-}
-
-#[derive(Clone, Copy)]
-enum StageSpecs {
-    One(StageSpec),
-    Ppo([MaStage; 2]),
-    Mavp { min_period: usize, max_period: usize, matype: usize },
-}
-
-impl Body {
-    fn word_len(&self, kernel: &IndicatorKernel, cursor: IndicatorCursor) -> usize {
-        if let Self::Direction(direction) = self { return direction.word_len(); }
-        if let (Self::Volatility(_), IndicatorKernel::Volatility(codec)) = (self, kernel) {
-            return VolatilityActivity::word_len(*codec, cursor.range().len()).expect("admitted volatility layout");
-        }
-        if let Some(spec) = kernel.window() {
-            return spec.for_prefix(cursor.range().len()).word_len(kernel.composition()).expect("admitted window layout");
-        }
-        if let Some(spec) = PipelineSpec::of(kernel) {
-            return spec.sizes(cursor.range().len()).expect("admitted pipeline layout").0;
-        }
-        if let Some(specs @ StageSpecs::Ppo(_)) = kernel.stage_specs() {
-            return specs.sizes(cursor.range().len()).expect("admitted PPO layout").0;
-        }
-        kernel.sizes().expect("admitted indicator layout").0 - HEADER
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn advance_bank(&mut self, specs: StageSpecs, values: &[Option<f64>], observed: bool,
-        absolute: usize, clock: Clock, options: IndicatorOptions, cursor: IndicatorCursor,
-        workspace: Option<&AdmittedWorkspace>,
-    ) -> Result<Option<f64>> {
-        let Self::Bank { stages, candidates } = self else { unreachable!("stage bank") };
-        let options = IndicatorOptions { recursive_clock: clock, ..options };
-        if matches!(specs, StageSpecs::Ppo(_)) && options.nan_policy != NanPolicy::Raise {
-            if let [StageState::Smooth(fast), StageState::Smooth(slow)] = stages.as_mut_slice() {
-                let Some(value) = values[0].filter(|_| observed) else { return Ok(None); };
-                // Once the price is admitted, neither cascade can reject a
-                // generated NaN under these policies.
-                let input = volas_numeric::wide::Wide::of(value);
-                let a = borrowed::advance_smooth(fast, specs.at(0), absolute, input, clock, options.nan_policy)?;
-                let b = borrowed::advance_smooth(slow, specs.at(1), absolute, input, clock, options.nan_policy)?;
-                return Ok(a.zip(b).map(|(a, b)| a.percentage(b)));
-            }
-        }
-        candidates.clear();
-        let prefix = absolute + 1 - cursor.history_start;
-        let mut resident = stages.capacity() as u128 * size_of::<StageState>() as u128
-            + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128
-            + stages.iter().map(|stage| match stage {
-                StageState::Window(window) => window.allocated_bytes(),
-                _ => 0,
-            }).sum::<u128>();
-        let result = specs.advance(values, observed, |i, spec, value| {
-            let (candidate, output) = pipeline::preview(&stages[i], spec, cursor, absolute, &[value], options)?;
-            if let pipeline::Update::Window(spec, _) = &candidate {
-                let StageState::Window(window) = &mut stages[i] else { unreachable!("stage window") };
-                let needed = spec.for_prefix(prefix);
-                if window.needs_extent(needed) {
-                    resident -= window.allocated_bytes();
-                    let storage = workspace.map(|workspace| workspace.with_resident(resident));
-                    window.reserve_extent(needed, storage.as_ref())?;
-                    resident += window.allocated_bytes();
-                }
-            }
-            candidates.push(candidate);
-            Ok(output)
-        })?;
-        for (stage, candidate) in stages.iter_mut().zip(candidates.drain(..)) {
-            candidate.commit(stage);
-        }
-        Ok(result)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn advance(&mut self, kernel: &IndicatorKernel, values: &[Option<f64>], observed: bool,
-        absolute: usize, clock: Clock, options: IndicatorOptions, cursor: IndicatorCursor,
-        workspace: Option<&AdmittedWorkspace>,
-    ) -> Result<Option<f64>> {
-        match self {
-            Self::Activity(_) | Self::Pipeline(_) | Self::Direction(_) | Self::MavpWarmup(_) | Self::MavpCovered(_) =>
-                unreachable!("activity is advanced through its own operand path"),
-            Self::Window(window) => {
-                let spec = kernel.window().expect("window state has a window specification");
-                let gaps = [None; 8];
-                window.advance(spec, kernel.composition(), cursor, absolute, if observed || matches!(spec.kind, WindowKind::Rolling(_)) { values } else { &gaps[..values.len()] }, clock, clock, workspace)
-            }
-            Self::Stage(stage) => {
-                let StageSpecs::One(spec) = kernel.stage_specs().expect("single stage specification") else { unreachable!() };
-                let value = if observed { values[0] } else { None };
-                Ok(stage.advance(spec, cursor, absolute, value, clock, options)?.map(|projection| projection.value))
-            }
-            Self::Volatility(activity) => {
-                let IndicatorKernel::Volatility(codec) = *kernel else { unreachable!() };
-                if !observed { return Ok(None); }
-                let values = std::array::from_fn(|i| values[i].expect("joint observation"));
-                let elapsed = crate::raw::kernels::clock::elapsed(clock, absolute, cursor.last_observation, 1);
-                activity.advance(codec, values, elapsed, workspace.expect("volatility workspace"))
-            }
-            Self::Bank { .. } => {
-                let specs = kernel.stage_specs().expect("stage bank specification");
-                self.advance_bank(specs, values, observed, absolute, clock, options, cursor, workspace)
-            }
-        }
-    }
-
-    fn write(&self, kernel: &IndicatorKernel, mut words: &mut [f64], cursor: IndicatorCursor) {
-        match self {
-            Self::MavpWarmup(_) | Self::MavpCovered(_) => unreachable!("MAVP writes its own record"),
-            Self::Activity(activity) => activity.write(words, cursor),
-            Self::Direction(direction) => direction.write(words),
-            Self::Pipeline(pipeline) => pipeline.write(PipelineSpec::of(kernel).expect("pipeline specification"), cursor, words),
-            Self::Window(window) => window.write(kernel.window().expect("window specification").for_prefix(cursor.range().len()), words),
-            Self::Volatility(activity) => {
-                let IndicatorKernel::Volatility(codec) = *kernel else { unreachable!() };
-                activity.write(codec, words);
-            }
-            Self::Stage(stage) => stage.write(kernel.stage_specs().expect("stage specification").at(0), words),
-            Self::Bank { stages, .. } => {
-                let specs = kernel.stage_specs().expect("stage bank specification");
-                for (i, stage) in stages.iter().enumerate() {
-                    let spec = specs.at_prefix(i, cursor.range().len());
-                    let (stage_words, rest) = words.split_at_mut(spec.word_len().expect("admitted stage width"));
-                    stage.write(spec, stage_words);
-                    words = rest;
-                }
-            }
-        }
-    }
-
-    fn read(&mut self, kernel: &IndicatorKernel, words: Words<'_>, cursor: IndicatorCursor) {
-        match self {
-            Self::MavpWarmup(_) | Self::MavpCovered(_) => unreachable!("MAVP restores its own record"),
-            Self::Pipeline(pipeline) => pipeline.read(PipelineSpec::of(kernel).expect("pipeline specification"), words, cursor),
-            Self::Direction(_) => unreachable!("direction restores its own record"),
-            Self::Activity(activity) => {
-                *activity = Activity::read(kernel, words, cursor).expect("preflight validated activity");
-            }
-            Self::Window(window) => window.read(kernel.window().expect("window specification").for_prefix(cursor.range().len()), words),
-            Self::Volatility(activity) => {
-                let IndicatorKernel::Volatility(codec) = *kernel else { unreachable!() };
-                activity.read(codec, words);
-            }
-            Self::Stage(stage) => stage.read(kernel.stage_specs().expect("stage specification").at(0), words, cursor),
-            Self::Bank { stages, .. } => {
-                let specs = kernel.stage_specs().expect("stage bank specification");
-                let mut offset = 0;
-                for (i, stage) in stages.iter_mut().enumerate() {
-                    let spec = specs.at_prefix(i, cursor.range().len());
-                    let width = spec.word_len().expect("admitted stage width");
-                    stage.read(spec, words.sub(offset, width), cursor);
-                    offset += width;
-                }
-            }
-        }
     }
 }

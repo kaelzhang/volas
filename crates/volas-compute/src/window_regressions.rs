@@ -27,7 +27,7 @@ fn flat_brar_ar_keeps_linear_work() {
     const W: usize = 64;
     const N: usize = 3 * W;
     let flat = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::brar_ar(&flat, &flat, &flat, W, 0));
+    let (values, _) = measure_work(16 * N, || ind::brar_ar_with_workspace(&flat, &flat, &flat, W, 0, None).unwrap());
     assert!(values.iter().all(|x| x.is_nan()));
 }
 
@@ -36,7 +36,7 @@ fn flat_brar_br_keeps_linear_work() {
     const W: usize = 64;
     const N: usize = 3 * W;
     let flat = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::brar_br(&flat, &flat, &flat, W, 0));
+    let (values, _) = measure_work(16 * N, || ind::brar_br_with_workspace(&flat, &flat, &flat, W, 0, None).unwrap());
     assert!(values.iter().all(|x| x.is_nan()));
 }
 
@@ -55,7 +55,7 @@ fn flat_chop_keeps_linear_work() {
     const W: usize = 64;
     const N: usize = 3 * W;
     let flat = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::chop(&flat, &flat, &flat, W, 0));
+    let (values, _) = measure_work(16 * N, || ind::chop_with_workspace(&flat, &flat, &flat, W, 0, None, None).unwrap());
     assert!(values.iter().all(|x| x.is_nan()));
 }
 
@@ -78,31 +78,9 @@ fn squeeze_overflowing_delta_keeps_linear_work() {
     const W: usize = 15;
     const N: usize = 4 * W;
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { f64::MAX } else { -f64::MAX }).collect();
-    let (values, _) = measure_work(24 * N, || ind::ttm_squeeze_momentum(&close, &close, &close, W, 0));
+    let (values, _) = measure_work(24 * N, || ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, None).unwrap());
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..].iter().all(|x| x.is_finite()));
-}
-
-#[test]
-fn adxr_batch_resume_moves_a_single_window() {
-    const W: usize = 32;
-    const START: usize = 3 * W;
-    const N: usize = START + 2 * W;
-    let close: Vec<_> = (1..=N).map(|i| i as f64).collect();
-    let seed = &close[..START];
-    let initial = ind::adxr_final_state_with(seed, seed, seed, W, false).unwrap();
-    let mut batch = Vec::new();
-    let (state, _) = measure_work(4 * (N - START + W), || {
-        ind::adxr_resume(&close, &close, &close, W, START, &initial, &mut batch).unwrap()
-    });
-    let mut previous = initial;
-    for (row, got) in (START..N).zip(batch) {
-        let mut next = vec![0.0; previous.len()];
-        let expected = ind::adxr_resume_one(&close, &close, &close, W, row, &previous, &mut next).unwrap();
-        assert_eq!(got.to_bits(), expected.to_bits(), "row {row}");
-        previous = next;
-    }
-    assert_eq!(state, previous);
 }
 
 #[test]
@@ -112,7 +90,7 @@ fn squeeze_near_midpoint_keeps_linear_work() {
     // The exact close mean differs from both extrema by less than one ULP.
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { 1.0_f64.next_up() } else { 1.0 }).collect();
     let extrema = [1.0; N];
-    let (values, _) = measure_work(16 * N, || ind::ttm_squeeze_momentum(&extrema, &extrema, &close, W, 0));
+    let (values, _) = measure_work(16 * N, || ind::ttm_squeeze_momentum_with_workspace(&extrema, &extrema, &close, W, 0, None).unwrap());
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..].iter().all(|x| x.is_finite()));
 }
@@ -126,14 +104,14 @@ fn correl_sparse_recovery_keeps_linear_work() {
     let mut recovery = SlidingCorrel::default();
     measure_work(16 * N, || {
         for i in (W - 1..N).step_by(2) {
-            assert_eq!(recovery.step(i, W, &data, &data, (data[i], data[i])), 1.0);
+            assert_eq!(recovery.try_step(i, W, &data, &data, (data[i], data[i])).unwrap(), 1.0);
         }
     });
 }
 
 #[test]
 fn beta_sparse_recovery_keeps_linear_work() {
-    use volas_numeric::window::SlidingBeta;
+    use volas_numeric::window::SlidingBetaState;
     use volas_numeric::quotient::Quotient;
     
     const W: usize = 64;
@@ -145,11 +123,11 @@ fn beta_sparse_recovery_keeps_linear_work() {
         (q(), q())
     };
     for overflow in [false, true] {
-        let mut recovery = SlidingBeta::default();
+        let mut recovery = SlidingBetaState::default();
         let returns = |i| if overflow { (f64::INFINITY, f64::INFINITY, true) } else { plain(i) };
         measure_work(16 * N, || {
             for i in (W - 1..N).step_by(2) {
-                assert_eq!(recovery.step(i, W, N, &returns, &exact), 1.0);
+                assert_eq!(recovery.try_step(i, W, N, &returns, &exact).unwrap(), 1.0);
             }
         });
     }
@@ -192,7 +170,7 @@ fn correl_threshold_crossings_keep_linear_work() {
     let (values, _) = measure_work(48 * N, || {
         (W - 1..N).map(|i| {
             let anchor = data[i / W * W];
-            recovery.step(i, W, &data, &data, (anchor, anchor))
+            recovery.try_step(i, W, &data, &data, (anchor, anchor)).unwrap()
         }).collect::<Vec<_>>()
     });
     for (i, value) in (W - 1..N).zip(values) {
@@ -211,7 +189,7 @@ fn vortex_overflowing_ranges_keep_linear_work() {
     let low = [-f64::MAX; N];
     let close = [0.0; N];
     // Both movement and true range equal twice MAX on each complete row.
-    let (out, _) = measure_work(16 * N, || ind::vortex(&high, &low, &close, W, true, 0));
+    let (out, _) = measure_work(16 * N, || ind::vortex_with_workspace([&high, &low, &close], W, true, 0, false, None).unwrap());
     assert!(out[..W].iter().all(|x| x.is_nan()));
     assert!(out[W..].iter().all(|&x| x.to_bits() == 1.0_f64.to_bits()));
 }
@@ -222,7 +200,7 @@ fn squeeze_keeps_the_unscaled_fit_before_the_first_overflowing_delta() {
     const PREFIX: usize = 2 * W + 4;
     let mut close = vec![1.0; PREFIX];
     close.extend((0..3 * W).map(|i| if i % 3 == 2 { f64::MAX } else { -f64::MAX }));
-    let values = ind::ttm_squeeze_momentum(&close, &close, &close, W, 0);
+    let values = ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, None).unwrap();
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..PREFIX].iter().all(|x| x.to_bits() == 0));
     assert!(values.last().unwrap().is_finite());

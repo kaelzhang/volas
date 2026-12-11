@@ -18,7 +18,7 @@ pub(super) const TOP_WORDS: usize = 4;
 
 impl WideSum {
     /// Pre-reserve the expansion used by a bounded weighted window update.
-    pub fn try_weighted_window_sum() -> Result<Self, std::collections::TryReserveError> {
+    pub fn try_weighted_window_sum() -> Result<Self, SpillExhausted> {
         let mut sum = Self::default();
         sum.try_reserve(Self::WEIGHTED_WINDOW_TERMS)?;
         Ok(sum)
@@ -64,14 +64,8 @@ impl WideSum {
         ordinary(self.try_add_float_product_bounded(a, b))
     }
 
-    pub fn add_signed_sum(&mut self, other: &Self, sign: f64) {
+    pub fn add_signed_sum(&mut self, other: &WideExpansion<'_>, sign: f64) {
         ordinary(self.try_add_signed_sum(other, sign))
-    }
-
-    #[cold]
-    pub fn add_scaled_bounded(&mut self, other: &Self, factor: f64) {
-        ordinary(self.try_add_scaled(other, factor));
-        self.maybe_compress();
     }
 
     pub fn rounded_wide(&self) -> Wide {
@@ -86,34 +80,14 @@ impl WideSum {
         ordinary(self.try_csum_words())
     }
 
-    pub fn shifted_csum_words(&self, shift_exp: i32) -> (f64, f64) {
-        ordinary(self.try_shifted_csum_words(shift_exp))
-    }
-
     #[cold]
     pub fn divided_by_wide(&self, divisor: Wide) -> f64 {
         ordinary(self.try_divided_by_wide(divisor))
     }
 
     #[cold]
-    pub fn divided_by_exact_ref(&self, divisor: &Self) -> Option<f64> {
-        ordinary(self.try_divided_by_exact_ref(divisor))
-    }
-
-    #[cold]
     pub fn comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Wide {
         ordinary(self.try_comoment_wide_bounded(a, b, count))
-    }
-
-    #[cold]
-    pub fn comoment_divided_by_wide(&self, a: &Self, b: &Self, count: f64, divisor: Wide) -> f64 {
-        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
-            return f64::NAN;
-        }
-        ordinary(self.certify_bounded_comoment(
-            a, b, count, |sum| sum.try_divided_by_wide(divisor),
-            |x, y| x.to_bits() == y.to_bits(),
-        ))
     }
 }
 
@@ -149,7 +123,7 @@ impl WideExpansion<'_> {
         Ok(())
     }
 
-    pub fn try_add_signed_sum(&mut self, other: &Self, sign: f64) -> Result<(), SpillExhausted> {
+    pub fn try_add_signed_sum(&mut self, other: &WideExpansion<'_>, sign: f64) -> Result<(), SpillExhausted> {
         for &word in &*other.0 {
             grow_wide(&mut self.0, Wide::new(word.significand * sign, word.power))?;
         }
@@ -164,8 +138,13 @@ impl WideExpansion<'_> {
     }
 
     /// Correctly rounded top value with its extended exponent.
-    pub(crate) fn try_rounded_wide(&self) -> Result<Wide, SpillExhausted> {
+    pub fn try_rounded_wide(&self) -> Result<Wide, SpillExhausted> {
         super::try_rounded_wide_words(&self.0, self.budget())
+    }
+
+    /// Correctly rounded float64 value.
+    pub fn try_rounded_value(&self) -> Result<f64, SpillExhausted> {
+        Ok(self.try_rounded_wide()?.value())
     }
 
     pub fn try_csum_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {

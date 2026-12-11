@@ -1,7 +1,7 @@
 //! Host-memory admission tests for cumulation, period aggregation, and raw fine input.
 
-use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, Tz, Validity, VolasError};
-use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, OpenPeriod, PeriodAggregate, RawFineInput, TimeFrame};
+use volas_core::{host_memory, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
+use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
 
 const SEC: i64 = 1_000_000_000;
 
@@ -73,12 +73,12 @@ fn single_period_aggregate_and_period_aggregate_admit_total_bytes() {
         panic!("expected string column");
     }
 
-    // PeriodAggregate::new materializes both current and before_last (2x 1-row):
+    // FormingBar::from_bars materializes both current and before_last (2x 1-row):
     // 1x (~0.65x RAM) fits alone, 2x (~1.30x RAM) exceeds physical memory.
     let half_cols = ((host_memory() as f64 * 0.65) as usize) / cell_len;
     let two_rows = shared_str_dt_frame(vec![0, 500_000_000], cell_len, half_cols, false);
-    let open = OpenPeriod::new(two_rows).unwrap();
-    assert!(matches!(PeriodAggregate::new(&open, &spec, TimeFrame::Sec1, &Tz::Utc), Err(VolasError::Memory(_))));
+    let mut budget = MemoryBudget::host_default();
+    assert!(matches!(FormingBar::from_bars(two_rows, TimeFrame::Sec1, spec, &mut budget), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -86,19 +86,20 @@ fn append_one_rollover_and_raw_fine_input_dedup_admit_total_bytes() {
     let cell_len = 16_000_000;
     let over_cols = (host_memory() as usize) / cell_len + 2;
 
-    // RawFineInput::new with repeated timestamps runs Column::take(&kept) across all columns.
-    let big = "r".repeat(cell_len);
-    let shared = Column::str(vec![big; 3]);
+    // Re-sending the latest timestamp with oversized string columns refuses before materializing.
     let names: Vec<String> = (0..over_cols).map(|i| format!("txt_{i}")).collect();
-    assert!(matches!(
-        RawFineInput::new(names.clone(), vec![shared; over_cols], vec![0, 0, SEC], Tz::Utc, None),
-        Err(VolasError::Memory(_))
-    ));
-
-    // Cumulator::append_one rollover slices bar 0 across all columns before opening the next period.
     let seed_col = Column::str(vec![String::new()]);
     let seed_idx = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
     let seed = DataFrame::new(names.clone(), vec![seed_col; over_cols], Some(seed_idx)).unwrap();
+    let mut cum_resend = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
+    let resend = DataFrame::new(
+        names.clone(),
+        vec![Column::str(vec!["r".repeat(cell_len)]); over_cols],
+        Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
+    ).unwrap();
+    assert!(matches!(cum_resend.append(&resend), Err(VolasError::Memory(_))));
+
+    // Cumulator::append_one rollover slices bar 0 across all columns before opening the next period.
     let mut cum = Cumulator::from_frame(&seed, TimeFrame::Sec1, AggSpec::new(Agg::Last, [])).unwrap();
 
     let next_col = Column::str(vec!["n".repeat(cell_len)]);

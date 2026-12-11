@@ -8,15 +8,21 @@ mod checkpoints;
 #[path = "support/session.rs"]
 mod session;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use volas_core::{Checkpoint, Column, DataFrame, VolasError};
+use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::exec::{
-    execute, execute_for_cache, execute_with_states_and_anchors,
-    execute_with_states_and_anchors_in, initial_state, replay,
+    capture, execute, execute_for_cache, execute_with_states_and_anchors,
+    execute_with_states_and_anchors_in, replay,
 };
+use volas_directive::live::{CachePublication, Checkpoint, LiveFrame, StateBuffer, ANCHOR_SPACING};
 use volas_directive::{checkpoint_at, parse};
+
+fn state_words(df: &DataFrame, node: &volas_directive::Ast, end: usize) -> Option<Vec<f64>> {
+    capture(df, node, end, Default::default())
+        .unwrap()
+        .and_then(|cp| cp.state.map(|s| s.to_vec()))
+}
 
 const RSS_LIMIT_BYTES: u64 = 384 * 1024 * 1024;
 
@@ -35,56 +41,102 @@ fn cached_ema_does_not_store_a_snapshot_before_its_seed() {
     .unwrap();
     let ema = parse("ema:513").unwrap();
     let (_, _, _, anchors) = execute_for_cache(&df, &ema, Default::default()).unwrap();
-    assert_eq!(anchors.iter().map(|point| point.at).collect::<Vec<_>>(), [1023]);
+    assert_eq!(
+        anchors.iter().map(|point| point.at).collect::<Vec<_>>(),
+        [1023]
+    );
 }
 
 #[test]
 fn resident_smoothing_captures_only_the_requested_endpoint() {
-    use volas_core::dataframe::StateBuffer;
     use volas_directive::exec::resume_cache;
 
-    let df = DataFrame::new(
-        vec!["close".into()],
-        vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0, 10.0, 12.0])],
-        None,
-    ).unwrap();
+    let df = LiveFrame::new(
+        DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0, 10.0, 12.0])],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let node = parse("ema:3").unwrap();
-    let state = |end| initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
+    let state = |end| state_words(df.frame(), &node, end).unwrap();
     let base = StateBuffer::try_from(state(3)).unwrap();
     for mark in [4, 6] {
-        let result = resume_cache(&df, &node, &base, 3..6, 0, Some(mark), Default::default(), 0)
-            .unwrap().unwrap();
+        let result = resume_cache(
+            &df,
+            &node,
+            &base,
+            3..6,
+            0,
+            Some(mark),
+            Default::default(),
+            0,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
         assert_eq!(
             StateBuffer::resident_bytes([Some(&result.final_state), Some(&result.before_last)]),
             result.final_state.allocated_bytes(),
             "the previous state is a projection of the same live session",
         );
-        assert_eq!(result.before_last.snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state(5).as_slice());
-        assert_eq!(result.final_state.snapshot(0, &mut volas_core::MemoryBudget::host_default()).unwrap().as_ref(), state(6).as_slice());
+        assert_eq!(
+            result
+                .before_last
+                .snapshot(0, &mut volas_core::MemoryBudget::host_default())
+                .unwrap()
+                .as_ref(),
+            state(5).as_slice()
+        );
+        assert_eq!(
+            result
+                .final_state
+                .snapshot(0, &mut volas_core::MemoryBudget::host_default())
+                .unwrap()
+                .as_ref(),
+            state(6).as_slice()
+        );
         assert_eq!(result.marked.unwrap(), state(mark));
     }
 }
 
 /// A frame caching `name` over closes 2, 4, 6 with the close 8 appended after it.
-fn cached_after_append(name: &str) -> DataFrame {
-    let frame = |closes: Vec<f64>| DataFrame::new(vec!["close".into()], vec![Column::f64(closes)], None).unwrap();
-    let mut df = frame(vec![2.0, 4.0, 6.0]);
-    let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| df.has_column(column), name).unwrap();
-    let (values, state, before, _) = volas_directive::exec::execute_for_live_cache(&df, &node, Default::default(), 0).unwrap();
+fn cached_after_append(name: &str) -> LiveFrame {
+    let frame = |closes: Vec<f64>| {
+        DataFrame::new(vec!["close".into()], vec![Column::f64(closes)], None).unwrap()
+    };
+    let mut df = LiveFrame::new(frame(vec![2.0, 4.0, 6.0])).unwrap();
+    let node = volas_directive::bind_frame(
+        &parse(name).unwrap(),
+        &|column| df.frame().has_column(column),
+    )
+    .unwrap();
+    let (values, state, before, _) =
+        volas_directive::exec::execute_for_live_cache(df.frame(), &node, Default::default(), 0)
+            .unwrap();
     let proof = checkpoints::binding(&df, &node, 0, df.height());
-    df.publish_computed(name, volas_core::dataframe::CachePublication::Install {
-        values, directive: Arc::new(node.clone()), reach: volas_directive::lookback::reach(&node),
-        states: [state, before], anchors: Vec::new(), options: Default::default(),
-        binding_key: proof.key.clone(), source_binding: Some(proof),
-    }).unwrap();
-    df.append(&frame(vec![8.0])).unwrap();
+    df.publish_computed(
+        name,
+        CachePublication::Install {
+            values,
+            directive: node.clone(),
+            reach: volas_directive::lookback::reach(&node),
+            states: [state, before],
+            anchors: Vec::new(),
+            options: Default::default(),
+            binding_key: proof.key.clone(),
+            source_binding: Some(proof),
+        },
+    )
+    .unwrap();
+    df.append_rows(&frame(vec![8.0])).unwrap();
     df
 }
 
 #[test]
 fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
-    use volas_core::dataframe::StateBuffer;
     use session::advance_cached_session;
     use volas_directive::exec::{resume_cache, uses_resume_cache};
 
@@ -96,17 +148,46 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     let mut df = cached_after_append("ema:3");
     // Debug text compares NaN words by their spelling.
     let continuation = format!("{:?}", df.continuation().unwrap());
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (4, 0)).unwrap(), None);
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &smma, (3, 0)).unwrap(), None);
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &other, (3, 0)).unwrap(), None);
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &ema, (4, 0)).unwrap(),
+        None
+    );
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &smma, (3, 0)).unwrap(),
+        None
+    );
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &other, (3, 0)).unwrap(),
+        None
+    );
     assert_eq!(format!("{:?}", df.continuation().unwrap()), continuation);
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
+        Some(6.0)
+    );
     assert!(!df.has_stale_computed());
-    let base = StateBuffer::try_from(initial_state(&df, &ema, 3, Default::default()).unwrap().unwrap()).unwrap();
-    assert!(resume_cache(&df, &other, &base, 3..4, 0, None, Default::default(), 0).unwrap().is_none());
-    assert!(resume_cache(&df, &rsi, &base, 3..4, 0, None, Default::default(), 0).unwrap().is_none());
-    assert!(resume_cache(&df, &ema, &base, 3..3, 0, None, Default::default(), 0).unwrap().is_none());
-    assert!(resume_cache(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), 0).unwrap().is_none());
+    let base =
+        StateBuffer::try_from(state_words(&df.data_frame().unwrap(), &ema, 3).unwrap()).unwrap();
+    assert!(
+        resume_cache(&df, &other, &base, 3..4, 0, None, Default::default(), 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resume_cache(&df, &rsi, &base, 3..4, 0, None, Default::default(), 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resume_cache(&df, &ema, &base, 3..3, 0, None, Default::default(), 0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resume_cache(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), 0)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -118,34 +199,54 @@ fn a_resident_step_reuses_its_staged_slot() {
     // bar uses the session's last-row record and the original seed.
     let ema = parse("ema:3").unwrap();
     let mut df = cached_after_append("ema:3");
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(6.0));
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
+        Some(6.0)
+    );
     let proof = df.computed_state_binding("ema:3", false).unwrap().clone();
-    let replacement = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap();
-    df.replace_last_row(&replacement, 0).unwrap();
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), None);
-    assert_eq!(df.column("ema:3").unwrap().get_f64(3), 6.0);
+    let replacement =
+        DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap();
+    df.append_folded(&replacement, true).unwrap();
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
+        None
+    );
+    assert_eq!(df.frame().column("ema:3").unwrap().get_f64(3), 6.0);
     assert_eq!(df.computed_state_binding("ema:3", false), Some(&proof));
 
-    let replacement = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0])], None).unwrap();
-    df.replace_last_row(&replacement, 0).unwrap();
-    assert_eq!(advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(), Some(7.0));
-    assert_eq!(df.column("ema:3").unwrap().get_f64(3), 7.0);
+    let replacement =
+        DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0])], None).unwrap();
+    df.append_folded(&replacement, true).unwrap();
+    assert_eq!(
+        advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
+        Some(7.0)
+    );
+    assert_eq!(df.frame().column("ema:3").unwrap().get_f64(3), 7.0);
 }
 
 #[test]
 fn a_resident_block_passes_a_missing_close_without_advancing() {
-    use volas_core::dataframe::StateBuffer;
     use volas_directive::exec::resume_cache;
 
     // From the seed 4 of 2, 4, 6: the close 8 moves EMA(3) to 6, the missing
     // close leaves it there and yields NA, and the close 12 moves it to 9.
-    let valid = volas_core::Validity::from_valid_iter(6, [true, true, true, true, false, true]).unwrap();
-    let df = DataFrame::new(
-        vec!["close".into()], vec![Column::f64_with(vec![2.0, 4.0, 6.0, 8.0, 0.0, 12.0], valid).unwrap()], None,
-    ).unwrap();
+    let valid =
+        volas_core::Validity::from_valid_iter(6, [true, true, true, true, false, true]).unwrap();
+    let df = LiveFrame::new(
+        DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64_with(vec![2.0, 4.0, 6.0, 8.0, 0.0, 12.0], valid).unwrap()],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let ema = parse("ema:3").unwrap();
-    let base = StateBuffer::try_from(initial_state(&df, &ema, 3, Default::default()).unwrap().unwrap()).unwrap();
-    let result = resume_cache(&df, &ema, &base, 3..6, 0, None, Default::default(), 0).unwrap().unwrap();
+    let base =
+        StateBuffer::try_from(state_words(&df.data_frame().unwrap(), &ema, 3).unwrap()).unwrap();
+    let result = resume_cache(&df, &ema, &base, 3..6, 0, None, Default::default(), 0)
+        .unwrap()
+        .unwrap();
     let values = result.output.as_f64().unwrap();
     assert_eq!(values[0], 6.0);
     assert!(!result.output.is_valid(1));
@@ -182,7 +283,9 @@ fn run_in_subprocess(child_test: &str, case: usize) {
         peak = peak.max(rss);
         if rss > RSS_LIMIT_BYTES {
             let _ = child.kill();
-            killed_reason = Some(format!("exceeded RSS ceiling ({rss} > {RSS_LIMIT_BYTES} bytes)"));
+            killed_reason = Some(format!(
+                "exceeded RSS ceiling ({rss} > {RSS_LIMIT_BYTES} bytes)"
+            ));
             break;
         }
         if Instant::now() > deadline {
@@ -231,8 +334,11 @@ fn assert_same_values(actual: &Column, expected: &Column, context: &str) {
 
 fn check_cache(df: &DataFrame, expr: &str, explicit: bool) {
     let node = parse(expr).unwrap();
-    let result = if explicit { execute_with_states_and_anchors(df, &node, Default::default()) }
-        else { execute_for_cache(df, &node, Default::default()) };
+    let result = if explicit {
+        execute_with_states_and_anchors(df, &node, Default::default())
+    } else {
+        execute_for_cache(df, &node, Default::default())
+    };
     match result {
         Err(VolasError::Memory(message)) => assert!(
             message.contains("cannot reserve") && message.contains("physical memory"),
@@ -241,27 +347,31 @@ fn check_cache(df: &DataFrame, expr: &str, explicit: bool) {
         Err(other) => panic!("{expr}: {other:?}"),
         Ok((actual, after, before, anchors)) => {
             drop((after, before, anchors));
-            assert_same_values(&actual, &execute(df, &node, Default::default()).unwrap(), expr);
+            assert_same_values(
+                &actual,
+                &execute(df, &node, Default::default()).unwrap(),
+                expr,
+            );
         }
     }
 }
 
 fn t3_over_host_period(rows: usize) -> usize {
-    let marks = (rows / volas_core::dataframe::ANCHOR_SPACING).max(1) as u128;
+    let marks = (rows / ANCHOR_SPACING).max(1) as u128;
     let host = u128::from(volas_core::host_memory());
     let needed = usize::try_from(host / (48 * marks) + 50_000).unwrap();
     needed.max(410_000)
 }
 
 fn ema_stage_over_host_period(rows: usize) -> usize {
-    let marks = (rows / volas_core::dataframe::ANCHOR_SPACING).max(1) as u128;
+    let marks = (rows / ANCHOR_SPACING).max(1) as u128;
     let host = u128::from(volas_core::host_memory());
     let needed = usize::try_from(host / (8 * marks) + 100_000).unwrap();
     needed.max(2_400_000)
 }
 
 fn smi_over_host_period(rows: usize) -> usize {
-    let marks = (rows / volas_core::dataframe::ANCHOR_SPACING).max(1) as u128;
+    let marks = (rows / ANCHOR_SPACING).max(1) as u128;
     let host = u128::from(volas_core::host_memory());
     let needed = usize::try_from(host / (32 * marks) + 50_000).unwrap();
     needed.max(700_000)
@@ -278,7 +388,12 @@ fn unseeded_period_for_slots(slots: u128, lookback_mul: u128, min_period: usize)
 
 #[test]
 fn batch_wide_kernel_anchors_refuse_before_capture_allocation() {
-    let Some(case) = child_case("batch_wide_kernel_anchors_refuse_before_capture_allocation", 14) else { return; };
+    let Some(case) = child_case(
+        "batch_wide_kernel_anchors_refuse_before_capture_allocation",
+        14,
+    ) else {
+        return;
+    };
     let rows_5m = 5_000_000;
     let t3_p = t3_over_host_period(rows_5m);
     let ema_p = ema_stage_over_host_period(rows_5m);
@@ -299,7 +414,12 @@ fn batch_wide_kernel_anchors_refuse_before_capture_allocation() {
 
 #[test]
 fn unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture() {
-    let Some(case) = child_case("unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture", 3) else { return; };
+    let Some(case) = child_case(
+        "unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture",
+        3,
+    ) else {
+        return;
+    };
     if case < 2 {
         let ema_p = unseeded_period_for_slots(1, 1, 3_000_000);
         let df = zero_col_frame(2 * ema_p + 5);
@@ -310,7 +430,7 @@ fn unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture() {
     // Missing rows stall the seed until the final sixteen bars.
     let host = u128::from(volas_core::host_memory());
     let stall_rows: usize = 10_000_000;
-    let stall_marks = (stall_rows / volas_core::dataframe::ANCHOR_SPACING) as u128;
+    let stall_marks = (stall_rows / ANCHOR_SPACING) as u128;
     let stall_period = usize::try_from(host / (16 * stall_marks) + 100_000)
         .unwrap()
         .max(1_000_000)
@@ -324,7 +444,12 @@ fn unseeded_warmup_anchors_batch_and_nan_stalled_refuse_before_capture() {
 
 #[test]
 fn one_pass_fallback_unseeded_anchors_refuse_before_capture() {
-    let Some(case) = child_case("one_pass_fallback_unseeded_anchors_refuse_before_capture", 2) else { return; };
+    let Some(case) = child_case(
+        "one_pass_fallback_unseeded_anchors_refuse_before_capture",
+        2,
+    ) else {
+        return;
+    };
     let adx_p = unseeded_period_for_slots(3, 2, 1_000_000);
     let df = zero_col_frame(4 * adx_p + 5);
     check_cache(&df, &format!("adx:{adx_p}@(1),(1),(1)"), case == 1);
@@ -332,15 +457,24 @@ fn one_pass_fallback_unseeded_anchors_refuse_before_capture() {
 
 #[test]
 fn chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture() {
-    let Some(case) = child_case("chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture", 3) else { return; };
+    let Some(case) = child_case(
+        "chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture",
+        3,
+    ) else {
+        return;
+    };
     if case < 2 {
         let rows_5m = 5_000_000;
         let host = u128::from(volas_core::host_memory());
-        let marks_5m = (rows_5m / volas_core::dataframe::ANCHOR_SPACING) as u128;
+        let marks_5m = (rows_5m / ANCHOR_SPACING) as u128;
         let chain_p = usize::try_from(host / (16 * marks_5m) + 100_000)
             .unwrap()
             .max(1_000_000);
-        check_cache(&zero_col_frame(rows_5m), &format!("ema:{chain_p}@(1) + 1"), case == 1);
+        check_cache(
+            &zero_col_frame(rows_5m),
+            &format!("ema:{chain_p}@(1) + 1"),
+            case == 1,
+        );
         return;
     }
 
@@ -368,7 +502,12 @@ fn chained_anchor_rings_and_explicit_mavp_anchors_refuse_before_capture() {
 
 #[test]
 fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
-    let Some(case) = child_case("raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors", 2) else { return; };
+    let Some(case) = child_case(
+        "raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors",
+        2,
+    ) else {
+        return;
+    };
     let rows = 5_000_000;
     let t3_p = t3_over_host_period(rows);
     let expr = format!("apo:2,{t3_p},8@(1)");
@@ -377,31 +516,56 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
 
     // Both an unanchored frame and a frame with a short raw warm-up checkpoint
     // need to replay from the history's start.
-    let full = zero_col_frame(rows);
+    let full = LiveFrame::new(zero_col_frame(rows)).unwrap();
     let point_binding = checkpoints::binding(&full, &node, 0, 10);
     let mut frame = checkpoints::retained(&full, case * 10);
-    frame.set_computed_column(
+    let height = frame.height();
+    checkpoints::install_words(
+        &mut frame,
         &expr,
-        Column::f64(vec![f64::NAN; frame.height()]),
-        Arc::new((*node).clone()),
-        reach, point_binding.key.clone(), Default::default(),
-    ).unwrap();
+        &node,
+        Column::f64(vec![f64::NAN; height]),
+        [None, None],
+        Vec::new(),
+    );
     if case == 1 {
         let mut carried = frame.continuation().unwrap();
         carried.computed[0].since = 0;
         carried.source_history = full.continuation().unwrap().source_history;
-        carried.computed[0].checkpoint = Some(Checkpoint::with_raw(point_binding, Vec::new()).unwrap());
-        let base = DataFrame::new(frame.names().to_vec(), frame.columns().to_vec(), None).unwrap();
-        frame = base.with_continuation(carried, |_| Ok((Arc::new((*node).clone()), reach)), |_, _| true).unwrap();
+        carried.computed[0].checkpoint =
+            Some(Checkpoint::with_raw(point_binding, Vec::new()).unwrap());
+        let base = LiveFrame::new(
+            DataFrame::new(
+                frame.frame().names().to_vec(),
+                frame.frame().columns().to_vec(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        frame = base
+            .with_continuation(carried, |_| Ok(((*node).clone(), reach)), |_, _| true)
+            .unwrap();
     }
     match checkpoint_at(&frame, &expr, rows - 2) {
         Err(VolasError::Memory(message)) => assert!(
-            message.contains("cannot reserve") && message.contains("physical memory"), "{expr}: {message}"
+            message.contains("cannot reserve") && message.contains("physical memory"),
+            "{expr}: {message}"
         ),
         Ok(Some(checkpoint)) => {
             assert_eq!(checkpoint.at, rows - 2);
-            let (actual, _) = replay(&frame, &node, &checkpoint, frame.height(), 0).unwrap().unwrap();
-            let expected = execute(&zero_col_frame(rows), &node, Default::default()).unwrap().slice(rows - 1, rows).unwrap();
+            let standalone = Checkpoint::with_state(
+                checkpoints::standalone_binding(full.frame(), &node, 0, checkpoint.at + 1),
+                checkpoint.state.unwrap(),
+            )
+            .unwrap();
+            let (actual, _) = replay(full.frame(), &node, &standalone, full.height(), 0)
+                .unwrap()
+                .unwrap();
+            let expected = execute(&zero_col_frame(rows), &node, Default::default())
+                .unwrap()
+                .slice(rows - 1, rows)
+                .unwrap();
             assert_same_values(&actual, &expected, &expr);
         }
         other => panic!("{expr}: {other:?}"),
@@ -413,49 +577,73 @@ fn small_recursive_anchors_and_non_anchored_exec_stay_exact() {
     let df = finite_anchor_frame(6000);
     let n = df.height();
     for expr in [
-        "ema:600", "adx:300", "apo:2,100,8", "stochrsi.k:2,600",
-        "stoch_momentum:2,100", "ema:600 + 1",
+        "ema:600",
+        "adx:300",
+        "apo:2,100,8",
+        "stochrsi.k:2,600",
+        "stoch_momentum:2,100",
+        "ema:600 + 1",
     ] {
         let node = parse(expr).unwrap();
-        let plain = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
+        let plain = execute(&df, &node, Default::default())
+            .unwrap()
+            .to_f64_vec()
+            .unwrap();
         measure_anchor_capture(&df, &node, expr);
-        let (cached, after, before, anchors) = execute_for_cache(&df, &node, Default::default()).unwrap();
-        let terminal = initial_state(&df, &node, n, Default::default()).unwrap().unwrap();
-        let spacing = volas_core::dataframe::ANCHOR_SPACING.max(terminal.len());
+        let (cached, after, before, anchors) =
+            execute_for_cache(&df, &node, Default::default()).unwrap();
+        let terminal = state_words(&df, &node, n).unwrap();
+        let spacing = ANCHOR_SPACING.max(terminal.len());
         let first = (volas_directive::lookback::lookback(&node) + 1).div_ceil(spacing) * spacing;
         let got = cached.to_f64_vec().unwrap();
         assert!(
-            got.iter().zip(&plain).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
+            got.iter()
+                .zip(&plain)
+                .all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
             "{expr}: cached values must match plain execute"
         );
         assert_eq!(
             anchors.iter().map(|cp| cp.at).collect::<Vec<_>>(),
-            (first..n).step_by(spacing).map(|end| end - 1).collect::<Vec<_>>(),
+            (first..n)
+                .step_by(spacing)
+                .map(|end| end - 1)
+                .collect::<Vec<_>>(),
             "{expr}: seeded anchors on the adaptive grid"
         );
         let bits = |words: &[f64]| words.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
         for cp in &anchors {
             assert_eq!(
                 cp.state.as_deref().map(bits),
-                initial_state(&df, &node, cp.at + 1, Default::default()).unwrap().as_deref().map(bits),
+                state_words(&df, &node, cp.at + 1).as_deref().map(bits),
                 "{expr}: anchor at {} must match initial_state",
                 cp.at
             );
         }
-        assert_eq!(after.as_deref().map(bits), Some(bits(&terminal)), "{expr}: after state");
-        assert_eq!(before.as_deref().map(bits), initial_state(&df, &node, n - 1, Default::default()).unwrap().as_deref().map(bits), "{expr}: before state");
+        assert_eq!(
+            after.as_deref().map(bits),
+            Some(bits(&terminal)),
+            "{expr}: after state"
+        );
+        assert_eq!(
+            before.as_deref().map(bits),
+            state_words(&df, &node, n - 1).as_deref().map(bits),
+            "{expr}: before state"
+        );
     }
 }
 
 fn finite_anchor_frame(rows: usize) -> DataFrame {
-    let close: Vec<f64> = (0..rows).map(|i| 100.0 + (i as f64 * 0.13).sin() * 5.0).collect();
+    let close: Vec<f64> = (0..rows)
+        .map(|i| 100.0 + (i as f64 * 0.13).sin() * 5.0)
+        .collect();
     let high: Vec<f64> = close.iter().map(|&c| c + 1.5).collect();
     let low: Vec<f64> = close.iter().map(|&c| c - 1.5).collect();
     DataFrame::new(
         vec!["high".into(), "low".into(), "close".into()],
         vec![Column::f64(high), Column::f64(low), Column::f64(close)],
         None,
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn assert_capture_precision(expr: &str) {
@@ -463,27 +651,42 @@ fn assert_capture_precision(expr: &str) {
         let df = finite_anchor_frame(rows);
         let node = parse(expr).unwrap();
         let ((_, after, before, points), plan, measured) = measure_anchor_capture(&df, &node, expr);
-        assert!(after.is_some() && before.is_some() && !points.is_empty(), "{expr}");
-        assert!(plan * 10 <= measured.peak as u128 * 11,
-            "{expr}: plan {plan} exceeds 110% of measured peak {}", measured.peak);
+        assert!(
+            after.is_some() && before.is_some() && !points.is_empty(),
+            "{expr}"
+        );
+        assert!(
+            plan * 10 <= measured.peak as u128 * 11,
+            "{expr}: plan {plan} exceeds 110% of measured peak {}",
+            measured.peak
+        );
     }
 }
 
 #[test]
-fn checkpoint_plan_tracks_adx_fallback_peak() { assert_capture_precision("adx:300"); }
+fn checkpoint_plan_tracks_adx_fallback_peak() {
+    assert_capture_precision("adx:300");
+}
 
 #[test]
-fn checkpoint_plan_tracks_apo_pair_peak() { assert_capture_precision("apo:2,100,8"); }
+fn checkpoint_plan_tracks_apo_pair_peak() {
+    assert_capture_precision("apo:2,100,8");
+}
 
 #[test]
-fn checkpoint_plan_tracks_stochrsi_k_peak() { assert_capture_precision("stochrsi.k:2,600"); }
+fn checkpoint_plan_tracks_stochrsi_k_peak() {
+    assert_capture_precision("stochrsi.k:2,600");
+}
 
 #[test]
-fn checkpoint_plan_tracks_stochastic_momentum_peak() { assert_capture_precision("stoch_momentum:2,100"); }
+fn checkpoint_plan_tracks_stochastic_momentum_peak() {
+    assert_capture_precision("stoch_momentum:2,100");
+}
 
 #[test]
-fn checkpoint_plan_tracks_ema_chain_peak() { assert_capture_precision("ema:600 + 1"); }
-
+fn checkpoint_plan_tracks_ema_chain_peak() {
+    assert_capture_precision("ema:600 + 1");
+}
 
 #[derive(Clone, Copy, Default)]
 struct MeasuredHeap {
@@ -535,36 +738,68 @@ static ALLOCATOR: MeasuringAllocator = MeasuringAllocator;
 #[test]
 fn ema_200000_plan_covers_co_resident_allocations() {
     for rows in [400_005, 401_025] {
-        let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; rows])], None).unwrap();
+        let frame = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![1.0; rows])],
+            None,
+        )
+        .unwrap();
         let node = parse("ema:200000").unwrap();
         let (result, peak, usage) = measure_anchor_capture(&frame, &node, "ema:200000");
         let (column, state, before, points) = result;
         assert_eq!(column.len(), rows);
         assert!(state.is_some() && before.is_some());
-        assert_eq!(points.iter().map(|point| point.at).collect::<Vec<_>>(), (200_192..rows).step_by(512).map(|end| end - 1).collect::<Vec<_>>());
-        assert!(usage.largest < usage.peak, "co-resident allocations must exceed any single allocation");
-        assert!(peak - usage.peak as u128 <= 512, "admission exceeds the fixed header allowance");
+        assert_eq!(
+            points.iter().map(|point| point.at).collect::<Vec<_>>(),
+            (200_192..rows)
+                .step_by(512)
+                .map(|end| end - 1)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            usage.largest < usage.peak,
+            "co-resident allocations must exceed any single allocation"
+        );
+        let marks_bytes = (points.len() * std::mem::size_of::<usize>()) as u128;
+        assert!(
+            peak - usage.peak as u128 <= marks_bytes + 512,
+            "admission exceeds the marks and fixed header allowance"
+        );
     }
 }
 
 type Capture = volas_directive::exec::WithCheckpoints;
 
 fn measure_anchor_capture(
-    frame: &DataFrame, node: &volas_directive::types::Ast, expr: &str,
+    frame: &DataFrame,
+    node: &volas_directive::types::Ast,
+    expr: &str,
 ) -> (Capture, u128, MeasuredHeap) {
     use volas_core::MemoryBudget;
     use volas_directive::exec::DirectiveExecPlan;
 
     let peak = DirectiveExecPlan::checkpoint_capture_peak(frame, node);
     let mut one_short = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap() - 1));
-    assert!(matches!(execute_with_states_and_anchors_in(frame, node, Default::default(), &mut one_short), Err(VolasError::Memory(_))));
+    assert!(matches!(
+        execute_with_states_and_anchors_in(frame, node, Default::default(), &mut one_short),
+        Err(VolasError::Memory(_))
+    ));
     assert_eq!(one_short.committed(), 0);
 
     let mut exact = MemoryBudget::with_cap(Some(peak as u64));
     MEASURED_HEAP.set(Some(MeasuredHeap::default()));
     let result = execute_with_states_and_anchors_in(frame, node, Default::default(), &mut exact);
     let usage = MEASURED_HEAP.replace(None).unwrap();
-    println!("{expr} rows={} plan_peak={peak} max_single_allocation={} measured_live_peak={}", frame.height(), usage.largest, usage.peak);
-    assert!(usage.peak as u128 <= peak, "{expr}: measured peak {} exceeds the plan {peak}", usage.peak);
+    println!(
+        "{expr} rows={} plan_peak={peak} max_single_allocation={} measured_live_peak={}",
+        frame.height(),
+        usage.largest,
+        usage.peak
+    );
+    assert!(
+        usage.peak as u128 <= peak,
+        "{expr}: measured peak {} exceeds the plan {peak}",
+        usage.peak
+    );
     (result.unwrap(), peak, usage)
 }

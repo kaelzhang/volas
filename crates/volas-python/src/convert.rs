@@ -4,18 +4,21 @@
 use std::borrow::Cow;
 
 use numpy::{PyUntypedArray, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyComplex, PyFloat, PyInt, PySlice, PyTime};
+use pyo3::types::{PyFloat, PyInt, PySlice};
 use volas_core::{
     datetime, Column, ColumnView, DType, Index,
     IndexKind, Scalar, Tz,
 };
 
-#[allow(unused_imports)]
-use crate::*;
 use crate::array_like::NumpyKind;
+use crate::cell_scalar::{try_real_parameter, CellScalar, RealParameter};
+use crate::coerce::applies;
+use crate::errors::pyerr;
+use crate::scalar::{na, LabelError, PyTimestamp};
+use crate::series::PySeries;
 
 /// Whether `v` is a NumPy bool scalar (`numpy.bool_`).
 fn type_is_numpy_bool(v: &Bound<'_, PyAny>) -> bool {
@@ -69,28 +72,112 @@ fn read_index<'py>(target: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> {
 
 /// Require an integer argument before applying the caller's range or unit rules.
 pub(crate) fn integer_argument<'py>(key: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyInt>> {
-    index_integer(key)?.ok_or_else(|| PyTypeError::new_err(format!("{name} must be an integer")))
+    index_integer(key)?.ok_or_else(|| crate::errors::type_err(format!("{name} must be an integer")))
+}
+
+/// Fixed-width integer arguments mapped through the single wide-int overflow owner.
+pub(crate) trait IntegerArgument: Sized {
+    fn from_py_int(int: &Bound<'_, PyInt>) -> PyResult<Self>;
+}
+
+impl IntegerArgument for i32 {
+    fn from_py_int(int: &Bound<'_, PyInt>) -> PyResult<Self> {
+        Ok(crate::cell_scalar::py_int_to_int(int, volas_core::numeric::ExactTarget::I32)? as i32)
+    }
+}
+
+impl IntegerArgument for i64 {
+    fn from_py_int(int: &Bound<'_, PyInt>) -> PyResult<Self> {
+        Ok(crate::cell_scalar::py_int_to_int(int, volas_core::numeric::ExactTarget::I64)? as i64)
+    }
+}
+
+impl IntegerArgument for isize {
+    fn from_py_int(int: &Bound<'_, PyInt>) -> PyResult<Self> {
+        let target = volas_core::numeric::ExactTarget::Signed { bits: isize::BITS as u16 };
+        Ok(crate::cell_scalar::py_int_to_int(int, target)? as isize)
+    }
+}
+
+/// A Python integer count whose range is checked by the caller's argument-order
+/// rules without exposing internal integer widths (`i128`).
+#[derive(Clone, Copy)]
+pub(crate) enum PyCount {
+    Negative,
+    TooLarge,
+    Valid(usize),
+}
+
+impl PyCount {
+    pub(crate) fn from_py_int(int: &Bound<'_, PyInt>) -> PyResult<Self> {
+        if int.lt(0)? {
+            Ok(Self::Negative)
+        } else {
+            Ok(int.extract::<usize>().map_or(Self::TooLarge, Self::Valid))
+        }
+    }
+
+    pub(crate) fn into_non_negative(self, name: &str) -> PyResult<usize> {
+        match self {
+            Self::Negative => Err(crate::errors::val_err(format!("{name} must be >= 0"))),
+            Self::TooLarge => Err(crate::errors::overflow_err(format!("{name} is too large"))),
+            Self::Valid(n) => Ok(n),
+        }
+    }
+
+    pub(crate) fn into_positive(self, name: &str) -> PyResult<usize> {
+        match self {
+            Self::Negative | Self::Valid(0) => Err(crate::errors::val_err(format!("{name} must be a positive integer"))),
+            Self::TooLarge => Err(crate::errors::overflow_err(format!("{name} is too large"))),
+            Self::Valid(n) => Ok(n),
+        }
+    }
+
+    /// Non-negative byte-limit count that saturates counts past `u64::MAX` (above
+    /// physical memory) to `u64::MAX` while rejecting negative values with `ValueError`.
+    pub(crate) fn into_u64_clamped(self, name: &str, raw: &Bound<'_, PyInt>) -> PyResult<u64> {
+        match self {
+            Self::Negative => Err(crate::errors::val_err(format!("{name} must be at least 0, got {raw}"))),
+            Self::TooLarge => Ok(u64::MAX),
+            Self::Valid(n) => Ok(n as u64),
+        }
+    }
+}
+
+/// Extract a named fixed-width integer argument through the single wide-int overflow owner.
+pub(crate) fn extract_exact_int<T: IntegerArgument>(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<T> {
+    let int = integer_argument(obj, name)?;
+    T::from_py_int(&int)
+}
+
+/// Read a `PyInt` as `i64` without raising or allocating a Python `OverflowError`.
+pub(crate) fn try_py_int_i64(int: &Bound<'_, PyInt>) -> Option<i64> {
+    match crate::array_like::py_int_range(int) {
+        crate::array_like::PyIntRange::Exact(v) => Some(v),
+        crate::array_like::PyIntRange::BelowMin | crate::array_like::PyIntRange::AboveMax => None,
+    }
 }
 
 /// PyO3 argument readers keep the method's native Rust type and its default.
-pub(crate) fn extract_integer<T>(key: &Bound<'_, PyAny>) -> PyResult<T>
-where
-    T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>,
-{
-    integer_argument(key, "argument")?.extract()
+pub(crate) fn extract_integer<T: IntegerArgument>(key: &Bound<'_, PyAny>) -> PyResult<T> {
+    extract_exact_int(key, "argument")
 }
 
-pub(crate) fn extract_optional_integer<T>(key: &Bound<'_, PyAny>) -> PyResult<Option<T>>
-where
-    T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>,
-{
+pub(crate) fn extract_optional_integer<T: IntegerArgument>(key: &Bound<'_, PyAny>) -> PyResult<Option<T>> {
     if key.is_none() { Ok(None) } else { extract_integer(key).map(Some) }
 }
 
-enum RealParameter<'a, 'py> {
-    Bool(bool),
-    Integer(Cow<'a, Bound<'py, PyAny>>),
-    Float(Cow<'a, Bound<'py, PyAny>>),
+pub(crate) fn extract_count(key: &Bound<'_, PyAny>) -> PyResult<PyCount> {
+    let int = integer_argument(key, "argument")?;
+    PyCount::from_py_int(&int)
+}
+
+pub(crate) fn extract_optional_count(key: &Bound<'_, PyAny>) -> PyResult<Option<PyCount>> {
+    if key.is_none() {
+        Ok(None)
+    } else {
+        extract_count(key).map(Some)
+    }
 }
 
 /// Classify the stored scalar before invoking any numeric conversion protocol.
@@ -98,76 +185,31 @@ fn real_parameter<'a, 'py>(
     key: &'a Bound<'py, PyAny>,
     invalid: fn() -> PyErr,
 ) -> PyResult<RealParameter<'a, 'py>> {
-    use RealParameter::{Bool, Float, Integer};
-    let value = match key.cast::<PyUntypedArray>() {
-        // Reject from metadata before unboxing can copy a variable-width value.
-        Ok(array) if array.ndim() == 0 && NumpyKind::of_dtype(&array.dtype()).is_real_candidate() => {
-            Cow::Owned(crate::cell_scalar::normalize_numpy_scalar(array)?)
-        }
-        Ok(_) => return Err(invalid()),
-        Err(_) => Cow::Borrowed(key),
-    };
-    if let Ok(flag) = value.cast_exact::<PyBool>() {
-        return Ok(Bool(flag.is_true()));
-    }
-    if value.is_exact_instance_of::<PyInt>() {
-        return Ok(Integer(value));
-    }
-    if value.is_exact_instance_of::<PyFloat>() {
-        return Ok(Float(value));
-    }
-    if let Some(dtype) = crate::array_like::numpy_dtype(&value)? {
-        // The dtype must be checked before unboxing: datetime64[ns], for example,
-        // unboxes to a Python int. Base generic.item bypasses scalar subclass hooks.
-        return match NumpyKind::of_dtype(&dtype) {
-            NumpyKind::Bool => crate::array_like::numpy_scalar_item(&value)?.extract().map(Bool),
-            NumpyKind::Signed | NumpyKind::Unsigned => Ok(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
-            NumpyKind::Float => Ok(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?))),
-            NumpyKind::Complex
-            | NumpyKind::Instant
-            | NumpyKind::Duration
-            | NumpyKind::FixedText
-            | NumpyKind::VarText
-            | NumpyKind::Bytes
-            | NumpyKind::Void
-            | NumpyKind::Object
-            | NumpyKind::Other => Err(invalid()),
-        };
-    }
-    if value.is_instance_of::<PyComplex>() || value.is_instance_of::<PyTime>() {
-        return Err(invalid());
-    }
-    // The normalized value still has to satisfy the cell scalar's type rules.
-    // A numeric protocol on a temporal, Decimal or missing scalar cannot change its type.
-    let scalar = crate::CellScalar::of(&value)?;
-    if scalar.numeric_operand()?.is_none() || scalar.is_missing_symbol()
-        || crate::array_like::is_array(&value)?
-    {
-        return Err(invalid());
-    }
-    let ty = value.get_type();
-    if ty.hasattr("__index__")? {
-        Ok(Integer(value))
-    } else if ty.hasattr("__float__")? {
-        Ok(Float(value))
-    } else {
-        Err(invalid())
-    }
+    try_real_parameter(key)?.ok_or_else(invalid)
 }
 
 fn expected_real_scalar() -> PyErr {
-    PyTypeError::new_err("expected a real scalar without a mask or boolean dtype")
+    crate::errors::type_err("expected a real scalar without a mask or boolean dtype")
+}
+
+/// Try to extract a real scalar argument with Python's numeric conversion protocol.
+/// Returns `Ok(None)` when `key` is not a real scalar (including booleans); errors
+/// raised by the object's own `__float__` / `__index__` propagate unchanged.
+pub(crate) fn try_extract_real(key: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if let Ok(float) = key.cast_exact::<PyFloat>() {
+        return Ok(Some(float.value()));
+    }
+    match try_real_parameter(key)? {
+        None | Some(RealParameter::Bool(_)) => Ok(None),
+        Some(RealParameter::Integer(value) | RealParameter::Float(value)) => {
+            value.extract().map(Some)
+        }
+    }
 }
 
 /// A real scalar argument with Python's numeric conversion protocol.
 pub(crate) fn extract_real(key: &Bound<'_, PyAny>) -> PyResult<f64> {
-    if let Ok(float) = key.cast_exact::<PyFloat>() {
-        return Ok(float.value());
-    }
-    match real_parameter(key, expected_real_scalar)? {
-        RealParameter::Bool(_) => Err(expected_real_scalar()),
-        RealParameter::Integer(value) | RealParameter::Float(value) => value.extract(),
-    }
+    try_extract_real(key)?.ok_or_else(expected_real_scalar)
 }
 
 pub(crate) fn extract_optional_real(key: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
@@ -186,14 +228,14 @@ impl<'py> FromPyObject<'_, 'py> for ClipBound {
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         use volas_core::ClipBound as BoundValue;
         let value = match real_parameter(&ob, || {
-            PyTypeError::new_err("clip bound must be a numeric scalar or None")
+            crate::errors::type_err("clip bound must be a numeric scalar or None")
         })? {
             RealParameter::Bool(flag) => return Ok(Self::Bool(flag)),
             RealParameter::Integer(value) => {
                 let integer = read_index(&value)?;
-                match integer.extract::<i64>() {
-                    Ok(value) => BoundValue::Integer(value),
-                    Err(_) => BoundValue::WideInteger(crate::cell_scalar::wide_integer_as_float(
+                match try_py_int_i64(&integer) {
+                    Some(value) => BoundValue::Integer(value),
+                    None => BoundValue::WideInteger(crate::cell_scalar::wide_integer_as_float(
                         &integer, DType::F64,
                     )?),
                 }
@@ -210,7 +252,7 @@ pub(crate) fn clip_limits(
     if (matches!(lower, Some(ClipBound::Bool(_))) || matches!(upper, Some(ClipBound::Bool(_))))
         && !allow_bool()
     {
-        return Err(PyTypeError::new_err("boolean clip bounds require boolean columns"));
+        return Err(crate::errors::dtype_err("boolean clip bounds require boolean columns"));
     }
     let value = |bound| match bound {
         ClipBound::Bool(value) => volas_core::ClipBound::Integer(i64::from(value)),
@@ -250,11 +292,14 @@ pub(crate) fn position_key(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
 /// past `isize` is past every length all the same, as Python's own slice resolution
 /// clamps it; `None` for a value that is not an integer.
 pub(crate) fn saturated_integer(key: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
-    let Some(integer) = index_integer(key)? else { return Ok(None) };
+    let Some(integer) = index_integer(key)? else { return Ok(None);
+    };
     Ok(Some(match crate::array_like::py_int_range(&integer) {
         crate::array_like::PyIntRange::BelowMin => isize::MIN,
         crate::array_like::PyIntRange::AboveMax => isize::MAX,
-        crate::array_like::PyIntRange::Exact(v) => v.clamp(isize::MIN as i64, isize::MAX as i64) as isize,
+        crate::array_like::PyIntRange::Exact(v) => {
+            v.clamp(isize::MIN as i64, isize::MAX as i64) as isize
+        }
     }))
 }
 
@@ -270,7 +315,7 @@ pub(crate) fn borrowed<'py, T: pyo3::PyClass>(v: &Bound<'py, PyAny>) -> PyResult
 
 /// The error for a masked NumPy scalar used as a position.
 fn masked_position() -> PyErr {
-    PyTypeError::new_err("a masked value is not a position; a missing value names no row")
+    crate::errors::type_err("a masked value is not a position; a missing value names no row")
 }
 
 /// A list of integer positions ([`position_key`], element by element), `None` when
@@ -313,7 +358,7 @@ pub(crate) fn slice_indices(
     let stop = slice_part(&slice.getattr("stop")?, "bound")?;
     let step = match slice_part(&slice.getattr("step")?, "step")? {
         None => 1,
-        Some(0) => return Err(PyValueError::new_err("slice step cannot be zero")),
+        Some(0) => return Err(crate::errors::val_err("slice step cannot be zero")),
         Some(step) => step.max(-isize::MAX),
     };
     let length = len as isize;
@@ -357,13 +402,13 @@ pub(crate) fn slice_part(part: &Bound<'_, PyAny>, what: &str) -> PyResult<Option
         return Ok(None);
     }
     if is_bool_scalar(part) {
-        return Err(PyTypeError::new_err(format!("slice {what} must be an integer, not a boolean")));
+        return Err(crate::errors::type_err(format!("slice {what} must be an integer, not a boolean")));
     }
     if crate::coerce::is_masked_numpy_scalar(part)? {
         return Err(masked_position());
     }
     let integer = saturated_integer(part)?
-        .ok_or_else(|| PyTypeError::new_err(format!("slice {what} must be an integer")))?;
+        .ok_or_else(|| crate::errors::type_err(format!("slice {what} must be an integer")))?;
     Ok(Some(integer))
 }
 
@@ -376,7 +421,7 @@ impl<'py> FromPyObject<'_, 'py> for Position {
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         match position_key(&ob)? {
             Some(i) => Ok(Position(i)),
-            None => Err(PyTypeError::new_err(format!(
+            None => Err(crate::errors::type_err(format!(
                 "a position must be an integer, got {}",
                 ob.get_type().name()?
             ))),
@@ -385,7 +430,7 @@ impl<'py> FromPyObject<'_, 'py> for Position {
 }
 
 pub(crate) fn boolean_position_error(axis: &str) -> PyErr {
-    PyTypeError::new_err(format!(
+    crate::errors::type_err(format!(
         "a boolean is not a {axis} position; use an integer or a boolean mask (a list, array or Series of bools)"
     ))
 }
@@ -406,24 +451,6 @@ impl<'py> FromPyObject<'_, 'py> for ColumnPosition {
 /// The i-th element of a column as a Python scalar.
 pub(crate) fn scalar_to_py(py: Python<'_>, col: &Column, row: usize) -> PyResult<Py<PyAny>> {
     box_cell(py, col, row, false)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PandasBackend {
-    NumpyNullable,
-    Numpy,
-    PyArrow,
-}
-
-pub(crate) fn parse_backend(value: &str) -> PyResult<PandasBackend> {
-    match value {
-        "numpy_nullable" => Ok(PandasBackend::NumpyNullable),
-        "numpy" => Ok(PandasBackend::Numpy),
-        "pyarrow" => Ok(PandasBackend::PyArrow),
-        _ => Err(pyo3::exceptions::PyValueError::new_err(
-            "dtype_backend must be 'numpy_nullable', 'numpy', or 'pyarrow'",
-        )),
-    }
 }
 
 /// Cached numpy scalar **type** objects (`np.float64` etc.), so a boundary box is
@@ -512,10 +539,8 @@ fn box_cell(py: Python<'_>, col: &Column, row: usize, numpy: bool) -> PyResult<P
     }
     match col.view() {
         ColumnView::Str(values, _) => Ok(crate::pyheap::text_object(py, values.get(row))?.unbind()),
-        ColumnView::Datetime(values, _) => {
-            Py::new(py, PyTimestamp { ns: values[row], tz: Tz::DATETIME_COLUMN }).map(Py::into_any)
-        }
-        _ => box_number(py, col.numeric_scalar_at(row).map_err(crate::pyerr)?, numpy),
+        ColumnView::Datetime(values, _) => Py::new(py, PyTimestamp { ns: values[row], tz: Tz::DATETIME_COLUMN }).map(Py::into_any),
+        _ => box_number(py, col.numeric_scalar_at(row).map_err(pyerr)?, numpy),
     }
 }
 
@@ -546,8 +571,10 @@ fn box_number(py: Python<'_>, value: Scalar, numpy: bool) -> PyResult<Py<PyAny>>
 /// label. Display layers render the readable string form separately.
 pub(crate) fn label_to_py(py: Python<'_>, index: &Index, i: usize) -> PyResult<Py<PyAny>> {
     Ok(match index.kind() {
-        IndexKind::Datetime(v, tz) => return Py::new(py, PyTimestamp { ns: v[i], tz: tz.clone() })
-            .map(|v| v.into_any()),
+        IndexKind::Datetime(v, tz) => {
+            return Py::new(py, PyTimestamp { ns: v[i], tz: tz.clone() })
+            .map(|v| v.into_any())
+        }
         IndexKind::Int64(v) => v[i].into_pyobject(py).unwrap().into_any().unbind(),
         IndexKind::Range { start, .. } => (start + i as i64).into_pyobject(py).unwrap().into_any().unbind(),
         IndexKind::IntRange(_) => index.label_at(i).as_i64().unwrap().into_pyobject(py).unwrap().into_any().unbind(),
@@ -604,7 +631,7 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     if labels.cast::<PyUntypedArray>().is_ok_and(|array| NumpyKind::of_dtype(&array.dtype()) != NumpyKind::Object) {
         return Ok(None);
     }
-    if let Ok(tz) = labels.getattr("tz") {
+    if let Some(tz) = labels.getattr_opt("tz")? {
         if !tz.is_none() {
             return Ok(Some(crate::scalar::tz_from_py(&tz)?));
         }
@@ -623,7 +650,8 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     if raw {
         return Ok(None);
     }
-    let Ok(items) = crate::sequence::sequence_iter(labels) else { return Ok(None) };
+    let Ok(items) = crate::sequence::sequence_iter(labels) else { return Ok(None);
+    };
     let mut seen: Option<Option<Tz>> = None;
     for item in items {
         let item = item?;
@@ -642,7 +670,7 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
             None => seen = Some(zone),
             Some(first) if *first == zone => {}
             Some(first) => {
-                return Err(PyValueError::new_err(match (first, zone) {
+                return Err(crate::errors::val_err(match (first, zone) {
                     (Some(a), Some(b)) => format!(
                         "cannot use timestamps in two zones ({} and {}) as one index — \
                          tz_convert them to one zone first",
@@ -659,15 +687,9 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     Ok(seen.flatten())
 }
 
-/// Parse a Python timestamp to epoch-ns. Naive wall clocks use `tz`; aware
-/// timestamps and integer epoch-ns values already name an instant.
-pub(crate) fn parse_ts_in_tz(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
-    parse_ts_with(key, tz, index_integer).map_err(|error| error.cause)
-}
-
 /// The one error for a masked NumPy scalar used as a timestamp or index label.
 pub(crate) fn masked_label_error() -> PyErr {
-    PyValueError::new_err(
+    crate::errors::val_err(
         "a masked value is not a valid timestamp; a missing instant is volas.NA",
     )
 }
@@ -706,7 +728,7 @@ fn parse_ts_with(
     // instant is volas.NA. A clean ValueError, never a label
     // KeyError.
     if key.is_none() {
-        return Err(PyValueError::new_err(
+        return Err(crate::errors::val_err(
             "None is not a valid timestamp; a missing instant is volas.NA",
         ).into());
     }
@@ -733,8 +755,7 @@ fn parse_ts_with(
     if key.is_instance_of::<pyo3::types::PyDate>() {
         let (wall, offset) = crate::scalar::datetime_wall_and_offset(key)?;
         return if let Some(offset) = offset {
-            let offset = i128::from(offset) * 1_000_000_000;
-            datetime::instant_wide(wall.epoch_nanoseconds() - offset).map_err(|err| pyerr(err).into())
+            datetime::offset_wall_instant(&wall, offset).map_err(|err| pyerr(err).into())
         } else {
             tz.localize(wall).map_err(TimestampError::wall)
         };
@@ -745,15 +766,12 @@ fn parse_ts_with(
     }
     if let Some(integer) = read_int(key)? {
         // Reject the NaT sentinel and integers outside the representable epoch range.
-        let i = integer.extract::<i64>().map_err(|_| PyOverflowError::new_err(format!(
-            "epoch {integer} ns is outside the datetime64[ns] range",
-        )))?;
-        if i == datetime::NAT {
-            return Err(PyValueError::new_err(
-                "NaT (i64::MIN) is not a valid timestamp; a missing instant is volas.NA",
-            ).into());
-        }
-        return Ok(i);
+        let i = try_py_int_i64(&integer).ok_or_else(|| {
+            crate::pyerr(volas_core::VolasError::Overflow(format!(
+                "epoch {integer} ns is outside the datetime64[ns] range",
+            )))
+        })?;
+        return datetime::instant(Some(i)).map_err(|err| pyerr(err).into());
     }
     // A numpy datetime64 scalar (any unit): its native-unit value scaled by the core
     // unit owner (checked; NumPy's own ns cast would wrap). This lets a Timestamp cell
@@ -763,7 +781,7 @@ fn parse_ts_with(
     if let Some(value) = crate::coerce::numpy_time_value(key, "M") {
         let (unit, count, raw) = value?;
         if raw == datetime::NAT {
-            return Err(PyValueError::new_err(
+            return Err(crate::errors::val_err(
                 "NaT (i64::MIN) is not a valid timestamp; a missing instant is volas.NA",
             ).into());
         }
@@ -774,7 +792,7 @@ fn parse_ts_with(
 
 /// The error for a value of no timestamp type.
 fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyResult<PyErr> {
-    Ok(PyTypeError::new_err(format!(
+    Ok(crate::errors::type_err(format!(
         "cannot convert {} to a timestamp: expected a datetime string, a datetime, an \
          integer (epoch ns) or a numpy datetime64",
         key.get_type().name()?
@@ -819,11 +837,23 @@ pub(crate) fn index_values<'py>(py: Python<'py>, index: &Index) -> PyResult<Boun
 pub(crate) fn build_index<'py>(py: Python<'py>, build: &mut crate::export_plan::Build, index: &Index) -> PyResult<Bound<'py, PyAny>> {
     let n = index.len();
     Ok(match index.kind() {
-        IndexKind::Datetime(v, _) => build.values(py, || Ok(v.to_vec()), n)?.call_method1("view", ("datetime64[ns]",))?,
+        IndexKind::Datetime(v, _) => build
+            .values(
+                py,
+                || {
+                    let mut out = volas_core::reserve_rows(v.len(), "datetime index labels").map_err(pyerr)?;
+                    out.extend_from_slice(v);
+                    Ok(out)
+                },
+                n,
+            )?
+            .call_method1("view", ("datetime64[ns]",))?,
         IndexKind::Int64(_) | IndexKind::Range { .. } | IndexKind::IntRange(_) => {
             build.values(py, || index.to_i64_labels().map_err(pyerr), n)?
         }
-        IndexKind::Str(v) => build.object_array(py, n, |i| Ok(crate::pyheap::text_object(py, v.get(i))?.unbind()))?,
+        IndexKind::Str(v) => build.object_array(py, n, |i| {
+            Ok(crate::pyheap::text_object(py, v.get(i))?.unbind())
+        })?,
     })
 }
 
@@ -859,27 +889,20 @@ pub(crate) fn head_tail_window(n: isize, len: usize, is_head: bool) -> (usize, u
     }
 }
 
-/// A count argument (`ddof`, `n`, `window`, `max_rows`, …) as a `usize`: a negative one
-/// is a `ValueError` naming the argument — never the `OverflowError` of an unsigned
-/// conversion; one past `usize` is that `OverflowError`. The one check of every
-/// non-negative count a caller passes.
-pub(crate) fn non_negative(name: &str, value: impl Into<i128>) -> PyResult<usize> {
-    let value = value.into();
-    if value < 0 {
-        return Err(PyValueError::new_err(format!("{name} must be >= 0")));
+/// Parse the `keep` option (`"first"` or `"last"`) shared by `duplicated` and `drop_duplicates`.
+pub(crate) fn parse_keep_last(keep: &str) -> PyResult<bool> {
+    match keep {
+        "first" => Ok(false),
+        "last" => Ok(true),
+        other => Err(crate::errors::val_err(format!("keep must be 'first' or 'last', got {other:?}"))),
     }
-    usize::try_from(value).map_err(|_| PyOverflowError::new_err(format!("{name} is too large")))
 }
 
 /// Resolve a possibly-negative index to `[0, len)`.
 pub(crate) fn norm_idx(i: isize, len: usize) -> PyResult<usize> {
     let n = len as isize;
     let i = if i < 0 { i + n } else { i };
-    if i < 0 || i >= n {
-        Err(PyIndexError::new_err("index out of range"))
-    } else {
-        Ok(i as usize)
-    }
+    if i < 0 || i >= n { Err(crate::errors::index_err("index out of range")) } else { Ok(i as usize) }
 }
 
 /// A `round` place count follows Python's integer protocol and excludes bools.
@@ -894,8 +917,10 @@ impl<'py> FromPyObject<'_, 'py> for DecimalPlaces {
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let integer = integer_argument(&ob, "decimals")?;
         Ok(DecimalPlaces(match crate::array_like::py_int_range(&integer) {
-            crate::array_like::PyIntRange::Exact(k) => k.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            crate::array_like::PyIntRange::AboveMax => i32::MAX,
+            crate::array_like::PyIntRange::Exact(k) => {
+                    k.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                }
+                crate::array_like::PyIntRange::AboveMax => i32::MAX,
             crate::array_like::PyIntRange::BelowMin => i32::MIN,
         }))
     }

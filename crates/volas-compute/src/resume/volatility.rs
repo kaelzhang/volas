@@ -86,7 +86,7 @@ impl VolatilityActivity {
         values: [f64; 3], elapsed: usize, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
         workspace.check(1, 0)?;
         let minimum = codec.seed_rows();
-        let seen = read_integer(&current[1..3]).expect("validated volatility count");
+        let seen = read_integer(&current[1..3]).ok_or_else(invalid_state)?;
         let next_seen = seen.saturating_add(1).min(minimum);
         let poisoned = current[0] == 2.0 || values.iter().any(|value| value.is_nan());
 
@@ -138,39 +138,49 @@ impl VolatilityActivity {
         }
     }
 
-    pub(super) fn inspect(codec: VolatilityCodec, words: Words<'_>, cursor: IndicatorCursor) -> bool {
-        let Some(seen) = read_integer(&words.array::<2>(1)) else { return false; };
+    fn parse(codec: VolatilityCodec, words: Words<'_>, cursor: IndicatorCursor) -> Option<(usize, u32, Option<crate::raw::indicators::VolatilityState>)> {
+        let seen = read_integer(&words.array::<2>(1))?;
         let max_seen = cursor.last_observation.map_or(0, |row| row - cursor.history_start + 1);
-        if seen > codec.seed_rows().min(max_seen) || (seen == 0) != cursor.last_observation.is_none() { return false; }
+        if seen > codec.seed_rows().min(max_seen) || (seen == 0) != cursor.last_observation.is_none() { return None; }
         let payload = words.sub(3, words.len - 3);
         match read_u32(words.get(0)) {
             Some(0) if seen < codec.seed_rows() => {
                 let used = 3 * seen;
-                (0..used).all(|i| !payload.get(i).is_nan()) && payload.sub(used, payload.len - used).is_zero()
+                ((0..used).all(|i| !payload.get(i).is_nan()) && payload.sub(used, payload.len - used).is_zero())
+                    .then_some((seen, 0, None))
             }
             Some(1) if seen == codec.seed_rows() => {
                 let mut live = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
                 let width = codec.bound_words();
                 payload.sub(0, width).copy(&mut live[..width]);
-                codec.restore_typed(&live[..width]).is_some() && payload.sub(width, payload.len - width).is_zero()
+                let state = codec.restore_typed(&live[..width])?;
+                payload.sub(width, payload.len - width).is_zero().then_some((seen, 1, Some(state)))
             }
-            Some(2) => seen > 0 && payload.is_zero(),
-            _ => false,
+            Some(2) if seen > 0 && payload.is_zero() => Some((seen, 2, None)),
+            _ => None,
         }
     }
 
-    pub(super) fn read(&mut self, codec: VolatilityCodec, words: Words<'_>) {
-        self.seen = read_integer(&words.array::<2>(1)).expect("validated observation count");
-        match words.get(0) as u8 {
-            0 => self.seed.extend((0..self.seen).map(|row| words.array::<3>(3 + 3 * row))),
-            1 => {
-                let mut live = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
-                let width = codec.bound_words();
-                words.sub(3, width).copy(&mut live[..width]);
-                self.live = codec.restore_typed(&live[..width]);
-            }
-            2 => self.poisoned = true,
-            _ => unreachable!("validated volatility activity"),
+    pub(super) fn inspect(codec: VolatilityCodec, words: Words<'_>, cursor: IndicatorCursor) -> bool {
+        Self::parse(codec, words, cursor).is_some()
+    }
+
+    pub(super) fn decode(
+        codec: VolatilityCodec,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<Self> {
+        let (seen, tag, live) = Self::parse(codec, words, cursor).ok_or_else(invalid_state)?;
+        let rows = if !codec.channel() && tag == 0 { seen } else { 0 };
+        let mut activity = Self::new(codec, rows, workspace)?;
+        activity.seen = seen;
+        match tag {
+            0 => activity.seed.extend((0..seen).map(|row| words.array::<3>(3 + 3 * row))),
+            1 => activity.live = live,
+            2 => activity.poisoned = true,
+            _ => return Err(invalid_state()),
         }
+        Ok(activity)
     }
 }

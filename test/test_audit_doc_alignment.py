@@ -116,9 +116,8 @@ def test_migration_table_keeps_the_arithmetic_recovery_column():
 def test_rust_guide_names_the_owning_crate_for_lower_level_symbols(language):
     path = _REPO / "crates/volas" / language
     symbols = (
-        "volas_core::FoldLayout", "volas_core::AdmittedBars", "volas_core::AdmittedBar",
-        "volas_core::Bitmap", "volas_core::CombineOp", "volas_time::TimedBar",
-        "volas_time::OpenBar", "volas_time::PeriodAggregate",
+        "volas::time::FormingBar", "volas::directive::LiveFrame",
+        "volas_core::Bitmap", "volas_core::CombineOp",
         "volas_directive::bind_frame", "volas_directive::types::Form",
     )
     text = path.read_text()

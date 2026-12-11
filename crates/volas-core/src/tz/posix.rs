@@ -53,12 +53,21 @@ impl<'a> Rule<'a> {
     pub(super) fn parse(text: &'a str) -> Option<Rule<'a>> {
         let mut p = Parser { s: text, at: 0 };
         let std_abbr = p.abbr()?;
-        let std = TimeType { offset: -p.time(24)? as i32, abbr: std_abbr };
+        let std_offset = p.offset()?;
+        let std = TimeType { offset: std_offset, abbr: std_abbr };
         if p.done() {
             return Some(Rule { std, dst: None });
         }
         let dst_abbr = p.abbr()?;
-        let dst_offset = if p.peek(b',') { std.offset + 3600 } else { -p.time(24)? as i32 };
+        let dst_offset = if p.peek(b',') {
+            let off = std.offset.checked_add(3600)?;
+            if off.unsigned_abs() > super::MAX_ABS_OFFSET_SECS as u32 {
+                return None;
+            }
+            off
+        } else {
+            p.offset()?
+        };
         let dst = TimeType { offset: dst_offset, abbr: dst_abbr };
         let start = p.transition()?;
         let end = p.transition()?;
@@ -152,6 +161,12 @@ impl<'a> Parser<'a> {
 
     fn number(&mut self) -> Option<i64> {
         self.run(|b| b.is_ascii_digit()).parse().ok()
+    }
+
+    /// Parse a POSIX UTC offset (sign-reversed from east-of-UTC) within `|offset| <= MAX_ABS_OFFSET_SECS`.
+    fn offset(&mut self) -> Option<i32> {
+        let off = -i32::try_from(self.time(23)?).ok()?;
+        (off.unsigned_abs() <= super::MAX_ABS_OFFSET_SECS as u32).then_some(off)
     }
 
     /// `[+|-]hh[:mm[:ss]]` in seconds.

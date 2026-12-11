@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 
 use crate::exec::{arg_f64, arg_usize};
+use crate::live::StateBuffer;
 use crate::operands::{Frame, Operands};
 use crate::types::{Ast, Continuation};
-use volas_compute::raw::indicators::{SmoothingCodec, VolatilityCodec};
-use volas_compute::resume::IndicatorKernel;
-use volas_core::dataframe::{RingLayout, StateBuffer};
+use volas_compute::metadata::{SmoothingCodec, VolatilityCodec};
+use volas_compute::resume::{IndicatorKernel, StepOutcome};
+use volas_compute::ring::RingLayout;
 use volas_core::materialization::StateWorkspace;
-use volas_core::{Clock, Column, DType, DataFrame, IndicatorOptions, Reduction, Result, Scalar, Validity, VolasError};
+use volas_core::{Clock, Column, DType, IndicatorOptions, Reduction, Result, Scalar, Validity, VolasError};
 
 
 pub(super) const CACHE_ENDPOINT_HEADERS: u128 = StateBuffer::FROZEN_HEADER_BYTES as u128;
@@ -34,20 +35,19 @@ pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
     IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum }
 }
 
-/// The math codec and clock for the bound command's real operand slots.
-pub(crate) fn typed_codec(
-    cmd: &super::BoundCommand<'_>, options: IndicatorOptions,
-) -> Result<Option<(volas_compute::resume::IndicatorCodec, Clock)>> {
-    use volas_compute::resume::IndicatorCodec;
-    use volas_compute::raw::indicators::{
-        BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, GainLossCodec, HilbertLine,
-        KdjLine, LinregLine, MaStage, Momentum, RecursivePpo, oscillator_order,
+/// The compute kernel for the bound command's real operand slots.
+pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKernel>> {
+    use volas_compute::metadata::{
+        oscillator_order, BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, GainLossCodec, HilbertLine,
+        KdjLine, LinregLine, MaStage, Momentum, RecursivePpo,
     };
 
     let p = |slot| arg_usize(cmd.args, slot);
     let times = |slot| arg_f64(cmd.args, slot);
-    let ma = |period, matype| MaStage::new(period, matype)
-        .ok_or_else(|| volas_core::VolasError::Value("invalid moving average".into()));
+    let ma = |period, matype| {
+        MaStage::new(period, matype)
+        .ok_or_else(|| volas_core::VolasError::Value("invalid moving average".into()))
+    };
     let kernel = match (cmd.name, cmd.sub) {
         ("ema", _) => IndicatorKernel::Smoothing(SmoothingCodec::ema(p(0))),
         ("smma", _) => IndicatorKernel::Smoothing(SmoothingCodec::wilder(p(0))),
@@ -58,7 +58,9 @@ pub(crate) fn typed_codec(
             p(0), p(1), times(2), band == "upper",
         )),
         ("kcw", _) => IndicatorKernel::Volatility(VolatilityCodec::width(p(0), p(1), times(2))),
-        ("supertrend", sub) => IndicatorKernel::Volatility(VolatilityCodec::supertrend(p(0), times(1), sub.is_some())),
+        ("supertrend", sub) => {
+            IndicatorKernel::Volatility(VolatilityCodec::supertrend(p(0), times(1), sub.is_some()))
+        }
         ("apo" | "dma" | "macdext", sub) => {
             let (fast, slow, signal) = match cmd.name {
                 "apo" => {
@@ -166,7 +168,9 @@ pub(crate) fn typed_codec(
                 "hma" => FiniteComposition::hma(p(0)),
                 "bbi" => FiniteComposition::bbi([p(0), p(1), p(2), p(3)]),
                 _ => FiniteComposition::dkx(sub.map(|_| p(0))),
-            }.ok_or_else(|| volas_core::VolasError::Value("invalid finite indicator stages".into()))?;
+            }.ok_or_else(|| {
+                volas_core::VolasError::Value("invalid finite indicator stages".into())
+            })?;
             IndicatorKernel::FiniteComposition(composition)
         }
         ("ppo" | "bias", _) => {
@@ -179,13 +183,17 @@ pub(crate) fn typed_codec(
                 IndicatorKernel::RecursivePpo(ppo)
             } else {
                 let composition = FiniteComposition::percentage(ma(fast, matype)?, ma(slow, matype)?)
-                    .ok_or_else(|| volas_core::VolasError::Value("invalid percentage oscillator stages".into()))?;
+                    .ok_or_else(|| {
+                            volas_core::VolasError::Value("invalid percentage oscillator stages".into())
+                        })?;
                 IndicatorKernel::FiniteComposition(composition)
             }
         }
         ("rsv" | "stoch" | "stochf" | "stochrsi", sub) => {
             let (period, stages, rsi_period) = match (cmd.name, sub) {
-                ("stoch", Some("d")) => (p(0), [Some(ma(p(1), p(2))?), Some(ma(p(3), p(4))?)], None),
+                ("stoch", Some("d")) => {
+                    (p(0), [Some(ma(p(1), p(2))?), Some(ma(p(3), p(4))?)], None)
+                }
                 ("stoch", _) | ("stochf", Some("d")) => (p(0), [Some(ma(p(1), p(2))?), None], None),
                 ("stochrsi", sub) => (p(1), [sub.filter(|line| *line == "d").map(|_| ma(p(2), p(3))).transpose()?, None], Some(p(0))),
                 _ => (p(0), [None; 2], None),
@@ -256,10 +264,18 @@ pub(crate) fn typed_codec(
         ("sum", _) => sum_kernel(p(0)),
         ("hhv", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Max },
         ("var", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Var { ddof: 0 } },
-        ("mavp", _) => return super::mavp::Mavp::new(cmd.args).codec(options).map(Some),
+        ("mavp", _) => super::mavp::Mavp::new(cmd.args).kernel(),
         _ => return Ok(None),
     };
-    let codec = IndicatorCodec::new(kernel, options)?;
+    Ok(Some(kernel))
+}
+
+/// The math codec and clock for the bound command's real operand slots.
+pub(crate) fn typed_codec(
+    cmd: &super::BoundCommand<'_>, options: IndicatorOptions,
+) -> Result<Option<(volas_compute::resume::IndicatorCodec, Clock)>> {
+    let Some(kernel) = kernel(cmd)? else { return Ok(None); };
+    let codec = volas_compute::resume::IndicatorCodec::new(kernel, options)?;
     let clock = codec.clock();
     Ok(Some((codec, clock)))
 }
@@ -268,10 +284,13 @@ pub(super) fn typed_work_bytes(
     cmd: &super::BoundCommand<'_>, options: IndicatorOptions, rows: usize, prefix: usize,
 ) -> Result<Option<u128>> {
     let Some((codec, _)) = typed_codec(cmd, options)? else { return Ok(None); };
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
+        return Ok(Some(0));
+    }
     let words = codec.state_words_for_prefix(prefix)?.checked_add(1)
         .ok_or_else(|| volas_core::VolasError::Memory("directive state words overflow".into()))?;
     let endpoints = 4 * (words as u128 * 16
-        + size_of::<volas_core::Checkpoint>() as u128 + volas_core::StateWords::OWNED_HEADER_BYTES);
+        + size_of::<crate::live::Checkpoint>() as u128 + volas_compute::StateWords::OWNED_HEADER_BYTES);
     // Block execution reads the typed operands directly. The row flags live
     // beside the output until they are packed into the column's validity.
     // Live ring sessions have a separate admission when a cache row opens one.
@@ -286,7 +305,9 @@ pub(super) fn layout_buffer<'a>(
 ) -> Result<&'a mut [RingLayout]> {
     if count <= inline.len() { return Ok(&mut inline[..count]); }
     admit(count)?;
-    volas_core::reserve_row_storage(count, "directive ring layouts", |count| large.try_reserve_exact(count))?;
+    volas_core::reserve_row_storage(count, "directive ring layouts", |count| {
+        large.try_reserve_exact(count)
+    })?;
     large.resize(count, RingLayout::default());
     Ok(large)
 }
@@ -316,7 +337,6 @@ impl<'a> TypedInputs<'a> {
             if let Cow::Owned(column) = &input { bytes += column.storage_bytes(); }
             columns[slot] = Some((input, offset));
         }
-        order_kernel_inputs(cmd.name, &mut columns);
         Ok(Self { columns, len: names.len(), bytes })
     }
 
@@ -327,9 +347,7 @@ impl<'a> TypedInputs<'a> {
 
     pub(super) fn capture_range(&self, ops: &Operands<'_>) -> Option<(usize, std::ops::Range<usize>)> {
         let (first, offset) = self.columns[0].as_ref()?;
-        if self.columns[..self.len].iter().flatten().any(|(column, at)| {
-            at != offset || column.len() != first.len()
-        }) {
+        if self.columns[..self.len].iter().flatten().any(|(column, at)| at != offset || column.len() != first.len()) {
             return None;
         }
         Some((ops.origin().checked_sub(*offset)?, *offset..*offset + ops.len()))
@@ -363,30 +381,20 @@ impl<'a> TypedInputs<'a> {
     }
 }
 
-pub(super) fn order_kernel_inputs<T>(name: &str, inputs: &mut [T]) {
-    if name == "dkx" {
-        // The directive binds O,H,L,C; the finite composition reads C,L,O,H.
-        inputs[..4].reverse();
-        inputs.swap(2, 3);
-    }
-}
+pub(super) use volas_compute::resume::input_error_at_row as row_error;
 
-pub(super) use volas_compute::missing::input_error_at_row as row_error;
-
-pub(super) fn resume_value(result: Result<Option<f64>>, row: usize) -> Result<Option<Option<f64>>> {
+pub(super) fn resume_value(result: Result<StepOutcome>, row: usize) -> Result<Option<Option<f64>>> {
     match result {
-        Err(VolasError::SafeRescaleNotApplicable) => Ok(None),
-        other => other.map(Some).map_err(|error| row_error(error, row)),
+        Ok(StepOutcome::Value(value)) => Ok(Some(value)),
+        Ok(StepOutcome::RescaleDeclined) => Ok(None),
+        Err(error) => Err(row_error(error, row)),
     }
 }
 
 pub(crate) fn typed_values(ops: &Operands<'_>, cmd: &super::BoundCommand<'_>) -> Result<Option<Column>> {
     let frame = ops.frame();
     let Some((codec, _)) = typed_codec(cmd, frame.options())? else { return Ok(None); };
-    let budget = |owned| {
-        let cap = frame.with_resident(owned).storage().map(|workspace| workspace.remaining_bytes().unwrap_or(0));
-        volas_core::MemoryBudget::with_cap(cap)
-    };
+    let budget = |owned| frame.with_resident(owned).budget();
     if let [name] = cmd.spec.series {
         let input = ops.column_in(0, name, 0)?;
         let owned = match &input {
@@ -416,27 +424,24 @@ fn typed_workspace(
 pub(super) fn typed_pass(
     ops: &Operands<'_>, cmd: &super::BoundCommand<'_>, marks: &[usize], periodic: bool,
 ) -> Result<Option<super::states::WithAnchors>> {
-    let Some((codec, clock)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
+    let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
     let storage = ops.frame().storage().expect("checkpoint pass has an admitted workspace");
     let inputs = TypedInputs::for_capture(ops, cmd)?;
     let (origin, rows) = inputs.capture_range(ops).expect("resolved capture range");
     let columns = inputs.columns();
-    if cmd.name == "hhv" && wide_hhv(columns[0], rows.clone()) { return Ok(None); }
     let mut marks = marks;
-    if let Some(&last) = marks.last().filter(|_| {
-        periodic && cmd.name == "ema" && clock == Clock::Observations && columns[0].validity().has_nulls()
-    }) {
-        // Fewer than a period of present rows makes a seeded point impossible.
-        // The pass still owns participation and can delay the seed further.
-        let end = rows.start + last;
-        let earliest = (rows.start..end).filter(|&row| columns[0].is_valid(row))
-            .nth(arg_usize(cmd.args, 0) - 1).map_or(last + 1, |row| row + 1 - rows.start);
-        marks = &marks[marks.partition_point(|&mark| mark < earliest)..];
+    if periodic {
+        if let Some(&last) = marks.last() {
+            if let Some(earliest) = codec.earliest_seeded_mark(&columns[..inputs.len], rows.start..rows.start + last) {
+                marks = &marks[marks.partition_point(|&mark| mark < earliest)..];
+            }
+        }
     }
     let storage = storage.with_resident(inputs.bytes);
     let first_mark = marks.first().map(|&end| end - 1);
     let mut shifted = Vec::new();
-    let offset = if cmd.name == "mavp" { ops.origin() } else { rows.start };
+    let covered = codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix;
+    let offset = if covered { ops.origin() } else { rows.start };
     let marks = if offset == 0 || marks.is_empty() { marks } else {
         shifted = storage.alloc_vec(marks.len(), 0)?;
         shifted.extend(marks.iter().map(|end| offset + end));
@@ -444,8 +449,8 @@ pub(super) fn typed_pass(
     };
     let mark_bytes = shifted.capacity() as u128 * size_of::<usize>() as u128;
     let storage = storage.with_resident(mark_bytes);
-    let volas_compute::pass::KernelPass { values, after: raw_after, before: raw_before, points: raw_points } =
-        if cmd.name == "mavp" {
+    let volas_compute::resume::KernelPass { values, after: raw_after, before: raw_before, points: raw_points } =
+        if covered {
             let end = ops.origin() + ops.len();
             let keep_from = super::mavp::keep_from(ops.frame(), cmd, ops.origin(), end);
             let source = super::mavp::source(&inputs, ops, keep_from)?;
@@ -459,12 +464,10 @@ pub(super) fn typed_pass(
     let frame = output_frame.with_resident(raw_points.allocated_bytes());
     let pack = |mut words: Vec<f64>, other: u128, present| {
         (present && !words.is_empty()).then(|| {
-            if words.capacity() > words.len() + 1 {
+            if words.capacity() != words.len() + 1 {
                 return super::state::wrap_typed(frame.with_resident(other + words.capacity() as u128 * 8), &words);
             }
-            let moving = if words.len() == words.capacity() { words.capacity() as u128 * 8 } else { 0 };
-            frame.reserve(&mut words, 1, "directive state words", other + moving)?;
-            words.insert(0, super::state::TYPED_NODE);
+                words.insert(0, super::state::TYPED_NODE);
             Ok(words)
         }).transpose()
     };
@@ -475,16 +478,18 @@ pub(super) fn typed_pass(
     let finish = output_frame.with_resident(after_bytes + before.as_ref().map_or(0, Vec::capacity) as u128 * 8)
         .storage().expect("checkpoint publication workspace");
     let build = finish.with_resident(raw_points.allocated_bytes());
-    // An EMA can capture its warm-up state explicitly. Periodic points begin
-    // after the actual seed, which can occur later than the physical lookback.
-    let first_output = if periodic && cmd.name == "ema"
+    // Periodic checkpoints for observation-seeded kernels begin after the actual
+    // seed, which can occur later than the physical lookback.
+    let first_output = if periodic && codec.periodic_marks_wait_for_seed()
         && first_mark.is_some_and(|row| !values.is_valid(row))
     {
         (0..values.len()).find(|&row| values.is_valid(row)).unwrap_or(values.len())
     } else {
         0
     };
-    let retained = || raw_points.iter().filter(|(end, _)| *end > ops.origin() + first_output);
+    let retained = || {
+        raw_points.iter().filter(|(end, _)| *end > ops.origin() + first_output)
+    };
     let (count, word_count, max_width) = retained().fold((0, 0usize, 0), |(count, total, max), (_, words)| {
         let width = words.len() + 1;
         (count + 1, total.saturating_add(width), max.max(width))
@@ -507,7 +512,7 @@ pub(super) fn typed_capture(
     ops: &Operands<'_>, cmd: &super::BoundCommand<'_>,
 ) -> Result<Option<Vec<f64>>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
-    if cmd.name == "mavp" {
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
         let inputs = TypedInputs::for_capture(ops, cmd)?;
         let storage = ops.frame().with_resident(inputs.bytes).storage().expect("checkpoint capture workspace");
         let end = ops.origin() + ops.len();
@@ -521,7 +526,6 @@ pub(super) fn typed_capture(
     }
     let inputs = TypedInputs::for_capture(ops, cmd)?;
     let (origin, rows) = inputs.capture_range(ops).expect("resolved capture range");
-    if cmd.name == "hhv" && wide_hhv(inputs.columns()[0], rows.clone()) { return Ok(None); }
     let frame = ops.frame().with_resident(inputs.bytes);
     let storage = frame.storage().expect("checkpoint capture has an admitted workspace");
     let state = codec.capture(&inputs.columns()[..inputs.len], origin, rows, &storage)?;
@@ -543,16 +547,6 @@ fn write_typed(
     Ok(words)
 }
 
-pub(crate) fn wide_hhv(column: &Column, rows: std::ops::Range<usize>) -> bool {
-    column.as_i64().is_some_and(|values| rows.into_iter().any(|row| {
-        column.is_valid(row) && !volas_core::numeric::in_f64_domain(values[row])
-    }))
-}
-
-pub(super) fn wide_hhv_row(cmd: &super::BoundCommand<'_>, inputs: &[Scalar]) -> bool {
-    cmd.name == "hhv" && matches!(inputs[0], Scalar::I64(value) if !volas_core::numeric::in_f64_domain(value))
-}
-
 pub(super) fn resume_typed(
     frame: Frame<'_>, node: &Ast, cmd: &super::BoundCommand<'_>, prior: &[f64],
     rows: std::ops::Range<usize>, since: usize,
@@ -563,10 +557,10 @@ pub(super) fn resume_typed(
     let Ok(cursor) = codec.inspect_words(words.len(), |i| words[i]) else { return Ok(None); };
     if cursor.history_start != since || cursor.next_row != first || rows.end > frame.height() { return Ok(None); }
     let crate::types::Continuation::Own(command) = node.continuation() else { return Ok(None); };
-    if cmd.name == "mavp" {
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
         let frame = frame.with_resident(size_of_val(prior) as u128);
         let storage = frame.storage().is_none().then(|| {
-            super::plan::DirectiveExecPlan::mavp_workspace(rows.len(), frame.resident(), &mut volas_core::MemoryBudget::host_default())
+            super::plan::DirectiveExecPlan::covered_workspace(rows.len(), frame.resident(), &mut volas_core::MemoryBudget::host_default())
         }).transpose()?;
         let frame = frame.with_fallback_storage(storage.as_ref()).with_resident(
             if storage.is_some() { frame.resident() } else { 0 },
@@ -599,7 +593,6 @@ pub(super) fn resume_typed(
     let advance = storage.with_resident(terminal);
     let output = continued!(collect_rows(rows.start - start..rows.end - start, &advance, |row, workspace| {
         let cells = inputs.row(row)?;
-        if wide_hhv_row(cmd, &cells) { return Ok(None); }
         let absolute = ops.origin().checked_add(row)
             .ok_or_else(|| VolasError::Value("invalid observation row".into()))?;
         resume_value(codec.advance_scalar_row(&mut state, absolute, &cells[..inputs.len], clock, workspace), absolute)
@@ -641,11 +634,32 @@ pub(super) fn row_output_bytes(values: &Vec<f64>, valid: &Vec<bool>, rows: usize
         + output.vec_column_owner_bytes().expect("fixed continuation output")
 }
 
-pub(super) fn resume_seeded(
-    frame: Frame<'_>, node: &Ast, cmd: &super::BoundCommand<'_>, state: &[f64],
-    rows: std::ops::Range<usize>, since: usize,
-) -> Result<Option<(Column, Vec<f64>)>> {
-    resume_typed(frame, node, cmd, state, rows, since)
+pub(super) fn advance_cache_rows<C>(
+    ctx: &mut C,
+    rows: std::ops::Range<usize>,
+    mark: Option<usize>,
+    values: &mut Vec<f64>,
+    valid: &mut Vec<bool>,
+    mut snapshot: impl FnMut(&C, u128) -> Result<Vec<f64>>,
+    mut advance: impl FnMut(&mut C, usize, u128) -> Result<Option<Option<f64>>>,
+) -> Result<Option<super::states::EndpointWords>> {
+    let word_bytes = |words: Option<&Vec<f64>>| words.map_or(0, Vec::capacity) as u128 * 8;
+    let mut before = None;
+    let mut marked = None;
+    for row in rows.clone() {
+        let marked_bytes = word_bytes(marked.as_ref());
+        if row + 1 == rows.end {
+            before = Some(snapshot(ctx, marked_bytes)?);
+        }
+        let before_bytes = word_bytes(before.as_ref());
+        let value = continued!(advance(ctx, row, marked_bytes + before_bytes)?);
+        values.push(value.unwrap_or(0.0));
+        valid.push(value.is_some());
+        if mark == Some(row + 1) {
+            marked = Some(snapshot(ctx, before_bytes)?);
+        }
+    }
+    Ok(Some((before, marked)))
 }
 
 /// Values and the explicitly requested checkpoints from one cache continuation.
@@ -661,80 +675,116 @@ pub struct CacheResume {
 #[doc(hidden)]
 #[expect(clippy::too_many_arguments, reason = "the continuation entry admits an explicit range, checkpoint and workspace")]
 pub fn resume_cache(
-    df: &DataFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
+    df: &crate::live::LiveFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
     since: usize, mark: Option<usize>, options: IndicatorOptions, resident: u128,
+) -> Result<Option<CacheResume>> {
+    resume_cache_in(df, node, previous, rows, since, mark, options, resident, &mut volas_core::MemoryBudget::host_default())
+}
+
+/// Reserve output and checkpoint slots within `budget` before advancing a seeded cache entry.
+#[expect(clippy::too_many_arguments, reason = "the continuation entry admits an explicit range, checkpoint and workspace")]
+pub(crate) fn resume_cache_in(
+    df: &crate::live::LiveFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
+    since: usize, mark: Option<usize>, options: IndicatorOptions, resident: u128,
+    budget: &mut volas_core::MemoryBudget,
 ) -> Result<Option<CacheResume>> {
     let Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     if rows.is_empty() || rows.end > df.height()
         || mark.is_some_and(|end| end <= rows.start || end > rows.end)
-        || !super::holds_operands(df, node, rows.start, since, options)
+        || !super::holds_operands(df.origin(), node, rows.start, since, options)
     {
         return Ok(None);
     }
     df.check_computed_positions()?;
     let bc = super::bound(cmd);
-    crate::exec::cycle::validate_clocks(&bc, options)?;
+    crate::exec::special::validate_clocks(&bc, options)?;
     let Some((codec, clock)) = typed_codec(&bc, options)? else { return Ok(None); };
     let resident = resident + previous.allocated_bytes();
-    let mut budget = volas_core::MemoryBudget::host_default();
-    let snapshot = previous.snapshot(resident.saturating_sub(previous.allocated_bytes()), &mut budget)?;
+    let snapshot = previous.snapshot(resident.saturating_sub(previous.allocated_bytes()), budget)?;
     let Some(words) = super::state::typed_words(&snapshot) else { return Ok(None); };
     let Ok(cursor) = codec.inspect_words(words.len(), |i| words[i]) else { return Ok(None); };
     if cursor.history_start != since || Some(cursor.next_row) != df.origin().checked_add(rows.start) { return Ok(None); }
-    if bc.name == "mavp" {
-        let snapshot_bytes = if previous.words().is_some() { 0 } else { size_of_val(&*snapshot) as u128 };
+    let snapshot_bytes = if previous.words().is_some() { 0 } else { size_of_val(&*snapshot) as u128 };
+    if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
         let frame = Frame::from(df).with_options(options).with_resident(resident + snapshot_bytes);
         let start = super::mavp::resume_start(frame, cmd, rows.start, since);
-        return super::mavp::resume_cache(frame, &bc, &codec, words, rows, mark, start, resident);
+        return super::mavp::resume_cache(frame, &bc, &codec, words, rows, mark, start, resident, budget);
     }
     let start = super::window_start(cmd, rows.start);
     let frame = Frame::from(df).with_options(options);
     let working = rows.end - start;
-    let snapshot_bytes = if previous.words().is_some() { 0 } else { size_of_val(&*snapshot) as u128 };
     let live_bytes = resident + snapshot_bytes;
     let prefix = df.origin() + rows.end - cursor.history_start;
-    let storage = super::plan::DirectiveExecPlan::resume_storage_in(frame, node, working, prefix, words.len(), live_bytes)?;
+    let storage = super::plan::DirectiveExecPlan::resume_storage_in(frame, node, working, prefix, words.len(), live_bytes, budget)?;
     let frame = frame.with_storage(Some(&storage)).with_resident(live_bytes);
     let ops = Operands::rows(frame, bc.series, start, rows.end);
     let inputs = TypedInputs::new(&ops, &bc, true)?;
     let frame = frame.with_resident(inputs.bytes);
     let storage = frame.storage().expect("admitted block continuation");
-    let mut state = codec.restore(words, &storage)?;
-    let mut values = storage.alloc_vec(rows.len(), 0)?;
-    let mut valid = storage.alloc_vec(rows.len(), values.capacity() as u128 * 8)?;
-    let values_bytes = row_output_bytes(&values, &valid, rows.len());
-    let frame = frame.with_resident(values_bytes);
-    let storage = frame.storage().expect("admitted block output");
-    storage.check(rows.len(), 0)?;
-    let mut marked = None;
-    let mut before = None;
-    for row in rows.clone() {
-        let marked_bytes = marked.as_ref().map_or(0, Vec::capacity) as u128 * 8;
-        if row + 1 == rows.end {
-            before = Some(write_typed(frame, &codec, &state, marked_bytes)?);
-        }
-        let observed = inputs.row(row - start)?;
-        let before_bytes = before.as_ref().map_or(0, Vec::capacity) as u128 * 8;
-        let candidate = storage.with_resident(marked_bytes + before_bytes);
-        let absolute = df.origin() + row;
-        if wide_hhv_row(&bc, &observed) { return Ok(None); }
-        let value = continued!(resume_value(
-            codec.advance_scalar_row(&mut state, absolute, &observed[..inputs.len], clock, &candidate), absolute)?);
-        values.push(value.unwrap_or(0.0));
-        valid.push(value.is_some());
-        if mark == Some(row + 1) {
-            marked = Some(write_typed(frame, &codec, &state, before_bytes)?);
-        }
-    }
-    let before = before.expect("nonempty cache range");
-    let marked_bytes = marked.as_ref().map_or(0, Vec::capacity) as u128 * 8;
-    let after = write_typed(frame, &codec, &state, marked_bytes + before.capacity() as u128 * 8)?;
-    drop(state);
+    let state = codec.restore(words, &storage)?;
+    let result = finish_cache_resume(
+        state,
+        storage,
+        0,
+        rows,
+        mark,
+        resident,
+        budget,
+        |state, extra, output_bytes| write_typed(frame.with_resident(output_bytes), &codec, state, extra),
+        |state, row, extra, storage| {
+            let observed = inputs.row(row - start)?;
+            let candidate = storage.with_resident(extra);
+            let absolute = df.origin() + row;
+            resume_value(
+                codec.advance_scalar_row(
+                    state, absolute, &observed[..inputs.len], clock, &candidate,
+                ),
+                absolute,
+            )
+        },
+    );
     drop(inputs);
     drop(snapshot);
+    result
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared cache-resume shell for standard and mavp continuations")]
+pub(super) fn finish_cache_resume<S>(
+    mut state: S,
+    storage: volas_core::materialization::AdmittedWorkspace,
+    activity_bytes: u128,
+    rows: std::ops::Range<usize>,
+    mark: Option<usize>,
+    resident: u128,
+    budget: &mut volas_core::MemoryBudget,
+    mut write_state: impl FnMut(&S, u128, u128) -> Result<Vec<f64>>,
+    mut advance_row: impl FnMut(&mut S, usize, u128, &volas_core::materialization::AdmittedWorkspace) -> Result<Option<Option<f64>>>,
+) -> Result<Option<CacheResume>> {
+    let mut values = storage.alloc_vec(rows.len(), 0)?;
+    let mut valid = storage.alloc_vec(rows.len(), values.capacity() as u128 * 8)?;
+    let output_bytes = row_output_bytes(&values, &valid, rows.len());
+    storage.check(rows.len(), output_bytes + activity_bytes)?;
+    let storage = storage.with_resident(output_bytes);
+    let (before, marked) = continued!(advance_cache_rows(
+        &mut state,
+        rows.clone(),
+        mark,
+        &mut values,
+        &mut valid,
+        |state, extra| write_state(state, extra, output_bytes),
+        |state, row, extra| advance_row(state, row, extra, &storage),
+    )?);
+    let before = before.expect("nonempty cache range");
+    let marked_bytes = marked.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+    let after = write_state(&state, marked_bytes + before.capacity() as u128 * 8, output_bytes)?;
+    drop(state);
     let output = Column::f64_with(values, Validity::from_valid_iter(rows.len(), valid)?)?;
     let [Some(final_state), Some(before_last)] = StateBuffer::word_pair_in_budget(
-        [Some(after), Some(before)], resident + output.allocated_bytes() + marked_bytes, &mut budget,
-    )? else { unreachable!("both endpoints were captured"); };
+        [Some(after), Some(before)],
+        resident + output.allocated_bytes() + marked_bytes,
+        budget,
+    )? else {
+        unreachable!("both endpoints were captured");
+    };
     Ok(Some(CacheResume { output, final_state, before_last, marked }))
 }

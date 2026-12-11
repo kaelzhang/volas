@@ -3,9 +3,10 @@ use volas_numeric::window::{SlidingWideSum, WideWindowError};
 
 #[test]
 fn sparse_frames_require_canonical_integer_zero() {
-    let mut ring = SlidingWideSum::new(1);
+    let mut ring = SlidingWideSum::try_new(1, usize::MAX).unwrap();
     ring.push(Wide::new(1.0, 4096));
-    let mut frame = vec![0.0; ring.encoded_len()];
+    // Header (9) + 1 queued term (3) + 1 sparse record (6) = 18 words.
+    let mut frame = vec![0.0; 18];
     ring.encode_into(&mut frame).unwrap();
     // One queued term uses words 9..12. The first record then starts with
     // the low and high halves of limb index 64. Its high half must be +0.

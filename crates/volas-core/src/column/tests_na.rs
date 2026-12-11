@@ -400,7 +400,7 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
 #[test]
 fn na_of_and_select_edge_arms() {
     // `na_of` (the where/mask default `other`) for the remaining dtypes
-    assert!(matches!(Column::na_of(DType::F32, 2).unwrap(), Column { data: ColumnData::F32(_, _) }));
+    assert_eq!(Column::na_of(DType::F32, 2).unwrap().dtype(), DType::F32);
     let i32na = Column::na_of(DType::I32, 2).unwrap();
     assert!(i32na.dtype() == DType::I32 && !i32na.is_valid(0) && !i32na.is_valid(1));
     let bna = Column::na_of(DType::Bool, 2).unwrap();
@@ -557,7 +557,9 @@ fn na_cast_int_bool_carries_validity() {
     assert_na(&b.cast(DType::I32).unwrap(), &[1.0, f64::NAN, 0.0]);
     // a present out-of-range i64 -> i32 errors (a missing one never does)
     assert!(Column::i64(vec![3_000_000_000]).cast(DType::I32).is_err());
-    let float = nullable_f32([Some(1.0), Some(0.0), Some(f32::NAN), None]);
+    let float_nan = nullable_f32([Some(1.0), Some(0.0), Some(f32::NAN), None]);
+    assert!(matches!(float_nan.cast(DType::Bool), Err(VolasError::InvalidCastValue(_))));
+    let float = nullable_f32([Some(1.0), Some(0.0), Some(f32::INFINITY), None]);
     assert_eq!(float.cast(DType::Bool).unwrap(), Column::bool_from_options([Some(true), Some(false), Some(true), None]));
 }
 
@@ -593,7 +595,8 @@ fn na_str_carries_validity() {
 
 #[test]
 fn truth_values_carry_validity() {
-    // validity-aware truth rule: a NaN / NA is never a present truth value, whatever its payload
+    // validity-aware truth rule: an NA cell is never a present truth value, whatever its payload;
+    // a valid float NaN follows Python truthiness (`bool(float('nan')) is True`).
     let f = Column::f64(vec![f64::NAN, 0.0, 2.0]);
     assert_eq!((0..3).map(|i| f.truth_at(i)).collect::<Vec<_>>(), [Some(true), Some(false), Some(true)]);
     let i = Column::i64_masked(vec![7, 0], Validity::from_valid_iter(2, [false, true]).unwrap());
@@ -658,4 +661,50 @@ fn empty_string_scatter_preserves_destination_storage() {
 
     assert_eq!(column.storage_identity(), storage);
     assert!(column.equals(&Column::str(vec!["original".to_owned()])));
+}
+
+#[test]
+fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
+    let i32_col = Column::i32(vec![1, 2, 3]);
+    let na_i32 = Column::na_of(DType::I32, 1).unwrap();
+    let na_f64 = Column::na_of(DType::F64, 1).unwrap();
+
+    // True division of int32 by missing scalar yields float64, not int32.
+    let mut budget = MemoryBudget::host_default();
+    let div_out = i32_col
+        .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: false }, ArithOp::Div, &mut budget)
+        .unwrap();
+    assert_eq!(div_out.dtype(), DType::F64);
+    assert_eq!(div_out.len(), 3);
+    assert_eq!(div_out.na_count(), 3);
+
+    // Reflected division of missing scalar by int32 also yields float64.
+    let rdiv_out = i32_col
+        .arith_in_budget(Operand::Cell { cell: &na_i32, reflected: true }, ArithOp::Div, &mut budget)
+        .unwrap();
+    assert_eq!(rdiv_out.dtype(), DType::F64);
+    assert_eq!(rdiv_out.na_count(), 3);
+
+    // Addition of int32 with missing float64 cell promotes to float64 and
+    // plans memory for the wider float64 result rather than int32.
+    let add_op = ColumnOp::Arith {
+        op: ArithOp::Bin(BinOp::Add),
+        rhs: Operand::Cell { cell: &na_f64, reflected: false }.shape(),
+    };
+    let action = plan_column_op(&i32_col, add_op);
+    assert_eq!(action.persistent_bytes(), Column::na_buffer_kind(DType::F64, 3).bytes());
+    let add_out = i32_col
+        .arith_in_budget(Operand::Cell { cell: &na_f64, reflected: false }, ArithOp::Bin(BinOp::Add), &mut budget)
+        .unwrap();
+    assert_eq!(add_out.dtype(), DType::F64);
+    assert_eq!(add_out.na_count(), 3);
+}
+
+#[test]
+fn fillna_rejects_non_numeric_columns_even_without_missing_cells() {
+    let text = Column::str(vec!["a".to_owned(), "b".to_owned()]);
+    assert!(matches!(text.fillna(0.0), Err(VolasError::DType(_))));
+
+    let stamps = Column::datetime(vec![1_000, 2_000]).unwrap();
+    assert!(matches!(stamps.fillna(0.0), Err(VolasError::DType(_))));
 }

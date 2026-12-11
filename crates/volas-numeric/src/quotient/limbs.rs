@@ -31,9 +31,29 @@ impl<'a, T> Buffer<'a, T> {
         std::mem::take(&mut self.values)
     }
 
+    /// Move out the backing vector while keeping its bytes charged in `budget`.
+    /// The caller becomes responsible for releasing the returned byte count.
+    pub(super) fn into_vec_charged(mut self) -> (Vec<T>, u128) {
+        let bytes = storage::<T>(self.values.capacity());
+        (std::mem::take(&mut self.values), bytes)
+    }
+
     pub(crate) fn push(&mut self, value: T) {
         assert!(self.values.len() < self.values.capacity());
         self.values.push(value);
+    }
+
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), SpillExhausted> {
+        if self.values.len() == self.values.capacity() {
+            let next_cap = self.values.capacity().saturating_mul(2).max(4);
+            let mut replacement = Self::new(self.budget, next_cap)?;
+            for old in self.values.drain(..) {
+                replacement.push(old);
+            }
+            *self = replacement;
+        }
+        self.values.push(value);
+        Ok(())
     }
 
     pub(crate) fn pop(&mut self) -> Option<T> {
@@ -93,7 +113,9 @@ fn trim(words: &mut Limbs<'_>) {
 }
 
 pub(crate) fn bits(words: &[u64]) -> usize {
-    words.last().map_or(0, |&top| 64 * (words.len() - 1) + (64 - top.leading_zeros() as usize))
+    words.last().map_or(0, |&top| {
+        64 * (words.len() - 1) + (64 - top.leading_zeros() as usize)
+    })
 }
 
 pub(crate) fn cmp(left: &[u64], right: &[u64]) -> Ordering {
@@ -260,13 +282,21 @@ impl LimbRational {
         storage::<u64>(self.numerator.capacity() + self.denominator.capacity())
     }
 
+    pub(crate) fn is_zero(&self) -> bool {
+        self.numerator.is_empty()
+    }
+
+    pub(crate) fn denominator(&self) -> &[u64] {
+        if self.denominator.is_empty() { &[1] } else { &self.denominator }
+    }
+
     pub(crate) fn factor(&self) -> Option<&[u64]> {
-        (!self.numerator.is_empty()).then_some(&self.denominator)
+        (!self.numerator.is_empty()).then_some(self.denominator())
     }
 
     pub(crate) fn try_clone_in(&self, budget: &SpillBudget) -> Result<Self, SpillExhausted> {
         let numerator = copy(budget, &self.numerator)?;
-        let denominator = copy(budget, &self.denominator)?;
+        let denominator = copy(budget, self.denominator())?;
         Ok(Self { numerator: numerator.into_vec(), denominator: denominator.into_vec(), ..*self })
     }
 }
@@ -279,8 +309,42 @@ pub(super) struct Dyadic<'a> {
 }
 
 impl<'a> Dyadic<'a> {
-    fn zero(budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+    pub(super) fn zero(budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
         Ok(Self { magnitude: copy(budget, &[])?, negative: false, exponent: 0 })
+    }
+
+    pub(super) fn from_u64(budget: &'a SpillBudget, value: u64) -> Result<Self, SpillExhausted> {
+        if value == 0 {
+            return Self::zero(budget);
+        }
+        let tz = value.trailing_zeros();
+        Ok(Self {
+            magnitude: copy(budget, &[value >> tz])?,
+            negative: false,
+            exponent: i64::from(tz),
+        })
+    }
+
+    pub(super) fn from_i64(budget: &'a SpillBudget, value: i64) -> Result<Self, SpillExhausted> {
+        if value == 0 {
+            return Self::zero(budget);
+        }
+        let mag = value.unsigned_abs();
+        let tz = mag.trailing_zeros();
+        Ok(Self {
+            magnitude: copy(budget, &[mag >> tz])?,
+            negative: value < 0,
+            exponent: i64::from(tz),
+        })
+    }
+
+    pub(super) fn from_parts(
+        budget: &'a SpillBudget, words: &[u64], negative: bool, exponent: i64,
+    ) -> Result<Self, SpillExhausted> {
+        if words.is_empty() {
+            return Self::zero(budget);
+        }
+        Ok(Self { magnitude: copy(budget, words)?, negative, exponent })
     }
 
     pub(super) fn wide(budget: &'a SpillBudget, value: Wide) -> Result<Self, SpillExhausted> {
@@ -306,11 +370,24 @@ impl<'a> Dyadic<'a> {
         Ok(sum)
     }
 
-    fn copy(&self, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+    pub(super) fn copy(&self, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+        if self.magnitude.is_empty() {
+            return Self::zero(budget);
+        }
         Ok(Self { magnitude: copy(budget, &self.magnitude)?, ..*self })
     }
 
+    pub(super) fn negate(mut self) -> Self {
+        if !self.magnitude.is_empty() {
+            self.negative = !self.negative;
+        }
+        self
+    }
+
     pub(super) fn mul(&self, rhs: &Self, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+        if self.magnitude.is_empty() || rhs.magnitude.is_empty() {
+            return Self::zero(budget);
+        }
         Ok(Self {
             magnitude: mul(budget, &self.magnitude, &rhs.magnitude)?,
             negative: self.negative ^ rhs.negative,
@@ -318,15 +395,23 @@ impl<'a> Dyadic<'a> {
         })
     }
 
-    fn mul_mag(&self, rhs: &[u64], budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+    pub(super) fn mul_mag(&self, rhs: &[u64], budget: &'a SpillBudget,
+    ) -> Result<Self, SpillExhausted> {
+        if self.magnitude.is_empty() || rhs.is_empty() {
+            return Self::zero(budget);
+        }
         Ok(Self { magnitude: mul(budget, &self.magnitude, rhs)?, ..*self })
     }
 
-    fn div_mag(&self, rhs: &[u64], budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+    pub(super) fn div_mag(&self, rhs: &[u64], budget: &'a SpillBudget,
+    ) -> Result<Self, SpillExhausted> {
+        if self.magnitude.is_empty() {
+            return Self::zero(budget);
+        }
         Ok(Self { magnitude: exact_div(budget, &self.magnitude, rhs)?, ..*self })
     }
 
-    fn add(&self, rhs: &Self, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+    pub(super) fn add(&self, rhs: &Self, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
         if self.magnitude.is_empty() {
             return rhs.copy(budget);
         }
@@ -359,17 +444,99 @@ fn exact_div<'a>(budget: &'a SpillBudget, num: &[u64], den: &[u64]) -> Result<Li
     Ok(quotient)
 }
 
-pub(super) struct LimbRatio<'a> {
-    numerator: Dyadic<'a>,
-    denominator: Limbs<'a>,
+pub(crate) struct LimbRatio<'a> {
+    pub(super) numerator: Dyadic<'a>,
+    pub(super) denominator: Limbs<'a>,
 }
 
 impl<'a> LimbRatio<'a> {
+    pub(crate) fn is_zero(&self) -> bool {
+        self.numerator.magnitude.is_empty()
+    }
+
+    pub(crate) fn denominator(&self) -> &[u64] {
+        if self.denominator.is_empty() {
+            &[1]
+        } else {
+            &self.denominator
+        }
+    }
+
+    pub(crate) fn sign_f64(&self) -> f64 {
+        if self.is_zero() {
+            0.0
+        } else if self.numerator.negative {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    pub(super) fn scaled_to<'b>(
+        &self,
+        common: &[u64],
+        budget: &'b SpillBudget,
+    ) -> Result<Dyadic<'b>, SpillExhausted> {
+        if self.is_zero() {
+            return Dyadic::zero(budget);
+        }
+        let factor = exact_div(budget, common, self.denominator())?;
+        Ok(Dyadic {
+            magnitude: mul(budget, &self.numerator.magnitude, &factor)?,
+            negative: self.numerator.negative,
+            exponent: self.numerator.exponent,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_round(&self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
+        round_limbs(
+            &self.numerator.magnitude,
+            self.denominator(),
+            self.numerator.exponent,
+            self.numerator.negative,
+            budget,
+        )
+    }
+
+    pub(crate) fn try_divided_by_sum(
+        &self,
+        divisor: &WideSum,
+        budget: &SpillBudget,
+    ) -> Result<f64, SpillExhausted> {
+        if !divisor.is_finite() {
+            return Ok(self.sign_f64() / divisor.sign_f64());
+        }
+        let div = Dyadic::sum(budget, divisor)?;
+        if div.magnitude.is_empty() {
+            return Ok(if self.is_zero() {
+                f64::NAN
+            } else if self.numerator.negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            });
+        }
+        let den = mul(budget, self.denominator(), &div.magnitude)?;
+        round_limbs(
+            &self.numerator.magnitude,
+            &den,
+            self.numerator.exponent - div.exponent,
+            self.numerator.negative ^ div.negative,
+            budget,
+        )
+    }
+
     pub(super) fn ratio(
         mut numerator: Dyadic<'a>, den: Dyadic<'a>,
     ) -> Self {
-        numerator.negative ^= den.negative;
-        numerator.exponent -= den.exponent;
+        if numerator.magnitude.is_empty() {
+            numerator.negative = false;
+            numerator.exponent = 0;
+        } else {
+            numerator.negative ^= den.negative;
+            numerator.exponent -= den.exponent;
+        }
         Self { numerator, denominator: den.magnitude }
     }
 
@@ -378,13 +545,23 @@ impl<'a> LimbRatio<'a> {
     }
 
     pub(super) fn add(self, rhs: Self, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
+        if self.numerator.magnitude.is_empty() {
+            return Ok(rhs);
+        }
+        if rhs.numerator.magnitude.is_empty() {
+            return Ok(self);
+        }
         if self.denominator[..] == rhs.denominator[..] {
             return Ok(Self { numerator: self.numerator.add(&rhs.numerator, budget)?, denominator: self.denominator });
         }
         let left = self.numerator.mul_mag(&rhs.denominator, budget)?;
         let right = rhs.numerator.mul_mag(&self.denominator, budget)?;
+        let numerator = left.add(&right, budget)?;
+        if numerator.magnitude.is_empty() {
+            return Self::integer(numerator, budget);
+        }
         Ok(Self {
-            numerator: left.add(&right, budget)?,
+            numerator,
             denominator: mul(budget, &self.denominator, &rhs.denominator)?,
         })
     }
@@ -422,16 +599,15 @@ impl LimbTotals {
         let mut den = copy(budget, self.denominator())?;
         let (a, an, ae) = &self.numerator[0];
         let (b, bn, be) = &self.numerator[1];
-        let mut sum = Dyadic { magnitude: copy(budget, a)?, negative: *an, exponent: *ae };
-        let mut weighted = Dyadic { magnitude: copy(budget, b)?, negative: *bn, exponent: *be };
+        let mut sum = Dyadic::from_parts(budget, a, *an, *ae)?;
+        let mut weighted = Dyadic::from_parts(budget, b, *bn, *be)?;
         if move_weights {
-            sum.negative = !sum.negative;
+            sum = sum.negate();
             weighted = weighted.add(&sum, budget)?;
-            sum.negative = !sum.negative;
+            sum = sum.negate();
         }
         if let (Some(row), remove_factor) = leaving {
-            let scaled = row.scaled_to(&den, budget)?;
-            let scaled = Dyadic { negative: !scaled.negative, ..scaled };
+            let scaled = row.scaled_to(&den, budget)?.negate();
             sum = sum.add(&scaled, budget)?;
             if remove_factor {
                 let factor = row.denominator.as_slice();
@@ -461,6 +637,10 @@ impl LimbTotals {
 
     pub(crate) fn divided_by(&self, weighted: bool, divisor: &WideSum, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         let (num, negative, exp) = &self.numerator[usize::from(weighted)];
+        if !divisor.is_finite() {
+            let sign = if num.is_empty() { 0.0 } else if *negative { -1.0 } else { 1.0 };
+            return Ok(sign / divisor.sign_f64());
+        }
         let div = Dyadic::sum(budget, divisor)?;
         if div.magnitude.is_empty() {
             return Ok(if num.is_empty() { f64::NAN } else if *negative { f64::NEG_INFINITY } else { f64::INFINITY });
@@ -473,11 +653,14 @@ impl LimbTotals {
 impl LimbRational {
     pub(super) fn try_round(&self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         let _limbs = budget.hold(self.bytes())?;
-        round_limbs(&self.numerator, &self.denominator, self.exponent, self.negative, budget)
+        round_limbs(&self.numerator, self.denominator(), self.exponent, self.negative, budget)
     }
 
     fn scaled_to<'a>(&self, common: &[u64], budget: &'a SpillBudget) -> Result<Dyadic<'a>, SpillExhausted> {
-        let factor = exact_div(budget, common, &self.denominator)?;
+        if self.is_zero() {
+            return Dyadic::zero(budget);
+        }
+        let factor = exact_div(budget, common, self.denominator())?;
         Ok(Dyadic {
             magnitude: mul(budget, &self.numerator, &factor)?,
             negative: self.negative,
@@ -486,102 +669,217 @@ impl LimbRational {
     }
 }
 
-fn round_limbs(
-    num: &[u64], den: &[u64], exp: i64, negative: bool, budget: &SpillBudget,
-) -> Result<f64, SpillExhausted> {
-    let sign = u64::from(negative) << 63;
-    if num.is_empty() {
-        return Ok(f64::from_bits(sign));
+fn reduce_tree<'a, T>(
+    mut items: Buffer<'a, T>,
+    budget: &'a SpillBudget,
+    mut merge: impl FnMut(T, T) -> Result<T, SpillExhausted>,
+) -> Result<T, SpillExhausted> {
+    while items.len() > 1 {
+        let mut next = Buffer::new(budget, items.len().div_ceil(2))?;
+        {
+            let mut iter = items.values.drain(..);
+        while let Some(left) = iter.next() {
+            next.push(match iter.next() {
+                Some(right) => merge(left, right)?,
+                None => left,
+            });
+        }
+        }
+        items = next;
     }
-    let diff = bits(num) as i64 - bits(den) as i64;
-    let lower = if diff >= 0 {
-        cmp_shifted(num, den, diff as usize) == Ordering::Less
-    } else {
-        cmp_shifted(den, num, (-diff) as usize) == Ordering::Greater
-    };
-    let mut exponent = exp + diff - i64::from(lower);
-    if exponent > 1023 {
-        return Ok(f64::from_bits(sign | f64::INFINITY.to_bits()));
-    }
-    if exponent < -1075 {
-        return Ok(f64::from_bits(sign));
-    }
-    let shift = exp - (exponent - 52).max(-1074);
-    let scaled_num = shl(budget, num, shift.max(0) as usize)?;
-    let scaled_den = shl(budget, den, (-shift).max(0) as usize)?;
-    let (quotient, remainder) = div_rem(budget, &scaled_num, &scaled_den)?;
-    let mut q = quotient.first().copied().unwrap_or(0);
-    debug_assert!(quotient.len() <= 1);
-    match cmp_shifted(&scaled_den, &remainder, 1) {
-        Ordering::Less => q += 1,
-        Ordering::Equal => q += q & 1,
-        Ordering::Greater => {}
-    }
-    if exponent < -1022 {
-        return Ok(f64::from_bits(sign | q));
-    }
-    if q == (1u64 << 53) {
-        q >>= 1;
-        exponent += 1;
-    }
-    if exponent > 1023 {
-        return Ok(f64::from_bits(sign | f64::INFINITY.to_bits()));
-    }
-    Ok(f64::from_bits(sign | ((exponent + 1023) as u64) << 52 | (q & ((1u64 << 52) - 1))))
+    Ok(items.pop().unwrap())
 }
+
+fn collect_sorted_nonzero<'a, 'b>(
+    terms: &'b [LimbRatio<'a>], budget: &'a SpillBudget,
+) -> Result<Buffer<'a, &'b LimbRatio<'a>>, SpillExhausted> {
+    let mut active = Buffer::new(budget, terms.len())?;
+    for term in terms {
+        if !term.is_zero() {
+            active.push(term);
+        }
+    }
+    active.sort_unstable_by(|a, b| a.denominator().cmp(b.denominator()));
+    Ok(active)
+}
+
+/// Sum live `LimbRatio` terms via denominator grouping + balanced tree merge.
+pub(crate) fn sum_limb_ratios<'a>(
+    terms: &[LimbRatio<'a>],
+    budget: &'a SpillBudget,
+) -> Result<LimbRatio<'a>, SpillExhausted> {
+    let active = collect_sorted_nonzero(terms, budget)?;
+    if active.is_empty() {
+        return LimbRatio::integer(Dyadic::zero(budget)?, budget);
+    }
+    let mut distinct = 1usize;
+    for pair in active.windows(2) {
+        if pair[0].denominator() != pair[1].denominator() {
+            distinct += 1;
+        }
+    }
+    let mut groups: Buffer<'a, LimbRatio<'a>> = Buffer::new(budget, distinct)?;
+    let mut i = 0;
+    while i < active.len() {
+        let den = active[i].denominator();
+        let mut sum = Dyadic::zero(budget)?;
+        while i < active.len() && active[i].denominator() == den {
+            sum = sum.add(&active[i].numerator, budget)?;
+            i += 1;
+        }
+        if !sum.magnitude.is_empty() {
+            groups.push(LimbRatio { numerator: sum, denominator: copy(budget, den)? });
+        }
+    }
+    drop(active);
+    if groups.is_empty() {
+        return LimbRatio::integer(Dyadic::zero(budget)?, budget);
+    }
+    groups.sort_unstable_by_key(|g| g.numerator.exponent);
+    reduce_tree(groups, budget, |a, b| a.add(b, budget))
+}
+
+struct MomentNode<'a> {
+    sum: Dyadic<'a>,
+    sum_sq: Dyadic<'a>,
+    den: Limbs<'a>,
+    den_sq: Limbs<'a>,
+}
+
+fn merge_moments<'a>(
+    a: MomentNode<'a>, b: MomentNode<'a>, budget: &'a SpillBudget,
+) -> Result<MomentNode<'a>, SpillExhausted> {
+    let sum = a.sum.mul_mag(&b.den, budget)?.add(&b.sum.mul_mag(&a.den, budget)?, budget)?;
+    let sum_sq = a.sum_sq.mul_mag(&b.den_sq, budget)?.add(&b.sum_sq.mul_mag(&a.den_sq, budget)?, budget)?;
+    let den = mul(budget, &a.den, &b.den)?;
+    let den_sq = mul(budget, &a.den_sq, &b.den_sq)?;
+    Ok(MomentNode { sum, sum_sq, den, den_sq })
+}
+
+fn sum_first_and_second_moments<'a>(
+    xs: &[LimbRatio<'a>], budget: &'a SpillBudget,
+) -> Result<Option<MomentNode<'a>>, SpillExhausted> {
+    let active = collect_sorted_nonzero(xs, budget)?;
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let mut distinct = 1usize;
+    for pair in active.windows(2) {
+        if pair[0].denominator() != pair[1].denominator() {
+            distinct += 1;
+        }
+    }
+    let mut groups: Buffer<'a, MomentNode<'a>> = Buffer::new(budget, distinct)?;
+    let mut i = 0;
+    while i < active.len() {
+        let den = active[i].denominator();
+        let mut sum = Dyadic::zero(budget)?;
+        let mut sum_sq = Dyadic::zero(budget)?;
+        while i < active.len() && active[i].denominator() == den {
+            let term = &active[i].numerator;
+            let sq = term.mul(term, budget)?;
+            sum = sum.add(term, budget)?;
+            sum_sq = sum_sq.add(&sq, budget)?;
+            i += 1;
+        }
+        let den_limbs = copy(budget, den)?;
+        let den_sq = mul(budget, &den_limbs, &den_limbs)?;
+        groups.push(MomentNode { sum, sum_sq, den: den_limbs, den_sq });
+    }
+    drop(active);
+    groups.sort_unstable_by_key(|g| g.sum_sq.exponent);
+    Ok(Some(reduce_tree(groups, budget, |a, b| {
+        merge_moments(a, b, budget)
+    })?))
+}
+
+/// Exact rational `(p·Σ(x_i·y_i) − Σx_i·Σy_i) / (p·Σ(x_i²) − (Σx_i)²)` rounded once to `f64`,
+/// or `0.0` when the exact variance is zero.
+pub(crate) fn centered_ratio_limbs<'a>(
+    xs: &[LimbRatio<'a>], ys: &[LimbRatio<'a>], budget: &'a SpillBudget,
+) -> Result<f64, SpillExhausted> {
+    let p = xs.len() as u64;
+    let Some(mx) = sum_first_and_second_moments(xs, budget)? else {
+        return Ok(0.0);
+    };
+    let p_dyadic = Dyadic::from_u64(budget, p)?;
+    let p_sum_xx = mx.sum_sq.mul(&p_dyadic, budget)?;
+    let neg_sum_x_sq = mx.sum.mul(&mx.sum, budget)?.negate();
+    let var_num = p_sum_xx.add(&neg_sum_x_sq, budget)?;
+    if var_num.magnitude.is_empty() {
+        return Ok(0.0);
+    }
+    let sum_y = sum_limb_ratios(ys, budget)?;
+    let mut xys: Buffer<'a, LimbRatio<'a>> = Buffer::new(budget, xs.len().min(ys.len()))?;
+    for (x, y) in xs.iter().zip(ys) {
+        if !x.is_zero() && !y.is_zero() {
+            xys.push(limb_product(x, y, budget)?);
+        }
+    }
+    let sum_xy = sum_limb_ratios(&xys, budget)?;
+    drop(xys);
+    let dx_dy = mul(budget, &mx.den, sum_y.denominator())?;
+    let left = sum_xy
+        .numerator
+        .mul(&p_dyadic, budget)?.mul_mag(&dx_dy, budget)?;
+    let right = mx.sum.mul(&sum_y.numerator, budget)?.mul_mag(sum_xy.denominator(), budget)?
+        .negate();
+    let cross_num = left.add(&right, budget)?;
+    let num = cross_num.mul_mag(&mx.den, budget)?;
+    if num.magnitude.is_empty() {
+        return Ok(0.0);
+    }
+    let den_factor = mul(budget, sum_xy.denominator(), sum_y.denominator())?;
+    let den = mul(budget, &var_num.magnitude, &den_factor)?;
+    round_limbs(&num.magnitude, &den, num.exponent - var_num.exponent, num.negative ^ var_num.negative, budget)
+}
+
+pub(crate) fn limb_product<'a>(
+    a: &LimbRatio<'a>, b: &LimbRatio<'a>, budget: &'a SpillBudget,
+) -> Result<LimbRatio<'a>, SpillExhausted> {
+    if a.is_zero() || b.is_zero() {
+        return LimbRatio::integer(Dyadic::zero(budget)?, budget);
+    }
+    let numerator = a.numerator.mul(&b.numerator, budget)?;
+    let denominator = mul(budget, a.denominator(), b.denominator())?;
+    Ok(LimbRatio { numerator, denominator })
+}
+
+pub(crate) fn limb_comoment<'a>(
+    product_sum: &LimbRatio<'a>, left: &LimbRatio<'a>, right: &LimbRatio<'a>, count: usize,
+    budget: &'a SpillBudget,
+) -> Result<LimbRatio<'a>, SpillExhausted> {
+    let count_dyadic = Dyadic::from_u64(budget, count as u64)?;
+    let ps = LimbRatio {
+        numerator: product_sum.numerator.mul(&count_dyadic, budget)?,
+        denominator: copy(budget, product_sum.denominator())?,
+    };
+    let mut cross = limb_product(left, right, budget)?;
+    cross.numerator = cross.numerator.negate();
+    ps.add(cross, budget)
+}
+
+pub(crate) fn limb_ratio(
+    num: &LimbRatio<'_>, den: &LimbRatio<'_>, budget: &SpillBudget,
+) -> Result<f64, SpillExhausted> {
+    if den.is_zero() {
+        return Ok(if num.is_zero() {
+            f64::NAN
+        } else if num.numerator.negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let n = mul(budget, &num.numerator.magnitude, den.denominator())?;
+    let d = mul(budget, num.denominator(), &den.numerator.magnitude)?;
+    round_limbs(&n, &d, num.numerator.exponent - den.numerator.exponent, num.numerator.negative ^ den.numerator.negative, budget)
+}
+
+mod rolling;
+pub use rolling::interpolate_linear_gap;
+use rolling::round_limbs;
+pub(crate) use rolling::{FactorTable, RollingLimbRationals};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use num_bigint::BigUint;
-
-    fn integer(words: &[u64]) -> BigUint {
-        words.iter().rev().fold(BigUint::from(0u8), |mut value, word| {
-            value <<= 64;
-            value += *word;
-            value
-        })
-    }
-
-    #[test]
-    fn limb_operations_agree_with_independent_integers() {
-        let budget = SpillBudget::new(4096);
-        for (a, b) in [
-            (&[u64::MAX, u64::MAX, 1][..], &[u64::MAX - 2, 5][..]),
-            (&[0, 0, 1], &[u64::MAX]),
-            (&[42], &[3]),
-        ] {
-            let left = integer(a);
-            let right = integer(b);
-            assert_eq!(integer(&add(&budget, a, b).unwrap()), &left + &right);
-            assert_eq!(integer(&sub(&budget, a, b).unwrap()), &left - &right);
-            assert_eq!(integer(&mul(&budget, a, b).unwrap()), &left * &right);
-            let (quotient, remainder) = div_rem(&budget, a, b).unwrap();
-            assert_eq!(integer(&quotient), &left / &right);
-            assert_eq!(integer(&remainder), &left % &right);
-            for shift in [0, 1, 63, 64, 65, 137] {
-                let mut scaled = shl(&budget, a, shift).unwrap();
-                assert_eq!(integer(&scaled), &left << shift);
-                let removed = strip_twos(&mut scaled);
-                assert_eq!(removed as u64, left.trailing_zeros().unwrap() + shift as u64);
-                assert_eq!(integer(&scaled), &left >> (removed - shift));
-            }
-        }
-    }
-
-    #[test]
-    fn quotient_projection_handles_halfway_subnormal_and_overflow() {
-        let budget = SpillBudget::new(4096);
-        for (num, den, exponent, negative, expected) in [
-            (1, 1, -1075, false, 0.0),
-            (1, 1, -1075, true, -0.0),
-            (3, 1, -1075, false, f64::from_bits(2)),
-            ((1u64 << 53) + 1, 1, -53, false, 1.0),
-            ((1u64 << 53) + 3, 1, -53, false, f64::from_bits(1.0_f64.to_bits() + 2)),
-            ((1u64 << 54) - 1, 1, 970, false, f64::INFINITY),
-        ] {
-            let actual = round_limbs(&[num], &[den], exponent, negative, &budget).unwrap();
-            assert_eq!(actual.to_bits(), expected.to_bits());
-        }
-    }
-}
+mod tests;

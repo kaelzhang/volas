@@ -48,7 +48,7 @@ def test_appended_values_convert_losslessly_to_the_frame_dtype():
     df.append(volas.DataFrame({'v': [3.0], 'x': np.array([4], 'int64')}))
     assert df.dtypes == {'v': 'int64', 'x': 'float64'}
     assert df.get_column('v').to_numpy().tolist() == [1, 2, 3]
-    with pytest.raises(TypeError, match='2.5 is not exactly representable'):
+    with pytest.raises(ValueError, match='2.5 is not exactly representable'):
         df.append(volas.DataFrame({'v': [2.5], 'x': [5.0]}))
     assert len(df) == 3
 
@@ -58,11 +58,12 @@ def test_a_replacing_row_converts_by_the_same_lossless_rule(col, value):
     df = bars(['2024-01-01', '2024-01-02', '2024-01-03'], v=np.array([10, 20, 30], 'int64'),
               flag=[True, False, True], name=['a', 'b', 'c'])
     before = state(df)
-    with pytest.raises(TypeError):
+    expected_err = ValueError if col == 'v' else TypeError
+    with pytest.raises(expected_err):
         df.append(bars(['2024-01-03'], **{col: [value]}))
     assert state(df) == before
     # the same row under a new label is judged by the same rule
-    with pytest.raises(TypeError):
+    with pytest.raises(expected_err):
         df.append(bars(['2024-01-04'], **{col: [value]}))
     assert state(df) == before
 
@@ -228,7 +229,7 @@ def test_a_rejected_resend_leaves_the_open_period_as_it_was():
     live['ma:2@high']
     live.append(fine('2024-01-01 00:06', 2.6, 2.3, 5))
     before = state(live)
-    with pytest.raises(TypeError):
+    with pytest.raises(volas.errors.PrecisionLossError):
         live.append(fine('2024-01-01 00:06', 99.0, 2.3, 5.75))  # lossy volume
     assert state(live) == before
     live.append(fine('2024-01-01 00:07', 2.7, 2.4, 6))
@@ -337,7 +338,7 @@ def test_a_row_an_indicator_cannot_compute_never_fails_a_windowed_append():
         # capacity = window 2 + margin max(lookback 1, resume rows 2) = 4
         assert len(w) == 2 and w._physical_height <= 2 * 4
         if i == 1:
-            with pytest.raises(OverflowError):
+            with pytest.raises(volas.errors.PrecisionLossError):
                 w['vr:1']  # the bad row is still retained
     want = volas.DataFrame({'close': [20.0, 21.0], 'volume': np.array([19, 20], 'int64')}).exec('vr:1')
     assert same_exact(w['vr:1'].to_numpy()[-1:], want[-1:])  # it has left

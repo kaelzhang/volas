@@ -110,13 +110,16 @@ fn exact_division_admits_live_limbs_before_mutation() {
     assert!(measured < read.peak_bytes());
     assert_eq!(bits, retry.try_divided_by_in(&divisor, &read).unwrap().unwrap().to_bits());
 
+    let oracle_budget = SpillBudget::new(1 << 20);
     let mut oracle = QuotientSum::default();
     for row in 0..=4 {
         let (num, den) = inputs(row);
         let mut two_words = WideSum::from_wide(num);
         two_words.add(Wide::new(1.0, -4000));
-        oracle.add_weighted_sum_ratio(two_words, WideSum::from_wide(den), Wide::of((row + 1) as f64));
+        oracle
+            .try_add_weighted_sum_ratio_in(two_words, WideSum::from_wide(den), Wide::of((row + 1) as f64), &oracle_budget)
+            .unwrap();
         oracle.add_weighted_ratio(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64));
     }
-    assert_eq!(bits, oracle.divided_by(Wide::of(7.0)).to_bits());
+    assert_eq!(bits, oracle.divided_by(Wide::of(7.0), None).unwrap().to_bits());
 }

@@ -161,7 +161,7 @@ fn bitwise_cell_broadcast_preserves_integer_width_and_missing_truth() {
         let out = integers.logical(Operand::Cell { cell: &narrow, reflected }, BoolOp::Xor).unwrap();
         assert_eq!(out.dtype(), DType::I64);
         assert_eq!(out.as_i64().unwrap()[0], wide ^ -2_i64);
-        assert_eq!(out.validity_mask(true), [true, false]);
+        assert_eq!(out.validity_mask(true).unwrap(), [true, false]);
 
         for dtype in [DType::F32, DType::F64] {
             let missing = Column::na_of(dtype, 1).unwrap();

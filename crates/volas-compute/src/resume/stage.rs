@@ -2,15 +2,20 @@
 
 use std::ops::Range;
 
-use super::{Body, IndicatorCursor, IndicatorOptions, MAMA_STAGE, Projection, Stage, StageSpec,
-    StageSpecs, StageState, Words, borrowed, capacity_error, mass_cascade, pipeline, ring};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Clock, Result};
+
 use super::classic::Streak;
 use super::ring::{Window, WindowKind, WindowSpec};
 use super::stochastic_momentum::Momentum;
-use crate::raw::indicators::{GainLossActivity, HilbertActivity, MaStage};
-use crate::raw::smoothing::SmoothingCodec;
-use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Result};
+use super::{
+    borrowed, capacity_error, mass_cascade, pipeline, ring, Body, IndicatorCursor,
+    IndicatorOptions, Projection, StageSpec, StageSpecs, StageState, Words, MAMA_STAGE,
+};
+use crate::column_kernel::gain_loss::GainLossActivity;
+use crate::column_kernel::hilbert::HilbertActivity;
+use crate::raw::indicators::MaStage;
+use crate::raw::smoothing::{SmoothingCodec, Stage};
 
 impl StageSpecs {
     pub(super) fn start_bank(self, rows: usize, workspace: &AdmittedWorkspace) -> Result<Body> {
@@ -18,9 +23,12 @@ impl StageSpecs {
         let mut stages = workspace.alloc_vec(self.len(), 0)?;
         let resident = stages.capacity() as u128 * size_of::<StageState>() as u128;
         let candidates = workspace.alloc_vec(self.len(), resident)?;
-        let resident = resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
+        let resident =
+            resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
         let workspace = workspace.with_resident(resident);
-        for index in 0..self.len() { stages.push(self.at(index).for_prefix(rows).start(&workspace)?); }
+        for index in 0..self.len() {
+            stages.push(self.at(index).for_prefix(rows).start(&workspace)?);
+        }
         Ok(Body::Bank { stages, candidates })
     }
 
@@ -28,13 +36,50 @@ impl StageSpecs {
         match self {
             Self::One(_) => 1,
             Self::Ppo(_) => 2,
-            Self::Mavp { min_period, max_period, .. } => max_period - min_period + 1,
+            Self::Mavp {
+                min_period,
+                max_period,
+                ..
+            } => max_period - min_period + 1,
         }
     }
 
-    pub(super) fn advance(self, values: &[Option<f64>], observed: bool,
-        mut step: impl FnMut(usize, StageSpec, Option<f64>) -> Result<Option<Projection>>,
-    ) -> Result<Option<f64>> {
+    pub(super) fn decode_bank(
+        self,
+        rows: usize,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<Body> {
+        workspace.check(self.len(), self.sizes(rows)?.1)?;
+        let mut stages = workspace.alloc_vec(self.len(), 0)?;
+        let resident = stages.capacity() as u128 * size_of::<StageState>() as u128;
+        let candidates = workspace.alloc_vec(self.len(), resident)?;
+        let resident =
+            resident + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128;
+        let workspace = workspace.with_resident(resident);
+        let mut offset = 0usize;
+        for index in 0..self.len() {
+            let spec = self.at_prefix(index, rows);
+            let width = spec.word_len()?;
+            if offset + width > words.len {
+                return Err(super::invalid_state());
+            }
+            stages.push(spec.decode(words.sub(offset, width), cursor, &workspace)?);
+            offset += width;
+        }
+        if offset != words.len {
+            return Err(super::invalid_state());
+        }
+        Ok(Body::Bank { stages, candidates })
+    }
+
+    pub(super) fn advance(
+        self,
+        values: &[Option<f64>],
+        observed: bool,
+        mut step: impl FnMut(usize, StageSpec, Option<f64>) -> super::StepResult<Option<Projection>>,
+    ) -> super::StepResult<Option<f64>> {
         let value = if observed { values[0] } else { None };
         match self {
             Self::One(spec) => Ok(step(0, spec, value)?.map(|projection| projection.value)),
@@ -43,32 +88,58 @@ impl StageSpecs {
                 let slow = step(1, self.at(1), value)?;
                 Ok(fast.zip(slow).map(|(fast, slow)| fast.percentage(slow)))
             }
-            Self::Mavp { min_period, max_period, .. } => {
+            Self::Mavp {
+                min_period,
+                max_period,
+                ..
+            } => {
                 let selector = if observed { values[1] } else { None };
-                let selected = selector.filter(|value| !value.is_nan())
-                    .map_or(0, |value| (value as usize).clamp(min_period, max_period) - min_period);
-                let value = if selector.is_some_and(f64::is_nan) { Some(f64::NAN) } else { value };
+                let selected = selector.filter(|value| !value.is_nan()).map_or(0, |value| {
+                    (value as usize).clamp(min_period, max_period) - min_period
+                });
+                let value = if selector.is_some_and(f64::is_nan) {
+                    Some(f64::NAN)
+                } else {
+                    value
+                };
                 let mut result = None;
                 let mut ready = true;
                 for index in 0..self.len() {
                     let output = step(index, self.at(index), value)?;
                     ready &= output.is_some();
-                    if index == selected { result = output.map(|projection| projection.value); }
+                    if index == selected {
+                        result = output.map(|projection| projection.value);
+                    }
                 }
                 Ok(if observed && ready {
-                    if selector.is_some_and(f64::is_nan) { Some(f64::NAN) } else { result }
-                } else { None })
+                    if selector.is_some_and(f64::is_nan) {
+                        Some(f64::NAN)
+                    } else {
+                        result
+                    }
+                } else {
+                    None
+                })
             }
         }
     }
 
-    fn enveloped(self) -> bool { !matches!(self, Self::One(_)) }
+    fn enveloped(self) -> bool {
+        !matches!(self, Self::One(_))
+    }
 
     pub(super) fn sizes(self, rows: usize) -> Result<(usize, u128)> {
         let resident = if self.enveloped() {
             self.len() as u128 * (size_of::<StageState>() + size_of::<pipeline::Update>()) as u128
-        } else { 0 };
-        if let Self::Mavp { min_period, max_period, matype } = self {
+        } else {
+            0
+        };
+        if let Self::Mavp {
+            min_period,
+            max_period,
+            matype,
+        } = self
+        {
             let count = self.len() as u128;
             // Each bank has either uniform stage widths or widths linear in
             // period, plus the finite window's packed validity track.
@@ -78,26 +149,40 @@ impl StageSpecs {
                 let identity = usize::from(min_period == 1);
                 let (first_words, first_bytes) = if identity == 1 {
                     (self.at(0).word_len()? as u128, self.at(0).live_bytes())
-                } else { (0, 0) };
+                } else {
+                    (0, 0)
+                };
                 let remaining = count - identity as u128;
-                if remaining == 0 { return Ok((first_words as usize, resident + first_bytes)); }
+                if remaining == 0 {
+                    return Ok((first_words as usize, resident + first_bytes));
+                }
                 let first = self.at(identity);
                 let first_width = first.word_len()? as u128;
                 let first_bytes_at_period = first.live_bytes();
                 let last = self.at(self.len() - 1);
                 let sum = |a: u128, b: u128| {
-                    remaining.checked_mul(a + b).map(|value| value / 2).ok_or_else(capacity_error)
+                    remaining
+                        .checked_mul(a + b)
+                        .map(|value| value / 2)
+                        .ok_or_else(capacity_error)
                 };
-                (first_words + sum(first_width, last.word_len()? as u128)?,
-                    first_bytes + sum(first_bytes_at_period, last.live_bytes())?)
+                (
+                    first_words + sum(first_width, last.word_len()? as u128)?,
+                    first_bytes + sum(first_bytes_at_period, last.live_bytes())?,
+                )
             };
-            return Ok((usize::try_from(words).map_err(|_| capacity_error())?, resident.checked_add(bytes).ok_or_else(capacity_error)?));
+            return Ok((
+                usize::try_from(words).map_err(|_| capacity_error())?,
+                resident.checked_add(bytes).ok_or_else(capacity_error)?,
+            ));
         }
         let mut words = 0usize;
         let mut bytes = resident;
         for index in 0..self.len() {
             let spec = self.at(index).for_prefix(rows);
-            words = words.checked_add(spec.word_len()?).ok_or_else(capacity_error)?;
+            words = words
+                .checked_add(spec.word_len()?)
+                .ok_or_else(capacity_error)?;
             bytes += spec.live_bytes();
         }
         Ok((words, bytes))
@@ -105,7 +190,25 @@ impl StageSpecs {
 
     pub(super) fn at_prefix(self, index: usize, rows: usize) -> StageSpec {
         let spec = self.at(index);
-        if matches!(self, Self::Ppo(_)) { spec.for_prefix(rows) } else { spec }
+        if matches!(self, Self::Ppo(_)) {
+            spec.for_prefix(rows)
+        } else {
+            spec
+        }
+    }
+
+    pub(super) fn supports_recursive_position_clock(self) -> bool {
+        match self {
+            Self::One(spec) => spec.supports_recursive_position_clock(),
+            Self::Ppo(stages) => {
+                (0..stages.len()).all(|i| self.at(i).supports_recursive_position_clock())
+            }
+            Self::Mavp {
+                min_period,
+                max_period,
+                matype,
+            } => !(matype == 7 && min_period <= max_period && max_period > 1),
+        }
     }
 
     pub(super) fn at(self, index: usize) -> StageSpec {
@@ -120,21 +223,23 @@ impl StageSpecs {
                     StageSpec::ma_with_precision(stage, true).bank()
                 }
             }
-            Self::Mavp { min_period, matype, .. } => {
-                StageSpec::ma(MaStage::new(min_period + index, matype).expect("validated MAVP selector")).bank()
-            }
+            Self::Mavp {
+                min_period, matype, ..
+            } => StageSpec::ma(
+                MaStage::new(min_period + index, matype).expect("validated MAVP selector"),
+            )
+            .bank(),
         }
     }
 }
 
 impl StageSpec {
+    pub(super) fn supports_recursive_position_clock(self) -> bool {
+        !matches!(self, Self::Mama | Self::Streak)
+    }
+
     pub(super) fn observes(self, values: &[Option<f64>]) -> bool {
-        if matches!(self, Self::Momentum(_)) {
-            // The width cascade uses the extrema even when the close is absent.
-            values[0].is_some()
-        } else {
-            values.iter().all(Option::is_some)
-        }
+        values.iter().all(Option::is_some)
     }
 
     pub(super) fn ma(stage: MaStage) -> Self {
@@ -147,10 +252,19 @@ impl StageSpec {
             1 | 3 | 4 | 8 => Self::Smooth {
                 codec: SmoothingCodec::ema(period),
                 kind,
-                stages: match kind { 3 => 2, 4 => 3, 8 => 6, _ => 1 },
+                stages: match kind {
+                    3 => 2,
+                    4 => 3,
+                    8 => 6,
+                    _ => 1,
+                },
                 extended: extended || !matches!(kind, 3 | 4),
             },
-            6 => Self::Window(WindowSpec::new(period.saturating_add(1), 1, WindowKind::Kama)),
+            6 => Self::Window(WindowSpec::new(
+                period.saturating_add(1),
+                1,
+                WindowKind::Kama,
+            )),
             7 => Self::Mama,
             _ => Self::Window(WindowSpec::new(period, 1, WindowKind::Average(kind))),
         }
@@ -164,7 +278,11 @@ impl StageSpec {
     }
 
     pub(super) fn for_prefix(self, rows: usize) -> Self {
-        if let Self::Window(spec) = self { Self::Window(spec.for_prefix(rows)) } else { self }
+        if let Self::Window(spec) = self {
+            Self::Window(spec.for_prefix(rows))
+        } else {
+            self
+        }
     }
 
     pub(super) fn word_len(self) -> Result<usize> {
@@ -183,17 +301,26 @@ impl StageSpec {
     pub(super) fn live_bytes(self) -> u128 {
         match self {
             Self::Smooth { .. } => 0,
-            Self::Mama | Self::MassCascade | Self::Initialized { .. } | Self::Streak | Self::GainLoss(_) | Self::Momentum(_) => 0,
+            Self::Mama
+            | Self::MassCascade
+            | Self::Initialized { .. }
+            | Self::Streak
+            | Self::GainLoss(_)
+            | Self::Momentum(_) => 0,
             Self::Window(spec) => spec.live_bytes(None),
         }
     }
 
     pub(super) fn start(self, workspace: &AdmittedWorkspace) -> Result<StageState> {
         Ok(match self {
-            Self::Smooth { codec, kind, .. } => StageState::Smooth([Stage::cascade(codec, kind == 8); 6]),
+            Self::Smooth { codec, kind, .. } => {
+                StageState::Smooth([Stage::cascade(codec, kind == 8); 6])
+            }
             Self::Mama => StageState::Mama(HilbertActivity::new(MAMA_STAGE)),
             Self::MassCascade => StageState::Smooth([Stage::periodic(mass_cascade()); 6]),
-            Self::Initialized { period, init } => StageState::Initialized(Stage::initialized(period, init)),
+            Self::Initialized { period, init } => {
+                StageState::Initialized(Stage::initialized(period, init))
+            }
             Self::Streak => StageState::Streak(Streak::default()),
             Self::GainLoss(_) => StageState::GainLoss(GainLossActivity::new()),
             Self::Momentum(period) => StageState::Momentum(Momentum::new(period)),
@@ -201,45 +328,128 @@ impl StageSpec {
         })
     }
 
-    pub(super) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> bool {
+    fn decode_fixed(self, words: Words<'_>, cursor: IndicatorCursor) -> Result<StageState> {
         match self {
-            Self::Smooth { stages, .. } => {
-                let mut end = cursor.last_observation.map_or(cursor.history_start, |row| row + 1);
-                for i in 0..stages {
+            Self::Smooth {
+                codec,
+                kind,
+                stages: count,
+                ..
+            } => {
+                let mut stages = [Stage::cascade(codec, kind == 8); 6];
+                let mut end = cursor
+                    .last_observation
+                    .map_or(cursor.history_start, |row| row + 1);
+                for (i, slot) in stages.iter_mut().enumerate().take(count) {
                     let range = cursor.history_start..end;
-                    let Some(stage) = self.read_smooth(&words.array::<{Stage::WORDS}>(i * Stage::WORDS), &range) else {
-                        return false;
-                    };
-                    if i == 0 && stage.last_observation() != cursor.last_observation { return false; }
-                    end = stage.last_observation().map_or(cursor.history_start, |row| row + 1);
+                    let stage = self
+                        .read_smooth(&words.array::<{ Stage::WORDS }>(i * Stage::WORDS), &range)
+                        .ok_or_else(super::invalid_state)?;
+                    if i == 0 && stage.last_observation() != cursor.last_observation {
+                        return Err(super::invalid_state());
+                    }
+                    end = stage
+                        .last_observation()
+                        .map_or(cursor.history_start, |row| row + 1);
+                    *slot = stage;
                 }
-                true
+                Ok(StageState::Smooth(stages))
             }
             Self::MassCascade => {
-                let first = Stage::read_extended(mass_cascade(), &words.array::<{ Stage::WORDS }>(0), &cursor.range(), false);
-                let second = Stage::read_extended(mass_cascade(), &words.array::<{ Stage::WORDS }>(Stage::WORDS), &cursor.range(), false);
-                first.zip(second).is_some_and(|(first, second)| {
-                    first.last_observation() == cursor.last_observation
-                        && second.last_observation() <= first.last_observation()
-                        && (second.last_observation().is_none() || first.seed_remaining() == 0)
-                })
+                let first = Stage::read_extended(
+                    mass_cascade(),
+                    &words.array::<{ Stage::WORDS }>(0),
+                    &cursor.range(),
+                    false,
+                )
+                .ok_or_else(super::invalid_state)?;
+                let second = Stage::read_extended(
+                    mass_cascade(),
+                    &words.array::<{ Stage::WORDS }>(Stage::WORDS),
+                    &cursor.range(),
+                    false,
+                )
+                .ok_or_else(super::invalid_state)?;
+                if first.last_observation() != cursor.last_observation
+                    || second.last_observation() > first.last_observation()
+                    || (second.last_observation().is_some() && first.seed_remaining() != 0)
+                {
+                    return Err(super::invalid_state());
+                }
+                let mut stages = [Stage::periodic(mass_cascade()); 6];
+                stages[0] = first;
+                stages[1] = second;
+                Ok(StageState::Smooth(stages))
             }
             Self::Mama => {
-                let maximum = cursor.last_observation.map_or(0, |row| row - cursor.history_start + 1);
-                HilbertActivity::read(MAMA_STAGE, words, maximum).is_some()
+                let maximum = cursor
+                    .last_observation
+                    .map_or(0, |row| row - cursor.history_start + 1);
+                let activity = HilbertActivity::read(MAMA_STAGE, words, maximum)
+                    .ok_or_else(super::invalid_state)?;
+                Ok(StageState::Mama(activity))
             }
             Self::Initialized { period, init } => {
-                Stage::read_initialized(period, init, &words.array::<{ Stage::WORDS }>(0), cursor).is_some()
+                let stage = Stage::read_initialized(
+                    period,
+                    init,
+                    &words.array::<{ Stage::WORDS }>(0),
+                    cursor.last_observation,
+                )
+                .ok_or_else(super::invalid_state)?;
+                Ok(StageState::Initialized(stage))
             }
-            Self::Streak => Streak::read(words.array(0), cursor).is_some(),
-            Self::GainLoss(codec) => GainLossActivity::read(codec, words, cursor).is_some(),
-            Self::Momentum(period) => Momentum::read(period, words, cursor).is_some(),
+            Self::Streak => {
+                let state =
+                    Streak::read(words.array(0), cursor).ok_or_else(super::invalid_state)?;
+                Ok(StageState::Streak(state))
+            }
+            Self::GainLoss(codec) => {
+                let activity = GainLossActivity::read(codec, words, cursor)
+                    .ok_or_else(super::invalid_state)?;
+                Ok(StageState::GainLoss(activity))
+            }
+            Self::Momentum(period) => {
+                let activity =
+                    Momentum::read(period, words, cursor).ok_or_else(super::invalid_state)?;
+                Ok(StageState::Momentum(activity))
+            }
+            Self::Window(_) => Err(super::invalid_state()),
+        }
+    }
+
+    pub(super) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> bool {
+        match self {
             Self::Window(spec) => spec.inspect(words, cursor, None),
+            _ => self.decode_fixed(words, cursor).is_ok(),
+        }
+    }
+
+    pub(super) fn decode(
+        self,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<StageState> {
+        match self {
+            Self::Window(spec) => {
+                let window = Window::decode(spec, None, words, cursor, workspace)?;
+                Ok(StageState::Window(window))
+            }
+            _ => self.decode_fixed(words, cursor),
         }
     }
 
     pub(super) fn read_smooth(self, words: &[f64], range: &Range<usize>) -> Option<Stage> {
-        let Self::Smooth { codec, kind, extended, .. } = self else { unreachable!("smoothing specification"); };
+        let Self::Smooth {
+            codec,
+            kind,
+            extended,
+            ..
+        } = self
+        else {
+            unreachable!("smoothing specification");
+        };
         if extended {
             Stage::read_extended(codec, words, range, kind == 8)
         } else {
@@ -249,23 +459,49 @@ impl StageSpec {
 }
 
 impl StageState {
-    pub(super) fn advance(&mut self, spec: StageSpec, cursor: IndicatorCursor, absolute: usize,
-        value: Option<f64>, clock: Clock, options: IndicatorOptions) -> Result<Option<Projection>> {
+    pub(super) fn advance(
+        &mut self,
+        spec: StageSpec,
+        cursor: IndicatorCursor,
+        absolute: usize,
+        value: Option<f64>,
+        clock: Clock,
+        options: IndicatorOptions,
+    ) -> Result<Option<Projection>> {
         Ok(match (self, spec) {
             (Self::Smooth(stages), spec @ StageSpec::Smooth { .. }) => {
-                let Some(value) = value else { return Ok(None); };
+                let Some(value) = value else {
+                    return Ok(None);
+                };
                 let mut next = *stages;
-                let output = borrowed::advance_smooth(&mut next, spec, absolute,
-                    volas_numeric::wide::Wide::of(value), clock, options.nan_policy)?;
+                let output = borrowed::advance_smooth(
+                    &mut next,
+                    spec,
+                    absolute,
+                    volas_numeric::wide::Wide::of(value),
+                    clock,
+                    options.nan_policy,
+                )?;
                 *stages = next;
                 output
             }
-            (Self::Mama(activity), StageSpec::Mama) => {
-                value.and_then(|value| activity.advance(value).map(|values| Projection::wide(values[0], activity.mama_wide())))
-            }
-            (Self::Window(window), StageSpec::Window(spec)) => {
-                window.advance(spec, None, cursor, absolute, &[value], options.window_clock, clock, None)?.map(Projection::value)
-            }
+            (Self::Mama(activity), StageSpec::Mama) => value.and_then(|value| {
+                activity
+                    .advance(value)
+                    .map(|values| Projection::wide(values[0], activity.mama_wide()))
+            }),
+            (Self::Window(window), StageSpec::Window(spec)) => window
+                .advance(
+                    spec,
+                    None,
+                    cursor,
+                    absolute,
+                    &[value],
+                    options.window_clock,
+                    clock,
+                    None,
+                )?
+                .map(Projection::value),
             _ => unreachable!("stage and mathematical state have the same specification"),
         })
     }
@@ -283,42 +519,6 @@ impl StageState {
             (Self::GainLoss(activity), StageSpec::GainLoss(_)) => activity.write(words),
             (Self::Momentum(activity), StageSpec::Momentum(_)) => activity.write(words),
             (Self::Window(window), StageSpec::Window(spec)) => window.write(spec, words),
-            _ => unreachable!("stage and mathematical state have the same specification"),
-        }
-    }
-
-    pub(super) fn read(&mut self, spec: StageSpec, words: Words<'_>, cursor: IndicatorCursor) {
-        match (self, spec) {
-            (Self::Smooth(stages), StageSpec::Smooth { .. }) => {
-                for (i, stage) in stages.iter_mut().take(words.len / Stage::WORDS).enumerate() {
-                    *stage = spec.read_smooth(&words.array::<{Stage::WORDS}>(i * Stage::WORDS), &cursor.range())
-                        .expect("preflight validated smoothing activity");
-                }
-            }
-            (Self::Smooth(stages), StageSpec::MassCascade) => {
-                for (i, stage) in stages[..2].iter_mut().enumerate() {
-                    *stage = Stage::read_extended(mass_cascade(), &words.array::<{ Stage::WORDS }>(i * Stage::WORDS), &cursor.range(), false)
-                        .expect("validated Mass Index cascade");
-                }
-            }
-            (Self::Mama(activity), StageSpec::Mama) => {
-                let maximum = cursor.last_observation.map_or(0, |row| row - cursor.history_start + 1);
-                *activity = HilbertActivity::read(MAMA_STAGE, words, maximum).expect("validated MAMA activity");
-            }
-            (Self::Initialized(stage), StageSpec::Initialized { period, init }) => {
-                *stage = Stage::read_initialized(period, init, &words.array::<{ Stage::WORDS }>(0), cursor)
-                    .expect("validated initialized smoothing activity");
-            }
-            (Self::Streak(state), StageSpec::Streak) => {
-                *state = Streak::read(words.array(0), cursor).expect("validated streak");
-            }
-            (Self::Momentum(activity), StageSpec::Momentum(period)) => {
-                *activity = Momentum::read(period, words, cursor).expect("validated stochastic momentum activity");
-            }
-            (Self::GainLoss(activity), StageSpec::GainLoss(codec)) => {
-                *activity = GainLossActivity::read(codec, words, cursor).expect("validated gain/loss activity");
-            }
-            (Self::Window(window), StageSpec::Window(spec)) => window.read(spec, words),
             _ => unreachable!("stage and mathematical state have the same specification"),
         }
     }

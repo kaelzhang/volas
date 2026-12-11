@@ -58,19 +58,23 @@ pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod recovery;
 pub use recovery::RecoveryBox;
 mod running;
-pub use running::{Anchors, StreamMean, anchors_at};
+pub use running::{anchors_at, Anchors, StreamMean};
 
-#[cfg(any(test, feature = "test-work"))]
+#[cfg(any(test, volas_test_work))]
 #[doc(hidden)]
 pub mod work;
 
-use crate::ieee::{compensated_add, mean_of_words, product_error_lost, shift, shift_wide_exp, two_prod, two_sum};
-use crate::partials::{NativeGrowth, Partials, grow_native, ordinary};
-use crate::{SpillBudget, SpillExhausted};
-use crate::wide::{
-    Wide, divide_partials, expansion_power, grow_product, grow_wide, try_normalized_wide_words,
-    try_rounded_wide_words, try_wide_csum_words,
+use crate::ieee::{
+    compensated_add, mean_of_words, product_error_lost, shift, shift_wide_exp, two_prod, two_sum,
 };
+use crate::partials::{
+    grow_native, ordinary, round_native, try_add_native, try_narrow_words, NativeGrowth, Partials,
+};
+use crate::wide::{
+    divide_partials, expansion_power, grow_product, grow_wide, try_normalized_wide_words,
+    try_wide_csum_words, Wide, WideSum,
+};
+use crate::{SpillBudget, SpillExhausted};
 
 #[cfg(test)]
 use crate::wide::{quotient_at_midpoint, quotient_estimate};
@@ -99,7 +103,7 @@ impl Exact {
         if self.special != 0.0 || self.wide.is_some() {
             self.csum_words().0
         } else {
-            Self::round(&self.partials).0
+            round_native(&self.partials).0
         }
     }
 
@@ -114,29 +118,22 @@ impl Exact {
             let (hi, rest, _) = ordinary(try_normalized_wide_words(words, power, None));
             (hi, rest, power)
         } else {
-            let (hi, _, rest) = Self::round(&self.partials);
+            let (hi, _, rest) = round_native(&self.partials);
             (hi, rest, 0)
         };
         // Every float32 midpoint has an even float64 significand. Give an
         // inexact even result an odd significand on the side of the residual,
         // before restoring the exponent could erase that residual's sign.
         let odd = if hi.to_bits() & 1 == 0 && rest != 0.0 {
-            if rest > 0.0 { hi.next_up() } else { hi.next_down() }
+            if rest > 0.0 {
+                hi.next_up()
+            } else {
+                hi.next_down()
+            }
         } else {
             hi
         };
         shift_wide_exp(odd, power) as f32
-    }
-
-    /// Rounded sum with an extended exponent, including totals beyond `f64::MAX`.
-    pub fn total_wide(&self) -> Wide {
-        if self.special != 0.0 {
-            return Wide::of(self.special);
-        }
-        match &self.wide {
-            Some(partials) => ordinary(try_rounded_wide_words(partials, None)),
-            None => Wide::of(Self::round(&self.partials).0),
-        }
     }
 
     /// Divide the exact sum by the sample size, rounding the quotient once.
@@ -145,37 +142,15 @@ impl Exact {
         self.divided_by(Wide::of(count as f64))
     }
 
-    /// Correctly rounded sum of a slice in input order.
-    pub fn sum_slice(xs: &[f64]) -> f64 {
-        Self::of_slice(xs).total()
-    }
-
-    /// Correctly rounded mean of a slice, or NaN when empty.
-    pub fn mean_slice(xs: &[f64]) -> f64 { Self::of_slice(xs).mean(xs.len()) }
-
-    /// Correctly rounded dot product of equal-length slices.
-    pub fn dot_slice(xs: &[f64], ys: &[f64]) -> f64 {
-        assert_eq!(xs.len(), ys.len());
-        let mut sum = Self::default();
-        for (&x, &y) in xs.iter().zip(ys) {
-            sum.add_product(x, y);
-        }
-        sum.total()
-    }
-
-    fn of_slice(xs: &[f64]) -> Self {
-        let mut sum = Self::default();
-        for &x in xs {
-            sum.add(x);
-        }
-        sum
+    #[cfg(test)]
+    pub(crate) fn partials_spilled(&self) -> bool {
+        self.partials_len() > crate::partials::INLINE
     }
 
     #[cfg(test)]
-    pub(crate) fn partials_spilled(&self) -> bool { self.partials_len() > crate::partials::INLINE }
-
-    #[cfg(test)]
-    pub(crate) fn partials_len(&self) -> usize { self.partials.len() }
+    pub(crate) fn partials_len(&self) -> usize {
+        self.partials.len()
+    }
 
     /// Add `x` exactly.
     pub fn add(&mut self, x: f64) {
@@ -201,7 +176,7 @@ impl Exact {
 
     #[cold]
     #[inline(never)]
-    pub fn divided_by_exact(mut self, mut divisor: Self) -> Option<f64> {
+    pub(crate) fn divided_by_exact(mut self, mut divisor: Self) -> Option<f64> {
         if divisor.special != 0.0 {
             return None;
         }
@@ -212,14 +187,24 @@ impl Exact {
     pub fn csum_words(&self) -> (f64, f64, bool) {
         ordinary(self.try_csum_words())
     }
+
+    pub(crate) fn from_wide_sum(sum: WideSum) -> Self {
+        ordinary(ExactExpansion::try_from_wide_partials(sum.into_partials()))
+    }
 }
 
 impl<'a> ExactExpansion<'a> {
     pub(crate) fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        Self { partials: Partials::new(budget), special: 0.0, wide: None }
+        Self {
+            partials: Partials::new(budget),
+            special: 0.0,
+            wide: None,
+        }
     }
 
-    pub(crate) fn try_from_wide_partials(partials: Partials<'a, Wide>) -> Result<Self, SpillExhausted> {
+    pub(crate) fn try_from_wide_partials(
+        partials: Partials<'a, Wide>,
+    ) -> Result<Self, SpillExhausted> {
         let budget = partials.budget();
         let mut sum = Self::with_budget(budget);
         sum.wide = Some(RecoveryBox::try_new(partials, budget)?);
@@ -287,29 +272,11 @@ impl<'a> ExactExpansion<'a> {
     }
 
     fn grow(&mut self, x: f64) -> Result<(), SpillExhausted> {
-        // An expansion is nonoverlapping, so twice the largest magnitude
-        // bounds all its words. Preview where a sum or storage may overflow.
-        let needs_preview = self.partials.len() == self.partials.capacity()
-            || x.abs() > f64::MAX / 4.0
-            || self.partials.last().is_some_and(|word| word.abs() > f64::MAX / 4.0);
-        if needs_preview {
-            match grow_native(&mut self.partials, x, |_, _, _| Ok(()))? {
-                NativeGrowth::Finite { retained, .. } => self.partials.try_grow_to(retained + 1)?,
-                NativeGrowth::Overflow { .. } => return self.promote_overflow(x),
-            }
+        if try_add_native(&mut self.partials, x)? {
+            Ok(())
+        } else {
+            self.promote_overflow(x)
         }
-
-        let NativeGrowth::Finite { retained, tail } =
-            grow_native(&mut self.partials, x, |words, index, term| {
-                words[index] = term;
-                Ok(())
-            })?
-        else {
-            unreachable!("native sum fits before updating the expansion");
-        };
-        self.partials.truncate(retained);
-        self.partials.push_reserved(tail);
-        Ok(())
     }
 
     #[cold]
@@ -318,46 +285,21 @@ impl<'a> ExactExpansion<'a> {
         let budget = self.partials.budget();
         let mut wide = Partials::new(budget);
         let NativeGrowth::Overflow { current, x, y } =
-            grow_native(&mut self.partials, x, |_, _, term| grow_wide(&mut wide, Wide::of(term)))?
+            grow_native(&mut self.partials, x, |_, _, term| {
+                grow_wide(&mut wide, Wide::of(term))
+            })?
         else {
             unreachable!("promotion follows an overflowing native sum");
         };
-        for word in [x, y].into_iter().chain(self.partials[current + 1..].iter().copied()) {
+        for word in [x, y]
+            .into_iter()
+            .chain(self.partials[current + 1..].iter().copied())
+        {
             grow_wide(&mut wide, Wide::of(word))?;
         }
         self.wide = Some(RecoveryBox::try_new(wide, budget)?);
         self.partials = Partials::new(budget);
         Ok(())
-    }
-
-    /// `fsum`'s final rounding of the expansion `p` (round-half-even included):
-    /// `(hi, n, lo)` with `sum(p) = hi + lo + sum(p[..n])` exactly and `hi` the
-    /// correctly rounded sum.
-    fn round(p: &[f64]) -> (f64, usize, f64) {
-        let Some((&top, below)) = p.split_last() else { return (0.0, 0, 0.0) };
-        let mut n = below.len();
-        let mut hi = top;
-        let mut lo = 0.0;
-        while n > 0 {
-            let x = hi;
-            n -= 1;
-            let y = p[n];
-            hi = x + y;
-            lo = y - (hi - x);
-            if lo != 0.0 {
-                break;
-            }
-        }
-        // Half-even fix-up: a tie in the last add that the lower words break.
-        if n > 0 && ((lo < 0.0 && p[n - 1] < 0.0) || (lo > 0.0 && p[n - 1] > 0.0)) {
-            let y = lo * 2.0;
-            let x = hi + y;
-            if y == x - hi {
-                hi = x;
-                lo -= y;
-            }
-        }
-        (hi, n, lo)
     }
 
     /// The canonical words of the sum: `hi` the correctly rounded sum, `lo` the
@@ -370,25 +312,7 @@ impl<'a> ExactExpansion<'a> {
         if let Some(partials) = &self.wide {
             return try_wide_csum_words(partials, self.partials.budget());
         }
-        self.try_narrow_words()
-    }
-
-    pub(crate) fn try_narrow_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {
-        if self.special != 0.0 {
-            return Ok((self.special, 0.0, false));
-        }
-        let (hi, n, rest) = Self::round(&self.partials);
-        let mut r = Self::with_budget(self.partials.budget());
-        for &w in self.partials[..n].iter().chain([&rest]) {
-            r.try_add(w)?;
-        }
-        let (mut lo, ..) = Self::round(&r.partials);
-        r.try_add(-lo)?;
-        let exact = r.partials.iter().all(|&w| w == 0.0);
-        if hi + lo != hi {
-            lo = f64::from_bits(lo.to_bits() - 1); // one ulp toward zero
-        }
-        Ok((hi, lo, exact))
+        try_narrow_words(&self.partials, self.partials.budget())
     }
 }
 
@@ -426,7 +350,11 @@ pub struct Csum {
 impl Default for Csum {
     #[inline(always)]
     fn default() -> Self {
-        Csum { sum: 0.0, comp: 0.0, exact: true }
+        Csum {
+            sum: 0.0,
+            comp: 0.0,
+            exact: true,
+        }
     }
 }
 
@@ -493,7 +421,8 @@ impl Csum {
     #[cold]
     #[inline(never)]
     pub fn try_of_rows<const K: usize, I>(
-        rows: I, budget: Option<&SpillBudget>,
+        rows: I,
+        budget: Option<&SpillBudget>,
     ) -> Result<[Self; K], SpillExhausted>
     where
         I: IntoIterator<Item = [f64; K]>,
@@ -501,10 +430,10 @@ impl Csum {
     {
         let rows = rows.into_iter();
         let mut sums = [Csum::default(); K];
-        #[cfg(any(test, feature = "test-work"))]
+        #[cfg(any(test, volas_test_work))]
         let mut visited = 0usize;
         for t in rows.clone() {
-            #[cfg(any(test, feature = "test-work"))]
+            #[cfg(any(test, volas_test_work))]
             {
                 visited += 1;
             }
@@ -512,7 +441,7 @@ impl Csum {
                 s.add(x);
             }
         }
-        #[cfg(any(test, feature = "test-work"))]
+        #[cfg(any(test, volas_test_work))]
         work::count_work(visited);
         for s in &mut sums {
             if s.exact {
@@ -534,7 +463,13 @@ impl Csum {
             return fast;
         }
         let slow = slow();
-        std::array::from_fn(|k| if fast[k].exact { fast[k] } else { Self::from_exact(&slow[k]) })
+        std::array::from_fn(|k| {
+            if fast[k].exact {
+                fast[k]
+            } else {
+                Self::from_exact(&slow[k])
+            }
+        })
     }
 
     /// Construct a compensated sum from already-canonical `(sum, comp, exact)` words.
@@ -657,8 +592,10 @@ impl Csum {
         let sum = shift(self.sum, exp);
         let comp = shift(self.comp, exp);
         let inverse = exp.saturating_neg();
-        let exact = self.exact && (sum + comp).is_finite()
-            && shift(sum, inverse) == self.sum && shift(comp, inverse) == self.comp;
+        let exact = self.exact
+            && (sum + comp).is_finite()
+            && shift(sum, inverse) == self.sum
+            && shift(comp, inverse) == self.comp;
         Self { sum, comp, exact }
     }
 
@@ -680,7 +617,11 @@ impl Csum {
     }
 
     fn from_state_words([sum, comp]: [f64; Self::STATE]) -> Self {
-        Self { sum, comp, exact: sum.is_finite() && comp.is_finite() }
+        Self {
+            sum,
+            comp,
+            exact: sum.is_finite() && comp.is_finite(),
+        }
     }
 
     /// Canonicalize an exact sum to `(hi, lo)` (normalizing signed zero to `+0.0`),
@@ -692,11 +633,19 @@ impl Csum {
         }
         let (hi, lo) = self.words();
         if !hi.is_finite() {
-            Self { sum: hi, comp: 0.0, exact: false }
+            Self {
+                sum: hi,
+                comp: 0.0,
+                exact: false,
+            }
         } else if hi == 0.0 {
             Self::default()
         } else {
-            Self { sum: hi, comp: lo, exact: true }
+            Self {
+                sum: hi,
+                comp: lo,
+                exact: true,
+            }
         }
     }
 
@@ -783,21 +732,23 @@ impl CsumPair {
 #[cold]
 #[inline(never)]
 fn resum_exactly<const K: usize>(
-    sums: &mut [Csum; K], rows: impl Iterator<Item = [f64; K]> + Clone, budget: Option<&SpillBudget>,
+    sums: &mut [Csum; K],
+    rows: impl Iterator<Item = [f64; K]> + Clone,
+    budget: Option<&SpillBudget>,
 ) -> Result<(), SpillExhausted> {
     for (k, s) in sums.iter_mut().enumerate() {
         if !s.exact {
             let mut e = ExactExpansion::with_budget(budget);
-            #[cfg(any(test, feature = "test-work"))]
+            #[cfg(any(test, volas_test_work))]
             let mut visited = 0usize;
             for t in rows.clone() {
-                #[cfg(any(test, feature = "test-work"))]
+                #[cfg(any(test, volas_test_work))]
                 {
                     visited += 1;
                 }
                 e.try_add(t[k])?;
             }
-            #[cfg(any(test, feature = "test-work"))]
+            #[cfg(any(test, volas_test_work))]
             work::count_work(visited);
             let (hi, lo, exact) = e.try_csum_words()?;
             *s = Csum::from_parts(hi, lo, exact);
@@ -914,7 +865,11 @@ pub fn comoment(n: f64, a: (f64, f64), b: (f64, f64), sab: &[Csum]) -> f64 {
 
 #[inline(always)]
 pub fn try_comoment(
-    n: f64, a: (f64, f64), b: (f64, f64), sab: &[Csum], budget: Option<&SpillBudget>,
+    n: f64,
+    a: (f64, f64),
+    b: (f64, f64),
+    sab: &[Csum],
+    budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
     let (ah, al) = a;
     let (bh, bl) = b;
@@ -933,17 +888,13 @@ pub fn try_comoment(
     try_comoment_exact(n, a, b, sab, budget)
 }
 
-/// [`comoment`] near cancellation: every partial product of the canonical words,
-/// summed exactly.
-#[cold]
-#[inline(never)]
-pub fn comoment_exact(n: f64, a: (f64, f64), b: (f64, f64), sab: &[Csum]) -> f64 {
-    ordinary(try_comoment_exact(n, a, b, sab, None))
-}
-
 #[cold]
 fn try_comoment_exact(
-    n: f64, (ah, al): (f64, f64), (bh, bl): (f64, f64), sab: &[Csum], budget: Option<&SpillBudget>,
+    n: f64,
+    (ah, al): (f64, f64),
+    (bh, bl): (f64, f64),
+    sab: &[Csum],
+    budget: Option<&SpillBudget>,
 ) -> Result<f64, SpillExhausted> {
     let mut exact = ExactExpansion::with_budget(budget);
     for (h, l) in sab.iter().map(Csum::words) {
@@ -972,7 +923,9 @@ impl Accumulator for Exact {
     #[inline]
     fn add_prod(&mut self, a: f64, b: f64) {
         let (product, error) = two_prod(a, b);
-        if product_error_lost(product, a, b) || (product.is_infinite() && a.is_finite() && b.is_finite()) {
+        if product_error_lost(product, a, b)
+            || (product.is_infinite() && a.is_finite() && b.is_finite())
+        {
             self.add_product(a, b);
         } else {
             self.add(product);

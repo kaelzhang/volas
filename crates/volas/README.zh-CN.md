@@ -59,9 +59,9 @@ assert_eq!(close.to_f64_vec().unwrap()[2], 13.0);    // 拥有所有权的 Vec<f
 assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅 F64）
 ```
 
-列构造器：`Column::f64`、`Column::i64`、`Column::bool`、`Column::str`。取值用 `Column::to_f64_vec`（拥有所有权，检查 float64 整数范围）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、`Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
+列构造器：`Column::f64`、`Column::i64`、`Column::bool`、`Column::str`。取值用 `Column::to_f64_vec`（拥有所有权，按 `float64` 精确表示检查整数与 datetime 纪元纳秒值：`±2**53` 内均精确，范围外如 `2**60` 被接受、`2**53 + 1` 返回 `VolasError::PrecisionLoss`）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、`Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
 
-缓存指令的 DataFrame 要求 `origin + height <= 2^53`。`DataFrame::set_computed` 和 `DataFrame::set_computed_column` 会在超出该范围时返回 `VolasError::Overflow`。请在缓存指令或保留前导历史前调用 `DataFrame::with_origin` 设置原点。已有任一种历史的帧更改原点会返回 `VolasError::Value`。
+原点追踪与缓存指令位于 `volas::directive::LiveFrame`（也在顶层重导出为 `volas::LiveFrame`），`DataFrame` 保持纯列式表格。开区间终点 `origin + height` 必须能由 `usize` 表示，带缓存指令的帧还要求 `origin + height <= 2^53`。通过 `LiveFrame::append_rows` 或 `LiveFrame::append_folded` 追加行时，若超出该上限会在发布任何行变更前返回 `VolasError::Overflow`。通过 `LiveFrame::with_continuation` 恢复非零原点或延续历史必须在尚未缓存指令、原点为 0 且未保留前导历史的帧上进行（否则返回 `VolasError::Value`）。`LiveFrame::install_computed` 与 `LiveFrame::set_computed` 在 `origin + height` 超出 `2^53` 时返回 `VolasError::Overflow`。
 
 `DataFrame::series(name)` 和 `series_at(position)` 将 Frame 已接纳的形状传给 Series；`series_rows(name, start, end)` 直接提取最终夹取的行范围，不先克隆完整索引。`series_at` 对越界列位置会像索引 `columns()` 一样 panic；任意独立 parts 仍使用受检的 `Series::new`。
 
@@ -70,17 +70,11 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 带标签的索引统一使用 `Index::new(name, IndexKind::...)` 构造：datetime 标签必须严格递增且不含 NaT，整数和字符串标签必须唯一但不限制顺序。`DataFrame::new` 也验证索引；`Index::take`、`extend` 及 frame 行选择若产生无效标签则返回错误，因此 datetime 索引不能逆序排列。
 
 
-Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划；`OpenPeriod::push` 复用相同的受检追加。已聚合行通过 `check_folded_row(...).land()` 发布，原始追加及聚合提交 helper 为私有。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。
+Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划。实时累积与未闭合形成柱由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）统一封装，内部折叠布局与开盘周期辅助均为 crate 私有；带缓存指令执行与有界窗口状态由 `volas::directive::LiveFrame` 承担，`DataFrame` 保持纯列式表格。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检。
 
-组合式实时 fold 使用不可伪造的 `volas_core::FoldLayout`、`volas_core::AdmittedBars`、`volas_time::TimedBar` 与 `volas_time::OpenBar` 凭证：schema、位置与浮点 fold 不失败的结论接纳一次，周期 key 计算一次，下游消费凭证；schema 变更使旧计划失效，独立受检写入口保留。单条替换消费不增长索引的凭证，Range 延长仅执行一次常数时间受检步骤。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检；源缓存列若属于目标的数据列，会按普通值接纳，源计算身份与历史不会进入 open period。
-
-单元格折叠由 `Column::check_fold_cell` 准入，操作参数为 `volas_core::CombineOp`（可由 `volas::time::Agg::as_combine_op` 获得）。已有目标的完整归约由 `check_reduction` 准入，返回的凭证绑定原目标，通过 `land()` 提交。运行中的聚合对象经 `check_push(bar, resent).land()` 准入单条细周期数据，并检查 schema、周期与重发时间。`check_restart(bar, &spec)` 只归约一次新周期的首条数据，可先追加其 `current()`，再调用 `land()` 发布新周期。
+单元格折叠由 `Column::check_fold` 校验，操作参数为 `volas_core::CombineOp`（例如由 `volas::time::Agg::as_combine_op` 获得）；分组归约通过 `RowGroups::reduce` 执行。底层折叠提交路径均为私有。
 
 Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。密集选择复用输入有限性事实，稀疏选择不会扫描整列。
-
-`DataFrame::set_computed_column` 一次安装列值和 computed 身份；`volas_core::FoldLayout::admit_cached` 一次选择并接纳缓存 schema，`volas_core::AdmittedBar::prepare_append_cached` / `prepare_checkpoint` 返回持有目标独占借用的提交计划。列值缓冲区和 validity 的增长容量先准备完毕，随后才发布索引、替换值和缓存游标。
-
-`DataFrame::set_computed` 只标记已有列，传入未知列名时保持 frame 原样。通过 `with_continuation` 恢复计算列身份会使旧的 fold 布局失效。`check_forming_fold` 和 `check_refold_forming_row` 要求目标为最后一行。`check_forming_fold` 还接收归约选项及 `FoldLayout::seed_checkpoint` 创建的类型化检查点。`PeriodAggregate::restart_bar` 要求沿用当前聚合器的列名、列顺序、dtype 和聚合操作。
 
 ### 缺失值(NA)
 
@@ -216,14 +210,11 @@ let _ = five_min;
 
 `TimeFrame` 是一个枚举（`Min1`、`Min5`、`Hour1`、`Day1` …），也可用 `TimeFrame::from_label("5m")` 从标签解析。
 
-Rust 增量输入可用 `volas::time::Cumulator::append`，它保留开放周期的细粒度 bar。`frame(&self)` 返回独立快照，cumulator 仍可继续使用；完成输入后，`into_frame(self)` 消费 cumulator 并转移输出 buffer；`into_parts(self)` 还返回开放周期、运行中的 `volas_time::PeriodAggregate` 以及首批追加所需的可选空原始 schema。需要显式写出底层类型名时，请将其所属 crate 声明为直接依赖。
+Rust 增量输入可用 `volas::time::Cumulator::append`，开放周期的细粒度 bar 由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）维护。`frame(&self)` 返回独立快照，cumulator 仍可继续使用；完成输入后，`into_frame(self)` 消费 cumulator 并转移输出 buffer。
 
 `Cumulator::from_frame(&fine, tf, spec)` 构建并摄入初始批次，为消费式输出和首次实时追加预留容量；验证行为与 `new` 后调用 `append` 一致，仍延迟检查未闭合周期的错误。普通 `new` / `append` 构建器保留既有快照容量预算。
 
-
-原始细粒度数据若包含连续重发，使用 `volas::time::RawFineInput::new(names, columns, timestamps, tz, index_name)`：该入口检查时间非递减且不含 NaT，并在每组连续相等时间戳中保留最后一行，再构造合法 frame。通过 `Cumulator::from_raw(&input, tf, spec)` 或 `append_raw(&input)` 送入累积器；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
-
-`time::Agg::reduce` 拒绝空选择或越界选择。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar；连续的原始重发经 `time::RawFineInput` 进入，再构造受检的 frame。
+`time::Agg::reduce` 拒绝空选择或越界选择。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
 
 ## 错误处理
 

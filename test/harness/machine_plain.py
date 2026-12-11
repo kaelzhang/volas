@@ -107,7 +107,7 @@ class PlainMachine(FrameMachine):
                                   else (0.5, 'float64'))
             rows = [{**r, col: lossy} for r in rows]
             bar = build.frame(schema, rows, index, dtypes={col: lossy_dtype})
-            self.attempt(lambda: self.df.append(bar), expect_error=TypeError, label=f'append dtype {col}')
+            self.attempt(lambda: self.df.append(bar), expect_error=(TypeError, ValueError), label=f'append dtype {col}')
             return
         if kind == 'extra_column':
             bar = build.frame(schema, rows, index)

@@ -110,36 +110,6 @@ impl<T: Element + Clone> Buffer<T> {
         Ok(out)
     }
 
-    pub(crate) fn try_live_slice(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> crate::Result<Self> {
-        let source = &self.as_slice()[start..end];
-        let capacity = source.len().saturating_add(spare);
-        if capacity > shared::INLINE_CAPACITY {
-            return self.try_slice_with_spare(start, end, spare, admitted, slot);
-        }
-        admitted.claim_external(slot, Self::live_slice_bytes(capacity));
-        let owner = SharedAllocation::from_short_slice(source, capacity);
-        let nan = if self.nan_state() == NO_NAN { NO_NAN } else { UNKNOWN };
-        let ptr = owner.header().expect("short buffer has an owner").ptr();
-        let result = Self::with(ptr, source.len(), Owner::Shared(owner), nan);
-        result.set_input_state(self.subrange_input_state());
-        Ok(result)
-    }
-
-    pub(crate) fn live_slice_bytes(capacity: usize) -> u128 {
-        if capacity <= shared::INLINE_CAPACITY {
-            SharedAllocation::<T>::SHORT_BYTES as u128
-        } else {
-            capacity as u128 * size_of::<T>() as u128
-        }
-    }
-
     /// Whether compacting `[start, end)` with `spare` can shift values in place without
     /// allocating or pinning oversized capacity.
     #[inline]
@@ -161,7 +131,10 @@ impl<T: Element + Clone> Buffer<T> {
             values.copy_within(start..end, 0);
             values.truncate(end - start);
         });
-        debug_assert!(compacted.is_some(), "compact_in_place requires a sole owner");
+        debug_assert!(
+            compacted.is_some(),
+            "compact_in_place requires a sole owner"
+        );
         self.forget_valid_float_facts();
         self.set_nan_state(if nan == NO_NAN { NO_NAN } else { UNKNOWN });
         self.set_input_state(input);
@@ -193,7 +166,7 @@ impl<T: Element + Clone> Buffer<T> {
         let needed = self
             .len
             .checked_add(additional)
-            .ok_or_else(crate::column::capacity::capacity_error)?;
+            .ok_or_else(crate::materialization::capacity_error)?;
         // Preserve the spare of the amortized Vec growth policy while making the
         // requested allocation size explicit, including its initial capacity.
         let grow = |capacity, needed| {
@@ -216,22 +189,18 @@ impl<T: Element + Clone> Buffer<T> {
     #[inline(never)]
     pub(super) fn reserve_slow(&mut self, additional: usize) -> crate::Result<()> {
         let growth = self.plan_growth(additional)?;
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "column growth",
             self.len + additional,
             crate::BufferKind::Overhead { bytes: growth.bytes::<T>() },
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        admitted.claim_external(slot, growth.bytes::<T>());
-        self.reserve_growth(growth)?;
-        admitted.finish();
-        Ok(())
+            |admitted, slot| {
+                admitted.claim_external(slot, growth.bytes::<T>());
+                self.reserve_growth(growth)
+            },
+        )
     }
 
     fn reserve_growth(&mut self, growth: BufferGrowth) -> crate::Result<()> {
-        use crate::column::capacity::allocation_error;
-
         match growth {
             BufferGrowth::Reset => {
                 self.with_sole_vec(|_| ()).expect("reset requires the sole buffer owner");
@@ -239,11 +208,13 @@ impl<T: Element + Clone> Buffer<T> {
             BufferGrowth::Grow(capacity) => {
                 self.with_sole_vec(|values| values.try_reserve_exact(capacity - values.len()))
                     .expect("in-place growth requires the sole buffer owner")
-                    .map_err(allocation_error)?;
+                    .map_err(|_| crate::materialization::reservation_error(capacity, "column growth"))?;
             }
             BufferGrowth::Copy(capacity) => {
                 let mut values = Vec::new();
-                values.try_reserve_exact(capacity).map_err(allocation_error)?;
+                values
+                    .try_reserve_exact(capacity)
+                    .map_err(|_| crate::materialization::reservation_error(capacity, "column growth"))?;
                 values.extend_from_slice(self.as_slice());
                 self.replace_storage(values);
             }

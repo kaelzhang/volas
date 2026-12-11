@@ -13,7 +13,6 @@ output and mask together; and a Row's exports are catalogued and admitted.
 from __future__ import annotations
 
 import json
-import re
 import textwrap
 from pathlib import Path
 
@@ -25,50 +24,8 @@ import volas
 from test.export_peak_measurement import child_prelude, required_interval_peak, run_child, run_measuring_child
 from test.host_cap import run_capped
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "crates" / "volas-python" / "src"
-
-# The export paths: each allocates only through its admitted build
-# (export_plan/alloc.rs), and admits only through its plan.
-EXPORT_PATHS = [
-    "numpy_export.rs", "export_target.rs", "frame_io.rs", "series_io.rs",
-    "convert.rs", "frame_row.rs", "pandas_export.rs",
-]
-# What an export path never does itself: consume a listed buffer without
-# allocating it, admit bytes apart from its plan, or construct a row-sized
-# NumPy array outside the build.
-BARE_TAKE = re.compile(r"\.take\(\s*(crate::export_plan::)?(Buffer|Planned)::")
-STANDALONE_ADMISSION = re.compile(r"\b(admit_allocation|admit_copy|admit_bytes|admit_objects)\s*\(")
-STANDALONE_ALLOCATION = re.compile(
-    r"numpy_array::(zeros|from_vec|matrix_from_vec|object_1d|empty)\b"
-    r"|(?<![\w.:])(from_vec|object_1d|matrix_from_vec)\s*\("
-    r"|call_method\(\s*\"empty\""
-    r"|\"__invert__\""
-)
-
-# Admissions outside any export plan: a CSV export is text, admitted by its
-# own byte count.
-EXEMPT = {"frame_io.rs": ('"CSV bytes"',)}
-
 RSS_LIMIT_BYTES = 256 * 1024 * 1024
 MARKER = "EXPORT_ALLOCATION "
-
-
-def _violations(path: Path) -> list[str]:
-    """The lines of `path` outside its test module that allocate or admit on their own."""
-    if not path.exists():
-        return []
-    text = path.read_text()
-    text = text.split("#[cfg(test)]\nmod tests", 1)[0]
-    found = []
-    for number, line in enumerate(text.splitlines(), 1):
-        code = line.split("//", 1)[0]
-        if any(exempt in code for exempt in EXEMPT.get(path.name, ())):
-            continue
-        for rule in (BARE_TAKE, STANDALONE_ADMISSION, STANDALONE_ALLOCATION):
-            if rule.search(code):
-                found.append(f"{path.name}:{number}: {line.strip()}")
-    return found
 
 
 def _capped(body: str, library: Path, pages: int = 64) -> list[dict]:
@@ -110,15 +67,11 @@ def _explicit_reference(cells: list, dtype: str, fill) -> np.ndarray:
 
 
 def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
-    # No export path allocates or admits apart from its admitted plan.
-    found = [line for name in EXPORT_PATHS for line in _violations(SOURCE / name)]
-    found += [line for line in _violations(SOURCE / "export_target" / "flexible.rs") if "admit" in line]
-    assert not found, "export paths that allocate or admit outside their plan:\n" + "\n".join(found)
-
+    # Static export-plan ownership gate lives in crates/volas-python/tests/owner_gates.rs.
     # Explicit exports keep NumPy's values, dtypes and shapes.
     ints, floats = [1, None, 3, 2**20], [0.5, None, -2.25, 1e6]
     numeric = volas.DataFrame.from_arrow(pa.table({"i": pa.array(ints, type=pa.int64()), "f": pa.array(floats)}))
-    with pytest.raises(OverflowError, match="not an exact integer"):
+    with pytest.raises(ValueError, match="is not exactly representable as int32"):
         numeric.to_numpy(dtype="int32", na_value=7)
     for dtype, fill in [("float32", 0.0), ("int32", 7), ("float64", -1.0), ("U", "")]:
         values = [2.0, None, -2.0, 1e6] if dtype == "int32" else floats
@@ -135,11 +88,6 @@ def test_explicit_export_uses_one_admitted_working_set(host_cap_library):
         fill = b"" if dtype.startswith("S") else ""
         cells = ["ab", None, "çé", "xyz"] if not dtype.startswith("S") else ["ab", None, "c", "xyz"]
         series = volas.Series.from_arrow(pa.array(cells))
-        if dtype in ("U2", "S1"):
-            with pytest.raises(OverflowError, match="does not fit"):
-                series.to_numpy(dtype=dtype, na_value=fill)
-            cells = [x[:int(dtype[1:])] if x is not None else None for x in cells]
-            series = volas.Series.from_arrow(pa.array(cells))
         got = series.to_numpy(dtype=dtype, na_value=fill)
         reference = _explicit_reference(cells, dtype, fill)
         assert got.dtype == reference.dtype and got.shape == reference.shape, dtype
@@ -249,49 +197,58 @@ def test_many_short_strings_pay_for_the_actual_conversion(host_cap_library):
         assert peak < result["cap"] // 8, result
 
 
-def test_tracing_affects_only_exports_that_allocate_python_boxes():
+def test_tracing_allows_direct_and_boxed_exports_with_analytic_pricing():
     out = run_child(child_prelude() + textwrap.dedent("""
-        import json, tracemalloc, numpy as np, pyarrow as pa, pytest, volas
+        import json, tracemalloc, numpy as np, pyarrow as pa, volas
         cells = ["ab", None, "çé", "2020-01-01"]
         s = volas.Series.from_arrow(pa.array(cells))
         short = volas.Series.from_arrow(pa.array(cells[:3] + ["2020"]))
         frame = volas.DataFrame({"x": pa.array(["ab", None, "çé"])})
         direct = {
             "U": lambda: s.to_numpy(dtype="U", na_value=""),
-            "U4": lambda: short.to_numpy(dtype="U4", na_value="-"),
+            "U4": lambda: s.to_numpy(dtype="U4", na_value="-"),
+            "U4 short": lambda: short.to_numpy(dtype="U4", na_value="-"),
             "S": lambda: volas.Series.from_arrow(pa.array(["ab", None, "c"])).to_numpy(dtype="S", na_value=b""),
             "frame U": lambda: frame.to_numpy(dtype="U", na_value=""),
             "exec U": lambda: frame.exec("x", dtype="U", na_value=""),
         }
-        with pytest.raises(OverflowError, match="does not fit"):
-            s.to_numpy(dtype="U4", na_value="-")
+        assert s.to_numpy(dtype="U4", na_value="-").tolist() == ["ab", "-", "çé", "2020"]
         dates = volas.Series.from_arrow(pa.array(["2020-01-01", None]))
         numbers = volas.Series.from_arrow(pa.array(["1.5", "2"]))
         boxed = {
             "M8": lambda: dates.to_numpy(dtype="datetime64[s]"),
-            "float": lambda: numbers.to_numpy(dtype="float64"),
+            "object": lambda: numbers.to_numpy(dtype="object"),
         }
-        untraced = {name: export().tolist() for name, export in direct.items()}
-        known = {name: repr(export().tolist()) for name, export in boxed.items()}
+        boxed_plans = {
+            "M8": lambda: dates._export_plan("to_numpy_dtype", dtype="datetime64[s]"),
+            "object": lambda: numbers._export_plan("to_numpy_object"),
+        }
+        untraced_direct = {name: export().tolist() for name, export in direct.items()}
+        untraced_boxed = {name: repr(export().tolist()) for name, export in boxed.items()}
+        untraced_plans = {name: plan() for name, plan in boxed_plans.items()}
         tracemalloc.start()
-        traced = {name: export().tolist() for name, export in direct.items()}
-        refused = {}
-        for name, export in boxed.items():
-            try:
-                export()
-            except RuntimeError as error:
-                refused[name] = str(error)
-            else:
-                refused[name] = None
+        traced_direct = {name: export().tolist() for name, export in direct.items()}
+        traced_boxed = {name: repr(export().tolist()) for name, export in boxed.items()}
+        traced_plans = {name: plan() for name, plan in boxed_plans.items()}
         tracemalloc.stop()
-        print(json.dumps({"same": traced == untraced, "untraced": repr(untraced), "refused": refused, "known": known}))
+        print(json.dumps({
+            "direct_same": traced_direct == untraced_direct,
+            "boxed_same": traced_boxed == untraced_boxed,
+            "plans_same": traced_plans == untraced_plans,
+            "traced_boxed": traced_boxed,
+            "traced_plans": traced_plans,
+            "untraced_direct": repr(untraced_direct),
+        }))
     """))
     result = json.loads(out.splitlines()[-1])
-    assert result["same"], result
-    for name, message in result["refused"].items():
-        assert message is not None and "cannot price Python objects from the interpreter's custom allocator" in message, (name, result)
-    assert result["known"]["M8"] == repr(np.array(["2020-01-01", "NaT"], dtype="datetime64[s]").tolist())
-    assert result["known"]["float"] == repr([1.5, 2.0])
+    assert result["direct_same"], result
+    assert result["boxed_same"], result
+    assert result["plans_same"], result
+    assert result["traced_boxed"]["M8"] == repr(np.array(["2020-01-01", "NaT"], dtype="datetime64[s]").tolist())
+    assert result["traced_boxed"]["object"] == repr(["1.5", "2"])
+    # Analytic pricing charges boxed string objects beyond raw pointer/output buffers.
+    assert result["traced_plans"]["M8"] > 2 * 8, result
+    assert result["traced_plans"]["object"] > 2 * 8, result
 
 
 def test_filled_native_export_prices_output_and_mask_together(host_cap_library):
@@ -366,7 +323,7 @@ def test_row_exports_are_catalogued_and_admitted(host_cap_library):
     assert wide.to_numpy().dtype == np.int64 and wide.to_numpy().tolist() == [2**60]
     assert wide.to_numpy(dtype="float64").tolist() == [float(2**60)]
     inexact = volas.DataFrame({"x": [2**60 + 1]}).iloc[0]
-    with pytest.raises(OverflowError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         inexact.to_numpy(dtype="float64")
     with pytest.raises(ValueError):
         row._export_plan("items")

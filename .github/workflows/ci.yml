@@ -54,7 +54,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: cargo clippy (warnings are errors)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --config "$(python scripts/build_env.py --cargo-config test_work)" --workspace --all-targets -- -D warnings
 
       - name: Check Python sequence extraction
         run: python scripts/check_sequence_extraction.py
@@ -117,7 +117,7 @@ jobs:
         run: python scripts/check_toolchain.py --cargo-llvm-cov
 
       - name: Rust unit tests
-        run: cargo test --workspace --exclude volas-python
+        run: cargo test --config "$(python scripts/build_env.py --cargo-config test_work)" --workspace --exclude volas-python
 
       - name: Build the extension
         run: maturin develop --release

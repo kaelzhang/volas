@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::{
     AdmittedPlan, AdmittedWorkspace, Column, KernelRow, PlanSlot, ReductionOptions, Result,
-    VolasError, WindowError, classify_row, distinct_bytes, distinct_capacity,
+    VolasError, classify_row, distinct_bytes, distinct_capacity,
 };
 
 #[derive(Clone)]
@@ -108,16 +108,6 @@ pub(super) fn positions(
             None
         }
     })
-}
-
-/// Positions of the first or last valid row in each trailing window.
-pub fn edge_positions(
-    valid: &[bool], window: usize, min_periods: usize, last: bool,
-) -> std::result::Result<Vec<Option<usize>>, WindowError> {
-    super::super::validate_window(window, min_periods)?;
-    Ok(PresenceRows::new(valid.len(), window, 0, |row| valid[row])
-        .map(|row| row.position(min_periods, last))
-        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]

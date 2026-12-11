@@ -2,13 +2,16 @@
 
 本指南说明 DataFrame / Series 的构造和导出，以及 Row 的边界表示。选择和写入时会校验布尔 Series 键的索引；布尔 `MaskedArray` 的掩蔽槽按 `volas.NA` 处理，读取时仅选择 `True` 行，写入赋值时抛出 `ValueError`。相等检查包含索引，并拒绝混合无时区与有时区的 datetime 索引。返回[中文 README](../../README.zh-CN.md)。
 
-显式指定 NumPy dtype 和 `na_value` 时，仅转换有效槽，`na_value` 在目标数组中填充；缺失载荷不触发转换错误或警告，全缺失列也如此。例如 `DataFrame({'qty': [1, None]})['qty'].to_numpy(dtype='float64', na_value=0.5)` 返回 `[1.0, 0.5]`。原生整数直接转换，`dtype='int64', na_value=0` 保留超过 2⁵³ 的整数精度；NumPy 调用失败会把原异常传播给调用方。Frame、Series 和 `exec` 的未定宽文本 dtype（`U` / `str` / `S`）保留 NumPy 对有效槽解析的宽度，并按填充值需要扩宽；`U2` 等显式宽度保留用户指定宽度，遵循 NumPy 的截断行为。分配前保留转换所得的实际 dtype：通用 `datetime64` / `M`、`timedelta64` / `m` 保留 datetime 源的单位，`V` / `V0` 保留原生 itemsize；全缺失列通过源 dtype 的空数组交给 NumPy 解析，不读取缺失载荷。
+显式指定 NumPy dtype 和 `na_value` 时，仅转换有效槽，`na_value` 在目标数组中填充；缺失载荷不触发转换错误或警告，全缺失列也如此。例如 `DataFrame({'qty': [1, None]})['qty'].to_numpy(dtype='float64', na_value=0.5)` 返回 `[1.0, 0.5]`。原生整数直接转换，`dtype='int64', na_value=0` 保留超过 2⁵³ 的整数精度；NumPy 调用失败会把原异常传播给调用方。Frame、Series 和 `exec` 的未定宽文本 dtype（`U` / `str` / `S`）保留 NumPy 对有效槽解析的宽度，并按填充值需要扩宽；`U2` 等显式宽度保留用户指定宽度，遵循 NumPy 的截断行为。分配前保留转换所得的实际 dtype：通用 `datetime64` / `M` 保留 datetime 源的 `ns` 单位（将 datetime 列导出为 `timedelta64` / `m`，或将浮点或布尔列导出为 `datetime64` / `timedelta64`，则在读取任何行前抛出 `DTypeError`），`V` / `V0` 保留原生 itemsize；全缺失列通过源 dtype 的空数组交给 NumPy 解析，不读取缺失载荷。
 
 ### DataFrame.from_pandas(pdf) -> DataFrame
 
 `DataFrame.from_pandas(pdf, *, nan_to_na=None) -> DataFrame`
 
 **volas 独有的静态方法**——从 `pandas.DataFrame`（`pdf`）构造 volas `DataFrame`，是 `df.to_pandas()` 的逆操作。pandas 仅在此处惰性 import（所以 `import volas` 保持 pandas-free）。可空列保留缺失值，无符号整数在可表示时拓宽为 int64。pandas 的 `object` 列先把标量 NaN 视为缺失，再从有效值推断类型。空字符串及空 `object` 索引导入为字符串索引。Arrow 时间戳和日期列导入为 UTC 瞬时，带时区的时间索引保留其显示时区；导入时检查 datetime 标签严格递增且不含 NaT，整数和字符串标签唯一，无效标签立即抛出 `ValueError`。索引始终作为索引、保留自己的名字（无名索引保持无名），与列相互独立——与索引同名的列照样作为列保留。参见[与 pandas 互操作](#与-pandas-互操作)。
+
+- **pdf** 源 `pandas.DataFrame`。
+- **nan_to_na** 仅限关键字的 `bool | None = None`：默认（`None`）将 pandas NumPy 后端浮点列与 object 列的 `NaN` 读为 NA，同时保留可空与 Arrow 后端的掩码及有效 `NaN`；设为 `True` 时将所有有效浮点 `NaN` 转为 NA；设为 `False` 时保留来源中的有效 `NaN`（含 NumPy 后端浮点列与 object 列）。来源中原有的缺失槽始终保持 NA。详见[导入与导出时的 NA 和 NaN](#导入与导出时的-na-和-nan)。
 
 <!-- doc-example: setup
 pandas_df = df.to_pandas()
@@ -21,10 +24,12 @@ df = DataFrame.from_pandas(pandas_df)   # pandas.DataFrame -> volas DataFrame
 
 `DataFrame.from_arrow(data, *, copy=False, max_bytes=None, nan_to_na=None) -> DataFrame`
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。导入将物化的字节数超过其[内存预算](#arrow-导入的信任边界)时，在分配之前抛出 `ValueError`。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Stream** 协议（`__arrow_c_stream__`）的对象构造 `DataFrame`：`pyarrow.Table` / `RecordBatch` / `RecordBatchReader`、polars `DataFrame` 等。默认 `copy=False` 借用匹配的数值与 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照，多 chunk 来源直接写入最终缓冲区。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。生产方的数组在其值被使用之前先校验：格式错误的数组（缓冲区个数或对齐不符、offsets 越界或非单调、字符串视图越出其缓冲区、非空字符串不是合法 UTF-8）抛出 `ValueError`；缓冲区实际有多大无法校验，由生产方保证，见 [Arrow 导入的信任边界](#arrow-导入的信任边界)。Arrow 中 null 字符串槽位的字节未作规定，volas 从不读取它们。一个帧最多容纳 2⁶⁰ − 1 行（这样每行一个 8 字节单元仍能放进一次分配）：没有列的来源只声明行数而不带任何缓冲区，超过这个上限时抛出 `ValueError`。导入将物化的字节数超过其[内存预算](#arrow-导入的信任边界)时，在分配之前抛出 `ValueError`。
 
 - **data** Arrow 来源——任何实现 `__arrow_c_stream__` 的对象。
+- **copy** 仅限关键字的 `bool = False`：`True` 创建 owned 快照（含多 chunk 来源）；`False` 借用匹配的数值与 ns-datetime 缓冲区。Arrow 数据不可变，在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局与多 chunk 来源仍会复制。
 - **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：导入最多可物化的字节数（所有批次的所有列合计）。`None` 时预算为宿主机的物理内存；更大的值无论多大都不会抬高预算。它按 Python 的整数协议（`__index__`，其自身抛出的错误原样传播）读取：bool、带掩码的 NumPy 标量或非整数抛出 `TypeError`，负数抛出 `ValueError`。
+- **nan_to_na** 仅限关键字的 `bool | None = None`：默认（`None` 或 `False`）保留 Arrow 中有效的浮点 `NaN`；设为 `True` 时将有效浮点 `NaN` 转为 NA。来源中的 null 槽始终保持 NA。详见[导入与导出时的 NA 和 NaN](#导入与导出时的-na-和-nan)。
 
 <!-- doc-example: illustrative -->
 ```py
@@ -39,7 +44,7 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 `np.asarray(df)` 和 `np.array(df)` 遵循 `df.to_numpy()` 的二维导出规则，接受 NumPy dtype 并创建新数组。与 Series 一样，传入 `copy=False` 会抛出 `ValueError`。DataFrame 可通过 Arrow 借用列缓冲区。
 
 同质数值或布尔 frame 保持原 dtype。纯 datetime frame 导出为
-`datetime64[ns]`。受支持的混合列导出为含类型化单元格的 object 数组。含 NA 的整数或布尔数据直接导出时抛出 `TypeError`。显式设置
+`datetime64[ns]`。受支持的混合列导出为含类型化单元格的 object 数组。含 NA 的整数或布尔数据直接导出时抛出 `DTypeError`（`TypeError`）。显式设置
 `dtype='object'` 可保留 `volas.NA`。目标 dtype 无法表达缺失时，须给出目标可表示的 `na_value`。填充值只替换 NA。
 
 <!-- doc-example: illustrative -->
@@ -47,7 +52,7 @@ df = DataFrame.from_arrow(polars_df)       # polars.DataFrame  -> DataFrame
 from volas import DataFrame
 
 qty = DataFrame({'a': [2**53 + 1, None]})
-qty.to_numpy()                            # TypeError
+qty.to_numpy()                            # DTypeError（TypeError）
 qty.to_numpy(dtype='int64', na_value=0)   # [[9007199254740993], [0]]
 qty.to_numpy(dtype='object')              # 保留 volas.NA
 ```
@@ -76,7 +81,7 @@ polars 经同一协议读取这个 frame：`polars.from_dataframe(df)`。
 导出为 `pandas.DataFrame`（pandas 仅在此处惰性 import——它不是运行时依赖）。`DatetimeIndex` 可往返，`RangeIndex` 连同步长隐式导入和导出。反向桥接是 [`DataFrame.from_pandas`](#dataframefrom_pandaspdf---dataframe)。
 
 - `numpy_nullable` 是默认后端。可空数组保留掩码，浮点数据保留宽度及有效 NaN。
-- `numpy` 后端在普通浮点数组中用 NaN 表示 NA 和有效 NaN。含 NA 的整数列导出为 float64 时，超出 `±2**53` 的整数会触发 `OverflowError`。
+- `numpy` 后端在普通浮点数组中用 NaN 表示 NA 和有效 NaN。含 NA 的整数列导出为 float64 时，`±2**53` 内的所有整数均精确；超出该范围除非 `float64` 能精确表示（例如 `2**60` 被接受，而 `2**53 + 1` 会报错），否则触发 `PrecisionLossError`（`ValueError`）。
 - `pyarrow` 后端用 Arrow 支撑单元格，并保留独立的有效位。
 
 ```py
@@ -160,11 +165,13 @@ t.dt.floor('15min')        # 对齐到 15 分钟 bar
 
 `Series.from_arrow(data, name=None, *, copy=False, max_bytes=None, nan_to_na=None) -> Series`
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`，例如 `pyarrow.Array`、polars `Series`，也接受 `pyarrow.ChunkedArray`。多个 chunk 在导入预算内物化为一列。默认 `copy=False` 借用匹配的数值与密集 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`，例如 `pyarrow.Array`、polars `Series`，也接受 `pyarrow.ChunkedArray`。多个 chunk 在导入预算内物化为一列。默认 `copy=False` 借用匹配的数值与 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
 
 - **data** 实现 `__arrow_c_array__` 的对象或 `pyarrow.ChunkedArray`。输入类型不满足要求时抛出 `TypeError`。
 - **name?** `str | None = None` 结果 `Series` 的名字。
+- **copy** 仅限关键字的 `bool = False`：`True` 创建 owned 快照；`False` 借用匹配的数值与 ns-datetime 缓冲区。Arrow 数据不可变，在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。
 - **max_bytes** 仅限关键字的 `SupportsIndex | None = None`：导入最多可物化的字节数，读取与取值范围与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
+- **nan_to_na** 仅限关键字的 `bool | None = None`：默认（`None` 或 `False`）保留 Arrow 中有效的浮点 `NaN`；设为 `True` 时将有效浮点 `NaN` 转为 NA。来源中的 null 槽始终保持 NA。详见[导入与导出时的 NA 和 NaN](#导入与导出时的-na-和-nan)。
 
 <!-- doc-example: setup
 pa_array = pa.array([1.0, 2.0])
@@ -177,7 +184,7 @@ s = Series.from_arrow(pa_array, name='close')   # pyarrow.Array -> Series
 ### series.to_numpy(dtype=None, na_value=...) -> np.ndarray
 
 稠密数值列和布尔列保留原 dtype。含 NA 的整数列和布尔列直接导出时抛出
-`TypeError`。显式指定包含 NA 表示的 dtype，或用 `na_value` 填充 NA。普通浮点数组将 NA 与有效 NaN 均编码为 NaN。
+`DTypeError`（`TypeError`）。显式指定包含 NA 表示的 dtype，或用 `na_value` 填充 NA。普通浮点数组将 NA 与有效 NaN 均编码为 NaN。
 
 `series.to_masked_array()` 返回一维 NumPy 掩码数组，保留区分 NA 与有效 NaN 所需的信息。掩码为真表示该槽是 NA。
 
@@ -221,6 +228,8 @@ row.name               # 它的索引标签（DatetimeIndex 下是一个 Timesta
 row.to_dict()          # {列: 值}
 row.to_numpy()         # 数值单元格组成的 1 维 ndarray
 ```
+
+`Row.to_numpy(dtype=None, na_value=None)` 在分配数组前校验目标 dtype 与该行的单元格值。
 
 ## 与 pandas 互操作
 
@@ -325,10 +334,10 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 - **`Series.__arrow_c_schema__`**——只含 schema 的那一半（列的 Arrow dtype）。
 - **`DataFrame.__arrow_c_stream__`**——Arrow C-Stream 协议；frame 作为单个`RecordBatch`，让 `pa.table(df)` / `pl.from_dataframe(df)` 读取一个 frame。
 
-两个导出方法都接受协议的可选参数 `requested_schema`（一个 `arrow_schema` capsule，`pa.array(s, type=...)` / `pa.table(df, schema=...)` 会传入）。按 Arrow PyCapsule Interface 的 [schema requests](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html#schema-requests) 规定，volas 始终导出原生类型，由消费方转换：请求是同一数据的另一种表示时尽力满足，否则抛出 `ValueError`（“incompatible Arrow requested_schema: …”）。frame 的请求必须是 struct，字段数与列数相同，字段名按顺序与列名一致；每个字段（或 Series 请求）的类型必须是 volas 能读取、且能表示该列取值的扁平 Arrow 类型：数值列为任意数值类型，bool 列为 `bool`，`str` 列为 `string` / `large_string` / `string_view`，datetime 列为任意 `timestamp`，或以整数为键、值为上述类型的字典。不比较字段 metadata 与可空性。传入的不是 `arrow_schema` capsule 时抛出异常（`TypeError`；名称不同的 capsule 抛出 `ValueError`）。
+两个导出方法都接受协议的可选参数 `requested_schema`（一个 `arrow_schema` capsule，`pa.array(s, type=...)` / `pa.table(df, schema=...)` 会传入）。按 Arrow PyCapsule Interface 的 [schema requests](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html#schema-requests) 规定，volas 始终导出原生类型，由消费方转换：请求是同一数据的另一种表示时尽力满足，否则抛出 `DTypeError`（`TypeError`，“incompatible Arrow requested_schema: …”）。frame 的请求必须是 struct，字段数与列数相同，字段名按顺序与列名一致；每个字段（或 Series 请求）的类型必须是 volas 能读取、且能表示该列取值的扁平 Arrow 类型：数值列为任意数值类型，bool 列为 `bool`，`str` 列为 `string` / `large_string` / `string_view`，datetime 列为任意 `timestamp`，或以整数为键、值为上述类型的字典。不比较字段 metadata 与可空性。传入的不是 `arrow_schema` capsule 时抛出异常（`TypeError`；名称不同的 capsule 抛出 `ValueError`）。
 - **`Series.__dlpack__` / `Series.__dlpack_device__`**——DLPack 协议，让`np.from_dlpack(s)` / `torch.from_dlpack(s)` 借用一个稠密的数值 / bool 列。借来的视图是**只读**的（带版本号 DLPack 的标志位），写穿它无法绕过写时复制而改坏帧；无法接收该标志位的 1.0 之前的旧消费方，则改为得到一份独立副本。`np.from_dlpack(s, copy=True)` 返回一份独立的**可写**副本。非 CPU 设备或 stream 会被拒绝（`BufferError`）；含缺失值的列（DLPack 无空值掩码）或 str/datetime 列会抛错。
 
-**Arrow 导入契约。**Arrow 数据不可变。`Series.from_arrow(array)`／`DataFrame.from_arrow(table)` 默认 `copy=False`，借用匹配数值与密集 ns-datetime 的缓冲区；生产方及所有别名在任何导入对象或视图存活期间都不得写借用内存。`copy=True` 创建 owned 快照，隔离后续生产方写入对原列、缓存、续算状态或检查点的影响；导入期间不得并发写输入。需转换的布局仍会复制，多 chunk 列也总会复制（各 chunk 不共享可借用的缓冲区），每个 chunk 按其自身的缓冲区和字典读取。volas 无法原地读取的合法缓冲区同样会复制（见下文的缓冲区对齐）。直接 NumPy 导入保持复制。
+**Arrow 导入契约。**Arrow 数据不可变。`Series.from_arrow(array)`／`DataFrame.from_arrow(table)` 默认 `copy=False`，借用匹配数值与 ns-datetime 的缓冲区；生产方及所有别名在任何导入对象或视图存活期间都不得写借用内存。`copy=True` 创建 owned 快照，隔离后续生产方写入对原列、缓存、续算状态或检查点的影响；导入期间不得并发写输入。需转换的布局仍会复制，多 chunk 列也总会复制（各 chunk 不共享可借用的缓冲区），每个 chunk 按其自身的缓冲区和字典读取。volas 无法原地读取的合法缓冲区同样会复制（见下文的缓冲区对齐）。直接 NumPy 导入保持复制。
 
 **持有的 Series 或导出是快照。**`df['close']`、`np.from_dlpack(df['close'])` 和 `to_arrow()` 与列共享存储，持有的是取出那一刻帧里的行。之后的 `append` 在同一块存储里写到这些行之后——持有 Series 或导出不会让 append 复制整列或整个索引标签——并且透过快照看不到新行。改写一个仍存活的快照可能持有的行（用最后一个标签重发的 bar、单元格写入）会先把该列复制一次：此后帧的这一列拥有自己的存储，后续改写重新原地进行，直到又保留了新的快照。在最后一次取快照之后追加的行原地改写。如果循环里每个 tick 都修订正在形成的 bar，请读取标量（`df['rsi:14'].iloc[-1]`）或在下一次 `append` 之前释放上一个 Series，而不要一直持有覆盖形成行的 Series：这样的 Series 每个 tick 都要让该列付出一次 O(行数) 的复制。同一规则也适用于列的空值位图和所有类型的索引，包括字符串标签：append 原地写到被持有的快照之后。位图把 64 行打包成一个字；最后一个未写满的字是快照和下一次 append 都会碰到的那一个，所以在被持有的快照之后改写或追加只复制这一个字，从不复制整个位图。
 
@@ -337,7 +346,7 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 - **导入时**的每个字符串列（`string` / `large_string`，无论是否切片）——拷贝进 volas 自有缓冲区并在拷贝上校验（offsets 在范围内且单调、每个非空值是合法 UTF-8；null 槽位未作规定的字节被丢弃），因此生产方在导入之后改写自己的缓冲区不会影响 volas 列；
 - **`bool`**——volas 每个值存一个字节，Arrow 存一个*位*；
 - **空值位图**（每行一位），用于含 NA 的列；
-- 仅在**导入时**：`string_view`（物化为连续字节）、粗于纳秒的时间戳（重新缩放）、`Decimal128` / `Decimal256`（→ `f64`，超过约 15 位**有损**——精确价格请上游保持字符串）、窄/无符号整数（→ `i64`；超过 `i64::MAX` 的 `UInt64` 无法无损表示，会报错）、字典 / 类别（categorical）列（解码为其取值）、无类型的 `Null` 列（→ 全 NA 的 `f64` 列）、`Date32` / `Date64`（→ 纳秒 datetime）。其余 Arrow 类型在读取任何缓冲区之前抛出 `ValueError`，并给出其 C 格式（例如 `unsupported Arrow column format "w:64"`）；schema 不是列结构体（struct）的 stream 同样被拒绝。
+- 仅在**导入时**：`string_view`（物化为连续字节）、粗于纳秒的时间戳（重新缩放；单位换算溢出或有效值触碰 `i64::MIN` `NaT` 哨兵时抛出 `OutOfBoundsError`（`OverflowError`））、`Decimal128` / `Decimal256`（→ `f64`，超过约 15 位**有损**——精确价格请上游保持字符串）、窄/无符号整数（→ `i64`；超过 `i64::MAX` 的 `UInt64` 无法无损表示，抛出 `OutOfBoundsError`（`OverflowError`））、字典 / 类别（categorical）列（解码为其取值）、无类型的 `Null` 列（→ 全 NA 的 `f64` 列）、`Date32` / `Date64`（→ 纳秒 datetime）。其余 Arrow 类型在读取任何缓冲区之前抛出 `UnsupportedDTypeError`（`TypeError`），并给出其 C 格式（例如 `unsupported Arrow column format "w:64"`）；schema 不是列结构体（struct）的 stream 会抛出 `ValueError`。
 
 **边界上的 NA。** Arrow 将 NA 写入空值位图，有效 NaN 保留在数据缓冲区。 DLPack 接受带有效 NaN 的稠密数值列，遇 NA 则报错。
 
@@ -345,7 +354,7 @@ np.from_dlpack(df['close'])        # 零拷贝 ndarray 视图
 df = DataFrame({'qty': [1, None, 3]})
 -->
 ```py
-df['qty'].to_numpy(dtype='int64')                # TypeError：整型目标需要可表示的 NA 填充值
+df['qty'].to_numpy(dtype='int64')                # DTypeError（TypeError）：整型目标需要可表示的 NA 填充值
 df['qty'].to_numpy(dtype='int64', na_value=0)    # 或用 na_value 填充空洞
 pa.array(df['qty'])                              # 无损：保留 int64 + 空值位图
 ```
@@ -370,6 +379,6 @@ Arrow C-Data 与 C-Stream 接口交过来的是裸指针，以及生产方为它
 
 ### NumPy 逐列目标转换
 
-浮点导出保留 F32 或 F64 宽度，普通浮点数组用 NaN 代表 NA 和有效 NaN。显式 dtype 按列读取有效槽，并检查目标能否表达有效值。`na_value` 只填 NA。目标没有缺失表示时，须提供可表示的填充值。
+浮点导出保留 F32 或 F64 宽度，普通浮点数组用 NaN 代表 NA 和有效 NaN。显式 dtype 按列读取有效槽，并检查目标能否表达有效值。`na_value` 只填 NA。目标没有缺失表示时，须提供可表示的填充值。字符串列导出到数值或布尔目标（以及从帧或行导出到 datetime / timedelta 目标；`Series.to_numpy` 与 `exec` 导出到时间目标时由 NumPy 解析字符串）、datetime 列导出到 `timedelta64` 目标、浮点或布尔列导出到 `datetime64` / `timedelta64` 目标，以及数值/时间目标传入 `str` 类型的 `na_value`（或时间目标传入 `int` 等非时间类型），均抛出 `DTypeError`（`TypeError`）；整数或 datetime 纪元纳秒值仅在目标浮点（`float64` / `float32` / `float16`）能精确容纳时才导出（`±2**53`、`±2**24`、`±2**11` 内的所有整数均精确；在目标有限范围内需超过 53 / 24 / 11 位有效位且目标无法精确表示时抛出 `PrecisionLossError`，即 `ValueError`，例如 `2**60` → `float64` 被接受而 `2**53 + 1` 报错；整数超出 `float16` 有限范围 `±65504` 则抛出 `OutOfBoundsError`，即 `OverflowError`），非整数浮点导出到整数目标同样抛出 `PrecisionLossError`（`ValueError`）；有限浮点超出 `float32` / `float16` 范围、`±inf` 转整数或定宽量级溢出抛出 `OutOfBoundsError`（`OverflowError`），范围内的浮点向窄浮点导出时按 IEEE 最近值舍入；有效 `NaN` 转换或导出到整数或布尔目标（包括 `astype('bool')` 与 `to_numpy(dtype='bool')`）抛出 `InvalidCastValueError`（`ValueError`）。详见[错误处理](../../README.zh-CN.md#错误处理)。
 
-显式 dtype 与 `na_value` 一起使用时，每列保留自己的源 dtype，只选择有效槽。由 NumPy 统一解析共同目标的单位、kind 和 itemsize，再从各列源表示转换，在目标中填缺失槽，最后组装。datetime 与数值混合时，datetime 仍按源 ns 单位转换，数值 epoch 计数按解析后的目标单位解释；不先压成裸 i64／f64／object 矩阵。未定宽 U／S 的宽度同时容纳有效值和填充值；定宽仍遵守 NumPy 截断规则。
+显式 dtype 与 `na_value` 一起使用时，每列保留自己的源 dtype，只选择有效槽。由 NumPy 统一解析共同目标的单位、kind 和 itemsize，再从各列源表示转换，在目标中填缺失槽，最后组装。datetime 与数值混合时，datetime 仍按源 ns 单位转换，数值 epoch 计数按解析后的目标单位解释；不先压成裸 i64／f64／object 矩阵。未定宽 U／S 的宽度同时容纳有效值和填充值；定宽 `'U<n>'` / `'S<n>'` 按 NumPy 语义截断超长值与 `na_value`；`'S'` 目标的 `na_value` 接受 `bytes` 或 ASCII `str`，非 ASCII 文本（数据值或 `na_value`）抛出 `InvalidCastValueError`（`ValueError`）。整数列导出到布尔目标（`'?'`）遵循 NumPy 真值语义（`0` → `False`，非零 → `True`），有效浮点 `NaN` 在 `astype('bool')` 与 `to_numpy(dtype='bool')` 中均抛出 `InvalidCastValueError`（`ValueError`），布尔目标的 `na_value` 接受 `bool`、`int`、`float`（按真值转换），拒绝 `str` 及其他类型并抛出 `DTypeError`（`TypeError`）。`datetime64` 目标的 `na_value` 仅接受 `Timestamp`、`np.datetime64`、`datetime.datetime`（无时区按 UTC 解释，有时区转为 UTC 瞬时）或 `datetime.date`，并按目标单位精确换算（亚单位余数抛出 `PrecisionLossError`，越界抛出 `OutOfBoundsError`，`str`/`int` 等类型抛出 `DTypeError`）；`timedelta64` 目标的 `na_value` 仅接受 `np.timedelta64` 或 `datetime.timedelta` 并按目标单位精确换算（日历与定长单位族不匹配含跨族 `NaT`，以及 `str`/`int` 等非时长类型均抛出 `DTypeError`，亚单位余数抛出 `PrecisionLossError`，越界抛出 `OutOfBoundsError`）。

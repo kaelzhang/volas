@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use volas_core::{
-    host_memory, CellWrite, Column, CombineOp, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
+    host_memory, CellWrite, Column, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
 };
 
 fn shared_wide_frame(nrows: usize, ncols: usize) -> DataFrame {
@@ -100,24 +100,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
-    // 4. Shared wide frame forming-row fold / write_folded_row / refold_forming_row COW.
-    let ops: Vec<(usize, usize, CombineOp)> = (0..ncols).map(|i| (i, i, CombineOp::Sum)).collect();
-    let seed = wide.slice_data(nrows - 1, nrows).unwrap();
-    let layout = volas_core::FoldLayout::new(&seed, |_| CombineOp::Sum, Default::default()).unwrap();
-    let mut fold = layout.seed_checkpoint(&seed, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let err = wide.check_forming_fold(nrows - 1, &one, 0, &ops, Default::default(), &mut fold).unwrap().land().unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
-
-    let err = wide.check_folded_row(&one, &ops).unwrap().land().unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
-
-    let err = wide.check_refold_forming_row(nrows - 1, &one, &ops, Default::default()).unwrap().land().unwrap_err();
-    assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
-    assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
-
-    // 5. Cell writes on dense nullable shared wide frame account for COW + validity bitmap bytes.
+    // 4. Cell writes on dense nullable shared wide frame account for COW + validity bitmap bytes.
     let base_i64 = Column::i64(vec![1; nrows]);
     let mut wide_i64 = DataFrame::new(
         (0..ncols).map(|i| format!("i{i}")).collect(),
@@ -128,7 +111,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     let writes: Vec<CellWrite> = (0..ncols)
         .map(|col| CellWrite { col, rows: vec![0], values: Column::i64_from_options([None]) })
         .collect();
-    let err = wide_i64.check_writes(writes).unwrap_err();
+    let err = wide_i64.check_writes(writes, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert!(wide_i64.column("i0").unwrap().is_valid(0));
 }
@@ -151,24 +134,14 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
         CellWrite { col: 0, rows: vec![2], values: Column::i64(vec![99]) },
         CellWrite { col: 0, rows: vec![0], values: Column::i64_from_options([None]) },
         CellWrite { col: 1, rows: vec![1], values: Column::str_from_options([None]) },
-    ])
+    ], &mut volas_core::MemoryBudget::host_default())
     .unwrap()
     .land();
     assert!(!df.column("i").unwrap().is_valid(0));
     assert_eq!(df.column("i").unwrap().as_i64().unwrap()[2], 99);
     assert!(!df.column("s").unwrap().is_valid(1));
 
-    // Forming-row fold with CombineOp::Keep on a string column keeps the first value.
-    let mut str_df = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["keep".into()])], None).unwrap();
-    let incoming = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["ignored".into()])], None).unwrap();
-    let layout = volas_core::FoldLayout::new(&str_df, |_| CombineOp::Keep, Default::default()).unwrap();
-    let mut fold = layout.seed_checkpoint(&str_df, &[0], &mut volas_core::MemoryBudget::host_default()).unwrap();
-    str_df
-        .check_forming_fold(0, &incoming, 0, &[(0, 0, CombineOp::Keep)], Default::default(), &mut fold)
-        .unwrap()
-        .land()
-        .unwrap();
-    assert_eq!(str_df.column("s").unwrap().str_at(0).unwrap(), "keep");
+    // (Note: `FoldLayout` / `check_forming_fold` moved to `volas-time`.)
 
     // Empty Range, empty Int64, Range append_new, and empty Datetime / Str index extensions.
     let mut range_df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap();

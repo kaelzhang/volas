@@ -1,16 +1,27 @@
 //! Finite moving-average PPO and BIAS recovery for cancellation into
 //! subnormals and near-`MIN_POSITIVE` boundaries, amortized O(n) in batch.
 
+#[cfg(test)]
 use volas_numeric::ieee::MOMENT_LOWEST;
-use volas_numeric::window::{SlidingSum, SlidingWma};
+#[cfg(test)]
+use volas_numeric::window::{SlidingSum, SlidingWmaState};
+#[cfg(test)]
 use super::{FiniteKind, FiniteMeanRecovery, MaKind, MaStage};
+#[cfg(test)]
 use volas_core::Result;
+#[cfg(test)]
 use super::super::ma::wma_weight_sum;
-use super::super::generic::{paired_averages, percent_oscillator_rows};
+#[cfg(test)]
+use super::super::generic::percent_oscillator_rows;
+#[cfg(test)]
 use super::super::percent_oscillator;
+#[cfg(test)]
 use volas_numeric::wide::{Wide, WideSum};
+#[cfg(test)]
+use super::super::generic::paired_averages;
 
 #[inline(always)]
+#[cfg(test)]
 fn needs_wide_ppo(fast: f64, slow: f64) -> bool {
     !fast.is_nan() && !slow.is_nan() && (fast.abs() < MOMENT_LOWEST || slow.abs() < MOMENT_LOWEST)
 }
@@ -18,6 +29,7 @@ fn needs_wide_ppo(fast: f64, slow: f64) -> bool {
 /// Percentage oscillator `100 * (fast - slow) / slow` in wide arithmetic,
 /// preserving exact power-of-two scaling invariance and TA-Lib's zero-base rule.
 #[inline]
+#[cfg(test)]
 fn percent_oscillator_wide(fast: Wide, slow: Wide) -> f64 {
     if slow.is_zero() {
         return 0.0;
@@ -28,14 +40,17 @@ fn percent_oscillator_wide(fast: Wide, slow: Wide) -> f64 {
 /// Amortized O(n) exact 53-bit `Wide` moving-average evaluator for batch repair.
 // Keep the cold recovery state inline so it needs no additional allocation.
 #[allow(clippy::large_enum_variant)]
+#[cfg(test)]
 enum FiniteWideMa {
     Identity,
     Sma { period: usize, sum: SlidingSum },
-    Wma { period: usize, denom: f64, wma: SlidingWma },
+    Wma { period: usize, denom: f64, wma: SlidingWmaState<'static> },
     Trima { period: usize, mean: FiniteMeanRecovery, next: Option<usize> },
 }
 
+#[cfg(test)]
 impl FiniteWideMa {
+    #[cfg(test)]
     fn storage(stage: MaStage) -> u128 {
         if matches!(stage.kind, MaKind::Finite(FiniteKind::Trima)) && stage.period > 1 {
             FiniteMeanRecovery::storage_bytes(stage).unwrap_or(u128::MAX)
@@ -44,6 +59,7 @@ impl FiniteWideMa {
         }
     }
 
+    #[cfg(test)]
     fn new(stage: MaStage, live: u128) -> Result<Option<Self>> {
         let MaKind::Finite(kind) = stage.kind else {
             return Ok(None);
@@ -56,7 +72,7 @@ impl FiniteWideMa {
             FiniteKind::Wma => Self::Wma {
                 period: stage.period,
                 denom: wma_weight_sum(stage.period),
-                wma: SlidingWma::default(),
+                wma: SlidingWmaState::default(),
             },
             FiniteKind::Trima => {
                 let Some(mean) = FiniteMeanRecovery::try_new_in(stage, None, live)? else { return Ok(None); };
@@ -65,6 +81,7 @@ impl FiniteWideMa {
         }))
     }
 
+    #[cfg(test)]
     fn step(&mut self, row: usize, data: &[f64]) -> Result<Wide> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
@@ -105,6 +122,7 @@ impl FiniteWideMa {
 
 volas_numeric::fma_dispatch! {
 /// Single-row exact 53-bit `Wide` moving average over `data[..=row]`, O(period).
+#[cfg(test)]
 fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Result<Option<Wide>> {
     let MaKind::Finite(kind) = stage.kind else {
         return Ok(None);
@@ -142,7 +160,7 @@ fn finite_wide_ma_row(data: &[f64], row: usize, stage: MaStage) -> Result<Option
 /// amortized O(n) from `data`. Averages of different lengths, or data of
 /// another length than the averages computed from it, are rejected before any
 /// row is replaced.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn finite_ppo_in_place(
     data: &[f64],
     fast: &mut [f64],
@@ -168,6 +186,7 @@ pub fn finite_ppo_in_place(
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn finite_ppo_repair(
     data: &[f64],
     fast: &mut [f64],
@@ -200,8 +219,8 @@ fn finite_ppo_repair(
 
 /// One row of finite-MA PPO/BIAS over `data`, recovering precision whenever
 /// either mean falls below `2^-960`. A row outside `data` is rejected.
-#[doc(hidden)]
 #[inline(always)]
+#[cfg(test)]
 pub fn finite_ppo_row(
     data: &[f64],
     row: usize,
@@ -221,12 +240,14 @@ pub fn finite_ppo_row(
 }
 
 #[cold]
+#[cfg(test)]
 fn outside_data(row: usize, rows: usize) -> volas_core::VolasError {
     volas_core::VolasError::Index(format!("row {row} lies outside {rows} data rows"))
 }
 
 #[cold]
 #[inline(never)]
+#[cfg(test)]
 fn finite_ppo_wide_row(
     data: &[f64],
     row: usize,
@@ -250,8 +271,10 @@ fn finite_ppo_wide_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(volas_test_work)]
     use volas_numeric::exact::work::measure_work;
 
+    #[cfg(volas_test_work)]
     #[test]
     fn finite_ppo_repair_stays_amortized_linear_for_contiguous_and_sparse_triggers() {
         const N: usize = 1024;

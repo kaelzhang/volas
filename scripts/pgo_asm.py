@@ -62,7 +62,7 @@ def _execute_callsite(text):
     ):
         return None
     statement = body[1].strip()
-    if statement != "execute_node(df, &node, options, resident)":
+    if statement != "execute_frame(Frame::from(df).with_options(options), &node, resident)":
         return None
     line = text.count("\n", 0, match.start(1) + match[1].index(statement)) + 1
     return line, statement
@@ -82,7 +82,7 @@ def inline_carriers(source, functions):
     """
     path = "crates/volas-directive/src/exec.rs"
     location = _execute_callsite((source / path).read_text())
-    hits = [s for s in functions if _exact_symbol(s, "volas_directive::exec::execute_node")]
+    hits = [s for s in functions if _exact_symbol(s, "volas_directive::exec::execute_frame")]
     if not location or not hits:
         return {}
     line, statement = location
@@ -95,9 +95,9 @@ def inline_carriers(source, functions):
 
 
 FORMING_PATHS = {
-    "CheckpointFold::candidate": "volas_core::dataframe::fold_input::bound::CheckpointFold::candidate",
-    "BucketReplay::replay_bucket_columns": "volas_core::dataframe::admit::BucketReplay::replay_bucket_columns",
-    "PreparedCheckpoint::land_forming": "volas_core::dataframe::fold_input::bound::PreparedCheckpoint::land_forming",
+    "CheckpointFold::candidate": "volas_time::fold_input::bound::CheckpointFold::candidate",
+    "FormingBar::fold_bar_inner": "volas_time::forming_bar::FormingBar::fold_bar_inner",
+    "PreparedCheckpoint::land_checked": "volas_time::fold_input::bound::PreparedCheckpoint::land_checked",
 }
 
 
@@ -107,11 +107,11 @@ def inventory_functions(name, functions, crate=None):
         hits = {s: f for s, f in functions.items() if _exact_symbol(s, path)}
         if name == "CheckpointFold::candidate":
             # A second specialization can serve a different fold entry. Resolve
-            # the call from land_forming as in the per-crate assembly gate.
+            # the call from land_checked as in the per-crate assembly gate.
             calls = {
                 int(target[1], 16)
                 for s, f in functions.items()
-                if _exact_symbol(s, FORMING_PATHS["PreparedCheckpoint::land_forming"])
+                if _exact_symbol(s, FORMING_PATHS["PreparedCheckpoint::land_checked"])
                 for instruction in f["instructions"]
                 if is_call(instruction["text"]) and (target := target_operand(instruction["text"]))
             }

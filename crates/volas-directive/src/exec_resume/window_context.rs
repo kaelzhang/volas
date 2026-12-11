@@ -1,45 +1,54 @@
 //! Prove which outputs can be recomputed from a retained suffix.
 
-use std::{borrow::Cow, ops::Range};
+use std::borrow::Cow;
 
-use volas_core::{Clock, Column, DataFrame, IndicatorOptions, NanPolicy, Result};
+use volas_core::{Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, Result};
 
-use crate::exec::{operand, execute_with_resident};
+use crate::exec::{execute_with_resident, operand};
 use crate::spec::History;
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
-fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions) -> bool {
-    let name = cmd.name.as_str();
-    // MAVP's bank needs enough complete inputs to leave its warm-up even
-    // when the seeded averages subsequently consume physical positions.
-    name == "mavp" || (options.window_clock == Clock::Observations
-        && !matches!(name, "increase" | "repeat")
-        && crate::exec::cycle::window_request(name, &cmd.args.values, options).is_none())
+fn kernel_uses_observations(
+    kernel: Option<&volas_compute::resume::IndicatorKernel>,
+    cmd: &Command<Bound>,
+    options: IndicatorOptions,
+) -> bool {
+    kernel.map_or_else(
+        || options.window_clock == Clock::Observations && !cmd.args.spec.uses_position_clock(),
+        |kernel| kernel.uses_observation_clock(options),
+    )
 }
 
-fn input_slots(cmd: &Command<Bound>) -> Range<usize> {
-    match (cmd.name.as_str(), cmd.sub.as_deref()) {
-        ("ichimoku", Some("chikou")) => 2..3,
-        ("ichimoku", _) => 0..2,
-        _ => 0..cmd.args.spec.series.len(),
-    }
+fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions) -> bool {
+    let kernel = super::recurrence::kernel(&super::bound(cmd)).ok().flatten();
+    kernel_uses_observations(kernel.as_ref(), cmd, options)
 }
 
 pub(crate) fn needs_observation_prefix(node: &BoundNode, options: IndicatorOptions) -> bool {
     match node {
         Node::Unary { operand, .. } => needs_observation_prefix(operand, options),
-        Node::Binary { left, right, .. } => needs_observation_prefix(left, options) || needs_observation_prefix(right, options),
+        Node::Binary { left, right, .. } => {
+            needs_observation_prefix(left, options) || needs_observation_prefix(right, options)
+        }
         _ => super::as_command(node).is_some_and(|cmd| {
             (cmd.args.spec.lookback_of(&cmd.args) != 0 && uses_observations(&cmd, options))
-                || input_slots(&cmd).any(|slot| operand(&cmd.series, slot)
-                    .is_some_and(|input| needs_observation_prefix(input, options)))
+                || cmd.args.spec.read_slots_range().any(|slot| {
+                    operand(&cmd.series, slot)
+                        .is_some_and(|input| needs_observation_prefix(input, options))
+                })
         }),
     }
 }
 
 /// The first row whose value and validity agree with a full-history evaluation.
 /// An operand's synthetic warm-up cannot count toward its consumer's window.
-fn exact_from(df: &DataFrame, node: &BoundNode, end: usize, options: IndicatorOptions, resident: u128) -> Result<usize> {
+fn exact_from(
+    df: &DataFrame,
+    node: &BoundNode,
+    end: usize,
+    options: IndicatorOptions,
+    resident: u128,
+) -> Result<usize> {
     Ok(match node {
         Node::Unary { operand, .. } => exact_from(df, operand, end, options, resident)?,
         Node::Binary { left, op, right } => {
@@ -55,106 +64,81 @@ fn exact_from(df: &DataFrame, node: &BoundNode, end: usize, options: IndicatorOp
 }
 
 fn command_exact_from(
-    df: &DataFrame, cmd: &Command<Bound>, end: usize, options: IndicatorOptions, mut resident: u128,
+    df: &DataFrame,
+    cmd: &Command<Bound>,
+    end: usize,
+    options: IndicatorOptions,
+    mut resident: u128,
 ) -> Result<usize> {
     if cmd.args.spec.history(&cmd.args.values) == History::Recursive {
         return Ok(usize::MAX);
     }
-    if options.window_clock == Clock::Observations {
-        let average = match (cmd.name.as_str(), cmd.sub.as_deref()) {
-            ("stoch", Some("d")) => Some((3, "stoch", Some("k"))),
-            ("stoch", Some("k")) | ("stochf", Some("d")) => Some((1, "rsv", None)),
-            _ => None,
-        };
-        if let Some((slot, name, sub)) = average {
-            // A smoothing stage consumes the preceding stage's actual output;
-            // an omitted K value does not advance the moving average.
-            let mut input = cmd.clone();
-            input.name = name.into();
-            input.sub = sub.map(str::to_owned);
-            input.args.spec = crate::spec::command_spec(name, sub).expect("stochastic input command");
-            if name == "rsv" {
-                input.args.values = vec![cmd.args.values[0].clone()].into_boxed_slice();
-            }
-            let first = command_exact_from(df, &input, end, options, resident)?;
-            let prior = volas_compute::raw::indicators::generic_ma_lookback(
-                cmd.args.values[slot].as_usize(), cmd.args.values[slot + 1].as_usize(),
-            );
-            if prior == 0 { return Ok(first); }
-            if end.saturating_sub(first) < prior { return Ok(usize::MAX); }
-            let mut ast = Ast::bound(Node::Command(input));
-            ast.frame_bound = true;
-            let input = execute_with_resident(df, &ast, options, resident)?;
-            return Ok(observation_end(first..end, prior, |row| participates(&input, row, options.nan_policy)));
-        }
-    }
-    let prior = cmd.args.spec.lookback_of(&cmd.args.values);
-    let slots = input_slots(cmd);
+    let slots = cmd.args.spec.read_slots_range();
     let mut first = 0;
     for slot in slots.clone() {
         if let Some(node) = operand(&cmd.series, slot) {
             first = first.max(exact_from(df, node, end, options, resident)?);
         }
     }
-    if prior == 0 || !uses_observations(cmd, options) {
+    let prior = cmd.args.spec.lookback_of(&cmd.args.values);
+    let kernel = super::recurrence::kernel(&super::bound(cmd))?;
+    let observes = kernel_uses_observations(kernel.as_ref(), cmd, options);
+    if prior == 0 || !observes {
         return Ok(first.saturating_add(prior));
     }
     if first > end || end.saturating_sub(first) < prior {
         return Ok(usize::MAX);
     }
-    let mut inputs: [Option<Cow<'_, Column>>; crate::operands::SLOTS] = std::array::from_fn(|_| None);
+    let mut inputs: [Option<Cow<'_, Column>>; crate::operands::SLOTS] =
+        std::array::from_fn(|_| None);
     for slot in slots.clone() {
         let column = match operand(&cmd.series, slot) {
-            Some(Node::Data(name)) => Cow::Borrowed(df.column(name)?),
+            Some(Node::Data(name)) => Cow::Borrowed(crate::operands::input_column(df, name)?),
             Some(node) => {
-                let mut ast = Ast::bound(node.clone());
+                let mut ast = crate::bind::seal_bound(node.clone());
                 ast.frame_bound = true;
                 let column = execute_with_resident(df, &ast, options, resident)?;
                 resident = resident.saturating_add(column.storage_bytes());
                 Cow::Owned(column)
             }
-            None => Cow::Borrowed(df.column(cmd.args.spec.series[slot])?),
+            None => {
+                let name = cmd.args.spec.series[slot];
+                Cow::Borrowed(crate::operands::input_column(df, name)?)
+            }
         };
         inputs[slot] = Some(column);
     }
-    let inputs = &inputs[slots];
-    if cmd.name == "hv" && options.nan_policy == NanPolicy::Omit {
-        // A return participates only when both neighboring observations are
-        // finite positive prices. A missing price skips the observation,
-        // while an invalid log return skips only the downstream window.
-        let close = inputs[0].as_ref().expect("HV has one price input");
-        let mut previous = false;
-        let mut remaining = prior - 1;
-        for row in first..end {
-            if !participates(close, row, options.nan_policy) { continue; }
-            let price = close.get_f64(row);
-            let positive = price.is_finite() && price > 0.0;
-            if previous && positive {
-                remaining = remaining.saturating_sub(1);
-            }
-            if remaining == 0 {
-                return Ok((row + 1).max(first));
-            }
-            previous = positive;
-        }
-        return Ok(usize::MAX);
+    let slice = &inputs[slots];
+    let first_col = slice[0]
+        .as_ref()
+        .expect("command reads at least one column")
+        .as_ref();
+    let mut refs = [first_col; crate::operands::SLOTS];
+    for (dst, src) in refs.iter_mut().zip(slice.iter()) {
+        *dst = src.as_ref().expect("materialized command operand").as_ref();
     }
-    Ok(first.max(observation_end(first..end, prior, |row| {
-        inputs.iter().flatten().all(|input| participates(input, row, options.nan_policy))
-    })))
-}
-
-fn observation_end(rows: Range<usize>, prior: usize, mut participates: impl FnMut(usize) -> bool) -> usize {
-    rows.filter(|&row| participates(row)).nth(prior - 1).map_or(usize::MAX, |row| row + 1)
-}
-
-fn participates(column: &Column, row: usize, policy: NanPolicy) -> bool {
-    column.is_valid(row) && (policy != NanPolicy::Omit
-        || !column.dtype().is_float() || !column.get_f64(row).is_nan())
+    let refs = &refs[..slice.len()];
+    if let Some(kernel) = kernel {
+        let remaining = MemoryBudget::host_default()
+            .remaining()
+            .saturating_sub(resident);
+        let mut budget = MemoryBudget::with_cap(Some(u64::try_from(remaining).unwrap_or(u64::MAX)));
+        return kernel.earliest_exact_row(refs, first..end, prior, options, &mut budget);
+    }
+    Ok(first.max(volas_compute::resume::observation_end(
+        refs,
+        first..end,
+        prior,
+        options.nan_policy,
+    )))
 }
 
 pub(crate) fn window_context_is_exact(
-    df: &DataFrame, node: &Ast, from: usize, options: IndicatorOptions, resident: u128,
+    df: &DataFrame,
+    node: &Ast,
+    from: usize,
+    options: IndicatorOptions,
+    resident: u128,
 ) -> Result<bool> {
     Ok(exact_from(df, node.node(), from, options, resident)? <= from)
 }

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from test.exact import same_exact
+import volas
 from volas import DataFrame, NA
 
 
@@ -39,11 +40,11 @@ def test_drop_can_remove_a_cached_column_that_cannot_refresh(kind, bad_input):
     if bad_input == 'overflow':
         frame.append(DataFrame({'close': [1.0], 'volume': np.array([2**53 + 1], dtype=np.int64)}, **incoming))
         closes = np.r_[data['close'], 1.0]
-        error = OverflowError
+        error = volas.errors.PrecisionLossError
     else:
         frame['volume'] = ['x'] * len(frame) if bad_input == 'str' else _timestamps(*range(len(frame)))
         closes = data['close']
-        error = ValueError
+        error = volas.errors.DTypeError
     with pytest.raises(error):
         frame.fulfill()
     cleaned = frame.drop(['obv'], axis=1)
@@ -94,12 +95,12 @@ def test_window_read_errors_expire_independently_of_compaction(directive):
         for frame in frames:
             try:
                 outcomes.append(frame[directive].to_list())
-            except OverflowError:
+            except volas.errors.PrecisionLossError:
                 outcomes.append('overflow')
             if directive.startswith('hhv'):
                 try:
                     outcomes.append(frame.exec(directive).tolist())
-                except OverflowError:
+                except volas.errors.PrecisionLossError:
                     outcomes.append('overflow')
         assert outcomes.count(outcomes[0]) == len(outcomes), (row, outcomes)
         if row + 1 >= retained:

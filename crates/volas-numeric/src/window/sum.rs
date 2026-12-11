@@ -1,12 +1,13 @@
 use crate::exact::{Center, Csum, RecoveryBox};
-use crate::ieee::{shift, unbiased_exponent};
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::ieee::shift;
+use crate::wide::{Wide, WideExpansion};
 use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 
-use super::{SlidingWideSum,
-    charge, csum_from_scaled, csum_from_wide, exact_mean_from_csum, fits_scale,
-    pick_scale, segment_end, wide_mean_from_csum, win_start, ScaleChoice, LINEAR_SPAN,
+use super::{
+    LINEAR_SPAN, ScaleChoice, SegmentAction, SlidingWideSum, charge, csum_from_scaled,
+    csum_to_wide_sum, decide_segment, exact_mean_from_csum, fits_scale,
+    pick_scale, segment_end, wide_mean_from_csum, win_start,
 };
 
 enum SumMode<'a> {
@@ -46,22 +47,18 @@ impl<'a> SlidingSumState<'a> {
     /// Ensure the sliding sum covers `[win_start(i, window)..=i]` (skipping missing rows).
     pub fn try_step(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let rolling = window != usize::MAX;
-        if self.next_row == i && i < self.seg_end {
+        let is_wide = matches!(self.mode, SumMode::Wide { .. });
+        let exp = match self.mode {
+            SumMode::Scaled { exp, .. } => exp,
+            SumMode::Wide { .. } => 0,
+        };
+        if matches!(
+            decide_segment(self.next_row, &mut self.seg_end, i, window, n, is_wide, |range| {
+                fits_scale(exp, LINEAR_SPAN, range, row)
+            }),
+            SegmentAction::Slide
+        ) {
             return self.slide_one(i, window, n, rolling, row);
-        }
-        if self.next_row == i && i >= self.seg_end {
-            let next_end = segment_end(i, window, n);
-            match &self.mode {
-                SumMode::Scaled { exp, .. } if fits_scale(*exp, LINEAR_SPAN, i..next_end, row) => {
-                    self.seg_end = next_end;
-                    return self.slide_one(i, window, n, rolling, row);
-                }
-                SumMode::Wide { .. } => {
-                    self.seg_end = if rolling { next_end } else { n };
-                    return self.slide_one(i, window, n, rolling, row);
-                }
-                SumMode::Scaled { .. } => {}
-            }
         }
         self.rebuild(i, window, n, row)
     }
@@ -231,24 +228,6 @@ impl SlidingSum {
         }
         wide_mean(self, denom)
     }
-
-    /// Materialize the unscaled `Csum` for continuation-state publication.
-    pub fn csum_state(&self) -> Csum {
-        match &self.mode {
-            SumMode::Scaled { exp, sum } => csum_from_scaled(*sum, *exp),
-            SumMode::Wide { sum } => csum_from_wide(sum),
-        }
-    }
-
-    /// The unscaled continuation sum without the outgoing row.
-    pub fn csum_state_without(&self, leaving: f64) -> Csum {
-        ordinary(self.try_csum_state_without(leaving))
-    }
-
-    /// Express the current window's center in binary units `2^unit`.
-    pub fn scaled_center_at(&self, unit: i32, period: f64) -> Center {
-        ordinary(self.try_scaled_center_at(unit, period))
-    }
 }
 
 impl SlidingSumState<'_> {
@@ -258,14 +237,7 @@ impl SlidingSumState<'_> {
         }
         let (hi, lo, exact) = match &self.mode {
             SumMode::Scaled { exp, sum } => {
-                let mut wide = WideSum::default();
-                let (h, l) = sum.words();
-                if h != 0.0 {
-                    wide.add_bounded(Wide::new(h, i64::from(*exp)));
-                }
-                if l != 0.0 {
-                    wide.add_bounded(Wide::new(l, i64::from(*exp)));
-                }
+                let mut wide = csum_to_wide_sum(*sum, *exp);
                 wide.add_bounded(Wide::of(-leaving));
                 wide.try_csum_words()?
             }
@@ -297,51 +269,37 @@ impl SlidingSumState<'_> {
     }
 }
 
-/// Single-window companion to [`SlidingSum::scaled_center_at`] for step recovery.
-#[cold]
-#[inline(never)]
-pub fn window_scaled_center(rows: impl Iterator<Item = f64> + Clone, period: f64) -> (i32, Center) {
-    let mut lo = i32::MAX;
-    let mut hi = i32::MIN;
-    for x in rows.clone() {
-        if let Some(e) = unbiased_exponent(x) {
-            lo = lo.min(e);
-            hi = hi.max(e);
-        }
-    }
-    if lo > hi {
-        return (0, Center::from_sum((0.0, 0.0), period));
-    }
-    let words = if hi - lo <= LINEAR_SPAN {
-        Csum::of(rows.map(|x| shift(x, -hi))).words()
-    } else {
-        let mut wide = WideSum::default();
-        for x in rows {
-            if x.is_finite() {
-                wide.add_bounded(Wide::of(x));
-            }
-        }
-        wide.compress();
-        wide.shifted_csum_words(hi)
-    };
-    (hi, Center::from_sum(words, period))
-}
-
 // --- 2. SlidingVariance (window::var/std/sem, dispersion, statistic::var) ---
 
-/// Repair only windows that could not be read by the ordinary internal SMA.
+/// Repair only windows that could not be read by the ordinary internal SMA,
+/// charging ring storage to `budget`.
 #[cold]
 #[inline(never)]
-pub fn repair_wide_means(out: &mut [f64], period: usize, term: impl Fn(usize) -> Wide) {
-    if period == 0 {
-        return;
+pub fn try_repair_wide_means(
+    out: &mut [f64],
+    period: usize,
+    budget: &SpillBudget,
+    term: impl Fn(usize) -> Wide,
+) -> Result<(), SpillExhausted> {
+    if period == 0 || period > out.len() {
+        return Ok(());
     }
-    let mut sum = SlidingWideSum::new(period);
+    if out[period - 1..].iter().all(|v| v.is_finite()) {
+        return Ok(());
+    }
+    let compact = SlidingWideSum::compact_storage(period).ok_or(SpillExhausted)?;
+    let max = SlidingWideSum::max_storage(period).unwrap_or(compact);
+    let (storage, _charge) = match budget.hold(max as u128) {
+        Ok(charge) => (max, charge),
+        Err(_) => (compact, budget.hold(compact as u128)?),
+    };
+    let mut sum = SlidingWideSum::try_new(period, storage).map_err(|_| SpillExhausted)?;
     for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
         if !value.is_finite() {
-            sum.step(i, &term);
+            sum.try_step(i, &term).map_err(|_| SpillExhausted)?;
             *value = sum.ordered_mean().value();
         }
     }
+    Ok(())
 }
 

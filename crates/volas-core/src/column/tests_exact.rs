@@ -10,8 +10,8 @@ fn bools(c: Column) -> Vec<bool> {
     c.as_bool().unwrap().to_vec()
 }
 
-fn overflow_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
-    matches!(r, Err(VolasError::Overflow(_)))
+fn precision_err<T: std::fmt::Debug>(r: Result<T>) -> bool {
+    matches!(r, Err(VolasError::PrecisionLoss(_)))
 }
 
 #[test]
@@ -57,14 +57,14 @@ fn from_scalars_takes_the_supertype_losslessly() {
 #[test]
 fn float64_math_guard() {
     let big = Column::i64(vec![B, 1]);
-    assert!(overflow_err(big.to_f64_domain("mean")));
+    assert!(precision_err(big.to_f64_domain("mean")));
     let hidden = Column::i64_masked(vec![B, 1], Validity::from_valid_iter(2, [false, true]).unwrap());
     assert!(hidden.to_f64_domain("mean").is_ok()); // a missing payload is not a value
     assert_eq!(Column::i64(vec![T, -T]).to_f64_domain("mean").unwrap(), vec![T as f64, -T as f64]);
-    assert!(overflow_err(big.div(&Column::i64(vec![1, 1]))));
-    assert!(overflow_err(big.floordiv(&Column::i64(vec![0, 1]))));
-    assert!(overflow_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
-    assert!(overflow_err(big.clip(Some(ClipBound::Float(0.5)), None)));
+    assert!(precision_err(big.div(&Column::i64(vec![1, 1]))));
+    assert!(precision_err(big.floordiv(&Column::i64(vec![0, 1]))));
+    assert!(precision_err(big.binary(&Column::f64(vec![0.5, 0.5]), BinOp::Add)));
+    assert!(precision_err(big.clip(Some(ClipBound::Float(0.5)), None)));
 }
 
 #[test]
@@ -82,8 +82,8 @@ fn float_select_converts_only_the_picked_cells() {
     let b = select_aligned(&Column::bool(vec![true]), &[true], &Column::f64(vec![0.5])).unwrap();
     assert!(b.equals(&Column::bool(vec![true])));
     let st = Column::str(vec!["a".into()]);
-    assert_eq!(select_aligned(&st, &[true], &Column::f64(vec![0.5])).unwrap(), st);
-    assert_eq!(select_aligned(&st, &[false], &Column::f64(vec![0.5])).unwrap(), Column::f64(vec![0.5]));
+    assert!(matches!(select_aligned(&st, &[true], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));
+    assert!(matches!(select_aligned(&st, &[false], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));
     // fillna promoting an int column to float is lossless too
     let holes = Column::i64_masked(vec![B, 0], Validity::from_valid_iter(2, [true, false]).unwrap());
     assert!(holes.fillna(0.5).is_err());

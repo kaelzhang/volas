@@ -94,7 +94,7 @@ def test_row_mask_none_marks_na_keeping_dtype():
 def test_cell_mask_nan_marks_na_keeping_int():
     df = DataFrame({'a': [1, 2, 3]})
     mask = DataFrame({'a': [False, True, True]})
-    with pytest.raises(TypeError, match='NaN is not exactly representable as int64'):
+    with pytest.raises(ValueError, match='NaN is not exactly representable as int64'):
         df[mask] = float('nan')
     assert df['a'].to_list() == [1, 2, 3]
     df[mask] = vs.NA

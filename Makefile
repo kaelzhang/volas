@@ -268,7 +268,7 @@ lint:
 	@echo "\033[1m>> Running mypy (package)... <<\033[0m"
 	@$(PYTHON) -m mypy volas
 	@echo "\033[1m>> Running cargo clippy (warnings are errors)... <<\033[0m"
-	@$(BUILD_ENV) cargo clippy --workspace --all-targets -- -D warnings
+	@$(PYTHON) "$(BUILD_DRIVER)" --rust-checks test_work -- cargo clippy --workspace --all-targets -- -D warnings
 	@echo "\033[1m>> Checking that no PyO3 Vec extraction reserves a declared length... <<\033[0m"
 	@$(BUILD_ENV) $(PYTHON) scripts/check_sequence_extraction.py
 
@@ -306,11 +306,16 @@ check:
 
 # Run the workspace tests and the standalone PyO3 metadata test.
 cargo-test:
-	$(BUILD_ENV) cargo test --workspace --exclude volas-python
+	$(PYTHON) "$(BUILD_DRIVER)" --rust-checks test_work -- cargo test --workspace --exclude volas-python
 	$(BUILD_ENV) cargo test -p volas-python --test dlpack_metadata
 
 # Run Miri over the core buffer and history proof tests (Stacked Borrows and Tree Borrows).
+# Fails loudly if the nightly toolchain or miri component is not installed.
 miri:
+	@cargo +nightly miri --version >/dev/null 2>&1 || { \
+		echo "error: 'make miri' requires the Rust nightly toolchain with the miri component (install via: rustup toolchain install nightly --component miri)" >&2; \
+		exit 1; \
+	}
 	cargo +nightly miri test -p volas-core --lib buffer::
 	cargo +nightly miri test -p volas-core --lib dataframe::history::proof
 	MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test -p volas-core --lib buffer::
@@ -363,8 +368,8 @@ bump:
 # Development workflow: build and fast test (no coverage) for a tight inner loop.
 dev: build test-quick
 
-# Full CI check: lint, then the full suite with the combined coverage report.
-ci: lint test
+# Full CI check: lint, full suite with combined coverage, and Miri UB checks.
+ci: lint test miri
 
 # Show the main verification commands and the release performance protocol.
 help:

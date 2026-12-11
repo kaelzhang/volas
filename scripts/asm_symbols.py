@@ -249,22 +249,15 @@ def column_loop_span(text, function):
             if begin is not None and begin < end:
                 back_edges[begin] = end
 
-    # Both loops iterate (dst, src, op) triples, 24 bytes per column.
-    # Candidate increments its observation index at the target and advances
-    # the input pointer with an explicit add or a post-indexed load. Replay
-    # first checks output capacity, then advances the pointer in the next block.
+    # Candidate iterates (dst, src, op) triples, 24 bytes per column,
+    # incrementing its observation index at the target and advancing
+    # the input pointer with an explicit add or a post-indexed load.
     spans = []
     for begin, end in back_edges.items():
         head = " ".join(" ".join(op.split()) for op in instructions[begin:begin + 36])
         if function == "CheckpointFold::candidate":
             column_loop = re.match(r"add (x\d+), \1, #1\b", head) and re.search(
                 r"\b(?:ldr x\d+, \[x\d+\],|add (x\d+), \1,) #24\b", head
-            )
-        elif function == "BucketReplay::replay_bucket_columns":
-            column_loop = re.match(
-                r"ldr x\d+, \[sp, #\d+\] ldr (x\d+), \[x\d+, #16\] "
-                r"ldr (x\d+), \[x\d+\] cmp \1, \2 b\.eq LBB\d+_\d+ "
-                r"add (x\d+), \3, #24\b", head
             )
         else:
             raise ValueError(f"no column loop configured for {function}")

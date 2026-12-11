@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use volas_core::strbuf::StrBuffer;
-use volas_core::{Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, Tz, UnaryOp, VolasError};
+use volas_core::{Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, StrBuffer, Tz, UnaryOp, VolasError};
 
 #[test]
 fn column_admission_exposes_named_operations() {
@@ -21,7 +20,7 @@ fn column_admission_exposes_named_operations() {
         panic!("shift must preserve int32");
     };
     assert_eq!(&values.as_slice()[1..], &[3, 4]);
-    assert_eq!(output.validity_mask(true), [false, true, true]);
+    assert_eq!(output.validity_mask(true).unwrap(), [false, true, true]);
     assert_eq!(exact.committed(), u128::from(peak));
 }
 

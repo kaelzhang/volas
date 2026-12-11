@@ -4,16 +4,24 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::index::RowStride;
-use volas_core::{reserve_rows, Column, DataFrame, Derivation, Series};
-use volas_time::Cumulator;
+use volas_core::{
+    reserve_rows, Column, ColumnView, DataFrame, DuplicateKeep, MemoryBudget, Series,
+};
+use volas_directive::live::{Derivation, TfDerivation};
+use volas_time::{Cumulator, FormingBar};
 
-use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
-#[allow(unused_imports)]
-use crate::*;
+use crate::coerce::parse_cast_target;
+use crate::convert::head_tail_window;
+use crate::scalar::LabelError;
+use crate::errors::pyerr;
+use crate::frame::{Fresh, PyDataFrame};
+use crate::frame_derive::RowSel;
+use crate::scalar::parse_label;
+use crate::series::PySeries;
+use crate::timeframe::{build_agg_spec_for, record_unique_column_key, resolve_time_frame};
 
 #[pymethods]
 impl PyDataFrame {
@@ -38,134 +46,145 @@ impl PyDataFrame {
     /// The `n` rows with the largest values in `column` (pandas `nlargest`).
     pub(crate) fn nlargest(
         &self,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] n: i64,
+        py: Python<'_>,
+        #[pyo3(from_py_with = crate::convert::extract_count)] n: crate::convert::PyCount,
         column: &str,
     ) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let n = non_negative("n", n)?;
-        self.extreme_rows(&view, n, column, false)
+        let n = n.into_non_negative("n")?;
+        py.detach(|| self.extreme_rows(&view, n, column, false))
     }
     /// The `n` rows with the smallest values in `column` (pandas `nsmallest`).
     pub(crate) fn nsmallest(
         &self,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] n: i64,
+        py: Python<'_>,
+        #[pyo3(from_py_with = crate::convert::extract_count)] n: crate::convert::PyCount,
         column: &str,
     ) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let n = non_negative("n", n)?;
-        self.extreme_rows(&view, n, column, true)
+        let n = n.into_non_negative("n")?;
+        py.detach(|| self.extreme_rows(&view, n, column, true))
     }
     /// Drop later duplicate ROWS, keeping the first (pandas
     /// `drop_duplicates(keep='first')`, over all columns).
     #[pyo3(signature = (keep = "first"))]
-    pub(crate) fn drop_duplicates(&self, keep: &str) -> PyResult<PyDataFrame> {
+    pub(crate) fn drop_duplicates(&self, py: Python<'_>, keep: &str) -> PyResult<PyDataFrame> {
         let df = self.read()?;
-        let last = keep_last(keep)?;
-        if df.width() == 0 {
-            let i = if last { df.height().saturating_sub(1) } else { 0 };
-            return self.derive_rows(&df, &RowSel::range(i, (i + 1).min(df.height())));
-        }
-        let dup = Self::row_duplicated(&df, last)?;
-        let positions: Vec<usize> = (0..df.height()).filter(|&i| !dup[i]).collect();
-        self.derive_rows(&df, &RowSel::Positions(positions))
+        let last = crate::convert::parse_keep_last(keep)?;
+        let dup_keep = if last { DuplicateKeep::Last } else { DuplicateKeep::First };
+        py.detach(|| {
+            if df.width() == 0 {
+                let i = if last { df.height().saturating_sub(1) } else { 0 };
+                return self.derive_rows(&df, &RowSel::range(i, (i + 1).min(df.height())));
+            }
+            let mut budget = MemoryBudget::host_default();
+            let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
+            let ColumnView::Bool(flags, _) = dup.view() else {
+                unreachable!("row_duplicated returns a bool column"); // LCOV_EXCL_LINE
+            };
+            let kept = flags.iter().filter(|&&d| !d).count();
+            let mut positions = reserve_rows(kept, "unique row positions").map_err(pyerr)?;
+            positions.extend((0..df.height()).filter(|&i| !flags[i]));
+            self.derive_rows(&df, &RowSel::Positions(positions))
+        })
     }
     /// True per row for a later duplicate of an earlier row (pandas `duplicated`).
     #[pyo3(signature = (keep = "first"))]
-    pub(crate) fn duplicated(&self, keep: &str) -> PyResult<PySeries> {
+    pub(crate) fn duplicated(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
         let df = self.read()?;
-        let dup = Self::row_duplicated(&df, keep_last(keep)?)?;
-        Ok(PySeries {
-            inner: Series::new(None, Column::bool(dup), Arc::clone(df.index())).map_err(pyerr)?,
+        let last = crate::convert::parse_keep_last(keep)?;
+        let dup_keep = if last { DuplicateKeep::Last } else { DuplicateKeep::First };
+        py.detach(|| {
+            let mut budget = MemoryBudget::host_default();
+            let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;
+            Ok(PySeries {
+                inner: Series::new(None, dup, Arc::clone(df.index())).map_err(pyerr)?,
+            })
         })
     }
     /// The mode of each column as a one-row frame, choosing the smallest value
     /// among tied modes.
-    pub(crate) fn mode(&self) -> PyResult<PyDataFrame> {
+    pub(crate) fn mode(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let df = view.as_ref();
-        let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, Option<usize>> = Default::default();
-        let mut winners = Vec::with_capacity(df.width());
-        let mut any_present = false;
-        for col in df.columns() {
-            let id = col.storage_identity();
-            let pos = match cache.get(&id) {
-                Some(&cached) => cached,
-                None => {
-                    let found = crate::series_reshape::first_mode_row(col)?;
-                    cache.insert(id, found);
-                    found
-                }
-            };
-            any_present |= pos.is_some();
-            winners.push(pos);
-        }
-        if !any_present {
-            return PyDataFrame::plain(
-                DataFrame::new(
-                    df.names().to_vec(),
-                    df.columns().iter().map(|c| c.take(&[])).collect::<Result<Vec<_>, _>>().map_err(pyerr)?,
-                    None,
-                )
-                .map_err(pyerr)?,
-            );
-        }
-        let mut mat = volas_core::MaterializationPlan::new("mode frame bytes", 1);
-        let first_slot = mat.next_slot();
-        for (col, &pos) in df.columns().iter().zip(&winners) {
-            let kind = match pos {
-                Some(i) => col.gather_buffer_kind(std::iter::once(i), 0, 0).map_err(pyerr)?,
-                None => Column::na_buffer_kind(col.dtype(), 1),
-            };
-            mat.push(kind, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
-        }
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget).map_err(pyerr)?;
-        let mut cols = Vec::with_capacity(df.width());
-        for (idx, (col, pos)) in df.columns().iter().zip(winners).enumerate() {
-            let slot = first_slot.offset(idx);
-            cols.push(match pos {
-                Some(i) => col
-                    .gather_admitted(std::iter::once(i), 0, 0, &mut admitted, slot)
+        py.detach(|| {
+            let df = view.as_ref();
+            let mut budget = MemoryBudget::host_default();
+            let mut cache: volas_core::SeededHashMap<volas_core::ColumnIdentity, Option<Column>> = Default::default();
+            let mut winners = Vec::with_capacity(df.width());
+            let mut any_present = false;
+            for col in df.columns() {
+                let id = col.storage_identity();
+                let winner = match cache.get(&id) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let modes = col.mode(true, &mut budget).map_err(pyerr)?;
+                        let first = if modes.is_empty() {
+                            None
+                        } else {
+                            Some(modes.take(&[0]).map_err(pyerr)?)
+                        };
+                        cache.insert(id, first.clone());
+                        first
+                    }
+                };
+                any_present |= winner.is_some();
+                winners.push(winner);
+            }
+            if !any_present {
+                return PyDataFrame::plain(
+                    DataFrame::new(
+                        df.names().to_vec(),
+                        df.columns().iter().map(|c| c.take(&[])).collect::<Result<Vec<_>, _>>().map_err(pyerr)?,
+                        None,
+                    )
                     .map_err(pyerr)?,
-                None => Column::na_of_admitted(col.dtype(), 1, &mut admitted, slot).map_err(pyerr)?,
-            });
-        }
-        admitted.finish();
-        PyDataFrame::plain(
-            DataFrame::new(df.names().to_vec(), cols, None).map_err(pyerr)?,
-        )
+                );
+            }
+            let mut cols = Vec::with_capacity(df.width());
+            for (col, winner) in df.columns().iter().zip(winners) {
+                cols.push(match winner {
+                    Some(c) => c,
+                    None => Column::na_of(col.dtype(), 1).map_err(pyerr)?,
+                });
+            }
+            PyDataFrame::plain(
+                DataFrame::new(df.names().to_vec(), cols, None).map_err(pyerr)?,
+            )
+        })
     }
     /// Counts of unique values (pandas `df.value_counts()`); volas has no
     /// MultiIndex, so only a single-column frame is supported — call it on the
     /// column (`df[col].value_counts()`) otherwise.
-    pub(crate) fn value_counts(&self) -> PyResult<PySeries> {
+    pub(crate) fn value_counts(&self, py: Python<'_>) -> PyResult<PySeries> {
         let view = self.read()?;
         let df = view.as_ref();
         if df.width() != 1 {
-            return Err(PyTypeError::new_err(
+            return Err(crate::errors::type_err(
                 "DataFrame.value_counts needs a single column (volas has no MultiIndex); \
                  use df[col].value_counts()",
             ));
         }
         let s = PySeries { inner: df.series_at(0) };
-        s.value_counts(false, true, false, true)
+        s.value_counts(py, false, true, false, true)
     }
 
     /// Sort rows by index label (pandas `sort_index`).
     #[pyo3(signature = (ascending = true))]
-    pub(crate) fn sort_index(&self, ascending: bool) -> PyResult<PyDataFrame> {
+    pub(crate) fn sort_index(&self, py: Python<'_>, ascending: bool) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let df = view.as_ref();
-        if let Some((_, step, len)) = df.index().range_parameters() {
-            let rows = if len <= 1 || (step > 0) == ascending {
-                RowSel::range(0, len)
-            } else {
-                RowSel::Stride(RowStride::new(len - 1, len, -1))
-            };
-            return self.derive_rows(&view, &rows);
-        }
-        let perm = df.index().argsort(ascending).map_err(pyerr)?;
-        self.derive_rows(&view, &RowSel::Positions(perm))
+        py.detach(|| {
+            let df = view.as_ref();
+            if let Some((_, step, len)) = df.index().range_parameters() {
+                let rows = if len <= 1 || (step > 0) == ascending {
+                    RowSel::range(0, len)
+                } else {
+                    RowSel::Stride(RowStride::new(len - 1, len, -1))
+                };
+                return self.derive_rows(&view, &rows);
+            }
+            let perm = df.index().argsort(ascending).map_err(pyerr)?;
+            self.derive_rows(&view, &RowSel::Positions(perm))
+        })
     }
 
     /// Move the row index into an `'index'` column and restore a RangeIndex
@@ -173,11 +192,12 @@ impl PyDataFrame {
     #[pyo3(signature = (drop = false))]
     pub(crate) fn reset_index(&self, drop: bool) -> PyResult<PyDataFrame> {
         let view = self.read()?;
+        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
         // Restore the index's name as the new column label (pandas parity); an unnamed
         // index falls back to "index". A new series of the data columns.
-        let label = (!drop).then(|| view.index().name().unwrap_or("index").to_string());
-        let inner = view.reset_index(label.as_deref()).map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
+        let label = (!drop).then(|| base.index().name().unwrap_or("index").to_string());
+        let inner = base.reset_index(label.as_deref()).map_err(pyerr)?;
+        self.derive_new_series(inner, TfDerivation::Relabel)
     }
 
     /// Drop rows by index label (`axis=0`) or columns by name (`axis=1`) —
@@ -194,13 +214,13 @@ impl PyDataFrame {
             "raise" => false,
             "ignore" => true,
             other => {
-                return Err(PyValueError::new_err(format!(
+                return Err(crate::errors::val_err(format!(
                     "drop: errors must be 'raise' or 'ignore', got {other:?}"
                 )))
             }
         };
         if !matches!(axis, 0 | 1) {
-            return Err(PyValueError::new_err(format!(
+            return Err(crate::errors::val_err(format!(
                 "No axis named {axis} for object type DataFrame"
             )));
         }
@@ -216,10 +236,10 @@ impl PyDataFrame {
                 let labels = crate::sequence::argument_strings(labels, "labels", "labels")?;
                 let mut drop_names = Vec::with_capacity(labels.len());
                 for n in labels {
-                    match Self::column_position(df, &n) {
-                        Ok(pos) => drop_names.push(df.names()[pos].clone()),
+                    match pf.live_column_position(&n) {
+                        Ok(pos) => drop_names.push(df.frame().names()[pos].clone()),
                         Err(_) if ignore_missing => {}
-                        Err(_) => return Err(PyKeyError::new_err(format!("[{n:?}] not found in axis")).into()),
+                        Err(_) => return Err(crate::errors::key_err(format!("[{n:?}] not found in axis")).into()),
                     }
                 }
                 if !drop_names.iter().any(|name| df.is_computed(name)) {
@@ -233,9 +253,7 @@ impl PyDataFrame {
                         next.refresh_computed(Some(stale))?;
                     }
                 }
-                next.inner = next.inner.drop_columns(&drop_names, |directive, retained| {
-                    volas_directive::inputs_present(crate::bound_directive(directive), retained)
-                }).map_err(pyerr)?;
+                next.inner = next.inner.drop_columns(&drop_names).map_err(pyerr)?;
                 let inner = next.read()?.derive_data(Derivation::Continue)?;
                 return Ok(pf.derive_frame(inner, Derivation::Continue, TfDerivation::Project)?);
             }
@@ -255,7 +273,7 @@ impl PyDataFrame {
                     Err(LabelError::Conversion(err)) => return Err(err),
                 };
                 match position {
-                    None if !ignore_missing => Err(PyKeyError::new_err("label not found in axis")),
+                    None if !ignore_missing => Err(crate::errors::key_err("label not found in axis")),
                     position => Ok(std::ops::ControlFlow::Continue(position)),
                 }
             };
@@ -322,13 +340,17 @@ impl PyDataFrame {
     ///
     /// Returns:
     ///     DataFrame: the resampled, tf-aware frame.
-    #[pyo3(signature = (time_frame, cumulators = None, *, skipna = true, min_count = 1, nan_policy = "propagate"))]
+    #[pyo3(
+        signature = (time_frame, cumulators = None, *, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"),
+        text_signature = "($self, time_frame, cumulators=None, *, skipna=True, min_count=1, nan_policy='propagate')"
+    )]
     pub(crate) fn cumulate(
         &self,
+        py: Python<'_>,
         time_frame: &Bound<'_, PyAny>,
         cumulators: Option<&Bound<'_, PyDict>>,
         skipna: bool,
-        #[pyo3(from_py_with = crate::convert::extract_integer)] min_count: i64,
+        #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PyDataFrame> {
         let options = crate::reduction::options(skipna, min_count, nan_policy)?;
@@ -336,7 +358,7 @@ impl PyDataFrame {
         let view = self.read()?;
         if let Some(tfs) = &self.tf {
             if !tfs.time_frame().can_coarsen(target) {
-                return Err(PyValueError::new_err(format!(
+                return Err(crate::errors::val_err(format!(
                     "cannot cumulate {} -> {}: the target is not a whole multiple of the source frame",
                     tfs.time_frame().label(),
                     target.label()
@@ -345,24 +367,31 @@ impl PyDataFrame {
         }
         // The data columns only, starting a new series: a cached directive column is not
         // data of the coarse frame — requested there, it is computed over the coarse bars.
-        let base = view.derive_data(Derivation::NewSeries)?;
-        let spec = build_agg_spec_for(cumulators, &base)?.with_reduction_options(options);
+        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
+        let spec = build_agg_spec_for(cumulators, view.physical().frame(), |n| view.physical().is_computed(n))?
+            .with_reduction_options(options);
         if let Some(tfs) = &self.tf {
             if tfs.time_frame() == target {
                 if !tfs.same_cumulators(&spec, base.names()) {
-                    return Err(PyValueError::new_err(
+                    return Err(crate::errors::val_err(
                         "cannot cumulate to the same time frame with different cumulators",
                     ));
                 }
-                return self.derive_frame(base, Derivation::NewSeries, TfDerivation::Keep);
+                return self.derive_new_series(base, TfDerivation::Keep);
             }
         }
-        let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
-        let (frame, open, aggregate, empty_raw_seed) = cum.into_parts().map_err(pyerr)?;
-        // The result is a fresh frame (no cached directive columns -> cursor 0)
-        // that carries the open period's fine bars so further appends fold in.
-        let tf = Box::new(TfState::from_cumulated(target, spec, open, aggregate, empty_raw_seed));
-        self.derive_frame(frame, Derivation::NewSeries, TfDerivation::Replace(tf))
+        let (frame, tf) = py.detach(|| {
+            let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
+            let (frame, forming) = cum.into_parts().map_err(pyerr)?;
+            // The result is a fresh frame (no cached directive columns -> cursor 0)
+            // that carries the open period's fine bars so further appends fold in.
+            let tf = match forming {
+                Some(bar) => Box::new(bar),
+                None => Box::new(FormingBar::seeded(target, spec, &frame).map_err(pyerr)?),
+            };
+            Ok::<_, PyErr>((frame, tf))
+        })?;
+        self.derive_new_series(frame, TfDerivation::Replace(tf))
     }
 
     /// Rename columns (pandas `rename(columns={old: new})`), returning a new
@@ -370,7 +399,7 @@ impl PyDataFrame {
     #[pyo3(signature = (columns))]
     pub(crate) fn rename(&self, columns: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let df = view.as_ref();
+        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
         let items = crate::sequence::dict_items(columns);
         let mut mapping = HashMap::with_capacity(items.len());
         let mut sources: volas_core::SeededHashMap<usize, String> =
@@ -379,37 +408,31 @@ impl PyDataFrame {
             let (k, v) = entry?;
             let from = k.extract::<String>()?;
             let to = v.extract::<String>()?;
-            if let Ok(pos) = Self::column_position(df, &from) {
-                if !df.is_computed_at(pos) {
-                    let actual = df.names()[pos].as_str();
-                    if let Some(prev) = sources.insert(pos, from.clone()) {
-                        return Err(PyValueError::new_err(format!(
-                            "rename: conflicting keys {prev:?} and {from:?} both name column {actual:?}"
-                        )));
-                    }
-                    mapping.insert(actual.to_string(), to);
-                }
+            if let Ok(pos) = Self::column_position(&base, &from) {
+                let actual = base.names()[pos].as_str();
+                record_unique_column_key(&mut sources, pos, from, actual, "rename")?;
+                mapping.insert(actual.to_string(), to);
             }
         }
         // a rename must not collide two columns onto one name (duplicate
         // column names violate the unique-name contract) — fail-loud. A rename is a
         // new series of the data columns: the cached ones are not carried.
-        let result: Vec<String> = df
-            .data_names()
-            .into_iter()
-            .map(|n| mapping.get(&n).cloned().unwrap_or(n))
+        let result: Vec<String> = base
+            .names()
+            .iter()
+            .map(|n| mapping.get(n).cloned().unwrap_or_else(|| n.clone()))
             .collect();
         let mut seen = volas_core::SeededHashSet::with_capacity_and_hasher(result.len(), Default::default());
         for n in &result {
             if !seen.insert(n) {
-                return Err(PyValueError::new_err(format!(
+                return Err(crate::errors::val_err(format!(
                     "rename would produce duplicate column {n:?}"
                 )));
             }
         }
-        Self::validate_data_names(result.iter().map(String::as_str))?;
-        let inner = df.rename(&mapping).map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Rename(&mapping))
+        volas_directive::live::namespace::validate_data_names(result.iter().map(String::as_str)).map_err(pyerr)?;
+        let inner = base.rename(&mapping).map_err(pyerr)?;
+        self.derive_new_series(inner, TfDerivation::Rename(&mapping))
     }
 
     /// Move a column into the row index (pandas `set_index(col)`), returning a
@@ -417,13 +440,11 @@ impl PyDataFrame {
     #[pyo3(signature = (keys))]
     pub(crate) fn set_index(&self, keys: &str) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let pos = Self::column_position(&view, keys)?;
-        let name = view.names()[pos].as_str();
-        if view.is_computed_at(pos) {
-            return Err(pyerr(VolasError::ColumnNotFound(keys.to_string())));
-        }
-        let inner = view.set_index(name).map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
+        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
+        let pos = Self::column_position(&base, keys)?;
+        let name = base.names()[pos].as_str();
+        let inner = base.set_index(name).map_err(pyerr)?;
+        self.derive_new_series(inner, TfDerivation::Relabel)
     }
 
     /// Cast columns to new dtypes (pandas `astype({col: dtype})`), returning a
@@ -431,7 +452,7 @@ impl PyDataFrame {
     /// recomputed from the cast columns when it is asked for again.
     pub(crate) fn astype(&self, dtypes: &Bound<'_, PyDict>) -> PyResult<PyDataFrame> {
         let view = self.read()?;
-        let base = view.derive_data(Derivation::NewSeries)?;
+        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
         let items = crate::sequence::dict_items(dtypes);
         let mut targets = Vec::with_capacity(items.len());
         let mut seen: volas_core::SeededHashMap<usize, String> =
@@ -441,16 +462,12 @@ impl PyDataFrame {
             let name = k.extract::<String>()?;
             let dt = v.extract::<String>()?;
             let pos = Self::column_position(&base, &name)?;
-            let actual = base.names()[pos].clone();
-            if let Some(prev) = seen.insert(pos, name.clone()) {
-                return Err(PyValueError::new_err(format!(
-                    "astype: conflicting keys {prev:?} and {name:?} both name column {actual:?}"
-                )));
-            }
+            let actual = base.names()[pos].as_str();
+            record_unique_column_key(&mut seen, pos, name, actual, "astype")?;
             targets.push((pos, parse_cast_target(&dt)?));
         }
         let inner = base.cast_columns(&targets, 0).map_err(pyerr)?;
-        self.derive_frame(inner, Derivation::NewSeries, TfDerivation::Relabel)
+        self.derive_new_series(inner, TfDerivation::Relabel)
     }
 }
 
@@ -460,127 +477,5 @@ impl PyDataFrame {
         let pos = Self::column_position(df, column)?;
         let order = df.columns()[pos].top_positions(n, ascending).map_err(pyerr)?;
         self.derive_rows(df, &RowSel::Positions(order))
-    }
-
-    /// Row-level duplicate mask over all columns, borrowing cell values and
-    /// deduplicating pointer-identical columns so shared-buffer frames stay O(rows).
-    fn row_duplicated(df: &Fresh<'_>, last: bool) -> PyResult<Vec<bool>> {
-        use std::hash::{BuildHasher, Hash, Hasher};
-        enum RowBucket {
-            One(usize),
-            // Keeps RowBucket 16 B in the common non-colliding single-row case.
-            #[allow(clippy::box_collection)]
-            Many(Box<Vec<usize>>),
-        }
-        let h = df.height();
-        if df.width() == 0 {
-            let mut out = volas_core::repeat_rows(true, h, "duplicate flags").map_err(pyerr)?;
-            let i = if last { h.saturating_sub(1) } else { 0 };
-            if let Some(kept) = out.get_mut(i) { *kept = false; }
-            return Ok(out);
-        }
-        let mut unique_ids = volas_core::SeededHashSet::default();
-        let unique_cols: Vec<&Column> = df
-            .columns()
-            .iter()
-            .filter(|c| unique_ids.insert(c.storage_identity()))
-            .collect();
-        if unique_cols.len() == 1 {
-            return crate::series::duplicated_mask_keep(unique_cols[0], if last { "last" } else { "first" });
-        }
-        let mut out = if last {
-            volas_core::repeat_rows(false, h, "duplicate flags").map_err(pyerr)?
-        } else {
-            reserve_rows(h, "duplicate flags").map_err(pyerr)?
-        };
-        let out_bytes = out.capacity() as u128;
-        let hasher_builder = volas_core::SeededHashBuilder::default();
-        let row_hash = |i: usize| -> u64 {
-            let mut hasher = hasher_builder.build_hasher();
-            for col in &unique_cols {
-                crate::series::cell_key(col, i).hash(&mut hasher);
-            }
-            hasher.finish()
-        };
-        let rows_equal = |a: usize, b: usize| -> bool {
-            unique_cols
-                .iter()
-                .all(|col| crate::series::cell_key(col, a) == crate::series::cell_key(col, b))
-        };
-        let mut buckets: volas_core::SeededHashMap<u64, RowBucket> = Default::default();
-        let budget = volas_core::MemoryBudget::host_default();
-        let mut overflow_bytes = 0u128;
-        let mut mark = |i: usize| -> PyResult<bool> {
-            let hash = row_hash(i);
-            let buckets_cap = buckets.capacity();
-            if let Some(bucket) = buckets.get_mut(&hash) {
-                match bucket {
-                    RowBucket::One(prev) => {
-                        let prev = *prev;
-                        if rows_equal(prev, i) {
-                            return Ok(true);
-                        }
-                        let mut list = volas_core::reserve_rows(2, "duplicate row bucket").map_err(pyerr)?;
-                        list.push(prev);
-                        list.push(i);
-                        overflow_bytes = overflow_bytes.saturating_add(
-                            (list.capacity() as u128)
-                                .saturating_mul(std::mem::size_of::<usize>() as u128),
-                        );
-                        *bucket = RowBucket::Many(Box::new(list));
-                        return Ok(false);
-                    }
-                    RowBucket::Many(list) => {
-                        if list.iter().any(|&prev| rows_equal(prev, i)) {
-                            return Ok(true);
-                        }
-                        if list.len() == list.capacity() {
-                            let before_cap = list.capacity();
-                            let base = out_bytes
-                                .saturating_add(overflow_bytes)
-                                .saturating_add(volas_core::hashmap_table_bytes::<u64, RowBucket>(buckets_cap));
-                            volas_core::grow_vec_with_base(&budget, base, list, h, "duplicate row bucket")
-                                .map_err(pyerr)?;
-                            overflow_bytes = overflow_bytes.saturating_add(
-                                (list.capacity().saturating_sub(before_cap) as u128)
-                                    .saturating_mul(std::mem::size_of::<usize>() as u128),
-                            );
-                        }
-                        list.push(i);
-                        return Ok(false);
-                    }
-                }
-            }
-            if buckets.len() == buckets.capacity() {
-                volas_core::grow_hashmap_with_base(
-                    &budget,
-                    out_bytes.saturating_add(overflow_bytes),
-                    &mut buckets,
-                    h,
-                    "duplicate row table",
-                )
-                .map_err(pyerr)?;
-            }
-            buckets.insert(hash, RowBucket::One(i));
-            Ok(false)
-        };
-        if last {
-            for i in (0..h).rev() {
-                out[i] = mark(i)?;
-            }
-        } else {
-            for i in 0..h {
-                out.push(mark(i)?);
-            }
-        }
-        Ok(out)
-    }
-}
-
-fn keep_last(keep: &str) -> PyResult<bool> {
-    match keep {
-        "first" => Ok(false),
-        "last" => Ok(true),
-        other => Err(PyValueError::new_err(format!("keep must be 'first' or 'last', got {other:?}"))),
     }
 }

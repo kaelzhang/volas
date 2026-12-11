@@ -1,28 +1,24 @@
 //! `DataFrame` import / export (NumPy, CSV, pandas, Arrow) and directive evaluation.
 
-
-use numpy::PyArrayDescr;
-use volas_core::{datetime::FractionalSeconds, ColumnView};
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
 use pyo3::Borrowed;
-use volas_core::{
-    Column, DataFrame, IndicatorOptions,
-};
+use volas_core::{Column, ColumnView, DataFrame, IndicatorOptions, MemoryBudget, VolasError};
 use volas_directive::parse;
 
-use crate::convert::PandasBackend;
-use crate::format::{
-    cell_to_csv, datetime_precision, index_label_csv, push_csv_record, reserve_text,
-};
-#[allow(unused_imports)]
-use crate::*;
+use crate::convert::borrowed;
+use crate::errors::pyerr;
+use crate::frame::PyDataFrame;
+use crate::numpy_export::{column_into_numpy, column_to_numpy_with, columns_to_numpy_with};
+use crate::pandas_export::PandasBackend;
+use crate::parse_ff;
+use crate::series::PySeries;
+use crate::series_support::require_comparable_indexes;
 
 /// Guard a `fill_into` destination's shape against the expected `(h, w)`.
 fn check_fill_shape(shape: &[usize], h: usize, w: usize) -> PyResult<()> {
     if shape != [h, w] {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "fill_into: `out` shape {shape:?} does not match the frame's ({h}, {w})"
         )));
     }
@@ -46,7 +42,10 @@ impl<'py> FromPyObject<'_, 'py> for FillNames<'py> {
         } else if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
             Self::Tuple(tuple.to_owned())
         } else {
-            return Ok(Self::Sequence(crate::sequence::string_items(&obj, "column labels")?));
+            return Ok(Self::Sequence(crate::sequence::string_items(
+                &obj,
+                "column labels",
+            )?));
         };
         names.visit(|_, _| Ok(()))?;
         Ok(names)
@@ -99,6 +98,15 @@ fn visit_fill_columns(
     }
 }
 
+#[inline]
+fn quiet_f32(value: f32) -> f32 {
+    // LLVM elides a float32 → float64 → float32 round trip. Reproduce the
+    // bit it sets on signaling NaNs, preserving the payload and sign.
+    let bits = value.to_bits();
+    let nan = (bits & 0x7fff_ffff) > f32::INFINITY.to_bits();
+    f32::from_bits(bits | ((nan as u32) << 22))
+}
+
 fn fill_array<T: numpy::Element + Copy>(
     view: &crate::frame::Fresh<'_>,
     columns: Option<&FillNames<'_>>,
@@ -108,7 +116,7 @@ fn fill_array<T: numpy::Element + Copy>(
     convert: impl Fn(f64) -> T,
     cell: impl Fn(&Column, usize) -> T,
 ) -> PyResult<()> {
-    let frame = view.physical();
+    let frame = view.physical().frame();
     let rows = view.rows();
     use numpy::PyUntypedArrayMethods;
     let width = columns.map_or_else(|| frame.width(), FillNames::len);
@@ -123,27 +131,50 @@ fn fill_array<T: numpy::Element + Copy>(
         };
         filler = crate::export_target::flexible::admit_fill(value, &target)?.extract()?;
     }
+    let exact = volas_core::numeric::ExactTarget::from_dtype(dtype).ok_or_else(|| {
+        pyerr(volas_core::VolasError::DType(format!(
+            "fill_into needs a float destination, not {dtype}"
+        )))
+    })?;
     visit_fill_columns(frame, columns, |_, source| {
         let (col, start) = view.cells(source);
-        crate::export_target::check_float(col, start..start + rows, if dtype == volas_core::DType::F32 { 24 } else { 53 })
+        crate::export_target::check_float(
+            col,
+            start..start + rows,
+            exact,
+            Some(&frame.names()[source]),
+        )
     })?;
-    let mut output = crate::numpy_output::numpy_output::<T>(out, "fill_into: `out`")?
-        .ok_or_else(|| PyTypeError::new_err("the destination dtype changed during fill admission"))?;
+    let mut output =
+        crate::numpy_output::numpy_output::<T>(out, "fill_into: `out`")?.ok_or_else(|| {
+            pyerr(volas_core::VolasError::DType(
+                "the destination dtype changed during fill admission".into(),
+            ))
+        })?;
     check_fill_shape(output.shape(), rows, width)?;
-    let Some(mut array) = output.cells() else { return Ok(()) };
+    let Some(mut array) = output.cells() else {
+        return Ok(());
+    };
     visit_fill_columns(frame, columns, |dest, source| {
         let (col, start) = view.cells(source);
         for (offset, slot) in array.column_mut(dest).iter_mut().enumerate() {
             let row = start + offset;
-            *slot = if col.is_valid(row) { cell(col, row) } else { convert(filler) };
+            *slot = if col.is_valid(row) {
+                cell(col, row)
+            } else {
+                convert(filler)
+            };
         }
         Ok(())
     })
 }
 
-fn visit_fill_missing(view: &crate::frame::Fresh<'_>, columns: Option<&FillNames<'_>>) -> PyResult<bool> {
+fn visit_fill_missing(
+    view: &crate::frame::Fresh<'_>,
+    columns: Option<&FillNames<'_>>,
+) -> PyResult<bool> {
     let mut missing = false;
-    visit_fill_columns(view.physical(), columns, |_, source| {
+    visit_fill_columns(view.physical().frame(), columns, |_, source| {
         let (col, start) = view.cells(source);
         missing |= (start..start + view.rows()).any(|row| !col.is_valid(row));
         Ok(())
@@ -153,7 +184,6 @@ fn visit_fill_missing(view: &crate::frame::Fresh<'_>, columns: Option<&FillNames
 
 #[pymethods]
 impl PyDataFrame {
-
     /// Evaluate an indicator directive and return its values as a NumPy array.
     ///
     /// A pure, stateless evaluation leaves the frame untouched. A matching cached
@@ -198,13 +228,20 @@ impl PyDataFrame {
         window_basis: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
-        let dtype = dtype.map(|name| -> PyResult<_> {
-            let dtype = py.import("numpy")?.call_method1("dtype", (name,))?.cast_into::<PyArrayDescr>()?;
-            Ok(dtype.into_any())
-        }).transpose()?;
-        let col = self.evaluate_export(directive, options)?;
+        let dtype = dtype
+            .map(|name| {
+                Ok::<_, PyErr>(
+                    crate::numpy_export::requested_descr(
+                        py,
+                        pyo3::types::PyString::new(py, name).as_any(),
+                    )?
+                    .into_any(),
+                )
+            })
+            .transpose()?;
+        let col = self.evaluate_export(py, directive, options)?;
         if dtype.is_none() && na_value.is_none() {
-            return column_into_numpy(py, col, directive);
+            return column_into_numpy(py, col);
         }
         column_to_numpy_with(py, &col, Some(directive), dtype.as_ref(), na_value.as_ref())
     }
@@ -217,18 +254,25 @@ impl PyDataFrame {
     ///
     /// Returns:
     ///     Series
-    pub(crate) fn get_column(&mut self, key: &str) -> PyResult<PySeries> {
-        let name = self.column_name(key).ok_or_else(|| pyerr(VolasError::ColumnNotFound(key.to_string())))?;
-        if self.inner.is_computed(&name) {
-            self.refresh_computed(Some(&name))?;
-        }
-        self.present_series(name)
+    pub(crate) fn get_column(&mut self, py: Python<'_>, key: &str) -> PyResult<PySeries> {
+        py.detach(|| {
+            let name = self
+                .column_name(key)
+                .ok_or_else(|| pyerr(VolasError::ColumnNotFound(key.to_string())))?;
+            if self.inner.is_computed(&name) {
+                self.refresh_computed(Some(&name))?;
+            }
+            self.present_series(name)
+        })
     }
 
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
-        Ok(Self::from_parts(self.inner.try_clone().map_err(pyerr)?, self.tf.clone(), self.window.clone()))
+        Ok(Self::from_parts(
+            self.inner.try_clone().map_err(pyerr)?,
+            self.tf.clone(),
+        ))
     }
 
     /// Convert to a `pandas.DataFrame`, keeping the index and its zone.
@@ -236,10 +280,16 @@ impl PyDataFrame {
     /// exact integers, and distinguishes NA from valid floating-point NaN.
     /// `'pyarrow'` uses Arrow-backed columns and preserves their validity.
     /// `'numpy'` writes both floating-point states as NaN, promotes integers with
-    /// NA to float64, and raises `OverflowError` if a present integer in such a
-    /// column lies outside ±2⁵³. NumPy-backed datetime columns use `datetime64[ns, UTC]`.
+    /// NA to float64, and raises `PrecisionLossError` (`ValueError`) if a present
+    /// integer cannot be represented exactly in float64 (every integer within ±2⁵³
+    /// is exact; outside, values like `2**60` are accepted while `2**53 + 1` raises).
+    /// NumPy-backed datetime columns use `datetime64[ns, UTC]`.
     #[pyo3(signature = (dtype_backend = "numpy_nullable"))]
-    pub(crate) fn to_pandas<'py>(&self, py: Python<'py>, dtype_backend: &str) -> PyResult<Bound<'py, PyAny>> {
+    pub(crate) fn to_pandas<'py>(
+        &self,
+        py: Python<'py>,
+        dtype_backend: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let view = self.read()?;
         crate::pandas_export::frame_to_pandas(py, view.as_ref(), dtype_backend)
     }
@@ -257,6 +307,7 @@ impl PyDataFrame {
     #[pyo3(signature = (path = None, sep = ",", index = true, header = true, na_rep = "", columns = None, float_format = None))]
     pub(crate) fn to_csv(
         &self,
+        py: Python<'_>,
         path: Option<std::path::PathBuf>,
         sep: &str,
         index: bool,
@@ -265,66 +316,43 @@ impl PyDataFrame {
         columns: Option<&Bound<'_, PyAny>>,
         float_format: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
+        let columns =
+            crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
         // Windowed: emit only the logical M rows (a zero-cost borrow when unbounded)
         // — the CSV never carries the hidden margin.
         let view = self.read()?;
         let df = view.as_ref();
         let ff = parse_ff(float_format)?;
-        crate::readers::csv_delimiter(sep)?;
-        let names = df.names();
-        let positions: Vec<usize> = match &columns {
-            Some(cols) => cols
-                .iter()
-                .map(|n| Self::column_position(df, n))
-                .collect::<PyResult<_>>()?,
-            None => (0..df.width()).collect(),
+        let sep_byte = crate::readers::csv_delimiter(sep)?;
+        let positions: Option<Vec<usize>> = match &columns {
+            Some(cols) => {
+                let mut pos = Vec::with_capacity(cols.len());
+                for n in cols {
+                    pos.push(Self::column_position(df, n)?);
+                }
+                Some(pos)
+            }
+            None => None,
         };
-        if !index && positions.is_empty() {
-            return Err(PyValueError::new_err(
-                "to_csv: a record with no field cannot be read back; select a column or write the index",
-            ));
-        }
-        let mut out = String::new();
-        let field_count = positions.len() + usize::from(index);
-        // Each row needs a newline and one delimiter between consecutive fields.
-        let minimum = df.height() as u128 * field_count as u128;
-        volas_core::admit_bytes(df.height(), minimum, "CSV bytes").map_err(pyerr)?;
-        reserve_text(&mut out, minimum.min(usize::MAX as u128) as usize, "CSV bytes")?;
-        let mut fields = volas_core::reserve_rows::<String>(field_count, "CSV fields").map_err(pyerr)?;
-        let columns: Vec<_> = positions.iter().map(|&j| {
-            let column = &df.columns()[j];
-            let precision = match column.view() {
-                ColumnView::Datetime(values, valid) => datetime_precision(
-                    (0..values.len()).filter(|&row| valid.is_valid(row)).map(|row| values[row]),
-                ),
-                _ => FractionalSeconds::Seconds,
-            };
-            (column, precision)
-        }).collect();
-        if header {
-            if index {
-                // pandas writes the index name, or an empty field for an unnamed index.
-                fields.push(df.index().name().unwrap_or("").to_string());
-            }
-            fields.extend(positions.iter().map(|&j| names[j].clone()));
-            push_csv_record(&mut out, &fields, sep)?;
-        }
-        for i in 0..df.height() {
-            fields.clear();
-            if index {
-                fields.push(index_label_csv(df.index(), i));
-            }
-            fields.extend(columns.iter().map(|&(column, precision)| cell_to_csv(column, i, na_rep, ff, precision)));
-            push_csv_record(&mut out, &fields, sep)?;
-        }
-        match path {
+        let opts = volas_io::WriteCsvOptions {
+            sep: sep_byte,
+            na_rep,
+            float_format: ff,
+            header,
+            index,
+            columns: positions.as_deref(),
+        };
+        py.detach(|| match path {
             Some(p) => {
-                std::fs::write(&p, out).map_err(|e| pyerr(VolasError::io(&e, &p)))?;
+                volas_io::write_csv_path(df, &p, &opts).map_err(pyerr)?;
                 Ok(None)
             }
-            None => Ok(Some(out)),
-        }
+            None => {
+                let mut budget = MemoryBudget::host_default();
+                let out = volas_io::frame_to_csv_string(df, &opts, &mut budget).map_err(pyerr)?;
+                Ok(Some(out))
+            }
+        })
     }
 
     /// Arrow PyCapsule stream protocol — exposes the whole frame to Arrow consumers
@@ -332,7 +360,7 @@ impl PyDataFrame {
     /// A `requested_schema` capsule is honoured best-effort: a struct with one field per
     /// column, named as the columns in order, each of a type its column's values can be
     /// represented in, gets the native dtypes, which the consumer casts; an incompatible
-    /// request (another field count, name or type family) raises `ValueError`.
+    /// request (another field count, name or type family) raises `DTypeError` (a `TypeError`).
     #[pyo3(signature = (requested_schema = None))]
     pub(crate) fn __arrow_c_stream__<'py>(
         &self,
@@ -341,7 +369,13 @@ impl PyDataFrame {
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let view = self.read()?;
         let df = view.as_ref();
-        crate::arrow::frame_c_stream(py, df.names(), df.columns(), df.height(), requested_schema.as_ref())
+        crate::arrow::frame_c_stream(
+            py,
+            df.names(),
+            df.columns(),
+            df.height(),
+            requested_schema.as_ref(),
+        )
     }
 
     /// Build a volas `DataFrame` from a `pandas.DataFrame` (the inverse of
@@ -350,11 +384,18 @@ impl PyDataFrame {
     /// a plain-string `object` column becomes a `str` column (a mixed `object` column is
     /// rejected — volas has no `object` dtype). Datetime columns and a datetime *index*
     /// are carried as native `datetime64[ns]` instants (no string round-trip), and a
-    /// tz-aware index keeps its zone for display. pandas is imported lazily, so volas
-    /// stays pandas-free at import.
+    /// tz-aware index keeps its zone for display. By default (`nan_to_na=None`), NumPy-backed
+    /// floating-point `NaN` values become `volas.NA` while masked/nullable/Arrow columns keep
+    /// `NA` and `NaN` distinct; pass `nan_to_na=False` to preserve floating-point `NaN` as a
+    /// value or `nan_to_na=True` to convert valid `NaN` to `volas.NA` across all float columns.
+    /// pandas is imported lazily, so volas stays pandas-free at import.
     #[staticmethod]
     #[pyo3(signature = (pdf, *, nan_to_na = None))]
-    pub(crate) fn from_pandas(py: Python<'_>, pdf: &Bound<'_, PyAny>, nan_to_na: Option<bool>) -> PyResult<PyDataFrame> {
+    pub(crate) fn from_pandas(
+        py: Python<'_>,
+        pdf: &Bound<'_, PyAny>,
+        nan_to_na: Option<bool>,
+    ) -> PyResult<PyDataFrame> {
         crate::pandas::frame_from_pandas(py, pdf, crate::reduction::nan_mode(nan_to_na))
     }
 
@@ -363,17 +404,31 @@ impl PyDataFrame {
     /// `copy=False` borrows matching buffers; `copy=True` takes an owned snapshot; the producer and every alias must never write
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`.
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
+    /// By default (`nan_to_na=None` or `False`), valid floating-point `NaN` is preserved as a value distinct from `volas.NA`; pass `nan_to_na=True` to convert valid `NaN` to `volas.NA`.
     #[staticmethod]
     #[pyo3(signature = (data, *, copy = volas_arrow::DEFAULT_IMPORT_COPY, max_bytes = None, nan_to_na = None), text_signature = "(data, *, copy=False, max_bytes=None, nan_to_na=None)")]
-    pub(crate) fn from_arrow(data: &Bound<'_, PyAny>, copy: bool, max_bytes: Option<crate::arrow::MaxBytes>, nan_to_na: Option<bool>) -> PyResult<PyDataFrame> {
-        let options = volas_arrow::ImportOptions { copy, max_bytes: max_bytes.map(|m| m.0), nan_to_na: crate::reduction::nan_mode(nan_to_na).unwrap_or(volas_core::FloatNaNMode::Preserve) };
+    pub(crate) fn from_arrow(
+        data: &Bound<'_, PyAny>,
+        copy: bool,
+        max_bytes: Option<crate::arrow::MaxBytes>,
+        nan_to_na: Option<bool>,
+    ) -> PyResult<PyDataFrame> {
+        let options = volas_arrow::ImportOptions {
+            copy,
+            max_bytes: max_bytes.map(|m| m.0),
+            nan_to_na: crate::reduction::nan_mode(nan_to_na)
+                .unwrap_or(volas_core::FloatNaNMode::Preserve),
+        };
         let (names, cols, height) = crate::arrow::frame_from_arrow_obj(data, options)?;
         let frame = DataFrame::from_columns(names, cols, height).map_err(pyerr)?;
         PyDataFrame::plain(frame)
     }
 
     /// Export as a `pyarrow.Table` (zero-copy where dtypes match; requires pyarrow).
-    pub(crate) fn to_arrow<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    pub(crate) fn to_arrow<'py>(
+        slf: &Bound<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         py.import(pyo3::intern!(py, "pyarrow"))?
             .call_method1(pyo3::intern!(py, "table"), (slf,))
     }
@@ -381,7 +436,7 @@ impl PyDataFrame {
     /// Export visible rows as a 2-D NumPy array.
     /// A homogeneous frame keeps its dtype. A mixed frame uses Python objects.
     /// With a nullable integer or boolean column, omitting both `dtype` and
-    /// `na_value` raises `TypeError`. An inexact numeric cast raises `OverflowError`.
+    /// `na_value` raises `TypeError`. An inexact numeric cast raises `PrecisionLossError` (`ValueError`).
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
         &self,
@@ -419,25 +474,50 @@ impl PyDataFrame {
         let view = self.read()?;
         let df = view.as_ref();
         let fill = na_value.as_ref();
-        let explicit = |cols: &[Column], height: usize, dtype: &str, frame: bool| -> PyResult<u128> {
+        let explicit = |cols: &[Column],
+                        names: crate::numpy_export::ColumnNames<'_>,
+                        height: usize,
+                        dtype: &str,
+                        frame: bool|
+         -> PyResult<u128> {
             let dtype = PyString::new(py, dtype).into_any();
-            crate::numpy_export::explicit_export(py, cols, height, &dtype, fill, frame)?.peak(cols)
+            crate::numpy_export::explicit_export(py, cols, names, height, &dtype, fill, frame)?
+                .peak(cols, names)
         };
         let exec = || -> PyResult<Column> {
-            let directive = directive.ok_or_else(|| PyValueError::new_err("an exec plan needs its directive"))?;
-            self.evaluate_export(directive, IndicatorOptions::default())
+            let directive = directive
+                .ok_or_else(|| crate::errors::val_err("an exec plan needs its directive"))?;
+            self.evaluate_export(py, directive, IndicatorOptions::default())
         };
         let typed = dtype.unwrap_or("object");
         Ok(match export {
-            FrameExport::Numpy => crate::numpy_export::matrix_plan(py, df.columns(), df.height(), fill)?.peak(),
-            FrameExport::NumpyObject | FrameExport::NumpyDtype => explicit(df.columns(), df.height(), typed, true)?,
-            FrameExport::Index => crate::convert::index_plan(py, &self.meta().labels().index())?.peak(),
+            FrameExport::Numpy => {
+                crate::numpy_export::matrix_plan(py, df.columns(), df.height(), fill)?.peak()
+            }
+            FrameExport::NumpyObject | FrameExport::NumpyDtype => explicit(
+                df.columns(),
+                crate::numpy_export::ColumnNames::Frame(df.names()),
+                df.height(),
+                typed,
+                true,
+            )?,
+            FrameExport::Index => {
+                crate::convert::index_plan(py, &*self.meta().labels().index()?)?.peak()
+            }
             FrameExport::Exec => crate::numpy_export::default_plan(py, &exec()?, fill)?.peak(),
             FrameExport::ExecObject | FrameExport::ExecDtype => {
                 let col = exec()?;
-                explicit(std::slice::from_ref(&col), col.len(), typed, false)?
+                explicit(
+                    std::slice::from_ref(&col),
+                    crate::numpy_export::ColumnNames::Single(directive),
+                    col.len(),
+                    typed,
+                    false,
+                )?
             }
-            FrameExport::Masked => crate::numpy_export::masked_plan(py, df.columns(), df.height(), true)?.peak(),
+            FrameExport::Masked => {
+                crate::numpy_export::masked_plan(py, df.columns(), df.height(), true)?.peak()
+            }
             FrameExport::Pandas | FrameExport::PandasNumpy | FrameExport::PandasArrow => {
                 let backend = match export {
                     FrameExport::PandasNumpy => PandasBackend::Numpy,
@@ -478,47 +558,76 @@ impl PyDataFrame {
     ///
     /// The destination must be a writable float32 or float64 array of shape
     /// `(len(df), len(columns))`. An NA becomes NaN unless `na_value` is provided.
-    /// The export checks every column before writing. An inexact numeric conversion
-    /// raises `OverflowError` and leaves the destination unchanged.
+    /// The export checks every column before writing: every integer within
+    /// ±2**24 (float32) or ±2**53 (float64) is exact; outside, an integer or
+    /// datetime value raises `PrecisionLossError` (`ValueError`) unless the
+    /// destination holds it exactly, leaving the destination unchanged. A finite
+    /// float value written to float32 takes the nearest float32 value or raises
+    /// `OutOfBoundsError` (`OverflowError`) if it exceeds the float32 range.
     #[pyo3(signature = (out, columns = None, *, na_value = None))]
-    pub(crate) fn fill_into(&self, out: &Bound<'_, PyAny>, columns: Option<FillNames<'_>>, na_value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    pub(crate) fn fill_into(
+        &self,
+        out: &Bound<'_, PyAny>,
+        columns: Option<FillNames<'_>>,
+        na_value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
         let view = self.read()?;
-        let df = view.physical();
+        let df = view.physical().frame();
         let columns = columns.as_ref();
-        // Validate the whole selection before borrowing or writing the output.
-        let mut first_string = None;
+        // Resolve every requested column first (so missing names raise KeyError
+        // before dtype checks), then validate all selected dtypes before writing,
+        // without allocating a column-index buffer.
+        visit_fill_columns(df, columns, |_, _| Ok(()))?;
+        let float_target = numpy::dtype::<f64>(out.py());
         visit_fill_columns(df, columns, |_, j| {
-            if first_string.is_none() && matches!(view.cells(j).0.view(), ColumnView::Str(..)) {
-                first_string = Some(j);
-            }
-            Ok(())
+            let dtype = view.cells(j).0.dtype();
+            let name = df.names()[j].as_str();
+            crate::export_target::admit_dtypes(
+                &float_target,
+                std::iter::once((dtype, Some(name))),
+                true,
+                |name| {
+                    let name = name.expect("fill_into column has a name");
+                    format!("fill_into: column {name:?} is a string column (no float value) — exclude it via columns=")
+                },
+            )
         })?;
-        if let Some(c) = first_string {
-            return Err(PyTypeError::new_err(format!(
-                "fill_into: column \"{}\" is a string column (no float value) — exclude it via columns=",
-                df.names()[c]
-            )));
-        }
         // f32 first (the common NN dtype), then f64; anything else is rejected.
         if out.cast::<numpy::PyArray2<f32>>().is_ok() {
-            return fill_array(&view, columns, out, na_value, volas_core::DType::F32, |x| x as f32, |col, row| {
-                match col.view() {
-                    ColumnView::F32(values, _) => values[row],
+            return fill_array(
+                &view,
+                columns,
+                out,
+                na_value,
+                volas_core::DType::F32,
+                |x| x as f32,
+                |col, row| match col.view() {
+                    ColumnView::F32(values, _) => quiet_f32(values[row]),
                     _ => crate::export_target::float_value(col, row) as f32,
-                }
-            });
+                },
+            );
         }
         if out.cast::<numpy::PyArray2<f64>>().is_ok() {
-            return fill_array(&view, columns, out, na_value, volas_core::DType::F64, |x| x, crate::export_target::float_value);
+            return fill_array(
+                &view,
+                columns,
+                out,
+                na_value,
+                volas_core::DType::F64,
+                |x| x,
+                crate::export_target::float_value,
+            );
         }
-        Err(PyTypeError::new_err(
-            "fill_into: `out` must be a float32 or float64 2-D NumPy array",
-        ))
+        Err(pyerr(volas_core::VolasError::DType(
+            "fill_into: `out` must be a float32 or float64 2-D NumPy array".into(),
+        )))
     }
 
     /// Value equality (same columns + index + values, `NaN == NaN`).
     pub(crate) fn equals(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let Some(other) = borrowed::<PyDataFrame>(other)? else { return Ok(false) };
+        let Some(other) = borrowed::<PyDataFrame>(other)? else {
+            return Ok(false);
+        };
         let (a, b) = (self.read()?, other.read()?);
         require_comparable_indexes(a.index(), b.index())?;
         Ok(a.equals(&b))
@@ -541,31 +650,52 @@ impl PyDataFrame {
         let df = view.as_ref();
         let cols = df.columns();
         if let Some(dt) = dtype {
-            return columns_to_numpy_with(py, cols, df.height(), dt, na_value.as_ref(), true);
+            return columns_to_numpy_with(
+                py,
+                cols,
+                crate::numpy_export::ColumnNames::Frame(df.names()),
+                df.height(),
+                dt,
+                na_value.as_ref(),
+                true,
+            );
         }
 
         crate::numpy_export::matrix_to_numpy(py, cols, df.height(), na_value.as_ref())
     }
 
-    fn evaluate_export(&self, directive: &str, options: IndicatorOptions) -> PyResult<Column> {
-        let node = parse(directive).map_err(directive_err)?;
-        let frame = self.binding_frame()?;
-        let bound = Self::bind(&frame, &node, directive)?;
-        if self.inner.has_computed() {
-            self.require_cached_options(&volas_directive::stringify(&bound), options)?;
-        }
-        self.admit_bound(&bound, directive)?;
-        let start = self.retained_start();
-        let col = if start == 0 {
-            volas_directive::exec::execute(&frame, &bound, options)
-        } else {
-            let (retained, resident) = frame.slice_data_for_execution(start, frame.height(), None, 0).map_err(pyerr)?;
-            volas_directive::exec::execute_with_resident(&retained, &bound, options, resident)
-        }.map_err(value_err)?;
-        let (visible_start, len) = self.logical_range();
-        if self.window.is_some() {
-            return col.slice(visible_start - start, visible_start - start + len).map_err(pyerr);
-        }
-        Ok(col)
+    fn evaluate_export(
+        &self,
+        py: Python<'_>,
+        directive: &str,
+        options: IndicatorOptions,
+    ) -> PyResult<Column> {
+        py.detach(|| {
+            let node = parse(directive).map_err(pyerr)?;
+            let frame = self.binding_frame()?;
+            let bound = Self::bind(&self.inner, &node)?;
+            if self.inner.has_computed() {
+                self.require_cached_options(&volas_directive::stringify(&bound), options)?;
+            }
+            self.admit_bound(&bound, directive)?;
+            let start = self.retained_start();
+            let col = if start == 0 {
+                self.inner.execute_at(&frame, 0, &bound, options, 0)
+            } else {
+                let (retained, resident) = frame
+                    .slice_data_for_execution(start, frame.height(), None, 0)
+                    .map_err(pyerr)?;
+                self.inner
+                    .execute_at(&retained, start, &bound, options, resident)
+            }
+            .map_err(pyerr)?;
+            let (visible_start, len) = self.logical_range();
+            if self.inner.window().is_some() {
+                return col
+                    .slice(visible_start - start, visible_start - start + len)
+                    .map_err(pyerr);
+            }
+            Ok(col)
+        })
     }
 }

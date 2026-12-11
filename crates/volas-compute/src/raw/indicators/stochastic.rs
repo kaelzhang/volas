@@ -1,31 +1,54 @@
 //! Stochastic oscillator batch fast paths.
 
-use volas_numeric::exact::StreamMean;
-use volas_core::materialization::AdmittedWorkspace;
 use crate::missing;
+#[cfg(test)]
 use crate::raw::indicators::MaStage;
-use crate::raw::kernels::{self, canonical_zero};
+#[cfg(test)]
+use crate::raw::kernels;
+use crate::raw::kernels::canonical_zero;
+#[cfg(test)]
+use volas_core::materialization::AdmittedWorkspace;
+use volas_numeric::exact::StreamMean;
 
-mod column;
-pub(crate) use column::stochastic_column;
-pub(crate) use column::stochastic_value;
+pub(crate) fn stochastic_value(price: f64, high: f64, low: f64) -> f64 {
+    fastk_value::<false>(price, high, low)
+}
 
 /// TA-Lib stochastic raw %K: `100·(close − LL) / (HH − LL)` over `period` (HH/LL the
 /// highest high / lowest low). A flat range yields 0, but — unlike [`rsv`] — the
 /// warm-up is NaN, so the smoothing MAs in `stoch`/`stochf` begin at the right row.
 /// Lookback `period-1`.
+#[cfg(test)]
 pub fn stoch_fastk(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
     stoch_fastk_with(high, low, close, period, false)
 }
 
 /// Raw stochastic %K with the caller's guarantee of bounded prices.
-pub fn stoch_fastk_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
-    if bounded { stoch_fastk_rows::<true, true>(high, low, close, period) }
-    else { stoch_fastk_rows::<false, false>(high, low, close, period) }
+#[cfg(test)]
+pub fn stoch_fastk_with(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+    bounded: bool,
+) -> Vec<f64> {
+    if !crate::missing::same_len(&[high, low, close]) {
+        return Vec::new();
+    }
+    if bounded {
+        stoch_fastk_rows::<true, true>(high, low, close, period)
+    } else {
+        stoch_fastk_rows::<false, false>(high, low, close, period)
+    }
 }
 
-fn stoch_fastk_rows<const BOUNDED: bool, const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+#[cfg(test)]
+fn stoch_fastk_rows<const BOUNDED: bool, const COMPLETE: bool>(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+) -> Vec<f64> {
     // The TA-Lib-style tracker wins on short and medium default stochastic windows
     // by avoiding van-Herk scratch buffers. On long arrays the O(n) van-Herk path has
     // better streaming behavior, so keep this as a fixed-cost fast path only.
@@ -60,18 +83,30 @@ fn fastk<const BOUNDED: bool>(close: f64, hh: f64, ll: f64) -> f64 {
     let read = |delta, width| {
         // `ta_STOCHF.c`'s order: the range in percent points first, then the quotient.
         let diff: f64 = width / 100.0;
-        if diff.abs() < f64::MIN_POSITIVE { fastk_small_width(delta, width) } else { delta / diff }
+        if diff.abs() < f64::MIN_POSITIVE {
+            fastk_small_width(delta, width)
+        } else {
+            delta / diff
+        }
     };
     let (delta, width) = (close - ll, hh - ll);
-    if BOUNDED { read(delta, width) }
-    else { volas_numeric::algebra::read_span([close, hh, ll], delta, width, read) }
+    if BOUNDED {
+        read(delta, width)
+    } else {
+        volas_numeric::algebra::read_span([close, hh, ll], delta, width, read)
+    }
 }
 
 #[cold]
 fn fastk_small_width(delta: f64, width: f64) -> f64 {
-    if width == 0.0 { 0.0 } else { volas_numeric::algebra::ratio_product(delta, width, 100.0) }
+    if width == 0.0 {
+        0.0
+    } else {
+        volas_numeric::algebra::ratio_product(delta, width, 100.0)
+    }
 }
 
+#[cfg(test)]
 fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
     high: &[f64],
     low: &[f64],
@@ -85,81 +120,32 @@ fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
     let lookback = period - 1;
     let mut out = crate::buf::OutBuf::warmup(n, lookback);
 
-    let high_ptr = high.as_ptr();
-    let low_ptr = low.as_ptr();
-    let close_ptr = close.as_ptr();
     let mut today = lookback;
     let mut trailing = 0usize;
-    let mut highest_idx = usize::MAX;
-    let mut lowest_idx = usize::MAX;
-    let mut highest = 0.0;
-    let mut lowest = 0.0;
+    let mut highest = crate::raw::kernels::SlidingExtrema::new();
+    let mut lowest = crate::raw::kernels::SlidingExtrema::new();
 
     while today < n {
         // For the NaN-free OHLC hot path this mirrors TA-Lib's small-window tracker:
         // keep current extrema and rescan only when they fall out of the window.
         // If any input contains NaN, decline to the generic rolling kernel so the
         // existing NaN semantics stay centralized there.
-        let low_today = unsafe { *low_ptr.add(today) };
-        if !COMPLETE && low_today.is_nan() {
-            return None;
-        }
-        if lowest_idx == usize::MAX || lowest_idx < trailing {
-            lowest_idx = trailing;
-            lowest = unsafe { *low_ptr.add(trailing) };
-            if !COMPLETE && lowest.is_nan() {
-                return None;
-            }
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *low_ptr.add(idx) };
-                if !COMPLETE && value.is_nan() {
-                    return None;
-                }
-                if value < lowest {
-                    lowest_idx = idx;
-                    lowest = value;
-                }
-                idx += 1;
-            }
-        } else if low_today <= lowest {
-            lowest_idx = today;
-            lowest = low_today;
-        }
-
-        let high_today = unsafe { *high_ptr.add(today) };
-        if !COMPLETE && high_today.is_nan() {
-            return None;
-        }
-        if highest_idx == usize::MAX || highest_idx < trailing {
-            highest_idx = trailing;
-            highest = unsafe { *high_ptr.add(trailing) };
-            if !COMPLETE && highest.is_nan() {
-                return None;
-            }
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *high_ptr.add(idx) };
-                if !COMPLETE && value.is_nan() {
-                    return None;
-                }
-                if value > highest {
-                    highest_idx = idx;
-                    highest = value;
-                }
-                idx += 1;
-            }
-        } else if high_today >= highest {
-            highest_idx = today;
-            highest = high_today;
-        }
-
-        let c = unsafe { *close_ptr.add(today) };
+        let (_, lo) = if COMPLETE {
+            lowest.update::<false, false>(low, trailing, today)?
+        } else {
+            lowest.update::<false, true>(low, trailing, today)?
+        };
+        let (_, hi) = if COMPLETE {
+            highest.update::<true, false>(high, trailing, today)?
+        } else {
+            highest.update::<true, true>(high, trailing, today)?
+        };
+        let c = close[today];
         if !COMPLETE && c.is_nan() {
             return None;
         }
         // SAFETY: `today < n`, the buffer's length.
-        unsafe { out.set(today, fastk::<BOUNDED>(c, highest, lowest)) };
+        unsafe { out.set(today, fastk::<BOUNDED>(c, hi, lo)) };
         trailing += 1;
         today += 1;
     }
@@ -171,32 +157,63 @@ fn stoch_fastk_small_window<const BOUNDED: bool, const COMPLETE: bool>(
 /// values are produced, avoiding the full `fastk` buffer plus a second SMA pass.
 /// Returns `None` on NaN or shape mismatch. Use `bounded` only with a known upper
 /// magnitude bound on all three input columns.
-pub fn stochf_d_default_sma(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Option<Vec<f64>> {
+#[cfg(test)]
+pub fn stochf_d_default_sma(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    bounded: bool,
+) -> Option<Vec<f64>> {
     stoch_d_sma::<1>(high, low, close, bounded)
 }
 
 /// Default STOCH `.d` (`fastk=5, slowk=3 SMA, slowd=3 SMA`) in one pass. The raw
 /// `%K`, slowK sum, and slowD sum advance together; only the requested slowD line is
 /// materialized. `bounded` and the `None` result follow [`stochf_d_default_sma`].
-pub fn stoch_d_default_sma(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Option<Vec<f64>> {
+#[cfg(test)]
+pub fn stoch_d_default_sma(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    bounded: bool,
+) -> Option<Vec<f64>> {
     stoch_d_sma::<2>(high, low, close, bounded)
 }
 
 /// Fused default stochastic D, with its output reserved in the directive workspace.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn try_stoch_d_default_sma<const STAGES: usize>(
-    high: &[f64], low: &[f64], close: &[f64], bounded: bool,
-    workspace: AdmittedWorkspace, live_bytes: u128,
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    bounded: bool,
+    workspace: AdmittedWorkspace,
+    live_bytes: u128,
 ) -> volas_core::Result<Option<Vec<f64>>> {
     stoch_d_sma_in::<STAGES>(high, low, close, bounded, Some(workspace), live_bytes)
 }
 
-fn stoch_d_sma<const STAGES: usize>(high: &[f64], low: &[f64], close: &[f64], bounded: bool) -> Option<Vec<f64>> {
-    stoch_d_sma_in::<STAGES>(high, low, close, bounded, None, 0).ok().flatten()
+#[cfg(test)]
+fn stoch_d_sma<const STAGES: usize>(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    bounded: bool,
+) -> Option<Vec<f64>> {
+    stoch_d_sma_in::<STAGES>(high, low, close, bounded, None, 0)
+        .ok()
+        .flatten()
 }
 
+#[cfg(test)]
 fn stoch_d_sma_in<const STAGES: usize>(
-    high: &[f64], low: &[f64], close: &[f64], bounded: bool,
-    workspace: Option<AdmittedWorkspace>, live_bytes: u128,
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    bounded: bool,
+    workspace: Option<AdmittedWorkspace>,
+    live_bytes: u128,
 ) -> volas_core::Result<Option<Vec<f64>>> {
     let n = close.len();
     if high.len() != n || low.len() != n || n < 5 {
@@ -224,90 +241,28 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
     out: &mut [f64],
 ) -> Option<()> {
     let n = out.len();
-    let high_ptr = high.as_ptr();
-    let low_ptr = low.as_ptr();
-    let close_ptr = close.as_ptr();
-    let out_ptr = out.as_mut_ptr();
     let mut today = 4usize;
     let mut trailing = 0usize;
-    let mut highest_idx = usize::MAX;
-    let mut lowest_idx = usize::MAX;
-    let mut highest = 0.0;
-    let mut lowest = 0.0;
+    let mut highest = crate::raw::kernels::SlidingExtrema::new();
+    let mut lowest = crate::raw::kernels::SlidingExtrema::new();
     // raw %K starts at row 4, slowK (STAGES 2) at row 6
     let mut k_mean = StreamMean::<3>::new();
     let mut d_mean = StreamMean::<3>::new();
 
     while today < n {
-        let low_today = unsafe { *low_ptr.add(today) };
-        if low_today.is_nan() {
-            return None;
-        }
-        if lowest_idx == usize::MAX || lowest_idx < trailing {
-            lowest_idx = trailing;
-            lowest = unsafe { *low_ptr.add(trailing) };
-            if lowest.is_nan() {
-                return None;
-            }
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *low_ptr.add(idx) };
-                if value.is_nan() {
-                    return None;
-                }
-                if value < lowest {
-                    lowest_idx = idx;
-                    lowest = value;
-                }
-                idx += 1;
-            }
-        } else if low_today <= lowest {
-            lowest_idx = today;
-            lowest = low_today;
-        }
-
-        let high_today = unsafe { *high_ptr.add(today) };
-        if high_today.is_nan() {
-            return None;
-        }
-        if highest_idx == usize::MAX || highest_idx < trailing {
-            highest_idx = trailing;
-            highest = unsafe { *high_ptr.add(trailing) };
-            if highest.is_nan() {
-                return None;
-            }
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *high_ptr.add(idx) };
-                if value.is_nan() {
-                    return None;
-                }
-                if value > highest {
-                    highest_idx = idx;
-                    highest = value;
-                }
-                idx += 1;
-            }
-        } else if high_today >= highest {
-            highest_idx = today;
-            highest = high_today;
-        }
-
-        let c = unsafe { *close_ptr.add(today) };
+        let (_, lo) = lowest.update::<false, true>(low, trailing, today)?;
+        let (_, hi) = highest.update::<true, true>(high, trailing, today)?;
+        let c = close[today];
         if c.is_nan() {
             return None;
         }
-        let fastk = fastk::<BOUNDED>(c, highest, lowest);
+        let fastk = fastk::<BOUNDED>(c, hi, lo);
 
         if let Some(slowk) = k_mean.push(fastk) {
             if STAGES == 1 {
-                unsafe {
-                    *out_ptr.add(today) = slowk;
-                }
+                out[today] = slowk;
             } else if let Some(slowd) = d_mean.push(slowk) {
-                unsafe {
-                    *out_ptr.add(today) = slowd;
-                }
+                out[today] = slowd;
             }
         }
 
@@ -322,6 +277,7 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
 }
 }
 
+#[cfg(test)]
 fn stoch_fastk_same_series_small_window(data: &[f64], period: usize, out: &mut [f64]) -> bool {
     let n = data.len();
     let mut today = period - 1;
@@ -383,35 +339,58 @@ fn stoch_fastk_same_series_small_window(data: &[f64], period: usize, out: &mut [
 /// to `rsi(close, rsi_period)` over `fastk_period`. Because RSI itself warms up, the
 /// %K is masked to NaN until a full `fastk_period` window of finite RSI is available
 /// (index `rsi_period + fastk_period - 1`). The `fastd` line is then `ma_typed` of this.
+#[cfg(test)]
 pub fn stochrsi_fastk(close: &[f64], rsi_period: usize, fastk_period: usize) -> Vec<f64> {
     stochrsi_fastk_with(close, rsi_period, fastk_period, false)
 }
 
 /// StochRSI's raw K with a recorded bound for the underlying RSI pass.
-#[doc(hidden)]
-pub fn stochrsi_fastk_with(close: &[f64], rsi_period: usize, fastk_period: usize, bounded: bool) -> Vec<f64> {
+#[cfg(test)]
+pub fn stochrsi_fastk_with(
+    close: &[f64],
+    rsi_period: usize,
+    fastk_period: usize,
+    bounded: bool,
+) -> Vec<f64> {
     let rsi = super::rsi_pass_with(close, rsi_period, bounded, &mut ());
     stochrsi_from_rsi(&rsi, fastk_period)
 }
 
 /// StochRSI's raw K from the already computed RSI line, shared with state capture.
+#[cfg(test)]
 pub fn stochrsi_from_rsi(rsi: &[f64], fastk_period: usize) -> Vec<f64> {
     stochrsi_k(rsi, fastk_period, None, 0).expect("unchecked stochastic storage")
 }
 
 /// Compute raw K with buffers redeemed from the directive that owns the RSI line.
-pub fn try_stochrsi_from_rsi(rsi: &[f64], fastk_period: usize, workspace: AdmittedWorkspace, live_bytes: u128) -> volas_core::Result<Vec<f64>> {
+#[cfg(test)]
+pub fn try_stochrsi_from_rsi(
+    rsi: &[f64],
+    fastk_period: usize,
+    workspace: AdmittedWorkspace,
+    live_bytes: u128,
+) -> volas_core::Result<Vec<f64>> {
     stochrsi_k(rsi, fastk_period, Some(workspace), live_bytes)
 }
 
+#[cfg(test)]
 type ExtremaPair = (f64, f64);
 
+#[cfg(test)]
 fn stochrsi_suffix_rows(rows: usize, period: usize) -> usize {
-    if period <= rows { period } else { 0 }
+    if period <= rows {
+        period
+    } else {
+        0
+    }
 }
 
+#[cfg(test)]
 fn stochrsi_k(
-    rsi: &[f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
+    rsi: &[f64],
+    period: usize,
+    workspace: Option<AdmittedWorkspace>,
+    live_bytes: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = rsi.len();
     let mut out = match &workspace {
@@ -436,7 +415,9 @@ fn stochrsi_k(
     }
     let mut suffix = match workspace {
         Some(workspace) => workspace.alloc_vec::<ExtremaPair>(
-            suffix_rows, live_bytes.saturating_add((out.capacity() as u128).saturating_mul(size_of::<f64>() as u128)),
+            suffix_rows,
+            live_bytes
+                .saturating_add((out.capacity() as u128).saturating_mul(size_of::<f64>() as u128)),
         )?,
         None => volas_core::reserve_rows::<ExtremaPair>(suffix_rows, "stochastic RSI extrema")?,
     };
@@ -450,8 +431,12 @@ fn stochrsi_k(
 }
 
 /// Project K into the owned RSI column after the checkpoints have read it.
+#[cfg(test)]
 pub fn stochrsi_k_in_place(
-    rsi: &mut [f64], period: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
+    rsi: &mut [f64],
+    period: usize,
+    workspace: Option<AdmittedWorkspace>,
+    live_bytes: u128,
 ) -> volas_core::Result<()> {
     let start = rsi.iter().position(|&x| !x.is_nan()).unwrap_or(rsi.len());
     let (warmup, tail) = rsi.split_at_mut(start);
@@ -503,25 +488,57 @@ pub fn stochrsi_k_in_place(
 }
 
 /// Compute raw stochastic K over separate series within an admitted workspace.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn try_stoch_fastk_with(
-    high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, workspace: AdmittedWorkspace, live_bytes: u128,
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+    bounded: bool,
+    workspace: AdmittedWorkspace,
+    live_bytes: u128,
 ) -> volas_core::Result<Vec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
+    if !crate::missing::same_len(&[high, low, close]) {
+        return Ok(Vec::new());
+    }
     let mut out = workspace.alloc_vec(close.len(), live_bytes)?;
     out.resize(close.len(), f64::NAN);
-    if period == 0 || period > close.len() { return Ok(out); }
+    if period == 0 || period > close.len() {
+        return Ok(out);
+    }
     let capacity = out.capacity();
     if bounded {
-        fill_stoch_from_extrema::<true>([high, low, close], period, &mut out, capacity, Some(workspace), live_bytes)?;
+        fill_stoch_from_extrema::<true>(
+            [high, low, close],
+            period,
+            &mut out,
+            capacity,
+            Some(workspace),
+            live_bytes,
+        )?;
     } else {
-        fill_stoch_from_extrema::<false>([high, low, close], period, &mut out, capacity, Some(workspace), live_bytes)?;
+        fill_stoch_from_extrema::<false>(
+            [high, low, close],
+            period,
+            &mut out,
+            capacity,
+            Some(workspace),
+            live_bytes,
+        )?;
     }
     Ok(out)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn fill_stoch_from_extrema<const BOUNDED: bool>(
-    [high, low, close]: [&[f64]; 3], period: usize, out: &mut [f64],
-    output_capacity: usize, workspace: Option<AdmittedWorkspace>, live_bytes: u128,
+    [high, low, close]: [&[f64]; 3],
+    period: usize,
+    out: &mut [f64],
+    output_capacity: usize,
+    workspace: Option<AdmittedWorkspace>,
+    live_bytes: u128,
 ) -> volas_core::Result<()> {
     let identity = (f64::NEG_INFINITY, f64::INFINITY);
     let (mut low_values, mut suffix) = match workspace {
@@ -548,13 +565,14 @@ fn fill_stoch_from_extrema<const BOUNDED: bool>(
 /// Default STOCHRSI `.d` (`rsi=14, fastk=5, fastd=3, SMA`) with the stochastic
 /// and D-smoothing stages fused over the finite RSI tail. RSI itself remains the
 /// single recursive source of truth; this only removes the intermediate fastK Vec.
+#[cfg(test)]
 pub fn stochrsi_d_default_sma(close: &[f64], _origin: usize) -> Option<Vec<f64>> {
     stochrsi_d_default_sma_with(close, false)
 }
 
 volas_numeric::fma_dispatch! {
 /// Fused default StochRSI with a recorded bound for the underlying RSI pass.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn stochrsi_d_default_sma_with(close: &[f64], bounded: bool) -> Option<Vec<f64>> {
     let rsi = super::rsi_pass_with(close, 14, bounded, &mut ());
     stochrsi_d_default_from_rsi(&rsi)
@@ -563,6 +581,7 @@ pub fn stochrsi_d_default_sma_with(close: &[f64], bounded: bool) -> Option<Vec<f
 
 volas_numeric::fma_dispatch! {
 /// Fused default D smoothing over the already materialized RSI line.
+#[cfg(test)]
 pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
     let n = rsi.len();
     let start = rsi.iter().position(|&x| !x.is_nan()).unwrap_or(n);
@@ -573,61 +592,17 @@ pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
 
     // The first full three-value D average lands two rows after the first K.
     let mut out = crate::buf::OutBuf::warmup(n, start + 6);
-    let src = tail.as_ptr();
     let mut today = 4usize;
     let mut trailing = 0usize;
-    let mut highest_idx = usize::MAX;
-    let mut lowest_idx = usize::MAX;
-    let mut highest = 0.0;
-    let mut lowest = 0.0;
+    let mut highest = crate::raw::kernels::SlidingExtrema::new();
+    let mut lowest = crate::raw::kernels::SlidingExtrema::new();
     // %K starts at (complete) row `start + 4`: `kernels::sma`'s fast path over it
     let mut k_mean = StreamMean::<3>::new();
 
     while today < tail.len() {
-        let x = unsafe { *src.add(today) };
-        if x.is_nan() {
-            return None;
-        }
-        if lowest_idx == usize::MAX
-            || highest_idx == usize::MAX
-            || lowest_idx < trailing
-            || highest_idx < trailing
-        {
-            lowest_idx = trailing;
-            lowest = unsafe { *src.add(trailing) };
-            highest_idx = trailing;
-            highest = lowest;
-            if lowest.is_nan() {
-                return None; // LCOV_EXCL_LINE
-            }
-            let mut idx = trailing + 1;
-            while idx <= today {
-                let value = unsafe { *src.add(idx) };
-                if value.is_nan() {
-                    return None; // LCOV_EXCL_LINE
-                }
-                if value <= lowest {
-                    lowest_idx = idx;
-                    lowest = value;
-                }
-                if value >= highest {
-                    highest_idx = idx;
-                    highest = value;
-                }
-                idx += 1;
-            }
-        } else {
-            if x <= lowest {
-                lowest_idx = today;
-                lowest = x;
-            }
-            if x >= highest {
-                highest_idx = today;
-                highest = x;
-            }
-        }
-
-        let fastk = fastk::<true>(x, highest, lowest);
+        let (_, lo) = lowest.update::<false, true>(tail, trailing, today)?;
+        let (_, hi) = highest.update::<true, true>(tail, trailing, today)?;
+        let fastk = fastk::<true>(tail[today], hi, lo);
         if let Some(d) = k_mean.push(fastk) {
             // SAFETY: `today < tail.len() = n - start`, so the row is inside the buffer.
             unsafe { out.set(start + today, d) };
@@ -640,16 +615,25 @@ pub fn stochrsi_d_default_from_rsi(rsi: &[f64]) -> Option<Vec<f64>> {
 }
 }
 
-
 /// Raw %K at row `i` alone (see [`stoch_fastk`]): the extremes of the window — exactly
 /// what the rolling kernels reduce, NaN while it holds a missing high / low — so it
 /// equals `stoch_fastk(..)[i]`.
+#[cfg(test)]
 pub fn stoch_fastk_at(high: &[f64], low: &[f64], close: &[f64], period: usize, i: usize) -> f64 {
-    if i >= close.len() || !crate::missing::same_len(&[high, low, close]) { return f64::NAN; }
+    if i >= close.len() || !crate::missing::same_len(&[high, low, close]) {
+        return f64::NAN;
+    }
     stoch_fastk_at_with::<false>(high, low, close, period, i)
 }
 
-fn stoch_fastk_at_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], period: usize, i: usize) -> f64 {
+#[cfg(test)]
+fn stoch_fastk_at_with<const COMPLETE: bool>(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+    i: usize,
+) -> f64 {
     if period == 0 || i + 1 < period {
         return f64::NAN;
     }
@@ -660,11 +644,16 @@ fn stoch_fastk_at_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &
     }
     let hh = hw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let ll = lw.iter().copied().fold(f64::INFINITY, f64::min);
-    if COMPLETE { fastk::<false>(close[i], hh, ll) } else { fastk_value::<false>(close[i], hh, ll) }
+    if COMPLETE {
+        fastk::<false>(close[i], hh, ll)
+    } else {
+        fastk_value::<false>(close[i], hh, ll)
+    }
 }
 
 /// The smoothing stages of a stochastic line over raw %K: `[slowK]` / `[fastD]`, or
 /// `[slowK, slowD]` — each a generic MA stage `(period, matype)`.
+#[cfg(test)]
 fn stoch_stages(stages: &[(usize, usize)]) -> Option<(MaStage, Option<MaStage>)> {
     match *stages {
         [(p, mt)] => Some((MaStage::new(p, mt)?, None)),
@@ -675,12 +664,16 @@ fn stoch_stages(stages: &[(usize, usize)]) -> Option<(MaStage, Option<MaStage>)>
 
 /// The length of a smoothed stochastic line's state: each stage's, plus for a second
 /// stage the last values of the first it reads.
+#[cfg(test)]
 fn stoch_state_len((first, second): (MaStage, Option<MaStage>)) -> usize {
-    first.state_len().saturating_add(second.map_or(0, |s| s.chained_len()))
+    first
+        .state_len()
+        .saturating_add(second.map_or(0, |s| s.chained_len()))
 }
 
 /// A smoothed stochastic line's state after the rows (`stages` as in [`stoch_step`]),
 /// row 0 at absolute position `origin`. A recursive seed must fit in the supplied rows.
+#[cfg(test)]
 pub fn stoch_state(
     high: &[f64],
     low: &[f64],
@@ -689,10 +682,14 @@ pub fn stoch_state(
     stages: &[(usize, usize)],
     origin: usize,
 ) -> Option<Vec<f64>> {
-    if !crate::missing::same_len(&[high, low, close]) { return None; }
+    if !crate::missing::same_len(&[high, low, close]) {
+        return None;
+    }
     let (first, second) = stoch_stages(stages)?;
     let n = close.len();
-    if fastk_period == 0 { return None; }
+    if fastk_period == 0 {
+        return None;
+    }
     let mut init = first.initial(n, origin)?;
     if let Some(second) = second {
         init.extend(second.chained_initial(n, origin)?);
@@ -706,6 +703,7 @@ pub fn stoch_state(
 /// or two generic MA stages `stages` (`(period, matype)`: `[slowK]` for `stoch.k`,
 /// `[slowK, slowD]` for `stoch.d`, `[fastD]` for `stochf.d`), from `state` into `next`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn stoch_step(
     high: &[f64],
     low: &[f64],
@@ -722,13 +720,35 @@ pub fn stoch_step(
 /// Stochastic continuation over raw HLC inputs already admitted as finite.
 /// Its explicit MA stages still apply their own input rule to the generated K.
 #[allow(clippy::too_many_arguments)]
-pub fn stoch_step_complete(high: &[f64], low: &[f64], close: &[f64], fastk_period: usize, stages: &[(usize, usize)], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+#[cfg(test)]
+pub fn stoch_step_complete(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    fastk_period: usize,
+    stages: &[(usize, usize)],
+    row: usize,
+    state: &[f64],
+    next: &mut [f64],
+) -> Option<f64> {
     stoch_step_with::<true>(high, low, close, fastk_period, stages, row, state, next)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64], fastk_period: usize, stages: &[(usize, usize)], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    if fastk_period == 0 || !crate::missing::same_len(&[high, low, close]) { return None; }
+#[cfg(test)]
+fn stoch_step_with<const COMPLETE: bool>(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    fastk_period: usize,
+    stages: &[(usize, usize)],
+    row: usize,
+    state: &[f64],
+    next: &mut [f64],
+) -> Option<f64> {
+    if fastk_period == 0 || !crate::missing::same_len(&[high, low, close]) {
+        return None;
+    }
     let ma = stoch_stages(stages)?;
     if row >= close.len() {
         return None;
@@ -748,14 +768,18 @@ fn stoch_step_with<const COMPLETE: bool>(high: &[f64], low: &[f64], close: &[f64
     }
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn stoch_state_len_for(stages: &[(usize, usize)]) -> Option<usize> {
     stoch_stages(stages).map(stoch_state_len)
 }
 
-#[doc(hidden)]
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn stoch_state_admits(stages: &[(usize, usize)], state: &[f64]) -> bool {
-    let Some(ma) = stoch_stages(stages) else { return false };
+    let Some(ma) = stoch_stages(stages) else {
+        return false;
+    };
     let l1 = ma.0.state_len();
     state.len() == stoch_state_len(ma)
         && ma.0.admits_state(&state[..l1])

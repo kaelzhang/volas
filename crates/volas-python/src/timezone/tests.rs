@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn concurrent_first_use_returns_the_stored_arc() {
     const KEY: &str = "America/New_York";
-    Python::initialize();
+    crate::entry_budget::initialize();
     let controller = Python::attach(|py| {
         let source = CString::new(r#"
 import threading
@@ -63,7 +63,7 @@ _timezone._resolve = resolve
 
 #[test]
 fn non_canonical_case_aliases_do_not_grow_cache() {
-    Python::initialize();
+    crate::entry_budget::initialize();
     Python::attach(|py| {
         let before = CACHE.get_or_init(Mutex::default).lock_py_attached(py)
             .unwrap_or_else(|error| error.into_inner()).len();

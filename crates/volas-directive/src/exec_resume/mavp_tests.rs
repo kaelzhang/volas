@@ -378,7 +378,7 @@ fn mavp_with_missing_operands_fits_the_execution_plan() {
     ).unwrap();
     let text = "mavp:1,128,1@close,p";
     let parsed = crate::parse(text).unwrap();
-    let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string()), text).unwrap();
+    let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string())).unwrap();
     let expected = crate::exec::execute(&df, &node, volas_core::IndicatorOptions::default()).unwrap();
     let (cached, _, _, _) = crate::exec::execute_for_cache(&df, &node, volas_core::IndicatorOptions::default()).unwrap();
     assert_eq!(cached.len(), n);

@@ -46,11 +46,7 @@ impl FiniteMeanRecovery {
         let Some((input_len, outer_len, weighted)) = Self::layout(stage) else { return Ok(None); };
         let bytes = Self::storage_bytes(stage).ok_or_else(recovery_memory)?;
         let total = live_bytes.saturating_add(bytes);
-        if let Some(workspace) = workspace {
-            workspace.check(stage.period, total)?;
-        } else {
-            volas_core::admit_bytes(stage.period, total, "composite recovery")?;
-        }
+        crate::admission::recovery_capacity(workspace.as_ref(), total, stage.period, "composite recovery")?;
         let window = |width| {
             let bytes = SlidingWideSum::max_storage(width).ok_or_else(recovery_memory)?;
             SlidingWideSum::try_new(width, bytes).map_err(recovery_error)
@@ -65,6 +61,7 @@ impl FiniteMeanRecovery {
     }
 
     /// Reuse a triangular average's admitted buffers for a disjoint input window.
+    #[cfg(test)]
     pub(super) fn reset_trima(&mut self) {
         self.input.reset();
         if let Some(outer) = &mut self.outer {

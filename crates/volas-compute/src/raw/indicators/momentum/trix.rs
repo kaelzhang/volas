@@ -1,16 +1,22 @@
 //! TRIX keeps the three EMA stages in the units of their rate of change.
 
-use volas_numeric::ieee::near_decay;
-use std::num::NonZeroUsize;
-use volas_numeric::scale::{ScalePower, ScaledState};
-use volas_numeric::wide::Wide;
-use crate::raw::kernels;
-use super::roc_internal_value;
 
-const WORDS: usize = 3 + ScalePower::WORDS;
+#[cfg(test)]
+use volas_numeric::ieee::near_decay;
+#[cfg(test)]
+use std::num::NonZeroUsize;
+#[cfg(test)]
+use volas_numeric::scale::{ScalePower, ScaledState};
+#[cfg(test)]
+use volas_numeric::wide::Wide;
+#[cfg(test)]
+use crate::raw::kernels;
+#[cfg(test)]
+use super::roc_internal_value;
 
 /// TRIX (TA-Lib): the one-row percent change of a triple SMA-seeded EMA.
 /// Lookback is `3·(period-1) + 1`.
+#[cfg(test)]
 pub fn trix(close: &[f64], period: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; close.len()];
     if let Some((seed, mut trix, period)) = seed_trix(close, period) {
@@ -21,15 +27,7 @@ pub fn trix(close: &[f64], period: usize) -> Vec<f64> {
     out
 }
 
-/// The three cascaded EMA stages and their common binary scale, if seeded.
-pub fn trix_final_state(close: &[f64], period: usize) -> Option<Vec<f64>> {
-    let (seed, mut trix, period) = seed_trix(close, period)?;
-    for &input in &close[seed + 1..] {
-        trix.step(input, period);
-    }
-    Some(trix.words().to_vec())
-}
-
+#[cfg(test)]
 fn seed_trix(close: &[f64], period: usize) -> Option<(usize, Trix, NonZeroUsize)> {
     let period = NonZeroUsize::new(period)?;
     let k = crate::raw::smoothing::ema_k(period.get());
@@ -44,26 +42,16 @@ fn seed_trix(close: &[f64], period: usize) -> Option<(usize, Trix, NonZeroUsize)
     Some((row, Trix { ema: state.words(), scale: state.scale() }, period))
 }
 
+#[cfg(test)]
 struct Trix {
     ema: [f64; 3],
     scale: ScalePower,
 }
 
+#[cfg(test)]
 impl Trix {
-    fn read_in<const COMPLETE: bool>(state: &[f64]) -> Option<Self> {
-        let &[a, b, c, lo, hi] = state else { return None; };
-        if COMPLETE && (!a.is_finite() || !b.is_finite() || !c.is_finite()) { return None; }
-        let scale = ScalePower::decode(&[lo, hi])?;
-        (scale.is_decay() || scale == ScalePower::LOWERED).then_some(Self { ema: [a, b, c], scale })
-    }
-
-    fn words(&self) -> [f64; WORDS] {
-        let [a, b, c] = self.ema;
-        let [lo, hi] = self.scale.encode();
-        [a, b, c, lo, hi]
-    }
-
     #[inline]
+    #[cfg(test)]
     fn step(&mut self, input: f64, period: NonZeroUsize) -> f64 {
         let old_scale = self.scale;
         let prior = self.ema[2];
@@ -85,34 +73,4 @@ impl Trix {
             roc_internal_value(quotient, 1.0)
         }
     }
-}
-
-/// Append only the new rows of TRIX and return the continued state.
-pub fn trix_resume(
-    close: &[f64], period: usize, from: usize, state: &[f64; WORDS], out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    let period = NonZeroUsize::new(period)?;
-    let tail = close.get(from..)?;
-    let mut trix = Trix::read_in::<false>(state)?;
-    out.reserve(tail.len());
-    for &input in tail {
-        out.push(trix.step(input, period));
-    }
-    Some(trix.words().to_vec())
-}
-
-/// Scalar continuation with the same state as the batch resume.
-pub fn trix_resume_one(close: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let period = NonZeroUsize::new(period)?;
-    let mut trix = Trix::read_in::<false>(state)?;
-    let next: &mut [f64; WORDS] = next.try_into().ok()?;
-    let value = trix.step(*close.get(row)?, period);
-    *next = trix.words();
-    Some(value)
-}
-
-/// Validate the scale and layout of a persisted TRIX state.
-#[doc(hidden)]
-pub fn trix_state_admits(state: &[f64]) -> bool {
-    Trix::read_in::<true>(state).is_some()
 }

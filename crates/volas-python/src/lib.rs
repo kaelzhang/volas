@@ -5,99 +5,13 @@
 //! This crate is the only place pyo3 / numpy are used; all logic lives in the
 //! `volas-core` / `volas-compute` / `volas-directive` crates.
 
-use std::sync::Arc;
-
-use pyo3::create_exception;
-use pyo3::exceptions::{PyKeyError, PyMemoryError, PyOSError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-use volas_core::{Column, Series, VolasError};
 use volas_directive::parse;
 
 #[cfg(test)]
 #[path = "../tests/entry_budget/mod.rs"]
 mod entry_budget;
-
-mod format;
-mod readers;
-mod reduction;
-mod timeframe;
-mod timezone;
-
-use format::parse_float_format;
-use readers::read_csv;
-use timeframe::PyTimeFrame;
-
-// --- helpers ---------------------------------------------------------------
-
-pub(crate) fn pyerr(e: VolasError) -> PyErr {
-    match e {
-        VolasError::ColumnNotFound(n) => PyKeyError::new_err(format!("column \"{n}\" not found")),
-        VolasError::Key(m) => PyKeyError::new_err(m),
-        VolasError::DType(m) => PyTypeError::new_err(m),
-        VolasError::Overflow(m) => PyOverflowError::new_err(m),
-        VolasError::Memory(m) => PyMemoryError::new_err(m),
-        VolasError::Shape(m)
-        | VolasError::Index(m)
-        | VolasError::Value(m)
-        | VolasError::Parse(m) => PyValueError::new_err(m),
-        VolasError::SafeRescaleNotApplicable => PyValueError::new_err(e.to_string()),
-        // `OSError(errno, strerror, filename)`: Python picks the subclass the error
-        // number names (`FileNotFoundError`, `PermissionError`, `IsADirectoryError`, …).
-        VolasError::Io(failure) => PyOSError::new_err((failure.errno, failure.message, failure.path)),
-    }
-}
-
-// Typed directive exceptions (both subclass ValueError, so existing
-// `except ValueError` keeps working while callers can catch the specific type).
-create_exception!(
-    volas_rs,
-    DirectiveError,
-    PyValueError,
-    "Base class for volas directive errors."
-);
-create_exception!(
-    volas_rs,
-    DirectiveSyntaxError,
-    DirectiveError,
-    "A directive string could not be parsed (with line / column)."
-);
-create_exception!(
-    volas_rs,
-    DirectiveValueError,
-    DirectiveError,
-    "A directive has an unknown command / sub-command or an invalid argument."
-);
-
-/// Map a `parse` error to its typed exception. `parse` now both tokenizes and
-/// binds, so a tokenizer failure (`VolasError::Parse`, annotated with line /
-/// column) is a `DirectiveSyntaxError`, while a well-formed directive with an
-/// unknown command / sub-command or an invalid argument is a `DirectiveValueError`.
-fn directive_err(e: VolasError) -> PyErr {
-    match e {
-        VolasError::Parse(m) => DirectiveSyntaxError::new_err(m),
-        e => value_err(e),
-    }
-}
-
-/// Map a directive execution error to `DirectiveValueError`.
-fn value_err(e: VolasError) -> PyErr {
-    match e {
-        VolasError::Value(m) => DirectiveValueError::new_err(m),
-        VolasError::ColumnNotFound(n) => {
-            DirectiveValueError::new_err(format!("column \"{n}\" not found"))
-        }
-        other => pyerr(other),
-    }
-}
-
-/// The bound directive a cached column computes (only this binding caches columns, each
-/// under its frame-bound [`volas_directive::Ast`]).
-fn bound_directive(directive: &volas_core::Directive) -> &volas_directive::Ast {
-    directive
-        .downcast_ref::<volas_directive::Ast>()
-        .expect("a cached column's directive is a bound volas_directive::Ast")
-}
 
 mod array_like;
 mod arrow;
@@ -107,16 +21,19 @@ mod convert;
 mod dlpack;
 mod dlpack_tensor;
 mod dt;
-mod pyheap;
+mod errors;
 mod export_plan;
 mod export_target;
+mod format;
 mod frame;
 mod frame_access;
 mod frame_bounded;
+mod frame_budget;
 mod frame_construct;
 mod frame_derive;
-mod frame_index;
 mod frame_identity;
+mod frame_index;
+mod frame_input;
 mod frame_io;
 mod frame_reduce;
 mod frame_refresh;
@@ -126,11 +43,24 @@ mod frame_row;
 mod frame_tf;
 mod frame_transform;
 mod frame_window;
+mod masked_array;
+mod numpy_array;
+mod numpy_export;
+mod numpy_input;
+mod numpy_output;
+mod pandas;
+mod pandas_export;
+mod pickle;
+mod pickle_admit;
+mod pickle_continuation;
+mod pyheap;
+mod readers;
+mod reduction;
 mod scalar;
 mod sequence;
 mod series;
-mod series_index;
 mod series_construct;
+mod series_index;
 mod series_io;
 mod series_ops;
 mod series_reduce;
@@ -138,34 +68,28 @@ mod series_repr;
 mod series_reshape;
 mod series_support;
 mod series_transform;
+mod timeframe;
+mod timezone;
 mod window;
 
-pub(crate) use cell_scalar::{scalar_to_column, CellScalar};
-pub(crate) use coerce::*;
-pub(crate) use convert::*;
-pub(crate) use export_target::ExportTarget;
-pub(crate) use numpy_export::{
-    column_into_numpy, column_to_numpy_with, columns_to_numpy_with,
-};
-pub(crate) use frame::*;
-pub(crate) use frame_bounded::{LookbackBound, WindowState};
-pub(crate) use frame_derive::{uncarried_cached, RowSel, TfDerivation};
-pub(crate) use frame_index::*;
-pub(crate) use frame_row::*;
-pub(crate) use frame_tf::{TfState, TfWrite};
-pub(crate) use frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
-pub(crate) use scalar::*;
-pub(crate) use series::*;
-pub(crate) use series_index::*;
-pub(crate) use series_support::*;
-pub(crate) use volas_directive::Replayer;
+use errors::{directive_value_err, pyerr};
+use format::parse_float_format;
+use frame::PyDataFrame;
+use frame_index::{DataFrameAt, DataFrameILoc, DataFrameIat, DataFrameLoc};
+use frame_row::PyRow;
+use frame_window::{PyEwmFrame, PyExpandingFrame, PyRollingFrame};
+use readers::read_csv;
+use scalar::{NaType, PyTimestamp};
+use series::PySeries;
+use series_index::{SeriesAt, SeriesILoc, SeriesIat, SeriesLoc};
+use timeframe::PyTimeFrame;
 
 /// Parse an optional printf-style `float_format` spec (shared by `to_csv` /
 /// `to_string`), raising a `ValueError` on an unsupported form.
 fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)>> {
     match float_format {
         Some(f) => Ok(Some(parse_float_format(f).ok_or_else(|| {
-            PyValueError::new_err(format!(
+            crate::errors::val_err(format!(
                 "unsupported float_format \"{f}\": expected %[.N]f, %[.N]e or %[.N]g with N <= {}",
                 format::MAX_FLOAT_PRECISION
             ))
@@ -204,8 +128,8 @@ fn directive_stringify(directive: &str) -> PyResult<String> {
     // an absent required one left absent, so a valid but argument-incomplete form like
     // `donchian.upper` still canonicalizes to its name; an unknown command / sub-command
     // or a bare sub-requiring name is rejected.
-    let node = volas_directive::parse_cst(directive).map_err(directive_err)?;
-    let form = volas_directive::bind_form(&node).map_err(value_err)?;
+    let node = volas_directive::parse_cst(directive).map_err(pyerr)?;
+    let form = volas_directive::bind_form(&node).map_err(pyerr)?;
     Ok(volas_directive::stringify(&form))
 }
 
@@ -220,9 +144,9 @@ fn directive_lookback(directive: &str) -> PyResult<usize> {
     // `parse` binds + validates, so a bad directive (e.g. `ma:0`) is rejected here
     // rather than yielding a "plausible" warm-up window that feeds a scheduler /
     // cache before execution fails.
-    let node = parse(directive).map_err(directive_err)?;
+    let node = parse(directive).map_err(pyerr)?;
     // Frame-blind: reject an unknown command / sub-command or a bare sub-requiring name.
-    volas_directive::check_bare(&node).map_err(value_err)?;
+    volas_directive::check_bare(&node).map_err(pyerr)?;
     Ok(volas_directive::lookback::lookback(&node))
 }
 
@@ -244,37 +168,47 @@ fn _directive_facts<'py>(
     let columns = crate::sequence::optional_argument_strings(columns, "columns", "column labels")?;
     use volas_directive::spec::{History, Resume};
     use volas_directive::types::Node;
-    let node = parse(directive).map_err(directive_err)?;
+    let node = parse(directive).map_err(pyerr)?;
     if let Some(columns) = columns {
         // Harness inventory facts use the same binding owner as execution. A physical
         // directive label is data at every nesting level, with no command warm-up.
-        let mut by_identity = volas_core::SeededHashMap::with_capacity_and_hasher(columns.len(), Default::default());
+        let mut by_identity =
+            volas_core::SeededHashMap::with_capacity_and_hasher(columns.len(), Default::default());
         for col in &columns {
-            by_identity.entry(crate::frame_identity::data_identity(col)).or_insert(col.as_str());
+            by_identity
+                .entry(volas_directive::live::namespace::data_identity(col))
+                .or_insert(col.as_str());
         }
         let bound = volas_directive::bind_frame_resolved(&node, &|name| {
             by_identity.get(name).map(|&col| col.to_string())
-        }, directive).map_err(directive_err)?;
+        })
+        .map_err(pyerr)?;
         let reach = volas_directive::lookback::reach(&bound);
         let class = reach.history.class();
         let facts = pyo3::types::PyDict::new(py);
         facts.set_item("lookback", reach.lookback)?;
         facts.set_item("history_class", class)?;
-        facts.set_item("shadows", shadow.is_some_and(|name| {
-            volas_directive::uses_command_shadow(&bound, &crate::frame_identity::data_identity(name))
-        }))?;
+        facts.set_item(
+            "shadows",
+            shadow.is_some_and(|name| {
+                volas_directive::uses_command_shadow(
+                    &bound,
+                    &volas_directive::live::namespace::data_identity(name),
+                )
+            }),
+        )?;
         return Ok(facts);
     }
     let node = match node.node() {
-        Node::Name(name) => std::rc::Rc::new(
-            volas_directive::bind_command(name, None, &[], &[]).map_err(value_err)?,
-        ),
+        Node::Name(name) => {
+            std::rc::Rc::new(volas_directive::bind_command(name, None, &[], &[]).map_err(pyerr)?)
+        }
         _ => node,
     };
     let cmd = match node.node() {
         Node::Command(c) => c,
         _ => {
-            return Err(DirectiveValueError::new_err(format!(
+            return Err(directive_value_err(format!(
                 "'{directive}' is not a command"
             )))
         }
@@ -282,7 +216,7 @@ fn _directive_facts<'py>(
     let spec = cmd.args.spec();
     let facts = pyo3::types::PyDict::new(py);
     let history = match spec.history(&cmd.args) {
-        History::Window => "window",
+        History::Window | History::Counted => "window",
         History::Accumulating => "accumulating",
         History::Recursive => "recursive",
     };
@@ -314,7 +248,7 @@ macro_rules! factory_only {
                 _kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
             ) -> PyResult<Self> {
                 let name = class.name()?;
-                Err(PyTypeError::new_err(format!("No constructor defined for {name}")))
+                Err(crate::errors::type_err(format!("No constructor defined for {name}")))
             }
         }
     )+};
@@ -348,7 +282,9 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataFrame>()?;
     m.add_class::<PySeries>()?;
     m.add_class::<PyRow>()?;
-    m.py().import("collections.abc")?.getattr("Mapping")?
+    m.py()
+        .import("collections.abc")?
+        .getattr("Mapping")?
         .call_method1("register", (m.py().get_type::<PyRow>(),))?;
     m.add_class::<PyTimestamp>()?;
     m.add_class::<dt::PyDt>()?;
@@ -367,15 +303,6 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExpandingFrame>()?;
     m.add_class::<PyEwmFrame>()?;
     m.add_class::<PyTimeFrame>()?;
-    m.add("DirectiveError", m.py().get_type::<DirectiveError>())?;
-    m.add(
-        "DirectiveSyntaxError",
-        m.py().get_type::<DirectiveSyntaxError>(),
-    )?;
-    m.add(
-        "DirectiveValueError",
-        m.py().get_type::<DirectiveValueError>(),
-    )?;
     m.add_function(wrap_pyfunction!(read_csv, m)?)?;
     m.add_function(wrap_pyfunction!(to_datetime, m)?)?;
     m.add_function(wrap_pyfunction!(timezone::tz_database, m)?)?;
@@ -417,18 +344,3 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NA", missing)?;
     Ok(())
 }
-
-mod frame_budget;
-mod frame_input;
-mod masked_array;
-mod materializes;
-mod numpy_array;
-mod numpy_input;
-mod numpy_export;
-mod numpy_output;
-mod pandas;
-mod pandas_buffers;
-mod pandas_export;
-mod pickle;
-mod pickle_admit;
-mod pickle_continuation;

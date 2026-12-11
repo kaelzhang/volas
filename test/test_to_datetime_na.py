@@ -88,9 +88,9 @@ def test_to_datetime_bad_unit_is_plain_valueerror_not_directive():
     with pytest.raises(ValueError) as ei:
         to_datetime([1.0, 2.0], unit="weeks")
     assert type(ei.value).__name__ == "ValueError"
-    with pytest.raises(ValueError) as ei2:
+    with pytest.raises(TypeError) as ei2:
         DataFrame({"t": [1, 2]}).astype({"t": "datetime64[weeks]"})
-    assert type(ei2.value).__name__ == "ValueError"
+    assert type(ei2.value).__name__ == "UnsupportedDTypeError"
 
 
 def test_to_datetime_non_numeric_column_is_typeerror():

@@ -12,22 +12,22 @@ import pgo_asm  # noqa: E402
 from build_config import sha, source_hash  # noqa: E402
 
 FOLD_CONTAINER = (
-    "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_bars"
+    "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_append_in_budget"
 )
-EXECUTE_CONTAINER = "volas_directive::exec::execute_node"
-FORMING_CANDIDATE = "volas_core::dataframe::fold_input::bound::CheckpointFold::candidate"
-FORMING_LAND = "volas_core::dataframe::fold_input::bound::PreparedCheckpoint::land_forming"
-FORMING_REPLAY = "volas_core::dataframe::admit::BucketReplay::replay_bucket_columns"
+EXECUTE_CONTAINER = "volas_directive::exec::execute_frame"
+FORMING_CANDIDATE = "volas_time::fold_input::bound::CheckpointFold::candidate"
+FORMING_LAND = "volas_time::fold_input::bound::PreparedCheckpoint::land_checked"
+FORMING_FOLD = "volas_time::forming_bar::FormingBar::fold_bar_inner"
 INVENTORY = (
-    "volas-core|CheckpointFold::candidate|max,column-span|fold proposal\n"
-    "volas-core|BucketReplay::replay_bucket_columns|max,column-span|fold replay\n"
-    "volas-core|PreparedCheckpoint::land_forming|max|fold publication\n"
+    "volas-time|CheckpointFold::candidate|max,column-span|fold proposal\n"
+    "volas-time|FormingBar::fold_bar_inner|max|fold bar\n"
+    "volas-time|PreparedCheckpoint::land_checked|max|fold publication\n"
     "volas-directive|execute|-|eval\n"
 )
 
 
 def linked_text(
-    *, candidate=FORMING_CANDIDATE, replay=FORMING_REPLAY, land=FORMING_LAND,
+    *, candidate=FORMING_CANDIDATE, fold_bar=FORMING_FOLD, land=FORMING_LAND,
     execute=EXECUTE_CONTAINER, prefix="", suffix="", retired=None,
 ):
     text = f"""Sections:
@@ -40,7 +40,7 @@ Disassembly of section .text:
 00002000 <{prefix}{land}{suffix}>:
 2000: bl 0x1000
 2004: ret
-00003000 <{prefix}{replay}{suffix}>:
+00003000 <{prefix}{fold_bar}{suffix}>:
 3000: ret
 00004000 <{prefix}{execute}{suffix}>:
 4000: ret
@@ -60,7 +60,7 @@ def build_with_symbols(tmp_path, source):
 
 @pytest.mark.parametrize("suffix", ["", "::h0123456789abcdef"])
 @pytest.mark.parametrize("prefix", ["", "_"])
-@pytest.mark.parametrize("fold", [FOLD_CONTAINER, "volas_rs::frame_tf::<impl volas_rs::frame::PyDataFrame>::fold_bars"])
+@pytest.mark.parametrize("fold", [FOLD_CONTAINER, "volas_rs::frame_tf::<impl volas_rs::frame::PyDataFrame>::fold_append_in_budget"])
 def test_final_report_covers_inlined_inventory_without_zero_counts(tmp_path, monkeypatch, suffix, prefix, fold):
     site = tmp_path / "site"
     site.mkdir()
@@ -82,7 +82,7 @@ def test_final_report_covers_inlined_inventory_without_zero_counts(tmp_path, mon
     assert all(f["non_nop"] > 0 for f in report["functions"].values())
     assert set(report["functions"]) == {
         prefix + symbol + suffix
-        for symbol in (FORMING_CANDIDATE, FORMING_REPLAY, FORMING_LAND, EXECUTE_CONTAINER)
+        for symbol in (FORMING_CANDIDATE, FORMING_FOLD, FORMING_LAND, EXECUTE_CONTAINER)
     }
     assert prefix + fold + suffix not in report["functions"]
     assert all(e["isolated_instruction_count"] is None for e in report["inline_sites"].values())
@@ -108,9 +108,9 @@ def test_report_rejects_a_modified_unstripped_binary(tmp_path, monkeypatch):
 
 def test_inline_mapping_rejects_unrelated_or_similarly_named_containers():
     evidence = pgo_asm.inline_carriers(ROOT, {
-        "volas_core::dataframe::refold_forming_row": {},
-        "other::exec::execute_node": {},
-        "volas_rs::frame_tf::PyDataFrame::fold_bars_other": {},
+        "volas_time::forming_bar::FormingBar::fold_bar_other": {},
+        "other::exec::execute_frame": {},
+        "volas_rs::frame_tf::PyDataFrame::fold_append_in_budget_other": {},
     })
     assert evidence == {}
 
@@ -186,9 +186,9 @@ def inline_report_entry(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("symbol", [
-    "other_volas_directive::exec::execute_node",
-    "other::volas_directive::exec::execute_node",
-    "volas_directive::wrong::execute_node",
+    "other_volas_directive::exec::execute_frame",
+    "other::volas_directive::exec::execute_frame",
+    "volas_directive::wrong::execute_frame",
     EXECUTE_CONTAINER + "_other",
     EXECUTE_CONTAINER + "::h0123456789abcdeg",
     EXECUTE_CONTAINER + "::h0123456789abcdef_extra",
@@ -206,18 +206,18 @@ def test_final_entry_rejects_unrelated_inline_container(inline_report_entry, sym
 
 @pytest.mark.parametrize("entry,symbol,retired,missing", [
     ("candidate", FORMING_CANDIDATE.replace("CheckpointFold", "WrongType"),
-     "volas_rs::frame_tf::WrongType::fold_bars", ["CheckpointFold::candidate"]),
-    ("replay", FORMING_REPLAY.replace("BucketReplay", "WrongType"),
-     FOLD_CONTAINER.replace("PyDataFrame", "WrongType"), ["BucketReplay::replay_bucket_columns"]),
+     "volas_rs::frame_tf::WrongType::fold_append_in_budget", ["CheckpointFold::candidate"]),
+    ("fold_bar", FORMING_FOLD.replace("FormingBar", "WrongType"),
+     FOLD_CONTAINER.replace("PyDataFrame", "WrongType"), ["FormingBar::fold_bar_inner"]),
     ("land", FORMING_LAND.replace("PreparedCheckpoint", "WrongType"),
-     "volas_rs::frame_tf::<impl volas_rs::frame::WrongType>::fold_bars",
-     ["CheckpointFold::candidate", "PreparedCheckpoint::land_forming"]),
+     "volas_rs::frame_tf::<impl volas_rs::frame::WrongType>::fold_append_in_budget",
+     ["CheckpointFold::candidate", "PreparedCheckpoint::land_checked"]),
     ("candidate", "other_" + FORMING_CANDIDATE,
      "other_" + FOLD_CONTAINER, ["CheckpointFold::candidate"]),
-    ("replay", FORMING_REPLAY.replace("::admit::", "::wrong::"),
-     FOLD_CONTAINER.replace("..frame..", "..wrong.."), ["BucketReplay::replay_bucket_columns"]),
+    ("fold_bar", FORMING_FOLD.replace("::forming_bar::", "::wrong::"),
+     FOLD_CONTAINER.replace("..frame..", "..wrong.."), ["FormingBar::fold_bar_inner"]),
     ("land", FORMING_LAND + "_other", FOLD_CONTAINER + "_other",
-     ["CheckpointFold::candidate", "PreparedCheckpoint::land_forming"]),
+     ["CheckpointFold::candidate", "PreparedCheckpoint::land_checked"]),
 ])
 def test_final_entry_rejects_unrelated_forming_symbols(inline_report_entry, entry, symbol, retired, missing):
     run, report_path = inline_report_entry

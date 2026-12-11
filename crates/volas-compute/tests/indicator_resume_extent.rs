@@ -1,5 +1,6 @@
-use volas_compute::raw::indicators::{self as raw, DirectionalLine, MaStage};
-use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+use volas_compute::indicators;
+use volas_compute::metadata::{DirectionalLine, MaStage};
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Clock, Column, DType, MaterializationPlan, MemoryBudget, Reduction, Scalar};
 
@@ -32,7 +33,7 @@ fn huge_adxr_has_no_lag_allocation_before_the_first_adx() {
     let storage = workspace(0);
     let mut state = codec.restore(&pass.after, &storage).unwrap();
     assert_eq!(codec.advance_row(&mut state, 10, &[Some(3.0), Some(1.0), Some(2.0)],
-        Clock::Observations, &storage).unwrap(), None);
+        Clock::Observations, &storage).unwrap(), StepOutcome::Value(None));
     assert_eq!(state.cursor().next_row, 11);
 }
 
@@ -69,7 +70,7 @@ fn rating_state_grows_only_after_adx_and_resumes_across_warmup() {
         let storage = workspace(codec.peak_state_bytes_for_prefix(local + 1).unwrap());
         let value = codec.advance_row(&mut state, 20 + local, &[Some(3.0), Some(1.0), Some(2.0)],
             Clock::Observations, &storage).unwrap();
-        assert_eq!(value, pass.values.is_valid(local).then(|| pass.values.get_f64(local)));
+        assert_eq!(value, StepOutcome::Value(pass.values.is_valid(local).then(|| pass.values.get_f64(local))));
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
         state = codec.restore(&words, &storage).unwrap();
@@ -94,7 +95,7 @@ fn a_short_window_restores_with_its_retained_extent() {
         codec.write_words(&state, &mut words).unwrap();
         let mut state = codec.restore(&words, &storage).unwrap();
         let storage = workspace(codec.peak_state_bytes_for_prefix(21).unwrap());
-        assert_eq!(codec.advance_row(&mut state, 20, &[Some(20.0)], codec.clock(), &storage).unwrap(), None);
+        assert_eq!(codec.advance_row(&mut state, 20, &[Some(20.0)], codec.clock(), &storage).unwrap(), StepOutcome::Value(None));
     }
 }
 
@@ -132,26 +133,53 @@ fn five_typed_indicators_restore_from_every_anchor_and_match_their_original_kern
     let period = 5;
     let marks = [4, 12, 29];
     let storage = workspace(1 << 20);
-    for (kernel, inputs, expected) in [
-        (IndicatorKernel::MassIndex { period }, &columns[..2], raw::mass_index(&high, &low, period, 0)),
-        (IndicatorKernel::ChaikinMoneyFlow { period }, &columns[..], raw::cmf(&high, &low, &close, &volume, period, 0)),
-        (IndicatorKernel::VolumeRatio { period }, &side[..], raw::vr(&close, &volume, period, 0)),
-        (IndicatorKernel::Coppock { period, long: 4, short: 2 }, &columns[2..3], raw::coppock(&close, period, 4, 2, 0)),
-        (IndicatorKernel::MoneyFlowIndex { period }, &columns[..], raw::mfi(&high, &low, &close, &volume, period, 0)),
-    ] {
+    let opts = volas_core::IndicatorOptions::default();
+    let mut ref_budget = MemoryBudget::with_cap(Some(1 << 20));
+    let expected_cases = [
+        (
+            IndicatorKernel::MassIndex { period },
+            &columns[..2],
+            indicators::mass_index(columns[0], columns[1], period, 0, opts, &mut ref_budget).unwrap(),
+        ),
+        (
+            IndicatorKernel::ChaikinMoneyFlow { period },
+            &columns[..],
+            indicators::cmf(columns[0], columns[1], columns[2], columns[3], period, 0, opts, &mut ref_budget).unwrap(),
+        ),
+        (
+            IndicatorKernel::VolumeRatio { period },
+            &side[..],
+            indicators::vr(side[0], side[1], period, 0, opts, &mut ref_budget).unwrap(),
+        ),
+        (
+            IndicatorKernel::Coppock { period, long: 4, short: 2 },
+            &columns[2..3],
+            indicators::coppock(columns[2], period, 4, 2, 0, opts, &mut ref_budget).unwrap(),
+        ),
+        (
+            IndicatorKernel::MoneyFlowIndex { period },
+            &columns[..],
+            indicators::mfi(columns[0], columns[1], columns[2], columns[3], period, 0, opts, &mut ref_budget).unwrap(),
+        ),
+    ];
+    for (kernel, inputs, expected) in expected_cases {
         let mut budget = MemoryBudget::with_cap(Some(1 << 20));
         let codec = IndicatorCodec::new(kernel, Default::default()).unwrap();
         let batch = codec.column(inputs, 0, &mut budget).unwrap();
         let pass = codec.capture_pass(inputs, 0, 0..n, &marks, &storage).unwrap();
         assert_eq!(pass.points.len(), marks.len());
-        for (row, expected) in expected.into_iter().enumerate() {
+        for row in 0..n {
             assert_eq!(batch.is_valid(row), pass.values.is_valid(row), "row {row}");
-            if expected.is_nan() {
-                assert!(!batch.is_valid(row) || batch.get_f64(row).is_nan(), "row {row}");
-            } else {
-                assert!(batch.is_valid(row), "row {row}");
-                assert_eq!(batch.get_f64(row).to_bits(), expected.to_bits(), "row {row}");
-                assert_eq!(pass.values.get_f64(row).to_bits(), expected.to_bits(), "row {row}");
+            assert_eq!(batch.is_valid(row), expected.is_valid(row), "row {row}");
+            if expected.is_valid(row) {
+                let exp = expected.get_f64(row);
+                if exp.is_nan() {
+                    assert!(batch.get_f64(row).is_nan(), "row {row}");
+                    assert!(pass.values.get_f64(row).is_nan(), "row {row}");
+                } else {
+                    assert_eq!(batch.get_f64(row).to_bits(), exp.to_bits(), "row {row}");
+                    assert_eq!(pass.values.get_f64(row).to_bits(), exp.to_bits(), "row {row}");
+                }
             }
         }
         for (end, words) in pass.points.iter() {
@@ -159,7 +187,10 @@ fn five_typed_indicators_restore_from_every_anchor_and_match_their_original_kern
             let mut row = [None; 4];
             for (value, column) in row.iter_mut().zip(inputs) { *value = Some(column.get_f64(end)); }
             let value = codec.advance_row(&mut live, end, &row[..inputs.len()], codec.clock(), &storage).unwrap();
-            assert_eq!(value.map(f64::to_bits), batch.is_valid(end).then(|| batch.get_f64(end).to_bits()));
+            let StepOutcome::Value(val) = value else {
+                panic!("unexpected rescale decline at row {end}");
+            };
+            assert_eq!(val.map(f64::to_bits), batch.is_valid(end).then(|| batch.get_f64(end).to_bits()));
         }
     }
 }

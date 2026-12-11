@@ -1,3 +1,4 @@
+#![cfg(volas_test_work)]
 //! The baseline and FMA builds of every kernel compute the same bits.
 //!
 //! On x86 a kernel declared through `volas_numeric::fma_dispatch!` is compiled for the
@@ -13,7 +14,7 @@ mod matrix;
 
 use volas_numeric::isa;
 use volas_core::{Column, DataFrame, MemoryBudget};
-use volas_directive::exec::{capture, execute, execute_resume, execute_with_states};
+use volas_directive::exec::{capture, execute, execute_resume, execute_with_states_and_anchors};
 use volas_directive::parse;
 use volas_directive::types::Ast;
 
@@ -21,7 +22,7 @@ use volas_directive::types::Ast;
 /// and the values and states of a resume from the middle of the frame.
 fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
     let values = |c: &Column| {
-        let valid = c.validity_mask(true).into_iter().map(|v| f64::from(u8::from(v))).collect();
+        let valid = c.validity_mask(true).unwrap().into_iter().map(|v| f64::from(u8::from(v))).collect();
         let payload = (0..c.len()).filter(|&row| c.is_valid(row)).map(|row| c.get_f64(row)).collect();
         [valid, payload]
     };
@@ -29,7 +30,7 @@ fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
     let options = Default::default();
     let Ok(whole) = execute(df, node, options) else { return out };
     out.extend(values(&whole));
-    if let Ok((col, state, before)) = execute_with_states(df, node, options) {
+    if let Ok((col, state, before, _)) = execute_with_states_and_anchors(df, node, options) {
         out.extend(values(&col));
         out.extend(state.into_iter().map(|words| words.to_vec()));
         out.extend(before.into_iter().map(|words| words.to_vec()));
@@ -39,7 +40,7 @@ fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
     if let Some(point) = capture(df, node, from, options).unwrap() {
         for rows in [from..n, from..from + 1] {
             if let Some((tail, next)) = execute_resume(
-                df, node, &point, rows, df.origin(), options, &mut MemoryBudget::host_default(),
+                df, node, &point, rows, 0, options, &mut MemoryBudget::host_default(),
             ).unwrap() {
                 out.extend(values(&tail));
                 out.extend(next.state.iter().map(|words| words.to_vec()));

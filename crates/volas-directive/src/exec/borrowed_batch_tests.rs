@@ -15,7 +15,7 @@ fn frame(close: Column) -> DataFrame {
 fn borrowed_batch_matches_the_planned_values_and_admits_its_output() {
     let df = frame(
         Column::f64((0..245).map(|row| f64::from(row % 19) / 7.0 - 0.5).collect()),
-    ).with_origin(391).unwrap();
+    );
     for options in [
         IndicatorOptions::default(),
         IndicatorOptions {
@@ -27,7 +27,7 @@ fn borrowed_batch_matches_the_planned_values_and_admits_its_output() {
         for expr in ["ma:8", "ma:8@open", "ema:8", "sum:8", "sum:8@open"] {
             let node = parse(expr).unwrap();
             let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-            let frame = Frame::from(&df).with_options(options);
+            let frame = Frame::from(&df).with_origin(391).with_options(options);
             let mut short = MemoryBudget::with_cap(Some(1));
             let rejected = execute_borrowed_batch(frame, bound.node(), &mut short).unwrap();
             assert!(matches!(rejected, Err(VolasError::Memory(_))), "{expr}");
@@ -53,8 +53,8 @@ fn borrowed_batch_leaves_other_inputs_and_errors_to_the_plan() {
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
         assert!(execute_borrowed_batch(frame, bound.node(), &mut budget).is_none(), "{expr}");
     }
-    assert!(matches!(parse("sum:0"), Err(VolasError::Value(_))));
-    assert!(matches!(parse("sum:2@close,open"), Err(VolasError::Value(_))));
+    assert!(matches!(parse("sum:0"), Err(VolasError::Directive(_))));
+    assert!(matches!(parse("sum:2@close,open"), Err(VolasError::Directive(_))));
 
     let options = IndicatorOptions {
         recursive_clock: volas_core::Clock::Positions,
@@ -62,7 +62,7 @@ fn borrowed_batch_leaves_other_inputs_and_errors_to_the_plan() {
     };
     let node = parse("sum:2@(ma:3,7)").unwrap();
     let error = execute_with_resident(&df, &node, options, u128::MAX).unwrap_err();
-    assert!(matches!(error, VolasError::Value(msg) if msg.contains("recursive_clock=positions")));
+    assert!(matches!(error, VolasError::Directive(msg) if msg.contains("recursive_clock=positions")));
 }
 
 #[test]
@@ -82,15 +82,15 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
         assert!(execute_borrowed_batch((&df).into(), bound.node(), &mut MemoryBudget::host_default()).is_none());
     }
 
-    let mut df = frame(Column::f64(vec![1.0, 2.0, 4.0]));
+    let mut df = crate::live::LiveFrame::new(frame(Column::f64(vec![1.0, 2.0, 4.0]))).unwrap();
     let options = IndicatorOptions::default();
-    let cached = std::sync::Arc::new((*parse("close").unwrap()).clone());
+    let cached = parse("close").unwrap();
     crate::frame_runtime::PreparedCache::prepare(&df, &cached, "cached", 0, options)
         .unwrap().publish(&mut df).unwrap();
     let node = parse("sum:2@cached").unwrap();
-    let bound = crate::bind_frame(&node, &|name| df.has_column(name), "").unwrap();
-    assert!(execute_borrowed_batch((&df).into(), bound.node(), &mut MemoryBudget::host_default()).is_none());
-    assert_eq!(execute(&df, &bound, options).unwrap().get_f64(2), 6.0);
+    let bound = crate::bind_frame(&node, &|name| df.frame().has_column(name)).unwrap();
+    assert!(execute_borrowed_batch(Frame::from(df.frame()).with_proof(&df), bound.node(), &mut MemoryBudget::host_default()).is_none());
+    assert_eq!(execute(df.frame(), &bound, options).unwrap().get_f64(2), 6.0);
 }
 
 #[test]

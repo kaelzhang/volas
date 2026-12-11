@@ -1,0 +1,316 @@
+use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
+
+use crate::exec_resume::history;
+use crate::exec_resume::plan::DirectiveExecPlan;
+use crate::exec_resume::recurrence::resume_cache_in;
+use crate::live::{Checkpoint, CheckpointBinding, CheckpointRef, LiveFrame, StateBuffer};
+use crate::operands::Frame;
+use crate::types::Ast;
+
+use super::work;
+
+pub(super) fn lead_bytes(frame: &LiveFrame) -> u128 {
+    crate::live::lead_frame_metadata_bytes(frame.width()) + frame.source_directory_bytes()
+        + frame.frame().columns().iter().map(Column::storage_bytes).sum::<u128>()
+}
+
+pub(super) fn position_error() -> VolasError {
+    VolasError::Value("directive range is out of bounds".into())
+}
+
+pub(super) fn window_history_lost(frame: &LiveFrame, name: &str) -> VolasError {
+    frame.computed_history_lost(name).cloned().unwrap_or_else(|| {
+        VolasError::Shape(format!("cannot recompute '{name}' exactly: the frame no longer holds its required window context"))
+    })
+}
+
+pub(super) fn publication_binding(
+    input: Frame<'_>, node: &Ast, since: usize, end: usize, from: usize,
+) -> Result<Option<CheckpointBinding>> {
+    if from == end { return Ok(None); }
+    history::source_binding(input, node, since, end).map(Some)
+}
+
+pub(super) fn recomputed_binding(
+    input: Frame<'_>, node: &Ast, since: usize, rows: std::ops::Range<usize>, rebind_window: bool,
+) -> Result<Option<CheckpointBinding>> {
+    if !rows.is_empty() {
+        if let Some(source) = input.proof() {
+            if rebind_window || !std::ptr::eq(source.frame(), input.data()) {
+                // A materialized lead can use a common dtype for raw rows from both
+                // schemas. The binding always describes the destination schema.
+                let end = input.origin().checked_add(rows.end).ok_or_else(position_error)?;
+                return source.checkpoint_binding(history::key_for(source, node)?, input.options(), since, end).map(Some);
+            }
+        } else if rebind_window {
+            return Err(VolasError::Value("checkpoint range is outside source history".into()));
+        }
+    }
+    publication_binding(input, node, since, rows.end, rows.start)
+}
+
+pub(super) struct ResumeSpan {
+    pub(super) rows: std::ops::Range<usize>,
+    pub(super) since: usize,
+    pub(super) mark: Option<usize>,
+    pub(super) resident: u128,
+    pub(super) replay_only: bool,
+}
+
+pub(super) struct PreparedResume {
+    pub(super) output: Column,
+    pub(super) states: [Option<StateBuffer>; 2],
+    pub(super) pending: Option<Option<CheckpointRef>>,
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn prepare_resume(
+    input: &LiveFrame, node: &Ast, prior: &StateBuffer, span: ResumeSpan, options: IndicatorOptions,
+    budget: &mut MemoryBudget,
+) -> Result<Option<PreparedResume>> {
+    let ResumeSpan { rows, since, mark, resident, replay_only } = span;
+    work(rows.len());
+    let frame = Frame::from(input).with_options(options);
+    let live = crate::exec::uses_resume_cache(node, options);
+    if live && !replay_only {
+        let Some(done) = resume_cache_in(input, node, prior, rows, since, mark, options, resident - prior.allocated_bytes(), budget)? else {
+            return Ok(None);
+        };
+        let pending = mark.map(|end| history::checkpoint_since(frame, node, done.marked, end, false, since, Some(
+            frame.origin() + end - crate::lookback::reach(node).resume,
+        ), Some(budget))
+            .and_then(|point| point.map(|point| CheckpointRef::admit_owned(point, 0, budget)).transpose())).transpose()?;
+        return Ok(Some(PreparedResume {
+            output: done.output,
+            states: [Some(done.final_state), Some(done.before_last)],
+            pending,
+        }));
+    }
+
+    if !live && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
+        return Ok(None);
+    }
+    let mut budget = budget.scope();
+    let snapshot = prior.snapshot(resident.saturating_sub(prior.allocated_bytes()), &mut budget)?;
+    if replay_only {
+        debug_assert_eq!(rows.len(), 1);
+        debug_assert!(mark.is_none());
+        let saved = size_of_val(snapshot.as_ref()) as u128;
+        let overlap = if prior.words().is_some() { saved } else { 0 };
+        let replay_resident = resident.saturating_sub(overlap);
+        let planned = frame.with_resident(replay_resident);
+        let storage = match node.continuation() {
+            crate::types::Continuation::Own(_) => DirectiveExecPlan::resume_own_in(planned, node, &snapshot, rows.clone(), &mut budget)?,
+            crate::types::Continuation::Chain(_) => DirectiveExecPlan::resume_chain_in(planned, node, &snapshot, rows.clone(), &mut budget)?,
+            crate::types::Continuation::None => return Ok(None),
+        };
+        let replay = frame.with_storage(Some(&storage)).with_resident(replay_resident);
+        let Some((output, after)) = crate::exec_resume::resume::resume_for(
+            replay, node, &snapshot, rows, since,
+        )? else { return Ok(None); };
+        drop(snapshot);
+        let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident + output.storage_bytes(), &mut budget)?;
+        budget.commit();
+        return Ok(Some(PreparedResume { output, states: [after, Some(prior.clone())], pending: None }));
+    }
+    let storage = DirectiveExecPlan::resume_chain_in(frame.with_resident(resident), node, &snapshot, rows.clone(), &mut budget)?;
+    let frame = frame.with_storage(Some(&storage)).with_resident(resident);
+    let mut state: Option<Vec<f64>> = None;
+    let mut before: Option<Vec<f64>> = None;
+    let mut output: Option<Column> = None;
+    let mut pending = None;
+    let mut from = rows.start;
+    for end in [mark.filter(|&end| end < rows.end - 1), Some(rows.end - 1), Some(rows.end)].into_iter().flatten() {
+        if end <= from { continue; }
+        let live = output.as_ref().map_or(0, Column::storage_bytes)
+            + before.as_ref().map_or(0, |words: &Vec<f64>| words.capacity() as u128 * 8);
+        let active = frame.with_resident(live);
+        let current: &[f64] = state.as_deref().unwrap_or(&snapshot);
+        let Some((tail, next)) = crate::exec_resume::resume::resume_for(active, node, current, from..end, since)?
+        else { return Ok(None); };
+        if let Some(output) = &mut output {
+            output.append_in_budget(&tail, &mut budget)?;
+        } else {
+            output = Some(tail);
+        }
+        before = state.replace(next);
+        from = end;
+        if mark == Some(end) {
+            let current = state.as_ref().expect("state updated after resume step");
+            let mut words = active.alloc(current.len(), "checkpoint words", current.capacity() as u128 * 8)?;
+            words.extend_from_slice(current);
+            pending = Some(history::checkpoint_since(active, node, Some(words), end, false, since, Some(
+                active.origin() + end - crate::lookback::reach(node).resume,
+            ), Some(&mut budget))?
+                .map(|point| CheckpointRef::admit_owned(point, 0, &mut budget)).transpose()?);
+        }
+    }
+    drop(snapshot);
+    let output = output.expect("resume has at least one row");
+    let states = if before.is_some() {
+        StateBuffer::word_pair_in_budget([state, before], resident + output.storage_bytes(), &mut budget)?
+    } else {
+        let [after, _] = StateBuffer::word_pair_in_budget([state, None], resident + output.storage_bytes(), &mut budget)?;
+        [after, Some(prior.clone())]
+    };
+    budget.commit();
+    Ok(Some(PreparedResume { output, states, pending }))
+}
+
+pub(super) struct PreparedRawRebind {
+    pub(super) previous_boundary: CheckpointBinding,
+    pub(super) boundary: Checkpoint,
+    pub(super) source_binding: CheckpointBinding,
+    pub(super) values: Column,
+    pub(super) after: Option<volas_compute::StateWords>,
+    pub(super) before: Option<volas_compute::StateWords>,
+    pub(super) kept: Option<Checkpoint>,
+    pub(super) anchors: Vec<Checkpoint>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "raw rebind preparation carries replay coordinates and failure closure"
+)]
+pub(super) fn prepare_raw_rebind(
+    base: &LiveFrame,
+    input: Frame<'_>,
+    node: &Ast,
+    old: &Checkpoint,
+    boundary: Checkpoint,
+    (origin, height, since, end): (usize, usize, usize, usize),
+    pending: Option<usize>,
+    options: IndicatorOptions,
+    fail: &impl Fn() -> VolasError,
+) -> Result<PreparedRawRebind> {
+    use crate::exec_resume::{freeze_endpoints, history::checkpoint_bytes, publication_endpoints};
+    use volas_compute::StateWords;
+
+    let live = input.with_resident(checkpoint_bytes(&boundary));
+    let history::RawReplayPass {
+        replay: (values, after, before, kept),
+        anchors,
+        anchor_bytes,
+    } = history::replay_rebound_raw(live, node, &boundary, end, pending)?.ok_or_else(fail)?;
+    let from = origin - boundary.binding().covered.end;
+    let [after, before] = publication_endpoints([after, before], height);
+    let replay_resident =
+        values.allocated_bytes() + kept.as_ref().map_or(0, checkpoint_bytes) + anchor_bytes;
+    let live = live.with_resident(replay_resident);
+    let (after, before) = freeze_endpoints(live, after, before)?;
+    let values = if from == 0 {
+        values
+    } else {
+        let resident = [&after, &before]
+            .into_iter()
+            .flatten()
+            .map(|words| size_of_val(words.as_ref()) as u128 + StateWords::OWNED_HEADER_BYTES)
+            .sum();
+        history::slice_column(live.with_resident(resident), &values, from, values.len())?
+    };
+    let previous_boundary = old.binding().clone();
+    let source_binding =
+        history::source_binding(Frame::from(base).with_options(options), node, since, height)?;
+    Ok(PreparedRawRebind {
+        previous_boundary,
+        boundary,
+        source_binding,
+        values,
+        after,
+        before,
+        kept,
+        anchors,
+    })
+}
+
+pub(super) type PreparedRawReplay = (
+    Column,
+    Option<volas_compute::StateWords>,
+    Option<volas_compute::StateWords>,
+    Option<Checkpoint>,
+);
+
+pub(super) fn prepare_raw_replay(
+    frame: Frame<'_>,
+    node: &Ast,
+    checkpoint: &Checkpoint,
+    (height, end): (usize, usize),
+    pending: Option<usize>,
+    fail: &impl Fn() -> VolasError,
+) -> Result<PreparedRawReplay> {
+    use crate::exec_resume::{freeze_endpoints, history::checkpoint_bytes, publication_endpoints};
+
+    let (tail, after, before, kept) =
+        history::replay_raw_in(frame, node, checkpoint, end, pending)?.ok_or_else(fail)?;
+    let frame =
+        frame.with_resident(tail.storage_bytes() + kept.as_ref().map_or(0, checkpoint_bytes));
+    let [after, before] = publication_endpoints([after, before], height);
+    let (after, before) = freeze_endpoints(frame, after, before)?;
+    Ok((tail, after, before, kept))
+}
+
+pub(super) fn prepare_stateful_replay(
+    frame: Frame<'_>,
+    node: &Ast,
+    checkpoint: &Checkpoint,
+    (df_origin, from_off, end, since): (usize, usize, usize, usize),
+    pending: Option<usize>,
+    fail: &impl Fn() -> VolasError,
+) -> Result<(Column, [Option<Checkpoint>; 3], Option<Checkpoint>)> {
+    use crate::exec_resume::history::checkpoint_bytes;
+
+    // the replay's stops, in `df`'s rows: the pending row's, the row before the last, the last
+    let stop = pending
+        .and_then(|p| p.checked_sub(df_origin))
+        .filter(|&t| t >= from_off && t + 2 < end);
+    let mut tail: Option<volas_core::Column> = None;
+    let mut points = [None, None, None];
+    let ends = [stop.map(|t| t + 1), Some(end - 1), Some(end)];
+    for (slot, end) in ends
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, end)| Some((slot, end?)))
+    {
+        let at = points[..slot]
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .unwrap_or(checkpoint);
+        let resident = tail.as_ref().map_or(0, Column::storage_bytes)
+            + points.iter().flatten().map(checkpoint_bytes).sum::<u128>();
+        let (part, next) = history::replay_in(frame.with_resident(resident), node, at, end, since)?
+            .ok_or_else(fail)?;
+        if !part.is_empty() {
+            match &mut tail {
+                Some(tail) => {
+                    let rows = tail.len() + part.len();
+                    frame
+                        .with_resident(resident)
+                        .storage()
+                        .expect("checkpoint replay workspace")
+                        .check(
+                            rows,
+                            checkpoint_bytes(&next)
+                                + part.storage_bytes()
+                                + 2 * rows as u128 * size_of::<f64>() as u128,
+                        )?;
+                    tail.append(&part)?;
+                }
+                None => tail = Some(part),
+            }
+        }
+        points[slot] = Some(next);
+    }
+    let kept = pending.and_then(|p| points.iter().flatten().find(|cp| cp.at == p));
+    let sealed = kept
+        .map(|point| {
+            let keep = point.at + 1 - crate::lookback::reach(node).resume;
+            history::seal_retained_checkpoint_in(frame, node, point, keep, None)
+        })
+        .transpose()?
+        .flatten();
+    let tail = tail.expect("a replay advances rows");
+    Ok((tail, points, sealed))
+}

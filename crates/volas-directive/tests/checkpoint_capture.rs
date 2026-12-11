@@ -1,11 +1,12 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
-use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget};
+use volas_core::{Column, DataFrame, MemoryBudget};
 use volas_directive::exec::{
     capture, execute, execute_for_cache, execute_resume, validate_checkpoint_record, validate_state_record_by,
     execute_with_states_and_anchors_in,
 };
+use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::parse;
 
 fn assert_bits(actual: &[f64], expected: &[f64], expr: &str) {
@@ -83,8 +84,9 @@ fn dirty_stochrsi_k_matches_stateless_and_both_checkpoint_paths() {
     for (column, after, before, anchors) in [cache, explicit] {
         assert_bits(column.as_f64().unwrap(), expected, expr);
         assert!(!anchors.is_empty(), "{expr}");
+        let live = LiveFrame::new(df.clone()).unwrap();
         for (end, words, label) in [(df.height(), after, "terminal"), (df.height() - 1, before, "penultimate")] {
-            let point = checkpoints::raw_state(&df, &ast, 0, end, &words.unwrap());
+            let point = checkpoints::raw_state(&live, &ast, 0, end, &words.unwrap());
             assert!(validate_checkpoint_record(&ast, &point.binding().key, Default::default(), 0, &point).is_ok(), "{expr}: {label}");
         }
     }
@@ -109,8 +111,9 @@ fn finite_difference_rejects_a_checkpoint_with_separate_average_states() {
 
     let mut split = vec![current.state.as_deref().unwrap()[0]];
     for period in [2, 6] {
-        let stage = volas_compute::raw::indicators::MaStage::new(period, 0).unwrap();
-        split.extend(stage.state(CUT, 0, |row| prices[row]).unwrap());
+        let stage_node = parse(&format!("ma:{period},0")).unwrap();
+        let stage_cp = capture(&df, &stage_node, CUT, options).unwrap().unwrap();
+        split.extend_from_slice(stage_cp.state.as_deref().unwrap());
     }
     let invalid = Checkpoint::with_state(current.binding().clone(), split.clone().try_into().unwrap()).unwrap();
     assert!(validate_checkpoint_record(&node, key, options, 0, &invalid).is_err());

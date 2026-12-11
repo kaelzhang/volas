@@ -1,9 +1,8 @@
-use std::sync::Arc;
-
-use volas_compute::raw::indicators::MaStage;
-use volas_compute::resume::{IndicatorCodec, IndicatorKernel, write_ring_state};
-use volas_core::dataframe::{CachePublication, CacheStates, History, Reach, RingLayout, RingSnapshot, StateBuffer};
-use volas_core::{Clock, Column, DType, DataFrame, IndicatorOptions, MaterializationPlan, MemoryBudget, Scalar, Validity};
+use volas_compute::metadata::MaStage;
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome, write_ring_state};
+use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
+use volas_core::materialization::{MaterializationPlan, StateWorkspace};
+use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Validity};
 
 fn assert_same_words(left: &[f64], right: &[f64]) {
     assert_eq!(left.len(), right.len());
@@ -25,9 +24,12 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(MaStage::new(5, 0).unwrap()), options).unwrap();
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
-    let prices = Column::f64_with(vec![-0.0, 99.0, nan, 2.0],
-        Validity::from_valid_iter(4, [true, false, true, true]).unwrap()).unwrap();
-    let mut plan = MaterializationPlan::new("ring snapshot", prices.len());
+    let prices = Column::f64_with(
+        vec![-0.0, 99.0, nan, 2.0],
+        Validity::from_valid_iter(4, [true, false, true, true]).unwrap(),
+    )
+    .unwrap();
+    let mut plan = MaterializationPlan::new("ring snapshot", 6);
     let slot = plan.push_workspace(0, 1 << 20);
     let mut budget = MemoryBudget::host_default();
     let mut admitted = plan.admit(&mut budget).unwrap();
@@ -35,67 +37,59 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
     admitted.finish();
 
     let pass = codec.capture_pass(&[&prices], 0, 0..prices.len(), &[], &workspace).unwrap();
-    let mut data = DataFrame::new(vec!["price".into()], vec![prices], None).unwrap();
-    let binding_key: Arc<str> = Arc::from("average(price)");
-    let binding = data.checkpoint_binding(binding_key.clone(), options, 0, data.height()).unwrap();
-    let states = StateBuffer::word_pair_in_budget([Some(pass.after), Some(pass.before)], 0, &mut budget).unwrap();
-    data.publish_computed("average", CachePublication::Install {
-        values: pass.values,
-        directive: Arc::new(()),
-        reach: Reach { lookback: 4, resume: 0, continuation: 0, history: History::Carried },
-        states,
-        anchors: Vec::new(),
-        options,
-        binding_key: binding_key.clone(),
-        source_binding: Some(binding),
-    }).unwrap();
-    let row = data.height();
-    let next = DataFrame::new(vec!["price".into()], vec![Column::f64(vec![3.0])], None).unwrap();
-    data.append(&next).unwrap();
-    // The old endpoint precedes the fixed ring width. Publish the exact
-    // endpoint through range continuation, then open the ring on its next row.
-    let before = data.copy_computed_checkpoint_words("average").unwrap().unwrap();
+    // Row 4: the old endpoint precedes the fixed ring width; advance through owned state first.
+    let before = pass.after;
     let mut state = codec.restore(&before, &workspace).unwrap();
-    let value = codec.advance_row(&mut state, row, &[Some(3.0)], options.window_clock, &workspace).unwrap();
-    assert_eq!(value, None);
+    let value = codec.advance_row(&mut state, 4, &[Some(3.0)], options.window_clock, &workspace).unwrap();
+    assert_eq!(value, StepOutcome::Value(None));
     let mut after = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut after).unwrap();
-    let tail = Column::f64_with(vec![0.0], Validity::from_valid_iter(1, [false]).unwrap()).unwrap();
-    let binding = data.checkpoint_binding(binding_key, options, 0, data.height()).unwrap();
-    data.publish_computed("average", CachePublication::Rows {
-        from: row, tail: &tail, continues: true, states: CacheStates::Words([Some(after), Some(before)]),
-        anchors: Vec::new(), pending: None, source_binding: Some(binding),
-    }).unwrap();
-    let expected = codec.capture_pass(&[data.column("price").unwrap()], 0, 0..data.height(), &[], &workspace).unwrap();
-    let continuation = data.continuation().unwrap();
-    let cache = &continuation.computed[0];
-    assert_same_words(&cache.state.as_ref().unwrap().words, &expected.after);
-    assert_same_words(&cache.state_before_last.as_ref().unwrap().words, &expected.before);
 
-    let row = data.height();
-    data.append(&next).unwrap();
+    let prices5 = Column::f64_with(
+        vec![-0.0, 99.0, nan, 2.0, 3.0],
+        Validity::from_valid_iter(5, [true, false, true, true, true]).unwrap(),
+    )
+    .unwrap();
+    let expected5 = codec.capture_pass(&[&prices5], 0, 0..5, &[], &workspace).unwrap();
+    assert_same_words(&after, &expected5.after);
+    assert_same_words(&before, &expected5.before);
+
+    // Row 5: open the ring on the fixed-width endpoint and advance with `encode_twice`.
     let mut layouts = [RingLayout::default()];
     codec.ring_layouts(&mut layouts).unwrap();
-    let advanced = data.advance_computed_in("average", &workspace, |data, session| {
-        session.step_ring_words_in(
-            data, &layouts, codec.max_state_words()?,
-            |words, seeds| codec.seed_ring(words, seeds).ok(),
-            encode_twice,
-            |_, ring, storage, resident| {
-                let value = codec.advance_ring(ring, 0, row, &[Some(3.0)], options.window_clock,
-                    storage.unwrap(), resident)?;
-                Ok(Some(value.map_or(Scalar::NA(DType::F64), Scalar::F64)))
-            },
-        )?;
-        Ok(())
-    }).unwrap();
-    assert_eq!(advanced, Some(Scalar::NA(DType::F64)));
-    let prices = data.column("price").unwrap();
-    let expected = codec.capture_pass(&[prices], 0, 0..data.height(), &[], &workspace).unwrap();
-    let continuation = data.continuation().unwrap();
-    let cache = &continuation.computed[0];
-    assert_same_words(&cache.state.as_ref().unwrap().words, &expected.after);
-    assert_same_words(&cache.state_before_last.as_ref().unwrap().words, &expected.before);
+    let required = RingBuffer::required_bytes(&layouts).unwrap();
+    let mut state_ws = StateWorkspace::admit_host("ring snapshot state", 0, required * 2).unwrap();
+    let mut reservation = state_ws.claim(1, required).unwrap();
+    let mut seeds = [RingSeed::default()];
+    codec.seed_ring(&after, &mut seeds).unwrap();
+    let mut ring = RingBuffer::open(&layouts, &seeds, after.len(), encode_twice, &mut reservation)
+        .unwrap()
+        .unwrap();
+
+    let next_words = codec.max_state_words().unwrap();
+    let resident = ring.allocated_bytes();
+    {
+        let mut step = ring.step(RingRow::Last, next_words);
+        let outcome = codec
+            .advance_ring(&mut step, 0, 5, &[Some(3.0)], options.window_clock, &workspace, resident)
+            .unwrap();
+        assert_eq!(outcome, StepOutcome::Value(None));
+        assert!(step.prepare());
+    }
+    assert!(ring.commit_staged());
+
+    let prices6 = Column::f64_with(
+        vec![-0.0, 99.0, nan, 2.0, 3.0, 3.0],
+        Validity::from_valid_iter(6, [true, false, true, true, true, true]).unwrap(),
+    )
+    .unwrap();
+    let expected6 = codec.capture_pass(&[&prices6], 0, 0..6, &[], &workspace).unwrap();
+    let mut got_after = vec![0.0; ring.snapshot_len(RingRow::Last)];
+    let mut got_before = vec![0.0; ring.snapshot_len(RingRow::Previous)];
+    ring.write_snapshot(RingRow::Last, &mut got_after);
+    ring.write_snapshot(RingRow::Previous, &mut got_before);
+    assert_same_words(&got_after, &expected6.after);
+    assert_same_words(&got_before, &expected6.before);
 }
 
 #[test]
@@ -109,10 +103,11 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
         let options = IndicatorOptions::default();
         let codec = IndicatorCodec::new(kernel, options).unwrap();
         let columns = |rows: std::ops::Range<usize>| {
-            vec![Column::f64(rows.clone().map(|i| 20.0 + i as f64).collect()),
-                Column::f64(rows.map(|i| 18.0 + i as f64).collect())]
+            vec![
+                Column::f64(rows.clone().map(|i| 20.0 + i as f64).collect()),
+                Column::f64(rows.map(|i| 18.0 + i as f64).collect()),
+            ]
         };
-        let names = vec!["high".into(), "low".into()];
         let prices = columns(0..13);
         let mut layout = [RingLayout::default()];
         codec.ring_layouts_for_prefix(11, &mut layout).unwrap();
@@ -130,56 +125,79 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
         let mut admitted = plan.admit(&mut budget).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
         admitted.finish();
-        let mut frame = DataFrame::new(names.clone(), columns(0..10), None).unwrap();
-        let key: Arc<str> = Arc::from("band(high,low)");
-        let binding = frame.checkpoint_binding(key.clone(), options, 0, 10).unwrap();
-        let pass = codec.capture_pass(&frame.columns().iter().take(slots).collect::<Vec<_>>(), 0, 0..10, &[], &workspace).unwrap();
-        let states = StateBuffer::word_pair_in_budget([Some(pass.after), Some(pass.before)], 0, &mut budget).unwrap();
-        frame.publish_computed("band", CachePublication::Install {
-            values: pass.values, directive: Arc::new(()), states, anchors: Vec::new(), options,
-            reach: Reach { lookback: period - 1, resume: 0, continuation: 0, history: History::Carried },
-            binding_key: key.clone(), source_binding: Some(binding),
-        }).unwrap();
 
-        let expected = |end| codec.capture_pass(&prices[..slots].iter().collect::<Vec<_>>(), 0, 0..end, &[], &workspace).unwrap();
+        let head = columns(0..10);
+        let pass = codec
+            .capture_pass(&head.iter().take(slots).collect::<Vec<_>>(), 0, 0..10, &[], &workspace)
+            .unwrap();
+        let mut current_after = pass.after;
+        let mut current_before;
+
+        let expected = |end| {
+            codec
+                .capture_pass(&prices[..slots].iter().collect::<Vec<_>>(), 0, 0..end, &[], &workspace)
+                .unwrap()
+        };
+
+        let mut ring: Option<RingBuffer> = None;
+        let mut state_ws = StateWorkspace::admit_host("accel band ring", 0, 1 << 16).unwrap();
+
         for row in 10..13 {
             let mut layouts = [RingLayout::default()];
             codec.ring_layouts_for_prefix(row + 1, &mut layouts).unwrap();
-            frame.append(&DataFrame::new(names.clone(), columns(row..row + 1), None).unwrap()).unwrap();
-            let values = prices[..slots].iter().map(|column| Some(column.get_f64(row))).collect::<Vec<_>>();
-            let advanced = frame.advance_computed_in("band", &workspace, |df, session| {
-                session.step_ring_words_in(
-                    df, &layouts, codec.state_words_for_prefix(row + 1)?,
-                    |words, seeds| codec.seed_ring(words, seeds).ok(), encode_twice,
-                    |_, ring, storage, resident| {
-                        let value = codec.advance_ring(ring, 0, row, &values, codec.clock(), storage.unwrap(), resident)?;
-                        assert_eq!(value, None);
-                        Ok(Some(Scalar::NA(DType::F64)))
-                    },
-                )?;
-                Ok(())
-            }).unwrap();
-            if row == 11 {
-                assert_eq!(advanced, None);
-                let before = frame.copy_computed_checkpoint_words("band").unwrap().unwrap();
+            let values = prices[..slots]
+                .iter()
+                .map(|column| Some(column.get_f64(row)))
+                .collect::<Vec<_>>();
+            let next_words = codec.state_words_for_prefix(row + 1).unwrap();
+
+            let layout_matches = ring.as_ref().is_some_and(|r| r.matches_layouts(&layouts));
+            if ring.is_none() {
+                let required = RingBuffer::required_bytes(&layouts).unwrap();
+                let mut reservation = state_ws.claim(1, required).unwrap();
+                let mut seeds = [RingSeed::default()];
+                codec.seed_ring(&current_after, &mut seeds).unwrap();
+                ring = RingBuffer::open(&layouts, &seeds, current_after.len(), encode_twice, &mut reservation)
+                    .unwrap();
+            }
+
+            if ring.as_ref().is_some_and(|r| r.matches_layouts(&layouts)) {
+                let r = ring.as_mut().unwrap();
+                let resident = r.allocated_bytes();
+                {
+                    let mut step = r.step(RingRow::Last, next_words);
+                    let value = codec
+                        .advance_ring(&mut step, 0, row, &values, codec.clock(), &workspace, resident)
+                        .unwrap();
+                    assert_eq!(value, StepOutcome::Value(None));
+                    assert!(step.prepare());
+                }
+                assert!(r.commit_staged());
+                current_after = vec![0.0; r.snapshot_len(RingRow::Last)];
+                current_before = vec![0.0; r.snapshot_len(RingRow::Previous)];
+                r.write_snapshot(RingRow::Last, &mut current_after);
+                r.write_snapshot(RingRow::Previous, &mut current_before);
+                assert_ne!(row, 11, "row 11 should have outgrown the prefix-11 ring layout");
+            } else {
+                // Prefix grew beyond the active ring layout (row == 11): fall back to owned restore/advance.
+                assert_eq!(row, 11);
+                assert!(!layout_matches);
+                ring = None;
+                let before = current_after.clone();
                 let mut owned = codec.restore(&before, &workspace).unwrap();
-                assert_eq!(codec.advance_row(&mut owned, row, &values, codec.clock(), &workspace).unwrap(), None);
+                assert_eq!(
+                    codec.advance_row(&mut owned, row, &values, codec.clock(), &workspace).unwrap(),
+                    StepOutcome::Value(None),
+                );
                 let mut after = vec![0.0; owned.word_len()];
                 codec.write_words(&owned, &mut after).unwrap();
-                let binding = frame.checkpoint_binding(key.clone(), options, 0, row + 1).unwrap();
-                let missing = Column::f64_with(vec![0.0], Validity::from_valid_iter(1, [false]).unwrap()).unwrap();
-                frame.publish_computed("band", CachePublication::Rows {
-                    from: row, tail: &missing, continues: true, states: CacheStates::Words([Some(after), Some(before)]),
-                    anchors: Vec::new(), pending: None, source_binding: Some(binding),
-                }).unwrap();
-            } else {
-                assert_eq!(advanced, Some(Scalar::NA(DType::F64)));
+                current_after = after;
+                current_before = before;
             }
-            let checkpoint = frame.continuation().unwrap();
-            let published = &checkpoint.computed[0];
+
             let pass = expected(row + 1);
-            assert_same_words(&published.state.as_ref().unwrap().words, &pass.after);
-            assert_same_words(&published.state_before_last.as_ref().unwrap().words, &pass.before);
+            assert_same_words(&current_after, &pass.after);
+            assert_same_words(&current_before, &pass.before);
         }
     }
 }

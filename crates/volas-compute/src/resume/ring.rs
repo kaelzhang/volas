@@ -12,10 +12,10 @@ use super::{
     IndicatorCursor, Words, capacity_error,
     invalid_state, read_integer, read_position, read_u32, write_integer,
 };
-use crate::missing::WindowClass as Class;
+use crate::window::classify::{SampleClass as Class, classify_sample};
 use crate::raw::indicators::{BollLine, FiniteComposition, PowerSums};
 
-use super::exact_average::Numerator;
+use crate::raw::exact_average::Numerator;
 
 mod checkpoint;
 mod codec;
@@ -136,7 +136,7 @@ impl Sample {
     }
 
     fn class(self, slots: usize) -> Class {
-        Class::joint(self.values[..slots].iter().copied().map(Class::value))
+        classify_sample(&self.values[..slots])
     }
 }
 
@@ -205,7 +205,11 @@ impl Math {
                     if spec.slots == 2 {
                         let y = sample.values[1].expect("finite pair");
                         this.sums[2].add(sign * y);
-                        if matches!(spec.kind, WindowKind::Correlation) {
+                        if matches!(
+                            spec.kind,
+                            WindowKind::Correlation
+                                | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
+                        ) {
                             let [_, square, residual] = square_terms(y);
                             let product = x * y;
                             this.sums[3].add(sign * square);

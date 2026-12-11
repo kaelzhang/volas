@@ -2,17 +2,48 @@
 
 use std::ops::Range;
 
-use super::{Activity, BINDING, Body, HEADER, IndicatorCodec, IndicatorCursor, IndicatorKernel,
-    IndicatorState, StageSpecs, activity::RowInput, capacity_error, invalid_state, mavp,
-    pipeline::{Pipeline, PipelineSpec, Projection}};
 use super::ring::Rolling;
-use crate::missing::{KernelClock, validate_inputs};
+use super::{
+    activity::RowInput, capacity_error, invalid_state, mavp,
+    pipeline::{Pipeline, PipelineSpec, Projection},
+    Activity, Body, IndicatorCodec, IndicatorCursor, IndicatorKernel, IndicatorState, StageSpecs,
+    BINDING, HEADER,
+};
+use crate::column_kernel::directional::DirectionalStage;
+use crate::missing::{validate_inputs, KernelClock};
 use crate::pass::{KernelPass, KernelPoints};
-use crate::raw::indicators::{DirectionalLine, DirectionalStage, MaStage};
+use crate::raw::indicators::MaStage;
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
 use volas_core::{Clock, Column, MemoryBudget, NanPolicy, Reduction, Result, VolasError};
 
 impl IndicatorCodec {
+    /// Whether periodic checkpoints wait until the kernel's first seeded output.
+    pub fn periodic_marks_wait_for_seed(&self) -> bool {
+        matches!(self.kernel, IndicatorKernel::MovingAverage(stage) if stage.parameters().1 == 1)
+    }
+
+    /// Relative 1-based mark offset of the earliest row where an observation-seeded
+    /// kernel can produce a seeded checkpoint, honoring the codec's participation rules.
+    pub fn earliest_seeded_mark(&self, inputs: &[&Column], rows: Range<usize>) -> Option<usize> {
+        let IndicatorKernel::MovingAverage(stage) = self.kernel else { return None; };
+        let (period, kind) = stage.parameters();
+        if kind != 1 || self.clock() != Clock::Observations {
+            return None;
+        }
+        let input = inputs.first()?;
+        if !input.validity().has_nulls() && self.options.nan_policy != NanPolicy::Omit {
+            return Some(period.min(rows.len() + 1));
+        }
+        let end = rows.end.min(input.len());
+        let earliest = (rows.start..end)
+            .filter(|&row| {
+                crate::missing::classify_row(&[*input], row, self.options.nan_policy) != crate::missing::KernelRow::Gap
+            })
+            .nth(period - 1)
+            .map_or(rows.len() + 1, |row| row + 1 - rows.start);
+        Some(earliest)
+    }
+
     pub fn capture(&self, inputs: &[&Column], origin: usize, rows: Range<usize>,
         workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
         self.validate_inputs(inputs, origin, &rows)?;
@@ -47,9 +78,7 @@ impl IndicatorCodec {
         }
         let width = self.state_words_for_prefix(rows.len())?;
         let state_bytes = self.peak_state_bytes_for_prefix(rows.len())?;
-        let variable = self.kernel.window().is_some() || PipelineSpec::of(&self.kernel).is_some_and(PipelineSpec::has_window)
-            || matches!(self.kernel, IndicatorKernel::Mavp { .. } | IndicatorKernel::Directional { line: DirectionalLine::Adxr, .. })
-            || matches!(self.kernel, IndicatorKernel::Volatility(codec) if !codec.channel());
+        let variable = self.kernel.is_variable_width();
         let point_words = if variable {
             marks.iter().try_fold(0usize, |sum, mark| {
                 sum.checked_add(self.state_words_for_prefix(mark - rows.start)?).ok_or_else(capacity_error)
@@ -150,7 +179,9 @@ impl IndicatorCodec {
         };
         if let Some(row) = last {
             if marks.next_if_eq(&(row + 1)).is_some() {
-                points.try_capture(origin + row + 1, after.len(), |words| words.extend_from_slice(&after))?;
+                points.try_capture(origin + row + 1, after.len(), |words| {
+                    words.extend_from_slice(&after)
+                })?;
             }
         }
         let values = Column::f64_with(values, validity.finish())?;
@@ -162,9 +193,13 @@ impl IndicatorCodec {
     #[doc(hidden)]
     pub fn rolling_sum_column(input: &Column, period: usize, origin: usize, options: volas_core::IndicatorOptions,
         budget: &mut MemoryBudget) -> Result<Column> {
-        let codec = || Self::new(IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum }, options);
-        let dense = input.as_f64().filter(|_| period != 0 && origin.checked_add(input.len()).is_some()
-            && !input.validity().has_nulls() && input.input_fact().is_bounded());
+        let codec = || {
+            Self::new(IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum }, options)
+        };
+        let dense = input.as_f64().filter(|_| {
+            period != 0 && origin.checked_add(input.len()).is_some()
+            && !input.validity().has_nulls() && input.input_fact().is_bounded()
+        });
         if let Some(values) = dense {
             if values.is_empty() { return Ok(Column::f64(Vec::new())); }
             if let Some(column) = dense_sum(values, period, budget)? { return Ok(column); }
@@ -181,7 +216,7 @@ impl IndicatorCodec {
             let column = inputs[0];
             if let Some(data) = column.as_f64() {
                 let period = codec.parameters().1;
-                if !column.validity().has_nulls() && column.input_fact_with_floor() == volas_core::missing::InputFact::WithinBand
+                if crate::missing::is_dense_within_band(column)
                     && dense_seed_admitted(data, period) {
                     return crate::column_kernel::dense_batch_output(len, period - 1, budget, |admitted, slot| {
                         let mut values = admitted.alloc_repeat(slot, 0.0, len)?;
@@ -191,7 +226,7 @@ impl IndicatorCodec {
                 }
             }
         }
-        if crate::column_kernel::is_dense_float(inputs[0]) {
+        if crate::missing::is_dense_float(inputs[0]) {
             if let Some(column) = self.contiguous_column(inputs, origin, budget)? {
                 return Ok(column);
             }
@@ -262,7 +297,8 @@ impl IndicatorCodec {
     fn contiguous_column(
         &self, inputs: &[&Column], origin: usize, budget: &mut MemoryBudget,
     ) -> Result<Option<Column>> {
-        use crate::column_kernel::{contiguous_input, contiguous_input_bytes, dense_output, is_dense_float};
+        use crate::column_kernel::{contiguous_input, contiguous_input_bytes, dense_output};
+        use crate::missing::{is_dense_float, is_dense_within_band};
         use crate::raw::indicators as raw;
         let source = inputs[0];
         let len = source.len();
@@ -274,9 +310,7 @@ impl IndicatorCodec {
             }
             IndicatorKernel::MovingAverage(stage) => {
                 let (period, kind) = stage.parameters();
-                if let Some(data) = source.as_f64().filter(|_| {
-                    kind == 0 && source.input_fact_with_floor() == volas_core::missing::InputFact::WithinBand
-                }) {
+                if let Some(data) = source.as_f64().filter(|_| kind == 0 && is_dense_within_band(source)) {
                     return crate::column_kernel::dense_batch_output(len, stage.lookback(), budget, |admitted, slot| {
                         let values = crate::raw::kernels::sma_in_band(data, period, origin);
                         admitted.claim_external(slot, line_bytes);
@@ -287,46 +321,38 @@ impl IndicatorCodec {
                     let peak = raw::trima_workset(len, period, source.as_f64()).peak_bytes;
                     return dense_output(len, stage.lookback(), source_bytes + peak, budget, |workspace| {
                         let data = contiguous_input(source, workspace, 0)?;
-                        crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
-                            Ok(raw::trima_pass(&data, period, origin, sink))
-                        })
+                        admitted_generic_ma(&data, period, kind, origin, workspace, source_bytes)
                     }).map(Some);
                 }
                 dense_output(len, stage.lookback(), source_bytes + stage.contiguous_bytes(len), budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
-                    if kind == 2 {
-                        let spill = crate::window::scratch::sum_recovery_budget(
-                            &data, period, Some(workspace), source_bytes + line_bytes,
-                        )?;
-                        return raw::wma_finite_in(&data, period, &spill).map_err(|_| {
-                            VolasError::Memory("weighted moving average recovery exceeds request capacity".into())
-                        });
-                    }
-                    Ok(raw::generic_ma(&data, period, kind, origin))
+                    admitted_generic_ma(&data, period, kind, origin, workspace, source_bytes)
                 }).map(Some)
             }
             IndicatorKernel::Macd { fast, slow, signal, histogram }
-                if source.input_fact_with_floor() == volas_core::missing::InputFact::WithinBand =>
+                if is_dense_within_band(source) =>
             {
                 let lookback = (slow - 1).saturating_add(signal.map_or(0, |period| period - 1));
                 let scratch = line_bytes * if signal.is_some() && *histogram { 2 } else { 1 };
                 dense_output(len, lookback, source_bytes + scratch, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
-                    Ok(match signal {
-                        Some(period) if *histogram => raw::macd_histogram(&data, *fast, *slow, *period),
-                        Some(period) => raw::macd_signal(&data, *fast, *slow, *period),
-                        None => raw::macd(&data, *fast, *slow),
+                    crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
+                        Ok(match signal {
+                            Some(period) if *histogram => {
+                                raw::macd_histogram_pass(&data, *fast, *slow, *period, sink)
+                            }
+                            Some(period) => raw::macd_signal_pass(&data, *fast, *slow, *period, sink),
+                            None => raw::macd_pass(&data, *fast, *slow, sink),
+                        })
                     })
                 }).map(Some)
             }
-            IndicatorKernel::Bollinger { period, times, line } if source.input_fact().is_bounded() => {
-                dense_output(len, period - 1, source_bytes + line_bytes, budget, |workspace| {
+            IndicatorKernel::Bollinger { period, times, line } if source.input_fact().is_bounded() => dense_output(len, period - 1, source_bytes + line_bytes, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
                     crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
                         Ok(raw::boll_band_pass(&data, *period, *times, *line, origin, sink))
                     })
-                }).map(Some)
-            }
+                }).map(Some),
             IndicatorKernel::UltimateOscillator { periods } if inputs.iter().all(|input| is_dense_float(input)) => {
                 let [high, low, close] = <[&Column; 3]>::try_from(inputs).expect("admitted HLC operands");
                 let [high_bytes, low_bytes, close_bytes] = [high, low, close].map(contiguous_input_bytes);
@@ -339,6 +365,48 @@ impl IndicatorCodec {
                     let close = contiguous_input(close, workspace, high_bytes + low_bytes)?;
                     crate::pass::ValueSink::run(Some(workspace.with_resident(staged)), |sink| {
                         Ok(raw::ultosc_pass_with([&high, &low, &close], *periods, origin, false, sink))
+                    })
+                }).map(Some)
+            }
+            IndicatorKernel::MoneyFlowIndex { period } if inputs.iter().all(|input| is_dense_float(input)) => {
+                let [high, low, close, volume] = <[&Column; 4]>::try_from(inputs).expect("admitted HLCV operands");
+                let [hb, lb, cb, vb] = [high, low, close, volume].map(contiguous_input_bytes);
+                let staged = hb + lb + cb + vb;
+                let peak = crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(len, (*period).min(len)).peak_bytes;
+                dense_output(len, *period, staged + peak, budget, |workspace| {
+                    let high = contiguous_input(high, workspace, 0)?;
+                    let low = contiguous_input(low, workspace, hb)?;
+                    let close = contiguous_input(close, workspace, hb + lb)?;
+                    let volume = contiguous_input(volume, workspace, hb + lb + cb)?;
+                    crate::pass::ValueSink::run(Some(workspace.with_resident(staged)), |sink| {
+                        Ok(raw::mfi_pass(&high, &low, &close, &volume, *period, origin, sink))
+                    })
+                }).map(Some)
+            }
+            IndicatorKernel::EaseOfMovement { period } if inputs.iter().all(|input| is_dense_float(input)) => {
+                let [high, low, volume] = <[&Column; 3]>::try_from(inputs).expect("admitted HLV operands");
+                let [hb, lb, vb] = [high, low, volume].map(contiguous_input_bytes);
+                let staged = hb + lb + vb;
+                let peak = raw::emv_workset(len).peak_bytes;
+                dense_output(len, *period, staged + peak, budget, |workspace| {
+                    let high = contiguous_input(high, workspace, 0)?;
+                    let low = contiguous_input(low, workspace, hb)?;
+                    let volume = contiguous_input(volume, workspace, hb + lb)?;
+                    crate::pass::ValueSink::run(Some(workspace.with_resident(staged)), |sink| {
+                        Ok(raw::emv_pass(&high, &low, &volume, *period, origin, sink))
+                    })
+                }).map(Some)
+            }
+            IndicatorKernel::VolumeRatio { period } if inputs.iter().all(|input| is_dense_float(input)) => {
+                let [close, volume] = <[&Column; 2]>::try_from(inputs).expect("admitted CV operands");
+                let [cb, vb] = [close, volume].map(contiguous_input_bytes);
+                let staged = cb + vb;
+                let peak = crate::raw::KernelWorkset::values(len).peak_bytes;
+                dense_output(len, *period, staged + peak, budget, |workspace| {
+                    let close = contiguous_input(close, workspace, 0)?;
+                    let volume = contiguous_input(volume, workspace, cb)?;
+                    crate::pass::ValueSink::run(Some(workspace.with_resident(staged)), |sink| {
+                        Ok(raw::vr_pass_with(&close, &volume, *period, origin, true, sink))
                     })
                 }).map(Some)
             }
@@ -359,7 +427,7 @@ impl IndicatorCodec {
                 }).map(Some)
             }
             IndicatorKernel::MovingAverageDifference { fast, slow, signal, .. } => {
-                if source.input_fact_with_floor() != volas_core::missing::InputFact::WithinBand { return Ok(None); }
+                if !is_dense_within_band(source) { return Ok(None); }
                 if signal.is_some() {
                     // The typed stages retain the line's remainder and classify
                     // arithmetic NaNs before feeding the signal.
@@ -370,18 +438,22 @@ impl IndicatorCodec {
                 if fm == 1 && sm == 1 && fp <= sp && origin == 0 {
                     return dense_output(len, fp.max(sp) - 1, source_bytes + line_bytes, budget, |workspace| {
                         let data = contiguous_input(source, workspace, 0)?;
-                        Ok(raw::macd(&data, fp, sp))
+                        crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
+                            Ok(raw::macd_pass(&data, fp, sp, sink))
+                        })
                     }).map(Some);
                 }
                 let lookback = fast.lookback().max(slow.lookback());
                 let scratch = fast.contiguous_bytes(len).max(line_bytes + slow.contiguous_bytes(len));
                 dense_output(len, lookback, source_bytes + scratch, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
-                    Ok(Self::contiguous_difference(&data, *fast, *slow, origin))
+                    Self::contiguous_difference(&data, *fast, *slow, origin, workspace, source_bytes)
                 }).map(Some)
             }
 
-            IndicatorKernel::RecursivePpo(ppo) => ppo.dense_column(inputs[0], origin, budget),
+            IndicatorKernel::RecursivePpo(ppo) => {
+                crate::column_kernel::technical::ppo_dense_column(*ppo, inputs[0], origin, budget)
+            }
             IndicatorKernel::Mavp { min_period, max_period, matype } => {
                 if !is_dense_float(inputs[1]) { return Ok(None); }
                 let selector_bytes = contiguous_input_bytes(inputs[1]);
@@ -398,36 +470,42 @@ impl IndicatorCodec {
                     let selectors = contiguous_input(inputs[1], workspace, source_bytes)?;
                     let mut out = workspace.alloc_vec(len, source_bytes + selector_bytes)?;
                     out.resize(len, f64::NAN);
+                    let resident = source_bytes + selector_bytes + line_bytes;
                     for stage in stages {
                         let (period, kind) = stage.parameters();
-                        let selected = |row: usize| (selectors[row] as usize).clamp(*min_period, *max_period) == period;
+                        let selected = |row: usize| {
+                                (selectors[row] as usize).clamp(*min_period, *max_period) == period
+                            };
                         if !(lookback..len).any(selected) { continue; }
                         let start = mavp::covered::alignment(specs, period - min_period);
-                        let values = raw::generic_ma(&data[start..], period, kind, origin + start);
+                        let values = admitted_generic_ma(&data[start..], period, kind, origin + start, workspace, resident)?;
                         for row in (lookback..len).filter(|&row| selected(row)) { out[row] = values[row - start]; }
                     }
                     Ok(out)
                 }).map(Some)
             }
-            IndicatorKernel::Tillson { period, vfactor } => {
-                dense_output(len, (period - 1).saturating_mul(6), source_bytes + line_bytes, budget, |workspace| {
+            IndicatorKernel::Tillson { period, vfactor } => dense_output(len, (period - 1).saturating_mul(6), source_bytes + line_bytes, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
                     crate::pass::ValueSink::run(Some(workspace.with_resident(source_bytes)), |sink| {
                         Ok(raw::t3_admitted_pass(&data, *period, *vfactor, source.input_fact().is_bounded(), sink))
                     })
-                }).map(Some)
-            }
+                }).map(Some),
             _ => Ok(None),
         }
     }
 
-    fn contiguous_difference(data: &[f64], fast: MaStage, slow: MaStage, origin: usize) -> Vec<f64> {
-        use crate::raw::indicators::generic_ma;
-        use super::exact_average::RollingNumerator;
+    fn contiguous_difference(
+        data: &[f64], fast: MaStage, slow: MaStage, origin: usize,
+        workspace: &AdmittedWorkspace, resident: u128,
+    ) -> Result<Vec<f64>> {
+        use crate::raw::exact_average::RollingNumerator;
         let (fp, fm) = fast.parameters();
         let (sp, sm) = slow.parameters();
-        let mut main = generic_ma(data, fp, fm, origin);
-        let slower = generic_ma(data, sp, sm, origin);
+        let mut main = admitted_generic_ma(data, fp, fm, origin, workspace, resident)?;
+        let slower = admitted_generic_ma(
+            data, sp, sm, origin, workspace,
+            resident + main.capacity() as u128 * size_of::<f64>() as u128,
+        )?;
         let mut fast_exact = RollingNumerator::new(data, fp, fm);
         let mut slow_exact = RollingNumerator::new(data, sp, sm);
         for (row, (fast, slow)) in main.iter_mut().zip(slower).enumerate() {
@@ -435,7 +513,7 @@ impl IndicatorCodec {
             let right = slow_exact.as_mut().and_then(|state| state.advance(row));
             *fast = Projection::average(*fast, left).difference(Projection::average(slow, right)).value;
         }
-        main
+        Ok(main)
     }
 
     fn validate_inputs(&self, inputs: &[&Column], origin: usize, rows: &Range<usize>) -> Result<()> {
@@ -443,18 +521,14 @@ impl IndicatorCodec {
             return Err(VolasError::Shape("incorrect number of indicator operands".into()));
         }
         origin.checked_add(rows.end).ok_or_else(invalid_state)?;
-        self.validate_column_inputs(inputs, rows)
-            .map_err(|error| crate::missing::offset_input_error(error, origin))
+        self.validate_column_inputs(inputs, origin, rows)
     }
 
-    fn validate_column_inputs(&self, inputs: &[&Column], rows: &Range<usize>) -> Result<()> {
+    fn validate_column_inputs(&self, inputs: &[&Column], origin: usize, rows: &Range<usize>) -> Result<()> {
         if let Some(spec) = PipelineSpec::of(&self.kernel) {
-            return spec.validate_inputs(inputs, rows, self.options);
+            return spec.validate_inputs(inputs, origin, rows, self.options);
         }
-        if self.kernel.rolling().is_some() || matches!(self.kernel, IndicatorKernel::Directional { .. } | IndicatorKernel::CumulativeVolume(_)
-            | IndicatorKernel::Tillson { .. } | IndicatorKernel::TrueRange | IndicatorKernel::AccumulativeSwing { .. } | IndicatorKernel::ElderForce { .. })
-            || matches!(self.kernel, IndicatorKernel::Volatility(codec) if codec.channel())
-        {
+        if self.kernel.validates_operands_per_row() {
             // Stage-local reads validate the actual operands during the one pass.
             // Only the unpublished output and state are changed before success.
             validate_inputs(inputs, &(0..0), KernelClock::Pointwise, NanPolicy::Propagate)?;
@@ -468,13 +542,60 @@ impl IndicatorCodec {
                 for row in rows.clone() {
                     let (_, next) = Rolling::ultimate_input(row, RowInput::Columns { inputs, row },
                         self.options.window_clock, self.options.nan_policy, &close)
-                        .map_err(|error| crate::missing::input_error_at_row(error, row))?;
+                        .map_err(|error| crate::missing::input_error_at_row(error, origin + row))?;
                     close = next;
                 }
             }
             return Ok(());
         }
-        validate_inputs(inputs, rows, KernelClock::Recursive, self.options.nan_policy)
+        crate::missing::validate_inputs_at(inputs, rows, origin, KernelClock::Recursive, self.options.nan_policy)
+    }
+}
+
+fn admitted_generic_ma(
+    data: &[f64], period: usize, kind: usize, origin: usize,
+    workspace: &AdmittedWorkspace, resident: u128,
+) -> Result<Vec<f64>> {
+    use crate::pass::StateSink;
+    use crate::raw::indicators as raw;
+    let output_bytes = data.len() as u128 * size_of::<f64>() as u128;
+    let kind = raw::generic_ma_type(period, kind);
+    match kind {
+        0 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(crate::raw::kernels::sma_value_kernel(data, period, origin, sink))
+        }),
+        1 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::ema_pass(data, period, sink))
+        }),
+        2 => {
+            let spill = crate::admission::sum_recovery_budget(
+                data, period, Some(workspace), resident + output_bytes,
+            )?;
+            raw::wma_finite_in(data, period, &spill).map_err(|_| {
+                VolasError::Memory("weighted moving average recovery exceeds request capacity".into())
+            })
+        }
+        3 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::dema_pass(data, period, sink))
+        }),
+        4 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::tema_pass(data, period, sink))
+        }),
+        5 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::trima_pass(data, period, origin, sink))
+        }),
+        6 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::kama_pass(data, period, origin, sink))
+        }),
+        7 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::mama_pass(data, 0.5, 0.05, false, sink))
+        }),
+        8 => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(raw::t3_pass(data, period, 0.7, sink))
+        }),
+        _ => crate::pass::ValueSink::run(Some(workspace.with_resident(resident)), |sink| {
+            Ok(sink.output(data.len(), f64::NAN).unwrap_or_default())
+        }),
     }
 }
 

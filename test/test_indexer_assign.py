@@ -69,14 +69,14 @@ def test_assign_fractional_into_int_raises():
     # float64. The NA model keeps int columns int.
     df = DataFrame({'i': np.array([1, 2, 3], dtype=np.int64)})
     assert str(df.dtypes['i']) == 'int64'
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         df.iat[0, 0] = 1.5
     assert str(df.dtypes['i']) == 'int64' and df['i'].to_list() == [1, 2, 3]  # unchanged
 
 
 def test_assign_na_into_int_keeps_int_and_nan_is_refused():
     df = DataFrame({'i': np.array([1, 2, 3], dtype=np.int64)})
-    with pytest.raises(TypeError, match='NaN'):
+    with pytest.raises(ValueError, match='NaN'):
         df.iat[0, 0] = float('nan')
     assert df['i'].to_list() == [1, 2, 3]
     df.iat[0, 0] = volas.NA
@@ -130,7 +130,7 @@ def test_setitem_preserves_int_bool_validity():
     assert b.dtype == 'bool' and b.to_list() == [True, volas.NA, False]
     # A true NA makes a hole in the integer bitmap.
     s2 = DataFrame({'a': [1, 2, 3]})['a']
-    with pytest.raises(TypeError, match='NaN'):
+    with pytest.raises(ValueError, match='NaN'):
         s2[1] = float('nan')
     assert s2.to_list() == [1, 2, 3]
     s2[1] = volas.NA
@@ -213,13 +213,13 @@ def test_indexer_fills_na_cell(surface, col, val, want):
 
 def test_dataframe_iloc_int_na_keeps_int_for_both_widths():
     df = DataFrame({'a': [1, 2, 3]})
-    with pytest.raises(TypeError, match='NaN'):
+    with pytest.raises(ValueError, match='NaN'):
         df.iloc[1:3, 0] = float('nan')
     assert df['a'].to_list() == [1, 2, 3]
     df.iloc[1:3, 0] = volas.NA
     assert df['a'].dtype == 'int64' and df.isna()['a'].to_list() == [False, True, True]
     d32 = DataFrame({'a': np.array([1, 2, 3], dtype=np.int32)})
-    with pytest.raises(TypeError, match='NaN'):
+    with pytest.raises(ValueError, match='NaN'):
         d32.iloc[1:3, 0] = float('nan')
     assert d32['a'].to_list() == [1, 2, 3]
     d32.iloc[1:3, 0] = volas.NA

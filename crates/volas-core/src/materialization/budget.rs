@@ -17,7 +17,7 @@ enum CapSource {
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: u128,
-    committed: u128,
+    plan_committed: u128,
     cap_source: CapSource,
     state_capacity: Option<StateShare<Capacity>>,
 }
@@ -39,8 +39,8 @@ impl MemoryBudget {
         let host = host_memory();
         Self {
             limit: u128::from(host),
-            committed: 0,
-                state_capacity: None,
+            plan_committed: 0,
+            state_capacity: None,
             cap_source: CapSource::HostPhysical(host),
         }
     }
@@ -53,13 +53,13 @@ impl MemoryBudget {
         match max_bytes {
             Some(cap) if cap < host => Self {
                 limit: u128::from(cap),
-                committed: 0,
+                plan_committed: 0,
                 state_capacity: None,
                 cap_source: CapSource::ExplicitCap { cap, host },
             },
             _ => Self {
                 limit: u128::from(host),
-                committed: 0,
+                plan_committed: 0,
                 state_capacity: None,
                 cap_source: CapSource::HostPhysical(host),
             },
@@ -75,19 +75,20 @@ impl MemoryBudget {
     /// Persistent bytes currently committed in this budget.
     #[inline]
     pub fn committed(&self) -> u128 {
-        self.state_capacity.as_ref().map_or(self.committed, |capacity| u128::from(capacity.get().used()))
+        self.state_capacity.as_ref().map_or(self.plan_committed, |capacity| u128::from(capacity.get().used()))
     }
 
     pub(super) fn state_capacity(&mut self, role: &'static str) -> Result<StateShare<Capacity>> {
         if self.state_capacity.is_none() {
             self.state_capacity = Some(StateShare::try_new(
-                Capacity::new(self.limit as u64, self.committed as u64), None, role,
+                Capacity::new(self.limit as u64, self.plan_committed as u64), None, role,
             )?);
         }
         Ok(self.state_capacity.as_ref().expect("initialized capacity").clone())
     }
 
-    pub(crate) fn owns_state<T>(&self, share: &StateShare<T>) -> bool {
+    #[doc(hidden)]
+    pub fn owns_state<T>(&self, share: &StateShare<T>) -> bool {
         self.state_capacity.as_ref().is_some_and(|capacity| share.is_charged_to(capacity))
     }
 
@@ -100,7 +101,7 @@ impl MemoryBudget {
     /// Begin a rollback-protected nested scope on this budget.
     #[inline]
     pub fn scope(&mut self) -> BudgetScope<'_> {
-        let checkpoint = self.committed;
+        let checkpoint = self.plan_committed;
         BudgetScope {
             budget: self,
             checkpoint,
@@ -134,13 +135,15 @@ impl MemoryBudget {
 
     /// Atomically check `committed + peak <= limit`, then commit `persistent`.
     #[inline]
-    pub(crate) fn admit_peak_and_commit(
+    #[doc(hidden)]
+    pub fn admit_peak_and_commit(
         &mut self,
         count: usize,
         peak: u128,
         persistent: u128,
         role: &'static str,
     ) -> Result<()> {
+        let peak = peak.max(persistent);
         if peak > self.limit {
             return Err(self.over_limit(count, role, self.committed().saturating_add(peak)));
         }
@@ -150,7 +153,7 @@ impl MemoryBudget {
         } else {
             self.check_transient(count, peak, role)?;
         }
-        self.committed = self.committed.saturating_add(persistent);
+        self.plan_committed = self.plan_committed.saturating_add(persistent);
         Ok(())
     }
 
@@ -201,9 +204,27 @@ impl Drop for BudgetScope<'_> {
     fn drop(&mut self) {
         if !self.committed {
             if let Some(capacity) = &self.budget.state_capacity {
-                capacity.get().refund((self.budget.committed - self.checkpoint) as u64);
+                capacity.get().refund((self.budget.plan_committed - self.checkpoint) as u64);
             }
-            self.budget.committed = self.checkpoint;
+            self.budget.plan_committed = self.checkpoint;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admit_peak_and_commit_enforces_peak_at_least_persistent() {
+        let mut budget = MemoryBudget::with_cap(Some(100));
+        let err = budget
+            .admit_peak_and_commit(1, 50, 200, "test")
+            .unwrap_err();
+        assert!(
+            matches!(err, VolasError::Memory(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(budget.committed(), 0);
     }
 }

@@ -211,7 +211,7 @@ fn exact_row(column: &Column, row: usize, result: Option<f64>) {
 
 #[test]
 fn smoothing_capture_restores_every_warmup_ready_and_poison_endpoint() {
-    use volas_compute::raw::indicators::SmoothingCodec;
+    use volas_compute::metadata::SmoothingCodec;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
     let input = [Some(1.0), None, Some(3.0), Some(5.0), None, Some(9.0), Some(f64::NAN), Some(7.0)];
@@ -245,7 +245,7 @@ fn smoothing_capture_restores_every_warmup_ready_and_poison_endpoint() {
 
 #[test]
 fn sparse_position_checkpoint_uses_the_last_actual_observation() {
-    use volas_compute::raw::indicators::SmoothingCodec;
+    use volas_compute::metadata::SmoothingCodec;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
     let workspace = admitted_math(1 << 20);
@@ -267,7 +267,7 @@ fn sparse_position_checkpoint_uses_the_last_actual_observation() {
 
 #[test]
 fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
-    use volas_compute::raw::indicators::MaStage;
+    use volas_compute::metadata::MaStage;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
     let values: Vec<_> = (0..56).map(|row| Some(20.0 + f64::from(row % 11) * 0.125)).collect();
@@ -278,7 +278,12 @@ fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
         for clock in [Clock::Observations, Clock::Positions] {
             let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, ..IndicatorOptions::default() };
             let stage = MaStage::new(3, matype).unwrap();
-            let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), options).unwrap();
+            let kernel = IndicatorKernel::MovingAverage(stage);
+            if clock == Clock::Positions && !kernel.supports_recursive_position_clock() {
+                assert!(matches!(IndicatorCodec::new(kernel, options), Err(VolasError::Value(_))));
+                continue;
+            }
+            let codec = IndicatorCodec::new(kernel, options).unwrap();
             let full = indicators::generic_ma(&source, 3, matype, origin, options, &mut MemoryBudget::host_default()).unwrap();
             for split in 0..=source.len() {
                 let state = codec.capture(&[&source], origin, 0..split, &workspace).unwrap();
@@ -295,7 +300,7 @@ fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
 
 #[test]
 fn mavp_restores_phases_that_the_selector_has_never_used() {
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 
     let workspace = admitted_math(1 << 24);
     let values = [1.0, 4.0, 2.0, 8.0, 5.0, 6.0, 9.0, 3.0, 7.0, 10.0, 2.0, 8.0, 6.0, 4.0];
@@ -315,7 +320,9 @@ fn mavp_restores_phases_that_the_selector_has_never_used() {
                 let mut state = codec.restore(&words, &workspace).unwrap();
                 for (row, &price) in values.iter().enumerate().skip(split) {
                     let input = [prices.is_valid(row).then_some(price), Some(periods.get_f64(row))];
-                    let got = codec.advance_row(&mut state, origin + row, &input, clock, &workspace).unwrap();
+                    let StepOutcome::Value(got) = codec.advance_row(&mut state, origin + row, &input, clock, &workspace).unwrap() else {
+                        panic!("unexpected rescale decline at row {row}");
+                    };
                     exact_row(&full.values, row, got);
                 }
             }
@@ -366,9 +373,9 @@ fn short_mavp_records_share_only_jointly_observed_prices() {
 
 #[test]
 fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_write() {
-    use volas_compute::raw::indicators::MaStage;
+    use volas_compute::metadata::MaStage;
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::dataframe::RingSeed;
+    use volas_compute::ring::RingSeed;
 
     let workspace = admitted_math(1 << 20);
     let thin = admitted_math(128);
@@ -406,14 +413,14 @@ fn indexed_checkpoint_preflight_refuses_wrong_binding_counts_or_mask_without_a_w
 
 #[test]
 fn row_policy_checks_joint_operands_and_leaves_the_checkpoint_unchanged_on_raise() {
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
     use volas_core::Reduction;
 
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period: 2, reduction: Reduction::Cov { ddof: 0 } }, options).unwrap();
     let workspace = admitted_math(1 << 20);
     let mut state = codec.start(100, &workspace).unwrap();
-    assert_eq!(codec.advance_row(&mut state, 100, &[Some(f64::NAN), None], Clock::Observations, &workspace).unwrap(), None);
+    assert_eq!(codec.advance_row(&mut state, 100, &[Some(f64::NAN), None], Clock::Observations, &workspace).unwrap(), StepOutcome::Value(None));
     let mut before = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut before).unwrap();
     assert!(codec.advance_row(&mut state, 101, &[Some(f64::NAN), Some(2.0)], Clock::Observations, &workspace).is_err());
@@ -425,12 +432,10 @@ fn row_policy_checks_joint_operands_and_leaves_the_checkpoint_unchanged_on_raise
 
 #[test]
 fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
-    use std::sync::Arc;
-    use volas_compute::raw::indicators::MaStage;
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, write_ring_state};
-    use volas_core::dataframe::{CachePublication, History, Reach, RingLayout, RingSeed, RingSnapshot, StateBuffer};
+    use volas_compute::metadata::MaStage;
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome, write_ring_state};
+    use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
     use volas_core::materialization::StateWorkspace;
-    use volas_core::{DType, DataFrame, Scalar};
 
     fn encode(snapshot: RingSnapshot<'_>, output: &mut [f64]) {
         write_ring_state(snapshot, 0..1, output).unwrap();
@@ -441,57 +446,54 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
     let options = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(MaStage::new(period, 0).unwrap()), options).unwrap();
     let input = samples(&[2.0; 68], &std::array::from_fn::<_, 68, _>(|row| row != 3));
-    let proof = |words: Vec<f64>| {
-        let mut budget = MemoryBudget::host_default();
-        let mut state = StateWorkspace::admit("test endpoints", 0, 1 << 20, &mut budget).unwrap();
-        StateBuffer::from_words_in(words, &mut state).unwrap()
-    };
     let full = codec.capture_pass(&[&input], 0, 0..input.len(), &[], &workspace).unwrap();
-    let mut frame = DataFrame::new(vec!["close".into()], vec![input], None).unwrap();
-    let key: Arc<str> = Arc::from("average(close)");
-    let binding = frame.checkpoint_binding(Arc::clone(&key), options, 0, frame.height()).unwrap();
-    frame.publish_computed("average", CachePublication::Install {
-        values: full.values,
-        directive: Arc::new(()),
-        reach: Reach { lookback: period - 1, resume: 0, continuation: period, history: History::Carried },
-        states: [Some(proof(full.after)), Some(proof(full.before))],
-        anchors: vec![],
-        options,
-        binding_key: key,
-        source_binding: Some(binding),
-    }).unwrap();
     let mut layouts = [RingLayout::default()];
     codec.ring_layouts(&mut layouts).unwrap();
-    let step = |frame: &mut DataFrame, row, input: Option<f64>, reject| {
-        frame.advance_computed_in("average", &workspace, |df, session| {
-            session.step_ring_words_in(df, &layouts, codec.max_state_words()?,
-                |words, seeds| codec.seed_ring(words, seeds).ok(), encode,
-                |_, ring, storage, resident| {
-                    let value = codec.advance_ring(ring, 0, row, &[input], Clock::Positions, storage.unwrap(), resident)?;
-                    Ok(Some(value.map_or(Scalar::NA(DType::F64), Scalar::F64)))
-                })?;
-            if reject { Err(VolasError::Value("candidate refused".into())) } else { Ok(()) }
-        })
+    let required = RingBuffer::required_bytes(&layouts).unwrap();
+    let mut state_ws = StateWorkspace::admit_host("test endpoints", 0, required * 2).unwrap();
+    let mut reservation = state_ws.claim(1, required).unwrap();
+    let mut seeds = [RingSeed::default()];
+    codec.seed_ring(&full.after, &mut seeds).unwrap();
+    let mut ring = RingBuffer::open(&layouts, &seeds, full.after.len(), encode, &mut reservation)
+        .unwrap()
+        .unwrap();
+
+    let snapshot_words = |ring: &RingBuffer| {
+        let mut words = vec![0.0; ring.snapshot_len(RingRow::Last)];
+        ring.write_snapshot(RingRow::Last, &mut words);
+        words
     };
-    let append = |frame: &mut DataFrame, value: Option<f64>| {
-        let incoming = samples(&[value.unwrap_or(f64::NAN)], &[value.is_some()]);
-        frame.append(&DataFrame::new(vec!["close".into()], vec![incoming], None).unwrap()).unwrap();
+    let step = |ring: &mut RingBuffer, row, input: Option<f64>, reject| -> volas_core::Result<Option<f64>> {
+        let resident = ring.allocated_bytes();
+        let next_words = codec.max_state_words()?;
+        let outcome = {
+            let mut s = ring.step(RingRow::Last, next_words);
+            let outcome = codec.advance_ring(&mut s, 0, row, &[input], Clock::Positions, &workspace, resident)?;
+            if reject {
+                return Err(VolasError::Value("candidate refused".into()));
+            }
+            assert!(s.prepare());
+            outcome
+        };
+        assert!(ring.commit_staged());
+        match outcome {
+            StepOutcome::Value(v) => Ok(v),
+            StepOutcome::RescaleDeclined => Err(VolasError::Value("rescale declined".into())),
+        }
     };
 
-    append(&mut frame, Some(2.0));
-    assert_eq!(step(&mut frame, 68, Some(2.0), false).unwrap(), Some(Scalar::F64(2.0)));
-    append(&mut frame, None);
-    let before = frame.copy_computed_checkpoint_words("average").unwrap().unwrap();
-    assert!(step(&mut frame, 69, None, true).is_err());
-    assert_eq!(frame.copy_computed_checkpoint_words("average").unwrap().unwrap(), before);
+    assert_eq!(step(&mut ring, 68, Some(2.0), false).unwrap(), Some(2.0));
+    let before = snapshot_words(&ring);
+    assert!(step(&mut ring, 69, None, true).is_err());
+    assert_eq!(snapshot_words(&ring), before);
     #[cfg(debug_assertions)]
-    let (published, traffic) = volas_core::dataframe::measure_ring_traffic(|| step(&mut frame, 69, None, false));
+    let (published, traffic) = volas_compute::ring::measure_ring_traffic(|| step(&mut ring, 69, None, false));
     #[cfg(not(debug_assertions))]
-    let published = step(&mut frame, 69, None, false);
-    assert_eq!(published.unwrap(), Some(Scalar::NA(DType::F64)));
+    let published = step(&mut ring, 69, None, false);
+    assert_eq!(published.unwrap(), None);
     #[cfg(debug_assertions)]
     assert!(traffic[0] + traffic[1] < 3 * period, "ring step touched {traffic:?} words");
-    let after = frame.copy_computed_checkpoint_words("average").unwrap().unwrap();
+    let after = snapshot_words(&ring);
     let mut result = [RingSeed::default()];
     codec.seed_ring(&after, &mut result).unwrap();
     assert_eq!(result[0].tails[0].unwrap().get(period - 1), Some(None));
@@ -500,8 +502,8 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
 
 #[test]
 fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
-    use volas_compute::raw::indicators::VolatilityCodec;
-    use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
+    use volas_compute::metadata::VolatilityCodec;
+    use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 
     let high = Column::f64(vec![f64::NAN, 6.0, 7.0, 9.0]);
     let low = Column::f64(vec![f64::NAN, 2.0, 4.0, 6.0]);
@@ -522,14 +524,17 @@ fn atr_raise_checks_the_first_complete_bar_and_skips_an_incomplete_one() {
         let mut live = codec.restore(prior, &workspace).unwrap();
         for row in split..4 {
             let inputs = [&high, &low, &close].map(|input| Some(input.get_f64(row)));
-            exact_row(&pass.values, row, codec.advance_row(&mut live, 700 + row, &inputs, Clock::Observations, &workspace).unwrap());
+            let StepOutcome::Value(got) = codec.advance_row(&mut live, 700 + row, &inputs, Clock::Observations, &workspace).unwrap() else {
+                panic!("unexpected rescale decline at row {row}");
+            };
+            exact_row(&pass.values, row, got);
         }
     }
 }
 
 #[test]
 fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
-    use volas_compute::pass::{KernelPass, KernelPoints};
+    use volas_compute::resume::{KernelPass, KernelPoints};
 
     let mut values = Vec::with_capacity(128);
     values.extend([1.0, 2.0, 3.0]);
@@ -538,7 +543,7 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
     let view = volas_core::Buffer::from_shared_range(owner, 1..2).unwrap();
     let column = Column::from_f64_buffer(full, Validity::dense()).unwrap();
     let view = Column::from_f64_buffer(view, Validity::dense()).unwrap();
-    let mut points = KernelPoints::try_with_budget(1, 3).unwrap();
+    let mut points = KernelPoints::try_with_workspace(1, 3, None).unwrap();
     points.try_capture(2, 3, |words| words.extend([1.0, 2.0, 3.0])).unwrap();
     let pass = KernelPass { values: view, before: Vec::with_capacity(2), after: Vec::with_capacity(3), points };
     let bytes = pass.allocated_bytes();
@@ -555,7 +560,7 @@ fn rolling_min_compares_original_i64_before_converting_only_the_result() {
 
 #[test]
 fn bollinger_and_finite_composition_restore_gap_and_exact_recovery() {
-    use volas_compute::raw::indicators::{BollLine, FiniteComposition, MaStage};
+    use volas_compute::metadata::{BollLine, FiniteComposition, MaStage};
     use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 
     let values = [Some(-f64::MAX), Some(f64::MAX), None, Some(3.0), Some(f64::NAN), Some(3.0), Some(5.0)];
@@ -596,9 +601,9 @@ fn rolling_rank_ranks_only_orderable_values() {
     let mut budget = MemoryBudget::host_default();
     for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit, NanPolicy::Raise] {
         let options = ReductionOptions { nan_policy, ..ReductionOptions::default() };
-        let rank = window::rank(&data, 3, 1, "max", true, false, options, &mut budget).unwrap();
+        let rank = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, options, &mut budget).unwrap();
         assert_f64(&rank, &[Some(1.0), Some(f64::NAN), Some(2.0), Some(2.0), None]);
-        let percent = window::rank(&data, 3, 1, "max", true, true, options, &mut budget).unwrap();
+        let percent = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, true, options, &mut budget).unwrap();
         assert_f64(&percent, &[Some(1.0), Some(f64::NAN), Some(1.0), Some(1.0), None]);
     }
 }
@@ -745,7 +750,8 @@ fn dense_window_reductions_match_sliding_after_an_absent_prefix_expires() {
 
 #[test]
 fn owned_stage_banks_keep_all_checkpoint_words_on_a_derived_nan_raise() {
-    use volas_compute::raw::indicators::RecursivePpo;
+    use volas_compute::metadata::RecursivePpo;
+    use volas_compute::resume::StepOutcome;
     use volas_compute::{IndicatorCodec, IndicatorKernel};
 
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
@@ -760,8 +766,8 @@ fn owned_stage_banks_keep_all_checkpoint_words_on_a_derived_nan_raise() {
             let values = [Some(value), Some(1.0)];
             codec.advance_row(state, row, &values[..1 + usize::from(paired)], Clock::Observations, &workspace)
         };
-        assert_eq!(advance(&mut state, 20, 1.0).unwrap(), None);
-        assert_eq!(advance(&mut state, 21, f64::INFINITY).unwrap(), None);
+        assert_eq!(advance(&mut state, 20, 1.0).unwrap(), StepOutcome::Value(None));
+        assert_eq!(advance(&mut state, 21, f64::INFINITY).unwrap(), StepOutcome::Value(None));
         let mut before = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut before).unwrap();
         let cursor = state.cursor();

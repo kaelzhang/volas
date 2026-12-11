@@ -50,6 +50,10 @@ def measuring_child_env(overrides: dict[str, str] | None = None) -> dict[str, st
         # The warm-up and measured call can run on different CPUs. Share the
         # warmed tiny allocations instead of faulting pages in a new magazine.
         env["MallocMaxMagazines"] = "1"
+        # Allocations of at most 256 bytes go to the nano zone, which keeps
+        # per-CPU slabs that the magazine limit does not cover; route them to
+        # the tiny zone so a CPU change cannot fault a cold 16 KiB slab.
+        env["MallocNanoZone"] = "0"
     return env
 
 

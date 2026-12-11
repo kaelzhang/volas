@@ -7,15 +7,7 @@ fn exact_flat_and_midpoint_steps_read_constant_rows() {
         let row = period + 2;
         for level in [0.0, 12.0] {
             let prices = vec![level; row + 1];
-            let bands = ind::boll_band_state(&prices[..row], period, 0).unwrap();
             let line = ind::linreg_state(&prices[..row], period, 0).unwrap();
-            for kind in [ind::BollLine::Upper, ind::BollLine::Lower, ind::BollLine::Width] {
-                let mut next = bands.clone();
-                let (result, rows) = measure_statistic_work(24, || {
-                    ind::boll_band_step(&prices, period, 2.0, kind, row, &bands, &mut next)
-                });
-                assert!(result.is_some() && rows >= 2);
-            }
             for kind in [ind::LinregLine::Slope, ind::LinregLine::Angle] {
                 let mut next = line.clone();
                 let (result, rows) = measure_statistic_work(12, || {

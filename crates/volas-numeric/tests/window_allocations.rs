@@ -32,46 +32,27 @@ fn allocations(run: impl FnOnce()) -> usize {
 }
 
 #[test]
-fn reservation_covers_promotion_again_after_an_undo() {
-    let mut ring = SlidingWideSum::try_new(2, SlidingWideSum::max_storage(2).unwrap()).unwrap();
-    ring.push_f64(3.0);
-    ring.push_f64(-0.0);
-    let extreme = Wide::new(1.0, 4000);
-    let count = allocations(|| {
-        for _ in 0..2 {
-            let undo = ring.push_with_undo(extreme).unwrap();
-            assert_eq!(ring.total(), extreme);
-            ring.undo(undo);
-            assert_eq!(ring.total(), Wide::of(3.0));
-        }
-    });
-    assert_eq!(count, 0, "the admitted arena must cover promotion and undo");
-}
-
-
-#[test]
-fn a_reserved_sparse_trial_after_reset_restores_without_allocating() {
+fn reservation_covers_promotion_and_reset_without_allocating() {
     let capacity = SlidingWideSum::max_storage(2).unwrap();
     let mut ring = SlidingWideSum::try_new(2, capacity).unwrap();
     assert_eq!(ring.storage_bytes(), capacity);
-    let high = Wide::new(1.0, 2048);
-    let tiny = Wide::new(1.0, -2048);
-    ring.push(high);
-    ring.push(-tiny);
+    ring.push(Wide::of(3.0));
+    ring.push(Wide::of(-0.0));
+    let high = Wide::new(1.0, 4000);
+    let tiny = Wide::new(1.0, -4000);
     let count = allocations(|| {
-        let mut reset = ring.reset_record();
-        let mut row = ring.push_with_undo(-high).unwrap();
-        ring.swap_advance(&mut row);
-        assert!(ring.is_empty());
-        ring.swap_reset(&mut reset);
+        ring.try_push(high).unwrap();
         assert_eq!(ring.total(), high);
-        let mut row = ring.push_with_undo(tiny).unwrap();
+        ring.try_push(-high).unwrap();
         assert_eq!(ring.total().value().to_bits(), 0);
-        ring.swap_advance(&mut row);
+        ring.reset();
+        assert!(ring.is_empty());
+        ring.try_push(high).unwrap();
+        ring.try_push(-tiny).unwrap();
         assert_eq!(ring.total(), high);
-        ring.swap_advance(&mut row);
+        ring.try_push(tiny).unwrap();
         assert_eq!(ring.total().value().to_bits(), 0);
     });
-    assert_eq!(count, 0);
+    assert_eq!(count, 0, "the admitted arena must cover promotion and reset");
     assert_eq!(ring.storage_bytes(), capacity);
 }

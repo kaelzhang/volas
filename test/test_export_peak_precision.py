@@ -56,8 +56,7 @@ NARROW_ROWS = 65_536
 NARROW = {
     "U1": ("to_numpy_dtype", "dict(dtype='U1')"),
     "S1": ("to_numpy_dtype", "dict(dtype='S1')"),
-    "int8": ("to_numpy_dtype", "dict(dtype='int8')"),
-    "float32": ("to_numpy_dtype", "dict(dtype='float32')"),
+    "object": ("to_numpy_dtype", "dict(dtype='object')"),
 }
 
 
@@ -79,10 +78,10 @@ def test_narrow_text_export_models_the_actual_boxing_stage(target, host_cap_libr
     width = 1000 if boxed else 1
     if not boxed:
         oversized = volas.Series.from_arrow(pa.array(["0" * 999 + "1"] * NARROW_ROWS))
-        with pytest.raises(OverflowError, match="does not fit"):
-            oversized._export_plan(export, dtype=target)
-        with pytest.raises(OverflowError, match="does not fit"):
-            oversized.to_numpy(dtype=target)
+        assert oversized._export_plan(export, dtype=target) == NARROW_ROWS * (4 if target == "U1" else 1)
+        got = oversized.to_numpy(dtype=target)
+        expected = np.full(NARROW_ROWS, b"0" if target == "S1" else "0", dtype=target)
+        np.testing.assert_array_equal(got, expected)
     plan, peak = _plan_and_peak(
         _narrow_setup(NARROW_ROWS, True, width) + f"\nkw = {kwargs}",
         f"s._export_plan({export!r}, **kw)",

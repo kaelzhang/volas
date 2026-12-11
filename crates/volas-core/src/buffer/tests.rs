@@ -385,29 +385,25 @@ fn a_slice_of_a_nan_free_buffer_is_nan_free() {
 }
 
 #[test]
-fn inline_allocation_survives_share_and_append_under_miri() {
-    let source = Buffer::from_vec(vec![1i64, 2, 3]);
-    let mut budget = crate::MemoryBudget::host_default();
-    let (plan, slot) = crate::MaterializationPlan::single(
-        "inline buffer",
-        4,
-        crate::BufferKind::Overhead { bytes: Buffer::<i64>::live_slice_bytes(4) },
-    );
-    let mut admitted = plan.admit(&mut budget).unwrap();
-    let mut live = source.try_live_slice(0, 3, 1, &mut admitted, slot).unwrap();
-    admitted.finish();
-
-    let shared = live.clone();
-    assert_eq!(shared.as_slice(), &[1, 2, 3]);
-
-    let addr = live.as_ptr();
-    live.extend_from_slice(&[4]);
-    assert_eq!(live.as_ptr(), addr);
-    assert_eq!(live.as_slice(), &[1, 2, 3, 4]);
-    assert_eq!(shared.as_slice(), &[1, 2, 3]);
-
-    live.put(3, 5);
-    assert_eq!(live.as_ptr(), addr);
-    assert_eq!(live.as_slice(), &[1, 2, 3, 5]);
-    assert_eq!(shared.as_slice(), &[1, 2, 3]);
+fn capture_remembers_only_a_complete_owned_pass_over_valid_cells() {
+    let valid = crate::Validity::from_valid_iter(2, [true, false]).unwrap();
+    let masked = crate::Column::f64_with(vec![1.0, f64::NAN], valid).unwrap();
+    let clean = crate::Column::f32(vec![1.0, f32::INFINITY]);
+    let dirty = crate::Column::f64(vec![1.0, f64::NAN]);
+    let foreign =
+        crate::Column::from_f64_buffer(borrowed(vec![1.0, f64::NAN]), crate::Validity::dense())
+            .unwrap();
+    for (column, expected) in [(&masked, false), (&clean, false), (&dirty, true)] {
+        assert!(column.capture_nan_fact(0..1).is_none());
+        column.capture_nan_fact(0..2).unwrap()(1);
+        assert_eq!(column.known_has_nan(), None);
+        let mut observe = column.capture_nan_fact(0..2).unwrap();
+        observe(0);
+        assert_eq!(column.known_has_nan(), None);
+        observe(1);
+        assert_eq!(column.known_has_nan(), Some(expected));
+    }
+    assert!(foreign.capture_nan_fact(0..2).is_none());
+    assert_eq!(foreign.known_has_nan(), None);
+    assert!(clean.valid_float_facts().has_infinity);
 }

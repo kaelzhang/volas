@@ -8,20 +8,13 @@ use super::pipeline::Projection;
 use volas_numeric::wide::Wide;
 
 pub(super) fn classify(values: &[Option<f64>], policy: NanPolicy) -> Result<bool> {
-    use crate::missing::{KernelRow, WindowClass};
-    let classes = values.iter().copied().map(WindowClass::value);
-    match crate::raw::kernels::clock::participation(classes, policy) {
-        KernelRow::Gap => Ok(false),
-        KernelRow::NaN if policy == NanPolicy::Raise => {
-            Err(volas_core::VolasError::Value("NaN in an indicator operand".into()))
-        }
-        _ => Ok(true),
-    }
+    use crate::missing::{KernelRow, WindowClass, admit_participation};
+    Ok(admit_participation(values.iter().copied().map(WindowClass::value), policy)? != KernelRow::Gap)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: usize,
-    values: &[Option<f64>], clock: Clock, policy: NanPolicy, current: &[f64], candidate: &mut [f64]) -> Result<Option<Projection>> {
+    values: &[Option<f64>], clock: Clock, policy: NanPolicy, current: &[f64], candidate: &mut [f64]) -> super::StepResult<Option<Projection>> {
     let Some(value) = values[0] else {
         candidate.copy_from_slice(current);
         return Ok(None);
@@ -31,7 +24,7 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
             let mut stages = [Stage::cascade(codec, kind == 8); 6];
             for (stage, words) in stages.iter_mut().zip(current.chunks_exact(Stage::WORDS)) {
                 *stage = spec.read_smooth(words, &cursor.range())
-                    .expect("validated smoothing activity");
+                    .ok_or_else(super::invalid_state)?;
             }
             let result = advance_smooth(&mut stages, spec, absolute, smooth_input(value, values), clock, policy)?;
             for (stage, words) in stages.iter().zip(candidate.chunks_exact_mut(Stage::WORDS)) {
@@ -40,11 +33,12 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
             result
         }
         StageSpec::MassCascade => {
-            let mut stages = std::array::from_fn::<_, 2, _>(|i| {
+            let mut stages = [Stage::periodic(super::mass_cascade()); 2];
+            for (i, stage) in stages.iter_mut().enumerate() {
                 let start = i * Stage::WORDS;
-                Stage::read_extended(super::mass_cascade(), &current[start..start + Stage::WORDS], &cursor.range(), false)
-                    .expect("validated Mass Index cascade")
-            });
+                *stage = Stage::read_extended(super::mass_cascade(), &current[start..start + Stage::WORDS], &cursor.range(), false)
+                    .ok_or_else(super::invalid_state)?;
+            }
             let value = super::pipeline::mass_ratio(&mut stages, absolute, smooth_input(value, values), clock, policy)?;
             for (stage, words) in stages.iter().zip(candidate.chunks_exact_mut(Stage::WORDS)) {
                 stage.write(words);
@@ -52,15 +46,16 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
             value
         }
         StageSpec::Initialized { period, init } => {
-            let mut stage = Stage::read_initialized(period, init, current, cursor)
-                .expect("validated initialized smoothing activity");
+            let mut stage = Stage::read_initialized(period, init, current, cursor.last_observation)
+                .ok_or_else(super::invalid_state)?;
             let result = stage.advance_from(absolute, value, clock, cursor.history_start);
             stage.write(candidate);
             result.map(Projection::value)
         }
         StageSpec::Streak => {
-            let mut state = super::Streak::read(current.try_into().expect("streak width"), cursor)
-                .expect("validated streak");
+            let slice: [f64; super::Streak::WORDS] = current.try_into().map_err(|_| super::invalid_state())?;
+            let mut state = super::Streak::read(slice, cursor)
+                .ok_or_else(super::invalid_state)?;
             let result = state.advance(value);
             state.write(candidate);
             Some(Projection::value(result))
@@ -70,9 +65,11 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
             let words = Words { at: &at, start: 0, len: current.len() };
             let maximum = cursor.last_observation.map_or(0, |row| row - cursor.history_start + 1);
             let mut activity = HilbertActivity::read(MAMA_STAGE, words, maximum)
-                .expect("validated MAMA activity");
-            let result = activity.advance_mama_wide(smooth_input(value, values)).map_err(volas_core::VolasError::from)?
-                .map(|wide| Projection::wide(wide.value(), wide));
+                .ok_or_else(super::invalid_state)?;
+            let result = match activity.advance_mama_wide(smooth_input(value, values)) {
+                Ok(value) => value.map(|wide| Projection::wide(wide.value(), wide)),
+                Err(_) => return Err(super::StepError::RescaleDeclined),
+            };
             activity.write(candidate);
             result
         }

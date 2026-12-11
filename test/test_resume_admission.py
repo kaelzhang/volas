@@ -16,8 +16,9 @@ import pytest
 import volas_rs
 from volas import DataFrame
 from test.harness.continuation import (
-    HILBERT_CORE, KAMA_ACTIVITY, MASS_CASCADE_CURSOR, MAVP_LANE_INDEX_WORDS, SMOOTH_STAGE, SMOOTH_VALUE,
-    WINDOW_SUMMARY, compact_smoothing_words, endpoint_with_words, kernel_words, mavp_body,
+    HILBERT_CORE, KAMA_ACTIVITY, MASS_CASCADE_CURSOR, MAVP_LANE_INDEX_WORDS, SMOOTH_SCALE,
+    SMOOTH_STAGE, SMOOTH_VALUE, WINDOW_SUMMARY, compact_smoothing_words, endpoint_with_words,
+    kernel_words, mavp_body,
 )
 
 NOT_OWN = "continuation is not its own"
@@ -182,11 +183,11 @@ def test_linreg_and_wma_out_of_bound_counts_are_refused(expr: str, edits: list[t
         ("crsi:3,2,5", [(-1, 1.5)]),
         ("ema:5", [(0, float("nan"))]),
         ("smma:5", [(2, float("inf"))]),
-        ("dema:5", [(16, float("inf"))]),
-        ("tema:5", [(24, float("nan"))]),
-        ("t3:5,0.7", [(54, float("nan"))]),
-        ("macd:3,6", [(4, float("nan"))]),
-        ("macd.signal:3,6,4", [(24, float("nan"))]),
+        ("dema:5", [(SMOOTH_STAGE + SMOOTH_SCALE + 1, float("inf"))]),
+        ("tema:5", [(2 * SMOOTH_STAGE + SMOOTH_VALUE, float("nan"))]),
+        ("t3:5,0.7", [(5 * SMOOTH_STAGE + SMOOTH_VALUE, float("nan"))]),
+        ("macd:3,6", [(SMOOTH_VALUE, float("nan"))]),
+        ("macd.signal:3,6,4", [(2 * SMOOTH_STAGE + SMOOTH_VALUE, float("nan"))]),
         ("kdj.d:9,3,3", [(-4, float("inf"))]),
         ("obv", [(2, float("inf"))]),
         ("ad", [(0, float("nan"))]),
@@ -200,9 +201,9 @@ def test_linreg_and_wma_out_of_bound_counts_are_refused(expr: str, edits: list[t
         ("efi:5", [(0, float("nan"))]),
         ("asi:3.0", [(2, float("inf"))]),
         ("asi:3.0", [(4, float("nan"))]),
-        ("keltner.upper:5,5,2.0", [(4, float("nan"))]),
-        ("keltner.upper:5,5,2.0", [(20, float("inf"))]),
-        ("kcw:5,5,2.0", [(20, float("nan"))]),
+        ("keltner.upper:5,5,2.0", [(SMOOTH_VALUE, float("nan"))]),
+        ("keltner.upper:5,5,2.0", [(SMOOTH_STAGE + 10, float("inf"))]),
+        ("kcw:5,5,2.0", [(SMOOTH_STAGE + 10, float("nan"))]),
         ("natr:5", [(3, float("nan"))]),
         ("atr:5", [(3, float("inf"))]),
         ("trix:5", [(SMOOTH_STAGE + SMOOTH_VALUE, float("nan"))]),

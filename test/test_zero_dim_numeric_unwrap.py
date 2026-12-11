@@ -309,7 +309,7 @@ def test_zero_dim_nan_subclass_reads_underlying_nan_not_finite_override():
     assert values.isnan().to_list() == [True, False]
 
     df = DataFrame({"x": [1, 2]})
-    with pytest.raises(TypeError, match="NaN is not exactly representable as int64"):
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int64"):
         df.iat[0, 0] = v_nan
     assert df["x"].to_list() == [1, 2]
 
@@ -344,21 +344,21 @@ def test_zero_dim_unsigned_overflow_and_exact_int64_checks_bypass_subclass():
     assert df_f["x"].to_list() == [float(2**63)]
     assert (DataFrame({"x": [0]})["x"] + ovf_exact).to_list() == [float(2**63)]
 
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         df_f.iat.__setitem__((0, 0), ovf_inexact)
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _ = DataFrame({"x": [0]})["x"] + ovf_inexact
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         _ = DataFrame({"x": [0]})["x"] == ovf_inexact
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         DataFrame({"x": [0, None]})["x"].fillna(ovf_inexact)
 
     # 2**53 + 1 stays exact in int64 and refuses inexact promotion to float64
     assert DataFrame({"x": [big_i64]})["x"].to_list() == [2**53 + 1]
     assert (DataFrame({"x": [2**53, 2**53 + 1]})["x"] == big_i64).to_list() == [False, True]
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         DataFrame({"x": [big_i64, 1.5]})
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         df_f.iat.__setitem__((0, 0), big_i64)
 
 

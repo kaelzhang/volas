@@ -177,3 +177,17 @@ fn string_gather_returns_a_reservation_error_for_refused_payload() {
     );
     assert_eq!(column.str_at(0), Some("é"));
 }
+
+#[test]
+fn validity_mask_returns_memory_error_when_allocation_is_refused() {
+    let column = Column::i32(vec![1; 16]);
+    for present in [false, true] {
+        let (result, fired) = allocation::refuse_next_layout(
+            column.len() * std::mem::size_of::<bool>(),
+            std::mem::align_of::<bool>(),
+            || column.validity_mask(present),
+        );
+        assert!(fired, "expected validity_mask({present}) allocation to hit refusal");
+        assert!(matches!(result, Err(VolasError::Memory(_))));
+    }
+}

@@ -1,8 +1,8 @@
 use volas_numeric::scale::work::run_counted;
-use crate::raw::indicators::{
-    RecursivePpo, kcw, kcw_final_state, kcw_resume, natr, natr_final_state, natr_resume,
-    trix_final_state, trix_resume,
-};
+use crate::raw::codec_test_support::{capture_words, resume_batch};
+use crate::raw::indicators::{RecursivePpo, VolatilityCodec, kcw, natr};
+use crate::raw::smoothing::Stage;
+use crate::IndicatorKernel;
 
 #[test]
 fn flat_run_natr_and_kcw_conversion_work_scales_linearly() {
@@ -49,18 +49,25 @@ fn maximum_scale_recursive_ratios_append_in_bounded_work() {
     flat_l.resize(n + ROWS, seed_c[n - 1]);
     flat_c.resize(n + ROWS, seed_c[n - 1]);
 
-    let mut natr_state = natr_final_state(&seed_h, &seed_l, &seed_c, 2).unwrap();
-    natr_state[1..3].copy_from_slice(&max_scale);
-    let mut out = Vec::new();
-    let (next, ops) = run_counted(ROWS * 4, || natr_resume(&flat_h, &flat_l, &flat_c, 2, n, &natr_state, &mut out));
-    assert!(next.is_some());
+    const HEADER: usize = 31;
+
+    let natr_k = IndicatorKernel::Volatility(VolatilityCodec::natr(2));
+    let mut natr_state = capture_words(natr_k.clone(), &[&seed_h, &seed_l, &seed_c], 0).unwrap();
+    natr_state[HEADER + 4..HEADER + 6].copy_from_slice(&max_scale);
+    let (res, ops) = run_counted(ROWS * 4, || {
+        resume_batch(natr_k, &[&flat_h, &flat_l, &flat_c], 0, n, &natr_state)
+    });
+    let (out, _next) = res.unwrap();
     assert!(out.len() == ROWS && out.iter().all(|&v| v == 0.0) && ops <= ROWS * 2);
 
-    let mut kcw_state = kcw_final_state(&seed_c, &seed_h, &seed_l, 3, 2).unwrap();
-    kcw_state[1..3].copy_from_slice(&max_scale);
-    out.clear();
-    let (next, ops) = run_counted(ROWS * 6, || kcw_resume(&flat_c, &flat_h, &flat_l, 3, 2, 1.0, n, &kcw_state, &mut out));
-    assert!(next.is_some());
+    let kcw_k = IndicatorKernel::Volatility(VolatilityCodec::width(3, 2, 1.0));
+    let mut kcw_state = capture_words(kcw_k.clone(), &[&seed_h, &seed_l, &seed_c], 0).unwrap();
+    let kcw_atr_scale = HEADER + Stage::WORDS + 10;
+    kcw_state[kcw_atr_scale..kcw_atr_scale + 2].copy_from_slice(&max_scale);
+    let (res, ops) = run_counted(ROWS * 6, || {
+        resume_batch(kcw_k, &[&flat_h, &flat_l, &flat_c], 0, n, &kcw_state)
+    });
+    let (out, _next) = res.unwrap();
     assert!(out.len() == ROWS && out.iter().all(|&v| v == 0.0) && ops <= ROWS * 2);
 
     let ppo = RecursivePpo::new(3, 4, 1).unwrap();
@@ -78,13 +85,19 @@ fn maximum_scale_recursive_ratios_append_in_bounded_work() {
     });
     assert!(values.iter().all(|&v| v == f64::INFINITY) && ops > 0);
 
-    let mut trix_state: [f64; 5] = trix_final_state(&seed_c, 3).unwrap().try_into().unwrap();
-    trix_state[3..].copy_from_slice(&max_scale);
+    let trix_k = IndicatorKernel::Trix { period: 3 };
+    let mut trix_state = capture_words(trix_k.clone(), &[&seed_c], 0).unwrap();
+    for stage in 0..3 {
+        let offset = HEADER + stage * Stage::WORDS + 4;
+        trix_state[offset] = 2.0_f64.powi(-512);
+        trix_state[offset + 1] = max_scale[0];
+        trix_state[offset + 2] += max_scale[1];
+    }
     let mut trix_close = seed_c.to_vec();
     trix_close.push(101.0);
-    out.clear();
-    let (next, ops) = run_counted(8, || trix_resume(&trix_close, 3, n, &trix_state, &mut out));
-    assert!(next.is_some() && out == [f64::INFINITY] && ops == 3);
+    let (res, ops) = run_counted(8, || resume_batch(trix_k, &[&trix_close], 0, n, &trix_state));
+    let (out, _next) = res.unwrap();
+    assert!(out == [f64::INFINITY] && ops == 3);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use volas_core::{Column, CombineOp, DataFrame, ReductionOptions, Result, VolasError};
+use volas_core::{Column, CombineOp, DType, DataFrame, ReductionOptions, Result, VolasError};
 
 /// A column aggregator over a period's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,9 +158,31 @@ impl AggSpec {
         self.by_name.insert(name.into(), agg);
     }
 
-    /// Whether this name has a per-name assignment in the effective map.
-    pub fn has_assignment(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
+    /// Output dtype of aggregating a column with `name` and `raw` dtype.
+    pub(crate) fn result_dtype(&self, name: &str, raw: DType) -> DType {
+        self.agg_for(name).as_combine_op().result_dtype(raw)
+    }
+
+    /// Project a 0-row raw frame to its aggregated output dtypes.
+    pub(crate) fn empty_aggregate_frame(&self, source: &DataFrame) -> Result<DataFrame> {
+        let columns = source
+            .names()
+            .iter()
+            .zip(source.columns())
+            .map(|(name, column)| {
+                let dtype = self.result_dtype(name, column.dtype());
+                if dtype == column.dtype() {
+                    Ok(column.clone())
+                } else {
+                    Column::na_of(dtype, 0)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        DataFrame::new(
+            source.names().to_vec(),
+            columns,
+            Some((**source.index()).clone()),
+        )
     }
 
     /// Column names with assignments other than the built-in OHLCV baseline.
@@ -188,7 +210,7 @@ impl AggSpec {
 
     /// Keep per-column assignments for data columns that survive a projection.
     pub fn retain_columns(&mut self, frame: &DataFrame) {
-        self.retain_overrides(|name| frame.has_column(name) && !frame.is_computed(name));
+        self.retain_overrides(|name| frame.has_column(name));
     }
 
     fn retain_overrides(&mut self, mut keep: impl FnMut(&str) -> bool) {
@@ -436,7 +458,8 @@ mod tests {
 
     #[test]
     fn the_batch_reduce_is_the_fold() {
-        use volas_core::Validity;
+        use crate::{Cumulator, TimeFrame};
+        use volas_core::{Index, IndexKind, Tz, Validity};
         let cols = [
             Column::f64(vec![2.0, f64::NAN, 7.0, 1.0]),
             Column::f64(vec![2.0, 9.0, 7.0, 1.0]),
@@ -446,13 +469,35 @@ mod tests {
             Column::datetime_with(vec![2, 9, 0, 1],
                 Validity::from_valid_iter(4, [true, true, false, true]).unwrap()).unwrap(),
         ];
+        let one_row = |col: &Column, r: usize| {
+            DataFrame::new(
+                vec!["v".into()],
+                vec![col.take(&[r]).unwrap()],
+                Some(Index::new(None, IndexKind::Datetime(vec![r as i64].into(), Tz::Utc)).unwrap()),
+            )
+            .unwrap()
+        };
         for col in &cols {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
-                let (op, batch) = (agg.as_combine_op(), agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default()));
-                let mut fold = col.take(&[0]).unwrap();
-                let folded = (1..4).try_for_each(|r| fold.check_fold_cell(0, op, col, r, false).and_then(|write| write.land()));
+                let batch = agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default());
+                let folded = (0..4).try_fold(
+                    Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
+                    |mut cum, r| {
+                        cum.append(&one_row(col, r))?;
+                        Ok::<_, VolasError>(cum)
+                    },
+                );
                 match batch {
-                    Ok(b) => assert!(folded.is_ok() && b.equals(&fold), "{agg:?} {}", col.dtype()),
+                    Ok(b) => {
+                        let fold = folded
+                            .expect("fold should succeed")
+                            .last()
+                            .unwrap()
+                            .unwrap()
+                            .columns()[0]
+                            .clone();
+                        assert!(b.equals(&fold), "{agg:?} {}", col.dtype());
+                    }
                     Err(_) => assert!(folded.is_err(), "{agg:?} {}", col.dtype()),
                 }
             }

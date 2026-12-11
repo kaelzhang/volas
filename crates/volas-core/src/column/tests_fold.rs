@@ -107,7 +107,7 @@ fn an_int_fold_reads_presence_never_the_placeholder() {
         let expected = match op { Max => 7, Min => -5, Sum => 2, _ => unreachable!() };
         assert_eq!(c, Column::i64(vec![expected]), "{op:?}");
         let mut c = Column::i32(vec![-5]);
-        c.combine_at(0, op, &na(0).convert_lossless(DType::I32).unwrap(), 0).unwrap();
+        c.combine_at(0, op, &na(0).convert_lossless(DType::I32, &mut MemoryBudget::host_default()).unwrap(), 0).unwrap();
         assert_eq!(c, Column::i32(vec![-5]), "{op:?}");
     }
     // a source of another dtype converts losslessly: 2.0 folds as 2, 2.5 raises
@@ -115,7 +115,7 @@ fn an_int_fold_reads_presence_never_the_placeholder() {
     c.combine_at(0, Sum, &Column::f64(vec![2.0]), 0).unwrap();
     assert_eq!(c.get_i64(0), 3);
     let err = c.combine_at(0, Max, &Column::f64(vec![2.5]), 0).unwrap_err();
-    assert!(matches!(err, VolasError::DType(_)), "{err}");
+    assert!(matches!(err, VolasError::PrecisionLoss(_)), "{err}");
     assert!(c.combine_at(0, Max, &Column::f64(vec![1e30]), 0).is_err()); // never saturated
     assert_eq!(c.get_i64(0), 3, "unchanged");
 }
@@ -360,17 +360,17 @@ fn check_fold_agrees_with_the_fold() {
 fn unchanged_missing_float_folds_keep_shared_buffers_and_facts() {
     for op in [CombineOp::Keep, CombineOp::Replace, CombineOp::Max, CombineOp::Min, CombineOp::Sum] {
         for mut col in [Column::f64(vec![1., 2., 3., f64::NAN]), Column::f32(vec![1., 2., 3., f32::NAN])] {
-            let input = Column::i64(vec![4]).convert_lossless(col.dtype()).unwrap();
+            let input = Column::i64(vec![4]).convert_lossless(col.dtype(), &mut MemoryBudget::host_default()).unwrap();
             assert!(col.has_nan());
             assert!(col.has_nonfinite());
             let snapshot = col.clone();
             col.combine_at(3, op, &input, 0).unwrap();
             assert_eq!(col.known_has_nonfinite(), Some(true), "{op:?}");
             assert_eq!(col.known_has_nan(), Some(true), "{op:?}");
-            if let (Column { data: ColumnData::F64(a, _) }, Column { data: ColumnData::F64(b, _) }) = (&col, &snapshot) {
+            if let (ColumnValues::F64(a), ColumnValues::F64(b)) = (&col.data, &snapshot.data) {
                 assert_eq!(a.as_ptr(), b.as_ptr(), "{op:?}");
             }
-            if let (Column { data: ColumnData::F32(a, _) }, Column { data: ColumnData::F32(b, _) }) = (&col, &snapshot) {
+            if let (ColumnValues::F32(a), ColumnValues::F32(b)) = (&col.data, &snapshot.data) {
                 assert_eq!(a.as_ptr(), b.as_ptr(), "{op:?}");
             }
         }

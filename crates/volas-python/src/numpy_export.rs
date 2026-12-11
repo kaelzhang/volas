@@ -3,26 +3,31 @@
 //! builds from the plan it admits ([`crate::export_plan`]).
 
 use numpy::datetime::{units::Nanoseconds, Datetime};
-use numpy::{PyArray1, PyArrayDescr, PyArrayDescrMethods, PyArrayMethods};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::prelude::*;
-use pyo3::types::PySlice;
-use volas_core::{Buffer as ColumnBuffer, Column, ColumnExport, ColumnView, DType, StrBuffer, Validity};
+use pyo3::types::{PyDate, PyFloat, PyInt};
+use volas_core::{
+    Buffer as ColumnBuffer, Column, ColumnExport, ColumnView, DType, StrBuffer, Validity,
+};
 
+use crate::convert::scalar_to_py;
+use crate::errors::pyerr;
 use crate::export_plan::{Buffer, Build, ExportPlan};
-use crate::export_target::flexible::{self, Route};
-use crate::export_target::{NativeTarget, TextCells};
 use crate::numpy_array::admit_shape;
+use crate::scalar::na;
 use volas_core::datetime::NAT;
 
-use crate::{scalar_to_py, ExportTarget};
+mod explicit;
+pub(crate) use explicit::{
+    column_to_numpy_with, columns_to_numpy_with, explicit_export, ColumnNames,
+};
 
-type Instant = Datetime<Nanoseconds>;
+pub(super) type Instant = Datetime<Nanoseconds>;
 
 /// Move a fresh result into NumPy, encoding missing float cells in its owned buffer.
-pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column, name: &str) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column) -> PyResult<Bound<'py, PyAny>> {
     if col.has_missing() && !col.dtype().is_float() {
-        return column_to_numpy(py, &col, Some(name), None);
+        return column_to_numpy(py, &col, None);
     }
     let mut build = default_plan(py, &col, None)?.admit("NumPy array cells")?;
     let out = col.into_export(NumpyExport(py, &mut build))?;
@@ -30,58 +35,430 @@ pub(crate) fn column_into_numpy<'py>(py: Python<'py>, col: Column, name: &str) -
     Ok(out)
 }
 
-pub(crate) fn column_to_numpy<'py>(py: Python<'py>, col: &Column, name: Option<&str>, fill: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
-    let fill = default_fill(col, fill)?;
+pub(crate) fn column_to_numpy<'py>(
+    py: Python<'py>,
+    col: &Column,
+    fill: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let cols = std::slice::from_ref(col);
+    let target = DefaultTarget::resolve(cols, fill, false)?;
     let mut plan = ExportPlan::new(col.len());
-    list_default(&mut plan, py, col, fill.as_ref())?;
+    target.plan(&mut plan, py, cols, col.len())?;
     let mut build = plan.admit("NumPy array cells")?;
-    let out = build_default(py, &mut build, col, name, fill.as_ref())?;
+    let out = target.build_column(py, &mut build, col)?;
     build.finish()?;
     Ok(out)
 }
 
-pub(crate) fn default_plan(py: Python<'_>, col: &Column, fill: Option<&Bound<'_, PyAny>>) -> PyResult<ExportPlan> {
-    let fill = default_fill(col, fill)?;
+pub(crate) fn default_plan(
+    py: Python<'_>,
+    col: &Column,
+    fill: Option<&Bound<'_, PyAny>>,
+) -> PyResult<ExportPlan> {
+    let cols = std::slice::from_ref(col);
+    let target = DefaultTarget::resolve(cols, fill, false)?;
     let mut plan = ExportPlan::new(col.len());
-    list_default(&mut plan, py, col, fill.as_ref())?;
+    target.plan(&mut plan, py, cols, col.len())?;
     Ok(plan)
 }
 
 pub(crate) fn admit_bare(col: &Column, filled: bool) -> PyResult<()> {
-    if !filled && matches!(col.dtype(), DType::I64 | DType::I32 | DType::Bool) && col.has_missing() {
-        return Err(PyTypeError::new_err(format!(
+    if !filled && matches!(col.dtype(), DType::I64 | DType::I32 | DType::Bool) && col.has_missing()
+    {
+        return Err(crate::pyerr(volas_core::VolasError::DType(format!(
             "cannot export a {} column with missing values to NumPy without dtype or na_value",
             col.dtype()
-        )));
+        ))));
     }
     Ok(())
 }
 
-pub(crate) fn default_fill<'py>(col: &Column, fill: Option<&Bound<'py, PyAny>>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    admit_bare(col, fill.is_some())?;
-    let Some(fill) = fill.filter(|_| col.has_missing()) else { return Ok(None) };
-    match col.dtype() {
-        DType::Utf8 => return Ok(Some(fill.clone())),
-        DType::F32 => return flexible::admit_fill(fill, &numpy::dtype::<f32>(fill.py())).map(Some),
-        DType::F64 => return flexible::admit_fill(fill, &numpy::dtype::<f64>(fill.py())).map(Some),
-        _ => {}
-    }
-    let typed = crate::cell_scalar::scalar_to_column(fill, col.dtype())?;
-    if !typed.is_valid(0) {
-        return Err(PyTypeError::new_err("na_value must be a valid value of the target dtype"));
-    }
-    Ok(Some(scalar_to_py(fill.py(), &typed, 0)?.into_bound(fill.py())))
+/// The resolved target dtype and typed fill value for a default NumPy export
+/// (no explicit `dtype=`). Single owner of bare-export admission and
+/// exact target selection when `na_value=` is supplied without `dtype=`.
+enum DefaultTarget<'py> {
+    F64(f64),
+    F32(f32),
+    I64(i64),
+    I32(i32),
+    Bool(bool),
+    Datetime(i64),
+    Object(Option<Bound<'py, PyAny>>),
 }
 
-pub(crate) fn list_default(plan: &mut ExportPlan, py: Python<'_>, col: &Column, fill: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-    admit_bare(col, fill.is_some())?;
-    let n = col.len();
-    if col.dtype() == DType::Utf8 {
-        plan.object_array(n, crate::pyheap::cell_objects(py, col)?);
-    } else {
-        plan.hold(Buffer::Values { cells: n, itemsize: source_dtype_size(col.dtype()) });
+impl<'py> DefaultTarget<'py> {
+    fn resolve(cols: &[Column], fill: Option<&Bound<'py, PyAny>>, masked: bool) -> PyResult<Self> {
+        if !masked {
+            for col in cols {
+                admit_bare(col, fill.is_some())?;
+            }
+        }
+        let first = cols.first().map_or(DType::F64, Column::dtype);
+        let common =
+            (first != DType::Utf8 && cols.iter().all(|col| col.dtype() == first)).then_some(first);
+        let Some(dtype) = common else {
+            return Ok(Self::Object(fill.cloned()));
+        };
+        let Some(fill) = fill.filter(|_| cols.iter().any(Column::has_missing)) else {
+            return Ok(match dtype {
+                DType::F64 => Self::F64(f64::NAN),
+                DType::F32 => Self::F32(f32::NAN),
+                DType::I64 => Self::I64(0),
+                DType::I32 => Self::I32(0),
+                DType::Bool => Self::Bool(false),
+                DType::Datetime => Self::Datetime(NAT),
+                DType::Utf8 => unreachable!(),
+            });
+        };
+        Ok(match dtype {
+            DType::Bool => {
+                if crate::convert::is_bool_scalar(fill) {
+                    Self::Bool(fill.extract::<bool>()?)
+                } else {
+                    Self::Object(Some(fill.clone()))
+                }
+            }
+            DType::I32 => {
+                if let Some(int) = crate::convert::index_integer(fill)? {
+                    match crate::convert::try_py_int_i64(&int) {
+                        Some(v) => match i32::try_from(v) {
+                            Ok(v) => Self::I32(v),
+                            Err(_) => Self::I64(v),
+                        },
+                        None => Self::Object(Some(fill.clone())),
+                    }
+                } else if let Some(v) = float_scalar(fill)? {
+                    Self::F64(v)
+                } else {
+                    Self::Object(Some(fill.clone()))
+                }
+            }
+            DType::I64 => {
+                if let Some(int) = crate::convert::index_integer(fill)? {
+                    match crate::convert::try_py_int_i64(&int) {
+                        Some(v) => Self::I64(v),
+                        None => Self::Object(Some(fill.clone())),
+                    }
+                } else if let Some(v) = float_scalar(fill)? {
+                    if all_i64_fit_f64(cols) {
+                        Self::F64(v)
+                    } else {
+                        Self::Object(Some(fill.clone()))
+                    }
+                } else {
+                    Self::Object(Some(fill.clone()))
+                }
+            }
+            DType::F32 => {
+                if let Some(int) = crate::convert::index_integer(fill)? {
+                    if let Some(v) = integer_fits_f32(&int)? {
+                        Self::F32(v)
+                    } else if let Some(v) = integer_fits_f64(&int)? {
+                        Self::F64(v)
+                    } else {
+                        Self::Object(Some(fill.clone()))
+                    }
+                } else if let Some(v) = float_scalar(fill)? {
+                    let narrow = v as f32;
+                    if v.is_nan() || f64::from(narrow) == v {
+                        Self::F32(narrow)
+                    } else {
+                        Self::F64(v)
+                    }
+                } else {
+                    Self::Object(Some(fill.clone()))
+                }
+            }
+            DType::F64 => {
+                if let Some(int) = crate::convert::index_integer(fill)? {
+                    match integer_fits_f64(&int)? {
+                        Some(v) => Self::F64(v),
+                        None => Self::Object(Some(fill.clone())),
+                    }
+                } else if let Some(v) = float_scalar(fill)? {
+                    Self::F64(v)
+                } else {
+                    Self::Object(Some(fill.clone()))
+                }
+            }
+            DType::Datetime => {
+                if let Some(ts) = crate::convert::borrowed::<crate::scalar::PyTimestamp>(fill)? {
+                    Self::Datetime(ts.ns)
+                } else if fill.is_instance_of::<PyDate>()
+                    || crate::array_like::dtype_kind(fill)?
+                        == Some(crate::array_like::NumpyKind::Instant)
+                {
+                    match crate::cell_scalar::scalar_to_column(fill, DType::Datetime) {
+                        Ok(col) => match col.view() {
+                            ColumnView::Datetime(v, valid) => {
+                                Self::Datetime(if valid.is_valid(0) { v[0] } else { NAT })
+                            }
+                            _ => unreachable!(),
+                        },
+                        Err(_) => Self::Object(Some(fill.clone())),
+                    }
+                } else {
+                    Self::Object(Some(fill.clone()))
+                }
+            }
+            DType::Utf8 => unreachable!(),
+        })
     }
-    Ok(())
+
+    fn dtype(&self) -> Option<DType> {
+        match self {
+            Self::F64(_) => Some(DType::F64),
+            Self::F32(_) => Some(DType::F32),
+            Self::I64(_) => Some(DType::I64),
+            Self::I32(_) => Some(DType::I32),
+            Self::Bool(_) => Some(DType::Bool),
+            Self::Datetime(_) => Some(DType::Datetime),
+            Self::Object(_) => None,
+        }
+    }
+
+    fn plan(
+        &self,
+        plan: &mut ExportPlan,
+        py: Python<'_>,
+        cols: &[Column],
+        cells: usize,
+    ) -> PyResult<()> {
+        match self.dtype() {
+            Some(dtype) => {
+                plan.hold(Buffer::Values {
+                    cells,
+                    itemsize: source_dtype_size(dtype),
+                });
+                Ok(())
+            }
+            None => list_objects(py, plan, cols, cells),
+        }
+    }
+
+    fn build_column(
+        self,
+        py: Python<'py>,
+        build: &mut Build,
+        col: &Column,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let n = col.len();
+        match self {
+            Self::F64(missing) => build.values(py, || encoded_f64(col, missing), n),
+            Self::F32(missing) => {
+                let ColumnView::F32(v, valid) = col.view() else {
+                    unreachable!()
+                };
+                build.values(py, || encoded(v, valid, missing), n)
+            }
+            Self::I64(missing) => build.values(py, || encoded_i64(col, missing), n),
+            Self::I32(missing) => {
+                let ColumnView::I32(v, valid) = col.view() else {
+                    unreachable!()
+                };
+                build.values(py, || encoded(v, valid, missing), n)
+            }
+            Self::Bool(missing) => {
+                let ColumnView::Bool(v, valid) = col.view() else {
+                    unreachable!()
+                };
+                build.values(py, || encoded(v, valid, missing), n)
+            }
+            Self::Datetime(missing) => {
+                let ColumnView::Datetime(v, valid) = col.view() else {
+                    unreachable!()
+                };
+                build
+                    .values(py, || encoded(v, valid, missing), n)?
+                    .call_method1("view", ("datetime64[ns]",))
+            }
+            Self::Object(fill) => object_array(
+                py,
+                build,
+                std::slice::from_ref(col),
+                n,
+                false,
+                fill.as_ref(),
+            ),
+        }
+    }
+
+    fn build_matrix(
+        self,
+        py: Python<'py>,
+        build: &mut Build,
+        cols: &[Column],
+        height: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let width = cols.len();
+        macro_rules! matrix {
+            ($view:ident, $missing:expr) => {{
+                let missing = $missing;
+                build.values_matrix(
+                    py,
+                    || {
+                        matrix_cells(cols, height, |col, row| {
+                            let ColumnView::$view(values, valid) = col.view() else {
+                                unreachable!()
+                            };
+                            if valid.is_valid(row) {
+                                values[row]
+                            } else {
+                                missing
+                            }
+                        })
+                    },
+                    height,
+                    width,
+                )
+            }};
+        }
+        match self {
+            Self::F64(missing) => build.values_matrix(
+                py,
+                || matrix_cells(cols, height, |col, row| cell_f64(col, row, missing)),
+                height,
+                width,
+            ),
+            Self::F32(missing) => matrix!(F32, missing),
+            Self::I64(missing) => build.values_matrix(
+                py,
+                || matrix_cells(cols, height, |col, row| cell_i64(col, row, missing)),
+                height,
+                width,
+            ),
+            Self::I32(missing) => matrix!(I32, missing),
+            Self::Bool(missing) => matrix!(Bool, missing),
+            Self::Datetime(missing) => {
+                matrix!(Datetime, missing)?.call_method1("view", ("datetime64[ns]",))
+            }
+            Self::Object(fill) => object_array(py, build, cols, height, true, fill.as_ref()),
+        }
+    }
+}
+
+fn float_scalar(fill: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if fill.is_instance_of::<PyFloat>() {
+        return fill.extract::<f64>().map(Some);
+    }
+    if crate::array_like::is_numpy_scalar(fill) {
+        if let Some(dtype) = crate::array_like::numpy_dtype(fill)? {
+            if crate::array_like::NumpyKind::of_dtype(&dtype) == crate::array_like::NumpyKind::Float
+                && dtype.itemsize() <= 8
+            {
+                return fill.extract::<f64>().map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn integer_fits_f64(int: &Bound<'_, PyInt>) -> PyResult<Option<f64>> {
+    Ok(crate::cell_scalar::py_int_to_float_core(int, volas_core::numeric::ExactTarget::F64)?.ok())
+}
+
+fn integer_fits_f32(int: &Bound<'_, PyInt>) -> PyResult<Option<f32>> {
+    Ok(
+        crate::cell_scalar::py_int_to_float_core(int, volas_core::numeric::ExactTarget::F32)?
+            .ok()
+            .map(|f| f as f32),
+    )
+}
+
+fn all_i64_fit_f64(cols: &[Column]) -> bool {
+    cols.iter().all(|col| match col.view() {
+        ColumnView::I64(values, valid) => (0..values.len()).all(|row| {
+            !valid.is_valid(row) || volas_core::numeric::i64_to_f64_exact(values[row]).is_some()
+        }),
+        _ => true,
+    })
+}
+
+fn cell_f64(col: &Column, row: usize, missing: f64) -> f64 {
+    match col.view() {
+        ColumnView::F64(v, valid) => {
+            if valid.is_valid(row) {
+                v[row]
+            } else {
+                missing
+            }
+        }
+        ColumnView::F32(v, valid) => {
+            if valid.is_valid(row) {
+                f64::from(v[row])
+            } else {
+                missing
+            }
+        }
+        ColumnView::I32(v, valid) => {
+            if valid.is_valid(row) {
+                f64::from(v[row])
+            } else {
+                missing
+            }
+        }
+        ColumnView::I64(v, valid) => {
+            if valid.is_valid(row) {
+                v[row] as f64
+            } else {
+                missing
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn encoded_f64(col: &Column, missing: f64) -> PyResult<Vec<f64>> {
+    match col.view() {
+        ColumnView::F64(v, valid) => encoded(v, valid, missing),
+        _ => {
+            let mut out = volas_core::reserve_rows(col.len(), "export column cells").map_err(pyerr)?;
+            out.extend((0..col.len()).map(|row| cell_f64(col, row, missing)));
+            Ok(out)
+        }
+    }
+}
+
+fn cell_i64(col: &Column, row: usize, missing: i64) -> i64 {
+    match col.view() {
+        ColumnView::I64(v, valid) => {
+            if valid.is_valid(row) {
+                v[row]
+            } else {
+                missing
+            }
+        }
+        ColumnView::I32(v, valid) => {
+            if valid.is_valid(row) {
+                i64::from(v[row])
+            } else {
+                missing
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn encoded_i64(col: &Column, missing: i64) -> PyResult<Vec<i64>> {
+    match col.view() {
+        ColumnView::I64(v, valid) => encoded(v, valid, missing),
+        _ => {
+            let mut out = volas_core::reserve_rows(col.len(), "export column cells").map_err(pyerr)?;
+            out.extend((0..col.len()).map(|row| cell_i64(col, row, missing)));
+            Ok(out)
+        }
+    }
+}
+
+pub(crate) fn list_default(
+    plan: &mut ExportPlan,
+    py: Python<'_>,
+    col: &Column,
+    fill: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let cols = std::slice::from_ref(col);
+    let target = DefaultTarget::resolve(cols, fill, false)?;
+    target.plan(plan, py, cols, col.len())
 }
 
 pub(crate) fn source_dtype_size(dtype: DType) -> usize {
@@ -93,49 +470,34 @@ pub(crate) fn source_dtype_size(dtype: DType) -> usize {
     }
 }
 
-pub(crate) fn encoded<T: Copy>(values: &[T], valid: &Validity, missing: T) -> Vec<T> {
+pub(crate) fn encoded<T: Copy>(values: &[T], valid: &Validity, missing: T) -> PyResult<Vec<T>> {
+    let mut out = volas_core::reserve_rows(values.len(), "export column cells").map_err(pyerr)?;
     if valid.has_nulls() {
-        (0..values.len()).map(|row| if valid.is_valid(row) { values[row] } else { missing }).collect()
+        out.extend((0..values.len()).map(|row| {
+            if valid.is_valid(row) {
+                values[row]
+            } else {
+                missing
+            }
+        }));
     } else {
-        values.to_vec()
+        out.extend_from_slice(values);
     }
+    Ok(out)
 }
 
 pub(crate) fn build_default<'py>(
     py: Python<'py>,
     build: &mut Build,
     col: &Column,
-    _name: Option<&str>,
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let n = col.len();
-    let fill = fill.filter(|_| col.has_missing());
-    let out = match col.view() {
-        ColumnView::F64(v, valid) => build.values(py, || Ok(encoded(v, valid, extract_fill(fill, f64::NAN)?)), n)?,
-        ColumnView::F32(v, valid) => build.values(py, || Ok(encoded(v, valid, extract_fill(fill, f32::NAN)?)), n)?,
-        ColumnView::I64(v, valid) => build.values(py, || Ok(encoded(v, valid, extract_fill(fill, 0_i64)?)), n)?,
-        ColumnView::I32(v, valid) => build.values(py, || Ok(encoded(v, valid, extract_fill(fill, 0_i32)?)), n)?,
-        ColumnView::Bool(v, valid) => build.values(py, || Ok(encoded(v, valid, extract_fill(fill, false)?)), n)?,
-        ColumnView::Datetime(v, valid) => {
-            let ns = fill.map(|value| value.extract::<PyRef<'_, crate::PyTimestamp>>().map(|ts| ts.ns)).transpose()?;
-            build.values(py, || Ok(encoded(v, valid, ns.unwrap_or(NAT))), n)?.call_method1("view", ("datetime64[ns]",))?
-        }
-        ColumnView::Str(..) => object_array(py, build, std::slice::from_ref(col), n, false, fill)?,
-    };
-    Ok(out)
-}
-
-fn extract_fill<'py, T>(fill: Option<&Bound<'py, PyAny>>, default: T) -> PyResult<T>
-where
-    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
-{
-    fill.map(|value| value.extract::<T>()).transpose().map(|value| value.unwrap_or(default))
+    DefaultTarget::resolve(std::slice::from_ref(col), fill, true)?.build_column(py, build, col)
 }
 
 /// The default target of a frame or row after bare-export admission.
 struct MatrixPlan<'py> {
-    dtype: Option<DType>,
-    fill: Option<Bound<'py, PyAny>>,
+    target: DefaultTarget<'py>,
     buffers: ExportPlan,
 }
 
@@ -147,90 +509,63 @@ impl<'py> MatrixPlan<'py> {
         fill: Option<&Bound<'py, PyAny>>,
         masked: bool,
     ) -> PyResult<Self> {
-        if !masked {
-            for col in cols {
-                admit_bare(col, fill.is_some())?;
-            }
-        }
-        let first = cols.first().map_or(DType::F64, Column::dtype);
-        let dtype = (first != DType::Utf8 && cols.iter().all(|col| col.dtype() == first)).then_some(first);
-        let itemsize = dtype.map_or(size_of::<usize>(), source_dtype_size);
+        let target = DefaultTarget::resolve(cols, fill, masked)?;
+        let itemsize = target.dtype().map_or(size_of::<usize>(), source_dtype_size);
         let cells = admit_shape(&[height, cols.len()], itemsize)?;
         let mut buffers = ExportPlan::new(cells);
-        let fill = match dtype {
-            Some(_) => {
-                buffers.hold(Buffer::Values { cells, itemsize });
-                match cols.iter().find(|col| col.has_missing()) {
-                    Some(col) if fill.is_some() => default_fill(col, fill)?,
-                    _ => None,
-                }
-            }
-            None => {
-                list_objects(py, &mut buffers, cols, cells)?;
-                fill.cloned()
-            }
-        };
+        target.plan(&mut buffers, py, cols, cells)?;
         if masked {
             buffers.hold(Buffer::Mask(cells));
         }
-        Ok(Self { dtype, fill, buffers })
-    }
-
-    fn output(
-        dtype: Option<DType>, fill: Option<&Bound<'py, PyAny>>,
-        py: Python<'py>, build: &mut Build, cols: &[Column], height: usize,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let width = cols.len();
-        macro_rules! matrix {
-            ($view:ident, $missing:expr) => {{
-                let missing = $missing;
-                build.values_matrix(py, || Ok(matrix_cells(cols, height, |col, row| {
-                    let ColumnView::$view(values, valid) = col.view() else { unreachable!() };
-                    if valid.is_valid(row) { values[row] } else { missing }
-                })), height, width)
-            }};
-        }
-        match dtype {
-            Some(DType::F64) => matrix!(F64, extract_fill(fill, f64::NAN)?),
-            Some(DType::F32) => matrix!(F32, extract_fill(fill, f32::NAN)?),
-            Some(DType::I64) => matrix!(I64, extract_fill(fill, 0_i64)?),
-            Some(DType::I32) => matrix!(I32, extract_fill(fill, 0_i32)?),
-            Some(DType::Bool) => matrix!(Bool, extract_fill(fill, false)?),
-            Some(DType::Datetime) => {
-                let ns = fill.map(|value| value.extract::<PyRef<'_, crate::PyTimestamp>>().map(|ts| ts.ns)).transpose()?;
-                matrix!(Datetime, ns.unwrap_or(NAT))?.call_method1("view", ("datetime64[ns]",))
-            }
-            None | Some(DType::Utf8) => object_array(py, build, cols, height, true, fill),
-        }
+        Ok(Self { target, buffers })
     }
 }
 
-fn matrix_cells<T>(cols: &[Column], height: usize, mut value: impl FnMut(&Column, usize) -> T) -> Vec<T> {
-    let mut out = Vec::with_capacity(height * cols.len());
+fn matrix_cells<T>(
+    cols: &[Column],
+    height: usize,
+    mut value: impl FnMut(&Column, usize) -> T,
+) -> PyResult<Vec<T>> {
+    if cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cells = height
+        .checked_mul(cols.len())
+        .ok_or_else(|| crate::errors::memory_err("NumPy matrix cell count overflow"))?;
+    let mut out = volas_core::reserve_rows(cells, "NumPy matrix cells").map_err(pyerr)?;
     for row in 0..height {
         out.extend(cols.iter().map(|col| value(col, row)));
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn matrix_plan<'py>(
-    py: Python<'py>, cols: &[Column], height: usize, fill: Option<&Bound<'py, PyAny>>,
+    py: Python<'py>,
+    cols: &[Column],
+    height: usize,
+    fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<ExportPlan> {
     Ok(MatrixPlan::new(py, cols, height, fill, false)?.buffers)
 }
 
 pub(crate) fn matrix_to_numpy<'py>(
-    py: Python<'py>, cols: &[Column], height: usize, fill: Option<&Bound<'py, PyAny>>,
+    py: Python<'py>,
+    cols: &[Column],
+    height: usize,
+    fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let MatrixPlan { dtype, fill, buffers } = MatrixPlan::new(py, cols, height, fill, false)?;
+    let MatrixPlan { target, buffers } = MatrixPlan::new(py, cols, height, fill, false)?;
     let mut build = buffers.admit("NumPy matrix cells")?;
-    let out = MatrixPlan::output(dtype, fill.as_ref(), py, &mut build, cols, height)?;
+    let out = target.build_matrix(py, &mut build, cols, height)?;
     build.finish()?;
     Ok(out)
 }
 
 pub(crate) fn masked_plan(
-    py: Python<'_>, cols: &[Column], height: usize, frame: bool,
+    py: Python<'_>,
+    cols: &[Column],
+    height: usize,
+    frame: bool,
 ) -> PyResult<ExportPlan> {
     if frame {
         return Ok(MatrixPlan::new(py, cols, height, None, true)?.buffers);
@@ -240,26 +575,37 @@ pub(crate) fn masked_plan(
     if col.dtype() == DType::Utf8 {
         plan.object_array(height, crate::pyheap::cell_objects(py, col)?);
     } else {
-        plan.hold(Buffer::Values { cells: height, itemsize: source_dtype_size(col.dtype()) });
+        plan.hold(Buffer::Values {
+            cells: height,
+            itemsize: source_dtype_size(col.dtype()),
+        });
     }
     plan.hold(Buffer::Mask(height));
     Ok(plan)
 }
 
 pub(crate) fn to_masked<'py>(
-    py: Python<'py>, cols: &[Column], height: usize, frame: bool,
+    py: Python<'py>,
+    cols: &[Column],
+    height: usize,
+    frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (data, mask) = if frame {
-        let MatrixPlan { dtype, fill, buffers } = MatrixPlan::new(py, cols, height, None, true)?;
+        let MatrixPlan { target, buffers } = MatrixPlan::new(py, cols, height, None, true)?;
         let mut build = buffers.admit("masked array cells")?;
-        let data = MatrixPlan::output(dtype, fill.as_ref(), py, &mut build, cols, height)?;
-        let mask = build.values_matrix(py, || Ok(matrix_cells(cols, height, |col, row| !col.is_valid(row))), height, cols.len())?;
+        let data = target.build_matrix(py, &mut build, cols, height)?;
+        let mask = build.values_matrix(
+            py,
+            || matrix_cells(cols, height, |col, row| !col.is_valid(row)),
+            height,
+            cols.len(),
+        )?;
         build.finish()?;
         (data, mask)
     } else {
         let col = &cols[0];
         let mut build = masked_plan(py, cols, height, false)?.admit("masked array cells")?;
-        let data = build_default(py, &mut build, col, None, None)?;
+        let data = build_default(py, &mut build, col, None)?;
         let mask = build.mask(py, col)?;
         build.finish()?;
         (data, mask)
@@ -268,24 +614,42 @@ pub(crate) fn to_masked<'py>(
     kwargs.set_item("mask", mask)?;
     kwargs.set_item("copy", false)?;
     kwargs.set_item("shrink", false)?;
-    py.import("numpy.ma")?.getattr("MaskedArray")?.call((data,), Some(&kwargs))
+    py.import("numpy.ma")?
+        .getattr("MaskedArray")?
+        .call((data,), Some(&kwargs))
 }
 
-fn object_export_plan(py: Python<'_>, cols: &[Column], height: usize) -> PyResult<ExportPlan> {
+pub(super) fn object_export_plan(
+    py: Python<'_>,
+    cols: &[Column],
+    height: usize,
+) -> PyResult<ExportPlan> {
     let cells = admit_shape(&[height, cols.len()], size_of::<usize>())?;
     let mut plan = ExportPlan::new(cells);
     list_objects(py, &mut plan, cols, cells)?;
     Ok(plan)
 }
 
-fn list_objects(py: Python<'_>, plan: &mut ExportPlan, cols: &[Column], cells: usize) -> PyResult<()> {
-    let objects = cols.iter().map(|col| crate::pyheap::cell_objects(py, col)).sum::<PyResult<u128>>()?;
+fn list_objects(
+    py: Python<'_>,
+    plan: &mut ExportPlan,
+    cols: &[Column],
+    cells: usize,
+) -> PyResult<()> {
+    let objects = cols
+        .iter()
+        .map(|col| crate::pyheap::cell_objects(py, col))
+        .sum::<PyResult<u128>>()?;
     plan.object_array(cells, objects);
     Ok(())
 }
 
-fn object_array<'py>(
-    py: Python<'py>, build: &mut Build, cols: &[Column], height: usize, frame: bool,
+pub(super) fn object_array<'py>(
+    py: Python<'py>,
+    build: &mut Build,
+    cols: &[Column],
+    height: usize,
+    frame: bool,
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let width = cols.len();
@@ -296,7 +660,11 @@ fn object_array<'py>(
         }
         scalar_to_py(py, col, row)
     })?;
-    if frame { array.call_method1("reshape", ((height, width),)) } else { Ok(array) }
+    if frame {
+        array.call_method1("reshape", ((height, width),))
+    } else {
+        Ok(array)
+    }
 }
 
 /// Fill NumPy holes, preserving a Timestamp's UTC nanoseconds for datetime64.
@@ -305,368 +673,36 @@ pub(crate) fn set_numpy_missing<'py>(
     mask: &Bound<'py, PyAny>,
     value: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
-    if let Some(stamp) = crate::borrowed::<crate::PyTimestamp>(value)? {
-        if crate::array_like::dtype_kind(destination)? == Some(crate::array_like::NumpyKind::Instant) {
+    if let Some(stamp) = crate::convert::borrowed::<crate::scalar::PyTimestamp>(value)? {
+        if crate::array_like::dtype_kind(destination)?
+            == Some(crate::array_like::NumpyKind::Instant)
+        {
             let py = destination.py();
-            let scalar = py.import("numpy")?.call_method1("datetime64", (stamp.ns, "ns"))?;
+            let scalar = crate::scalar::numpy_module(py)?
+                .call_method1("datetime64", (stamp.ns, "ns"))?;
             return destination.set_item(mask, scalar);
         }
     }
     destination.set_item(mask, value)
 }
 
-/// The rows a route converts: every row, or only the present rows of a masked
-/// column, counted before any cell is read.
-struct KeptRows<'a> {
-    col: &'a Column,
-    masked: bool,
-    next: usize,
-    left: usize,
-}
-
-impl<'a> KeptRows<'a> {
-    fn new(col: &'a Column, route: Route) -> Self {
-        Self { col, masked: route.masked, next: 0, left: route.kept }
-    }
-}
-
-impl Iterator for KeptRows<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<usize> {
-        if self.left == 0 {
-            return None;
-        }
-        while self.masked && !self.col.is_valid(self.next) {
-            self.next += 1;
-        }
-        let row = self.next;
-        self.next += 1;
-        self.left -= 1;
-        Some(row)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left, Some(self.left))
-    }
-}
-
-impl ExactSizeIterator for KeptRows<'_> {}
-
-/// The cells of `rows`, each mapped by `cell`, in one exactly sized vector.
-fn kept<T: Copy, U>(values: &[T], rows: KeptRows<'_>, cell: impl Fn(T) -> U) -> Vec<U> {
-    let mut out = Vec::with_capacity(rows.len());
-    out.extend(rows.map(|row| cell(values[row])));
-    out
-}
-
-/// The cells a route converts, built directly in the source representation
-/// the resolution read ([`flexible::source_dtype`]) with no NA collapse (int
-/// stays int, datetime stays `datetime64[ns]`), as the source buffer `build`
-/// lists: the base for every converted explicit cast (an object target is
-/// built by [`object_array`]). A masked column keeps only its present
-/// cells, so missing payloads never reach a conversion.
-fn column_values<'py>(py: Python<'py>, build: &mut Build, col: &Column, route: Route) -> PyResult<Bound<'py, PyAny>> {
-    let mut rows = KeptRows::new(col, route);
-    let n = route.kept;
-    match col.view() {
-        ColumnView::F64(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::F32(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::I64(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::I32(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        ColumnView::Bool(v, _) => build.values(py, || Ok(kept(v, rows, |x| x)), n),
-        // Text converts from its Python objects, each kept cell boxed
-        // straight into a NumPy-owned object array.
-        ColumnView::Str(..) => build.object_array(py, n, move |_| {
-            let row = rows.next().expect("text export row count");
-            scalar_to_py(py, col, row)
-        }),
-        ColumnView::Datetime(v, _) => build.values(py, || Ok(kept(v, rows, Instant::from)), n),
-    }
-}
-
-/// Export one column using the requested dtype or its admitted default.
-pub(crate) fn column_to_numpy_with<'py>(
+/// Parse a user-supplied NumPy dtype specifier into a [`PyArrayDescr`], mapping
+/// unrecognized specifiers (`TypeError` from `np.dtype`) to [`VolasError::UnsupportedDType`].
+pub(crate) fn requested_descr<'py>(
     py: Python<'py>,
-    col: &Column,
-    name: Option<&str>,
-    dtype: Option<&Bound<'py, PyAny>>,
-    na_value: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyAny>> {
-    if let Some(dt) = dtype {
-        return columns_to_numpy_with(py, std::slice::from_ref(col), col.len(), dt, na_value, false);
-    }
-    // The default NA model is independent of explicit target conversion.
-    column_to_numpy(py, col, name, na_value)
-}
-
-/// Refuse a missing cell the target cannot represent when no fill replaces it.
-fn admit_missing(target: ExportTarget, filled: bool, dtype: &Bound<'_, PyAny>, missing: bool) -> PyResult<()> {
-    if !filled && target.has_no_na() && missing {
-        return Err(PyTypeError::new_err(format!(
-            "cannot export missing values as NumPy dtype {dtype} without na_value"
-        )));
-    }
-    Ok(())
-}
-
-/// How an explicit-dtype export builds its output, decided before its plan.
-enum Explicit<'py> {
-    /// An object target: each column's cells boxed ([`object_array`]).
-    Objects,
-    /// A native target written by one typed pass per column
-    /// ([`crate::export_target`]).
-    Native(NativeTarget),
-    /// Any other target, `resolved` from the kept cells: a text column written
-    /// directly ([`TextCells`]), every other one converted by NumPy from its
-    /// source cells. A `direct` export is a single complete column whose
-    /// conversion is the output.
-    Converted {
-        resolved: Bound<'py, PyArrayDescr>, routes: Vec<Route>, writes: Vec<Option<TextCells>>, direct: bool,
-        checked_before_resolution: bool,
-    },
-}
-
-/// An explicit-dtype export of some columns, its target decided and its
-/// buffers planned before any row-sized array exists.
-pub(crate) struct ExplicitExport<'py> {
-    explicit: Explicit<'py>,
-    requested: Bound<'py, PyArrayDescr>,
-    fill: Option<Bound<'py, PyAny>>,
-    shape: Vec<usize>,
-    frame: bool,
-    plan: ExportPlan,
-}
-
-/// Resolve and price an explicit target before creating row-sized output.
-pub(crate) fn explicit_export<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    height: usize,
     dtype: &Bound<'py, PyAny>,
-    na_value: Option<&Bound<'py, PyAny>>,
-    frame: bool,
-) -> PyResult<ExplicitExport<'py>> {
-    let requested = py.import("numpy")?.call_method1("dtype", (dtype,))?.cast_into::<PyArrayDescr>()?;
-    let target = ExportTarget::of(&requested);
-    if frame && matches!(target, ExportTarget::Float | ExportTarget::Integer | ExportTarget::Bool | ExportTarget::Temporal)
-        && cols.iter().any(|c| matches!(c.view(), ColumnView::Str(..)))
-    {
-        return Err(PyTypeError::new_err(format!(
-            "cannot convert a string column to {dtype}; use dtype='object' to keep strings"
-        )));
-    }
-    let shape = if frame { vec![height, cols.len()] } else { vec![height] };
-    let export = |explicit, fill, plan| ExplicitExport { explicit, requested: requested.clone(), fill, shape: shape.clone(), frame, plan };
-    if target == ExportTarget::Object {
-        admit_shape(&shape, size_of::<usize>())?;
-        return Ok(export(Explicit::Objects, na_value.cloned(), object_export_plan(py, cols, height)?));
-    }
-    if let Some(native) = NativeTarget::of(&requested).filter(|_| cols.iter().all(crate::export_target::reads)) {
-        let cells = admit_shape(&shape, 8)?;
-        let mut plan = ExportPlan::new(cells);
-        plan.hold(Buffer::Values { cells, itemsize: 8 });
-        let fill = na_value.filter(|_| cols.iter().any(Column::has_missing))
-            .map(|value| flexible::admit_fill(value, &requested)).transpose()?;
-        if fill.is_some() {
-            // One mask is reused by the columns with missing cells.
-            plan.hold(Buffer::Mask(height));
+) -> PyResult<Bound<'py, PyArrayDescr>> {
+    let parsed = match crate::scalar::numpy_module(py)?.call_method1("dtype", (dtype,)) {
+        Ok(parsed) => parsed,
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) => {
+            let repr = dtype.repr()?;
+            return Err(pyerr(volas_core::VolasError::UnsupportedDType(format!(
+                "unknown dtype {repr}"
+            ))));
         }
-        return Ok(export(Explicit::Native(native), fill, plan));
-    }
-    let mut routes = Vec::with_capacity(cols.len());
-    for col in cols {
-        routes.push(Route::of(col));
-    }
-    // A value-dependent descriptor must reject incompatible cells before it can read them to infer its layout.
-    let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
-    if infer {
-        ExplicitExport::validate_requested(&requested, na_value.is_some(), cols)?;
-    }
-    let resolved = flexible::resolve(&requested, target, cols, &routes, na_value, infer)?;
-    let fill = na_value.filter(|_| routes.iter().any(|route| route.masked))
-        .map(|value| flexible::admit_fill(value, &resolved)).transpose()?;
-    // NumPy's boolean assignment supports a fill on an unspecified time unit
-    // even where its slice assignment rejects that unit.
-    if !flexible::generic_time_unit(&resolved)? {
-        for route in &mut routes {
-            route.fill_entirely = route.masked && route.kept == 0;
-        }
-    }
-    let writes: Vec<Option<TextCells>> = cols.iter().zip(&routes).map(|(col, route)| TextCells::of(col, route.masked, &resolved)).collect();
-    // A complete 1-D conversion already is the output; avoid allocating and
-    // copying it again merely to assemble a single column.
-    let direct = !frame && !routes[0].masked && writes[0].is_none();
-    let plan = flexible::plan(py, &shape, &resolved, cols, &routes, &writes, direct)?;
-    Ok(export(Explicit::Converted { resolved, routes, writes, direct, checked_before_resolution: infer }, fill, plan))
-}
-
-impl<'py> ExplicitExport<'py> {
-    /// The most bytes the export holds at once, if the values fit its target.
-    pub(crate) fn peak(&self, cols: &[Column]) -> PyResult<u128> {
-        Self::validate_values(&self.explicit, &self.requested, self.fill.is_some(), cols)?;
-        Ok(self.plan.peak())
-    }
-
-    fn validate_requested(requested: &Bound<'_, PyArrayDescr>, filled: bool, cols: &[Column]) -> PyResult<()> {
-        let target = ExportTarget::of(requested);
-        for col in cols {
-            admit_missing(target, filled, requested.as_any(), col.has_missing())?;
-            crate::export_target::admit_values(col, requested)?;
-        }
-        Ok(())
-    }
-
-    fn validate_values(
-        explicit: &Explicit<'_>, requested: &Bound<'_, PyArrayDescr>, filled: bool, cols: &[Column],
-    ) -> PyResult<()> {
-        if !matches!(explicit, Explicit::Objects | Explicit::Converted { checked_before_resolution: true, .. }) {
-            Self::validate_requested(requested, filled, cols)?;
-        }
-        if let Explicit::Converted { resolved, .. } = explicit {
-            for col in cols {
-                flexible::admit_resolved(col, resolved)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Admit the plan, then build the export of `cols` by it, `na_value` at
-    /// each missing cell.
-    pub(crate) fn build(self, py: Python<'py>, cols: &[Column]) -> PyResult<Bound<'py, PyAny>> {
-        let na_value = self.fill.as_ref();
-        let role = match self.explicit {
-            Explicit::Objects => "NumPy object array cells",
-            Explicit::Native(_) => "NumPy array cells",
-            Explicit::Converted { .. } => "NumPy array cells and conversion workspace",
-        };
-        let mut build = self.plan.admit(role)?;
-        Self::validate_values(&self.explicit, &self.requested, na_value.is_some(), cols)?;
-        let out = match &self.explicit {
-            Explicit::Objects => object_array(py, &mut build, cols, self.shape[0], self.frame, na_value)?,
-            Explicit::Native(native) => native_to_numpy(py, &mut build, *native, cols, &self.shape, na_value, self.frame)?,
-            Explicit::Converted { resolved, routes, writes, direct, .. } => {
-                converted_to_numpy(py, &mut build, cols, &self.shape, resolved, routes, writes, *direct, na_value, self.frame)?
-            }
-        };
-        build.finish()?;
-        Ok(out)
-    }
-}
-
-/// The explicit export of `cols` (a frame's, or a Series' single column) as
-/// `dtype`, `na_value` at each missing cell ([`explicit_export`]).
-pub(crate) fn columns_to_numpy_with<'py>(
-    py: Python<'py>,
-    cols: &[Column],
-    height: usize,
-    dtype: &Bound<'py, PyAny>,
-    na_value: Option<&Bound<'py, PyAny>>,
-    frame: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    explicit_export(py, cols, height, dtype, na_value, frame)?.build(py, cols)
-}
-
-/// A native-target export: the typed pass, then a fill written through one
-/// mask, rewritten for each column holding a missing cell.
-fn native_to_numpy<'py>(
-    py: Python<'py>,
-    build: &mut Build,
-    native: NativeTarget,
-    cols: &[Column],
-    shape: &[usize],
-    na_value: Option<&Bound<'py, PyAny>>,
-    frame: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    let output = crate::export_target::export(py, build, native, cols, shape)?;
-    let Some(fill) = na_value.filter(|_| cols.iter().any(Column::has_missing)) else { return Ok(output) };
-    let mask = build.matrix(py, &numpy::dtype::<bool>(py), &shape[..1])?;
-    for (j, col) in cols.iter().enumerate().filter(|(_, col)| col.has_missing()) {
-        write_mask(&mask, col)?;
-        let destination = if frame { output.get_item((PySlice::full(py), j))? } else { output.clone() };
-        set_numpy_missing(&destination, &mask, fill)?;
-    }
-    Ok(output)
-}
-
-/// Write the missing mask of `col` into `mask` (`True` exactly at its missing
-/// cells).
-fn write_mask(mask: &Bound<'_, PyAny>, col: &Column) -> PyResult<()> {
-    let mask = mask.cast::<PyArray1<bool>>()?;
-    let mut cells = mask.readwrite();
-    for (row, slot) in cells.as_slice_mut()?.iter_mut().enumerate() {
-        *slot = !col.is_valid(row);
-    }
-    Ok(())
-}
-
-/// A converted export ([`Explicit::Converted`]): each column's text written
-/// directly, or its source cells converted and written through its mask's
-/// in-place inverse after filling the missing cells.
-#[allow(clippy::too_many_arguments)]
-fn converted_to_numpy<'py>(
-    py: Python<'py>,
-    build: &mut Build,
-    cols: &[Column],
-    shape: &[usize],
-    resolved: &Bound<'py, PyArrayDescr>,
-    routes: &[Route],
-    writes: &[Option<TextCells>],
-    direct: bool,
-    na_value: Option<&Bound<'py, PyAny>>,
-    frame: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    if direct {
-        let source = column_values(py, build, &cols[0], routes[0])?;
-        return build.cast(&source, resolved);
-    }
-    let height = shape[0];
-    let output = build.matrix(py, resolved, shape)?;
-    let rows = PySlice::new(py, 0, height as isize, 1);
-    for (j, ((col, &route), write)) in cols.iter().zip(routes).zip(writes).enumerate() {
-        let text_written = if let (Some(text), ColumnView::Str(cells, valid)) = (write, col.view()) {
-            text.write(&output, cells, valid, j, cols.len())?;
-            if !route.masked {
-                continue;
-            }
-            true
-        } else {
-            false
-        };
-        let destination = if frame { output.get_item((&rows, j))? } else { output.clone() };
-        let missing = || match na_value {
-            Some(value) => Ok(value.clone()),
-            None => flexible::default_missing(py, resolved),
-        };
-        if route.fill_entirely {
-            set_numpy_missing(&destination, rows.as_any(), &missing()?)?;
-            continue;
-        }
-        // Each column releases its mask, source and converted cells before the
-        // next one begins: the working set its plan lists.
-        let mask = route.masked.then(|| build.mask(py, col)).transpose()?;
-        if text_written {
-            if let Some(mask) = mask {
-                set_numpy_missing(&destination, &mask, &missing()?)?;
-            }
-            continue;
-        }
-        let converted = {
-            let source = column_values(py, build, col, route)?;
-            build.cast(&source, resolved)?
-        };
-        match mask {
-            Some(mask) => {
-                set_numpy_missing(&destination, &mask, &missing()?)?;
-                for bit in mask.cast::<PyArray1<bool>>()?.readwrite().as_slice_mut()? {
-                    *bit = !*bit;
-                }
-                destination.set_item(mask, converted)?;
-            }
-            None => destination.set_item(&rows, converted)?,
-        }
-    }
-    Ok(output)
+        Err(err) => return Err(err),
+    };
+    Ok(parsed.cast_into::<PyArrayDescr>()?)
 }
 
 /// Resolve a NumPy array protocol request for an export that allocates: the element
@@ -674,14 +710,20 @@ fn converted_to_numpy<'py>(
 /// appends the subarray axes to what `__array__` returns, so the export is of its base
 /// (`f8`) — what `to_numpy(dtype='(2,)f8')` returns once NumPy has expanded it.
 /// The descriptor's dtype string describes a 16-byte void element and loses the subarray shape.
-pub(crate) fn array_dtype<'py>(py: Python<'py>, dtype: Option<Py<PyAny>>, copy: Option<bool>) -> PyResult<Option<Bound<'py, PyAny>>> {
+pub(crate) fn array_dtype<'py>(
+    py: Python<'py>,
+    dtype: Option<Py<PyAny>>,
+    copy: Option<bool>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
     if copy == Some(false) {
-        return Err(PyValueError::new_err(
+        return Err(crate::errors::val_err(
             "volas cannot return a zero-copy NumPy array (to_numpy copies); pass \
              copy=True/None, or use __dlpack__ / to_arrow for a borrowed view",
         ));
     }
-    dtype.map(|dt| py.import("numpy")?.call_method1("dtype", (dt,))?.getattr("base")).transpose()
+    dtype
+        .map(|dt| requested_descr(py, dt.bind(py))?.as_any().getattr("base"))
+        .transpose()
 }
 
 /// Transfer owned storage to the admitted NumPy array.
@@ -690,12 +732,24 @@ struct NumpyExport<'py, 'a>(Python<'py>, &'a mut Build);
 impl<'py> ColumnExport for NumpyExport<'py, '_> {
     type Output = PyResult<Bound<'py, PyAny>>;
 
-    fn f64(self, v: ColumnBuffer<f64>, valid: &Validity) -> Self::Output { self.float_values(v, valid, f64::NAN) }
-    fn f32(self, v: ColumnBuffer<f32>, valid: &Validity) -> Self::Output { self.float_values(v, valid, f32::NAN) }
-    fn i64(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output { self.values(v) }
-    fn i32(self, v: ColumnBuffer<i32>, _: &Validity) -> Self::Output { self.values(v) }
-    fn bool(self, v: ColumnBuffer<bool>, _: &Validity) -> Self::Output { self.values(v) }
-    fn str(self, v: &StrBuffer, valid: &Validity) -> Self::Output { string_array(self.0, self.1, v, valid) }
+    fn f64(self, v: ColumnBuffer<f64>, valid: &Validity) -> Self::Output {
+        self.float_values(v, valid, f64::NAN)
+    }
+    fn f32(self, v: ColumnBuffer<f32>, valid: &Validity) -> Self::Output {
+        self.float_values(v, valid, f32::NAN)
+    }
+    fn i64(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output {
+        self.values(v)
+    }
+    fn i32(self, v: ColumnBuffer<i32>, _: &Validity) -> Self::Output {
+        self.values(v)
+    }
+    fn bool(self, v: ColumnBuffer<bool>, _: &Validity) -> Self::Output {
+        self.values(v)
+    }
+    fn str(self, v: &StrBuffer, valid: &Validity) -> Self::Output {
+        string_array(self.0, self.1, v, valid)
+    }
     fn datetime(self, v: ColumnBuffer<i64>, _: &Validity) -> Self::Output {
         self.values(v)?.call_method1("view", ("datetime64[ns]",))
     }
@@ -703,25 +757,118 @@ impl<'py> ColumnExport for NumpyExport<'py, '_> {
 
 impl<'py> NumpyExport<'py, '_> {
     fn float_values<T: numpy::Element + volas_core::Element + Copy + Send + Sync>(
-        self, v: ColumnBuffer<T>, valid: &Validity, nan: T,
+        self,
+        v: ColumnBuffer<T>,
+        valid: &Validity,
+        nan: T,
     ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
-        self.1.values(self.0, || {
-            let mut values = v.into_vec();
-            valid.fill_missing(&mut values, nan);
-            Ok(values)
-        }, n)
+        self.1.values(
+            self.0,
+            || {
+                let mut values = v.into_vec();
+                valid.fill_missing(&mut values, nan);
+                Ok(values)
+            },
+            n,
+        )
     }
 
-    fn values<T: numpy::Element + volas_core::Element + Send + Sync>(self, v: ColumnBuffer<T>) -> PyResult<Bound<'py, PyAny>> {
+    fn values<T: numpy::Element + volas_core::Element + Send + Sync>(
+        self,
+        v: ColumnBuffer<T>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let n = v.len();
         self.1.values(self.0, || Ok(v.into_vec()), n)
     }
 }
 
 /// A text column as an object array with the NA singleton in its missing slots.
-fn string_array<'py>(py: Python<'py>, build: &mut Build, v: &StrBuffer, valid: &Validity) -> PyResult<Bound<'py, PyAny>> {
+fn string_array<'py>(
+    py: Python<'py>,
+    build: &mut Build,
+    v: &StrBuffer,
+    valid: &Validity,
+) -> PyResult<Bound<'py, PyAny>> {
     build.object_array(py, v.len(), |i| {
-        Ok(if valid.is_valid(i) { crate::pyheap::text_object(py, v.get(i))?.unbind() } else { crate::na(py) })
+        Ok(if valid.is_valid(i) {
+            crate::pyheap::text_object(py, v.get(i))?.unbind()
+        } else {
+            na(py)
+        })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+    use volas_core::{Index, IndexKind, Tz};
+
+    #[test]
+    fn export_allocations_return_memory_error_when_allocator_refuses() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let n = 1024;
+            let cols = [Column::f64(vec![1.0; n]), Column::f64(vec![2.0; n])];
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                2 * n * size_of::<f64>(),
+                align_of::<f64>(),
+                || matrix_to_numpy(py, &cols, n, None),
+            );
+            assert!(fired, "expected matrix_cells allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            let col = Column::f64(vec![1.0; n]);
+            let mut build = masked_plan(py, std::slice::from_ref(&col), n, false)
+                .unwrap()
+                .admit("test masked")
+                .unwrap();
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * size_of::<f64>(),
+                align_of::<f64>(),
+                || build_default(py, &mut build, &col, None),
+            );
+            assert!(fired, "expected encoded allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            let dt_index = Index::new(
+                None,
+                IndexKind::Datetime((0..n as i64).collect::<Vec<_>>().into(), Tz::Naive),
+            )
+            .unwrap();
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * size_of::<i64>(),
+                align_of::<i64>(),
+                || crate::convert::index_values(py, &dt_index),
+            );
+            assert!(fired, "expected datetime index copy to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            let i32_col = Column::i32(vec![1; n]);
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * size_of::<f64>(),
+                align_of::<f64>(),
+                || encoded_f64(&i32_col, f64::NAN),
+            );
+            assert!(fired, "expected encoded_f64 allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * size_of::<i64>(),
+                align_of::<i64>(),
+                || encoded_i64(&i32_col, 0),
+            );
+            assert!(fired, "expected encoded_i64 allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+
+            let (res, fired) = crate::entry_budget::refuse_next_layout(
+                n * size_of::<bool>(),
+                align_of::<bool>(),
+                || i32_col.validity_mask(false).map_err(pyerr),
+            );
+            assert!(fired, "expected validity_mask(false) allocation to hit refusal");
+            assert!(res.unwrap_err().is_instance_of::<PyMemoryError>(py));
+        });
+    }
 }

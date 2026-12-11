@@ -24,28 +24,8 @@ pub trait ColumnExport {
     fn datetime(self, values: Buffer<i64>, validity: &Validity) -> Self::Output;
 }
 
-/// A typed consumer borrowing immutable column storage without temporary ownership.
-pub trait ColumnBorrowExport {
-    /// The consumer's result, including its own boundary errors.
-    type Output;
-    /// Float64 storage.
-    fn f64(self, values: &Buffer<f64>, validity: &Validity) -> Self::Output;
-    /// Float32 storage.
-    fn f32(self, values: &Buffer<f32>, validity: &Validity) -> Self::Output;
-    /// Integer storage and its checked validity.
-    fn i64(self, values: &Buffer<i64>, validity: &Validity) -> Self::Output;
-    /// Narrow integer storage and its checked validity.
-    fn i32(self, values: &Buffer<i32>, validity: &Validity) -> Self::Output;
-    /// Boolean storage and its checked validity.
-    fn bool(self, values: &Buffer<bool>, validity: &Validity) -> Self::Output;
-    /// String storage and its checked validity.
-    fn str(self, values: &StrBuffer, validity: &Validity) -> Self::Output;
-    /// Epoch nanosecond storage.
-    fn datetime(self, values: &Buffer<i64>, validity: &Validity) -> Self::Output;
-}
-
 /// Consume a column's float64 projection directly from its native storage.
-pub trait F64Export: Sized {
+pub(crate) trait F64Export: Sized {
     /// The consumer's result.
     type Output;
     /// Consume the projected cells in row order.
@@ -62,18 +42,18 @@ pub trait F64Export: Sized {
 pub(super) struct CollectF64;
 
 impl F64Export for CollectF64 {
-    type Output = Vec<f64>;
+    type Output = Result<Vec<f64>>;
 
     fn write(self, values: impl ExactSizeIterator<Item = f64>) -> Self::Output {
-        values.collect()
+        stats::collect_rows(values)
     }
 
     fn try_write(self, values: impl ExactSizeIterator<Item = Result<f64>>) -> Result<Self::Output> {
-        let mut out = Vec::with_capacity(values.len());
+        let mut out = crate::reserve_rows(values.len(), "float64 values")?;
         for value in values {
             out.push(value?);
         }
-        Ok(out)
+        Ok(Ok(out))
     }
 }
 
@@ -108,59 +88,43 @@ fn export_masked_f64<T, E: F64Export>(
 }
 
 impl Column {
-    /// Export an in-bounds row range as float64. An int64 or datetime epoch
-    /// nanosecond count outside the float64 domain raises a dtype error.
+    /// Export an in-bounds row range as float64. A present int64 or datetime epoch
+    /// nanosecond count that float64 cannot hold exactly raises [`VolasError::PrecisionLoss`].
     /// Bool becomes 0/1, and null / NaT or string values become NaN.
     #[inline]
-    pub fn export_f64<E: F64Export>(&self, range: Range<usize>, name: Option<&str>, export: E) -> Result<E::Output> {
+    pub(crate) fn export_f64<E: F64Export>(&self, range: Range<usize>, name: Option<&str>, export: E) -> Result<E::Output> {
         assert!(range.start <= range.end && range.end <= self.len(), "row range {range:?} out of bounds for a column of {} rows", self.len());
         match &self.data {
-            ColumnData::I64(v, valid) => export_i64(v, valid, range, name, export),
-            ColumnData::Datetime(v, valid) => export.try_write(range.map(|row| {
-                if valid.is_valid_in_bounds(row) { export_datetime_value(v[row], name) } else { Ok(f64::NAN) }
-            })),
+            ColumnValues::I64(v) | ColumnValues::Datetime(v) => export_i64(v, &self.validity, range, name, export),
             _ => Ok(self.project_f64(range, export)),
         }
     }
 
-    /// Convert int64 storage to the default float64 export representation.
-    /// The storage and validity must belong to the same column.
-    pub fn export_i64_as_f64(values: &[i64], valid: &Validity, name: Option<&str>) -> Result<Vec<f64>> {
-        export_i64(values, valid, 0..values.len(), name, CollectF64)
-    }
-
-    /// Validate the float64 export domain before writing to caller-owned storage.
-    pub fn check_f64_export(&self, range: Range<usize>, name: &str) -> Result<()> {
-        match &self.data {
-            ColumnData::I64(v, valid) => {
-                let start = range.start;
-                for (i, &x) in v.as_slice()[range].iter().enumerate() {
-                    if valid.is_valid(start + i) && !in_f64_domain(x) {
-                        return Err(f64_export_error("int64 value", x, Some(name)));
-                    }
+    /// Validate float64 exactness before writing to caller-owned storage.
+    pub fn check_f64_export(&self, range: Range<usize>, name: Option<&str>) -> Result<()> {
+        if let ColumnValues::I64(v) | ColumnValues::Datetime(v) = &self.data {
+            let start = range.start;
+            for (i, &x) in v.as_slice()[range].iter().enumerate() {
+                if self.validity.is_valid(start + i) {
+                    export_i64_value(x, name)?;
                 }
             }
-            ColumnData::Datetime(v, valid) => {
-                for row in range.filter(|&row| valid.is_valid_in_bounds(row)) {
-                    export_datetime_value(v[row], Some(name))?;
-                }
-            }
-            _ => {}
         }
         Ok(())
     }
 
     #[inline]
     pub(super) fn project_f64<E: F64Export>(&self, range: Range<usize>, export: E) -> E::Output {
+        let valid = &self.validity;
         match &self.data {
-            ColumnData::F64(v, valid) => export_valid_f64(v, valid, range, |x| x, export),
-            ColumnData::F32(v, valid) if !valid.has_nulls() => export.write_f32(&v.as_slice()[range]),
-            ColumnData::F32(v, valid) => export_valid_f64(v, valid, range, f64::from, export),
-            ColumnData::Bool(v, valid) => export_valid_f64(v, valid, range, |x| (x as u8) as f64, export),
-            ColumnData::I64(v, valid) => export_valid_f64(v, valid, range, |x| x as f64, export),
-            ColumnData::I32(v, valid) => export_valid_f64(v, valid, range, |x| x as f64, export),
-            ColumnData::Datetime(v, valid) => export_valid_f64(v, valid, range, |x| x as f64, export),
-            ColumnData::Str(v, _) => export.write(std::iter::repeat_n(f64::NAN, in_bounds(range, v.len()))),
+            ColumnValues::F64(v) => export_valid_f64(v, valid, range, |x| x, export),
+            ColumnValues::F32(v) if !valid.has_nulls() => export.write_f32(&v.as_slice()[range]),
+            ColumnValues::F32(v) => export_valid_f64(v, valid, range, f64::from, export),
+            ColumnValues::Bool(v) => export_valid_f64(v, valid, range, |x| (x as u8) as f64, export),
+            ColumnValues::I64(v) => export_valid_f64(v, valid, range, |x| x as f64, export),
+            ColumnValues::I32(v) => export_valid_f64(v, valid, range, |x| x as f64, export),
+            ColumnValues::Datetime(v) => export_valid_f64(v, valid, range, |x| x as f64, export),
+            ColumnValues::Str(v) => export.write(std::iter::repeat_n(f64::NAN, in_bounds(range, v.len()))),
         }
     }
 }
@@ -196,29 +160,9 @@ fn export_masked_i64<E: F64Export>(
 
 #[inline]
 fn export_i64_value(value: i64, name: Option<&str>) -> Result<f64> {
-    if in_f64_domain(value) {
-        Ok(value as f64)
-    } else {
-        Err(f64_export_error("int64 value", value, name))
-    }
-}
-
-#[inline]
-fn export_datetime_value(ns: i64, name: Option<&str>) -> Result<f64> {
-    if in_f64_domain(ns) {
-        Ok(ns as f64)
-    } else {
-        Err(f64_export_error("datetime epoch nanoseconds", ns, name))
-    }
-}
-
-#[cold]
-fn f64_export_error(kind: &str, value: i64, name: Option<&str>) -> VolasError {
-    let column = name.map_or_else(|| "unnamed column".to_owned(), |name| format!("column {name:?}"));
-    VolasError::DType(format!(
-        "cannot export {column} as float64: {kind} {value} is outside the float64-exact range |x| <= 2^53. \
-         Use dtype='int64' or dtype='object' for exact values"
-    ))
+    exact_into(ExactValue::Int(i128::from(value)), ExactTarget::F64)
+        .map(ExactConverted::as_f64)
+        .map_err(|err| err.with_optional_column(name))
 }
 
 /// The length of an in-bounds row `range` of a `len`-row column; a range past its end
@@ -239,35 +183,21 @@ impl Column {
     /// directly to the consumer, without copying its values.
     #[inline]
     pub fn into_export<E: ColumnExport>(self, export: E) -> E::Output {
-        if let ColumnData::F64(v, valid) = self.data { return export.f64(v, &valid); }
+        if let ColumnValues::F64(v) = self.data { return export.f64(v, &self.validity); }
         self.into_export_other(export)
     }
 
     #[cold]
     fn into_export_other<E: ColumnExport>(self, export: E) -> E::Output {
+        let valid = &self.validity;
         match self.data {
-            ColumnData::F64(_, _) => unreachable!("float64 exported before the cold dispatch"), // LCOV_EXCL_LINE
-            ColumnData::F32(v, valid) => export.f32(v, &valid),
-            ColumnData::I64(v, valid) => export.i64(v, &valid),
-            ColumnData::I32(v, valid) => export.i32(v, &valid),
-            ColumnData::Bool(v, valid) => export.bool(v, &valid),
-            ColumnData::Str(v, valid) => export.str(&v, &valid),
-            ColumnData::Datetime(v, valid) => export.datetime(v, &valid),
-        }
-    }
-
-    /// Borrow the column with one type dispatch. Numeric buffers share their
-    /// immutable allocation; a later write uses copy-on-write as usual.
-    #[inline]
-    pub fn export<E: ColumnBorrowExport>(&self, export: E) -> E::Output {
-        match &self.data {
-            ColumnData::F64(v, valid) => export.f64(v, valid),
-            ColumnData::F32(v, valid) => export.f32(v, valid),
-            ColumnData::I64(v, valid) => export.i64(v, valid),
-            ColumnData::I32(v, valid) => export.i32(v, valid),
-            ColumnData::Bool(v, valid) => export.bool(v, valid),
-            ColumnData::Str(v, valid) => export.str(v, valid),
-            ColumnData::Datetime(v, valid) => export.datetime(v, valid),
+            ColumnValues::F64(_) => unreachable!("float64 exported before the cold dispatch"), // LCOV_EXCL_LINE
+            ColumnValues::F32(v) => export.f32(v, valid),
+            ColumnValues::I64(v) => export.i64(v, valid),
+            ColumnValues::I32(v) => export.i32(v, valid),
+            ColumnValues::Bool(v) => export.bool(v, valid),
+            ColumnValues::Str(v) => export.str(&v, valid),
+            ColumnValues::Datetime(v) => export.datetime(v, valid),
         }
     }
 }

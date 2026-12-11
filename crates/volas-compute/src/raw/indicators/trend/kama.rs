@@ -3,6 +3,7 @@
 use volas_numeric::exact::Csum;
 use volas_numeric::ieee::compensated_add;
 use volas_numeric::scale::{ScalePower, Magnitude};
+use volas_numeric::wide::{Wide, WideSum};
 use crate::raw::smoothing;
 
 /// Kaufman Adaptive Moving Average (TA-Lib KAMA). The smoothing constant adapts each
@@ -15,6 +16,7 @@ use crate::raw::smoothing;
 /// slide — which is also why it does not depend on `_origin`, the frame's position
 /// every kernel takes. Every path — this, [`kama_final_state`], [`kama_resume`],
 /// [`kama_resume_one`] — advances by the same [`kama_update`].
+#[cfg(test)]
 pub fn kama(data: &[f64], period: usize, _origin: usize) -> Vec<f64> {
     kama_pass(data, period, _origin, &mut ())
 }
@@ -138,7 +140,7 @@ fn kama_update<'a, const BOUNDED: bool>(
 
 /// Dimensionless adaptive smoothing constant from the endpoint change and volatility sum.
 #[inline(always)]
-fn kama_sc_for<const BOUNDED: bool>(
+pub(crate) fn kama_sc_for<const BOUNDED: bool>(
     x: f64, old: f64, sum_roc1: f64, wide: impl FnOnce() -> f64,
 ) -> f64 {
     let period_roc = x - old;
@@ -146,6 +148,56 @@ fn kama_sc_for<const BOUNDED: bool>(
         kama_sc(period_roc, sum_roc1)
     } else {
         wide()
+    }
+}
+
+/// Dimensionless adaptive smoothing constant from extended-exponent distance and volatility.
+#[inline(always)]
+pub(crate) fn kama_sc_wide_values(distance: Wide, volatility: Wide) -> f64 {
+    kama_sc_ratio(if volatility <= distance { 1.0 } else { (distance / volatility).value() })
+}
+
+/// Single-step KAMA update under `ScalePower` for both batch scaled stepping and resume.
+#[inline(always)]
+pub(crate) fn kama_step_scaled(
+    previous: f64, units: ScalePower, newest: f64, alpha: f64, elapsed: usize,
+) -> (f64, ScalePower) {
+    let next_units = units.for_step(Magnitude::of(previous), Magnitude::of(newest));
+    let prev = if next_units == units { previous } else { next_units.convert(previous, units) };
+    let input = next_units.input(newest);
+    let value = if elapsed == 1 {
+        smoothing::ema_blend(prev, input, alpha)
+    } else {
+        let old = (1.0 - alpha).powf(elapsed as f64);
+        ((Wide::of(prev) * old + Wide::of(input) * alpha) / (old + alpha)).value()
+    };
+    (value, next_units)
+}
+
+/// Single-step composed KAMA update with `ScalePower::LOWERED` overflow fallback.
+#[inline(always)]
+pub(crate) fn kama_step_wide(
+    prior_in_units: f64, prior_physical_finite: bool, units: ScalePower,
+    prior_at: impl FnOnce(ScalePower) -> f64, input: Wide, alpha: f64, elapsed: usize,
+) -> (f64, Wide, ScalePower) {
+    let alpha = if elapsed > 1 {
+        alpha / ((1.0 - alpha).powf(elapsed as f64) + alpha)
+    } else {
+        alpha
+    };
+    let desired = if !input.value().is_finite() || !prior_physical_finite {
+        ScalePower::LOWERED
+    } else if units == ScalePower::LOWERED {
+        units
+    } else {
+        units.for_step(Magnitude::of(prior_in_units), Magnitude::of(input.value()))
+    };
+    let value = smoothing::ema_blend(prior_at(desired), input.at(-desired.exponent()), alpha);
+    let wide = desired.to_wide(value);
+    if desired == ScalePower::LOWERED && wide.exponent().is_some_and(|e| e < 1012) {
+        (wide.value(), wide, ScalePower::PLAIN)
+    } else {
+        (value, wide, desired)
     }
 }
 
@@ -185,11 +237,9 @@ fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
 
 /// Advance a composed KAMA without imposing the average's units on its volatility window.
 pub(super) fn kama_chained_wide(
-    len: usize, at: impl Fn(usize) -> volas_numeric::wide::Wide, value: f64,
+    len: usize, at: impl Fn(usize) -> Wide, value: f64,
     from: ScalePower, next: &mut [f64],
-) -> (volas_numeric::wide::Wide, ScalePower) {
-    use volas_numeric::wide::{Wide, WideSum};
-
+) -> (Wide, ScalePower) {
     let newest = at(len - 1);
     let raw = newest.value();
     let mut sum = Csum::default();
@@ -202,27 +252,14 @@ pub(super) fn kama_chained_wide(
         for i in 1..len {
             volatility.add(at(i).combine(at(i - 1), |a, b| a - b).abs());
         }
-        let change = newest.combine(start, |a, b| a - b).abs();
-        let total = volatility.rounded_wide();
-        kama_sc_ratio(if total <= change { 1.0 } else { (change / total).value() })
+        kama_sc_wide_values(newest.combine(start, |a, b| a - b).abs(), volatility.rounded_wide())
     });
-    let desired = if !raw.is_finite() || !from.unscale(value).is_finite() {
-        ScalePower::LOWERED
-    } else if from == ScalePower::LOWERED {
-        from
-    } else {
-        from.for_step(Magnitude::of(value), Magnitude::of(raw))
-    };
-    let value = smoothing::ema_blend(desired.convert(value, from), newest.at(-desired.exponent()), sc);
-    KamaState { kama: value, sum_roc1: sum }.write_state(next);
-    let wide = desired.to_wide(value);
-    let scale = if desired == ScalePower::LOWERED && wide.exponent().is_some_and(|e| e < 1012) {
-        next[0] = wide.value();
-        ScalePower::PLAIN
-    } else {
-        desired
-    };
-    (if value.is_finite() { wide } else { Wide::of(value) }, scale)
+    let (stored, wide, scale) = kama_step_wide(
+        value, from.unscale(value).is_finite(), from, |desired| desired.convert(value, from),
+        newest, sc, 1,
+    );
+    KamaState { kama: stored, sum_roc1: sum }.write_state(next);
+    (if stored.is_finite() { wide } else { Wide::of(stored) }, scale)
 }
 
 /// KAMA's adaptive smoothing constant `SC = (ER·(fast−slow) + slow)²` from the period
@@ -231,14 +268,14 @@ pub(super) fn kama_chained_wide(
 /// zero needs no test of its own — TA-Lib's `< 1e-14` would clamp every window of prices
 /// below about `1e-14`) (`fast = 2/3`, `slow = 2/31`), in `ta_KAMA.c`'s order
 /// `sc = (er·diff) + max; sc *= sc`, unfused.
-#[inline]
-fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn kama_sc(period_roc: f64, sum_roc1: f64) -> f64 {
     let change = period_roc.abs();
     kama_sc_ratio(if sum_roc1 <= change { 1.0 } else { change / sum_roc1 })
 }
 
-#[inline]
-pub(crate) fn kama_sc_ratio(er: f64) -> f64 {
+#[inline(always)]
+fn kama_sc_ratio(er: f64) -> f64 {
     const CONST_MAX: f64 = 2.0 / (30.0 + 1.0); // slow smoothing constant
     let const_diff = 2.0 / (2.0 + 1.0) - CONST_MAX; // fast − slow
     let sc = er * const_diff + CONST_MAX;
@@ -358,7 +395,7 @@ fn repair_row(
 /// frame's position, does not enter it). `None` if KAMA
 /// never seeds (`period+1 > n`, or a leading-NaN prefix leaves too few finite values →
 /// all-NaN, keep the fallback).
-pub fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
+pub(crate) fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
     let n = data.len();
     if period == 0 || period >= n {
         return None;
@@ -375,34 +412,9 @@ pub fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> Option<V
     Some(k.to_vec())
 }
 
-/// Resume [`kama`] from `state` (as of `from-1`, see [`kama_final_state`]) over rows
-/// `[from, n)`, bit-identical to a full recompute. Reads the trailing window
-/// `data[from-period-1 ..= from-1]` plus `data[from..]`. Returns `None` (→ caller's
-/// full-recompute fallback) when `from <= period` (the trailing window would underflow)
-/// or the state is malformed.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-pub fn kama_resume(
-    data: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    let n = data.len();
-    if period == 0 || from <= period || from > n {
-        return None;
-    }
-    let mut k = KamaState::from_state_in::<false>(state)?;
-    out.reserve(n.saturating_sub(from));
-    out.extend((from..n).map(|today| kama_bar::<false>(data, period, today, &mut k)));
-    Some(k.to_vec())
-}
-
 /// Single new-row [`kama`] resume: the KAMA value at `row` from `state` (as of
-/// `row-1`), the state as of `row` written into `next`, with NO allocation —
-/// bit-identical to one bar of [`kama_resume`]. `None` on the same guard as
-/// [`kama_resume`] plus a `state` / `next` of the wrong length / an out-of-range `row`.
-pub fn kama_resume_one(
+/// `row-1`), the state as of `row` written into `next`, with NO allocation.
+pub(crate) fn kama_resume_one(
     data: &[f64],
     period: usize,
     row: usize,
@@ -458,8 +470,7 @@ pub(super) fn kama_seed_scaled(
     let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
         kama_sc_wide_by(seed_prior.len() + 1, |i| seed_prior.get(i).copied().unwrap_or(newest))
     });
-    let desired = ScalePower::PLAIN.for_step(Magnitude::of(seed_price), Magnitude::of(newest));
-    let kama = smoothing::ema_blend(desired.input(seed_price), desired.input(newest), sc);
+    let (kama, desired) = kama_step_scaled(seed_price, ScalePower::PLAIN, newest, sc, 1);
     KamaState { kama, sum_roc1 }.write_state(kernel);
     Some((kama, desired))
 }
@@ -471,14 +482,10 @@ pub(super) fn kama_step_one_scaled(
     prior: &[f64], newest: f64, state: &[f64], scale: ScalePower, next: &mut [f64],
 ) -> Option<(f64, ScalePower)> {
     let (mut k, sc) = kama_window_step(prior, newest, state)?;
-    let desired = scale.for_step(Magnitude::of(k.kama), Magnitude::of(newest));
-    if desired != scale {
-        k.kama = desired.convert(k.kama, scale);
-    }
-    k.kama = smoothing::ema_blend(k.kama, desired.input(newest), sc);
+    let (kama, desired) = kama_step_scaled(k.kama, scale, newest, sc, 1);
+    k.kama = kama;
     k.write_state(next);
     Some((k.kama, desired))
 }
 
-#[doc(hidden)]
 pub fn kama_state_admits(state: &[f64]) -> bool { KamaState::from_state_in::<true>(state).is_some() }

@@ -38,11 +38,9 @@ The second row stamped `00:04` supersedes the first.
 Datetime row labels must strictly increase and contain no NaT. A plain frame
 cannot hold these duplicate timestamps. Normalize the raw rows before promoting
 `date` to the index; the final retransmission is the value of that fine bar.
-For Rust raw feeds, `RawFineInput::new(names, columns, timestamps, tz, index_name)`
-checks non-decreasing, NaT-free input and keeps the last consecutive equal-timestamp
-row. Ingest it with `Cumulator::from_raw` / `append_raw`; the ordinary frame entry
-uses the validated index's stored order fact. In Python, send updates through
-`append`, whose existing replacement / fold rules preserve a legal frame.
+In Python, send live updates through `append`, whose replacement / fold rules
+preserve a legal frame; in Rust, `volas_time::FormingBar` (`fold_bar` /
+`rollover` / `refold`) encapsulates live forming-bar updates.
 The first aggregate row uses the destination index name. An open aggregate keeps
 its index name when it starts a later period.
 
@@ -508,10 +506,8 @@ stays UTC (matching pandas `.values`).
 
 Rust callers of `volas_time::aggregate_period` must supply a non-empty frame
 with a checked, strictly increasing, NaT-free DatetimeIndex and every bar in the
-same grid period. Duplicate timestamps are accepted only by `RawFineInput`,
-which keeps the last consecutive re-send before checked frame construction.
-Invalid period inputs return `VolasError::Value`; `Agg::reduce` also rejects empty
-or out-of-range row selections.
+same grid period. Invalid period inputs return `VolasError::Value`; `Agg::reduce`
+also rejects empty or out-of-range row selections.
 
 ## Live cumulation API
 
@@ -525,9 +521,8 @@ index through derivation and pickle round trips. The first append uses this raw
 schema for admission even when an aggregation changes the displayed dtype.
 For example, `count` displays `int64` for a `float32` source column.
 
-In Rust, `Cumulator::into_parts()` returns the output frame, optional
-`OpenPeriod`, optional `volas_time::PeriodAggregate` and optional zero-row raw
-seed frame in that order.
+In Rust, live forming-bar state is owned by `volas_time::FormingBar` (`fold_bar`,
+`rollover`, `refold`).
 
 The frame keeps the bars of the **open period** in a small DataFrame of their own;
 its last row is their cumulation. On a tf-aware frame:

@@ -1,8 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use volas_core::materialization::state::share_bytes;
 use volas_core::{Column, DataFrame};
 use volas_directive::exec::{execute, execute_for_cache};
+use volas_directive::live::CheckpointBinding;
 use volas_directive::parse;
 
 struct TrackingAllocator;
@@ -62,7 +64,7 @@ fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
     (result, peak as usize)
 }
 
-fn assert_cache_peak(df: &DataFrame, expr: &str, extra_bytes: usize) {
+fn assert_cache_peak(df: &DataFrame, expr: &str, extra: impl Fn(usize) -> usize) {
     let node = parse(expr).unwrap();
     let (uncached, full_peak) = measure(|| execute(df, &node, Default::default()).unwrap());
     let ((cached, _, _, anchors), cache_peak) = measure(|| execute_for_cache(df, &node, Default::default()).unwrap());
@@ -72,6 +74,7 @@ fn assert_cache_peak(df: &DataFrame, expr: &str, extra_bytes: usize) {
     assert!(cached.as_f64().unwrap().iter().zip(uncached.as_f64().unwrap())
         .all(|(got, expected)| got.to_bits() == expected.to_bits()), "{expr}");
     println!("{expr}: full={full_peak}, cache={cache_peak}, anchor_words={anchor_words}");
+    let extra_bytes = extra(anchor_words);
     assert!(cache_peak <= full_peak + extra_bytes,
         "{expr}: cache peak {cache_peak} exceeds full peak {full_peak} + {extra_bytes} bytes");
 }
@@ -82,14 +85,14 @@ fn wide_t3_cache_peak_has_room_beyond_its_retained_states() {
     // input keeps this test on the ordinary numeric path.
     let rows = 6400;
     let df = DataFrame::from_columns(Vec::new(), Vec::new(), rows).unwrap();
-    assert_cache_peak(&df, "apo:2,512,8@(1)", rows * 8);
+    assert_cache_peak(&df, "apo:2,512,8@(1)", |_| rows * 8);
 }
 
 #[test]
 fn wide_t3_percentage_cache_peak_has_room_beyond_its_retained_states() {
     let rows = 6400;
     let df = DataFrame::from_columns(Vec::new(), Vec::new(), rows).unwrap();
-    assert_cache_peak(&df, "ppo:2,512,8@(1)", rows * 8);
+    assert_cache_peak(&df, "ppo:2,512,8@(1)", |_| rows * 8);
 }
 
 #[test]
@@ -97,7 +100,7 @@ fn wide_stochrsi_k_cache_peak_tracks_full_recompute() {
     // The two periodic points and both terminal states need a wide RSI ring.
     let rows = 4_000;
     let df = DataFrame::from_columns(Vec::new(), Vec::new(), rows).unwrap();
-    assert_cache_peak(&df, "stochrsi.k:2,1800@(1)", rows * 4);
+    assert_cache_peak(&df, "stochrsi.k:2,1800@(1)", |_| rows * 4);
 }
 
 #[test]
@@ -108,7 +111,7 @@ fn late_seed_ema_cache_peak_tracks_full_recompute() {
     close[6384..].fill(101.0);
     let validity = volas_core::Validity::from_valid_iter(close.len(), (0..close.len()).map(|row| !(639..6384).contains(&row))).unwrap();
     let df = DataFrame::new(vec!["close".into()], vec![Column::f64_with(close, validity).unwrap()], None).unwrap();
-    assert_cache_peak(&df, "ema:640", 4096);
+    assert_cache_peak(&df, "ema:640", ema_anchor_allowance);
 }
 
 #[test]
@@ -117,5 +120,12 @@ fn poisoned_seed_ema_cache_peak_tracks_full_recompute() {
     close[..639].fill(100.0);
     close[6384..].fill(101.0);
     let df = DataFrame::new(vec!["close".into()], vec![Column::f64(close)], None).unwrap();
-    assert_cache_peak(&df, "ema:640", 4096);
+    assert_cache_peak(&df, "ema:640", ema_anchor_allowance);
+}
+
+/// The cache path may exceed the full recompute only by what it retains: the
+/// 11 periodic anchors' state words, one `StateShare<CheckpointBinding>` proof
+/// each, and 1672 bytes of fixed anchor framing.
+fn ema_anchor_allowance(anchor_words: usize) -> usize {
+    1672 + anchor_words * size_of::<f64>() + 11 * share_bytes::<CheckpointBinding>()
 }

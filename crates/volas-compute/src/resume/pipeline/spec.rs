@@ -72,8 +72,7 @@ impl PipelineSpec {
             Self::Stochastic {
                 stages, rsi_period, ..
             } => {
-                1 + usize::from(rsi_period.is_some_and(|period| period != 0))
-                    + stages.iter().flatten().count()
+                1 + usize::from(rsi_period.is_some()) + stages.iter().flatten().count()
             }
         }
     }
@@ -144,10 +143,9 @@ impl PipelineSpec {
                 stages,
                 rsi_period,
             } => {
-                let rsi = rsi_period.filter(|&period| period != 0);
-                let first_window = usize::from(rsi.is_some());
+                let first_window = usize::from(rsi_period.is_some());
                 if index < first_window {
-                    StageSpec::GainLoss(GainLossCodec::rsi(rsi.expect("configured RSI")))
+                    StageSpec::GainLoss(GainLossCodec::rsi(rsi_period.expect("configured RSI")))
                 } else if index == first_window {
                     let (slots, kind) = if rsi_period.is_some() { (1, WindowKind::ScalarExtrema) }
                         else { (2, WindowKind::Extrema) };
@@ -159,6 +157,16 @@ impl PipelineSpec {
                     .bank()
                 }
             }
+        }
+    }
+
+    pub(in crate::resume) fn supports_recursive_position_clock(self) -> bool {
+        match self {
+            Self::Stochastic { stages, .. } => stages
+                .into_iter()
+                .flatten()
+                .all(|stage| StageSpec::ma(stage).supports_recursive_position_clock()),
+            _ => (0..self.len()).all(|index| self.at(index).supports_recursive_position_clock()),
         }
     }
 
@@ -194,6 +202,7 @@ impl PipelineSpec {
                     options.recursive_clock, options.nan_policy, &source[LOCAL..], &mut destination[LOCAL..])
             }
         })
+        .map_err(crate::resume::StepError::into_volas_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -206,7 +215,7 @@ impl PipelineSpec {
         current: &[f64],
         candidate: &mut [f64],
         workspace: &AdmittedWorkspace,
-    ) -> Result<(bool, Option<f64>)> {
+    ) -> crate::resume::StepResult<(bool, Option<f64>)> {
         const WORDS: usize = MAX_STAGES * (LOCAL + HilbertActivity::MAX_WORDS);
         let mut scratch = [0.0; WORDS];
         let staged = &mut scratch[..current.len()];
@@ -262,8 +271,8 @@ impl PipelineSpec {
         self,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        mut step: impl FnMut(usize, StageSpec, &[Option<f64>]) -> Result<Option<Projection>>,
-    ) -> Result<(bool, Option<f64>)> {
+        mut step: impl FnMut(usize, StageSpec, &[Option<f64>]) -> crate::resume::StepResult<Option<Projection>>,
+    ) -> crate::resume::StepResult<(bool, Option<f64>)> {
         let scalar = |value: Option<Projection>| {
             let value = value.map(|output| output.value);
             Ok::<_, volas_core::VolasError>(if classify(&[value], options.nan_policy)? {
@@ -411,15 +420,11 @@ impl PipelineSpec {
             }
             Self::Stochastic { rsi_period, .. } => {
                 let mut window = 0;
-                let (high, low, price, observed) = if let Some(period) = rsi_period {
+                let (high, low, price, observed) = if rsi_period.is_some() {
                     let price = input.read([0], options.nan_policy)?.map(|[price]| price);
                     let observed = price.is_some();
-                    let price = if period == 0 {
-                        price
-                    } else {
-                        window = 1;
-                        scalar(step(0, self.at(0), &[price])?)?
-                    };
+                    window = 1;
+                    let price = scalar(step(0, self.at(0), &[price])?)?;
                     (price, price, price, observed)
                 } else {
                     let bar = input.read([0, 1, 2], options.nan_policy)?;
@@ -455,6 +460,7 @@ impl PipelineSpec {
     pub(in crate::resume) fn validate_inputs(
         self,
         inputs: &[&Column],
+        origin: usize,
         rows: &Range<usize>,
         options: IndicatorOptions,
     ) -> Result<()> {
@@ -467,7 +473,7 @@ impl PipelineSpec {
             | Self::StochasticMomentum { period, .. }
             | Self::Kdj { period_rsv: period, .. }
             | Self::WilliamsR { period } => {
-                validate_inputs(inputs, rows, KernelClock::Window { span: period }, options.nan_policy)
+                crate::missing::validate_inputs_at(inputs, rows, origin, KernelClock::Window { span: period }, options.nan_policy)
             }
             Self::LaggedMomentum { .. } | Self::HistoricalVolatility { .. } => {
                 let period = if let Self::LaggedMomentum { period, .. } = self { period } else { 1 };
@@ -480,7 +486,7 @@ impl PipelineSpec {
                     let value = |row| RowInput::Columns { inputs, row }.deferred(0, options.nan_policy);
                     let check = |(prior, current)| {
                         read_deferred([value(current), value(prior)], options.nan_policy)
-                            .map_err(|error| crate::missing::input_error_at_row(error, current))
+                            .map_err(|error| crate::missing::input_error_at_row(error, origin + current))
                             .map(|_| ())
                     };
                     if options.window_clock == volas_core::Clock::Positions {
@@ -492,28 +498,48 @@ impl PipelineSpec {
                 }
                 Ok(())
             }
-            _ => validate_inputs(inputs, rows, KernelClock::Pointwise, options.nan_policy),
+            _ => crate::missing::validate_inputs_at(inputs, rows, origin, KernelClock::Pointwise, options.nan_policy),
         }
     }
 
-    pub(in crate::resume) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> Result<()> {
-        let mut offset = 0;
+    pub(in crate::resume) fn walk(
+        self,
+        words: Words<'_>,
+        cursor: IndicatorCursor,
+        mut on_stage: impl FnMut(StageSpec, Words<'_>, IndicatorCursor) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = 0usize;
         let mut preceding = cursor.last_observation;
+        let rows = cursor.range().len();
         for i in 0..self.len() {
-            let spec = self.at(i).for_prefix(cursor.range().len());
+            let spec = self.at(i).for_prefix(rows);
             let width = spec.word_len()?;
+            if offset + LOCAL + width > words.len {
+                return Err(invalid_state());
+            }
             let local =
                 local_cursor(cursor, &words.array::<LOCAL>(offset)).ok_or_else(invalid_state)?;
             let source = i == 0 || matches!(self, Self::Difference { .. }) && i == 1;
             if (source && local.last_observation != cursor.last_observation)
                 || local.last_observation > preceding
-                || !spec.inspect(words.sub(offset + LOCAL, width), local)
             {
                 return Err(invalid_state());
             }
+            on_stage(spec, words.sub(offset + LOCAL, width), local)?;
             preceding = local.last_observation;
             offset += LOCAL + width;
         }
+        if offset != words.len {
+            return Err(invalid_state());
+        }
         Ok(())
+    }
+
+    pub(in crate::resume) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor) -> Result<()> {
+        self.walk(words, cursor, |spec, stage_words, local| {
+            spec.inspect(stage_words, local)
+                .then_some(())
+                .ok_or_else(invalid_state)
+        })
     }
 }

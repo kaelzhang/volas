@@ -65,9 +65,9 @@ pub(crate) fn from_object(obj: &Bound<'_, PyAny>, key: &str) -> PyResult<Tz> {
 pub(crate) fn to_python<'py>(py: Python<'py>, zone: &Tz) -> PyResult<Option<Bound<'py, PyAny>>> {
     match zone {
         Tz::Naive => Ok(None),
-        Tz::Utc => Ok(Some(py.import("datetime")?.getattr("timezone")?.getattr("utc")?)),
+        Tz::Utc => Ok(Some(crate::scalar::datetime_module(py)?.getattr("timezone")?.getattr("utc")?)),
         Tz::Offset(seconds) => {
-            let dt = py.import("datetime")?;
+            let dt = crate::scalar::datetime_module(py)?;
             let kwargs = PyDict::new(py);
             kwargs.set_item("seconds", seconds)?;
             let delta = dt.getattr("timedelta")?.call((), Some(&kwargs))?;

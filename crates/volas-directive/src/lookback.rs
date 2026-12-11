@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use crate::spec::{CommandSpec, History, HistoryClass, Keep};
+use crate::spec::{CommandSpec, History};
 use crate::types::{ArgValue, Ast, BoundNode, Node};
 
 /// The spec and bound arguments of a command node, or of a bare name binding to a
@@ -79,10 +79,10 @@ pub(crate) fn evaluates_on_a_window_node(node: &BoundNode) -> bool {
     }
 }
 
-/// The rows a cached directive column reads around its own ([`volas_core::Reach`]),
+/// The rows a cached directive column reads around its own ([`crate::live::Reach`]),
 /// fixed per directive: computed once when the column is cached, never per refresh.
-pub fn reach(node: &Ast) -> volas_core::Reach {
-    volas_core::Reach {
+pub fn reach(node: &Ast) -> crate::live::Reach {
+    crate::live::Reach {
         lookback: lookback_node(node.node()),
         resume: node.resume_rows(),
         continuation: continuation_reach(node.node()),
@@ -90,22 +90,15 @@ pub fn reach(node: &Ast) -> volas_core::Reach {
     }
 }
 
-/// The highest command history class, with recursive keeping derived solely from
-/// the stored continuation plan. Every recursive line publishes a continuation.
-pub fn history(node: &Ast) -> volas_core::History {
-    use crate::types::Continuation;
-    use volas_core::History;
-    let (class, recursions) = classes(node.node());
-    match class {
-        0 | 1 => return History::Window,
-        2 => return History::Accumulator,
-        _ if recursions == 0 => return History::Counted,
-        _ => {}
-    }
-    if matches!(node.continuation(), Continuation::None) {
+/// The highest command history class; every recursive line publishes a continuation.
+pub fn history(node: &Ast) -> History {
+    let history = highest_history(node.node());
+    if history == History::Recursive
+        && matches!(node.continuation(), crate::types::Continuation::None)
+    {
         unreachable!("every recursive line has a continuation"); // LCOV_EXCL_LINE
     }
-    History::Carried
+    history
 }
 
 /// The raw rows a continuation needs, and the input warm-up if it uses a carried tail.
@@ -142,24 +135,17 @@ fn operand_lookback(series: &[BoundNode]) -> usize {
     series.iter().map(lookback_node).max().unwrap_or(0)
 }
 
-/// The highest history class among a directive's commands (0 with none), and how many of
-/// them are recursions (class 3 not kept by its window). A bare name is the command it
-/// binds to; an unbindable one is a column.
-fn classes(node: &BoundNode) -> (u8, usize) {
+/// The highest history class among a directive's commands (`History::Window` with none).
+/// A bare name is the command it binds to; an unbindable one is a column.
+fn highest_history(node: &BoundNode) -> History {
     let own = |node: &BoundNode| {
-        command_of(node).map_or((0, 0), |(spec, args)| match spec.history_class(&args) {
-            HistoryClass::Window => (1, 0),
-            HistoryClass::Accumulator => (2, 0),
-            HistoryClass::Recursion(Keep::Window) => (3, 0),
-            HistoryClass::Recursion(_) => (3, 1),
-        })
+        command_of(node).map_or(History::Window, |(spec, args)| spec.history(&args))
     };
-    let join = |a: (u8, usize), b: (u8, usize)| (a.0.max(b.0), a.1 + b.1);
     match node {
         Node::Data(_) | Node::Scalar(_) | Node::Name(_) => own(node),
-        Node::Command(c) => c.series.iter().map(classes).fold(own(node), join),
-        Node::Unary { operand, .. } => classes(operand),
-        Node::Binary { left, right, .. } => join(classes(left), classes(right)),
+        Node::Command(c) => c.series.iter().map(highest_history).fold(own(node), History::max),
+        Node::Unary { operand, .. } => highest_history(operand),
+        Node::Binary { left, right, .. } => highest_history(left).max(highest_history(right)),
     }
 }
 
@@ -189,8 +175,10 @@ fn continuation_reach(node: &BoundNode) -> usize {
 /// Dataframe-agnostic: it validates the directive's form only — it never consults
 /// a column — so it stays a pure function of the directive, exactly like
 /// [`lookback`].
-pub fn indicator_lookback(node: &Ast) -> volas_core::Result<usize> { indicator_lookback_node(node.node()) }
+#[cfg(test)]
+fn indicator_lookback(node: &Ast) -> volas_core::Result<usize> { indicator_lookback_node(node.node()) }
 
+#[cfg(test)]
 fn indicator_lookback_node(node: &BoundNode) -> volas_core::Result<usize> {
     // Reject a bare sub-requiring name anywhere (e.g. `kdj`, or nested `ma:5@kdj`).
     crate::bind::check_bare_node(node)?;

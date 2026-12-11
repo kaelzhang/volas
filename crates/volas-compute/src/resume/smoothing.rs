@@ -1,8 +1,8 @@
 //! A single smoothing stage shares its last observation with the outer cursor.
 
 use super::{
-    Clock, IndicatorCursor, IndicatorOptions, NanPolicy, Result, SCHEMA, SmoothingCodec, Stage,
-    Words, invalid_state, read_u32, write_optional_row,
+    IndicatorCursor, IndicatorOptions, Result, SCHEMA, SmoothingCodec, Stage,
+    Words, invalid_state, read_u32, wire, write_optional_row,
 };
 
 const HEADER: usize = 10;
@@ -10,14 +10,7 @@ pub(super) const WORDS: usize = HEADER + Stage::WORDS - 4;
 
 fn binding(codec: SmoothingCodec, options: IndicatorOptions) -> (u32, u64) {
     let (rule, period) = codec.parameters();
-    let nan = match options.nan_policy {
-        NanPolicy::Propagate => 0,
-        NanPolicy::Omit => 1,
-        NanPolicy::Raise => 2,
-    };
-    let clocks = u64::from(options.recursive_clock == Clock::Positions)
-        + 2 * u64::from(options.window_clock == Clock::Positions);
-    let config = u64::from(rule) * 12 + nan * 4 + clocks;
+    let config = u64::from(rule) * 12 + u64::from(wire::options_code(options));
     let period = period as u64;
     // Thirty-two period bits, six configuration bits and two activity bits
     // fit in one exactly representable f64 integer.

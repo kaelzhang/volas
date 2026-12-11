@@ -252,3 +252,85 @@ fn a_plain_fraction_field_is_left_aligned_like_the_text_strftime_writes() {
         assert_eq!(back, if fmt.ends_with("%3f") { base + 123_000_000 } else { ns }, "{fmt}: {text}");
     }
 }
+
+#[test]
+fn round_wall_preserves_nat_across_all_modes() {
+    let ny = Tz::parse("America/New_York").unwrap();
+    for tz in [&Tz::Naive, &Tz::Utc, &Tz::Offset(3600), &ny] {
+        for mode in [Rounding::Floor, Rounding::Ceil, Rounding::HalfEven] {
+            assert_eq!(round_wall(NAT, tz, NS_PER_SEC, mode).unwrap(), NAT);
+        }
+        assert!(matches!(round_wall(NAT, tz, 0, Rounding::Floor), Err(VolasError::Value(_))));
+    }
+}
+
+#[test]
+fn offset_trust_boundary_rejects_full_day_and_larger_offsets() {
+    assert_eq!(crate::tz::MAX_ABS_OFFSET_SECS, 86_399);
+    assert!(Tz::fixed(86_399).is_ok());
+    assert!(Tz::fixed(-86_399).is_ok());
+    assert!(matches!(Tz::fixed(86_400), Err(VolasError::Value(_))));
+    assert!(matches!(Tz::fixed(-86_400), Err(VolasError::Value(_))));
+
+    // TZif local time type with |offset| >= 86_400 must be rejected at load.
+    for bad_offset in [86_400, -86_400, 100_000, -100_000, i32::MIN] {
+        let data = crate::tz::tests_tzif::fixture(b'3', &[], &[(bad_offset, false, 0)], b"BAD\0", "");
+        assert!(
+            matches!(Tz::from_tzif("Test/BadOffset", data, "memory".into(), None), Err(VolasError::Value(_))),
+            "TZif offset {bad_offset} should be rejected"
+        );
+    }
+
+    // POSIX footer with |offset| >= 86_400 (including implicit DST +1h pushing to 86_400) must be rejected.
+    for bad_footer in ["BAD24", "BAD-24", "BAD24:00:00", "BAD-23:00:00DST,M3.2.0,M11.1.0", "BAD0DST-24,M3.2.0,M11.1.0"] {
+        let data = crate::tz::tests_tzif::fixture(b'3', &[], &[(0, false, 0)], b"UTC\0", bad_footer);
+        assert!(
+            matches!(Tz::from_tzif("Test/BadPosix", data, "memory".into(), None), Err(VolasError::Value(_))),
+            "POSIX footer {bad_footer:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn parse_freq_ns_supports_all_documented_spellings_and_guards_errors() {
+    assert_eq!(parse_freq_ns("D").unwrap(), NS_PER_DAY);
+    assert_eq!(parse_freq_ns("2d").unwrap(), 2 * NS_PER_DAY);
+    assert_eq!(parse_freq_ns("h").unwrap(), 3_600 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("4H").unwrap(), 4 * 3_600 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("15min").unwrap(), 15 * 60 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("5T").unwrap(), 5 * 60 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("3m").unwrap(), 3 * 60 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("s").unwrap(), NS_PER_SEC);
+    assert_eq!(parse_freq_ns("10S").unwrap(), 10 * NS_PER_SEC);
+    assert_eq!(parse_freq_ns("250ms").unwrap(), 250_000_000);
+    assert_eq!(parse_freq_ns("50us").unwrap(), 50_000);
+    assert_eq!(parse_freq_ns("7ns").unwrap(), 7);
+    assert_eq!(parse_freq_ns("  15min  ").unwrap(), 15 * 60 * NS_PER_SEC);
+
+    for bad in ["", "0min", "-5min", "5X", "min5", "1.5h"] {
+        assert!(matches!(parse_freq_ns(bad), Err(VolasError::Value(_))), "{bad:?}");
+    }
+    assert!(matches!(parse_freq_ns("999999999999D"), Err(VolasError::Overflow(_))));
+}
+
+#[test]
+fn epoch_value_to_ns_and_calendar_helpers_match_contract() {
+    assert_eq!(epoch_value_to_ns(1_704_067_200, TimeUnit::parse("s").unwrap()).unwrap(), 1_704_067_200_000_000_000);
+    assert_eq!(epoch_value_to_ns(1_704_067_200_123, TimeUnit::parse("ms").unwrap()).unwrap(), 1_704_067_200_123_000_000);
+    assert_eq!(epoch_value_to_ns(1_704_067_200_123_456, TimeUnit::parse("us").unwrap()).unwrap(), 1_704_067_200_123_456_000);
+    assert_eq!(epoch_value_to_ns(42, TimeUnit::NANOSECOND).unwrap(), 42);
+    assert!(matches!(epoch_value_to_ns(i64::MAX, TimeUnit::parse("s").unwrap()), Err(VolasError::Overflow(_))));
+    assert!(matches!(epoch_value_to_ns(NAT, TimeUnit::NANOSECOND), Err(VolasError::Overflow(_))));
+
+    let ns = parse_ns("2024-01-01 00:00:00.123456").unwrap();
+    let tz_plus8 = Tz::fixed(8 * 3600).unwrap();
+    assert_eq!(isoformat_ns(ns, &Tz::Naive, 'T').unwrap(), "2024-01-01T00:00:00.123456");
+    assert_eq!(isoformat_ns(ns, &Tz::Utc, 'T').unwrap(), "2024-01-01T00:00:00.123456+00:00");
+    assert_eq!(isoformat_ns(ns, &tz_plus8, ' ').unwrap(), "2024-01-01 08:00:00.123456+08:00");
+    assert_eq!(isoformat_ns(NAT, &Tz::Utc, 'T').unwrap(), "NaT");
+
+    assert_eq!(isocalendar_ns(ns, &Tz::Utc), (2024, 1, 1));
+    assert_eq!(day_name_ns(ns, &Tz::Utc), "Monday");
+    assert_eq!(month_name_ns(ns, &Tz::Utc), "January");
+    assert_eq!(Tz::Utc.civil(ns).year(), 2024);
+}

@@ -1,18 +1,20 @@
 //! Index: the row labels shared by a frame and the series drawn from it.
 
-use crate::column::{Column, ColumnData};
-use crate::dtype::DType;
+use crate::column::Column;
 use crate::datetime::NAT;
+use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::strbuf::{StrBuffer, StrCells};
 use crate::tz::Tz;
 mod admission;
 mod numeric;
 mod range;
+pub(crate) use admission::{AppendMode, AppendPlan, PreparedIndex};
+use admission::ValidatedLabels;
+#[doc(hidden)]
+pub use admission::{AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 pub use numeric::{IntBound, NumericSlice};
 pub use range::{RangeLabels, RowSelection, RowStride};
-pub(crate) use admission::{AppendMode, AppendPlan, IndexInput, PreparedIndex, RowPlan};
-use admission::ValidatedLabels;
 
 /// The most rows a frame (and the index it shares with its series) holds: every row of
 /// its widest representation — an 8-byte value or label per row — fits one allocation
@@ -33,28 +35,6 @@ pub fn admit_rows(rows: usize) -> Result<()> {
 #[inline(never)]
 fn row_capacity_error(rows: usize) -> VolasError {
     VolasError::Value(format!("a frame holds at most {MAX_ROWS} rows, not {rows}"))
-}
-
-/// The exclusive end must fit in a row number and, for carried state, a float64 word.
-#[inline]
-pub(crate) fn admit_origin(origin: usize, height: usize, carried: bool) -> Result<usize> {
-    let end = origin.checked_add(height).ok_or_else(|| origin_overflow(origin, height))?;
-    if end as u64 > crate::numeric::F64_EXACT_INT && carried {
-        return Err(carried_origin_overflow(origin, height));
-    }
-    Ok(end)
-}
-
-#[cold]
-#[inline(never)]
-fn origin_overflow(origin: usize, height: usize) -> VolasError {
-    VolasError::Overflow(format!("{height} rows at position {origin} exceed the absolute row limit"))
-}
-
-#[cold]
-#[inline(never)]
-fn carried_origin_overflow(origin: usize, height: usize) -> VolasError {
-    VolasError::Overflow(format!("{height} rows at position {origin} exceed the float64-exact absolute row limit (2^53)"))
 }
 
 /// Row labels plus an optional name.
@@ -173,7 +153,10 @@ trait LabelRun {
 
     /// Whether every label is below (`increasing`) or above the next one.
     fn strictly(&self, increasing: bool) -> bool {
-        (1..self.count()).all(|i| if increasing { self.at(i - 1) < self.at(i) } else { self.at(i - 1) > self.at(i) })
+        (1..self.count()).all(|i| {
+            if increasing { self.at(i - 1) < self.at(i) } else { self.at(i - 1) > self.at(i)
+            }
+        })
     }
 }
 
@@ -304,7 +287,17 @@ impl Index {
     /// labels are unique. All explicit-label construction uses this owner.
     #[inline]
     pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
-        ValidatedLabels::check(kind).map(|labels| Self::from_validated(name, labels))
+        Self::new_in_budget(name, kind, &crate::MemoryBudget::host_default())
+    }
+
+    /// Construct an index after validating every label invariant against `budget`.
+    #[inline]
+    pub fn new_in_budget(
+        name: Option<String>,
+        kind: IndexKind,
+        budget: &crate::MemoryBudget,
+    ) -> Result<Index> {
+        ValidatedLabels::check_in_budget(kind, budget).map(|labels| Self::from_validated(name, labels))
     }
 
     /// Construct a checked, unnamed positional index without moving a generic
@@ -413,27 +406,15 @@ impl Index {
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
         col.dtype().check_label()?;
-        let kind = match &col.data {
-            ColumnData::Datetime(v, _) => {
-                require_no_missing_labels(col, "datetime")?;
-                IndexKind::Datetime(v.clone(), tz)
-            }
-            ColumnData::I64(v, _) => {
-                require_no_missing_labels(col, "int64")?;
-                IndexKind::Int64(v.clone())
-            }
-            ColumnData::I32(v, _) => {
-                require_no_missing_labels(col, "int32")?;
-                let mut labels = crate::reserve_rows::<i64>(v.len(), "integer index labels")?;
-                labels.extend(v.iter().copied().map(i64::from));
-                IndexKind::Int64(labels.into())
-            }
-            ColumnData::Str(v, _) => {
-                require_no_missing_labels(col, "str")?;
-                IndexKind::Str(v.clone())
-            }
+        let kind_name = match col.dtype() {
+            DType::Datetime => "datetime",
+            DType::I64 => "int64",
+            DType::I32 => "int32",
+            DType::Utf8 => "str",
             _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
         };
+        require_no_missing_labels(col, kind_name)?;
+        let kind = col.to_index_kind(tz)?;
         Index::new(None, kind)
     }
 
@@ -502,18 +483,10 @@ impl Index {
         }
     }
 
-    /// A `[start, end)` slice, clamped to the available rows like frame slices.
-    /// The name and a datetime timezone are preserved.
     /// Byte footprint of materializing `[start, end)` of this index.
     #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
         self.slice_buffer_kind(start, end).bytes()
-    }
-
-    pub fn slice(&self, start: usize, end: usize) -> Index {
-        self.validated_slice(start, end)
-            .to_index(self.name.clone())
-            .expect("an index slice fits within the source index's admitted memory")
     }
 
     /// Gather the given positions (the name and a datetime tz are preserved).
@@ -577,7 +550,9 @@ impl Index {
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
         match &self.kind {
             IndexKind::Str(v) => idx.sort_unstable_by(|&a, &b| cmp_dir(v.get(a).cmp(v.get(b)))),
-            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => idx.sort_unstable_by(|&a, &b| cmp_dir(v[a].cmp(&v[b]))),
+            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => {
+                idx.sort_unstable_by(|&a, &b| cmp_dir(v[a].cmp(&v[b])))
+            }
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 if ascending != self.order.increasing {
                     idx.reverse();
@@ -589,13 +564,11 @@ impl Index {
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
     pub fn to_column(&self) -> Result<Column> {
-        use crate::column::ColumnData;
-        use crate::validity::Validity;
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Column::i64(self.to_i64_labels()?),
-            IndexKind::Int64(v) => Column { data: ColumnData::I64(v.clone(), Validity::dense()) },
-            IndexKind::Datetime(v, _) => Column { data: ColumnData::Datetime(v.clone(), Validity::dense()) },
-            IndexKind::Str(v) => Column { data: ColumnData::Str(v.clone(), Validity::dense()) },
+            IndexKind::Int64(v) => Column::from_dense_i64_buffer(v.clone()),
+            IndexKind::Datetime(v, _) => Column::from_dense_datetime_buffer(v.clone()),
+            IndexKind::Str(v) => Column::from_dense_str_buffer(v.clone()),
         })
     }
 
@@ -668,28 +641,43 @@ impl Index {
         Ok(())
     }
 
-    /// The first label among the positions `rows` (a window's retained rows) that `k`
-    /// unlabelled rows appended to this integer index would take again — they continue
-    /// from the last label, so with increasing labels none can (O(1)); otherwise the
-    /// rows are scanned. `None` for any other index kind (a `RangeIndex` continues its
-    /// own positions) or when the continuation overflows ([`Index::check_append`]
-    /// reports that).
-    pub fn continuation_clash(&self, k: usize, rows: std::ops::Range<usize>) -> Option<i64> {
-        if self.order.increasing || k == 0 {
-            return None;
-        }
+    /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
+    /// timezone when `tz` is `None`), admitted against `budget`.
+    pub fn tz_localize(&self, tz: Option<Tz>, budget: &mut crate::MemoryBudget) -> Result<Index> {
+        let (values, cur) = match &self.kind {
+            IndexKind::Datetime(v, cur) => (v, cur),
+            _ => return Err(VolasError::DType("tz_localize requires a DatetimeIndex".into())),
+        };
+        let target = match tz {
+            Some(_) if cur.is_aware() => {
+                return Err(VolasError::DType(format!(
+                    "index is already tz-aware ({}); use tz_convert",
+                    cur.name()
+                )));
+            }
+            Some(target) => target,
+            None if !cur.is_aware() => return Ok(self.clone()),
+            None => Tz::Naive,
+        };
+        let n = values.len();
+        let bytes = (n as u128).saturating_mul(std::mem::size_of::<i64>() as u128);
+        let mut scope = budget.scope();
+        scope.charge_persistent(n, bytes, "tz_localize index")?;
+        let shifted = target.localize_values(values, cur)?;
+        let index = Index::new_in_budget(None, IndexKind::Datetime(shifted.into(), target), &scope)?
+            .with_name(self.name.clone());
+        scope.commit();
+        Ok(index)
+    }
+
+    /// Change an aware `DatetimeIndex`'s display timezone without moving any instant.
+    pub fn tz_convert(&self, tz: Tz) -> Result<Index> {
         match &self.kind {
-            IndexKind::Int64(labels) => {
-                let next = continuation(labels, k).ok()?;
-                let end = next + (k - 1) as i64;
-                labels.get(rows)?.iter().find(|&&l| l >= next && l <= end).copied()
-            }
-            IndexKind::IntRange(labels) => {
-                let next = continuation_from(labels.last(), k).ok()?;
-                if rows.start > rows.end || rows.end > labels.len() { return None; }
-                labels.slice(rows.start, rows.end).first_overlap(RangeLabels::unit(next, k))
-            }
-            _ => None,
+            IndexKind::Datetime(_, cur) if cur.is_aware() => Ok(self.clone().with_tz(tz)),
+            IndexKind::Datetime(..) => Err(VolasError::DType(
+                "cannot tz_convert a tz-naive DatetimeIndex; use tz_localize to anchor it first".into(),
+            )),
+            _ => Err(VolasError::DType("tz_convert requires a DatetimeIndex".into())),
         }
     }
 
@@ -707,8 +695,12 @@ impl Index {
             (IndexKind::IntRange(labels), Label::I64(v)) => {
                 return labels.position(*v).filter(|p| rows.contains(p));
             }
-            (IndexKind::Int64(vs) | IndexKind::Datetime(vs, _), Label::I64(v)) => self.order.find(vs.get(rows)?, v),
-            (IndexKind::Str(vs), Label::Str(s)) => self.order.find(&vs.cells().range(rows)?, s.as_str()),
+            (IndexKind::Int64(vs) | IndexKind::Datetime(vs, _), Label::I64(v)) => {
+                self.order.find(vs.get(rows)?, v)
+            }
+            (IndexKind::Str(vs), Label::Str(s)) => {
+                self.order.find(&vs.cells().range(rows)?, s.as_str())
+            }
             _ => None,
         }
         .map(|p| p + first)
@@ -756,7 +748,9 @@ impl Index {
             }
             IndexKind::Int64(v) => {
                 let (lo, hi) = (i64_bound(lo, "an int64")?, i64_bound(hi, "an int64")?);
-                slice_bounds(v.as_slice(), self.order, lo.as_ref(), hi.as_ref(), |x| x.to_string())
+                slice_bounds(v.as_slice(), self.order, lo.as_ref(), hi.as_ref(), |x| {
+                    x.to_string()
+                })
             }
             IndexKind::Datetime(v, _) => {
                 let (lo, hi) = (i64_bound(lo, "a datetime")?, i64_bound(hi, "a datetime")?);
@@ -841,17 +835,17 @@ fn slice_bounds<R: LabelRun + ?Sized>(
 }
 
 /// The single label-invariant owner, used by every explicit constructor.
-fn validate_labels(kind: &IndexKind) -> Result<LabelOrder> {
+fn validate_labels(kind: &IndexKind, budget: &crate::MemoryBudget) -> Result<LabelOrder> {
     match kind {
         IndexKind::Datetime(labels, _) => {
             if labels.first() == Some(&NAT) || labels.windows(2).any(|w| w[1] == NAT || w[0] >= w[1]) {
-                return invalid_datetime_labels(labels);
+                return invalid_datetime_labels(labels, budget);
             }
             Ok(LabelOrder::ascending(labels.len()))
         }
-        IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64"),
+        IndexKind::Int64(labels) => require_unique_labels(labels.as_slice(), "int64", budget),
         IndexKind::IntRange(labels) => Ok(labels.order()),
-        IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str"),
+        IndexKind::Str(labels) => require_unique_labels(&labels.cells(), "str", budget),
         IndexKind::Range { start, len } => {
             validate_range(*start, *len)?;
             Ok(LabelOrder::ascending(*len))
@@ -878,12 +872,12 @@ fn range_overflow() -> VolasError { VolasError::Overflow("range index labels ove
 /// Detailed failures stay off the valid, single-pass datetime construction path.
 #[cold]
 #[inline(never)]
-fn invalid_datetime_labels(labels: &[i64]) -> Result<LabelOrder> {
+fn invalid_datetime_labels(labels: &[i64], budget: &crate::MemoryBudget) -> Result<LabelOrder> {
     if labels.contains(&NAT) {
         return Err(VolasError::Value(
             "a DatetimeIndex must be without NaT; drop or fill the missing index timestamps first".into()));
     }
-    require_unique_labels(labels, "datetime")?;
+    require_unique_labels(labels, "datetime", budget)?;
     Err(datetime_order_error())
 }
 
@@ -911,31 +905,46 @@ fn require_no_missing_labels(col: &Column, kind: &str) -> Result<()> {
 /// Label access assumes unique labels (a duplicate-label
 /// index makes `.loc[label]` ill-defined (one row or many?), so it is rejected
 /// at creation — the same creation-time guard as the NA-label rule above.
-fn require_unique_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
+fn require_unique_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str,
+    budget: &crate::MemoryBudget,
+) -> Result<LabelOrder> {
     if labels.strictly(true) {
         // The same pass proves uniqueness and order for an increasing index.
         return Ok(LabelOrder { increasing: true, decreasing: labels.count() <= 1 });
     }
-    unique_unordered_labels(labels, kind)
+    unique_unordered_labels_in_budget(labels, kind, budget)
+}
+
+#[cfg(test)]
+fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
+    unique_unordered_labels_in_budget(labels, kind, &crate::MemoryBudget::host_default())
 }
 
 /// Strictly decreasing labels also prove uniqueness without a set. Only
-/// unordered labels need hashing, admitted against host memory and reserved
+/// unordered labels need hashing, admitted against `budget` and reserved
 /// fallibly in progressive chunks so early duplicates avoid full preallocation.
 #[cold]
 #[inline(never)]
-fn unique_unordered_labels<R: LabelRun + ?Sized>(labels: &R, kind: &str) -> Result<LabelOrder> {
+fn unique_unordered_labels_in_budget<R: LabelRun + ?Sized>(
+    labels: &R,
+    kind: &str,
+    budget: &crate::MemoryBudget,
+) -> Result<LabelOrder> {
     if labels.strictly(false) {
         return Ok(LabelOrder { increasing: labels.count() <= 1, decreasing: true });
     }
     let total = labels.count();
-    crate::admit_hashset::<&R::Label>(total, "index label uniqueness table")?;
+    let bytes = crate::materialization::hashtable_bytes(total, size_of::<&R::Label>());
+    budget.check_transient(total, bytes, "index label uniqueness table")?;
     let mut seen = crate::SeededHashSet::default();
-    crate::materialization::grow_hashset(&mut seen, total, "index label uniqueness table")?;
+    crate::grow_hashset_in_budget(budget, &mut seen, total, "index label uniqueness table")?;
     for i in 0..total {
         let label = labels.at(i);
         if seen.len() == seen.capacity() {
-            crate::materialization::grow_hashset(&mut seen, total, "index label uniqueness table")?;
+            crate::grow_hashset_in_budget(
+                budget,
+                &mut seen, total, "index label uniqueness table",
+            )?;
         }
         if !seen.insert(label) {
             return Err(duplicate_label_error(kind));
@@ -965,7 +974,8 @@ fn continuation_from(last: Option<i64>, k: usize) -> Result<i64> {
         Some(last) => return Ok(last), // no rows: nothing continues
         None => 0,
     };
-    let Some(span) = k.checked_sub(1) else { return Ok(next) };
+    let Some(span) = k.checked_sub(1) else { return Ok(next);
+    };
     i64::try_from(span).ok().and_then(|s| next.checked_add(s)).ok_or_else(overflow)?;
     Ok(next)
 }

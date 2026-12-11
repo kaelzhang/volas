@@ -3,39 +3,25 @@
 //! replacing the last row with one, and folding one into a time-frame forming row.
 //!
 //! Every such mutation runs in two phases. `admit_rows` checks the whole row
-//! set first — no cached directive column, no unknown column, an index the frame's
-//! index can take ([`crate::Index::check_append`]), every value converted losslessly
-//! to the frame's dtype ([`Column::convert_lossless`]) — and [`DataFrame::append`] then
+//! set first — no unknown column, an index the frame's index can take
+//! ([`crate::Index::check_append`]), every value converted losslessly to the
+//! frame's dtype ([`Column::convert_lossless`]) — and [`DataFrame::append`] then
 //! decides every row's label before the first write. Only then is the frame written,
 //! by steps that cannot fail on admitted rows. So a rejected row set leaves the frame
-//! exactly as it was: columns, index, validity and cache cursors.
+//! exactly as it was: columns, index, and validity.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::column::Column;
-use crate::column::CombineOp;
 use crate::column::fold::FoldValue;
+use crate::column::Column;
 use crate::error::{Result, VolasError};
 use crate::index::{AppendMode, AppendPlan, IndexInput, RowPlan};
-use crate::{MaterializationPlan, MemoryBudget, ReductionOptions, Scalar};
+use crate::MemoryBudget;
 
-use super::admit_prepare::{FoldTargetPlan, PreparedFrameIndex, PreparedRowAppend};
-use super::fold_input::PreparedCheckpoint;
-use super::generation::SourceDirectory;
-use super::CheckpointFold;
-use super::{DataFrame, Replay};
-
-/// The rows a frame keeps (see [`DataFrame::append_retaining`]): those from `from` on
-/// are retained, those from `shown` on are visible.
-#[derive(Clone, Copy, Debug)]
-pub struct Retained {
-    /// The first retained row (the rows before count as dropped).
-    pub from: usize,
-    /// The first visible row.
-    pub shown: usize,
-}
+use super::admit_prepare::{PreparedFrameIndex, PreparedRowAppend};
+use super::DataFrame;
 
 /// Rows admitted for a frame (`DataFrame::admit_rows`), with whether they carry its
 /// leading columns in order — decided once, so the commit maps their columns
@@ -46,129 +32,22 @@ struct Admitted<'a, 'target> {
     index: IndexInput<'target, 'a>,
 }
 
-/// An admitted reduced row, bound by exclusive borrow to its destination.
-/// Only `DataFrame::check_folded_row` can construct it.
-pub struct FoldedRow<'a> {
-    frame: &'a mut DataFrame,
-    src: &'a DataFrame,
-    ops: &'a [(usize, usize, CombineOp)],
-}
-impl FoldedRow<'_> {
-    /// Publish the checked row on the same destination.
-    pub fn land(self) -> Result<()> { self.frame.write_folded_row(self.src, self.ops) }
-}
-
-/// A fold checked against its exact forming row.
-pub struct FormingFold<'a>(FormingInput<'a>);
-
-enum FormingInput<'a> {
-    Continue(PreparedCheckpoint<'a, 'a>),
-    Replay(BucketReplay<'a>),
-}
-
-struct BucketReplay<'a> {
-    frame: &'a mut DataFrame,
-    ops: &'a [(usize, usize, CombineOp)],
-    source: &'a DataFrame,
-    options: ReductionOptions,
-}
-
-impl FormingFold<'_> {
-    /// Reserve every write and publish the candidate row.
-    pub fn land(self) -> Result<()> {
-        self.land_with_budget(&mut MemoryBudget::host_default())
-    }
-
-    /// Reserve and publish the candidate within the caller's budget.
-    pub fn land_with_budget(self, budget: &mut MemoryBudget) -> Result<()> {
-        match self.0 {
-            FormingInput::Continue(checkpoint) => checkpoint.land_forming(budget),
-            FormingInput::Replay(replay) => replay.land(budget),
-        }
-    }
-}
-
-impl<'a> BucketReplay<'a> {
-    fn land(self, budget: &mut MemoryBudget) -> Result<()> {
-        let mut budget = budget.scope();
-        budget.charge_persistent(
-            self.ops.len(),
-            self.ops.len() as u128 * std::mem::size_of::<FoldValue<'_>>() as u128,
-            "forming fold values",
-        )?;
-        let mut values = crate::reserve_rows(self.ops.len(), "forming fold values")?;
-        self.replay_bucket_columns(&mut values, &mut budget)?;
-        let mut mat = MaterializationPlan::new("column write bytes", self.frame.height);
-        let writes = FoldTargetPlan::new(self.frame, self.ops, values.iter().copied(), &mut mat)?;
-        let mut admitted = mat.admit(&mut budget)?;
-        let target = writes.reserve(self.frame, self.ops, &mut admitted, &mut budget)?;
-        target.land(values);
-        admitted.finish();
-        Ok(())
-    }
-
-    // One back edge per admitted column. The row loop belongs to reduce_positions.
-    #[inline(never)]
-    fn replay_bucket_columns(
-        &self,
-        values: &mut Vec<FoldValue<'a>>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        for &(dst, src, op) in self.ops {
-            let source = &self.source.columns[src];
-            let value = source.reduce_positions(op, 0..self.source.height, self.options, budget)?;
-            self.frame.check_fold_history(dst, value)?;
-            values.push(value);
-        }
-        Ok(())
-    }
-}
-
 impl DataFrame {
-    /// The error for rows to append whose columns `names` include cached directive
-    /// columns: this frame computes them itself, so appended values would silently
-    /// become data. The message names them and the data columns to select instead.
-    fn cached_columns_error<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> VolasError {
-        let cached: Vec<&str> = names
-            .into_iter()
-            .filter(|n| self.computed.contains_key(*n))
-            .collect();
-        let data: Vec<&str> = self
-            .names
-            .iter()
-            .map(String::as_str)
-            .filter(|n| !self.computed.contains_key(*n))
-            .collect();
-        VolasError::Value(format!(
-            "cannot append columns {}: they are cached directives that this DataFrame computes \
-             itself. Select the data columns first, e.g. df.append(other[{}]).",
-            py_list(&cached),
-            py_list(&data)
-        ))
-    }
-
-    /// Admit `rows` (`admit_rows`) and give them exactly this frame's data columns —
-    /// every column but the cached directive ones, in this frame's order and dtypes:
-    /// a data column the rows lack becomes a missing cell of its dtype, the value an
-    /// append pads it with. The one coercion of a time-frame frame's incoming bars, so
-    /// its open period, its fold and its refold all read the same complete bar
-    /// whatever the append form left out. Borrowed when the rows already are exactly
-    /// the data columns in order (the live bar), so the per-bar path allocates nothing.
+    /// Admit `rows` (`admit_rows`) and give them exactly this frame's columns,
+    /// in this frame's order and dtypes: a column the rows lack becomes a missing
+    /// cell of its dtype, the value an append pads it with. Borrowed when the rows
+    /// already are exactly this frame's columns in order (the live bar), so the
+    /// per-bar path allocates nothing.
     pub fn admit_data_rows<'a>(&self, rows: &'a DataFrame) -> Result<Cow<'a, DataFrame>> {
-        let admitted = self.admit_rows(rows)?;
-        if admitted.leads && admitted.rows.width() == self.width() - self.computed.len() {
-            // These are this target's data columns, even if the source computed
-            // some of them. Its cache/history identity must not enter a raw bar.
-            return Ok(if admitted.rows.computed.is_empty() { admitted.rows }
-                else { Cow::Owned(admitted.rows.admitted_values()?) });
+        let mut budget = crate::MemoryBudget::host_default();
+        let admitted = self.admit_rows(rows, &mut budget)?;
+        if admitted.leads && admitted.rows.width() == self.width() {
+            return Ok(admitted.rows);
         }
         let rows = admitted.rows.as_ref();
         let mut plan = crate::MaterializationPlan::new("padded frame bytes", rows.height);
         let mut pad_slots = Vec::new();
         for (name, col) in self.names.iter().zip(&self.columns) {
-            if self.computed.contains_key(name.as_str()) {
-                continue;
-            }
             if rows.column_pos(name).is_none() {
                 let slot = plan.push(
                     Column::na_buffer_kind(col.dtype(), rows.height),
@@ -178,14 +57,10 @@ impl DataFrame {
                 pad_slots.push((name.as_str(), col.dtype(), slot));
             }
         }
-        let mut budget = crate::MemoryBudget::host_default();
         let mut admitted_plan = plan.admit(&mut budget)?;
         let (mut names, mut columns) = (Vec::new(), Vec::new());
         let mut next_pad = pad_slots.into_iter();
         for (name, _col) in self.names.iter().zip(&self.columns) {
-            if self.computed.contains_key(name.as_str()) {
-                continue;
-            }
             columns.push(match rows.column_pos(name) {
                 Some(j) => rows.columns[j].clone(),
                 None => {
@@ -199,26 +74,19 @@ impl DataFrame {
         DataFrame::new(names, columns, Some((*rows.index).clone())).map(Cow::Owned)
     }
 
-    /// The already admitted physical values as a new plain row set. Share the
-    /// checked labels and buffers; no historical values or labels are copied.
-    fn admitted_values(&self) -> Result<DataFrame> {
-        self.same_schema(self.columns.clone(), self.index.clone(), 0)
-    }
-
     /// Admit `rows` for appending to (or replacing the last row of) this frame — the
-    /// one validation of an incoming row set. `rows` must carry no cached directive
-    /// column ([`cached_columns_error`](Self::cached_columns_error)) and no column this frame
+    /// one validation of an incoming row set. `rows` must carry no column this frame
     /// lacks (a column it lacks is padded on append); its index must be one this
     /// frame's index can take ([`crate::Index::check_append`]); and each column is
     /// converted to this frame's dtype without changing a value ([`Column::convert_lossless`],
     /// lossless conversion rule — a lossy value raises). Returns the rows with this frame's dtypes,
     /// borrowed when nothing needed converting (the live single-bar path), and whether
     /// they lead with this frame's columns.
-    fn admit_rows<'a, 't>(&'t self, rows: &'a DataFrame) -> Result<Admitted<'a, 't>> {
-        // One pass over the rows' columns: each is looked up once — positionally when the
-        // rows carry the frame's leading columns in order (the live bar of a frame whose
-        // cached columns follow its data columns) — and its dtype compared. Errors are
-        // reported in a fixed order afterwards.
+    fn admit_rows<'a, 't>(
+        &'t self,
+        rows: &'a DataFrame,
+        budget: &mut MemoryBudget,
+    ) -> Result<Admitted<'a, 't>> {
         let prefix = self.leads_with(rows);
         let (mut extra, mut convert) = (None, false);
         for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
@@ -233,20 +101,6 @@ impl DataFrame {
             };
             convert |= col.dtype() != self.columns[target].dtype();
         }
-        // Whether the rows carry a cached column, looked up from the smaller side (a live
-        // frame caches a few directives over a few data columns).
-        let has_cached = if prefix {
-            self.first_computed.is_some_and(|p| p < rows.width())
-        } else if self.computed.len() <= rows.width() {
-            self.computed
-                .keys()
-                .any(|k| rows.name_to_idx.contains_key(k.as_ref()))
-        } else {
-            rows.names.iter().any(|n| self.computed.contains_key(n.as_str()))
-        };
-        if has_cached {
-            return Err(self.cached_columns_error(rows.names.iter().map(String::as_str)));
-        }
         if let Some(name) = extra {
             return Err(VolasError::Value(format!(
                 "append: column {name:?} is not in the target frame — appended rows must \
@@ -256,48 +110,28 @@ impl DataFrame {
         }
         let index = self.index.admit_input(&rows.index)?;
         if !convert {
-            if self.has_retained_inputs() {
-                for (name, col) in rows.names.iter().zip(&rows.columns) {
-                    self.check_lead_values(name, col, 0, col.len())?;
-                }
-            }
             return Ok(Admitted { rows: Cow::Borrowed(rows), leads: prefix, index });
         }
         let mut plan = crate::MaterializationPlan::new("converted frame bytes", rows.height);
-        let mut conv_slots = Vec::new();
+        let mut casts = Vec::new();
         for (k, (name, col)) in rows.names.iter().zip(&rows.columns).enumerate() {
             let dtype = self.columns[self.name_to_idx[name]].dtype();
             if col.dtype() != dtype {
-                let validity = if col.has_missing() {
-                    crate::ValiditySpec::Bitmap { rows: rows.height }
-                } else {
-                    crate::ValiditySpec::None
-                };
-                let kind = crate::BufferKind::FixedColumn {
-                    dtype,
-                    rows: rows.height,
-                    spare: 0,
-                    validity,
-                };
-                let slot = plan.push(kind, crate::SharingMode::Owned, crate::Lifetime::Persistent);
-                conv_slots.push((k, dtype, kind.bytes(), slot));
+                let cast = col
+                    .plan_lossless_cast(dtype, &mut plan, crate::Lifetime::Persistent, 0)
+                    .map_err(|e| e.with_column(name))?;
+                casts.push((k, name.as_str(), cast));
             }
         }
-        let mut budget = crate::MemoryBudget::host_default();
-        let mut admitted_plan = plan.admit(&mut budget)?;
+        let mut admitted_plan = plan.admit(budget)?;
         let mut columns = rows.columns.clone();
-        let mut next_conv = conv_slots.into_iter().peekable();
-        for (k, name) in rows.names.iter().enumerate() {
-            if let Some((_, dtype, expected, slot)) = next_conv.next_if(|&(idx, _, _, _)| idx == k) {
-                admitted_plan.claim_external(slot, expected);
-                columns[k] = columns[k]
-                    .convert_lossless(dtype)
-                    .map_err(|e| in_column(name, e))?;
-            }
-            self.check_lead_values(name, &columns[k], 0, columns[k].len())?;
+        for (k, name, cast) in casts {
+            columns[k] = cast
+                .execute(&mut admitted_plan)
+                .map_err(|e| e.with_column(name))?;
         }
         admitted_plan.finish();
-        let mut converted = rows.same_schema(columns, rows.index.clone(), rows.origin)?;
+        let mut converted = rows.same_schema(columns, rows.index.clone())?;
         // `convert` already proves a dtype changed. Retire the schema here,
         // rather than re-reading every dtype on all schema-preserving derivations.
         converted.names = Arc::new((*rows.names).clone());
@@ -310,67 +144,105 @@ impl DataFrame {
     /// row labelled before the last is an error) and an integer / string index stays
     /// unique (a row labelled like an earlier row is an error). Rows without explicit
     /// labels (a `RangeIndex`) take the next labels. Columns `other` lacks are padded
-    /// (a cached directive column with a stale placeholder its refresh overwrites, a
-    /// data column with a missing value); cached columns are left stale from the first
-    /// changed row. The rows are admitted (`admit_rows`) and every label
-    /// decided before the first write, so on an error the frame is unchanged. Deciding
-    /// a datetime row is O(1); an integer / string row looks its label up.
+    /// with missing values. The rows are admitted (`admit_rows`) and every label
+    /// decided before the first write, so on an error the frame is unchanged.
     pub fn append(&mut self, other: &DataFrame) -> Result<()> {
-        let Admitted { rows, leads, index } = self.admit_rows(other)?;
-        let plan = index.row_plan(0, 0)?;
-        self.commit_rows(&rows, leads, plan)
+        self.append_in_window(other, 0, 0, &mut MemoryBudget::host_default())
     }
 
-    /// [`append`](Self::append) to a frame that retains only its rows from
-    /// `retained.from` on (a bounded window: the last `window + max_lookback` rows; the
-    /// rows before count as dropped, whenever they are physically compacted) and shows
-    /// them from `retained.shown` on: an integer / string label stays unique over the
-    /// retained rows only, and a clash with a retained but hidden row says so.
-    /// Reusing a dropped label physically compacts that prefix through `replay`
-    /// before the new rows are committed, so even physical indexes stay unique.
-    pub fn append_retaining(&mut self, other: &DataFrame, retained: Retained, replay: &dyn Replay) -> Result<()> {
-        if retained.from > retained.shown || retained.shown > self.height {
-            return Err(VolasError::Shape("retained rows must satisfy from <= shown <= frame height".into()));
+    /// Admit `other` for an in-place append with bounded-window retention bounds
+    /// `(from, shown)` without mutating `self`, returning the admitted rows, whether
+    /// they lead with this frame's columns, and the resolved [`RowPlan`].
+    #[doc(hidden)]
+    pub fn plan_append_in_window<'a>(
+        &self,
+        other: &'a DataFrame,
+        from: usize,
+        shown: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<(Cow<'a, DataFrame>, bool, RowPlan<'a>)> {
+        if from > shown || shown > self.height {
+            return Err(VolasError::Shape(
+                "retained rows must satisfy from <= shown <= frame height".into(),
+            ));
         }
-        let Admitted { rows, leads, index } = self.admit_rows(other)?;
-        let plan = index.row_plan(retained.from, retained.shown)?;
-        let from = plan.compact_from();
-        if from == 0 {
-            return self.commit_rows(&rows, leads, plan);
+        let Admitted { rows, leads, index } = self.admit_rows(other, budget)?;
+        let plan = index.row_plan(from, shown)?;
+        Ok((rows, leads, plan))
+    }
+
+    /// Append `other`'s rows in place with bounded-window retention bounds `(from, shown)`,
+    /// so label overlap diagnostics distinguish the hidden margin (`from..shown`) from
+    /// visible rows (`shown..`).
+    #[doc(hidden)]
+    pub fn append_in_window(
+        &mut self,
+        other: &DataFrame,
+        from: usize,
+        shown: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        if from > shown || shown > self.height {
+            return Err(VolasError::Shape(
+                "retained rows must satisfy from <= shown <= frame height".into(),
+            ));
         }
-        // The same plan proves that only dropped labels collide. Compact through
-        // the derivation owner on a candidate, then consume it without re-routing.
-        let mut candidate = self.clone();
-        candidate.compact_tail(self.height - from, replay)?;
-        candidate.commit_rows(&rows, leads, plan)?;
+        let mut scope = budget.scope();
+        let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
+        let plan = index.row_plan(from, shown)?;
+        let compact = plan.compact_from();
+        if compact == 0 {
+            self.commit_rows(&rows, leads, plan, &mut scope)?;
+            scope.commit();
+            return Ok(());
+        }
+        let mut candidate =
+            self.slice_rows_in_budget(compact, self.height, super::SliceMode::LiveAppend, &mut scope)?;
+        candidate.commit_rows(&rows, leads, plan, &mut scope)?;
         *self = candidate;
+        scope.commit();
         Ok(())
     }
 
-    pub(super) fn commit_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>) -> Result<()> {
-        let prepared = self.prepare_row_append(rows, leads, &plan, &mut MemoryBudget::host_default())?;
+    pub(super) fn commit_rows(
+        &mut self,
+        rows: &DataFrame,
+        leads: bool,
+        plan: RowPlan<'_>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let prepared = self.prepare_row_append(rows, leads, &plan, budget)?;
         self.commit_prepared_rows(rows, leads, plan, prepared);
         Ok(())
     }
 
     /// Consume the Column and Index owners' capacity preparation without allocating.
-    pub(super) fn commit_prepared_rows(&mut self, rows: &DataFrame, leads: bool, plan: RowPlan<'_>, prepared: PreparedRowAppend) {
+    #[doc(hidden)]
+    pub fn commit_prepared_rows(
+        &mut self,
+        rows: &DataFrame,
+        leads: bool,
+        plan: RowPlan<'_>,
+        prepared: PreparedRowAppend,
+    ) {
         let added = plan.appended();
         match plan {
             RowPlan::Range(step) => {
                 if let PreparedFrameIndex::Range(staged) = prepared.index {
-                    if let Some(staged) = staged { self.index = staged; }
-                    Arc::get_mut(&mut self.index).expect("prepared index is unique").apply_range_step(step);
+                    if let Some(staged) = staged {
+                        self.index = staged;
+                    }
+                    Arc::get_mut(&mut self.index)
+                        .expect("prepared index is unique")
+                        .apply_range_step(step);
                 }
-                self.commit_source_append(prepared.source);
                 self.push_columns::<0>(rows, leads, added);
             }
             RowPlan::Replacement(_) => {
                 self.write_last_row(rows, 0, leads);
-                if !self.commit_source_append(prepared.source) {
-                    self.revisit_computed_forming_row();
+                for col in &mut self.columns {
+                    col.finish_growth();
                 }
-                for col in &mut self.columns { col.finish_growth(); }
                 #[cfg(debug_assertions)]
                 self.debug_check();
             }
@@ -395,37 +267,65 @@ impl DataFrame {
     }
 
     /// Append strictly later rows and charge allocation to the enclosing operation.
-    pub fn append_new_with_budget(&mut self, other: &DataFrame, budget: Option<&mut crate::MemoryBudget>) -> Result<()> {
-        let admitted = self.admit_rows(other)?;
+    pub fn append_new_with_budget(
+        &mut self,
+        other: &DataFrame,
+        budget: Option<&mut crate::MemoryBudget>,
+    ) -> Result<()> {
+        let mut default_budget;
+        let budget = match budget {
+            Some(b) => b,
+            None => {
+                default_budget = MemoryBudget::host_default();
+                &mut default_budget
+            }
+        };
+        let mut scope = budget.scope();
+        let admitted = self.admit_rows(other, &mut scope)?;
         let rows = admitted.rows.as_ref();
         let plan = admitted.index.plan(AppendMode::NewRows)?;
-        self.push_rows_with_budget(rows, admitted.leads, plan, budget)
+        self.push_rows_with_budget(rows, admitted.leads, plan, Some(&mut scope))?;
+        scope.commit();
+        Ok(())
     }
 
     /// Append admitted rows (see `admit_rows`) at the end — prepare columns and
     /// index labels together, then commit without allocating.
-    pub(super) fn push_rows_with_budget(
-        &mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>, budget: Option<&mut crate::MemoryBudget>,
+    fn push_rows_with_budget(
+        &mut self,
+        rows: &DataFrame,
+        leads: bool,
+        plan: AppendPlan<'_>,
+        budget: Option<&mut crate::MemoryBudget>,
     ) -> Result<()> {
         let prepared = self.prepare_plan_append_with_budget(rows, leads, &plan, budget)?;
         self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
         Ok(())
     }
 
-    fn commit_prepared_plan<const START: usize>(&mut self, rows: &DataFrame, leads: bool, plan: AppendPlan<'_>, prepared: PreparedRowAppend) {
+    fn commit_prepared_plan<const START: usize>(
+        &mut self,
+        rows: &DataFrame,
+        leads: bool,
+        plan: AppendPlan<'_>,
+        prepared: PreparedRowAppend,
+    ) {
         let added = plan.appended();
         match prepared.index {
             PreparedFrameIndex::Unchanged => {}
             PreparedFrameIndex::InPlace(prepared) => {
-                Arc::get_mut(&mut self.index).expect("prepared index is unique").commit_append(plan, prepared);
+                Arc::get_mut(&mut self.index)
+                    .expect("prepared index is unique")
+                    .commit_append(plan, prepared);
             }
             PreparedFrameIndex::Staged(staged, prepared) => {
                 self.index = staged;
-                Arc::get_mut(&mut self.index).expect("staged index is unique").commit_append(plan, prepared);
+                Arc::get_mut(&mut self.index)
+                    .expect("staged index is unique")
+                    .commit_append(plan, prepared);
             }
             PreparedFrameIndex::Range(_) => unreachable!("range step commits through RowPlan::Range"), // LCOV_EXCL_LINE
         }
-        self.commit_source_append(prepared.source);
         self.push_columns::<START>(rows, leads, added);
     }
 
@@ -435,7 +335,11 @@ impl DataFrame {
             // append them positionally and pad the rest.
             let w = rows.width();
             for (dst, src) in self.columns.iter_mut().zip(&rows.columns) {
-                if START == 0 { dst.append_whole(src.whole()); } else { dst.append_from::<START>(src); }
+                if START == 0 {
+                    dst.append_whole(src.whole());
+                } else {
+                    dst.append_from::<START>(src);
+                }
             }
             for pos in w..self.names.len() {
                 self.pad_rows(pos, oh);
@@ -444,13 +348,18 @@ impl DataFrame {
             for pos in 0..self.names.len() {
                 let n = &self.names[pos];
                 match rows.column_pos(n) {
-                    Some(j) => if START == 0 { self.columns[pos].append_whole(rows.columns[j].whole()); } else { self.columns[pos].append_from::<START>(&rows.columns[j]); },
+                    Some(j) => {
+                        if START == 0 {
+                            self.columns[pos].append_whole(rows.columns[j].whole());
+                        } else {
+                            self.columns[pos].append_from::<START>(&rows.columns[j]);
+                        }
+                    }
                     None => self.pad_rows(pos, oh),
                 }
             }
         }
         self.height += oh;
-        self.stale_by = super::STALE_BY_APPEND;
         #[cfg(debug_assertions)]
         self.debug_check();
     }
@@ -460,20 +369,16 @@ impl DataFrame {
         rows.width() <= self.width() && self.names[..rows.width()] == rows.names[..]
     }
 
-    /// Grow the column at `pos` by `n` rows the appended rows did not carry: a cached
-    /// directive (F64 indicator / Bool mask) by a cheap stale placeholder its refresh
-    /// overwrites, a data column by a dtype-preserving missing value.
+    /// Grow the column at `pos` by `n` missing rows.
     fn pad_rows(&mut self, pos: usize, n: usize) {
         self.columns[pos].append_na(n);
     }
 
-    /// Replace the last row whole with `src`'s row `src_row`, in place: each data column
-    /// takes `src`'s value of the same name, or a missing value when `src` lacks it; a
-    /// cached directive column is left to its refresh. The label is unchanged. `src`'s
-    /// values are admitted once, including lossless dtype conversion; every
-    /// column is checked before the first write, so on an error nothing
-    /// changes. Only the last row changed, so each cached column keeps what it carries
-    /// and is stale from that row on (see `invalidate_computed_forming_row`).
+    /// Replace the last row whole with `src`'s row `src_row`, in place: each column
+    /// takes `src`'s value of the same name, or a missing value when `src` lacks it.
+    /// The label is unchanged. `src`'s values are admitted once, including lossless
+    /// dtype conversion; every column is checked before the first write, so on an
+    /// error nothing changes.
     pub fn replace_last_row(&mut self, src: &DataFrame, src_row: usize) -> Result<()> {
         if self.height == 0 {
             return Err(VolasError::Shape("no last row to replace".into()));
@@ -485,29 +390,30 @@ impl DataFrame {
             )));
         }
         let leads = self.leads_with(src);
+        let mut budget = MemoryBudget::host_default();
         let mut converted: Option<HashMap<usize, Column>> = None;
         for pos in 0..self.columns.len() {
-            if self.computed.contains_key(self.names[pos].as_str()) { continue; }
             if let Some(j) = Self::source_of(&self.names[pos], pos, src, leads) {
                 let to = self.columns[pos].dtype();
-                self.check_lead_values(&self.names[pos], &src.columns[j], src_row, src_row + 1)?;
                 if src.columns[j].dtype() != to {
-                    let cell = src.columns[j].slice(src_row, src_row + 1)?.convert_lossless(to)?;
+                    let cell = src.columns[j].slice(src_row, src_row + 1)?.convert_lossless(to, &mut budget)?;
                     converted.get_or_insert_with(HashMap::new).insert(j, cell);
                 }
             }
         }
-        let source = |pos, name: &str| Self::source_of(name, pos, src, leads).map(|j| {
-            match converted.as_ref().and_then(|cells| cells.get(&j)) {
-                Some(cell) => (cell, 0),
-                None => (&src.columns[j], src_row),
-            }
-        });
-        let prepared = self.prepare_source_append(0, self.last_row_changes(source))?;
-        self.prepare_columns(src, leads, 0, true, Some(src_row), &mut MemoryBudget::host_default())?;
+        let source = |pos, name: &str| {
+            Self::source_of(name, pos, src, leads).map(|j| {
+                match converted.as_ref().and_then(|cells| cells.get(&j)) {
+                    Some(cell) => (cell, 0),
+                    None => (&src.columns[j], src_row),
+                }
+            })
+        };
+        self.prepare_columns(src, leads, 0, true, Some(src_row), &mut budget)?;
         self.write_last_row_with(source);
-        self.commit_source_append(prepared);
-        for col in &mut self.columns { col.finish_growth(); }
+        for col in &mut self.columns {
+            col.finish_growth();
+        }
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
@@ -522,33 +428,15 @@ impl DataFrame {
         }
     }
 
-    /// The write step of [`replace_last_row`](Self::replace_last_row) for a row of
-    /// `src` whose columns already have this frame's dtypes (admitted rows): each data
-    /// column takes its value, or a missing one; a cached column is left to its refresh.
     fn write_last_row(&mut self, src: &DataFrame, src_row: usize, leads: bool) {
-        self.write_last_row_with(|pos, name| Self::source_of(name, pos, src, leads).map(|j| (&src.columns[j], src_row)));
-    }
-
-    pub(super) fn incoming_last_row_changes(&self, src: &DataFrame, leads: bool) -> bool {
-        self.last_row_changes(|pos, name| Self::source_of(name, pos, src, leads).map(|j| (&src.columns[j], 0)))
-    }
-
-    fn last_row_changes<'a>(&self, source: impl Fn(usize, &str) -> Option<(&'a Column, usize)>) -> bool {
-        let last = self.height - 1;
-        self.names.iter().zip(&self.columns).enumerate().any(|(pos, (name, dst))| {
-            !self.computed.contains_key(name.as_str()) && match source(pos, name) {
-                Some((column, row)) => !super::computed::same_cell(dst, last, column, row),
-                None => dst.is_valid(last),
-            }
-        })
+        self.write_last_row_with(|pos, name| {
+            Self::source_of(name, pos, src, leads).map(|j| (&src.columns[j], src_row))
+        });
     }
 
     fn write_last_row_with<'a>(&mut self, source: impl Fn(usize, &str) -> Option<(&'a Column, usize)>) {
         let last = self.height - 1;
         for pos in 0..self.columns.len() {
-            if !self.computed.is_empty() && self.computed.contains_key(self.names[pos].as_str()) {
-                continue;
-            }
             let dst = &mut self.columns[pos];
             match source(pos, &self.names[pos]) {
                 Some((column, row)) => dst.set_last_from_admitted(last, column, row),
@@ -557,204 +445,30 @@ impl DataFrame {
         }
     }
 
-    /// Bind a raw observation to the forming row and its typed continuation.
-    /// The operation list follows the raw schema used to seed the checkpoint.
-    pub fn check_forming_fold<'a>(
-        &'a mut self,
-        row: usize,
-        src: &'a DataFrame,
-        src_row: usize,
-        ops: &'a [(usize, usize, CombineOp)],
-        options: ReductionOptions,
-        checkpoint: &'a mut CheckpointFold,
-    ) -> Result<FormingFold<'a>> {
-        let prepared = checkpoint.prepare_forming(self, row, src, src_row, ops, options)?;
-        Ok(FormingFold(FormingInput::Continue(prepared)))
-    }
-
-    /// Advance a one-row aggregate and its previous branch from an admitted bar.
-    pub fn fold_with_checkpoint(
-        &mut self,
-        before: &mut DataFrame,
-        src: &DataFrame,
-        ops: &[(usize, usize, CombineOp)],
-        checkpoint: &mut CheckpointFold,
-        replace: bool,
-    ) -> Result<()> {
-        checkpoint.prepare(self, before, src, ops, replace)?.land(&mut MemoryBudget::host_default(), |_| Ok(()))
-    }
-
-    /// Stage a bulk fold on the forming row at its original absolute position.
-    /// Keep the schema and the historical inputs that constrain writes. Cached
-    /// cursors and their intermediate checkpoints are only updated on the real
-    /// frame when it commits the staged data rows through [Self::append].
-    pub fn forming_fold_probe(&self) -> Result<DataFrame> {
-        self.forming_fold_probe_with_budget(&mut MemoryBudget::host_default())
-    }
-
-    /// Stage the forming row using the enclosing fold's memory budget.
-    #[doc(hidden)]
-    pub fn forming_fold_probe_with_budget(&self, budget: &mut MemoryBudget) -> Result<DataFrame> {
-        let mut probe = self.view_rows_with_budget(self.height.saturating_sub(1), self.height, budget)?;
-        probe.lead = self.lead.clone();
-        for (name, meta) in &mut probe.computed {
-            meta.checkpoint.clone_from(&self.computed[name].checkpoint);
-        }
-        probe.raw_checkpoints = self.raw_checkpoints;
-        Ok(probe)
-    }
-
-    /// Admit a reduced row against this exact target before any value is written.
-    pub fn check_folded_row<'a>(&'a mut self, src: &'a DataFrame, ops: &'a [(usize, usize, CombineOp)]) -> Result<FoldedRow<'a>> {
-        let row = self.height.checked_sub(1).ok_or_else(|| VolasError::Shape("no last row to replace".into()))?;
-        self.check_fold_positions(row, src, Some(0), ops)?;
-        for &(dst_col, src_col, _) in ops {
-            if self.columns[dst_col].dtype() != src.columns[src_col].dtype() {
-                return Err(VolasError::DType("folded row must have the target column dtypes".into()));
-            }
-            self.check_lead_values(&self.names[dst_col], &src.columns[src_col], 0, 1)?;
-        }
-        Ok(FoldedRow { frame: self, src, ops })
-    }
-
-    /// Publish an already reduced, admitted row at the forming row, using the
-    /// fold plan's positions. The source has this frame's data dtypes and every
-    /// aggregation check has succeeded, so neither conversion nor reduction is
-    /// repeated. Publish validity independently of the payload and copy the bits
-    /// of valid floating results.
-    pub(crate) fn write_folded_row(&mut self, src: &DataFrame, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
-        let mut mat = MaterializationPlan::new("column write bytes", self.height);
-        let values = || ops.iter().map(|&(_, from, _)| src.columns[from].fold_value_at(0));
-        let writes = FoldTargetPlan::new(self, ops, values(), &mut mat)?;
-        let mut budget = MemoryBudget::host_default();
-        let mut admitted = mat.admit(&mut budget)?;
-        let target = writes.reserve(self, ops, &mut admitted, &mut budget)?;
-        target.land(values());
-        admitted.finish();
-        Ok(())
-    }
-
     pub(super) fn fold_value_changed(&self, dst: usize, value: FoldValue<'_>) -> bool {
-        let current = self.columns[dst].fold_value_at(self.height - 1);
+        let Some(last) = self.height.checked_sub(1) else {
+            return false;
+        };
+        let current = self.columns[dst].fold_value_at(last);
         !crate::column::fold::same_fold_value(current, value)
-    }
-
-    /// Stage the new generation in its directory before any fold values are written.
-    pub(super) fn prepare_fold_source(&self, changed: bool, budget: &mut MemoryBudget) -> Result<Option<SourceDirectory>> {
-        if !changed {
-            return Ok(None);
-        }
-        let end = self.origin + self.height;
-        self.source.rewrite(end - 1, end, budget).map(Some)
     }
 
     pub(super) fn commit_fold_values<'a>(
         &mut self,
-        ops: &[(usize, usize, CombineOp)],
+        ops: &[(usize, usize, crate::column::CombineOp)],
         values: impl IntoIterator<Item = FoldValue<'a>>,
-        source: Option<SourceDirectory>,
     ) {
-        let row = self.height - 1;
+        let Some(row) = self.height.checked_sub(1) else {
+            return;
+        };
         for (&(dst, _, _), value) in ops.iter().zip(values) {
             if self.fold_value_changed(dst, value) {
-                self.columns[dst].write_fold_value(row, value).expect("fold cell storage was reserved");
+                self.columns[dst]
+                    .write_fold_value(row, value)
+                    .expect("fold cell storage was reserved");
             }
         }
-        if let Some(source) = source {
-            self.source = source;
-            self.invalidate_cached_suffix(self.origin + row, super::STALE_BY_APPEND);
-        }
     }
-
-    pub(super) fn check_fold_history(&self, dst: usize, value: FoldValue<'_>) -> Result<()> {
-        if self.has_retained_inputs() {
-            if let FoldValue::Number(Scalar::I64(value)) = value {
-                if crate::numeric::i64_to_f64_exact(value).is_none() {
-                    self.check_history_integer(&self.names[dst], value)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Admit an entire bucket for replay on the forming row.
-    pub fn check_refold_forming_row<'a>(
-        &'a mut self,
-        row: usize,
-        src: &'a DataFrame,
-        ops: &'a [(usize, usize, CombineOp)],
-        options: ReductionOptions,
-    ) -> Result<FormingFold<'a>> {
-        self.check_fold_positions(row, src, None, ops)?;
-        for &(dst, from, op) in ops {
-            let dtype = src.columns[from].dtype();
-            if !op.supports(dtype) {
-                return Err(op.unsupported(dtype));
-            }
-            if self.columns[dst].dtype() != op.result_dtype(dtype) {
-                return Err(VolasError::DType("fold source and result dtypes do not match the plan".into()));
-            }
-        }
-        Ok(FormingFold(FormingInput::Replay(BucketReplay { frame: self, ops, source: src, options })))
-    }
-
-    pub(super) fn check_fold_positions(&self, row: usize, src: &DataFrame, src_row: Option<usize>, ops: &[(usize, usize, CombineOp)]) -> Result<()> {
-        if self.height.checked_sub(1) != Some(row) || src_row.is_some_and(|r| r >= src.height) {
-            return Err(VolasError::Shape("fold requires the last target row and an in-bounds source row".into()));
-        }
-        for (i, &(dst, from, _)) in ops.iter().enumerate() {
-            if dst >= self.width() || from >= src.width() || ops[..i].iter().any(|&(previous, _, _)| previous == dst) {
-                return Err(VolasError::Shape("fold columns must be in bounds with distinct destinations".into()));
-            }
-        }
-        Ok(())
-    }
-
-}
-
-/// A conversion error, naming the column it happened in.
-fn in_column(name: &str, e: VolasError) -> VolasError {
-    let at = |m: String| format!("column {name:?}: {m}");
-    match e {
-        VolasError::DType(m) => VolasError::DType(at(m)),
-        VolasError::Overflow(m) => VolasError::Overflow(at(m)),
-        other => other, // LCOV_EXCL_LINE (convert_lossless raises DType / Overflow only)
-    }
-}
-
-/// Names written as a Python list literal (`['a', 'b']`), as the user types them.
-fn py_list(names: &[&str]) -> String {
-    let items: Vec<String> = names.iter().map(|n| py_str(n)).collect();
-    format!("[{}]", items.join(", "))
-}
-
-/// A string written as Python's `repr` writes it: single quotes unless the text holds
-/// a single quote and no double quote; backslashes, the quote and control characters
-/// escaped.
-fn py_str(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
 }
 
 #[cfg(test)]

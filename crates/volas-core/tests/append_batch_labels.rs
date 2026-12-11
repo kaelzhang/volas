@@ -1,11 +1,5 @@
 //! Batch routing preserves last-row replacement, first error and atomicity.
-use volas_core::{Column, DataFrame, Index, IndexKind, Result, Retained, Replay, Checkpoint};
-
-struct NoReplay;
-impl Replay for NoReplay {
-    fn boundary(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<Checkpoint>> { Ok(None) }
-    fn continuation(&self, _: &DataFrame, _: &str, _: usize) -> Result<Option<volas_core::CarriedStates>> { Ok(None) }
-}
+use volas_core::{Column, DataFrame, Index, IndexKind, Result};
 
 fn checked_frame(labels: &[i64], strings: bool) -> Result<DataFrame> {
     let kind = if strings {
@@ -58,22 +52,7 @@ fn separated_duplicates_reject_the_whole_batch() {
 }
 
 #[test]
-fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
-    for strings in [false, true] {
-        let mut target = frame(&[1, 2, 3], strings);
-        let before = target.clone();
-        let err = target
-            .append_retaining(&frame(&[4, 1], strings), Retained { from: 0, shown: 1 }, &NoReplay)
-            .unwrap_err();
-        assert!(err.to_string().contains("hidden margin"), "{err}");
-        assert!(target.equals(&before));
-        assert!(checked_frame(&[4, 1, 4], strings).is_err());
-        target
-            .append_retaining(&frame(&[1, 4], strings), Retained { from: 1, shown: 1 }, &NoReplay)
-            .unwrap();
-        assert_eq!(target.height(), 4);
-        assert_eq!(target.origin(), 1);
-    }
+fn conversion_errors_keep_their_priority_and_atomicity() {
     let mut target = frame(&[0, 1], false);
     let rows = DataFrame::new(
         vec!["x".into()],
@@ -87,46 +66,8 @@ fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
 }
 
 #[test]
-fn incoming_resends_still_count_when_no_old_labels_are_retained() {
+fn incoming_duplicate_labels_are_rejected_at_construction() {
     // An ordinary input frame cannot contain even consecutive re-sends.
     let err = checked_frame(&[2, 3, 2], false).unwrap_err();
     assert!(err.to_string().contains("duplicate labels"));
-    let mut target = frame(&[1, 2], false);
-    target.append_retaining(&frame(&[2, 3], false), Retained { from: 2, shown: 2 }, &NoReplay).unwrap();
-    assert_eq!(target.height(), 3);
-}
-
-#[test]
-fn dropped_prefix_reuse_compacts_only_when_needed() {
-    for strings in [false, true] {
-        let mut target = frame(&[1, 2, 3], strings);
-        target.append_retaining(&frame(&[3, 1, 4], strings), Retained { from: 1, shown: 1 }, &NoReplay).unwrap();
-        assert!(target.index().label_eq(frame(&[2, 3, 1, 4], strings).index()));
-        assert_eq!((target.origin(), target.height()), (1, 4));
-        assert_eq!(target.columns()[0].as_f64().unwrap(), &[1., 0., 1., 2.]);
-
-        let mut all_dropped = frame(&[1, 2, 3], strings);
-        all_dropped.append_retaining(&frame(&[4, 1], strings), Retained { from: 3, shown: 3 }, &NoReplay).unwrap();
-        assert!(all_dropped.index().label_eq(frame(&[4, 1], strings).index()));
-        assert_eq!(all_dropped.origin(), 3);
-    }
-}
-
-#[test]
-fn dropped_integer_continuation_keeps_the_original_next_label() {
-    let mut target = frame(&[1, 0], false);
-    let unlabelled = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![9.])], None).unwrap();
-    target.append_retaining(&unlabelled, Retained { from: 2, shown: 2 }, &NoReplay).unwrap();
-    assert_eq!(target.index().to_i64_labels().unwrap(), vec![1]);
-    assert_eq!((target.origin(), target.height()), (2, 1));
-}
-
-#[test]
-fn retention_bounds_are_checked_before_writing() {
-    let mut target = frame(&[1, 2], false);
-    let before = target.clone();
-    for retained in [Retained { from: 2, shown: 1 }, Retained { from: 0, shown: 3 }] {
-        assert!(target.append_retaining(&frame(&[3], false), retained, &NoReplay).is_err());
-        assert!(target.equals(&before));
-    }
 }

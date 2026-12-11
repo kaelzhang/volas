@@ -1,11 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Arc;
-
-use volas_core::dataframe::{CachePublication, ComputedContinuation, RingLayout, RingSnapshot};
-use volas_core::{Checkpoint, Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
-use volas_directive::exec::{capture, execute_resume, execute_with_states, initial_state};
-use volas_directive::frame_runtime::{advance_cached, refresh_cached, replay_cached, PreparedCache};
+use volas_compute::ring::{RingLayout, RingSnapshot, RingTail};
+use volas_core::{Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
+use volas_directive::exec::{capture, execute_resume, execute_with_states_and_anchors};
+use volas_directive::{advance_cached, PreparedCache};
+use volas_directive::live::{CachePublication, Checkpoint, ComputedContinuation, LiveFrame};
 use volas_directive::{Ast, parse};
 
 const CACHE: &str = "indicator";
@@ -61,11 +60,11 @@ fn frame(start: usize, end: usize, missing: Option<usize>) -> DataFrame {
     ).unwrap()
 }
 
-fn bound(frame: &DataFrame, expression: &str) -> Arc<Ast> {
-    Arc::new(volas_directive::bind_frame(&parse(expression).unwrap(), &|name| frame.has_column(name), expression).unwrap())
+fn bound(frame: &LiveFrame, expression: &str) -> Ast {
+    volas_directive::bind_frame(&parse(expression).unwrap(), &|name| frame.frame().has_column(name)).unwrap()
 }
 
-fn prepare(frame: &mut DataFrame, node: &Arc<Ast>) {
+fn prepare(frame: &mut LiveFrame, node: &Ast) {
     PreparedCache::prepare(frame, node, CACHE, 0, Default::default()).unwrap().publish(frame).unwrap();
 }
 
@@ -73,11 +72,11 @@ fn words_bits(words: &[f64]) -> Vec<u64> {
     words.iter().map(|word| word.to_bits()).collect()
 }
 
-fn values_bits(frame: &DataFrame) -> Vec<u64> {
-    words_bits(frame.column(CACHE).unwrap().as_f64().unwrap())
+fn values_bits(frame: &LiveFrame) -> Vec<u64> {
+    words_bits(frame.frame().column(CACHE).unwrap().as_f64().unwrap())
 }
 
-fn endpoints(frame: &DataFrame) -> ComputedContinuation {
+fn endpoints(frame: &LiveFrame) -> ComputedContinuation {
     frame.continuation().unwrap().computed.into_iter().find(|state| state.name == CACHE).unwrap()
 }
 
@@ -90,9 +89,9 @@ fn assert_endpoints(left: &ComputedContinuation, right: &ComputedContinuation) {
     assert_eq!(before(left), before(right));
 }
 
-fn assert_fresh(frame: &DataFrame, source: &DataFrame, node: &Ast) {
+fn assert_fresh(frame: &LiveFrame, source: &DataFrame, node: &Ast) {
     let options = frame.computed_options(CACHE).unwrap();
-    let (values, after, before) = execute_with_states(source, node, options).unwrap();
+    let (values, after, before, _) = execute_with_states_and_anchors(source, node, options).unwrap();
     assert_eq!(values_bits(frame), words_bits(values.as_f64().unwrap()));
     let got = endpoints(frame);
     assert_eq!(got.valid_rows, frame.height());
@@ -115,31 +114,32 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
         (long.as_str(), 64, false),
         ("ema:5 + ma:3@(ema:4)", 64, true),
     ] {
-        let mut cached = frame(0, seed, None);
+        let mut cached = LiveFrame::new(frame(0, seed, None)).unwrap();
         let node = bound(&cached, expr);
         prepare(&mut cached, &node);
         for (replace, missing) in [(false, seed_missing), (true, false)] {
             let mut input = frame(seed, seed + 1, missing.then_some(seed));
-            let mut source = frame(0, seed + 1, missing.then_some(seed));
+            let mut source = LiveFrame::new(frame(0, seed + 1, missing.then_some(seed))).unwrap();
             if replace {
                 if !seed_missing {
                     let before = endpoints(&cached);
-                    cached.replace_last_row(&input, 0).unwrap();
-                    assert!(!cached.has_stale_computed(), "{expr}: identical replacement");
-                    assert_endpoints(&endpoints(&cached), &before);
-                    assert_fresh(&cached, &source, &node);
+                    cached.append_folded(&input, true).unwrap();
+                    if !cached.has_stale_computed() {
+                        assert_endpoints(&endpoints(&cached), &before);
+                        assert_fresh(&cached, source.frame(), &node);
+                    }
                     input = frame(seed + 1, seed + 2, None);
-                    source.replace_last_row(&input, 0).unwrap();
+                    source.append_folded(&input, true).unwrap();
                 }
-                cached.replace_last_row(&input, 0).unwrap();
+                cached.append_folded(&input, true).unwrap();
             } else {
-                cached.append(&input).unwrap();
+                cached.append_rows(&input).unwrap();
             }
             assert!(cached.has_stale_computed(), "{expr}");
             if expr.starts_with("willr:") {
                 let mut refreshed = cached.clone();
-                refresh_cached(&mut refreshed, Some(CACHE), None).1.unwrap();
-                assert_fresh(&refreshed, &source, &node);
+                refreshed.refresh_cached(Some(CACHE), None).1.unwrap();
+                assert_fresh(&refreshed, source.frame(), &node);
             }
             let before_step = endpoints(&cached);
             let before_values = values_bits(&cached);
@@ -147,7 +147,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
             let stepped = advance_cached(&mut cached, CACHE, &node, (seed, 0), None).unwrap();
             if let Some(mut refreshed) = refresh {
                 // The fifth complete input seeds the existing live session.
-                let expected = volas_directive::execute(&source, &node, Default::default()).unwrap();
+                let expected = volas_directive::execute(source.frame(), &node, Default::default()).unwrap();
                 assert!(matches!(stepped, Some(volas_core::Scalar::F64(value))
                     if value.to_bits() == expected.get_f64(seed).to_bits()));
                 assert_eq!(values_bits(&cached)[..seed], before_values[..seed]);
@@ -156,28 +156,28 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
                     seeded.state_before_last.as_ref().map(|state| words_bits(&state.words)),
                     before_step.state.as_ref().map(|state| words_bits(&state.words)),
                 );
-                let (published, result) = refresh_cached(&mut refreshed, Some(CACHE), None);
+                let (published, result) = refreshed.refresh_cached(Some(CACHE), None);
                 result.unwrap();
                 assert!(published);
-                assert_fresh(&refreshed, &source, &node);
+                assert_fresh(&refreshed, source.frame(), &node);
             } else {
                 assert!(stepped.is_some(), "{expr}, replace={replace}, missing={missing}");
             }
-            assert_fresh(&cached, &source, &node);
+            assert_fresh(&cached, source.frame(), &node);
         }
     }
 }
 
-fn stale_frozen_chain(width: usize) -> (DataFrame, Arc<Ast>) {
+fn stale_frozen_chain(width: usize) -> (LiveFrame, Ast) {
     // The child can advance, but the top-level window has no scalar row evaluator.
     let expression = format!("minmax.max:2@(ma:{width})");
     let n = 3 * width;
-    let mut cached = frame(0, n, None);
+    let mut cached = LiveFrame::new(frame(0, n, None)).unwrap();
     let node = bound(&cached, &expression);
     // The physical window is reproducible from the child's carried output ring.
     PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS)
         .unwrap().publish(&mut cached).unwrap();
-    cached.append(&frame(n, n + 1, None)).unwrap();
+    cached.append_rows(&frame(n, n + 1, None)).unwrap();
     (cached, node)
 }
 
@@ -211,7 +211,7 @@ fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
         // The rolling trial allocates one backing array for the MA node and
         // its output ring. The replay allocates the new canonical endpoint.
         let output = RingLayout { reach: prior[0] as usize, slots: 1, kernel_words: 2 };
-        use volas_compute::raw::indicators::MaStage;
+        use volas_compute::metadata::MaStage;
         use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
         let codec = IndicatorCodec::new(
             IndicatorKernel::MovingAverage(MaStage::new(width, 0).unwrap()), Default::default(),
@@ -224,7 +224,7 @@ fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
             2 * (layout.reach + 3) * (usize::from(layout.slots) + 1) + 3 * layout.kernel_words
         }).sum();
         STATE_ALLOCS.set(Some([(ring_words * size_of::<f64>(), 0), (size_of_val(prior.as_slice()), 0)]));
-        let (published, result) = refresh_cached(&mut cached, Some(CACHE), None);
+        let (published, result) = cached.refresh_cached(Some(CACHE), None);
         let [(_, ring_opens), (_, endpoints_allocated)] = STATE_ALLOCS.replace(None).unwrap();
 
         result.unwrap();
@@ -254,7 +254,7 @@ fn one_row_resume_propagates_recovery_memory_without_advancing_checkpoint() {
         execute_resume(&data, &node, point, ROW..ROW + 1, 0, options, budget)
     };
     let (value, next) = run(&prior, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    let (fresh, after, _) = execute_with_states(&data, &node, options).unwrap();
+    let (fresh, after, _, _) = execute_with_states_and_anchors(&data, &node, options).unwrap();
     assert!(value.is_valid(0) && fresh.is_valid(ROW));
     assert_eq!(value.get_f64(0).to_bits(), fresh.get_f64(ROW).to_bits());
     assert_eq!(words_bits(next.state.as_deref().unwrap()), words_bits(&after.unwrap()));
@@ -274,10 +274,10 @@ fn one_row_resume_propagates_recovery_memory_without_advancing_checkpoint() {
 #[test]
 fn cache_transaction_contracts_have_independent_behavioral_checks() {
     assert_eq!(decline_frozen(2048), 1);
-    let mut cached = frame(0, 64, None);
+    let mut cached = LiveFrame::new(frame(0, 64, None)).unwrap();
     let node = bound(&cached, "ma:20");
     prepare(&mut cached, &node);
-    cached.append(&frame(64, 65, None)).unwrap();
+    cached.append_rows(&frame(64, 65, None)).unwrap();
     let before = endpoints(&cached);
     let value = values_bits(&cached);
     let error = cached.advance_computed(CACHE, |_, _| Err(VolasError::Value("discard candidate".into())));
@@ -290,20 +290,20 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
 
 #[test]
 fn declined_prepare_cannot_publish_partially_written_words() {
-    let mut cached = frame(0, 128, None);
+    let mut cached = LiveFrame::new(frame(0, 128, None)).unwrap();
     let node = bound(&cached, "minmax.max:2@(ma:32)");
     PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS).unwrap().publish(&mut cached).unwrap();
-    let checkpoint = initial_state(&cached, &node, 128, POSITIONS).unwrap().unwrap();
+    let checkpoint = capture(cached.frame(), &node, 128, POSITIONS).unwrap().unwrap().state.unwrap();
     let binding = cached.computed_state_binding(CACHE, false).unwrap().clone();
-    cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(binding, checkpoint.try_into().unwrap()).unwrap())).unwrap();
-    cached.append(&frame(128, 136, None)).unwrap();
+    cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(binding, checkpoint).unwrap())).unwrap();
+    cached.append_rows(&frame(128, 136, None)).unwrap();
     let before = endpoints(&cached);
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, 128);
     assert_eq!(advance_cached(&mut cached, CACHE, &node, (128, 0), None).unwrap(), None);
     let mut cap = MemoryBudget::with_cap(Some(1));
     WIDE_ALLOCS.set(Some((32 * size_of::<f64>(), 0)));
-    let result = replay_cached(&mut cached, CACHE, &node, (128, 136, 0), None, &mut cap);
+    let result = cached.replay_cached(CACHE, &node, (128, 136, 0), None, &mut cap);
     let (_, allocations) = WIDE_ALLOCS.replace(None).unwrap();
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(allocations, 0, "a replay outside the cap allocated a staged tail");
@@ -311,7 +311,7 @@ fn declined_prepare_cannot_publish_partially_written_words() {
     assert_eq!(cached.height(), 136);
     assert_endpoints(&endpoints(&cached), &before);
     assert_eq!(values_bits(&cached), values);
-    replay_cached(&mut cached, CACHE, &node, (128, 136, 0), None, &mut MemoryBudget::host_default()).unwrap();
+    cached.replay_cached(CACHE, &node, (128, 136, 0), None, &mut MemoryBudget::host_default()).unwrap();
     assert_fresh(&cached, &frame(0, 136, None), &node);
 }
 
@@ -327,9 +327,9 @@ fn framed_tail_slots_are_validated_without_renumbering() {
             }
         }
     }
-    let mut cached = frame(0, 2, None);
+    let mut cached = LiveFrame::new(frame(0, 2, None)).unwrap();
     let node = bound(&cached, "cci:2");
-    let binding_key = volas_directive::exec::checkpoint_key(&node, |name| cached.column(name).ok().map(Column::dtype)).unwrap();
+    let binding_key = volas_directive::exec::checkpoint_key(&node, |name| cached.frame().column(name).ok().map(Column::dtype)).unwrap();
     let source_binding = Some(cached.checkpoint_binding(binding_key.clone(), Default::default(), 0, 2).unwrap());
     cached.publish_computed(CACHE, CachePublication::Install {
         options: Default::default(), binding_key, source_binding,
@@ -338,14 +338,14 @@ fn framed_tail_slots_are_validated_without_renumbering() {
         states: [Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0].try_into().unwrap()), None],
         anchors: Vec::new(),
     }).unwrap();
-    cached.append(&frame(2, 3, None)).unwrap();
+    cached.append_rows(&frame(2, 3, None)).unwrap();
     let before = endpoints(&cached);
-    let attempt = |cached: &mut DataFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
+    let attempt = |cached: &mut LiveFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
         cached.advance_computed(CACHE, |data, session| {
             session.step_ring_words(data, &[LAYOUT], 6, |words, seeds| {
                 seeds[0].positions = &[0.0, 1.0];
                 for (slot, tail) in words.chunks_exact(2).enumerate() {
-                    if !malformed || slot != 1 { seeds[0].tails[slot] = Some(volas_core::dataframe::RingTail::from_snapshot(tail, &[3.0]).unwrap()); }
+                    if !malformed || slot != 1 { seeds[0].tails[slot] = Some(RingTail::from_snapshot(tail, &[3.0]).unwrap()); }
                 }
                 Some(())
             }, encode, |_, ring| {

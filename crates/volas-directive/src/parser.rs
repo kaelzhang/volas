@@ -9,8 +9,7 @@ use std::rc::Rc;
 
 use super::bind::bind_node;
 use super::types::{Ast, Command, Cst, LiteralError, Node, Number, Op, UnaryOp};
-use volas_core::fxhash::FxHashMap;
-use volas_core::{Result, VolasError};
+use volas_core::{Result, SeededHashMap, VolasError};
 
 /// The deepest a directive may nest. Every parenthesised group, `@(...)` series
 /// group, unary operator and binary operator adds a level to the parse tree, and the
@@ -62,7 +61,7 @@ fn memo_cost(input: &str, nodes: usize, ast: &Ast) -> usize {
 struct Memo {
     entries: Vec<MemoEntry>,
     /// Slot of each key in `entries`.
-    slots: FxHashMap<Rc<str>, usize>,
+    slots: SeededHashMap<Rc<str>, usize>,
     bytes: usize,
     /// xorshift64 state picking the next victim; deterministic per thread.
     rng: u64,
@@ -114,8 +113,7 @@ thread_local! {
     /// the bound [`Ast`] is bit-identical — and `df.exec` re-parses on every call, so a
     /// repeated directive in a hot loop skips both tokenizing **and** binding/validation
     /// (the whole per-exec validation cost) and shares one `Rc<Ast>` with no deep clone.
-    /// FxHash (unseeded): safe here only because the memo is bounded to
-    /// `MEMO_MAX_ENTRIES` (512), so collisions have no quadratic amplification.
+    /// Bounded to `MEMO_MAX_ENTRIES` (512) using `SeededHashMap` for collision resistance.
     static PARSE_CACHE: RefCell<Memo> = RefCell::new(Memo {
         rng: 0x9E37_79B9_7F4A_7C15,
         ..Memo::default()

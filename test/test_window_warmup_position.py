@@ -6,6 +6,7 @@ import pickle
 import numpy as np
 import pytest
 
+import volas
 from volas import NA, DataFrame, directive_lookback
 
 
@@ -156,7 +157,7 @@ def test_new_finite_cache_can_ignore_an_expired_input_error(declared):
 
 def test_new_finite_cache_rejects_an_inexact_input_it_still_needs():
     frame = DataFrame({'close': [2**53 + 1, 1, 2, 3]}, window=2, max_lookback=2)
-    with pytest.raises(OverflowError, match=r'9007199254740993.*2\^53'):
+    with pytest.raises(volas.errors.PrecisionLossError, match=r'9007199254740993.*2\^53'):
         frame['roc:2']
     assert frame.columns == ['close']
 
@@ -286,7 +287,7 @@ def test_a_later_inexact_input_keeps_the_batch_prefix(directive, column, head, f
     for value in [*head[1:], bad]:
         rows.append({column: value})
     assert _first_present(batch) == _first_present(rows) == first
-    with pytest.raises(OverflowError, match='9007199254740993'):
+    with pytest.raises(volas.errors.PrecisionLossError, match='9007199254740993'):
         batch.fulfill()
     # Later rows push the inexact input out of the retained rows.
     for value in range(4, 20):

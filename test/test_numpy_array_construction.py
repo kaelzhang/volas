@@ -81,16 +81,16 @@ def test_clippy_config_forbids_unchecked_rust_numpy_constructors():
 
 
 @pytest.mark.parametrize(
-    "expr",
+    ("src_dtype", "expr"),
     [
-        "df.to_numpy(dtype='float64')",
-        "df.to_numpy(dtype='datetime64[ns]')",
-        "np.asarray(df, dtype='float64')",
-        "np.asarray(df, dtype='datetime64[ns]')",
+        ("np.bool_", "df.to_numpy(dtype='float64')"),
+        ("np.int32", "df.to_numpy(dtype='datetime64[ns]')"),
+        ("np.bool_", "np.asarray(df, dtype='float64')"),
+        ("np.int32", "np.asarray(df, dtype='datetime64[ns]')"),
     ],
 )
-def test_wide_export_allocation_failure_raises_memory_error_not_panic(expr):
-    # A 100M-row bool column (100 MB) shared across 180,000 columns has shape
+def test_wide_export_allocation_failure_raises_memory_error_not_panic(src_dtype, expr):
+    # A 100M-row column shared across 180,000 columns has shape
     # (100_000_000, 180_000): 144 TB fits isize::MAX so shape admission passes,
     # then NumPy's PyArray_Zeros rejects the allocation and returns NULL with
     # _ArrayMemoryError (a MemoryError subclass) without touching heap pages.
@@ -98,7 +98,7 @@ def test_wide_export_allocation_failure_raises_memory_error_not_panic(expr):
 import numpy as np
 import volas
 
-arr = np.zeros(100_000_000, dtype=np.bool_)
+arr = np.zeros(100_000_000, dtype={src_dtype})
 col = volas.DataFrame({{"c": arr}})["c"]
 del arr
 df = volas.DataFrame({{f"c{{i}}": col for i in range(180_000)}})

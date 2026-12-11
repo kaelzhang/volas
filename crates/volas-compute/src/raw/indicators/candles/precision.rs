@@ -13,7 +13,11 @@ pub(super) trait Price:
     fn abs(self) -> Self;
     fn min(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
-    fn range_mean(range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize) -> Vec<Self>;
+    #[allow(clippy::too_many_arguments)]
+    fn range_mean(
+        range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize,
+        mem: &mut CandleMem<'_>,
+    ) -> volas_core::Result<Vec<Self>>;
     fn candle_mean(setting: Setting, bars: [&[Self]; 4], i: usize) -> Self;
 }
 
@@ -44,8 +48,12 @@ impl Price for f64 {
     fn max(self, other: Self) -> Self { self.max(other) }
 
     #[inline(always)]
-    fn range_mean(range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize) -> Vec<Self> {
-        super::range_mean(range, p, o, h, l, c, origin)
+    #[allow(clippy::too_many_arguments)]
+    fn range_mean(
+        range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize,
+        mem: &mut CandleMem<'_>,
+    ) -> volas_core::Result<Vec<Self>> {
+        super::range_mean(range, p, o, h, l, c, origin, mem)
     }
 
     #[inline(always)]
@@ -63,16 +71,21 @@ impl Price for Wide {
 
     fn max(self, other: Self) -> Self { Wide::max(self, other) }
 
-    fn range_mean(range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], _: usize) -> Vec<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn range_mean(
+        range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], _: usize,
+        mem: &mut CandleMem<'_>,
+    ) -> volas_core::Result<Vec<Self>> {
         let r = |i| range_at(range, o, h, l, c, i);
+        let mut mean = mem.alloc::<Self>(c.len())?;
         if p == 0 {
-            return (0..c.len()).map(r).collect();
+            mean.extend((0..c.len()).map(r));
+            return Ok(mean);
         }
         let warm = (p - 1).min(c.len());
-        let mut mean = Vec::with_capacity(c.len());
         mean.resize(warm, Self::NAN);
         mean.extend((warm..c.len()).map(|i| wide_mean((i + 1 - p..=i).map(r), p)));
-        mean
+        Ok(mean)
     }
 
     fn candle_mean(s: Setting, [o, h, l, c]: [&[Self]; 4], i: usize) -> Self {

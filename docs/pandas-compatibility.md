@@ -26,7 +26,7 @@ df.drop([label, ...], axis=0)     # drop rows by label (axis=1 -> columns)
 df.dropna(how='any') / df.sort_index(ascending=True) / df.reset_index(drop=False)
 df.rename({old: new}) / df.astype({col: dtype}) / df.set_index(col)  # astype: data columns only
 df[[]]                                  # no columns over the same rows (pandas)
-df.astype({col: 'datetime64[s]'})  # numeric epoch -> datetime (unit s|ms|us|ns; truncating)
+df.astype({col: 'datetime64[s]'})  # exact int64 epoch -> datetime (unit s|ms|us|ns; use to_datetime for float/int32)
 df.copy() / df.equals(other) / df.to_csv(path=None, ...)   # to_numpy: see its own section (dtype, na_value)
 
 # --- DataFrame: writing ---------------------------------------------------
@@ -69,9 +69,9 @@ A Python `int` scalar keeps the Series' integer width and raises
 
 <!-- doc-example: illustrative -->
 ```py
-s.rolling(window, min_periods=None, center=False)   # int window; min_periods defaults to window
-s.expanding(min_periods=1)
-s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False)
+s.rolling(window, min_periods=None, center=False, *, skipna=True, min_count=1, nan_policy="propagate")   # int window; min_periods defaults to window
+s.expanding(min_periods=1, *, skipna=True, min_count=1, nan_policy="propagate")
+s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False, *, nan_policy="propagate")
                                                     # exactly ONE decay spelling
 
 # Rolling / Expanding (pandas semantics: NA skipped, min_periods gates):
@@ -215,7 +215,7 @@ silent float upcast):
   rejects an unknown mask cell. With `where` and `mask`, unknown conditions
   produce NA, and frame conditions must have columns and labels in the same order.
 - **Storage keeps the dtype.** `to_list()` returns the NA singleton for missing
-  cells. Bare nullable int and bool NumPy exports raise `TypeError`. Use a
+  cells. Bare nullable int and bool NumPy exports raise `DTypeError` (`TypeError`). Use a
   representable fill, an explicit dtype with an NA representation, or a masked
   export. [Interop](interop.md#na-and-nan-at-import-and-export)
 

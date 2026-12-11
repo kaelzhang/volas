@@ -102,7 +102,10 @@ impl SpillBudget {
     }
 
     pub(crate) fn release(&self, bytes: u128) {
-        self.with_usage(|usage| usage.live -= bytes);
+        self.with_usage(|usage| {
+            debug_assert!(usage.live >= bytes, "SpillBudget underflow: live={} < release={}", usage.live, bytes);
+            usage.live = usage.live.saturating_sub(bytes);
+        });
     }
 }
 
@@ -111,7 +114,8 @@ pub(crate) fn ordinary<T>(result: Result<T, SpillExhausted>) -> T {
     result.expect("cannot allocate numeric expansion storage")
 }
 
-/// The request prices the box separately from the words stored in it.
+/// Allocate a `Box<T>` fallibly under the unified `SpillExhausted` protocol.
+/// The caller charges the box through `SpillBudget` (e.g. via `RecoveryBox`).
 pub(crate) fn try_box<T>(value: T) -> Result<Box<T>, SpillExhausted> {
     let mut storage = Vec::new();
     storage.try_reserve_exact(1).map_err(|_| SpillExhausted)?;

@@ -17,9 +17,19 @@
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, DataType};
-use volas_core::{Column, DType};
+use volas_core::{Column, DType, VolasError};
 
 use crate::ffi::{live_schema, RawSchema, SchemaNode};
+
+/// Compute the exact `(peak, retained)` byte budget for materializing a single-
+/// or multi-chunk owned Arrow column (including variable-length text,
+/// dictionaries, validity bitmaps, and alignment scratch).
+pub fn owned_column_budget(
+    inputs: &[crate::ArrowInput],
+    options: crate::ImportOptions,
+) -> Result<(u128, u128), ArrowError> {
+    crate::import::owned_column_bytes(inputs, crate::ImportOptions { copy: true, ..options })
+}
 
 /// Admit a schema requested for one column of `dtype` (`__arrow_c_array__`): `Ok`
 /// means the native export serves it; an incompatible request is an error.
@@ -66,7 +76,9 @@ pub unsafe fn check_frame_request(
 }
 
 fn incompatible(what: String) -> Result<(), ArrowError> {
-    Err(ArrowError::SchemaError(format!("incompatible Arrow requested_schema: {what}")))
+    Err(ArrowError::ExternalError(Box::new(VolasError::DType(format!(
+        "incompatible Arrow requested_schema: {what}"
+    )))))
 }
 
 /// The requested type of one column admits `dtype`'s values. Only a flat type (or a
@@ -174,5 +186,35 @@ mod tests {
         // SAFETY: a null request is refused before any read.
         let released = unsafe { check_frame_request(std::ptr::null(), &names, &cols) }.unwrap_err();
         assert!(released.to_string().contains("released"));
+    }
+
+    #[test]
+    fn schema_dtype_rejects_misaligned_and_null_pointers() {
+        let schema = FFI_ArrowSchema::try_from(&DataType::Float64).unwrap();
+        let mut block = vec![0u64; std::mem::size_of::<FFI_ArrowSchema>() / 8 + 2];
+        let misaligned = (block.as_mut_ptr() as *mut u8)
+            .wrapping_add(1)
+            .cast::<FFI_ArrowSchema>();
+        assert!(!misaligned.is_aligned());
+        // SAFETY: `schema` is a live `FFI_ArrowSchema`; `misaligned` has `size_of::<FFI_ArrowSchema>()`
+        // writable bytes inside `block`. `schema` retains ownership and runs its release on drop.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&schema as *const FFI_ArrowSchema).cast::<u8>(),
+                misaligned.cast::<u8>(),
+                std::mem::size_of::<FFI_ArrowSchema>(),
+            );
+        }
+        // SAFETY: `misaligned` points to a bitwise copy of a live schema at a 1-byte offset;
+        // `schema_dtype` must reject it before dereferencing.
+        let err = unsafe { crate::ffi::schema_dtype(misaligned) }.unwrap_err();
+        assert!(err.to_string().contains("not aligned"), "{err}");
+
+        // SAFETY: a null schema pointer is rejected before any read.
+        let err = unsafe { crate::ffi::schema_dtype(std::ptr::null()) }.unwrap_err();
+        assert!(err.to_string().contains("released"), "{err}");
+
+        // SAFETY: `&schema` is an aligned live schema owned by this test.
+        assert_eq!(unsafe { crate::ffi::schema_dtype(&schema) }.unwrap(), DType::F64);
     }
 }

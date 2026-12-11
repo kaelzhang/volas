@@ -1,7 +1,7 @@
 //! Binary exponents, power-of-two scaling, error-free transformations (EFT),
 //! and shared IEEE-754 magnitude band guards.
 
-use crate::wide::Wide;
+use std::cmp::Ordering;
 
 /// Inclusive upper magnitude limit (`2^400`) of the admitted input band.
 pub const BAND_LIMIT: f64 = f64::from_bits((1023 + 400) << 52);
@@ -10,20 +10,20 @@ pub const BAND_LIMIT: f64 = f64::from_bits((1023 + 400) << 52);
 pub const BAND_FLOOR: f64 = f64::from_bits((1023 - 400) << 52);
 
 /// Lower bound (`2^-380`) of the unscaled recursive/window ordinary band.
-pub const ORDINARY_LOW: f64 = f64::from_bits((1023 - 380) << 52);
+pub(crate) const ORDINARY_LOW: f64 = f64::from_bits((1023 - 380) << 52);
 
 /// Upper bound (`2^480`) of the unscaled recursive/window ordinary band.
-pub const ORDINARY_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
+pub(crate) const ORDINARY_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
 
 /// Lower magnitude guard (`2^-960`) for arithmetic that needs
 /// headroom before the subnormal range.
 pub const MOMENT_LOWEST: f64 = f64::from_bits((1023 - 960) << 52);
 
 /// Lower bound (`2^-240`) of the scale-free second-to-fourth moment band.
-pub const MOMENT_LOW: f64 = f64::from_bits((1023 - 240) << 52);
+pub(crate) const MOMENT_LOW: f64 = f64::from_bits((1023 - 240) << 52);
 
 /// Upper bound (`2^240`) of the scale-free second-to-fourth moment band.
-pub const MOMENT_HIGH: f64 = f64::from_bits((1023 + 240) << 52);
+pub(crate) const MOMENT_HIGH: f64 = f64::from_bits((1023 + 240) << 52);
 
 /// Threshold (`2^-900`) below which recursive decay approaches subnormal underflow.
 pub(crate) const DECAY_EDGE: f64 = f64::from_bits((1023 - 900) << 52);
@@ -34,13 +34,6 @@ pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bv = s - a;
     (s, (a - (s - bv)) + (b - bv))
-}
-
-/// Dekker's error-free addition when `|a| >= |b|`.
-#[inline(always)]
-pub fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    (s, b - (s - a))
 }
 
 /// `a - b` as its rounded value and its exact rounding error (Knuth's TwoDiff).
@@ -120,13 +113,110 @@ fn mean_of_words_settle(hi: f64, lo: f64, divisor: f64, q: f64, r: f64, correcti
     }
 }
 
+fn decompose_finite(x: f64) -> Option<(bool, u64, i32)> {
+    let bits = x.to_bits();
+    let neg = (bits >> 63) != 0;
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if biased == 0 {
+        (frac != 0).then_some((neg, frac, -1074))
+    } else {
+        Some((neg, (1u64 << 52) | frac, biased - 1075))
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn mean_of_words_exact(hi: f64, lo: f64, divisor: f64) -> f64 {
-    let mut sum = crate::exact::Exact::default();
-    sum.add(hi);
-    sum.add(lo);
-    sum.divided_by(crate::wide::Wide::of(divisor))
+fn mean_of_words_exact(mut hi: f64, mut lo: f64, divisor: f64) -> f64 {
+    if hi.abs() < lo.abs() {
+        std::mem::swap(&mut hi, &mut lo);
+    }
+    let Some((sa, ma, ea)) = decompose_finite(hi) else {
+        return 0.0;
+    };
+    let (neg, num, exp, tail): (bool, u128, i32, i8) = match decompose_finite(lo) {
+        None => (sa, u128::from(ma), ea, 0),
+        Some((sb, mb, eb)) => {
+            let gap = ea - eb;
+            if gap <= 74 {
+                let a_scaled = u128::from(ma) << (gap as u32);
+                let b_val = u128::from(mb);
+                if sa == sb {
+                    (sa, a_scaled + b_val, eb, 0)
+                } else {
+                    match a_scaled.cmp(&b_val) {
+                        Ordering::Equal => return 0.0,
+                        Ordering::Greater => (sa, a_scaled - b_val, eb, 0),
+                        Ordering::Less => (sb, b_val - a_scaled, eb, 0),
+                    }
+                }
+            } else {
+                (sa, u128::from(ma) << 74, ea - 74, if sa == sb { 1 } else { -1 })
+            }
+        }
+    };
+    let (_, dm, d_exp) = decompose_finite(divisor).unwrap();
+    let d_mant = u128::from(dm);
+    let num_bits = 128 - num.leading_zeros() as i32;
+    let den_bits = 128 - d_mant.leading_zeros() as i32;
+    let diff = num_bits - den_bits;
+    let ord = if diff >= 0 {
+        num.cmp(&(d_mant << (diff as u32)))
+    } else {
+        (num << ((-diff) as u32)).cmp(&d_mant)
+    }
+    .then_with(|| tail.cmp(&0));
+    let mut k = (exp - d_exp) + diff - i32::from(ord == Ordering::Less);
+    let sign = u64::from(neg) << 63;
+    if k > 1023 {
+        return f64::from_bits(sign | f64::INFINITY.to_bits());
+    }
+    if k < -1075 {
+        return f64::from_bits(sign);
+    }
+    let u = (k - 52).max(-1074);
+    let s = (exp - d_exp) - u;
+    let (mut q, rem_ord) = if s >= 0 {
+        let n = num << (s as u32);
+        let q = n / d_mant;
+        let r = n % d_mant;
+        (q as u64, (r << 1).cmp(&d_mant))
+    } else {
+        let rshift = (-s) as u32;
+        if den_bits + rshift as i32 <= 128 {
+            let d = d_mant << rshift;
+            let mut q = num / d;
+            let r = num % d;
+            let rem_ord = if r == 0 && tail < 0 {
+                q -= 1;
+                Ordering::Greater
+            } else {
+                r.cmp(&(d >> 1)).then_with(|| tail.cmp(&0))
+            };
+            (q as u64, rem_ord)
+        } else if den_bits + rshift as i32 == 129 {
+            let half = d_mant << (rshift - 1);
+            (0u64, num.cmp(&half).then_with(|| tail.cmp(&0)))
+        } else {
+            (0u64, Ordering::Less)
+        }
+    };
+    match rem_ord {
+        Ordering::Greater => q += 1,
+        Ordering::Equal => q += q & 1,
+        Ordering::Less => {}
+    }
+    if k < -1022 {
+        return f64::from_bits(sign | q);
+    }
+    if q == (1u64 << 53) {
+        q >>= 1;
+        k += 1;
+    }
+    if k > 1023 {
+        return f64::from_bits(sign | f64::INFINITY.to_bits());
+    }
+    f64::from_bits(sign | (((k + 1023) as u64) << 52) | (q & ((1u64 << 52) - 1)))
 }
 
 /// Whether the exact product reaches below the float64 lattice.
@@ -289,11 +379,6 @@ impl BinaryScale {
         self.0
     }
 
-    /// Restore a degree-`degree` statistic computed in these units (`value * 2^(exp * degree)`).
-    pub fn restore(self, value: f64, degree: i32) -> f64 {
-        Wide::new(value, i64::from(self.0) * i64::from(degree)).value()
-    }
-
     /// Combined scale of a product of two independently scaled variables.
     pub fn product(self, other: Self) -> Self {
         Self(self.0 + other.0)
@@ -320,7 +405,7 @@ pub fn slice_is_ordinary(xs: &[f64]) -> bool {
 /// Single integer-range check for `MOMENT_LOW <= m2 <= MOMENT_HIGH`.
 /// Returns `false` for zero, negative values, infinities, and `NaN`.
 #[inline(always)]
-pub fn is_moment_safe(m2: f64) -> bool {
+pub(crate) fn is_moment_safe(m2: f64) -> bool {
     const LOW: u64 = MOMENT_LOW.to_bits();
     const HIGH: u64 = MOMENT_HIGH.to_bits();
     m2.to_bits().wrapping_sub(LOW) <= HIGH - LOW
@@ -336,14 +421,6 @@ pub fn near_decay(x: f64) -> bool {
 #[inline(always)]
 pub fn below_floor(x: f64, floor: f64) -> bool {
     x.abs().to_bits().wrapping_sub(1) < floor.to_bits() - 1
-}
-
-/// Whether a finite ratio numerator or denominator lies in the low-tail risk zone
-/// (`0 < |v| < MOMENT_LOWEST`).
-#[inline(always)]
-pub fn is_tiny_ratio(num: f64, den: f64) -> bool {
-    const LIMIT: u64 = MOMENT_LOWEST.to_bits() - 1;
-    (num.abs().to_bits().wrapping_sub(1) < LIMIT) | (den.abs().to_bits().wrapping_sub(1) < LIMIT)
 }
 
 /// Whether a rounded numerator or denominator may have lost its nonzero tail
@@ -543,8 +620,6 @@ mod tests {
         assert_eq!(BinaryScale::from_peak(0.0).exp(), 0);
         assert_eq!(BinaryScale::from_peak(f64::from_bits(1)).exp(), -1022);
 
-        let (s_fast, e_fast) = fast_two_sum(1.0, 2.0_f64.powi(-53));
-        assert_eq!((s_fast, e_fast), (1.0, 2.0_f64.powi(-53)));
         let (d, de) = two_diff(1.0, 2.0_f64.powi(-54));
         assert_eq!((d, de), (1.0, -2.0_f64.powi(-54)));
         let (p, pe) = two_prod(1.0 + 2.0_f64.powi(-52), 1.0 + 2.0_f64.powi(-52));
@@ -568,10 +643,5 @@ mod tests {
 
         assert!(near_decay(DECAY_EDGE * 0.5) && near_decay(-f64::from_bits(1)));
         assert!(!near_decay(0.0) && !near_decay(DECAY_EDGE) && !near_decay(f64::NAN));
-
-        assert!(is_tiny_ratio(MOMENT_LOWEST * 0.5, 1.0));
-        assert!(is_tiny_ratio(1.0, -f64::from_bits(1)));
-        assert!(!is_tiny_ratio(0.0, 0.0) && !is_tiny_ratio(MOMENT_LOWEST, 1.0));
-        assert!(!is_tiny_ratio(f64::NAN, f64::INFINITY));
     }
 }

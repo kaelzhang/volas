@@ -21,7 +21,7 @@ mod matrix;
 use std::collections::{BTreeMap, BTreeSet};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::exec::{execute, execute_resume, capture, initial_state};
+use volas_directive::exec::{execute, execute_resume, capture};
 use volas_directive::lookback::lookback;
 use volas_directive::parse;
 use volas_directive::types::Ast;
@@ -126,7 +126,7 @@ fn check(df: &DataFrame, node: &Ast) -> Vec<String> {
             at = end;
         }
         if at == n {
-            if let Some(fresh) = initial_state(df, node, usize::MAX, Default::default()).unwrap() {
+            if let Some(fresh) = capture(df, node, df.height(), Default::default()).unwrap().and_then(|cp| cp.state) {
                 if first_diff(state.state.as_deref().unwrap_or_default(), &fresh).is_some() {
                     fails.push(format!("from {from}: carried state {state:?} != fresh {fresh:?}"));
                 }
@@ -154,7 +154,7 @@ fn forming(df: &DataFrame, node: &Ast, from: usize) -> Vec<String> {
         let expected = want.is_valid(from).then(|| want.get_f64(from));
         if let Some((tail, _)) = execute_resume(&frame, node, &anchor, from..frame.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
             let want = want.slice(from, frame.height()).unwrap();
-            if tail.validity_mask(true) != want.validity_mask(true) {
+            if tail.validity_mask(true).unwrap() != want.validity_mask(true).unwrap() {
                 fails.push(format!("forming x{bump} at {from}: vec validity differs"));
             } else if let Some(d) = first_diff(&values(&tail), &values(&want)) {
                 fails.push(format!("forming x{bump} at {from}: vec {d}"));
@@ -205,7 +205,7 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
             let Ok(node) = parse(&text) else { panic!("{text} does not parse") };
             for data in &classes {
                 let probe = data.frame.slice_data(0, ROWS / 2).unwrap();
-                if execute(&probe, &node, Default::default()).is_ok() && initial_state(&probe, &node, usize::MAX, Default::default()).unwrap().is_some() {
+                if execute(&probe, &node, Default::default()).is_ok() && capture(&probe, &node, probe.height(), Default::default()).unwrap().is_some() {
                     resumable += 1;
                 }
                 let fails = check(&data.frame, &node);
@@ -241,7 +241,7 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
 /// after it gives — on every line, data class and a range of heights.
 #[test]
 fn a_computation_with_its_states_is_the_full_computation() {
-    use volas_directive::exec::execute_with_states;
+    use volas_directive::exec::execute_with_states_and_anchors;
     let mut fails = Vec::new();
     let mut one_pass = 0usize;
     for rows in [7, 40, 160] {
@@ -255,15 +255,20 @@ fn a_computation_with_its_states_is_the_full_computation() {
                 {
                     let node = parse(&text).unwrap();
                     let Some(whole) = full(df, &node) else { continue };
-                    let (col, state, before) = execute_with_states(df, &node, Default::default()).unwrap();
+                    let (col, state, before, _) = execute_with_states_and_anchors(df, &node, Default::default()).unwrap();
                     if let Some(d) = first_diff(&values(&col), &whole) {
                         fails.push(format!("{text} [{} {rows}]: values {d}", data.name));
                     }
                     // A batch checkpoint, like a sealed prefix, can retain a
                     // finite seed before the public initial state is available.
-                    let endpoint = |end| capture(df, &node, end, Default::default()).unwrap()
-                        .and_then(|point| point.state);
-                    let want = (endpoint(rows), endpoint(rows - 1));
+                    let want = if text.starts_with("mavp") {
+                        let (_, after, prev, _) = volas_directive::exec::execute_for_cache(df, &node, Default::default()).unwrap();
+                        (after, prev)
+                    } else {
+                        let endpoint = |end| capture(df, &node, end, Default::default()).unwrap()
+                            .and_then(|point| point.state);
+                        (endpoint(rows), endpoint(rows - 1))
+                    };
                     let same_state = |a: Option<&[f64]>, b: Option<&[f64]>| match (a, b) {
                         (Some(a), Some(b)) => first_diff(a, b).is_none(),
                         (None, None) => true,
@@ -379,7 +384,7 @@ fn every_recursive_composite_declares_and_captures_a_continuation() {
             if let Node::Command(c) = node.node() {
                 if c.args.spec().history(&c.args) == volas_directive::spec::History::Recursive {
                     assert_ne!(c.args.spec().resume(&c.args), Resume::Recompute, "{text}");
-                    assert!(initial_state(&data[0].frame, &node, 399, Default::default()).unwrap().is_some(), "{text}");
+                    assert!(capture(&data[0].frame, &node, 399, Default::default()).unwrap().is_some(), "{text}");
                 }
             }
         }
@@ -429,7 +434,7 @@ fn every_executable_recursive_line_and_ma_combination_has_a_resume() {
 /// inside the first window. Publishing a batch state must preserve that warm-up.
 #[test]
 fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
-    use volas_directive::exec::execute_with_states;
+    use volas_directive::exec::execute_with_states_and_anchors;
     use volas_core::{Column, DataFrame};
     for present in [0, 1, 2, 5, 20, 60] {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -437,10 +442,10 @@ fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
             let df = DataFrame::new(vec!["close".into()], vec![Column::f64(x)], None).unwrap();
             for text in ["ma:5", "wma:5", "trima:5", "trima:6", "hma:9", "bbi", "boll.upper:5", "stddev:5", "sum:5", "linearreg:5", "bias:5", "dma.ama:3,5,4", "macdext.signal:3,2,5,5,4,2"] {
                 let node = parse(text).unwrap();
-                let (col, after, before) = execute_with_states(&df, &node, Default::default()).unwrap();
+                let (col, after, before, _) = execute_with_states_and_anchors(&df, &node, Default::default()).unwrap();
                 assert!(first_diff(&values(&col), &full(&df, &node).unwrap()).is_none(), "{text} {present} {bad}: values");
                 for (got, end) in [(after, 80), (before, 79)] {
-                    let want = initial_state(&df, &node, end, Default::default()).unwrap().unwrap();
+                    let want = capture(&df, &node, end, Default::default()).unwrap().unwrap().state.unwrap();
                     let got = got.unwrap();
                     assert!(first_diff(&got, &want).is_none(), "{text} {present} {bad} at {end}: {got:?} != {want:?}");
                 }

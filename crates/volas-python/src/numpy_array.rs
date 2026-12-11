@@ -15,7 +15,6 @@ use numpy::npyffi::{
     get_type_object, npy_intp, NpyTypes, PyArrayObject, NPY_ARRAY_WRITEABLE, PY_ARRAY_API,
 };
 use numpy::{Element, PyArray, PyArray1, PyArray2, PyArrayDescr, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods};
-use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -77,14 +76,9 @@ pub(crate) fn admit_shape(shape: &[usize], itemsize: usize) -> PyResult<usize> {
     if let Some(bytes) = bytes.filter(|&bytes| bytes <= isize::MAX as usize) {
         return Ok(if shape.contains(&0) { 0 } else { bytes / stride });
     }
-    Err(PyValueError::new_err(format!(
+    Err(crate::errors::val_err(format!(
         "a {shape:?} array of {itemsize}-byte cells is more than NumPy can hold"
     )))
-}
-
-/// Admit an export's copy of `cells` values of `itemsize` bytes against the host.
-pub(crate) fn admit_copy(cells: usize, itemsize: usize, role: &str) -> PyResult<()> {
-    volas_core::admit_bytes(cells, cells as u128 * itemsize as u128, role).map_err(crate::pyerr)
 }
 
 /// Allocate a C-contiguous, zero-initialized NumPy array of shape `shape`. The
@@ -95,7 +89,7 @@ pub(crate) fn zeros<'py, T: Element>(
 ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
     const { assert!(size_of::<T>() > 0) };
     if shape.len() > MAX_NDIM {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "cannot allocate a {}-D NumPy array (maximum {MAX_NDIM} dimensions)",
             shape.len()
         )));
@@ -119,7 +113,7 @@ pub(crate) fn empty<'py>(py: Python<'py>, dtype: &Bound<'py, PyArrayDescr>, shap
     }
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", dtype)?;
-    py.import("numpy")?.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))
+    crate::scalar::numpy_module(py)?.call_method("empty", (PyTuple::new(py, shape.iter().copied())?,), Some(&kwargs))
 }
 
 /// Allocate a 1-D NumPy `object` array of length `len` and populate each slot
@@ -175,7 +169,7 @@ pub(crate) fn matrix_from_vec<'py, T: Element + Send + Sync>(
 ) -> PyResult<Bound<'py, PyArray2<T>>> {
     const { assert!(size_of::<T>() > 0) };
     if rows.checked_mul(cols) != Some(data.len()) {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "cannot reshape {} cells into ({rows}, {cols})",
             data.len()
         )));
@@ -214,7 +208,7 @@ fn wrap_owned_vec<'py, T: Element + Send + Sync, D: Dimension>(
 
 #[cold]
 fn numpy_error(py: Python<'_>, fallback: &'static str) -> PyErr {
-    PyErr::take(py).unwrap_or_else(|| PyMemoryError::new_err(fallback))
+    PyErr::take(py).unwrap_or_else(|| crate::errors::memory_err(fallback))
 }
 
 unsafe fn owned_array<'py, T: Element, D: Dimension>(
@@ -232,7 +226,7 @@ unsafe fn owned_array<'py, T: Element, D: Dimension>(
 fn new_owner<'py>(py: Python<'py>, owner: OwnedBuffer) -> PyResult<Bound<'py, OwnedBuffer>> {
     #[cfg(test)]
     if test_hooks::inject_owner_err() {
-        return Err(PyMemoryError::new_err("NumPy buffer owner allocation failed"));
+        return Err(crate::errors::memory_err("NumPy buffer owner allocation failed"));
     }
     Bound::new(py, owner)
 }
@@ -440,7 +434,7 @@ mod tests {
 
             let partial_err = object_1d(py, 4, |i| {
                 if i == 2 {
-                    Err(PyValueError::new_err("stop mid-fill"))
+                    Err(crate::errors::val_err("stop mid-fill"))
                 } else {
                     Ok(i.into_pyobject(py)?.into_any().unbind())
                 }

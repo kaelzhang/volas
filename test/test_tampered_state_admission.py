@@ -12,8 +12,9 @@ import volas_rs
 from volas import NA, DataFrame
 from test.harness.continuation import (
     HILBERT_CORE, KAMA_ACTIVITY, KERNEL, MASS_CASCADE_CURSOR, MAVP_COUNT_OFFSET, MAVP_HEADER,
-    MAVP_LANE_INDEX_WORDS, MAVP_RETAINED_COUNT_OFFSET, SMOOTH_SCALE, SMOOTH_STAGE, WINDOW_SUMMARY,
-    endpoint_with_words, kernel_words, mavp_body,
+    MAVP_LANE_INDEX_WORDS, MAVP_RETAINED_COUNT_OFFSET, SMOOTH_SCALE, SMOOTH_SEED_RESIDUAL,
+    SMOOTH_STAGE, WINDOW_SUMMARY, compact_smoothing_words, endpoint_with_words, kernel_words,
+    mavp_body,
 )
 
 N = 60
@@ -193,9 +194,9 @@ def test_an_early_chain_cursor_remains_valid_at_its_own_boundary():
     ('tsi:3,3', [1 + stage * SMOOTH_STAGE + SMOOTH_SCALE for stage in range(4)]),
     ('trix:3', [stage * SMOOTH_STAGE + SMOOTH_SCALE for stage in range(3)]),
     ('mass_index:25', [MASS_CASCADE_CURSOR + stage * SMOOTH_STAGE + SMOOTH_SCALE for stage in range(2)]),
-    ('kcw:3,2,1', [20, 5]),
+    ('kcw:3,2,1', [SMOOTH_STAGE + 10, SMOOTH_SCALE]),
     ('natr:2', [4]),
-    ('ppo:3,4,1', [5, 15]),
+    ('ppo:3,4,1', [SMOOTH_SCALE, SMOOTH_STAGE + SMOOTH_SCALE]),
     ('ppo:2,3,6', [WINDOW_SUMMARY + 2, KAMA_ACTIVITY + 2 * WINDOW_SUMMARY + 2 * 3 + 1 + 2]),
     ('ppo:1,5,7', [41 + HILBERT_CORE - 2, -2]),  # Hilbert input and adaptive scales
 ])
@@ -220,8 +221,8 @@ def test_a_recursive_ratio_refuses_malformed_checkpoint_scales(directive, scales
 
 @pytest.mark.parametrize(('directive', 'scale_slot', 'tail_kind', 'expected'), [
     ('natr:2', 4, 'flat', 0.0),
-    ('kcw:3,2,1', 20, 'flat', 0.0),
-    ('ppo:3,4,1', 15, 'zero', float('inf')),
+    ('kcw:3,2,1', SMOOTH_STAGE + 10, 'flat', 0.0),
+    ('ppo:3,4,1', SMOOTH_STAGE + SMOOTH_SCALE, 'zero', float('inf')),
 ])
 def test_a_maximum_scale_recursive_ratio_appends_exact_values(directive, scale_slot, tail_kind, expected):
     """A crafted checkpoint carrying the maximum decay scale appends exact values.
@@ -300,3 +301,37 @@ def test_adaptive_ppo_refuses_dual_or_pre_seed_decay_scale():
     bad[mama_scale] = 512.0
     with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
         volas_rs._unpickle(tampered(df, pre_seed))
+
+
+@pytest.mark.parametrize(('directive', 'max_exp', 'min_exp'), [
+    ('ema:5', 1088, -1127),
+    ('trix:5', 2115, -2253),
+])
+def test_a_seeding_stage_refuses_malformed_seed_residual(directive, max_exp, min_exp):
+    df = DataFrame({'close': CLOSE[:3]})
+    df[directive]
+    words = words_of(df)
+    if directive.startswith('ema:'):
+        body = compact_smoothing_words(words)
+        residual_offset = SMOOTH_SEED_RESIDUAL - 4
+        assert body[:2].tolist() == [2.0, 0.0]
+    else:
+        body = kernel_words(words)
+        residual_offset = SMOOTH_SEED_RESIDUAL
+        assert body[0] == 0.0 and body[4:6].tolist() == [2.0, 0.0]
+    assert body[residual_offset:residual_offset + 3].tolist() == [0.0, 0.0, 0.0]
+    volas_rs._unpickle(tampered(df, words))
+    for invalid in [
+        [np.nan, 0.0, 0.0],
+        [np.inf, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.5, 0.0, 0.0],
+        [1.0, 1.5, 0.0],
+        [1.0, float(max_exp + 1), 0.0],
+        [1.0, 2.**32 + float(min_exp - 1), 2.**32 - 1.0],
+    ]:
+        bad = words.copy()
+        bad_body = compact_smoothing_words(bad) if directive.startswith('ema:') else kernel_words(bad)
+        bad_body[residual_offset:residual_offset + 3] = invalid
+        with pytest.raises(ValueError, match=f'{NOT_OWN}: "state" of the cached column'):
+            volas_rs._unpickle(tampered(df, bad))

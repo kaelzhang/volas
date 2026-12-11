@@ -13,8 +13,8 @@ use arrow_buffer::{i256, Buffer, MutableBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    column_from_c_data_with, frame_from_c_stream_with, ArrowError, ArrowInput, FFI_ArrowArray, FFI_ArrowArrayStream,
-    FFI_ArrowSchema, ImportOptions,
+    column_from_c_capsules_with, frame_from_c_stream_with, ArrowError, ArrowInput, FFI_ArrowArray,
+    FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
 use volas_core::{text_cast_price, Column, ColumnView, DType, TextCastCell};
 
@@ -302,9 +302,15 @@ fn read_input(data: &ArrayData) -> Result<ArrowInput, ArrowError> {
 }
 
 fn read_column(data: &ArrayData, options: ImportOptions) -> Result<Column, ArrowError> {
-    let (array, schema) = to_ffi(data)?;
+    let (mut array, schema) = to_ffi(data)?;
     // SAFETY: this test hands over the array with its matching live schema.
-    unsafe { column_from_c_data_with(array, &schema, options) }
+    unsafe {
+        column_from_c_capsules_with(
+            (&mut array as *mut FFI_ArrowArray).cast(),
+            (&schema as *const FFI_ArrowSchema).cast(),
+            options,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -8,25 +8,47 @@
 //!
 //! aarch64 has FMA in its baseline instruction set. x86-64 does not: the published
 //! wheels target the baseline x86-64 CPU, which runs on machines and virtual machines
-//! without FMA. So on x86 a kernel declared through [`fma_dispatch!`] is compiled twice
+//! without FMA. So on x86 a kernel declared through [`crate::fma_dispatch!`] is compiled twice
 //! — once for the baseline CPU, where `mul_add` calls the platform's `fma`, and once with
 //! the `fma` target feature, where it is one instruction — and each call takes the FMA
 //! build when `isa::fma` reports that this CPU supports it. Both builds compute the same
-//! bits; [`baseline`] runs code on the baseline build so tests can compare the two.
+//! bits; `baseline` runs code on the baseline build so tests can compare the two.
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(test, volas_test_work)
+))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many [`baseline`] calls are running, in any thread.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(test, volas_test_work)
+))]
 static BASELINE: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a kernel declared through [`fma_dispatch!`] takes its FMA build on this call:
-/// the CPU and the operating system support FMA, and no [`baseline`] call is running.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+/// Whether a kernel declared through [`crate::fma_dispatch!`] takes its FMA build on this call:
+/// the CPU and the operating system support FMA, and no `baseline` call is running.
 #[inline]
 pub fn fma() -> bool {
-    std::arch::is_x86_feature_detected!("fma") && BASELINE.load(Ordering::Relaxed) == 0
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(test, volas_test_work)
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("fma") && BASELINE.load(Ordering::Relaxed) == 0
+    }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(any(test, volas_test_work))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        cfg!(any(target_arch = "aarch64", target_feature = "fma"))
+    }
 }
 
 /// Run `f` with every kernel declared through [`fma_dispatch!`] taking its baseline
@@ -34,6 +56,7 @@ pub fn fma() -> bool {
 /// process-wide: while `f` runs, a kernel called from any thread takes the baseline
 /// build, which computes the same bits more slowly. On a target whose baseline
 /// instruction set has FMA there is one build, and `f` simply runs.
+#[cfg(any(test, volas_test_work))]
 pub fn baseline<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -75,7 +98,8 @@ pub fn baseline<R>(f: impl FnOnce() -> R) -> R {
 ///     }
 /// }
 /// assert_eq!(fused_sum(0.1f64, 10.0, -1.0), 0.1f64.mul_add(10.0, -1.0));
-/// assert_eq!(volas_numeric::isa::baseline(|| fused_sum(0.1f64, 10.0, -1.0)), fused_sum(0.1f64, 10.0, -1.0));
+/// # #[cfg(volas_test_work)]
+/// # assert_eq!(volas_numeric::isa::baseline(|| fused_sum(0.1f64, 10.0, -1.0)), fused_sum(0.1f64, 10.0, -1.0));
 /// ```
 #[macro_export]
 macro_rules! fma_dispatch {

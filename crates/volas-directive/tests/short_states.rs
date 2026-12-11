@@ -2,7 +2,7 @@
 #[allow(dead_code)]
 mod matrix;
 use volas_core::{Column, DataFrame};
-use volas_directive::{parse, exec::{execute, execute_with_states, execute_resume}, lookback::lookback};
+use volas_directive::{parse, exec::{execute, execute_with_states_and_anchors, execute_resume}, live::LiveFrame, lookback::lookback};
 
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
@@ -32,15 +32,16 @@ fn every_command_publishes_safe_short_history_states() {
                     values[..total - n].fill(f64::NAN);
                     sparse.set_column(name, Column::f64(values)).unwrap();
                 }
-                let (got, _, _) = execute_with_states(&sparse, &node, Default::default())
+                let (got, _, _, _) = execute_with_states_and_anchors(&sparse, &node, Default::default())
                     .unwrap_or_else(|error| panic!("sparse {text} n={n}: {error}"));
                 assert!(same(&got.to_f64_vec().unwrap(), &execute(&sparse, &node, Default::default()).unwrap().to_f64_vec().unwrap()), "sparse {text} n={n}");
             }
-            let (got, after, _) = execute_with_states(&head, &node, Default::default()).unwrap();
+            let (got, after, _, _) = execute_with_states_and_anchors(&head, &node, Default::default()).unwrap();
             assert!(same(&got.to_f64_vec().unwrap(), &execute(&head, &node, Default::default()).unwrap().to_f64_vec().unwrap()), "{text} n={n}");
             if let Some(state) = after {
                 let next = frame(n + 1);
-                let point = checkpoints::raw_state(&next, &node, 0, n, &state);
+                let next_live = LiveFrame::new(next.clone()).unwrap();
+                let point = checkpoints::raw_state(&next_live, &node, 0, n, &state);
                 if let Some((tail, _)) = execute_resume(&next, &node, &point, n..n+1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap() {
                     assert!(same(&tail.to_f64_vec().unwrap(), &execute(&next, &node, Default::default()).unwrap().to_f64_vec().unwrap()[n..]), "{text} n={n}");
                 }
@@ -52,8 +53,8 @@ fn every_command_publishes_safe_short_history_states() {
 #[test]
 fn a_single_row_chain_publishes_no_state_before_its_first_row() {
     let node = parse("ema:3@(ema:2)").unwrap();
-    let (_, after, before) = execute_with_states(&frame(1), &node, Default::default()).unwrap();
-    let data = frame(1);
+    let (_, after, before, _) = execute_with_states_and_anchors(&frame(1), &node, Default::default()).unwrap();
+    let data = LiveFrame::new(frame(1)).unwrap();
     let point = checkpoints::raw_state(&data, &node, 0, 1, &after.unwrap());
     assert!(volas_directive::exec::validate_checkpoint_record(&node, &point.binding().key,
         Default::default(), 0, &point).is_ok());

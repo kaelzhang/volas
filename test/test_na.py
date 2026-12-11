@@ -364,9 +364,9 @@ def test_masked_scalar_is_never_compared_by_its_hidden_value():
 def test_integer_operand_past_int64_is_exact_or_raises():
     s = volas.DataFrame({"a": [1, 99]})["a"]
     for big in (2**63 + 1, -(2**63) - 3):
-        with pytest.raises(TypeError, match="not exactly representable"):
+        with pytest.raises(ValueError, match="not exactly representable"):
             s + big
-        with pytest.raises(TypeError, match="not exactly representable"):
+        with pytest.raises(ValueError, match="not exactly representable"):
             big - s
     assert (s + 2**63).to_list() == [2.0**63 + 1, 2.0**63 + 99]  # float64 holds 2**63 itself
     assert (s + np.uint64(2**63)).dtype == "float64"
@@ -425,7 +425,7 @@ def test_every_sequence_of_cells_is_admitted_as_a_list(cells, expected):
     [
         ([2**63, 2**63 + 1], OverflowError),
         ([__import__("decimal").Decimal("1.23")], TypeError),
-        ([1.0, (1 << 53) + 1], TypeError),
+        ([1.0, (1 << 53) + 1], volas.errors.PrecisionLossError),
         ([1, 1j], TypeError),
     ],
     ids=["past-int64", "decimal", "inexact-mixed", "complex"],

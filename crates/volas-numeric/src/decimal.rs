@@ -316,9 +316,14 @@ pub fn scaled_to_f64(mantissa: i128, scale: i32) -> Option<f64> {
 }
 
 /// [`scaled_to_f64`] of a mantissa given as its decimal digits (a `Decimal256`, wider
-/// than `i128`).
+/// than `i128`). Returns `None` if `mantissa` is not valid decimal digits or the value
+/// is outside the finite `f64` range.
 pub fn scaled_text_to_f64(mantissa: &str, scale: i32) -> Option<f64> {
-    let out: f64 = parse_decimal(&format!("{mantissa}e{}", -(scale as i64)));
+    let digits = mantissa.strip_prefix('-').or_else(|| mantissa.strip_prefix('+')).unwrap_or(mantissa);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let out: f64 = format!("{mantissa}e{}", -(scale as i64)).parse().ok()?;
     out.is_finite().then_some(out)
 }
 

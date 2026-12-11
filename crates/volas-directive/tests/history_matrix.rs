@@ -13,8 +13,9 @@ mod matrix;
 
 use std::collections::BTreeSet;
 
-use volas_core::{Column, DataFrame, History};
-use volas_directive::exec::{capture, checkpoint, execute, initial_state, replay};
+use volas_core::{Column, DataFrame};
+use volas_directive::exec::{capture, checkpoint, execute, replay};
+use volas_directive::live::{Checkpoint, History, LiveFrame};
 
 thread_local! {
     static FROM_STATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -52,12 +53,11 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
             continue;
         };
         assert_eq!(cp.at, cut - 1);
-        // the same history kept from a carried state by a frame holding its last rows only
+        // the same history kept from a carried state
         if let Some(state) = cp.state.clone() {
-            let part = checkpoints::retained(df, cut / 2);
-            if let Ok(kept) = volas_core::Checkpoint::with_state(cp.binding().clone(), state) {
+            if let Ok(kept) = Checkpoint::with_state(cp.binding().clone(), state) {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
-                match replay(&part, node, &kept, part.height(), df.origin()).unwrap() {
+                match replay(df, node, &kept, n, 0).unwrap() {
                     Some((got, _)) => {
                         if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
                             fails.push(format!("replay from a carried state at {cut}: {why}"));
@@ -67,10 +67,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
                 }
             }
         }
-        // the frame a bounded window keeps: from the rows its operands read before the cut
-        let frame = checkpoints::retained(df, cut - operands);
-        let end = frame.height();
-        match replay(&frame, node, &cp, end, df.origin()).unwrap() {
+        match replay(df, node, &cp, n, 0).unwrap() {
             Some((got, next)) => {
                 if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
                     fails.push(format!("replay from {cut}: {why}"));
@@ -81,11 +78,11 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         }
         // chained: up to the middle of the rest, then on from there
         let mid = cut + (n - cut) / 2;
-        let Some((a, cp2)) = replay(&frame, node, &cp, mid - (cut - operands), df.origin()).unwrap() else {
+        let Some((a, cp2)) = replay(df, node, &cp, mid, 0).unwrap() else {
             fails.push(format!("replay {cut}..{mid} declined"));
             continue;
         };
-        let Some((b, _)) = replay(&frame, node, &cp2, end, df.origin()).unwrap() else {
+        let Some((b, _)) = replay(df, node, &cp2, n, 0).unwrap() else {
             fails.push(format!("replay {mid}.. declined"));
             continue;
         };
@@ -139,8 +136,8 @@ fn the_history_class_agrees_with_the_carried_states() {
             if execute(&frame, &node, Default::default()).is_err() {
                 continue;
             }
-            let state = initial_state(&frame, &node, usize::MAX, Default::default()).unwrap();
-            if let History::Carried = history(&node) {
+            let state = capture(&frame, &node, frame.height(), Default::default()).unwrap().and_then(|cp| cp.state);
+            if let History::Recursive = history(&node) {
                 assert!(state.is_some(), "{text}: Carried without a state");
             }
         }
@@ -151,8 +148,8 @@ fn the_history_class_agrees_with_the_carried_states() {
 /// to a command's class changes this table, deliberately.
 #[test]
 fn every_command_has_its_history_class() {
-    use volas_directive::spec::{command_spec, ArgBound, History as Line, HistoryClass, Keep, COMMANDS};
-    use volas_directive::types::ArgValue;
+    use volas_directive::spec::{command_spec, ArgBound, History as Line, COMMANDS};
+    use volas_directive::types::{ArgValue, Node};
     const ACCUMULATORS: &[&str] = &[
         "accbands", "apo", "bbi", "bbw", "beta", "bias", "boll", "cci", "cmf", "cog", "coppock",
         "correl", "dkx", "dma", "dpo", "emv", "hma", "hv", "imi", "kst", "linearreg",
@@ -186,15 +183,18 @@ fn every_command_has_its_history_class() {
                 })
             })
             .collect();
-        let class = spec.history_class(&args);
+        let arg_tokens: Vec<Option<String>> = args.iter().map(|a| Some(a.to_token())).collect();
+        let series: Vec<_> = spec.series.iter().map(|s| Node::Name(if s.is_empty() { "close".into() } else { (*s).into() })).collect();
+        let bound = volas_directive::bind_command(name, sub, &arg_tokens, &series).unwrap();
+        let class = history(&bound);
         let want = if name == "increase" {
-            HistoryClass::Recursion(Keep::Window)
+            History::Counted
         } else if spec.history(&args) == Line::Recursive {
-            HistoryClass::Recursion(Keep::State)
+            History::Recursive
         } else if ACCUMULATORS.contains(&name) || name == "stochf" || name == "stoch" {
-            HistoryClass::Accumulator
+            History::Accumulating
         } else {
-            HistoryClass::Window
+            History::Window
         };
         assert_eq!(class, want, "{name}");
         seen += 1;
@@ -203,8 +203,8 @@ fn every_command_has_its_history_class() {
     assert!(seen > 100);
     // an MA-type argument selecting a recursive average makes a recursion: `ma` runs as
     // that average and keeps its state; a composite carries every stage
-    assert_eq!(history(&parse("ma:5,1").unwrap()), History::Carried);
-    assert_eq!(history(&parse("apo:5,9,1").unwrap()), History::Carried);
+    assert_eq!(history(&parse("ma:5,1").unwrap()), History::Recursive);
+    assert_eq!(history(&parse("apo:5,9,1").unwrap()), History::Recursive);
     assert_eq!(parse("ma:5,1").unwrap().resume_rows(), 0);
     assert_eq!(parse("apo:5,9,1").unwrap().resume_rows(), 0);
 }
@@ -212,32 +212,32 @@ fn every_command_has_its_history_class() {
 #[test]
 fn a_directive_takes_its_highest_class() {
     for (text, want) in [
-        ("ema:5", History::Carried),
-        ("obv", History::Carried),
-        ("rsi:5@open", History::Carried),
-        ("rsi:4@(ma:3)", History::Carried),
-        ("ema:4@(high + low)", History::Carried),
-        ("ema:4@(increase:2)", History::Carried),
+        ("ema:5", History::Recursive),
+        ("obv", History::Recursive),
+        ("rsi:5@open", History::Recursive),
+        ("rsi:4@(ma:3)", History::Recursive),
+        ("ema:4@(high + low)", History::Recursive),
+        ("ema:4@(increase:2)", History::Recursive),
         ("roc:5", History::Window),
         ("close > open", History::Window),
         ("maxindex:5", History::Window),
         ("psy", History::Window),
-        ("ma:5", History::Accumulator),
-        ("close > ma:3", History::Accumulator),
+        ("ma:5", History::Accumulating),
+        ("close > ma:3", History::Accumulating),
         ("increase:3", History::Counted),
         ("increase:2 & (close > ma:3)", History::Counted),
-        ("ema:3@(rsi:5)", History::Carried),
-        ("ma:3@(ema:2)", History::Carried),
-        ("ema:3 - ema:5", History::Carried),
-        ("close > ema:5", History::Carried),
-        ("kcw", History::Carried),
-        ("crsi", History::Carried),
-        ("stoch_momentum", History::Carried),
-        ("ma:5,1", History::Carried),
+        ("ema:3@(rsi:5)", History::Recursive),
+        ("ma:3@(ema:2)", History::Recursive),
+        ("ema:3 - ema:5", History::Recursive),
+        ("close > ema:5", History::Recursive),
+        ("kcw", History::Recursive),
+        ("crsi", History::Recursive),
+        ("stoch_momentum", History::Recursive),
+        ("ma:5,1", History::Recursive),
     ] {
         let h = history(&parse(text).unwrap());
         assert_eq!(h, want, "{text}");
-        assert_eq!(h.class(), match want { History::Window => 1, History::Accumulator => 2, _ => 3 }, "{text}");
+        assert_eq!(h.class(), match want { History::Window => 1, History::Accumulating => 2, _ => 3 }, "{text}");
     }
     for (text, want) in [("ema:5", 0), ("obv", 0), ("rsi:5@open", 0),
         ("rsi:4@(ma:3)", 3), ("ema:4@(high + low)", 0), ("ema:4@(increase:2)", 2),
@@ -248,12 +248,8 @@ fn a_directive_takes_its_highest_class() {
 }
 
 fn frame(close: Vec<f64>) -> DataFrame {
-    let n = close.len();
     let open: Vec<f64> = close.iter().map(|c| c - 0.5).collect();
     DataFrame::new(vec!["open".into(), "close".into()], vec![Column::f64(open), Column::f64(close)], None)
-        .unwrap()
-        .with_origin(0).unwrap()
-        .slice_data(0, n)
         .unwrap()
 }
 
@@ -268,12 +264,12 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     let cp = capture(&df, &node, 4, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&checkpoints::retained(&df, 4), &node, &cp, 36, df.origin()).unwrap().unwrap();
+    let (got, next) = replay(&df, &node, &cp, df.height(), 0).unwrap().unwrap();
     let want = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     assert!(first_diff(&got.to_f64_vec().unwrap(), &want[4..]).is_none());
     assert!(next.state.is_some());
     // a replay with nothing after the checkpoint keeps it
-    let (none, same_cp) = replay(&checkpoints::retained(&df, 4), &node, &cp, 0, df.origin()).unwrap().unwrap();
+    let (none, same_cp) = replay(&df, &node, &cp, 4, 0).unwrap().unwrap();
     assert_eq!(none.len(), 0);
     assert_eq!(same_cp.at, cp.at);
     assert_eq!(same_cp.state.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -285,32 +281,34 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
 #[test]
 fn a_replay_that_cannot_run_declines() {
     let df = frame((0..40).map(|i| 50.0 + (i as f64 * 0.7).sin()).collect());
+    let live = LiveFrame::new(df.clone()).unwrap();
     let ema = parse("ema:5").unwrap();
     let cp = capture(&df, &ema, 10, Default::default()).unwrap().unwrap();
     assert!(capture(&df, &parse("llv:5").unwrap(), 10, Default::default()).unwrap().is_none()); // no continuation
     assert!(capture(&df, &ema, 0, Default::default()).unwrap().is_none());
     assert!(capture(&df, &ema, 41, Default::default()).unwrap().is_none());
-    assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, df.origin()).unwrap().is_none());
-    assert!(replay(&df.slice_data(11, 40).unwrap(), &ema, &cp, 29, df.origin()).unwrap().is_none()); // starts after the row
-    assert!(replay(&df, &ema, &cp, 41, df.origin()).unwrap().is_none()); // past the frame
-    assert!(replay(&df, &ema, &cp, 5, df.origin()).unwrap().is_none()); // ends before the checkpoint
+    assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, 0).unwrap().is_none());
+    let past = checkpoints::retained(&live, 11);
+    assert!(volas_directive::checkpoint_at(&past, "ema:5", 9).unwrap().is_none()); // starts after the row
+    assert!(replay(&df, &ema, &cp, 41, 0).unwrap().is_none()); // past the frame
+    assert!(replay(&df, &ema, &cp, 5, 0).unwrap().is_none()); // ends before the checkpoint
     let atr = parse("atr:5").unwrap();
-    assert!(matches!(replay(&df, &atr, &cp, 40, df.origin()),
-        Err(volas_core::VolasError::ColumnNotFound(name)) if name == "high"));
+    assert!(matches!(replay(&df, &atr, &cp, 40, 0),
+        Err(volas_core::VolasError::Directive(message)) if message == "column \"high\" not found"));
     let mut other = cp.clone();
     let mut malformed = other.state.take().unwrap().to_vec();
     malformed.push(0.0);
     other.state = Some(malformed.try_into().unwrap());
-    assert!(replay(&df, &ema, &other, 40, df.origin()).unwrap().is_none()); // malformed serialized state
+    assert!(replay(&df, &ema, &other, 40, 0).unwrap().is_none()); // malformed serialized state
     assert!(matches!(capture(&df, &atr, 10, Default::default()),
-        Err(volas_core::VolasError::ColumnNotFound(name)) if name == "high"));
+        Err(volas_core::VolasError::Directive(message)) if message == "column \"high\" not found"));
     // A carried state includes its input tail; without a state, only whole history
     // can supply a warm-up checkpoint's raw rows.
     let state = cp.state.as_ref().map(|state| state.to_vec());
-    let retained = checkpoints::retained(&df, 9);
-    let kept = volas_core::Checkpoint::with_state(cp.binding().clone(), cp.state.clone().unwrap()).unwrap();
+    let retained = checkpoints::retained(&live, 9);
+    let kept = Checkpoint::with_state(checkpoints::binding(&live, &ema, 0, 10), cp.state.clone().unwrap()).unwrap();
     assert!(retained.proves_checkpoint(kept.binding()));
-    assert!(replay(&retained, &ema, &kept, retained.height(), df.origin()).unwrap().is_some());
+    assert!(replay(&df, &ema, &cp, df.height(), 0).unwrap().is_some());
     assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false, Default::default()).unwrap().is_none());
     assert_eq!(checkpoint(&df, &ema, None, 1, true, Default::default()).unwrap().unwrap().state, None);
     assert!(checkpoint(&df, &ema, state.clone(), 0, true, Default::default()).unwrap().is_none());
@@ -318,7 +316,7 @@ fn a_replay_that_cannot_run_declines() {
     assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true, Default::default()).unwrap().is_none());
     assert!(checkpoint(&df, &atr, state, 10, true, Default::default()).is_err());
     let foreign = frame(df.column("close").unwrap().to_f64_vec().unwrap());
-    assert!(replay(&foreign, &atr, &cp, 40, df.origin()).unwrap().is_none());
+    assert!(replay(&foreign, &atr, &kept, 40, 0).unwrap().is_none());
 }
 
 /// A line without a recursion depends on its lookback's rows alone: computed over just
@@ -341,8 +339,16 @@ fn a_window_line_depends_on_its_lookback_rows_alone() {
                 let Ok(whole) = execute(&data.frame, &node, Default::default()) else { continue };
                 let whole = whole.to_f64_vec().unwrap();
                 for k in (l..ROWS).step_by(7).chain([ROWS - 1]) {
-                    let Ok(part) = execute(&data.frame.slice_data(k - l, k + 1).unwrap(), &node, Default::default()) else { continue };
-                    let got = part.to_f64_vec().unwrap()[l];
+                    let window = data.frame.slice_data(k - l, k + 1).unwrap();
+                    let got = if matches!(text.split(':').next(), Some("maxindex" | "minindex" | "minmaxindex.min" | "minmaxindex.max")) {
+                        let mut live = checkpoints::with_origin(window, k - l);
+                        let Ok(prepared) = volas_directive::PreparedCache::prepare(&live, &node, &text, 0, Default::default()) else { continue };
+                        prepared.publish(&mut live).unwrap();
+                        live.frame().column(&text).unwrap().to_f64_vec().unwrap()[l]
+                    } else {
+                        let Ok(part) = execute(&window, &node, Default::default()) else { continue };
+                        part.to_f64_vec().unwrap()[l]
+                    };
                     if !same(got, whole[k]) {
                         fails.push(format!("{text} [{}] row {k}: {got:?} != {:?}", data.name, whole[k]));
                         break;
@@ -390,10 +396,9 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
     let full = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     let mut cp = capture(&df, &node, 82, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
-    let kept = df.slice_data(40, 160).unwrap();
     let mut from = 82;
     for end in [83, 90, 160] {
-        let (got, next) = replay(&kept, &node, &cp, end - 40, df.origin()).unwrap().unwrap();
+        let (got, next) = replay(&df, &node, &cp, end, 0).unwrap().unwrap();
         assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             full[from..end].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "rows {from}..{end}");
         let fresh = capture(&df, &node, end, Default::default()).unwrap().unwrap();

@@ -1,6 +1,6 @@
 //! Simple moving average batch and continuation rows share one guarded slide.
-use volas_numeric::exact::{Csum, CsumPair};
 use crate::guard::{Order, Slide, Window};
+use volas_numeric::exact::{Csum, CsumPair};
 
 /// Simple moving average (a window is valid only when fully populated). Row 0 is at
 /// absolute position `origin` (see [`volas_numeric::exact`]).
@@ -21,32 +21,46 @@ pub(crate) fn sma_in_band(data: &[f64], period: usize, origin: usize) -> Vec<f64
 
 /// SMA batch pass with optional terminal-state publication.
 #[inline]
-pub fn sma_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    states.sma_kernel(data, period, origin)
-}
-
-#[inline(always)]
-pub(crate) fn sma_sink_kernel<S: crate::pass::StateSink>(
-    data: &[f64], period: usize, origin: usize, states: &mut S,
+pub fn sma_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
 ) -> Vec<f64> {
     sma_pass_with::<false, false, false, S>(data, period, origin, false, states)
 }
 
-/// Window mean of terms produced inside one indicator: preserve arithmetic infinities.
-/// External inputs use `sma`; both paths share the exact slide and state layout.
-pub(crate) fn sma_internal(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-    sma_internal_pass(data, period, origin, &mut ())
+// Keep the production ValueSink specialization visible to assembly inspection.
+#[inline(never)]
+pub(crate) fn sma_value_kernel(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut crate::pass::ValueSink,
+) -> Vec<f64> {
+    sma_pass_with::<false, false, false, crate::pass::ValueSink>(
+        data, period, origin, false, states,
+    )
 }
 
 /// Capturing twin for internal arithmetic terms.
-pub(crate) fn sma_internal_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+pub(crate) fn sma_internal_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
     sma_internal_admitted_pass(data, period, origin, false, states)
 }
 
 /// A producing pass can already have proved its finite terms are bounded by
 /// INPUT_MAGNITUDE_LIMIT. Even a usize-sized sum of those terms stays finite.
 pub(crate) fn sma_internal_admitted_pass<S: crate::pass::StateSink>(
-    data: &[f64], period: usize, origin: usize, bounded: bool, states: &mut S,
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    bounded: bool,
+    states: &mut S,
 ) -> Vec<f64> {
     sma_pass_with::<true, false, false, S>(data, period, origin, bounded, states)
 }
@@ -66,13 +80,8 @@ fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, const IN_BAND: bool, 
         let src = data;
         let start = if IN_BAND { 0 } else { src.iter().position(|x| !x.is_nan()).unwrap_or(n) };
         let first = start + period - 1;
-        let mut out = if DIRECT {
-            crate::buf::OutBuf::warmup(n, first)
-        } else {
-            let Some(values) = states.output(n, f64::NAN) else { return Vec::new(); };
-            assert_eq!(values.len(), n);
-            crate::buf::OutBuf::from_initialized(values, first)
-        };
+        let Some(values) = states.reserve_output(n) else { return Vec::new(); };
+        let mut out = crate::buf::OutBuf::from_reserved(values, n, first);
         let pf = period as f64;
         let mut sum = Csum::default();
         let mut clean = true;
@@ -152,17 +161,21 @@ fn sma_pass_with[const INTERNAL: bool, const DIRECT: bool, const IN_BAND: bool, 
 
 #[inline(always)]
 unsafe fn finish_sma<const INTERNAL: bool, S: crate::pass::StateSink>(
-    out: crate::buf::OutBuf, src: &[f64], first: usize, bounded: bool,
+    out: crate::buf::OutBuf,
+    src: &[f64],
+    first: usize,
+    bounded: bool,
 ) -> Option<Vec<f64>> {
     // Read the initialized means before checking the debug write marker. A
     // failed speculative pass can contain a NaN with that marker's payload.
     // SAFETY: the caller initialized the entire output extent.
     let values = unsafe { out.initialized() };
-    let valid = bounded || if S::CAPTURE || INTERNAL {
-        crate::guard::finite_means(values, first)
-    } else {
-        valid_plain_means(src, values, first)
-    };
+    let valid = bounded
+        || if S::CAPTURE || INTERNAL {
+            crate::guard::finite_means(values, first)
+        } else {
+            valid_plain_means(src, values, first)
+        };
     valid.then(|| out.finish())
 }
 
@@ -194,14 +207,24 @@ fn sma_discards_a_speculative_mean_with_the_write_marker_payload() {
 #[inline(never)]
 fn valid_plain_means(src: &[f64], out: &[f64], first: usize) -> bool {
     const TERM_FLOOR: f64 = f64::from_bits((1023 - 760) << 52);
-    first >= out.len() || (crate::guard::finite_means(out, first)
-        && src.chunks(64).all(|block| block.iter().fold(true, |valid, &word| {
-            valid & !volas_numeric::ieee::below_floor(word, TERM_FLOOR)
-        })))
+    first >= out.len()
+        || (crate::guard::finite_means(out, first)
+            && src.chunks(64).all(|block| {
+                block.iter().fold(true, |valid, &word| {
+                    valid & !volas_numeric::ieee::below_floor(word, TERM_FLOOR)
+                })
+            }))
 }
 
 #[inline(always)]
-fn append_clean_state(out: &mut Vec<f64>, sum: Csum, period: usize, origin: usize, end: usize, start: usize) {
+fn append_clean_state(
+    out: &mut Vec<f64>,
+    sum: Csum,
+    period: usize,
+    origin: usize,
+    end: usize,
+    start: usize,
+) {
     let bad = period.min(end).saturating_sub(end - start);
     Slide::append_components(out, [sum], bad, origin + end);
 }
@@ -209,7 +232,13 @@ fn append_clean_state(out: &mut Vec<f64>, sum: Csum, period: usize, origin: usiz
 /// Publish a skipped all-missing prefix only at the requested ends.
 #[cold]
 #[inline(never)]
-fn record_missing_prefix<const K: usize>(states: &mut impl crate::pass::StateSink, len: usize, first: usize, period: usize, origin: usize) {
+fn record_missing_prefix<const K: usize>(
+    states: &mut impl crate::pass::StateSink,
+    len: usize,
+    first: usize,
+    period: usize,
+    origin: usize,
+) {
     let mut end = states.next_end(1, len);
     while end <= first {
         states.record_sized(end - 1, len, K * SMA_STATE, |out| {
@@ -217,7 +246,9 @@ fn record_missing_prefix<const K: usize>(states: &mut impl crate::pass::StateSin
                 Slide::append_components(out, [Csum::default()], period.min(end), origin + end);
             }
         });
-        if end == len { break; }
+        if end == len {
+            break;
+        }
         end = states.next_end(end + 1, len);
     }
 }
@@ -230,13 +261,21 @@ pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 
     states: &mut S, project: P,
 ) -> Vec<T> {
     let len = terms.len();
-    if origin.checked_add(len).is_none() { return vec![project([f64::NAN; 2]); len]; }
+    if origin.checked_add(len).is_none() {
+        let Some(mut out) = crate::pass::scratch::<T>(states, len, states.resident_bytes()) else {
+            return Vec::new();
+        };
+        out.resize(len, project([f64::NAN; 2]));
+        return out;
+    }
     if period == 0 || period > len || len <= first {
         return sma_pair_checked(terms, period, origin, states, project);
     }
     let divisor = period as f64;
     let ready = first + (period - 1).min(len - first);
-    let mut out = Vec::with_capacity(len);
+    let Some(mut out) = crate::pass::scratch::<T>(states, len, states.resident_bytes()) else {
+        return Vec::new();
+    };
     out.resize(ready, project([f64::NAN; 2]));
     let mut sum = CsumPair::default();
     if S::CAPTURE && first > 0 { record_missing_prefix::<2>(states, len, first, period, origin); }
@@ -278,44 +317,118 @@ pub(crate) fn sma_internal_pair[S: crate::pass::StateSink, T: Copy, P: Fn([f64; 
 
 #[cold]
 #[inline(never)]
-fn sma_pair_checked<S: crate::pass::StateSink, T>(terms: &[[f64; 2]], period: usize, origin: usize, states: &mut S, project: impl Fn([f64; 2]) -> T) -> Vec<T> {
+fn sma_pair_checked<S: crate::pass::StateSink, T>(
+    terms: &[[f64; 2]],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+    project: impl Fn([f64; 2]) -> T,
+) -> Vec<T> {
     states.restart();
+    let len = terms.len();
+    let Some(mut left_in) = crate::pass::scratch::<f64>(states, len, states.resident_bytes()) else {
+        return Vec::new();
+    };
+    let left_bytes = left_in.capacity() as u128 * 8;
+    let Some(mut right_in) = crate::pass::scratch::<f64>(states, len, states.resident_bytes() + left_bytes) else {
+        return Vec::new();
+    };
+    for &[x, y] in terms {
+        left_in.push(x);
+        right_in.push(y);
+    }
+    let inputs_live = left_bytes + right_in.capacity() as u128 * 8;
     let (mut a, mut b) = (states.child(), states.child());
-    let (left, right): (Vec<_>, Vec<_>) = terms.iter().map(|&[a, b]| (a, b)).unzip();
-    let left = sma_internal_pass(&left, period, origin, &mut a);
-    let right = sma_internal_pass(&right, period, origin, &mut b);
+    let left = a.with_resident(inputs_live, |a| sma_internal_pass(&left_in, period, origin, a));
+    drop(left_in);
+    let right_live = right_in.capacity() as u128 * 8 + left.capacity() as u128 * 8;
+    let right = b.with_resident(right_live, |b| sma_internal_pass(&right_in, period, origin, b));
+    drop(right_in);
     states.compose(left.len(), &[&a, &b], 0, |_, _| {});
-    left.into_iter().zip(right).map(|(a, b)| project([a, b])).collect()
+    if left.len() != len || right.len() != len {
+        return Vec::new();
+    }
+    let pairs_live = states.resident_bytes() + (left.capacity() + right.capacity()) as u128 * 8;
+    let Some(mut out) = crate::pass::scratch::<T>(states, len, pairs_live) else {
+        return Vec::new();
+    };
+    out.extend(left.into_iter().zip(right).map(|(a, b)| project([a, b])));
+    out
 }
 
 /// [`sma_pass`] by its careful slide from the first row. The states are the step's ([`sma_step`]).
-pub(crate) fn sma_slid_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+pub(crate) fn sma_slid_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
     sma_careful(data, period, origin, states)
 }
 
 // The cold pass separates infinities and NaNs from the finite accumulator.
 #[cold]
 #[inline(never)]
-fn sma_careful<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+fn sma_careful<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
+    match try_sma_careful(data, period, origin, states) {
+        Ok(out) => out,
+        Err(error) => {
+            states.allocation_failed(error);
+            Vec::new()
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_sma_careful<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> volas_core::Result<Vec<f64>> {
+    try_window_sum_careful::<true, S>(data, period, origin, states)
+}
+
+/// Shared nonfinite + amortized spill-budget sliding sum/mean kernel.
+/// `MEAN = true` evaluates SMA (`Order::AddDrop`, divided by `period`);
+/// `MEAN = false` evaluates SUM (`Order::AddReadDrop`, unscaled).
+#[inline(never)]
+pub(crate) fn try_window_sum_careful<const MEAN: bool, S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
     states.restart();
     let pf = period as f64;
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
-    let mut sum = Csum::default();
-    let mut bad = 0usize;
-    let (mut nan_cnt, mut pos_inf, mut neg_inf) = (0usize, 0usize, 0usize);
-    let mut amort: Option<volas_numeric::window::SlidingSum> = None;
-    let row = |j: usize| data[j];
-    let track_bad = |x: f64, delta: isize, bad: &mut usize, nans: &mut usize, pi: &mut usize, ni: &mut usize| {
-        *bad = bad.wrapping_add_signed(delta);
-        if x.is_nan() {
-            *nans = nans.wrapping_add_signed(delta);
-        } else if x.is_sign_positive() {
-            *pi = pi.wrapping_add_signed(delta);
-        } else {
-            *ni = ni.wrapping_add_signed(delta);
-        }
+    let Some(mut out) = states.output(n, f64::NAN) else {
+        return Ok(Vec::new());
     };
+    let mut sum = Csum::default();
+    let mut bad = super::NonFiniteCounts::default();
+    let scratch = std::cell::OnceCell::<volas_numeric::SpillBudget>::new();
+    let workspace = states.workspace();
+    let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
+    let recovery = |live| {
+        if scratch.get().is_none() {
+            let grant =
+                crate::admission::sum_recovery_budget(data, period, workspace.as_ref(), live)?;
+            let _ = scratch.set(grant);
+        }
+        let budget = scratch.get().expect("admitted sum recovery");
+        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace.as_ref(), live)?;
+        budget.set_limit(limit).map_err(memory)?;
+        Ok::<_, volas_core::VolasError>(Some(budget))
+    };
+    let row = |j: usize| data[j];
     let mut from = 0;
     while from < n {
         let end = states.next_end(from + 1, n);
@@ -326,68 +439,109 @@ fn sma_careful<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: u
                     sum.add(x);
                 }
             } else {
-                track_bad(x, 1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+                bad.add(x);
             }
-            if i >= period {
+            if MEAN && i >= period {
                 let old = data[i - period];
                 if old.is_finite() {
                     if amort.is_none() {
                         sum.sub(old);
                     }
                 } else {
-                    track_bad(old, -1, &mut bad, &mut nan_cnt, &mut pos_inf, &mut neg_inf);
+                    bad.remove(old);
                 }
             }
-            if let Some(a) = &mut amort {
-                a.step(i, period, n, &row);
-            } else if i + 1 >= period && !sum.is_exact() {
-                sum = Csum::of(data[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()));
-                if !sum.is_exact() {
-                    let mut a = volas_numeric::window::SlidingSum::default();
-                    a.step(i, period, n, &row);
-                    amort = Some(a);
-                }
-            }
+            let live = crate::pass::output_resident(states, &out);
             if i + 1 >= period {
-                out[i] = if bad == 0 {
-                    if let Some(a) = &amort {
-                        let c = a.csum_state();
-                        let m = c.mean(pf);
-                        if c.is_exact() && m.is_finite() { m } else { a.mean_value(pf) }
-                    } else {
-                        let m = sum.mean(pf);
-                        if m.is_finite() {
-                            m
+                if let Some(a) = &mut amort {
+                    recovery(live)?;
+                    a.try_step(i, period, n, &row).map_err(memory)?;
+                } else if !sum.is_exact() {
+                    let budget = recovery(live)?;
+                    sum = Csum::try_of(
+                        data[i + 1 - period..=i]
+                            .iter()
+                            .copied()
+                            .filter(|&v| v.is_finite()),
+                        budget,
+                    )
+                    .map_err(memory)?;
+                    if !sum.is_exact() {
+                        let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
+                        a.try_step(i, period, n, &row).map_err(memory)?;
+                        amort = Some(a);
+                    }
+                }
+                out[i] = if !bad.has_any() {
+                    if MEAN {
+                        if let Some(a) = &amort {
+                            let c = a.try_csum_state().map_err(memory)?;
+                            let m = c.mean(pf);
+                            if c.is_exact() && m.is_finite() {
+                                m
+                            } else {
+                                a.try_mean_value(pf).map_err(memory)?
+                            }
                         } else {
-                            let mut a = volas_numeric::window::SlidingSum::default();
-                            a.step(i, period, n, &row);
-                            let val = a.mean_value(pf);
-                            amort = Some(a);
-                            val
+                            let m = sum.mean(pf);
+                            if m.is_finite() {
+                                m
+                            } else {
+                                let budget = recovery(live)?;
+                                let mut a =
+                                    volas_numeric::window::SlidingSumState::with_budget(budget);
+                                a.try_step(i, period, n, &row).map_err(memory)?;
+                                let val = a.try_mean_value(pf).map_err(memory)?;
+                                amort = Some(a);
+                                val
+                            }
+                        }
+                    } else {
+                        match &amort {
+                            Some(a) => a.try_sum_value().map_err(memory)?,
+                            None => sum.value(),
                         }
                     }
                 } else {
-                    let s = if nan_cnt > 0 || (pos_inf > 0 && neg_inf > 0) {
-                        f64::NAN
-                    } else if pos_inf > 0 {
-                        f64::INFINITY
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    s / pf
+                    let s = bad.sum_value();
+                    if MEAN { s / pf } else { s }
                 };
+                if !MEAN {
+                    let old = data[i + 1 - period];
+                    if old.is_finite() {
+                        if amort.is_none() {
+                            sum.sub(old);
+                        }
+                    } else {
+                        bad.remove(old);
+                    }
+                }
             }
         }
-        states.record_sized(end - 1, n, SMA_STATE, |buf| {
-            let state_sum = match &amort {
-                Some(a) => a.csum_state(),
-                None => sum,
-            };
-            Slide::append_components(buf, [state_sum], bad, origin + end);
+        let state_sum = match &amort {
+            Some(a) if MEAN => a.try_csum_state().map_err(memory)?,
+            Some(a) => {
+                let last = end - 1;
+                if last + 1 >= period {
+                    a.try_csum_state_without(data[last + 1 - period])
+                        .map_err(memory)?
+                } else {
+                    a.try_csum_state().map_err(memory)?
+                }
+            }
+            None => sum,
+        };
+        let spill_owned = scratch
+            .get()
+            .map_or(0, volas_numeric::SpillBudget::live_bytes);
+        states.with_resident(spill_owned, |states| {
+            states.record_sized(end - 1, n, SMA_STATE, |buf| {
+                Slide::append_components(buf, [state_sum], bad.total(), origin + end);
+            });
         });
         from = end;
     }
-    out
+    Ok(out)
 }
 
 /// One row of [`sma`] over the series `term`, resumed from `slide` (rows `0..i` slid):
@@ -405,7 +559,11 @@ pub(crate) fn sma_row(
 
 /// Project a retained sum only when both words represent it exactly.
 #[inline(always)]
-pub(crate) fn mean_from_sum<I: Iterator<Item = f64>>(sum: &Csum, period: usize, rows: impl FnOnce() -> I) -> f64 {
+pub(crate) fn mean_from_sum<I: Iterator<Item = f64>>(
+    sum: &Csum,
+    period: usize,
+    rows: impl FnOnce() -> I,
+) -> f64 {
     let divisor = period as f64;
     if sum.is_exact() && sum.is_finite() {
         sum.mean(divisor)
@@ -443,7 +601,8 @@ pub(crate) fn sma_step(
     if period == 0 || next.len() != SMA_STATE {
         return None;
     }
-    let mut slide = Slide::<1>::from_state(state)?.counting(Order::AddDrop, period, row, |j| term(j).is_finite())?;
+    let mut slide = Slide::<1>::from_state(state)?
+        .counting(Order::AddDrop, period, row, |j| term(j).is_finite())?;
     let value = super::sma_row(&mut slide, period, row, term);
     slide.write_state(next);
     Some(value)
@@ -453,25 +612,35 @@ impl Slide<1> {
     /// Advance the internal SMA and publish the slide only after recovery succeeds.
     #[inline(always)]
     pub(crate) fn try_sma_internal_step(
-        self, period: usize, row: usize, term: impl Fn(usize) -> f64, next: &mut [f64],
-        workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+        self,
+        period: usize,
+        row: usize,
+        term: impl Fn(usize) -> f64,
+        next: &mut [f64],
+        workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+        resident: u128,
     ) -> volas_core::Result<Option<f64>> {
         if next.len() != SMA_STATE {
             return Ok(None);
         }
         let present = |x: f64| x.is_finite();
-        let Some(mut slide) = self.counting(Order::AddDrop, period, row, |j| present(term(j))) else {
+        let Some(mut slide) = self.counting(Order::AddDrop, period, row, |j| present(term(j)))
+        else {
             return Ok(None);
         };
         let scratch = std::cell::OnceCell::new();
-        let budget = || crate::window::scratch::lazy_sum_recovery(&scratch, period, workspace, resident);
+        let budget = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident);
         let memory = |_| volas_core::VolasError::Memory("cannot reserve SMA recovery".into());
         let mut failure = None;
-        let window = slide.row_with_recovery(Order::AddDrop, period, row, |j| {
-            let value = term(j);
-            ([value], present(value))
-        }, |rows| {
-            match budget().and_then(|budget| {
+        let window = slide.row_with_recovery(
+            Order::AddDrop,
+            period,
+            row,
+            |j| {
+                let value = term(j);
+                ([value], present(value))
+            },
+            |rows| match budget().and_then(|budget| {
                 Csum::try_of(rows.map(&term).filter(|&x| present(x)), Some(budget)).map_err(memory)
             }) {
                 Ok(sum) => [sum],
@@ -479,23 +648,28 @@ impl Slide<1> {
                     failure = Some(error);
                     [Csum::default()]
                 }
-            }
-        });
+            },
+        );
         if let Some(error) = failure {
             return Err(error);
         }
         let divisor = period as f64;
         let value = match window {
             Window::Partial => f64::NAN,
-            Window::Bad => crate::guard::own_sums(row + 1 - period..=row, |j| [term(j)])[0] / divisor,
+            Window::Bad => {
+                crate::guard::own_sums(row + 1 - period..=row, |j| [term(j)])[0] / divisor
+            }
             Window::Sums([sum]) => {
                 let mean = sum.mean(divisor);
                 if sum.is_exact() && mean.is_finite() {
                     mean
                 } else {
                     volas_numeric::exact::ExactExpansion::try_mean_of_unit_terms(
-                        (row + 1 - period..=row).map(&term), divisor, budget()?,
-                    ).map_err(memory)?
+                        (row + 1 - period..=row).map(&term),
+                        divisor,
+                        budget()?,
+                    )
+                    .map_err(memory)?
                 }
             }
         };
@@ -503,4 +677,3 @@ impl Slide<1> {
         Ok(Some(value))
     }
 }
-

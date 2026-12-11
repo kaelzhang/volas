@@ -1,8 +1,8 @@
 use volas_core::{
-    Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, NanPolicy, ReductionOptions, Tz, Validity,
-    VolasError,
+    Column, ColumnView, CombineOp, DType, DataFrame, Index, IndexKind, MemoryBudget, NanPolicy, ReductionOptions, Tz,
+    Validity, VolasError,
 };
-use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, OpenPeriod, PeriodAggregate, TimeFrame};
+use volas_time::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, FoldOutcome, FormingBar, TimeFrame};
 
 const MINUTE: i64 = 60_000_000_000;
 const FRAME: TimeFrame = TimeFrame::Min5;
@@ -44,7 +44,7 @@ fn assert_same_values(actual: &DataFrame, expected: &DataFrame) {
 
     for (left, right) in actual.columns().iter().zip(expected.columns()) {
         assert_eq!(left.dtype(), right.dtype());
-        assert_eq!(left.validity_mask(true), right.validity_mask(true));
+        assert_eq!(left.validity_mask(true).unwrap(), right.validity_mask(true).unwrap());
         for row in 0..left.len() {
             if left.is_valid(row) {
                 match left.dtype() {
@@ -186,12 +186,12 @@ fn into_parts_preserves_empty_raw_schema() {
         vec![("price", Column::f32(vec![])), ("lots", Column::i32(vec![]))],
     );
     let cumulator = Cumulator::from_frame(&raw, FRAME, AggSpec::new(Agg::Count, [])).unwrap();
-    let (output, open, aggregate, empty_seed) = cumulator.into_parts().unwrap();
+    let (output, forming) = cumulator.into_parts().unwrap();
 
-    assert!(open.is_none());
-    assert!(aggregate.is_none());
-    let empty_seed = empty_seed.expect("empty input should retain its raw schema");
-    assert_same_values(&empty_seed, &raw);
+    let forming = forming.expect("empty input should retain its FormingBar seed");
+    assert!(forming.bars().is_none());
+    let empty_seed = forming.empty_raw_seed().expect("empty input should retain its raw schema");
+    assert_same_values(empty_seed, &raw);
     assert_eq!(output.height(), 0);
     assert_eq!(output.names(), raw.names());
     assert!(output.columns().iter().all(|column| column.dtype() == DType::I64));
@@ -217,19 +217,21 @@ fn threshold_survives_seed_correction_and_rollover() {
         assert_eq!(last.columns()[0].is_valid(0), valid);
         if valid { assert_eq!(last.columns()[0].get_f64(0), value); }
         assert_same_values(&live.frame().unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
-        let open = live.open_period().unwrap();
-        let rebuilt = PeriodAggregate::new(open, &spec, FRAME, &raw.index().tz()).unwrap();
-        assert_same_values(rebuilt.current(), &last);
+        let bars = live.forming_bar().unwrap().bars().unwrap().clone();
+        let mut budget = MemoryBudget::host_default();
+        let mut rebuilt = FormingBar::from_bars(bars, FRAME, spec.clone(), &mut budget).unwrap();
+        assert_same_values(&rebuilt.refold(&mut budget).unwrap(), &last);
     }
     let last = live.last().unwrap().unwrap();
-    let seeded = live.open_period().unwrap().clone();
-    let mut restart = PeriodAggregate::new(&seeded, &spec, FRAME, &raw.index().tz()).unwrap();
-    assert_same_values(restart.current(), &last);
+    let seeded = live.forming_bar().unwrap().bars().unwrap().clone();
+    let mut budget = MemoryBudget::host_default();
+    let mut restart = FormingBar::from_bars(seeded, FRAME, spec.clone(), &mut budget).unwrap();
+    assert_same_values(&restart.refold(&mut budget).unwrap(), &last);
     let next = volume(&[10], vec![40.], &[true]);
     let different = spec.clone().with_reduction_options(ReductionOptions { min_count: 1, ..options });
-    assert!(matches!(restart.check_restart(&next, &different), Err(VolasError::Value(_))));
-    restart.check_restart(&next, &spec).unwrap().land();
-    assert!(!restart.current().columns()[0].is_valid(0));
+    assert!(!restart.spec().equivalent_for(&different, &["volume".into()]));
+    let rolled = restart.rollover(&next, 0, &mut budget).unwrap();
+    assert!(!rolled.columns()[0].is_valid(0));
 }
 
 #[test]
@@ -239,113 +241,73 @@ fn invalid_live_and_bulk_input_leave_every_snapshot_unchanged() {
     let raw = volume(&[0, 5, 6], vec![10., 20., 30.], &[true; 3]);
     let mut live = Cumulator::from_frame(&raw, FRAME, spec).unwrap();
     let before = live.frame().unwrap();
-    let before_raw = live.open_period().unwrap().bars().clone();
-    let before_prefix = live.period_aggregate().unwrap().prefix(true).unwrap().clone();
+    let before_raw = live.forming_bar().unwrap().bars().unwrap().clone();
     for invalid in [
         volume(&[6], vec![f64::NAN], &[true]),
         volume(&[7, 10, 11], vec![40., 50., f64::NAN], &[true; 3]),
     ] {
         assert!(matches!(live.append(&invalid), Err(VolasError::Value(_))));
         assert_same_values(&live.frame().unwrap(), &before);
-        assert_same_values(live.open_period().unwrap().bars(), &before_raw);
-        assert_same_values(live.period_aggregate().unwrap().prefix(true).unwrap(), &before_prefix);
+        assert_same_values(live.forming_bar().unwrap().bars().unwrap(), &before_raw);
     }
+    // Verify the before-last checkpoint (20.0) survived the rejected appends via a valid re-send.
+    live.append(&volume(&[6], vec![100.], &[true])).unwrap();
+    assert_eq!(live.last().unwrap().unwrap().columns()[0].get_f64(0), 120.);
 }
 
 #[test]
 fn forming_fold_checks_every_column_before_publication() {
-    use volas_core::{FoldLayout, MemoryBudget};
-
-    let mut target = bars(&[0], vec![("high", Column::f64(vec![10.])), ("volume", Column::f64(vec![100.]))]);
+    let original = bars(&[0], vec![("high", Column::f64(vec![10.])), ("volume", Column::f64(vec![100.]))]);
     let incoming = bars(&[1], vec![("high", Column::f64(vec![12.])), ("volume", Column::f64(vec![f64::NAN]))]);
-    let ops = [(0, 0, CombineOp::Max), (1, 1, CombineOp::Sum)];
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
-    let original = target.clone();
-    let spec = AggSpec::ohlcv();
-    let layout = FoldLayout::new(&original, |name| spec.agg_for(name).as_combine_op(), options).unwrap();
+    let spec = AggSpec::ohlcv().with_reduction_options(options);
     let mut budget = MemoryBudget::host_default();
-    let mut checkpoint = layout.seed_checkpoint(&original, &[0], &mut budget).unwrap();
-    let fold = target.check_forming_fold(0, &incoming, 0, &ops, options, &mut checkpoint).unwrap();
-    assert!(matches!(fold.land_with_budget(&mut budget), Err(VolasError::Value(_))));
-    assert_same_values(&target, &original);
-    assert!(!checkpoint.has_previous());
+    let mut forming = FormingBar::from_bars(original.clone(), FRAME, spec, &mut budget).unwrap();
+    assert!(matches!(forming.fold_bar(&incoming, 0, &mut budget), Err(VolasError::Value(_))));
+    assert_same_values(forming.bars().unwrap(), &original);
+    assert_same_values(&forming.refold(&mut budget).unwrap(), &original);
 }
 
 #[test]
 fn forming_replay_revises_only_the_changed_generation() {
-    use volas_core::IndicatorOptions;
-
-    let mut target = bars(&[0, 5], vec![("close", Column::f64(vec![10., 0.]))]);
+    let seed = bars(&[5], vec![("close", Column::f64(vec![0.]))]);
     let incoming = bars(&[6], vec![("close", Column::f64(vec![-0.]))]);
-    let ops = [(0, 0, CombineOp::Replace)];
-    let options = ReductionOptions::default();
-    let binding = |frame: &DataFrame, end| {
-        frame.checkpoint_binding("close".into(), IndicatorOptions::default(), 0, end).unwrap()
+    let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::from_bars(seed, FRAME, AggSpec::ohlcv(), &mut budget).unwrap();
+    let FoldOutcome::Updated { row, .. } = forming.fold_bar(&incoming, 0, &mut budget).unwrap() else {
+        panic!("expected same-period update");
     };
-    let prefix = binding(&target, 1);
-    let former = binding(&target, 2);
-
-    target.check_refold_forming_row(1, &incoming, &ops, options).unwrap()
-        .land().unwrap();
-    assert!(target.proves_checkpoint(&prefix));
-    assert!(!target.proves_checkpoint(&former));
-    assert_eq!(target.columns()[0].get_f64(1).to_bits(), (-0.0_f64).to_bits());
-
-    let revised = binding(&target, 2);
-    target.check_refold_forming_row(1, &incoming, &ops, options).unwrap()
-        .land().unwrap();
-    assert!(target.proves_checkpoint(&revised));
-    let probe = target.forming_fold_probe().unwrap();
-    let history = probe.continuation().unwrap().source_history;
-    assert_eq!(probe.origin(), 1);
-    assert_eq!(history.spans.len(), 1);
-    assert_eq!(history.generation_at(1), Some(revised.source));
+    assert_eq!(row.columns()[0].get_f64(0).to_bits(), (-0.0_f64).to_bits());
+    let FoldOutcome::Updated { row, .. } = forming.fold_bar(&incoming, 0, &mut budget).unwrap() else {
+        panic!("expected same-period resend");
+    };
+    assert_eq!(row.columns()[0].get_f64(0).to_bits(), (-0.0_f64).to_bits());
 }
 
 #[test]
 fn raw_source_directory_reservation_shares_the_fold_budget() {
-    use volas_core::{FoldLayout, MemoryBudget};
+    let seed = bars(&[0], vec![("volume", Column::f64(vec![1.]))]);
+    let next = bars(&[1], vec![("volume", Column::f64(vec![2.]))]);
+    let mut forming = FormingBar::from_bars(seed, FRAME, AggSpec::ohlcv(), &mut MemoryBudget::host_default()).unwrap();
 
-    let seed = DataFrame::from_columns(vec![], vec![], 1).unwrap();
-    let layout = FoldLayout::new(&seed, |_| CombineOp::Keep, ReductionOptions::default()).unwrap();
-    let mut checkpoint = layout.seed_checkpoint(&seed, &[0], &mut MemoryBudget::host_default()).unwrap();
-    let mut raw = seed.clone();
-    let mut current = seed.clone();
-    let mut before = seed.clone();
-    let input = layout.admit(&seed, &seed).unwrap();
-    let bar = input.bar(0).unwrap();
-    let mut raw_layout = None;
-    let original = raw.continuation().unwrap();
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let error = forming.fold_bar(&next, 0, &mut tight).unwrap_err();
+    assert!(matches!(error, VolasError::Memory(_)), "{error:?}");
+    assert_eq!(tight.committed(), 0);
+    assert_eq!(forming.bars().unwrap().height(), 1);
 
-    // Price the candidate in the same layout with the raw append absent.
-    // The forked raw frame then has to seal its old span in the same budget.
-    let branch_bytes = bar.prepare_checkpoint(
-        &mut current.clone(), &mut before.clone(), &[], &mut checkpoint.clone(), false,
-    ).unwrap().land(&mut MemoryBudget::host_default(), |budget| Ok(budget.committed())).unwrap();
-    let mut budget = MemoryBudget::with_cap(Some(u64::try_from(branch_bytes).unwrap()));
-    let append = bar.prepare_append_cached(&mut raw, &mut raw_layout).unwrap();
-    let error = bar.prepare_checkpoint(&mut current, &mut before, &[], &mut checkpoint, false).unwrap()
-        .land(&mut budget, |budget| append.reserve(budget)).err().unwrap();
-    assert!(matches!(&error, VolasError::Memory(message) if message.contains("source history")), "{error:?}");
-    assert_eq!(budget.committed(), 0);
-    assert_eq!(raw.height(), 1);
-    assert_eq!(raw.continuation().unwrap(), original);
-    assert!(!checkpoint.has_previous());
-
-    let append = bar.prepare_append_cached(&mut raw, &mut raw_layout).unwrap();
-    bar.prepare_checkpoint(&mut current, &mut before, &[], &mut checkpoint, false).unwrap()
-        .land(&mut MemoryBudget::host_default(), |budget| append.reserve(budget)).unwrap().land();
-    let history = raw.continuation().unwrap().source_history;
-    assert_eq!(raw.height(), 2);
-    assert_eq!(history.generation_at(0), original.source_history.generation_at(0));
-    assert_ne!(history.generation_at(0), history.generation_at(1));
-    assert!(checkpoint.has_previous());
+    let FoldOutcome::Updated { row, replaced_last_fine } =
+        forming.fold_bar(&next, 0, &mut MemoryBudget::host_default()).unwrap()
+    else {
+        panic!("expected same-period update");
+    };
+    assert!(!replaced_last_fine);
+    assert_eq!(forming.bars().unwrap().height(), 2);
+    assert_eq!(row.columns()[0].get_f64(0), 3.);
 }
 
 #[test]
 fn forming_fold_continues_below_threshold_with_the_raw_participation() {
-    use volas_core::{FoldLayout, MemoryBudget};
-
     for skipna in [true, false] {
         let options = ReductionOptions { skipna, min_count: 2, ..ReductionOptions::default() };
         let spec = AggSpec::new(Agg::Sum, [("open".into(), Agg::First)])
@@ -355,20 +317,21 @@ fn forming_fold_continues_below_threshold_with_the_raw_participation() {
             ("open", Column::f64(vec![10., 20.])),
         ]);
         let first = raw.slice_data(0, 1).unwrap();
-        let mut target = cumulate(&first, FRAME, &spec).unwrap();
-        assert!(target.columns().iter().all(|col| !col.is_valid(0)));
         let mut budget = MemoryBudget::host_default();
-        let layout = FoldLayout::new(&raw, |name| spec.agg_for(name).as_combine_op(), options).unwrap();
-        let mut checkpoint = layout.seed_checkpoint(&raw, &[0], &mut budget).unwrap();
-        let ops = [(0, 0, CombineOp::Sum), (1, 1, CombineOp::Keep)];
-        let rejected = target.check_forming_fold(0, &raw, 1, &ops, options, &mut checkpoint).unwrap()
-            .land_with_budget(&mut MemoryBudget::with_cap(Some(0)));
-        assert!(matches!(rejected, Err(VolasError::Memory(_))));
-        assert!(target.columns().iter().all(|col| !col.is_valid(0)));
-        assert!(!checkpoint.has_previous());
-        target.check_forming_fold(0, &raw, 1, &ops, options, &mut checkpoint).unwrap()
-            .land_with_budget(&mut budget).unwrap();
+        let mut forming = FormingBar::from_bars(first.clone(), FRAME, spec.clone(), &mut budget).unwrap();
+        assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
 
+        let rejected = forming.fold_bar(&raw, 1, &mut MemoryBudget::with_cap(Some(0)));
+        assert!(matches!(rejected, Err(VolasError::Memory(_))));
+        assert_eq!(forming.bars().unwrap().height(), 1);
+        assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
+
+        let FoldOutcome::Updated { row: target, replaced_last_fine } =
+            forming.fold_bar(&raw, 1, &mut budget).unwrap()
+        else {
+            panic!("expected same-period update");
+        };
+        assert!(!replaced_last_fine);
         assert!(target.columns().iter().all(|col| col.is_valid(0)));
         assert_eq!(target.columns()[0].as_f64(), Some(&[150.][..]));
         assert_eq!(target.columns()[1].as_f64(), Some(&[10.][..]));
@@ -382,23 +345,21 @@ fn forming_fold_continues_below_threshold_with_the_raw_participation() {
 
 #[test]
 fn forming_fold_retains_valid_nan_and_actual_na_below_threshold() {
-    use volas_core::{FoldLayout, MemoryBudget};
-
     let options = ReductionOptions { skipna: false, min_count: 2, ..ReductionOptions::default() };
     let spec = AggSpec::new(Agg::Sum, []).with_reduction_options(options);
     let raw = bars(&[0, 1, 2], vec![
         ("nan", Column::f64(vec![f64::NAN, 10., 20.])),
         ("na", masked(vec![99., 10., 20.], &[false, true, true])),
     ]);
-    let mut target = cumulate(&raw.slice_data(0, 1).unwrap(), FRAME, &spec).unwrap();
-    assert!(target.columns().iter().all(|col| !col.is_valid(0)));
-    let layout = FoldLayout::new(&raw, |_| CombineOp::Sum, options).unwrap();
     let mut budget = MemoryBudget::host_default();
-    let mut checkpoint = layout.seed_checkpoint(&raw, &[0], &mut budget).unwrap();
-    let ops = [(0, 0, CombineOp::Sum), (1, 1, CombineOp::Sum)];
+    let mut forming = FormingBar::from_bars(raw.slice_data(0, 1).unwrap(), FRAME, spec.clone(), &mut budget).unwrap();
+    assert!(forming.refold(&mut budget).unwrap().columns().iter().all(|col| !col.is_valid(0)));
+    let mut target = forming.refold(&mut budget).unwrap();
     for row in 1..raw.height() {
-        target.check_forming_fold(0, &raw, row, &ops, options, &mut checkpoint).unwrap()
-            .land_with_budget(&mut budget).unwrap();
+        let FoldOutcome::Updated { row: updated, .. } = forming.fold_bar(&raw, row, &mut budget).unwrap() else {
+            panic!("expected same-period update");
+        };
+        target = updated;
     }
     assert!(target.columns()[0].is_valid(0));
     assert!(target.columns()[0].get_f64(0).is_nan());
@@ -454,10 +415,11 @@ fn snapshot_and_live_seed_preserve_effective_options() {
     assert!(!restored.equivalent_for(&AggSpec::ohlcv(), &columns));
 
     let input = volume(&[0, 1], vec![-0.0, f64::NAN], &[true, false]);
-    let seeded = OpenPeriod::new(input.clone()).unwrap();
-    let aggregate = PeriodAggregate::new(&seeded, &restored, FRAME, &input.index().tz()).unwrap();
-    assert_same_values(aggregate.current(), &cumulate(&input, FRAME, &spec).unwrap());
-    assert!(!aggregate.current().columns()[0].is_valid(0));
+    let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::from_bars(input.clone(), FRAME, restored, &mut budget).unwrap();
+    let current = forming.refold(&mut budget).unwrap();
+    assert_same_values(&current, &cumulate(&input, FRAME, &spec).unwrap());
+    assert!(!current.columns()[0].is_valid(0));
 }
 
 #[test]
@@ -547,51 +509,42 @@ fn thresholded_float_prefix_keeps_unrounded_contributions() {
         live.append(&incoming).unwrap();
         raw.append(&incoming).unwrap();
         assert_same_values(&live.frame().unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
-        assert!(!live.period_aggregate().unwrap().prefix(true).unwrap().columns()[0].is_valid(0));
+        let prefix_bars = live.forming_bar().unwrap().bars().unwrap().slice_data(0, 2).unwrap();
+        assert!(!aggregate_period(&prefix_bars, &spec, FRAME, &raw.index().tz()).unwrap().columns()[0].is_valid(0));
     }
     assert_eq!(live.last().unwrap().unwrap().columns()[0].as_f64(), Some(&[1.][..]));
 }
 
 #[test]
 fn failed_displayed_fold_preserves_raw_current_previous_and_target() {
-    use volas_core::FoldLayout;
-    use volas_time::TimedBar;
-
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     let spec = AggSpec::new(Agg::Sum, []).with_reduction_options(options);
     let initial = bars(&[0, 1], vec![
         ("first", Column::f64(vec![1., 2.])), ("second", Column::f64(vec![3., 4.])),
     ]);
     let tz = initial.index().tz();
-    let mut open = OpenPeriod::new(initial.clone()).unwrap();
-    let mut state = PeriodAggregate::new(&open, &spec, FRAME, &tz).unwrap();
-    let mut target = state.current().clone();
-    let snapshot = target.clone();
-    let previous = state.prefix(true).unwrap().clone();
-    let layout = FoldLayout::new(open.bars(), |_| CombineOp::Sum, options).unwrap().project(&target).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::from_bars(initial.clone(), FRAME, spec.clone(), &mut budget).unwrap();
+    let snapshot = forming.refold(&mut budget).unwrap();
 
     let invalid = bars(&[1], vec![
         ("first", Column::f64(vec![20.])), ("second", Column::f64(vec![f64::NAN])),
     ]);
-    let batch = layout.admit(open.bars(), &invalid).unwrap();
-    let bar = batch.bar(0).unwrap();
-    let timed = TimedBar::new(&bar, FRAME, &tz).unwrap();
-    let push = open.check_timed(&timed).unwrap();
-    assert!(matches!(state.fold_bar(&mut target, push), Err(VolasError::Value(_))));
-    assert_same_values(&target, &snapshot);
-    assert_same_values(state.current(), &snapshot);
-    assert_same_values(state.prefix(true).unwrap(), &previous);
-    assert_same_values(open.bars(), &initial);
+    assert!(matches!(forming.fold_bar(&invalid, 0, &mut budget), Err(VolasError::Value(_))));
+    assert_same_values(&forming.refold(&mut budget).unwrap(), &snapshot);
+    assert_same_values(forming.bars().unwrap(), &initial);
 
     let corrected = bars(&[1], vec![
         ("first", Column::f64(vec![5.])), ("second", Column::f64(vec![6.])),
     ]);
-    let batch = layout.admit(open.bars(), &corrected).unwrap();
-    let bar = batch.bar(0).unwrap();
-    let timed = TimedBar::new(&bar, FRAME, &tz).unwrap();
-    let push = open.check_timed(&timed).unwrap();
-    state.fold_bar(&mut target, push).unwrap();
-    assert_same_values(&target, &aggregate_period(open.bars(), &spec, FRAME, &tz).unwrap());
-    assert_same_values(&target, state.current());
-    assert_same_values(state.prefix(true).unwrap(), &previous);
+    let FoldOutcome::Updated { row: target, replaced_last_fine } =
+        forming.fold_bar(&corrected, 0, &mut budget).unwrap()
+    else {
+        panic!("expected same-period correction");
+    };
+    assert!(replaced_last_fine);
+    assert_same_values(&target, &aggregate_period(forming.bars().unwrap(), &spec, FRAME, &tz).unwrap());
+    assert_same_values(&target, &forming.refold(&mut budget).unwrap());
+    assert_eq!(target.columns()[0].as_f64(), Some(&[6.][..]));
+    assert_eq!(target.columns()[1].as_f64(), Some(&[9.][..]));
 }

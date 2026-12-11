@@ -67,11 +67,11 @@ count_fn() { # $1 keep|nokeep  $2 crate  $3 fn  $4 max|loop32|column-span|-
   if [ "$3" = CheckpointFold::candidate ]; then
     # Generic validation can produce multiple bodies. Gate the exact
     # specialization actually called by the forming landing entry.
-    target="$(asm_body "$asm" PreparedCheckpoint::land_forming | awk '
+    target="$(asm_body "$asm" PreparedCheckpoint::land_checked | awk '
       $1 == "bl" && $2 ~ /14CheckpointFold9candidate17h[0-9a-f]+E$/ {print $2}
     ' | sort -u)"
     if [ -z "$target" ] || [[ "$target" == *$'\n'* ]]; then
-      echo "hot-asm: missing or ambiguous candidate call from land_forming" >&2
+      echo "hot-asm: missing or ambiguous candidate call from land_checked" >&2
       return 2
     fi
   fi

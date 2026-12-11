@@ -1,15 +1,15 @@
 //! Datetime parsing / formatting for the `DatetimeIndex`. Storage is **UTC
 //! epoch-ns**; per-frame display/matching tz lives in [`crate::tz`].
 
-use std::cmp::Ordering;
-
-use volas_numeric::ieee::finite_parts;
-
-use crate::column::CmpOp;
 use crate::error::{Result, VolasError};
 use crate::tz::Tz;
 
-const NS_PER_SEC: i64 = 1_000_000_000;
+/// Nanoseconds per second.
+pub const NS_PER_SEC: i64 = 1_000_000_000;
+/// Seconds per standard 24-hour day.
+pub const SECS_PER_DAY: i64 = 86_400;
+/// Nanoseconds per standard 24-hour day.
+pub const NS_PER_DAY: i64 = SECS_PER_DAY * NS_PER_SEC;
 
 /// The reserved NumPy and pandas `NaT` encoding. A datetime column uses
 /// validity for missing cells and excludes this integer from its instant range.
@@ -31,6 +31,65 @@ pub fn instant(ns: Option<i64>) -> Result<i64> {
 /// rounding arithmetic), so no step of the computation can wrap first.
 pub fn instant_wide(ns: i128) -> Result<i64> {
     instant(i64::try_from(ns).ok())
+}
+
+/// Convert a civil wall clock with an exact UTC offset in nanoseconds east of UTC
+/// into exact UTC epoch nanoseconds in wide arithmetic.
+pub fn offset_wall_ns_exact(wall: &Civil, offset_ns: i64) -> i128 {
+    wall.epoch_nanoseconds() - i128::from(offset_ns)
+}
+
+/// Convert a civil wall clock with a fixed UTC offset (seconds east of UTC)
+/// into exact UTC epoch nanoseconds in wide arithmetic.
+pub fn offset_wall_ns(wall: &Civil, offset_secs: i32) -> i128 {
+    offset_wall_ns_exact(wall, i64::from(offset_secs) * NS_PER_SEC)
+}
+
+/// Convert a civil wall clock with a fixed UTC offset (seconds east of UTC)
+/// into a validated UTC `datetime64[ns]` instant.
+pub fn offset_wall_instant(wall: &Civil, offset_secs: i32) -> Result<i64> {
+    instant_wide(offset_wall_ns(wall, offset_secs))
+}
+
+/// Combine normalized timedelta parts (`days`, `seconds`, `microseconds`,
+/// `nanoseconds`) into exact nanoseconds using checked `i128` arithmetic.
+pub fn duration_parts_to_ns(days: i128, seconds: i128, micros: i128, nanos: i128) -> Result<i128> {
+    let total_secs = days
+        .checked_mul(i128::from(SECS_PER_DAY))
+        .and_then(|d| d.checked_add(seconds));
+    let total_micros = total_secs
+        .and_then(|s| s.checked_mul(1_000_000))
+        .and_then(|us| us.checked_add(micros));
+    let total_ns = total_micros
+        .and_then(|us| us.checked_mul(1_000))
+        .and_then(|ns| ns.checked_add(nanos));
+    total_ns.ok_or_else(|| {
+        VolasError::Overflow("the timedelta is outside the int64 nanosecond range".into())
+    })
+}
+
+/// Validate a UTC offset timedelta (strictly under 24 hours in either direction)
+/// and return its exact offset in nanoseconds east of UTC.
+pub fn utc_offset_ns(days: i128, seconds: i128, micros: i128) -> Result<i64> {
+    let ns = duration_parts_to_ns(days, seconds, micros, 0)
+        .map_err(|_| VolasError::Value("a UTC offset must be under a day".into()))?;
+    let day_ns = i128::from(NS_PER_DAY);
+    if !((-day_ns + 1)..day_ns).contains(&ns) {
+        return Err(VolasError::Value("a UTC offset must be under a day".into()));
+    }
+    Ok(ns as i64)
+}
+
+/// Validate a UTC offset timedelta (strictly under 24 hours, whole-second precision)
+/// and return its offset in seconds east of UTC.
+pub fn utc_offset_secs(days: i128, seconds: i128, micros: i128) -> Result<i32> {
+    let ns = utc_offset_ns(days, seconds, micros)?;
+    if ns % NS_PER_SEC != 0 {
+        return Err(VolasError::Value(
+            "a UTC offset with a sub-second part is not supported (volas offsets have second precision)".into(),
+        ));
+    }
+    Ok((ns / NS_PER_SEC) as i32)
 }
 
 /// `ns + delta_ns` through the [`instant`] gate (offset / timedelta arithmetic).
@@ -56,6 +115,37 @@ pub fn span_ns(mult: i64, unit_ns: i64) -> Result<i64> {
     })
 }
 
+/// Parse a pandas-style frequency spec (`"15min"`, `"D"`, `"h"`, `"T"`, `"s"`, …)
+/// to a span in nanoseconds.
+pub fn parse_freq_ns(spec: &str) -> Result<i64> {
+    let f = spec.trim();
+    let split = f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len());
+    let (mult_s, unit_s) = f.split_at(split);
+    let mult: i64 = if mult_s.is_empty() {
+        1
+    } else {
+        mult_s.parse().map_err(|_| VolasError::Value(format!("invalid frequency {spec:?}")))?
+    };
+    let unit_ns: i64 = match unit_s {
+        "D" | "d" => NS_PER_DAY,
+        "h" | "H" => 3_600 * NS_PER_SEC,
+        "min" | "T" | "m" => 60 * NS_PER_SEC,
+        "s" | "S" => NS_PER_SEC,
+        "ms" => 1_000_000,
+        "us" => 1_000,
+        "ns" => 1,
+        _ => {
+            return Err(VolasError::Value(format!(
+                "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
+            )));
+        }
+    };
+    if mult <= 0 {
+        return Err(VolasError::Value(format!("invalid frequency {spec:?}")));
+    }
+    span_ns(mult, unit_ns)
+}
+
 /// How [`round_wall`] picks a grid point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rounding {
@@ -68,10 +158,14 @@ pub enum Rounding {
 }
 
 /// Round the instant `ns` on the local `unit_ns` grid, then resolve the rounded
-/// wall clock in `tz`. Reject a nonpositive step, a gap or fold, or a result
-/// outside the instant range.
+/// wall clock in `tz`. Preserves `NAT`; rejects a nonpositive step, a gap or
+/// fold, or a result outside the instant range.
 pub fn round_wall(ns: i64, tz: &Tz, unit_ns: i64, mode: Rounding) -> Result<i64> {
-    round_on_grid(ns, tz, wall_step(unit_ns)?, mode)
+    let step = wall_step(unit_ns)?;
+    if ns == NAT {
+        return Ok(NAT);
+    }
+    round_on_grid(ns, tz, step, mode)
 }
 
 fn wall_step(unit_ns: i64) -> Result<i128> {
@@ -165,13 +259,6 @@ fn text_preview(text: &str) -> (&str, &'static str) {
     (text, "")
 }
 
-/// The instant of the wall clock `wall` read at the fixed offset `offset_secs`
-/// east of UTC — exact wide arithmetic, so a wall clock past the range whose
-/// instant is inside it (or the reverse) is judged on the instant alone.
-pub(crate) fn fixed_wall_instant(wall: &Civil, offset_secs: i32) -> Result<i64> {
-    instant_wide(wall.epoch_nanoseconds() - offset_secs as i128 * NS_PER_SEC as i128)
-}
-
 /// The fixed offset (seconds east of UTC) carried by an **offset-aware** string,
 /// or `None` for a naive one — so a constructor can keep the zone the user wrote
 /// (`'... 09:00:00+08:00'` stays a +08:00-zoned instant).
@@ -196,287 +283,11 @@ fn parse_offset_aware(s: &str) -> Option<(parse::ParsedWall, i32)> {
     Some((wall, crate::tz::parse_offset_seconds(&s[at..])?))
 }
 
-/// A fixed-length time unit (NumPy `datetime64` / `timedelta64` vocabulary) as
-/// the rational `(numerator, denominator)` number of nanoseconds it spans.
-fn unit_ns(unit: &str) -> Option<(i128, i128)> {
-    const S: i128 = NS_PER_SEC as i128;
-    Some(match unit {
-        "W" => (604_800 * S, 1),
-        "D" => (86_400 * S, 1),
-        "h" => (3_600 * S, 1),
-        "m" => (60 * S, 1),
-        "s" => (S, 1),
-        "ms" => (1_000_000, 1),
-        "us" | "μs" => (1_000, 1),
-        "ns" => (1, 1),
-        "ps" => (1, 1_000),
-        "fs" => (1, 1_000_000),
-        "as" => (1, 1_000_000_000),
-        _ => return None,
-    })
-}
-
-/// `value` × `count`: how many single units a `[count unit]` value spans (wide, exact).
-/// A unit multiple is a positive count (NumPy's own rule); any other is a `Value` error.
-fn unit_steps(value: i64, count: i64) -> Result<i128> {
-    if count <= 0 {
-        return Err(VolasError::Value(format!("a time unit multiple must be positive, got {count}")));
-    }
-    Ok(value as i128 * count as i128)
-}
-
-/// `value` × `count` fixed `unit`s as an exact nanosecond count (wide): a
-/// sub-nanosecond unit must divide exactly — precision is never dropped. A count
-/// past the wide range is the same `Overflow` error as an instant past the i64 one.
-fn fixed_unit_ns(value: i64, unit: &str, count: i64) -> Result<i128> {
-    let (num, den) = unit_ns(unit)
-        .ok_or_else(|| VolasError::Value(format!("unsupported time unit {unit:?}")))?;
-    let scaled = unit_steps(value, count)?.checked_mul(num).ok_or_else(out_of_range)?;
-    if scaled % den != 0 {
-        return Err(VolasError::Value(format!(
-            "{value} × {count}{unit} is not a whole number of nanoseconds"
-        )));
-    }
-    Ok(scaled / den)
-}
-
-/// A NumPy `datetime64[count unit]` value (not `NaT`) as an instant: fixed units
-/// scale exactly, the calendar units `Y` / `M` count years / months from 1970;
-/// the result passes the [`instant`] gate.
-pub fn datetime64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
-    let months = match unit {
-        "Y" => unit_steps(value, count)?.checked_mul(12).ok_or_else(out_of_range)?,
-        "M" => unit_steps(value, count)?,
-        _ => return instant_wide(fixed_unit_ns(value, unit, count)?),
-    };
-    let year = i64::try_from(1970 + months.div_euclid(12)).map_err(|_| out_of_range())?;
-    let date = Civil::new(year, months.rem_euclid(12) as i64 + 1, 1, 0, 0, 0, 0)
-        .ok_or_else(out_of_range)?;
-    fixed_wall_instant(&date, 0)
-}
-
-/// Compare one stored instant with raw NumPy datetime64 counts, even if the
-/// counts denote instants outside the storage range or between nanoseconds.
-/// Project the stored instant onto the operand's grid once. Scaling the raw
-/// counts in the other direction could overflow even i128 for coarse units.
-pub struct Datetime64Comparison {
-    floor: i64,
-    on_floor: Ordering,
-}
-
-impl Datetime64Comparison {
-    pub fn new(ns: i64, unit: &str, count: i64) -> Result<Self> {
-        let count = unit_steps(1, count)?;
-        let (numerator, denominator, on_boundary) = match unit {
-            "Y" | "M" => {
-                let date = Civil::from_epoch_ns(ns);
-                let months = i128::from(date.year() - 1970) * 12 + i128::from(date.month() - 1);
-                let months_per_unit = if unit == "Y" { 12 } else { 1 };
-                let at_month_start = date.day() == 1 && ns.rem_euclid(86_400 * NS_PER_SEC) == 0;
-                (months, count * months_per_unit, at_month_start)
-            }
-            _ => {
-                let (num, den) = unit_ns(unit)
-                    .ok_or_else(|| VolasError::Value(format!("unsupported time unit {unit:?}")))?;
-                (i128::from(ns) * den, count * num, true)
-            }
-        };
-        let wide_floor = numerator.div_euclid(denominator);
-        // No present raw value lies past these bounds. Preserve the exact
-        // order at the clamped endpoint and use native-width comparisons.
-        let floor = wide_floor.clamp(i128::from(NAT + 1), i128::from(i64::MAX)) as i64;
-        let on_floor = match wide_floor.cmp(&i128::from(floor)) {
-            Ordering::Equal if !on_boundary || numerator.rem_euclid(denominator) != 0 => Ordering::Greater,
-            order => order,
-        };
-        Ok(Self { floor, on_floor })
-    }
-
-    /// The stored instant's order relative to the count, or no order for NaT.
-    #[inline]
-    pub fn compare(&self, raw: i64) -> Option<Ordering> {
-        (raw != NAT).then(|| self.floor.cmp(&raw).then(self.on_floor))
-    }
-
-    /// Compare the stored instant with every count. Resolve the predicate once
-    /// so the element loops contain only integer tests and boolean stores.
-    /// The counts are read once, in order, where they are (no copy of them is made).
-    pub fn compare_values(&self, counts: impl ExactSizeIterator<Item = i64>, op: CmpOp) -> Vec<bool> {
-        use CmpOp::*;
-        let floor = self.floor;
-        let on_floor = op.matches(self.on_floor);
-        match op {
-            Eq if on_floor => counts.map(|raw| raw == floor).collect(),
-            Eq => vec![false; counts.len()],
-            Ne if on_floor => vec![true; counts.len()],
-            Ne => counts.map(|raw| raw != floor).collect(),
-            Lt | Le if on_floor => counts.map(|raw| raw >= floor).collect(),
-            Lt | Le => counts.map(|raw| raw > floor).collect(),
-            Gt | Ge if on_floor => counts.map(|raw| raw != NAT && raw <= floor).collect(),
-            Gt | Ge => counts.map(|raw| raw != NAT && raw < floor).collect(),
-        }
-    }
-}
-
-/// A NumPy `timedelta64[count unit]` value as a nanosecond duration. Its `NaT`
-/// and the calendar units (a month or year has no fixed length) raise; a duration
-/// past the i64 range raises.
-pub fn timedelta64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
-    if value == NAT {
-        return Err(VolasError::Value(
-            "NaT is not a valid timedelta; a missing duration has no arithmetic".into(),
-        ));
-    }
-    if matches!(unit, "Y" | "M") {
-        return Err(VolasError::Value(format!(
-            "a timedelta64[{unit}] has no fixed length in nanoseconds"
-        )));
-    }
-    instant_wide(fixed_unit_ns(value, unit, count)?)
-}
-
-/// The epoch units [`epoch_to_ns`] / [`epoch_to_ns_f64`] accept.
-pub fn validate_epoch_unit(unit: &str) -> Result<()> {
-    epoch_scale(unit).map(|_| ())
-}
-
-/// The nanoseconds in one epoch `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`).
-fn epoch_scale(unit: &str) -> Result<i128> {
-    match unit {
-        "s" => Ok(NS_PER_SEC as i128),
-        "ms" => Ok(1_000_000),
-        "us" => Ok(1_000),
-        "ns" => Ok(1),
-        _ => Err(VolasError::Value(format!(
-            "unknown epoch unit {unit:?} (use \"s\" / \"ms\" / \"us\" / \"ns\")"
-        ))),
-    }
-}
-
-/// Convert an epoch integer with a unit (`"s"` / `"ms"` / `"us"` / `"ns"`) to a
-/// UTC instant. The most robust ingestion path for exchange APIs that return a
-/// numeric timestamp. An unknown unit is a `Value` error; an instant outside the
-/// datetime64[ns] range (or on the `NaT` sentinel) an `Overflow` error.
-pub fn epoch_to_ns(value: i64, unit: &str) -> Result<i64> {
-    instant_wide(i128::from(value) * epoch_scale(unit)?)
-        .map_err(|_| epoch_out_of_range(value, unit))
-}
-
-fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {
-    VolasError::Overflow(format!(
-        "epoch {value} {unit} is outside the datetime64[ns] range"
-    ))
-}
-
-/// Scale a **floating-point** epoch `value` to nanoseconds — the ONE float-epoch
-/// rule: the float's exact binary value × the unit, rounded to the nearest
-/// nanosecond, ties to even. No intermediate product is rounded first, so an
-/// exactly representable fraction (`1577836800.25 s`) is exact and a long epoch
-/// keeps every nanosecond its float holds (`1704067200.000001 s` → `…954`, as
-/// pandas). An unknown unit or a non-finite value is a `Value` error; an
-/// out-of-range result an `Overflow` error.
-pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
-    let scale = epoch_scale(unit)?;
-    if !value.is_finite() {
-        return Err(VolasError::Value(format!("{value} is not a finite epoch")));
-    }
-    // value = ±m · 2^e exactly (IEEE-754 binary64)
-    let (significand, e) = finite_parts(value);
-    let product = i128::from(significand) * scale; // < 2^83
-    let magnitude = match e {
-        // a normal float this large is ≥ 2^93 ns, far past the range
-        e if e > 40 => None,
-        e if e >= 0 => Some(product << e),
-        e => Some(shr_half_even(product, -e)),
-    };
-    magnitude
-        .map(|v| if value.is_sign_negative() { -v } else { v })
-        .ok_or_else(out_of_range)
-        .and_then(instant_wide)
-        .map_err(|_| epoch_out_of_range(value, unit))
-}
-
-/// Read an epoch written as decimal TEXT (`"1704067200.123456789"`, `"-1.5"`,
-/// `"1.7e9"`) in `unit` — exactly, never through a float: the decimal value × the
-/// unit, rounded to the nearest nanosecond (ties to even, the float-epoch rule's
-/// rounding). Text that is not a finite decimal number (`inf`, `nan`, a date) is a
-/// `Value` error; an instant outside the range an `Overflow` error.
-pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
-    let scale = epoch_scale(unit)?;
-    let t = text.trim();
-    let bad = || {
-        let (preview, suffix) = text_preview(t);
-        VolasError::Value(format!("could not parse epoch {preview:?}{suffix} (a decimal number)"))
-    };
-    let (neg, body) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
-        _ => (false, t),
-    };
-    let (mantissa, exp) = match body.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| bad())?),
-        None => (body, 0),
-    };
-    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if int.is_empty() && frac.is_empty() {
-        return Err(bad());
-    }
-    // Keep enough leading digits for the integer and round digit. The rest
-    // affect rounding only when a discarded digit is nonzero.
-    const KEPT_DIGITS: usize = 36;
-    let mut d = 0i128;
-    let mut significant = 0;
-    let mut sticky = false;
-    for byte in int.bytes().chain(frac.bytes()) {
-        if !byte.is_ascii_digit() {
-            return Err(bad());
-        }
-        let digit = byte - b'0';
-        if significant == 0 && digit == 0 {
-            continue;
-        }
-        significant += 1;
-        if significant <= KEPT_DIGITS {
-            d = d * 10 + i128::from(digit);
-        } else {
-            sticky |= digit != 0;
-        }
-    }
-    let discarded = significant.saturating_sub(KEPT_DIGITS) as i64;
-    let pow = i64::from(exp) + (discarded - frac.len() as i64) + i64::from(scale.ilog10());
-    let magnitude = if d == 0 {
-        Some(0)
-    } else if pow >= 0 {
-        u32::try_from(pow).ok().and_then(|p| 10i128.checked_pow(p)).and_then(|f| d.checked_mul(f))
-    } else if pow < -37 {
-        Some(0) // below half a nanosecond (d < 10^36)
-    } else {
-        let f = 10i128.pow((-pow) as u32);
-        let (q, r) = (d / f, d % f);
-        let half = f / 2;
-        Some(if r > half || (r == half && (sticky || q % 2 == 1)) { q + 1 } else { q })
-    };
-    magnitude
-        .map(|v| if neg { -v } else { v })
-        .ok_or_else(out_of_range)
-        .and_then(instant_wide)
-        .map_err(|_| {
-            let (preview, suffix) = text_preview(t);
-            epoch_out_of_range(format_args!("{preview}{suffix}"), unit)
-        })
-}
-
-/// `p / 2^k` rounded half to even, for `0 ≤ p < 2^83`.
-fn shr_half_even(p: i128, k: i32) -> i128 {
-    if k > 84 {
-        return 0; // below half a nanosecond
-    }
-    let q = p >> k;
-    let rem = p - (q << k);
-    let half = 1i128 << (k - 1);
-    if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
-}
-
+mod units;
+pub use units::{
+    datetime64_to_ns, epoch_text_to_ns, epoch_to_ns, epoch_to_ns_f64, epoch_value_to_ns,
+    rescale_exact, timedelta64_to_ns, validate_epoch_unit, Datetime64Comparison, TimeUnit,
+};
 /// Civil UTC parts `(year, month, day, hour, minute, second)` of the instant `ns`
 /// (see [`Tz::civil_parts`]). `NaT` has no civil date: callers that produce
 /// user-visible output keep it out — the string layer renders it as `"NaT"` (see
@@ -611,9 +422,65 @@ fn format_offset_wall(ns: i64, tz: &Tz, precision: FractionalSeconds, separator:
     let offset = tz.offset_secs_at(ns);
     let mut wall = format_wall(ns, offset, precision);
     if ns != NAT && tz.is_aware() {
-        wall.push_str(&crate::tz::format_offset(offset, separator));
+        crate::tz::write_offset(offset, separator, &mut wall);
     }
     wall
+}
+
+/// Format an instant as an ISO-8601 wall-clock string with date/time separator
+/// `sep` (e.g. `'T'`), including the UTC offset suffix when `tz` is aware.
+pub fn isoformat_ns(epoch_ns: i64, tz: &Tz, sep: char) -> Result<String> {
+    if epoch_ns == NAT {
+        return Ok("NaT".to_owned());
+    }
+    let offset = tz.offset_secs_at(epoch_ns);
+    if offset.unsigned_abs() > crate::tz::MAX_ABS_OFFSET_SECS as u32 {
+        return Err(VolasError::Value(format!(
+            "a UTC offset of {offset} s is not under a day"
+        )));
+    }
+    let c = tz.civil(epoch_ns);
+    let subsec = epoch_ns.rem_euclid(NS_PER_SEC);
+    let mut out = String::with_capacity(35);
+    use std::fmt::Write;
+    write!(
+        out,
+        "{:04}-{:02}-{:02}{sep}{:02}:{:02}:{:02}",
+        c.year(),
+        c.month(),
+        c.day(),
+        c.hour(),
+        c.minute(),
+        c.second()
+    )
+    .expect("writing to a String");
+    if subsec != 0 {
+        if subsec % 1_000 == 0 {
+            write!(out, ".{:06}", subsec / 1_000).expect("writing to a String");
+        } else {
+            write!(out, ".{subsec:09}").expect("writing to a String");
+        }
+    }
+    if tz.is_aware() {
+        crate::tz::write_offset(offset, ":", &mut out);
+    }
+    Ok(out)
+}
+
+/// The ISO calendar triple `(iso_year, iso_week, iso_weekday)` for `epoch_ns` in `tz`.
+pub fn isocalendar_ns(epoch_ns: i64, tz: &Tz) -> (i32, u8, u8) {
+    let (year, week, weekday) = tz.civil(epoch_ns).iso_calendar();
+    (year as i32, week as u8, weekday as u8)
+}
+
+/// The English weekday name (e.g. `"Monday"`) for `epoch_ns` in `tz`.
+pub fn day_name_ns(epoch_ns: i64, tz: &Tz) -> &'static str {
+    format::WEEKDAYS[tz.civil(epoch_ns).weekday() as usize]
+}
+
+/// The English month name (e.g. `"June"`) for `epoch_ns` in `tz`.
+pub fn month_name_ns(epoch_ns: i64, tz: &Tz) -> &'static str {
+    format::MONTHS[(tz.civil(epoch_ns).month() - 1) as usize]
 }
 
 /// Format the instant `ns` as its wall clock in `tz` with a Python / pandas
@@ -640,6 +507,7 @@ pub fn parse_ns_format(s: &str, fmt: &str) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
     use super::*;
 
     #[test]
@@ -676,7 +544,7 @@ mod tests {
 
     #[test]
     fn datetime64_batch_comparison_agrees_at_every_threshold_edge() {
-        use CmpOp::*;
+        use crate::column::CmpOp::*;
         let values = [NAT, NAT + 1, -2, -1, 0, 1, 2, i64::MAX];
         for (ns, unit, count) in [(0, "ns", 1), (-1, "ns", 2), (NAT + 1, "as", 1), (i64::MAX, "as", 1)] {
             let grid = Datetime64Comparison::new(ns, unit, count).unwrap();
@@ -684,114 +552,20 @@ mod tests {
                 let expected: Vec<bool> = values.iter().map(|&raw| {
                     grid.compare(raw).map_or(op == Ne, |order| op.matches(order))
                 }).collect();
-                assert_eq!(grid.compare_values(values.into_iter(), op), expected);
+                assert_eq!(grid.compare_values(values.into_iter(), op).unwrap(), expected);
             }
         }
-    }
-
-    #[test]
-    fn round_trip() {
-        let ns = parse_ns("2020-02-07 00:00:00").unwrap();
-        assert_eq!(format_ns(ns), "2020-02-07 00:00:00");
-        // date-only parses to midnight
-        assert_eq!(parse_ns("2020-02-07").unwrap(), ns);
-        assert!(parse_ns("not a date").is_err());
-    }
-
-    #[test]
-    fn offset_aware_strings_are_absolute() {
-        // `+08:00` is an absolute instant -> stored as UTC (08:00 - 8h = 00:00).
-        assert_eq!(
-            format_ns(parse_ns("2020-01-01T08:00:00+08:00").unwrap()),
-            "2020-01-01 00:00:00"
-        );
-        // `Z` is UTC.
-        assert_eq!(
-            format_ns(parse_ns("2020-01-01T00:00:00Z").unwrap()),
-            "2020-01-01 00:00:00"
-        );
-        // space-separated with offset also works.
-        assert_eq!(
-            format_ns(parse_ns("2020-01-01 09:30:00 -05:00").unwrap()),
-            "2020-01-01 14:30:00"
-        );
-    }
-
-    #[test]
-    fn naive_string_interpreted_in_tz() {
-        let tz = Tz::parse("+08:00").unwrap();
-        // a naive local string is shifted to UTC by the frame tz.
-        assert_eq!(
-            format_ns(parse_ns_in_tz("2020-01-01 08:00:00", &tz).unwrap()),
-            "2020-01-01 00:00:00"
-        );
-        // but an offset-aware string ignores the frame tz (already absolute).
-        assert_eq!(
-            format_ns(parse_ns_in_tz("2020-01-01T00:00:00Z", &tz).unwrap()),
-            "2020-01-01 00:00:00"
-        );
-    }
-
-    #[test]
-    fn parse_ns_format_honors_every_field_or_errors() {
-        let utc = |s: &str| parse_ns(&format!("2024-01-01 {s}")).unwrap();
-        let fmt = |s, f| parse_ns_format(s, f);
-        assert_eq!(fmt("2024-01-01 08:00+0800", "%Y-%m-%d %H:%M%z").unwrap(), utc("00:00"));
-        assert_eq!(fmt("2024-01-01 08:00+08:00", "%Y-%m-%d %H:%M%:z").unwrap(), utc("00:00"));
-        assert_eq!(fmt("2024-01-01 09", "%Y-%m-%d %H").unwrap(), utc("09:00"));
-        assert_eq!(fmt("2024-01-01", "%Y-%m-%d").unwrap(), utc("00:00"));
-        assert_eq!(fmt("1704067200", "%s").unwrap(), utc("00:00"));
-        let err = |s, f| parse_ns_format(s, f).unwrap_err().to_string();
-        assert!(err("2024-01-01 EST", "%Y-%m-%d %Z").contains("%Z"));
-        assert!(err("nope", "%Y-%m-%d").contains("does not match"));
-        assert_eq!(fmt("2024-01-01 30", "%Y-%m-%d %M").unwrap(), utc("00:30"));
-        assert!(err("2300-01-01", "%Y-%m-%d").contains("outside"));
-    }
-
-    #[test]
-    fn epoch_units() {
-        // 1_577_836_800_000 ms == 2020-01-01 00:00:00 UTC
-        assert_eq!(
-            format_ns(epoch_to_ns(1_577_836_800_000, "ms").unwrap()),
-            "2020-01-01 00:00:00"
-        );
-        assert_eq!(
-            epoch_to_ns(1_577_836_800, "s").unwrap(),
-            1_577_836_800_000_000_000
-        );
-        assert!(epoch_to_ns(1, "weeks").is_err());
-    }
-
-    #[test]
-    fn epoch_units_f64_preserves_fraction() {
-        // whole seconds match the integer path
-        assert_eq!(
-            epoch_to_ns_f64(1_577_836_800.0, "s").unwrap(),
-            1_577_836_800_000_000_000
-        );
-        // a fractional second is preserved (0.5 s == 500_000_000 ns)
-        assert_eq!(
-            epoch_to_ns_f64(1_577_836_800.5, "s").unwrap(),
-            1_577_836_800_500_000_000
-        );
-        // ms / us / ns scales
-        assert_eq!(epoch_to_ns_f64(1.0, "ms").unwrap(), 1_000_000);
-        assert_eq!(epoch_to_ns_f64(1.0, "us").unwrap(), 1_000);
-        assert_eq!(epoch_to_ns_f64(1.0, "ns").unwrap(), 1);
-        // unknown unit, non-finite, and out-of-range all return None
-        assert!(epoch_to_ns_f64(1.0, "weeks").is_err());
-        assert!(epoch_to_ns_f64(f64::NAN, "s").is_err());
-        assert!(epoch_to_ns_f64(f64::INFINITY, "s").is_err());
-        assert!(epoch_to_ns_f64(1e30, "s").is_err());
-    }
-
-    #[test]
-    fn civil_parts_and_format_ns_tz() {
-        assert_eq!(civil_parts(0), (1970, 1, 1, 0, 0, 0));
-        // format_ns_tz: the UTC fast path matches format_ns; a named zone shifts.
-        assert_eq!(format_ns_tz(0, &crate::tz::Tz::Utc), format_ns(0));
-        let ny = crate::tz::Tz::parse("America/New_York").unwrap();
-        assert!(format_ns_tz(0, &ny).starts_with("1969")); // UTC epoch is 1969 in NY
+        // Every arm allocates fallibly: both collect_rows and repeat_rows arms
+        // return VolasError::Memory when allocation fails.
+        let on_grid = Datetime64Comparison::new(0, "ns", 1).unwrap();
+        let off_grid = Datetime64Comparison::new(-1, "ns", 2).unwrap();
+        for (grid, op) in [
+            (&on_grid, Eq), (&off_grid, Eq), (&off_grid, Ne), (&on_grid, Ne),
+            (&on_grid, Le), (&on_grid, Lt), (&on_grid, Ge), (&on_grid, Gt),
+        ] {
+            let _g = crate::materialization::fail_next_alloc_vec(0);
+            assert!(matches!(grid.compare_values(values.into_iter(), op), Err(VolasError::Memory(_))));
+        }
     }
 }
 
@@ -810,19 +584,6 @@ mod tests_gate;
 
 #[cfg(test)]
 mod tests_text;
-
-#[cfg(test)]
-mod offset_suffix_tests {
-    use super::*;
-
-    #[test]
-    fn offset_suffix_forms() {
-        assert_eq!(offset_suffix_secs("2021-01-01T09:00:00+08:00"), Some(28800));
-        assert_eq!(offset_suffix_secs("2021-01-01 09:00:00+08:00"), Some(28800));
-        assert_eq!(offset_suffix_secs("2021-01-01T09:00:00+0800"), Some(28800));
-        assert_eq!(offset_suffix_secs("2021-01-01 09:00:00"), None);
-    }
-}
 
 #[cfg(test)]
 mod tests_format;

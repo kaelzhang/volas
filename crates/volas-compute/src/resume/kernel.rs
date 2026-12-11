@@ -1,35 +1,194 @@
 //! Indicator dispatch, configuration binding, and full-state sizing.
 
 use super::{Activity, BINDING, Direction, HEADER, SCHEMA, IndicatorKernel, PipelineSpec,
-    StageSpec, StageSpecs, VolatilityActivity, WindowKind, WindowSpec, capacity_error, clock_word,
-    invalid_state, ring, smoothing, write_integer};
+    StageSpec, StageSpecs, VolatilityActivity, VolatilityCodec, WindowKind, WindowSpec,
+    capacity_error, clock_word, invalid_state, ring, smoothing, write_integer};
 use super::ring::Rolling;
-use crate::raw::indicators::{BollLine, FiniteComposition, KdjLine, MaStage};
+use crate::raw::indicators::{BollLine, DirectionalLine, FiniteComposition, KdjLine, MaStage};
 use crate::raw::smoothing::SmoothingCodec;
 use volas_core::{Clock, IndicatorOptions, NanPolicy, Reduction, Result, VolasError};
 
+pub(super) const TAG_RECURSIVE_PPO: u32 = 7;
+pub(super) const TAG_MAVP: u32 = 8;
+pub(super) const TAG_MA_DIFF: u32 = 12;
+pub(super) const TAG_STOCHASTIC: u32 = 13;
+pub(super) const TAG_DIRECTIONAL: u32 = 14;
+pub(super) const TAG_STOCHASTIC_MOMENTUM: u32 = 15;
+pub(super) const TAG_KDJ: u32 = 24;
+pub(super) const TAG_CONNORS_RSI: u32 = 25;
+pub(super) const TAG_LAGGED_MOMENTUM: u32 = 29;
+pub(super) const TAG_WILLIAMS_R: u32 = 33;
+pub(super) const TAG_HISTORICAL_VOLATILITY: u32 = 35;
+pub(super) const TAG_DETRENDED_PRICE: u32 = 39;
+pub(super) const TAG_MASS_INDEX: u32 = 46;
+pub(super) const TAG_ULTIMATE_OSCILLATOR: u32 = 53;
+
+#[derive(Clone, Copy)]
+pub(super) enum RingNodeCount {
+    Fixed(usize),
+    MavpSpan,
+    OptionalArg { arg: usize, base: usize },
+    Stochastic,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RingFamilyDescriptor {
+    pub(super) tag: u32,
+    pub(super) nodes: RingNodeCount,
+    pub(super) has_local: bool,
+    pub(super) unbounded_prefix: bool,
+    pub(super) has_scalar_window: bool,
+}
+
+pub(super) const DEFAULT_RING_FAMILY: RingFamilyDescriptor = RingFamilyDescriptor {
+    tag: 0,
+    nodes: RingNodeCount::Fixed(1),
+    has_local: false,
+    unbounded_prefix: false,
+    has_scalar_window: false,
+};
+
+const RING_FAMILIES: &[RingFamilyDescriptor] = &[
+    RingFamilyDescriptor { tag: TAG_RECURSIVE_PPO, nodes: RingNodeCount::Fixed(2), has_local: false, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_MAVP, nodes: RingNodeCount::MavpSpan, has_local: false, unbounded_prefix: true, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_MA_DIFF, nodes: RingNodeCount::OptionalArg { arg: 4, base: 2 }, has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_STOCHASTIC, nodes: RingNodeCount::Stochastic, has_local: true, unbounded_prefix: false, has_scalar_window: true },
+    RingFamilyDescriptor { tag: TAG_STOCHASTIC_MOMENTUM, nodes: RingNodeCount::OptionalArg { arg: 2, base: 2 }, has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_KDJ, nodes: RingNodeCount::OptionalArg { arg: 3, base: 2 }, has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_CONNORS_RSI, nodes: RingNodeCount::Fixed(4), has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_LAGGED_MOMENTUM, nodes: RingNodeCount::Fixed(1), has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_WILLIAMS_R, nodes: RingNodeCount::Fixed(1), has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_HISTORICAL_VOLATILITY, nodes: RingNodeCount::Fixed(2), has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_DETRENDED_PRICE, nodes: RingNodeCount::Fixed(2), has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_MASS_INDEX, nodes: RingNodeCount::Fixed(2), has_local: true, unbounded_prefix: false, has_scalar_window: false },
+    RingFamilyDescriptor { tag: TAG_ULTIMATE_OSCILLATOR, nodes: RingNodeCount::Fixed(2), has_local: false, unbounded_prefix: false, has_scalar_window: false },
+];
+
+pub(super) fn binding_arg(binding: &[f64], index: usize) -> Option<usize> {
+    let start = 6 + index * 2;
+    super::read_integer(binding.get(start..start + 2)?)
+}
+
+pub(super) fn ring_family_descriptor(tag: u32) -> RingFamilyDescriptor {
+    RING_FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.tag == tag)
+        .unwrap_or(DEFAULT_RING_FAMILY)
+}
+
+/// Whether a continuation checkpoint is self-contained (`Fixed`) or may keep a
+/// covered raw-input prefix (`CoveredPrefix`, currently `MAVP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionPolicy {
+    Fixed,
+    CoveredPrefix,
+}
+
+#[derive(Clone, Copy)]
+struct KernelMeta {
+    inputs: usize,
+    recursive_position_clock: bool,
+    validates_per_row: bool,
+}
+
 impl IndicatorKernel {
-    pub(super) fn inputs(&self) -> usize {
-        match self {
-            Self::Volatility(_) | Self::Stochastic { rsi_period: None, .. } | Self::StochasticMomentum { .. } => 3,
+    fn static_meta(&self) -> KernelMeta {
+        let inputs = match self {
+            Self::Volatility(_)
+            | Self::Stochastic { rsi_period: None, .. }
+            | Self::StochasticMomentum { .. }
+            | Self::Kdj { .. }
+            | Self::WilliamsR { .. }
+            | Self::TrueRange
+            | Self::TypicalPrice
+            | Self::WeightedClosePrice
+            | Self::CommodityChannel { .. }
+            | Self::EaseOfMovement { .. }
+            | Self::UltimateOscillator { .. } => 3,
             Self::CumulativeVolume(kind) => kind.inputs(),
-            Self::Kdj { .. } | Self::WilliamsR { .. } | Self::TrueRange | Self::TypicalPrice | Self::WeightedClosePrice
-            | Self::CommodityChannel { .. } => 3,
-            Self::MassIndex { .. } | Self::VolumeRatio { .. } | Self::AccelerationBand { .. }
-                | Self::IntradayMomentum { .. } | Self::Beta { .. } => 2,
-            Self::EaseOfMovement { .. } | Self::UltimateOscillator { .. } => 3,
+            Self::MassIndex { .. }
+            | Self::VolumeRatio { .. }
+            | Self::AccelerationBand { .. }
+            | Self::IntradayMomentum { .. }
+            | Self::Beta { .. }
+            | Self::MedianPrice
+            | Self::Correlation { .. }
+            | Self::VolumeWeightedAverage { .. }
+            | Self::ElderForce { .. }
+            | Self::Sar { .. }
+            | Self::SarExt { .. }
+            | Self::Mavp { .. } => 2,
             Self::WilliamsVariableAccumulationDistribution { .. } => 5,
-            Self::ChaikinMoneyFlow { .. } | Self::MoneyFlowIndex { .. } => 4,
-            Self::MedianPrice | Self::Correlation { .. } | Self::VolumeWeightedAverage { .. } | Self::ElderForce { .. } | Self::Sar { .. } | Self::SarExt { .. } => 2,
-            Self::AveragePrice | Self::BalanceOfPower | Self::AccumulativeSwing { .. } | Self::RelativeVigor { .. } => 4,
+            Self::ChaikinMoneyFlow { .. }
+            | Self::MoneyFlowIndex { .. }
+            | Self::AveragePrice
+            | Self::BalanceOfPower
+            | Self::AccumulativeSwing { .. }
+            | Self::RelativeVigor { .. } => 4,
             Self::Directional { line, .. } => if line.movement() { 2 } else { 3 },
-            Self::Mavp { .. } => 2,
             Self::WindowReduction { reduction, .. } => {
                 1 + usize::from(matches!(reduction, Reduction::Cov { .. } | Reduction::Corr))
             }
             Self::FiniteComposition(composition) => composition.inputs(),
             _ => 1,
+        };
+        let recursive_position_clock = if let Some(spec) = PipelineSpec::of(self) {
+            spec.supports_recursive_position_clock()
+        } else if let Some(specs) = self.stage_specs() {
+            specs.supports_recursive_position_clock()
+        } else {
+            !matches!(
+                self,
+                Self::Sar { .. }
+                    | Self::SarExt { .. }
+                    | Self::AccumulativeSwing { .. }
+                    | Self::Hilbert { .. }
+                    | Self::Trix { .. }
+                    | Self::Tsi { .. }
+            )
+        };
+        let validates_per_row = self.rolling().is_some()
+            || matches!(
+                self,
+                Self::Directional { .. }
+                    | Self::CumulativeVolume(_)
+                    | Self::Tillson { .. }
+                    | Self::TrueRange
+                    | Self::AccumulativeSwing { .. }
+                    | Self::ElderForce { .. }
+            )
+            || matches!(self, Self::Volatility(codec) if codec.channel());
+        KernelMeta { inputs, recursive_position_clock, validates_per_row }
+    }
+
+    /// Single source of truth for whether a kernel's checkpoint width varies
+    /// with the observed prefix length.
+    pub fn is_variable_width(&self) -> bool {
+        self.window().is_some()
+            || matches!(
+                self,
+                Self::RecursivePpo(_)
+                    | Self::Mavp { .. }
+                    | Self::Directional { line: DirectionalLine::Adxr, .. }
+            )
+            || PipelineSpec::of(self).is_some_and(PipelineSpec::has_window)
+            || matches!(self, Self::Volatility(codec) if !codec.channel())
+    }
+
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        match self {
+            Self::Mavp { .. } => RetentionPolicy::CoveredPrefix,
+            _ => RetentionPolicy::Fixed,
         }
+    }
+
+    pub(crate) fn inputs(&self) -> usize {
+        self.static_meta().inputs
+    }
+
+    pub(super) fn validates_operands_per_row(&self) -> bool {
+        self.static_meta().validates_per_row
     }
 
     pub(super) fn window(&self) -> Option<WindowSpec> {
@@ -93,6 +252,14 @@ impl IndicatorKernel {
         }, |spec| if matches!(spec.kind, WindowKind::Kama) { options.recursive_clock } else { options.window_clock })
     }
 
+    pub(super) fn smoothing(&self) -> Option<SmoothingCodec> {
+        match *self { Self::Smoothing(codec) => Some(codec), _ => None }
+    }
+
+    pub(super) fn volatility(&self) -> Option<VolatilityCodec> {
+        match *self { Self::Volatility(codec) => Some(codec), _ => None }
+    }
+
     pub(super) fn dense_smoothing(&self) -> Option<SmoothingCodec> {
         match *self {
             Self::Smoothing(codec) => Some(codec),
@@ -108,17 +275,117 @@ impl IndicatorKernel {
         match self { Self::FiniteComposition(composition) => Some(composition), _ => None }
     }
 
+    /// Whether this kernel supports `Clock::Positions` for `recursive_clock`.
+    pub fn supports_recursive_position_clock(&self) -> bool {
+        self.static_meta().recursive_position_clock
+    }
+
+    /// Whether this kernel's warm-up / finite window counts participating observations
+    /// under `options` (rather than physical row positions).
+    pub fn uses_observation_clock(&self, options: IndicatorOptions) -> bool {
+        match self {
+            // MAVP's bank needs enough complete inputs to leave its warm-up even
+            // when the seeded averages subsequently consume physical positions.
+            Self::Mavp { .. } => true,
+            _ => options.window_clock == Clock::Observations,
+        }
+    }
+
+    /// Earliest row at or after `rows.start` whose output agrees with a full-history
+    /// evaluation over `inputs`, given `prior` lookback observations and `options`.
+    /// Returns `usize::MAX` when `rows` does not contain enough participating history.
+    pub fn earliest_exact_row(
+        &self,
+        inputs: &[&volas_core::Column],
+        rows: std::ops::Range<usize>,
+        prior: usize,
+        options: IndicatorOptions,
+        budget: &mut volas_core::MemoryBudget,
+    ) -> Result<usize> {
+        if prior == 0 || !self.uses_observation_clock(options) {
+            return Ok(rows.start.saturating_add(prior));
+        }
+        if rows.start > rows.end || rows.end.saturating_sub(rows.start) < prior {
+            return Ok(usize::MAX);
+        }
+        match *self {
+            Self::HistoricalVolatility { period, .. } if options.nan_policy == NanPolicy::Omit => {
+                // A log return participates only when both neighboring participating
+                // prices are finite and strictly positive.
+                let close = inputs[0];
+                let mut previous = false;
+                let mut remaining = period.saturating_sub(1);
+                if remaining == 0 {
+                    return Ok(rows.start);
+                }
+                for row in rows.clone() {
+                    if crate::missing::classify_row(&[close], row, options.nan_policy) == crate::missing::KernelRow::Gap {
+                        continue;
+                    }
+                    let price = close.get_f64(row);
+                    let positive = price.is_finite() && price > 0.0;
+                    if previous && positive {
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    if remaining == 0 {
+                        return Ok((row + 1).max(rows.start));
+                    }
+                    previous = positive;
+                }
+                Ok(usize::MAX)
+            }
+            Self::Stochastic { period, stages, rsi_period: None } => {
+                let mut first = crate::missing::observation_end(
+                    inputs, rows.clone(), period.saturating_sub(1), options.nan_policy,
+                );
+                if first == usize::MAX {
+                    return Ok(usize::MAX);
+                }
+                for (stage_index, stage) in stages.into_iter().enumerate() {
+                    let Some(ma) = stage else { break; };
+                    if ma.reach() == 0 {
+                        return Ok(usize::MAX);
+                    }
+                    let lb = ma.lookback();
+                    if lb == 0 {
+                        continue;
+                    }
+                    if rows.end.saturating_sub(first) < lb {
+                        return Ok(usize::MAX);
+                    }
+                    let prior_stages = match stage_index {
+                        0 => [None, None],
+                        _ => [stages[0], None],
+                    };
+                    let [h, l, c] = [
+                        inputs[0].slice(0, rows.end)?,
+                        inputs[1].slice(0, rows.end)?,
+                        inputs[2].slice(0, rows.end)?,
+                    ];
+                    let prior_output = super::IndicatorCodec::new(
+                        Self::Stochastic { period, stages: prior_stages, rsi_period: None },
+                        options,
+                    )?.column(&[&h, &l, &c], 0, budget)?;
+                    first = crate::missing::observation_end(
+                        &[&prior_output], first..rows.end, lb, options.nan_policy,
+                    );
+                    if first == usize::MAX {
+                        return Ok(usize::MAX);
+                    }
+                }
+                Ok(first)
+            }
+            _ => Ok(rows.start.max(crate::missing::observation_end(inputs, rows, prior, options.nan_policy))),
+        }
+    }
+
     pub(super) fn configuration(&self, options: IndicatorOptions) -> Result<[f64; BINDING]> {
-        if options.recursive_clock == Clock::Positions
-            && matches!(self, Self::Sar { .. } | Self::SarExt { .. } | Self::AccumulativeSwing { .. } | Self::ElderForce { .. })
-        {
+        if options.recursive_clock == Clock::Positions && !self.supports_recursive_position_clock() {
             return Err(VolasError::Value("indicator does not support the recursive position clock".into()));
         }
         let mut words = [0.0; BINDING];
         words[0] = SCHEMA;
-        words[1] = match options.nan_policy {
-            NanPolicy::Propagate => 0.0, NanPolicy::Omit => 1.0, NanPolicy::Raise => 2.0,
-        };
+        words[1] = f64::from(options.nan_policy.code());
         words[2] = clock_word(options.recursive_clock);
         words[3] = clock_word(options.window_clock);
         let mut args = [0; 9];
@@ -201,6 +468,9 @@ impl IndicatorKernel {
             }
             Self::Stochastic { period, stages, rsi_period } => {
                 crate::column_kernel::period(period)?;
+                if let Some(rsi_period) = rsi_period {
+                    crate::column_kernel::period(rsi_period)?;
+                }
                 if stages[0].is_none() && stages[1].is_some() { return Err(invalid_state()); }
                 args[0] = period;
                 args[1] = usize::from(rsi_period.is_some());
@@ -444,23 +714,28 @@ impl IndicatorKernel {
         Ok(words)
     }
 
+    pub(super) fn prefix_body_sizes(&self, rows: usize) -> Result<(usize, u128)> {
+        if let Some(width) = Activity::width(self) {
+            Ok((width, 0))
+        } else if let Some(spec) = PipelineSpec::of(self) {
+            spec.sizes(rows)
+        } else if let Self::Directional { line, period } = *self {
+            Direction::sizes(line, period, rows)
+        } else if let Some(spec) = self.window() {
+            let spec = spec.for_prefix(rows);
+            Ok((spec.word_len(self.composition())?, spec.live_bytes(self.composition())))
+        } else if let Some(codec) = self.volatility() {
+            Ok((VolatilityActivity::word_len(codec, rows)?, VolatilityActivity::peak_bytes(codec, rows)))
+        } else {
+            self.stage_specs().ok_or_else(invalid_state)?.sizes(rows)
+        }
+    }
+
     pub(super) fn sizes(&self) -> Result<(usize, u128)> {
-        if matches!(self, Self::Smoothing(_)) {
+        if self.smoothing().is_some() {
             return Ok((smoothing::WORDS, 0));
         }
-        let (words, bytes) = if let Some(width) = Activity::width(self) {
-            (width, 0)
-        } else if let Some(spec) = PipelineSpec::of(self) {
-            spec.sizes(usize::MAX)?
-        } else if let Self::Directional { line, period } = *self {
-            Direction::sizes(line, period, usize::MAX)?
-        } else if let Some(spec) = self.window() {
-            (spec.word_len(self.composition())?, spec.live_bytes(self.composition()))
-        } else if let Self::Volatility(codec) = *self {
-            (VolatilityActivity::word_len(codec, usize::MAX)?, VolatilityActivity::peak_bytes(codec, usize::MAX))
-        } else {
-            self.stage_specs().ok_or_else(invalid_state)?.sizes(usize::MAX)?
-        };
+        let (words, bytes) = self.prefix_body_sizes(usize::MAX)?;
         let words = words.checked_add(HEADER).ok_or_else(capacity_error)?;
         if words > isize::MAX as usize / size_of::<f64>() { return Err(capacity_error()); }
         Ok((words, bytes))

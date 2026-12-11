@@ -10,8 +10,15 @@ mod checkpoints;
 #[allow(dead_code)] // the shared matrix module: this test reads its data classes only
 mod matrix;
 
-use volas_directive::exec::{execute, execute_resume, capture, execute_with_states, initial_state};
+use volas_directive::exec::{execute, execute_resume, capture, execute_with_states_and_anchors};
+use volas_directive::live::{Checkpoint, History};
 use volas_directive::parse;
+
+fn state_words(df: &volas_core::DataFrame, node: &volas_directive::Ast, end: usize) -> Option<Vec<f64>> {
+    capture(df, node, end, Default::default())
+        .unwrap()
+        .and_then(|cp| cp.state.map(|s| s.to_vec()))
+}
 
 const CHAINED: &[&str] = &[
     "ema:5@(ema:3)",
@@ -65,14 +72,14 @@ fn a_chain_continues_bit_for_bit() {
             let node = parse(text).unwrap();
             let full = execute(df, &node, Default::default()).unwrap();
             let whole = values(&full);
-            let (col, after, before) = execute_with_states(df, &node, Default::default()).unwrap();
+            let (col, after, before, _) = execute_with_states_and_anchors(df, &node, Default::default()).unwrap();
             if !values(&col).iter().zip(&whole).all(|(a, b)| same(*a, *b)) {
                 fails.push(format!("{text} [{}]: values with states differ", data.name));
             }
             if after.is_some() {
                 chains += 1;
-                if !same_chain(after.as_deref(), initial_state(df, &node, n, Default::default()).unwrap().as_deref())
-                    || !same_chain(before.as_deref(), initial_state(df, &node, n - 1, Default::default()).unwrap().as_deref())
+                if !same_chain(after.as_deref(), state_words(df, &node, n).as_deref())
+                    || !same_chain(before.as_deref(), state_words(df, &node, n - 1).as_deref())
                 {
                     fails.push(format!("{text} [{}]: chains differ from a fresh capture", data.name));
                 }
@@ -89,7 +96,7 @@ fn a_chain_continues_bit_for_bit() {
                     }
                 }
                 if !same_chain(chain.state.as_deref(),
-                    initial_state(df, &node, n, Default::default()).unwrap().as_deref()) {
+                    state_words(df, &node, n).as_deref()) {
                     fails.push(format!("{text} [{}] from {from}: stepped chain != fresh", data.name));
                 }
                 // several rows at once
@@ -99,7 +106,7 @@ fn a_chain_continues_bit_for_bit() {
                         if !values(&tail).iter().zip(&whole[from..]).all(|(a, b)| same(*a, *b)) {
                             fails.push(format!("{text} [{}] from {from}: vec resume differs", data.name));
                         }
-                        if !same_chain(last.state.as_deref(), initial_state(df, &node, n, Default::default()).unwrap().as_deref()) {
+                        if !same_chain(last.state.as_deref(), state_words(df, &node, n).as_deref()) {
                             fails.push(format!("{text} [{}] from {from}: vec chain != fresh", data.name));
                         }
                     }
@@ -124,7 +131,7 @@ fn a_chain_declines_what_does_not_fit_it() {
     assert!(matches!(execute_resume(df, &node, &chain, range, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(volas_core::VolasError::Shape(_))));
     let mut words = chain.state.as_deref().unwrap().to_vec();
     words.push(0.0);
-    let longer = volas_core::Checkpoint::with_state(chain.binding().clone(), words.try_into().unwrap()).unwrap();
+    let longer = Checkpoint::with_state(chain.binding().clone(), words.try_into().unwrap()).unwrap();
     assert!(execute_resume(df, &node, &longer, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     assert!(execute_resume(df, &node, &chain, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 }
@@ -134,8 +141,8 @@ fn a_chain_declines_what_does_not_fit_it() {
 fn a_crsi_operand_carries_its_continuation() {
     let data = matrix::classes(120).remove(0);
     let node = parse("ema:4@(crsi:3,2,5)").unwrap();
-    assert!(initial_state(&data.frame, &node, 90, Default::default()).unwrap().is_some());
-    assert_eq!(volas_directive::lookback::history(&node), volas_core::History::Carried);
+    assert!(state_words(&data.frame, &node, 90).is_some());
+    assert_eq!(volas_directive::lookback::history(&node), History::Recursive);
     assert_eq!(node.resume_rows(), 0);
 }
 
@@ -148,15 +155,7 @@ fn chains_replay_from_a_window_checkpoint() {
             let whole = values(&execute(&data.frame, &node, Default::default()).unwrap());
             for cut in [2, 40, 75, 100] {
                 let cp = capture(&data.frame, &node, cut, Default::default()).unwrap().expect(text);
-                let reach = volas_directive::lookback::reach(&node);
-                let span = if reach.history.recursive() {
-                    reach.resume
-                } else {
-                    reach.lookback + 1
-                };
-                let start = cut.saturating_sub(span);
-                let frame = checkpoints::retained(&data.frame, start);
-                let (got, _) = replay(&frame, &node, &cp, frame.height(), data.frame.origin()).unwrap().unwrap_or_else(|| panic!("{text} [{}] {cut} replay declined", data.name));
+                let (got, _) = replay(&data.frame, &node, &cp, data.frame.height(), 0).unwrap().unwrap_or_else(|| panic!("{text} [{}] {cut} replay declined", data.name));
                 assert!(values(&got).iter().zip(&whole[cut..]).all(|(a,b)| same(*a,*b)), "{text} [{}] {cut}", data.name);
             }
         }

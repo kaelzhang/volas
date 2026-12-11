@@ -4,63 +4,61 @@ use std::collections::HashMap;
 
 use crate::tz::Tz;
 
-use super::{Column, DataFrame, History, Index, NoReplay, Reach, VolasError, frame};
+use super::{Column, DataFrame, Index, SliceMode, VolasError, frame};
 
 #[test]
-fn a_projection_keeps_the_rows_and_the_listed_columns_as_data() {
-    // a listed cached column keeps its values as plain data, never continued; an
-    // unlisted one is dropped; the frame keeps no history before its rows
-    let tail = frame(10).rows(7, 10, &NoReplay).unwrap();
+fn a_projection_keeps_the_rows_and_the_listed_columns() {
+    let tail = frame(10).slice_rows(7, 10, SliceMode::ReadOnly).unwrap();
     let p = tail.select(&["ema".to_string(), "close".to_string()]).unwrap();
-    assert_eq!((p.origin(), p.is_computed("ema"), p.has_column("ma")), (7, false, false));
+    assert!(!p.has_column("ma"));
     assert!(p.column("ema").unwrap().equals(tail.column("ema").unwrap()));
-    assert!(p.computed_columns().is_empty() && p.lead.is_none());
     assert!(tail.select(&["nope".to_string()]).is_err());
     let twice = tail.select(&["close".to_string(), "close".to_string()]).unwrap_err();
     assert!(twice.to_string().contains("duplicate column name \"close\""));
 }
 
 #[test]
-fn every_other_derivation_is_a_new_series_of_the_data_columns() {
-    let tail = frame(10).rows(7, 10, &NoReplay).unwrap();
-    let data = ["close".to_string()];
-    let renamed = tail.rename(&HashMap::from([("close".into(), "px".into()), ("ema".into(), "e".into())])).unwrap();
-    assert_eq!((renamed.names(), renamed.origin()), (&["px".to_string()][..], 0));
-    let cast = tail.astype(&HashMap::from([("close".into(), crate::DType::F32)])).unwrap();
-    assert_eq!((cast.names(), cast.columns()[0].dtype()), (&data[..], crate::DType::F32));
-    assert!(tail.astype(&HashMap::from([("ema".into(), crate::DType::F32)])).is_err());
+fn derivations_preserve_schema_and_labels() {
+    let tail = frame(10).slice_rows(7, 10, SliceMode::ReadOnly).unwrap();
+    let renamed = tail
+        .rename(&HashMap::from([("close".into(), "px".into()), ("ema".into(), "e".into())]))
+        .unwrap();
+    assert_eq!(renamed.names(), &["px".to_string(), "ma".to_string(), "e".to_string()]);
+    let cast = tail
+        .astype(&HashMap::from([("close".into(), crate::DType::F32)]))
+        .unwrap();
+    assert_eq!(cast.columns()[0].dtype(), crate::DType::F32);
     let reset = tail.reset_index(Some("i")).unwrap();
-    assert_eq!(reset.names(), &["i".to_string(), "close".to_string()]);
+    assert_eq!(
+        reset.names(),
+        &["i".to_string(), "close".to_string(), "ma".to_string(), "ema".to_string()]
+    );
     assert_eq!(reset.column("i").unwrap().as_i64().unwrap(), &[7, 8, 9]);
     assert!(tail.reset_index(Some("close")).is_err());
-    assert_eq!(tail.reset_index(None).unwrap().names(), &data[..]);
+    assert_eq!(tail.reset_index(None).unwrap().names(), tail.names());
     let indexed = reset.set_index("i").unwrap();
-    assert_eq!((indexed.names(), indexed.index().name()), (&data[..], Some("i")));
-    assert!(tail.set_index("ema").is_err());
+    assert_eq!((indexed.names(), indexed.index().name()), (tail.names(), Some("i")));
     assert!(tail.set_index("nope").is_err());
     assert!(tail.with_labels(&Column::i64(vec![1, 2]), Tz::Naive, None).is_err());
-    for df in [renamed, cast, reset, indexed] {
-        assert!(df.computed_columns().is_empty() && df.lead.is_none());
-    }
 }
 
 #[test]
-fn a_time_zone_change_is_a_new_series() {
-    let mut df = DataFrame::new(
+fn time_zone_changes_relabel_datetime_index() {
+    let df = DataFrame::new(
         vec!["close".into(), "ma".into()],
         vec![Column::f64(vec![1.0, 2.0]); 2],
         Some(Index::new(None, crate::IndexKind::Datetime(vec![0, 60_000_000_000].into(), Tz::Naive)).unwrap()),
     )
     .unwrap();
-    df.set_computed("ma", std::sync::Arc::new(()), Reach { lookback: 1, resume: 0, continuation: 1, history: History::Window }).unwrap();
-    let utc = df.tz_localize(Tz::Utc).unwrap();
-    assert_eq!((utc.names(), utc.index().tz()), (&["close".to_string()][..], Tz::Utc));
+    let mut budget = crate::MemoryBudget::host_default();
+    let utc = df.tz_localize(Some(Tz::Utc), &mut budget).unwrap();
+    assert_eq!((utc.names(), utc.index().tz()), (df.names(), Tz::Utc));
     assert!(df.tz_convert(Tz::Utc).is_err()); // naive
     assert_eq!(utc.tz_convert(Tz::Naive).unwrap().index().tz(), Tz::Naive);
-    assert_eq!(df.set_index_tz(Tz::Utc).unwrap().width(), 1);
-    assert!(utc.tz_localize(Tz::Utc).is_err()); // already aware
+    assert_eq!(df.set_index_tz(Tz::Utc).unwrap().width(), 2);
+    assert!(utc.tz_localize(Some(Tz::Utc), &mut budget).is_err()); // already aware
     let plain = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0])], None).unwrap();
-    for e in [plain.tz_localize(Tz::Utc), plain.tz_convert(Tz::Utc), plain.set_index_tz(Tz::Utc)] {
+    for e in [plain.tz_localize(Some(Tz::Utc), &mut budget), plain.tz_convert(Tz::Utc), plain.set_index_tz(Tz::Utc)] {
         assert!(matches!(e, Err(VolasError::DType(_))));
     }
 }
@@ -102,17 +100,12 @@ fn a_frame_is_labelled_by_unique_labels() {
 }
 
 #[test]
-fn public_projection_owns_coordinates_but_internal_data_view_keeps_them() {
-    let tail = frame(10).rows(7, 10, &NoReplay).unwrap();
+fn project_slices_columns_and_rows() {
+    let tail = frame(10).slice_rows(7, 10, SliceMode::ReadOnly).unwrap();
     let names = ["ema".to_string(), "close".to_string()];
-    let internal = tail.select(&names).unwrap();
-    assert_eq!(internal.origin(), 7);
     let public = tail.project(&names, 1, 3).unwrap();
-    assert_eq!(public.origin(), 0);
     assert_eq!(public.index().label_at(0), tail.index().label_at(1));
-    assert!(public.computed_columns().is_empty() && public.lead.is_none());
     assert!(public.column("ema").unwrap().equals(&tail.column("ema").unwrap().slice(1, 3).unwrap()));
-    assert_eq!(tail.project(&names, 0, 3).unwrap().origin(), 0);
     assert_eq!(tail.project(&names, 20, 1).unwrap().height(), 0);
     assert!(tail.project(&["absent".into()], 0, 3).is_err());
 }

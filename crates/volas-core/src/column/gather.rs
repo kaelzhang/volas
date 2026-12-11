@@ -9,19 +9,16 @@ impl Column {
         if start > end || end > self.len() {
             return Err(VolasError::Index("column slice is out of bounds".into()));
         }
-        let mut budget = crate::MemoryBudget::host_default();
-        let (plan, slot) = crate::MaterializationPlan::single(
+        crate::materialization::with_single_admitted(
             "column slice bytes",
             end - start,
             self.slice_buffer_kind(start, end, 0),
-        );
-        let mut admitted = plan.admit(&mut budget)?;
-        let out = self.slice_admitted(start, end, &mut admitted, slot)?;
-        admitted.finish();
-        Ok(out)
+            |admitted, slot| self.slice_admitted(start, end, admitted, slot),
+        )
     }
 
-    pub(crate) fn slice_admitted(
+    #[doc(hidden)]
+    pub fn slice_admitted(
         &self,
         start: usize,
         end: usize,
@@ -41,103 +38,17 @@ impl Column {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Column> {
-        Ok(match self {
-            Column { data: ColumnData::F64(v, val) } => Column {
-                data: ColumnData::F64(
-                    v.try_slice_with_spare(start, end, spare, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-            Column { data: ColumnData::F32(v, val) } => Column {
-                data: ColumnData::F32(
-                    v.try_slice_with_spare(start, end, spare, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-            Column { data: ColumnData::Bool(v, val) } => Column {
-                data: ColumnData::Bool(
-                    v.try_slice_with_spare(start, end, 0, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-            Column { data: ColumnData::I64(v, val) } => Column {
-                data: ColumnData::I64(
-                    v.try_slice_with_spare(start, end, 0, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-            Column { data: ColumnData::I32(v, val) } => Column {
-                data: ColumnData::I32(
-                    v.try_slice_with_spare(start, end, 0, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-            Column { data: ColumnData::Str(v, val) } => Column {
-                data: ColumnData::Str(
-                    v.slice_admitted(start, end, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-            Column { data: ColumnData::Datetime(v, val) } => Column {
-                data: ColumnData::Datetime(
-                    v.try_slice_with_spare(start, end, 0, admitted, slot)?,
-                    val.slice_admitted(start, end, admitted, slot)?,
-                ),
-            },
-        })
-    }
-
-    /// A live cache column will acquire missing rows when inputs are appended.
-    /// Reserve their bitmap together with the writable value slice.
-    pub(crate) fn slice_cached_float_admitted(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Column> {
         let data = match &self.data {
-            ColumnData::F64(values, validity) => ColumnData::F64(
-                values.try_live_slice(start, end, spare, admitted, slot)?,
-                validity.live_slice_admitted(start, end, spare, admitted, slot)?,
-            ),
-            ColumnData::F32(values, validity) => ColumnData::F32(
-                values.try_live_slice(start, end, spare, admitted, slot)?,
-                validity.live_slice_admitted(start, end, spare, admitted, slot)?,
-            ),
-            _ => return self.slice_with_spare_admitted(start, end, spare, admitted, slot),
+            ColumnValues::F64(v) => ColumnValues::F64(v.try_slice_with_spare(start, end, spare, admitted, slot)?),
+            ColumnValues::F32(v) => ColumnValues::F32(v.try_slice_with_spare(start, end, spare, admitted, slot)?),
+            ColumnValues::Bool(v) => ColumnValues::Bool(v.try_slice_with_spare(start, end, 0, admitted, slot)?),
+            ColumnValues::I64(v) => ColumnValues::I64(v.try_slice_with_spare(start, end, 0, admitted, slot)?),
+            ColumnValues::I32(v) => ColumnValues::I32(v.try_slice_with_spare(start, end, 0, admitted, slot)?),
+            ColumnValues::Str(v) => ColumnValues::Str(v.slice_admitted(start, end, admitted, slot)?),
+            ColumnValues::Datetime(v) => ColumnValues::Datetime(v.try_slice_with_spare(start, end, 0, admitted, slot)?),
         };
-        Ok(Column { data })
-    }
-
-    /// Prepare the fallible half of compacting `[start, end)` with `spare` live float
-    /// capacity: `Ok(None)` when the column can shift in place without allocating
-    /// (committed by [`compact_in_place`](Self::compact_in_place)), or `Ok(Some(col))`
-    /// holding a freshly allocated replacement redeemed from `admitted`. Never mutates `self`.
-    pub(crate) fn prepare_compact_admitted(
-        &self,
-        start: usize,
-        end: usize,
-        spare: usize,
-        admitted: &mut crate::AdmittedPlan,
-        slot: crate::PlanSlot,
-    ) -> Result<Option<Column>> {
-        if self.can_compact_in_place(start, end, spare) {
-            Ok(None)
-        } else {
-            self.slice_with_spare_admitted(start, end, spare, admitted, slot).map(Some)
-        }
-    }
-
-    /// Commit the allocation-free in-place half of compaction for a column where
-    /// [`prepare_compact_admitted`](Self::prepare_compact_admitted) returned `Ok(None)`.
-    pub(crate) fn compact_in_place(&mut self, start: usize, end: usize) {
-        match self {
-            Column { data: ColumnData::F64(v, _) } => v.compact_in_place(start, end),
-            Column { data: ColumnData::F32(v, _) } => v.compact_in_place(start, end),
-            _ => unreachable!("only float columns compact in place"), // LCOV_EXCL_LINE
-        }
+        let validity = self.validity.slice_admitted(start, end, admitted, slot)?;
+        Ok(Column { data, validity })
     }
 
     /// Gather the given positions into a new column (fancy indexing).
@@ -145,7 +56,8 @@ impl Column {
         if idx.iter().any(|&row| row >= self.len()) {
             return Err(VolasError::Index("column gather position is out of bounds".into()));
         }
-        if let Column { data: ColumnData::Str(v, val) } = self {
+        if let ColumnValues::Str(v) = &self.data {
+            let val = &self.validity;
             if !idx.is_empty() {
                 let count = idx.len();
                 let validity = if val.has_nulls() {
@@ -173,10 +85,45 @@ impl Column {
                 }
                 let valid = val.take_indices_admitted(idx.iter().copied(), &mut admitted, slot)?;
                 admitted.finish();
-                return Ok(Column { data: ColumnData::Str(builder.finish(), valid) });
+                return Ok(Column { data: ColumnValues::Str(builder.finish()), validity: valid });
             }
         }
         self.take_with_spare(idx, 0, 0)
+    }
+
+    /// A live float column may acquire missing rows when inputs are appended.
+    /// Reserve its bitmap together with the writable value slice.
+    pub(crate) fn slice_live_float_admitted(
+        &self,
+        start: usize,
+        end: usize,
+        spare: usize,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+    ) -> Result<Column> {
+        let data = match &self.data {
+            ColumnValues::F64(values) => {
+                ColumnValues::F64(values.try_slice_with_spare(start, end, spare, admitted, slot)?)
+            }
+            ColumnValues::F32(values) => {
+                ColumnValues::F32(values.try_slice_with_spare(start, end, spare, admitted, slot)?)
+            }
+            _ => return self.slice_with_spare_admitted(start, end, spare, admitted, slot),
+        };
+        let validity = self
+            .validity
+            .live_slice_admitted(start, end, spare, admitted, slot)?;
+        Ok(Column { data, validity })
+    }
+
+    /// Commit the allocation-free in-place half of compaction for a column where
+    /// `can_compact_in_place` returned `true`.
+    pub(crate) fn compact_in_place(&mut self, start: usize, end: usize) {
+        match &mut self.data {
+            ColumnValues::F64(v) => v.compact_in_place(start, end),
+            ColumnValues::F32(v) => v.compact_in_place(start, end),
+            _ => unreachable!("only float columns compact in place"), // LCOV_EXCL_LINE
+        }
     }
 
     /// Gather into the final buffers with room for rows the builder will append.
@@ -214,45 +161,26 @@ impl Column {
         slot: crate::PlanSlot,
     ) -> Result<Column> {
         let count = rows.len();
-        Ok(match self {
-            Column { data: ColumnData::F64(v, val) } => {
-                let cap = super::fold::reserved_capacity::<f64>(count, spare);
-                let mut out = admitted.alloc_vec::<f64>(slot, cap)?;
-                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { v[i] } else { 0.0 }));
+        let val = &self.validity;
+        macro_rules! gather_fixed {
+            ($v:expr, $ty:ty, $variant:ident) => {{
+                let cap = super::fold::reserved_capacity::<$ty>(count, spare);
+                let mut out = admitted.alloc_vec::<$ty>(slot, cap)?;
+                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { $v[i] } else { Default::default() }));
                 let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column { data: ColumnData::F64(Buffer::from_vec(out), valid) }
-            }
-            Column { data: ColumnData::F32(v, val) } => {
-                let cap = super::fold::reserved_capacity::<f32>(count, spare);
-                let mut out = admitted.alloc_vec::<f32>(slot, cap)?;
-                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { v[i] } else { 0.0 }));
-                let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column { data: ColumnData::F32(Buffer::from_vec(out), valid) }
-            }
-            Column { data: ColumnData::Bool(v, val) } => {
-                let cap = super::fold::reserved_capacity::<bool>(count, spare);
-                let mut out = admitted.alloc_vec::<bool>(slot, cap)?;
-                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { v[i] } else { Default::default() }));
-                let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column::bool_masked(out, valid)
-            }
-            Column { data: ColumnData::I64(v, val) } => {
-                let cap = super::fold::reserved_capacity::<i64>(count, spare);
-                let mut out = admitted.alloc_vec::<i64>(slot, cap)?;
-                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { v[i] } else { Default::default() }));
-                let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column::i64_masked(out, valid)
-            }
-            Column { data: ColumnData::I32(v, val) } => {
-                let cap = super::fold::reserved_capacity::<i32>(count, spare);
-                let mut out = admitted.alloc_vec::<i32>(slot, cap)?;
-                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { v[i] } else { Default::default() }));
-                let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column::i32_masked(out, valid)
-            }
+                Column { data: ColumnValues::$variant(Buffer::from_vec(out)), validity: valid }
+            }};
+        }
+        Ok(match &self.data {
+            ColumnValues::F64(v) => gather_fixed!(v, f64, F64),
+            ColumnValues::F32(v) => gather_fixed!(v, f32, F32),
+            ColumnValues::Bool(v) => gather_fixed!(v, bool, Bool),
+            ColumnValues::I64(v) => gather_fixed!(v, i64, I64),
+            ColumnValues::I32(v) => gather_fixed!(v, i32, I32),
+            ColumnValues::Datetime(v) => gather_fixed!(v, i64, Datetime),
             // Gather straight into one contiguous `StrBuffer` (no intermediate
             // `Vec<String>`, so no per-cell allocation), redeemed from `admitted`.
-            Column { data: ColumnData::Str(v, val) } => {
+            ColumnValues::Str(v) => {
                 let size: u128 = rows.clone().map(|i| if val.is_valid_in_bounds(i) { v.get(i).len() as u128 } else { 0 }).sum();
                 let (row_cap, data_cap) = str_gather_capacities(count, size, spare, bytes)?;
                 let data_len = usize::try_from(size)
@@ -270,14 +198,7 @@ impl Column {
                     builder.push(if val.is_valid_in_bounds(i) { v.get(i) } else { "" });
                 }
                 let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column { data: ColumnData::Str(builder.finish(), valid) }
-            }
-            Column { data: ColumnData::Datetime(v, val) } => {
-                let cap = super::fold::reserved_capacity::<i64>(count, spare);
-                let mut out = admitted.alloc_vec::<i64>(slot, cap)?;
-                out.extend(rows.clone().map(|i| if val.is_valid_in_bounds(i) { v[i] } else { 0 }));
-                let valid = val.take_indices_admitted(rows, admitted, slot)?;
-                Column { data: ColumnData::Datetime(Buffer::from_vec(out), valid) }
+                Column { data: ColumnValues::Str(builder.finish()), validity: valid }
             }
         })
     }
@@ -296,7 +217,7 @@ impl Column {
         let mut budget = crate::MemoryBudget::host_default();
         budget.check_transient(len, layout(0).bytes(), "column values")?;
         let str_payload = match &self.data {
-            ColumnData::Str(v, _) => idx
+            ColumnValues::Str(v) => idx
                 .iter()
                 .map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0, |i| v.get(i).len() as u128))
                 .sum(),
@@ -311,45 +232,28 @@ impl Column {
         } else {
             Validity::dense()
         };
-        let out = match self {
-            Column { data: ColumnData::F64(v, _) } => {
-                let mut out = admitted.alloc_vec::<f64>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0.0, |i| v[i])));
-                Column { data: ColumnData::F64(Buffer::from_vec(out), valid.clone()) }
-            }
-            Column { data: ColumnData::F32(v, _) } => {
-                let mut out = admitted.alloc_vec::<f32>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0.0, |i| v[i])));
-                Column { data: ColumnData::F32(Buffer::from_vec(out), valid.clone()) }
-            }
-            Column { data: ColumnData::Bool(v, _) } => {
-                let mut out = admitted.alloc_vec::<bool>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.is_some_and(|i| self.is_valid_in_bounds(i) && v[i])));
-                Column::bool_masked(out, valid)
-            }
-            Column { data: ColumnData::I64(v, _) } => {
-                let mut out = admitted.alloc_vec::<i64>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0, |i| v[i])));
-                Column::i64_masked(out, valid)
-            }
-            Column { data: ColumnData::I32(v, _) } => {
-                let mut out = admitted.alloc_vec::<i32>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0, |i| v[i])));
-                Column::i32_masked(out, valid)
-            }
-            Column { data: ColumnData::Str(v, _) } => {
+        macro_rules! take_opt_fixed {
+            ($v:expr, $ty:ty, $variant:ident) => {{
+                let mut out = admitted.alloc_vec::<$ty>(slot, len)?;
+                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(Default::default(), |i| $v[i])));
+                Column { data: ColumnValues::$variant(Buffer::from_vec(out)), validity: valid }
+            }};
+        }
+        let out = match &self.data {
+            ColumnValues::F64(v) => take_opt_fixed!(v, f64, F64),
+            ColumnValues::F32(v) => take_opt_fixed!(v, f32, F32),
+            ColumnValues::Bool(v) => take_opt_fixed!(v, bool, Bool),
+            ColumnValues::I64(v) => take_opt_fixed!(v, i64, I64),
+            ColumnValues::I32(v) => take_opt_fixed!(v, i32, I32),
+            ColumnValues::Datetime(v) => take_opt_fixed!(v, i64, Datetime),
+            ColumnValues::Str(v) => {
                 let payload = usize::try_from(str_payload)
                     .map_err(|_| crate::materialization::reservation_error(len, "string bytes"))?;
                 let mut builder = admitted.alloc_str_builder(slot, len, 0, payload, 0)?;
                 for p in idx {
                     builder.push(p.filter(|&i| self.is_valid_in_bounds(i)).map_or("", |i| v.get(i)));
                 }
-                Column { data: ColumnData::Str(builder.finish(), valid) }
-            }
-            Column { data: ColumnData::Datetime(v, _) } => {
-                let mut out = admitted.alloc_vec::<i64>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0, |i| v[i])));
-                Column { data: ColumnData::Datetime(Buffer::from_vec(out), valid.clone()) }
+                Column { data: ColumnValues::Str(builder.finish()), validity: valid }
             }
         };
         admitted.finish();

@@ -1,20 +1,22 @@
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use volas_core::{Column, DataFrame, IndicatorOptions, NanPolicy, Validity, VolasError};
-use volas_directive::{exec::execute, parse};
+use volas_directive::{live::LiveFrame, parse};
 
 const ORIGIN: usize = 400;
 const BAD: usize = 120;
 const ROWS: usize = 280;
 
-fn frame(column: impl Fn() -> Column) -> DataFrame {
+fn frame(column: impl Fn() -> Column) -> LiveFrame {
     let names = ["open", "high", "low", "close", "volume", "periods"];
-    DataFrame::new(
+    let raw = DataFrame::new(
         names.map(str::to_owned).into(),
         names.map(|_| column()).into(),
         None,
     )
-    .unwrap()
-    .with_origin(ORIGIN)
-    .unwrap()
+    .unwrap();
+    checkpoints::with_origin(raw, ORIGIN)
 }
 
 #[test]
@@ -22,41 +24,211 @@ fn batch_kernel_errors_report_absolute_rows_after_a_head_cut() {
     let data = frame(|| {
         let mut values = vec![5.0; ROWS];
         values[BAD] = f64::NAN;
-        let validity = Validity::from_valid_iter(ROWS, (0..ROWS).map(|row| row != BAD - 3)).unwrap();
+        let validity =
+            Validity::from_valid_iter(ROWS, (0..ROWS).map(|row| row != BAD - 3)).unwrap();
         Column::f64_with(values, validity).unwrap()
     });
-    let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
-    let retained = data.slice_data(7, ROWS).unwrap();
+    let options = IndicatorOptions {
+        nan_policy: NanPolicy::Raise,
+        ..Default::default()
+    };
+    let retained = data.slice_rows(7, ROWS).unwrap();
     let expected = format!(" at row {}", ORIGIN + BAD);
     let mut failures = Vec::new();
     for expression in [
-        "ema:8", "smma:8", "ma:3,2", "ma:3,7", "mavp:2,4,0@close,periods", "mavp:2,4,1@close,periods",
-        "minmax.min:8", "llv:8", "hhv:8", "donchian.lower:8", "minmax.max:8", "donchian.upper:8",
-        "midpoint:8", "midprice:8", "donchian:8", "aroon.up:8", "aroon.down:8", "aroonosc:8",
-        "alma:8", "swma", "vortex.plus", "vortex.minus", "brar.ar", "brar.br",
-        "cdp", "cdp.ah", "cdp.nh", "cdp.nl", "cdp.al",
-        "mike.weakr:8", "mike.midr:8", "mike.strongr:8", "mike.weaks:8", "mike.mids:8", "mike.strongs:8",
-        "ttm_squeeze.on", "ttm_squeeze", "pivot_points", "pivot_points.r1", "pivot_points.s1",
-        "pivot_points.r2", "pivot_points.s2", "pivot_points.r3", "pivot_points.s3",
-        "ichimoku.tenkan", "ichimoku.kijun", "ichimoku.senkou_a", "ichimoku.senkou_b", "ichimoku.chikou",
-        "pivothigh:8,3", "pivotlow:8,3", "psy", "chop:8", "rci:8", "iii",  "cci:8",
-        "imi:8", "cmf", "kst", "emv:8", "mass_index", "tsi", "trix:8", "beta:5@close,open",
-        "accbands.upper", "accbands.lower", "mfi:8", "ultosc", "vr", "coppock",
-        "relative_vigor.signal", "relative_vigor", "wvad",
-        "median:8", "quantile:8", "skew:8", "kurt:8", "sem:8", "dev:8", "mode:8",
-        "cdl.doji", "cdl.morningstar",
-        "keltner", "atr:8", "natr:8", "keltner.upper", "keltner.lower", "kcw", "supertrend", "supertrend.direction", "apo", "dma", "dma.ama", "macdext", "macdext.signal", "macdext.histogram",
-        "macd", "macd.signal", "macd.histogram", "macdfix", "macdfix.signal", "macdfix.histogram", "tr", "kdj.j", "kdj.k", "kdj.d", "crsi", "sar", "sarext", "asi", "efi", "hv:8",
-        "mom:8", "roc:8", "rocp:8", "rocr:8", "rocr100:8", "vwma:8", "dpo:8", "willr:8", "maxindex:8",
-        "minindex:8", "minmaxindex.max:8", "minmaxindex.min:8", "linearreg:8", "linearreg_slope:8", "linearreg_intercept:8",
-        "linearreg_angle:8", "tsf:8", "correl:5@close,open", "stddev:8", "cog:8", "avgprice", "medprice",
-        "typprice", "wclprice", "bop", "hma:8", "bbi", "dkx", "dkx.ma", "ppo", "ppo:3,5,1", "bias",
-        "rsv:8", "stoch.d", "stoch.k", "stochf.d", "stochf.k", "stochrsi.d", "stochrsi.k",
-        "stoch_momentum", "stoch_momentum.signal", "rsi:8", "cmo:8", "plus_dm:8", "minus_dm:8", "plus_di:8",
-        "minus_di:8", "dx:8", "adx:8", "adxr:8", "ht_dcperiod", "ht_dcphase", "ht_phasor", "ht_phasor.quadrature",
-        "ht_sine", "ht_sine.leadsine", "ht_trendline", "ht_trendmode", "mama", "mama.fama", "ad", "adosc", "obv", "pvt",
-        "nvi", "pvi", "wad", "t3:8", "t3:5,0.6", "wma:8", "dema:8", "tema:8", "trima:8", "kama:8",
-        "boll", "boll.upper", "boll.lower", "accbands", "bbw", "sum:8", "var:8",
+        "ema:8",
+        "smma:8",
+        "ma:3,2",
+        "ma:3,7",
+        "mavp:2,4,0@close,periods",
+        "mavp:2,4,1@close,periods",
+        "minmax.min:8",
+        "llv:8",
+        "hhv:8",
+        "donchian.lower:8",
+        "minmax.max:8",
+        "donchian.upper:8",
+        "midpoint:8",
+        "midprice:8",
+        "donchian:8",
+        "aroon.up:8",
+        "aroon.down:8",
+        "aroonosc:8",
+        "alma:8",
+        "swma",
+        "vortex.plus",
+        "vortex.minus",
+        "brar.ar",
+        "brar.br",
+        "cdp",
+        "cdp.ah",
+        "cdp.nh",
+        "cdp.nl",
+        "cdp.al",
+        "mike.weakr:8",
+        "mike.midr:8",
+        "mike.strongr:8",
+        "mike.weaks:8",
+        "mike.mids:8",
+        "mike.strongs:8",
+        "ttm_squeeze.on",
+        "ttm_squeeze",
+        "pivot_points",
+        "pivot_points.r1",
+        "pivot_points.s1",
+        "pivot_points.r2",
+        "pivot_points.s2",
+        "pivot_points.r3",
+        "pivot_points.s3",
+        "ichimoku.tenkan",
+        "ichimoku.kijun",
+        "ichimoku.senkou_a",
+        "ichimoku.senkou_b",
+        "ichimoku.chikou",
+        "pivothigh:8,3",
+        "pivotlow:8,3",
+        "psy",
+        "chop:8",
+        "rci:8",
+        "iii",
+        "cci:8",
+        "imi:8",
+        "cmf",
+        "kst",
+        "emv:8",
+        "mass_index",
+        "tsi",
+        "trix:8",
+        "beta:5@close,open",
+        "accbands.upper",
+        "accbands.lower",
+        "mfi:8",
+        "ultosc",
+        "vr",
+        "coppock",
+        "relative_vigor.signal",
+        "relative_vigor",
+        "wvad",
+        "median:8",
+        "quantile:8",
+        "skew:8",
+        "kurt:8",
+        "sem:8",
+        "dev:8",
+        "mode:8",
+        "cdl.doji",
+        "cdl.morningstar",
+        "keltner",
+        "atr:8",
+        "natr:8",
+        "keltner.upper",
+        "keltner.lower",
+        "kcw",
+        "supertrend",
+        "supertrend.direction",
+        "apo",
+        "dma",
+        "dma.ama",
+        "macdext",
+        "macdext.signal",
+        "macdext.histogram",
+        "macd",
+        "macd.signal",
+        "macd.histogram",
+        "macdfix",
+        "macdfix.signal",
+        "macdfix.histogram",
+        "tr",
+        "kdj.j",
+        "kdj.k",
+        "kdj.d",
+        "crsi",
+        "sar",
+        "sarext",
+        "asi",
+        "efi",
+        "hv:8",
+        "mom:8",
+        "roc:8",
+        "rocp:8",
+        "rocr:8",
+        "rocr100:8",
+        "vwma:8",
+        "dpo:8",
+        "willr:8",
+        "maxindex:8",
+        "minindex:8",
+        "minmaxindex.max:8",
+        "minmaxindex.min:8",
+        "linearreg:8",
+        "linearreg_slope:8",
+        "linearreg_intercept:8",
+        "linearreg_angle:8",
+        "tsf:8",
+        "correl:5@close,open",
+        "stddev:8",
+        "cog:8",
+        "avgprice",
+        "medprice",
+        "typprice",
+        "wclprice",
+        "bop",
+        "hma:8",
+        "bbi",
+        "dkx",
+        "dkx.ma",
+        "ppo",
+        "ppo:3,5,1",
+        "bias",
+        "rsv:8",
+        "stoch.d",
+        "stoch.k",
+        "stochf.d",
+        "stochf.k",
+        "stochrsi.d",
+        "stochrsi.k",
+        "stoch_momentum",
+        "stoch_momentum.signal",
+        "rsi:8",
+        "cmo:8",
+        "plus_dm:8",
+        "minus_dm:8",
+        "plus_di:8",
+        "minus_di:8",
+        "dx:8",
+        "adx:8",
+        "adxr:8",
+        "ht_dcperiod",
+        "ht_dcphase",
+        "ht_phasor",
+        "ht_phasor.quadrature",
+        "ht_sine",
+        "ht_sine.leadsine",
+        "ht_trendline",
+        "ht_trendmode",
+        "mama",
+        "mama.fama",
+        "ad",
+        "adosc",
+        "obv",
+        "pvt",
+        "nvi",
+        "pvi",
+        "wad",
+        "t3:8",
+        "t3:5,0.6",
+        "wma:8",
+        "dema:8",
+        "tema:8",
+        "trima:8",
+        "kama:8",
+        "boll",
+        "boll.upper",
+        "boll.lower",
+        "accbands",
+        "bbw",
+        "sum:8",
+        "var:8",
     ] {
         let node = match parse(expression) {
             Ok(node) => node,
@@ -66,10 +238,15 @@ fn batch_kernel_errors_report_absolute_rows_after_a_head_cut() {
             }
         };
         for frame in [&data, &retained] {
-            match execute(frame, &node, options) {
+            match frame.execute_at(frame.frame(), 0, &node, options, 0) {
                 Err(VolasError::Value(message)) if message.ends_with(&expected) => (),
-                Err(error) => failures.push(format!("{expression} (origin {}): {error}", frame.origin())),
-                Ok(_) => failures.push(format!("{expression} (origin {}): no diagnostic", frame.origin())),
+                Err(error) => {
+                    failures.push(format!("{expression} (origin {}): {error}", frame.origin()))
+                }
+                Ok(_) => failures.push(format!(
+                    "{expression} (origin {}): no diagnostic",
+                    frame.origin()
+                )),
             }
         }
     }
@@ -89,25 +266,55 @@ fn expression_operand_errors_report_absolute_rows_at_the_read() {
         Column::i64(values)
     });
     let expected = format!(" at row {}", ORIGIN + BAD);
-    for (expression, data) in [("ema:3@(close+1)", &wide), ("ema:3@(-close)", &min)] {
-        let data = data.slice_data(7, ROWS).unwrap();
-        let error = execute(&data, &parse(expression).unwrap(), Default::default()).unwrap_err();
-        assert!(matches!(&error, VolasError::Overflow(message) if message.ends_with(&expected)), "{expression}: {error}");
+    for (expression, data, expect_precision) in [
+        ("ema:3@(close+1)", &wide, true),
+        ("ema:3@(-close)", &min, false),
+    ] {
+        let data = data.slice_rows(7, ROWS).unwrap();
+        let error = data
+            .execute_at(
+                data.frame(),
+                0,
+                &parse(expression).unwrap(),
+                Default::default(),
+                0,
+            )
+            .unwrap_err();
+        if expect_precision {
+            assert!(
+                matches!(&error, VolasError::PrecisionLoss(message) if message.ends_with(&expected)),
+                "{expression}: {error}"
+            );
+        } else {
+            assert!(
+                matches!(&error, VolasError::Overflow(message) if message.ends_with(&expected)),
+                "{expression}: {error}"
+            );
+        }
     }
 }
 
 #[test]
 fn lagged_change_reports_the_absolute_row_of_a_failed_read() {
-    let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
+    let options = IndicatorOptions {
+        nan_policy: NanPolicy::Raise,
+        ..Default::default()
+    };
     let data = frame(|| {
         let mut values = vec![5.0; ROWS];
         values[BAD] = f64::NAN;
         Column::f64(values)
     });
     let node = parse("change:3").unwrap();
-    for frame in [&data, &data.slice_data(7, ROWS).unwrap()] {
-        let error = execute(frame, &node, options).unwrap_err();
-        assert!(matches!(&error, VolasError::Value(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))), "{error}");
+    let retained = data.slice_rows(7, ROWS).unwrap();
+    for frame in [&data, &retained] {
+        let error = frame
+            .execute_at(frame.frame(), 0, &node, options, 0)
+            .unwrap_err();
+        assert!(
+            matches!(&error, VolasError::Value(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))),
+            "{error}"
+        );
     }
 }
 
@@ -119,10 +326,15 @@ fn lagged_change_reports_i64_precision_at_the_failing_absolute_step() {
         Column::i64(values)
     });
     let node = parse("change:3").unwrap();
-    let retained = data.slice_data(7, ROWS).unwrap();
+    let retained = data.slice_rows(7, ROWS).unwrap();
     for frame in [&data, &retained] {
-        let error = execute(frame, &node, Default::default()).unwrap_err();
-        assert!(matches!(&error, VolasError::Overflow(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))), "{error}");
+        let error = frame
+            .execute_at(frame.frame(), 0, &node, Default::default(), 0)
+            .unwrap_err();
+        assert!(
+            matches!(&error, VolasError::PrecisionLoss(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))),
+            "{error}"
+        );
     }
 }
 
@@ -133,17 +345,32 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         values[BAD] = f64::NAN;
         Column::f64(values)
     });
-    let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
+    let options = IndicatorOptions {
+        nan_policy: NanPolicy::Raise,
+        ..Default::default()
+    };
     let cut = 7;
-    let retained = data.slice_data(cut, ROWS).unwrap();
-    for expression in ["style.bullish", "style.bearish", "rank:8", "increase:1", "repeat:2@close"] {
+    let retained = data.slice_rows(cut, ROWS).unwrap();
+    for expression in [
+        "style.bullish",
+        "style.bearish",
+        "rank:8",
+        "increase:1",
+        "repeat:2@close",
+    ] {
         let node = parse(expression).unwrap();
-        let full = execute(&data, &node, options).unwrap();
-        let sliced = execute(&retained, &node, options).unwrap();
+        let full = data.execute_at(data.frame(), 0, &node, options, 0).unwrap();
+        let sliced = retained
+            .execute_at(retained.frame(), 0, &node, options, 0)
+            .unwrap();
         let row = BAD - cut;
         assert_eq!(sliced.is_valid(row), full.is_valid(BAD), "{expression}");
         if full.is_valid(BAD) {
-            assert_eq!(sliced.get_f64(row).to_bits(), full.get_f64(BAD).to_bits(), "{expression}");
+            assert_eq!(
+                sliced.get_f64(row).to_bits(),
+                full.get_f64(BAD).to_bits(),
+                "{expression}"
+            );
         }
         match expression {
             "rank:8" => assert!(full.is_valid(BAD) && full.get_f64(BAD).is_nan()),
@@ -157,19 +384,29 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
 fn mavp_reports_the_absolute_row_of_an_invalid_period_operand() {
     let mut periods = vec![4.0; ROWS];
     periods[BAD] = f64::NAN;
-    let data = DataFrame::new(
+    let raw = DataFrame::new(
         vec!["close".into(), "periods".into()],
         vec![Column::f64(vec![5.0; ROWS]), Column::f64(periods)],
         None,
-    ).unwrap().with_origin(ORIGIN).unwrap();
+    )
+    .unwrap();
+    let data = checkpoints::with_origin(raw, ORIGIN);
     let expected = format!(" at row {}", ORIGIN + BAD);
-    let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..Default::default() };
-    let retained = data.slice_data(7, ROWS).unwrap();
+    let options = IndicatorOptions {
+        nan_policy: NanPolicy::Raise,
+        ..Default::default()
+    };
+    let retained = data.slice_rows(7, ROWS).unwrap();
     for matype in [0, 1] {
         let node = parse(&format!("mavp:2,6,{matype}@close,periods")).unwrap();
         for frame in [&data, &retained] {
-            let error = execute(frame, &node, options).unwrap_err();
-            assert!(matches!(&error, VolasError::Value(message) if message.ends_with(&expected)), "{error}");
+            let error = frame
+                .execute_at(frame.frame(), 0, &node, options, 0)
+                .unwrap_err();
+            assert!(
+                matches!(&error, VolasError::Value(message) if message.ends_with(&expected)),
+                "{error}"
+            );
         }
     }
 }

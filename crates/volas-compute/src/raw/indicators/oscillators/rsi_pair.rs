@@ -1,9 +1,12 @@
 //! Two RSI series share one publication schedule and the existing GainLoss owner.
-use super::{GainLoss, smoothing};
-use crate::pass::StateSink;
 
+#[cfg(test)]
+use super::{GainLoss, smoothing};
+#[cfg(test)]
+use crate::pass::StateSink;
 /// Compute two seeded RSI series together; the caller owns any composite tail words.
 /// Short or invalid seeds retain the ordinary component-pass fallback.
+#[cfg(test)]
 pub(crate) fn rsi_pair_pass<const BOUNDED: bool, S: StateSink>(close: &[f64], streak: &[f64], rp: usize, sp: usize, states: &mut S, tail: impl Fn(usize, &mut Vec<f64>)) -> Option<(Vec<f64>, Vec<f64>)> {
     let n = close.len();
     let seed = rp.max(sp);
@@ -35,6 +38,7 @@ pub(crate) fn rsi_pair_pass<const BOUNDED: bool, S: StateSink>(close: &[f64], st
     Some((a, b))
 }
 
+#[cfg(test)]
 fn advance<const BOUNDED: bool>(data: &[f64], out: &mut [f64], period: usize, end: usize, pair: &mut GainLoss) {
     let avg = smoothing::Wilder::new(period);
     pair.walk::<BOUNDED>(avg, &data[period..=end], |i, pair| out[period + 1 + i] = pair.rsi::<BOUNDED>());

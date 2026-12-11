@@ -192,6 +192,8 @@ CLASSIFICATION: dict[str, dict[str, str]] = {
     "ExpandingFrame": {**{m: "window methods" for m in ("count", "nunique", "sum", "mean", "median", "min", "max", "var", "std", "sem", "skew", "kurt", "quantile", "rank", "first", "last")}, "__new__": "ignore:accessor"},
     "EwmFrame": {**{m: "window methods" for m in ("mean", "sum", "var", "std")},
                  "__new__": "ignore:accessor"},
+    "VolasError": {}, "DTypeError": {}, "UnsupportedDTypeError": {},
+    "OutOfBoundsError": {}, "PrecisionLossError": {}, "InvalidCastValueError": {},
     "DirectiveError": {}, "DirectiveSyntaxError": {}, "DirectiveValueError": {},
 }
 
@@ -200,6 +202,7 @@ TOPLEVEL = {
     "tz_database": "timezones",
     "directive_stringify": "directives", "directive_lookback": "directives",
     "__version__": "ignore:package metadata",
+    "errors": "ignore:exception hierarchy submodule",
     "NA": "ignore:singleton instance — NAType audited as a class",
 }
 

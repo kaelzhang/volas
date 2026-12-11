@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use pyo3::conversion::FromPyObjectOwned;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::string::PyStringData;
@@ -93,44 +93,39 @@ fn listed_rows<'py>(v: &Bound<'py, PyAny>, rows: Option<usize>, source: &str) ->
     Ok(list)
 }
 
-/// The items of the sequence `v` a plan reads — exactly the `rows` it was priced at: an
-/// item past them, or an iteration ending before them, is a `ValueError` naming `source`
-/// — into the list of cells the plan holds until its column is built, with the bytes it
-/// holds: a slot a row ([`admit_cells`] first, refused as a list of that count is), and
-/// each item decided a cell the moment it is read ([`held_cell`]: an item no column
-/// holds refused then, any other held as the exact cell its column reads, priced at its
-/// own size). The total is passed to `hold` before each cell is kept, which refuses what
-/// the frame's budget cannot hold.
-///
-/// [`held_cell`]: crate::cell_scalar::held_cell
-pub(crate) fn held_rows<'py>(
+/// Single-pass sequence intake: reads `rows` items from `v`, normalizes each cell via
+/// `held_cell`, charges `hold` before keeping it, and classifies it into `CellLayout`
+/// in the same pass so `Inspected::read` does not re-scan the resulting list.
+pub(crate) fn held_rows_with_layout<'py>(
     v: &Bound<'py, PyAny>,
     rows: usize,
     source: &str,
+    mode: volas_core::FloatNaNMode,
     mut hold: impl FnMut(u128, u128) -> PyResult<()>,
-) -> PyResult<(Bound<'py, PyList>, u128)> {
+) -> PyResult<(Bound<'py, PyList>, CellLayout<'py>, u128)> {
     admit_cells(Some(rows), LIST_SLOT, "column values")?;
     let mut held = (rows as u128).saturating_mul(LIST_SLOT as u128);
     let mut min_payload = 0u128;
     hold(held, min_payload)?;
     let list = PyList::empty(v.py());
+    let mut acc = cells::CellLayoutAccumulator::new(mode);
     for item in bounded_items(v, rows, source)? {
-        // the cell's bytes are charged before it is kept (a `str` subclass's before its
-        // text is copied)
         let cell = crate::cell_scalar::held_cell(item?, |bytes, payload| {
             held = held.saturating_add(bytes);
             min_payload = min_payload.saturating_add(payload);
             hold(held, min_payload)
         })?;
+        acc.push(&cell)?;
         list.append(cell)?;
     }
     if list.len() != rows {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::errors::val_err(format!(
             "{source} changed from {rows} to {} rows after admission",
             list.len()
         )));
     }
-    Ok((list, held))
+    let layout = acc.finish()?;
+    Ok((list, layout, held))
 }
 
 /// The items `v` yields, at most the `rows` it was admitted at: the first item past
@@ -149,7 +144,7 @@ where
         let item = items.next()?;
         read += 1;
         if read > rows {
-            return Some(Err(PyValueError::new_err(format!(
+            return Some(Err(crate::errors::val_err(format!(
                 "{source} changed from {rows} to more than {rows} rows after admission"
             ))));
         }
@@ -200,17 +195,17 @@ pub(crate) fn is_sequence(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// `memoryview`, or a non-1-D array-like, passing `PySequence_Check`).
 fn sequence_check(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     if obj.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
+        return Err(crate::errors::type_err("Can't extract `str` to `Vec`"));
     }
     if is_binary_scalar(obj) {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::errors::type_err(format!(
             "Can't extract `{}` as a sequence",
             obj.get_type().name()?
         )));
     }
     if let Some(r) = crate::array_like::rank(obj)? {
         if r != 1 {
-            return Err(PyTypeError::new_err(format!(
+            return Err(crate::errors::type_err(format!(
                 "Can't extract {r}-D `{}` as a 1-D sequence",
                 obj.get_type().name()?
             )));
@@ -283,52 +278,11 @@ pub(crate) fn probe<T>(result: PyResult<T>) -> PyResult<Option<T>> {
 /// (counting aliased Python `str` objects per occurrence) and admits slots plus text
 /// against host physical memory before allocating or copying any string bytes.
 pub(crate) fn string_items(obj: &Bound<'_, PyAny>, storage: &'static str) -> PyResult<Vec<String>> {
-    if let Ok(list) = obj.cast_exact::<PyList>() {
-        return two_pass_strings(list.len(), storage, || list.iter());
+    if obj.is_instance_of::<PyString>() {
+        sequence_check(obj)?;
     }
-    if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
-        return two_pass_strings(tuple.len(), storage, || tuple.iter());
-    }
-    sequence_check(obj)?;
-    let declared = declared_len(obj)?.unwrap_or(0);
-    let mut items = obj.try_iter()?;
-    let Some(first) = items.next() else {
-        return Ok(Vec::new());
-    };
-    let first = first?.cast_into::<PyString>()?;
-    let mut utf8 = Utf8Counter::default();
-    let first_bytes = utf8.count(&first)? as u128;
-    admit::<String>(declared, first_bytes, storage)?;
-    if let Ok(array) = obj.cast::<numpy::PyUntypedArray>() {
-        use numpy::PyUntypedArrayMethods;
-        if array.len() > 1 && array.strides()[0] == 0 {
-            let total_text = first_bytes.saturating_mul(array.len() as u128);
-            admit::<String>(array.len(), total_text, storage)?;
-        }
-    }
-    let mut handles = Vec::new();
-    grow(&mut handles, declared.clamp(1, INITIAL_ITEMS), storage)?;
-    handles.push(first);
-    let mut held = first_bytes;
-    let slot_plus_handle = (std::mem::size_of::<String>() + std::mem::size_of::<Bound<'_, PyString>>()) as u128;
-    for item in items {
-        let s = item?.cast_into::<PyString>()?;
-        held = held.saturating_add(utf8.count(&s)? as u128);
-        let next = handles.len() + 1;
-        let bytes = (next as u128).saturating_mul(slot_plus_handle).saturating_add(held);
-        volas_core::admit_bytes(next, bytes, storage).map_err(crate::pyerr)?;
-        if handles.len() == handles.capacity() {
-            grow(&mut handles, 1, storage)?;
-        }
-        handles.push(s);
-    }
-    let mut out = Vec::new();
-    volas_core::reserve_row_storage(handles.len(), storage, |n| out.try_reserve_exact(n))
-        .map_err(crate::pyerr)?;
-    for s in handles {
-        out.push(try_owned_str(s.to_str()?, storage)?);
-    }
-    Ok(out)
+    let mut budget = volas_core::MemoryBudget::host_default();
+    string_items_in_budget(obj, &mut budget, 0, storage, |s| s)
 }
 
 /// The strings of `obj` — a list, a tuple, another sequence, or one `str` (a single
@@ -426,7 +380,7 @@ fn budgeted_strings<'py, T, I: Iterator<Item = Bound<'py, PyAny>>>(
 /// The UTF-8 text of `s`, encoded from its code points straight into one exactly sized,
 /// fallibly reserved `String`: no UTF-8 copy is made or cached on the Python string. A
 /// lone surrogate, which no UTF-8 holds, raises the error encoding it raises.
-fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> PyResult<String> {
+pub(crate) fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> PyResult<String> {
     // SAFETY: `s` is a live `str`, borrowed for the call; its code points are read in
     // place and nothing runs Python (or changes the immutable string) meanwhile.
     let data = unsafe { s.data() }?;
@@ -443,39 +397,6 @@ fn code_point_copy(s: &Bound<'_, PyString>, role: &'static str) -> PyResult<Stri
     } else {
         s.to_str().map(str::to_owned)
     }
-}
-
-/// Zero-handle two-pass string extraction over an exact `PyList` or `PyTuple`.
-fn two_pass_strings<'py, I: Iterator<Item = Bound<'py, PyAny>>>(
-    len: usize,
-    storage: &'static str,
-    iter: impl Fn() -> I,
-) -> PyResult<Vec<String>> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let mut held = 0u128;
-    let mut utf8 = Utf8Counter::default();
-    for item in iter() {
-        held = held.saturating_add(utf8.count(item.cast::<PyString>()?)? as u128);
-    }
-    admit::<String>(len, held, storage)?;
-    let mut out = Vec::new();
-    volas_core::reserve_row_storage(len, storage, |n| out.try_reserve_exact(n))
-        .map_err(crate::pyerr)?;
-    for item in iter() {
-        out.push(try_owned_str(item.cast::<PyString>()?.to_str()?, storage)?);
-    }
-    Ok(out)
-}
-
-/// Allocate an owned `String` fallibly for `text`.
-fn try_owned_str(text: &str, storage: &'static str) -> PyResult<String> {
-    let mut out = String::new();
-    volas_core::reserve_row_storage(text.len(), storage, |n| out.try_reserve_exact(n))
-        .map_err(crate::pyerr)?;
-    out.push_str(text);
-    Ok(out)
 }
 
 /// Exact physical byte footprint of a `len`-cell string column holding `data_bytes`
@@ -685,7 +606,8 @@ fn admit_str_column_builder(
 /// Read NumPy Unicode storage with its declared StringDType missing sentinel.
 pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned: Planned) -> PyResult<Column> {
     use numpy::PyUntypedArrayMethods;
-    use crate::coerce::{expect_list, ndarray_method};
+    use crate::array_like::ndarray_method;
+    use crate::coerce::expect_list;
 
     let rows = array.len();
     admit_cells(Some(rows), LIST_SLOT, "NumPy values")?;
@@ -693,7 +615,7 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
     let raw = ndarray_method(array.as_any(), "tolist", &[], None)?;
     let list = expect_list(&raw, "tolist()")?;
     if list.len() != rows {
-        return Err(PyValueError::new_err("NumPy string values changed length during conversion"));
+        return Err(crate::errors::val_err("NumPy string values changed length during conversion"));
     }
     let present = |cell: &Bound<'_, PyAny>| !sentinel.as_ref().is_some_and(|na| cell.is(na));
     let mut data_bytes = 0u128;

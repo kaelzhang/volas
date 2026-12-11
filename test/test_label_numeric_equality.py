@@ -489,7 +489,7 @@ def test_int_subclass_beyond_i64_on_iloc_and_shared_integer_range_sites():
 
     df.iat[0, 0] = HostileInt(2**64)
     assert df.iat[0, 0] == float(2**64)
-    with pytest.raises(TypeError, match="not exactly representable"):
+    with pytest.raises(ValueError, match="not exactly representable"):
         df.iat[0, 0] = HostileInt(2**64 + 1)
 
 

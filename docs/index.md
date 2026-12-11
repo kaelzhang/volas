@@ -11,6 +11,7 @@ methodology, and supported pandas behavior.
 | Goal | Read |
 | --- | --- |
 | Look up the `DataFrame` / `Series` / `Row` API and the top-level functions | [DataFrame API](dataframe-api.md), [Series API](series-api.md), [Top-level functions](functions.md) |
+| Look up the exception taxonomy and `volas.errors` classes | [Errors](functions.md#errors) |
 | See what building a frame refuses, and when | [How a frame admits its inputs](frame-input-admission.md) |
 | Copy a frame, pickle it or send it to another process | [Copying and pickling](dataframe-api.md#copying-and-pickling) |
 | Cumulate bars, stream a live time frame, handle timezones | [Cumulation, time frames and timezones](cumulation.md) |

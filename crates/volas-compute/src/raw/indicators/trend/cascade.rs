@@ -1,61 +1,103 @@
 //! Cascaded EMA trend MAs: DEMA / TEMA / TRIMA / T3, sharing the staggered
 //! [`kernels::cascade_warmup`] and the cascade lattice resume.
 
+use super::finite_linear::TrimaNumerator;
+use crate::guard::Slide;
 use volas_numeric::exact::Csum;
 use volas_numeric::wide::{Wide, WideSum};
-use crate::guard::Slide;
-use super::finite_linear::TrimaNumerator;
 mod trima_row;
-use trima_row::trima_can_restore_difference;
-pub(super) use trima_row::{TRIMA_STATE_WORDS, trima_admits, trima_write_initial};
-pub(crate) use trima_row::trima_row;
 use crate::raw::kernels;
 use crate::raw::smoothing::{self, ema_k, Weighted};
+use trima_row::trima_can_restore_difference;
+pub(crate) use trima_row::trima_row;
+pub(super) use trima_row::{trima_admits, trima_write_initial, TRIMA_STATE_WORDS};
 
 /// Double EMA: `2*EMA - EMA(EMA)` (TA-Lib DEMA). Lookback `2*(period-1)`. Single-pass
 /// lattice over the two cascaded EMAs (vs two `ema_seeded` passes + a combine);
 /// bit-identical to `2·e1 − e2`.
+#[cfg(test)]
 pub fn dema(data: &[f64], period: usize) -> Vec<f64> {
     dema_pass(data, period, &mut ())
 }
 
 /// Batch kernel publishing its terminal recurrence states.
-pub fn dema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+pub fn dema_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    states: &mut S,
+) -> Vec<f64> {
+    ema_cascade_pass::<2, S>(data, period, states, |[e0, e1]| dema_of(e0, e1))
+}
+
+/// Shared single-pass EMA cascade lattice for DEMA (`STAGES = 2`) and TEMA (`STAGES = 3`).
+fn ema_cascade_pass<const STAGES: usize, S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    states: &mut S,
+    combine: impl Copy + Fn([f64; STAGES]) -> f64,
+) -> Vec<f64> {
     if period == 1 {
-        return dema_pass_with::<false, true, S>(data, period, states);
+        return ema_cascade_pass_with::<STAGES, false, true, S>(data, period, states, combine);
     }
-    let out = dema_pass_with::<false, false, S>(data, period, states);
+    let out = ema_cascade_pass_with::<STAGES, false, false, S>(data, period, states, combine);
     // an overflow stays in the cascade for good: the last value tells it
     if out.last().is_none_or(|v| v.is_finite()) {
         return out;
     }
     drop(out);
     states.restart();
-    dema_pass_with::<true, false, S>(data, period, states)
+    ema_cascade_pass_with::<STAGES, true, false, S>(data, period, states, combine)
 }
 
-/// [`dema_pass`] with its EMA weight and overflow strategy selected before the loop.
 #[inline(always)]
-fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+fn ema_cascade_pass_with<
+    const STAGES: usize,
+    const TESTED: bool,
+    const IDENTITY: bool,
+    S: crate::pass::StateSink,
+>(
+    data: &[f64],
+    period: usize,
+    states: &mut S,
+    combine: impl Copy + Fn([f64; STAGES]) -> f64,
+) -> Vec<f64> {
     let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
+    let Some(mut out) = states.output(n, f64::NAN) else {
+        return Vec::new();
+    };
     let k = ema_k(period);
     let step = |prev: f64, x: f64| {
-        if IDENTITY { smoothing::ema_identity(x) }
-        else if TESTED { smoothing::ema_blend(prev, x, k) }
-        else { smoothing::ema_blend_plain(prev, x, k) }
+        if IDENTITY {
+            smoothing::ema_identity(x)
+        } else if TESTED {
+            smoothing::ema_blend(prev, x, k)
+        } else {
+            smoothing::ema_blend_plain(prev, x, k)
+        }
     };
-    let Some((lookback, e)) = kernels::cascade_warmup_f64::<2>(data, period, false, step) else {
+    let Some((lookback, mut e)) = kernels::cascade_warmup_f64::<STAGES>(data, period, false, step)
+    else {
         return out;
     };
-    if S::CAPTURE { out.truncate(lookback); out.push(dema_of(e[0], e[1])); }
-    else { out[lookback] = dema_of(e[0], e[1]); }
-    let (mut e0, mut e1) = (e[0], e[1]);
-    states.record_sized(lookback, n, e.len(), |out| out.extend_from_slice(&e));
-    macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); dema_of(e0, e1) }}; }
+    let first = combine(e);
+    if S::CAPTURE {
+        out.truncate(lookback);
+        out.push(first);
+    } else {
+        out[lookback] = first;
+    }
+    states.record_sized(lookback, n, STAGES, |out| out.extend_from_slice(&e));
+    let advance = |e: &mut [f64; STAGES], input: f64| {
+        let mut x = input;
+        for stage in e.iter_mut() {
+            *stage = step(*stage, x);
+            x = *stage;
+        }
+        combine(*e)
+    };
     if !S::CAPTURE {
         for i in (lookback + 1)..n {
-            out[i] = cascade_value!(data[i]);
+            out[i] = advance(&mut e, data[i]);
         }
     } else {
         // A span runs the numerical kernel without publication bookkeeping. Only
@@ -63,8 +105,8 @@ fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
         let mut start = lookback + 1;
         while start < n {
             let end = states.next_end(start + 1, n);
-            out.extend(data[start..end].iter().map(|&input| cascade_value!(input)));
-            states.record_sized(end - 1, n, 2, |out| out.extend_from_slice(&[e0, e1]));
+            out.extend(data[start..end].iter().map(|&input| advance(&mut e, input)));
+            states.record_sized(end - 1, n, STAGES, |out| out.extend_from_slice(&e));
             start = end;
         }
     }
@@ -78,7 +120,11 @@ fn dema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::Stat
 #[inline(always)]
 pub(super) fn dema_of(e1: f64, e2: f64) -> f64 {
     let value = 2.0 * e1 - e2;
-    if value.is_finite() { value } else { dema_wide(e1, e2) }
+    if value.is_finite() {
+        value
+    } else {
+        dema_wide(e1, e2)
+    }
 }
 
 #[cold]
@@ -91,7 +137,11 @@ fn dema_wide(e1: f64, e2: f64) -> f64 {
 #[inline(always)]
 pub(super) fn tema_of(e1: f64, e2: f64, e3: f64) -> f64 {
     let value = 3.0 * e1 - 3.0 * e2 + e3;
-    if value.is_finite() { value } else { tema_wide(e1, e2, e3) }
+    if value.is_finite() {
+        value
+    } else {
+        tema_wide(e1, e2, e3)
+    }
 }
 
 #[cold]
@@ -115,91 +165,59 @@ pub(super) fn tema_wide_value(e1: f64, e2: f64, e3: f64) -> volas_numeric::wide:
 /// Triple EMA: `3*EMA - 3*EMA(EMA) + EMA(EMA(EMA))` (TA-Lib TEMA). Lookback
 /// `3*(period-1)`. Single-pass lattice over the three cascaded EMAs; bit-identical to
 /// TA-Lib's `e3 + ((3·e1) − (3·e2))` (the sum commutes).
+#[cfg(test)]
 pub fn tema(data: &[f64], period: usize) -> Vec<f64> {
     tema_pass(data, period, &mut ())
 }
 
 /// Batch kernel publishing its terminal recurrence states.
-pub fn tema_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    if period == 1 {
-        return tema_pass_with::<false, true, S>(data, period, states);
-    }
-    let out = tema_pass_with::<false, false, S>(data, period, states);
-    // an overflow stays in the cascade for good: the last value tells it
-    if out.last().is_none_or(|v| v.is_finite()) {
-        return out;
-    }
-    drop(out);
-    states.restart();
-    tema_pass_with::<true, false, S>(data, period, states)
-}
-
-/// [`tema_pass`] with its EMA weight and overflow strategy selected before the loop.
-#[inline(always)]
-fn tema_pass_with<const TESTED: bool, const IDENTITY: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
-    let k = ema_k(period);
-    let step = |prev: f64, x: f64| {
-        if IDENTITY { smoothing::ema_identity(x) }
-        else if TESTED { smoothing::ema_blend(prev, x, k) }
-        else { smoothing::ema_blend_plain(prev, x, k) }
-    };
-    let Some((lookback, e)) = kernels::cascade_warmup_f64::<3>(data, period, false, step) else {
-        return out;
-    };
-    if S::CAPTURE { out.truncate(lookback); out.push(tema_of(e[0], e[1], e[2])); }
-    else { out[lookback] = tema_of(e[0], e[1], e[2]); }
-    let (mut e0, mut e1, mut e2) = (e[0], e[1], e[2]);
-    states.record_sized(lookback, n, e.len(), |out| out.extend_from_slice(&e));
-    macro_rules! cascade_value { ($input:expr) => {{ e0 = step(e0, $input); e1 = step(e1, e0); e2 = step(e2, e1); tema_of(e0, e1, e2) }}; }
-    if !S::CAPTURE {
-        for i in (lookback + 1)..n {
-            out[i] = cascade_value!(data[i]);
-        }
-    } else {
-        // A span runs the numerical kernel without publication bookkeeping. Only
-        // requested anchors and the terminal rows serialize continuation state.
-        let mut start = lookback + 1;
-        while start < n {
-            let end = states.next_end(start + 1, n);
-            out.extend(data[start..end].iter().map(|&input| cascade_value!(input)));
-            states.record_sized(end - 1, n, 3, |out| out.extend_from_slice(&[e0, e1, e2]));
-            start = end;
-        }
-    }
-    out
+pub fn tema_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    states: &mut S,
+) -> Vec<f64> {
+    ema_cascade_pass::<3, S>(data, period, states, |[e0, e1, e2]| tema_of(e0, e1, e2))
 }
 
 /// Triangular moving average (TA-Lib TRIMA): a double SMA whose net weights rise to
 /// the window centre then fall. Since convolution commutes, the two SMA windows are
 /// `((n+1)/2, (n+1)/2)` for odd `n` and `(n/2, n/2+1)` for even `n` (either order).
 /// Row 0 is at absolute position `origin`. Lookback `period-1`.
+#[cfg(test)]
 pub fn trima(data: &[f64], period: usize, origin: usize) -> Vec<f64> {
     trima_pass(data, period, origin, &mut ())
 }
 
 /// Value-only storage for TRIMA, including the composed fallback when needed.
-#[doc(hidden)]
-pub fn trima_workset(rows: usize, period: usize, source: Option<&[f64]>) -> crate::raw::KernelWorkset {
+pub fn trima_workset(
+    rows: usize,
+    period: usize,
+    source: Option<&[f64]>,
+) -> crate::raw::KernelWorkset {
     use crate::raw::KernelWorkset;
     use volas_numeric::ieee::lsb_msb_exponent;
 
     let output = KernelWorkset::buffer::<f64>(rows);
-    if period <= 1 || period > rows { return output; }
+    if period <= 1 || period > rows {
+        return output;
+    }
     let (inner, outer) = trima_windows(period);
     let fused = output.then(KernelWorkset::buffer::<f64>(outer));
     let exact = source.is_some_and(|values| {
         let mut low = i32::MAX;
         let mut high = i32::MIN;
         for &value in values {
-            if !value.is_finite() { return false; }
+            if !value.is_finite() {
+                return false;
+            }
             if let Some((lsb, msb)) = lsb_msb_exponent(value) {
                 low = low.min(lsb);
                 high = high.max(msb);
             }
         }
-        if low > high { return true; }
+        if low > high {
+            return true;
+        }
         // Bound the sums before their outgoing term is removed. The inner
         // quotient can lose at most log2(inner) bits of exponent before its
         // significand is rounded. Two sum words hold the outer lattice.
@@ -214,7 +232,11 @@ pub fn trima_workset(rows: usize, period: usize, source: Option<&[f64]>) -> crat
     });
     crate::raw::KernelWorkset {
         retained_bytes: output.retained_bytes,
-        peak_bytes: if exact { fused.peak_bytes } else { fused.peak_bytes.max(output.then(output).peak_bytes) },
+        peak_bytes: if exact {
+            fused.peak_bytes
+        } else {
+            fused.peak_bytes.max(output.then(output).peak_bytes)
+        },
     }
 }
 
@@ -365,7 +387,12 @@ pub fn trima_pass[S: crate::pass::StateSink](data: &[f64], period: usize, origin
 }
 }
 
-fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
+fn trima_composed<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
     let (a, b) = trima_windows(period);
     let (mut inner_state, mut outer_state) = (states.child(), states.child());
     let inner = kernels::sma_pass(data, a, origin, &mut inner_state);
@@ -375,10 +402,14 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
         kernels::sma_slid_pass(&inner, b, origin, &mut outer_state)
     } else {
         let resident = inner.capacity() as u128 * size_of::<f64>() as u128;
-        outer_state.with_resident(resident, |sink| kernels::sma_internal_pass(&inner, b, origin, sink))
+        outer_state.with_resident(resident, |sink| {
+            kernels::sma_internal_pass(&inner, b, origin, sink)
+        })
     };
     states.adopt_errors(&[&inner_state, &outer_state]);
-    if out.len() != data.len() { return Vec::new(); }
+    if out.len() != data.len() {
+        return Vec::new();
+    }
     let live = (inner.capacity() as u128 + out.capacity() as u128) * 8;
     let projection = std::cell::RefCell::new((TrimaNumerator::new(), 0, out.as_mut_slice()));
     let project_to = |end, words: Option<&mut Vec<f64>>| {
@@ -395,12 +426,18 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
     if S::CAPTURE {
         // the inner slide `b − 1` rows behind: the inner SMA of the series delayed so
         let mut lag_state = states.child();
-        let Some(mut delayed) = crate::pass::scratch(states, data.len(), live) else { return Vec::new(); };
+        let Some(mut delayed) = crate::pass::scratch(states, data.len(), live) else {
+            return Vec::new();
+        };
         delayed.extend((0..data.len()).map(|j| trima_delayed(j, b - 1, |k| data[k])));
         let _ = kernels::sma_slid_pass(&delayed, a, origin, &mut lag_state);
         drop(delayed);
-        states.compose(data.len(), &[&inner_state, &outer_state, &lag_state], TrimaNumerator::WORDS,
-            |end, words| project_to(end, Some(words)));
+        states.compose(
+            data.len(),
+            &[&inner_state, &outer_state, &lag_state],
+            TrimaNumerator::WORDS,
+            |end, words| project_to(end, Some(words)),
+        );
     }
     project_to(data.len(), None);
     out
@@ -411,7 +448,11 @@ fn trima_composed<S: crate::pass::StateSink>(data: &[f64], period: usize, origin
 /// one row less than the outer window.
 #[inline(always)]
 fn trima_delayed(j: usize, b: usize, term: impl Fn(usize) -> f64) -> f64 {
-    if j >= b { term(j - b) } else { f64::NAN }
+    if j >= b {
+        term(j - b)
+    } else {
+        f64::NAN
+    }
 }
 
 /// T3's arithmetic (TA-Lib `ta_T3.c`): the weighted EMA form `(k·x) + ((1 − k)·e)` of
@@ -433,7 +474,11 @@ impl T3 {
         let c2 = 3.0 * (v2 - c1);
         let c3 = -6.0 * v2 - 3.0 * (vfactor - c1);
         let c4 = 1.0 + 3.0 * vfactor - c1 + 3.0 * v2;
-        T3 { stage: t3_stage(period), c: [c1, c2, c3, c4], vfactor }
+        T3 {
+            stage: t3_stage(period),
+            c: [c1, c2, c3, c4],
+            vfactor,
+        }
     }
 
     /// `c1·e6 + c2·e5 + c3·e4 + c4·e3` over the stages `e = [e1..e6]`.
@@ -470,7 +515,9 @@ impl T3 {
         let peak = e[2].abs().max(e[3].abs()).max(e[4].abs()).max(e[5].abs());
         let cancellation = peak != 0.0 && value.abs() <= peak * f64::from_bits((1023 - 44) << 52);
         if self.vfactor.is_finite()
-            && (!t3_factor_in_range(self.vfactor) || !value.is_finite() || cancellation
+            && (!t3_factor_in_range(self.vfactor)
+                || !value.is_finite()
+                || cancellation
                 || (value != 0.0 && value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR))
             && e[2..].iter().all(|word| word.is_finite())
         {
@@ -509,7 +556,10 @@ impl T3 {
 pub(super) fn t3_wide_value(period: usize, vfactor: f64, e: &[f64; 6]) -> Wide {
     // The combine's own rule on the stages lowered by `2⁶⁴` (an exact scaling), so a
     // read past the range rounds as the same stages read in range.
-    Wide::new(T3::new(period, vfactor).combine(&e.map(volas_numeric::scale::lower)), 64)
+    Wide::new(
+        T3::new(period, vfactor).combine(&e.map(volas_numeric::scale::lower)),
+        64,
+    )
 }
 
 pub(super) fn t3_seed_value(period: usize, e: &[f64; 6]) -> f64 {
@@ -517,7 +567,6 @@ pub(super) fn t3_seed_value(period: usize, e: &[f64; 6]) -> f64 {
 }
 
 impl T3 {
-
     /// Advance the six stages by `x` and combine them.
     #[inline(always)]
     fn advance(&self, e: &mut [f64; 6], x: f64) -> f64 {
@@ -548,6 +597,7 @@ fn t3_factor_in_range(vfactor: f64) -> bool {
 /// Tillson T3 (TA-Lib T3): `c1·e6 + c2·e5 + c3·e4 + c4·e3` over six cascaded
 /// SMA-seeded EMAs in TA-Lib's arithmetic ([`T3`]). Default period 5, vfactor 0.7;
 /// lookback `6·(period-1)`.
+#[cfg(test)]
 pub fn t3(data: &[f64], period: usize, vfactor: f64) -> Vec<f64> {
     t3_pass(data, period, vfactor, &mut ())
 }
@@ -556,25 +606,27 @@ pub(crate) fn t3_projection(period: usize, vfactor: f64, stages: &[f64; 6]) -> f
     T3::new(period, vfactor).combine(stages)
 }
 
-pub(crate) fn t3_column(
-    data: &volas_core::Column, period: usize, vfactor: f64,
-    options: volas_core::IndicatorOptions, budget: &mut volas_core::MemoryBudget,
-) -> volas_core::Result<volas_core::Column> {
-    use crate::resume::{IndicatorCodec, IndicatorKernel};
-    IndicatorCodec::new(IndicatorKernel::Tillson { period, vfactor }, options)?.column(&[data], 0, budget)
-}
-
 /// Batch kernel publishing its terminal recurrence states.
-pub fn t3_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> Vec<f64> {
+pub fn t3_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    vfactor: f64,
+    states: &mut S,
+) -> Vec<f64> {
     t3_admitted_pass(data, period, vfactor, false, states)
 }
 
 /// T3 with prices known bounded when `bounded` is true.
-pub fn t3_admitted_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, bounded: bool, states: &mut S) -> Vec<f64> {
+pub fn t3_admitted_pass<S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    vfactor: f64,
+    bounded: bool,
+    states: &mut S,
+) -> Vec<f64> {
     // With these coefficients all the nonzero terms of the combination
     // stay normal when the stages stay in the signed input band.
-    if !t3_factor_in_range(vfactor) || !smoothing::weighted_prices_in_range(data.iter().copied())
-    {
+    if !t3_factor_in_range(vfactor) || !smoothing::weighted_prices_in_range(data.iter().copied()) {
         return t3_pass_with::<true, false, S>(data, period, vfactor, states);
     }
     if bounded && (0.0..=1.0).contains(&vfactor) {
@@ -588,9 +640,16 @@ pub fn t3_admitted_pass<S: crate::pass::StateSink>(data: &[f64], period: usize, 
 
 /// [`t3_pass`] with plain or checked stage steps and combines.
 #[inline(always)]
-fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, vfactor: f64, states: &mut S) -> Vec<f64> {
+fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSink>(
+    data: &[f64],
+    period: usize,
+    vfactor: f64,
+    states: &mut S,
+) -> Vec<f64> {
     let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
+    let Some(mut out) = states.output(n, f64::NAN) else {
+        return Vec::new();
+    };
     let t3 = T3::new(period, vfactor);
     let stage = t3.stage;
     // Single-pass lattice instead of six sequential passes: the six stages cascade
@@ -598,13 +657,25 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSi
     // staggered-warmup traversal ([`kernels::cascade_warmup`]); the steady state then
     // advances the six-deep chain per bar (TA-Lib's lattice) and emits the combine in
     // place.
-    let Some((lookback, mut e)) = kernels::cascade_warmup_f64::<6>(data, period, BOUNDED, |p, x| if BOUNDED { stage.plain(p, x) } else { stage.step(p, x) }) else {
+    let Some((lookback, mut e)) =
+        kernels::cascade_warmup_f64::<6>(data, period, BOUNDED, |p, x| {
+            if BOUNDED {
+                stage.plain(p, x)
+            } else {
+                stage.step(p, x)
+            }
+        })
+    else {
         return out;
     };
     out[lookback] = t3.combine(&e);
     states.record_sized(lookback, n, e.len(), |out| out.extend_from_slice(&e));
     for i in (lookback + 1)..n {
-        let value = if TESTED { t3.advance(&mut e, data[i]) } else { t3.advance_plain(&mut e, data[i]) };
+        let value = if TESTED {
+            t3.advance(&mut e, data[i])
+        } else {
+            t3.advance_plain(&mut e, data[i])
+        };
         out[i] = value;
         states.record_sized(i, n, e.len(), |out| out.extend_from_slice(&e));
     }
@@ -612,66 +683,20 @@ fn t3_pass_with<const TESTED: bool, const BOUNDED: bool, S: crate::pass::StateSi
 }
 
 /// Final DEMA state `[e0, e1]` (the two cascaded EMAs as of the last row), or `None` if
-/// unseeded. Pairs with [`dema_resume`].
-pub fn dema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
+/// unseeded.
+pub(crate) fn dema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     let e = kernels::ema_cascade_final::<2>(data, period)?;
     Some(e.to_vec())
 }
 
-/// Resume [`dema`] from `state = [e0, e1]` over rows `[from, n)`, bit-identical to a full
-/// recompute (the same `2·e0 − e1` lattice). Reads only `data[from..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-pub fn dema_resume(
-    data: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64; 2],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if from > data.len() { return None; }
-    let period = std::num::NonZeroUsize::new(period)?;
-    let n = data.len();
-    let mut e = [state[0], state[1]];
-    out.reserve(n.saturating_sub(from));
-    for &x in &data[from..n] {
-        kernels::ema_cascade_step(&mut e, x, period);
-        out.push(dema_of(e[0], e[1]));
-    }
-    Some(e.to_vec())
-}
-
-/// Final TEMA state `[e0, e1, e2]`, or `None` if unseeded. Pairs with [`tema_resume`].
-pub fn tema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
+/// Final TEMA state `[e0, e1, e2]`, or `None` if unseeded.
+pub(crate) fn tema_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     let e = kernels::ema_cascade_final::<3>(data, period)?;
     Some(e.to_vec())
 }
 
-/// Resume [`tema`] from `state = [e0, e1, e2]` over rows `[from, n)`, bit-identical to a
-/// full recompute (the `3·e0 − 3·e1 + e2` lattice). Reads only `data[from..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-pub fn tema_resume(
-    data: &[f64],
-    period: usize,
-    from: usize,
-    state: &[f64; 3],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if from > data.len() { return None; }
-    let period = std::num::NonZeroUsize::new(period)?;
-    let n = data.len();
-    let mut e = [state[0], state[1], state[2]];
-    out.reserve(n.saturating_sub(from));
-    for &x in &data[from..n] {
-        kernels::ema_cascade_step(&mut e, x, period);
-        out.push(tema_of(e[0], e[1], e[2]));
-    }
-    Some(e.to_vec())
-}
-
-/// Final T3 state `[e0..e5]`, or `None` if unseeded. Pairs with [`t3_resume`].
-pub fn t3_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
+/// Final T3 state `[e0..e5]`, or `None` if unseeded.
+pub(crate) fn t3_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     let stage = t3_stage(period);
     let e = if smoothing::weighted_prices_in_range(data.iter().copied()) {
         kernels::cascade_final::<6>(data, period, move |p, x| stage.plain(p, x))
@@ -681,37 +706,11 @@ pub fn t3_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     Some(e.to_vec())
 }
 
-/// Resume [`t3`] from `state = [e0..e5]` over rows `[from, n)`, bit-identical to a full
-/// recompute (the same six-deep lattice and combine, [`T3`]). Reads only `data[from..]`.
-/// Appends rows `[from, n)` to `out` and returns the carried state.
-/// Returns `None` without changing `out` if the input extents or periods are invalid.
-pub fn t3_resume(
-    data: &[f64],
-    period: usize,
-    vfactor: f64,
-    from: usize,
-    state: &[f64; 6],
-    out: &mut Vec<f64>,
-) -> Option<Vec<f64>> {
-    if period == 0 || from > data.len() { return None; }
-    let t3 = T3::new(period, vfactor);
-    let tail = &data[from..];
-    let mut e = *state;
-    out.reserve(tail.len());
-    if t3_factor_in_range(vfactor) && smoothing::weighted_prices_in_range(e.into_iter().chain(tail.iter().copied())) {
-        out.extend(tail.iter().map(|&x| t3.advance_plain(&mut e, x)));
-    } else {
-        out.extend(tail.iter().map(|&x| t3.advance(&mut e, x)));
-    }
-    Some(e.to_vec())
-}
-
-
-/// Scalar single-row twin of [`dema_resume`]: the value at `row` from `state = [e0, e1]`,
+/// Scalar single-row DEMA step: the value at `row` from `state = [e0, e1]`,
 /// zero-alloc and bit-identical to one Vec-kernel iteration (same `ema_cascade_step`
 /// lattice + `2·e0 − e1` combine). The carried `state` is as-of `row-1`; the cascade as
 /// of `row` is written into `next`.
-pub fn dema_resume_one(
+pub(crate) fn dema_resume_one(
     data: &[f64],
     period: usize,
     row: usize,
@@ -732,7 +731,7 @@ pub fn dema_resume_one(
 /// zero-alloc and bit-identical to one Vec-kernel iteration (same `ema_cascade_step`
 /// lattice + `3·e0 − 3·e1 + e2` combine). The carried `state` is as-of `row-1`; the
 /// cascade as of `row` is written into `next`.
-pub fn tema_resume_one(
+pub(crate) fn tema_resume_one(
     data: &[f64],
     period: usize,
     row: usize,
@@ -753,7 +752,7 @@ pub fn tema_resume_one(
 /// zero-alloc and bit-identical to one Vec-kernel iteration (the same [`T3`] lattice
 /// step and combine). State is as-of `row-1`; the cascade as of `row` is written into
 /// `next`.
-pub fn t3_resume_one(
+pub(crate) fn t3_resume_one(
     data: &[f64],
     period: usize,
     vfactor: f64,
@@ -761,7 +760,9 @@ pub fn t3_resume_one(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if period == 0 { return None; }
+    if period == 0 {
+        return None;
+    }
     let (Ok(st), Ok(e)) = (<[f64; 6]>::try_from(state), <&mut [f64; 6]>::try_from(next)) else {
         return None;
     };
@@ -769,7 +770,6 @@ pub fn t3_resume_one(
     *e = st;
     Some(T3::new(period, vfactor).advance(e, x))
 }
-
 
 /// TRIMA's two SMA windows `(a, b)` for `period` (see [`trima`]).
 pub(super) fn trima_windows(period: usize) -> (usize, usize) {
@@ -790,23 +790,34 @@ pub(crate) fn trima_reach(period: usize) -> usize {
 }
 
 /// [`trima`]'s state after the rows of `data` (row 0 at absolute position `origin`).
+#[cfg(test)]
 pub fn trima_state(data: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
     super::MaStage::new(period, 5)?.state(data.len(), origin, |j| data[j])
 }
 
-#[doc(hidden)]
-pub fn dema_state_admits(state: &[f64]) -> bool { state.len() == 2 && state.iter().all(|w| w.is_finite()) }
-#[doc(hidden)]
-pub fn tema_state_admits(state: &[f64]) -> bool { state.len() == 3 && state.iter().all(|w| w.is_finite()) }
-#[doc(hidden)]
-pub fn t3_state_admits(state: &[f64]) -> bool { state.len() == 6 && state.iter().all(|w| w.is_finite()) }
-#[doc(hidden)]
+pub fn dema_state_admits(state: &[f64]) -> bool {
+    state.len() == 2 && state.iter().all(|w| w.is_finite())
+}
+pub fn tema_state_admits(state: &[f64]) -> bool {
+    state.len() == 3 && state.iter().all(|w| w.is_finite())
+}
+pub fn t3_state_admits(state: &[f64]) -> bool {
+    state.len() == 6 && state.iter().all(|w| w.is_finite())
+}
+#[cfg(test)]
 pub fn trima_state_admits(period: usize, state: &[f64]) -> bool {
     super::MaStage::new(period, 5).is_some_and(|stage| stage.admits_state(state))
 }
 
 /// One row of [`trima`] at `row`, from `state` into `next`.
-pub fn trima_step(data: &[f64], period: usize, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
+#[cfg(test)]
+pub fn trima_step(
+    data: &[f64],
+    period: usize,
+    row: usize,
+    state: &[f64],
+    next: &mut [f64],
+) -> Option<f64> {
     if row >= data.len() {
         return None;
     }
@@ -817,6 +828,7 @@ pub fn trima_step(data: &[f64], period: usize, row: usize, state: &[f64], next: 
 }
 
 #[inline(never)]
+#[cfg(test)]
 fn trima_identity_step(data: &[f64], row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
     kernels::sma_step(1, row, |j| data[j], state, next)
 }

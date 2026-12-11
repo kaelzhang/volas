@@ -436,7 +436,7 @@ MIB = 1 << 20
 # A refusal as `held` prints it: what refusing a cell no column holds says, and what the
 # filler says once its column is built (the frame was admitted).
 COLUMN_VALUES = 'TypeError: ' + 'column values must be a 1-D numeric array, a list of numbers, or a list of strings'[:60]
-DECIMAL = 'TypeError: ' + 'Decimal has no exact volas dtype (no object dtype); convert explicitly'[:60]
+DECIMAL = 'UnsupportedDTypeError: ' + 'Decimal has no exact volas dtype (no object dtype); convert explicitly'[:60]
 
 
 @pytest.mark.parametrize('build', [

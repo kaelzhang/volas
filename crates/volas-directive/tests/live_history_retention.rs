@@ -1,0 +1,152 @@
+//! Live bytes, rather than allocation counts: a short derived frame must release
+//! unreachable checkpoint banks AND their shared state publication arena.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::{
+    atomic::{AtomicIsize, Ordering},
+    Arc,
+};
+
+use volas_compute::{StateWordArena, StateWords};
+use volas_core::{Column, DataFrame};
+use volas_directive::live::{Checkpoint, History, LiveFrame, Reach};
+use volas_directive::parse;
+
+struct Counting;
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
+    let before = LIVE.load(Ordering::Relaxed);
+    let mut parent = LiveFrame::new(
+        DataFrame::new(
+            vec!["close".into(), "ema".into()],
+            vec![Column::f64(vec![1.0; rows]); 2],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    parent
+        .set_computed(
+            "ema",
+            (*parse("ema:200").unwrap()).clone(),
+            Reach {
+                lookback: 199,
+                resume: 0,
+                continuation: 200,
+                history: History::Recursive,
+            },
+        )
+        .unwrap();
+    let count = rows / 512 - 1;
+    let width = 1200;
+    if chunked {
+        let mut arena = StateWordArena::try_with_budget(count, count * width).unwrap();
+        for _ in 0..count {
+            arena
+                .try_write(width, |words| {
+                    words.resize(words.len() + width, 1.0)?;
+                    Ok(true)
+                })
+                .unwrap();
+        }
+        parent
+            .keep_computed_anchors(
+                "ema",
+                arena
+                    .finish()
+                    .unwrap()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, state)| {
+                        Checkpoint::with_state(
+                            parent
+                                .checkpoint_binding(
+                                    "ema".into(),
+                                    Default::default(),
+                                    0,
+                                    (k + 1) * 512,
+                                )
+                                .unwrap(),
+                            state,
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap();
+    } else {
+        let words = Arc::new(vec![1.0; count * width]);
+        parent
+            .keep_computed_anchors(
+                "ema",
+                (0..count)
+                    .map(|k| {
+                        Checkpoint::with_state(
+                            parent
+                                .checkpoint_binding(
+                                    "ema".into(),
+                                    Default::default(),
+                                    0,
+                                    (k + 1) * 512,
+                                )
+                                .unwrap(),
+                            StateWords::from_shared(Arc::clone(&words), k * width..(k + 1) * width)
+                                .unwrap()
+                                .unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        drop(words);
+    }
+    let end = if middle { rows / 2 + 100 } else { rows };
+    let short = parent.slice_rows(end - 5, end).unwrap();
+    assert!(short.computed_checkpoint("ema").is_some());
+    drop(parent);
+    let bytes = LIVE.load(Ordering::Relaxed) - before;
+    std::hint::black_box(&short);
+    drop(short);
+    bytes
+}
+
+#[test]
+fn short_derivations_retain_bytes_independent_of_seed_length() {
+    for (chunked, middle) in [(false, false), (false, true), (true, false), (true, true)] {
+        let small = retained(16_384, middle, chunked);
+        let medium = retained(131_072, middle, chunked);
+        let large = retained(1_048_576, middle, chunked);
+        println!(
+            "chunked={chunked}, middle={middle}: seed16384={small} B, seed131072={medium} B, seed1048576={large} B"
+        );
+        assert!(medium <= small + 32_768);
+        assert!(
+            large <= small + 32_768,
+            "five rows retained history proportional to seed: small={small}, large={large}, middle={middle}"
+        );
+        assert!(
+            large < 128_000,
+            "a bounded checkpoint and lead retained {large} bytes"
+        );
+    }
+}

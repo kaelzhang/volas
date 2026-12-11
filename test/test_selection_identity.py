@@ -1,7 +1,5 @@
 """Identity fills preserve the frame's admitted buffers."""
 
-from pathlib import Path
-
 import pytest
 
 from test.host_cap import run_capped
@@ -72,10 +70,3 @@ def test_frame_missing_fill_shares_columns_under_the_cap(host_cap_library):
         pages=1024,
     )
     assert code == 0 and not killed, (code, stdout, stderr, peak)
-
-    root = Path(__file__).resolve().parents[1]
-    source = (root / "crates/volas-python/src/frame_transform.rs").read_text(encoding="utf-8")
-    fillna = source.split("pub(crate) fn fillna(", 1)[1].split("pub(crate) fn ffill(", 1)[0]
-    assert "select_output_bytes(c, fill.as_ref()," not in fillna, (
-        "missing fills must return before pricing selected rows"
-    )

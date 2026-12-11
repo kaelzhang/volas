@@ -1,0 +1,498 @@
+//! Cache publication rebinding tests (narrowing, raw widening, raw rebind).
+
+use std::sync::Arc;
+
+use volas_compute::StateWords;
+use volas_core::{Column, DType, DataFrame, IndicatorOptions, MemoryBudget};
+use volas_directive::live::{
+    CachePublication, CacheStates, Carried, Checkpoint, CheckpointBinding, CheckpointPhase,
+    History, LiveContinuation, LiveFrame, RawCheckpointRebind, Reach, StateBuffer,
+};
+use volas_directive::types::Ast;
+
+fn reach(lookback: usize) -> Reach {
+    Reach {
+        lookback,
+        resume: lookback,
+        continuation: lookback,
+        history: History::Window,
+    }
+}
+
+fn directive() -> Ast {
+    (*volas_directive::parse("x").unwrap()).clone()
+}
+
+fn admit(_: &Ast, _: Carried<'_>) -> bool {
+    true
+}
+
+fn rebuilt(df: &LiveFrame) -> LiveFrame {
+    let inner = df.frame();
+    LiveFrame::new(
+        DataFrame::new(
+            inner.names().to_vec(),
+            inner.columns().to_vec(),
+            Some((**inner.index()).clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn continued() -> LiveFrame {
+    let mut df = LiveFrame::new(
+        DataFrame::new(
+            vec!["x".into(), "m".into()],
+            vec![
+                Column::f64((0..8).map(f64::from).collect()),
+                Column::f64(vec![f64::NAN; 8]),
+            ],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let states = StateBuffer::word_pair([Some(vec![1.0, 2.0]), Some(vec![0.5])], 0).unwrap();
+    df.set_computed("m", directive(), reach(2)).unwrap();
+    let key: Arc<str> = Arc::from("m");
+    let source_binding = df
+        .checkpoint_binding(key.clone(), Default::default(), 0, 8)
+        .unwrap();
+    df.publish_computed(
+        "m",
+        CachePublication::Install {
+            values: Column::f64(vec![f64::NAN; 8]),
+            directive: directive(),
+            reach: reach(2),
+            states,
+            anchors: Vec::new(),
+            options: Default::default(),
+            binding_key: key,
+            source_binding: Some(source_binding),
+        },
+    )
+    .unwrap();
+    df.slice_rows(4, 8).unwrap()
+}
+
+fn proof(carried: &LiveContinuation, at: usize) -> CheckpointBinding {
+    let column = &carried.computed[0];
+    let end = at.checked_add(1).unwrap_or(at);
+    let held_end = carried.source_history.spans.last().unwrap().rows.end;
+    CheckpointBinding {
+        key: column.binding_key.clone(),
+        options: column.options,
+        source: carried
+            .source_history
+            .generation_at(at)
+            .unwrap_or(carried.source_history.spans[0].generation),
+        history_start: column.since,
+        covered: column.since..end,
+        phase: if end == held_end && held_end > carried.origin {
+            CheckpointPhase::Forming
+        } else {
+            CheckpointPhase::Closed
+        },
+    }
+}
+
+fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuation {
+    let mut carried = continued().continuation().unwrap();
+    carried.source_history.spans[0].rows.start = 0;
+    let raw_rows = raw_cols.first().map_or(0, |(_, column)| column.len());
+    let mut point = Checkpoint::with_raw(proof(&carried, at), Vec::new()).unwrap();
+    point.raw_rows = raw_rows;
+    point.raw = raw_cols;
+    carried.computed[0].checkpoint = Some(point);
+    carried
+}
+
+fn raw_directive(df: &LiveFrame) -> Ast {
+    let parsed = volas_directive::parse("ema:5@x").unwrap();
+    volas_directive::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap()
+}
+
+fn raw_warmup_frame() -> LiveFrame {
+    let mut frame = rebuilt(&continued());
+    frame
+        .set_data_column("x", Column::i64(vec![4, 5, 6, 7]), 0)
+        .unwrap();
+    let node = raw_directive(&frame);
+    let mut history = with_checkpoint(3, vec![("x".into(), Column::i64(vec![0, 1, 2, 3]))]);
+    history.lead_rows = 0;
+    history.lead.clear();
+    history.computed[0].first_present = None;
+    frame
+        .with_continuation(history, |_| Ok((node.clone(), reach(2))), admit)
+        .unwrap()
+}
+
+fn valid_rows(frame: &LiveFrame, name: &str) -> usize {
+    frame
+        .computed_columns()
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap()
+        .1
+        .valid_rows
+}
+
+fn set_computed_states(
+    frame: &mut LiveFrame,
+    name: &str,
+    state: Option<Vec<f64>>,
+    before: Option<Vec<f64>>,
+) {
+    let end = valid_rows(frame, name);
+    let from = end.saturating_sub(1);
+    let tail = frame
+        .frame()
+        .column(name)
+        .unwrap()
+        .slice(from, end)
+        .unwrap();
+    let key = Arc::from(frame.computed_binding_key(name).unwrap());
+    let options = frame.computed_options(name).unwrap();
+    let since = frame.computed_since(name).unwrap();
+    let source_binding = frame
+        .checkpoint_binding(key, options, since, frame.origin() + end)
+        .ok();
+    frame
+        .publish_computed(
+            name,
+            CachePublication::Rows {
+                from,
+                tail: &tail,
+                continues: false,
+                states: CacheStates::Words([state, before]),
+                anchors: Vec::new(),
+                pending: None,
+                source_binding,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
+    let key: Arc<str> =
+        volas_directive::exec::checkpoint_key(&directive(), |_| Some(DType::F64)).unwrap();
+    let narrow_key: Arc<str> =
+        volas_directive::exec::checkpoint_key(&directive(), |_| Some(DType::F32)).unwrap();
+    let options = IndicatorOptions::default();
+    let r = Reach {
+        lookback: 1,
+        resume: 1,
+        continuation: 1,
+        history: History::Accumulating,
+    };
+    let mut frame = LiveFrame::new(
+        DataFrame::new(
+            vec!["x".into()],
+            vec![Column::f64(vec![-0., f64::NAN, 2.5, 3.5])],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let install_binding = frame
+        .checkpoint_binding(key.clone(), options, 0, 4)
+        .unwrap();
+    frame
+        .publish_computed(
+            "m",
+            CachePublication::Install {
+                values: Column::f64(vec![1., 2., 3., 4.]),
+                directive: directive(),
+                reach: r,
+                states: [None, None],
+                anchors: Vec::new(),
+                options,
+                binding_key: key.clone(),
+                source_binding: Some(install_binding),
+            },
+        )
+        .unwrap();
+    set_computed_states(&mut frame, "m", Some(vec![4.]), Some(vec![3.]));
+    let prefix = frame
+        .checkpoint_binding(key.clone(), options, 0, 2)
+        .unwrap();
+    let obsolete = frame
+        .checkpoint_binding(narrow_key.clone(), options, 0, 4)
+        .unwrap();
+    frame
+        .keep_computed_anchors(
+            "m",
+            vec![Checkpoint::with_state(prefix.clone(), vec![2.].try_into().unwrap()).unwrap()],
+        )
+        .unwrap();
+    assert!(frame
+        .set_data_column("x", Column::f32(vec![0., f32::NAN, 7.5, 8.5]), 2)
+        .is_err());
+    frame
+        .set_data_column("x", Column::f32(vec![-0., f32::NAN, 7.5, 8.5]), 2)
+        .unwrap();
+    assert!(frame.proves_checkpoint(&prefix));
+    assert!(!frame.proves_checkpoint(&obsolete));
+    assert_eq!(valid_rows(&frame, "m"), 2);
+
+    let current = frame
+        .checkpoint_binding(narrow_key.clone(), options, 0, 4)
+        .unwrap();
+    let wrong = frame
+        .checkpoint_binding("unrelated".into(), options, 0, 4)
+        .unwrap();
+    let tail = Column::f64(vec![7.5, 8.5]);
+    let rebind = |source_binding| CachePublication::RebindWindow {
+        from: 2,
+        tail: &tail,
+        states: StateBuffer::word_pair([Some(vec![8.5]), Some(vec![7.5])], 0).unwrap(),
+        source_binding,
+    };
+    for invalid in [&obsolete, &wrong] {
+        assert!(frame.publish_computed("m", rebind(invalid)).is_err());
+        assert_eq!(frame.computed_binding_key("m"), Some(key.as_ref()));
+        assert_eq!(
+            frame.frame().column("m").unwrap().as_f64().unwrap(),
+            &[1., 2., 3., 4.]
+        );
+        assert!(frame
+            .computed_anchors_ref("m")
+            .unwrap()
+            .nearest(1)
+            .is_some());
+    }
+    frame.publish_computed("m", rebind(&current)).unwrap();
+    assert_eq!(frame.computed_binding_key("m"), Some(narrow_key.as_ref()));
+    assert_eq!(frame.computed_state_binding("m", false), Some(&current));
+    assert_eq!(
+        frame.computed_state_binding("m", true).unwrap().key,
+        narrow_key
+    );
+    assert_eq!(
+        frame.frame().column("m").unwrap().as_f64().unwrap(),
+        &[1., 2., 7.5, 8.5]
+    );
+    assert_eq!(frame.computed_first_present("m"), Some(0));
+    assert!(frame
+        .computed_anchors_ref("m")
+        .unwrap()
+        .nearest(1)
+        .is_none());
+    assert!(!frame.has_stale_computed());
+}
+
+#[test]
+fn raw_widening_preserves_hidden_generations_and_invalidates_at_the_visible_write() {
+    let mut frame = raw_warmup_frame();
+    let hidden = frame.computed_checkpoint("m").unwrap().binding().clone();
+    let prefix = frame
+        .checkpoint_binding(hidden.key.clone(), hidden.options, 0, 5)
+        .unwrap();
+    let rewritten = frame
+        .checkpoint_binding(hidden.key.clone(), hidden.options, 0, 6)
+        .unwrap();
+    assert!(frame
+        .set_data_column("x", Column::f64(vec![99., 8.5, 9.5, 10.5]), 1)
+        .is_err());
+    assert_eq!(
+        frame.frame().column("x").unwrap().as_i64(),
+        Some(&[4, 5, 6, 7][..])
+    );
+    frame
+        .set_data_column("x", Column::f64(vec![4., 8.5, 9.5, 10.5]), 1)
+        .unwrap();
+    assert_eq!(valid_rows(&frame, "m"), 1);
+    assert!(frame.proves_checkpoint(&hidden));
+    assert!(frame.proves_checkpoint(&prefix));
+    assert!(!frame.proves_checkpoint(&rewritten));
+    assert_eq!(frame.computed_checkpoint("m").unwrap().binding(), &hidden);
+}
+
+#[test]
+fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
+    let mut frame = raw_warmup_frame();
+    let previous = frame.computed_checkpoint("m").unwrap().binding().clone();
+    let old_anchor =
+        Checkpoint::with_state(previous.clone(), vec![3.].try_into().unwrap()).unwrap();
+    frame.keep_computed_anchors("m", vec![old_anchor]).unwrap();
+    let old_pending_binding = frame
+        .checkpoint_binding(previous.key.clone(), previous.options, 0, 3)
+        .unwrap();
+    frame
+        .set_computed_pending(
+            "m",
+            Some(
+                Checkpoint::with_raw(
+                    old_pending_binding,
+                    vec![("x".into(), Column::i64(vec![0, 1, 2]))],
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+
+    let f64_key = volas_directive::exec::checkpoint_key(
+        &raw_directive(&frame),
+        |_| Some(DType::F64),
+    )
+    .unwrap();
+    let stale_end = frame
+        .checkpoint_binding(f64_key.clone(), previous.options, 0, 8)
+        .unwrap();
+    frame
+        .set_data_column("x", Column::f64(vec![4.5, 5.5, 6.5, 7.5]), 0)
+        .unwrap();
+    let current = frame
+        .checkpoint_binding(f64_key, previous.options, 0, 8)
+        .unwrap();
+    let replacement = frame
+        .checkpoint_binding(current.key.clone(), current.options, 0, 4)
+        .unwrap();
+    let other = continued()
+        .checkpoint_binding(current.key.clone(), current.options, 0, 4)
+        .unwrap();
+    let states = [
+        StateWords::try_from(vec![43.]).unwrap(),
+        StateWords::try_from(vec![42.]).unwrap(),
+    ];
+    let key_at = |end| {
+        frame
+            .checkpoint_binding(current.key.clone(), current.options, 0, end)
+            .unwrap()
+    };
+    let anchor = Checkpoint::with_state(key_at(5), states[1].clone()).unwrap();
+    let pending = Checkpoint::with_state(key_at(6), states[1].clone()).unwrap();
+    let before = frame.continuation().unwrap();
+    let old_values = frame.frame().column("m").unwrap().clone();
+    let candidate =
+        |binding, raw| Checkpoint::with_raw(binding, vec![("x".into(), Column::f64(raw))]).unwrap();
+    let normalized = vec![0., 1., 2., 3.];
+    let wrong_key = |binding: &CheckpointBinding| CheckpointBinding {
+        key: "wrong".into(),
+        ..binding.clone()
+    };
+    let rejected_old = wrong_key(&previous);
+    let rejected_end = wrong_key(&current);
+    let rejected_raw = candidate(wrong_key(&replacement), normalized.clone());
+    let publish = |df: &mut LiveFrame,
+                   old: &CheckpointBinding,
+                   boundary,
+                   source: &CheckpointBinding,
+                   budget: &mut MemoryBudget| {
+        df.publish_computed(
+            "m",
+            CachePublication::RebindRaw(RawCheckpointRebind {
+                previous_boundary: old,
+                boundary,
+                source_binding: source,
+                values: Column::f64(vec![31., 37., 41., 43.]),
+                states: states.each_ref().map(Some),
+                pending: Some(&pending),
+                anchors: vec![anchor.clone()],
+                budget,
+            }),
+        )
+    };
+    for (old, boundary, source, limit) in [
+        (
+            &rejected_old,
+            candidate(replacement.clone(), normalized.clone()),
+            &current,
+            None,
+        ),
+        (
+            &previous,
+            candidate(other, normalized.clone()),
+            &current,
+            None,
+        ),
+        (
+            &previous,
+            candidate(replacement.clone(), vec![0., 1., 2., 4.]),
+            &current,
+            None,
+        ),
+        (
+            &previous,
+            candidate(replacement.clone(), normalized.clone()),
+            &stale_end,
+            None,
+        ),
+        (
+            &previous,
+            candidate(replacement.clone(), normalized.clone()),
+            &rejected_end,
+            None,
+        ),
+        (&previous, rejected_raw, &rejected_end, None),
+        (
+            &previous,
+            candidate(replacement.clone(), normalized.clone()),
+            &current,
+            Some(0),
+        ),
+    ] {
+        let mut budget = MemoryBudget::with_cap(limit);
+        assert!(publish(&mut frame, old, boundary, source, &mut budget).is_err());
+        assert_eq!(budget.committed(), 0);
+        assert_eq!(frame.continuation().unwrap(), before);
+        assert!(frame.frame().column("m").unwrap().equals(&old_values));
+        assert!(frame.has_computed_pending("m", 2));
+        assert_eq!(
+            frame
+                .computed_anchors_ref("m")
+                .unwrap()
+                .nearest(4)
+                .unwrap()
+                .binding()
+                .key,
+            previous.key
+        );
+    }
+
+    publish(
+        &mut frame,
+        &previous,
+        candidate(replacement.clone(), normalized),
+        &current,
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
+    assert_eq!(
+        frame.computed_checkpoint("m").unwrap().binding(),
+        &replacement
+    );
+    assert_eq!(
+        frame.frame().column("m").unwrap().as_f64().unwrap(),
+        &[31., 37., 41., 43.]
+    );
+    assert_eq!(frame.computed_state_binding("m", false), Some(&current));
+    assert_eq!(
+        frame.computed_state_binding("m", true).unwrap().key,
+        current.key
+    );
+    assert_eq!(frame.computed_first_present("m"), Some(4));
+    assert!(!frame.has_stale_computed());
+    assert!(!frame.has_computed_pending("m", 2));
+    assert!(frame.has_computed_pending("m", 5));
+    assert!(frame
+        .computed_anchors_ref("m")
+        .unwrap()
+        .nearest(3)
+        .is_none());
+    assert_eq!(
+        frame
+            .computed_anchors_ref("m")
+            .unwrap()
+            .nearest(4)
+            .unwrap()
+            .binding(),
+        anchor.binding()
+    );
+    assert!(frame.proves_checkpoint(&previous));
+    let obsolete =
+        Checkpoint::with_raw(previous, vec![("x".into(), Column::i64(vec![0, 1, 2, 3]))]).unwrap();
+    assert!(frame.set_computed_checkpoint("m", Ok(obsolete)).is_err());
+}

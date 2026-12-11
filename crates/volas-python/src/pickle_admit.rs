@@ -7,19 +7,19 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use volas_core::{
-    datetime::NAT, Column, DType, DataFrame, Index, StrBuffer, StrBufferBuilder, Tz,
-    Validity, VolasError,
+    datetime::NAT, Column, DType, DataFrame, Index, StrBuffer, StrBufferBuilder, Tz, Validity,
+    VolasError,
 };
 use volas_time::AggSpec;
 
-use crate::numpy_input::{numpy_bools, numpy_input, Plain};
+use crate::errors::pyerr;
+use crate::numpy_input::{numpy_bools, Plain};
 use crate::pickle::{entry, malformed};
 use crate::sequence::{declared_len, sequence_iter, Utf8Counter};
-use crate::{pyerr, TfState};
 
 mod index;
 pub(crate) use index::IndexPlan;
@@ -33,27 +33,41 @@ pub(crate) struct PickleBudget {
 
 impl PickleBudget {
     pub(crate) fn new() -> Self {
-        Self { used: 0, workspace: 0 }
+        Self {
+            used: 0,
+            workspace: 0,
+        }
     }
 
     /// Charge `bytes` for `count` items of `storage`, refusing past physical memory
     /// before anything is allocated.
     pub(crate) fn charge(&mut self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
         let total = self.used.saturating_add(bytes);
-        volas_core::admit_bytes(count, total.saturating_add(self.workspace), storage).map_err(pyerr)?;
+        volas_core::admit_bytes(count, total.saturating_add(self.workspace), storage)
+            .map_err(pyerr)?;
         self.used = total;
         Ok(())
     }
 
     /// Check whether a temporary `bytes` allocation fits alongside already committed
     /// bytes without permanently charging it.
-    pub(crate) fn check_additional(&self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
+    pub(crate) fn check_additional(
+        &self,
+        count: usize,
+        bytes: u128,
+        storage: &str,
+    ) -> PyResult<()> {
         let total = self.used.saturating_add(bytes);
         volas_core::admit_bytes(count, total, storage).map_err(pyerr)
     }
 
     /// A backed checkpoint's replay workspace must fit beside the final resident data.
-    pub(crate) fn require_workspace(&mut self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
+    pub(crate) fn require_workspace(
+        &mut self,
+        count: usize,
+        bytes: u128,
+        storage: &str,
+    ) -> PyResult<()> {
         self.check_additional(count, bytes, storage)?;
         self.workspace = self.workspace.max(bytes);
         Ok(())
@@ -105,11 +119,17 @@ pub(crate) fn budgeted_str_items<'py>(
     budget: &mut PickleBudget,
 ) -> PyResult<Vec<Bound<'py, PyString>>> {
     let mut utf8 = Utf8Counter::default();
-    budgeted_borrowed_items(obj, storage, std::mem::size_of::<String>() as u128, budget, |item| {
-        let s: Bound<'py, PyString> = item.extract()?;
-        let len = utf8.count(&s)?;
-        Ok((s, len))
-    })
+    budgeted_borrowed_items(
+        obj,
+        storage,
+        std::mem::size_of::<String>() as u128,
+        budget,
+        |item| {
+            let s: Bound<'py, PyString> = item.extract()?;
+            let len = utf8.count(&s)?;
+            Ok((s, len))
+        },
+    )
 }
 
 /// Read Python `(str, str)` pairs into borrowed handles without copying UTF-8 bytes yet,
@@ -147,7 +167,8 @@ impl RawSchemaPlan {
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let schema = state.cast_exact::<PyList>()?;
-        let wrong_columns = || malformed("raw_schema columns must match the frame's data columns in order");
+        let wrong_columns =
+            || malformed("raw_schema columns must match the frame's data columns in order");
         if schema.len() != data_names.len() {
             return Err(wrong_columns());
         }
@@ -158,18 +179,27 @@ impl RawSchemaPlan {
         let count = pairs.len();
         let slot = std::mem::size_of::<DType>() + std::mem::size_of::<Column>();
         budget.charge(count, count as u128 * slot as u128, "raw_schema")?;
-        let dtypes = pairs.iter().zip(data_names).map(|((name, dtype), expected)| {
-            if name.to_str()? != expected.as_str() {
-                return Err(wrong_columns());
-            }
-            dtype_from_name(dtype.to_str()?).ok_or_else(|| malformed("unknown raw_schema dtype"))
-        }).collect::<PyResult<Vec<_>>>()?;
+        let dtypes = pairs
+            .iter()
+            .zip(data_names)
+            .map(|((name, dtype), expected)| {
+                if name.to_str()? != expected.as_str() {
+                    return Err(wrong_columns());
+                }
+                dtype_from_name(dtype.to_str()?)
+                    .ok_or_else(|| malformed("unknown raw_schema dtype"))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         Ok(Self(dtypes))
     }
 
     pub(crate) fn materialize(self, data_names: Vec<String>, index: &Index) -> PyResult<DataFrame> {
-        let columns = self.0.into_iter().map(|dtype| Column::na_of(dtype, 0))
-            .collect::<volas_core::Result<Vec<_>>>().map_err(pyerr)?;
+        let columns = self
+            .0
+            .into_iter()
+            .map(|dtype| Column::na_of(dtype, 0))
+            .collect::<volas_core::Result<Vec<_>>>()
+            .map_err(pyerr)?;
         DataFrame::new(data_names, columns, Some(index.clone())).map_err(pyerr)
     }
 }
@@ -179,102 +209,16 @@ fn validity_budget_bytes(len: usize) -> u128 {
     (len as u128).div_ceil(64) * 8 + len as u128
 }
 
-#[allow(dead_code)] // Fields keep the NumPy borrow / object alive while `data` is read.
-enum NumpyHold<'py, T: Plain> {
-    Native(PyReadonlyArray1<'py, T>),
-    Swapped(Bound<'py, PyUntypedArray>),
-}
+pub(crate) use crate::numpy_input::NumpyInput as NumpyView;
 
-/// Zero-copy read-only view over a 1-D NumPy array of `T` (native regular,
-/// strided, unaligned, or byte-swapped).
-///
-/// Invariant: while a view is alive, nothing may call an API that can run Python code —
-/// a dict lookup (`PyDict_GetItem` runs a colliding key's `__eq__` / `__hash__`),
-/// `extract`, `getattr`, a method call. Python code can reallocate the array's buffer
-/// (`ndarray.resize(..., refcheck=False)`), which the NumPy borrow does not prevent:
-/// read every Python input first, then take the view, read it, and drop it.
-pub(crate) struct NumpyView<'py, T: Plain> {
-    _hold: NumpyHold<'py, T>,
-    data: *const u8,
-    len: usize,
-    stride: isize,
-    swapped: bool,
-    regular: bool,
-}
-
-impl<'py, T: Plain> NumpyView<'py, T> {
-    pub(crate) fn inspect(v: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
-        if let Ok(array) = v.cast::<PyArray1<T>>() {
-            let reading = array.try_readonly()?;
-            let (data, len, stride) = (
-                array.data().cast::<u8>().cast_const(),
-                array.len(),
-                array.strides()[0],
-            );
-            let regular = (data as usize).is_multiple_of(std::mem::align_of::<T>())
-                && (len < 2 || stride == std::mem::size_of::<T>() as isize);
-            return Ok(Some(Self {
-                _hold: NumpyHold::Native(reading),
-                data,
-                len,
-                stride,
-                swapped: false,
-                regular,
-            }));
-        }
-        let Ok(array) = v.cast::<PyUntypedArray>() else {
-            return Ok(None);
-        };
-        if !T::swapped_layout(array) {
-            return Ok(None);
-        }
-        // SAFETY: live NumPy array object; its header holds `data`, `len`, and `stride`.
-        let data = unsafe { (*array.as_array_ptr()).fields.data.cast::<u8>().cast_const() };
-        Ok(Some(Self {
-            _hold: NumpyHold::Swapped(array.clone()),
-            data,
-            len: array.len(),
-            stride: array.strides()[0],
-            swapped: true,
-            regular: false,
-        }))
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn as_slice(&self) -> Option<&[T]> {
-        if !self.regular {
-            return None;
-        }
-        if self.len == 0 {
-            return Some(&[]);
-        }
-        // SAFETY: `regular` verified aligned, contiguous native `T` storage borrowed by `_hold`.
-        Some(unsafe { std::slice::from_raw_parts(self.data.cast::<T>(), self.len) })
-    }
-
-    pub(crate) fn get(&self, index: usize) -> T {
-        debug_assert!(index < self.len);
-        // SAFETY: `index < self.len` lies within the live NumPy buffer; `T: Plain`
-        // accepts any bit pattern and is read unaligned while no Python code runs.
-        let value = unsafe { self.data.offset(index as isize * self.stride).cast::<T>().read_unaligned() };
-        if self.swapped { value.swapped() } else { value }
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = T> + '_ {
-        (0..self.len).map(|i| self.get(i))
-    }
-}
-
-/// Inspect a 1-D NumPy bool array without copying.
+/// Inspect a 1-D NumPy bool array without copying, validating its stride range
+/// before acquiring any read borrow.
 fn inspect_bools(v: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     let Ok(array) = v.cast::<PyArray1<bool>>() else {
         return Ok(None);
     };
-    let _reading = array.try_readonly()?;
-    Ok(Some(array.len()))
+    let view = NumpyView::<u8>::from_untyped(array.as_untyped(), "NumPy bool array")?;
+    Ok(Some(view.len()))
 }
 
 fn require_unchanged(actual: usize, expected: usize) -> PyResult<()> {
@@ -294,10 +238,7 @@ pub(crate) fn materialize_plain<T: Plain>(
     let view = NumpyView::<T>::inspect(array)?
         .ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
     require_unchanged(view.len(), expected_len)?;
-    drop(view);
-    let admitted = numpy_input::<T>(array)?
-        .expect("inspected as a 1-D NumPy array");
-    admitted.into_vec()
+    view.into_vec()
 }
 
 /// Materialize a 1-D NumPy bool array, checking its length before any gather or copy.
@@ -340,7 +281,11 @@ fn inspect_numeric<T: Plain>(
     let view = NumpyView::<T>::inspect(values)?
         .ok_or_else(|| malformed(&format!("{what} are not a 1-D {storage} array")))?;
     let len = view.len();
-    budget.charge(len, len as u128 * std::mem::size_of::<T>() as u128, "NumPy values")?;
+    budget.charge(
+        len,
+        len as u128 * std::mem::size_of::<T>() as u128,
+        "NumPy values",
+    )?;
     Ok(len)
 }
 
@@ -388,7 +333,14 @@ fn scan_str_sequence<'py>(
     let sentinel = std::mem::size_of::<i64>() as u128;
     let Some(first) = iter.next() else {
         budget.charge(1, sentinel, storage)?;
-        return Ok((StrScan { seq: obj, len: 0, data_bytes: 0 }, LabelScan::Monotonic));
+        return Ok((
+            StrScan {
+                seq: obj,
+                len: 0,
+                data_bytes: 0,
+            },
+            LabelScan::Monotonic,
+        ));
     };
     // each string priced from its code points, compared by them (UTF-8 orders as they
     // do): no UTF-8 copy made before the labels are admitted
@@ -402,7 +354,13 @@ fn scan_str_sequence<'py>(
             .saturating_add(first_bytes as u128);
         budget.check_additional(declared, declared_bytes, storage)?;
     }
-    budget.charge(1, sentinel.saturating_add(sentinel).saturating_add(first_bytes as u128), storage)?;
+    budget.charge(
+        1,
+        sentinel
+            .saturating_add(sentinel)
+            .saturating_add(first_bytes as u128),
+        storage,
+    )?;
     let mut len = 1usize;
     let mut data_bytes = first_bytes;
     let mut prev = track_order.then_some(first);
@@ -431,7 +389,14 @@ fn scan_str_sequence<'py>(
     } else {
         LabelScan::Unordered
     };
-    Ok((StrScan { seq: obj, len, data_bytes }, order))
+    Ok((
+        StrScan {
+            seq: obj,
+            len,
+            data_bytes,
+        },
+        order,
+    ))
 }
 
 /// The order of the strings `a` and `b` by their code points — the order of their UTF-8
@@ -451,11 +416,11 @@ fn materialize_str_buffer(scan: StrScan<'_>) -> PyResult<StrBuffer> {
     let mut written = 0usize;
     for item in sequence_iter(&scan.seq)? {
         let item = item?;
-        let text = item.cast::<PyString>()?.to_str()?;
+        let text = crate::sequence::code_point_copy(item.cast::<PyString>()?, "str values")?;
         if count == scan.len || text.len() > scan.data_bytes - written {
             return Err(malformed("state mutated while unpickling"));
         }
-        builder.push(text);
+        builder.push(&text);
         count += 1;
         written += text.len();
     }
@@ -476,23 +441,31 @@ enum ColumnPayload<'py> {
 }
 
 fn admit_column_mask(
-    payload: &ColumnPayload<'_>, na: Option<&Bound<'_, PyAny>>, len: usize,
+    payload: &ColumnPayload<'_>,
+    na: Option<&Bound<'_, PyAny>>,
+    len: usize,
 ) -> PyResult<()> {
-    let mask = na.map(|bits| bits.cast::<PyArray1<bool>>()).transpose()?;
-    let reading = mask.map(|bits| bits.try_readonly()).transpose()?;
-    let missing = |row| {
-        let Some(bits) = mask else { return false };
-        // SAFETY: the bitmap has the checked column length and the live read
-        // borrow above. NumPy bool storage uses one byte per item, potentially
-        // strided. Reading the byte avoids interpreting it as a Rust bool.
-        unsafe { bits.data().cast::<u8>().offset(row as isize * bits.strides()[0]).read() != 0 }
-    };
-    if reading.is_some() && !(0..len).any(&missing) {
+    let mask = na
+        .map(|bits| -> PyResult<NumpyView<'_, u8>> {
+            let array = bits.cast::<PyArray1<bool>>()?;
+            NumpyView::<u8>::from_untyped(array.as_untyped(), "NumPy bool array")
+        })
+        .transpose()?;
+    if let Some(ref view) = mask {
+        require_unchanged(view.len(), len)?;
+    }
+    let missing = |row| mask.as_ref().is_some_and(|bits| bits.get(row) != 0);
+    if mask.is_some() && !(0..len).any(&missing) {
         return Err(malformed("a dense column must omit its NA bitmap"));
     }
     if let ColumnPayload::Datetime(values, _) = payload {
-        let view = NumpyView::<i64>::inspect(values)?.ok_or_else(|| malformed("invalid datetime payload"))?;
-        if (0..len).filter(|&row| !missing(row)).any(|row| view.get(row) == NAT) {
+        let view = NumpyView::<i64>::inspect(values)?
+            .ok_or_else(|| malformed("invalid datetime payload"))?;
+        require_unchanged(view.len(), len)?;
+        if (0..len)
+            .filter(|&row| !missing(row))
+            .any(|row| view.get(row) == NAT)
+        {
             return Err(malformed("a valid datetime slot contains NaT"));
         }
     }
@@ -508,15 +481,15 @@ pub(crate) struct ColumnPlan<'py> {
 }
 
 impl<'py> ColumnPlan<'py> {
-    pub(crate) fn inspect(
-        state: &Bound<'py, PyAny>,
-        budget: &mut PickleBudget,
-    ) -> PyResult<Self> {
+    pub(crate) fn inspect(state: &Bound<'py, PyAny>, budget: &mut PickleBudget) -> PyResult<Self> {
         let state = state.cast_exact::<PyTuple>()?;
-        let (dtype_py, values, na): (Bound<'py, PyString>, Bound<'py, PyAny>, Option<Bound<'py, PyAny>>) =
-            state.as_any().extract()?;
-        let dtype = dtype_from_name(dtype_py.to_str()?)
-            .ok_or_else(|| malformed("unknown column dtype"))?;
+        let (dtype_py, values, na): (
+            Bound<'py, PyString>,
+            Bound<'py, PyAny>,
+            Option<Bound<'py, PyAny>>,
+        ) = state.as_any().extract()?;
+        let dtype =
+            dtype_from_name(dtype_py.to_str()?).ok_or_else(|| malformed("unknown column dtype"))?;
         let dtype_name = dtype.name();
         let what = ValuesOf(dtype_name);
         let (payload, len) = match dtype {
@@ -558,11 +531,17 @@ impl<'py> ColumnPlan<'py> {
                 .ok_or_else(|| malformed("the NA bitmap is not a 1-D bool array"))?;
             budget.charge(bits_len, validity_budget_bytes(bits_len), "NumPy values")?;
             if bits_len != len {
-                return Err(malformed(&format!("an NA bitmap of {bits_len} cells for {len} values")));
+                return Err(malformed(&format!(
+                    "an NA bitmap of {bits_len} cells for {len} values"
+                )));
             }
         }
         admit_column_mask(&payload, na.as_ref(), len)?;
-        Ok(ColumnPlan { dtype_name, payload, na })
+        Ok(ColumnPlan {
+            dtype_name,
+            payload,
+            na,
+        })
     }
 
     pub(crate) fn check_height(&self, name: Option<&str>, expected: usize) -> PyResult<()> {
@@ -601,10 +580,12 @@ impl<'py> ColumnPlan<'py> {
         let validity = match self.na {
             None => Validity::dense(),
             Some(bits) => {
-                let bits = materialize_bools(&bits, len, || "the NA bitmap is not a 1-D bool array".into())?;
-                let validity = Validity::from_valid_iter(
-                    len, bits.into_iter().map(|missing| !missing),
-                ).map_err(pyerr)?;
+                let bits = materialize_bools(&bits, len, || {
+                    "the NA bitmap is not a 1-D bool array".into()
+                })?;
+                let validity =
+                    Validity::from_valid_iter(len, bits.into_iter().map(|missing| !missing))
+                        .map_err(pyerr)?;
                 if !validity.has_nulls() {
                     return Err(malformed("a dense column must omit its NA bitmap"));
                 }
@@ -614,22 +595,28 @@ impl<'py> ColumnPlan<'py> {
         let what = ValuesOf(self.dtype_name);
         match self.payload {
             ColumnPayload::F64(values, len) => {
-                Column::f64_with(materialize_plain(&values, len, &what, "float64")?, validity).map_err(pyerr)
+                Column::f64_with(materialize_plain(&values, len, &what, "float64")?, validity)
+                    .map_err(pyerr)
             }
             ColumnPayload::F32(values, len) => {
-                Column::f32_with(materialize_plain(&values, len, &what, "float32")?, validity).map_err(pyerr)
+                Column::f32_with(materialize_plain(&values, len, &what, "float32")?, validity)
+                    .map_err(pyerr)
             }
             ColumnPayload::Datetime(values, len) => {
-                Column::datetime_with(materialize_plain(&values, len, &what, "int64")?, validity).map_err(pyerr)
+                Column::datetime_with(materialize_plain(&values, len, &what, "int64")?, validity)
+                    .map_err(pyerr)
             }
             ColumnPayload::I64(values, len) => {
-                Column::i64_with(materialize_plain(&values, len, &what, "int64")?, validity).map_err(pyerr)
+                Column::i64_with(materialize_plain(&values, len, &what, "int64")?, validity)
+                    .map_err(pyerr)
             }
             ColumnPayload::I32(values, len) => {
-                Column::i32_with(materialize_plain(&values, len, &what, "int32")?, validity).map_err(pyerr)
+                Column::i32_with(materialize_plain(&values, len, &what, "int32")?, validity)
+                    .map_err(pyerr)
             }
             ColumnPayload::Bool(values, len) => {
-                let v = materialize_bools(&values, len, || format!("{what} are not a 1-D bool array"))?;
+                let v =
+                    materialize_bools(&values, len, || format!("{what} are not a 1-D bool array"))?;
                 Column::bool_with(v, validity).map_err(pyerr)
             }
             ColumnPayload::Str(scan) => {
@@ -686,7 +673,9 @@ impl<'py> FramePlan<'py> {
         for name_py in &names_py {
             let s = name_py.to_str()?;
             if !seen.insert(s) {
-                return Err(pyerr(VolasError::Value(format!("duplicate column name \"{s}\""))));
+                return Err(pyerr(VolasError::Value(format!(
+                    "duplicate column name \"{s}\""
+                ))));
             }
         }
         let mut names = Vec::with_capacity(names_py.len());
@@ -700,12 +689,18 @@ impl<'py> FramePlan<'py> {
         for (name, col) in names.iter().zip(&columns) {
             col.check_height(Some(name), height)?;
         }
+        index.check_fields()?;
         if let Some(required) = require_height {
             if height != required {
                 return Err(malformed("a Row of other than one row"));
             }
         }
-        Ok(FramePlan { names, name_to_pos, columns, index })
+        Ok(FramePlan {
+            names,
+            name_to_pos,
+            columns,
+            index,
+        })
     }
 
     /// Admit an open time-frame bar frame, budgeting its declared lengths before checking
@@ -713,7 +708,6 @@ impl<'py> FramePlan<'py> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_open(
         state: &Bound<'py, PyDict>,
-        tf: &TfState,
         spec: &AggSpec,
         data_names: &[String],
         data_dtypes: &[DType],
@@ -722,11 +716,20 @@ impl<'py> FramePlan<'py> {
         forming: Option<i64>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
+        if state.len() != 3 {
+            return Err(malformed("invalid open time frame record fields"));
+        }
         let plan = FramePlan::admit(state, None, budget)?;
         let open_dtypes: Vec<DType> = plan.columns.iter().map(ColumnPlan::dtype).collect();
         plan.index.admit_open_timestamps(
-            tf, spec, data_names, data_dtypes, main_tz, time_frame, forming,
-            &plan.names, &open_dtypes,
+            spec,
+            data_names,
+            data_dtypes,
+            main_tz,
+            time_frame,
+            forming,
+            &plan.names,
+            &open_dtypes,
         )?;
         Ok(plan)
     }
@@ -744,7 +747,9 @@ impl<'py> FramePlan<'py> {
     }
 
     pub(crate) fn dtype_of(&self, name: &str) -> Option<DType> {
-        self.name_to_pos.get(name).map(|&pos| self.columns[pos].dtype())
+        self.name_to_pos
+            .get(name)
+            .map(|&pos| self.columns[pos].dtype())
     }
 
     pub(crate) fn index(&self) -> &IndexPlan<'py> {
@@ -769,5 +774,109 @@ impl<'py> FramePlan<'py> {
             columns.push(col.materialize()?);
         }
         DataFrame::new(self.names, columns, Some(index)).map_err(pyerr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admit_open_rejects_extra_record_fields() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let state = PyDict::new(py);
+            state
+                .set_item("names", PyList::new(py, ["close"]).unwrap())
+                .unwrap();
+            let col = PyDict::new(py);
+            col.set_item("dtype", "float64").unwrap();
+            col.set_item(
+                "values",
+                crate::numpy_array::from_vec(py, vec![1.0_f64]).unwrap(),
+            )
+            .unwrap();
+            col.set_item("na", py.None()).unwrap();
+            state
+                .set_item("columns", PyList::new(py, [col]).unwrap())
+                .unwrap();
+            let idx = PyDict::new(py);
+            idx.set_item("name", py.None()).unwrap();
+            idx.set_item("kind", "datetime").unwrap();
+            idx.set_item("tz", py.None()).unwrap();
+            idx.set_item(
+                "labels",
+                crate::numpy_array::from_vec(py, vec![0_i64]).unwrap(),
+            )
+            .unwrap();
+            state.set_item("index", idx).unwrap();
+            state.set_item("unexpected", 1_i64).unwrap();
+
+            let spec = AggSpec::default();
+            let names = vec!["close".to_string()];
+            let dtypes = vec![DType::F64];
+            let tf = volas_time::TimeFrame::from_label("1h").unwrap();
+            let mut budget = PickleBudget::new();
+
+            let err = FramePlan::admit_open(
+                &state,
+                &spec,
+                &names,
+                &dtypes,
+                &Tz::Naive,
+                tf,
+                Some(0),
+                &mut budget,
+            )
+            .err()
+            .expect("open time frame record with extra fields must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("invalid open time frame record fields"),
+                "unexpected error: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn inspect_bools_rejects_unaddressable_stride() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let np = py.import("numpy").unwrap();
+            let base = np.call_method1("array", (vec![false],)).unwrap();
+            let stride_tricks = np.getattr("lib").unwrap().getattr("stride_tricks").unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("shape", (3usize,)).unwrap();
+            kwargs.set_item("strides", (1_isize << 62,)).unwrap();
+            let strided = stride_tricks
+                .call_method("as_strided", (base,), Some(&kwargs))
+                .unwrap();
+
+            let err = inspect_bools(&strided)
+                .expect_err("unaddressable bool stride must be rejected");
+            assert!(
+                err.to_string().contains("stride exceeds the addressable range"),
+                "unexpected error: {err}"
+            );
+
+            let values = crate::numpy_array::from_vec(py, vec![0_i64, 1, 2]).unwrap();
+            let col_state = PyTuple::new(
+                py,
+                [
+                    PyString::new(py, "int64").into_any(),
+                    values.into_any(),
+                    strided,
+                ],
+            )
+            .unwrap();
+            let mut budget = PickleBudget::new();
+            let err = ColumnPlan::inspect(col_state.as_any(), &mut budget)
+                .err()
+                .expect("ColumnPlan::inspect must reject unaddressable NA bitmap stride");
+            assert!(
+                err.to_string().contains("stride exceeds the addressable range"),
+                "unexpected error: {err}"
+            );
+        });
     }
 }

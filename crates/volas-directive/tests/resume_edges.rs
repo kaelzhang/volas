@@ -1,6 +1,7 @@
 use volas_core::{Column, DataFrame};
 use volas_directive::{
-    exec::{execute, execute_resume, capture, initial_state},
+    exec::{execute, execute_resume, capture},
+    live::{Checkpoint, LiveFrame},
     parse,
 };
 
@@ -59,7 +60,7 @@ fn resume_matches_full(df: &DataFrame, directive: &str, from: usize) {
 fn step(df: &DataFrame, directive: &str, row: usize) -> Option<f64> {
     let node = parse(directive).unwrap();
     let point = capture(df, &node, row, Default::default()).unwrap()?;
-    execute_resume(df, &node, &point, row..row + 1, df.origin(), Default::default(), &mut volas_core::MemoryBudget::host_default())
+    execute_resume(df, &node, &point, row..row + 1, 0, Default::default(), &mut volas_core::MemoryBudget::host_default())
         .unwrap().map(|(column, _)| column.to_f64_vec().unwrap()[0])
 }
 
@@ -246,16 +247,18 @@ fn execute_dispatch_covers_specialized_default_fallbacks() {
 
 #[test]
 fn unclassified_raw_indicators_match_full_history_execution_bit_for_bit() {
-    use volas_compute::raw::indicators as ind;
+    use volas_compute::indicators as ind;
 
     let df = ohlcv(80);
-    let input = |name| df.column(name).unwrap().as_f64().unwrap();
+    let input = |name| df.column(name).unwrap();
     let (high, low, close) = (input("high"), input("low"), input("close"));
+    let options = volas_core::IndicatorOptions::default();
+    let mut budget = volas_core::MemoryBudget::host_default();
     for (text, raw) in [
-        ("chop:5", ind::chop(high, low, close, 5, 0)),
-        ("vortex.plus:5", ind::vortex(high, low, close, 5, true, 0)),
-        ("vortex.minus:5", ind::vortex(high, low, close, 5, false, 0)),
-        ("stochrsi.d:2,2,2", ind::stochrsi_d_sma(close, 2, 2, 2, 0)),
+        ("chop:5", ind::chop(high, low, close, 5, 0, options, &mut budget).unwrap().to_f64_vec().unwrap()),
+        ("vortex.plus:5", ind::vortex(high, low, close, 5, true, 0, options, &mut budget).unwrap().to_f64_vec().unwrap()),
+        ("vortex.minus:5", ind::vortex(high, low, close, 5, false, 0, options, &mut budget).unwrap().to_f64_vec().unwrap()),
+        ("stochrsi.d:2,2,2", ind::stochrsi_d_sma(close, 2, 2, 2, 0, options, &mut budget).unwrap().to_f64_vec().unwrap()),
     ] {
         let full = execute(&df, &parse(text).unwrap(), Default::default()).unwrap().to_f64_vec().unwrap();
         assert_eq!(raw.len(), full.len(), "{text}");
@@ -298,12 +301,13 @@ fn recursive_moving_averages_and_kcw_continue_from_a_state() {
     // a period of 1 is the identity for every type: no recursion, the SMA's own state
     let node = parse("ma:1,1").unwrap();
     let head = df.slice_data(0, 50).unwrap();
-    assert!(initial_state(&head, &node, usize::MAX, Default::default()).unwrap().is_some());
+    assert!(capture(&head, &node, head.height(), Default::default()).unwrap().is_some());
 }
 
 #[test]
 fn resume_decline_paths_cover_question_mark_branches() {
     let df = ohlcv(80);
+    let live = LiveFrame::new(df.clone()).unwrap();
     let p = |directive: &str| parse(directive).unwrap();
     let tr = capture(&df, &p("tr"), 1, Default::default()).unwrap().unwrap();
     let mom = capture(&df, &p("mom:30"), 30, Default::default()).unwrap().unwrap();
@@ -331,8 +335,8 @@ fn resume_decline_paths_cover_question_mark_branches() {
     ] {
         let node = p(directive);
         let key = volas_directive::exec::checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
-        let binding = df.checkpoint_binding(key, Default::default(), 0, 1).unwrap();
-        let point = volas_core::Checkpoint::with_state(binding, vec![0.0; 8].try_into().unwrap()).unwrap();
+        let binding = live.checkpoint_binding(key, Default::default(), 0, 1).unwrap();
+        let point = Checkpoint::with_state(binding, vec![0.0; 8].try_into().unwrap()).unwrap();
         assert!(
             execute_resume(&df, &node, &point, 0..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "{directive}"
@@ -345,16 +349,15 @@ fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
     let df = ohlcv(20);
     for text in ["ma:999999999999", "close-ma:999999999999+obv"] {
         let node = parse(text).unwrap();
-        assert!(initial_state(&df, &node, df.height(), Default::default()).unwrap().is_none(), "{text}");
         let point = volas_directive::exec::capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
         let state = point.state.as_deref().unwrap();
         assert!(state.len() < 256, "{text}: {} words for {} rows", state.len(), df.height());
     }
-    let seed = initial_state(&df, &parse("ema:999999999999").unwrap(), df.height(), Default::default()).unwrap().unwrap();
-    assert!(seed.len() < 100);
+    let seed = capture(&df, &parse("ema:999999999999").unwrap(), df.height(), Default::default()).unwrap().unwrap();
+    assert!(seed.state.as_deref().unwrap().len() < 100);
     let node = parse("llv:999999999999@(ema:3)").unwrap();
-    let chain = initial_state(&df, &node, df.height(), Default::default()).unwrap().unwrap();
-    assert!(chain.len() < 100);
+    let chain = capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
+    assert!(chain.state.as_deref().unwrap().len() < 100);
 
     let extended = ohlcv(21);
     let options = volas_core::IndicatorOptions::default();

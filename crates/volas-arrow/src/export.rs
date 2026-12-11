@@ -27,22 +27,9 @@ pub fn column_to_arrow(col: &Column) -> Result<ArrayRef, ArrowError> {
     export_column(col, |col, bitmap| bitmap.array(col))
 }
 
-/// C-Data export can move a stack array's buffers into ArrayData without an ArrayRef.
+/// C-Data export moves a stack array's buffers directly into ArrayData without an ArrayRef.
 pub(crate) fn column_to_data(col: &Column) -> Result<ArrayData, ArrowError> {
-    export_column(col, |col, mut bitmap| match col.view() {
-        ColumnView::F64(v, val) => Ok(PrimitiveArray::<Float64Type>::new(
-            scalar(v),
-            bitmap.validity(val)?,
-        )
-        .into_data()),
-        ColumnView::F32(v, val) => Ok(PrimitiveArray::<Float32Type>::new(
-            scalar(v),
-            bitmap.validity(val)?,
-        )
-        .into_data()),
-        ColumnView::Str(v, val) => Ok(bitmap.text(v, val)?.into_data()),
-        _ => Ok(bitmap.array(col)?.to_data()),
-    })
+    export_column(col, |col, bitmap| bitmap.into_data(col))
 }
 
 fn export_column<T>(
@@ -251,6 +238,34 @@ struct ColumnExport<'a> {
 }
 
 impl ColumnExport<'_> {
+    fn into_data(mut self, col: &Column) -> Result<ArrayData, ArrowError> {
+        Ok(match col.view() {
+            ColumnView::F64(v, val) => {
+                PrimitiveArray::<Float64Type>::new(scalar(v), self.validity(val)?).into_data()
+            }
+            ColumnView::F32(v, val) => {
+                PrimitiveArray::<Float32Type>::new(scalar(v), self.validity(val)?).into_data()
+            }
+            ColumnView::I64(v, val) => {
+                PrimitiveArray::<Int64Type>::new(scalar(v), self.validity(val)?).into_data()
+            }
+            ColumnView::I32(v, val) => {
+                PrimitiveArray::<Int32Type>::new(scalar(v), self.validity(val)?).into_data()
+            }
+            ColumnView::Bool(v, val) => {
+                let bits = self.bitmap(|i| val.is_valid(i) && v[i])?;
+                BooleanArray::new(bits, self.validity(val)?).into_data()
+            }
+            ColumnView::Str(v, val) => self.text(v, val)?.into_data(),
+            ColumnView::Datetime(v, val) => PrimitiveArray::<TimestampNanosecondType>::new(
+                scalar(v),
+                self.validity(val)?,
+            )
+            .with_timezone(Tz::DATETIME_COLUMN.name())
+            .into_data(),
+        })
+    }
+
     fn array(mut self, col: &Column) -> Result<ArrayRef, ArrowError> {
         Ok(match col.view() {
             ColumnView::F64(v, val) => Arc::new(PrimitiveArray::<Float64Type>::new(

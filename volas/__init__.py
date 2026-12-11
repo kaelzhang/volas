@@ -2,10 +2,21 @@
 candlestick (OHLCV) time-series data.
 """
 
+from volas import errors
+from volas.errors import (
+    VolasError,
+    DTypeError,
+    UnsupportedDTypeError,
+    OutOfBoundsError,
+    PrecisionLossError,
+    InvalidCastValueError,
+    DirectiveError,
+    DirectiveSyntaxError,
+    DirectiveValueError,
+)
 from volas_rs import (
     DataFrame, Series, Row, Timestamp, read_csv, to_datetime, TimeFrame,
     directive_stringify, directive_lookback, tz_database,
-    DirectiveError, DirectiveSyntaxError, DirectiveValueError,
     NA,
 )
 
@@ -17,6 +28,9 @@ __all__ = [
     'DataFrame', 'Series', 'Row', 'Timestamp', 'read_csv', 'to_datetime', 'TimeFrame',
     'directive_stringify', 'directive_lookback', 'tz_database',
     'NA',
+    'errors',
+    'VolasError', 'DTypeError', 'UnsupportedDTypeError', 'OutOfBoundsError',
+    'PrecisionLossError', 'InvalidCastValueError',
     'DirectiveError', 'DirectiveSyntaxError', 'DirectiveValueError',
     '__version__',
 ]

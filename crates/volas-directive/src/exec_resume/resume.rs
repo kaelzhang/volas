@@ -2,9 +2,10 @@
 
 use std::ops::Range;
 
+use crate::live::Checkpoint;
 use crate::operands::Frame;
 use crate::types::Ast;
-use volas_core::{Checkpoint, Column, DataFrame, IndicatorOptions, MemoryBudget, Result};
+use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Result};
 
 use super::bound;
 
@@ -20,17 +21,31 @@ pub fn execute_resume(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Option<(Column, Checkpoint)>> {
-    if rows.start > rows.end || rows.end > df.height() {
+    execute_resume_in(Frame::from(df).with_options(options), node, state, rows, since, budget)
+}
+
+pub(crate) fn execute_resume_in(
+    frame: Frame<'_>,
+    node: &Ast,
+    state: &Checkpoint,
+    rows: Range<usize>,
+    since: usize,
+    budget: &mut MemoryBudget,
+) -> Result<Option<(Column, Checkpoint)>> {
+    if rows.start > rows.end || rows.end > frame.height() {
         return Err(volas_core::VolasError::Shape("directive resume range is outside the frame".into()));
     }
-    let node = crate::bind::bind_for_execution(df, node)?;
+    let node = match frame.proof() {
+        Some(live) => crate::bind::bind_for_live(live, node)?,
+        None => crate::bind::bind_for_execution(frame.data(), node)?,
+    };
     let end = rows.end;
-    let Some(first) = df.origin().checked_add(rows.start) else { return Ok(None); };
+    let first = frame.origin().checked_add(rows.start)
+        .ok_or_else(|| volas_core::VolasError::Shape("directive resume range is outside the frame".into()))?;
     if state.at.checked_add(1) != Some(first) || state.at < since {
         return Ok(None);
     }
 
-    let frame = Frame::from(df).with_options(options);
     crate::exec::validate_clocks(frame, node.node())?;
     if !super::history::applicable(frame, &node, since, state)? { return Ok(None); }
     let mut scope = budget.scope();
@@ -70,25 +85,23 @@ pub fn execute_resume(
 
 pub(crate) fn resume_for(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
-    prefix: super::prefix::Use,
 ) -> Result<Option<(Column, Vec<f64>)>> {
     if !super::state::configured(node, prev_state, df.options()) { return Ok(None); }
-    resume_carried(df, node, prev_state, rows, since, prefix)
+    resume_carried(df, node, prev_state, rows, since)
 }
 
 pub(super) fn resume_carried(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
-    prefix: super::prefix::Use,
 ) -> Result<Option<(Column, Vec<f64>)>> {
-    if !super::holds_operands(df.data(), node, rows.start, since, df.options()) {
+    if !super::holds_operands(df.origin(), node, rows.start, since, df.options()) {
         return Ok(None);
     }
     match node.continuation() {
-        crate::types::Continuation::Chain(_) => super::chain::resume(df, node, prev_state, rows, since, prefix, false),
+        crate::types::Continuation::Chain(_) => super::chain::resume(df, node, prev_state, rows, since),
         crate::types::Continuation::Own(command) => {
             let command = bound(command);
-            crate::exec::cycle::validate_clocks(&command, df.options())?;
-            super::recurrence::resume_seeded(df, node, &command, prev_state, rows, since)
+            crate::exec::special::validate_clocks(&command, df.options())?;
+            super::recurrence::resume_typed(df, node, &command, prev_state, rows, since)
         }
         crate::types::Continuation::None => Ok(None),
     }
@@ -156,7 +169,6 @@ mod tests {
         let mut open: Vec<f64> = (0..40).map(|i| 40.0 + (i as f64 * 0.3).cos()).collect();
         open[20..30].fill(f64::NAN);
         let source = frame(open);
-        let df = crate::checkpoint_fixtures::retained(&source, 18);
         let options = IndicatorOptions::default();
         for text in ["rsi:3@open", "rsi:3@open > 50"] {
             let node = crate::parse(text).unwrap();
@@ -165,7 +177,7 @@ mod tests {
             words.push(0.0);
             let invalid = Checkpoint::with_state(state.binding().clone(), words.clone().try_into().unwrap()).unwrap();
             let mut budget = MemoryBudget::host_default();
-            assert!(execute_resume(&df, &node, &invalid, 12..df.height(), 0, options, &mut budget).unwrap().is_none());
+            assert!(execute_resume(&source, &node, &invalid, 30..source.height(), 0, options, &mut budget).unwrap().is_none());
             assert_eq!(invalid.state.as_deref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 words.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             assert_eq!(budget.committed(), 0);

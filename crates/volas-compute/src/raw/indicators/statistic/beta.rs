@@ -1,9 +1,13 @@
 //! Rolling slope of adjacent-price returns.
 
-use volas_numeric::exact::{Anchors, Csum, anchors_at, deviation, shift_row};
-use crate::guard::{Order, Slide, Window, state_after};
+#[cfg(test)]
+use crate::guard::state_after;
+use crate::guard::{Order, Slide, Window};
 use std::cell::Cell;
 use volas_numeric::algebra::{relative_change, relative_change_rounded};
+#[cfg(test)]
+use volas_numeric::exact::{anchors_at, shift_row};
+use volas_numeric::exact::{deviation, Anchors, Csum};
 use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
 use volas_numeric::wide::Wide;
 
@@ -15,15 +19,24 @@ use volas_numeric::wide::Wide;
 /// gives 0 — TA-Lib's result, reached there through an absolute `1e-14` threshold
 /// instead. Row 0 is at absolute position `origin` (return `j`, of bar `j + 1`, at
 /// `origin + j`). First value at index `period` (lookback = period).
+#[cfg(test)]
 pub fn beta(x: &[f64], y: &[f64], period: usize, origin: usize) -> Vec<f64> {
     beta_pass(x, y, period, origin, &mut ())
 }
 
 /// Batch computation with terminal-state publication.
-pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    let Some(n) = (x.len() == y.len()).then_some(x.len()) else { return Vec::new() };
+pub fn beta_pass<S: crate::pass::StateSink>(
+    x: &[f64],
+    y: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut S,
+) -> Vec<f64> {
+    let Some(n) = (x.len() == y.len()).then_some(x.len()) else {
+        return Vec::new();
+    };
     if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
-        return vec![f64::NAN; n];
+        return states.output(n, f64::NAN).unwrap_or_default();
     }
     let mut pass = BetaPass {
         sums: [Csum::default(); 4],
@@ -33,13 +46,27 @@ pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize,
         prev: (x[0], y[0]),
         next_slot: 0,
     };
-    let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut ring = vec![(0.0, 0.0); period];
+    let Some(mut out) = states.output(n, f64::NAN) else {
+        return Vec::new();
+    };
+    let Some(mut ring) =
+        crate::pass::scratch::<(f64, f64)>(states, period, crate::pass::output_resident(states, &out))
+    else {
+        return Vec::new();
+    };
+    ring.resize(period, (0.0, 0.0));
     states.record(0, n, |out| pass.append_state(out, origin));
     let mut from = 0;
     while from < n - 1 {
         let end = states.next_end(from + 2, n) - 1;
-        if !beta_span(&mut pass, from, &x[from + 1..=end], &y[from + 1..=end], &mut ring, &mut out) {
+        if !beta_span(
+            &mut pass,
+            from,
+            &x[from + 1..=end],
+            &y[from + 1..=end],
+            &mut ring,
+            &mut out,
+        ) {
             return beta_careful(x, y, period, origin, states);
         }
         states.record(end, n, |out| pass.append_state(out, origin + end));
@@ -47,7 +74,7 @@ pub fn beta_pass<S: crate::pass::StateSink>(x: &[f64], y: &[f64], period: usize,
     }
     // Retiring the final return can overflow the state after a valid reading.
     if pass.sums.iter().all(|a| a.value().is_finite()) {
-        return out.finish();
+        return out;
     }
     beta_careful(x, y, period, origin, states)
 }
@@ -74,7 +101,7 @@ volas_numeric::fma_dispatch! {
 /// One numerical loop for both capturing and value-only passes. Add, read,
 /// then retire the stored return that the next window loses.
 #[inline(never)]
-fn beta_span(pass: &mut BetaPass, from: usize, x: &[f64], y: &[f64], ring: &mut [(f64, f64)], out: &mut crate::buf::OutBuf) -> bool {
+fn beta_span(pass: &mut BetaPass, from: usize, x: &[f64], y: &[f64], ring: &mut [(f64, f64)], out: &mut [f64]) -> bool {
     let BetaPass { mut sums, mut y_peak, mut anchors, mut shift, mut prev, mut next_slot } = *pass;
     let period = ring.len();
     let p = period as f64;
@@ -111,8 +138,7 @@ fn beta_span(pass: &mut BetaPass, from: usize, x: &[f64], y: &[f64], ring: &mut 
         let Some(value) = beta_of_sums(&sums, shift, p, y_peak) else {
             return false;
         };
-        // SAFETY: the caller's input span starts at row `from + 1` and ends inside out.
-        unsafe { out.set(j + 1, value) };
+        out[j + 1] = value;
         for (sum, term) in sums.iter_mut().zip(beta_terms(ring[next_slot], shift).0) {
             sum.sub(term);
         }
@@ -137,19 +163,37 @@ fn beta_rebuild(ring: &[(f64, f64)], start: usize, k: (f64, f64), y_peak: f64) -
 
 #[cold]
 #[inline(never)]
-fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn beta_careful(
+    x: &[f64],
+    y: &[f64],
+    period: usize,
+    origin: usize,
+    states: &mut impl crate::pass::StateSink,
+) -> Vec<f64> {
     let n = x.len();
     let n_ret = n - 1;
     let p = period as f64;
     states.restart();
-    let mut out = crate::buf::OutBuf::warmup(n, period);
-    let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::default();
+    let Some(mut out) = states.output(n, f64::NAN) else {
+        return Vec::new();
+    };
+    let workspace = states.workspace();
+    let live = crate::pass::output_resident(states, &out);
+    let spill = match crate::admission::admit_wide_spill(period, workspace.as_ref(), live, "beta recovery") {
+        Ok(spill) => spill,
+        Err(err) => {
+            states.allocation_failed(err);
+            return Vec::new();
+        }
+    };
+    let memory = || volas_core::VolasError::Memory("cannot reserve beta recovery".into());
+    let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::with_budget(Some(&spill));
     let mut y_peak = 0.0_f64;
     let mut bad = 0usize;
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns::<true>(x, y, 0);
-    let mut peak_win = volas_numeric::window::PeakWindow::default();
-    let mut amort = volas_numeric::window::SlidingBeta::default();
+    let mut peak_win = volas_numeric::window::PeakWindow::with_budget(Some(&spill));
+    let mut amort = volas_numeric::window::SlidingBetaState::with_budget(Some(&spill));
     let plain_ret = |t: usize| {
         let ok = complete(x, y, t);
         if ok {
@@ -177,57 +221,88 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
         }
         let ok = complete(x, y, j);
         let entering = if ok {
-            if !anchor {
-                peak_win.advance(j, period, sq);
+            if !anchor && peak_win.try_advance(j, period, sq).is_err() {
+                states.allocation_failed(memory());
+                return Vec::new();
             }
             Some(terms)
         } else {
             bad += 1;
-            if !anchor {
-                peak_win.advance(j, period, 0.0);
+            if !anchor && peak_win.try_advance(j, period, 0.0).is_err() {
+                states.allocation_failed(memory());
+                return Vec::new();
             }
             None
         };
         let full = j + 1 >= period;
         let start = (j + 1).saturating_sub(period);
         let peak_cell = Cell::new(y_peak);
-        let cur_sums = shifted.step(anchor, full, start..=j, None, entering, |t| {
+        let cur_sums = match shifted.try_step(anchor, full, start..=j, None, entering, |t| {
             let (t_terms, t_sq) = beta_terms(beta_returns::<true>(x, y, t), k);
             if anchor {
                 peak_cell.set(peak_cell.get().max(t_sq));
             }
             complete(x, y, t).then_some(t_terms)
-        });
+        }) {
+            Ok(sums) => sums,
+            Err(_) => {
+                states.allocation_failed(memory());
+                return Vec::new();
+            }
+        };
         if anchor {
             y_peak = peak_cell.get();
-            peak_win.rebuild(start, j, |t| {
-                let (_, b, ok_t) = plain_ret(t);
-                if ok_t {
-                    let dy = b - k.1;
-                    dy * dy
-                } else {
-                    0.0
-                }
-            });
+            if peak_win
+                .try_rebuild(start, j, |t| {
+                    let (_, b, ok_t) = plain_ret(t);
+                    if ok_t {
+                        let dy = b - k.1;
+                        dy * dy
+                    } else {
+                        0.0
+                    }
+                })
+                .is_err()
+            {
+                states.allocation_failed(memory());
+                return Vec::new();
+            }
         }
         if full {
-            if bad == 0 {
-                amort.advance_passthrough(j, period, n_ret, &plain_ret, &wide_ret);
+            if bad == 0
+                && amort
+                    .try_advance_passthrough(j, period, n_ret, &plain_ret, &wide_ret)
+                    .is_err()
+            {
+                states.allocation_failed(memory());
+                return Vec::new();
             }
             let v = if bad != 0 {
                 f64::NAN
-            } else if let Some(sums) = cur_sums {
+            } else if let Some(value) = cur_sums.and_then(|sums| {
                 beta_of_sums(&sums, k, p, y_peak)
                     .or_else(|| beta_of_sums(&sums, k, p, peak_win.peak()))
-                    .unwrap_or_else(|| amort.step(j, period, n_ret, &plain_ret, &wide_ret))
+            }) {
+                value
             } else {
-                amort.step(j, period, n_ret, &plain_ret, &wide_ret)
+                match amort.try_step(j, period, n_ret, &plain_ret, &wide_ret) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        states.allocation_failed(memory());
+                        return Vec::new();
+                    }
+                }
             };
-            // SAFETY: `j < n - 1`, so `j + 1 < n`, the buffer's length.
-            unsafe { out.set(j + 1, v) };
+            out[j + 1] = v;
             let old = j + 1 - period;
             if complete(x, y, old) {
-                shifted.retire(beta_terms(beta_returns::<true>(x, y, old), k).0);
+                if shifted
+                    .try_retire(beta_terms(beta_returns::<true>(x, y, old), k).0)
+                    .is_err()
+                {
+                    states.allocation_failed(memory());
+                    return Vec::new();
+                }
             } else {
                 bad -= 1;
             }
@@ -237,7 +312,7 @@ fn beta_careful(x: &[f64], y: &[f64], period: usize, origin: usize, states: &mut
             buf.push(y_peak);
         });
     }
-    out.finish()
+    out
 }
 
 /// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a zero price (tested exactly:
@@ -259,13 +334,20 @@ fn beta_return<const RECOVER: bool>([prev, current]: [f64; 2]) -> f64 {
 #[cold]
 #[inline(never)]
 fn zero_base_return(current: f64) -> f64 {
-    if current.is_finite() { 0.0 } else { f64::NAN }
+    if current.is_finite() {
+        0.0
+    } else {
+        f64::NAN
+    }
 }
 
 /// The returns `(rx, ry)` of return `j` (bar `j + 1`).
 #[inline(always)]
 fn beta_returns<const RECOVER: bool>(x: &[f64], y: &[f64], j: usize) -> (f64, f64) {
-    (beta_return::<RECOVER>([x[j], x[j + 1]]), beta_return::<RECOVER>([y[j], y[j + 1]]))
+    (
+        beta_return::<RECOVER>([x[j], x[j + 1]]),
+        beta_return::<RECOVER>([y[j], y[j + 1]]),
+    )
 }
 
 /// Shifted terms and the y square used to bound cross-product error.
@@ -308,14 +390,18 @@ fn beta_of_sums(s: &[Csum; 4], (kx, ky): (f64, f64), p: f64, y_peak: f64) -> Opt
 #[cold]
 #[inline(never)]
 fn beta_settle(
-    s: &[Csum; 4], k: (f64, f64), bar: impl Fn(usize) -> [f64; 2], j: usize, period: usize,
+    s: &[Csum; 4],
+    k: (f64, f64),
+    bar: impl Fn(usize) -> [f64; 2],
+    j: usize,
+    period: usize,
 ) -> f64 {
     let peak = beta_y_peak_at(|i| bar(i)[1], k.1, j, period);
     beta_of_sums(s, k, period as f64, peak).unwrap_or_else(|| beta_recover_at(bar, j, period))
 }
 
 fn beta_y_peak_at(y: impl Fn(usize) -> f64, ky: f64, j: usize, period: usize) -> f64 {
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_work((j + 1).min(period));
     ((j + 1).saturating_sub(period)..=j).fold(0.0_f64, |max, i| {
         let dy = beta_return::<true>([y(i), y(i + 1)]) - ky;
@@ -337,14 +423,20 @@ fn wide_return(prices @ [prev, current]: [f64; 2]) -> Quotient {
 #[cold]
 #[inline(never)]
 fn beta_recover_at(bar: impl Fn(usize) -> [f64; 2], j: usize, period: usize) -> f64 {
-    #[cfg(test)]
+    #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_work(period);
+    let spill = crate::admission::admit_wide_spill(period, None, 0, "beta quotient recovery")
+        .expect("beta quotient recovery budget");
     let rows = j + 1 - period..=j;
-    centered_quotient_ratio(rows.map(|i| {
-        let [x0, y0] = bar(i);
-        let [x1, y1] = bar(i + 1);
-        (wide_return([x0, x1]), wide_return([y0, y1]))
-    }))
+    centered_quotient_ratio(
+        rows.map(|i| {
+            let [x0, y0] = bar(i);
+            let [x1, y1] = bar(i + 1);
+            (wide_return([x0, x1]), wide_return([y0, y1]))
+        }),
+        Some(&spill),
+    )
+    .expect("beta quotient recovery within budget")
 }
 
 volas_numeric::fma_dispatch! {
@@ -391,8 +483,11 @@ pub(crate) const BETA_STATE: usize = Slide::<4>::STATE + 1;
 
 /// [`beta`]'s state after the rows of `x` / `y`: the [`Slide`] of its exact sums,
 /// followed by the largest squared y deviation observed under the current anchor.
+#[cfg(test)]
 pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<Vec<f64>> {
-    if x.len() != y.len() || period == 0 { return None; }
+    if x.len() != y.len() || period == 0 {
+        return None;
+    }
     let mut initial = Slide::<4>::initial(origin);
     initial.push(0.0);
     state_after(initial, x.len(), |row, prev, next| {
@@ -402,15 +497,15 @@ pub fn beta_state(x: &[f64], y: &[f64], period: usize, origin: usize) -> Option<
 
 /// Whether `state` has exactly the layout [`beta_state`] writes: the exact-sum
 /// [`Slide`] words followed by a non-negative largest squared y deviation.
-#[doc(hidden)]
 pub fn beta_state_admits(period: usize, state: &[f64]) -> bool {
     state.len() == BETA_STATE
-        && state
-            .split_last()
-            .is_some_and(|(&peak, words)| peak >= 0.0 && Slide::<4>::from_state_for(Order::AddReadDrop, period, words).is_some())
+        && state.split_last().is_some_and(|(&peak, words)| {
+            peak >= 0.0 && Slide::<4>::from_state_for(Order::AddReadDrop, period, words).is_some()
+        })
 }
 
 /// One row of [`beta`] at `row`, from `state` into `next`.
+#[cfg(test)]
 pub fn beta_step(
     x: &[f64],
     y: &[f64],
@@ -419,16 +514,32 @@ pub fn beta_step(
     state: &[f64],
     next: &mut [f64],
 ) -> Option<f64> {
-    if x.len() != y.len() || period == 0 || row >= x.len() || next.len() != BETA_STATE || state.len() != next.len() {
+    if x.len() != y.len()
+        || period == 0
+        || row >= x.len()
+        || next.len() != BETA_STATE
+        || state.len() != next.len()
+    {
         return None;
     }
-    beta_step_at(period, row, 0, |j| [x[j], y[j]], state, next, |j, pos| {
-        (shift_row(j, pos, period), anchors_at(pos, period))
-    })
+    beta_step_at(
+        period,
+        row,
+        0,
+        |j| [x[j], y[j]],
+        state,
+        next,
+        |j, pos| (shift_row(j, pos, period), anchors_at(pos, period)),
+    )
 }
 
 pub(crate) fn beta_step_at(
-    period: usize, row: usize, first: usize, bar: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
+    period: usize,
+    row: usize,
+    first: usize,
+    bar: impl Fn(usize) -> [f64; 2],
+    state: &[f64],
+    next: &mut [f64],
     anchor: impl FnOnce(usize, usize) -> (usize, bool),
 ) -> Option<f64> {
     let (&peak, words) = state.split_last()?;
@@ -449,7 +560,9 @@ pub(crate) fn beta_step_at(
     }
     let j = row - first - 1;
     let bar = |t| bar(first + t);
-    let mut slide = slide.counting(Order::AddReadDrop, period, j, |t| bar(t).into_iter().chain(bar(t + 1)).all(f64::is_finite))?;
+    let mut slide = slide.counting(Order::AddReadDrop, period, j, |t| {
+        bar(t).into_iter().chain(bar(t + 1)).all(f64::is_finite)
+    })?;
     let mut y_peak = peak;
     let shift = anchor(j, slide.pos());
     let out = beta_row(&mut slide, &mut y_peak, bar, period, j, shift);

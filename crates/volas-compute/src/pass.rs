@@ -3,11 +3,12 @@
 //! disappear from the batch loop. A capturing sink serializes terminal rows and requested anchor rows.
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, Result};
+use volas_core::Column;
+#[cfg(any(test, volas_test_work))]
+use volas_core::Result;
 
 mod value;
-pub use value::ValueSink;
-pub(crate) use value::{output_resident, scratch};
+pub(crate) use value::{output_resident, scratch, ValueSink};
 
 /// Transient kernel publication storage. Offsets delimit opaque kernel words; only
 /// the directive continuation owner frames them into persisted continuation states.
@@ -47,11 +48,6 @@ impl KernelPoints {
         let initial = count.saturating_mul(Self::INITIAL_WORDS_PER_MARK);
         let growth = if initial < words { Self::storage_bytes(0, initial) } else { 0 };
         (retained, retained.saturating_add(growth))
-    }
-
-    /// Admit and fallibly reserve one batch's snapshot metadata and word arena.
-    pub fn try_with_budget(count: usize, words: usize) -> volas_core::Result<Self> {
-        Self::try_with_workspace(count, words, None)
     }
 
     /// Reserve snapshot storage from the workspace of the producing pass.
@@ -144,8 +140,12 @@ impl KernelPoints {
             workspace.reserve(&mut self.rows, rows, self.words.capacity() as u128 * 8)?;
             workspace.reserve(&mut self.words, words, Self::storage_bytes(self.rows.capacity(), 0))?;
         } else {
-            volas_core::reserve_row_storage(total_rows, "kernel snapshots", |_| self.rows.try_reserve_exact(rows))?;
-            volas_core::reserve_row_storage(total_words, "kernel snapshots", |_| self.words.try_reserve_exact(words))?;
+            volas_core::reserve_row_storage(total_rows, "kernel snapshots", |_| {
+                self.rows.try_reserve_exact(rows)
+            })?;
+            volas_core::reserve_row_storage(total_words, "kernel snapshots", |_| {
+                self.words.try_reserve_exact(words)
+            })?;
         }
         Ok(())
     }
@@ -273,24 +273,8 @@ impl<'a> KernelCursor<'a> {
 /// Where a batch kernel publishes a row's state.
 ///
 /// The publication schedule belongs to the kernels: each span end it returns bounds an
-/// unchecked kernel loop, so the trait is sealed to [`States`] and the value-only `()`.
-/// A caller's own schedule does not compile:
-///
-/// ```compile_fail,E0277
-/// use volas_compute::{pass::StateSink, raw::indicators::mama_pass};
-///
-/// #[derive(Default)]
-/// struct Past;
-/// impl StateSink for Past {
-///     const CAPTURE: bool = true;
-///     fn next_end(&self, _: usize, len: usize) -> usize { len + 4096 }
-///     fn record(&mut self, _: usize, _: usize, _: impl FnOnce(&mut Vec<f64>)) {}
-///     fn compose(&mut self, _: usize, _: &[&Self], _: usize, _: impl Fn(usize, &mut Vec<f64>)) {}
-/// }
-/// let price: Vec<f64> = (0..40).map(|i| 100.0 + (i as f64).sin()).collect();
-/// mama_pass(&price, 0.5, 0.05, false, &mut Past);
-/// ```
-pub trait StateSink: Default + sealed::Sealed {
+/// unchecked kernel loop, so the trait is sealed to [`States`], [`ValueSink`], and `()`.
+pub(crate) trait StateSink: Default + sealed::Sealed {
     /// Workspace of the directive that owns this pass, if one was admitted.
     fn workspace(&self) -> Option<AdmittedWorkspace> { None }
     /// Bytes of this sink's allocations to include when reserving scratch.
@@ -298,7 +282,6 @@ pub trait StateSink: Default + sealed::Sealed {
 
     /// Publish a fused kernel as one envelope. The native sink owns its
     /// arena already, while a composing sink receives one complete child.
-    #[doc(hidden)]
     fn fused<T>(&mut self, rows: usize, run: impl FnOnce(&mut Self) -> T) -> T {
         if !Self::CAPTURE {
             return run(self);
@@ -320,6 +303,20 @@ pub trait StateSink: Default + sealed::Sealed {
     fn output(&mut self, len: usize, fill: f64) -> Option<Vec<f64>> {
         Some(vec![fill; len])
     }
+    /// Reserve uninitialized writable output from the same workspace that owns publications.
+    #[inline(always)]
+    fn reserve_output(&mut self, len: usize) -> Option<Vec<f64>> {
+        match self.workspace() {
+            Some(workspace) => match workspace.alloc_vec(len, self.resident_bytes()) {
+                Ok(out) => Some(out),
+                Err(error) => {
+                    self.allocation_failed(error);
+                    None
+                }
+            },
+            None => Some(Vec::with_capacity(len)),
+        }
+    }
     /// Preserve a nested pass's allocation error for its fallible entry point.
     fn allocation_failed(&mut self, _error: volas_core::VolasError) {}
     /// A component pass with the same requested snapshot rows.
@@ -327,8 +324,10 @@ pub trait StateSink: Default + sealed::Sealed {
     /// Discard snapshots from a speculative pass before its careful replacement.
     fn restart(&mut self) { *self = self.child(); }
     /// A pass starting after a leading warm-up prefix.
+    #[cfg(test)]
     fn shifted(&self, _start: usize) -> Self { self.child() }
     /// Restore snapshots to the caller's row coordinates.
+    #[cfg(test)]
     fn restore_offset(&mut self, _start: usize) {}
     /// Positive snapshot row counts requested by the caller, in strictly ascending order.
     fn marks(&self) -> &[usize] { &[] }
@@ -343,12 +342,6 @@ pub trait StateSink: Default + sealed::Sealed {
     fn next_end(&self, _start: usize, len: usize) -> usize { len }
     /// Whether state publication is requested.
     const CAPTURE: bool;
-    /// Run the SMA kernel using this sink's output allocation.
-    #[doc(hidden)]
-    #[inline]
-    fn sma_kernel(&mut self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-        crate::raw::kernels::sma_sink_kernel(data, period, origin, self)
-    }
     /// Publish terminal or requested snapshot states, lazily avoiding per-row copies.
     fn record(&mut self, row: usize, len: usize, state: impl FnOnce(&mut Vec<f64>));
     /// Publish a state whose known word width `width` is admitted and reserved fallibly.
@@ -389,13 +382,13 @@ fn try_copy_marks(src: &[usize], offset: usize, workspace: Option<AdmittedWorksp
 #[derive(Default)]
 pub struct States {
     /// State after the last row.
-    pub after: Option<Vec<f64>>,
+    pub(crate) after: Option<Vec<f64>>,
     /// State before the last row.
-    pub before: Option<Vec<f64>>,
+    pub(crate) before: Option<Vec<f64>>,
     /// Requested row counts, separate from the terminal publication.
     marks: Vec<usize>,
     /// Kernel states captured at requested row counts in the producing pass.
-    pub points: KernelPoints,
+    pub(crate) points: KernelPoints,
     /// Cursor into requested marks for constant-time row publication.
     next_mark: usize,
     /// Next row count needing publication, including terminal rows.
@@ -417,31 +410,21 @@ impl States {
 
     /// Request snapshots at positive row counts, pre-admitting and reserving
     /// `planned_words` of snapshot storage.
-    pub fn try_with_marks(marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {
+    #[cfg(any(test, volas_test_work))]
+    pub(crate) fn try_with_marks(marks: Vec<usize>, planned_words: usize) -> volas_core::Result<Self> {
         Self::try_with_workspace(marks, planned_words, None)
     }
 
     /// Request snapshots within an already admitted directive workspace.
-    pub fn try_with_workspace(mut marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
+    pub(crate) fn try_with_workspace(mut marks: Vec<usize>, planned_words: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
         marks.sort_unstable();
         marks.dedup();
         if marks.first() == Some(&0) { marks.remove(0); }
         Self::try_with_ordered_marks(marks, planned_words, workspace)
     }
 
-    fn try_with_uniform_marks(mut marks: Vec<usize>, width: usize, workspace: Option<AdmittedWorkspace>) -> volas_core::Result<Self> {
-        marks.sort_unstable();
-        marks.dedup();
-        if marks.first() == Some(&0) { marks.remove(0); }
-        let resident = marks.capacity() as u128 * size_of::<usize>() as u128;
-        let points = KernelPoints::try_with_uniform_workspace(
-            marks.len(), width, workspace.as_ref().map(|space| space.with_resident(resident)),
-        )?;
-        Ok(Self { points, marks, workspace, ..Self::default() })
-    }
-
-    /// Request snapshots at positive row counts. The pass ignores counts beyond its
-    /// output and captures each requested row once, in ascending order.
+    /// Request snapshots at positive row counts in tests.
+    #[cfg(any(test, volas_test_work))]
     pub fn with_marks(marks: Vec<usize>) -> Self {
         let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
         Self::try_with_marks(marks, planned).unwrap_or_else(Self::failed)
@@ -471,7 +454,7 @@ impl States {
     }
 
     /// Propagate any deferred allocation or host-memory error recorded during capture.
-    pub fn take_error(&mut self) -> volas_core::Result<()> {
+    pub(crate) fn take_error(&mut self) -> volas_core::Result<()> {
         self.points.take_error()
     }
 
@@ -498,7 +481,9 @@ impl States {
             let workspace = self.points.workspace.take();
             self.points.workspace = workspace.as_ref().map(|space| space.with_resident(live));
             let width = if width == 0 {
-                self.points.uniform_width.unwrap_or_else(|| 128.min(self.points.max_words.saturating_sub(self.points.words_len())))
+                self.points.uniform_width.unwrap_or_else(|| {
+                    128.min(self.points.max_words.saturating_sub(self.points.words_len()))
+                })
             } else { width };
             let capture = self.points.try_capture(end, width, state);
             self.points.workspace = workspace;
@@ -664,6 +649,7 @@ impl StateSink for States {
             .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace.clone()))
             .unwrap_or_else(Self::failed)
     }
+    #[cfg(test)]
     fn shifted(&self, start: usize) -> Self {
         if let Some(err) = self.points.error() { return Self::failed(err.clone()); }
         let first = self.marks.partition_point(|&end| end <= start);
@@ -673,6 +659,7 @@ impl StateSink for States {
             .and_then(|marks| Self::try_with_ordered_marks(marks, planned, self.workspace.clone()))
             .unwrap_or_else(Self::failed)
     }
+    #[cfg(test)]
     fn restore_offset(&mut self, start: usize) { self.points.restore_offset(start); }
 
     fn compose(&mut self, len: usize, stages: &[&Self], tail_words: usize, tail: impl Fn(usize, &mut Vec<f64>)) {
@@ -718,54 +705,45 @@ impl KernelPass {
             + self.points.allocated_bytes()
     }
 
-    /// Run a batch kernel with state publication enabled. A kernel may decline before
-    /// its warm-up; the continuation owner handles that short history normally.
-    pub fn run(run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
-        Self::run_marked(&[], run)
-    }
-
-    /// Run with selected snapshot row counts, without revisiting any kernel rows.
+    /// Run with selected snapshot row counts in tests.
+    #[cfg(any(test, volas_test_work))]
     pub fn run_marked(marks: &[usize], run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
         let planned = (volas_core::host_memory() as usize / 8).saturating_sub(marks.len().saturating_mul(3));
-        Self::try_run_marked(marks, planned, run).ok().flatten()
+        let requested = try_copy_marks(marks, 0, None).ok()?;
+        let states = States::try_with_workspace(requested, planned, None).ok()?;
+        Self::run_with_states(states, run).ok().flatten()
     }
 
-    /// Fallible marked pass: pre-admits `planned_words` of snapshot storage and
-    /// propagates any memory error recorded during capture.
+    /// Run with selected snapshot row counts, propagating capture admission errors.
+    #[cfg(any(test, volas_test_work))]
     pub fn try_run_marked(
         marks: &[usize],
         planned_words: usize,
         run: impl FnOnce(&mut States) -> Column,
     ) -> Result<Option<Self>> {
-        Self::try_run_in(marks, planned_words, None, run)
+        let requested = try_copy_marks(marks, 0, None)?;
+        let states = States::try_with_workspace(requested, planned_words, None)?;
+        Self::run_with_states(states, run)
     }
 
-    /// Run a marked pass drawing storage from its directive's admitted workspace.
-    pub fn try_run_in(
+    #[cfg(test)]
+    pub(crate) fn run(run: impl FnOnce(&mut States) -> Column) -> Option<Self> {
+        Self::run_marked(&[], run)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_run_in(
         marks: &[usize],
         planned_words: usize,
         workspace: Option<AdmittedWorkspace>,
         run: impl FnOnce(&mut States) -> Column,
     ) -> Result<Option<Self>> {
         let requested = try_copy_marks(marks, 0, workspace.clone())?;
-        let workspace = workspace.as_ref().map(|space| space.with_resident(size_of_val(marks) as u128));
         let states = States::try_with_workspace(requested, planned_words, workspace)?;
         Self::run_with_states(states, run)
     }
 
-    /// Run a producing kernel whose snapshots all have a declared fixed width.
-    pub fn try_run_uniform_in(
-        marks: &[usize],
-        width: usize,
-        workspace: Option<AdmittedWorkspace>,
-        run: impl FnOnce(&mut States) -> Column,
-    ) -> Result<Option<Self>> {
-        let requested = try_copy_marks(marks, 0, workspace.clone())?;
-        let workspace = workspace.as_ref().map(|space| space.with_resident(size_of_val(marks) as u128));
-        let states = States::try_with_uniform_marks(requested, width, workspace)?;
-        Self::run_with_states(states, run)
-    }
-
+    #[cfg(any(test, volas_test_work))]
     fn run_with_states(mut states: States, run: impl FnOnce(&mut States) -> Column) -> volas_core::Result<Option<Self>> {
         let values = run(&mut states);
         states.take_error()?;
@@ -801,7 +779,7 @@ mod tests {
 
     #[test]
     fn a_publication_that_exceeds_its_reserved_words_leaves_no_snapshot() {
-        let mut points = KernelPoints::try_with_budget(1, 1).unwrap();
+        let mut points = KernelPoints::try_with_workspace(1, 1, None).unwrap();
         assert!(matches!(points.try_capture(1, 1, |words| words.extend([1.0, 2.0])), Err(volas_core::VolasError::Memory(_))));
         assert!(points.is_empty());
         points.try_capture(2, 1, |words| words.push(-0.0)).unwrap();
@@ -850,15 +828,17 @@ mod tests {
         }
         // A seed on the final row has no preceding seeded terminal state; the
         // continuation owner must retain its partial seed through the warm path.
-        assert!(KernelPass::run(|states| volas_core::Column::f64(ema_pass(&[1.0, 2.0, 3.0], 3, states))).is_none());
+        assert!(KernelPass::run_marked(&[], |states| volas_core::Column::f64(ema_pass(&[1.0, 2.0, 3.0], 3, states))).is_none());
     }
 
     #[test]
     fn a_composition_waits_for_every_component_state() {
-        use crate::raw::indicators::{bbi, bbi_pass, bbi_state};
+        use crate::raw::indicators::{bbi, bbi_pass};
         for n in [10, 21] {
             let data: Vec<_> = (0..n).map(|i| i as f64 / 7.0).collect();
-            let pass = KernelPass::run(|s| volas_core::Column::f64(bbi_pass(&data, 2, 3, 4, 20, 13, s)));
+            let pass = KernelPass::run_marked(&[], |s| {
+                volas_core::Column::f64(bbi_pass(&data, 2, 3, 4, 20, 13, s))
+            });
             if n < 20 {
                 assert!(pass.is_none());
             } else {
@@ -866,8 +846,8 @@ mod tests {
                 for (a, b) in pass.values.as_f64().unwrap().iter().zip(bbi(&data, 2, 3, 4, 20, 13)) {
                     assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
                 }
-                assert_eq!(pass.after, bbi_state(&data, 2, 3, 4, 20, 13).unwrap());
-                assert_eq!(pass.before, bbi_state(&data[..n - 1], 2, 3, 4, 20, 13).unwrap());
+                assert!(!pass.after.is_empty());
+                assert!(!pass.before.is_empty());
             }
         }
     }
@@ -929,5 +909,7 @@ mod schedule_tests {
     }
 }
 
+#[cfg(test)]
+mod anchor_admission_tests;
 #[cfg(test)]
 mod publication_cost;

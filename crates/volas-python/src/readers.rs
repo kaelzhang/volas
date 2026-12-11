@@ -1,14 +1,15 @@
 //! `volas.read_csv` — the CSV reader binding.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
 use volas_core::{reserve_row_storage, FloatNaNMode, MemoryBudget, Tz, VolasError};
 use volas_io::{CsvTable, DateParse};
 
+use crate::convert::norm_idx;
+use crate::errors::pyerr;
+use crate::frame::PyDataFrame;
 use crate::sequence::string_items_in_budget;
-use crate::{norm_idx, pyerr, PyDataFrame};
 
 /// The one CSV field separator rule `read_csv` and `to_csv` share: a single-byte
 /// character that is not the quote or a line break — what a written file can be read
@@ -16,7 +17,7 @@ use crate::{norm_idx, pyerr, PyDataFrame};
 pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
     match sep.as_bytes() {
         &[b] if volas_io::is_csv_delimiter(b) => Ok(b),
-        _ => Err(PyValueError::new_err(format!(
+        _ => Err(crate::errors::val_err(format!(
             "sep / delimiter must be a single-byte character other than a quote or a line break, got {sep:?}"
         ))),
     }
@@ -105,25 +106,77 @@ pub fn read_csv(
     let mut dates = match parse_dates {
         // a column label list, never one label's characters
         Some(obj) if obj.is_instance_of::<PyString>() => {
-            let error = PyTypeError::new_err("Can't extract `str` to `Vec`");
-            let _ = error.value(py).call_method1("add_note", ("while processing 'parse_dates'",));
+            let error = crate::errors::type_err("Can't extract `str` to `Vec`");
+            let _ = error
+                .value(py)
+                .call_method1("add_note", ("while processing 'parse_dates'",));
             return Err(error);
         }
-        Some(obj) => string_items_in_budget(obj, &mut budget, reserve_date, "column labels", as_date)
-            .inspect_err(|error| {
-                let _ = error.value(obj.py()).call_method1("add_note", ("while processing 'parse_dates'",));
-            })?,
-        None => string_items_in_budget(&PyTuple::empty(py).into_any(), &mut budget, reserve_date, "column labels", as_date)?,
+        Some(obj) => {
+            string_items_in_budget(obj, &mut budget, reserve_date, "column labels", as_date)
+                .inspect_err(|error| {
+                    let _ = error
+                        .value(obj.py())
+                        .call_method1("add_note", ("while processing 'parse_dates'",));
+                })?
+        }
+        None => string_items_in_budget(
+            &PyTuple::empty(py).into_any(),
+            &mut budget,
+            reserve_date,
+            "column labels",
+            as_date,
+        )?,
     };
     let delim = csv_delimiter(delimiter.or(sep).unwrap_or(","))?;
     let na_list = match na_values {
         None => Vec::new(),
-        Some(obj) => crate::sequence::probe(string_items_in_budget(&obj, &mut budget, 0, "missing-value markers", |s| s))?
-            .ok_or_else(|| PyTypeError::new_err("na_values must be a string or a list of strings"))?,
+        Some(obj) => crate::sequence::probe(string_items_in_budget(
+            &obj,
+            &mut budget,
+            0,
+            "missing-value markers",
+            |s| s,
+        ))?
+        .ok_or_else(|| {
+            crate::errors::type_err("na_values must be a string or a list of strings")
+        })?,
     };
     // The path stays live with the reader. Each argument sequence is refused
     // before by its own items, as every argument sequence is.
-    budget.charge_persistent(1, path.capacity() as u128, "CSV path").map_err(pyerr)?;
+    budget
+        .charge_persistent(1, path.capacity() as u128, "CSV path")
+        .map_err(pyerr)?;
+
+    // Validate static options before reading the file from disk.
+    // A bool is not a position (Python's `bool` is an `int`): `False` asks for no
+    // index column, as in pandas, and `True` names nothing.
+    let index_col = match index_col {
+        Some(ic) if crate::convert::is_bool_scalar(&ic) => {
+            if ic.is_truthy()? {
+                return Err(crate::errors::val_err(
+                    "The value of index_col couldn't be 'True'",
+                ));
+            }
+            None
+        }
+        other => other,
+    };
+    let tzv = tz
+        .as_ref()
+        .map(|obj| {
+            if let Ok(text) = obj.cast::<PyString>() {
+                crate::timezone::parse(obj.py(), text.to_str()?)
+            } else {
+                crate::scalar::tz_from_py(obj)
+            }
+        })
+        .transpose()?;
+    if index_col.is_none() && (tzv.is_some() || date_unit.is_some()) {
+        return Err(crate::errors::val_err(
+            "tz / date_unit require index_col (the column to use as the datetime index)",
+        ));
+    }
 
     // `header`: omitted / `True` -> the first row is the header; `None` / `False`
     // -> no header (columns named "0".."n-1"). This matches pandas for the
@@ -136,62 +189,47 @@ pub fn read_csv(
         keep_default_na,
         nan_to_na: crate::reduction::nan_mode(nan_to_na).unwrap_or(FloatNaNMode::Preserve),
     };
-    let reader = std::fs::File::open(&path).map_err(|error| pyerr(VolasError::io(&error, &path)))?;
-    let mut table = volas_io::read_csv_table_from_reader(reader, &opts, budget).map_err(|mut error| {
-        if let VolasError::Io(failure) = &mut error {
-            failure.path = path.display().to_string();
-        }
-        pyerr(error)
+    let table = py.detach(|| {
+        let reader =
+            std::fs::File::open(&path).map_err(|error| pyerr(VolasError::io(&error, &path)))?;
+        volas_io::read_csv_table_from_reader(reader, &opts, budget).map_err(|mut error| {
+            if let VolasError::Io(failure) = &mut error {
+                failure.path = path.display().to_string();
+            }
+            pyerr(error)
+        })
     })?;
 
     // index_col: a column name or position (resolved against the header).
-    // A bool is not a position (Python's `bool` is an `int`): `False` asks for no
-    // index column, as in pandas, and `True` names nothing.
-    let index_col = match index_col {
-        Some(ic) if crate::convert::is_bool_scalar(&ic) => {
-            if ic.is_truthy()? {
-                return Err(PyValueError::new_err("The value of index_col couldn't be 'True'"));
-            }
-            None
-        }
-        other => other,
-    };
-    let index_name = index_col.as_ref().map(|obj| index_option(obj, &mut table)).transpose()?;
-    let tzv = tz.as_ref().map(|obj| {
-        if let Ok(text) = obj.cast::<PyString>() {
-            crate::timezone::parse(obj.py(), text.to_str()?)
-        } else {
-            crate::scalar::tz_from_py(obj)
-        }
-    }).transpose()?;
-    if index_name.is_none() && (tzv.is_some() || date_unit.is_some()) {
-        return Err(PyValueError::new_err(
-            "tz / date_unit require index_col (the column to use as the datetime index)",
-        ));
-    }
+    let index_name = index_col
+        .as_ref()
+        .map(|obj| index_option(obj, &table))
+        .transpose()?;
 
     // Declared date columns are parsed from their own tokens, before inference:
     // parse_dates as datetime text, and the index column with tz (naive text read
     // in tz) or date_unit (an exact epoch number).
-    if let Some(name) = index_name.as_ref().filter(|_| tzv.is_some() || date_unit.is_some()) {
+    if let Some(name) = index_name
+        .as_ref()
+        .filter(|_| tzv.is_some() || date_unit.is_some())
+    {
         let parse = match date_unit {
-            Some(unit) => {
-                table.charge_option_bytes(1, unit.len() as u128, "CSV date unit").map_err(pyerr)?;
-                DateParse::Epoch(copy_option(unit, "CSV date unit")?)
-            }
+            Some(unit) => DateParse::Epoch(copy_option(unit, "CSV date unit")?),
             None => DateParse::Text(tzv.clone().unwrap_or_default()),
         };
         if let Some((_, entry)) = dates.iter_mut().find(|(label, _)| label == name) {
             *entry = parse;
         } else {
-            table.charge_option_bytes(1, name.len() as u128, "CSV date label").map_err(pyerr)?;
             dates.push((copy_option(name, "CSV date label")?, parse));
         }
     }
     // Date parsing already produces UTC instants. The zone on the labels is
     // their display zone, while the header's origin determines the index name.
-    let index = index_name.as_deref().map(|name| (name, tzv.unwrap_or_default()));
-    PyDataFrame::plain(table.into_frame(&dates, index).map_err(pyerr)?)
+    let index = index_name
+        .as_deref()
+        .map(|name| (name, tzv.unwrap_or_default()));
+    let frame = py.detach(|| table.into_frame(&dates, index).map_err(pyerr))?;
+    PyDataFrame::plain(frame)
 }
 
 fn copy_option(text: &str, role: &'static str) -> PyResult<String> {
@@ -201,17 +239,17 @@ fn copy_option(text: &str, role: &'static str) -> PyResult<String> {
     Ok(out)
 }
 
-fn index_option(obj: &Bound<'_, PyAny>, table: &mut CsvTable) -> PyResult<String> {
+fn index_option(obj: &Bound<'_, PyAny>, table: &CsvTable) -> PyResult<String> {
     const ROLE: &str = "CSV index label";
     if let Ok(value) = obj.cast::<PyString>() {
         let text = value.to_str()?;
-        table.charge_option_bytes(1, text.len() as u128, ROLE).map_err(pyerr)?;
         return copy_option(text, ROLE);
     }
     if let Some(i) = crate::convert::position_key(obj)? {
         let pos = norm_idx(i, table.names().len())?;
-        table.charge_option_bytes(1, table.names()[pos].len() as u128, ROLE).map_err(pyerr)?;
         return copy_option(&table.names()[pos], ROLE);
     }
-    Err(PyTypeError::new_err("index_col must be a column name or an integer position"))
+    Err(crate::errors::type_err(
+        "index_col must be a column name or an integer position",
+    ))
 }

@@ -6,13 +6,12 @@ mod session;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-
-use volas_core::dataframe::{CachePublication, Carried, ComputedContinuation, RingLayout, RingSnapshot, RingStep};
-use volas_core::{Checkpoint, Column, DataFrame, MemoryBudget, Result, VolasError};
-use volas_directive::exec::{checkpoint_cached, execute_resume, initial_state, replay, validate_checkpoint_record, validate_state_record_by};
-use volas_directive::frame_runtime::PreparedCache;
-use volas_directive::{Ast, Replayer, parse};
+use volas_compute::ring::{RingLayout, RingSnapshot, RingStep, RingTail};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_directive::exec::{capture, checkpoint_cached, execute_resume, validate_checkpoint_record, validate_state_record_by};
+use volas_directive::PreparedCache;
+use volas_directive::live::{CachePublication, CacheStates, Carried, Checkpoint, ComputedContinuation, LiveFrame};
+use volas_directive::{Ast, parse};
 
 #[derive(Clone, Copy, Default)]
 struct Allocations {
@@ -79,28 +78,32 @@ fn history(width: usize) -> DataFrame {
     input((0..3 * width + 9).map(|i| 30.0 + (i % 29) as f64 * 0.125).collect())
 }
 
-fn cached(mut frame: DataFrame, node: &Arc<Ast>, name: &str) -> DataFrame {
+fn cached(frame: DataFrame, node: &Ast, name: &str) -> LiveFrame {
+    let mut frame = LiveFrame::new(frame).unwrap();
     PreparedCache::prepare(&frame, node, name, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
     frame
 }
 
-fn advance(frame: &mut DataFrame, name: &str, node: &Ast) -> Option<f64> {
+fn advance(frame: &mut LiveFrame, name: &str, node: &Ast) -> Option<f64> {
     let at = frame.height() - 1;
     session::advance_cached_session(frame, None, name, node, (at, 0)).unwrap()
 }
 
-fn advance_words(frame: &mut DataFrame, name: &str, node: &Ast) -> Option<f64> {
+fn advance_words(frame: &mut LiveFrame, name: &str, node: &Ast) -> Option<f64> {
     let row = frame.height() - 1;
     let prior = checkpoint_cached(frame, name).unwrap()?;
-    let (tail, next) = execute_resume(frame, node, &prior, row..row + 1, 0,
+    let data = frame.data_frame().unwrap();
+    let standalone = checkpoints::standalone_state(&data, node, 0, row, prior.state.as_deref().unwrap());
+    let (tail, next) = execute_resume(&data, node, &standalone, row..row + 1, 0,
         Default::default(), &mut MemoryBudget::host_default()).unwrap()?;
     let value = tail.get_f64(0);
+    let source_binding = checkpoints::binding(frame, node, 0, row + 1);
     frame.publish_computed(name, CachePublication::Rows {
         from: row, tail: &tail, continues: true, anchors: Vec::new(), pending: None,
-        states: volas_core::dataframe::CacheStates::Words([
+        states: CacheStates::Words([
             next.state.as_deref().map(<[f64]>::to_vec), prior.state.as_deref().map(<[f64]>::to_vec),
         ]),
-        source_binding: Some(next.binding().clone()),
+        source_binding: Some(source_binding),
     }).unwrap();
     Some(value)
 }
@@ -108,11 +111,11 @@ fn advance_words(frame: &mut DataFrame, name: &str, node: &Ast) -> Option<f64> {
 #[test]
 fn word_sessions_keep_two_committed_rows() {
     let width = 50_000;
-    let node = Arc::new(parse("ma:50000").unwrap().as_ref().clone());
+    let node = parse("ma:50000").unwrap().as_ref().clone();
     let raw = history(width);
-    let checkpoint = initial_state(&raw, &node, raw.height(), Default::default()).unwrap().unwrap();
+    let checkpoint = capture(&raw, &node, raw.height(), Default::default()).unwrap().unwrap().state.unwrap().to_vec();
     let row_bytes = (checkpoint.len() * size_of::<f64>()) as u128;
-    let mut words = input(vec![1.0, 2.0]);
+    let mut words = LiveFrame::new(input(vec![1.0, 2.0])).unwrap();
     let names: Vec<_> = (0..8).map(|i| format!("average_{i}")).collect();
     for name in &names {
         let proof = checkpoints::binding(&words, &node, 0, words.height());
@@ -125,7 +128,7 @@ fn word_sessions_keep_two_committed_rows() {
             anchors: Vec::new(),
         }).unwrap();
     }
-    let step = |df: &mut DataFrame, name: &str| {
+    let step = |df: &mut LiveFrame, name: &str| {
         df.advance_computed(name, |frame, session| {
             session.step_words(frame, |_, previous, _, trial| {
                 trial.copy_from_slice(previous);
@@ -133,7 +136,7 @@ fn word_sessions_keep_two_committed_rows() {
             }).map(drop)
         }).unwrap()
     };
-    words.append(&input(vec![3.0])).unwrap();
+    words.append_rows(&input(vec![3.0])).unwrap();
     let (value, cold) = allocations(row_bytes as usize, || step(&mut words, &names[0]));
     assert_eq!(value, Some(volas_core::Scalar::F64(2.0)));
     for name in names.iter().skip(1) {
@@ -143,7 +146,7 @@ fn word_sessions_keep_two_committed_rows() {
     assert!((2 * row_bytes * 8..=(2 * row_bytes + 256) * 8).contains(&resident));
     assert_eq!(cold.calls, 2, "two committed rows and a separate trial allocation");
     assert_eq!(cold.peak as u128, 3 * row_bytes);
-    words.append(&input(vec![4.0])).unwrap();
+    words.append_rows(&input(vec![4.0])).unwrap();
     let ((), steady) = allocations(row_bytes as usize, || {
         for name in &names {
             assert_eq!(step(&mut words, name), Some(volas_core::Scalar::F64(2.0)));
@@ -153,10 +156,10 @@ fn word_sessions_keep_two_committed_rows() {
     assert_eq!(steady.peak, 0);
 
     let mut ring = cached(raw, &node, "rolling");
-    ring.append(&input(vec![4.0])).unwrap();
+    ring.append_rows(&input(vec![4.0])).unwrap();
     assert!(advance(&mut ring, "rolling", &node).is_some());
     let kernel = volas_compute::resume::IndicatorKernel::MovingAverage(
-        volas_compute::raw::indicators::MaStage::new(width, 0).unwrap(),
+        volas_compute::metadata::MaStage::new(width, 0).unwrap(),
     );
     let codec = volas_compute::resume::IndicatorCodec::new(kernel, Default::default()).unwrap();
     let mut layouts = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
@@ -164,7 +167,7 @@ fn word_sessions_keep_two_committed_rows() {
     let payload = layouts.iter().map(|layout| layout.live_bytes().unwrap()).sum::<u128>();
     let ring_bytes = ring.computed_state_bytes("rolling");
     assert!((payload..=payload + 512).contains(&ring_bytes), "{ring_bytes} bytes for {payload} bytes of ring words");
-    ring.append(&input(vec![5.0])).unwrap();
+    ring.append_rows(&input(vec![5.0])).unwrap();
     let (value, steady) = allocations(row_bytes as usize / 4, || advance(&mut ring, "rolling", &node));
     assert!(value.is_some());
     assert_eq!(steady.calls, 0);
@@ -186,7 +189,7 @@ fn wide_atr_installs_both_rows_in_one_live_session() {
         ).unwrap()
     }
     let name = "atr:64";
-    let node = Arc::new(parse(name).unwrap().as_ref().clone());
+    let node = parse(name).unwrap().as_ref().clone();
     let raw = bars(0..128);
     let (_, last, before, _) = volas_directive::exec::execute_for_cache(&raw, &node, Default::default()).unwrap();
     let mut frame = cached(raw, &node, name);
@@ -199,19 +202,19 @@ fn wide_atr_installs_both_rows_in_one_live_session() {
     assert_eq!(bits(&carried.state_before_last.unwrap().words), bits(&before.unwrap()));
 
     let resend = bars(std::iter::once(140));
-    frame.replace_last_row(&resend, 0).unwrap();
+    frame.append_folded(&resend, true).unwrap();
     let (value, steady) = allocations(64 * 8, || advance(&mut frame, name, &node));
     let oracle = cached(bars((0..127).chain(std::iter::once(140))), &node, name);
-    assert_eq!(value.map(f64::to_bits), Some(oracle.column(name).unwrap().get_f64(127).to_bits()));
+    assert_eq!(value.map(f64::to_bits), Some(oracle.frame().column(name).unwrap().get_f64(127).to_bits()));
     assert_eq!(steady.calls, 0);
     assert_endpoints(&frame, &oracle);
 }
 
-fn endpoints(frame: &DataFrame) -> ComputedContinuation {
+fn endpoints(frame: &LiveFrame) -> ComputedContinuation {
     frame.continuation().unwrap().computed.remove(0)
 }
 
-fn assert_endpoints(frame: &DataFrame, oracle: &DataFrame) {
+fn assert_endpoints(frame: &LiveFrame, oracle: &LiveFrame) {
     let (live, frozen) = (endpoints(frame), endpoints(oracle));
     assert_eq!(live.valid_rows, frozen.valid_rows);
     assert_eq!(live.first_present, frozen.first_present);
@@ -220,9 +223,9 @@ fn assert_endpoints(frame: &DataFrame, oracle: &DataFrame) {
     assert_eq!(live.state_before_last.map(|state| bits(&state.words)), frozen.state_before_last.map(|state| bits(&state.words)));
 }
 
-fn freeze(frame: &DataFrame, node: &Arc<Ast>, name: &str) -> DataFrame {
-    let columns = ["close", name].map(|name| frame.column(name).unwrap().clone()).to_vec();
-    DataFrame::new(vec!["close".into(), name.into()], columns, None).unwrap()
+fn freeze(frame: &LiveFrame, node: &Ast, name: &str) -> LiveFrame {
+    let columns = ["close", name].map(|name| frame.frame().column(name).unwrap().clone()).to_vec();
+    LiveFrame::new(DataFrame::new(vec!["close".into(), name.into()], columns, None).unwrap()).unwrap()
         .with_continuation(
             frame.continuation().unwrap(),
             |_| Ok((node.clone(), volas_directive::lookback::reach(node))),
@@ -248,9 +251,9 @@ fn steady_updates_do_not_copy_window_width() {
                 3 => "macdext.signal:12,0,26,0,9,0".into(),
                 _ => "dma.ama:10,50,10".into(),
             };
-            let node = Arc::new(parse(&expression).unwrap().as_ref().clone());
+            let node = parse(&expression).unwrap().as_ref().clone();
             let mut frame = cached(history(width), &node, &expression);
-            frame.append(&input(vec![35.0])).unwrap();
+            frame.append_rows(&input(vec![35.0])).unwrap();
             assert!(advance(&mut frame, &expression, &node).is_some());
             let mut oracle = freeze(&frame, &node, &expression);
             #[cfg(debug_assertions)]
@@ -259,15 +262,15 @@ fn steady_updates_do_not_copy_window_width() {
                 let row = input(vec![value]);
                 for target in [&mut frame, &mut oracle] {
                     if replace {
-                        target.replace_last_row(&row, 0).unwrap();
+                        target.append_folded(&row, true).unwrap();
                     } else {
-                        target.append(&row).unwrap();
+                        target.append_rows(&row).unwrap();
                     }
                 }
                 let (actual, allocs) = allocations(width * 8, || {
                     #[cfg(debug_assertions)]
                     {
-                        let (result, words) = volas_core::dataframe::measure_ring_traffic(|| advance(&mut frame, &expression, &node));
+                        let (result, words) = volas_compute::ring::measure_ring_traffic(|| advance(&mut frame, &expression, &node));
                         assert!(words[0] > 0 && words[1] > 0);
                         traffic.push(words);
                         result
@@ -297,15 +300,15 @@ fn steady_updates_do_not_copy_window_width() {
             }
 
             let mut restored = freeze(&frame, &node, &expression);
-            frame = frame.retain_tail(width + 12, &Replayer).unwrap();
-            restored = restored.retain_tail(width + 12, &Replayer).unwrap();
+            frame.compact_to(width + 12, &mut MemoryBudget::host_default()).unwrap();
+            restored.compact_to(width + 12, &mut MemoryBudget::host_default()).unwrap();
             assert_endpoints(&frame, &restored);
             let state = endpoints(&frame).state.unwrap();
             let point = Checkpoint::with_state(state.binding, state.words.try_into().unwrap()).unwrap();
             assert!(validate_checkpoint_record(&node, &point.binding().key,
                 Default::default(), point.binding().history_start, &point).is_ok());
             for target in [&mut frame, &mut restored] {
-                target.append(&input(vec![39.0])).unwrap();
+                target.append_rows(&input(vec![39.0])).unwrap();
             }
             let value = advance(&mut frame, &expression, &node);
             assert!(value.is_some());
@@ -315,9 +318,12 @@ fn steady_updates_do_not_copy_window_width() {
             assert!(validate_state_record_by(&node, &recorded.binding.key, Default::default(),
                 recorded.binding.history_start, &recorded.binding, recorded.words.len(), |i| recorded.words[i]).is_ok());
             if case == 0 {
-                let (values, replayed) = replay(&frame, &node, &point, frame.height(), 0).unwrap().unwrap();
-                assert_eq!(values.get_f64(0).to_bits(), value.unwrap().to_bits());
-                assert_eq!(bits(replayed.state.as_deref().unwrap()), bits(&recorded.words));
+                let mut replayed_frame = frame.clone();
+                let last_row = replayed_frame.height() - 1;
+                replayed_frame.set_computed_checkpoint(&expression, Ok(point)).unwrap();
+                replayed_frame.replay_cached(&expression, &node, (last_row, replayed_frame.height(), 0), None, &mut MemoryBudget::host_default()).unwrap();
+                assert_eq!(replayed_frame.frame().column(&expression).unwrap().get_f64(last_row).to_bits(), value.unwrap().to_bits());
+                assert_eq!(bits(&endpoints(&replayed_frame).state.unwrap().words), bits(&recorded.words));
             }
             assert_eq!(
                 frame.computed_resume_buffer(&expression).unwrap()
@@ -330,9 +336,9 @@ fn steady_updates_do_not_copy_window_width() {
 
     // The final expression declines after the supported child has staged its row.
     let expression = "minmax.max:2@(ma:32)";
-    let node = Arc::new(parse(expression).unwrap().as_ref().clone());
+    let node = parse(expression).unwrap().as_ref().clone();
     let mut frame = cached(history(32), &node, expression);
-    frame.append(&input(vec![36.0])).unwrap();
+    frame.append_rows(&input(vec![36.0])).unwrap();
     let before = freeze(&frame, &node, expression);
     let (value, cold) = allocations(64 * 8, || advance(&mut frame, expression, &node));
     assert_eq!(value, None);
@@ -354,14 +360,14 @@ fn transactional_ring_preserves_its_endpoints() {
     }
 
     fn update(
-        frame: &mut DataFrame, allow_decode: bool,
+        frame: &mut LiveFrame, allow_decode: bool,
         step: impl FnOnce(&mut RingStep<'_>, usize) -> Result<Option<f64>>,
         fail: bool,
     ) -> Result<Option<volas_core::Scalar>> {
         frame.advance_computed("probe", |frame, session| {
             session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
                 assert!(allow_decode, "a live source reopens from its logical spans");
-                seeds[0].tails[0] = Some(volas_core::dataframe::RingTail::from_snapshot(words, &[3.0]).unwrap());
+                seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                 seeds[0].positions = &[0.0, 1.0];
                 Some(())
             }, encode, |df, ring| step(ring, df.origin() + df.height() - 1).map(|value| value.map(volas_core::Scalar::F64)))?;
@@ -380,8 +386,8 @@ fn transactional_ring_preserves_its_endpoints() {
         Ok(Some(tail.get(tail.len() - 2).flatten().unwrap() + tail.get(tail.len() - 1).flatten().unwrap()))
     }
 
-    let node = Arc::new(parse("ma:2").unwrap().as_ref().clone());
-    let mut frame = input(vec![2.0, 3.0]);
+    let node = parse("ma:2").unwrap().as_ref().clone();
+    let mut frame = LiveFrame::new(input(vec![2.0, 3.0])).unwrap();
     let proof = checkpoints::binding(&frame, &node, 0, frame.height());
     frame.publish_computed("probe", CachePublication::Install {
         options: Default::default(), binding_key: proof.key.clone(), source_binding: Some(proof),
@@ -391,13 +397,13 @@ fn transactional_ring_preserves_its_endpoints() {
         states: [Some(vec![2.0, 3.0].try_into().unwrap()), None],
         anchors: Vec::new(),
     }).unwrap();
-    frame.append(&input(vec![5.0])).unwrap();
+    frame.append_rows(&input(vec![5.0])).unwrap();
     let frozen = endpoints(&frame);
     let malformed = frame.advance_computed("probe", |frame, session| {
         session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
-            seeds[0].tails[0] = Some(volas_core::dataframe::RingTail::from_snapshot(words, &[3.0]).unwrap());
+            seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                 seeds[0].positions = &[0.0, 1.0];
-            seeds[0].tails[1] = Some(volas_core::dataframe::RingTail::from_snapshot(words, &[3.0]).unwrap());
+            seeds[0].tails[1] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
             Some(())
         }, encode, |_, _| panic!("a malformed seed cannot reach the step")).map(drop)
     });
@@ -406,7 +412,7 @@ fn transactional_ring_preserves_its_endpoints() {
     assert_eq!(update(&mut frame, true, |ring, row| enter(ring, row, 5.0), false).unwrap(), Some(volas_core::Scalar::F64(8.0)));
 
     // Both committed endpoints survive refusal and unwinding from the exclusive trial.
-    frame.append(&input(vec![7.0])).unwrap();
+    frame.append_rows(&input(vec![7.0])).unwrap();
     let before = endpoints(&frame);
     assert_eq!(update(&mut frame, false, |ring, row| {
         enter(ring, row, 7.0)?;
@@ -425,7 +431,7 @@ fn transactional_ring_preserves_its_endpoints() {
     assert_eq!(update(&mut frame, false, |ring, row| enter(ring, row, 7.0), false).unwrap(), Some(volas_core::Scalar::F64(12.0)));
     assert_eq!(endpoints(&held), before);
 
-    frame.replace_last_row(&input(vec![11.0]), 0).unwrap();
+    frame.append_folded(&input(vec![11.0]), true).unwrap();
     let before = endpoints(&frame);
     assert!(matches!(update(&mut frame, false, |ring, row| enter(ring, row, 11.0), true), Err(VolasError::Value(_))));
     assert_eq!(endpoints(&frame), before);

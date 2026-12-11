@@ -347,18 +347,18 @@ def test_to_datetime_refuses_values_without_a_length():
 
 
 @pytest.mark.parametrize(('setup', 'refused'), [
-    ('col = b"ab"', 'TypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'),
+    ('col = b"ab"', 'UnsupportedDTypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'),
     ('col = np.zeros((2, 3))', 'TypeError: column values must be a 1-D array'),
     ('col = "abc"', 'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings'),
     ('col = (i for i in range(n))',
      'TypeError: column values must be a 1-D numeric array, a list of numbers, or a list of strings'),
-    ('col = np.zeros(n, complex)', 'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
-    ('col = np.zeros(n, "S2")', 'TypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
+    ('col = np.zeros(n, complex)', 'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = np.zeros(n, "S2")', 'UnsupportedDTypeError: NumPy byte-string and void values hold bytes, and bytes have no volas dtype'),
     ('class Complex:\n    dtype = np.dtype(complex)\n    def __len__(self):\n        return n\ncol = Complex()',
-     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+     'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
     ('col = pd.arrays.SparseArray(np.ones(n, complex))',
-     'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
-    ('col = np.ma.array(np.zeros(n, "m8[s]"))', 'TypeError: timedelta values have no volas dtype; convert them '
+     'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'),
+    ('col = np.ma.array(np.zeros(n, "m8[s]"))', 'UnsupportedDTypeError: timedelta values have no volas dtype; convert them '
      "explicitly, e.g. arr / np.timedelta64(1, 's') for float seconds or arr.astype('int64') for integer counts "
      "of the array's unit"),
 ], ids=['bytes', 'two-dimensional', 'str', 'generator', 'complex', 'byte-string', 'complex-array-like',
@@ -370,7 +370,7 @@ def test_values_no_column_holds_keep_their_refusal(setup, refused):
 def test_a_pandas_frame_column_of_an_unsupported_kind_is_refused():
     setup = 'frame = pd.DataFrame({"a": np.ones(n, complex)})\ndef change(): pass'
     assert outcome(setup, 'volas.DataFrame.from_pandas(frame)') == \
-        'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+        'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
 
 
 @pytest.mark.parametrize('build', ['df.__setitem__("b", bytearray(b"abcdef")) or df', 'df.isin(b"ab")'],
@@ -378,7 +378,7 @@ def test_a_pandas_frame_column_of_an_unsupported_kind_is_refused():
 def test_bytes_read_as_column_values_outside_a_plan_keep_their_refusal(build):
     setup = 'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
     assert outcome(setup, build) == \
-        'TypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'
+        'UnsupportedDTypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'
 
 
 def test_a_half_precision_array_is_built_from_its_listed_cells():
@@ -390,7 +390,7 @@ def test_an_unsupported_kind_is_refused_before_another_column_is_built():
     # planning refuses it: the column before it, which no build accepts either, is never built
     setup = 'col = np.zeros(n, complex)\ndef change(): pass'
     assert outcome(setup, 'volas.DataFrame({"a": [1, "a", 2, 3, 4, 5], "b": col})') == \
-        'TypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
+        'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
 
 
 # -- reads past the admitted rows: refused at the first extra item ----------------------------

@@ -1,7 +1,7 @@
 //! Price the directive-owned snapshot wrappers and chain output rings.
 
+use crate::live::{Checkpoint, CheckpointBinding};
 use crate::types::{Ast, Continuation};
-use volas_core::{Checkpoint, CheckpointBinding};
 
 const MARK_METADATA_BYTES: u128 = 256 - size_of::<CheckpointBinding>() as u128;
 
@@ -12,13 +12,22 @@ pub(crate) struct AnchorPlan {
     pub(crate) peak_bytes: u128,
 }
 
-fn codec(node: &Ast, options: volas_core::IndicatorOptions) -> Option<volas_compute::resume::IndicatorCodec> {
-    let Continuation::Own(cmd) = node.continuation() else { return None; };
-    super::recurrence::typed_codec(&super::bound(cmd), options).ok()?.map(|(codec, _)| codec)
+fn codec(
+    node: &Ast,
+    options: volas_core::IndicatorOptions,
+) -> Option<volas_compute::resume::IndicatorCodec> {
+    let Continuation::Own(cmd) = node.continuation() else {
+        return None;
+    };
+    super::recurrence::typed_codec(&super::bound(cmd), options)
+        .ok()?
+        .map(|(codec, _)| codec)
 }
 
 fn width(codec: &volas_compute::resume::IndicatorCodec, rows: usize) -> u128 {
-    codec.state_words_for_prefix(rows).map_or(u128::MAX, |words| words as u128 + 1)
+    codec
+        .state_words_for_prefix(rows)
+        .map_or(u128::MAX, |words| words as u128 + 1)
 }
 
 fn chain_words(span: usize) -> u128 {
@@ -28,20 +37,30 @@ fn chain_words(span: usize) -> u128 {
 pub(super) fn max_seeded_words(node: &Ast) -> u128 {
     match node.continuation() {
         Continuation::None => 0,
-        Continuation::Own(_) => codec(node, Default::default()).map_or(0, |codec| width(&codec, usize::MAX)),
+        Continuation::Own(_) => {
+            codec(node, Default::default()).map_or(0, |codec| width(&codec, usize::MAX))
+        }
         Continuation::Chain(plan) => plan.nodes.iter().fold(1u128, |words, own| {
-            words.saturating_add(max_seeded_words(own)).saturating_add(chain_words(plan.span))
+            words
+                .saturating_add(max_seeded_words(own))
+                .saturating_add(chain_words(plan.span))
         }),
     }
 }
 
-pub(super) fn terminal_bytes(node: &Ast, rows: usize, options: volas_core::IndicatorOptions) -> u128 {
+pub(super) fn terminal_bytes(
+    node: &Ast,
+    rows: usize,
+    options: volas_core::IndicatorOptions,
+) -> u128 {
     match node.continuation() {
         Continuation::None => 0,
-        Continuation::Own(cmd) if cmd.name == "mavp" => 0,
-        Continuation::Own(_) => codec(node, options).map_or(0, |codec| width(&codec, rows).saturating_mul(24)),
+        Continuation::Own(_) => codec(node, options)
+            .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
+            .map_or(0, |codec| width(&codec, rows).saturating_mul(24)),
         Continuation::Chain(chain) => chain.nodes.iter().fold(24u128, |bytes, child| {
-            bytes.saturating_add(terminal_bytes(child, rows, options))
+            bytes
+                .saturating_add(terminal_bytes(child, rows, options))
                 .saturating_add(chain_words(rows.min(chain.span)).saturating_mul(24))
         }),
     }
@@ -49,38 +68,59 @@ pub(super) fn terminal_bytes(node: &Ast, rows: usize, options: volas_core::Indic
 
 impl AnchorPlan {
     pub(super) fn check_mavp_capture(
-        quote: &volas_compute::resume::MavpQuote, rows: usize, count: usize,
+        quote: &volas_compute::resume::MavpQuote,
+        rows: usize,
+        count: usize,
         workspace: &volas_core::materialization::AdmittedWorkspace,
     ) -> volas_core::Result<()> {
         let output = volas_core::BufferKind::FixedColumn {
-            dtype: volas_core::DType::F64, rows, spare: 0,
+            dtype: volas_core::DType::F64,
+            rows,
+            spare: 0,
             validity: volas_core::ValiditySpec::Bitmap { rows },
         };
         let output_bytes = output.bytes() + output.vec_column_owner_bytes().expect("MAVP output");
         let endpoints = (quote.after_words as u128 + quote.before_words as u128 + 2) * 8;
-        let math_points = volas_compute::pass::KernelPoints::uniform_capture_bytes(count, 0).1
+        let math_points = volas_compute::resume::KernelPoints::uniform_capture_bytes(count, 0).1
             + quote.point_words as u128 * 8;
         let width = quote.point_words as u128 + count as u128;
         let framed = width * 8 + super::state::FramedPoints::metadata_bytes(count);
-        let point_owners = count as u128 * (volas_core::StateWords::OWNED_HEADER_BYTES
-            + (size_of::<volas_core::Checkpoint>() + size_of::<(usize, volas_core::StateWords)>()) as u128);
-        let publication = framed + point_owners + Checkpoint::binding_storage_for_batch(count)
-            + 2 * volas_core::StateWords::OWNED_HEADER_BYTES;
+        let point_owners = count as u128
+            * (volas_compute::StateWords::OWNED_HEADER_BYTES
+                + (size_of::<Checkpoint>() + size_of::<(usize, volas_compute::StateWords)>())
+                    as u128);
+        let publication = framed
+            + point_owners
+            + Checkpoint::binding_storage_for_batch(count)
+            + 2 * volas_compute::StateWords::OWNED_HEADER_BYTES;
         let activity = quote.peak_state_bytes + quote.retained_price_bytes;
         let capture = math_points + activity;
-        let framing = math_points + framed.max(quote.after_words.max(quote.before_words) as u128 * 8);
-        workspace.check(rows, output_bytes + endpoints + capture.max(framing).max(publication))
+        let framing =
+            math_points + framed.max(quote.after_words.max(quote.before_words) as u128 * 8);
+        workspace.check(
+            rows,
+            output_bytes + endpoints + capture.max(framing).max(publication),
+        )
     }
 
     pub(crate) fn for_periodic(node: &Ast, count: usize) -> Self {
         Self::framing(node, count, None, Default::default())
     }
 
-    pub(crate) fn for_marks(node: &Ast, marks: &[usize], options: volas_core::IndicatorOptions) -> Self {
+    pub(crate) fn for_marks(
+        node: &Ast,
+        marks: &[usize],
+        options: volas_core::IndicatorOptions,
+    ) -> Self {
         Self::framing(node, marks.len(), Some(marks), options)
     }
 
-    fn framing(node: &Ast, count: usize, marks: Option<&[usize]>, options: volas_core::IndicatorOptions) -> Self {
+    fn framing(
+        node: &Ast,
+        count: usize,
+        marks: Option<&[usize]>,
+        options: volas_core::IndicatorOptions,
+    ) -> Self {
         if count == 0 {
             return Self::default();
         }
@@ -88,31 +128,47 @@ impl AnchorPlan {
         let metadata = n.saturating_mul(MARK_METADATA_BYTES);
         let (framed_words, peak_bytes) = match node.continuation() {
             Continuation::None => (0, metadata),
-            Continuation::Own(cmd) if cmd.name == "mavp" => (0, metadata),
             Continuation::Own(_) => {
-                let words = codec(node, options).map_or(0, |codec| match marks {
-                    Some(marks) => marks.iter().fold(0u128, |words, &end| words.saturating_add(width(&codec, end))),
-                    None => width(&codec, usize::MAX).saturating_mul(n),
-                });
+                let words = codec(node, options)
+                    .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
+                    .map_or(0, |codec| match marks {
+                        Some(marks) => marks.iter().fold(0u128, |words, &end| {
+                            words.saturating_add(width(&codec, end))
+                        }),
+                        None => width(&codec, usize::MAX).saturating_mul(n),
+                    });
                 (words, words.saturating_mul(16).saturating_add(metadata))
             }
             Continuation::Chain(plan) => {
-                let rings = marks.map_or_else(|| chain_words(plan.span).saturating_mul(n), |marks| {
-                    marks.iter().fold(0u128, |words, &end| words.saturating_add(chain_words(end.min(plan.span))))
-                });
+                let rings = marks.map_or_else(
+                    || chain_words(plan.span).saturating_mul(n),
+                    |marks| {
+                        marks.iter().fold(0u128, |words, &end| {
+                            words.saturating_add(chain_words(end.min(plan.span)))
+                        })
+                    },
+                );
                 let mut words = n;
                 let mut peak = metadata;
                 for own in &plan.nodes {
                     let child = Self::framing(own, count, marks, options);
                     let live = words.saturating_mul(8).saturating_add(metadata);
-                    words = words.saturating_add(child.framed_words).saturating_add(rings);
+                    words = words
+                        .saturating_add(child.framed_words)
+                        .saturating_add(rings);
                     let next = words.saturating_mul(8).saturating_add(metadata);
-                    peak = peak.max(live.saturating_add(child.peak_bytes))
-                        .max(live.saturating_add(child.framed_words.saturating_mul(8)).saturating_add(next));
+                    peak = peak.max(live.saturating_add(child.peak_bytes)).max(
+                        live.saturating_add(child.framed_words.saturating_mul(8))
+                            .saturating_add(next),
+                    );
                 }
                 (words, peak)
             }
         };
-        Self { mark_count: count, framed_words, peak_bytes }
+        Self {
+            mark_count: count,
+            framed_words,
+            peak_bytes,
+        }
     }
 }

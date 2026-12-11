@@ -18,8 +18,7 @@ from volas._timestamp import Timestamp as _Timestamp
 __all__ = [
     "DataFrame", "DatetimeAccessor", "_directive_bare_commands", "_directive_commands", "_directive_facts",
     "_dtypes", "_unpickle", "Rolling", "Expanding", "Ewm", "RollingFrame", "ExpandingFrame", "EwmFrame",
-    "DataFrameAt", "DataFrameILoc", "DataFrameIat", "DataFrameLoc", "DirectiveError", "DirectiveSyntaxError",
-    "DirectiveValueError", "NA", "NAType", "Row", "Series", "SeriesAt", "SeriesIat", "SeriesILoc", "SeriesLoc", "TimeFrame", "Timestamp",
+    "DataFrameAt", "DataFrameILoc", "DataFrameIat", "DataFrameLoc", "NA", "NAType", "Row", "Series", "SeriesAt", "SeriesIat", "SeriesILoc", "SeriesLoc", "TimeFrame", "Timestamp",
     "directive_lookback", "directive_stringify", "read_csv", "to_datetime", "tz_database",
 ]
 
@@ -67,17 +66,6 @@ _FloatResult: TypeAlias = float | np.float32 | np.float64 | NAType
 _SumResult: TypeAlias = _FloatResult | np.int64
 _ExtremeResult: TypeAlias = _FloatResult | np.int64 | np.int32 | np.bool_
 _MaskedArray: TypeAlias = np.ma.MaskedArray[Any, np.dtype[np.generic]]
-
-# --- exceptions -------------------------------------------------------------
-
-class DirectiveError(ValueError):
-    """Base class for directive parse / evaluation failures."""
-
-class DirectiveSyntaxError(DirectiveError):
-    """A directive string could not be parsed."""
-
-class DirectiveValueError(DirectiveError):
-    """A directive parsed but could not be evaluated against the frame."""
 
 # --- Series -----------------------------------------------------------------
 
@@ -136,7 +124,7 @@ class DatetimeAccessor:
     def day_name(self) -> Series: ...
     def month_name(self) -> Series: ...
     def strftime(self, fmt: str) -> Series: ...
-    # Column values round in UTC and preserve NaT and the row index.
+    # Column values round in UTC and preserve NA and the row index.
     def normalize(self) -> Series: ...
     def floor(self, freq: str) -> Series: ...
     def ceil(self, freq: str) -> Series: ...
@@ -183,7 +171,7 @@ class Series:
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> npt.NDArray[Any]: ...
     def __arrow_c_schema__(self) -> object: ...
     # A requested_schema capsule is served best-effort by the native dtype; an
-    # incompatible request (another value family, a nested type) raises ValueError.
+    # incompatible request (another value family, a nested type) raises DTypeError (a TypeError).
     # Export raises MemoryError if the required bitmaps exceed the host's physical memory.
     def __arrow_c_array__(self, requested_schema: object | None = ...) -> tuple[object, object]: ...
     def to_arrow(self) -> Any: ...
@@ -358,6 +346,9 @@ class Series:
     def __getitem__(self, key: slice, /) -> Series: ...
     @overload
     def __getitem__(self, key: str | Timestamp, /) -> _Scalar: ...
+    # Keeps column dtype; incompatible types raise DTypeError, lossy writes raise
+    # PrecisionLossError, out-of-domain values raise InvalidCastValueError, and
+    # out-of-range magnitudes raise OutOfBoundsError.
     def __setitem__(self, key: _BoolMask | int, value: _FillScalar, /) -> None: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
@@ -694,12 +685,17 @@ class DataFrame:
         or columns. It registers a writable NumPy borrow. Equivalent directive
         spellings can allocate during parsing, and a supported sequence other
         than a built-in list or tuple is snapshotted once when passed as columns.
-        An integer or datetime epoch nanosecond count outside ±2**53 raises
-        OverflowError before any destination cell is written.
+        Every integer or datetime epoch nanosecond count within ±2**24 for
+        float32 or ±2**53 for float64 is exact; outside, a value raises
+        PrecisionLossError (a ValueError) unless the destination holds it
+        exactly, before any destination cell is written. A finite float
+        written to float32 rounds to the nearest representable float32 value,
+        or raises OutOfBoundsError (an OverflowError) if it exceeds the
+        float32 range.
         """
         ...
     # A requested_schema capsule is served best-effort by the native dtypes; an
-    # incompatible request (another field count, name or value family) raises ValueError.
+    # incompatible request (another field count, name or value family) raises DTypeError (a TypeError).
     # Export raises MemoryError if new buffers and metadata exceed the host's physical memory.
     def __arrow_c_stream__(self, requested_schema: object | None = ...) -> object: ...
     def to_arrow(self) -> Any: ...

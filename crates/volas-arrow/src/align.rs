@@ -109,9 +109,11 @@ pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mu
                     }
                 }
                 Some(spec) => {
-                    return Err(ArrowError::NotYetImplemented(format!(
-                        "recentring a {:?} array with a {spec:?} buffer",
-                        data.data_type()
+                    return Err(ArrowError::ExternalError(Box::new(
+                        volas_core::VolasError::UnsupportedDType(format!(
+                            "recentring a {:?} array with a {spec:?} buffer",
+                            data.data_type()
+                        )),
                     )))
                 }
             });
@@ -138,8 +140,10 @@ fn live_slice(buffer: &Buffer, offset: usize, len: usize, width: usize) -> Resul
 fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<Buffer, ArrowError> {
     const WORD: usize = size_of::<i128>();
     if alignment > align_of::<i128>() || !byte_width.is_multiple_of(WORD) {
-        return Err(ArrowError::NotYetImplemented(format!(
-            "copying {byte_width}-byte items to a {alignment}-byte alignment"
+        return Err(ArrowError::ExternalError(Box::new(
+            volas_core::VolasError::UnsupportedDType(format!(
+                "copying {byte_width}-byte items to a {alignment}-byte alignment"
+            )),
         )));
     }
     let words = bytes.len() / WORD;
@@ -219,7 +223,13 @@ fn key_at(a: &ArrayData, key: &DataType, i: usize) -> Result<i128, ArrowError> {
         DataType::UInt16 => key!(u16),
         DataType::UInt32 => key!(u32),
         DataType::UInt64 => key!(u64),
-        other => return Err(ArrowError::NotYetImplemented(format!("dictionary keys of type {other:?}"))),
+        other => {
+            return Err(ArrowError::ExternalError(Box::new(
+                volas_core::VolasError::UnsupportedDType(format!(
+                    "dictionary keys of type {other:?}"
+                )),
+            )))
+        }
     })
 }
 
@@ -229,8 +239,10 @@ pub(crate) fn view_text_bytes(data: &ArrayData) -> Result<u128, ArrowError> {
     let mut text = 0u128;
     for i in 0..data.len() {
         if let Some((leaf, j)) = leaf_row(data, i)?.filter(|(leaf, j)| leaf.is_valid(*j)) {
-            // The low 32 bits of a view encode its byte length.
-            text = text.saturating_add(u128::from(u128::from_ne_bytes(item::<16>(leaf, j)?) as u32));
+            // The low 32 bits of a view encode its little-endian byte length.
+            let raw = item::<16>(leaf, j)?;
+            let len = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            text = text.saturating_add(u128::from(len));
         }
     }
     Ok(text)

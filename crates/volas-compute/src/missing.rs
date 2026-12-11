@@ -1,9 +1,11 @@
 //! Participation and absolute row mapping for indicator and window kernels.
 
+#[cfg(test)]
+use volas_core::{BufferKind, IndicatorOptions, MaterializationPlan, Validity, ValiditySpec};
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{BufferKind, Column, IndicatorOptions, MaterializationPlan, NanPolicy, Result, Validity, ValiditySpec, VolasError};
+use volas_core::{Column, NanPolicy, Result, VolasError};
 
 #[inline(always)]
 pub(crate) fn is_nan(value: f64) -> bool { value.is_nan() }
@@ -12,10 +14,12 @@ pub(crate) fn is_nan(value: f64) -> bool { value.is_nan() }
 pub(crate) fn any_nan(values: &[f64]) -> bool { volas_core::missing::any_nan(values) }
 
 mod pointwise;
-pub(crate) use pointwise::{map_terms, repair_slots, Finiteness};
+#[cfg(test)]
+pub(crate) use pointwise::repair_slots;
+pub(crate) use pointwise::{map_terms, map_terms_in, Finiteness};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KernelRow {
+pub(crate) enum KernelRow {
     Gap,
     Value,
     NaN,
@@ -78,26 +82,27 @@ impl WindowClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KernelClock {
+pub(crate) enum KernelClock {
     Pointwise,
     Recursive,
     Window { span: usize },
 }
 
 #[derive(Clone, Debug)]
-pub enum ObservationRows<'a> {
+pub(crate) enum ObservationRows<'a> {
     Dense(Range<usize>),
     Selected(&'a [usize]),
 }
 
-pub struct ObservationPlan {
+pub(crate) struct ObservationPlan {
     rows: Range<usize>,
     participating: Range<usize>,
     selected: Option<Vec<usize>>,
     classes: Vec<KernelRow>,
 }
 
-pub fn plan_observations(
+#[cfg(test)]
+pub(crate) fn plan_observations(
     inputs: &[&Column],
     rows: Range<usize>,
     clock: KernelClock,
@@ -114,8 +119,18 @@ pub(crate) fn validate_inputs(
     clock: KernelClock,
     policy: NanPolicy,
 ) -> Result<()> {
+    validate_inputs_at(inputs, rows, 0, clock, policy)
+}
+
+pub(crate) fn validate_inputs_at(
+    inputs: &[&Column],
+    rows: &Range<usize>,
+    origin: usize,
+    clock: KernelClock,
+    policy: NanPolicy,
+) -> Result<()> {
     if matches!(clock, KernelClock::Window { span: 0 }) {
-        return Err(VolasError::Value("window must be positive".into()));
+        return Err(VolasError::Value("rolling window must be >= 1".into()));
     }
     if rows.start > rows.end || inputs.iter().any(|input| {
         input.len() != inputs[0].len() || rows.end > input.len()
@@ -128,64 +143,115 @@ pub(crate) fn validate_inputs(
     let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
     if integers || policy == NanPolicy::Raise {
         for row in rows.clone() {
-            let class = classify_row(inputs, row, policy);
-            if class == KernelRow::Gap {
-                continue;
-            }
-            if policy == NanPolicy::Raise && class == KernelRow::NaN {
-                return Err(VolasError::Value(format!("NaN in an indicator input at row {row}")));
-            }
-            if integers {
-                for input in inputs {
-                    if let Some(values) = input.as_i64() {
-                        let value = values[row];
-                        if !volas_core::numeric::in_f64_domain(value) {
-                            return Err(input_error_at_row(volas_core::numeric::outside_f64_domain(value, "an indicator"), row));
-                        }
-                    }
-                }
+            validate_row_at(inputs, row, origin + row, policy)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_row_at(
+    inputs: &[&Column],
+    row: usize,
+    report_row: usize,
+    policy: NanPolicy,
+) -> Result<()> {
+    let class = admit_participation(
+        inputs.iter().map(|input| WindowClass::column(input, row)),
+        policy,
+    ).map_err(|error| input_error_at_row(error, report_row))?;
+    if class == KernelRow::Gap {
+        return Ok(());
+    }
+    for input in inputs {
+        if let Some(values) = input.as_i64() {
+            let value = values[row];
+            if !volas_core::numeric::in_f64_domain(value) {
+                return Err(input_error_at_row(
+                    volas_core::numeric::outside_f64_domain(value, "an indicator"),
+                    report_row,
+                ));
             }
         }
     }
     Ok(())
 }
 
+fn is_row_input_error(error: &VolasError) -> bool {
+    matches!(
+        error,
+        VolasError::Value(_)
+            | VolasError::Overflow(_)
+            | VolasError::PrecisionLoss(_)
+            | VolasError::InvalidCastValue(_)
+    )
+}
+
+const ROW_SUFFIX: &str = " at row ";
+const NAN_INPUT_MESSAGE: &str = "NaN in an indicator input";
+
 /// Attach the row where a numeric input or derived value was first read.
 #[doc(hidden)]
 pub fn input_error_at_row(error: VolasError, row: usize) -> VolasError {
-    match error {
-        VolasError::Value(message) if message == "NaN in an indicator operand" => {
-            VolasError::Value(format!("NaN in an indicator input at row {row}"))
-        }
-        VolasError::Value(message) => VolasError::Value(format!("{message} at row {row}")),
-        VolasError::Overflow(message) => VolasError::Overflow(format!("{message} at row {row}")),
-        other => other,
-    }
-}
-
-/// Convert the diagnostic of a column-local entry to its absolute row.
-#[doc(hidden)]
-pub fn offset_input_error(error: VolasError, origin: usize) -> VolasError {
-    if origin == 0 {
+    if !is_row_input_error(&error) {
         return error;
     }
-    fn message_with_origin(message: String, origin: usize) -> String {
-        if let Some((detail, row)) = message.rsplit_once(" at row ") {
-            if let Some(absolute) = row.parse::<usize>().ok().and_then(|row| origin.checked_add(row)) {
-                return format!("{detail} at row {absolute}");
-            }
-        }
-        message
-    }
-    match error {
-        VolasError::Value(message) => VolasError::Value(message_with_origin(message, origin)),
-        VolasError::Overflow(message) => VolasError::Overflow(message_with_origin(message, origin)),
-        other => other,
-    }
+    error.map_message(|message| format!("{message}{ROW_SUFFIX}{row}"))
+}
+
+/// Borrow an uninterrupted finite float64 input without inspecting each row.
+pub(crate) fn is_dense_float(input: &Column) -> bool {
+    input.dtype().is_float()
+        && !input.validity().has_nulls()
+        && input.input_fact() <= volas_core::missing::InputFact::Finite
+}
+
+/// Whether `input` is an uninterrupted float column whose values stay inside
+/// the plain-arithmetic magnitude band.
+pub(crate) fn is_dense_within_band(input: &Column) -> bool {
+    input.dtype().is_float()
+        && !input.validity().has_nulls()
+        && input.input_fact_with_floor() == volas_core::missing::InputFact::WithinBand
+}
+
+pub(crate) fn dense_f64(input: &Column) -> Option<&[f64]> {
+    is_dense_float(input).then(|| input.as_f64()).flatten()
 }
 
 pub(crate) fn classify_row(inputs: &[&Column], row: usize, policy: NanPolicy) -> KernelRow {
-    crate::raw::kernels::clock::participation(inputs.iter().map(|input| WindowClass::column(input, row)), policy)
+    WindowClass::joint(inputs.iter().map(|input| WindowClass::column(input, row))).row(policy)
+}
+
+/// Apply `policy` to a joint observation, rejecting NaN under `NanPolicy::Raise`.
+pub(crate) fn admit_participation(
+    classes: impl IntoIterator<Item = WindowClass>,
+    policy: NanPolicy,
+) -> Result<KernelRow> {
+    let row = WindowClass::joint(classes).row(policy);
+    if row == KernelRow::NaN && policy == NanPolicy::Raise {
+        return Err(VolasError::Value(NAN_INPUT_MESSAGE.into()));
+    }
+    Ok(row)
+}
+
+/// Apply `policy` to a single optional float value, rejecting NaN under `NanPolicy::Raise`.
+pub(crate) fn admit_value(value: Option<f64>, policy: NanPolicy) -> Result<KernelRow> {
+    admit_participation([WindowClass::value(value)], policy)
+}
+
+/// Row index immediately after the `prior`-th participating observation in `rows`,
+/// or `usize::MAX` if fewer than `prior` participating observations exist.
+pub fn observation_end(
+    inputs: &[&Column],
+    rows: Range<usize>,
+    prior: usize,
+    policy: NanPolicy,
+) -> usize {
+    if prior == 0 {
+        return rows.start;
+    }
+    rows.filter(|&row| classify_row(inputs, row, policy) != KernelRow::Gap)
+        .nth(prior - 1)
+        .map_or(usize::MAX, |row| row + 1)
 }
 
 impl ObservationPlan {
@@ -235,7 +301,7 @@ impl ObservationPlan {
             + selected as u128 * size_of::<usize>() as u128
     }
 
-    pub fn row(&self, absolute: usize) -> KernelRow {
+    pub(crate) fn row(&self, absolute: usize) -> KernelRow {
         if !self.rows.contains(&absolute) {
             KernelRow::Gap
         } else if self.classes.is_empty() {
@@ -245,14 +311,14 @@ impl ObservationPlan {
         }
     }
 
-    pub fn observations(&self) -> ObservationRows<'_> {
+    pub(crate) fn observations(&self) -> ObservationRows<'_> {
         self.selected.as_deref().map_or_else(
             || ObservationRows::Dense(self.participating.clone()),
             ObservationRows::Selected,
         )
     }
 
-    pub fn observed_before(&self, absolute: usize) -> usize {
+    pub(crate) fn observed_before(&self, absolute: usize) -> usize {
         match self.observations() {
             ObservationRows::Dense(rows) => absolute.min(rows.end).saturating_sub(rows.start),
             ObservationRows::Selected(rows) => rows.partition_point(|&row| row < absolute),
@@ -260,7 +326,8 @@ impl ObservationPlan {
     }
 
     /// Publish a compact observation result over the physical range of the plan.
-    pub fn publish(
+    #[cfg(test)]
+    pub(crate) fn publish(
         &self,
         values: Vec<f64>,
         validity: Validity,
@@ -390,6 +457,7 @@ fn blank_missing_slots(x: &[f64], span: usize, mut blank: impl FnMut(usize)) {
 
 /// Return an owned window result after applying the input rule. Keeping ownership
 /// here also keeps repair's unwind cleanup outside the numerical kernel.
+#[cfg(test)]
 #[inline(never)]
 pub(crate) fn blank_owned_windows(mut out: Vec<f64>, x: &[f64], span: usize) -> Vec<f64> {
     blank_windows(&mut out, x, span);
@@ -423,7 +491,7 @@ mod tests {
         assert_eq!(rows.row(3), KernelRow::NaN);
         let validity = Validity::from_valid_iter(3, [true, true, false]).unwrap();
         let output = rows.publish(vec![f64::INFINITY, NAN, 0.0], validity, &workspace).unwrap();
-        assert_eq!(output.validity_mask(true), [true, false, true, false]);
+        assert_eq!(output.validity_mask(true).unwrap(), [true, false, true, false]);
         assert_eq!(output.get_f64(0), f64::INFINITY);
         assert!(output.get_f64(2).is_nan());
         admitted.finish();

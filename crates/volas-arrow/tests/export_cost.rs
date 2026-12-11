@@ -14,7 +14,7 @@ fn stream_export_reuses_shared_boolean_value_and_null_bitmaps() {
     };
     let shared = bools();
     let names = ["first".into(), "alias".into(), "separate".into()];
-    let stream = volas_arrow::columns_to_c_stream(&names, &[shared.clone(), shared, bools()]).unwrap();
+    let stream = volas_arrow::frame_to_c_stream(&names, &[shared.clone(), shared, bools()], 2).unwrap();
     let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
     let bitmaps = |i| {
         use arrow_array::Array;
@@ -31,10 +31,17 @@ fn c_data_float_export_keeps_values_and_owner() {
         for values in [vec![-0., f64::INFINITY, f64::NEG_INFINITY], vec![1., f64::NAN, 3.]] {
             let expected = Column::f64(values.clone()).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             let col = Column::f64(values).astype(volas_core::CastTarget::DType(dtype)).unwrap();
-            let (array, schema) = volas_arrow::column_to_c_data(&col).unwrap();
+            let (mut array, schema) = volas_arrow::column_to_c_data(&col).unwrap();
             drop(col);
             // SAFETY: the fresh C-Data pair owns its buffers even after the source drops.
-            let back = unsafe { volas_arrow::column_from_c_data(array, &schema) }.unwrap();
+            let back = unsafe {
+                volas_arrow::column_from_c_capsules_with(
+                    (&mut array as *mut volas_arrow::FFI_ArrowArray).cast(),
+                    (&schema as *const volas_arrow::FFI_ArrowSchema).cast(),
+                    volas_arrow::ImportOptions::default(),
+                )
+            }
+            .unwrap();
             assert!(back.equals(&expected));
             assert_eq!(back.get_f64(0).to_bits(), expected.get_f64(0).to_bits());
             assert_eq!(back.has_nan(), expected.has_nan());

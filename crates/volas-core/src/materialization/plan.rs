@@ -116,7 +116,8 @@ pub enum BufferKind {
 }
 
 /// Conservative byte footprint of a hashbrown table holding `entries` slots of
-/// `slot_bytes` each (plus one control byte per bucket).
+/// `slot_bytes` each (plus one control byte per bucket and the 16-byte
+/// mirrored SwissTable control tail).
 #[inline]
 pub const fn hashtable_bytes(entries: usize, slot_bytes: usize) -> u128 {
     if entries == 0 {
@@ -126,7 +127,9 @@ pub const fn hashtable_bytes(entries: usize, slot_bytes: usize) -> u128 {
     let min_buckets = if min_buckets < 4 { 4 } else { min_buckets };
     // A usize holds at most 64 bits, so rounding ceil(entries * 8 / 7) uses at most 2^65.
     let buckets = min_buckets.next_power_of_two();
-    buckets.saturating_mul((slot_bytes as u128).saturating_add(1))
+    buckets
+        .saturating_mul((slot_bytes as u128).saturating_add(1))
+        .saturating_add(16)
 }
 
 #[inline]
@@ -141,7 +144,7 @@ pub(crate) const fn fixed_elem_bytes(dtype: DType) -> usize {
 
 impl BufferKind {
     /// A fresh F64 result with its Vec ownership and missing prefix held inline.
-    /// Realize it with [`AdmittedPlan::publish_f64_with_missing_prefix`].
+    /// Realize it with [`crate::Column::from_admitted_f64_with_missing_prefix`].
     pub const fn f64_with_missing_prefix(rows: usize) -> Self {
         Self::FixedColumn { dtype: DType::F64, rows, spare: 0, validity: ValiditySpec::MissingPrefix }
     }

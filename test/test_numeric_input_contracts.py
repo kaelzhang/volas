@@ -317,7 +317,7 @@ def test_clip_keeps_the_explicit_conversion_requirement_for_decimal_bounds():
 def test_clip_refuses_an_inexact_unsigned_bound_past_int64():
     # The first odd integer above int64 fits uint64 but rounds down in float64.
     s = volas.DataFrame({"x": [0.0]})["x"]
-    with pytest.raises(TypeError, match="9223372036854775809 is not exactly representable as float64"):
+    with pytest.raises(ValueError, match="9223372036854775809 is not exactly representable as float64"):
         s.clip(lower=np.uint64(2**63 + 1))
 
 
@@ -347,8 +347,8 @@ def test_fillna_rejects_non_scalar_arrays_without_warning(value):
 @pytest.mark.parametrize("entry", ["series", "frame", "constructor"])
 @pytest.mark.parametrize(
     ("value", "error"),
-    [(1.25, TypeError), (np.float32(-1.25), TypeError), (1e20, OverflowError),
-     (3_000_000_000, OverflowError)],
+    [(1.25, volas.errors.PrecisionLossError), (np.float32(-1.25), volas.errors.PrecisionLossError),
+     (1e20, OverflowError), (3_000_000_000, OverflowError)],
 )
 def test_int32_cast_reports_the_loss_kind(entry, value, error):
     data = {"x": np.array([value])}
@@ -486,7 +486,7 @@ def test_float_int32_cast_still_rejects_non_finite_values():
     for value in (float("inf"), float("-inf")):
         with pytest.raises(OverflowError, match="out of the int32 range"):
             volas.DataFrame({"x": [value]})["x"].astype("int32")
-    with pytest.raises(TypeError, match="cannot convert NaN to int32"):
+    with pytest.raises(ValueError, match="NaN is not exactly representable as int32"):
         volas.DataFrame({"x": [float("nan")]})["x"].astype("int32")
 
 

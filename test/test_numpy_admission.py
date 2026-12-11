@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 import volas_rs
-from volas import DataFrame, to_datetime
+from volas import DataFrame, errors, to_datetime
 
 CALLS: list[str] = []
 
@@ -156,7 +156,7 @@ def test_list_inference_rejects_unsigned_integer_overflow(values):
     [np.array(2**53 + 1), 1.5],
 ])
 def test_mixed_scalar_inference_never_rounds_a_large_integer(values):
-    with pytest.raises(TypeError, match='float64'):
+    with pytest.raises(errors.PrecisionLossError, match='float64'):
         DataFrame({'x': values})
 
 
@@ -168,7 +168,7 @@ def test_a_masked_array_still_requires_one_dimensional_values():
 
 def test_a_masked_object_array_checks_only_present_integers():
     values = np.array([2**53 + 1, 1.5], dtype=object)
-    with pytest.raises(TypeError, match='not exactly representable as float64'):
+    with pytest.raises(ValueError, match='not exactly representable as float64'):
         DataFrame({'x': np.ma.array(values, mask=[False, False])})
     masked = DataFrame({'x': np.ma.array(values, mask=[True, False])})['x']
     assert masked.dtype == 'float64' and masked.isna().to_list() == [True, False]
@@ -607,7 +607,7 @@ def test_a_protocol_sequence_follows_every_list_rule():
     assert DataFrame({'a': Cells([1.5, 2])})['a'].to_list() == [1.5, 2.0]
     with pytest.raises(OverflowError, match='int64'):
         DataFrame({'a': Cells([2**63, 2**63 + 1])})
-    with pytest.raises(TypeError):
+    with pytest.raises(errors.PrecisionLossError):
         DataFrame({'a': Cells([10**18 + 1, 1.5])})  # float64 holds no 10**18 + 1
     with pytest.raises(TypeError, match='Decimal'):
         DataFrame({'a': Cells([Decimal('1.5'), Decimal('2.5')])})

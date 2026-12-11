@@ -3,7 +3,14 @@
 use pyo3::prelude::*;
 
 use crate::array_like::DeferredError;
-use crate::*;
+use crate::cell_scalar::scalar_to_column;
+use crate::convert::{norm_idx, np_scalar_to_py, Position};
+use crate::errors::pyerr;
+use crate::frame_index::{
+    iloc_positions, iloc_row_axis, loc_positions, loc_row_axis, resolve_assignment,
+    scalar_label_position, Labels, RowAxis,
+};
+use crate::series::PySeries;
 
 fn read_rows(py: Python<'_>, series: &PySeries, rows: RowAxis) -> PyResult<Py<PyAny>> {
     match rows {

@@ -5,10 +5,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use volas_core::DataFrame;
 
+use crate::convert::{borrowed, label_to_py, np_scalar_to_py, scalar_to_py};
 use crate::export_plan::{Buffer, Catalog, ExportPlan, RowExport};
 use crate::format::render_row;
-#[allow(unused_imports)]
-use crate::*;
+use crate::frame::PyDataFrame;
 
 /// A single DataFrame row (the result of `df.iloc[i]` / `df.loc[label]`): a
 /// faithful 1-row frame carrying its index label and every column's *typed*
@@ -22,7 +22,9 @@ impl PyRow {
     /// Construct a `Row` from a single-row frame, validating its column schema
     /// through the same owner as [`PyDataFrame`].
     pub(crate) fn from_frame(inner: DataFrame) -> PyResult<Self> {
-        PyDataFrame::validate_schema(&inner)?;
+        volas_directive::live::namespace::validate_column_names(
+            inner.names().iter().map(|n| (n.as_str(), volas_directive::live::namespace::ColumnRole::Data)),
+        ).map_err(crate::errors::pyerr)?;
         Ok(PyRow { inner })
     }
 }
@@ -83,7 +85,7 @@ impl PyRow {
         if let Some(other) = borrowed::<PyRow>(other)? {
             return self.to_dict(py)?.eq(other.to_dict(py)?);
         }
-        let mapping = py.import("collections.abc")?.getattr("Mapping")?;
+        let mapping = collections_abc(py)?.getattr("Mapping")?;
         if other.is_instance(&mapping)? {
             return self.to_dict(py)?.eq(py.get_type::<PyDict>().call1((other,))?);
         }
@@ -135,7 +137,8 @@ impl PyRow {
             RowExport::Numpy => crate::numpy_export::matrix_plan(py, cols, 1, na_value.as_ref())?.peak(),
             RowExport::NumpyObject | RowExport::NumpyDtype => {
                 let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
-                crate::numpy_export::explicit_export(py, cols, 1, &dtype, na_value.as_ref(), true)?.peak(cols)?
+                let names = crate::numpy_export::ColumnNames::Frame(self.inner.names());
+                crate::numpy_export::explicit_export(py, cols, names, 1, &dtype, na_value.as_ref(), true)?.peak(cols, names)?
             }
             RowExport::Dict => self.dict_plan(py)?.peak(),
         };
@@ -175,7 +178,15 @@ impl PyRow {
     ) -> PyResult<Bound<'py, PyAny>> {
         let cols = self.inner.columns();
         let matrix = match dtype {
-            Some(dtype) => crate::numpy_export::columns_to_numpy_with(py, cols, 1, dtype, fill, true)?,
+            Some(dtype) => crate::numpy_export::columns_to_numpy_with(
+                py,
+                cols,
+                crate::numpy_export::ColumnNames::Frame(self.inner.names()),
+                1,
+                dtype,
+                fill,
+                true,
+            )?,
             None => crate::numpy_export::matrix_to_numpy(py, cols, 1, fill)?,
         };
         matrix.get_item(0)
@@ -194,7 +205,14 @@ impl PyRow {
     }
 }
 
+static COLLECTIONS_ABC: pyo3::sync::PyOnceLock<Py<pyo3::types::PyModule>> = pyo3::sync::PyOnceLock::new();
+
+fn collections_abc<'py>(py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyModule>> {
+    let module = COLLECTIONS_ABC.get_or_try_init(py, || Ok::<_, PyErr>(py.import("collections.abc")?.unbind()))?;
+    Ok(module.bind(py).clone())
+}
+
 fn mapping_view(slf: &Bound<'_, PyRow>, class: &str) -> PyResult<Py<PyAny>> {
-    let abc = slf.py().import("collections.abc")?;
+    let abc = collections_abc(slf.py())?;
     Ok(abc.getattr(class)?.call1((slf,))?.unbind())
 }

@@ -7,7 +7,7 @@ use pyo3::{prelude::*, types::PyString};
 use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode};
 
 use crate::frame_input::{
-    check_column_dtype, check_index_dtype, declared, name_column_error, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
+    check_column_dtype, check_index_dtype, declared, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
 };
 use crate::pyerr;
 
@@ -187,8 +187,9 @@ impl<'a> FrameBudget<'a> {
     }
 }
 
-/// Read one inspected source under the same admission as a frame column.
-pub(crate) fn materialize_input(input: Inspected<'_>) -> PyResult<Column> {
+/// Read one inspected source under the same admission as a frame column, naming it in
+/// declared-dtype refusals.
+pub(crate) fn materialize_input_named(input: Inspected<'_>, column_name: Option<&str>) -> PyResult<Column> {
     let plan = match input {
         Inspected::Planned(plan) => *plan,
         pending => {
@@ -199,7 +200,7 @@ pub(crate) fn materialize_input(input: Inspected<'_>) -> PyResult<Column> {
         }
     };
     plan.admit_single()?;
-    plan.build(volas_core::host_memory())
+    plan.build(volas_core::host_memory(), column_name)
 }
 
 /// The refusals what the inputs declare decides, before any value or extent of any input
@@ -304,7 +305,7 @@ impl FrameBuild<'_> {
 ///   ([`FrameBuild::column`]); then the index.
 ///
 /// A column whose values its declared dtype does not hold is refused naming it, by its
-/// entry in `names` ([`name_column_error`]). Returns the columns, the index labels, and
+/// entry in `names`. Returns the columns, the index labels, and
 /// the bytes they use (what the cast after them starts from).
 pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     plans: Vec<P>,
@@ -325,14 +326,14 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     let mut cols = Vec::with_capacity(plans.len());
     for (at, plan) in plans.into_iter().enumerate() {
         let b = plan.budget();
-        let col = plan.build(build.column(b)?).map_err(|error| name_column_error(error, names.get(at).map(String::as_str)))?;
+        let col = plan.build(build.column(b)?, names.get(at).map(String::as_str))?;
         build.column_built(b, &col)?;
         cols.push(col);
     }
     let labels = match index {
         Some(plan) => {
             let eb = plan.budget();
-            let col = plan.build(build.index(eb)?)?;
+            let col = plan.build(build.index(eb)?, None)?;
             build.index_built(eb, &col);
             Some(col)
         }
@@ -350,7 +351,7 @@ mod tests {
 
     #[test]
     fn datetime_ingest_reserves_each_possible_output_bitmap() {
-        Python::initialize();
+        crate::entry_budget::initialize();
         Python::attach(|py| {
             let inputs = PyModule::from_code(py, c_str!(r#"
 import numpy as np
@@ -392,7 +393,7 @@ index = np.arange(65, dtype=np.int32)
 
     #[test]
     fn arrow_chunks_and_pandas_arrow_price_the_frame_before_building() {
-        Python::initialize();
+        crate::entry_budget::initialize();
         Python::attach(|py| {
             if py.import("pyarrow").is_err() {
                 return;
@@ -425,7 +426,7 @@ pandas_text = pd.array(text, dtype=pd.ArrowDtype(text.type))
 
     #[test]
     fn declaration_is_refused_before_reading_sibling_extent_or_values() {
-        Python::initialize();
+        crate::entry_budget::initialize();
         Python::attach(|py| {
             let inputs = PyModule::from_code(py, c_str!(r#"
 import numpy as np

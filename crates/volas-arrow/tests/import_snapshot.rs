@@ -29,32 +29,48 @@ fn all_import_entry_points_default_to_borrowed() {
         let owned = column_from_arrow_with(&a, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }).unwrap();
         assert!(!borrowed(&owned));
         assert!(borrowed(&column_from_arrow(&a).unwrap()));
-        let (array, schema) = column_to_c_data(&owned).unwrap();
+        let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: fresh exported structs, kept alive for this call.
-        assert!(borrowed(&unsafe { column_from_c_data(array, &schema) }.unwrap()));
-        let (array, schema) = column_to_c_data(&owned).unwrap();
+        assert!(borrowed(&unsafe {
+            column_from_c_capsules_with(
+                &mut array as *mut _ as *mut c_void,
+                &schema as *const _ as *const c_void,
+                ImportOptions::default(),
+            )
+        }.unwrap()));
+        let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: fresh exported structs; the owned source is immutable while shared.
-        assert!(borrowed(&unsafe { column_from_c_data_with(array, &schema, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None }) }.unwrap()));
+        assert!(borrowed(&unsafe {
+            column_from_c_capsules_with(
+                &mut array as *mut _ as *mut c_void,
+                &schema as *const _ as *const c_void,
+                ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: false, max_bytes: None },
+            )
+        }.unwrap()));
         let (mut array, schema) = column_to_c_data(&owned).unwrap();
         // SAFETY: these fresh C-Data payloads live through the call; source is immutable.
         let capsule_column = unsafe {
-            column_from_c_capsules(
+            column_from_c_capsules_with(
                 &mut array as *mut _ as *mut c_void,
                 &schema as *const _ as *const c_void,
+                ImportOptions::default(),
             )
         }.unwrap();
         assert!(borrowed(&capsule_column));
         let names = vec!["close".into()];
+        let height = owned.len();
         let cols = vec![owned];
-        let mut stream = columns_to_c_stream(&names, &cols).unwrap();
+        let mut stream = frame_to_c_stream(&names, &cols, height).unwrap();
         // SAFETY: fresh stream; immutable columns stay alive through the import.
-        let (_, got) = unsafe { columns_from_c_stream(&mut stream as *mut _ as *mut c_void) }.unwrap();
+        let (_, got, _) = unsafe {
+            frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions::default())
+        }.unwrap();
         assert!(borrowed(&got[0]));
         for copy in [true, false] {
-            let mut stream = columns_to_c_stream(&names, &cols).unwrap();
+            let mut stream = frame_to_c_stream(&names, &cols, height).unwrap();
             // SAFETY: fresh stream with immutable source columns.
-            let (_, got) = unsafe {
-                columns_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })
+            let (_, got, _) = unsafe {
+                frame_from_c_stream_with(&mut stream as *mut _ as *mut c_void, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None })
             }.unwrap();
             assert_eq!(borrowed(&got[0]), !copy);
         }

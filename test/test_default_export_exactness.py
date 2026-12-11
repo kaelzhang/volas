@@ -23,7 +23,7 @@ def test_frame_exports_preserve_or_reject_inexact_integers(entry, missing, value
     }[entry]
 
     if entry in ("fill-f32", "fill-f64"):
-        with pytest.raises(OverflowError, match="value at row 0 is not exactly representable"):
+        with pytest.raises(ValueError, match="is not exactly representable as float"):
             export()
     elif missing and entry in ("frame", "array", "reset-index"):
         with pytest.raises(TypeError, match="int64 column with missing values"):
@@ -100,7 +100,7 @@ def test_explicit_float_export_refuses_rounding(value, dtype):
     for export in (lambda: df.to_numpy(dtype=dtype)[:, 0],
                    lambda: np.asarray(df, dtype=dtype)[:, 0], lambda: series.to_numpy(dtype=dtype),
                    lambda: np.asarray(series, dtype=dtype), lambda: df.exec("trade_id", dtype=dtype)):
-        with pytest.raises(OverflowError, match="value at row 0 is not exactly representable"):
+        with pytest.raises(ValueError, match="is not exactly representable as float"):
             export()
 
 
@@ -127,7 +127,7 @@ def test_default_export_preserves_integers_outside_both_float_domain_boundaries(
         if int(float(value)) == value:
             assert df.to_numpy(dtype="float64").tolist() == [[float(value)]]
         else:
-            with pytest.raises(OverflowError, match="not exactly representable"):
+            with pytest.raises(ValueError, match="not exactly representable"):
                 df.to_numpy(dtype="float64")
 
 
