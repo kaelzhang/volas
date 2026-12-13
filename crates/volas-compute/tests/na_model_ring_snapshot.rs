@@ -2,7 +2,8 @@ use volas_compute::metadata::MaStage;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome, write_ring_state};
 use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
 use volas_core::materialization::{MaterializationPlan, StateWorkspace};
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Validity};
+use volas_core::{Column, MemoryBudget, Validity};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn assert_same_words(left: &[f64], right: &[f64]) {
     assert_eq!(left.len(), right.len());

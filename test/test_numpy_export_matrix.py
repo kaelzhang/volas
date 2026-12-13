@@ -173,6 +173,11 @@ def reference(columns, dtype, filled, frame):
 
     target = np.dtype(dtype)
     elem = target.base
+    if elem.kind == 'V' or elem.fields is not None:
+        raise errors.UnsupportedDTypeError(
+            f'NumPy void dtype {target} is not supported for export; '
+            'raw bytes are available via .to_numpy().view(...)'
+        )
     if elem.kind in 'biufcMm' and any(s.kind == 'U' for s in columns):
         raise TypeError('string column has no numeric or temporal meaning')
     arrays, holes = [], []
@@ -269,7 +274,7 @@ def assert_export(got, expected):
     assert got.dtype.itemsize == expected.dtype.itemsize
     if got.dtype.kind in 'Mm':
         assert np.datetime_data(got.dtype) == np.datetime_data(expected.dtype)
-    if got.dtype.kind in 'MmV':
+    if got.dtype.kind in 'Mm':
         assert got.tobytes() == expected.tobytes()
     elif got.dtype.kind == 'O':
         for g, e in zip(got.flat, expected.flat):

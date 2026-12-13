@@ -33,6 +33,10 @@ pub struct AggSpecSnapshot {
 
 impl Agg {
     /// Parse an aggregator name (`first` / `max` / `min` / `last` / `sum` / `count`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Value`] if `s` is not a supported aggregator name.
     pub fn from_name(s: &str) -> Result<Agg> {
         Ok(match s {
             "first" => Agg::First,
@@ -47,14 +51,7 @@ impl Agg {
 
     /// The aggregator's name, as [`from_name`](Self::from_name) reads it.
     pub fn name(&self) -> &'static str {
-        match self {
-            Agg::First => "first",
-            Agg::Max => "max",
-            Agg::Min => "min",
-            Agg::Last => "last",
-            Agg::Sum => "sum",
-            Agg::Count => "count",
-        }
+        self.as_combine_op().name()
     }
 
     /// The core fold operation for this aggregator.
@@ -70,6 +67,11 @@ impl Agg {
     }
 
     /// Reduce the values at `kept` positions of `col` to a one-row column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any index in `kept` is out of bounds, the column dtype does not
+    /// support this aggregator, a NaN policy rejects input, or reduction overflows.
     pub fn reduce(&self, col: &Column, kept: &[usize], options: ReductionOptions) -> Result<Column> {
         col.reduce_selection(self.as_combine_op(), kept, options)
     }
@@ -129,13 +131,14 @@ impl AggSpec {
 
     /// Restore the snapshot returned by [`assignments`](Self::assignments).
     /// An OHLCV snapshot must include an effective assignment for each OHLCV name.
+    #[doc(hidden)]
     pub fn from_assignments(snapshot: AggSpecSnapshot) -> Result<Self> {
         let AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = snapshot;
         let by_name: HashMap<_, _> = by_name.into_iter().collect();
         if ohlcv_defaults {
             for (name, _) in OHLCV_DEFAULTS {
                 if !by_name.contains_key(name) {
-                    return Err(VolasError::Value(format!("cumulators: missing OHLCV assignment for {name:?}")));
+                    return Err(VolasError::Value(format!("aggregation spec: missing OHLCV assignment for {name:?}")));
                 }
             }
         }
@@ -144,6 +147,7 @@ impl AggSpec {
 
     /// The complete snapshot: the fallback aggregator, whether removed OHLCV names
     /// revert to the OHLCV baseline, assignments sorted by name, and reduction options.
+    #[doc(hidden)]
     pub fn assignments(&self) -> AggSpecSnapshot {
         let mut by_name: Vec<(String, Agg)> = self.by_name.iter().map(|(name, agg)| (name.clone(), *agg)).collect();
         by_name.sort_by(|a, b| a.0.cmp(&b.0));
@@ -162,7 +166,7 @@ impl AggSpec {
 
     /// Output dtype of aggregating a column with `name` and `raw` dtype.
     pub(crate) fn result_dtype(&self, name: &str, raw: DType) -> DType {
-        self.agg_for(name).as_combine_op().result_dtype(raw)
+        self.op_for(name).result_dtype(raw)
     }
 
     /// Project a 0-row raw frame to its aggregated output dtypes.
@@ -209,6 +213,7 @@ impl AggSpec {
 
     /// Column names with assignments other than the built-in OHLCV baseline.
     /// In a literal spec, every named assignment is an override.
+    #[doc(hidden)]
     pub fn override_names(&self) -> impl Iterator<Item = &str> {
         self.by_name.iter().filter_map(|(name, &agg)| {
             if self.ohlcv_defaults && OHLCV_DEFAULTS.contains(&(name.as_str(), agg)) {
@@ -221,6 +226,7 @@ impl AggSpec {
 
     /// This spec for columns renamed by `mapping` (old name -> new name): each renamed
     /// column keeps the aggregator it had under its old name.
+    #[doc(hidden)]
     pub fn renamed(&self, mapping: &HashMap<String, String>) -> AggSpec {
         let mut spec = self.clone();
         spec.retain_overrides(|name| !mapping.contains_key(name));
@@ -231,6 +237,7 @@ impl AggSpec {
     }
 
     /// Keep per-column assignments for data columns that survive a projection.
+    #[doc(hidden)]
     pub fn retain_columns(&mut self, frame: &DataFrame) {
         self.retain_overrides(|name| frame.has_column(name));
     }
@@ -255,8 +262,15 @@ impl AggSpec {
         self.by_name.get(name).copied().unwrap_or(self.default)
     }
 
+    /// The core combine operation for a column.
+    #[doc(hidden)]
+    pub fn op_for(&self, name: &str) -> CombineOp {
+        self.agg_for(name).as_combine_op()
+    }
+
     /// Whether both specs assign the same effective aggregator to every given
     /// data column and use the same reduction options.
+    #[doc(hidden)]
     pub fn equivalent_for(&self, other: &Self, names: &[String]) -> bool {
         self.options == other.options
             && names.iter().all(|name| self.agg_for(name) == other.agg_for(name))
@@ -266,12 +280,13 @@ impl AggSpec {
     /// ([`CombineOp::supports`]) before any period is aggregated — a frame whose
     /// spec asks for, say, the `max` of a `str` column is rejected up front, by
     /// `cumulate` and by a `time_frame` frame's construction alike.
+    #[doc(hidden)]
     pub fn check(&self, df: &DataFrame) -> Result<()> {
         for (name, col) in df.names().iter().zip(df.columns()) {
-            let op = self.agg_for(name).as_combine_op();
+            let op = self.op_for(name);
             if !op.supports(col.dtype()) {
                 return Err(VolasError::DType(format!(
-                    "cumulators: cannot {} the {} column {name:?}",
+                    "aggregation spec: cannot {} the {} column {name:?}",
                     op.name(),
                     col.dtype()
                 )));
@@ -474,7 +489,7 @@ mod tests {
         spec.set("sym", Agg::Max);
         assert_eq!(
             spec.check(&df).unwrap_err(),
-            VolasError::DType("cumulators: cannot max the str column \"sym\"".into())
+            VolasError::DType("aggregation spec: cannot max the str column \"sym\"".into())
         );
     }
 

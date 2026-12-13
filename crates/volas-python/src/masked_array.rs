@@ -255,8 +255,7 @@ impl<'py> MaskedArrayPlan<'py> {
         let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
         self.contract.check_array(&data)?;
         let dtype = data.dtype();
-        let na = dtype.getattr_opt("na_object")?;
-        let na_is_nan = na.as_ref().is_some_and(crate::array_like::is_float_nan);
+        let sentinel = crate::array_like::NaSentinel::from_attr(dtype.as_any(), "na_object")?;
         let mut cells = volas_core::reserve_rows(rows, "unmasked NumPy values").map_err(pyerr)?;
         let py = self.v.py();
         let mut held = (rows as u128).saturating_mul(2 + LIST_SLOT as u128);
@@ -270,7 +269,7 @@ impl<'py> MaskedArrayPlan<'py> {
                     &[row.into_pyobject(py)?.into_any()],
                     None,
                 )?;
-                if crate::array_like::matches_na_sentinel(&value, na.as_ref(), na_is_nan) {
+                if sentinel.matches(&value) {
                     py.None().into_bound(py)
                 } else {
                     value
@@ -292,11 +291,10 @@ impl<'py> MaskedArrayPlan<'py> {
             .contract
             .within(budget.limit().saturating_sub(held) as u64)
             .with_column_name(column_name);
-        let read = || cells.iter().cloned();
         match planned.budget().dtype() {
-            Some(dtype) => crate::sequence::declared_column(read, rows, dtype, Some(&planned)),
-            None => crate::sequence::CellLayout::read(read(), rows, planned.mode())?
-                .build(read, Some(&planned)),
+            Some(dtype) => crate::sequence::declared_column(&cells, dtype, Some(&planned)),
+            None => crate::sequence::CellLayout::read_slice(&cells, planned.mode())?
+                .build_slice(&cells, Some(&planned)),
         }
     }
 }

@@ -534,7 +534,7 @@ def test_pickle_rejects_mismatched_aggregate_dtype_atomically():
     assert dtype == "int64" and raw_dtype == "float64"
 
     corrupt = {**record, "columns": [(raw_dtype, counts.astype(raw_dtype), mask)]}
-    with pytest.raises(ValueError, match="the time_frame state is not the frame's own"):
+    with pytest.raises(ValueError, match="restored period state does not match its frame"):
         load(corrupt)
 
     restored = load(record)
@@ -830,8 +830,12 @@ def test_pickle_rejects_invalid_source_binding_and_words_without_publishing():
 
     changed_schema = frame.copy()
     changed_schema["close"] = close.astype("float32")
-    with pytest.raises(ValueError, match="binding key"):
-        changed_schema.__reduce__()
+    restored_stale = pickle.loads(pickle.dumps(changed_schema))
+    for candidate in (changed_schema, restored_stale):
+        with pytest.raises(ValueError, match="after a column write"):
+            candidate.to_numpy()
+    restored_stale.fulfill()
+    np.testing.assert_array_equal(restored_stale[directive].to_numpy(), restored_stale.exec(directive))
 
 
 @pytest.mark.parametrize("channel", ["words", "mask"])

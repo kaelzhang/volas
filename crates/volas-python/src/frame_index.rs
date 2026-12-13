@@ -1,7 +1,6 @@
 //! The DataFrame indexing surface: the `.iloc` / `.loc` / `.iat` / `.at`
 //! accessors, axis resolution, and assignment-value coercion.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::slice::PySliceIndices;
 use pyo3::types::{PySlice, PyString, PyTuple};
@@ -310,33 +309,20 @@ pub(crate) fn loc_row_axis<'py>(
 /// any other key. A period no row falls in is a `KeyError`. The one reading of a period
 /// key, for every `.loc` read and write.
 pub(crate) fn period_rows(key: &Bound<'_, PyAny>, labels: &Labels<'_>) -> PyResult<Option<RowSel>> {
-    let (IndexKind::Datetime(_, tz), Ok(text)) = (labels.index.kind(), key.extract::<String>()) else {
+    let Ok(text) = key.extract::<String>() else {
         return Ok(None);
     };
-    let Some((lo, hi, _)) = tz.period_of_text(&text, 2).map_err(pyerr)? else {
+    let Some(selected) = labels
+        .index
+        .period_rows(&text, volas_core::PeriodGranularity::YearMonth, labels.rows.clone())
+        .map_err(pyerr)?
+    else {
         return Ok(None);
     };
-    let in_period = |i: usize| {
-        labels
-            .index
-            .label_at(i)
-            .as_i64()
-            .is_some_and(|ns| ns >= lo && ns < hi)
-    };
-    let count = labels.rows.clone().filter(|&i| in_period(i)).count();
-    if count == 0 {
-        return Err(crate::errors::key_err(format!("label {text:?} not found")));
-    }
-    let mut positions = volas_core::reserve_rows(count, "datetime label positions").map_err(pyerr)?;
-    positions.extend(
-        labels
-            .rows
-            .clone()
-            .filter(|&i| in_period(i))
-            .map(|i| i - labels.rows.start),
-    );
-    // contiguous on an increasing index: the selection continues
-    Ok(Some(RowSel::Positions(positions)))
+    Ok(Some(match selected {
+        volas_core::PeriodRows::Range(range) => RowSel::range(range.start, range.end),
+        volas_core::PeriodRows::Positions(positions) => RowSel::Positions(positions),
+    }))
 }
 
 /// Resolve a `loc` column axis (name / name-list / inclusive name-slice) to
@@ -539,6 +525,10 @@ impl PyDataFrame {
             return Err(crate::errors::type_err("array assignment requires a single selected column"));
         }
         let count = columns.len();
+        if count == 0 {
+            crate::cell_scalar::CellScalar::of(value)?.require_supported()?;
+            return self.write_cells(Vec::new());
+        }
         if count == 1 {
             let j = columns[0];
             let values = resolve_assignment(value, self.inner.frame().columns()[j].dtype(), &self.meta().labels(), &positions)?;
@@ -718,32 +708,39 @@ fn label_bounds<'py>(
                 }
             }
             Some(tz) if text => {
-                let parsed = tz.period_of_text(&obj.extract::<String>()?, 6).map_err(pyerr)
+                let raw = obj.extract::<String>()?;
+                let parsed = tz
+                    .period_of_text(&raw, volas_core::PeriodGranularity::Second.max_fields())
                     .and_then(|period| match period {
                         Some((start, end, _)) => Ok(if stop { end - 1 } else { start }),
-                        None => crate::scalar::parse_timestamp_arg(&obj, Some(tz)),
+                        None => match volas_core::datetime::locate_ns_in_tz(&raw, tz)? {
+                            volas_core::datetime::TextInstant::Exact(ns) => Ok(ns),
+                            volas_core::datetime::TextInstant::Between { floor, ceil } => {
+                                Ok(if stop { floor } else { ceil })
+                            }
+                        },
                     });
                 let ns = match parsed {
                     Ok(ns) => ns,
-                    Err(e) if e.is_instance_of::<PyValueError>(obj.py()) => {
+                    Err(err @ volas_core::VolasError::Value(_)) => {
                         return Err(crate::array_like::DeferredError::InvalidDatetimeSliceBound {
                             obj,
-                            cause: e,
+                            cause: pyerr(err),
                         });
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(err) => return Err(pyerr(err).into()),
                 };
                 Label::I64(ns)
             }
-            Some(tz) => match crate::convert::parse_ts_for_label(&obj, tz) {
+            Some(tz) => match crate::convert::parse_ts_for_slice_bound(&obj, tz) {
                 Ok(ns) => Label::I64(ns),
-                Err(e) if e.is_instance_of::<PyTypeError>(obj.py()) => {
+                Err(crate::convert::LabelBoundTsError::BadType) => {
                     return Err(crate::array_like::DeferredError::BadSliceBound {
                         kind: "a datetime",
                         obj,
                     });
                 }
-                Err(e) => return Err(e.into()),
+                Err(crate::convert::LabelBoundTsError::Other(e)) => return Err(e.into()),
             },
         };
         Ok(Some(if text {
@@ -939,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn period_rows_returns_memory_error_when_allocator_refuses() {
+    fn period_rows_returns_stride_without_allocating_position_vector() {
         crate::entry_budget::initialize();
         Python::attach(|py| {
             let n = 1003usize;
@@ -953,9 +950,8 @@ mod tests {
                 std::mem::align_of::<usize>(),
                 || period_rows(&key, &labels),
             );
-            assert!(fired, "expected period_rows allocation to hit refusal");
-            let Err(err) = res else { panic!("expected MemoryError") };
-            assert!(err.is_instance_of::<PyMemoryError>(py));
+            assert!(!fired, "monotonic datetime index period_rows must not allocate a positions Vec");
+            assert!(matches!(res, Ok(Some(RowSel::Stride(_)))));
         });
     }
 

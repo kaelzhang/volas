@@ -21,7 +21,8 @@ pub struct CacheSession<'id> {
     advanced: Option<(Candidate, Scalar)>,
     word_scratch: Option<WordScratch>,
     dtype: DType,
-    workspace: Option<AdmittedWorkspace>,
+    workspace: AdmittedWorkspace,
+    fresh_workspace: bool,
     _call: PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
@@ -67,7 +68,7 @@ impl CacheSession<'_> {
             &[f64],
             usize,
             &mut [f64],
-            Option<&AdmittedWorkspace>,
+            &AdmittedWorkspace,
             u128,
         ) -> Result<Option<Scalar>>,
     ) -> Result<Option<Scalar>> {
@@ -77,23 +78,23 @@ impl CacheSession<'_> {
         let mut scratch = WordScratch::take(
             self.snapshot_words(),
             self.resident(),
-            self.workspace.as_ref(),
+            &self.workspace,
         )?;
         let mut candidate = None;
         if !self.committed.can_step_words() {
-            self.stage_word_copy(&mut candidate)?;
+            self.stage_word_copy(&mut candidate, scratch.allocated_bytes())?;
         }
         let source = candidate.as_ref().unwrap_or(&self.committed);
         let words = source.words().expect("an exclusive word session");
         let resident = self.resident()
-            + WordScratch::active_bytes()
+            + scratch.allocated_bytes()
             + candidate.as_ref().map_or(0, StateBuffer::allocated_bytes);
         let Some(value) = step(
             frame,
             words,
             frame.origin,
             scratch.words(),
-            self.workspace.as_ref(),
+            &self.workspace,
             resident,
         )?
         else {
@@ -132,29 +133,27 @@ impl CacheSession<'_> {
 
     fn resident(&self) -> u128 {
         StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()])
+            .saturating_add(self.word_scratch.as_ref().map_or(0, WordScratch::allocated_bytes))
     }
 
     fn state_resident(&self) -> u128 {
-        let workspace = self.workspace.as_ref();
-        self.committed.workspace_resident(workspace)
-            + self
-                .before
-                .as_ref()
-                .map_or(0, |state| state.workspace_resident(workspace))
+        if self.fresh_workspace {
+            StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()])
+        } else {
+            self.committed.workspace_resident(&self.workspace)
+                + self
+                    .before
+                    .as_ref()
+                    .map_or(0, |state| state.workspace_resident(&self.workspace))
+        }
     }
 
     pub(crate) fn recovery_workspace(
         &self,
-        role: &'static str,
+        _role: &'static str,
         resident: u128,
     ) -> Result<AdmittedWorkspace> {
-        let resident = resident
-            .saturating_add(self.resident())
-            .saturating_add(WordScratch::active_bytes());
-        if let Some(workspace) = &self.workspace {
-            return Ok(workspace.with_resident(resident));
-        }
-        AdmittedWorkspace::host_scratch(role, resident)
+        Ok(self.workspace.with_resident(resident.saturating_add(self.resident())))
     }
 
     pub(crate) fn snapshot_words(&self) -> usize {
@@ -162,14 +161,8 @@ impl CacheSession<'_> {
     }
 
     pub(crate) fn admit_ring_layouts(&self, count: usize) -> Result<()> {
-        let resident = self.resident() + WordScratch::active_bytes();
-        let bytes = resident + count as u128 * size_of::<RingLayout>() as u128;
-        match &self.workspace {
-            Some(workspace) => workspace.check(count, bytes),
-            None => {
-                MemoryBudget::host_default().check_transient(count, bytes, "rolling state layouts")
-            }
-        }
+        let bytes = self.resident() + count as u128 * size_of::<RingLayout>() as u128;
+        self.workspace.check(count, bytes)
     }
 
     pub fn step_ring_words(
@@ -202,7 +195,7 @@ impl CacheSession<'_> {
         step: impl FnOnce(
             &LiveFrame,
             &mut RingStep<'_>,
-            Option<&AdmittedWorkspace>,
+            &AdmittedWorkspace,
             u128,
         ) -> Result<Option<Scalar>>,
     ) -> Result<Option<Scalar>> {
@@ -215,15 +208,15 @@ impl CacheSession<'_> {
         } else {
             0
         };
-        let resident = self.resident() + WordScratch::active_bytes() + layout_bytes;
+        let resident = self.resident() + layout_bytes;
         if !self.committed.ring_is_exclusive() {
-            let opening = self.state_resident() + WordScratch::active_bytes() + layout_bytes;
+            let opening = self.state_resident() + layout_bytes;
             copy = self.committed.open_ring(
                 layouts,
                 decode,
                 encode,
                 opening,
-                self.workspace.as_ref(),
+                &self.workspace,
             )?;
             if copy.is_none() {
                 return Ok(None);
@@ -237,7 +230,7 @@ impl CacheSession<'_> {
         if !ring.matches(layouts) {
             return Ok(None);
         }
-        let Some(value) = step(frame, &mut ring, self.workspace.as_ref(), resident)? else {
+        let Some(value) = step(frame, &mut ring, &self.workspace, resident)? else {
             return Ok(None);
         };
         Self::check_value(self.dtype, value)?;
@@ -250,11 +243,11 @@ impl CacheSession<'_> {
 
     #[cold]
     #[inline(never)]
-    fn stage_word_copy(&self, candidate: &mut Option<StateBuffer>) -> Result<()> {
-        let resident = self.state_resident() + WordScratch::active_bytes();
+    fn stage_word_copy(&self, candidate: &mut Option<StateBuffer>, scratch_bytes: u128) -> Result<()> {
+        let resident = self.state_resident() + scratch_bytes;
         *candidate = Some(
             self.committed
-                .copy_word_session(resident, self.workspace.as_ref())?,
+                .copy_word_session(resident, &self.workspace)?,
         );
         Ok(())
     }
@@ -280,9 +273,9 @@ impl CacheSession<'_> {
             *staged = Some(next);
             Candidate::Exclusive(StagedWrite::Activity)
         } else {
-            let resident = self.state_resident() + WordScratch::active_bytes();
+            let resident = self.state_resident();
             let mut copy = None;
-            StateBuffer::stage_inline_copy(&mut copy, next, resident, self.workspace.as_ref())?;
+            StateBuffer::stage_inline_copy(&mut copy, next, resident, &self.workspace)?;
             Candidate::Copied(copy.expect("an initialized inline continuation"))
         };
         self.advanced = Some((candidate, value));
@@ -305,7 +298,7 @@ impl LiveFrame {
     /// let mut df = LiveFrame::new(x(vec![1.0, 2.0])?)?;
     /// let ast = volas_directive::parse("x")?;
     /// let reach = Reach { lookback: 0, resume: 0, continuation: 0, history: History::Recursive };
-    /// let options = volas_core::IndicatorOptions::default();
+    /// let options = volas_compute::IndicatorOptions::default();
     /// let binding_key = Arc::from("sum:x");
     /// let source_binding = Some(df.checkpoint_binding(Arc::clone(&binding_key), options, 0, 2)?);
     /// df.publish_computed("sum", CachePublication::Install {
@@ -334,12 +327,14 @@ impl LiveFrame {
     ///     let _ = a.advance_computed("x", |_, session| { kept = Some(session); Ok(()) });
     /// }
     /// ```
+    #[doc(hidden)]
     pub fn advance_computed(
         &mut self,
         name: &str,
         advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<Scalar>> {
-        self.advance_computed_impl(name, None, advance)
+        let workspace = MemoryBudget::host_default().workspace("cache row advance");
+        self.advance_computed_with(name, &workspace, true, advance)
     }
 
     pub(crate) fn advance_computed_in(
@@ -348,19 +343,19 @@ impl LiveFrame {
         workspace: &AdmittedWorkspace,
         advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<Scalar>> {
-        self.advance_computed_impl(name, Some(workspace.clone()), advance)
+        self.advance_computed_with(name, workspace, false, advance)
     }
 
-    fn advance_computed_impl(
+    fn advance_computed_with(
         &mut self,
         name: &str,
-        workspace: Option<AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
+        fresh_workspace: bool,
         advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<Scalar>> {
-        let Some((pos, prior, mut session)) = self.lend_computed(name)? else {
+        let Some((pos, prior, mut session)) = self.lend_computed(name, workspace.clone(), fresh_workspace)? else {
             return Ok(None);
         };
-        session.workspace = workspace;
         let frame = &*self;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             advance(frame, &mut session)
@@ -375,17 +370,14 @@ impl LiveFrame {
                         copy.allocated_bytes()
                     }
                 };
-                let resident = session.resident() + copied + WordScratch::active_bytes();
-                let step_budget = match session.workspace.as_ref() {
-                    Some(workspace) => match workspace.memory_budget(1, resident) {
-                        Ok(budget) => budget,
-                        Err(error) => {
-                            drop(candidate);
-                            self.hand_back(name, session);
-                            return Err(error);
-                        }
-                    },
-                    None => MemoryBudget::host_default(),
+                let resident = session.resident() + copied;
+                let step_budget = match session.workspace.sub_budget(1, resident) {
+                    Ok(budget) => budget,
+                    Err(error) => {
+                        drop(candidate);
+                        self.hand_back(name, session);
+                        return Err(error);
+                    }
                 };
                 let bindings = match self.prepare_step_proofs(name, prior, &step_budget) {
                     Ok(bindings) => bindings,
@@ -405,7 +397,7 @@ impl LiveFrame {
                     row,
                     missing,
                     resident + proof_bytes,
-                    session.workspace.as_ref(),
+                    &session.workspace,
                     "cache row publication",
                 );
                 if let Err(error) = prepared {
@@ -430,6 +422,8 @@ impl LiveFrame {
     fn lend_computed<'id>(
         &mut self,
         name: &str,
+        workspace: AdmittedWorkspace,
+        fresh_workspace: bool,
     ) -> Result<Option<(usize, CheckpointBinding, CacheSession<'id>)>> {
         let (origin, height) = (self.origin, self.frame.height());
         let proof = self.computed_state_binding(name, false).cloned();
@@ -464,7 +458,8 @@ impl LiveFrame {
                 dtype,
                 advanced: None,
                 word_scratch: None,
-                workspace: None,
+                workspace,
+                fresh_workspace,
                 _call: PhantomData,
             },
         )))

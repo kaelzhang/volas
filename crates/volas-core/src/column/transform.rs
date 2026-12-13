@@ -252,13 +252,14 @@ impl Column {
     }
 
     pub(super) fn clip_kernel(&self, lower: Option<ClipBound>, upper: Option<ClipBound>) -> Result<Column> {
-        ClipBound::validate_interval(lower, upper)?;
-        let lower = lower.filter(|b| !b.is_nan());
-        let upper = upper.filter(|b| !b.is_nan());
         let dtype = self.dtype();
-        let output = ClipBound::output_dtype(dtype, lower, upper).ok_or_else(|| {
+        let lower_clean = lower.filter(|b| !b.is_nan());
+        let upper_clean = upper.filter(|b| !b.is_nan());
+        let output = ClipBound::output_dtype(dtype, lower_clean, upper_clean).ok_or_else(|| {
             VolasError::DType(format!("cannot clip a {dtype} column"))
         })?;
+        ClipBound::validate_interval(lower, upper)?;
+        let (lower, upper) = (lower_clean, upper_clean);
         let as_int = |b: ClipBound| b.integer().expect("bounds fit the output dtype");
         let float_bounds = || -> Result<_> {
             Ok((lower.map(ClipBound::float).transpose()?, upper.map(ClipBound::float).transpose()?))
@@ -464,6 +465,7 @@ impl Column {
         })
     }
 
+    #[doc(hidden)]
     pub fn drop_nans_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         let role = "drop NaN values";
         let layout = |rows| (
@@ -496,6 +498,7 @@ impl Column {
     }
 
     /// Interpolate between present neighbors in one admitted float buffer.
+    #[doc(hidden)]
     pub fn interpolate(&self, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
         let plan = super::ColumnOpPlan::for_columns(
@@ -542,6 +545,7 @@ impl Column {
     }
 
     /// Evaluate a float-domain transform directly in its admitted result buffer.
+    #[doc(hidden)]
     pub fn math_transform(&self, map: impl Fn(f64) -> f64, budget: &mut crate::MemoryBudget) -> Result<Column> {
         self.require_numeric()?;
         let plan = super::ColumnOpPlan::for_fixed_output(DType::F64, self.len(), false, "math transform bytes");

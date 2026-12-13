@@ -10,9 +10,8 @@ use volas_compute::indicators as ind;
 use volas_compute::metadata::{DirectionalLine, FiniteComposition};
 use volas_compute::window;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
-use volas_core::{
-    Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, ReductionOptions,
-};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, ReductionOptions};
+use volas_compute::IndicatorOptions;
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -50,15 +49,18 @@ unsafe impl GlobalAlloc for CostAllocator {
                 let _ = ZEROED_BYTES.try_with(|z| z.set(z.get() + layout.size()));
             }
         });
+        // SAFETY: forwards the caller's layout unchanged to System.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr was allocated by System with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record_count(new_size);
+        // SAFETY: ptr and layout came from System; new_size satisfies GlobalAlloc::realloc.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

@@ -1,7 +1,8 @@
-use crate::{indicators as prod, pass::ValueSink, raw::indicators as raw, IndicatorCodec, IndicatorKernel};
+use crate::{indicators as prod, raw::indicators as raw, IndicatorCodec, IndicatorKernel};
 use crate::raw::indicators::test_support::{budget as host_budget, col, prop_options, values as col_values};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
-use volas_core::{Clock, Reduction, VolasError};
+use volas_core::{Reduction, VolasError};
+use crate::{Clock, IndicatorOptions};
 
 fn encode_words(codec: &IndicatorCodec, state: &crate::IndicatorState) -> Vec<f64> {
     let mut words = vec![0.0; state.word_len()];
@@ -207,7 +208,7 @@ fn minimal_admitted_cap(
 #[test]
 fn mavp_dense_wma_and_sma_recovery_respect_request_budget() {
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     let base: Vec<f64> = (-1000..=1000)
         .step_by(71)
@@ -252,7 +253,7 @@ fn mavp_dense_wma_and_sma_recovery_respect_request_budget() {
 #[test]
 fn dense_sma_and_vr_recovery_respect_request_budget() {
     use crate::{indicators, kernels};
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     let base: Vec<f64> = (-1000..=1000)
         .step_by(71)
@@ -317,7 +318,7 @@ fn dense_sma_and_vr_recovery_respect_request_budget() {
 #[test]
 fn batch_entries_cmf_and_cci_non_dense_recovery_respect_request_budget() {
     use crate::indicators;
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     let base: Vec<f64> = (-1000..=1000)
         .step_by(71)
@@ -384,7 +385,7 @@ fn batch_entries_cmf_and_cci_non_dense_recovery_respect_request_budget() {
 #[test]
 fn moving_average_difference_dense_recovery_respects_request_budget() {
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     // Wide exponent span exceeding Partials::INLINE (16 * 53 = 848 bits) so exact
     // recovery spills beyond inline stack storage and must respect the request budget.
@@ -435,7 +436,7 @@ fn moving_average_difference_dense_recovery_respects_request_budget() {
 #[test]
 fn mfi_dense_nonfinite_and_wide_recovery_respect_request_budget() {
     use crate::indicators;
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     let period = 20;
     let n = 28;
@@ -494,7 +495,7 @@ fn mfi_dense_nonfinite_and_wide_recovery_respect_request_budget() {
 #[test]
 fn ultosc_and_imi_wide_recovery_respect_request_budget() {
     use crate::indicators;
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     let n = 30;
     let ord_h = Column::f64(vec![102.0; n]);
@@ -542,7 +543,7 @@ fn ultosc_and_imi_wide_recovery_respect_request_budget() {
 #[test]
 fn group_wide_ring_recoveries_respect_request_budget() {
     use crate::indicators;
-    use volas_core::{Column, IndicatorOptions};
+    use volas_core::Column;
 
     let n = 32;
     let period = 20;
@@ -600,21 +601,14 @@ fn group_wide_ring_recoveries_respect_request_budget() {
 fn pass_output_respects_workspace_cap() {
     let data: Vec<f64> = (1..=32).map(|i| 10.0 + i as f64).collect();
     let other: Vec<f64> = (1..=32).map(|i| 20.0 + (i * 3 % 11) as f64).collect();
-    let tight = || Some(workspace(16));
+    let tight = || workspace(16);
 
     assert!(matches!(
-        ValueSink::run(tight(), |sink| Ok(raw::linreg_pass_with(
-            &data,
-            4,
-            raw::LinregLine::Value,
-            0,
-            false,
-            sink
-        ))),
+        raw::linreg_pass_with(&data, 4, raw::LinregLine::Value, 0, false, &tight()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        ValueSink::run(tight(), |sink| Ok(raw::stddev_pass(&data, 4, 1.0, 0, sink))),
+        raw::stddev_pass(&data, 4, 1.0, 0, &tight()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
@@ -623,19 +617,17 @@ fn pass_output_respects_workspace_cap() {
             &volas_core::Column::f64(other.clone()),
             4,
             0,
-            volas_core::IndicatorOptions::default(),
+            crate::IndicatorOptions::default(),
             &mut volas_core::MemoryBudget::with_cap(Some(1)),
         ),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        ValueSink::run(tight(), |sink| Ok(raw::beta_pass(
-            &data, &other, 4, 0, sink
-        ))),
+        raw::beta_pass(&data, &other, 4, 0, &tight()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        ValueSink::run(tight(), |sink| Ok(raw::wma_pass(&data, 4, 0, sink))),
+        raw::wma_pass(&data, 4, 0, &tight()),
         Err(VolasError::Memory(_))
     ));
 }
@@ -656,7 +648,7 @@ fn squeeze_selected_residuals_respect_workspace_cap() {
             period,
             0,
             &positions,
-            Some(&tight)
+            &tight
         ),
         Err(VolasError::Memory(_))
     ));
@@ -669,16 +661,16 @@ fn van_herk_respects_workspace_cap() {
     let out_only = (data.len() * size_of::<f64>()) as u64;
     let tight = workspace(out_only + 8);
     assert!(matches!(
-        crate::raw::kernels::rolling_max_in(&data, period, Some(&tight)),
+        crate::raw::kernels::rolling_max_in(&data, period, &tight),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        crate::raw::kernels::rolling_min_in(&data, period, Some(&tight)),
+        crate::raw::kernels::rolling_min_in(&data, period, &tight),
         Err(VolasError::Memory(_))
     ));
     let sufficient = workspace(out_only + (period * size_of::<f64>()) as u64 + 64);
-    assert!(crate::raw::kernels::rolling_max_in(&data, period, Some(&sufficient)).is_ok());
-    assert!(crate::raw::kernels::rolling_min_in(&data, period, Some(&sufficient)).is_ok());
+    assert!(crate::raw::kernels::rolling_max_in(&data, period, &sufficient).is_ok());
+    assert!(crate::raw::kernels::rolling_min_in(&data, period, &sufficient).is_ok());
 }
 
 #[test]
@@ -704,7 +696,7 @@ fn squeeze_wide_recovery_respects_spill_budget() {
     let tight = workspace(base_live + deque_bytes + ring_bytes + 64);
     assert!(
         matches!(
-            raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, Some(&tight)),
+            raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, &tight),
             Err(VolasError::Memory(_))
         ),
         "squeeze_momentum_wide must enforce SpillBudget on residual/total/ages heap spills"
@@ -712,7 +704,7 @@ fn squeeze_wide_recovery_respects_spill_budget() {
 
     let generous = workspace(1 << 20);
     let out =
-        raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, Some(&generous))
+        raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, &generous)
             .expect("generous workspace must succeed");
     assert_eq!(out.len(), len);
     assert!(out[len - 1].is_finite());
@@ -728,17 +720,17 @@ fn beta_recovery_respects_spill_budget() {
     let y: Vec<f64> = (0..len).map(|i| 1.0 + i as f64 * 0.25).collect();
 
     let out_bytes = (len * size_of::<f64>()) as u64;
-    let tight = Some(workspace(out_bytes + 1024));
+    let tight = workspace(out_bytes + 1024);
     assert!(
         matches!(
-            ValueSink::run(tight, |sink| Ok(raw::beta_pass(&x, &y, period, 0, sink))),
+            raw::beta_pass(&x, &y, period, 0, &tight),
             Err(VolasError::Memory(_))
         ),
         "beta_pass recovery must enforce SpillBudget on SlidingBetaState"
     );
 
-    let generous = Some(workspace(1 << 20));
-    let out = ValueSink::run(generous, |sink| Ok(raw::beta_pass(&x, &y, period, 0, sink)))
+    let generous = workspace(1 << 20);
+    let out = raw::beta_pass(&x, &y, period, 0, &generous)
         .expect("generous workspace must succeed");
     assert_eq!(out.len(), len);
     assert!(out[len - 1].is_finite());
@@ -753,34 +745,18 @@ fn linreg_nonfinite_recovery_respects_spill_budget() {
         .collect();
 
     let out_bytes = (len * size_of::<f64>()) as u64;
-    let tight = Some(workspace(out_bytes + 64));
+    let tight = workspace(out_bytes + 64);
     assert!(
         matches!(
-            ValueSink::run(tight, |sink| Ok(raw::linreg_pass_with(
-                &data,
-                period,
-                raw::LinregLine::Value,
-                0,
-                false,
-                sink
-            ))),
+            raw::linreg_pass_with(&data, period, raw::LinregLine::Value, 0, false, &tight),
             Err(VolasError::Memory(_))
         ),
         "linreg_nonfinite must enforce SpillBudget on SlidingLinearState"
     );
 
-    let generous = Some(workspace(1 << 20));
-    let out = ValueSink::run(generous, |sink| {
-        Ok(raw::linreg_pass_with(
-            &data,
-            period,
-            raw::LinregLine::Value,
-            0,
-            false,
-            sink,
-        ))
-    })
-    .expect("generous workspace must succeed");
+    let generous = workspace(1 << 20);
+    let out = raw::linreg_pass_with(&data, period, raw::LinregLine::Value, 0, false, &generous)
+        .expect("generous workspace must succeed");
     assert_eq!(out.len(), len);
     assert!(out[len - 1].is_finite());
 }
@@ -794,21 +770,19 @@ fn recursive_ppo_identity_stage_admits_value_pass_against_workspace() {
 
     assert!(
         matches!(
-            ValueSink::run(Some(workspace(line_bytes - 1)), |sink| Ok(fast.pass(&prices, 0, sink))),
+            fast.pass(&prices, 0, &workspace(line_bytes - 1)),
             Err(VolasError::Memory(_))
         ),
         "identity stage in value-only pass must admit its copy against workspace"
     );
-    let admitted = ValueSink::run(Some(workspace(line_bytes)), |sink| Ok(fast.pass(&prices, 0, sink)))
+    let admitted = fast.pass(&prices, 0, &workspace(line_bytes))
         .expect("exact workspace must admit identity stage")
         .unwrap();
     check_bits(&admitted, &prices);
 
-    let expected = ValueSink::run(None, |sink| Ok(ppo.pass(&prices, 0, true, sink))).unwrap();
-    let got = ValueSink::run(Some(workspace(2 * line_bytes)), |sink| {
-        Ok(ppo.pass(&prices, 0, true, sink))
-    })
-    .expect("two-line workspace must admit RecursivePpo(1, 2, 1)");
+    let expected = ppo.pass(&prices, 0, true, &workspace(1 << 20)).unwrap();
+    let got = ppo.pass(&prices, 0, true, &workspace(2 * line_bytes))
+        .expect("two-line workspace must admit RecursivePpo(1, 2, 1)");
     check_bits(&got, &expected);
 }
 
@@ -822,15 +796,13 @@ fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
     let full_bytes = (leading.len() * size_of::<f64>()) as u64;
     assert!(
         matches!(
-            ValueSink::run(Some(workspace(suffix_bytes)), |sink| Ok(kama.pass(&leading, 0, sink))),
+            kama.pass(&leading, 0, &workspace(suffix_bytes)),
             Err(VolasError::Memory(_))
         ),
         "value-only pass must admit try_scatter growth against workspace"
     );
-    let expected_leading = ValueSink::run(None, |sink| Ok(kama.pass(&leading, 0, sink)))
-        .unwrap()
-        .unwrap();
-    let got_leading = ValueSink::run(Some(workspace(full_bytes)), |sink| Ok(kama.pass(&leading, 0, sink)))
+    let expected_leading = kama.pass(&leading, 0, &workspace(1 << 20)).unwrap().unwrap();
+    let got_leading = kama.pass(&leading, 0, &workspace(full_bytes))
         .expect("full-length workspace must admit leading-NaN scatter")
         .unwrap();
     check_bits(&got_leading, &expected_leading);
@@ -840,15 +812,13 @@ fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
     let ema = raw::MaStage::new(2, 1).unwrap();
     assert!(
         matches!(
-            ValueSink::run(Some(workspace(0)), |sink| Ok(ema.pass(&sparse, 0, sink))),
+            ema.pass(&sparse, 0, &workspace(0)),
             Err(VolasError::Memory(_))
         ),
         "value-only pass must admit NaNRows::try_of against workspace"
     );
-    let expected_sparse = ValueSink::run(None, |sink| Ok(ema.pass(&sparse, 0, sink)))
-        .unwrap()
-        .unwrap();
-    let got_sparse = ValueSink::run(Some(workspace(4096)), |sink| Ok(ema.pass(&sparse, 0, sink)))
+    let expected_sparse = ema.pass(&sparse, 0, &workspace(1 << 20)).unwrap().unwrap();
+    let got_sparse = ema.pass(&sparse, 0, &workspace(4096))
         .expect("generous workspace must admit sparse value-only pass")
         .unwrap();
     check_bits(&got_sparse, &expected_sparse);
@@ -856,7 +826,7 @@ fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
 
 #[test]
 fn ichimoku_senkou_admits_suffix_buffer_against_budget() {
-    use volas_core::{Column, IndicatorOptions, MemoryBudget};
+    use volas_core::{Column, MemoryBudget};
     let n = 64;
     let high_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0 + 2.0).collect();
     let low_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).sin() * 5.0 - 2.0).collect();
@@ -906,7 +876,7 @@ fn ichimoku_senkou_admits_suffix_buffer_against_budget() {
         let mut generous = MemoryBudget::with_cap(Some(1 << 20));
         let col = crate::indicators::ichimoku(&high, &low, &close, tenkan, kijun, sb, line_kind, 0, opts, &mut generous).unwrap();
         let got: Vec<f64> = (0..n).map(|i| if col.is_valid(i) { col.get_f64(i) } else { f64::NAN }).collect();
-        let expected = raw::ichimoku_with_workspace(&high_v, &low_v, &close_v, tenkan, kijun, sb, line_kind, false, None).unwrap();
+        let expected = raw::ichimoku_with_workspace(&high_v, &low_v, &close_v, tenkan, kijun, sb, line_kind, false, &workspace(1 << 20)).unwrap();
         check_bits(&got, &expected);
     }
 }
@@ -923,20 +893,20 @@ fn brar_and_vortex_settle_admit_all_buffers_against_workspace() {
     // BRAR holds inputs (2 lines) + means (2 lines) = 4 lines simultaneously.
     assert!(
         matches!(
-            raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, Some(&workspace(4 * line - 1))),
+            raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, &workspace(4 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "brar_ar must admit inputs + means against workspace"
     );
     assert!(
         matches!(
-            raw::brar_br_with_workspace(&high, &low, &close, 4, 0, Some(&workspace(4 * line - 1))),
+            raw::brar_br_with_workspace(&high, &low, &close, 4, 0, &workspace(4 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "brar_br must admit inputs + means against workspace"
     );
-    let brar_ar_ref = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, None).unwrap();
-    let brar_ar_got = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, Some(&workspace(4 * line))).unwrap();
+    let brar_ar_ref = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, &workspace(1 << 20)).unwrap();
+    let brar_ar_got = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, &workspace(4 * line)).unwrap();
     check_bits(&brar_ar_got, &brar_ar_ref);
 
     // Vortex settle path (triggered by an interior NaN) holds terms (2 lines) + means (2 lines) + out (1 line) = 5 lines.
@@ -944,13 +914,13 @@ fn brar_and_vortex_settle_admit_all_buffers_against_workspace() {
     vh[10] = f64::NAN;
     assert!(
         matches!(
-            raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, Some(&workspace(5 * line - 1))),
+            raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, &workspace(5 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "vortex_settle must admit output buffer against workspace"
     );
-    let vortex_ref = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, None).unwrap();
-    let vortex_got = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, Some(&workspace(8 * line))).unwrap();
+    let vortex_ref = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, &workspace(1 << 20)).unwrap();
+    let vortex_got = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, &workspace(8 * line)).unwrap();
     check_bits(&vortex_got, &vortex_ref);
 }
 
@@ -960,13 +930,13 @@ fn wma_pass_infinite_input_admits_output_against_workspace() {
     let line = (data.len() * size_of::<f64>()) as u64;
     assert!(
         matches!(
-            ValueSink::run(Some(workspace(line - 1)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))),
+            raw::wma_pass(&data, 2, 0, &workspace(line - 1)),
             Err(VolasError::Memory(_))
         ),
         "wma_pass infinite-input path must admit output against workspace"
     );
-    let expected = ValueSink::run(Some(workspace(1 << 20)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))).unwrap();
-    let got = ValueSink::run(Some(workspace(line)), |sink| Ok(raw::wma_pass(&data, 2, 0, sink))).unwrap();
+    let expected = raw::wma_pass(&data, 2, 0, &workspace(1 << 20)).unwrap();
+    let got = raw::wma_pass(&data, 2, 0, &workspace(line)).unwrap();
     check_bits(&got, &expected);
 }
 
@@ -982,17 +952,12 @@ fn wvad_pass_with_within_band_admits_against_workspace() {
     let fact = Some(volas_core::missing::InputFact::WithinBand);
     assert!(
         matches!(
-            ValueSink::run(Some(workspace(line - 1)), |sink| {
-                Ok(raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, sink))
-            }),
+            raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &workspace(line - 1)),
             Err(VolasError::Memory(_))
         ),
         "wvad_pass_with(WithinBand) must admit flows buffer against workspace"
     );
-    let expected = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &mut ());
-    let got = ValueSink::run(Some(workspace(2 * line)), |sink| {
-        Ok(raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, sink))
-    })
-    .unwrap();
+    let expected = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &workspace(1 << 20)).unwrap();
+    let got = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &workspace(2 * line)).unwrap();
     check_bits(&got, &expected);
 }

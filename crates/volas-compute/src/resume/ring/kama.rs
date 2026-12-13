@@ -13,11 +13,21 @@ struct Changes {
     direct: Numerator,
     fitted: Numerator,
     overflow: usize,
+    inf_edges: usize,
+    nan_edges: usize,
 }
 
 impl Changes {
+    fn update_nonfinite(&mut self, old: f64, new: f64, entering: bool) {
+        let count = if (new - old).abs().is_nan() { &mut self.nan_edges } else { &mut self.inf_edges };
+        if entering { *count += 1; } else { *count -= 1; }
+    }
+
     fn update(&mut self, old: f64, new: f64, scale: f64, entering: bool) {
-        if !old.is_finite() || !new.is_finite() { return; }
+        if !old.is_finite() || !new.is_finite() {
+            self.update_nonfinite(old, new, entering);
+            return;
+        }
         let sign = if entering { 1.0 } else { -1.0 };
         let delta = (new - old).abs();
         if delta.is_infinite() {
@@ -29,6 +39,8 @@ impl Changes {
     }
 
     fn alpha(self, start: f64, newest: f64, scale: f64) -> f64 {
+        if self.nan_edges != 0 { return f64::NAN; }
+        if self.inf_edges != 0 { return kama_sc(newest - start, f64::INFINITY); }
         let direct = if self.overflow == 0 { self.direct.mean([1, 1]) } else { f64::INFINITY };
         kama_sc_for::<false>(newest, start, direct, || {
             kama_sc(newest * scale - start * scale, self.fitted.mean([1, 1]))
@@ -51,7 +63,7 @@ pub(super) struct Kama {
 }
 
 impl Kama {
-    pub(super) const WORDS: usize = 4 + ScalePower::WORDS + 2 * Numerator::WORDS + 3;
+    pub(super) const WORDS: usize = 8 + ScalePower::WORDS + 2 * Numerator::WORDS + 3;
 
     pub(super) fn scale(span: usize) -> f64 { volas_numeric::algebra::fit(2usize.saturating_mul(span - 1)) }
 
@@ -64,17 +76,21 @@ impl Kama {
         if remaining != 0 {
             let previous = old(expired + remaining - 1);
             self.changes.update(previous, newest, scale, true);
-            self.poisoned |= !newest.is_finite();
+            self.poisoned |= newest.is_nan();
             if !self.poisoned && remaining + 1 == span {
                 let elapsed = if self.average.is_some() { elapsed } else { 1 };
                 let previous = self.average.unwrap_or(previous);
                 let alpha = self.changes.alpha(old(expired), newest, scale);
                 let (value, units) = kama_step_scaled(previous, self.units, newest, alpha, elapsed);
-                self.average = Some(value);
-                self.units = units;
+                if value.is_nan() {
+                    self.poisoned = true;
+                } else {
+                    self.average = Some(value);
+                    self.units = if value.is_finite() { units } else { ScalePower::PLAIN };
+                }
             }
         } else {
-            self.poisoned = !newest.is_finite();
+            self.poisoned = newest.is_nan();
         }
         if self.poisoned {
             self.average = None;
@@ -86,27 +102,36 @@ impl Kama {
 
     pub(super) fn advance_signal(&mut self, span: usize, remaining: usize, expired: usize, newest: [Wide; 2],
         elapsed: usize, old: impl Fn(usize) -> [Wide; 2]) {
-        let update = |sum: &mut Numerator, new: [Wide; 2], old: [Wide; 2], sign: f64| {
+        let update = |changes: &mut Changes, new: [Wide; 2], old: [Wide; 2], entering: bool| {
             if new[0].is_finite() && old[0].is_finite() {
-                sum.add_wide_product(difference(new[0], old[0]).abs() * sign, 1);
+                let sign = if entering { 1.0 } else { -1.0 };
+                changes.direct.add_wide_product(difference(new[0], old[0]).abs() * sign, 1);
+            } else {
+                changes.update_nonfinite(old[0].value(), new[0].value(), entering);
             }
         };
         if expired == 1 {
-            update(&mut self.changes.direct, old(1), old(0), -1.0);
+            update(&mut self.changes, old(1), old(0), false);
         }
-        self.poisoned |= !newest[0].is_finite();
+        self.poisoned |= newest[0].is_nan();
         if remaining != 0 {
             let previous = old(expired + remaining - 1);
-            update(&mut self.changes.direct, newest, previous, 1.0);
+            update(&mut self.changes, newest, previous, true);
             if !self.poisoned && remaining + 1 == span {
                 let start = old(expired)[0];
-                let volatility = self.changes.direct.mean([1, 1]);
-                let alpha = kama_sc_for::<false>(newest[0].value(), start.value(), volatility, || {
-                    kama_sc_wide_values(
-                        difference(newest[0], start).abs(),
-                        crate::raw::indicators::wide_window_sum(self.changes.direct),
-                    )
-                });
+                let alpha = if self.changes.nan_edges != 0 {
+                    f64::NAN
+                } else if self.changes.inf_edges != 0 {
+                    kama_sc(newest[0].value() - start.value(), f64::INFINITY)
+                } else {
+                    let volatility = self.changes.direct.mean([1, 1]);
+                    kama_sc_for::<false>(newest[0].value(), start.value(), volatility, || {
+                        kama_sc_wide_values(
+                            difference(newest[0], start).abs(),
+                            crate::raw::indicators::wide_window_sum(self.changes.direct),
+                        )
+                    })
+                };
                 let prior = self.extended.unwrap_or(previous[0]);
                 let (_, next, units) = kama_step_wide(
                     prior.at(-self.units.exponent()),
@@ -117,8 +142,12 @@ impl Kama {
                     alpha,
                     if self.extended.is_some() { elapsed } else { 1 },
                 );
-                self.units = units;
-                self.extended = Some(next);
+                if next.is_nan() {
+                    self.poisoned = true;
+                } else {
+                    self.units = if next.is_finite() { units } else { ScalePower::PLAIN };
+                    self.extended = Some(next);
+                }
             }
         }
         if self.poisoned {
@@ -136,7 +165,9 @@ impl Kama {
         words[0] = if self.poisoned { 2.0 } else if self.extended.is_some() { 3.0 } else if self.average.is_some() { 1.0 } else { 0.0 };
         words[1] = self.average.unwrap_or(0.0);
         write_integer(self.changes.overflow, &mut words[2..4]);
-        let (units, changes) = words[4..].split_at_mut(ScalePower::WORDS);
+        write_integer(self.changes.inf_edges, &mut words[4..6]);
+        write_integer(self.changes.nan_edges, &mut words[6..8]);
+        let (units, changes) = words[8..].split_at_mut(ScalePower::WORDS);
         units.copy_from_slice(&self.units.encode());
         let (direct, rest) = changes.split_at_mut(Numerator::WORDS);
         let (fitted, extended) = rest.split_at_mut(Numerator::WORDS);
@@ -153,27 +184,43 @@ impl Kama {
         let value = words.get(1);
         let average = match tag {
             0 | 2 | 3 if value.to_bits() == 0 => None,
-            1 if value.is_finite() => Some(value),
+            1 if !value.is_nan() => Some(value),
             _ => return None,
         };
         let overflow = read_integer(&words.array::<2>(2))?;
-        let units = ScalePower::decode(&words.array::<{ ScalePower::WORDS }>(4))?;
-        if (!units.is_decay() && units != ScalePower::LOWERED) || (average.is_none() && tag != 3 && !units.is_plain()) {
+        let inf_edges = read_integer(&words.array::<2>(4))?;
+        let nan_edges = read_integer(&words.array::<2>(6))?;
+        let units = ScalePower::decode(&words.array::<{ ScalePower::WORDS }>(8))?;
+        if (!units.is_decay() && units != ScalePower::LOWERED)
+            || (average.is_none() && tag != 3 && !units.is_plain())
+            || (average.is_some_and(|v| !v.is_finite()) && !units.is_plain())
+        {
             return None;
         }
-        let offset = 4 + ScalePower::WORDS;
+        let offset = 8 + ScalePower::WORDS;
         let direct = Numerator::read(words.sub(offset, Numerator::WORDS))?;
         let fitted = Numerator::read(words.sub(offset + Numerator::WORDS, Numerator::WORDS))?;
         let rest = words.sub(offset + 2 * Numerator::WORDS, 3);
         let extended = if tag == 3 {
             let value = Wide::from_state_words(rest.array(0))?;
-            if !value.is_finite() || !value.at(-units.exponent()).is_finite() { return None; }
+            if value.is_nan()
+                || (!value.is_finite() && !units.is_plain())
+                || (value.is_finite() && !value.at(-units.exponent()).is_finite())
+            {
+                return None;
+            }
             Some(value)
         } else {
             if !rest.is_zero() { return None; }
             None
         };
-        Some(Self { changes: Changes { direct, fitted, overflow }, average, units, poisoned: tag == 2, extended })
+        Some(Self {
+            changes: Changes { direct, fitted, overflow, inf_edges, nan_edges },
+            average,
+            units,
+            poisoned: tag == 2,
+            extended,
+        })
     }
 
     pub(super) fn inspect(self, span: usize, values: impl Iterator<Item = Option<f64>>) -> bool {
@@ -188,7 +235,7 @@ impl Kama {
                 changes.update(previous, value, scale, true);
             }
             previous = Some(value);
-            invalid |= !value.is_finite();
+            invalid |= value.is_nan();
             len += 1;
         }
         changes == self.changes
@@ -206,11 +253,15 @@ impl Kama {
         for value in values {
             let Some(value) = value else { return false; };
             if !value[1].is_zero() { return false; }
-            if let Some(old) = prior.filter(|old| old[0].is_finite()).filter(|_| value[0].is_finite()) {
-                changes.direct.add_wide_product(difference(value[0], old[0]).abs(), 1);
+            if let Some(old) = prior {
+                if old[0].is_finite() && value[0].is_finite() {
+                    changes.direct.add_wide_product(difference(value[0], old[0]).abs(), 1);
+                } else {
+                    changes.update_nonfinite(old[0].value(), value[0].value(), true);
+                }
             }
             prior = Some(value);
-            invalid |= !value[0].is_finite();
+            invalid |= value[0].is_nan();
             len += 1;
         }
         changes == self.changes

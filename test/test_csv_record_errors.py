@@ -25,13 +25,13 @@ import sys
 
 try:
     with open(sys.argv[1], "wb") as pipe:
-        pipe.write(b'ts,mixed\n"2.5')
+        pipe.write(b'ts,mixed\n"3.')
         remaining = int(sys.argv[2])
         while remaining:
             size = min(remaining, 4096)
             pipe.write(b"0" * size)
             remaining -= size
-        pipe.write(b'1",-0\n4,1.25\n')
+        pipe.write(b'0",-0\n4,1.25\n')
 except BrokenPipeError:
     pass
 '''
@@ -91,8 +91,11 @@ with tempfile.TemporaryDirectory() as directory:
         assert "SENTINEL" not in message
         assert peak < 64 * 1024
 
-    path.write_text(f'ts,x\n"2.5{"0" * 100_000}1",1\n', encoding="utf-8")
+    path.write_text(f'ts,x\n"3.{"0" * 100_000}0",1\n', encoding="utf-8")
     assert volas.read_csv(path, **options).index.view("i8").tolist() == [3]
+    path.write_text(f'ts,x\n"2.5{"0" * 100_000}1",1\n', encoding="utf-8")
+    with pytest.raises(volas.PrecisionLossError):
+        volas.read_csv(path, **options)
 
 
 @pytest.mark.parametrize("line_end", [b"\n", b"\r\n", b"\r"])

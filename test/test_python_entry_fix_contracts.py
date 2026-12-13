@@ -5,6 +5,7 @@ import textwrap
 import numpy as np
 import pytest
 
+import volas
 from volas import DataFrame
 
 
@@ -33,7 +34,8 @@ def test_unsized_text_export_sizes_valid_values_and_fill(entry, dtype, values, f
         expected = expected.reshape(-1, 1)
     fills = (fill, fill.encode('ascii')) if dtype.startswith('S') else (fill,)
     if raw_fill is not fill:
-        fills = (raw_fill,) + fills
+        with pytest.raises(volas.DTypeError):
+            export_text(df, entry, dtype, raw_fill)
     for candidate in fills:
         got = export_text(df, entry, dtype, candidate)
         np.testing.assert_array_equal(got, expected)

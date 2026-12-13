@@ -4,11 +4,12 @@ use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;
 
-use volas_core::{Clock, Result, VolasError};
+use volas_core::{Result, VolasError};
+use crate::Clock;
 
 use super::Stage;
-use crate::pass::StateSink;
 use crate::raw::kernels::sma_seed;
+use volas_core::materialization::AdmittedWorkspace;
 
 use super::{ema_blend_plain, ema_identity, ema_k, Wilder};
 
@@ -17,15 +18,13 @@ use super::{ema_blend_plain, ema_identity, ema_k, Wilder};
 /// the carried value and the weight costs at most another 63. The plain
 /// transition then cannot lose information to intermediate underflow.
 #[inline]
-pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+pub(crate) fn ema_values(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
     if period <= 1 {
-        return ema_short(data, period, states);
+        return ema_short(data, period, workspace);
     }
-    let Some(mut out) = states.output(data.len(), f64::NAN) else {
-        return Vec::new();
-    };
+    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
     let Some((row, seed)) = sma_seed(data, period) else {
-        return out;
+        return Ok(out);
     };
     let mut previous = seed;
     let mut smallest = seed.abs();
@@ -49,7 +48,7 @@ pub(crate) fn ema_values<S: StateSink>(data: &[f64], period: usize, states: &mut
     {
         repair_ema(data, period, &mut out);
     }
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -66,16 +65,14 @@ fn ema_block(mut previous: f64, factor: f64, data: &[f64], output: &mut [f64]) -
 }
 
 #[inline(never)]
-fn ema_short<S: StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
-    let Some(mut out) = states.output(data.len(), f64::NAN) else {
-        return Vec::new();
-    };
+fn ema_short(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
+    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
     if period == 1 {
         for (slot, &price) in out.iter_mut().zip(data) {
             *slot = ema_identity(price);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cold]
@@ -405,83 +402,6 @@ impl SmoothingCodec {
             output[self.period - 1] = mean;
             self.advance_rows(&mut live, &data[self.period..], &mut output[self.period..]);
         }
-    }
-
-    /// Compute values and explicitly requested snapshots in the same pass.
-    pub(crate) fn pass<S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
-        self.run::<false, S>(data, states)
-    }
-
-    fn run<const BOUND: bool, S: StateSink>(self, data: &[f64], states: &mut S) -> Vec<f64> {
-        let Some(mut output) = states.output(data.len(), f64::NAN) else {
-            return Vec::new();
-        };
-        if self.period == 1 {
-            return self.identity_pass::<BOUND, S>(data, output, states);
-        }
-        let Some((seed, mut live)) = self.start(data) else {
-            return output;
-        };
-        output[seed] = live.value();
-        if S::CAPTURE && states.next_end(seed + 1, data.len()) == seed + 1 {
-            self.record::<BOUND, S>(states, seed, data.len(), live);
-        }
-        let mut from = seed + 1;
-        while from < data.len() {
-            let end = states.next_end(from + 1, data.len());
-            self.advance_rows(&mut live, &data[from..end], &mut output[from..end]);
-            if S::CAPTURE {
-                self.record::<BOUND, S>(states, end - 1, data.len(), live);
-            }
-            from = end;
-        }
-        output
-    }
-
-    fn record<const BOUND: bool, S: StateSink>(
-        self,
-        states: &mut S,
-        row: usize,
-        len: usize,
-        live: Smoothed,
-    ) {
-        let width = if BOUND {
-            Self::BOUND_WORDS
-        } else {
-            Self::WORDS
-        };
-        states.record_sized(row, len, width, |words| {
-            if BOUND {
-                self.append_bound(live, words);
-            } else {
-                live.snapshot_into(words);
-            }
-        });
-    }
-
-    fn identity_pass<const BOUND: bool, S: StateSink>(
-        self,
-        data: &[f64],
-        mut output: Vec<f64>,
-        states: &mut S,
-    ) -> Vec<f64> {
-        for (price, result) in data.iter().copied().zip(&mut output) {
-            *result = self.identity(price);
-        }
-        if S::CAPTURE {
-            let mut from = 0;
-            while from < data.len() {
-                let end = states.next_end(from + 1, data.len());
-                self.record::<BOUND, S>(
-                    states,
-                    end - 1,
-                    data.len(),
-                    Smoothed::plain(output[end - 1]),
-                );
-                from = end;
-            }
-        }
-        output
     }
 
     /// Advance consecutive rows with one activity and one caller-owned output span.

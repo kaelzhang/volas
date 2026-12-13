@@ -440,3 +440,42 @@ def test_every_sequence_of_cells_passes_the_list_guards(cells, error):
     for value in ("abc", (x for x in cells), {1: 1}.values(), np.array(5)):
         with pytest.raises(TypeError, match="column values must be"):
             volas.DataFrame({"a": value})
+
+
+def test_bitwise_ops_with_0d_masked_scalars():
+    sb = volas.DataFrame({"b": [True, False]})["b"]
+    si = volas.DataFrame({"i": [1, 2]})["i"]
+    si32 = volas.DataFrame({"i": np.array([1, 2], dtype=np.int32)})["i"]
+
+    for res in (sb & np.ma.masked, np.ma.masked & sb):
+        assert res.dtype == "bool" and res.to_list() == [volas.NA, False]
+    for res in (sb | np.ma.masked, np.ma.masked | sb):
+        assert res.dtype == "bool" and res.to_list() == [True, volas.NA]
+    for res in (sb ^ np.ma.masked, np.ma.masked ^ sb):
+        assert res.dtype == "bool" and res.to_list() == [volas.NA, volas.NA]
+    for s in (si, si32):
+        for res in (s & np.ma.masked, np.ma.masked & s,
+                    s | np.ma.masked, np.ma.masked | s,
+                    s ^ np.ma.masked, np.ma.masked ^ s):
+            assert res.dtype == s.dtype
+            assert res.to_list() == [volas.NA, volas.NA]
+
+    non_bitwise = [
+        np.ma.array(1.0, mask=True, dtype="float64"),
+        np.ma.array(1.0, mask=True, dtype="float32"),
+        np.ma.array("x", mask=True, dtype="U4"),
+        np.ma.array(b"x", mask=True, dtype="S4"),
+        np.ma.array(1 + 2j, mask=True, dtype="complex128"),
+    ]
+    for s in (sb, si, si32):
+        for bad in non_bitwise:
+            for op in (lambda a, b: a & b, lambda a, b: b & a,
+                       lambda a, b: a | b, lambda a, b: b | a,
+                       lambda a, b: a ^ b, lambda a, b: b ^ a):
+                with pytest.raises(volas.errors.DTypeError):
+                    op(s, bad)
+
+    with pytest.raises(volas.errors.DTypeError):
+        _ = sb & np.ma.array(1, mask=True, dtype="int64")
+    with pytest.raises(volas.errors.DTypeError):
+        _ = si & np.ma.array(True, mask=True, dtype="bool")

@@ -23,11 +23,7 @@ impl PySeries {
         let result = py.detach(|| {
             data.reduce(operation, other, options, &mut MemoryBudget::host_default())
         }).map_err(pyerr)?;
-        if other.is_some() {
-            scalar_to_numpy(py, result)
-        } else {
-            reduction::box_reduced(py, self.inner.dtype(), result)
-        }
+        scalar_to_numpy(py, result)
     }
 
     pub(crate) fn describe_with(&self, options: ReductionOptions) -> PyResult<PySeries> {
@@ -130,14 +126,10 @@ impl PySeries {
         series_args("min", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let col = self.inner.data();
-        if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
-            let pos = col.arg_extreme_with_options(false, options).map_err(pyerr)?;
-            return match pos {
-                Some(row) => np_scalar_to_py(py, col, row),
-                None => Ok(crate::scalar::na(py)),
-            };
-        }
-        self.reduce_value(py, Reduction::Min, None, options)
+        let cell = py
+            .detach(|| col.reduce_extreme(false, options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        np_scalar_to_py(py, &cell, 0)
     }
 
     /// Find the largest participating value.
@@ -157,14 +149,10 @@ impl PySeries {
         series_args("max", &axis, NumpyArgs { dtype, out, keepdims })?;
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let col = self.inner.data();
-        if matches!(col.dtype(), DType::Utf8 | DType::Datetime) {
-            let pos = col.arg_extreme_with_options(true, options).map_err(pyerr)?;
-            return match pos {
-                Some(row) => np_scalar_to_py(py, col, row),
-                None => Ok(crate::scalar::na(py)),
-            };
-        }
-        self.reduce_value(py, Reduction::Max, None, options)
+        let cell = py
+            .detach(|| col.reduce_extreme(true, options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        np_scalar_to_py(py, &cell, 0)
     }
 
     /// Compute variance with the given degrees-of-freedom correction.

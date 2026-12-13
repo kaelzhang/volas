@@ -30,15 +30,12 @@ pub(crate) fn map_terms_in<const K: usize>(
     len: usize,
     warmup: usize,
     complete: bool,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     live: u128,
     reads: impl Fn(usize) -> [f64; K],
     value: impl Fn(usize, [f64; K]) -> f64,
 ) -> volas_core::Result<Vec<f64>> {
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(len, live)?,
-        None => volas_core::reserve_rows(len, "pointwise indicator terms")?,
-    };
+    let mut out = workspace.alloc_vec(len, live)?;
     if warmup >= len {
         out.resize(len, f64::NAN);
         return Ok(out);

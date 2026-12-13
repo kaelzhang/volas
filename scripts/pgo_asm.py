@@ -51,18 +51,24 @@ def _unique_callsite(text, callee):
 def _execute_callsite(text):
     if _forwarding_wrapper_call(text, "execute", "execute_with_resident") is None:
         return None
+    if _forwarding_wrapper_call(text, "execute_with_resident", "execute_with_resident_in") is None:
+        return None
     match = re.search(
-        r"^pub fn execute_with_resident\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
+        r"^pub\(crate\) fn execute_with_resident_in\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
     )
     if match is None:
         return None
     body = match[1].strip().splitlines()
-    if len(body) != 2 or not re.fullmatch(
-        r"let node = crate::bind::bind_for_execution\(df, node\)\?;", body[0].strip()
+    if (
+        len(body) != 3
+        or not re.fullmatch(
+            r"let node = crate::bind::bind_for_execution\(df, node\)\?;", body[0].strip()
+        )
+        or body[1].strip() != 'let ws = budget.workspace("directive execution");'
     ):
         return None
-    statement = body[1].strip()
-    if statement != "execute_frame(Frame::from(df).with_options(options), &node, resident)":
+    statement = body[2].strip()
+    if statement != "execute_frame_in(Frame::new(df, &ws).with_options(options), &node, resident, budget)":
         return None
     line = text.count("\n", 0, match.start(1) + match[1].index(statement)) + 1
     return line, statement
@@ -82,7 +88,7 @@ def inline_carriers(source, functions):
     """
     path = "crates/volas-directive/src/exec.rs"
     location = _execute_callsite((source / path).read_text())
-    hits = [s for s in functions if _exact_symbol(s, "volas_directive::exec::execute_frame")]
+    hits = [s for s in functions if _exact_symbol(s, "volas_directive::exec::execute_frame_in")]
     if not location or not hits:
         return {}
     line, statement = location

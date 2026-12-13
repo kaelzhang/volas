@@ -4,9 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use volas_core::materialization::StateWorkspace;
-use volas_core::{
-    Column, DType, IndicatorOptions, MemoryBudget, Result, SeededHashMap, VolasError,
-};
+use volas_core::{Column, DType, MemoryBudget, Result, SeededHashMap, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::types::Ast;
 
@@ -14,7 +13,7 @@ use super::lead::{HistoryCompat, Lead};
 use super::window::WindowState;
 use super::{
     Anchors, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, ComputedMeta,
-    LiveFrame, Reach, SourceHistory, StateBuffer, STALE_BY_APPEND, STALE_BY_WRITE,
+    LiveFrame, Reach, SourceHistory, StaleCause, StateBuffer,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +107,7 @@ impl LiveContinuation {
 }
 
 impl LiveFrame {
+    #[doc(hidden)]
     pub fn continuation(&self) -> Result<LiveContinuation> {
         let names = self.frame.names();
         let height = self.frame.height();
@@ -195,7 +195,7 @@ impl LiveFrame {
         source_history.validate(retained)?;
         Ok(LiveContinuation {
             origin: self.origin,
-            stale_by_write: self.stale_by == STALE_BY_WRITE,
+            stale_by_write: self.stale_by == StaleCause::Write,
             lead_rows,
             lead,
             computed,
@@ -226,6 +226,7 @@ impl LiveFrame {
         Ok(Some(BoundStateWords { binding, words }))
     }
 
+    #[doc(hidden)]
     pub fn with_continuation(
         mut self,
         continuation: LiveContinuation,
@@ -349,7 +350,7 @@ impl LiveFrame {
                 let field = |field: &str| {
                     LiveContinuation::refuse(format!("\"{field}\" of the cached column \"{name}\""))
                 };
-                if column.first_present.is_some_and(|at| at >= held_end) {
+                if column.first_present.is_some_and(|at| at < column.since || at >= held_end) {
                     return Err(field("first_present"));
                 }
                 if column.state.as_ref().is_some_and(|record| {
@@ -383,23 +384,19 @@ impl LiveFrame {
                     {
                         return Err(field("checkpoint.at"));
                     }
-                    let structural = match point.state {
-                        Some(_) => point.raw_rows == 0 && point.raw.is_empty(),
-                        None => {
-                            let mut seen = HashSet::with_capacity(point.raw.len());
-                            point.raw_rows == point.at - column.since + 1
-                                && point.raw.iter().all(|(col_name, col)| {
-                                    col.len() == point.raw_rows
-                                        && data.contains(col_name)
-                                        && seen.insert(col_name.as_str())
-                                        && self
-                                            .frame
-                                            .column_pos(col_name)
-                                            .is_some_and(|pos| history[pos].admit(col).is_ok())
-                                })
-                        }
-                    };
-                    if !structural || !point.valid_record() {
+                    if !point.valid_record() {
+                        return Err(field("checkpoint.raw"));
+                    }
+                    if point.state.is_none()
+                        && (point.raw_rows != point.at - column.since + 1
+                            || !point.raw.iter().all(|(col_name, col)| {
+                                data.contains(col_name)
+                                    && self
+                                        .frame
+                                        .column_pos(col_name)
+                                        .is_some_and(|pos| history[pos].admit(col).is_ok())
+                            }))
+                    {
                         return Err(field("checkpoint.raw"));
                     }
                     if !admits(&directive, Carried::Checkpoint(point)) {
@@ -427,7 +424,6 @@ impl LiveFrame {
         }
         let mut restored =
             SeededHashMap::with_capacity_and_hasher(computed.len(), Default::default());
-        let lead_start = (lead_rows > 0).then_some(origin - lead_rows);
         for (column, (directive, reach)) in computed.into_iter().zip(bound) {
             let ComputedContinuation {
                 name,
@@ -454,9 +450,11 @@ impl LiveFrame {
                 state_bindings,
                 &volas_core::MemoryBudget::host_default(),
             )?;
-            let checkpoint_raw_rows = checkpoint
+            let checkpoint_lead_rows = checkpoint
                 .as_ref()
-                .map_or(0, |point| point.raw_rows_in_lead(lead_start));
+                .map(|point| point.lead_rows_required(&directive))
+                .transpose()?
+                .unwrap_or(0);
             let checkpoint = checkpoint
                 .map(|mut point| {
                     if point.binding().covered.end < held_end {
@@ -478,7 +476,7 @@ impl LiveFrame {
                     state_before_last,
                     since,
                     checkpoint,
-                    checkpoint_raw_rows,
+                    checkpoint_lead_rows,
                     pending: None,
                     anchors: Anchors::default(),
                     lost,
@@ -490,9 +488,9 @@ impl LiveFrame {
         self.origin = origin;
         self.source = super::generation::SourceDirectory::restored(source_history);
         self.stale_by = if stale_by_write {
-            STALE_BY_WRITE
+            StaleCause::Write
         } else {
-            STALE_BY_APPEND
+            StaleCause::Append
         };
         self.refresh_first_computed();
         if lead_rows > 0 {

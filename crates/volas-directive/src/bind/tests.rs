@@ -185,7 +185,7 @@ fn directive_named_data_shadows_commands_in_every_operand() {
     ] {
         let node = bind_frame(&parse(text).unwrap(), &|n| frame.has_column(n)).unwrap();
         assert_eq!(
-            crate::execute(&frame, &node, volas_core::IndicatorOptions::default())
+            crate::execute(&frame, &node, volas_compute::IndicatorOptions::default())
                 .unwrap()
                 .to_f64_vec()
                 .unwrap(),
@@ -195,14 +195,14 @@ fn directive_named_data_shadows_commands_in_every_operand() {
     }
     let text = "ema:2@(ATR:14)";
     let node = bind_frame(&parse(text).unwrap(), &|n| frame.has_column(n)).unwrap();
-    let got = crate::execute(&frame, &node, volas_core::IndicatorOptions::default())
+    let got = crate::execute(&frame, &node, volas_compute::IndicatorOptions::default())
         .unwrap()
         .to_f64_vec()
         .unwrap();
     let expected = volas_compute::indicators::ema(
         &Column::f64(data.clone()),
         2,
-        volas_core::IndicatorOptions::default(),
+        volas_compute::IndicatorOptions::default(),
         &mut volas_core::MemoryBudget::host_default(),
     )
     .unwrap()
@@ -245,7 +245,7 @@ fn a_resolved_data_name_keeps_its_physical_label_and_window_history() {
         );
         assert_eq!(lookback, usize::from(text.starts_with("ma")));
         assert!(
-            crate::execute(&frame, &node, volas_core::IndicatorOptions::default()).is_ok(),
+            crate::execute(&frame, &node, volas_compute::IndicatorOptions::default()).is_ok(),
             "{text}"
         );
     }
@@ -290,7 +290,7 @@ fn expression_literals_remain_constants_beside_numeric_data_labels() {
     )
     .unwrap();
     assert_eq!(
-        crate::execute(&frame, &node, volas_core::IndicatorOptions::default())
+        crate::execute(&frame, &node, volas_compute::IndicatorOptions::default())
             .unwrap()
             .to_f64_vec()
             .unwrap(),

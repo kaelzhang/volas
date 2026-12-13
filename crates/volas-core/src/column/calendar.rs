@@ -89,6 +89,7 @@ impl Column {
 
     /// Extract an `int64` calendar component from a `datetime64[ns]` column,
     /// preserving missing cells as NA.
+    #[doc(hidden)]
     pub fn dt_field(&self, field: DatetimeField, budget: &mut MemoryBudget) -> Result<Column> {
         let eval = |ns: i64| -> i64 {
             match field {
@@ -123,6 +124,7 @@ impl Column {
 
     /// Evaluate a `bool` calendar predicate over a `datetime64[ns]` column,
     /// preserving missing cells as NA.
+    #[doc(hidden)]
     pub fn dt_predicate(&self, predicate: DatetimePredicate, budget: &mut MemoryBudget) -> Result<Column> {
         let eval: fn(&Civil) -> bool = match predicate {
             DatetimePredicate::IsMonthStart => Civil::is_month_start,
@@ -144,6 +146,7 @@ impl Column {
 
     /// Extract the English day or month name for each element of a
     /// `datetime64[ns]` column, preserving missing cells as NA.
+    #[doc(hidden)]
     pub fn dt_name(&self, name: DatetimeName, budget: &mut MemoryBudget) -> Result<Column> {
         let ns = self.datetime_ns()?;
         let n = ns.len();
@@ -185,6 +188,7 @@ impl Column {
 
     /// Round each element of a `datetime64[ns]` column on the UTC grid by
     /// `unit_ns` nanoseconds, preserving missing cells as NA.
+    #[doc(hidden)]
     pub fn dt_round(&self, unit_ns: i64, mode: Rounding, budget: &mut MemoryBudget) -> Result<Column> {
         self.datetime_ns()?;
         if unit_ns <= 0 {
@@ -203,6 +207,7 @@ impl Column {
 
     /// Round each element of a `datetime64[ns]` column to a frequency spec
     /// (`"D"`, `"h"`, `"15min"`, …), preserving missing cells as NA.
+    #[doc(hidden)]
     pub fn dt_round_freq(&self, freq: &str, mode: Rounding, budget: &mut MemoryBudget) -> Result<Column> {
         self.datetime_ns()?;
         let unit_ns = datetime::parse_freq_ns(freq)?;
@@ -211,6 +216,7 @@ impl Column {
 
     /// Format each element of a `datetime64[ns]` column with a `strftime`
     /// pattern, preserving missing cells as NA.
+    #[doc(hidden)]
     pub fn dt_strftime(&self, fmt: &str, budget: &mut MemoryBudget) -> Result<Column> {
         let ns = self.datetime_ns()?;
         let formatter = datetime::Strftime::new(fmt);
@@ -262,6 +268,7 @@ impl Column {
 
     /// Decompose a `datetime64[ns]` column into `[year, week, day]` ISO
     /// calendar `int64` columns sharing a single validity bitmap.
+    #[doc(hidden)]
     pub fn dt_isocalendar(&self, budget: &mut MemoryBudget) -> Result<[Column; 3]> {
         let ns = self.datetime_ns()?;
         let n = ns.len();

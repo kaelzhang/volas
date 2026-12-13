@@ -34,7 +34,8 @@ fn atr_includes_arithmetic_nan_in_its_fixed_seed() {
     use crate::raw::codec_test_support::{capture_words_with, resume_batch_with};
     use crate::raw::indicators::test_support::{budget, col, values};
     use crate::IndicatorKernel;
-    use volas_core::{IndicatorOptions, NanPolicy};
+    use volas_core::NanPolicy;
+    use crate::IndicatorOptions;
     let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
     let h = [3., f64::INFINITY, 3., 4., 3.];
     let l = [1., f64::INFINITY, 1., 1., 1.];
@@ -57,7 +58,8 @@ fn atr_includes_arithmetic_nan_in_its_fixed_seed() {
 fn atr_and_natr_captures_and_both_resumes_match_full_at_every_split() {
     use crate::raw::codec_test_support::{capture_words_with, column_values_with, resume_batch_with, resume_one_with};
     use crate::IndicatorKernel;
-    use volas_core::{IndicatorOptions, NanPolicy};
+    use volas_core::NanPolicy;
+    use crate::IndicatorOptions;
     let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
     for bad in 0..12 {
         for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
@@ -107,7 +109,8 @@ fn atr_and_natr_captures_and_both_resumes_match_full_at_every_split() {
 fn smma_one_skips_missing_inputs_and_resumes() {
     let x = [-0., f64::INFINITY, 2., f64::NAN, f64::NEG_INFINITY, 3., -0.];
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy};
+    use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy};
+    use crate::{Clock, IndicatorOptions};
     let want = x.map(|v| (!v.is_nan()).then_some(v));
     let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
     let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(raw::SmoothingCodec::wilder(1)), options).unwrap();
@@ -129,11 +132,16 @@ fn smma_one_skips_missing_inputs_and_resumes() {
         codec.write_words(&state, &mut words).unwrap();
         let mut live = codec.restore(&words, &workspace).unwrap();
         for (row, (&input, expected)) in x.iter().zip(want).enumerate().skip(from) {
-            let value = live.advance(row, Some(input), Clock::Observations).unwrap();
+            let crate::resume::StepOutcome::Value(value) =
+                codec.advance_row(&mut live, row, &[Some(input)], Clock::Observations, &workspace).unwrap()
+            else { panic!("unexpected step outcome"); };
             assert_eq!(value.map(f64::to_bits), expected.map(f64::to_bits));
         }
         codec.write_words(&live, &mut words).unwrap();
         same(&words, &pass.after);
-        same(&[live.advance(x.len(), Some(-0.0), Clock::Observations).unwrap().unwrap()], &[-0.0]);
+        let crate::resume::StepOutcome::Value(Some(neg_zero)) =
+            codec.advance_row(&mut live, x.len(), &[Some(-0.0)], Clock::Observations, &workspace).unwrap()
+        else { panic!("expected value"); };
+        same(&[neg_zero], &[-0.0]);
     }
 }

@@ -1,10 +1,8 @@
 //! Storage and row mapping for typed indicator entry points.
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{
-    AdmittedPlan, BufferKind, Column, DType, IndicatorOptions, MaterializationPlan, MemoryBudget,
-    PlanSlot, Result, ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
-};
+use volas_core::{AdmittedPlan, BufferKind, Column, DType, MaterializationPlan, MemoryBudget, PlanSlot, Result, ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES};
+use crate::IndicatorOptions;
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, classify_row, validate_inputs_at};
 
@@ -29,7 +27,39 @@ pub(crate) fn contiguous_input<'a>(
 }
 
 pub(crate) fn contiguous_input_bytes(input: &Column) -> u128 {
-    if input.dtype() == DType::F32 { input.len() as u128 * size_of::<f64>() as u128 } else { 0 }
+    if input.as_f64().is_none() { input.len() as u128 * size_of::<f64>() as u128 } else { 0 }
+}
+
+pub(crate) fn contiguous_inputs_bytes(inputs: &[&Column]) -> u128 {
+    inputs.iter().map(|input| contiguous_input_bytes(input)).sum()
+}
+
+pub(crate) fn stage_contiguous_inputs<'a, const N: usize>(
+    inputs: [&'a Column; N],
+    workspace: &AdmittedWorkspace,
+) -> Result<([std::borrow::Cow<'a, [f64]>; N], u128)> {
+    let mut staged: [std::borrow::Cow<'a, [f64]>; N] =
+        std::array::from_fn(|_| std::borrow::Cow::Borrowed(&[] as &[f64]));
+    let mut live = 0u128;
+    for (destination, input) in staged.iter_mut().zip(inputs) {
+        *destination = contiguous_input(input, workspace, live)?;
+        live += contiguous_input_bytes(input);
+    }
+    Ok((staged, live))
+}
+
+pub(crate) fn stage_contiguous_slice<'a>(
+    inputs: &[&'a Column],
+    workspace: &AdmittedWorkspace,
+) -> Result<([std::borrow::Cow<'a, [f64]>; 8], u128)> {
+    let mut staged: [std::borrow::Cow<'a, [f64]>; 8] =
+        std::array::from_fn(|_| std::borrow::Cow::Borrowed(&[] as &[f64]));
+    let mut live = 0u128;
+    for (destination, input) in staged.iter_mut().zip(inputs) {
+        *destination = contiguous_input(input, workspace, live)?;
+        live += contiguous_input_bytes(input);
+    }
+    Ok((staged, live))
 }
 
 /// Publish a contiguous batch kernel whose only allocation is the result Vec.
@@ -56,6 +86,9 @@ pub(crate) fn try_dense_batch_output(
         admitted.alloc_repeat(slot, 0.0, rows)?
     } else {
         let Some(values) = calculate(&mut admitted, slot)? else { return Ok(None); };
+        if values.len() != rows {
+            return Err(VolasError::Value("incomplete contiguous indicator output".into()));
+        }
         values
     };
     values[..missing].fill(0.0);
@@ -83,7 +116,7 @@ pub(crate) fn dense_output(
     let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, slot)?;
     let workspace = workspace.with_resident(owner);
     let (result_plan, result_slot) = MaterializationPlan::single(role, rows, result_kind);
-    let mut result = result_plan.admit_in_workspace(workspace.clone(), 0)?;
+    let mut result = result_plan.admit_in_workspace(&workspace, 0)?;
     let missing = lookback.min(rows);
     let mut values = if rows <= lookback {
         result.alloc_repeat(result_slot, 0.0, rows)?

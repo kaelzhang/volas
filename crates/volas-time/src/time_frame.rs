@@ -5,28 +5,49 @@ use volas_core::{DataFrame, IndexKind, Result, Tz, VolasError};
 /// An OHLCV sampling period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeFrame {
+    /// 1-second period (`"1s"`).
     Sec1,
+    /// 1-minute period (`"1m"`).
     Min1,
+    /// 3-minute period (`"3m"`).
     Min3,
+    /// 5-minute period (`"5m"`).
     Min5,
+    /// 15-minute period (`"15m"`).
     Min15,
+    /// 30-minute period (`"30m"`).
     Min30,
+    /// 1-hour period (`"1h"`).
     Hour1,
+    /// 2-hour period (`"2h"`).
     Hour2,
+    /// 4-hour period (`"4h"`).
     Hour4,
+    /// 6-hour period (`"6h"`).
     Hour6,
+    /// 8-hour period (`"8h"`).
     Hour8,
+    /// 12-hour period (`"12h"`).
     Hour12,
+    /// 1-day calendar period (`"1d"`).
     Day1,
+    /// 3-day calendar period (`"3d"`).
     Day3,
+    /// 1-week Monday-anchored calendar period (`"1w"`).
     Week1,
+    /// 1-month calendar period (`"1M"`).
     Month1,
+    /// 1-year calendar period (`"1y"`).
     Year1,
 }
 
 impl TimeFrame {
     /// Parse a label (`"5m"`, `"1h"`, `"1d"`, `"1M"`, `"1w"`, `"1y"`, `"1s"`, plus
     /// upper-case aliases).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Value`] if `s` is not a recognized time-frame label.
     pub fn from_label(s: &str) -> Result<TimeFrame> {
         use TimeFrame::*;
         Ok(match s {
@@ -88,18 +109,19 @@ impl TimeFrame {
     ///   local midnight (a 15-minute bar starts at :00/:15/:30/:45, multi-hour bars
     ///   at hours 0/k/2k…): a wall-clock hour that a DST fall-back repeats is two
     ///   periods with distinct start instants, and a grid point a spring-forward
-    ///   gap skips is replaced by the instant ending the gap
-    ///   ([`Tz::floor_local_grid`]).
+    ///   gap skips is replaced by the instant ending the gap.
     /// - **Day-and-longer** frames follow the local civil calendar: Day1 starts at
     ///   local midnight, Day3 on the Unix-epoch-anchored 3-day grid, Week1 on
     ///   Monday, Month1 / Year1 on the calendar; a DST anomaly at that midnight
-    ///   resolves to the day's earliest real instant ([`Tz::day_start`]). A day that
+    ///   resolves to the day's earliest real instant. A day that
     ///   has begun is never reopened: where a fall-back sets the wall clock back
     ///   across midnight, the repeated stretch of the evening before belongs to the
-    ///   new day ([`volas_core::tz::TzCursor::calendar_day`]), so period starts never
-    ///   decrease along increasing instants.
+    ///   new day, so period starts never decrease along increasing instants.
     ///
-    /// A period starting outside the datetime64[ns] range is an `Overflow` error.
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Overflow`] if the computed period start falls outside
+    /// the `datetime64[ns]` range.
     pub fn period_start(&self, ns: i64, tz: &Tz) -> Result<i64> {
         self.period_cursor(tz).period_start(ns)
     }

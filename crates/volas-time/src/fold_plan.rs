@@ -46,7 +46,7 @@ impl OpenSpare<'_> {
         // depend on the lengths of the selected strings.
         let empty = groups.prefix(0);
         for (name, column) in source.names().iter().zip(source.columns()) {
-            let op = spec.agg_for(name).as_combine_op();
+            let op = spec.op_for(name);
             empty.plan_fold(&mut floor, column, op, spec.reduction_options(), rows, 0)
                 .map_err(|(_, error)| error)?;
         }
@@ -105,7 +105,7 @@ impl<'g, 's> FrameFold<'g, 's> {
         };
         if let Some(spare) = &spare {
             if source.names().iter().zip(source.columns()).any(|(name, col)| {
-                col.dtype() == DType::Utf8 && selects_text(spec.agg_for(name).as_combine_op(), col.dtype())
+                col.dtype() == DType::Utf8 && selects_text(spec.op_for(name), col.dtype())
             }) {
                 spare.preflight(mat, source, groups, spec)?;
             }
@@ -113,7 +113,7 @@ impl<'g, 's> FrameFold<'g, 's> {
         let spare_rows = spare.as_ref().map_or(0, |spare| spare.rows);
         let mut folds = volas_core::reserve_rows(source.width(), "column fold plans")?;
         for (name, col) in source.names().iter().zip(source.columns()) {
-            let op = spec.agg_for(name).as_combine_op();
+            let op = spec.op_for(name);
             let bytes = match &spare {
                 Some(spare) if selects_text(op, col.dtype()) => {
                     col.selected_string_bytes(op, spare.open.clone(), spec.reduction_options())?

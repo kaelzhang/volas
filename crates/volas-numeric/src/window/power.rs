@@ -8,6 +8,7 @@ use super::charge_statistic;
 #[derive(Default)]
 pub struct SlidingPowerState<'a> {
     n: usize,
+    inf_count: usize,
     p1: WideExpansion<'a>,
     p2: WideExpansion<'a>,
     p3: WideExpansion<'a>,
@@ -17,15 +18,19 @@ pub struct SlidingPowerState<'a> {
 impl<'a> SlidingPowerState<'a> {
     pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
         let empty = || WideExpansion::with_budget(budget);
-        Self { n: 0, p1: empty(), p2: empty(), p3: empty(), p4: empty() }
+        Self { n: 0, inf_count: 0, p1: empty(), p2: empty(), p3: empty(), p4: empty() }
     }
 
     pub fn try_update<const KURTOSIS: bool>(&mut self, x: f64, enter: bool) -> Result<(), SpillExhausted> {
         charge_statistic(1);
-        if !x.is_finite() {
+        if x.is_nan() {
             return Ok(());
         }
         self.n = if enter { self.n + 1 } else { self.n - 1 };
+        if !x.is_finite() {
+            self.inf_count = if enter { self.inf_count + 1 } else { self.inf_count - 1 };
+            return Ok(());
+        }
         let sign = if enter { 1.0 } else { -1.0 };
         let mut input = WideExpansion::with_budget_ref(self.p1.budget_ref());
         input.try_add_f64(x)?;
@@ -41,6 +46,9 @@ impl<'a> SlidingPowerState<'a> {
     }
 
     pub fn try_read<const KURTOSIS: bool>(&self) -> Result<f64, SpillExhausted> {
+        if self.inf_count != 0 {
+            return Ok(f64::NAN);
+        }
         let n = self.n as f64;
         let mean_squared = self.sum_squared()?;
         charge_statistic(

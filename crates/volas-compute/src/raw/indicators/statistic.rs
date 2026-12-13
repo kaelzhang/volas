@@ -1,5 +1,4 @@
 use crate::guard::RowGuard;
-use crate::guard::Slide;
 pub(crate) use beta::{beta_pass, beta_selected_pass};
 use volas_numeric::exact::shifted_terms;
 use volas_numeric::exact::{deviation, spread, Accumulator, Anchors, Csum};
@@ -13,10 +12,19 @@ pub(crate) use beta::{beta_step_at, BETA_STATE};
 // Statistic — rolling regression & dispersion
 // ---------------------------------------------------------------------------
 
-fn linreg_fit_pass<const BOUNDED: bool, const SELECTED: bool>(data: &[f64], period: usize, rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine) -> Vec<f64> {
-    let (out, finite) = linreg_fit_with::<BOUNDED, SELECTED>(data, period, rows, states, line);
-    if finite { out } else {
-        linreg_nonfinite::<SELECTED>(data, period, rows, states, line)
+fn linreg_fit_pass<const BOUNDED: bool, const SELECTED: bool>(
+    data: &[f64],
+    period: usize,
+    rows: RegressionRows<'_>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    line: LinregLine,
+) -> volas_core::Result<Vec<f64>> {
+    let (out, finite) = linreg_fit_with::<BOUNDED, SELECTED>(data, period, rows, workspace, line)?;
+    if finite {
+        Ok(out)
+    } else {
+        drop(out);
+        linreg_nonfinite::<SELECTED>(data, period, rows, workspace, line)
     }
 }
 
@@ -50,31 +58,121 @@ pub(crate) fn block_anchor_step(
     (k, reanchor)
 }
 
-#[cold]
-#[inline(never)]
-fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine) -> Vec<f64> {
-    states.restart();
-    let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::require_workspace(states.workspace(), "linear regression recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "linear regression recovery"))
-    {
-        Ok(spill) => spill,
-        Err(err) => {
-            states.allocation_failed(err);
-            return Vec::new();
-        }
-    };
+pub(crate) struct LinregRecovery {
+    state: volas_numeric::window::SlidingLinearState<'static>,
+    budget: std::sync::Arc<volas_numeric::SpillBudget>,
+}
+
+impl LinregRecovery {
+    pub(crate) fn live_bytes(&self) -> u128 {
+        self.budget.live_bytes()
+    }
+}
+
+/// Single-owner linear regression recovery and projection state machine shared by
+/// batch-anchored, streaming, and borrowed-checkpoint paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linreg_step_and_project(
+    slot: &mut Option<LinregRecovery>,
+    period: usize,
+    line: LinregLine,
+    seq: usize,
+    k: f64,
+    window_has_period: bool,
+    full_window: bool,
+    has_nonfinite: bool,
+    flat: Option<f64>,
+    entering: f64,
+    leaving: Option<f64>,
+    sum_y: &mut Csum,
+    sum_xy: &mut Csum,
+    mut limit: impl FnMut() -> volas_core::Result<u128>,
+    window: impl Fn(usize) -> f64,
+) -> volas_core::Result<Option<f64>> {
     let memory = || volas_core::VolasError::Memory("cannot reserve linear regression recovery".into());
+    let mut stepped = false;
+    let mut step_amort = |slot: &mut Option<LinregRecovery>| -> volas_core::Result<()> {
+        let cap = limit()?;
+        let amort = if let Some(amort) = slot.as_mut() {
+            amort.budget.set_limit(cap).map_err(|_| memory())?;
+            amort
+        } else {
+            let budget = std::sync::Arc::new(volas_numeric::SpillBudget::new(cap));
+            let state = volas_numeric::window::SlidingLinearState::with_shared_budget(budget.clone());
+            slot.insert(LinregRecovery { state, budget })
+        };
+        if amort.state.try_step_stream(seq, period, entering, leaving, &window).is_err() {
+            *slot = None;
+            return Err(memory());
+        }
+        Ok(())
+    };
+    if window_has_period {
+        if slot.is_some() {
+            step_amort(slot)?;
+            stepped = true;
+        } else if !(sum_y.is_exact() && sum_xy.is_exact()) {
+            let (sy, sxy) = linreg_sums_iter(
+                (0..period).map(|j| {
+                    let v = window(j);
+                    v.is_finite().then_some(v)
+                }),
+                period,
+            );
+            *sum_y = sy;
+            *sum_xy = sxy;
+            if !(sy.is_exact() && sxy.is_exact()) {
+                step_amort(slot)?;
+                stepped = true;
+            }
+        }
+        if stepped {
+            let amort = slot.as_ref().expect("stepped linreg recovery");
+            let pair = amort.state.try_csum_states().map_err(|_| {
+                *slot = None;
+                memory()
+            })?;
+            *sum_y = pair.0;
+            *sum_xy = pair.1;
+        }
+    }
+    if !full_window {
+        return Ok(None);
+    }
+    if has_nonfinite {
+        return Ok(Some(line.project::<false>(period, f64::NAN, f64::NAN)));
+    }
+    match linreg_try_fast_project::<false>(period, line, k, sum_y, sum_xy, flat) {
+        Ok(value) => Ok(Some(value)),
+        Err(fit_finite) => {
+            if !stepped {
+                step_amort(slot)?;
+            }
+            let amort = slot.as_ref().expect("stepped linreg recovery");
+            let value = linreg_recover_project(&amort.state, period, line, k, fit_finite, &amort.budget)
+                .map_err(|_| memory())?;
+            Ok(Some(value))
+        }
+    }
+}
+
+fn linreg_nonfinite<const SELECTED: bool>(
+    data: &[f64],
+    period: usize,
+    input_rows: RegressionRows<'_>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    line: LinregLine,
+) -> volas_core::Result<Vec<f64>> {
+    let n = data.len();
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = out.capacity() as u128 * 8;
+    let spill_limit = crate::admission::recovery_capacity(workspace, live, period)?;
     let mut k = data[0];
     let mut prev_pos = None;
     let mut bad = 0usize;
     let mut flat_run = 0;
     let (mut sum_d, mut sum_ad) = (Csum::default(), Csum::default());
-    let mut amort: Option<volas_numeric::window::SlidingLinearState<'_>> = None;
+    let mut recovery: Option<LinregRecovery> = None;
     for i in 0..n {
         flat_run = if data[i].is_finite() {
             crate::raw::kernels::flat_run_length(data, i, flat_run, period)
@@ -94,7 +192,7 @@ fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_row
         if leaving.is_some() && !went_out {
             bad -= 1;
         }
-        if amort.is_none() {
+        if recovery.is_none() {
             linreg_slide_step(
                 &mut sum_d,
                 &mut sum_ad,
@@ -105,87 +203,25 @@ fn linreg_nonfinite<const SELECTED: bool>(data: &[f64], period: usize, input_row
         }
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
-        if let Some(a) = &mut amort {
-            if full && a.try_step(i, period, data).is_err() {
-                states.allocation_failed(memory());
-                return Vec::new();
-            }
-        } else if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
-            (sum_d, sum_ad) = linreg_sums(rows, f64::is_finite);
-            if !(sum_d.is_exact() && sum_ad.is_exact()) {
-                let mut a = volas_numeric::window::SlidingLinearState::with_budget(Some(&spill));
-                if a.try_step(i, period, data).is_err() {
-                    states.allocation_failed(memory());
-                    return Vec::new();
-                }
-                amort = Some(a);
-            }
+        let flat = (flat_run == period).then_some(entering);
+        let projected = linreg_step_and_project(
+            &mut recovery, period, line, i, k, full, full, bad != 0, flat, entering, leaving,
+            &mut sum_d, &mut sum_ad, || Ok(spill_limit), |j| rows[j],
+        )?;
+        if let Some(value) = projected {
+            out[i] = value;
         }
-        let (sd, sad) = match amort.as_ref() {
-            Some(a) => match a.try_csum_states() {
-                Ok(pair) => pair,
-                Err(_) => {
-                    states.allocation_failed(memory());
-                    return Vec::new();
-                }
-            },
-            None => (sum_d, sum_ad),
-        };
-        states.record_sized(i, n, LINREG_STATE, |buf| {
-            Slide::append_components(buf, [sd, sad], bad, (i + 1).min(period));
-            buf.push((input_rows.origin + i + 1) as f64);
-            buf.push(flat_run as f64);
-        });
-        if !full {
-            continue;
-        }
-        let value = if bad != 0 {
-            line.project::<false>(period, f64::NAN, f64::NAN)
-        } else {
-            let flat = (flat_run == period && period > 1).then_some(entering);
-            match linreg_try_fast_project::<false>(period, line, k, &sd, &sad, flat) {
-                Ok(projected) => projected,
-                Err(fit_finite) => {
-                    let a = match &mut amort {
-                        Some(a) => a,
-                        None => {
-                            let mut a = volas_numeric::window::SlidingLinearState::with_budget(Some(&spill));
-                            if a.try_step(i, period, data).is_err() {
-                                states.allocation_failed(memory());
-                                return Vec::new();
-                            }
-                            amort.insert(a)
-                        }
-                    };
-                    match linreg_recover_project(a, period, line, k, fit_finite, &spill) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            states.allocation_failed(memory());
-                            return Vec::new();
-                        }
-                    }
-                }
-            }
-        };
-        // SAFETY: `i < n`, the buffer's length.
-        out[i] = value;
     }
-    out
+    Ok(out)
 }
 
 volas_numeric::fma_dispatch! {
-/// Speculatively slide the regression fit, reporting any non-finite intermediate.
-/// The exact running sums are `Σy` and `Σ age·y` (newest age zero, products
-/// from [`Csum::add_prod`]). Updating the weighted sum adds the old `Σy` and
-/// removes `period·leaving` before updating `Σy`. The fit shifts both at the
-/// window anchor ([`linreg_fit_of`]) to preserve the trend through cancellation.
-/// The pass also reports whether its running sums and fits stayed finite.
-fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTED](data: &[f64], period: usize, input_rows: RegressionRows<'_>, states: &mut impl crate::pass::StateSink, line: LinregLine) -> (Vec<f64>, bool) {
+fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTED](data: &[f64], period: usize, input_rows: RegressionRows<'_>, workspace: &volas_core::materialization::AdmittedWorkspace, line: LinregLine) -> volas_core::Result<(Vec<f64>, bool)> {
     let n = data.len();
-    if period == 0 || period > n || input_rows.origin.checked_add(n).is_none() {
-        return (states.output(n, line.project::<BOUNDED>(period, f64::NAN, f64::NAN)).unwrap_or_default(), true);
+    if period < 2 || period > n || input_rows.origin.checked_add(n).is_none() {
+        return Ok((crate::pass::alloc_filled(workspace, n, line.project::<BOUNDED>(period, f64::NAN, f64::NAN), 0)?, true));
     }
-    let Some(mut out) = states.output(n, f64::NAN) else { return (Vec::new(), true); };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let mut k = data[0];
     let mut prev_pos = None;
     let mut finite = true;
@@ -202,23 +238,16 @@ fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTE
         let full = i + 1 >= period;
         let rows = &data[(i + 1).saturating_sub(period)..=i];
         if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
-            // The fast pass stops once a non-finite row has poisoned it (the careful
-            // pass recomputes every row); the careful pass always re-sums.
             if !BOUNDED { finite &= sum_d.value().is_finite() && sum_ad.value().is_finite(); }
             if finite {
                 (sum_d, sum_ad) = linreg_sums(rows, |_| true);
                 if !BOUNDED { finite &= sum_d.is_exact() && sum_ad.is_exact(); }
             }
         }
-        states.record_sized(i, n, LINREG_STATE, |out| {
-            Slide::append_components(out, [sum_d, sum_ad], 0, (i + 1).min(period));
-            out.push((input_rows.origin + i + 1) as f64);
-            out.push(flat_run as f64);
-        });
         if !full {
             continue;
         }
-        let flat = (flat_run == period && period > 1).then_some(entering);
+        let flat = (flat_run == period).then_some(entering);
         let value = match linreg_try_fast_project::<BOUNDED>(period, line, k, &sum_d, &sum_ad, flat) {
             Ok(value) => value,
             Err(_) => {
@@ -229,7 +258,7 @@ fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTE
         out[i] = value;
     }
     let finite = finite && sum_d.value().is_finite() && sum_ad.value().is_finite();
-    (out, finite)
+    Ok((out, finite))
 }
 }
 
@@ -304,9 +333,6 @@ fn linreg_projection_fits(
     fit: (f64, f64), value: f64, line: LinregLine, period: usize, k: f64,
     sum: &Csum, weighted: &Csum,
 ) -> bool {
-    if period == 1 {
-        return true;
-    }
     if !fit_is_finite(fit) || !value.is_finite() || !sum.is_exact() || !weighted.is_exact() {
         return false;
     }
@@ -393,64 +419,79 @@ pub(crate) fn linreg_slide_step(
 /// noise, which can be negative). NaN during warm-up. Shared by `var` and
 /// `stddev`. Window-local: a non-finite row affects only the windows holding it (a
 /// window holding one is NaN — see [`crate::guard`]).
-fn rolling_var(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
-    // the fast pass reads variances; a deviation is read from each afterwards
-    let (mut out, finite) = rolling_var_with(data, period, origin, states);
+fn rolling_var(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    stddev: Option<f64>,
+) -> volas_core::Result<Vec<f64>> {
+    let (mut out, finite) = rolling_var_with(data, period, origin, workspace)?;
     if !finite {
-        return var_nonfinite(data, period, origin, states, stddev);
+        drop(out);
+        return var_nonfinite(data, period, origin, workspace, stddev);
     }
     if stddev.is_some() {
         for v in &mut out {
             *v = var_read(*v, stddev);
         }
     }
-    out
+    Ok(out)
 }
 
-/// Standard-deviation batch pass ([`stddev`]) with terminal-state publication: the
-/// variance pass, each row read as `nbdev` standard deviations.
-pub fn stddev_pass(data: &[f64], period: usize, nbdev: f64, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    rolling_var(data, period, origin, states, Some(nbdev))
+/// Standard-deviation batch pass admitted under `workspace`.
+pub fn stddev_pass(
+    data: &[f64],
+    period: usize,
+    nbdev: f64,
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    rolling_var(data, period, origin, workspace, Some(nbdev))
 }
 
 pub(crate) fn stddev_selected_pass(
-    data: &[f64], period: usize, nbdev: f64, origin: usize, positions: &[usize],
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    if data.is_empty() || period == 0 || data.len() != positions.len() {
-        return states.output(data.len(), f64::NAN).unwrap_or_default();
+    data: &[f64],
+    period: usize,
+    nbdev: f64,
+    origin: usize,
+    positions: &[usize],
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    let reach = positions.last().copied().unwrap_or(0);
+    if data.is_empty() || period == 0 || data.len() != positions.len() || origin.checked_add(reach).is_none() {
+        return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
     }
-    var_nonfinite_with(data, period, origin, Some(positions), states, Some(nbdev))
+    var_nonfinite_with(data, period, origin, Some(positions), workspace, Some(nbdev))
 }
 
 #[cold]
 #[inline(never)]
-fn var_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink, stddev: Option<f64>) -> Vec<f64> {
-    var_nonfinite_with(data, period, origin, None, states, stddev)
+fn var_nonfinite(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    stddev: Option<f64>,
+) -> volas_core::Result<Vec<f64>> {
+    var_nonfinite_with(data, period, origin, None, workspace, stddev)
 }
 
 #[cold]
 #[inline(never)]
 fn var_nonfinite_with(
-    data: &[f64], period: usize, origin: usize, positions: Option<&[usize]>,
-    states: &mut impl crate::pass::StateSink, stddev: Option<f64>,
-) -> Vec<f64> {
-    states.restart();
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    positions: Option<&[usize]>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    stddev: Option<f64>,
+) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
     let p = period as f64;
-    let Some(mut out) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::require_workspace(states.workspace(), "variance recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "variance recovery"))
-    {
-        Ok(spill) => spill,
-        Err(err) => {
-            states.allocation_failed(err);
-            return Vec::new();
-        }
-    };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = out.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let memory = || volas_core::VolasError::Memory("cannot reserve variance recovery".into());
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::with_budget(Some(&spill));
     let mut anchors = Anchors::from(origin, period);
@@ -477,25 +518,17 @@ fn var_nonfinite_with(
         let entering = guard.enter(x.is_finite()).then(|| shifted_terms(x, k));
         let full = i + 1 >= period;
         let start = (i + 1).saturating_sub(period);
-        let cur_sums = match shifted.try_step(anchor, full, start..=i, None, entering, |j| {
-            let v = data[j];
-            (v.is_finite()).then(|| shifted_terms(v, k))
-        }) {
-            Ok(sums) => sums,
-            Err(_) => {
-                states.allocation_failed(memory());
-                return Vec::new();
-            }
-        };
+        let cur_sums = shifted
+            .try_step(anchor, full, start..=i, None, entering, |j| {
+                let v = data[j];
+                (v.is_finite()).then(|| shifted_terms(v, k))
+            })
+            .map_err(|_| memory())?;
         if !full {
-            states.record(i, n, |buf| {
-                Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
-            });
             continue;
         }
         if guard.clean() && amort.try_advance_passthrough(i, period, &row).is_err() {
-            states.allocation_failed(memory());
-            return Vec::new();
+            return Err(memory());
         }
         let mut recover_err = false;
         let mut recover = || match amort
@@ -522,31 +555,23 @@ fn var_nonfinite_with(
             recover()
         };
         if recover_err {
-            states.allocation_failed(memory());
-            return Vec::new();
+            return Err(memory());
         }
         let old = data[i + 1 - period];
         if guard.leave(old.is_finite()) && shifted.try_retire(shifted_terms(old, k)).is_err() {
-            states.allocation_failed(memory());
-            return Vec::new();
+            return Err(memory());
         }
-        states.record(i, n, |buf| {
-            Slide::append_components(buf, shifted.state_sums(), guard.bad(), origin + i + 1);
-        });
         // SAFETY: `i < n`, the buffer's length.
         out[i] = value;
     }
-    out
+    Ok(out)
 }
 
 volas_numeric::fma_dispatch! {
-/// A speculative variance slide over `[Σx, Σ(x − K)²]`, with an exactness report.
-/// Rebuild the sums at each absolute period boundary (where `K` changes) or
-/// when a sum goes inexact. See [`shift_row`] and [`var_read`].
-fn rolling_var_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+fn rolling_var_with(data: &[f64], period: usize, origin: usize, workspace: &volas_core::materialization::AdmittedWorkspace) -> volas_core::Result<(Vec<f64>, bool)> {
     let n = data.len();
     if period == 0 || period > n || origin.checked_add(n).is_none() {
-        return (states.output(n, f64::NAN).unwrap_or_default(), true);
+        return Ok((crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?, true));
     }
     let p = period as f64;
     let mut sums = [Csum::default(); 2];
@@ -554,7 +579,7 @@ fn rolling_var_with(data: &[f64], period: usize, origin: usize, states: &mut imp
     let mut k = data[0];
     let mut finite = true;
     let mut level = true;
-    let Some(mut out) = states.output(n, f64::NAN) else { return (Vec::new(), true); };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     for i in 0..n {
         let x = data[i];
         let anchor = anchors.step();
@@ -568,7 +593,6 @@ fn rolling_var_with(data: &[f64], period: usize, origin: usize, states: &mut imp
         let rows = &data[(i + 1).saturating_sub(period)..=i];
         if anchor || (full && !sums.iter().all(Csum::is_exact)) {
             level &= volas_numeric::ieee::level(k);
-            // the fast pass stops re-summing once poisoned (see `linreg_fit_with`)
             finite &= sums.iter().all(|s| s.value().is_finite());
             if finite {
                 sums = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
@@ -576,7 +600,6 @@ fn rolling_var_with(data: &[f64], period: usize, origin: usize, states: &mut imp
             }
         }
         if !full {
-            states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
             continue;
         }
         let (_, c) = spread(p, &sums[0], k, &sums[1]);
@@ -586,11 +609,10 @@ fn rolling_var_with(data: &[f64], period: usize, origin: usize, states: &mut imp
         for (s, t) in sums.iter_mut().zip(shifted_terms(old, k)) {
             s.sub(t);
         }
-        states.record(i, n, |out| Slide::append_components(out, sums, 0, origin + i + 1));
         out[i] = value;
     }
     let finite = finite && sums.iter().all(|s| s.value().is_finite());
-    (out, finite && (level || volas_numeric::ieee::slice_is_ordinary(data)))
+    Ok((out, finite && (level || volas_numeric::ieee::slice_is_ordinary(data))))
 }
 }
 
@@ -640,11 +662,6 @@ pub enum LinregLine {
     Forecast,
 }
 
-/// The length of [`linreg_fit_pass`]'s resumable state: `[Σy, Σage·y]` (each a [`Csum`]),
-/// the non-finite rows in the window, the rows of the first window seen, the absolute
-/// position of the next row (for re-anchoring), and the trailing run of equal values.
-pub const LINREG_STATE: usize = 2 * Csum::STATE + 4;
-
 /// The fitted line `b + m·x` at age `x` (LINEARREG at `period − 1`, TSF at `period`), the
 /// one owner for the batch pass and the step: a fit of finite `m`, `b` whose point
 /// overflows on the way although it is a number is formed scaled into range.
@@ -689,9 +706,6 @@ pub(crate) fn linreg_try_fast_project<const BOUNDED: bool>(
     if let Some(level) = flat {
         return Ok(line.project::<BOUNDED>(period, 0.0, level));
     }
-    if period == 1 {
-        return Ok(line.project::<BOUNDED>(period, 0.0, anchor));
-    }
     let (sum_x, divisor) = linreg_x_sums(period);
     let fit = linreg_fit_of::<BOUNDED>(period as f64, sum_x, divisor, anchor, sum_y, sum_xy);
     let projected = line.project::<BOUNDED>(period, fit.0, fit.1);
@@ -732,20 +746,32 @@ pub(crate) fn linreg_recover_project(
 }
 
 /// Linear regression with prices known bounded when `bounded` is true.
-pub fn linreg_pass_with(data: &[f64], period: usize, line: LinregLine, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+pub fn linreg_pass_with(
+    data: &[f64],
+    period: usize,
+    line: LinregLine,
+    origin: usize,
+    bounded: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let rows = RegressionRows { origin, selected: &[] };
-    if bounded { linreg_fit_pass::<true, false>(data, period, rows, states, line) }
-    else { linreg_fit_pass::<false, false>(data, period, rows, states, line) }
+    if bounded { linreg_fit_pass::<true, false>(data, period, rows, workspace, line) }
+    else { linreg_fit_pass::<false, false>(data, period, rows, workspace, line) }
 }
 
 /// Fit selected residuals using their absolute bar positions for the anchor phase.
-pub(super) fn linreg_residuals(data: &[f64], period: usize, origin: usize, selected: &[usize], bounded: bool,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+pub(super) fn linreg_residuals(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    selected: &[usize],
+    bounded: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let rows = RegressionRows { origin, selected };
     if bounded {
-        linreg_fit_pass::<true, true>(data, period, rows, states, LinregLine::Value)
+        linreg_fit_pass::<true, true>(data, period, rows, workspace, LinregLine::Value)
     } else {
-        linreg_fit_pass::<false, true>(data, period, rows, states, LinregLine::Value)
+        linreg_fit_pass::<false, true>(data, period, rows, workspace, LinregLine::Value)
     }
 }

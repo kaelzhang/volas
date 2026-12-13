@@ -8,7 +8,7 @@ use volas_core::ColumnView;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use volas_core::{
-    CellWrite, CmpOp, Column, DataFrame, DType, Index, IndexKind, MemoryBudget, SliceMode,
+    CmpOp, Column, DataFrame, DType, Index, IndexKind, MemoryBudget, SliceMode,
 };
 use volas_directive::live::LiveFrame;
 use volas_time::FormingBar;
@@ -24,14 +24,6 @@ use crate::series_support::{
 };
 
 // --- DataFrame state -------------------------------------------------------
-
-/// Whether a column takes part in a column-wise reduction (`sum` / `prod` / `min` /
-/// `max` / `mean` / `var` / `std` / `median` / `sem` / `skew` / `kurt` / `corr` /
-/// `cov` / `any` / `all`): the numeric columns and bool (counted as 0 / 1, pandas)
-/// — one predicate, so no reduction drops a column another one keeps.
-pub(crate) fn reduces(col: &Column) -> bool {
-    col.require_numeric().is_ok()
-}
 
 /// The new series of the transformed `cols` of `df` (a [`PyDataFrame::data_view`]): its
 /// names and index, its row 0 at position 0.
@@ -445,57 +437,12 @@ impl PyDataFrame {
     /// frame unchanged.
     pub(crate) fn write_cells(&mut self, writes: Vec<(usize, Vec<usize>, Column)>) -> PyResult<()> {
         self.require_fresh()?;
-        let start = self.logical_range().0;
-        let mut introduced = Vec::new();
-        let mut has_rows = false;
-        let writes: Vec<CellWrite> = writes
-            .into_iter()
-            .map(|(col, mut rows, values)| {
-                if !rows.is_empty() {
-                    has_rows = true;
-                    let name = self.inner.frame().names()[col].as_str();
-                    if self.inner.is_computed(name) {
-                        introduced.push(name);
-                    }
-                    if start != 0 {
-                        for r in &mut rows {
-                            *r += start;
-                        }
-                    }
-                }
-                CellWrite { col, rows, values }
-            })
-            .collect();
-        self.admit_assignment(&introduced, false)?;
-        let converts_cached_columns = !introduced.is_empty();
-        let mut budget = MemoryBudget::host_default();
-        if let Some(tfs) = self.tf.as_mut() {
-            let height = self.inner.frame().height();
-            let leaves_forming = height
-                .checked_sub(1)
-                .is_some_and(|last| !self.inner.may_change_data_row(&writes, last));
-            if !leaves_forming {
-                let after = height
-                    .checked_sub(1)
-                    .map(|last| self.inner.preview_data_row_after(&writes, last).map_err(pyerr))
-                    .transpose()?;
-                let staged_tf = Self::stage_tf_follow(&self.inner, tfs, after.as_ref(), None, &mut budget)?;
-                self.inner.apply_cell_writes(writes, &mut budget).map_err(pyerr)?;
-                *tfs = staged_tf;
-            } else {
-                self.inner.apply_cell_writes(writes, &mut budget).map_err(pyerr)?;
-            }
-        } else {
-            self.inner.apply_cell_writes(writes, &mut budget).map_err(pyerr)?;
-        }
+        let has_rows = self
+            .inner
+            .write_cells_with_tf(writes, self.tf.as_mut(), &mut MemoryBudget::host_default())
+            .map_err(pyerr)?;
         if has_rows {
             self.record_write();
-        }
-        if converts_cached_columns {
-            self.prune_window_declarations();
-        }
-        if has_rows {
-            self.observe_warmup();
         }
         Ok(())
     }

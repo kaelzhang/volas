@@ -21,7 +21,8 @@ mod sar;
 pub(crate) mod volatility;
 
 pub use cascade::*;
-pub use generic::*;
+pub use generic::{generic_ma_lookback, generic_ma_type, is_recursive_generic_ma, percent_oscillator};
+pub(crate) use generic::{FiniteKind, MaKind, RecursiveKind};
 pub use kama::*;
 pub use ma::*;
 pub use macd::*;

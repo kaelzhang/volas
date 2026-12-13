@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use volas_compute::StateWords;
-use volas_core::{Column, DType, DataFrame, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, DType, DataFrame, MemoryBudget};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::{
     CachePublication, CacheStates, Carried, Checkpoint, CheckpointBinding, CheckpointPhase,
     History, LiveContinuation, LiveFrame, RawCheckpointRebind, Reach, StateBuffer,
@@ -73,7 +74,7 @@ fn continued() -> LiveFrame {
         },
     )
     .unwrap();
-    df.slice_rows(4, 8).unwrap()
+    df.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn proof(carried: &LiveContinuation, at: usize) -> CheckpointBinding {

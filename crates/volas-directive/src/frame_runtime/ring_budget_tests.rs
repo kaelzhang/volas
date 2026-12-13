@@ -33,14 +33,16 @@ fn wide_acceleration_bands_refresh_from_short_rings() {
         let parsed = crate::parse(text).unwrap();
         let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
         PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-        data.append_rows(&bars(1)).unwrap();
+        data.append_rows(&bars(1), &mut MemoryBudget::host_default())
+            .unwrap();
         assert!(advance_cached_in(&mut data, CACHE, &node, (10, 0), None, &step_workspace(16_384))
             .unwrap().is_some(), "{text}");
 
         // The next row needs a larger physical ring. The ordinary refresh
         // must publish an admitted successor even when the old ring declines it.
-        data.append_rows(&bars(1)).unwrap();
-        let (published, refresh) = refresh_cached(&mut data, Some(CACHE), None);
+        data.append_rows(&bars(1), &mut MemoryBudget::host_default())
+            .unwrap();
+        let (published, refresh) = refresh_cached(&mut data, Some(CACHE), None, &mut MemoryBudget::host_default());
         refresh.unwrap();
         assert!(published, "{text}");
         let (values, after, before) = crate::exec_resume::execute_with_states(data.frame(), &node, options).unwrap();
@@ -66,11 +68,13 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-    data.append_rows(&frame(&[Some(31.0)])).unwrap();
+    data.append_rows(&frame(&[Some(31.0)]), &mut MemoryBudget::host_default())
+        .unwrap();
     let row = data.height() - 1;
     assert!(advance_cached(&mut data, CACHE, &node, (row, 0), None).unwrap().is_some());
 
-    data.append_rows(&frame(&[Some(27.0)])).unwrap();
+    data.append_rows(&frame(&[Some(27.0)]), &mut MemoryBudget::host_default())
+        .unwrap();
     let row = data.height() - 1;
     let state = data.computed_resume_buffer(CACHE).unwrap();
     // Leave room for the candidate and borrowed scratch, below the owned restore peak.
@@ -103,7 +107,8 @@ fn mavp_advance_cached_in_enforces_workspace_budget() {
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-    data.append_rows(&bars(1, 10)).unwrap();
+    data.append_rows(&bars(1, 10), &mut MemoryBudget::host_default())
+        .unwrap();
     let err = advance_cached_in(&mut data, CACHE, &node, (10, 0), None, &step_workspace(1)).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
 }
@@ -116,7 +121,8 @@ fn prepare_resume_enforces_caller_budget_on_resume_cache() {
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-    data.append_rows(&frame(&[Some(6.0), Some(7.0)])).unwrap();
+    data.append_rows(&frame(&[Some(6.0), Some(7.0)]), &mut MemoryBudget::host_default())
+        .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
     let span = ResumeSpan {
         rows: 5..7,
@@ -143,7 +149,9 @@ fn checkpoint_for_retention_in_enforces_lead_budget() {
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
     // Slice from row 2 so the live frame retains a 2-row lead (lead_rows() > 0).
-    let mut sliced = data.slice_rows(2, 6).unwrap();
+    let mut sliced = data
+        .slice_rows(2, 6, &mut MemoryBudget::host_default())
+        .unwrap();
     assert!(sliced.lead_rows() > 0);
     // Install a valid pending checkpoint at row 4 so checkpoint_for_retention_in hits rows_with_lead()
     // and returns directly via clone_checkpoint + retain_checkpoint without entering stage_at_in_budget.
@@ -182,7 +190,7 @@ fn append_folded_in_enforces_cast_and_slice_budget() {
         None,
     ).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(1));
-    let err = data.append_folded_in(&same_val_i64, true, &mut tiny)
+    let err = data.append_folded(&same_val_i64, true, &mut tiny)
         .expect_err("convert_lossless in append_folded_in must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
 }
@@ -202,8 +210,9 @@ fn retained_cache_in_enforces_prepend_missing_budget() {
     // Measure budget needed for just the tail slice + compute, which is much smaller than the 2004-row padded column.
     let tail_df = data.frame().slice_rows(retained, retained + tail, volas_core::SliceMode::ReadOnly).unwrap();
     let mut probe = MemoryBudget::host_default();
+    let probe_ws = probe.workspace("test");
     let _ = crate::exec_resume::execute_for_live_cache_in(
-        crate::operands::Frame::from(&tail_df).with_options(options),
+        crate::operands::Frame::new(&tail_df, &probe_ws).with_options(options),
         &node,
         0,
         &mut probe,
@@ -213,8 +222,8 @@ fn retained_cache_in_enforces_prepend_missing_budget() {
     let cap = (full_col_bytes / 2).max(probe.committed() as u64 + 1024);
     assert!(cap < full_col_bytes, "cap {cap} should be below full column bytes {full_col_bytes}");
     let mut tight = MemoryBudget::with_cap(Some(cap));
-    let Err(err) = install::retained_cache_in(&data, &node, retained, options, &mut tight) else {
-        panic!("prepend_missing in retained_cache_in must obey caller budget");
+    let Err(err) = compute_retained_window_in(&data, &node, 0, retained, data.origin(), 0, options, &mut tight) else {
+        panic!("prepend_missing in compute_retained_window_in must obey caller budget");
     };
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
 }
@@ -254,7 +263,11 @@ fn prepare_resume_enforces_caller_budget_on_marked_checkpoint() {
     let parsed = crate::parse("ema:5").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-    data.append_rows(&frame(&[Some(6.0), Some(7.0), Some(8.0)])).unwrap();
+    data.append_rows(
+        &frame(&[Some(6.0), Some(7.0), Some(8.0)]),
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
     let mut without_mark = MemoryBudget::with_cap(Some(1024 * 1024));
     let span_none = ResumeSpan { rows: 5..8, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
@@ -270,11 +283,12 @@ fn prepare_resume_enforces_caller_budget_on_marked_checkpoint() {
         without_mark.committed(),
     );
     // Sealing a marked checkpoint via checkpoint_since must reject under a 1-byte caller budget.
-    let cp_frame = crate::operands::Frame::from(&data).with_options(options);
+    let tiny = MemoryBudget::with_cap(Some(1));
+    let tiny_ws = tiny.workspace("test");
+    let cp_frame = crate::operands::Frame::live(&data, &tiny_ws).with_options(options);
     let words = data.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
-    let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = crate::exec_resume::history::checkpoint_since(
-        cp_frame, &node, Some(words), 5, false, 0, None, Some(&mut tiny),
+        cp_frame, &node, Some(words), 5, false, 0, None,
     ).expect_err("checkpoint_since must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
 }
@@ -286,7 +300,11 @@ fn prepare_resume_chain_enforces_caller_budget_on_marked_checkpoint() {
     let parsed = crate::parse("ema:3@(ema:3)").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-    data.append_rows(&frame(&[Some(22.0), Some(23.0), Some(24.0)])).unwrap();
+    data.append_rows(
+        &frame(&[Some(22.0), Some(23.0), Some(24.0)]),
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
     let mut without_mark = MemoryBudget::with_cap(Some(1024 * 1024));
     let span_none = ResumeSpan { rows: 12..15, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
@@ -324,10 +342,12 @@ fn mavp_publish_endpoints_enforces_caller_budget() {
     let parsed = crate::parse("mavp:2,8,1@close,p").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
-    data.append_rows(&bars(1, 10)).unwrap();
+    data.append_rows(&bars(1, 10), &mut MemoryBudget::host_default())
+        .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
+    let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
-        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        crate::operands::Frame::live(&data, &ws).with_proof(&data).with_options(options),
         &node, 0, 11,
     ).unwrap();
     let resident = prior.allocated_bytes() + data.computed_resume_resident(CACHE);
@@ -376,7 +396,9 @@ fn apply_cell_writes_enforces_budget_on_lead_trimming() {
     PreparedCache::prepare(&data, &long_node, "long", 0, options).unwrap().publish(&mut data).unwrap();
     PreparedCache::prepare(&data, &short_node, "short", 0, options).unwrap().publish(&mut data).unwrap();
     // Slice to the last 100 rows so lead holds 999 rows; removing "long" trims lead to 399 rows (2 * 399 < 999).
-    let mut sliced = data.slice_rows(1100, 1200).unwrap();
+    let mut sliced = data
+        .slice_rows(1100, 1200, &mut MemoryBudget::host_default())
+        .unwrap();
     assert_eq!(sliced.lead_rows(), 1000);
     let long_col = sliced.frame().column_pos("long").unwrap();
     let write = volas_core::CellWrite {
@@ -428,7 +450,11 @@ fn prepare_resume_chain_enforces_caller_budget_on_output_append() {
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
     // Append 1024 rows: chain resume splits into [12..1035] and [1035..1036], then appends the
     // final row onto the 1023-row output column (growing it to 2046 f64s = 16368 bytes).
-    data.append_rows(&frame(&(12..1036).map(|i| Some(10.0 + i as f64)).collect::<Vec<_>>())).unwrap();
+    data.append_rows(
+        &frame(&(12..1036).map(|i| Some(10.0 + i as f64)).collect::<Vec<_>>()),
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
     let span = || ResumeSpan { rows: 12..1036, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
     let mut measure = MemoryBudget::host_default();
@@ -458,13 +484,16 @@ fn publish_computed_in_install_enforces_budget_on_lead_trimming() {
     PreparedCache::prepare(&data, &long_node, "long", 0, options).unwrap().publish(&mut data).unwrap();
     PreparedCache::prepare(&data, &short_node, "short", 0, options).unwrap().publish(&mut data).unwrap();
     // Slice to the last 100 rows so lead holds 1000 rows; reinstalling "long" triggers Lead::trimmed to 400 rows.
-    let mut sliced = data.slice_rows(1100, 1200).unwrap();
+    let mut sliced = data
+        .slice_rows(1100, 1200, &mut MemoryBudget::host_default())
+        .unwrap();
     assert_eq!(sliced.lead_rows(), 1000);
     let col = sliced.frame().column("long").unwrap().clone();
     let binding_key: std::sync::Arc<str> = std::sync::Arc::from(sliced.computed_binding_key("long").unwrap());
     let reach = crate::lookback::reach(&long_node);
+    let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
-        crate::operands::Frame::from(&sliced).with_proof(&sliced).with_options(options),
+        crate::operands::Frame::live(&sliced, &ws).with_proof(&sliced).with_options(options),
         &long_node,
         sliced.origin(),
         sliced.height(),
@@ -496,8 +525,9 @@ fn publish_computed_in_install_rolls_back_anchor_budget_on_rejection() {
     let col = data.frame().column(CACHE).unwrap().clone();
     let binding_key: std::sync::Arc<str> = std::sync::Arc::from(data.computed_binding_key(CACHE).unwrap());
     let reach = crate::lookback::reach(&node);
+    let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
-        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        crate::operands::Frame::live(&data, &ws).with_proof(&data).with_options(options),
         &node,
         0,
         data.height(),
@@ -527,8 +557,9 @@ fn publish_computed_in_rows_enforces_budget_on_non_replay_anchors() {
     PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
     let anchor = crate::replay::checkpoint_at(&data, CACHE, 511).unwrap().unwrap();
     let tail = Column::f64(vec![data.frame().column(CACHE).unwrap().get_f64(599)]);
+    let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
-        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        crate::operands::Frame::live(&data, &ws).with_proof(&data).with_options(options),
         &node,
         0,
         data.height(),
@@ -616,7 +647,7 @@ fn slice_rows_in_budget_rolls_back_continued_column_budget_on_failure() {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let mut b = MemoryBudget::with_cap(Some(mid));
-        if data.slice_rows_in_budget(0, 700, &mut b).is_ok() {
+        if data.slice_rows(0, 700, &mut b).is_ok() {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -624,7 +655,7 @@ fn slice_rows_in_budget_rolls_back_continued_column_budget_on_failure() {
     }
     assert!(lo > 0);
     let mut tight = MemoryBudget::with_cap(Some(lo - 1));
-    let Err(err) = data.slice_rows_in_budget(0, 700, &mut tight) else {
+    let Err(err) = data.slice_rows(0, 700, &mut tight) else {
         panic!("tight budget must refuse slice_rows_in_budget");
     };
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
@@ -639,8 +670,9 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     let prepared = PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap();
     // Install without pre-populated anchors so checkpoint_for_retention_in replays and persists anchors.
+    let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
-        crate::operands::Frame::from(&data).with_proof(&data).with_options(options),
+        crate::operands::Frame::live(&data, &ws).with_proof(&data).with_options(options),
         &node,
         0,
         data.height(),
@@ -665,4 +697,108 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
         budget.committed() > 0,
         "checkpoint_for_retention_in must charge persisted anchors to caller budget, got 0",
     );
+}
+
+#[test]
+fn refresh_cached_in_enforces_caller_budget_on_single_row_advance() {
+    let options = IndicatorOptions::default();
+    let values: Vec<Option<f64>> = (0..32).map(|i| Some(10.0 + (i % 13) as f64)).collect();
+    for expr in ["ema:5", "ema:3@(ma:5)", "stddev:5"] {
+        let mut data = LiveFrame::new(frame(&values)).unwrap();
+        let node = crate::bind_frame(&crate::parse(expr).unwrap(), &|name| data.frame().has_column(name)).unwrap();
+        PreparedCache::prepare(&data, &node, expr, 0, options).unwrap().publish(&mut data).unwrap();
+        data.append_rows(&frame(&[Some(25.0)]), &mut MemoryBudget::host_default())
+            .unwrap();
+        assert!(data.has_stale_computed(), "{expr}");
+
+        let mut tight = MemoryBudget::with_cap(Some(1));
+        let (published, res) = refresh_cached(&mut data, Some(expr), None, &mut tight);
+        assert!(!published, "{expr}: tight budget must not publish");
+        assert!(matches!(res, Err(VolasError::Memory(_))), "{expr}: expected Memory error, got {res:?}");
+        assert_eq!(tight.committed(), 0, "{expr}: failed single-row advance must not leak budget");
+        assert!(data.has_stale_computed(), "{expr}: frame must remain cleanly stale after rejection");
+
+        let mut ample = MemoryBudget::with_cap(Some(1024 * 1024));
+        let (published, res) = refresh_cached(&mut data, Some(expr), None, &mut ample);
+        assert!(published, "{expr}: ample budget must publish");
+        res.unwrap_or_else(|e| panic!("{expr} failed under ample budget: {e}"));
+        assert!(!data.has_stale_computed(), "{expr}");
+    }
+}
+
+#[test]
+fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
+    use std::sync::{Arc, Barrier};
+
+    let options = IndicatorOptions::default();
+    let values: Vec<Option<f64>> = (0..128).map(|i| Some(100.0 + (i % 17) as f64)).collect();
+
+    // Thread A holds a >64-word heap WordScratch open inside advance_computed_in.
+    let mut wide = LiveFrame::new(frame(&values)).unwrap();
+    let wide_node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|n| wide.frame().has_column(n)).unwrap();
+    let big_state = vec![1.0_f64; 512];
+    let binding_key: Arc<str> = Arc::from("wide");
+    let source_binding = Some(wide.checkpoint_binding(Arc::clone(&binding_key), options, 0, wide.height()).unwrap());
+    wide.publish_computed("wide", crate::live::CachePublication::Install {
+        values: Column::f64(vec![1.0; wide.height()]),
+        directive: wide_node,
+        reach: crate::live::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::live::History::Recursive },
+        states: [Some(big_state.try_into().unwrap()), None],
+        anchors: Vec::new(),
+        options,
+        binding_key,
+        source_binding,
+    }).unwrap();
+    wide.append_rows(&frame(&[Some(150.0)]), &mut MemoryBudget::host_default())
+        .unwrap();
+
+    // Thread B advances an independent LiveFrame with a tight budget that fits only B's own work.
+    let mut small = LiveFrame::new(frame(&values[..16])).unwrap();
+    let small_node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|n| small.frame().has_column(n)).unwrap();
+    PreparedCache::prepare(&small, &small_node, "ema:5", 0, options).unwrap().publish(&mut small).unwrap();
+    small
+        .append_rows(&frame(&[Some(200.0)]), &mut MemoryBudget::host_default())
+        .unwrap();
+
+    // Measure B's exact minimum cap alone.
+    let mut lo = 0_u64;
+    let mut hi = 65536_u64;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut probe = small.clone();
+        let mut b = MemoryBudget::with_cap(Some(mid));
+        if refresh_cached(&mut probe, Some("ema:5"), None, &mut b).1.is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let exact_b_cap = lo;
+
+    let entered = Arc::new(Barrier::new(2));
+    let done = Arc::new(Barrier::new(2));
+    let entered_a = Arc::clone(&entered);
+    let done_a = Arc::clone(&done);
+
+    let handle_a = std::thread::spawn(move || {
+        let stepped = wide.advance_computed("wide", |f, session| {
+            let _ = session.step_words(f, |_, words, _, next| {
+                next.copy_from_slice(words);
+                entered_a.wait();
+                done_a.wait();
+                Ok(Some(volas_core::Scalar::F64(1.0)))
+            })?;
+            Ok(())
+        }).unwrap();
+        assert!(stepped.is_some());
+    });
+
+    entered.wait();
+    let mut budget_b = MemoryBudget::with_cap(Some(exact_b_cap));
+    let (published, res) = refresh_cached(&mut small, Some("ema:5"), None, &mut budget_b);
+    done.wait();
+    handle_a.join().unwrap();
+
+    assert!(published, "thread B must publish without interference from thread A's heap scratch");
+    res.expect("thread B must succeed at its exact cap while thread A holds a large WordScratch");
 }

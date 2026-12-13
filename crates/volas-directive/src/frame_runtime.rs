@@ -39,20 +39,19 @@
 //! use volas_directive::exec::measure_projection_reads;
 //! ```
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Result, Scalar, VolasError};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Column, DataFrame, MemoryBudget, Result, Scalar, VolasError};
+use volas_compute::IndicatorOptions;
 
-use crate::exec_resume::history::{self, anchors_bytes, checkpoint_bytes};
-use crate::exec_resume::plan::{DirectiveExecPlan, ExecMode};
+use crate::exec_resume::history;
 use crate::exec_resume::publication_endpoints;
 use crate::exec_resume::state::ring::{self as scalar, StepOutcome};
 use crate::exec_resume::window_context::window_context_is_exact;
 use crate::live::{
     CachePublication, CacheStates, CarriedStates, Checkpoint, CheckpointBinding, History,
-    LiveFrame, RawCheckpointRebind, Reach, StateBuffer,
+    LiveFrame, Reach, StateBuffer,
 };
 use crate::operands::Frame;
 use crate::types::Ast;
@@ -110,6 +109,7 @@ pub struct PreparedCache {
 }
 
 /// Row bounds of the frame's retained window, when it has one.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct CacheWindow {
     pub retained_start: usize,
@@ -128,20 +128,20 @@ pub struct CacheWindow {
 pub fn advance_cached(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
 ) -> Result<Option<Scalar>> {
-    advance_cached_with(frame, name, node, position, led, None).map(|(value, _)| value)
+    let workspace = MemoryBudget::host_default().workspace("cache row advance");
+    advance_cached_in(frame, name, node, position, led, &workspace)
 }
 
-#[cfg(test)]
 pub(crate) fn advance_cached_in(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
     workspace: &AdmittedWorkspace,
 ) -> Result<Option<Scalar>> {
-    advance_cached_with(frame, name, node, position, led, Some(workspace)).map(|(value, _)| value)
+    advance_cached_with(frame, name, node, position, led, workspace).map(|(value, _)| value)
 }
 
 fn advance_cached_with(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
 ) -> Result<(Option<Scalar>, StepOutcome)> {
     let bound = frame.computed_directive(name)
         .filter(|bound| *bound == node);
@@ -162,13 +162,10 @@ fn advance_cached_with(
             return Ok((None, StepOutcome::NotApplicable));
         }
         let Some(prior) = frame.computed_resume_buffer(name) else { return Ok((None, StepOutcome::NotApplicable)); };
-        let binding = history::source_binding(Frame::from(input).with_proof(frame).with_options(options), node, since, row + 1)?;
+        let binding = history::source_binding(Frame::live(input, workspace).with_proof(frame).with_options(options), node, since, row + 1)?;
         let resident = prior.allocated_bytes() + frame.computed_resume_resident(name) + led.map_or(0, lead_bytes);
         let span = ResumeSpan { rows: row..row + 1, since, mark: None, resident, replay_only: false };
-        let mut budget = match workspace {
-            Some(ws) => MemoryBudget::with_cap(Some(ws.remaining_bytes().unwrap_or(0))),
-            None => MemoryBudget::host_default(),
-        };
+        let mut budget = workspace.sub_budget(1, 0)?;
         let Some(prepared) = prepare_resume(input, node, prior, span, options, &mut budget)? else {
             return Ok((None, StepOutcome::NotApplicable));
         };
@@ -187,10 +184,7 @@ fn advance_cached_with(
         outcome = scalar::advance(session, led.unwrap_or(frame), node, position, options)?;
         Ok(())
     };
-    let value = match workspace {
-        Some(workspace) => frame.advance_computed_in(name, workspace, advance)?,
-        None => frame.advance_computed(name, advance)?,
-    };
+    let value = frame.advance_computed_in(name, workspace, advance)?;
     debug_assert_eq!(value.is_some(), matches!(outcome, StepOutcome::Stepped));
     Ok((value, outcome))
 }
@@ -206,9 +200,9 @@ fn endpoint_at<'a>(
 /// Refresh each requested stale column. Report whether any column was published,
 /// including when a later column returns an error.
 pub(crate) fn refresh_cached(
-    frame: &mut LiveFrame, only: Option<&str>, window: Option<CacheWindow>,
+    frame: &mut LiveFrame, only: Option<&str>, window: Option<CacheWindow>, budget: &mut MemoryBudget,
 ) -> (bool, Result<()>) {
-    let mut runtime = CacheRefresh { inner: frame, window, observe: false };
+    let mut runtime = CacheRefresh { inner: frame, window, observe: false, budget };
     let mut published = false;
     let result = runtime.refresh(only, &mut published);
     (published, result)
@@ -219,14 +213,99 @@ pub(crate) fn refresh_cached(
 /// read. A column that has one stays lazy. An error stays deferred to the column's
 /// next read; the valid prefix before the failing row is still published, so it is
 /// never lost. Report whether any column was published.
-pub(crate) fn observe_cold(frame: &mut LiveFrame, window: Option<CacheWindow>) -> bool {
+pub(crate) fn observe_cold(
+    frame: &mut LiveFrame, window: Option<CacheWindow>, budget: &mut MemoryBudget,
+) -> bool {
     let mut published = false;
     for name in frame.cold_stale_computed_names() {
-        let mut runtime = CacheRefresh { inner: frame, window, observe: true };
+        let mut runtime = CacheRefresh { inner: frame, window, observe: true, budget };
         // The error is the column's own and is raised again by its next read.
         let _ = runtime.refresh(Some(&name), &mut published);
     }
     published
+}
+
+pub(super) fn error_allows_retained_restart(error: &VolasError) -> bool {
+    matches!(error, VolasError::Overflow(_) | VolasError::PrecisionLoss(_))
+}
+
+pub(super) fn can_restart_retained(
+    reach: Reach,
+    origin: usize,
+    since: usize,
+    vr: usize,
+    retained: usize,
+) -> bool {
+    matches!(reach.history, History::Window | History::Accumulating)
+        && since < origin.saturating_add(retained)
+        && vr < retained.saturating_add(reach.lead())
+}
+
+/// Execute a finite window over the retained rows `[start, height)` and align the
+/// output to `vr`, keeping endpoints only when the retained slice starts at `since`.
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "retained-window restart carries slice bounds, history start, resident bytes, options, and caller budget")]
+pub(super) fn compute_retained_window_in(
+    input: &LiveFrame,
+    node: &Ast,
+    vr: usize,
+    start: usize,
+    since: usize,
+    resident: u128,
+    options: IndicatorOptions,
+    budget: &mut MemoryBudget,
+) -> Result<(Column, [Option<StateBuffer>; 2])> {
+    let df = input.frame();
+    let height = df.height();
+    let mut scope = budget.scope();
+    let retained = (start > 0)
+        .then(|| {
+            let ws = scope.workspace("frame slice bytes");
+            df.slice_data_for_execution(start, height, &ws, resident)
+        })
+        .transpose()?;
+    let (slice_df, input_origin, bytes) = retained.as_ref().map_or(
+        (df, input.origin(), 0),
+        |(slice_df, bytes)| (slice_df, input.origin() + start, *bytes),
+    );
+    work(slice_df.height());
+    let ws = scope.workspace("retained window cache");
+    let (mut values, state, before, _) = crate::exec_resume::execute_for_live_cache_in(
+        Frame::new(slice_df, &ws)
+            .with_origin(input_origin)
+            .with_proof(input)
+            .with_options(options),
+        node,
+        resident.saturating_add(bytes),
+        &mut scope,
+    )?;
+    let exact = input_origin == since;
+    drop(retained);
+    let endpoints = if exact {
+        publication_endpoints([state, before], height)
+    } else {
+        drop((state, before));
+        [None, None]
+    };
+    if vr < start {
+        let ep_bytes: u128 = endpoints
+            .iter()
+            .flatten()
+            .map(StateBuffer::allocated_bytes)
+            .sum();
+        values = values.prepend_missing_in_budget(
+            start - vr,
+            resident.saturating_add(ep_bytes),
+            &mut scope,
+        )?;
+        let out_bytes = values.storage_bytes();
+        scope.commit_net(values.len(), out_bytes, "retained cache column")?;
+    } else {
+        values = values.slice(vr - start, values.len())?;
+        scope.commit();
+    }
+    Ok((values, endpoints))
 }
 
 struct CacheRefresh<'a> {
@@ -234,6 +313,7 @@ struct CacheRefresh<'a> {
     window: Option<CacheWindow>,
     /// Publish the valid prefix of a cold column whose refresh fails.
     observe: bool,
+    budget: &'a mut MemoryBudget,
 }
 
 impl CacheRefresh<'_> {
@@ -275,7 +355,7 @@ impl CacheRefresh<'_> {
             *published = true;
         }
         let stale = self.inner.shared_stale_computed_columns(Some(name)).next().expect("a failed column stays stale");
-        if !matches!(error, VolasError::Overflow(_) | VolasError::PrecisionLoss(_))
+        if !error_allows_retained_restart(&error)
             || !self.restarts_retained(Stale::of(&stale))
         {
             return Err(error);
@@ -319,12 +399,13 @@ impl CacheRefresh<'_> {
             .ok_or_else(position_error)?;
         let since = staged.computed_since(name).ok_or_else(position_error)?;
         let options = staged.computed_options(name).ok_or_else(position_error)?;
+        let ws = self.budget.workspace("valid prefix publication");
         let source_binding = publication_binding(
-            Frame::from(&staged).with_proof(self.inner).with_options(options), node, since, done, vr,
+            Frame::live(&staged, &ws).with_proof(self.inner).with_options(options), node, since, done, vr,
         )?;
-        self.inner.publish_computed(name, CachePublication::Rows {
+        self.inner.publish_computed_in(name, CachePublication::Rows {
             from: vr, tail: &tail, continues: false, states: CacheStates::Endpoints(states), anchors: Vec::new(), pending: None, source_binding,
-        })?;
+        }, self.budget)?;
         Ok(true)
     }
 
@@ -333,7 +414,7 @@ impl CacheRefresh<'_> {
         #[cfg(test)]
         STAGED_PREFIXES.with(|count| count.set(count.get() + 1));
         let mut staged = self.inner.stage_prefix(name, end)?;
-        let mut runtime = CacheRefresh { inner: &mut staged, window: self.window, observe: false };
+        let mut runtime = CacheRefresh { inner: &mut staged, window: self.window, observe: false, budget: self.budget };
         let stale = runtime.inner.shared_stale_computed_columns(Some(name)).next().expect("a staged prefix is stale");
         let node = &stale.directive;
         let options = runtime.inner.computed_options(name).ok_or_else(position_error)?;
@@ -348,9 +429,7 @@ impl CacheRefresh<'_> {
     /// refers to rows before them, whose outputs no visible or continued row reads.
     fn restarts_retained(&self, Stale { reach, vr, since, .. }: Stale) -> bool {
         self.window.is_some_and(|window| {
-            let retained = window.retained_start;
-            matches!(reach.history, History::Window | History::Accumulating)
-                && since < self.inner.origin() + retained && vr < retained.saturating_add(reach.lead())
+            can_restart_retained(reach, self.inner.origin(), since, vr, window.retained_start)
         })
     }
 
@@ -382,7 +461,7 @@ impl CacheRefresh<'_> {
             && self.inner.computed_checkpoint(name).is_some_and(|point| history::raw_boundary_schema_changed(self.inner, point))
         {
             let pending = self.pending_boundary(reach, 0);
-            return self.replay_column(name, node, (vr, height, since), pending, options, &mut MemoryBudget::host_default());
+            return replay_column_in(self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget);
         }
         if !exact && self.restarts_retained(stale) {
             let retained = self.window.expect("a retained restart has a window").retained_start;
@@ -392,7 +471,7 @@ impl CacheRefresh<'_> {
             || matches!(node.continuation(), crate::types::Continuation::Chain(_));
         let can_resume = (warm || carried) && vr >= node.resume_inputs();
         let recovered = if can_resume && !has_state && vr > 0 && reach.history.recursive() {
-            crate::replay::stage_states_at(self.inner, name, vr)?
+            crate::replay::stage_states_at_in(self.inner, name, vr, self.budget)?
         } else {
             None
         };
@@ -407,7 +486,7 @@ impl CacheRefresh<'_> {
             } else {
                 needed.saturating_sub(vr).min(origin - since)
             };
-            (rows > 0).then(|| self.inner.led(self.inner, rows)).transpose()?
+            (rows > 0).then(|| self.inner.led_in(self.inner, rows, self.budget)).transpose()?
         } else {
             None
         };
@@ -428,8 +507,8 @@ impl CacheRefresh<'_> {
             && self.inner.computed_checkpoint(name).is_some()
         {
             let pending = self.pending_row(name, reach, 0);
-            return self.replay_column(
-                name, node, (vr, height, since), pending, options, &mut MemoryBudget::host_default(),
+            return replay_column_in(
+                self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget,
             );
         }
         if let Some(led) = led {
@@ -458,7 +537,8 @@ impl CacheRefresh<'_> {
         let step = if recovered.is_none() && height - from_row == 1 && pending.is_none()
             && !crate::exec_resume::uses_covered_prefix(node)
         {
-            advance_cached_with(self.inner, name, node, (from_row + offset, since), led, None)?.1
+            let ws = self.budget.workspace("cache row advance");
+            advance_cached_with(self.inner, name, node, (from_row + offset, since), led, &ws)?.1
         } else {
             StepOutcome::NotApplicable
         };
@@ -481,65 +561,40 @@ impl CacheRefresh<'_> {
             return Ok(false);
         };
         let rows = from_row + offset..height + offset;
+        let ws = self.budget.workspace("tail resume");
         let source_binding = publication_binding(
-            Frame::from(input).with_proof(self.inner).with_options(options), node, since, rows.end, rows.start,
+            Frame::live(input, &ws).with_proof(self.inner).with_options(options), node, since, rows.end, rows.start,
         )?;
         let resident = StateBuffer::resident_bytes([Some(&prior), self.inner.computed_resume_buffer(name)])
             + self.inner.computed_resume_resident(name) + led.map_or(0, lead_bytes);
         let mark = pending.map(|row| row + 1 - input.origin());
         let span = ResumeSpan { rows, since, mark, resident, replay_only };
         let Some(prepared) = prepare_resume(
-            input, node, &prior, span, options, &mut MemoryBudget::host_default(),
+            input, node, &prior, span, options, self.budget,
         )? else {
             return Ok(false);
         };
         let states = publication_endpoints(prepared.states, height);
-        self.inner.publish_computed(name, CachePublication::Rows {
+        self.inner.publish_computed_in(name, CachePublication::Rows {
             from: from_row, tail: &prepared.output, continues: from_row == 0 && since < origin,
             states: CacheStates::Endpoints(states), anchors, pending: prepared.pending, source_binding,
-        })?;
+        }, self.budget)?;
         Ok(true)
     }
 
     fn refresh_retained_window(&mut self, name: &str, node: &Ast, vr: usize, start: usize, height: usize, options: IndicatorOptions) -> Result<()> {
         let resident = self.inner.computed_state_bytes(name);
         let since = self.inner.computed_since(name).ok_or_else(position_error)?;
-        let source_binding = publication_binding(Frame::from(&*self.inner).with_options(options), node, since, height, vr)?;
-        let retained = (start > 0).then(|| {
-                self.inner.frame().slice_data_for_execution(start, height, None, resident)
-            })
-            .transpose()?;
-        let (input, input_origin, bytes) = retained.as_ref().map_or(
-            (self.inner.frame(), self.inner.origin(), 0),
-            |(input, bytes)| (input, self.inner.origin() + start, *bytes),
-        );
-        work(input.height());
-        let (mut values, state, before, _) = crate::exec_resume::execute_for_live_cache_in(
-            Frame::from(input).with_origin(input_origin).with_proof(self.inner).with_options(options),
-            node,
-            resident.saturating_add(bytes),
-            &mut MemoryBudget::host_default(),
+        let ws = self.budget.workspace("retained window");
+        let source_binding = publication_binding(Frame::live(self.inner, &ws).with_options(options), node, since, height, vr)?;
+        let (values, endpoints) = compute_retained_window_in(
+            self.inner, node, vr, start, since, resident, options, self.budget,
         )?;
-        let exact = input_origin == since;
-        drop(retained);
-        if vr < start {
-            let endpoints: u128 = [&state, &before].into_iter().flatten().map(|state| state.allocated_bytes()).sum();
-            values = values.prepend_missing_in_budget(
-                start - vr,
-                resident.saturating_add(endpoints),
-                &mut MemoryBudget::host_default(),
-            )?;
-        } else {
-            values = values.slice(vr - start, values.len())?;
-        }
         // The column's history and its first output stay: a restart at the retained
         // rows only leaves the rows before them without values.
-        let endpoints = if exact {
-            publication_endpoints([state, before], height)
-        } else { [None, None] };
-        self.inner.publish_computed(name, CachePublication::Rows {
+        self.inner.publish_computed_in(name, CachePublication::Rows {
             from: vr, tail: &values, continues: true, states: CacheStates::Endpoints(endpoints), anchors: Vec::new(), pending: None, source_binding,
-        })
+        }, self.budget)
     }
 
     // The vector recompute owns its large temporary frame and state buffers.
@@ -564,19 +619,20 @@ impl CacheRefresh<'_> {
         let win = crate::lookback::warm_span(lb);
         if vr > win && crate::lookback::evaluates_on_a_window(node) {
             let resident = df.computed_state_bytes(name);
-            let (window, bytes) = df.frame().slice_data_for_execution(vr - win, height, None, resident)?;
-            if window_context_is_exact(&window, node, win, options, bytes.saturating_add(resident))? {
+            let ws = self.budget.workspace("frame slice bytes");
+            let (window, bytes) = df.frame().slice_data_for_execution(vr - win, height, &ws, resident)?;
+            if window_context_is_exact(&window, node, win, options, bytes.saturating_add(resident), self.budget)? {
                 return self.publish_window(name, node, Some((&window, df.origin() + (vr - win))), (stale, win), options, bytes);
             }
         }
         if !held {
             if !reach.history.recursive() {
-                if window_context_is_exact(df.frame(), node, vr, options, df.computed_state_bytes(name))? {
+                if window_context_is_exact(df.frame(), node, vr, options, df.computed_state_bytes(name), self.budget)? {
                     return self.publish_window(name, node, None, (stale, vr), options, 0);
                 }
                 let rows = df.lead_rows().min(df.origin() - since);
                 if rows > 0 {
-                    let led = df.led(df, rows)?;
+                    let led = df.led_in(df, rows, self.budget)?;
                     return self.refresh_led(name, node, led, stale, height, options);
                 }
             }
@@ -586,7 +642,7 @@ impl CacheRefresh<'_> {
             // The rows the recursion started on are gone: replay its checkpoint.
             // Replay may pass rows before the stale tail.
             let pending = self.pending_row(name, reach, 0);
-            return self.replay_column(name, node, (vr, height, since), pending, options, &mut MemoryBudget::host_default());
+            return replay_column_in(self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget);
         }
         // Cold / warm-up / no resume: recompute the column and capture both states.
         // Inside warm-up (`vr < lb`) the whole column is rewritten, re-applying the
@@ -596,13 +652,15 @@ impl CacheRefresh<'_> {
         // reproducible from its own rows).
         let from = if warm || rebind_window { vr } else { 0 };
         let publication_since = if from == 0 { df.origin() } else { since };
-        let source_binding = publication_binding(Frame::from(df).with_options(options), node, publication_since, height, from)?;
+        let ws = self.budget.workspace("cache recompute");
+        let frame = Frame::live(df, &ws).with_options(options);
+        let source_binding = publication_binding(frame, node, publication_since, height, from)?;
         work(df.height());
         let (recomputed, state, before, anchors) =
             crate::exec_resume::execute_for_live_cache_in(
-                Frame::from(df).with_options(options), node, df.computed_state_bytes(name),
-            &mut MemoryBudget::host_default(),
-        )?;
+                frame, node, df.computed_state_bytes(name),
+                self.budget,
+            )?;
         let tail = recomputed.slice(from, recomputed.len())?;
         let (states, anchors) = if publication_since == df.origin() { ([state, before], anchors) } else { ([None, None], Vec::new()) };
         self.publish_recomputed(name, node, (from, &tail, false), CacheStates::Endpoints(states), anchors, source_binding)
@@ -630,14 +688,14 @@ impl CacheRefresh<'_> {
         let resident = bytes.saturating_add(self.inner.computed_state_bytes(name));
         if since < led.origin() {
             if !reach.history.recursive() {
-                if window_context_is_exact(led.frame(), node, vr + off, options, resident)? {
+                if window_context_is_exact(led.frame(), node, vr + off, options, resident, self.budget)? {
                     return self.publish_window(name, node, Some((led.frame(), led.origin())), (stale, vr + off), options, bytes);
                 }
                 let base = &*self.inner;
                 let rows = base.lead_rows().min(base.origin() - since);
                 if rows > off {
                     drop(led);
-                    let extended = base.led(base, rows)?;
+                    let extended = base.led_in(base, rows, self.budget)?;
                     return self.refresh_led(name, node, extended, stale, height, options);
                 }
             }
@@ -645,20 +703,22 @@ impl CacheRefresh<'_> {
                 return Err(window_history_lost(self.inner, name));
             }
             drop(led);
-            return self.replay_column(name, node, (vr, height, since), None, options, &mut MemoryBudget::host_default());
+            return replay_column_in(self.inner, self.window, name, node, (vr, height, since), None, options, self.budget);
         }
         if rebind_window {
             return self.publish_window(name, node, Some((led.frame(), led.origin())), (stale, vr + off), options, bytes);
         }
         let from = if warm { vr } else { 0 };
+        let ws = self.budget.workspace("led cache recompute");
+        let frame = Frame::live(&led, &ws).with_proof(self.inner).with_options(options);
         let source_binding = publication_binding(
-            Frame::from(&led).with_proof(self.inner).with_options(options), node, since, height + off, from + off,
+            frame, node, since, height + off, from + off,
         )?;
         work(led.height());
         let (recomputed, state, before, anchors) =
             crate::exec_resume::execute_for_live_cache_in(
-                Frame::from(&led).with_proof(self.inner).with_options(options), node, resident,
-            &mut MemoryBudget::host_default(),
+                frame, node, resident,
+                self.budget,
             )?;
         let tail = recomputed.slice(off + from, recomputed.len())?;
         let anchors = if since == led.origin() { anchors } else { Vec::new() };
@@ -674,10 +734,11 @@ impl CacheRefresh<'_> {
         let (input, input_origin) = input.unwrap_or((self.inner.frame(), self.inner.origin()));
         let restarts = from == 0 && input_from == 0;
         let since = if restarts { input_origin } else { since };
-        let frame = Frame::from(input).with_origin(input_origin).with_proof(self.inner).with_options(options);
+        let ws = self.budget.workspace("window recompute");
+        let frame = Frame::new(input, &ws).with_origin(input_origin).with_proof(self.inner).with_options(options);
         let source_binding = recomputed_binding(frame, node, since, input_from..input.height(), rebind_window)?;
         work(input.height());
-        let output = crate::exec::execute_frame(frame, node, bytes.saturating_add(self.inner.computed_state_bytes(name)))?;
+        let output = crate::exec::execute_frame_in(frame, node, bytes.saturating_add(self.inner.computed_state_bytes(name)), self.budget)?;
         let tail = output.slice(input_from, output.len())?;
         self.publish_recomputed(name, node, (from, &tail, !restarts), CacheStates::Unchanged, Vec::new(), source_binding)
     }
@@ -694,13 +755,13 @@ impl CacheRefresh<'_> {
                 CacheStates::Endpoints(states) => states,
                 _ => [None, None],
             };
-            return self.inner.publish_computed(name, CachePublication::RebindWindow {
+            return self.inner.publish_computed_in(name, CachePublication::RebindWindow {
                 from, tail, states, source_binding: binding,
-            });
+            }, self.budget);
         }
-        self.inner.publish_computed(name, CachePublication::Rows {
+        self.inner.publish_computed_in(name, CachePublication::Rows {
             from, tail, continues, states, anchors, pending: None, source_binding,
-        })
+        }, self.budget)
     }
 
     /// The absolute row whose checkpoint the next drop of a bounded frame's head keeps for
@@ -711,228 +772,36 @@ impl CacheRefresh<'_> {
     }
 
     fn pending_boundary(&self, reach: Reach, from: usize) -> Option<usize> {
-        let w = self.window.as_ref().filter(|_| reach.history.recursive())?;
-        if w.capacity == 0 {
-            return None;
-        }
-        // Compare frame-relative rows first: an ordinary append is already past
-        // this boundary and needs neither absolute-coordinate sums nor an owner read.
-        let row = (w.capacity - 1).saturating_add(reach.resume);
-        if row < from || row >= self.inner.height() {
-            return None;
-        }
-        self.inner.origin().checked_add(row)
-    }
-
-    /// Recompute recursive column `name`, whose history starts before the frame's row 0,
-    /// by replaying its checkpoint over the rows after it — up to the row before the last,
-    /// then the last — leaving both states (and the checkpoint of `pending`, the row the
-    /// next drop of the head keeps, when the rows pass it). The rows up to the checkpoint
-    /// keep their values, so they must be ones the frame vouches for: still valid (the
-    /// first `vr`), or hidden (before the visible rows, which no write reaches). Without
-    /// such a checkpoint (a slice carries none; a bounded window keeps one for each
-    /// declared recursion) the frame does not hold the history the values depend on, and
-    /// the recompute raises.
-    #[inline(never)]
-    fn replay_column(
-        &mut self,
-        name: &str,
-        node: &Ast,
-        (vr, height, since): (usize, usize, usize),
-        pending: Option<usize>,
-        options: IndicatorOptions,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        budget.transient(|budget| {
-            let lost = || {
-                VolasError::Shape(format!(
-                    "cannot recompute '{name}' exactly: each of its values depends on every row \
-                     before it, and this frame no longer holds the rows its history started on (a \
-                     slice continues a recursive column only from its carried state, which a write \
-                     discards; a windowed frame keeps the history of the directives declared in \
-                     max_lookback). Recompute it on the frame that holds its whole history."
-                ))
-            };
-            // over the frame's lead too, when it keeps one: an operand of the recursion reads
-            // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
-            let base = &*self.inner;
-            let origin = base.origin();
-            let absolute_end = origin.checked_add(height).ok_or_else(position_error)?;
-            let lead = base.lead_rows();
-            let mut plan = MaterializationPlan::new("checkpoint replay publication", height.saturating_add(lead));
-            let owner = AdmittedWorkspace::owner_bytes();
-            let slot = plan.push_workspace(0, owner);
-            let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
-            plan.finish();
-            let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
-            let led_bytes = led.as_ref().map_or(0, lead_bytes);
-            let df = led.as_ref().unwrap_or(base);
-        let off = origin.checked_sub(df.origin()).ok_or_else(position_error)?;
-        let end = absolute_end.checked_sub(df.origin()).ok_or_else(position_error)?;
-        work(end);
-        workspace.check(end, owner + led_bytes)?;
-        let frame = Frame::from(df).with_proof(base).with_storage(Some(&workspace)).with_resident(owner + led_bytes).with_options(options);
-        // an input the directive cannot read (an int64 past 2^53) is its own error — in the
-        // rows the frame holds, or in those dropped without a checkpoint
-        let fail = || match self.inner.computed_history_lost(name) {
-            Some(e) => e.clone(),
-            None => match DirectiveExecPlan::prepare(Some(frame), node, df.height(), ExecMode::Stateless, Default::default(), 0)
-                .admit_replay(frame, None::<std::iter::Empty<usize>>)
-                .and_then(|_| crate::exec::evaluate_node(frame, node.node())) {
-                Err(e) => e,
-                Ok(_) => lost(),
-            },
-        };
-        let vouched = vr.max(self.window.map_or(0, |w| w.visible_start));
-        if let Some(old) = base.computed_checkpoint(name) {
-            let input = frame.with_resident(checkpoint_bytes(old));
-            if let Some(boundary) = history::widen_raw_boundary(input, node, since, old)? {
-                let pending = pending.or_else(|| self.pending_boundary(crate::lookback::reach(node), 0));
-                let prepared = prepare_raw_rebind(
-                    base,
-                    input,
-                    node,
-                    old,
-                    boundary,
-                    (origin, height, since, end),
-                    pending,
-                    options,
-                    &fail,
-                )?;
-                drop((led, workspace));
-                return self.publish_raw_rebind(name, prepared, budget);
-            }
-        }
-        let (checkpoint, anchors) = match self
-            .inner
-            .computed_checkpoint(name)
-            .filter(|cp| cp.at < origin + vouched)
-        {
-            Some(cp) if cp.at + 1 >= origin => (Cow::Borrowed(cp), Vec::new()),
-            // the nearest point of the history before row 0 a selection keeps (a checkpoint,
-            // or the history's start, with the rows after it in its lead): replayed to the
-            // row before row 0
-            _ => {
-                let at = origin.checked_sub(1).ok_or_else(fail)?;
-                let (point, anchors) = crate::replay::stage_checkpoint_at_in(base, name, frame, at, budget)?.ok_or_else(fail)?;
-                (Cow::Owned(point), anchors)
-            }
-        };
-        // the frame's first row the replay writes (the rows before it keep their values)
-        let from = (checkpoint.at + 1).checked_sub(origin).ok_or_else(fail)?;
-        let source_binding = publication_binding(frame, node, since, end, from + off)?;
-        let anchor_resident = anchors_bytes(&anchors, anchors.capacity());
-        let boundary_resident = checkpoint_bytes(checkpoint.as_ref());
-        let frame = frame.with_resident(anchor_resident + boundary_resident);
-        if checkpoint.state.is_none() {
-            let (tail, after, before, kept) =
-                prepare_raw_replay(frame, node, &checkpoint, (height, end), pending, &fail)?;
-            drop((led, checkpoint, workspace));
-            return self.publish_raw_replay(name, from, tail, [after, before], kept, anchors, source_binding, budget);
-        }
-        let (tail, points, sealed) = prepare_stateful_replay(
-            frame,
-            node,
-            &checkpoint,
-            (df.origin(), from + off, end, since),
-            pending,
-            &fail,
-        )?;
-        drop((led, checkpoint, workspace));
-        self.publish_stateful_replay(name, from, height, tail, points, sealed, pending, anchors, source_binding, budget)
-        })
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "staged raw replay publication")]
-    fn publish_raw_replay(
-        &mut self,
-        name: &str,
-        from: usize,
-        tail: Column,
-        [after, before]: [Option<volas_compute::StateWords>; 2],
-        kept: Option<Checkpoint>,
-        anchors: Vec<Checkpoint>,
-        source_binding: Option<CheckpointBinding>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        budget.transient(|publication| {
-            let raw_resident = kept.as_ref().map_or(0, |point| {
-                point.raw.iter().map(|(_, col)| col.storage_bytes()).sum()
-            });
-            publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
-            self.inner.publish_computed(name, CachePublication::Rows {
-                from, tail: &tail, continues: true,
-                states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref(), budget: publication },
-                anchors, pending: None, source_binding,
-            })
-        })
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "staged stateful replay publication")]
-    fn publish_stateful_replay(
-        &mut self,
-        name: &str,
-        from: usize,
-        height: usize,
-        tail: Column,
-        points: [Option<Checkpoint>; 3],
-        sealed: Option<Checkpoint>,
-        pending: Option<usize>,
-        anchors: Vec<Checkpoint>,
-        source_binding: Option<CheckpointBinding>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let kept = pending.and_then(|p| points.iter().flatten().find(|cp| cp.at == p));
-        let [_, before, last] = &points;
-        let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
-        let states = publication_endpoints(states, height);
-        budget.transient(|publication| {
-            self.inner.publish_computed(name, CachePublication::Rows {
-                from, tail: &tail, continues: true,
-                states: CacheStates::Replay { states, pending: sealed.as_ref().or(kept), budget: publication },
-                anchors, pending: None, source_binding,
-            })
-        })
-    }
-
-    fn publish_raw_rebind(
-        &mut self,
-        name: &str,
-        prepared: PreparedRawRebind,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let PreparedRawRebind {
-            previous_boundary,
-            boundary,
-            source_binding,
-            values,
-            after,
-            before,
-            kept,
-            anchors,
-        } = prepared;
-        self.inner.publish_computed(
-            name,
-            CachePublication::RebindRaw(RawCheckpointRebind {
-                previous_boundary: &previous_boundary,
-                boundary,
-                source_binding: &source_binding,
-                values,
-                states: [after.as_ref(), before.as_ref()],
-                pending: kept.as_ref(),
-                anchors,
-                budget,
-            }),
-        )
+        pending_boundary_in(self.inner, self.window, reach, from)
     }
 }
 
+fn pending_boundary_in(
+    inner: &LiveFrame,
+    window: Option<CacheWindow>,
+    reach: Reach,
+    from: usize,
+) -> Option<usize> {
+    let w = window.as_ref().filter(|_| reach.history.recursive())?;
+    if w.capacity == 0 {
+        return None;
+    }
+    // Compare frame-relative rows first: an ordinary append is already past
+    // this boundary and needs neither absolute-coordinate sums nor an owner read.
+    let row = (w.capacity - 1).saturating_add(reach.resume);
+    if row < from || row >= inner.height() {
+        return None;
+    }
+    inner.origin().checked_add(row)
+}
+
+mod replay_publish;
+use replay_publish::replay_column_in;
+
 mod resume_prep;
 use resume_prep::{
-    lead_bytes, position_error, prepare_raw_rebind, prepare_raw_replay, prepare_resume,
-    prepare_stateful_replay, publication_binding, recomputed_binding,
-    window_history_lost,
-    PreparedRawRebind, ResumeSpan,
+    lead_bytes, position_error, prepare_resume, publication_binding, recomputed_binding,
+    window_history_lost, ResumeSpan,
 };
 
 /// Replay and publish a cache tail on a [`LiveFrame`] with an explicit publication budget.
@@ -945,7 +814,7 @@ pub(crate) fn replay_cached_live(
     budget: &mut MemoryBudget,
 ) -> Result<()> {
     let options = frame.computed_options(name).ok_or_else(position_error)?;
-    CacheRefresh { inner: frame, window: None, observe: false }.replay_column(name, node, range, pending, options, budget)
+    replay_column_in(frame, None, name, node, range, pending, options, budget)
 }
 
 /// Evaluate and install a directive as a cached column on a [`LiveFrame`].

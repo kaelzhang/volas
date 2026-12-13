@@ -1,10 +1,8 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
-use volas_core::{
-    CellWrite, Column, DType, DataFrame, Index, IndexKind, IndicatorOptions, MemoryBudget,
-    Validity, VolasError,
-};
+use volas_core::{CellWrite, Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Validity, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::{
     CachePublication, CacheStates, ComputedMeta, History, LiveFrame, Reach,
 };
@@ -98,7 +96,7 @@ fn frame(rows: usize) -> LiveFrame {
 
 #[test]
 fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
-    let mut df = frame(4).slice_rows(2, 4).unwrap();
+    let mut df = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for invalidated in [false, true] {
         if invalidated {
             df.invalidate_computed_on_write("close").unwrap();
@@ -118,7 +116,8 @@ fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
         }
     }
     let mut held = df.shared_stale_computed_columns(Some("ma"));
-    let (published, res) = df.refresh_cached(Some("ma"), None);
+    let (published, res) =
+        df.refresh_cached_reporting(Some("ma"), &mut volas_core::MemoryBudget::host_default());
     res.unwrap();
     assert!(published);
     assert_eq!(df.shared_stale_computed_columns(Some("ma")).count(), 0);
@@ -150,7 +149,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
     let mut df = LiveFrame::new(raw).unwrap();
     df.set_computed("ma", ma_ast(), reach(19, 20, 20, History::Window))
         .unwrap();
-    let mut copied = df.slice_rows(900, 950).unwrap();
+    let mut copied = df.slice_rows(900, 950, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(copied.lead_rows(), 20);
     let led = copied.led(&copied, 20).unwrap();
     assert_eq!(
@@ -177,7 +176,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
 #[test]
 fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     let mut source = frame(4);
-    let mut tail = source.slice_rows(2, 4).unwrap();
+    let mut tail = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = tail.frame().try_clone().unwrap();
     let replacement = Column::i64(vec![1 << 60, (1 << 53) + 1]);
     assert!(matches!(
@@ -201,7 +200,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     source
         .set_data_column("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0]), 0)
         .unwrap();
-    let mut narrow = source.slice_rows(2, 4).unwrap();
+    let mut narrow = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let values = Column::i64_with(
         vec![(1 << 53) + 1, 7],
         Validity::from_valid_iter(2, [false, true]).unwrap(),
@@ -218,14 +217,14 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
 
 #[test]
 fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
-    let mut tail = frame(4).slice_rows(2, 4).unwrap();
+    let mut tail = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     tail.set_data_column("close", Column::i64(vec![2, 3]), 0)
         .unwrap();
     let before = tail.frame().try_clone().unwrap();
     let bad = (1 << 53) + 1;
     let src = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![bad])], None).unwrap();
     assert!(matches!(
-        tail.append_rows(&src),
+        tail.append_rows(&src, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
     assert!(tail.frame().equals(&before));
@@ -236,7 +235,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
     )
     .unwrap();
     assert!(matches!(
-        tail.append_folded(&rev, true),
+        tail.append_folded(&rev, true, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
     assert!(tail.frame().equals(&before));
@@ -259,7 +258,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
     assert!(tail.frame().equals(&before));
     let exact =
         DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1 << 60])], None).unwrap();
-    tail.append_rows(&exact).unwrap();
+    tail.append_rows(&exact, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         tail.led(&tail, tail.lead_rows()).unwrap().height(),
         tail.height() + tail.lead_rows()
@@ -268,7 +267,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
 
 #[test]
 fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
-    let mut tail = frame(4).slice_rows(3, 4).unwrap();
+    let mut tail = frame(4).slice_rows(3, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     tail.set_data_column("close", Column::i64(vec![1 << 53]), 0)
         .unwrap();
     let before = tail.frame().try_clone().unwrap();
@@ -284,7 +283,7 @@ fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
     )
     .unwrap();
     assert!(matches!(
-        tail.append_folded(&bad, true),
+        tail.append_folded(&bad, true, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
     assert!(tail.frame().equals(&before));
@@ -292,7 +291,7 @@ fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
 
 #[test]
 fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic() {
-    let mut tail = frame(4).slice_rows(2, 4).unwrap();
+    let mut tail = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     tail.set_data_column("close", Column::i64(vec![4, 3]), 0)
         .unwrap();
     // Folding 3 + 10 = 13 succeeds and joins cleanly with the float lead.
@@ -303,7 +302,7 @@ fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic()
         Some(Index::new(None, IndexKind::Range { start: 3, len: 1 }).unwrap()),
     )
     .unwrap();
-    tail.append_folded(&folded_ok, true).unwrap();
+    tail.append_folded(&folded_ok, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         tail.frame().column("close").unwrap().as_i64().unwrap()[1],
         13
@@ -326,7 +325,7 @@ fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic()
     )
     .unwrap();
     assert!(matches!(
-        tail.append_folded(&bad, true),
+        tail.append_folded(&bad, true, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
     assert!(tail.frame().equals(&before));
@@ -344,14 +343,14 @@ fn an_integer_history_keeps_native_integer_folds_outside_float_precision() {
     source
         .set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
-    let mut tail = source.slice_rows(2, 4).unwrap();
+    let mut tail = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let folded = DataFrame::new(
         vec!["volume".into()],
         vec![Column::i64(vec![(1 << 53) + 3])],
         Some(Index::new(None, IndexKind::Range { start: 3, len: 1 }).unwrap()),
     )
     .unwrap();
-    tail.append_folded(&folded, true).unwrap();
+    tail.append_folded(&folded, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         tail.frame().column("volume").unwrap().as_i64().unwrap()[1],
         (1 << 53) + 3
@@ -373,7 +372,7 @@ fn replacing_a_row_ignores_supplied_cached_values_and_invalidates_their_cursor()
         Some(Index::new(None, IndexKind::Range { start: 3, len: 1 }).unwrap()),
     )
     .unwrap();
-    df.append_folded(&bar, true).unwrap();
+    df.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(df.frame().column("close").unwrap().get_f64(3), 7.0);
     assert_eq!(df.frame().column("ma").unwrap().get_f64(3), 3.0);
     assert_eq!(df.frame().column("ema").unwrap().get_f64(3), 3.0);
@@ -384,7 +383,7 @@ fn replacing_a_row_ignores_supplied_cached_values_and_invalidates_their_cursor()
 #[test]
 fn rows_by_position_continue_only_when_contiguous_in_order() {
     let df = frame(10);
-    let run = df.slice_rows(4, 7).unwrap();
+    let run = df.slice_rows(4, 7, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((run.origin(), run.is_computed("ema")), (4, true));
     for positions in [&[4usize, 6][..], &[5, 4]] {
         let new = LiveFrame::new(df.take_data(positions).unwrap()).unwrap();
@@ -429,7 +428,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
         .unwrap()
         .keep(cp)
         .unwrap();
-    let tail = source.slice_rows(90, 100).unwrap();
+    let tail = source.slice_rows(90, 100, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         tail.computed_checkpoint("ema:5 + ma:8").map(|c| c.at),
         Some(79)
@@ -479,7 +478,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
         .keep(cp)
         .unwrap();
 
-    let tail = source.slice_rows(610, 700).unwrap();
+    let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         tail.computed_checkpoint("ema:5 + ma:8").map(|c| c.at),
         Some(599)
@@ -537,8 +536,8 @@ fn a_nested_slice_uses_an_earlier_anchor_when_the_latest_lacks_raw_coverage() {
             .keep(checkpoints::rebind(&source, &ast, cp))
             .unwrap();
     }
-    let tail = source.slice_rows(610, 700).unwrap();
-    let nested = tail.slice_rows(35, 90).unwrap();
+    let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let nested = tail.slice_rows(35, 90, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(nested.origin(), 645);
     assert!(nested
         .computed_checkpoint("ema:5")
@@ -565,8 +564,8 @@ fn a_nested_slice_seals_the_boundary_when_no_nearby_point_can_replay() {
         [None, None],
         Vec::new(),
     );
-    let tail = source.slice_rows(610, 1400).unwrap();
-    let nested = tail.slice_rows(630, 790).unwrap();
+    let tail = source.slice_rows(610, 1400, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let nested = tail.slice_rows(630, 790, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(nested.origin(), 1240);
     assert_eq!(
         nested.computed_checkpoint("ema").map(|cp| cp.at),
@@ -661,7 +660,7 @@ fn reusing_a_dropped_label_keeps_the_compacted_recursive_checkpoint() {
         Some(Index::new(None, IndexKind::Int64(vec![1, 11].into())).unwrap()),
     )
     .unwrap();
-    target.append_rows(&rows).unwrap();
+    target.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((target.origin(), target.height()), (4, 8));
     assert_eq!(
         target.frame().index().to_i64_labels().unwrap(),

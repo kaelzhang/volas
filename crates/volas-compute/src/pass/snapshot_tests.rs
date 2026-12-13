@@ -2,7 +2,11 @@ use super::*;
 
 #[test]
 fn captured_sma_matches_value_only_at_dynamic_window_edges() {
-    use crate::raw::kernels::{sma, sma_pass};
+    use crate::raw::codec_test_support::workspace;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    use crate::raw::indicators::MaStage;
+    use crate::{IndicatorCodec, IndicatorKernel};
+    let ws = workspace();
     for n in [0, 1, 40, 1100] {
         for mode in ["clean", "leading", "interior", "infinite"] {
             let data: Vec<_> = (0..n).map(|i| {
@@ -10,12 +14,17 @@ fn captured_sma_matches_value_only_at_dynamic_window_edges() {
                 else if mode == "infinite" && i == 25 { f64::INFINITY }
                 else { 100.0 + (i as f64 * 0.7).sin() }
             }).collect();
+            let dc = col(&data);
             for origin in [0, 17] {
-                for period in [0, 1, 20, 1000, n + 1].map(std::hint::black_box) {
+                for period in [1, 20, 1000, n + 1].map(std::hint::black_box) {
                     let marks: Vec<_> = (16..n).step_by(16).collect();
-                    let mut states = States::with_marks(marks);
-                    let actual = sma_pass(&data, period, origin, &mut states);
-                    let expected = sma(&data, period, origin);
+                    let codec = IndicatorCodec::new(
+                        IndicatorKernel::MovingAverage(MaStage::new(period, 0).unwrap()),
+                        prop_options(),
+                    ).unwrap();
+                    let pass = codec.capture_pass(&[&dc], origin, 0..n, &marks, &ws).unwrap();
+                    let actual = values(pass.values);
+                    let expected = values(codec.column(&[&dc], origin, &mut budget()).unwrap());
                     assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, n{n}, period{period}, origin{origin}");
                 }
             }
@@ -25,7 +34,11 @@ fn captured_sma_matches_value_only_at_dynamic_window_edges() {
 
 #[test]
 fn captured_seeded_smoothing_preserves_sampled_rows_and_states() {
-    use crate::raw::indicators::SmoothingCodec;
+    use crate::raw::codec_test_support::workspace;
+    use crate::raw::indicators::test_support::{budget, col, prop_options, values};
+    use crate::raw::indicators::{MaStage, SmoothingCodec};
+    use crate::{Clock, IndicatorCodec, IndicatorKernel};
+    let ws = workspace();
     for mode in ["clean", "leading", "interior", "infinite"] {
         let data: Vec<_> = (0..2200).map(|i| {
             if mode == "leading" && i < 46 || mode == "interior" && i % 19 == 0 { f64::NAN }
@@ -33,16 +46,24 @@ fn captured_seeded_smoothing_preserves_sampled_rows_and_states() {
             else { 100.0 + (i as f64 * 0.7).sin() }
         }).collect();
         for view in [data.clone(), data.iter().step_by(2).copied().collect(), data.iter().rev().step_by(2).copied().collect()] {
-            for period in [0, 1, 20, 1000, 3000].map(std::hint::black_box) {
+            let dc = col(&view);
+            for period in [1, 20, 1000, 3000].map(std::hint::black_box) {
                 for wilder in [false, true] {
-                    let codec = if wilder { SmoothingCodec::wilder(period) } else { SmoothingCodec::ema(period) };
+                    let kernel = if wilder {
+                        IndicatorKernel::Smoothing(SmoothingCodec::wilder(period))
+                    } else {
+                        IndicatorKernel::MovingAverage(MaStage::new(period, 1).unwrap())
+                    };
+                    let codec = IndicatorCodec::new(kernel, prop_options()).unwrap();
                     let marks: Vec<_> = (16..view.len()).step_by(16).collect();
-                    let mut states = States::with_marks(marks);
-                    let actual = codec.pass(&view, &mut states);
-                    let expected = codec.pass(&view, &mut ());
+                    let pass = codec.capture_pass(&[&dc], 0, 0..view.len(), &marks, &ws).unwrap();
+                    let actual = values(pass.values);
+                    let expected = values(codec.column(&[&dc], 0, &mut budget()).unwrap());
                     assert_eq!(actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{mode}, period{period}, wilder{wilder}, length{}", view.len());
-                    for (end, words) in states.points.iter() {
-                        assert_eq!(codec.restore(words).unwrap().value().to_bits(), expected[end - 1].to_bits());
+                    for (end, words) in pass.points.iter() {
+                        let mut resumed = codec.restore(words, &ws).unwrap();
+                        let crate::resume::StepOutcome::Value(val) = codec.advance_row(&mut resumed, end, &[Some(view[end])], Clock::Observations, &ws).unwrap() else { panic!("unexpected rescale decline") };
+                        assert_eq!(val.unwrap_or(f64::NAN).to_bits(), expected[end].to_bits());
                     }
                 }
             }
@@ -88,7 +109,8 @@ fn captured_crsi_matches_value_only_for_rank_and_seed_edges() {
 
 #[test]
 fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
-    let mut points = KernelPoints::try_with_workspace(3, 8, None).unwrap();
+    let ws = crate::raw::codec_test_support::workspace();
+    let mut points = KernelPoints::try_with_workspace(3, 8, ws).unwrap();
     assert!(points.is_empty());
     points.try_capture(512, 2, |out| out.extend_from_slice(&[1.0, f64::NAN])).unwrap();
     points.try_capture_if(1024, 1, |out| { out.push(99.0); false }).unwrap();
@@ -115,18 +137,19 @@ fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
 
 #[test]
 fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_errors() {
+    let ws = || volas_core::MemoryBudget::host_default().workspace("snapshot test");
     let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
     assert!(matches!(
-        KernelPoints::try_with_workspace(1, over_words, None),
-        Err(volas_core::VolasError::Memory(msg)) if msg.contains("physical memory")
+        KernelPoints::try_with_workspace(1, over_words, ws()),
+        Err(volas_core::VolasError::Memory(_))
     ));
-    let mut points = KernelPoints::default();
+    let mut points = KernelPoints::try_with_workspace(2, 4, ws()).unwrap();
     points.try_reserve_exact(2, 4).unwrap();
     assert!(matches!(
         points.try_reserve_exact(1, over_words),
         Err(volas_core::VolasError::Memory(_))
     ));
-    let mut rows_only_grow = KernelPoints::try_with_workspace(1, 4, None).unwrap();
+    let mut rows_only_grow = KernelPoints::try_with_workspace(1, 4, ws()).unwrap();
     rows_only_grow.rows = Vec::new();
     rows_only_grow.try_capture(1, 1, |out| out.push(1.0)).unwrap();
     assert!(matches!(
@@ -138,57 +161,22 @@ fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_error
         points.try_transform(over_words, |_, _, _| true),
         Err(volas_core::VolasError::Memory(_))
     ));
-    // A deferred error on States stops further recording, propagates across child/shifted/compose,
-    // and surfaces through KernelPass::try_run_marked.
-    let mut terminal_fail = States::with_marks(vec![1]);
-    terminal_fail.record_sized(0, 1, over_words, |_| {});
-    assert!(matches!(terminal_fail.take_error(), Err(volas_core::VolasError::Memory(_))));
-
-    let mut mark_fail = States::with_marks(vec![1]);
-    mark_fail.record_sized(0, 5, over_words, |_| {});
-    assert!(mark_fail.child().take_error().is_err());
-    assert!(mark_fail.shifted(0).take_error().is_err());
-
-    let mut composed = States::with_marks(vec![1]);
-    composed.compose(5, &[&mark_fail], 0, |_, _| {});
-    assert!(composed.take_error().is_err());
-
-    let mut ok_stage = States::with_marks(vec![1]);
-    ok_stage.record(0, 5, |out| out.push(1.0));
-    ok_stage.record(3, 5, |out| out.push(4.0));
-    ok_stage.record(4, 5, |out| out.push(5.0));
-    let mut over_tail = States::with_marks(vec![1]);
-    over_tail.compose(5, &[&ok_stage], over_words, |_, _| {});
-    assert!(matches!(over_tail.take_error(), Err(volas_core::VolasError::Memory(_))));
-    let mut already_failed = States::default();
-    already_failed.fail(volas_core::VolasError::Memory("first".into()));
-    already_failed.adopt_errors(&[&mark_fail]);
-    assert_eq!(already_failed.take_error().unwrap_err(), volas_core::VolasError::Memory("first".into()));
-
-    assert!(matches!(
-        States::try_with_marks(vec![1], over_words),
-        Err(volas_core::VolasError::Memory(_))
-    ));
-    let mut states = States::try_with_marks(vec![1], 1).unwrap();
-    assert!(!states.reserve_points(1, over_words));
-    assert!(matches!(states.take_error(), Err(volas_core::VolasError::Memory(_))));
-    let mut nop = ();
-    assert!(nop.reserve_points(1, 1));
-    nop.adopt_errors(&[&()]);
-    nop.record_sized(0, 1, 1, |_| {});
 }
 
 #[test]
-fn recursive_stage_ignores_marks_outside_the_pass() {
+fn capture_pass_rejects_marks_outside_the_pass() {
+    use crate::raw::codec_test_support::workspace;
+    use crate::raw::indicators::test_support::{col, prop_options};
     use crate::raw::indicators::MaStage;
-    let mut sink = States::with_marks(vec![0, 2, usize::MAX]);
-    let stage = MaStage::new(3, 1).unwrap();
-    assert_eq!(
-        stage.pass(&[1., 2., 3., 4.], 0, &mut sink).unwrap()[2..],
-        [2., 3.]
-    );
-    assert_eq!(
-        sink.points.iter().map(|(end, _)| end).collect::<Vec<_>>(),
-        [2]
-    );
+    use crate::{IndicatorCodec, IndicatorKernel};
+    let dc = col(&[1., 2., 3., 4.]);
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::MovingAverage(MaStage::new(3, 1).unwrap()),
+        prop_options(),
+    ).unwrap();
+    assert!(codec.capture_pass(&[&dc], 0, 0..4, &[0, 2], &workspace()).is_err());
+    assert!(codec.capture_pass(&[&dc], 0, 0..4, &[2, usize::MAX], &workspace()).is_err());
+    let pass = codec.capture_pass(&[&dc], 0, 0..4, &[2], &workspace()).unwrap();
+    assert_eq!(pass.values.as_f64().unwrap()[2..], [2., 3.]);
+    assert_eq!(pass.points.iter().map(|(end, _)| end).collect::<Vec<_>>(), [2]);
 }

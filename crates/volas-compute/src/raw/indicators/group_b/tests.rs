@@ -3,7 +3,7 @@ use crate::raw::codec_test_support::{capture_words, resume_batch, workspace};
 use crate::raw::indicators::{CumulativeVolume, VolatilityCodec};
 use crate::raw::indicators::test_support::*;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::{Clock, IndicatorOptions};
+use crate::{Clock, IndicatorOptions};
 
 #[test]
 fn a_declined_keltner_resume_leaves_candidate_untouched() {

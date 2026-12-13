@@ -1,6 +1,6 @@
 //! A cast priced before its column is built — from the column's rows and its dtype when
 //! known — never needs less than the same cast of the column once built.
-use volas_core::{plan_astype_unbuilt, plan_column_op, Column, ColumnOp, DType};
+use volas_core::{plan_astype_unbuilt, CastTarget, Column, ColumnOpAction, DType};
 
 /// Columns of every dtype holding their widest cells, with and without a missing one.
 fn built() -> Vec<Column> {
@@ -23,7 +23,9 @@ fn built() -> Vec<Column> {
 fn a_cast_priced_before_its_column_is_built_needs_no_less_than_once_it_is() {
     for col in built() {
         for target in DType::ALL {
-            let cast = plan_column_op(&col, ColumnOp::Astype(target));
+            let cast = CastTarget::DType(target)
+                .action(&col)
+                .unwrap_or(ColumnOpAction::ZeroCopy);
             for dtype in [Some(col.dtype()), None] {
                 let unbuilt = plan_astype_unbuilt(dtype, col.len(), target, None);
                 let at = format!("{} -> {target} priced as {dtype:?}", col.dtype());

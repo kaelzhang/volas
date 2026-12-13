@@ -5,10 +5,14 @@ use volas_numeric::{exact::SliceSum, moments, product::ScaledProduct, SpillBudge
 
 use super::{compare_numeric, plan::fixed_maybe_masked, CmpOp, ColumnOp, UnaryOp};
 
+/// Options governing missing-value skipping, minimum observation count, and NaN handling in reductions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReductionOptions {
+    /// Whether missing (`NA`) cells are skipped (`true`) or propagate missingness (`false`).
     pub skipna: bool,
+    /// Minimum number of participating valid observations required to emit a non-missing result.
     pub min_count: usize,
+    /// Policy applied to valid floating-point `NaN` cells.
     pub nan_policy: NanPolicy,
 }
 
@@ -70,22 +74,50 @@ fn kleene_truth(values: impl IntoIterator<Item = Option<bool>>, want_any: bool, 
     }
 }
 
+/// Interpolation method used when a requested quantile falls between two order statistics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuantileInterpolation {
+    /// Linear interpolation `i + (j - i) * fraction`.
     Linear,
+    /// Lower order statistic `i`.
     Lower,
+    /// Higher order statistic `j`.
     Higher,
+    /// Midpoint `(i + j) / 2`.
     Midpoint,
+    /// Nearest order statistic (ties round to the even index).
     Nearest,
 }
 
 impl Column {
     /// Apply three-valued Kleene `Any` / `All` reduction over this column's truth values.
+    #[doc(hidden)]
     pub fn reduce_bool(&self, operation: BoolReduction, skipna: bool) -> Scalar {
         let want_any = matches!(operation, BoolReduction::Any);
         kleene_truth((0..self.len()).map(|row| self.truth_at(row)), want_any, skipna)
     }
 
+    /// Reduce this column to its minimum or maximum cell (as a 1-row column)
+    /// across all orderable dtypes (numeric, bool, datetime, and string).
+    #[doc(hidden)]
+    pub fn reduce_extreme(
+        &self,
+        want_max: bool,
+        options: ReductionOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Column> {
+        if matches!(self.dtype(), DType::Utf8 | DType::Datetime) {
+            return match self.arg_extreme_with_options(want_max, options)? {
+                Some(row) => self.slice(row, row + 1),
+                None => Column::na_of(self.dtype(), 1),
+            };
+        }
+        let op = if want_max { Reduction::Max } else { Reduction::Min };
+        let value = self.reduce(op, None, options, budget)?;
+        Column::from_scalars(&[(value.dtype(), value)])
+    }
+
+    #[doc(hidden)]
     pub fn reduce(
         &self,
         operation: Reduction,
@@ -93,16 +125,16 @@ impl Column {
         options: ReductionOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Scalar> {
-        check_operation(operation)?;
+        self.require_numeric()?;
         let paired = matches!(operation, Reduction::Corr | Reduction::Cov { .. });
         if paired != other.is_some() {
             return Err(VolasError::Shape("incorrect number of reduction operands".into()));
         }
         if let Some(other) = other {
-            self.require_same_len(other)?;
             other.require_numeric()?;
+            self.require_same_len(other)?;
         }
-        self.require_numeric()?;
+        check_operation(operation)?;
         let dtype = result_dtype(self.dtype(), operation);
         // A NaN can short-circuit the reduction or change the number of
         // participating pairs. Use only participation proven before the scan.
@@ -185,6 +217,7 @@ impl Column {
 
     /// Position of the first minimum or maximum among participating rows.
     /// An empty reduction or a propagated NaN has no extreme position.
+    #[doc(hidden)]
     pub fn arg_extreme_with_options(
         &self,
         want_max: bool,
@@ -207,6 +240,7 @@ impl Column {
         }
     }
 
+    #[doc(hidden)]
     pub fn cumulatively_reduce(
         &self,
         operation: Reduction,
@@ -502,6 +536,8 @@ fn result_dtype(source: DType, operation: Reduction) -> DType {
             DType::I64
         }
         Reduction::Sum | Reduction::Prod | Reduction::Min | Reduction::Max => source,
+        Reduction::Corr | Reduction::Cov { .. } => DType::F64,
+        _ if source == DType::F32 => DType::F32,
         _ => DType::F64,
     }
 }
@@ -558,7 +594,7 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
         return Ok(result);
     }
     if participation.undefined_moment(reduction) {
-        return Ok(Scalar::F64(f64::NAN));
+        return Ok(if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) });
     }
 
     let mut scope = budget.scope();
@@ -613,7 +649,7 @@ pub struct FoldAccumulator<S> {
 enum FoldState<S> {
     Sum(S),
     Product(ScaledProduct),
-    Integer(Option<i64>),
+    Integer { value: Option<i128>, zero: bool },
     Extreme(Option<Scalar>),
     Values(Vec<f64>),
 }
@@ -663,7 +699,7 @@ impl NumericFold {
                 FoldState::Sum(crate::materialization::try_box((**sum).clone(), ROLE)?)
             }
             FoldState::Product(product) => FoldState::Product(product.clone()),
-            FoldState::Integer(acc) => FoldState::Integer(*acc),
+            FoldState::Integer { value, zero } => FoldState::Integer { value: *value, zero: *zero },
             FoldState::Extreme(best) => FoldState::Extreme(*best),
             FoldState::Values(values) => {
                 let mut copy = Vec::new();
@@ -675,33 +711,6 @@ impl NumericFold {
         };
         scope.commit();
         Ok(Self { state, ..*self })
-    }
-
-    /// Trial a floating sum in stack storage and reuse the retired branch only
-    /// when the caller has committed its admitted output.
-    #[doc(hidden)]
-    pub fn reuse_sum_branch(
-        &self,
-        next: &mut Self,
-        value: Scalar,
-        budget: &mut MemoryBudget,
-        commit: impl FnOnce(Scalar, &mut MemoryBudget) -> Result<bool>,
-    ) -> Result<bool> {
-        let (FoldState::Sum(sum), FoldState::Sum(next_sum)) = (&self.state, &mut next.state) else {
-            return Ok(false);
-        };
-        budget.check_transient(1, size_of::<SliceSum>() as u128, "exact reduction accumulator")?;
-        let mut scratch = (**sum).clone();
-        let mut trial = FoldAccumulator { state: FoldState::Sum(&mut scratch),
-            source: self.source, dtype: self.dtype, operation: self.operation,
-            options: self.options, participation: self.participation };
-        trial.push(value, budget)?;
-        if !commit(trial.finish_in_budget(budget)?, budget)? {
-            return Ok(false);
-        }
-        next.participation = trial.participation;
-        **next_sum = scratch;
-        Ok(true)
     }
 
     pub(super) fn workspace_bytes(source: DType, operation: Reduction) -> usize {
@@ -726,10 +735,10 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         options: ReductionOptions,
         sum: impl FnOnce() -> Result<S>,
     ) -> Result<Self> {
-        check_operation(operation)?;
         if !source_dtype.is_numeric() && source_dtype != DType::Bool {
             return Err(VolasError::DType(format!("cannot reduce a {source_dtype} column")));
         }
+        check_operation(operation)?;
         if matches!(operation, Reduction::Corr | Reduction::Cov { .. }) {
             return Err(VolasError::Shape("paired reduction requires two operands".into()));
         }
@@ -737,8 +746,8 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         let state = match operation {
             Reduction::Sum if dtype.is_float() => FoldState::Sum(sum()?),
             Reduction::Prod if dtype.is_float() => FoldState::Product(ScaledProduct::default()),
-            Reduction::Sum => FoldState::Integer(Some(0)),
-            Reduction::Prod => FoldState::Integer(Some(1)),
+            Reduction::Sum => FoldState::Integer { value: Some(0), zero: false },
+            Reduction::Prod => FoldState::Integer { value: Some(1), zero: false },
             Reduction::Min | Reduction::Max => FoldState::Extreme(None),
             _ => FoldState::Values(Vec::new()),
         };
@@ -762,16 +771,20 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         match &mut self.state {
             FoldState::Sum(sum) => sum.add(as_f64(value)?),
             FoldState::Product(product) => product.multiply(as_f64(value)?),
-            FoldState::Integer(acc) => {
-                let value = match value {
-                    Scalar::I64(x) => x,
-                    Scalar::I32(x) => i64::from(x),
-                    Scalar::Bool(x) => i64::from(x),
+            FoldState::Integer { value: acc, zero } => {
+                let term = match value {
+                    Scalar::I64(x) => i128::from(x),
+                    Scalar::I32(x) => i128::from(x),
+                    Scalar::Bool(x) => i128::from(x),
                     _ => unreachable!(),
                 };
-                *acc = acc.and_then(|acc| {
-                    if self.operation == Reduction::Sum { acc.checked_add(value) } else { acc.checked_mul(value) }
-                }).filter(|&x| self.dtype != DType::I32 || i32::try_from(x).is_ok());
+                if self.operation == Reduction::Sum {
+                    *acc = acc.and_then(|cur| cur.checked_add(term));
+                } else if term == 0 {
+                    *zero = true;
+                } else if !*zero {
+                    *acc = acc.and_then(|cur| cur.checked_mul(term));
+                }
             }
             FoldState::Extreme(best) => {
                 let op = if self.operation == Reduction::Max { CmpOp::Gt } else { CmpOp::Lt };
@@ -809,12 +822,27 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
                 Scalar::F32(product.total_f32())
             }
             FoldState::Product(product) => Scalar::F64(product.total()),
-            FoldState::Integer(acc) => {
-                let x = acc.ok_or_else(|| crate::numeric::overflow(self.dtype, "reduction"))?;
-                if self.dtype == DType::I32 { Scalar::I32(x as i32) } else { Scalar::I64(x) }
+            FoldState::Integer { value: acc, zero } => {
+                let wide = if self.operation == Reduction::Prod && *zero {
+                    0i128
+                } else {
+                    acc.ok_or_else(|| crate::numeric::overflow(self.dtype, "reduction"))?
+                };
+                if self.dtype == DType::I32 {
+                    Scalar::I32(i32::try_from(wide).map_err(|_| crate::numeric::overflow(self.dtype, "reduction"))?)
+                } else {
+                    Scalar::I64(i64::try_from(wide).map_err(|_| crate::numeric::overflow(self.dtype, "reduction"))?)
+                }
             }
             FoldState::Extreme(best) => best.unwrap_or(Scalar::NA(self.dtype)),
-            FoldState::Values(values) => Scalar::F64(self.statistic(values, budget)?),
+            FoldState::Values(values) => {
+                let stat = self.statistic(values, budget)?;
+                if self.dtype == DType::F32 {
+                    Scalar::F32(stat as f32)
+                } else {
+                    Scalar::F64(stat)
+                }
+            }
         })
     }
 

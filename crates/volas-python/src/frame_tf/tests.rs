@@ -1,7 +1,25 @@
-use super::*;
-use volas_core::{Column, Index, Tz};
+use pyo3::{PyResult, Python};
+use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
 use volas_directive::live::LiveFrame;
 use volas_time::{Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
+
+use crate::errors::pyerr;
+use crate::frame::PyDataFrame;
+
+impl PyDataFrame {
+    fn fold_append(&mut self, fine: &DataFrame) -> PyResult<()> {
+        self.fold_append_in_budget(fine, &mut MemoryBudget::host_default())
+    }
+
+    fn fold_append_in_budget(
+        &mut self,
+        fine: &DataFrame,
+        budget: &mut MemoryBudget,
+    ) -> PyResult<()> {
+        let tf = self.tf.as_deref_mut().expect("fold_append on a plain frame");
+        self.inner.fold_append_in(tf, fine, budget).map_err(pyerr)
+    }
+}
 
 const TAG_BYTES: usize = 137;
 
@@ -33,7 +51,7 @@ fn forming_frame() -> PyDataFrame {
         &node,
         directive,
         0,
-        volas_core::IndicatorOptions::default(),
+        volas_compute::IndicatorOptions::default(),
     )
     .unwrap()
     .publish(&mut displayed)
@@ -157,7 +175,7 @@ fn same_period_append_reservation_failure_leaves_frame_unchanged() {
             &node,
             directive,
             0,
-            volas_core::IndicatorOptions::default(),
+            volas_compute::IndicatorOptions::default(),
         )
         .unwrap()
         .publish(&mut displayed)
@@ -308,7 +326,7 @@ fn fold_append_in_budget_enforces_budget_during_live_append() {
         let mut frame_for_live = frame.inner.clone();
         let mut live_only = MemoryBudget::host_default();
         frame_for_live
-            .append_folded_in(&folded, false, &mut live_only)
+            .append_folded(&folded, false, &mut live_only)
             .unwrap();
         frame.fold_append_in_budget(&incoming, &mut ok_budget).unwrap();
         let rows_bytes: u128 = folded
@@ -361,7 +379,7 @@ fn fold_append_in_budget_retains_forming_bar_state_for_same_period_bars() {
         let mut frame_for_live = frame.inner.clone();
         let mut live_only = MemoryBudget::host_default();
         frame_for_live
-            .append_folded_in(&folded, replaces_forming, &mut live_only)
+            .append_folded(&folded, replaces_forming, &mut live_only)
             .unwrap();
 
         let mut ok_budget = MemoryBudget::host_default();
@@ -401,7 +419,7 @@ fn fold_append_maps_tz_awareness_mismatch_from_volas_time() {
         assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
         assert_eq!(
             err.value(py).to_string(),
-            "cannot append a tz-naive bar to a tz-aware time_frame DataFrame"
+            "cannot append a tz-naive bar to a tz-aware period-aggregated DataFrame"
         );
         assert!(frame.inner.frame().equals(&before));
         assert_eq!(frame.tf.as_ref().unwrap().last_ts(), Some(0));

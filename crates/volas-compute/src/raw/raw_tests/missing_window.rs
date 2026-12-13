@@ -37,7 +37,8 @@ fn missing_for(got: &[f64], clean: &[f64], k: usize, span: usize) {
 fn a_position_window_holding_a_missing_row_is_missing_on_every_path() {
     use crate::raw::codec_test_support::{capture_words_with, resume_batch_with};
     use crate::IndicatorKernel;
-    use volas_core::{IndicatorOptions, NanPolicy};
+    use volas_core::NanPolicy;
+    use crate::IndicatorOptions;
     let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
     let (_, _, mut close) = ohlc(60);
     let clean = close.clone();
@@ -80,7 +81,8 @@ fn a_future_missing_value_never_changes_an_earlier_extremum() {
             let b = if is_min { rmin(&later, 3) } else { rmax(&later, 3) };
             assert_eq!(bits(&a), bits(&b[..3]), "{x:?}");
         }
-        let (hh, ll) = kernels::rolling_max_min_in(&later, &later, 3, None, 0).unwrap();
+        let ws = crate::raw::codec_test_support::workspace();
+        let (hh, ll) = kernels::rolling_max_min_in(&later, &later, 3, &ws, 0).unwrap();
         assert_eq!(bits(&hh[..3]), bits(&rmax(&x, 3)));
         assert_eq!(bits(&ll[..3]), bits(&rmin(&x, 3)));
     }

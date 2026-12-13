@@ -86,9 +86,15 @@ def test_unknown_condition_does_not_admit_replacement_and_bool_accepts_zero_one(
         frame.where(where_condition, InvalidFill())
 
     condition = volas.DataFrame({"flag": [False, None, True]})
-    assert frame.where(condition, 0)["flag"].to_list() == [False, volas.NA, True]
-    assert frame.mask(condition, 1)["flag"].to_list() == [True, volas.NA, True]
-    assert frame["flag"].where(condition["flag"], 0).dtype == "bool"
+    assert frame.where(condition, False)["flag"].to_list() == [False, volas.NA, True]
+    assert frame.mask(condition, True)["flag"].to_list() == [True, volas.NA, True]
+    assert frame["flag"].where(condition["flag"], False).dtype == "bool"
+    with pytest.raises(volas.DTypeError):
+        frame.where(condition, 0)
+    with pytest.raises(volas.DTypeError):
+        frame.mask(condition, 1)
+    with pytest.raises(volas.DTypeError):
+        frame["flag"].where(condition["flag"], 0)
 
 
 def test_where_and_mask_only_align_replacements_when_selected():

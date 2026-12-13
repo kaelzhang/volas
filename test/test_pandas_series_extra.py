@@ -56,7 +56,9 @@ def test_fillna_requires_a_value():
 
 def test_fillna_on_non_float_column_is_passthrough():
     mask = _s([1.0, 2.0]) > 1.5  # a bool Series
-    np.testing.assert_array_equal(mask.fillna(0.0).to_numpy(), mask.to_numpy())
+    np.testing.assert_array_equal(mask.fillna(False).to_numpy(), mask.to_numpy())
+    with pytest.raises(volas.DTypeError):
+        mask.fillna(0.0)
 
 
 # --- astype -----------------------------------------------------------------

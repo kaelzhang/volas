@@ -1,0 +1,117 @@
+"""Datetime text beyond nanosecond precision: exact comparisons & slicing, PrecisionLossError on writes."""
+
+import operator
+
+import pytest
+
+from volas import NA, DataFrame, PrecisionLossError, Timestamp, read_csv, to_datetime
+
+LO = "2024-01-01 00:00:05.123456789"
+HI = "2024-01-01 00:00:05.123456790"
+MID = "2024-01-01 00:00:05.1234567895"
+EXACT_TRAILING_ZEROS = "2024-01-01 00:00:05.123456789000"
+
+
+@pytest.mark.parametrize("op,expected", [
+    (operator.ge, [False, True, NA]),
+    (operator.gt, [False, True, NA]),
+    (operator.le, [True, False, NA]),
+    (operator.lt, [True, False, NA]),
+    (operator.eq, [False, False, NA]),
+    (operator.ne, [True, True, NA]),
+], ids=["ge", "gt", "le", "lt", "eq", "ne"])
+def test_datetime_comparisons_with_sub_ns_text_are_exact(op, expected):
+    s = to_datetime([LO, HI, None])
+    got = op(s, MID)
+    assert got.dtype == "bool"
+    assert got.to_list() == expected
+
+
+def test_dataframe_equality_and_reflected_comparisons_with_sub_ns_text():
+    df = DataFrame({"t": to_datetime([LO, HI, None])})
+    assert (df == MID)["t"].to_list() == [False, False, NA]
+    assert (df != MID)["t"].to_list() == [True, True, NA]
+    s = df["t"]
+    assert (MID < s).to_list() == [False, True, NA]
+    assert (MID <= s).to_list() == [False, True, NA]
+    assert (MID > s).to_list() == [True, False, NA]
+    assert (MID >= s).to_list() == [True, False, NA]
+
+
+def test_datetime_index_lookup_and_slicing_with_sub_ns_text():
+    idx = to_datetime([LO, HI])
+    df = DataFrame({"v": [10, 20]}, index=idx)
+    s = df["v"]
+
+    # Exact lookup -> KeyError (and membership -> False)
+    with pytest.raises(KeyError):
+        _ = df.loc[MID]
+    with pytest.raises(KeyError):
+        _ = df.at[MID, "v"]
+    with pytest.raises(KeyError):
+        _ = s.loc[MID]
+    with pytest.raises(KeyError):
+        _ = s.at[MID]
+    assert MID not in s
+
+    # Slicing: loc[T:] starts at ceil, loc[:T] ends at floor
+    assert df.loc[MID:]["v"].to_list() == [20]
+    assert df.loc[:MID]["v"].to_list() == [10]
+    assert df.loc[MID:MID]["v"].to_list() == []
+    assert s.loc[MID:].to_list() == [20]
+    assert s.loc[:MID].to_list() == [10]
+    assert s.loc[MID:MID].to_list() == []
+
+
+def test_pre_1970_sub_ns_text_comparisons_and_slicing():
+    pre_lo = "1969-12-31 23:59:59.123456789"
+    pre_hi = "1969-12-31 23:59:59.123456790"
+    pre_mid = "1969-12-31 23:59:59.1234567895"
+    s = to_datetime([pre_lo, pre_hi])
+    assert (s >= pre_mid).to_list() == [False, True]
+    assert (s > pre_mid).to_list() == [False, True]
+    assert (s <= pre_mid).to_list() == [True, False]
+    assert (s < pre_mid).to_list() == [True, False]
+    assert (s == pre_mid).to_list() == [False, False]
+    assert (s != pre_mid).to_list() == [True, True]
+
+    df = DataFrame({"v": [1, 2]}, index=s)
+    with pytest.raises(KeyError):
+        _ = df.loc[pre_mid]
+    assert df.loc[pre_mid:]["v"].to_list() == [2]
+    assert df.loc[:pre_mid]["v"].to_list() == [1]
+
+
+def test_sub_ns_text_write_and_creation_paths_still_raise_precision_loss(tmp_path):
+    with pytest.raises(PrecisionLossError):
+        Timestamp(MID)
+    with pytest.raises(PrecisionLossError):
+        to_datetime([MID])
+    with pytest.raises(PrecisionLossError):
+        DataFrame({"s": [MID]})["s"].astype("datetime64[ns]")
+    csv = tmp_path / "subns.csv"
+    csv.write_text(f"t\n{MID}\n")
+    with pytest.raises(PrecisionLossError):
+        read_csv(csv, parse_dates=["t"])
+    df = DataFrame({"t": to_datetime([LO])})
+    with pytest.raises(PrecisionLossError):
+        df.iat[0, 0] = MID
+    with pytest.raises(PrecisionLossError):
+        df.loc[0, "t"] = MID
+    with pytest.raises(PrecisionLossError):
+        df.append({"t": MID})
+    with pytest.raises(PrecisionLossError):
+        DataFrame({"t": to_datetime([LO, None])})["t"].fillna(MID)
+
+
+def test_trailing_zeros_past_nine_digits_remain_exact():
+    expected = Timestamp(LO, tz="UTC")
+    assert Timestamp(EXACT_TRAILING_ZEROS, tz="UTC") == expected
+    assert to_datetime([EXACT_TRAILING_ZEROS]).to_list() == [expected]
+    s = to_datetime([LO, HI])
+    assert (s == EXACT_TRAILING_ZEROS).to_list() == [True, False]
+    assert s.isin([EXACT_TRAILING_ZEROS]).to_list() == [True, False]
+    df = DataFrame({"v": [10, 20]}, index=s)
+    assert df.loc[EXACT_TRAILING_ZEROS]["v"] == 10
+    assert df.loc[EXACT_TRAILING_ZEROS:]["v"].to_list() == [10, 20]
+    assert df.loc[:EXACT_TRAILING_ZEROS]["v"].to_list() == [10]

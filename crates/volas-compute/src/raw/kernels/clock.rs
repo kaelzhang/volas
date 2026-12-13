@@ -1,4 +1,5 @@
-use volas_core::{Clock, NanPolicy};
+use volas_core::NanPolicy;
+use crate::Clock;
 
 use crate::missing::{KernelRow, WindowClass};
 

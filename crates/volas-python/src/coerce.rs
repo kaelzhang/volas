@@ -12,7 +12,7 @@ use crate::array_like::{Materializes, NumpyKind};
 use crate::errors::pyerr;
 use crate::frame_input::{check_planned, Planned, PyColumnPlan};
 use crate::numpy_input::{numpy_bools, numpy_input, NumpyValues, Plain};
-use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, LIST_SLOT};
+use crate::sequence::{admit_cells, declared_cells, is_sequence, listed, sequence_items, CellLayout, SequenceSnapshot, LIST_SLOT};
 
 /// Genuine NumPy time scalars, separate from any container with a time dtype.
 pub(crate) fn is_numpy_time_scalar(obj: &Bound<'_, PyAny>, kind: &str) -> PyResult<bool> {
@@ -240,6 +240,40 @@ pub(crate) fn is_masked_numpy_scalar(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     match numpy_ma(v)? {
         Some(ma) => ma.call_method1("getmask", (v,))?.is_truthy(),
         None => Ok(false),
+    }
+}
+
+/// Whether `v` is NumPy's untyped `np.ma.masked` (`MaskedConstant`) sentinel.
+pub(crate) fn is_masked_constant(v: &Bound<'_, PyAny>) -> PyResult<bool> {
+    match numpy_ma(v)? {
+        Some(ma) => Ok(v.is(&ma.getattr("masked")?)
+            || v.is_instance(&ma.getattr("core")?.getattr("MaskedConstant")?)?),
+        None => Ok(false),
+    }
+}
+
+/// Dtype for a missing scalar in a Series bitwise op: `np.ma.masked` and untyped
+/// NA values adopt `series_dtype`; any other 0-d masked scalar carrying a
+/// non-bitwise NumPy dtype raises `DTypeError`.
+pub(crate) fn missing_bitwise_dtype(
+    value: &Bound<'_, PyAny>,
+    series_dtype: DType,
+) -> PyResult<DType> {
+    if is_masked_constant(value)? {
+        return Ok(series_dtype);
+    }
+    let Some(dt) = crate::array_like::numpy_dtype(value)? else {
+        return Ok(series_dtype);
+    };
+    match crate::array_like::Materializes::numpy(
+        crate::array_like::NumpyKind::of_dtype(&dt),
+        dt.itemsize(),
+    ) {
+        crate::array_like::Materializes::To(d @ (DType::Bool | DType::I32 | DType::I64)) => Ok(d),
+        crate::array_like::Materializes::Undecided => Ok(series_dtype),
+        crate::array_like::Materializes::To(_) | crate::array_like::Materializes::Refused(_) => {
+            Err(pyerr(volas_core::bitwise_dtype_error()))
+        }
     }
 }
 
@@ -480,14 +514,19 @@ fn items_column(v: &Bound<'_, PyAny>, dtype: DType, planned: Planned) -> PyResul
     }
     let listed = listed(v, planned)?;
     check_planned(planned, listed.len())?;
-    crate::sequence::declared_column(|| listed.iter(), listed.len(), dtype, planned)
+    let snap = SequenceSnapshot::from_list(&listed, planned.map_or("sequence", |source| source.source()))?;
+    let col = crate::sequence::declared_column(snap.as_slice(), dtype, planned)?;
+    snap.check_source_unchanged()?;
+    Ok(col)
 }
 
-/// Stage 2: a column from the cells of a Python `list`, each classified once and the one
-/// column they decide built ([`CellLayout`]); a string column is admitted against the
-/// `planned` source's priced bytes.
+/// Stage 2: a column from the cells of a Python `list`, snapshotted before any item
+/// callback runs, classified once and built from that snapshot.
 pub(crate) fn list_to_column(list: &Bound<'_, PyList>, planned: Planned) -> PyResult<Column> {
-    CellLayout::read(list.iter(), list.len(), planned.map_or(FloatNaNMode::Preserve, |source| source.mode()))?.build(|| list.iter(), planned)
+    let source = planned.map_or("list", |source| source.source());
+    let snap = SequenceSnapshot::from_list(list, source)?;
+    let mode = planned.map_or(FloatNaNMode::Preserve, |source| source.mode());
+    CellLayout::read_snapshot(&snap, mode)?.build_snapshot(&snap, planned)
 }
 
 pub(crate) fn normalize_list_cell<'py>(item: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {

@@ -38,6 +38,7 @@ impl DataFrame {
     /// cell of its dtype, the value an append pads it with. Borrowed when the rows
     /// already are exactly this frame's columns in order (the live bar), so the
     /// per-bar path allocates nothing.
+    #[doc(hidden)]
     pub fn admit_data_rows<'a>(&self, rows: &'a DataFrame) -> Result<Cow<'a, DataFrame>> {
         self.admit_data_rows_in_budget(rows, &mut crate::MemoryBudget::host_default())
     }
@@ -154,13 +155,17 @@ impl DataFrame {
     }
 
     /// Append `other`'s rows in place, keyed by their labels: a row labelled like the
-    /// current last row replaces it whole ([`replace_last_row`](Self::replace_last_row));
-    /// any other row is appended, except that a datetime index only ever increases (a
-    /// row labelled before the last is an error) and an integer / string index stays
-    /// unique (a row labelled like an earlier row is an error). Rows without explicit
-    /// labels (a `RangeIndex`) take the next labels. Columns `other` lacks are padded
-    /// with missing values. The rows are admitted (`admit_rows`) and every label
-    /// decided before the first write, so on an error the frame is unchanged.
+    /// current last row replaces it whole; any other row is appended, except that a
+    /// datetime index only ever increases (a row labelled before the last is an error)
+    /// and an integer / string index stays unique (a row labelled like an earlier row
+    /// is an error). Rows without explicit labels (a `RangeIndex`) take the next labels.
+    /// Columns `other` lacks are padded with missing values. All rows and labels are
+    /// validated before the first write, so on an error the frame is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if schemas, dtypes, or index ordering/uniqueness are incompatible,
+    /// or if growing the frame exceeds host physical memory.
     pub fn append(&mut self, other: &DataFrame) -> Result<()> {
         self.append_in_window(other, 0, 0, &mut MemoryBudget::host_default())
     }
@@ -284,11 +289,13 @@ impl DataFrame {
     /// label must follow the one before it (the last row's first), so it can never fall
     /// into a same-label replacement and merge into a closed row. Admitted like any row
     /// set; on an error the frame is unchanged.
+    #[doc(hidden)]
     pub fn append_new(&mut self, other: &DataFrame) -> Result<()> {
         self.append_new_with_budget(other, None)
     }
 
     /// Append strictly later rows and charge allocation to the enclosing operation.
+    #[doc(hidden)]
     pub fn append_new_with_budget(
         &mut self,
         other: &DataFrame,
@@ -306,7 +313,7 @@ impl DataFrame {
         let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
         scope.mark_transient();
         let plan = index.plan(AppendMode::NewRows)?;
-        self.push_rows_with_budget(&rows, leads, plan, Some(&mut scope))?;
+        self.push_rows_with_budget(&rows, leads, plan, &mut scope)?;
         drop(rows);
         scope.commit();
         Ok(())
@@ -319,7 +326,7 @@ impl DataFrame {
         rows: &DataFrame,
         leads: bool,
         plan: AppendPlan<'_>,
-        budget: Option<&mut crate::MemoryBudget>,
+        budget: &mut crate::MemoryBudget,
     ) -> Result<()> {
         let prepared = self.prepare_plan_append_with_budget(rows, leads, &plan, budget)?;
         self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
@@ -402,6 +409,7 @@ impl DataFrame {
     /// The label is unchanged. `src`'s values are admitted once, including lossless
     /// dtype conversion; every column is checked before the first write, so on an
     /// error nothing changes.
+    #[doc(hidden)]
     pub fn replace_last_row(&mut self, src: &DataFrame, src_row: usize) -> Result<()> {
         if self.height == 0 {
             return Err(VolasError::Shape("no last row to replace".into()));

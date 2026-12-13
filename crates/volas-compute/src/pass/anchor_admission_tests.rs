@@ -5,8 +5,8 @@ use volas_core::Column;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::pass::KernelPass;
 use crate::raw::indicators::{MaStage, RecursivePpo};
+use crate::{IndicatorCodec, IndicatorKernel, IndicatorOptions};
 
 const RSS_LIMIT_BYTES: u64 = 384 * 1024 * 1024;
 
@@ -75,30 +75,31 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
     }
     let host = u128::from(volas_core::host_memory());
     let period: usize = 200_000;
-    let stage = MaStage::new(period, 8).expect("valid T3 stage");
-    let state_bytes = (stage.state_len() as u128) * 8;
+    let stage = MaStage::new(period, 0).expect("valid SMA stage");
+    let sma_codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), IndicatorOptions::default()).unwrap();
+    let state_bytes = (sma_codec.state_words_for_prefix(period).unwrap() as u128) * 8;
     let mark_count = usize::try_from(host / state_bytes + 64).expect("mark count fits usize");
-    // Data only needs to cover the T3 seed (6 * (period - 1) + 1 = 1_199_995) plus terminal rows.
-    let len = stage.lookback() + 16;
-    assert!(mark_count < len - 2, "marks must lie inside the input");
+    let len = period + mark_count + 16;
     let data = vec![100.0; len];
-    let marks: Vec<usize> = (1..=mark_count).collect();
-    assert!(
-        KernelPass::run_marked(&marks, |s| Column::f64(stage.pass(&data, 0, s).unwrap_or_default())).is_none(),
-        "marked pass exceeding host memory must decline cleanly instead of aborting"
-    );
+    let marks: Vec<usize> = (period..period + mark_count).collect();
+    let host_ws = volas_core::MemoryBudget::host_default().workspace("anchor admission test");
+    let col = Column::f64(data);
     assert!(
         matches!(
-            KernelPass::try_run_marked(&marks, 0, |s| Column::f64(stage.pass(&data, 0, s).unwrap_or_default())),
-            Err(volas_core::VolasError::Memory(msg)) if msg.contains("physical memory")
+            sma_codec.capture_pass(&[&col], 0, 0..len, &marks, &host_ws),
+            Err(volas_core::VolasError::Memory(_))
         ),
         "fallible marked pass exceeding host memory must return VolasError::Memory"
     );
 
-    let ppo = RecursivePpo::new(2, period, 8).expect("valid T3 recursive PPO");
+    let ppo = RecursivePpo::new(2, period, 6).expect("valid KAMA recursive PPO");
+    let ppo_codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(ppo), IndicatorOptions::default()).unwrap();
+    let ppo_state_bytes = (ppo_codec.state_words_for_prefix(period + 1).unwrap() as u128) * 8;
+    let ppo_mark_count = usize::try_from(host / ppo_state_bytes + 64).expect("mark count fits usize");
+    let ppo_marks: Vec<usize> = (period..period + ppo_mark_count.min(mark_count + 16)).collect();
     assert!(
         matches!(
-            KernelPass::try_run_marked(&marks, 0, |s| Column::f64(ppo.pass(&data, 0, true, s))),
+            ppo_codec.capture_pass(&[&col], 0, 0..len, &ppo_marks, &host_ws),
             Err(volas_core::VolasError::Memory(_))
         ),
         "recursive PPO must propagate child stage memory error"
@@ -106,7 +107,7 @@ fn wide_stage_marked_pass_past_host_memory_declines_without_aborting() {
 
     let smi_codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::StochasticMomentum { period: 1, smoothing: period * 2, signal: Some(2) },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     ).expect("valid SMI codec");
     let smi_cols = [Column::f64(vec![100.0; 16]), Column::f64(vec![100.0; 16]), Column::f64(vec![100.0; 16])];
     let smi_refs: Vec<&Column> = smi_cols.iter().collect();

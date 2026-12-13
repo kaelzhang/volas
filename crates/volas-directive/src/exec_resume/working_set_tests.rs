@@ -42,7 +42,8 @@ fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
         .unwrap()
         .publish(&mut data)
         .unwrap();
-    data.append_rows(&frame(1, |_| false)).unwrap();
+    data.append_rows(&frame(1, |_| false), &mut MemoryBudget::host_default())
+        .unwrap();
     let (old_tail, old_state) = data.computed_tail(NAME, 255).unwrap();
     let old_values = value_bits(&old_tail);
     let old_state = old_state.map(|state| {
@@ -81,22 +82,25 @@ fn continuation_peak_matches_refusal_boundary() {
     let node = parse("ema:9").unwrap();
     let seed = capture(&raw, &node, 64, Default::default()).unwrap().unwrap();
     let bound = crate::bind::bind_for_execution(&raw, &node).unwrap();
+    let ws = MemoryBudget::host_default().workspace("test");
     let cap = u64::try_from(DirectiveExecPlan::continuation_peak(
-        Frame::from(&raw),
+        Frame::new(&raw, &ws),
         &bound,
         seed.state.as_deref().unwrap(),
         64..raw.height(),
     ))
     .unwrap();
     let mut short = MemoryBudget::with_cap(Some(cap - 1));
+    let short_ws = short.workspace("test");
     assert!(matches!(
-        super::resume::execute_resume_in(Frame::from(&raw), &node, &seed, 64..raw.height(), 0, &mut short),
+        super::resume::execute_resume_in(Frame::new(&raw, &short_ws), &node, &seed, 64..raw.height(), 0, &mut short),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(short.committed(), 0);
     let mut exact = MemoryBudget::with_cap(Some(cap));
+    let exact_ws = exact.workspace("test");
     assert!(
-        super::resume::execute_resume_in(Frame::from(&raw), &node, &seed, 64..raw.height(), 0, &mut exact)
+        super::resume::execute_resume_in(Frame::new(&raw, &exact_ws), &node, &seed, 64..raw.height(), 0, &mut exact)
             .unwrap()
             .is_some()
     );

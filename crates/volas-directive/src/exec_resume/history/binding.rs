@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use volas_core::{Column, DataFrame, DType, IndicatorOptions, Result, VolasError};
+use volas_core::{Column, DataFrame, DType, Result, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::exec_resume::{as_command, required_raw_from, state};
 use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase, LiveFrame, SourceGeneration};
@@ -31,7 +32,7 @@ pub(super) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bo
 }
 
 /// Whether the retained schema contains every physical input of the bound directive.
-pub fn inputs_present(node: &Ast, frame: &DataFrame) -> bool {
+pub(crate) fn inputs_present(node: &Ast, frame: &DataFrame) -> bool {
     inputs_present_in(node, |name| frame.has_column(name))
 }
 

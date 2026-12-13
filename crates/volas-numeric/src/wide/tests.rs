@@ -137,16 +137,17 @@ fn wide_mean_keeps_subnormal_terms_after_opposite_overflow_cancellation() {
     let sm = Wide::of(f64::from_bits(1u64 << 4)); // exact 2^-1070 subnormal
     let mut terms = vec![big, -big];
     terms.extend(std::iter::repeat_n(sm, 8));
-    let mean = wide_mean(terms, 10);
+    let budget = SpillBudget::new(1 << 20);
+    let mean = try_wide_mean_in(terms, 10, &budget).unwrap();
     let expected = Wide::new(1.6, -1071); // 0.8 * 2^-1070 == 1.6 * 2^-1071
     assert_eq!(mean, expected);
 
     // Order-independent when subnormals precede the cancelling overflowing pair.
     let mut reversed = vec![sm; 8];
     reversed.extend([big, -big]);
-    assert_eq!(wide_mean(reversed, 10), expected);
+    assert_eq!(try_wide_mean_in(reversed, 10, &budget).unwrap(), expected);
 
-    assert!(wide_mean([Wide::of(f64::NAN), Wide::of(1.0)], 2).is_nan());
+    assert!(try_wide_mean_in([Wide::of(f64::NAN), Wide::of(1.0)], 2, &budget).unwrap().is_nan());
 }
 
 #[test]

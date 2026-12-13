@@ -624,7 +624,59 @@ impl LinearComposition {
 }
 
 impl FiniteComposition {
+    fn positive_stage_class(row: usize, period: usize, input: &impl Fn(usize) -> Option<f64>) -> Option<f64> {
+        let first = row.checked_sub(period - 1)?;
+        let (mut pos, mut neg) = (false, false);
+        for i in first..=row {
+            let value = input(i)?;
+            if value.is_nan() { return Some(f64::NAN); }
+            if value.is_infinite() {
+                if value.is_sign_negative() { neg = true; } else { pos = true; }
+            }
+        }
+        Some(match (pos, neg) {
+            (false, false) => 0.0,
+            (true, false) => f64::INFINITY,
+            (false, true) => f64::NEG_INFINITY,
+            (true, true) => f64::NAN,
+        })
+    }
+
     pub(crate) fn project_infinities(&self, row: usize, at: impl Fn(usize, usize) -> Option<f64>) -> Option<f64> {
+        let source = |i| at(0, i);
+        let staged = match self.parameters[0] {
+            1 => {
+                let [_, fp, _, sp, _, op, _, histogram, _] = self.parameters;
+                let diff = |t| {
+                    let f = Self::positive_stage_class(t, fp, &source)?;
+                    let s = Self::positive_stage_class(t, sp, &source)?;
+                    Some(f - s)
+                };
+                if op == 0 {
+                    Some(diff(row)?)
+                } else {
+                    let sig = Self::positive_stage_class(row, op, &diff)?;
+                    Some(if histogram != 0 { diff(row)? - sig } else { sig })
+                }
+            }
+            2 if self.parameters[2] > 1 => {
+                let [_, half, full, outer, ..] = self.parameters;
+                let diff = |t| {
+                    let f = Self::positive_stage_class(t, half, &source)?;
+                    let s = Self::positive_stage_class(t, full, &source)?;
+                    Some(2.0 * f - s)
+                };
+                Some(Self::positive_stage_class(row, outer, &diff)?)
+            }
+            _ => None,
+        };
+        if let Some(value) = staged {
+            return if value.is_finite() {
+                self.first.cold(row, &at).map(|(_, v)| v)
+            } else {
+                Some(value)
+            };
+        }
         let fast = self.first.project_infinities(row, &at)?;
         match &self.base {
             Some(base) => Some(super::percent_oscillator::<false>(fast, base.project_infinities(row, &at)?)),
@@ -706,41 +758,30 @@ impl FiniteComposition {
         Some(value)
     }
 
-    pub(crate) fn series<S: crate::pass::StateSink>(
-        &self, rows: usize, at: impl Fn(usize, usize) -> Option<f64>, states: &mut S,
-    ) -> Vec<f64> {
-        states.fused(rows, |states| {
-            let Some(mut values) = states.output(rows, f64::NAN) else { return Vec::new(); };
-            let mut state = Checkpoint::empty();
-            let mut second = self.base.as_ref().map(|_| Checkpoint::empty());
-            let mut capture = if S::CAPTURE { states.next_end(1.min(rows), rows) } else { 0 };
-            for (row, out) in values.iter_mut().enumerate() {
-                let Some(fast) = self.first.advance(row, &at, &mut state) else {
-                    states.allocation_failed(volas_core::VolasError::Value("finite composition source is incomplete".into()));
-                    return Vec::new();
-                };
-                *out = match (&self.base, &mut second) {
-                    (Some(base), Some(second)) => {
-                        let Some(slow) = base.advance(row, &at, second) else {
-                            states.allocation_failed(volas_core::VolasError::Value("finite composition source is incomplete".into()));
-                            return Vec::new();
-                        };
-                        self.percentage_value(base, &state, second, fast, slow)
-                    }
-                    _ => fast,
-                };
-                if S::CAPTURE && row + 1 == capture {
-                    let width = self.state_words();
-                    states.record_sized(row, rows, width, |words| {
-                        let start = words.len();
-                        words.resize(start + width, 0.0);
-                        self.write(&state, second.as_ref(), &mut words[start..]);
-                    });
-                    if capture < rows { capture = states.next_end(capture + 1, rows); }
+    pub(crate) fn series(
+        &self,
+        rows: usize,
+        at: impl Fn(usize, usize) -> Option<f64>,
+        workspace: &volas_core::materialization::AdmittedWorkspace,
+    ) -> volas_core::Result<Vec<f64>> {
+        let mut values = crate::pass::alloc_filled(workspace, rows, f64::NAN, 0)?;
+        let mut state = Checkpoint::empty();
+        let mut second = self.base.as_ref().map(|_| Checkpoint::empty());
+        for (row, out) in values.iter_mut().enumerate() {
+            let Some(fast) = self.first.advance(row, &at, &mut state) else {
+                return Err(volas_core::VolasError::Value("finite composition source is incomplete".into()));
+            };
+            *out = match (&self.base, &mut second) {
+                (Some(base), Some(second)) => {
+                    let Some(slow) = base.advance(row, &at, second) else {
+                        return Err(volas_core::VolasError::Value("finite composition source is incomplete".into()));
+                    };
+                    self.percentage_value(base, &state, second, fast, slow)
                 }
-            }
-            values
-        })
+                _ => fast,
+            };
+        }
+        Ok(values)
     }
 
     /// Validate the payload of a finite projection checkpoint.

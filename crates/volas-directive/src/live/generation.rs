@@ -7,7 +7,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use volas_core::{IndicatorOptions, MemoryBudget, Result, VolasError};
+use volas_core::{MemoryBudget, Result, VolasError};
+use volas_compute::IndicatorOptions;
 
 use super::window::WindowState;
 use super::{CheckpointBinding, CheckpointPhase, LiveFrame};
@@ -396,6 +397,7 @@ impl LiveFrame {
         self.source.allocated_bytes()
     }
 
+    #[doc(hidden)]
     pub fn checkpoint_binding(
         &self, key: Arc<str>, options: IndicatorOptions, history_start: usize, covered_end: usize,
     ) -> Result<CheckpointBinding> {
@@ -410,6 +412,7 @@ impl LiveFrame {
         })
     }
 
+    #[doc(hidden)]
     pub fn proves_checkpoint(&self, binding: &CheckpointBinding) -> bool {
         binding.valid_extent()
             && binding.fits_frame(self.origin, self.frame.height())

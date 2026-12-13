@@ -240,7 +240,7 @@ impl IndicatorCodec {
             return Ok(Direction::advance_rating(self, ring, first_node, period, absolute, input, options)?);
         }
         let nodes = self.nodes().ok_or_else(invalid_state)?;
-        let recovery = workspace.remaining_bytes().map_or(0, |bytes| u128::from(bytes).saturating_sub(resident));
+        let recovery = workspace.remaining_for(1, resident).unwrap_or(0);
         let end_node = first_node.checked_add(nodes.len()).ok_or_else(invalid_state)?;
         for (i, index) in (first_node..end_node).enumerate() {
             let node = nodes.node(i);
@@ -392,7 +392,9 @@ impl IndicatorCodec {
                 }
                 let get = |i| borrowed_sample(&operands.tails, operands.positions, start + i, spec.slots)
                     .expect("core ring admits matching position and operand tracks");
-                let (mut math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true);
+                let spill = volas_numeric::SpillBudget::new(recovery);
+                let (mut math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true, &spill)
+                    .map_err(|_| volas_core::VolasError::Memory("cannot reserve window recovery".into()))?;
                 if let Some(offset) = deque {
                     let first = if old.len == expired { newest.row } else { get(expired).row };
                     math.write(spec, candidate);
@@ -454,7 +456,7 @@ impl IndicatorCodec {
                         &mut candidate[SUMMARY..], math, old, newest, get)?.map(Projection::value)
                 } else if let WindowKind::Rolling(rolling) = spec.kind {
                     rolling.step(spec, old, math, newest, window_clock, cursor.history_start, get,
-                        &current[SUMMARY..], &mut candidate[SUMMARY..], Some(workspace), resident)?.map(Projection::value)
+                        &current[SUMMARY..], &mut candidate[SUMMARY..], workspace, resident)?.map(Projection::value)
                 } else if spec.kind.bar_window() {
                     spec.project_bars(math, newest, window_clock, recovery, |i| {
                         if i == math.len - 1 { newest } else { get(expired + i) }
@@ -467,9 +469,9 @@ impl IndicatorCodec {
                 } else {
                     let auxiliary = &mut candidate[spec.auxiliary_offset()..spec.math_width(None)];
                     spec.advance_auxiliary(auxiliary, old, expired, newest, get)?;
-                    spec.projection(math, newest, window_clock, cursor.history_start, auxiliary, |i| {
+                    spec.projection(math, newest, window_clock, cursor.history_start, auxiliary, &spill, |i| {
                         if i == math.len - 1 { newest } else { get(expired + i) }
-                    })
+                    })?
                 };
                 math.write(spec, candidate);
                 value
@@ -489,56 +491,32 @@ fn project_linreg_borrowed(
     recovery: u128,
     get: impl Fn(usize) -> Sample,
 ) -> Result<Option<f64>> {
-    use crate::raw::indicators::{linreg_recover_project, linreg_sums_iter, linreg_try_fast_project};
-    let memory = || volas_core::VolasError::Memory("cannot reserve linear regression recovery".into());
-    let spill = volas_numeric::SpillBudget::new(recovery);
-    let mut amort: Option<volas_numeric::window::SlidingLinearState<'_>> = None;
-    let window = |j: usize| get(j).values[0].unwrap_or(f64::NAN);
-    if math.len == spec.period && !(math.sums[0].is_exact() && math.sums[7].is_exact()) {
-        let (sum_y, sum_xy) = linreg_sums_iter(
-            (0..spec.period).map(|j| {
-                let v = window(j);
-                v.is_finite().then_some(v)
-            }),
-            spec.period,
-        );
-        math.sums[0] = sum_y;
-        math.sums[7] = sum_xy;
-        if !(sum_y.is_exact() && sum_xy.is_exact()) {
-            let mut state = volas_numeric::window::SlidingLinearState::with_budget(Some(&spill));
-            let entering = newest.values[0].unwrap_or(f64::NAN);
-            state.try_step_stream(math.seen - 1, spec.period, entering, None, window).map_err(|_| memory())?;
-            let (sy, sxy) = state.try_csum_states().map_err(|_| memory())?;
-            math.sums[0] = sy;
-            math.sums[7] = sxy;
-            amort = Some(state);
-        }
-    }
-    if !spec.full_window(*math, newest, clock, || get(0).row) {
-        return Ok(None);
-    }
-    if math.nans != 0 || math.positive != 0 || math.negative != 0 {
-        return Ok(Some(f64::NAN));
-    }
+    let mut slot = None;
+    let entering = newest.values[0].unwrap_or(f64::NAN);
+    let full_window = spec.full_window(*math, newest, clock, || get(0).row);
+    let has_nonfinite = math.nans != 0 || math.positive != 0 || math.negative != 0;
     let k = math.sums[4].words().0;
-    let entering = newest.values[0].expect("full linear regression window");
-    let flat = (math.flat == spec.period && spec.period > 1).then_some(entering);
-    match linreg_try_fast_project::<false>(spec.period, line, k, &math.sums[0], &math.sums[7], flat) {
-        Ok(value) => Ok(Some(value)),
-        Err(fit_finite) => {
-            let state = match amort.as_ref() {
-                Some(state) => state,
-                None => {
-                    let mut state = volas_numeric::window::SlidingLinearState::with_budget(Some(&spill));
-                    state.try_step_stream(math.seen - 1, spec.period, entering, None, window).map_err(|_| memory())?;
-                    amort.insert(state)
-                }
-            };
-            let value = linreg_recover_project(state, spec.period, line, k, fit_finite, &spill)
-                .map_err(|_| memory())?;
-            Ok(Some(value))
-        }
-    }
+    let flat = (math.flat == spec.period).then_some(entering);
+    let window_has_period = math.len == spec.period;
+    let seq = math.seen - 1;
+    let [sum_y, .., sum_xy] = &mut math.sums;
+    crate::raw::indicators::linreg_step_and_project(
+        &mut slot,
+        spec.period,
+        line,
+        seq,
+        k,
+        window_has_period,
+        full_window,
+        has_nonfinite,
+        flat,
+        entering,
+        None,
+        sum_y,
+        sum_xy,
+        || Ok(recovery),
+        |j| get(j).values[0].unwrap_or(f64::NAN),
+    )
 }
 
 fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: usize, slots: usize) -> Option<Sample> {
@@ -552,10 +530,13 @@ fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: 
 
 fn snapshot_window(node: &RingNode<'_>, header: usize, prefix: usize, scalar_extrema: bool) -> Result<(WindowSpec, usize, usize)> {
     let kernel_width = if scalar_extrema { header + SUMMARY } else { node.kernel.len() };
+    if node.kernel.len() < kernel_width {
+        return Err(invalid_state());
+    }
     let width = kernel_width.checked_sub(header).filter(|&width| width >= SUMMARY)
         .ok_or_else(invalid_state)?;
     let spec = WindowSpec::new(node.layout.reach, usize::from(node.layout.slots), WindowKind::Composition).for_prefix(prefix);
-    let math = Math::from_slice(spec, &node.kernel[header..]).ok_or_else(invalid_state)?;
+    let math = Math::from_slice(spec, node.kernel.get(header..).ok_or_else(invalid_state)?).ok_or_else(invalid_state)?;
     let start = node.count.checked_sub(math.len).ok_or_else(invalid_state)?;
     if math.len > spec.extent || node.positions.len() != node.count { return Err(invalid_state()); }
     Ok((spec, width, start))
@@ -628,7 +609,7 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
         let scalar_extrema = scalar_window == Some(i);
         let kernel_width = if scalar_extrema { header + SUMMARY } else { node.kernel.len() };
         let (kernel, tail) = remaining.split_at_mut(kernel_width);
-        kernel.copy_from_slice(&node.kernel[..kernel_width]);
+        kernel.copy_from_slice(node.kernel.get(..kernel_width).ok_or_else(invalid_state)?);
         remaining = if node.layout.slots == 0 {
             tail
         } else {

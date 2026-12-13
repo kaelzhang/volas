@@ -1,7 +1,9 @@
 //! Participation and absolute row mapping for indicator and window kernels.
 
 #[cfg(test)]
-use volas_core::{BufferKind, IndicatorOptions, MaterializationPlan, Validity, ValiditySpec};
+use volas_core::{BufferKind, MaterializationPlan, Validity, ValiditySpec};
+#[cfg(test)]
+use crate::IndicatorOptions;
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
@@ -313,7 +315,45 @@ impl ObservationPlan {
             ObservationRows::Selected(rows) => rows.partition_point(|&row| row < absolute),
         }
     }
+}
 
+/// Gather participating `f64` observations from `column` into `out`.
+pub(crate) fn gather_f64_into(column: &Column, rows: ObservationRows<'_>, out: &mut Vec<f64>) {
+    match rows {
+        ObservationRows::Dense(positions) => out.extend(positions.map(|row| column.get_f64(row))),
+        ObservationRows::Selected(positions) => {
+            out.extend(positions.iter().map(|&row| column.get_f64(row)))
+        }
+    }
+}
+
+/// Scatter a compact `f64` observation result back to its original `positions` in a `len`-row column.
+pub(crate) fn scatter_f64_column(
+    len: usize,
+    positions: &[usize],
+    compact: &Column,
+    admitted: &mut volas_core::AdmittedPlan,
+    slot: volas_core::PlanSlot,
+) -> Result<Column> {
+    let mut values = admitted.alloc_repeat(slot, 0.0, len)?;
+    let mut obs = 0usize;
+    let validity = admitted.alloc_validity_from_iter(
+        slot,
+        len,
+        (0..len).map(|row| {
+            if obs < positions.len() && positions[obs] == row {
+                let ok = compact.is_valid(obs);
+                if ok {
+                    values[row] = compact.get_f64(obs);
+                }
+                obs += 1;
+                ok
+            } else {
+                false
+            }
+        }),
+    )?;
+    Column::f64_with(values, validity)
 }
 
 /// Whether every input has the same length — the shape a multi-input kernel that reads
@@ -435,7 +475,7 @@ mod tests {
                     validity: ValiditySpec::Bitmap { rows: len },
                 },
             );
-            let mut admitted = plan.admit_in_workspace(workspace.clone(), live)?;
+            let mut admitted = plan.admit_in_workspace(workspace, live)?;
             let mut output = admitted.alloc_repeat(slot, 0.0, len)?;
             let mut observed = 0;
             for absolute in self.rows.clone() {

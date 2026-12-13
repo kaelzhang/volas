@@ -125,6 +125,12 @@ thread_local! {
 /// time, and the returned tree is ready to execute with no further validation. Only
 /// successful parses of inputs up to [`MEMO_MAX_INPUT_BYTES`] whose prepared tree fits
 /// [`MEMO_MAX_BYTES`] are memoized.
+///
+/// # Errors
+///
+/// Returns [`VolasError::Parse`] on syntax errors, [`VolasError::Directive`] on unknown
+/// commands, subcommands, or invalid argument counts/values, or [`VolasError::Memory`] if
+/// allocation fails.
 pub fn parse(input: &str) -> Result<Rc<Ast>> {
     let memoize = input.len() <= MEMO_MAX_INPUT_BYTES;
     if memoize {

@@ -106,7 +106,7 @@ fn appending_past_the_exact_position_limit_keeps_a_cached_frame_unchanged() {
     let mut frame = with_origin(rows.clone(), limit - 1);
     install_col(&mut frame, "signal", Column::f64(vec![2.])).unwrap();
     assert!(matches!(
-        frame.append_rows(&rows),
+        frame.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Overflow(_))
     ));
     assert_eq!(frame.height(), 1);

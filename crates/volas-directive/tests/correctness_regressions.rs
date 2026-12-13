@@ -1,12 +1,11 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
-use volas_core::{
-    Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, Validity, VolasError,
-};
+use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 use volas_directive::live::{CachePublication, CacheStates};
 use volas_directive::{
-    bind_frame, execute, parse, CacheWindow, LiveFrame, PreparedCache, WindowState,
+    bind_frame, execute, parse, LiveFrame, PreparedCache, WindowState,
 };
 
 fn f64_frame(values: &[Option<f64>]) -> DataFrame {
@@ -172,8 +171,8 @@ fn publish_valid_prefix_preserves_history_start_on_truncated_cold_column() {
         None,
     )
     .unwrap();
-    live.append_rows(&more).unwrap();
-    assert!(live.observe_warmup());
+    live.append_rows(&more, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    assert!(live.observe_warmup(&mut MemoryBudget::host_default()));
     assert_eq!(
         live.computed_since("ema:5"),
         Some(0),
@@ -203,8 +202,8 @@ fn append_after_widening_write_preserves_schema_rebind() {
         None,
     )
     .unwrap();
-    live.append_folded(&update, true).unwrap();
-    let (published, res) = live.refresh_cached(None, None);
+    live.append_folded(&update, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let (published, res) = live.refresh_cached_reporting(None, &mut MemoryBudget::host_default());
     res.unwrap();
     assert!(published);
     let key_after = live.computed_binding_key("ma:3").unwrap().to_owned();
@@ -267,15 +266,11 @@ fn nan_policy_raise_allows_cold_retained_restart_and_accumulating_prepare_matche
     live.install_computed("hhv:3@close", node, opts, &mut MemoryBudget::host_default())
         .unwrap();
     live.set_data_column("close", Column::i64(vec![bad, 20]), 0).unwrap();
-    live.append_rows(&i64_frame(&[30, 40, 50, 60, 70])).unwrap();
-    let (published, res) = live.refresh_cached(
-        None,
-        Some(CacheWindow {
-            retained_start: 1,
-            visible_start: 3,
-            capacity: 6,
-        }),
-    );
+    live.append_rows(&i64_frame(&[30, 40, 50, 60, 70]), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    live.install_window(WindowState::new(4, 2).unwrap()).unwrap();
+    let w = live.cache_window().unwrap();
+    assert_eq!((w.retained_start, w.visible_start, w.capacity), (1, 3, 6));
+    let (published, res) = live.refresh_cached_reporting(None, &mut MemoryBudget::host_default());
     res.expect("NanPolicy::Raise must not block retained restart on PrecisionLoss");
     assert!(published);
 
@@ -286,24 +281,6 @@ fn nan_policy_raise_allows_cold_retained_restart_and_accumulating_prepare_matche
         .expect("History::Accumulating should restart at retained rows like History::Window");
     let (_, col) = prepared.into_values();
     assert_eq!(col_opt_f64(&col), vec![None, None, None, Some(20.0), Some(30.0), Some(40.0)]);
-}
-
-#[test]
-fn refresh_cached_handles_zero_capacity_window_without_underflow() {
-    let mut live = LiveFrame::new(f64_frame(&[Some(1.0), Some(2.0), Some(3.0)])).unwrap();
-    let node = bind(&live, "ema:2");
-    live.install_computed("ema:2", node, IndicatorOptions::default(), &mut MemoryBudget::host_default())
-        .unwrap();
-    live.append_rows(&f64_frame(&[Some(4.0)])).unwrap();
-    let (_, res) = live.refresh_cached(
-        None,
-        Some(CacheWindow {
-            retained_start: 0,
-            visible_start: 0,
-            capacity: 0,
-        }),
-    );
-    res.unwrap();
 }
 
 #[test]
@@ -330,4 +307,45 @@ fn install_window_and_column_replacement_are_atomic_on_failure() {
     assert!(live_w.window().is_none());
     live_w.install_window(WindowState::new(2, 4).unwrap()).unwrap();
     assert!(live_w.window().is_some());
+}
+
+#[test]
+fn refresh_cached_enforces_caller_capped_budget() {
+    let base: Vec<Option<f64>> = (0..32).map(|i| Some(10.0 + (i % 13) as f64)).collect();
+    for append in [
+        vec![Some(25.0)],
+        (0..16).map(|i| Some(30.0 + i as f64)).collect(),
+    ] {
+        let mut live = LiveFrame::new(f64_frame(&base)).unwrap();
+        let node = bind(&live, "ema:5");
+        live.install_computed(
+            "ema:5",
+            node,
+            IndicatorOptions::default(),
+            &mut MemoryBudget::host_default(),
+        )
+        .unwrap();
+        live.append_rows(&f64_frame(&append), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        assert!(live.has_stale_computed());
+
+        let cap = 1_u64;
+        let mut tight = MemoryBudget::with_cap(Some(cap));
+        let (published, res) = live.refresh_cached_reporting(Some("ema:5"), &mut tight);
+        assert!(!published, "over-cap refresh must not publish");
+        match res {
+            Err(VolasError::Memory(msg)) => assert!(
+                msg.contains(&format!("memory budget of {cap} bytes")),
+                "budget error must name the caller cap ({cap}), got: {msg}"
+            ),
+            other => panic!("expected VolasError::Memory naming cap {cap}, got {other:?}"),
+        }
+        assert_eq!(tight.committed(), 0, "failed refresh must not leak budget");
+        assert!(live.has_stale_computed(), "frame must remain cleanly stale");
+
+        let mut ample = MemoryBudget::with_cap(Some(1024 * 1024));
+        let (published, res) = live.refresh_cached_reporting(Some("ema:5"), &mut ample);
+        assert!(published, "ample budget must publish");
+        res.expect("refresh must succeed under ample budget");
+        assert!(!live.has_stale_computed());
+    }
 }

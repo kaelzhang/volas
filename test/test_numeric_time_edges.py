@@ -61,9 +61,12 @@ def test_strftime_text_parses_back_to_the_same_instant(fmt):
     assert volas.to_datetime([stamp.strftime(fmt)], format=fmt)[0].value == stamp.value
 
 
-def test_plain_percent_f_takes_at_most_nine_digits():
-    with pytest.raises(ValueError, match='does not match format'):
-        volas.to_datetime(['2024-01-01 00:00:00.1234567890'], format='%Y-%m-%d %H:%M:%S.%f')
+def test_plain_percent_f_rejects_nonzero_sub_nanosecond_and_accepts_trailing_zeros():
+    assert volas.to_datetime(
+        ['2024-01-01 00:00:00.1234567890'], format='%Y-%m-%d %H:%M:%S.%f'
+    )[0].value == volas.Timestamp('2024-01-01 00:00:00.123456789').value
+    with pytest.raises(volas.PrecisionLossError):
+        volas.to_datetime(['2024-01-01 00:00:00.1234567891'], format='%Y-%m-%d %H:%M:%S.%f')
 
 
 # --- date text ----------------------------------------------------------------------

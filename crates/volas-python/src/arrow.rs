@@ -9,7 +9,7 @@ use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyTuple};
 use volas_arrow::{
     check_column_request, check_frame_request, column_to_c_data, column_to_c_schema,
     frame_from_c_stream, frame_to_c_stream, owned_column_budget as arrow_owned_column_budget,
-    schema_dtype, take_c_stream, ArrowError, ArrowInput, FFI_ArrowSchema, ImportOptions,
+    schema_dtype, take_c_stream, ArrowInput, FFI_ArrowSchema, ImportOptions,
 };
 use volas_core::{Column, FloatNaNMode};
 
@@ -37,27 +37,12 @@ impl<'py> FromPyObject<'_, 'py> for MaxBytes {
     }
 }
 
-pub(crate) fn arrow_err(error: ArrowError) -> PyErr {
-    match error {
-        ArrowError::ExternalError(error) => match error.downcast::<volas_core::VolasError>() {
-            Ok(error) => pyerr(*error),
-            Err(error) => pyerr(volas_core::VolasError::Value(format!(
-                "Arrow C-Data interface error: {error}"
-            ))),
-        },
-        ArrowError::MemoryError(message) => pyerr(volas_core::VolasError::Memory(message)),
-        other => pyerr(volas_core::VolasError::Value(format!(
-            "Arrow C-Data interface error: {other}"
-        ))),
-    }
-}
-
 /// `__arrow_c_schema__`: a lone `arrow_schema` capsule describing the column's dtype.
 pub(crate) fn column_c_schema<'py>(
     py: Python<'py>,
     col: &Column,
 ) -> PyResult<Bound<'py, PyCapsule>> {
-    PyCapsule::new_with_value(py, column_to_c_schema(col).map_err(arrow_err)?, SCHEMA_NAME)
+    PyCapsule::new_with_value(py, column_to_c_schema(col).map_err(pyerr)?, SCHEMA_NAME)
 }
 
 /// `__arrow_c_array__`: the `(schema, array)` capsule pair. Data is shared zero-copy;
@@ -73,7 +58,7 @@ pub(crate) fn column_c_array<'py>(
         // SAFETY: a named `arrow_schema` capsule's payload, alive across the call;
         // the check only reads it.
         unsafe { check_column_request(requested_schema(requested)?, col.dtype()) }
-            .map_err(arrow_err)?;
+            .map_err(pyerr)?;
     }
     let (schema_cap, array_cap) = column_c_capsules(py, col)?;
     PyTuple::new(py, [schema_cap.into_any(), array_cap.into_any()])
@@ -83,7 +68,7 @@ fn column_c_capsules<'py>(
     py: Python<'py>,
     col: &Column,
 ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
-    let (array, schema) = py.detach(|| column_to_c_data(col)).map_err(arrow_err)?;
+    let (array, schema) = py.detach(|| column_to_c_data(col)).map_err(pyerr)?;
     let schema_cap = PyCapsule::new_with_value(py, schema, SCHEMA_NAME)?;
     let array_cap = PyCapsule::new_with_value(py, array, ARRAY_NAME)?;
     Ok((schema_cap, array_cap))
@@ -104,7 +89,7 @@ pub(crate) fn column_to_pyarrow<'py>(
 }
 
 /// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
-/// (a pyarrow `Array`, a polars `Series`, …) — the import half of `from_arrow`.
+/// (such as a pyarrow `Array`) or a `pyarrow.ChunkedArray` — the import half of `from_arrow`.
 pub(crate) fn column_from_arrow_obj(
     obj: &Bound<'_, PyAny>,
     options: ImportOptions,
@@ -161,7 +146,7 @@ pub(crate) fn owned_column_budget(
         let (peak, retained) = obj
             .py()
             .detach(|| arrow_owned_column_budget(&[input], options))
-            .map_err(arrow_err)?;
+            .map_err(pyerr)?;
         return Ok(ColumnBudget::owned(rows, peak, retained, materializes));
     }
 
@@ -182,7 +167,7 @@ pub(crate) fn owned_column_budget(
     let (peak, retained) = obj
         .py()
         .detach(|| arrow_owned_column_budget(&inputs, options))
-        .map_err(arrow_err)?;
+        .map_err(pyerr)?;
     Ok(ColumnBudget::owned(rows, peak, retained, materializes))
 }
 
@@ -209,7 +194,7 @@ pub(crate) fn column_from_arrow_method(
     options: ImportOptions,
 ) -> PyResult<Column> {
     let input = arrow_input(method)?;
-    method.py().detach(|| input.into_column(options)).map_err(arrow_err)
+    method.py().detach(|| input.into_column(options)).map_err(pyerr)
 }
 
 /// The Arrow array the `__arrow_c_array__` method `method` exports, taken out of its
@@ -223,7 +208,7 @@ pub(crate) fn arrow_input(method: &Bound<'_, PyAny>) -> PyResult<ArrowInput> {
     // across this call while the GIL serializes capsule access; `from_c_capsules`
     // moves the array out and marks `array_cap` released before returning.
     let imported = unsafe { ArrowInput::from_c_capsules(array_ptr, schema_ptr) }
-        .map_err(arrow_err)?;
+        .map_err(pyerr)?;
     drop((schema_cap, array_cap));
     Ok(imported)
 }
@@ -243,9 +228,9 @@ pub(crate) fn frame_c_stream<'py>(
         // SAFETY: a named `arrow_schema` capsule's payload, alive across the call;
         // the check only reads it.
         unsafe { check_frame_request(requested_schema(requested)?, names, cols) }
-            .map_err(arrow_err)?;
+            .map_err(pyerr)?;
     }
-    let stream = py.detach(|| frame_to_c_stream(names, cols, height)).map_err(arrow_err)?;
+    let stream = py.detach(|| frame_to_c_stream(names, cols, height)).map_err(pyerr)?;
     PyCapsule::new_with_value(py, stream, STREAM_NAME)
 }
 
@@ -264,12 +249,12 @@ pub(crate) fn frame_from_arrow_obj(
     // SAFETY: a valid, named `arrow_array_stream` capsule alive across this call
     // while the GIL serializes capsule access; `take_c_stream` moves the struct
     // out and leaves an empty (released) struct in the capsule.
-    let stream = unsafe { take_c_stream(ptr) }.map_err(arrow_err)?;
+    let stream = unsafe { take_c_stream(ptr) }.map_err(pyerr)?;
     drop(cap);
     // SAFETY: `stream` is now exclusively owned and `Send`; `cap` is already empty.
     obj.py()
         .detach(move || unsafe { frame_from_c_stream(stream, options) })
-        .map_err(arrow_err)
+        .map_err(pyerr)
 }
 
 /// The `ArrowSchema` a consumer passes as `requested_schema`: an `arrow_schema`

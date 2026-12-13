@@ -4,9 +4,10 @@
 
 use std::ops::Div;
 
-use super::{validate_alpha, validate_pair, WindowError};
+use super::{validate_alpha, validate_pair};
 use crate::missing::{KernelRow, ObservationPlan, WindowClass, is_nan};
-use volas_core::{Clock, ValidityBuilder};
+use volas_core::ValidityBuilder;
+use crate::Clock;
 use volas_numeric::exact::{Center, Compensated, StepWeights};
 use volas_numeric::ieee::{is_ordinary, two_sum};
 use volas_numeric::wide::Wide;
@@ -484,9 +485,21 @@ fn moments_into<M: MomentMode>(x: &[f64], y: &[f64], w: Weights, bias: bool, out
     }
 }
 
+/// Exponentially weighted moving (EWM) statistic to compute.
 #[derive(Clone, Copy)]
 pub enum EwmMetric {
-    Sum, Mean, Var { bias: bool }, Std { bias: bool }, Cov { bias: bool }, Corr,
+    /// Exponentially weighted sum.
+    Sum,
+    /// Exponentially weighted mean.
+    Mean,
+    /// Exponentially weighted variance (`bias = true` omits the finite-sample bias correction).
+    Var { bias: bool },
+    /// Exponentially weighted standard deviation (`bias = true` omits the finite-sample bias correction).
+    Std { bias: bool },
+    /// Pairwise exponentially weighted covariance (`bias = true` omits the finite-sample bias correction).
+    Cov { bias: bool },
+    /// Pairwise exponentially weighted correlation.
+    Corr,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,7 +512,7 @@ pub(super) fn ewm_into(
     min_periods: usize,
     metric: EwmMetric,
     out: &mut [f64],
-) -> Result<(), WindowError> {
+) -> volas_core::Result<()> {
     validate_alpha(alpha)?;
     validate_pair(x, y.unwrap_or(x))?;
     validate_pair(x, out)?;
@@ -548,7 +561,7 @@ pub(super) fn evaluate(
     ewm_into(
         &x[..finite], paired.then_some(&y[..finite]), alpha, adjust, observations,
         minimum, metric, &mut out[..finite],
-    ).map_err(super::operation::window_error)?;
+    )?;
     let moment = !matches!(metric, EwmMetric::Mean | EwmMetric::Sum);
     let first_present = metric.first_present(minimum, alpha);
     let mut count = 0;

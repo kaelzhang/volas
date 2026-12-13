@@ -1,56 +1,31 @@
 //! Amortized O(n) careful pass for weighted moving average (`wma`).
 
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
 use volas_numeric::{SpillBudget, SpillExhausted};
-use crate::guard::Slide;
 
 use super::{wma_seed, wma_slide, wma_sums_in_budget, wma_weight_sum};
 
 volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
-pub(super) fn wma_careful[S: crate::pass::StateSink](
+pub(super) fn wma_careful(
     data: &[f64],
     period: usize,
-    states: &mut S,
-    start: usize,
-    len: usize,
-) -> Vec<f64> {
+    workspace: &AdmittedWorkspace,
+) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
-    let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::require_workspace(states.workspace(), "wma recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "wma recovery"))
-    {
-        Ok(spill) => spill,
-        Err(err) => {
-            states.allocation_failed(err);
-            return Vec::new();
-        }
-    };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = out.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let memory = || volas_core::VolasError::Memory("cannot reserve wma recovery".into());
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut bad = 0usize;
     let (mut sum, mut wsum) = (Csum::default(), Csum::default());
     let mut amort: Option<volas_numeric::window::SlidingWmaState<'_>> = None;
-    let mut seeded = 0;
-    if S::CAPTURE {
-        let mut end = states.next_end(start + 1, len);
-        while end < start + period {
-            for (j, &price) in data.iter().enumerate().take(end - start).skip(seeded) {
-                if !crate::missing::is_nan(price) {
-                    wma_seed(&mut sum, &mut wsum, j, price);
-                } else {
-                    bad += 1;
-                }
-            }
-            seeded = end - start;
-            states.record(end - 1, len, |out| Slide::append_components(out, [sum, wsum], bad, seeded));
-            end = states.next_end(end + 1, len);
-        }
-    }
-    for (j, &price) in data[..period].iter().enumerate().skip(seeded) {
+    for (j, &price) in data[..period].iter().enumerate() {
         if !crate::missing::is_nan(price) {
             wma_seed(&mut sum, &mut wsum, j, price);
         } else {
@@ -113,28 +88,10 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
             }
         }
     }
-    let first = match settle_read(data, period, denom, period - 1, bad, &mut sum, &mut wsum, &mut amort, &spill) {
-        Ok(value) => value,
-        Err(_) => {
-            states.allocation_failed(memory());
-            return Vec::new();
-        }
-    };
+    let first = settle_read(data, period, denom, period - 1, bad, &mut sum, &mut wsum, &mut amort, &spill)
+        .map_err(|_| memory())?;
     // SAFETY: `period <= n`, so `period - 1` is in range.
     out[period - 1] = first;
-    let first_states = match amort.as_ref() {
-        Some(a) => match a.try_csum_states() {
-            Ok(pair) => pair,
-            Err(_) => {
-                states.allocation_failed(memory());
-                return Vec::new();
-            }
-        },
-        None => (sum, wsum),
-    };
-    states.record(start + period - 1, len, |out| {
-        Slide::append_components(out, [first_states.0, first_states.1], bad, period);
-    });
     for i in period..n {
         let entering = data[i];
         let leaving = data[i - period];
@@ -155,29 +112,10 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
                 went_out.then_some(leaving),
             );
         }
-        let val = match settle_read(data, period, denom, i, bad, &mut sum, &mut wsum, &mut amort, &spill) {
-            Ok(value) => value,
-            Err(_) => {
-                states.allocation_failed(memory());
-                return Vec::new();
-            }
-        };
-        out[i] = val;
-        let row_states = match amort.as_ref() {
-            Some(a) => match a.try_csum_states() {
-                Ok(pair) => pair,
-                Err(_) => {
-                    states.allocation_failed(memory());
-                    return Vec::new();
-                }
-            },
-            None => (sum, wsum),
-        };
-        states.record(start + i, len, |out| {
-            Slide::append_components(out, [row_states.0, row_states.1], bad, period);
-        });
+        out[i] = settle_read(data, period, denom, i, bad, &mut sum, &mut wsum, &mut amort, &spill)
+            .map_err(|_| memory())?;
     }
-    out
+    Ok(out)
 }
 }
 
@@ -187,7 +125,7 @@ pub(super) fn wma_careful[S: crate::pass::StateSink](
 pub(super) fn wma_finite_wide(data: &[f64], period: usize, reserved: Vec<f64>) -> Vec<f64> {
     use crate::raw::exact_average::RollingNumerator;
     let divisor = wma_weight_sum(period) as u128;
-    let mut average = RollingNumerator::new(data, period, 2).expect("finite weighted average");
+    let mut average = RollingNumerator::new(data, period, Some(crate::raw::indicators::FiniteKind::Wma)).expect("finite weighted average");
     let mut out = crate::buf::OutBuf::from_reserved(reserved, data.len(), period - 1);
     for row in 0..data.len() {
         if let Some((weighted, _)) = average.advance(row) {

@@ -38,8 +38,15 @@ fn asi_si<const WITHIN_BAND: bool>(bars: [f64; 6], t: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn asi_si_wide(bars @ [o, h, l, c, op, cp]: [f64; 6], t: f64) -> Wide {
-    if !bars.iter().all(|x| x.is_finite()) || !t.is_finite() || t == 0.0 {
+    if !t.is_finite() || t == 0.0 || bars.iter().any(|x| x.is_nan()) {
         return Wide::of(f64::NAN);
+    }
+    if !bars.iter().all(|x| x.is_finite()) {
+        let (n, r, gap) = asi_parts::<false>(bars);
+        if r == 0.0 {
+            return Wide::of(0.0);
+        }
+        return Wide::of(50.0 * (n / r) * (gap / t));
     }
     let abs_diff = |a: f64, b: f64| Wide::difference(a.max(b), a.min(b));
     let mut n_sum = WideSum::default();

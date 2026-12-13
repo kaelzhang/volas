@@ -182,8 +182,8 @@ fn window_directives_use_admitted_scratch() {
         } else {
             assert!(actual > guessed + 1, "{expr}");
         }
-        let pos = volas_core::IndicatorOptions {
-            window_clock: volas_core::Clock::Positions,
+        let pos = volas_compute::IndicatorOptions {
+            window_clock: volas_compute::Clock::Positions,
             ..Default::default()
         };
         let short = ((actual + guessed) / 2).min(actual - 1);
@@ -211,6 +211,142 @@ fn window_directives_use_admitted_scratch() {
         let expected = execute(&shifted, &node, Default::default()).unwrap();
         let computed = execute(&input, &derived, Default::default()).unwrap();
         assert_values(computed.as_f64().unwrap(), expected.as_f64().unwrap(), expr);
+    }
+}
+
+#[test]
+fn observation_window_admits_compacted_buffer_for_kernel_peak() {
+    const PERIOD: usize = 2_048;
+    let rows = 16_384;
+    let input = frame(rows, false, Some(40));
+    let source = input.column("close").unwrap();
+    let compact_vals: Vec<f64> = (0..rows)
+        .filter(|&row| source.is_valid(row))
+        .map(|row| source.get_f64(row))
+        .collect();
+    let count = compact_vals.len();
+    let compact_col = Column::f64(compact_vals);
+    let request = window::WindowRequest::Trailing {
+        window: PERIOD,
+        min_periods: PERIOD,
+        center: false,
+        metric: window::WindowMetric::Median,
+        options: volas_core::ReductionOptions { min_count: PERIOD, ..Default::default() },
+    };
+    let compact_peak = request.peak_bytes(&compact_col, None).unwrap();
+    let compact_bytes = count as u128 * (size_of::<usize>() as u128 + size_of::<f64>() as u128);
+    let out_bytes = volas_core::na_storage_bytes(volas_core::DType::F64, rows);
+    let compact_out_bytes = volas_core::na_storage_bytes(volas_core::DType::F64, count);
+    let cap_without_overlap = compact_bytes
+        .max(compact_peak)
+        .max(compact_out_bytes + out_bytes + count as u128 * size_of::<usize>() as u128 + 4096);
+    assert!(cap_without_overlap < compact_bytes + compact_peak);
+
+    let node = parse("median:2048").unwrap();
+    let cap = u64::try_from(cap_without_overlap).unwrap();
+    let result = execute_with_resident(&input, &node, Default::default(), u128::from(host_memory() - cap));
+    assert!(
+        matches!(result, Err(VolasError::Memory(_))),
+        "observation-clock window must refuse a budget that cannot hold the compacted buffer and kernel peak concurrently (cap={cap})"
+    );
+}
+
+#[test]
+fn observation_window_all_missing_refuses_before_allocating() {
+    let rows = 16_384;
+    let all_na = Column::na_of(volas_core::DType::F64, rows).unwrap();
+    let input = DataFrame::new(vec!["close".into()], vec![all_na], None).unwrap();
+    let node = parse("median:37").unwrap();
+    let cap = (rows * size_of::<f64>()) as u64;
+    let (result, heap) = measure(|| {
+        execute_with_resident(&input, &node, Default::default(), u128::from(host_memory() - cap))
+    });
+    assert!(matches!(result, Err(VolasError::Memory(_))));
+    assert!(
+        heap.largest < rows * size_of::<f64>(),
+        "all-missing observation window must refuse before allocating output storage (largest={})",
+        heap.largest
+    );
+
+    let request = window::WindowRequest::Trailing {
+        window: 37,
+        min_periods: 37,
+        center: false,
+        metric: window::WindowMetric::Median,
+        options: volas_core::ReductionOptions { min_count: 37, ..Default::default() },
+    };
+    let mut zero = MemoryBudget::with_cap(Some(0));
+    let (direct, direct_heap) = measure(|| {
+        request.run_with_options(
+            input.column("close").unwrap(),
+            None,
+            0,
+            Default::default(),
+            &mut zero,
+        )
+    });
+    assert!(matches!(direct, Err(VolasError::Memory(_))));
+    assert!(
+        direct_heap.largest < 1024,
+        "zero-budget all-missing window must refuse before allocating output storage (largest={})",
+        direct_heap.largest
+    );
+    assert_eq!(zero.committed(), 0);
+}
+
+#[test]
+fn eight_statistic_window_directives_match_compute_entry_for_both_clocks() {
+    use volas_core::{QuantileInterpolation, RankMethod};
+    use volas_compute::{Clock, IndicatorOptions};
+    use window::WindowMetric::{Dev, Kurt, Median, Mode, Quantile, Rank, Sem, Skew};
+
+    const PERIOD: usize = 5;
+    let input = frame(64, false, Some(10));
+    let source = input.column("close").unwrap();
+    for (expr, metric) in [
+        ("median:5", Median),
+        ("quantile:5,0.4", Quantile { q: 0.4, interpolation: QuantileInterpolation::Linear }),
+        ("rank:5", Rank { method: RankMethod::Max, ascending: true, pct: true }),
+        ("skew:5", Skew),
+        ("kurt:5", Kurt),
+        ("sem:5", Sem(1)),
+        ("dev:5", Dev),
+        ("mode:5", Mode),
+    ] {
+        let node = parse(expr).unwrap();
+        for clock in [Clock::Observations, Clock::Positions] {
+            let opts = IndicatorOptions { window_clock: clock, ..Default::default() };
+            let request = window::WindowRequest::Trailing {
+                window: PERIOD,
+                min_periods: PERIOD,
+                center: false,
+                metric,
+                options: volas_core::ReductionOptions {
+                    skipna: true,
+                    min_count: PERIOD,
+                    nan_policy: opts.nan_policy,
+                },
+            };
+            let via_directive = execute(&input, &node, opts).unwrap();
+            let via_compute = request
+                .run_with_options(source, None, 0, opts, &mut MemoryBudget::host_default())
+                .unwrap();
+            assert_eq!(
+                via_directive.validity_mask(true).unwrap(),
+                via_compute.validity_mask(true).unwrap(),
+                "{expr} ({clock:?})"
+            );
+            assert!(!via_directive.is_valid(10), "{expr} ({clock:?}): NA row must yield NA");
+            for row in 0..via_directive.len() {
+                if via_directive.is_valid(row) {
+                    assert_eq!(
+                        via_directive.get_f64(row).to_bits(),
+                        via_compute.get_f64(row).to_bits(),
+                        "{expr} ({clock:?}) row {row}"
+                    );
+                }
+            }
+        }
     }
 }
 

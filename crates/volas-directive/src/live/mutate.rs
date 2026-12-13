@@ -10,11 +10,15 @@ use volas_core::{
     SliceMode, ValueConflict, VolasError,
 };
 
-use super::{LiveFrame, STALE_BY_APPEND, STALE_BY_WRITE};
+use super::{LiveFrame, StaleCause};
 
 impl LiveFrame {
     /// Return a pure tabular view of this frame's data columns only (borrowed when
     /// no computed columns are cached).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Memory`] if projecting the non-computed columns fails to allocate.
     pub fn data_frame(&self) -> Result<Cow<'_, DataFrame>> {
         if !self.has_computed() {
             return Ok(Cow::Borrowed(&self.frame));
@@ -31,6 +35,7 @@ impl LiveFrame {
 
     /// Slice `[start, end)` of this frame's data columns only as a fresh tabular
     /// [`DataFrame`] (no cached directive columns, no continuation).
+    #[doc(hidden)]
     pub fn data_slice(&self, start: usize, end: usize) -> Result<DataFrame> {
         let data = self.data_frame()?;
         data.slice_rows(start, end, SliceMode::ReadOnly)
@@ -38,6 +43,7 @@ impl LiveFrame {
 
     /// Gather non-computed columns at arbitrary row `positions` as a fresh tabular
     /// [`DataFrame`].
+    #[doc(hidden)]
     pub fn take_data(&self, positions: &[usize]) -> Result<DataFrame> {
         let data = self.data_frame()?;
         data.take(positions)
@@ -45,12 +51,14 @@ impl LiveFrame {
 
     /// Gather non-computed columns at `stride` positions as a fresh tabular
     /// [`DataFrame`].
+    #[doc(hidden)]
     pub fn take_data_stride(&self, stride: RowStride) -> Result<DataFrame> {
         let data = self.data_frame()?;
         data.take_data_stride(stride)
     }
 
     /// Project `names` over rows `[start, end)` as a fresh tabular [`DataFrame`].
+    #[doc(hidden)]
     pub fn project(&self, names: &[String], start: usize, end: usize) -> Result<DataFrame> {
         let selected = self.frame.select(names)?;
         if start == 0 && end == selected.height() {
@@ -62,6 +70,7 @@ impl LiveFrame {
 
     /// Drop `names` from this live frame, demoting any cached column whose
     /// directive inputs are no longer present in the remaining schema to plain data.
+    #[doc(hidden)]
     pub fn drop_columns(&self, names: &[String]) -> Result<Self> {
         let mut dropped = vec![false; self.frame.width()];
         for name in names {
@@ -117,6 +126,7 @@ impl LiveFrame {
     }
 
     /// Check that `rows` contains no cached directive column names.
+    #[doc(hidden)]
     pub fn check_data_rows(&self, rows: &DataFrame) -> Result<()> {
         let cached: Vec<String> = rows.names().iter().filter(|n| self.is_computed(n)).cloned().collect();
         if cached.is_empty() { return Ok(()); }
@@ -124,13 +134,16 @@ impl LiveFrame {
         Err(VolasError::value_conflict(ValueConflict::AppendIncludesCachedDirectiveColumns { cached, data }))
     }
 
-    /// Append `rows` to this live frame, respecting bounded-window label retention,
-    /// advancing source generations, and marking cached directive columns stale.
-    pub fn append_rows(&mut self, rows: &DataFrame) -> Result<()> {
-        self.append_rows_in(rows, &mut MemoryBudget::host_default())
-    }
-
-    pub(crate) fn append_rows_in(
+    /// Append `rows` to this live frame within `budget`, respecting bounded-window label
+    /// retention, advancing source generations, and marking cached directive columns stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `rows` includes cached computed columns or violates the frame's schema,
+    /// index ordering/uniqueness, or precision rules, if the resulting exclusive end overflows
+    /// `usize` (or `2^53` with cached directives) ([`VolasError::Overflow`]), or if `budget`
+    /// refuses an allocation ([`VolasError::Memory`]).
+    pub fn append_rows(
         &mut self,
         rows: &DataFrame,
         budget: &mut MemoryBudget,
@@ -181,17 +194,17 @@ impl LiveFrame {
                 .commit_prepared_rows(&admitted_rows, leads, plan, prepared_frame);
             target.commit_source_append(prepared_source);
             if last_changed {
-                target.invalidate_cached_suffix(target.origin + base_height - 1, STALE_BY_APPEND);
+                target.invalidate_cached_suffix(target.origin + base_height - 1, StaleCause::Append);
             } else if replaced_last && base_height > 0 && added == 0 {
                 target.revisit_computed_forming_row();
-            } else if !target.is_stale_by_write() || !target.has_stale_computed() {
-                target.stale_by = STALE_BY_APPEND;
+            } else {
+                target.note_append();
             }
             Ok(())
         };
 
         if compact > 0 {
-            let mut candidate = self.try_clone_in(&mut scope)?;
+            let mut candidate = self.try_clone(&mut scope)?;
             candidate.compact_to(kept_height, &mut scope)?;
             commit_into(&mut candidate, &mut scope, kept_height)?;
             *self = candidate;
@@ -226,16 +239,17 @@ impl LiveFrame {
             })
     }
 
-    /// Publish folded coarse rows from a [`volas_time::FormingBar`] onto this live
-    /// frame: when `replaces_forming` is true, `rows[0]` replaces this frame's last
-    /// row (data columns only) and `rows[1..]` are appended; otherwise all `rows`
-    /// are appended.
-    pub fn append_folded(&mut self, rows: &DataFrame, replaces_forming: bool) -> Result<()> {
-        let mut budget = MemoryBudget::host_default();
-        self.append_folded_in(rows, replaces_forming, &mut budget)
-    }
-
-    pub fn append_folded_in(
+    /// Publish folded coarse rows from a forming bar onto this live frame within `budget`:
+    /// when `replaces_forming` is true, `rows[0]` replaces this frame's last row (data
+    /// columns only) and `rows[1..]` are appended; otherwise all `rows` are appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `rows` includes cached computed columns or violates schema, dtype
+    /// conversion, index, or precision rules, if the resulting exclusive end overflows `usize`
+    /// (or `2^53` with cached directives) ([`VolasError::Overflow`]), or if `budget` refuses an
+    /// allocation ([`VolasError::Memory`]).
+    pub fn append_folded(
         &mut self,
         rows: &DataFrame,
         replaces_forming: bool,
@@ -252,7 +266,7 @@ impl LiveFrame {
         }
         let prev_height = self.frame.height();
         if !replaces_forming || prev_height == 0 {
-            return self.append_rows_in(rows, budget);
+            return self.append_rows(rows, budget);
         }
 
         let last = prev_height - 1;
@@ -390,15 +404,15 @@ impl LiveFrame {
 
             target.commit_source_append(prepared_source);
             if last_changed {
-                target.invalidate_cached_suffix(target.origin + target_last, STALE_BY_APPEND);
-            } else if !target.is_stale_by_write() || !target.has_stale_computed() {
-                target.stale_by = STALE_BY_APPEND;
+                target.invalidate_cached_suffix(target.origin + target_last, StaleCause::Append);
+            } else {
+                target.note_append();
             }
             Ok(())
         };
 
         if compact > 0 {
-            let mut candidate = self.try_clone_in(&mut scope)?;
+            let mut candidate = self.try_clone(&mut scope)?;
             candidate.compact_to(kept_height, &mut scope)?;
             commit_folded(&mut candidate, &mut scope, kept_height - 1)?;
             *self = candidate;
@@ -413,11 +427,22 @@ impl LiveFrame {
     /// Add or replace a data column on this live frame, preserving any valid prefix
     /// up to `preserved_prefix` rows, removing computed status if `name` was cached,
     /// and marking surviving computed columns stale from the first changed row.
+    #[doc(hidden)]
     pub fn set_data_column(
         &mut self,
         name: &str,
         col: Column,
         preserved_prefix: usize,
+    ) -> Result<()> {
+        self.set_data_column_in(name, col, preserved_prefix, &mut MemoryBudget::host_default())
+    }
+
+    pub(super) fn set_data_column_in(
+        &mut self,
+        name: &str,
+        col: Column,
+        preserved_prefix: usize,
+        budget: &mut MemoryBudget,
     ) -> Result<()> {
         let prev_height = self.frame.height();
         if preserved_prefix > 0 {
@@ -443,20 +468,19 @@ impl LiveFrame {
                     "column replacement changes the protected prefix of \"{name}\""
                 )));
             }
-            self.replace_column_role(pos, name, Some(col), None, preserved_prefix, &mut MemoryBudget::host_default())?;
+            self.replace_column_role(pos, name, Some(col), None, preserved_prefix, budget)?;
             self.prune_window_declarations();
             return Ok(());
         }
         if let Some(pos) = self.frame.column_pos(name) {
-            self.replace_column_role(pos, name, Some(col), None, preserved_prefix, &mut MemoryBudget::host_default())?;
+            self.replace_column_role(pos, name, Some(col), None, preserved_prefix, budget)?;
             self.prune_window_declarations();
             Ok(())
         } else {
             let new_height = col.len();
             let mut prepared = if prev_height == 0 && new_height > 0 {
                 let mut p = self.prepare_source_append(new_height, false)?;
-                self.source
-                    .reserve_append(&mut p, &mut MemoryBudget::host_default())?;
+                self.source.reserve_append(&mut p, budget)?;
                 Some(p)
             } else {
                 None
@@ -472,6 +496,7 @@ impl LiveFrame {
 
     /// Whether `writes` may change row `row` of this frame's data columns (writing
     /// any cell of `row`, or writing a cached directive column which turns it into data).
+    #[doc(hidden)]
     pub fn may_change_data_row(&self, writes: &[CellWrite], row: usize) -> bool {
         writes.iter().any(|w| {
             self.frame
@@ -508,17 +533,26 @@ impl LiveFrame {
 
     /// Preview row `row` of this frame's data columns as `writes` would leave it,
     /// without mutating `self`.
+    #[doc(hidden)]
     pub fn preview_data_row_after(&self, writes: &[CellWrite], row: usize) -> Result<DataFrame> {
+        self.preview_data_row_after_in(writes, row, &mut MemoryBudget::host_default())
+    }
+
+    pub(super) fn preview_data_row_after_in(
+        &self,
+        writes: &[CellWrite],
+        row: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
         let width = self.frame.width();
         let mut written_col = vec![false; width];
         let mut overrides: Vec<Option<Column>> = vec![None; width];
-        let mut budget = MemoryBudget::host_default();
 
         for w in writes {
             if w.rows.is_empty() {
                 continue;
             }
-            let converted = self.validate_cell_write(w, &mut budget)?;
+            let converted = self.validate_cell_write(w, budget)?;
             written_col[w.col] = true;
             if let Some(pos) = w.rows.iter().rposition(|&r| r == row) {
                 let src_idx = if converted.len() == 1 { 0 } else { pos };
@@ -526,7 +560,7 @@ impl LiveFrame {
             }
         }
 
-        let base = self.frame.slice_rows(row, row + 1, SliceMode::ReadOnly)?;
+        let base = self.frame.slice_rows_in_budget(row, row + 1, SliceMode::ReadOnly, budget)?;
         let mut kept_names = Vec::with_capacity(width);
         let mut kept_cols = Vec::with_capacity(width);
         for (j, name) in self.frame.names().iter().enumerate() {
@@ -544,6 +578,7 @@ impl LiveFrame {
     /// Apply a batch of cell writes atomically to this live frame: any written
     /// computed column becomes plain data, and all surviving computed columns are
     /// invalidated from the earliest written row.
+    #[doc(hidden)]
     pub fn apply_cell_writes(
         &mut self,
         writes: Vec<CellWrite>,
@@ -646,7 +681,7 @@ impl LiveFrame {
         if let Some((at, source, anchors)) = changed {
             self.source = source;
             self.install_kept_anchors(anchors);
-            self.invalidate_cached_suffix(at, STALE_BY_WRITE);
+            self.invalidate_cached_suffix(at, StaleCause::Write);
         }
         scope.commit();
         self.prune_window_declarations();
@@ -657,7 +692,8 @@ impl LiveFrame {
 #[cfg(test)]
 mod mutate_tests {
     use super::*;
-    use volas_core::{IndicatorOptions, MemoryBudget};
+    use volas_core::MemoryBudget;
+    use volas_compute::IndicatorOptions;
 
     #[test]
     fn append_folded_tail_failure_leaves_last_row_unchanged() {
@@ -689,7 +725,7 @@ mod mutate_tests {
         // Enough budget for source history metadata, but not enough for the 100-row tail append.
         let mut tight = MemoryBudget::with_cap(Some(256));
         let err = live
-            .append_folded_in(&incoming, true, &mut tight)
+            .append_folded(&incoming, true, &mut tight)
             .expect_err("tight budget must refuse tail append");
         assert!(
             matches!(err, VolasError::Memory(_)),
@@ -759,7 +795,7 @@ mod mutate_tests {
         .unwrap();
         let mut tight = MemoryBudget::with_cap(Some(1));
         let err = live
-            .append_folded_in(&incoming, false, &mut tight)
+            .append_folded(&incoming, false, &mut tight)
             .expect_err("tight budget must refuse non-replacing folded append");
         assert!(
             matches!(err, VolasError::Memory(_)),
@@ -819,7 +855,7 @@ mod mutate_tests {
         .unwrap();
         let mut tight = MemoryBudget::with_cap(Some(10_240));
         let err = live
-            .append_rows_in(&incoming, &mut tight)
+            .append_rows(&incoming, &mut tight)
             .expect_err("lossless conversion in append_rows_in must obey caller budget");
         assert!(
             matches!(err, VolasError::Memory(_)),
@@ -862,12 +898,12 @@ mod mutate_tests {
         )
         .unwrap();
         let mut measure = MemoryBudget::host_default();
-        let mut probe = live.try_clone().unwrap();
-        probe.append_folded_in(&same_dtype, true, &mut measure).unwrap();
+        let mut probe = live.try_clone(&mut MemoryBudget::host_default()).unwrap();
+        probe.append_folded(&same_dtype, true, &mut measure).unwrap();
         let cap = (measure.committed() as u64).saturating_add(4096);
         let mut tight = MemoryBudget::with_cap(Some(cap));
         let err = live
-            .append_folded_in(&incoming, true, &mut tight)
+            .append_folded(&incoming, true, &mut tight)
             .expect_err("tail lossless conversion in append_folded_in must obey caller budget");
         assert!(
             matches!(err, VolasError::Memory(_)),

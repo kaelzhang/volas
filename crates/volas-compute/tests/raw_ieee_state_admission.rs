@@ -5,7 +5,8 @@ use volas_compute::metadata::DirectionalLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
-use volas_core::{Clock, Column, IndicatorOptions};
+use volas_core::Column;
+use volas_compute::{Clock, IndicatorOptions};
 
 const SENTINEL: f64 = 12345.6789;
 

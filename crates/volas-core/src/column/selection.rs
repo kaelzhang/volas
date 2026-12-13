@@ -368,6 +368,7 @@ fn build<'a, I: Iterator<Item = Cell<'a>>>(
 }
 
 impl Column {
+    #[doc(hidden)]
     pub fn fill_nan_in_budget(&self, replacement: Replacement<'_>, budget: &mut MemoryBudget) -> Result<Column> {
         match self.known_has_nan() {
             Some(false) => {
@@ -410,6 +411,7 @@ impl Column {
         admitted: &mut AdmittedPlan,
         slot: PlanSlot,
     ) -> Result<Column> {
+        crate::bounds::check_optional_positions(positions.clone(), self.len(), "column gather position")?;
         build(
             self.dtype(),
             positions.len(),

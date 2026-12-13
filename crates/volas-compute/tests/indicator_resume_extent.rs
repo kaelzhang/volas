@@ -2,7 +2,8 @@ use volas_compute::indicators;
 use volas_compute::metadata::{DirectionalLine, MaStage};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Column, DType, MaterializationPlan, MemoryBudget, Reduction, Scalar};
+use volas_core::{Column, DType, MaterializationPlan, MemoryBudget, Reduction, Scalar};
+use volas_compute::Clock;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("test indicator state", 100);
@@ -108,7 +109,7 @@ fn flow_state_reads_first_price_without_its_volume() {
     let low = Column::f64(vec![1.0, 2.0, 1.0]);
     let close = Column::f64(vec![2.0, 3.0, 2.0]);
     let volume = Column::i64(vec![i64::MAX, 10, 10]);
-    let options = volas_core::IndicatorOptions { nan_policy: volas_core::NanPolicy::Raise, ..Default::default() };
+    let options = volas_compute::IndicatorOptions { nan_policy: volas_core::NanPolicy::Raise, ..Default::default() };
     let storage = workspace(1 << 16);
     let mfi = [&high, &low, &close, &volume];
     let vr = [&close, &volume];
@@ -136,7 +137,7 @@ fn five_typed_indicators_restore_from_every_anchor_and_match_their_original_kern
     let period = 5;
     let marks = [4, 12, 29];
     let storage = workspace(1 << 20);
-    let opts = volas_core::IndicatorOptions::default();
+    let opts = volas_compute::IndicatorOptions::default();
     let mut ref_budget = MemoryBudget::with_cap(Some(1 << 20));
     let expected_cases = [
         (

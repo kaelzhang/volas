@@ -22,6 +22,83 @@ use crate::frame_input::Planned;
 mod cells;
 pub(crate) use cells::{declared_column, CellLayout};
 
+/// Owned snapshot of a Python sequence's item handles, copied under the GIL before any
+/// item-level callback (`__index__`, `__float__`, `__str__`, `__eq__`, `extract`, etc.)
+/// runs. Length is validated against the snapshot; any inconsistency is a `ValueError`.
+pub(crate) struct SequenceSnapshot<'py> {
+    items: Vec<Bound<'py, PyAny>>,
+    source: Option<(Bound<'py, PyList>, &'static str)>,
+}
+
+impl<'py> SequenceSnapshot<'py> {
+    /// Snapshot an exact `PyList` under the GIL (no Python callbacks run during copy).
+    pub(crate) fn from_list(list: &Bound<'py, PyList>, source: &'static str) -> PyResult<Self> {
+        let len = list.len();
+        admit_cells(Some(len), std::mem::size_of::<Bound<'py, PyAny>>(), "sequence snapshot")?;
+        let mut items = Vec::new();
+        volas_core::reserve_row_storage(len, "sequence snapshot", |n| items.try_reserve_exact(n))
+            .map_err(crate::pyerr)?;
+        items.extend(list.iter());
+        if items.len() != len {
+            return Err(crate::errors::val_err(format!(
+                "{source} changed from {len} to {} rows during snapshot",
+                items.len()
+            )));
+        }
+        Ok(Self { items, source: Some((list.clone(), source)) })
+    }
+
+    /// Snapshot an exact `PyTuple` under the GIL.
+    pub(crate) fn from_tuple(tuple: &Bound<'py, PyTuple>) -> PyResult<Self> {
+        let len = tuple.len();
+        admit_cells(Some(len), std::mem::size_of::<Bound<'py, PyAny>>(), "sequence snapshot")?;
+        let mut items = Vec::new();
+        volas_core::reserve_row_storage(len, "sequence snapshot", |n| items.try_reserve_exact(n))
+            .map_err(crate::pyerr)?;
+        items.extend(tuple.iter());
+        if items.len() != len {
+            return Err(crate::errors::val_err(format!(
+                "tuple changed from {len} to {} rows during snapshot",
+                items.len()
+            )));
+        }
+        Ok(Self { items, source: None })
+    }
+
+    /// Snapshot `obj` if it is an exact `PyList` or `PyTuple`.
+    pub(crate) fn try_from_container(obj: &Bound<'py, PyAny>, source: &'static str) -> PyResult<Option<Self>> {
+        if let Ok(list) = obj.cast_exact::<PyList>() {
+            return Self::from_list(list, source).map(Some);
+        }
+        if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+            return Self::from_tuple(tuple).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Bound<'py, PyAny>] {
+        &self.items
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Bound<'py, PyAny>> {
+        self.items
+    }
+
+    /// Verify a snapshotted mutable `PyList` still has the exact snapshot length.
+    pub(crate) fn check_source_unchanged(&self) -> PyResult<()> {
+        if let Some((list, source)) = &self.source {
+            let current = list.len();
+            if current != self.items.len() {
+                return Err(crate::errors::val_err(format!(
+                    "{source} changed from {} to {current} rows after admission",
+                    self.items.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The most items reserved before any is read past the first. A sequence's length is
 /// its own claim — a `range`, a lazy view or a class's `__len__` can declare far more
 /// items than any memory holds — so room past this grows with the items actually read.
@@ -245,6 +322,32 @@ pub(crate) fn sequence_with<'py, T: Copy>(
     mut read: impl FnMut(Bound<'py, PyAny>) -> PyResult<ControlFlow<(), Option<T>>>,
 ) -> PyResult<Option<Vec<T>>> {
     sequence_check(obj)?;
+    if let Some(snap) = SequenceSnapshot::try_from_container(obj, "list")? {
+        let items = snap.as_slice();
+        let Some(first_item) = items.first() else { return Ok(Some(Vec::new())) };
+        let ControlFlow::Continue(first) = read(first_item.clone())? else {
+            snap.check_source_unchanged()?;
+            return Ok(None);
+        };
+        admit::<T>(items.len(), 0, storage)?;
+        let mut values = Vec::new();
+        grow(&mut values, items.len().clamp(1, INITIAL_ITEMS), storage)?;
+        values.extend(first);
+        for item in &items[1..] {
+            let ControlFlow::Continue(item) = read(item.clone())? else {
+                snap.check_source_unchanged()?;
+                return Ok(None);
+            };
+            let Some(item) = item else { continue };
+            if values.len() == values.capacity() {
+                admit::<T>(values.len() + 1, 0, storage)?;
+                grow(&mut values, 1, storage)?;
+            }
+            values.push(item);
+        }
+        snap.check_source_unchanged()?;
+        return Ok(Some(values));
+    }
     let declared = declared_len(obj)?.unwrap_or(0);
     let mut items = obj.try_iter()?;
     let Some(first) = items.next() else { return Ok(Some(Vec::new())) };
@@ -613,16 +716,13 @@ pub(crate) fn numpy_str_column(array: &Bound<'_, numpy::PyUntypedArray>, planned
 
     let rows = array.len();
     admit_cells(Some(rows), LIST_SLOT, "NumPy values")?;
-    let sentinel = array.dtype().getattr_opt("na_object")?;
-    let sentinel_is_nan = sentinel.as_ref().is_some_and(crate::array_like::is_float_nan);
+    let sentinel = crate::array_like::NaSentinel::from_attr(array.dtype().as_any(), "na_object")?;
     let raw = ndarray_method(array.as_any(), "tolist", &[], None)?;
     let list = expect_list(&raw, "tolist()")?;
     if list.len() != rows {
         return Err(crate::errors::val_err("NumPy string values changed length during conversion"));
     }
-    let present = |cell: &Bound<'_, PyAny>| {
-        !crate::array_like::matches_na_sentinel(cell, sentinel.as_ref(), sentinel_is_nan)
-    };
+    let present = |cell: &Bound<'_, PyAny>| !sentinel.matches(cell);
     let mut data_bytes = 0u128;
     let mut missing = false;
     let mut utf8 = Utf8Counter::default();

@@ -2,15 +2,17 @@
 //! numeric or named zone and checking the instant range stay with their owners.
 
 use super::{
-    civil,
+    civil::{self, CivilError},
+    classify_parse_error,
     format::{self, Spec, Token, MONTHS, WEEKDAYS},
-    Civil,
+    Civil, ParseFailure,
 };
 use crate::{
     error::{Result, VolasError},
     tz::{parse_offset_seconds, Tz},
     SeededHashSet,
 };
+use std::num::IntErrorKind;
 
 /// Text may use leap-second notation. Keep its extra second outside the civil
 /// clock so the zone classifies the preceding wall second, then check only the
@@ -18,13 +20,15 @@ use crate::{
 pub(super) struct ParsedWall {
     pub civil: Civil,
     pub carry: i64,
+    pub sub_ns: bool,
 }
 
 impl ParsedWall {
-    fn new(civil: Civil, leap: bool) -> Self {
+    fn new(civil: Civil, leap: bool, sub_ns: bool) -> Self {
         Self {
             civil,
             carry: i64::from(leap) * 1_000_000_000,
+            sub_ns,
         }
     }
 
@@ -35,41 +39,84 @@ impl ParsedWall {
     }
 }
 
+/// A parsed signed integer token, keeping valid-syntax `i64` overflow distinct
+/// from malformed text so callers finish format/calendar validation before
+/// classifying the failure as [`VolasError::Overflow`] vs [`VolasError::Value`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum ParsedInt {
+    Value(i64),
+    Overflow { leap: bool },
+}
+
+fn parse_signed_int(text: &str) -> Option<ParsedInt> {
+    let bytes = text.as_bytes();
+    let sign = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    if bytes.len() <= sign || !bytes[sign..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    match text.parse::<i64>() {
+        Ok(n) => Some(ParsedInt::Value(n)),
+        Err(err) if matches!(err.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) => {
+            let tail = &text[text.len().saturating_sub(4)..];
+            let mod400 = tail.parse::<i64>().unwrap_or(0) % 400;
+            let leap = civil::is_leap_year(if bytes[0] == b'-' { -mod400 } else { mod400 });
+            Some(ParsedInt::Overflow { leap })
+        }
+        Err(_) => None,
+    }
+}
+
 /// Supported numeric date and time forms without a zone suffix.
-pub(super) fn naive_wall(text: &str) -> Option<ParsedWall> {
+pub(super) fn naive_wall(text: &str) -> std::result::Result<ParsedWall, ParseFailure> {
     let (date, time) = text
         .split_once(['T', ' '])
         .map_or((text, None), |(d, t)| (d, Some(t)));
     let sep = if date.contains('/') { '/' } else { '-' };
     let mut parts = date.rsplitn(3, sep);
-    let day = decimal(parts.next()?)?;
-    let month = decimal(parts.next()?)?;
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let (hour, minute, second, nano) = match time {
+    let day = decimal(parts.next().ok_or(ParseFailure::Invalid)?).ok_or(ParseFailure::Invalid)?;
+    let month = decimal(parts.next().ok_or(ParseFailure::Invalid)?).ok_or(ParseFailure::Invalid)?;
+    let year = parse_signed_int(parts.next().ok_or(ParseFailure::Invalid)?)
+        .ok_or(ParseFailure::Invalid)?;
+    let (hour, minute, second, nano, sub_ns) = match time {
         Some(t) => time_parts(t.trim_start(), true)?,
-        None => (0, 0, 0, 0),
+        None => (0, 0, 0, 0, false),
     };
-    Some(ParsedWall::new(
-        Civil::new(year, month, day, hour, minute, second.min(59), nano)?,
-        second == 60,
-    ))
+    match year {
+        ParsedInt::Value(y) => match Civil::try_new(y, month, day, hour, minute, second.min(59), nano) {
+            Ok(civil) => Ok(ParsedWall::new(civil, second == 60, sub_ns)),
+            Err(CivilError::Overflow) => Err(ParseFailure::Overflow),
+            Err(CivilError::Invalid) => Err(ParseFailure::Invalid),
+        },
+        ParsedInt::Overflow { leap } => {
+            let ref_year = if leap { 2000 } else { 2001 };
+            let max_day = civil::days_in_month(ref_year, month).ok_or(ParseFailure::Invalid)?;
+            if !(1..=max_day).contains(&day) {
+                return Err(ParseFailure::Invalid);
+            }
+            Err(ParseFailure::Overflow)
+        }
+    }
 }
 
-pub(super) fn time_parts(text: &str, fractions: bool) -> Option<(i64, i64, i64, u32)> {
+pub(super) fn time_parts(text: &str, fractions: bool) -> std::result::Result<(i64, i64, i64, u32, bool), ParseFailure> {
     let mut parts = text.split(':');
-    let h = decimal(parts.next()?)?;
-    let m = decimal(parts.next()?)?;
-    let (s, nano) = match parts.next() {
+    let h = decimal(parts.next().ok_or(ParseFailure::Invalid)?).ok_or(ParseFailure::Invalid)?;
+    let m = decimal(parts.next().ok_or(ParseFailure::Invalid)?).ok_or(ParseFailure::Invalid)?;
+    let (s, nano, sub_ns) = match parts.next() {
         Some(sec) => match sec.split_once('.') {
-            Some((sec, frac)) if fractions => (decimal(sec)?, fraction(frac)?),
-            _ => (decimal(sec)?, 0),
+            Some((sec, frac)) if fractions => {
+                let s = decimal(sec).ok_or(ParseFailure::Invalid)?;
+                let (nano, sub_ns) = fraction_locate(frac)?;
+                (s, nano, sub_ns)
+            }
+            _ => (decimal(sec).ok_or(ParseFailure::Invalid)?, 0, false),
         },
-        None => (0, 0),
+        None => (0, 0, false),
     };
     if parts.next().is_some() || h > 23 || m > 59 || s > 60 {
-        return None;
+        return Err(ParseFailure::Invalid);
     }
-    Some((h, m, s, nano))
+    Ok((h, m, s, nano, sub_ns))
 }
 
 fn decimal(text: &str) -> Option<i64> {
@@ -79,27 +126,36 @@ fn decimal(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
-fn fraction(text: &str) -> Option<u32> {
+fn fraction_locate(text: &str) -> std::result::Result<(u32, bool), ParseFailure> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(ParseFailure::Invalid);
     }
+    let sub_ns = text.len() > 9 && text.as_bytes()[9..].iter().any(|&b| b != b'0');
     let n = text
         .bytes()
         .take(9)
         .fold(0u32, |n, b| n * 10 + u32::from(b - b'0'));
-    Some(n * 10u32.pow(9 - text.len().min(9) as u32))
+    Ok((n * 10u32.pow(9 - text.len().min(9) as u32), sub_ns))
+}
+
+fn fraction(text: &str) -> std::result::Result<u32, ParseFailure> {
+    let (nano, sub_ns) = fraction_locate(text)?;
+    if sub_ns {
+        return Err(ParseFailure::PrecisionLoss);
+    }
+    Ok(nano)
 }
 
 #[derive(Clone, Default, Hash, PartialEq, Eq)]
 struct Fields {
-    year: Option<i64>,
+    year: Option<ParsedInt>,
     century: Option<i64>,
     year2: Option<i64>,
     month: Option<i64>,
     day: Option<i64>,
     ordinal: Option<i64>,
     quarter: Option<i64>,
-    iso_year: Option<i64>,
+    iso_year: Option<ParsedInt>,
     iso_year2: Option<i64>,
     iso_week: Option<i64>,
     week_sun: Option<i64>,
@@ -111,7 +167,7 @@ struct Fields {
     minute: Option<i64>,
     second: Option<i64>,
     nano: Option<i64>,
-    timestamp: Option<i64>,
+    timestamp: Option<ParsedInt>,
     offset: Option<i64>,
 }
 
@@ -119,7 +175,7 @@ fn expand_year(year: i64, century: Option<i64>) -> i64 {
     century.unwrap_or(if year < 69 { 20 } else { 19 }) * 100 + year
 }
 
-fn put(field: &mut Option<i64>, value: i64) -> Option<()> {
+fn put<T: Copy + PartialEq>(field: &mut Option<T>, value: T) -> Option<()> {
     if field.is_some_and(|old| old != value) {
         return None;
     }
@@ -128,12 +184,19 @@ fn put(field: &mut Option<i64>, value: i64) -> Option<()> {
 }
 
 impl Fields {
-    fn numeric(&mut self, code: char, n: i64) -> Option<()> {
+    fn numeric(&mut self, code: char, parsed: ParsedInt) -> Option<()> {
+        match code {
+            'Y' => return put(&mut self.year, parsed),
+            'G' => return put(&mut self.iso_year, parsed),
+            's' => return put(&mut self.timestamp, parsed),
+            _ => {}
+        }
+        let ParsedInt::Value(n) = parsed else {
+            return None;
+        };
         let (field, lo, hi) = match code {
-            'Y' => (&mut self.year, i64::MIN, i64::MAX),
             'C' => (&mut self.century, 0, 99),
             'y' => (&mut self.year2, 0, 99),
-            'G' => (&mut self.iso_year, i64::MIN, i64::MAX),
             'g' => (&mut self.iso_year2, 0, 99),
             'm' => (&mut self.month, 1, 12),
             'd' | 'e' => (&mut self.day, 1, 31),
@@ -161,7 +224,6 @@ impl Fields {
             'M' => (&mut self.minute, 0, 59),
             'S' => (&mut self.second, 0, 60),
             'f' => (&mut self.nano, 0, 999_999_999),
-            's' => (&mut self.timestamp, i64::MIN, i64::MAX),
             _ => unreachable!("only numeric format fields reach this owner"), // LCOV_EXCL_LINE
         };
         if !(lo..=hi).contains(&n) {
@@ -170,103 +232,155 @@ impl Fields {
         put(field, n)
     }
 
-    fn year(&self) -> Option<i64> {
-        self.year.or_else(|| self.year2.map(|y| expand_year(y, self.century)))
+    fn year(&self) -> Option<ParsedInt> {
+        self.year.or_else(|| self.year2.map(|y| ParsedInt::Value(expand_year(y, self.century))))
+    }
+
+    fn resolved_hour(&self) -> Option<i64> {
+        let hour = if let Some(hour) = self.hour {
+            hour
+        } else if self.hour12.is_some() || self.pm.is_some() {
+            self.hour12? % 12 + self.pm.unwrap_or(0) * 12
+        } else {
+            0
+        };
+        if self.hour12.is_some_and(|h12| h12 != (hour + 11) % 12 + 1)
+            || self.pm.is_some_and(|pm| pm != hour / 12)
+        {
+            return None;
+        }
+        Some(hour)
     }
 
     fn wall(&self) -> Option<Result<ParsedWall>> {
         let nano = self.nano.unwrap_or(0) as u32;
         let overflow = || {
-            VolasError::Overflow("timestamp is outside the datetime64[ns] range".into())
+            classify_parse_error(
+                ParseFailure::Overflow,
+                || "timestamp is outside the datetime64[ns] range".into(),
+                String::new,
+            )
         };
-        let from_days = |days: i64| {
+        let from_days = |days: i64| -> std::result::Result<Civil, CivilError> {
             let (y, m, d) = civil::civil_from_days(days);
-            Civil::new(y, m, d, 0, 0, 0, 0)
+            Civil::try_new(y, m, d, 0, 0, 0, 0)
         };
         let date = if let Some(ts) = self.timestamp {
+            let ParsedInt::Value(ts) = ts else {
+                return Some(Err(overflow()));
+            };
             let Some(shifted) = ts.checked_add(self.offset.unwrap_or(0)) else {
                 return Some(Err(overflow()));
             };
             Civil::from_epoch_seconds(shifted, nano)
         } else {
+            let hour = self.resolved_hour()?;
             let year = self.year();
-            let y = year.unwrap_or(1900);
-            let iso_date = self.iso_year
-                .or_else(|| self.iso_year2.map(|y| expand_year(y, None)))
-                .zip(self.iso_week.zip(self.weekday));
+            let iso_year = self.iso_year
+                .or_else(|| self.iso_year2.map(|y| ParsedInt::Value(expand_year(y, None))));
+            let iso_date = iso_year.zip(self.iso_week.zip(self.weekday));
             // A complete ISO date supplies the calendar year for any
             // redundant month, day or ordinal when no calendar year was read.
             let calendar_year = year.is_some() || iso_date.is_none();
-            let date = if let Some((m, d)) = self.month.zip(self.day).filter(|_| calendar_year) {
-                Civil::new(y, m, d, 0, 0, 0, 0)?
-            } else if let Some(ordinal) = self.ordinal.filter(|_| calendar_year) {
-                if ordinal > if civil::is_leap_year(y) { 366 } else { 365 } {
-                    return None;
-                }
-                let Some(days) = civil::checked_days_from_civil(y, 1, 1)
-                    .and_then(|d| d.checked_add(ordinal - 1))
-                else {
-                    return Some(Err(overflow()));
-                };
-                from_days(days)?
-            } else if let Some((y, (week, weekday))) = iso_date {
-                // checked: a year at the edge of the calendar is no instant, never a wrap
-                let Some(days) = civil::checked_days_from_civil(y, 1, 4)
-                    .and_then(|jan4| jan4.checked_sub(jan4.checked_add(3)?.rem_euclid(7)))
-                    .and_then(|monday| monday.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday))
-                else {
-                    return Some(Err(overflow()));
-                };
-                from_days(days)?
-            } else if let Some((weekday, week)) = self.weekday.zip(self.week_sun.or(self.week_mon)) {
-                let Some(days) = civil::checked_days_from_civil(y, 1, 1).and_then(|jan1| {
-                    let (jan_weekday, weekday) = if self.week_sun.is_some() {
-                        (jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
-                    } else {
-                        (jan1.checked_add(3)?.rem_euclid(7), weekday)
+            let date_res: std::result::Result<Civil, CivilError> =
+                if let Some(ParsedInt::Overflow { leap }) = year.filter(|_| calendar_year) {
+                    let ref_year = if leap { 2000 } else { 2001 };
+                    if let Some(m) = self.month {
+                        let max_day = civil::days_in_month(ref_year, m)?;
+                        if self.day.is_some_and(|d| !(1..=max_day).contains(&d)) {
+                            return None;
+                        }
+                        if self.quarter.is_some_and(|q| q != (m - 1) / 3 + 1) {
+                            return None;
+                        }
+                    }
+                    if self.ordinal.is_some_and(|o| o > if leap { 366 } else { 365 }) {
+                        return None;
+                    }
+                    Err(CivilError::Overflow)
+                } else if let Some((ParsedInt::Overflow { .. }, _)) = iso_date.filter(|_| !calendar_year) {
+                    Err(CivilError::Overflow)
+                } else {
+                    let y = match year {
+                        Some(ParsedInt::Value(y)) => y,
+                        Some(ParsedInt::Overflow { .. }) => unreachable!("handled above"),
+                        None => 1900,
                     };
-                    let first = jan1.checked_add((7 - jan_weekday) % 7)?;
-                    first.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)
-                }) else {
-                    return Some(Err(overflow()));
+                    if let Some((m, d)) = self.month.zip(self.day).filter(|_| calendar_year) {
+                        Civil::try_new(y, m, d, 0, 0, 0, 0)
+                    } else if let Some(ordinal) = self.ordinal.filter(|_| calendar_year) {
+                        if ordinal > if civil::is_leap_year(y) { 366 } else { 365 } {
+                            return None;
+                        }
+                        match civil::checked_days_from_civil(y, 1, 1)
+                            .and_then(|d| d.checked_add(ordinal - 1))
+                        {
+                            Some(days) => from_days(days),
+                            None => Err(CivilError::Overflow),
+                        }
+                    } else if let Some((ParsedInt::Value(iy), (week, weekday))) = iso_date {
+                        // checked: a year at the edge of the calendar is no instant, never a wrap
+                        match civil::checked_days_from_civil(iy, 1, 4)
+                            .and_then(|jan4| jan4.checked_sub(jan4.checked_add(3)?.rem_euclid(7)))
+                            .and_then(|monday| monday.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday))
+                        {
+                            Some(days) => from_days(days),
+                            None => Err(CivilError::Overflow),
+                        }
+                    } else if let Some((weekday, week)) = self.weekday.zip(self.week_sun.or(self.week_mon)) {
+                        match civil::checked_days_from_civil(y, 1, 1).and_then(|jan1| {
+                            let (jan_weekday, weekday) = if self.week_sun.is_some() {
+                                (jan1.checked_add(4)?.rem_euclid(7), (weekday + 1) % 7)
+                            } else {
+                                (jan1.checked_add(3)?.rem_euclid(7), weekday)
+                            };
+                            let first = jan1.checked_add((7 - jan_weekday) % 7)?;
+                            first.checked_add((week - 1).checked_mul(7)?)?.checked_add(weekday)
+                        }) {
+                            Some(days) => from_days(days),
+                            None => Err(CivilError::Overflow),
+                        }
+                    } else if self.iso_year.is_some() || self.iso_year2.is_some() || self.iso_week.is_some()
+                        || self.week_sun.is_some() || self.week_mon.is_some()
+                    {
+                        return None;
+                    } else {
+                        Civil::try_new(y, self.month.unwrap_or(1), self.day.unwrap_or(1), 0, 0, 0, 0)
+                    }
                 };
-                from_days(days)?
-            } else if self.iso_year.is_some() || self.iso_year2.is_some() || self.iso_week.is_some()
-                || self.week_sun.is_some() || self.week_mon.is_some()
-            {
-                return None;
-            } else {
-                Civil::new(y, self.month.unwrap_or(1), self.day.unwrap_or(1), 0, 0, 0, 0)?
+            let date = match date_res {
+                Ok(c) => c,
+                Err(CivilError::Invalid) => return None,
+                Err(CivilError::Overflow) => return Some(Err(overflow())),
             };
-            let hour = if let Some(hour) = self.hour {
-                hour
-            } else if self.hour12.is_some() || self.pm.is_some() {
-                self.hour12? % 12 + self.pm.unwrap_or(0) * 12
-            } else {
-                0
-            };
-            date.with_time(
+            match date.with_time(
                 hour,
                 self.minute.unwrap_or(0),
                 self.second.unwrap_or(0).min(59),
                 nano,
-            )?
+            ) {
+                Some(c) => c,
+                None => return Some(Err(overflow())),
+            }
         };
         self.matches(date)
-            .then_some(Ok(ParsedWall::new(date, self.second == Some(60))))
+            .then_some(Ok(ParsedWall::new(date, self.second == Some(60), false)))
     }
 
     fn matches(&self, c: Civil) -> bool {
         let equal = |field: Option<i64>, value| field.is_none_or(|n| n == value);
+        let equal_parsed = |field: Option<ParsedInt>, value| {
+            field.is_none_or(|p| p == ParsedInt::Value(value))
+        };
         let (iy, iw, _) = c.iso_calendar();
-        equal(self.year, c.year())
+        equal_parsed(self.year, c.year())
             && equal(self.century, c.year().div_euclid(100))
             && equal(self.year2, c.year().rem_euclid(100))
             && equal(self.month, c.month())
             && equal(self.day, c.day())
             && equal(self.ordinal, c.day_of_year())
             && equal(self.quarter, c.quarter())
-            && equal(self.iso_year, iy)
+            && equal_parsed(self.iso_year, iy)
             && equal(self.iso_year2, iy.rem_euclid(100))
             && equal(self.iso_week, iw)
             && equal(
@@ -283,7 +397,7 @@ impl Fields {
     }
 }
 
-fn read_number(text: &mut &str, width: usize, signed: bool) -> Option<i64> {
+fn read_number(text: &mut &str, width: usize, signed: bool) -> Option<ParsedInt> {
     *text = text.trim_start();
     let sign = usize::from(signed && text.starts_with(['+', '-']));
     let count = text[sign..]
@@ -294,7 +408,7 @@ fn read_number(text: &mut &str, width: usize, signed: bool) -> Option<i64> {
     if count == 0 {
         return None;
     }
-    let n = text[..sign + count].parse().ok()?;
+    let n = parse_signed_int(&text[..sign + count])?;
     *text = &text[sign + count..];
     Some(n)
 }
@@ -330,10 +444,10 @@ fn offsets(text: &str, short: bool, terminal: bool) -> impl Iterator<Item = (&st
 
 /// The established `%+` form: RFC3339 with optional component padding,
 /// case-insensitive T/Z/UTC, and whitespace around separators.
-fn read_rfc3339_wall(text: &mut &str, p: &mut Fields) -> Option<()> {
+fn read_rfc3339_wall(text: &mut &str, p: &mut Fields) -> std::result::Result<(), ParseFailure> {
     for (code, separator) in [('Y', None), ('m', Some('-')), ('d', Some('-'))] {
         if let Some(separator) = separator {
-            *text = text.trim_start().strip_prefix(separator)?;
+            *text = text.trim_start().strip_prefix(separator).ok_or(ParseFailure::Invalid)?;
         }
         let width = if code == 'Y' {
             if text.trim_start().starts_with(['+', '-']) {
@@ -344,44 +458,45 @@ fn read_rfc3339_wall(text: &mut &str, p: &mut Fields) -> Option<()> {
         } else {
             2
         };
-        p.numeric(code, read_number(text, width, code == 'Y')?)?;
+        let n = read_number(text, width, code == 'Y').ok_or(ParseFailure::Invalid)?;
+        p.numeric(code, n).ok_or(ParseFailure::Invalid)?;
     }
-    *text = text.strip_prefix(['T', 't', ' '])?;
+    *text = text.strip_prefix(['T', 't', ' ']).ok_or(ParseFailure::Invalid)?;
     for (code, separator) in [('H', None), ('M', Some(':')), ('S', Some(':'))] {
         if let Some(separator) = separator {
-            *text = text.trim_start().strip_prefix(separator)?;
+            *text = text.trim_start().strip_prefix(separator).ok_or(ParseFailure::Invalid)?;
         }
-        p.numeric(code, read_number(text, 2, false)?)?;
+        let n = read_number(text, 2, false).ok_or(ParseFailure::Invalid)?;
+        p.numeric(code, n).ok_or(ParseFailure::Invalid)?;
     }
     if let Some(rest) = text.strip_prefix('.') {
         let count = rest.bytes().take_while(u8::is_ascii_digit).count();
-        put(&mut p.nano, fraction(&rest[..count])? as i64)?;
+        let nano = fraction(&rest[..count])?;
+        put(&mut p.nano, nano as i64).ok_or(ParseFailure::Invalid)?;
         *text = &rest[count..];
     }
     *text = text.trim_start();
-    Some(())
+    Ok(())
 }
 
-fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
+fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> std::result::Result<(), ParseFailure> {
     let code = spec.code;
     match code {
-        'a' | 'A' => put(&mut p.weekday, read_name(text, &WEEKDAYS, code == 'A')?),
-        'b' | 'B' | 'h' => put(&mut p.month, read_name(text, &MONTHS, code == 'B')? + 1),
-        'p' | 'P' => put(&mut p.pm, read_name(text, &["AM", "PM"], true)?),
+        'a' | 'A' => put(&mut p.weekday, read_name(text, &WEEKDAYS, code == 'A').ok_or(ParseFailure::Invalid)?).ok_or(ParseFailure::Invalid),
+        'b' | 'B' | 'h' => put(&mut p.month, read_name(text, &MONTHS, code == 'B').ok_or(ParseFailure::Invalid)? + 1).ok_or(ParseFailure::Invalid),
+        'p' | 'P' => put(&mut p.pm, read_name(text, &["AM", "PM"], true).ok_or(ParseFailure::Invalid)?).ok_or(ParseFailure::Invalid),
         // A fraction of a second is left-aligned (`.5` is half a second): `%.f`, a
-        // fixed-width `%3f` / `%6f` / `%9f`, and the plain `%f` of Python and pandas,
-        // which reads one to nine digits. Only a padded `%-f` / `%_f` / `%0f` — the
-        // nanosecond count `strftime` writes for them — is a right-aligned number.
+        // fixed-width `%3f` / `%6f` / `%9f`, and plain `%f`. Nonzero digits past
+        // nanoseconds raise PrecisionLoss; trailing zeros are accepted.
         'f' if spec.dot || spec.digits != 0 || spec.pad.is_none() => {
             if spec.dot {
                 if !text.starts_with('.') {
-                    return Some(());
+                    return Ok(());
                 }
                 *text = &text[1..];
             }
             let max = match spec.digits {
-                0 if spec.dot => usize::MAX,
-                0 => 9,
+                0 => usize::MAX,
                 digits => digits,
             };
             let count = text
@@ -390,11 +505,11 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
                 .take_while(u8::is_ascii_digit)
                 .count();
             if count == 0 || (spec.digits > 0 && count != max) {
-                return None;
+                return Err(ParseFailure::Invalid);
             }
             let nano = fraction(&text[..count])?;
             *text = &text[count..];
-            put(&mut p.nano, nano as i64)
+            put(&mut p.nano, nano as i64).ok_or(ParseFailure::Invalid)
         }
         _ => {
             let width = match code {
@@ -405,7 +520,8 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> Option<()> {
                 'q' | 'u' | 'w' => 1,
                 _ => 2,
             };
-            p.numeric(code, read_number(text, width, matches!(code, 'Y' | 'G' | 's'))?)
+            let n = read_number(text, width, matches!(code, 'Y' | 'G' | 's')).ok_or(ParseFailure::Invalid)?;
+            p.numeric(code, n).ok_or(ParseFailure::Invalid)
         }
     }
 }
@@ -417,9 +533,9 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
     let mut fields = Fields::default();
     let mut alternatives = Vec::new();
     let mut explored = None;
-    let mut overflow = None;
+    let mut deferred_err = None;
     loop {
-        let parsed = (|| {
+        let parsed = (|| -> Option<Result<i64>> {
             while let Some((token, tail)) = tokens.split_first() {
                 tokens = tail;
                 match token {
@@ -427,7 +543,13 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                     Token::Space(_) => text = text.trim_start(),
                     Token::Field(spec) if matches!(spec.code, 'z' | '+') => {
                         if spec.code == '+' {
-                            read_rfc3339_wall(&mut text, &mut fields)?;
+                            match read_rfc3339_wall(&mut text, &mut fields) {
+                                Ok(()) => {}
+                                Err(ParseFailure::PrecisionLoss) => {
+                                    return Some(Err(super::sub_nanosecond_precision_loss()));
+                                }
+                                Err(_) => return None,
+                            }
                             if text.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("UTC")) {
                                 text = &text[3..];
                                 put(&mut fields.offset, 0)?;
@@ -459,7 +581,13 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                         text = rest;
                         fields.offset = Some(offset);
                     }
-                    Token::Field(spec) => read_field(&mut text, &mut fields, *spec)?,
+                    Token::Field(spec) => match read_field(&mut text, &mut fields, *spec) {
+                        Ok(()) => {}
+                        Err(ParseFailure::PrecisionLoss) => {
+                            return Some(Err(super::sub_nanosecond_precision_loss()));
+                        }
+                        Err(_) => return None,
+                    },
                 }
             }
             if !text.is_empty() {
@@ -477,11 +605,11 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
         })();
         match parsed {
             Some(Ok(ns)) => return Ok(Some(ns)),
-            Some(Err(err)) => overflow = Some(err),
+            Some(Err(err)) => deferred_err = Some(err),
             None => {},
         }
         let Some(alternative) = alternatives.pop() else {
-            return overflow.map_or(Ok(None), Err);
+            return deferred_err.map_or(Ok(None), Err);
         };
         (text, tokens, fields) = alternative;
     }
@@ -507,18 +635,34 @@ impl<'a> Strptime<'a> {
     /// error.
     pub fn parse(&self, s: &str, tz: &Tz) -> Result<i64> {
         let fmt = self.fmt;
-        let mismatch = || VolasError::Value(format!("\"{s}\" does not match format \"{fmt}\""));
+        let mismatch = || {
+            classify_parse_error(
+                ParseFailure::Invalid,
+                String::new,
+                || format!("\"{s}\" does not match format \"{fmt}\""),
+            )
+        };
         let tokens = self.tokens.as_ref().ok_or_else(mismatch)?;
         if self.zone_name {
-            return Err(VolasError::Value(format!(
-                "format \"{fmt}\": %Z (a time-zone name) is not supported — use a numeric \
-                 offset (%z / %:z), or parse without format= and localize"
-            )));
+            return Err(classify_parse_error(
+                ParseFailure::Invalid,
+                String::new,
+                || {
+                    format!(
+                        "format \"{fmt}\": %Z (a time-zone name) is not supported — use a numeric \
+                         offset (%z / %:z), or parse without format= and localize"
+                    )
+                },
+            ));
         }
         read_tokens(s, tokens, tz)
             .map_err(|error| match error {
-                VolasError::Value(_) => error,
-                _ => VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")),
+                VolasError::Value(_) | VolasError::PrecisionLoss(_) => error,
+                _ => classify_parse_error(
+                    ParseFailure::Overflow,
+                    || format!("\"{s}\" is outside the datetime64[ns] range"),
+                    String::new,
+                ),
             })?
             .ok_or_else(mismatch)
     }

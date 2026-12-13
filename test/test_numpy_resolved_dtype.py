@@ -52,17 +52,13 @@ def test_generic_time_retains_source_unit(entry, all_missing, dtype):
 @pytest.mark.parametrize('all_missing', [False, True])
 @pytest.mark.parametrize('source_dtype', ['int64', 'int32', 'float64', 'float32', 'bool', 'datetime64[ns]'])
 @pytest.mark.parametrize('dtype', ['V', 'V0', 'void'])
-def test_unsized_void_retains_source_itemsize_and_bits(entry, all_missing, source_dtype, dtype):
+def test_unsized_void_is_rejected(entry, all_missing, source_dtype, dtype):
     source = np.array([1, 0], dtype=source_dtype)
     mask = np.array([all_missing, True])
     values = np.ma.array(source, mask=mask)
-    converted = source[~mask].astype(dtype)
-    fill = b'x' * converted.dtype.itemsize
-    expected = np.empty(2, dtype=converted.dtype)
-    expected[~mask] = converted
-    expected[mask] = fill
-    got = export(DataFrame({'x': values}), entry, dtype, fill)
-    assert_metadata_and_data(got, expected)
+    fill = b'x' * source.dtype.itemsize
+    with pytest.raises(errors.UnsupportedDTypeError, match=r'\.to_numpy\(\)\.view\('):
+        export(DataFrame({'x': values}), entry, dtype, fill)
 
 
 @pytest.mark.parametrize('entry', ['frame', 'series', 'exec'])
@@ -100,6 +96,10 @@ TARGETS = sorted({np.dtype(t).str for t in np.sctypeDict.values()} | {
 def test_numpy_target_kind_resolution_sweep(entry, all_missing, dtype):
     source = np.array([1, 0], dtype='int64')
     mask = np.array([all_missing, True])
+    if np.dtype(dtype).base.kind == 'V' or np.dtype(dtype).base.fields is not None:
+        with pytest.raises(errors.UnsupportedDTypeError):
+            export(DataFrame({'x': np.ma.array(source, mask=mask)}), entry, dtype, 0)
+        return
     kind = np.dtype(dtype).kind
     native = source
     # The independent oracle performs only valid-slot conversion, then allocates
@@ -137,33 +137,18 @@ def test_complex_fills_check_both_components(entry):
 
 
 @pytest.mark.parametrize('integer_dtype,float_dtype', [('int64', 'float64'), ('int32', 'float32'), ('int64', 'float32')])
-def test_frame_void_converts_columns_before_numpy_promotion(integer_dtype, float_dtype):
+def test_frame_void_is_rejected(integer_dtype, float_dtype):
     integer = 2**53 + 1 if integer_dtype == 'int64' else 2**24 + 1
     sources = [np.array([integer, 0], dtype=integer_dtype), np.array([1.5, 0], dtype=float_dtype)]
     frame = DataFrame({name: np.ma.array(values, mask=[False, True])
                        for name, values in zip(['i', 'f'], sources)})
     fill = b'abcd'
-    # Convert each native column independently: promotion to a common numeric
-    # matrix before the raw-byte cast would lose the integer and/or its itemsize.
-    dtype = 'V'
-    if sources[0].dtype.itemsize != sources[1].dtype.itemsize:
-        # NumPy cannot promote raw voids of different lengths implicitly.
-        with pytest.raises(np.exceptions.DTypePromotionError):
+    for dtype in ('V', 'V8'):
+        with pytest.raises(errors.UnsupportedDTypeError, match=r'\.to_numpy\(\)\.view\('):
             frame.to_numpy(dtype=dtype, na_value=fill)
-        dtype = 'V8'
-    columns = []
-    for source in sources:
-        converted = source[:1].astype(dtype)
-        column = np.empty(2, dtype=converted.dtype)
-        column[:1] = converted
-        column[1] = fill
-        columns.append(column)
-    expected = np.column_stack(columns)
-    got = frame.to_numpy(dtype=dtype, na_value=fill)
-    assert_metadata_and_data(got, expected)
 
 
-def test_frame_void_without_fill_keeps_boolean_na_rejection():
+def test_frame_void_without_fill_rejects_void_before_na():
     frame = DataFrame({'x': [True, None]})
-    with pytest.raises(TypeError, match='NumPy dtype .* without na_value'):
+    with pytest.raises(errors.UnsupportedDTypeError, match=r'\.to_numpy\(\)\.view\('):
         frame.to_numpy(dtype='V')

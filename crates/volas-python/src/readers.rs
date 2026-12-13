@@ -3,7 +3,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
-use volas_core::{reserve_row_storage, FloatNaNMode, MemoryBudget, Tz, VolasError};
+use volas_core::{reserve_row_storage, FloatNaNMode, MemoryBudget, Tz};
 use volas_io::{CsvTable, DateParse};
 
 use crate::convert::norm_idx;
@@ -162,7 +162,8 @@ pub fn read_csv(
             }
             None
         }
-        other => other,
+        Some(ic) => Some(parse_index_col_option(&ic)?),
+        None => None,
     };
     let tzv = tz
         .as_ref()
@@ -179,6 +180,9 @@ pub fn read_csv(
             "tz / date_unit require index_col (the column to use as the datetime index)",
         ));
     }
+    if let Some(unit) = date_unit {
+        volas_core::datetime::validate_epoch_unit(unit).map_err(pyerr)?;
+    }
 
     // `header`: omitted / `True` -> the first row is the header; `None` / `False`
     // -> no header (columns named "0".."n-1"). This matches pandas for the
@@ -191,21 +195,11 @@ pub fn read_csv(
         keep_default_na,
         nan_to_na: crate::reduction::nan_mode(nan_to_na).unwrap_or(FloatNaNMode::Preserve),
     };
-    let table = py.detach(|| {
-        let reader =
-            std::fs::File::open(&path).map_err(|error| pyerr(VolasError::io(&error, &path)))?;
-        volas_io::read_csv_table_from_reader(reader, &opts, budget).map_err(|mut error| {
-            if let VolasError::Io(failure) = &mut error {
-                failure.path = path.display().to_string();
-            }
-            pyerr(error)
-        })
-    })?;
+    let table = py.detach(|| volas_io::read_csv_table_in(&path, &opts, budget).map_err(pyerr))?;
 
     // index_col: a column name or position (resolved against the header).
     let index_name = index_col
-        .as_ref()
-        .map(|obj| index_option(obj, &table))
+        .map(|arg| resolve_index_option(arg, &table))
         .transpose()?;
 
     // Declared date columns are parsed from their own tokens, before inference:
@@ -241,17 +235,31 @@ fn copy_option(text: &str, role: &'static str) -> PyResult<String> {
     Ok(out)
 }
 
-fn index_option(obj: &Bound<'_, PyAny>, table: &CsvTable) -> PyResult<String> {
+enum IndexColArg {
+    Name(String),
+    Position(isize),
+}
+
+fn parse_index_col_option(obj: &Bound<'_, PyAny>) -> PyResult<IndexColArg> {
     const ROLE: &str = "CSV index label";
     if let Ok(value) = obj.cast::<PyString>() {
-        let text = value.to_str()?;
-        return copy_option(text, ROLE);
+        return Ok(IndexColArg::Name(copy_option(value.to_str()?, ROLE)?));
     }
     if let Some(i) = crate::convert::position_key(obj)? {
-        let pos = norm_idx(i, table.names().len())?;
-        return copy_option(&table.names()[pos], ROLE);
+        return Ok(IndexColArg::Position(i));
     }
     Err(crate::errors::type_err(
         "index_col must be a column name or an integer position",
     ))
+}
+
+fn resolve_index_option(arg: IndexColArg, table: &CsvTable) -> PyResult<String> {
+    const ROLE: &str = "CSV index label";
+    match arg {
+        IndexColArg::Name(name) => Ok(name),
+        IndexColArg::Position(i) => {
+            let pos = norm_idx(i, table.names().len())?;
+            copy_option(&table.names()[pos], ROLE)
+        }
+    }
 }

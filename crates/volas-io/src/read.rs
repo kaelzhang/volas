@@ -54,6 +54,12 @@ impl Default for ReadCsvOptions {
 
 /// Read a CSV file into a [`DataFrame`], inferring each column's dtype
 /// (`i64` -> `f64` -> `bool` -> `str`).
+///
+/// # Errors
+///
+/// Returns [`VolasError::Value`] if `opts.delimiter` is a reserved byte (`"`, `\r`, `\n`),
+/// [`VolasError::Io`] on file read failure, [`VolasError::Parse`] on malformed CSV, or
+/// [`VolasError::Memory`] if the file exceeds the host memory budget.
 pub fn read_csv(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<DataFrame> {
     read_csv_table(path, opts)?.into_frame(&[], None)
 }
@@ -96,6 +102,11 @@ impl CsvTable {
         dates: &[(String, DateParse)],
         index: Option<(&str, Tz)>,
     ) -> Result<DataFrame> {
+        for (_, parse) in dates {
+            if let DateParse::Epoch(unit) = parse {
+                datetime::validate_epoch_unit(unit)?;
+            }
+        }
         let live = &mut self.live;
         for (name, _) in dates {
             if !self.headers.contains(name) {
@@ -120,12 +131,12 @@ impl CsvTable {
                 Some((_, parse)) => {
                     let column = date_column(&cells, parse, &self.na, live)?;
                     drop(cells);
-                    live.release(raw_bytes);
+                    live.release(raw_bytes)?;
                     column
                 }
                 None if cells.is_empty() && index.as_ref().is_some_and(|(n, _)| *n == name.as_str()) => {
                     drop(cells);
-                    live.release(raw_bytes);
+                    live.release(raw_bytes)?;
                     live.retain(1, BUFFER_OWNER_BYTES, "CSV empty index labels")?;
                     Column::i64(Vec::new())
                 }
@@ -133,7 +144,7 @@ impl CsvTable {
             };
             columns.push(column);
         }
-        live.release(builders_bytes + na_bytes(&self.na));
+        live.release(builders_bytes + na_bytes(&self.na))?;
         drop(self.na);
 
         let index = if let (Some(pos), Some((_, tz))) = (index_pos, index) {
@@ -142,7 +153,7 @@ impl CsvTable {
             admit_index(&labels, live)?;
             let mut index = Index::from_column_tz(&labels, tz)?;
             if self.blank_headers.get(pos) == Some(&true) {
-                live.release(header.capacity() as u128);
+                live.release(header.capacity() as u128)?;
             } else {
                 index = index.with_name(Some(header));
             }
@@ -150,7 +161,7 @@ impl CsvTable {
         } else {
             None
         };
-        live.release(vec_bytes(&self.blank_headers));
+        live.release(vec_bytes(&self.blank_headers))?;
         drop(self.blank_headers);
 
         // DataFrame::new takes the existing vectors and index; price the frame shell via volas-core.
@@ -223,10 +234,19 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live:
 /// Read a CSV file into a [`CsvTable`] (header + raw tokens), to be typed by
 /// [`CsvTable::into_frame`].
 pub fn read_csv_table(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<CsvTable> {
+    read_csv_table_in(path, opts, MemoryBudget::host_default())
+}
+
+/// Read a CSV file into a [`CsvTable`] using the caller's [`MemoryBudget`].
+pub fn read_csv_table_in(
+    path: impl AsRef<Path>,
+    opts: &ReadCsvOptions,
+    budget: MemoryBudget,
+) -> Result<CsvTable> {
     check_delimiter(opts.delimiter)?;
     let path = path.as_ref();
     let reader = File::open(path).map_err(|error| VolasError::io(&error, path))?;
-    read_csv_table_at(reader, path, opts, MemoryBudget::host_default())
+    read_csv_table_at(reader, path, opts, budget)
 }
 
 /// Read CSV from a stream using the same budget for decoding and typing.
@@ -276,7 +296,7 @@ fn read_csv_table_at(
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    records.finish(&mut live);
+    records.finish(&mut live)?;
     Ok(CsvTable { headers, blank_headers, cells, na, mode: opts.nan_to_na, live })
 }
 

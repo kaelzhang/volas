@@ -1,4 +1,6 @@
-//! volas-arrow: a zero-copy bridge between volas `Column`s and Arrow arrays.
+//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
+//!
+//! A zero-copy bridge between volas `Column`s and Arrow arrays.
 //!
 //! arrow-rs lives **only** in this crate — `volas-core` stays dependency-light and
 //! the Python layer composes this bridge with the C-Data interface.
@@ -56,7 +58,6 @@ pub use stream::{frame_from_c_stream, frame_from_c_stream_with, frame_to_c_strea
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
 pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 pub use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-pub use arrow_schema::ArrowError;
 
 /// Wraps a volas keep-alive (`Arc<dyn Any>`) so it satisfies Arrow's `Allocation`
 /// bound. The handle is only ever held to defer the drop of the backing
@@ -74,9 +75,12 @@ fn arrow_buffer_of<T: volas_core::Element + Send + Sync + 'static>(buf: &Buffer<
     unsafe { ArrowBuffer::from_custom_allocation(ptr, bytes, Arc::new(KeepAlive(buf.keepalive()))) }
 }
 
-/// An import allocation the host refused, within the import's budget.
-fn refused(error: volas_core::VolasError) -> arrow_schema::ArrowError {
-    arrow_schema::ArrowError::MemoryError(error.detail().into_owned())
+/// Single mapping point from arrow-rs errors to `volas_core::VolasError`.
+pub(crate) fn arrow_error(error: arrow_schema::ArrowError) -> volas_core::VolasError {
+    match error {
+        arrow_schema::ArrowError::MemoryError(message) => volas_core::VolasError::Memory(message),
+        other => volas_core::VolasError::Value(format!("Arrow C-Data interface error: {other}")),
+    }
 }
 
 /// View an imported Arrow primitive slice as a zero-copy buffer. Keep the typed
@@ -462,6 +466,11 @@ mod tests {
         let col = Column::i64_with(vec![1, 2], Validity::dense()).unwrap();
         let schema = column_to_c_schema(&col).unwrap();
         assert_eq!(schema.format(), "l"); // Arrow C-Data format string for int64
+        assert!(schema.nullable(), "Series C-Data schema must set ARROW_FLAG_NULLABLE");
+        let nullable = Column::i64_with(vec![1, 0, 3], na_at(3, &[1])).unwrap();
+        let (_, data_schema) = column_to_c_data(&nullable).unwrap();
+        assert!(data_schema.nullable(), "column_to_c_data schema must set ARROW_FLAG_NULLABLE");
+        assert!(column_to_c_schema(&nullable).unwrap().nullable());
     }
 
     #[test]
@@ -573,10 +582,10 @@ mod tests {
         }
         for arr in sentinel {
             let err = column_from_arrow(&arr).unwrap_err();
-            assert!(matches!(&err, ArrowError::ExternalError(error)
-                if matches!(error.downcast_ref::<volas_core::VolasError>(),
-                    Some(volas_core::VolasError::Overflow(message)) if message == "datetime epoch is out of range")),
-                "{err}");
+            assert!(
+                matches!(&err, volas_core::VolasError::Overflow(message) if message == "datetime epoch is out of range"),
+                "{err}"
+            );
         }
     }
 

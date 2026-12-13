@@ -10,6 +10,11 @@ impl Column {
     /// ([`convert_lossless`](Self::convert_lossless)) — `2.0` into an
     /// int column appends `2`, `2.5` raises — so a frame append agrees with a dict /
     /// row append. A failed conversion leaves `self` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `other` cannot be losslessly converted to `self`'s dtype, or if
+    /// growing the column exceeds host physical memory.
     pub fn append(&mut self, other: &Column) -> Result<()> {
         self.append_in_budget(other, &mut MemoryBudget::host_default())
     }
@@ -80,21 +85,18 @@ impl Column {
     /// / `Overflow`), naming both dtypes while passing `Memory` through unchanged.
     #[cold]
     pub(in crate::column) fn append_error(&self, other: &Column, e: VolasError) -> VolasError {
-        let ctx = format!("cannot append a {} column onto a {} column", other.dtype(), self.dtype());
-        match e {
-            VolasError::Overflow(why) => VolasError::Overflow(format!("{ctx}: {why}")),
-            VolasError::PrecisionLoss(why) => VolasError::PrecisionLoss(format!("{ctx}: {why}")),
-            VolasError::InvalidCastValue(why) => VolasError::InvalidCastValue(format!("{ctx}: {why}")),
-            VolasError::DType(why) => VolasError::DType(format!("{ctx}: {why}")),
-            VolasError::UnsupportedDType(why) => VolasError::UnsupportedDType(format!("{ctx}: {why}")),
-            other => other, // preserves VolasError::Memory unchanged
+        if matches!(e, VolasError::Memory(_)) {
+            return e;
         }
+        let ctx = format!("cannot append a {} column onto a {} column", other.dtype(), self.dtype());
+        e.map_message(|why| format!("{ctx}: {why}"))
     }
 
     /// Overwrite the last cell with `src[src_row]` — value and validity — in place: the
     /// row appended under the last row's label replaces it. Another dtype converts
     /// losslessly first, exactly as for [`append`](Self::append). A float write keeps
     /// the column's NaN fact.
+    #[doc(hidden)]
     pub fn set_last_from(&mut self, src: &Column, src_row: usize) -> Result<()> {
         src.check_row(src_row)?;
         let n = self.len();
@@ -145,6 +147,7 @@ impl Column {
     }
 
     /// Mark the last cell missing after admitting the validity change.
+    #[doc(hidden)]
     pub fn set_last_na(&mut self) -> Result<()> {
         let n = self.len();
         let Some(last) = n.checked_sub(1) else { return Ok(()) };
@@ -198,6 +201,7 @@ impl Column {
     /// `src`'s values and presence, in place — every dtype, `src` of this column's
     /// dtype (else a [`VolasError::DType`] error). Backs a cached directive's tail
     /// write after a refresh. A `str` tail is rewritten by rebuilding from `from`.
+    #[doc(hidden)]
     pub fn write_rows(&mut self, from: usize, src: &Column) -> Result<()> {
         let n = self.len();
         if from > n { return Err(VolasError::Shape("column write start out of bounds".into())); }
@@ -255,6 +259,7 @@ impl Column {
     /// source into a numeric column is refused. A `Bool` / `Str` / `Datetime` column
     /// takes only its own dtype. Any lossless conversion is admitted against `budget`
     /// before allocating.
+    #[doc(hidden)]
     pub fn assignable(&self, values: &Column, budget: &mut MemoryBudget) -> Result<Column> {
         let to = self.dtype();
         if to.is_numeric() && matches!(values.dtype(), DType::Utf8 | DType::Datetime) {
@@ -302,6 +307,12 @@ impl Column {
     /// NaN fact. A `str` column rebuilds its contiguous bytes.
     ///
     /// Positions and source length are checked before conversion or the first write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `positions.len() != values.len()` or any position is
+    /// out of bounds, or an error if `values` cannot be converted to `self`'s dtype or
+    /// allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
         if positions.iter().any(|&position| position >= self.len()) {
             return Err(VolasError::Shape("Series assignment position out of bounds".into()));

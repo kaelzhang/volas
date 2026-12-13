@@ -10,7 +10,6 @@
 
 use pyo3::prelude::*;
 
-use crate::convert::scalar_to_numpy;
 use crate::errors::pyerr;
 
 /// The `axis` argument of a reduction as given: read without judging it, so the
@@ -139,11 +138,11 @@ pub(crate) fn nan_mode(nan_to_na: Option<bool>) -> Option<volas_core::FloatNaNMo
     })
 }
 
-pub(crate) fn clock(ignore_na: bool) -> volas_core::Clock {
+pub(crate) fn clock(ignore_na: bool) -> volas_compute::Clock {
     if ignore_na {
-        volas_core::Clock::Observations
+        volas_compute::Clock::Observations
     } else {
-        volas_core::Clock::Positions
+        volas_compute::Clock::Positions
     }
 }
 
@@ -151,8 +150,8 @@ pub(crate) fn indicator_options(
     policy: &str,
     ignore_na: bool,
     window_basis: &str,
-) -> PyResult<volas_core::IndicatorOptions> {
-    use volas_core::{Clock, IndicatorOptions};
+) -> PyResult<volas_compute::IndicatorOptions> {
+    use volas_compute::{Clock, IndicatorOptions};
     let window_clock = match window_basis {
         "observations" => Clock::Observations,
         "rows" => Clock::Positions,
@@ -175,18 +174,4 @@ pub(crate) fn quantile(q: f64) -> PyResult<volas_core::Reduction> {
         q,
         interpolation: volas_core::QuantileInterpolation::Linear,
     })
-}
-
-/// Box one Series-domain reduction, preserving the input float width.
-pub(crate) fn box_reduced(
-    py: Python<'_>,
-    source: volas_core::DType,
-    value: volas_core::Scalar,
-) -> PyResult<Py<PyAny>> {
-    use volas_core::{DType, Scalar};
-    let value = match (source, value) {
-        (DType::F32, Scalar::F64(value)) => Scalar::F32(value as f32),
-        (_, value) => value,
-    };
-    scalar_to_numpy(py, value)
 }

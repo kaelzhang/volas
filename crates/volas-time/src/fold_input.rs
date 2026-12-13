@@ -58,15 +58,12 @@ impl AdmittedBars<'_, '_> {
         &self.rows
     }
 
-    pub(crate) fn bar(&self, row: usize) -> Result<AdmittedBar<'_, '_>> {
-        let rows = single_row_slice(
-            self.rows.as_ref(),
-            row,
-            schema_error,
-            &mut MemoryBudget::host_default(),
-        )?;
+    pub(crate) fn bar(&self) -> Result<AdmittedBar<'_, '_>> {
+        if self.rows.height() != 1 {
+            return Err(schema_error());
+        }
         Ok(AdmittedBar {
-            rows,
+            rows: Cow::Borrowed(self.rows.as_ref()),
             layout: self.layout,
         })
     }

@@ -14,24 +14,21 @@ pub fn generic_ma_type(period: usize, matype: usize) -> usize {
 
 /// Validated MA kinds share the generic rule between full evaluation and stages.
 /// Only this boundary translates TA-Lib's integer selector into the domain type.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum MaKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaKind {
     Finite(FiniteKind),
     Recursive(RecursiveKind),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum FiniteKind { Sma, Wma, Trima }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FiniteKind { Sma, Wma, Trima }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecursiveKind { Ema, Dema, Tema, Kama, Mama, T3 }
+pub(crate) enum RecursiveKind { Ema, Dema, Tema, Kama, Mama, T3 }
 
 impl MaKind {
-    pub(super) fn new(period: usize, matype: usize) -> Option<Self> {
-        if period == 0 {
-            return None;
-        }
-        Some(match generic_ma_type(period, matype) {
+    pub(crate) fn from_matype(matype: usize) -> Option<Self> {
+        Some(match matype {
             0 => Self::Finite(FiniteKind::Sma),
             1 => Self::Recursive(RecursiveKind::Ema),
             2 => Self::Finite(FiniteKind::Wma),
@@ -45,16 +42,80 @@ impl MaKind {
         })
     }
 
+    pub(crate) fn new(period: usize, matype: usize) -> Option<Self> {
+        if period == 0 {
+            return None;
+        }
+        Self::from_matype(generic_ma_type(period, matype))
+    }
+
+    pub(crate) fn is_finite(self) -> bool {
+        matches!(self, Self::Finite(_))
+    }
+
+    pub(crate) fn is_windowed(self) -> bool {
+        matches!(self, Self::Finite(_) | Self::Recursive(RecursiveKind::Kama))
+    }
+
+    pub(crate) fn is_ema(self) -> bool {
+        matches!(self, Self::Recursive(RecursiveKind::Ema))
+    }
+
+    pub(crate) fn is_mama(self) -> bool {
+        matches!(self, Self::Recursive(RecursiveKind::Mama))
+    }
+
+    pub(crate) fn is_kama(self) -> bool {
+        matches!(self, Self::Recursive(RecursiveKind::Kama))
+    }
+
+    pub(crate) fn is_sma(self) -> bool {
+        matches!(self, Self::Finite(FiniteKind::Sma))
+    }
+
+    pub(crate) fn is_trima(self) -> bool {
+        matches!(self, Self::Finite(FiniteKind::Trima))
+    }
+
+    pub(crate) fn finite(self) -> Option<FiniteKind> {
+        match self {
+            Self::Finite(kind) => Some(kind),
+            Self::Recursive(_) => None,
+        }
+    }
+
     pub(super) fn lookback(self, period: usize) -> usize {
         match self {
             Self::Finite(_) => period.saturating_sub(1),
             Self::Recursive(kind) => kind.lookback(period),
         }
     }
+}
 
+impl FiniteKind {
+    pub(crate) fn numerators(self) -> usize {
+        match self {
+            Self::Sma => 1,
+            Self::Wma => 2,
+            Self::Trima => 4,
+        }
+    }
 }
 
 impl RecursiveKind {
+    pub(crate) fn is_t3(self) -> bool {
+        matches!(self, Self::T3)
+    }
+
+    pub(crate) fn cascade_stages(self) -> Option<usize> {
+        match self {
+            Self::Ema => Some(1),
+            Self::Dema => Some(2),
+            Self::Tema => Some(3),
+            Self::T3 => Some(6),
+            Self::Kama | Self::Mama => None,
+        }
+    }
     pub(super) fn lookback(self, period: usize) -> usize {
         match self {
             Self::Ema => period.saturating_sub(1),
@@ -66,24 +127,20 @@ impl RecursiveKind {
         }
     }
 
-    pub(super) fn compute(self, data: &[f64], period: usize, origin: usize) -> Vec<f64> {
-        self.compute_in(data, period, origin, &mut ())
-    }
-
-    pub(super) fn compute_in<S: crate::pass::StateSink>(
+    pub(super) fn compute_in(
         self,
         data: &[f64],
         period: usize,
         origin: usize,
-        states: &mut S,
-    ) -> Vec<f64> {
+        workspace: &volas_core::materialization::AdmittedWorkspace,
+    ) -> volas_core::Result<Vec<f64>> {
         match self {
-            Self::Ema => super::ema_pass(data, period, states),
-            Self::Dema => super::dema_pass(data, period, states),
-            Self::Tema => super::tema_pass(data, period, states),
-            Self::Kama => super::kama_pass(data, period, origin, states),
-            Self::Mama => crate::raw::indicators::mama_pass(data, 0.5, 0.05, false, states),
-            Self::T3 => super::t3_pass(data, period, 0.7, states),
+            Self::Ema => super::ema_pass(data, period, workspace),
+            Self::Dema => super::dema_pass(data, period, workspace),
+            Self::Tema => super::tema_pass(data, period, workspace),
+            Self::Kama => super::kama_pass(data, period, origin, workspace),
+            Self::Mama => crate::raw::indicators::mama_pass(data, 0.5, 0.05, false, workspace),
+            Self::T3 => super::t3_pass(data, period, 0.7, workspace),
         }
     }
 }
@@ -167,9 +224,8 @@ mod tests {
         use crate::raw::indicators::MaStage;
         assert!(MaStage::new(1, 6).is_some() && MaStage::new(2, 6).is_some());
         // Recursive and finite stages publish the same continuation representation.
-        let mut states = crate::pass::States::default();
-        assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], 0, &mut states).is_some());
-        assert!(states.after.is_some() && states.before.is_some());
+        let ws = crate::raw::codec_test_support::workspace();
+        assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], 0, &ws).unwrap().is_some());
         assert!(MaStage::new(0, 1).is_none());
         let x = [3.0, 1.5, 4.25];
         let kernel = IndicatorKernel::MovingAverage(MaStage::new(1, 7).unwrap());

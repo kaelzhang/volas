@@ -13,7 +13,7 @@
 
 它**不是**通用 pandas 替代品，而是一个窄而快、专服务于 K 线 / OHLCV 工作流的 DataFrame：append 一根新 bar，指标列保持缓存，只刷新受影响的尾部。
 
-**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，它的数据模型、受检写入与 directive API 见该指南。请在缓存指令或保留前导历史前设置帧的原点。[Rust 续算规则](docs/indicator-inputs.md#rust-indicator-continuations)介绍输入校验、非法状态的处理方式、按行数约束的状态捕获、快照标记、显式状态快照和指令标量步进的可复用工作区。保留历史的帧如何转换列角色，参见[迁移指南](docs/migration-3-to-4.md#rust-api-and-carried-state)。
+**volas** 同时也是一个 Rust [crate](crates/volas/README.zh-CN.md)，其指南涵盖数据模型、受检写入、directive 引擎、通用滚动与 EWM 窗口、内存预算、CSV 读写与时间框架累积。[Rust 指标规则](docs/indicator-inputs.md#rust-indicator-continuations)介绍 directive 校验与延续状态语义；3.x 到 4.x 的变动参见[迁移指南](docs/migration-3-to-4.md#rust-api-and-carried-state)。
 
 <!-- doc-example: setup
 bars = DataFrame({name: df[name].to_numpy() for name in df.columns})
@@ -944,7 +944,7 @@ volas 按第一性原理对转换、导入、导出及参数错误分类，并�
 | 异常类（`volas.errors`） | 基类 | 触发场景 |
 | --- | --- | --- |
 | `VolasError` | `Exception` | 所有 volas 领域异常的统一基类。 |
-| `DTypeError` | `TypeError`, `VolasError` | 读取任何数据行之前即可判定的静态 dtype、schema 或参数类型不兼容：例如字符串列导出到数值 / bool 目标（及从帧/行导出到时间目标）、datetime 列导出到 `timedelta64` 目标、浮点或布尔列导出到 `datetime64` / `timedelta64` 目标、向 `Series.__arrow_c_array__` / `DataFrame.__arrow_c_stream__` 传入与数据不兼容的 Arrow `requested_schema`、含 NA 的整数或布尔列裸导出 NumPy（未提供 `na_value`）、数值/时间目标传入 `str` 或时间目标传入 `int` 等不兼容 `na_value`（含日历与定长 `timedelta64` 跨族不匹配）、浮点列用 `astype('datetime64[...]')` 或 datetime 列用 `astype('float64')` / `astype('float32')` 转换，或不支持的标量/列类型。 |
+| `DTypeError` | `TypeError`, `VolasError` | 读取任何数据行之前即可判定的静态 dtype、schema 或参数类型不兼容：例如字符串列导出到数值 / bool / 时间目标（`Series` 与 `DataFrame` 一致；需先调用 `to_datetime`）、datetime 列导出到 `timedelta64` 目标、浮点或布尔列导出到 `datetime64` / `timedelta64` 目标、向 `Series.__arrow_c_array__` / `DataFrame.__arrow_c_stream__` 传入与数据不兼容的 Arrow `requested_schema`、含 NA 的整数或布尔列裸导出 NumPy（未提供 `na_value`）、数值/时间目标传入 `str` 或时间目标传入 `int` 等不兼容 `na_value`（含日历与定长 `timedelta64` 跨族不匹配）、浮点列用 `astype('datetime64[...]')` 或 datetime 列用 `astype('float64')` / `astype('float32')` 转换，或不支持的标量/列类型。 |
 | `UnsupportedDTypeError` | `DTypeError`（`TypeError`, `VolasError`） | 不支持的外部或请求 dtype / schema 类型，例如 `from_arrow` 收到不支持的 Arrow 列类型（如 `duration('s')`、`w:64`）或无法识别的 dtype 说明符。 |
 | `OutOfBoundsError` | `OverflowError`, `VolasError` | 有效数值的量级超出目标定宽表示范围：`±inf` 转整数、定宽整数溢出（`int32` / `int64`）、整数超出 `float16` 有限范围（`±65504`）、有限浮点超出 `float16` / `float32` 范围，以及 Arrow / datetime 时间戳单位换算溢出或触碰 `i64::MIN` `NaT` 哨兵。 |
 | `PrecisionLossError` | `ValueError`, `VolasError` | 有效数值无法无损表示为目标 dtype：整数写入浮点目标（统一适用于 `astype`、单元格写入、`to_numpy`、`fill_into`、`exec(dtype=)` 与默认导出）以及 datetime 纪元纳秒值导出到浮点目标（`to_numpy`、`fill_into`、默认导出；`astype` 对 datetime → 浮点在 dtype 级抛出 `DTypeError`）仅在目标浮点能精确容纳时才允许（`float64` 在 `±2**53`、`float32` 在 `±2**24`、`float16` 在 `±2**11` 内的所有整数均精确；在目标有限范围内需超过 53 / 24 / 11 位有效位时报错，例如 `2**60` → `float64` 被接受而 `2**53 + 1` 报错；整数超出 `float16` 有限范围 `±65504` 则抛出 `OutOfBoundsError`）；以及非整数浮点（如 `1.5`）精确转换为整数目标、时间单位换算产生亚单位余数（输入与导出/`na_value` 均适用）。范围内的浮点值向更窄浮点目标转换时保持 IEEE 最近值舍入（超出范围抛出 `OutOfBoundsError`），`-0.0` 转整数为 `0`。 |
@@ -983,7 +983,7 @@ Python 选择会检查布尔 Series 的索引对齐，并读取 NumPy MaskedArra
 
 ## 内置指标
 
-`relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流，BRAR 保留溢出价差抵消后的次正规余项。Rust 原始 TSI 与 Mass Index 的价差溢出时，双层 EMA 仍从前导 NaN 之后开始预热。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
+`relative_vigor` 在批量计算和追加续算中都会恢复一侧或两侧加权均值因抵消而舍入为零的比值。`iii` 在中间商下溢时仍保留可表示的资金流，BRAR 保留溢出价差抵消后的次正规余项。TSI 与 Mass Index 的价差溢出时，双层 EMA 仍从前导 NaN 之后开始预热。[指标数值运算](docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)
 
 有限输入处于极端量级时，通道中点、加权价格、资金流比值、基于 ATR 的通道宽度及方向与波幅类指标仍返回可表示的结果。EFI、EMV、ASI、WAD、加速带、SAR 和 SAREXT 的中间项超出范围时，仍可恢复可表示的结果。EMV 在计算箱体比率时保留次正规成交量的精度，在除以箱体比率时保留次正规中点差的精度。`change` 先求价差再相除，以保留微小的涨跌幅。ATR 在长时间横盘时保留衰减尾数，Keltner 用仍在递推的 EMA 和 ATR 形成上下轨，再舍入到 float64。Supertrend 用仍在递推的 ATR 形成跟踪轨。Keltner 通道宽度支持翻倍时会溢出的有限倍数。WVAD 和使用 AD 收盘位置的指标保留次正规价差。WVAD 的商下溢时会保留指数，直到乘上成交量后再读出结果。详见[指标数值运算](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#arithmetic-that-leaves-the-float-range-on-the-way)。BOP、CHOP、MIKE 和 BBI 保留次正规价格贡献。CHOP 可对超出 float64 范围的比值取对数，KST 在平滑超量程的单根变化率时保留其指数。VR、Vortex、BRAR 和 Relative Vigor 在比值一侧舍入为零时也会恢复可表示的结果。RSI、IMI、±DI 和 ULTOSC 保留可表示的微小百分比。窗口求和、CMF、Relative Vigor、SWMA 和 DKX 可恢复溢出中间项抵消后显露的小量。WMA（含 MA 与 MAVP 类型 2）、窗口均值、布林带均值、线性回归指令、CORREL、BETA 和窗口偏度在恢复中间溢出时保留可表示的小项。AD 收盘位置资金流和 EMA 种子也保留抵消后显露的小项。布林带、ALMA 和带倍率的标准差同样支持极端量级。
 

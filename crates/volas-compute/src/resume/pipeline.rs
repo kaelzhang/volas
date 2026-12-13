@@ -11,7 +11,7 @@ use super::{
 };
 use crate::raw::exact_average::Numerator;
 use crate::raw::indicators::Momentum as Rate;
-use volas_core::Clock;
+use crate::Clock;
 #[cfg(test)]
 use volas_core::Column;
 use volas_numeric::wide::{Wide, WideSum};
@@ -415,12 +415,10 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let mut resident = self.allocated_bytes();
-        if let Some(workspace) = workspace {
-            workspace.check(1, resident)?;
-        }
+        workspace.check(1, resident)?;
         let stochastic_tail = match spec {
             PipelineSpec::Stochastic {
                 rsi_period: None,
@@ -505,6 +503,8 @@ impl Pipeline {
                 absolute,
                 values,
                 options,
+                workspace,
+                resident,
             )?;
             if let Update::Window(window_spec, _) = update {
                 let StageState::Window(window) = &mut self.stages[index].state else {
@@ -513,8 +513,8 @@ impl Pipeline {
                 let needed = window_spec.for_prefix(absolute + 1 - cursor.history_start);
                 if window.needs_extent(needed) {
                     resident -= window.allocated_bytes();
-                    let storage = workspace.map(|workspace| workspace.with_resident(resident));
-                    window.reserve_extent(needed, storage.as_ref())?;
+                    let storage = workspace.with_resident(resident);
+                    window.reserve_extent(needed, &storage)?;
                     resident += window.allocated_bytes();
                 }
             }
@@ -544,7 +544,7 @@ impl Pipeline {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
         resident: u128,
     ) -> super::StepResult<(bool, Option<f64>)> {
         let [extrema, average] = self.stages.as_mut_slice() else {
@@ -599,6 +599,9 @@ impl Pipeline {
                 last_observation: extrema.last,
                 ..cursor
             };
+            let spill = crate::admission::admit_wide_spill(
+                window_spec.period, workspace, resident,
+            )?;
             let Some(update) = window.preview(
                 window_spec,
                 local,
@@ -606,6 +609,7 @@ impl Pipeline {
                 values,
                 options.window_clock,
                 options.recursive_clock,
+                &spill,
             )?
             else {
                 return Ok(None);
@@ -615,11 +619,11 @@ impl Pipeline {
                 &update,
                 options.window_clock,
                 cursor.history_start,
-            );
+                &spill,
+            )?;
             if window.needs_extent(needed) {
-                let workspace = workspace
-                    .map(|workspace| workspace.with_resident(resident - window.allocated_bytes()));
-                window.reserve_extent(needed, workspace.as_ref())?;
+                let storage = workspace.with_resident(resident - window.allocated_bytes());
+                window.reserve_extent(needed, &storage)?;
             }
             pending = Some(update);
             Ok(output)
@@ -666,6 +670,7 @@ impl Pipeline {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preview(
     state: &StageState,
     spec: StageSpec,
@@ -673,8 +678,11 @@ pub(super) fn preview(
     row: usize,
     values: &[Option<f64>],
     options: IndicatorOptions,
+    workspace: &AdmittedWorkspace,
+    resident: u128,
 ) -> super::StepResult<(Update, Option<Projection>)> {
     if let (StageState::Window(window), StageSpec::Window(spec)) = (state, spec) {
+        let spill = crate::admission::admit_wide_spill(spec.period, workspace, resident)?;
         let Some(update) = window.preview(
             spec,
             cursor,
@@ -682,6 +690,7 @@ pub(super) fn preview(
             values,
             options.window_clock,
             options.recursive_clock,
+            &spill,
         )?
         else {
             return Ok((Update::Hold, None));
@@ -691,7 +700,8 @@ pub(super) fn preview(
             &update,
             options.window_clock,
             cursor.history_start,
-        );
+            &spill,
+        )?;
         return Ok((Update::Window(spec, update), output));
     }
     let Some(value) = values[0] else {
@@ -773,7 +783,7 @@ pub(super) fn mass_ratio(
     )
 }
 
-pub(super) fn elapsed(cursor: IndicatorCursor, absolute: usize, clock: volas_core::Clock) -> usize {
+pub(super) fn elapsed(cursor: IndicatorCursor, absolute: usize, clock: crate::Clock) -> usize {
     crate::raw::kernels::clock::elapsed(clock, absolute, cursor.last_observation, 1)
 }
 

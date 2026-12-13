@@ -1,4 +1,5 @@
-use volas_core::{Column, IndicatorOptions, MemoryBudget, VolasError};
+use volas_core::{Column, MemoryBudget, VolasError};
+use crate::IndicatorOptions;
 use crate::{pass::KernelPoints, raw::indicators as ind};
 use volas_numeric::ieee::{mean_of_ordinary_words, mean_of_words};
 
@@ -20,7 +21,8 @@ fn uniform_capture_does_not_reallocate_each_mark() {
     for count in [32, 64, 256] {
         let width = 120;
         let (retained, peak) = KernelPoints::uniform_capture_bytes(count, width);
-        let mut points = KernelPoints::try_with_uniform_workspace(count, width, None).unwrap();
+        let ws = || crate::raw::codec_test_support::workspace();
+        let mut points = KernelPoints::try_with_uniform_workspace(count, width, ws()).unwrap();
         let mut allocated = points.allocated_bytes();
         let mut copied = 0;
         let mut previous = allocated;
@@ -43,14 +45,14 @@ fn uniform_capture_does_not_reallocate_each_mark() {
             assert_eq!(words, &[end as f64; 120]);
         }
 
-        let mut rejected = KernelPoints::try_with_uniform_workspace(count, width, None).unwrap();
+        let mut rejected = KernelPoints::try_with_uniform_workspace(count, width, ws()).unwrap();
         let mut called = false;
         assert!(rejected.try_capture(1, width + 1, |_| called = true).is_err());
         assert!(!called && rejected.is_empty());
 
         // The variable arena has a geometric bound on total requested capacity
         // and copied words, regardless of the number of marks.
-        let mut variable = KernelPoints::try_with_workspace(count, count * width, None).unwrap();
+        let mut variable = KernelPoints::try_with_workspace(count, count * width, ws()).unwrap();
         let mut previous = variable.allocated_bytes();
         let metadata = previous - count as u128 * 4 * 8;
         let mut allocated_words = (previous - metadata) / 8;
@@ -96,7 +98,7 @@ fn one_cascade_seed_drives_ordinary_and_wide_states() {
     assert_eq!(mixed_batch[7].to_bits(), (-34.31818181818181_f64).to_bits());
     let trix3 = IndicatorKernel::Trix { period: 3 };
     let mixed_codec = crate::raw::codec_test_support::column_values_with(
-        trix3.clone(), volas_core::IndicatorOptions::default(), &[&mixed], 0,
+        trix3.clone(), crate::IndicatorOptions::default(), &[&mixed], 0,
     ).unwrap();
     assert_eq!(mixed_codec[7].to_bits(), mixed_batch[7].to_bits());
     let mixed_mid = capture_words(trix3.clone(), &[&mixed[..2]], 0).unwrap();
@@ -240,7 +242,7 @@ fn exact_windows_take_constant_row_work() {
                 .unwrap();
                 let mut state = codec.capture(&[&pc], 0, 0..row, &ws).unwrap();
                 let value = super::unwrap_step(
-                    codec.advance_row(&mut state, row, &[Some(prices[row])], volas_core::Clock::Observations, &ws).unwrap(),
+                    codec.advance_row(&mut state, row, &[Some(prices[row])], crate::Clock::Observations, &ws).unwrap(),
                 )
                 .unwrap_or(f64::NAN);
                 if level == 0.0 && line == ind::BollLine::Width {

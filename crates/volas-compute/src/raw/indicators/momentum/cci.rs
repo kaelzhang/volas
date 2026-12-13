@@ -1,4 +1,4 @@
-use crate::guard::Slide;
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Result, VolasError};
 use volas_numeric::exact::{Center, Csum};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
@@ -9,31 +9,30 @@ fn cci_low_limit(period: usize) -> f64 {
     (f64::MIN_POSITIVE / 0.015) * period as f64
 }
 
-/// CCI batch pass with terminal-state publication.
+/// CCI batch pass admitted under `workspace`.
 pub fn cci_pass(
     high: &[f64],
     low: &[f64],
     close: &[f64],
     period: usize,
     origin: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    cci_pass_with(high, low, close, period, origin, false, states)
+    workspace: &AdmittedWorkspace,
+) -> Result<Vec<f64>> {
+    cci_pass_with(high, low, close, period, origin, false, workspace)
 }
 
 volas_numeric::fma_dispatch! {
 /// CCI batch pass. `bounded` requires all three inputs to be finite and within
 /// the input magnitude limit.
-pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close]) { return Vec::new(); }
+pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let n = close.len();
-    if period == 0 || period > n || origin.checked_add(n).is_none() {
-        return states.output(n, f64::NAN).unwrap_or_default();
+    if period == 0 || period > n {
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
     let bars = [high, low, close];
     let prices = |i: usize| [high[i], low[i], close[i]];
-    let live = states.resident_bytes();
-    let Some(mut tp) = crate::pass::scratch::<f64>(states, n, live) else { return Vec::new(); };
+    let mut tp = workspace.alloc_vec::<f64>(n, 0)?;
     tp.extend((0..n).map(|i| {
         let bar = prices(i);
         let value = typical_of(bar);
@@ -42,7 +41,7 @@ pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, or
     if high.iter().chain(low).chain(close).any(|&x| x < 0.0) {
         settle_mixed_typical(&mut tp, bars);
     }
-    states.with_resident(tp.capacity() as u128 * 8, |states| cci_slide(bars, &tp, period, origin, states))
+    cci_slide(bars, &tp, period, origin, &workspace.with_resident(tp.capacity() as u128 * 8))
 }
 }
 
@@ -56,7 +55,6 @@ pub fn cci_workset(rows: usize, period: usize) -> crate::raw::KernelWorkset {
     crate::raw::KernelWorkset::with_scratch::<f64>(rows, terms)
 }
 
-pub const CCI_STATE_WORDS: usize = Slide::<1>::STATE;
 
 /// CCI's sliding pass over the typical prices `tp`, using the certified deviation where possible.
 #[inline(always)]
@@ -64,31 +62,19 @@ fn cci_slide(
     bars: [&[f64]; 3],
     tp: &[f64],
     period: usize,
-    origin: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    _origin: usize,
+    workspace: &AdmittedWorkspace,
+) -> Result<Vec<f64>> {
     let n = tp.len();
-    // The window mean is a sliding sum (add the entering bar, drop the leaving one) — O(1)
-    // per bar instead of re-summing the window. The mean-absolute-deviation still scans the
-    // window (each `|x - avg|` depends on the just-computed mean, so it cannot slide). The
-    // sliding sum is exact ([`Csum`], re-summed where it could not hold its sum), so a window's
-    // mean is its own however long the slide. The value at row `i` from its window mean.
     let mut sum = Csum::default();
-    for (i, &x) in tp[..period - 1].iter().enumerate() {
+    for &x in &tp[..period - 1] {
         sum.add(x);
-        states.record(i, n, |out| {
-            Slide::append_components(out, [sum], 0, origin + i + 1)
-        });
     }
-    let Some(mut out) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let mut clean = true;
     for i in (period - 1)..n {
         sum.add(tp[i]);
         let center = Center::from_sum(sum.words(), period as f64);
-        // Keep the ordinary pass allocation-free. The careful pass can re-anchor
-        // the sum, rescale the center, or compute the full exact deviation.
         let prices = tp[i + 1 - period..=i].iter().copied();
         let Some(value) = (sum.is_exact() && center.high().is_finite())
             .then(|| cci_parts(prices, center, period))
@@ -99,112 +85,87 @@ fn cci_slide(
         };
         out[i] = value;
         sum.sub(tp[i + 1 - period]);
-        states.record(i, n, |out| {
-            Slide::append_components(out, [sum], 0, origin + i + 1)
-        });
     }
     if clean && sum.value().is_finite() {
-        return out;
+        return Ok(out);
     }
     drop(out);
-    cci_nonfinite(bars, tp, period, origin, states)
+    cci_nonfinite(bars, tp, period, workspace)
 }
 
 volas_numeric::fma_dispatch! {
 #[cold]
 #[inline(never)]
-fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
     let n = tp.len();
-    states.restart();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let mut sum = Csum::default();
     let mut bad = 0usize;
     let scratch = std::cell::OnceCell::new();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
-    let workspace = states.workspace();
     let recovery = |live| {
-        let ws = workspace.as_ref().ok_or_else(|| VolasError::Memory("cannot reserve deviation recovery".into()))?;
         if scratch.get().is_none() {
-            let grant = crate::admission::sum_recovery_budget(tp, period, ws, live)?;
+            let grant = crate::admission::sum_recovery_budget(tp, period, workspace, live)?;
             let _ = scratch.set(grant);
         }
         let budget = scratch.get().expect("admitted deviation recovery");
-        let limit = crate::admission::sum_recovery_limit(n.min(period), ws, live)?;
+        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace, live)?;
         budget.set_limit(limit).map_err(recovery_memory)?;
         Ok::<_, VolasError>(Some(budget))
     };
-    let result = (|| -> Result<()> {
-        let row = |j: usize| tp[j];
-        let pf = period as f64;
-        for i in 0..n {
-            let x = tp[i];
-            if x.is_finite() {
+    let row = |j: usize| tp[j];
+    let pf = period as f64;
+    let live = out.capacity() as u128 * 8;
+    for i in 0..n {
+        let x = tp[i];
+        if x.is_finite() {
+            if amort.is_none() {
+                sum.add(x);
+            }
+        } else {
+            bad += 1;
+        }
+        let full = i + 1 >= period;
+        if let Some(a) = &mut amort {
+            recovery(live)?;
+            a.try_step(i, period, n, &row).map_err(recovery_memory)?;
+        } else if full && !sum.is_exact() {
+            let budget = recovery(live)?;
+            sum = Csum::try_of(
+                tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), budget,
+            ).map_err(recovery_memory)?;
+            if !sum.is_exact() {
+                let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
+                a.try_step(i, period, n, &row).map_err(recovery_memory)?;
+                amort = Some(a);
+            }
+        }
+        let leaving = if full { tp[i + 1 - period] } else { f64::NAN };
+        if full {
+            if bad == 0 {
+                let prices = tp[i + 1 - period..=i].iter().copied();
+                let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(recovery_memory)?;
+                out[i] = cci_value_with(prices, period, &cur_sum, |unit| {
+                    if amort.is_none() {
+                        let mut fresh = volas_numeric::window::SlidingSumState::with_budget(recovery(live)?);
+                        fresh.try_step(i, period, n, &row).map_err(recovery_memory)?;
+                        amort = Some(fresh);
+                    }
+                    amort.as_ref().expect("recovery was initialized").try_scaled_center_at(unit, pf).map_err(recovery_memory)
+                }, || {
+                    cci_exact_window(bars, i + 1 - period..=i, || recovery(live))
+                })?;
+            }
+            if leaving.is_finite() {
                 if amort.is_none() {
-                    sum.add(x);
+                    sum.sub(leaving);
                 }
             } else {
-                bad += 1;
+                bad -= 1;
             }
-            let full = i + 1 >= period;
-            let live = crate::pass::output_resident(states, &out);
-            if let Some(a) = &mut amort {
-                recovery(live)?;
-                a.try_step(i, period, n, &row).map_err(recovery_memory)?;
-            } else if full && !sum.is_exact() {
-                let budget = recovery(live)?;
-                sum = Csum::try_of(
-                    tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), budget,
-                ).map_err(recovery_memory)?;
-                if !sum.is_exact() {
-                    let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
-                    a.try_step(i, period, n, &row).map_err(recovery_memory)?;
-                    amort = Some(a);
-                }
-            }
-            let leaving = if full { tp[i + 1 - period] } else { f64::NAN };
-            if full {
-                if bad == 0 {
-                    let prices = tp[i + 1 - period..=i].iter().copied();
-                    let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(recovery_memory)?;
-                    out[i] = cci_value_with(prices, period, &cur_sum, |unit| {
-                        if amort.is_none() {
-                            let mut fresh = volas_numeric::window::SlidingSumState::with_budget(recovery(live)?);
-                            fresh.try_step(i, period, n, &row).map_err(recovery_memory)?;
-                            amort = Some(fresh);
-                        }
-                        amort.as_ref().expect("recovery was initialized").try_scaled_center_at(unit, pf).map_err(recovery_memory)
-                    }, || {
-                        cci_exact_window(bars, i + 1 - period..=i, || recovery(live))
-                    })?;
-                }
-                if leaving.is_finite() {
-                    if amort.is_none() {
-                        sum.sub(leaving);
-                    }
-                } else {
-                    bad -= 1;
-                }
-            }
-            if states.next_end(i + 1, n) == i + 1 {
-                let state_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state_without(leaving))
-                    .map_err(recovery_memory)?;
-                let spill_owned = scratch.get().map_or(0, volas_numeric::SpillBudget::live_bytes);
-                states.with_resident(spill_owned, |states| {
-                    states.record_sized(i, n, CCI_STATE_WORDS, |buf| {
-                        Slide::append_components(buf, [state_sum], bad, origin + i + 1);
-                    });
-                });
-            }
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => out,
-        Err(error) => {
-            states.allocation_failed(error);
-            Vec::new()
         }
     }
+    Ok(out)
 }
 }
 

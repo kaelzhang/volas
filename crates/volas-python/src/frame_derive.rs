@@ -47,7 +47,9 @@ impl Fresh<'_> {
     pub(crate) fn contiguous(&self, a: usize, b: usize) -> PyResult<LiveFrame> {
         let (start, len) = self.range();
         let (a, b) = (a.min(len), b.max(a).min(len));
-        self.physical().slice_rows(start + a, start + b).map_err(pyerr)
+        self.physical()
+            .slice_rows(start + a, start + b, &mut volas_core::MemoryBudget::host_default())
+            .map_err(pyerr)
     }
 
     /// Derive the visible rows from this fresh view under `mode`:
@@ -58,7 +60,10 @@ impl Fresh<'_> {
     pub(crate) fn derive_data(&self, mode: Derivation) -> PyResult<LiveFrame> {
         let (start, len) = self.range();
         match mode {
-            Derivation::Continue => self.physical().slice_rows(start, start + len).map_err(pyerr),
+            Derivation::Continue => self
+                .physical()
+                .slice_rows(start, start + len, &mut volas_core::MemoryBudget::host_default())
+                .map_err(pyerr),
             Derivation::NewSeries => {
                 let data = self.physical().data_slice(start, start + len).map_err(pyerr)?;
                 LiveFrame::new(data).map_err(pyerr)

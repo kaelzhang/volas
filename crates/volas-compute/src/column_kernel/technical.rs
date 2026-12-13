@@ -1,11 +1,9 @@
 //! Position and observation layouts share the same numeric window requests.
 
-use volas_core::{
-    Clock, Column, IndicatorOptions, MemoryBudget, ReductionOptions, Result, Validity,
-    ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
-};
+use volas_core::{Column, MemoryBudget, ReductionOptions, Result, Validity, ValiditySpec, VolasError, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES};
+use crate::{Clock, IndicatorOptions};
 
-use crate::missing::{KernelClock, KernelRow, ObservationRows};
+use crate::missing::{gather_f64_into, KernelClock, KernelRow};
 use crate::window::{WindowMetric, WindowRequest};
 
 use super::{output, period, run};
@@ -56,14 +54,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                     let owner = BUFFER_OWNER_BYTES;
                     let mut values = workspace.alloc_vec(capacity, live + owner)?;
                     if gather {
-                        match rows.observations() {
-                            ObservationRows::Dense(positions) => {
-                                values.extend(positions.map(|row| input.get_f64(row)));
-                            }
-                            ObservationRows::Selected(positions) => {
-                                values.extend(positions.iter().map(|&row| input.get_f64(row)));
-                            }
-                        }
+                        gather_f64_into(input, rows.observations(), &mut values);
                     } else {
                         values.extend((0..len).map(|row| {
                             if mask.is_valid(row) {
@@ -77,13 +68,7 @@ fn trailing<const INPUTS: usize, const STATISTICS: usize, const OUTPUTS: usize>(
                     *column = Column::f64_with(values, mask.clone())?;
                 }
             }
-            let limit = workspace
-                .with_resident(live)
-                .remaining_bytes()
-                .ok_or_else(|| {
-                    VolasError::Memory("indicator inputs exceed the workspace".into())
-                })?;
-            let mut scratch = MemoryBudget::with_cap(Some(limit));
+            let mut scratch = workspace.sub_budget(len, live)?;
             let mut results: [Option<Column>; STATISTICS] = std::array::from_fn(|_| None);
             for (slot, (input, metric)) in results.iter_mut().zip(statistics) {
                 let request = WindowRequest::Trailing {
@@ -232,9 +217,7 @@ pub(crate) fn ppo_dense_column(
         budget,
         |workspace| {
             let prices = contiguous_input(data, workspace, 0)?;
-            crate::pass::ValueSink::run(Some(workspace.with_resident(input_bytes)), |sink| {
-                Ok(ppo.pass(&prices, origin, fact.is_bounded(), sink))
-            })
+            ppo.pass(&prices, origin, fact.is_bounded(), &workspace.with_resident(input_bytes))
         },
     )
     .map(Some)

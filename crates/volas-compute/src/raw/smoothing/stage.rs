@@ -2,7 +2,7 @@
 
 use std::ops::{Range, RangeInclusive};
 
-use volas_core::Clock;
+use crate::Clock;
 use volas_numeric::wide::{Wide, WideSum};
 
 use crate::raw::kernels::clock;
@@ -240,8 +240,8 @@ impl Stage {
             1
         };
         let elapsed = clock::elapsed(clock, row, self.previous.replace(row), first);
-        if self.period == 1 && matches!(self.average, StageAverage::Wilder | StageAverage::Ema) {
-            let normalized = if matches!(self.average, StageAverage::Ema) { value + 0.0 } else { value };
+        if self.period == 1 {
+            let normalized = if matches!(self.average, StageAverage::Wilder) { value } else { value + 0.0 };
             let live = extended.map_or_else(|| Smoothed::plain(normalized), Smoothed::from_wide);
             self.activity = if value.is_nan() {
                 StageActivity::Poisoned { warmup: 0 }
@@ -486,17 +486,10 @@ impl Stage {
         words: &[f64],
         range: &Range<usize>,
         weighted: bool,
+        extended: bool,
     ) -> Option<Self> {
-        Self::read_seed_range(codec, words, range, weighted, -1074..=1088)
-    }
-
-    pub(crate) fn read_extended(
-        codec: SmoothingCodec,
-        words: &[f64],
-        range: &Range<usize>,
-        weighted: bool,
-    ) -> Option<Self> {
-        Self::read_seed_range(codec, words, range, weighted, -2200..=2115)
+        let exponent = if extended { -2200..=2115 } else { -1074..=1088 };
+        Self::read_seed_range(codec, words, range, weighted, exponent)
     }
 
     fn read_seed_range(

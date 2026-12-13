@@ -8,7 +8,8 @@ mod checkpoints;
 #[allow(dead_code)]
 mod matrix;
 
-use volas_core::{Clock, Column, DataFrame, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, DataFrame, MemoryBudget};
+use volas_compute::{Clock, IndicatorOptions};
 use volas_directive::exec::{capture, execute, execute_resume, replay};
 use volas_directive::PreparedCache;
 use volas_directive::live::{Checkpoint, LiveFrame};
@@ -231,7 +232,8 @@ fn a_resume_over_a_frame_missing_the_rows_it_reads_declines() {
         for lead in 0..=need {
             let mut part =
                 truncated_with_checkpoint(&full, text, &node, options, state.clone(), CUT, lead);
-            let (_, refreshed) = part.refresh_cached(Some(text), None);
+            let refreshed =
+                part.refresh_cached(Some(text), &mut volas_core::MemoryBudget::host_default());
             if lead < inputs && !raw {
                 assert!(
                     refreshed.is_err(),
@@ -411,13 +413,13 @@ fn every_resume_accepts_its_declared_input_reach() {
             .unwrap()
             .publish(&mut head)
             .unwrap();
-        let mut view = head.slice_rows(CUT - lead, CUT).unwrap();
-        view.append_rows(&df.slice_data(CUT, ROWS).unwrap())
+        let mut view = head.slice_rows(CUT - lead, CUT, &mut volas_core::MemoryBudget::host_default()).unwrap();
+        view.append_rows(&df.slice_data(CUT, ROWS).unwrap(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let whole = bits(&execute(&df, &node, Default::default()).unwrap());
         let _ = (&full, state);
         tested += 1;
-        match view.refresh_cached(Some(&text), None).1 {
+        match view.refresh_cached(Some(&text), &mut volas_core::MemoryBudget::host_default()) {
             Ok(()) => {
                 let value = view
                     .frame()

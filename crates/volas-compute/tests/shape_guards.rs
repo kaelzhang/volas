@@ -2,7 +2,8 @@
 //! one: inputs of unequal length give an empty result.
 
 use volas_compute::indicators as ind;
-use volas_core::{Column, IndicatorOptions, MemoryBudget, VolasError};
+use volas_core::{Column, MemoryBudget, VolasError};
+use volas_compute::IndicatorOptions;
 
 fn series(n: usize) -> Vec<f64> {
     (0..n).map(|i| 100.0 + (i as f64 * 0.37).sin()).collect()

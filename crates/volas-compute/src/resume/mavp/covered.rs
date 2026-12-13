@@ -225,7 +225,7 @@ impl Covered {
         for lane in &mut self.lanes {
             let spec = specs.at(lane.index);
             let (candidate, projection) =
-                pipeline::preview(&lane.state, spec, cursor, row, &[price], options)
+                pipeline::preview(&lane.state, spec, cursor, row, &[price], options, workspace, resident)
                     .map_err(crate::resume::StepError::into_volas_error)?;
             if let (Update::Window(spec, _), StageState::Window(window)) =
                 (&candidate, &mut lane.state)
@@ -233,7 +233,7 @@ impl Covered {
                 let needed = spec.for_prefix(rows);
                 if window.needs_extent(needed) {
                     resident -= window.allocated_bytes();
-                    window.reserve_extent(needed, Some(&workspace.with_resident(resident)))?;
+                    window.reserve_extent(needed, &workspace.with_resident(resident))?;
                     resident += window.allocated_bytes();
                 }
             }
@@ -246,7 +246,7 @@ impl Covered {
             let spec = specs.at(lane.index);
             output =
                 lane.state
-                    .advance(spec, cursor, row, price, options.recursive_clock, options)?;
+                    .advance(spec, cursor, row, price, options.recursive_clock, options, workspace)?;
         }
 
         self.retain(source, retain, options.nan_policy);
@@ -294,7 +294,7 @@ impl Covered {
                     .map(Self::price)
             };
             if count >= skip {
-                state.advance(spec, prior, row, price, options.recursive_clock, options)?;
+                state.advance(spec, prior, row, price, options.recursive_clock, options, workspace)?;
             }
             count += usize::from(price.is_some());
             prior = prior.candidate(row, price.is_some())?;
@@ -476,7 +476,9 @@ impl Covered {
 
 pub(in crate::resume) fn alignment(specs: StageSpecs, index: usize) -> usize {
     let (min, max, kind) = parameters(specs);
-    if matches!(kind, 0 | 2 | 5) {
+    if crate::raw::indicators::MaKind::from_matype(kind)
+        .is_some_and(crate::raw::indicators::MaKind::is_finite)
+    {
         return 0;
     }
     let lookback = |period| {
@@ -492,7 +494,10 @@ fn ready(specs: StageSpecs, options: IndicatorOptions, count: usize, run: usize)
     let lookback = MaStage::new(max, kind)
         .expect("validated MAVP period")
         .lookback();
-    let rows = if matches!(kind, 0 | 2 | 5) && options.window_clock == Clock::Positions {
+    let rows = if crate::raw::indicators::MaKind::from_matype(kind)
+        .is_some_and(crate::raw::indicators::MaKind::is_finite)
+        && options.window_clock == Clock::Positions
+    {
         run
     } else {
         count

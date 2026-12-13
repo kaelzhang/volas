@@ -1,7 +1,7 @@
 //! Fixed-size activity for the EMA cascades in TSI and TRIX.
 
 use super::{IndicatorCursor, SmoothingCodec, Stage, Words, zero};
-use volas_core::Clock;
+use crate::Clock;
 use volas_numeric::wide::Wide;
 
 #[derive(Clone, Copy)]
@@ -120,7 +120,7 @@ fn read_stages<const N: usize>(
     for (i, (stage, codec)) in stages.iter_mut().zip(codecs).enumerate() {
         let end = previous.map_or(start, |row| (row + 1).max(start));
         let record = words.array::<{ Stage::WORDS }>(i * Stage::WORDS);
-        *stage = Stage::read_extended(codec, &record, &(start..end), false)?;
+        *stage = Stage::read(codec, &record, &(start..end), false, true)?;
         if i > 0 && stage.last_observation() != previous { return None; }
         previous = if stage.seed_remaining() == 0 { stage.last_observation() } else { None };
         start = start.saturating_add(periods[i] - 1).min(cursor.next_row);

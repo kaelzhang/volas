@@ -7,10 +7,8 @@ use super::layout_work::count_window_layout_work;
 use crate::missing::{classify_row, validate_inputs_at, KernelClock, KernelRow, ObservationPlan, WindowClass};
 use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
 use volas_core::{hashmap_table_bytes, AdmittedPlan, BufferKind, DType, Lifetime, MaterializationPlan, PlanSlot, SharingMode, VolasError};
-use volas_core::{
-    Clock, Column, DataFrame, NanPolicy, QuantileInterpolation, RankMethod, Reduction,
-    ReductionOptions, Result, Scalar, Validity, ValiditySpec,
-};
+use volas_core::{Column, DataFrame, NanPolicy, QuantileInterpolation, RankMethod, Reduction, ReductionOptions, Result, Scalar, Validity, ValiditySpec};
+use crate::Clock;
 use volas_numeric::window::PairStatistic;
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -19,6 +17,7 @@ use super::sliding_reduction::{project, SlidingObservation, SlidingReduction};
 use super::{ewm, moments, order, pair, EwmMetric, WindowError};
 
 mod admission;
+mod observation;
 mod presence;
 use presence::{column_presence, distinct_values, positions};
 
@@ -30,38 +29,66 @@ fn workspace_owner_bytes(output: BufferKind) -> u128 {
     if matches!(output, BufferKind::FixedColumn { validity: ValiditySpec::MissingPrefix,..}) { 0 } else { AdmittedWorkspace::owner_bytes() }
 }
 
+/// Statistic computed over each trailing or centered rolling window.
 #[derive(Clone, Copy)]
 pub enum WindowMetric {
+    /// Count of valid (present) values in the window.
     Count,
+    /// Number of distinct valid values in the window.
     Nunique,
+    /// Sum of valid values in the window.
     Sum,
+    /// Arithmetic mean of valid values in the window.
     Mean,
+    /// Median of valid values in the window.
     Median,
+    /// Mode (most frequent value) in the window.
     Mode,
+    /// Minimum value in the window.
     Min,
+    /// Maximum value in the window.
     Max,
+    /// Sample skewness of valid values in the window.
     Skew,
+    /// Sample excess kurtosis of valid values in the window.
     Kurt,
+    /// Mean absolute deviation from the window mean.
     Dev,
+    /// Variance with the given delta degrees of freedom (`ddof`).
     Var(usize),
+    /// Standard deviation with the given delta degrees of freedom (`ddof`).
     Std(usize),
+    /// Standard error of the mean with the given delta degrees of freedom (`ddof`).
     Sem(usize),
+    /// Pairwise covariance with the given delta degrees of freedom (`ddof`).
     Cov(usize),
+    /// Pairwise Pearson correlation.
     Corr,
+    /// First valid value in the window.
     First,
+    /// Last valid value in the window.
     Last,
+    /// Empirical quantile at `q` in `[0, 1]` using `interpolation`.
     Quantile { q: f64, interpolation: QuantileInterpolation },
+    /// Rank of the current element within the window.
     Rank { method: RankMethod, ascending: bool, pct: bool },
 }
 
+/// Specification of a rolling, expanding, or exponentially weighted window computation.
 #[derive(Clone, Copy)]
 pub enum WindowRequest {
+    /// Fixed-width (or expanding when `window == usize::MAX`) trailing or centered window.
     Trailing { window: usize, min_periods: usize, center: bool, metric: WindowMetric, options: ReductionOptions },
+    /// Exponentially weighted moving window parameterized by decay `alpha`.
     Ewm { alpha: f64, adjust: bool, clock: Clock, min_periods: usize, metric: EwmMetric, nan_policy: NanPolicy },
 }
 
 impl WindowRequest {
     /// Quote the structural peak. Exact recovery may use additional request capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if window parameters, operand shapes, dtypes, or values are invalid.
     pub fn peak_bytes(self, source: &Column, other: Option<&Column>) -> Result<u128> {
         self.validate_parameters()?;
         self.validate_operand_shapes(source, other)?;
@@ -73,6 +100,10 @@ impl WindowRequest {
 
     /// Bound the structural peak for fixed-width inputs before their values exist.
     /// Conditional exact recovery is admitted separately, as in `peak_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if window parameters or dtypes are unsupported or padding overflows.
     pub fn peak_bytes_for_extent(self, rows: usize, dtype: DType, other: Option<DType>) -> Result<u128> {
         self.validate_parameters()?;
         let (output, workspace) = match self {
@@ -108,10 +139,22 @@ impl WindowRequest {
         Ok(column_peak(output, workspace, AdmittedWorkspace::owner_bytes(),))
     }
 
+    /// Execute this window request against `source` (and optional paired column `other`) within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if parameters, operand shapes/dtypes, exact numeric conversions, or NaN
+    /// policies fail, or if `budget` refuses an allocation.
     pub fn run(self, source: &Column, other: Option<&Column>, budget: &mut MemoryBudget) -> Result<Column> {
         self.run_from(source, other, 0, budget)
     }
 
+    /// Execute this window request starting at logical row `origin` within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if parameters, operand shapes/dtypes, exact numeric conversions, or NaN
+    /// policies fail, or if `budget` refuses an allocation.
     pub fn run_from(
         self,
         source: &Column,
@@ -145,6 +188,12 @@ impl WindowRequest {
         Ok(output)
     }
 
+    /// Execute this single-column window request across every column of `frame` within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this request is pairwise, any column fails validation/execution, or
+    /// `budget` refuses an allocation.
     pub fn run_frame(self, frame: &DataFrame, budget: &mut MemoryBudget) -> Result<DataFrame> {
         self.validate_parameters()?;
         let paired = match self {
@@ -208,7 +257,7 @@ impl WindowRequest {
     fn validate_operands(self, source: &Column, other: Option<&Column>, origin: usize) -> Result<()> {
         let (paired, clock, policy) = match self {
             Self::Trailing { metric: WindowMetric::Count,.. } => return source.require_numeric(),
-            Self::Trailing { metric: WindowMetric::Rank { .. }, window,.. } => (false, KernelClock::Window { span: window }, NanPolicy::Propagate),
+            Self::Trailing { metric: WindowMetric::Rank { .. }, window,.. } => (false, KernelClock::Window { span: window }, self.effective_nan_policy()),
             Self::Trailing { metric: WindowMetric::First | WindowMetric::Last, options,.. } => {
                 if options.nan_policy == NanPolicy::Raise && (0..source.len()).any(|row| {
                         classify_row(&[source], row, options.nan_policy) == KernelRow::NaN
@@ -244,7 +293,7 @@ impl WindowRequest {
                 if !adjust && matches!(metric, EwmMetric::Sum) {
                     return Err(VolasError::Value("ewm sum does not support adjust=False".into(),));
                 }
-                super::validate_alpha(alpha).map_err(window_error)
+                super::validate_alpha(alpha)
             }
         }
     }
@@ -281,7 +330,7 @@ impl WindowRequest {
             if let Some(x) = crate::missing::dense_f64(source).filter(|_| !metric.paired() || y.is_some())
             {
                 let mut values = admitted.alloc_repeat(slot, 0.0, n)?;
-                ewm::ewm_into(x, y, alpha, adjust, clock == Clock::Observations, min_periods, metric, &mut values).map_err(window_error)?;
+                ewm::ewm_into(x, y, alpha, adjust, clock == Clock::Observations, min_periods, metric, &mut values)?;
                 let missing = metric.first_present(min_periods, alpha).unwrap_or(n).min(n);
                 let validity = admitted.alloc_validity_with_missing_prefix(slot, n, missing)?;
                 return Column::f64_with(values, validity);
@@ -326,8 +375,7 @@ impl WindowRequest {
                         slot,
                     );
                 }
-                let policy = if matches!(metric, WindowMetric::Rank { .. }) { NanPolicy::Propagate } else { options.nan_policy };
-                (forward, metric.paired(), policy)
+                (forward, metric.paired(), self.effective_nan_policy())
             }
             Self::Ewm { metric, nan_policy, .. } => (0, metric.paired(), nan_policy),
         };
@@ -538,7 +586,6 @@ fn sliding_values(
         active,
         workspace,
         SlidingReduction::resident_bytes_for(reduction, source, active),
-        "sliding reduction recovery",
     )?;
     let mut state = SlidingReduction::new(reduction, options, source.dtype(), other.map(Column::dtype), active, workspace, &spill, Some(source))?;
     let mut values = admitted.alloc_vec(slot, n)?;
@@ -700,10 +747,10 @@ pub(super) fn distinct_bytes(capacity: usize) -> u128 {
 
 impl WindowMetric {
     pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
-        super::validate_window(window, min_periods).map_err(window_error)?;
+        super::validate_window(window, min_periods)?;
         match self {
-            Self::Quantile { q, interpolation } => { super::validate_quantile(q, interpolation).map_err(window_error) }
-            Self::Rank { method, .. } => super::validate_rank(method).map_err(window_error),
+            Self::Quantile { q, interpolation } => super::validate_quantile(q, interpolation),
+            Self::Rank { method, .. } => super::validate_rank(method),
             _ => Ok(()),
         }
     }
@@ -748,9 +795,7 @@ impl WindowMetric {
     ) -> Result<Vec<f64>> {
         let rows = x.len();
         let fixed = live.saturating_add(layout.bytes());
-        workspace.check(rows, fixed)?;
-        let capacity = u128::from(workspace.remaining_bytes().expect("checked window workspace"),);
-        let budget = SpillBudget::new(capacity - fixed);
+        let budget = SpillBudget::new(workspace.remaining_for(rows, fixed)?);
         let spill = Some(&budget);
         Ok(match self {
             Self::Sum => super::sum_into(x, window, minimum, out, spill).map_err(spill_error)?,

@@ -1,6 +1,6 @@
 use super::*;
 
-type Values = Result<Vec<f64>, WindowError>;
+type Values = volas_core::Result<Vec<f64>>;
 
 fn unpack(output: Column) -> Vec<f64> {
     (0..output.len()).map(|row| if output.is_valid(row) { output.get_f64(row) } else { f64::NAN }).collect()
@@ -208,7 +208,11 @@ fn sliding_moments_match_direct_windows_bit_for_bit() {
         for p in [0, 1, 2, 3, 4, 20, 200, usize::MAX] {
             for min in [0, 1, 3, 20] {
                 if p == 0 || min > p {
-                    let err = if p == 0 { WindowError::Window } else { WindowError::MinPeriods };
+                    let err: volas_core::VolasError = if p == 0 {
+                        WindowError::Window.into()
+                    } else {
+                        WindowError::MinPeriods.into()
+                    };
                     assert_eq!(skew(&data, p, min), Err(err.clone()));
                     assert_eq!(kurt(&data, p, min), Err(err));
                     continue;

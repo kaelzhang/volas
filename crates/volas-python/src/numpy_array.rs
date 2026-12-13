@@ -211,6 +211,12 @@ fn numpy_error(py: Python<'_>, fallback: &'static str) -> PyErr {
     PyErr::take(py).unwrap_or_else(|| crate::errors::memory_err(fallback))
 }
 
+/// Wrap a newly owned NumPy C-API `PyObject*` as `Bound<'py, PyArray<T, D>>`.
+///
+/// # Safety
+/// If `ptr` is non-null, it must be a freshly owned reference (refcount owned by
+/// the caller) to a NumPy `ndarray` whose element type and dimensionality match
+/// `T` and `D`, created while holding the Python GIL (`py`).
 unsafe fn owned_array<'py, T: Element, D: Dimension>(
     py: Python<'py>,
     ptr: *mut ffi::PyObject,

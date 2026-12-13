@@ -18,6 +18,7 @@ static ALLOCATOR: MeasuringAllocator = MeasuringAllocator;
 // SAFETY: every pointer and layout is forwarded to the same allocator.
 unsafe impl GlobalAlloc for MeasuringAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards the caller's layout unchanged to System.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             let _ = USAGE.try_with(|usage| {
@@ -36,6 +37,7 @@ unsafe impl GlobalAlloc for MeasuringAllocator {
                 usage.set(Some((live - layout.size(), peak)));
             }
         });
+        // SAFETY: ptr was allocated by System with this layout.
         unsafe { System.dealloc(ptr, layout) };
     }
 }
@@ -119,7 +121,7 @@ fn exact_division_admits_live_limbs_before_mutation() {
         oracle
             .try_add_weighted_sum_ratio_in(two_words, WideSum::from_wide(den), Wide::of((row + 1) as f64), &oracle_budget)
             .unwrap();
-        oracle.add_weighted_ratio(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64));
+        oracle.try_add_weighted_ratio_in(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64), &oracle_budget).unwrap();
     }
     assert_eq!(bits, oracle.divided_by(Wide::of(7.0), None).unwrap().to_bits());
 }

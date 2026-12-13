@@ -41,6 +41,11 @@ impl Cumulator {
     /// consuming materialization and the first live append. An unrepresentable
     /// open result is reported when requested or closed. An empty datetime batch
     /// keeps its schema without an open period.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `fine` lacks a strict `DatetimeIndex`, `spec` is incompatible
+    /// with `fine`'s columns, aggregation overflows, or allocation fails.
     pub fn from_frame(fine: &DataFrame, tf: TimeFrame, spec: AggSpec) -> Result<Self> {
         let mut cumulator = Self::new(tf, spec);
         if fine.height() == 0 {
@@ -70,17 +75,29 @@ impl Cumulator {
     /// finalized; the trailing period stays open for the next call. All or nothing:
     /// the closed rows and the next open period are built aside, and the cumulator
     /// takes them only once every step has succeeded, so on an error it is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `fine` is empty, lacks a compatible `DatetimeIndex`, has
+    /// out-of-order timestamps or schema mismatches, overflows, or fails to allocate.
     pub fn append(&mut self, fine: &DataFrame) -> Result<()> {
         self.append_inner(fine, false)
     }
 
     fn append_inner(&mut self, fine: &DataFrame, materializing: bool) -> Result<()> {
+        self.spec.check(fine)?;
         if fine.height() == 0 {
+            if let Some(schema_src) = self.forming.as_ref().and_then(FormingBar::raw_bars_or_seed) {
+                let _ = schema_src.admit_data_rows(fine)?;
+            } else if !matches!(fine.index().kind(), IndexKind::Datetime(..)) {
+                return Err(VolasError::Value(
+                    "cumulation target must have a DatetimeIndex".into(),
+                ));
+            }
             return Err(VolasError::Value(
                 "the data frame to be appended is empty".into(),
             ));
         }
-        self.spec.check(fine)?;
 
         let mut budget = MemoryBudget::host_default();
         match self.append_one(fine, &mut budget) {
@@ -171,6 +188,10 @@ impl Cumulator {
 
     /// The current cumulated frame: closed periods plus the open period
     /// aggregated as the (live) last row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if aggregating the open period fails or allocating the snapshot fails.
     pub fn frame(&self) -> Result<DataFrame> {
         let open_coarse = self.last()?;
         match (&self.closed, open_coarse) {
@@ -189,6 +210,10 @@ impl Cumulator {
     /// that will continue the live series. Moves closed buffers without
     /// snapshot COW; `from_frame` reserves room for the forming row and live
     /// append. Errors from the open period retain `last`'s timing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if materializing or appending the open period fails.
     pub fn into_parts(self) -> Result<(DataFrame, Option<FormingBar>)> {
         let open_coarse = self.last()?;
         let Self {
@@ -207,12 +232,21 @@ impl Cumulator {
     }
 
     /// Consume a one-shot cumulator without snapshotting its closed history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if materializing or appending the open period fails.
     pub fn into_frame(self) -> Result<DataFrame> {
         self.into_parts().map(|(frame, _)| frame)
     }
 
     /// The current open period aggregated into a single (live) coarse bar, or
     /// `None` if nothing is open. O(columns) for a valid open aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if aggregating the open period fails (for example on numeric
+    /// overflow or precision loss).
     pub fn last(&self) -> Result<Option<DataFrame>> {
         let Some(forming) = &self.forming else {
             return Ok(None);
@@ -239,6 +273,11 @@ impl Cumulator {
 }
 
 /// One-shot resample of `df` (must have a `DatetimeIndex`) into `tf` periods.
+///
+/// # Errors
+///
+/// Returns an error if `df` lacks a `DatetimeIndex`, `spec` is incompatible with `df`,
+/// aggregation overflows, or allocation fails.
 pub fn cumulate(df: &DataFrame, tf: TimeFrame, spec: &AggSpec) -> Result<DataFrame> {
     Cumulator::from_frame(df, tf, spec.clone())?.into_frame()
 }
@@ -412,6 +451,11 @@ impl<'g, 's> CumulatePlan<'g, 's> {
 /// [`TimeFrame::period_start`] of the first raw timestamp (every TimeFrame has a
 /// fixed grid origin and a bar's label is origin + n·delta, e.g. a 15-minute bar labels :00/:15/:30/:45 — never the first
 /// raw timestamp, which can sit anywhere inside the period), in `tz`.
+///
+/// # Errors
+///
+/// Returns an error if `bars` is empty or lacks a `DatetimeIndex`, `spec` is incompatible,
+/// period bucketing overflows, or allocation fails.
 pub fn aggregate_period(
     period: &DataFrame,
     spec: &AggSpec,
@@ -436,6 +480,7 @@ pub(crate) fn aggregate_period_named(
     name: Option<&str>,
     budget: &mut MemoryBudget,
 ) -> Result<DataFrame> {
+    spec.check(period)?;
     let key = [period_key(period, tf, tz)?];
     let mut scope = budget.scope();
     let positions = row_positions(period.height(), &mut scope)?;

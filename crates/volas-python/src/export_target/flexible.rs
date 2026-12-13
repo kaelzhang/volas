@@ -114,7 +114,7 @@ fn admit_numeric_fill<'py>(
         if integer {
             crate::cell_scalar::py_int_to_int(&value, target)?;
         } else {
-            crate::cell_scalar::py_int_to_float(&value, target)?;
+            crate::cell_scalar::py_int_admit_float(&value, target)?;
         }
         return Ok(value.into_any());
     }
@@ -142,10 +142,10 @@ fn ascii_bytes_fill<'py>(
     if fill.is_instance_of::<PyBytes>() {
         return Ok(fill.clone());
     }
-    let text = if let Ok(s) = fill.cast::<PyString>() {
-        s.clone()
-    } else {
-        fill.str()?
+    let Ok(text) = fill.cast::<PyString>() else {
+        return Err(crate::pyerr(VolasError::DType(format!(
+            "na_value for {dtype} must be bytes or an ASCII str"
+        ))));
     };
     let s = text.to_str()?;
     super::check_ascii_bytes(s, None, dtype, None)?;
@@ -185,7 +185,9 @@ pub(crate) fn admit_fill<'py>(
                 if fill.is_instance_of::<PyString>() {
                     fill.clone()
                 } else {
-                    fill.str()?.into_any()
+                    return Err(crate::pyerr(VolasError::DType(format!(
+                        "na_value for {elem} must be a str"
+                    ))));
                 }
             }
             NumpyKind::Bytes => ascii_bytes_fill(py, fill, &elem)?,
@@ -359,13 +361,33 @@ pub(crate) fn resolve<'py>(
                     descriptors.add(converted_text(&cell, s, requested)?);
                 }
             }
-            _ => {}
+            ExportTarget::Float | ExportTarget::Object | ExportTarget::Fixed => {}
         }
     }
     if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
         if let Some(nv) = na_value {
-            if NumpyKind::of_dtype(&super::element_dtype(requested)?) == NumpyKind::Bytes {
-                let _ = ascii_bytes_fill(py, nv, requested)?;
+            let elem = super::element_dtype(requested)?;
+            match NumpyKind::of_dtype(&elem) {
+                NumpyKind::Bytes => {
+                    let _ = ascii_bytes_fill(py, nv, &elem)?;
+                }
+                NumpyKind::FixedText if !nv.is_instance_of::<PyString>() => {
+                    return Err(crate::pyerr(VolasError::DType(format!(
+                        "na_value for {elem} must be a str"
+                    ))));
+                }
+                NumpyKind::FixedText
+                | NumpyKind::Bool
+                | NumpyKind::Signed
+                | NumpyKind::Unsigned
+                | NumpyKind::Float
+                | NumpyKind::Complex
+                | NumpyKind::VarText
+                | NumpyKind::Instant
+                | NumpyKind::Duration
+                | NumpyKind::Void
+                | NumpyKind::Object
+                | NumpyKind::Other => {}
             }
             let payload = fill_payload_bytes(nv)?;
             descriptors.add(probe(payload, || {
@@ -569,4 +591,26 @@ pub(crate) fn admit_resolved(
         .map_err(|err| crate::pyerr(err.with_optional_column(column_name)))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::PyInt;
+    use volas_core::numeric::ExactTarget;
+
+    #[test]
+    fn float_wide_integer_na_value_does_not_panic() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let zero = 0i64.into_pyobject(py).unwrap().cast_into::<PyInt>().unwrap();
+            let big_exact = (1i128 << 63).into_pyobject(py).unwrap().cast_into::<PyInt>().unwrap();
+            let inexact = ((1i128 << 64) + 1).into_pyobject(py).unwrap().cast_into::<PyInt>().unwrap();
+            let huge = py.eval(pyo3::ffi::c_str!("(1 << 200) + 1"), None, None).unwrap().cast_into::<PyInt>().unwrap();
+            assert!(crate::cell_scalar::py_int_admit_float(&zero, ExactTarget::FloatWide).is_ok());
+            assert!(crate::cell_scalar::py_int_admit_float(&big_exact, ExactTarget::FloatWide).is_ok());
+            assert!(crate::cell_scalar::py_int_admit_float(&inexact, ExactTarget::FloatWide).is_err());
+            assert!(crate::cell_scalar::py_int_admit_float(&huge, ExactTarget::FloatWide).is_err());
+        });
+    }
 }

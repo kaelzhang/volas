@@ -204,21 +204,15 @@ impl Adosc {
 /// Fallible workspace-admitted version of [`iii`].
 pub(crate) fn iii_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], volume: &[f64],
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) {
         return Ok(Vec::new());
     }
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(close.len(), 0)?,
-        None => volas_core::reserve_rows(close.len(), "iii output")?,
-    };
+    let mut out = workspace.alloc_vec(close.len(), 0)?;
     let live = out.capacity() as u128 * 8;
     let cell = std::cell::OnceCell::new();
-    let budget = || {
-        let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
-        crate::admission::lazy_sum_recovery(&cell, 1, ws, live)
-    };
+    let budget = || crate::admission::lazy_sum_recovery(&cell, 1, workspace, live);
     for i in 0..close.len() {
         out.push(money_flow_volume_in([high[i], low[i], close[i], volume[i]], budget)?);
     }

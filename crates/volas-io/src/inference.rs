@@ -44,13 +44,13 @@ fn push_parsed<T>(values: &mut Result<Vec<T>>, value: T) {
     }
 }
 
-fn discard<T>(values: Result<Vec<T>>, live: &mut Live) -> Candidate {
+fn discard<T>(values: Result<Vec<T>>, live: &mut Live) -> Result<Candidate> {
     if let Ok(values) = values {
         let bytes = vec_bytes(&values);
         drop(values);
-        live.release(bytes);
+        live.release(bytes)?;
     }
-    Candidate::Text
+    Ok(Candidate::Text)
 }
 
 fn promote_integers(mut values: Vec<i64>, cells: &StrBuffer, na: &HashSet<String>) -> Vec<f64> {
@@ -83,7 +83,7 @@ pub(super) fn token_is_missing(cell: &str, na: &HashSet<String>) -> bool {
     cell.is_empty() || na.contains(cell)
 }
 
-fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candidate, bool, usize) {
+fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> Result<(Candidate, bool, usize)> {
     let n = cells.len();
     let mut candidate = Candidate::Pending;
     let mut missing = false;
@@ -117,7 +117,7 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
                     push_parsed(&mut values, value);
                     Candidate::Float(values)
                 } else if let Candidate::Int { values, .. } = candidate {
-                    discard(values, live)
+                    discard(values, live)?
                 } else if let Some(value) = boolean_token(token) {
                     let mut values = candidate_values(live, n, i, false, "CSV boolean values");
                     push_parsed(&mut values, value);
@@ -131,19 +131,19 @@ fn classify(cells: &StrBuffer, na: &HashSet<String>, live: &mut Live) -> (Candid
                     push_parsed(&mut values, value);
                     Candidate::Float(values)
                 }
-                None => discard(values, live),
+                None => discard(values, live)?,
             },
             Candidate::Bool(mut values) => match boolean_token(token) {
                 Some(value) => {
                     push_parsed(&mut values, value);
                     Candidate::Bool(values)
                 }
-                None => discard(values, live),
+                None => discard(values, live)?,
             },
             Candidate::Text => Candidate::Text,
         };
     }
-    (candidate, missing, dropped_bytes)
+    Ok((candidate, missing, dropped_bytes))
 }
 
 fn boolean_token(t: &str) -> Option<bool> {
@@ -210,7 +210,7 @@ pub(super) fn infer_column_in_budget(
     }
     // A refused candidate retains its error while classification continues.
     // Text can still use the original buffer within the same budget.
-    let (candidate, missing, dropped_bytes) = classify(&cells, na, live);
+    let (candidate, missing, dropped_bytes) = classify(&cells, na, live)?;
     #[cfg(test)]
     tests::phase(tests::Phase::Materializing);
     let column = match candidate {
@@ -258,7 +258,7 @@ pub(super) fn infer_column_in_budget(
         }
     };
     drop(cells);
-    live.release(raw_bytes);
+    live.release(raw_bytes)?;
     Ok(column)
 }
 

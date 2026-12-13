@@ -82,7 +82,7 @@ fn stale_last_row() -> LiveFrame {
         vec![Column::f64(vec![99.0])],
         Some(Index::new(None, IndexKind::Range { start: 9, len: 1 }).unwrap()),
     ).unwrap();
-    live.append_folded(&bar, true).unwrap();
+    live.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     live
 }
 
@@ -97,7 +97,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
         vec![Column::f64(vec![99.0])],
         Some(Index::new(None, IndexKind::Range { start: 9, len: 1 }).unwrap()),
     ).unwrap();
-    df.append_folded(&bar, true).unwrap();
+    df.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(meta_of(&df, "close").valid_rows, 9);
     assert_eq!(
         (state_words(&meta_of(&df, "close").state), state_words(&meta_of(&df, "close").state_before_last)),
@@ -105,7 +105,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
     );
     assert_eq!(df.computed_resume_state("close"), Some((&[8.0][..], 0)));
     // Already stale at row 9: replacing again leaves state unchanged.
-    df.append_folded(&bar, true).unwrap();
+    df.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(state_words(&meta_of(&df, "close").state), Some(vec![8.0]));
 
     // The step after replacement advances and records both endpoints.
@@ -126,7 +126,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
         vec![Column::f64(vec![99.5])],
         Some(Index::new(None, IndexKind::Range { start: 9, len: 1 }).unwrap()),
     ).unwrap();
-    df.append_folded(&bar2, true).unwrap();
+    df.append_folded(&bar2, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(state_words(&meta_of(&df, "close").state), None);
 
     // Writing to a data column invalidates computed states completely.
@@ -141,24 +141,24 @@ fn a_replaced_last_row_restores_the_state_before_it() {
 fn a_slice_carries_both_states_together() {
     let mut df = ten_rows();
     set_states(&mut df, "close", Some(vec![9.0]), Some(vec![8.0])).unwrap();
-    let tail = df.slice_rows(5, 10).unwrap();
+    let tail = df.slice_rows(5, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         (state_words(&meta_of(&tail, "close").state), state_words(&meta_of(&tail, "close").state_before_last)),
         (Some(vec![9.0]), Some(vec![8.0]))
     );
     assert_eq!(tail.computed_resume_state("close"), Some((&[9.0][..], 5)));
-    let last_two = df.slice_rows(8, 10).unwrap();
+    let last_two = df.slice_rows(8, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(state_words(&meta_of(&last_two, "close").state_before_last), Some(vec![8.0]));
     let last_one = {
         let mut d = ten_rows_lookback(1);
         set_states(&mut d, "close", Some(vec![9.0]), Some(vec![8.0])).unwrap();
-        d.slice_rows(9, 10).unwrap()
+        d.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap()
     };
     assert_eq!(
         (state_words(&meta_of(&last_one, "close").state), state_words(&meta_of(&last_one, "close").state_before_last)),
         (Some(vec![9.0]), None)
     );
-    let head = df.slice_rows(0, 9).unwrap();
+    let head = df.slice_rows(0, 9, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         (state_words(&meta_of(&head, "close").state), state_words(&meta_of(&head, "close").state_before_last)),
         (None, None)
@@ -166,20 +166,20 @@ fn a_slice_carries_both_states_together() {
     // A stale frame (valid through row 8) sliced after its last valid row:
     // the state describes a row before the slice, so it is not carried and nothing is valid.
     let mut stale = stale_last_row();
-    stale.append_rows(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![10.0])], None).unwrap()).unwrap();
-    let after = stale.slice_rows(9, 11).unwrap();
+    stale.append_rows(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![10.0])], None).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let after = stale.slice_rows(9, 11, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let m = meta_of(&after, "close");
     assert_eq!((m.valid_rows, state_words(&m.state), state_words(&m.state_before_last)), (0, None, None));
     // The history behind a carried column is kept: past warm-up from the first row.
-    assert_eq!(df.slice_rows(9, 10).unwrap().computed_columns().len(), 1);
-    assert_eq!(df.slice_rows(9, 10).unwrap().lead_rows(), 3);
-    assert!(meta_of(&df.slice_rows(8, 10).unwrap(), "close").warm(8));
+    assert_eq!(df.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
+    assert_eq!(df.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().lead_rows(), 3);
+    assert!(meta_of(&df.slice_rows(8, 10, &mut volas_core::MemoryBudget::host_default()).unwrap(), "close").warm(8));
 }
 
 #[test]
 fn a_state_of_another_row_is_never_resumed() {
     let mut df = stale_last_row();
-    df.append_rows(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![10.0])], None).unwrap()).unwrap();
+    df.append_rows(&DataFrame::new(vec!["x".into()], vec![Column::f64(vec![10.0])], None).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Write row 9 without advancing state (continues = false): state is dropped because
     // the last valid row advanced to 9 without matching endpoints.
     let sb = binding_for(&df, "close", df.origin() + 10);
@@ -318,7 +318,7 @@ fn append_refuses_to_grow_past_the_last_absolute_position() {
     let mut frame = checkpoints::with_origin(sample_df(), usize::MAX - 3);
     let before = frame.frame().try_clone().unwrap();
     let before_origin = frame.origin();
-    assert!(frame.append_rows(&sample_df()).is_err());
+    assert!(frame.append_rows(&sample_df(), &mut volas_core::MemoryBudget::host_default()).is_err());
     assert!(frame.frame().equals(&before));
     assert_eq!(frame.origin(), before_origin);
 }
@@ -418,7 +418,7 @@ fn empty_positions_and_masks_continue_from_the_first_row() {
     ).unwrap();
     let mut df = checkpoints::with_origin(raw, 3);
     df.set_computed("cached", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
-    let empty = df.slice_rows(0, 0).unwrap();
+    let empty = df.slice_rows(0, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((empty.origin(), empty.height(), empty.width()), (3, 0, 2));
     assert!(empty.is_computed("cached"));
 }
@@ -438,7 +438,7 @@ fn frame_origin_keeps_the_exclusive_end_representable() {
     assert_eq!(err, VolasError::Overflow(format!("3 rows at position {origin} exceed the absolute row limit")));
     let frame = checkpoints::with_origin(sample_df(), usize::MAX - 3);
     assert_eq!(frame.origin() + frame.height(), usize::MAX);
-    let empty = frame.slice_rows(3, 3).unwrap();
+    let empty = frame.slice_rows(3, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((empty.origin(), empty.height()), (usize::MAX, 0));
 }
 
@@ -455,7 +455,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
         vec![],
         Some(Index::new(None, IndexKind::Int64(vec![i64::MAX, -1].into())).unwrap()),
     ).unwrap();
-    assert!(matches!(target.append_rows(&rows), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
+    assert!(matches!(target.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Value(m)) if m.contains("a frame holds at most")));
     assert_eq!(target.is_stale_by_write(), before_stale);
     assert!(Arc::ptr_eq(target.frame().index(), &before_index));
     assert_eq!(target.height(), len);
@@ -468,7 +468,7 @@ fn slice_data_drops_computed_carry() {
     ).unwrap();
     df.set_computed("close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
     set_states(&mut df, "close", Some(vec![42.0]), None).unwrap();
-    assert_eq!(df.slice_rows(40, 60).unwrap().computed_columns().len(), 1);
+    assert_eq!(df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
     let data = LiveFrame::new(df.frame().slice_data(40, 60).unwrap()).unwrap();
     assert!(data.computed_columns().is_empty());
     assert_eq!(data.height(), 20);
@@ -483,23 +483,23 @@ fn slice_keeps_computed_with_history_before_short_selections() {
     df.set_computed("close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
     set_states(&mut df, "close", Some(vec![42.0]), None).unwrap();
 
-    let keep = df.slice_rows(40, 60).unwrap();
+    let keep = df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(keep.computed_columns().len(), 1);
     assert_eq!(meta_of(&keep, "close").valid_rows, 20);
     assert_eq!(state_words(&meta_of(&keep, "close").state), Some(vec![42.0]));
 
-    let tail = df.slice_rows(0, 50).unwrap();
+    let tail = df.slice_rows(0, 50, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(tail.computed_columns().len(), 1);
     assert_eq!(state_words(&meta_of(&tail, "close").state), None);
 
-    let too_short = df.slice_rows(55, 60).unwrap();
+    let too_short = df.slice_rows(55, 60, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(too_short.computed_columns().len(), 1);
     assert_eq!(too_short.lead_rows(), 12);
 
     df.set_computed("close", dummy_ast(), reach(11, 0, 12, History::Window)).unwrap();
-    assert_eq!(df.slice_rows(49, 60).unwrap().computed_columns().len(), 1);
-    assert_eq!(df.slice_rows(49, 60).unwrap().lead_rows(), 12);
-    assert_eq!(meta_of(&df.slice_rows(48, 60).unwrap(), "close").reach.continuation, 12);
+    assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
+    assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().lead_rows(), 12);
+    assert_eq!(meta_of(&df.slice_rows(48, 60, &mut volas_core::MemoryBudget::host_default()).unwrap(), "close").reach.continuation, 12);
 }
 
 #[test]
@@ -527,21 +527,21 @@ fn cached_directive_columns_are_never_appended() {
     df.set_computed("ema:12", dummy_ast(), reach(12, 0, 12, History::Window)).unwrap();
     let before = df.frame().try_clone().unwrap();
     let rows = mk(&["close", "ema:12"], vec![Column::f64(vec![2.0]); 2]);
-    let err = df.append_rows(&rows).unwrap_err();
+    let err = df.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert_eq!(
         err.to_string(),
         "value error: cannot append columns ['ema:12']: they are cached directives that this \
          DataFrame computes itself. Select the data columns first ('open', 'close')."
     );
     assert!(df.frame().equals(&before));
-    df.append_rows(&mk(&["close"], vec![Column::f64(vec![2.0])])).unwrap();
+    df.append_rows(&mk(&["close"], vec![Column::f64(vec![2.0])]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(df.has_stale_computed());
 
     let mut wide = LiveFrame::new(mk(&["a", "b", "c1", "c2"], vec![Column::f64(vec![1.0]); 4])).unwrap();
     wide.set_computed("c1", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
     wide.set_computed("c2", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
-    wide.append_rows(&mk(&["b"], vec![Column::f64(vec![2.0])])).unwrap();
-    assert!(wide.append_rows(&mk(&["c2"], vec![Column::f64(vec![2.0])])).is_err());
+    wide.append_rows(&mk(&["b"], vec![Column::f64(vec![2.0])]), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    assert!(wide.append_rows(&mk(&["c2"], vec![Column::f64(vec![2.0])]), &mut volas_core::MemoryBudget::host_default()).is_err());
     assert_eq!(wide.height(), 2);
 }
 
@@ -618,7 +618,7 @@ fn schema_frame(rows: usize) -> LiveFrame {
 
 #[test]
 fn a_projection_keeps_the_rows_and_the_listed_columns_as_data() {
-    let tail = schema_frame(10).slice_rows(7, 10).unwrap();
+    let tail = schema_frame(10).slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let p = LiveFrame::new(tail.project(&["ema".into(), "close".into()], 0, tail.height()).unwrap()).unwrap();
     assert_eq!((p.is_computed("ema"), p.frame().has_column("ma")), (false, false));
     assert!(p.frame().column("ema").unwrap().equals(tail.frame().column("ema").unwrap()));
@@ -651,7 +651,7 @@ fn a_time_zone_change_is_a_new_series() {
 
 #[test]
 fn every_other_derivation_is_a_new_series_of_the_data_columns() {
-    let tail = schema_frame(10).slice_rows(7, 10).unwrap();
+    let tail = schema_frame(10).slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let data_df = tail.data_frame().unwrap();
     let data = ["close".to_string()];
     let renamed = LiveFrame::new(
@@ -676,7 +676,7 @@ fn every_other_derivation_is_a_new_series_of_the_data_columns() {
 
 #[test]
 fn public_projection_owns_coordinates_but_internal_data_view_keeps_them() {
-    let tail = schema_frame(10).slice_rows(7, 10).unwrap();
+    let tail = schema_frame(10).slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let names = ["ema".to_string(), "close".to_string()];
     assert_eq!(tail.origin(), 7);
     let public = LiveFrame::new(tail.project(&names, 1, 3).unwrap()).unwrap();
@@ -711,7 +711,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
         vec![Column::f64(vec![7.0])],
         Some(Index::new(None, IndexKind::Range { start: 2, len: 1 }).unwrap()),
     ).unwrap();
-    df.append_folded(&bar1, true).unwrap();
+    df.append_folded(&bar1, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.advance_computed("c", |frame, session| {
         session.step_words(frame, |_, _, _, next| { next[0] = 0.0; Ok(Some(Scalar::F64(f64::NAN))) })?;
         Ok(())
@@ -723,7 +723,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
         vec![Column::f64(vec![8.0])],
         Some(Index::new(None, IndexKind::Range { start: 2, len: 1 }).unwrap()),
     ).unwrap();
-    df.append_folded(&bar2, true).unwrap();
+    df.append_folded(&bar2, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.advance_computed("c", |frame, session| {
         session.step_words(frame, |_, _, _, next| { next[0] = 0.0; Ok(Some(Scalar::F64(1.0))) })?;
         Ok(())
@@ -759,7 +759,7 @@ fn range_append_column_capacity_error_preserves_frame_and_caches() {
     let before = target.frame().try_clone().unwrap();
     let before_stale = target.has_stale_computed();
     let before_since = target.computed_since("x");
-    let result = target.append_rows(&rows);
+    let result = target.append_rows(&rows, &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(result, Err(VolasError::Overflow(_))), "{result:?}");
     assert!(target.frame().equals(&before));
     assert_eq!((target.height(), target.frame().index().len()), (1, 1));
@@ -774,13 +774,15 @@ fn range_append_column_capacity_error_preserves_frame_and_caches() {
 fn append_preflight_prices_a_split_and_leaves_the_shared_prefix_intact() {
     let base = DataFrame::new(vec!["x".into()], vec![Column::f64((0..66).map(|i| i as f64).collect())], None).unwrap();
     let mut original = LiveFrame::new(base).unwrap();
-    let mut fork = original.try_clone().unwrap();
+    let mut fork = original
+        .try_clone(&mut volas_core::MemoryBudget::host_default())
+        .unwrap();
     let old = original.continuation().unwrap().source_history.generation_at(65);
     assert!(old.is_some());
 
     let row66 = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![66.0])], None).unwrap();
-    fork.append_rows(&row66).unwrap();
-    original.append_rows(&row66).unwrap();
+    fork.append_rows(&row66, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    original.append_rows(&row66, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let orig_hist = original.continuation().unwrap().source_history;
     let fork_hist = fork.continuation().unwrap().source_history;
     assert_eq!(orig_hist.generation_at(65), fork_hist.generation_at(65));
@@ -793,14 +795,14 @@ fn append_preflight_prices_a_split_and_leaves_the_shared_prefix_intact() {
         vec![Column::f64(vec![66.5, 67.0])],
         Some(Index::new(None, IndexKind::Range { start: 66, len: 2 }).unwrap()),
     ).unwrap();
-    fork.append_folded(&rev_and_67, true).unwrap();
+    fork.append_folded(&rev_and_67, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let after_hist = fork.continuation().unwrap().source_history;
     let revised = after_hist.generation_at(66);
     assert_eq!(after_hist.generation_at(65), generation);
     assert_ne!(revised, old_66);
     assert_ne!(after_hist.generation_at(67), revised);
 
-    let clipped = fork.slice_rows(67, 68).unwrap();
+    let clipped = fork.slice_rows(67, 68, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let retained = clipped.continuation().unwrap().source_history;
     retained.validate(67..68).unwrap();
     assert_eq!(retained.generation_at(66), None);

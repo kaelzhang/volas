@@ -121,6 +121,25 @@ pub(crate) fn try_rounded_wide_words(
     Ok(Wide::new(hi, power))
 }
 
+fn shift_wide_exp_rounded(hi: f64, lo: f64, power: i64) -> f64 {
+    if hi == 0.0 || !hi.is_finite() || lo == 0.0 {
+        return shift_wide_exp(hi, power);
+    }
+    let biased = ((hi.to_bits() >> 52) & 0x7ff) as i64;
+    if biased > 0 {
+        let e = biased - 1023;
+        let k = -1022 - (e + power);
+        if k >= 1 {
+            let is_odd = (hi.to_bits() & 1) != 0;
+            if (k == 1 && is_odd) || (k >= 2 && !is_odd) {
+                let adj = if lo > 0.0 { hi.next_up() } else { hi.next_down() };
+                return shift_wide_exp(adj, power);
+            }
+        }
+    }
+    shift_wide_exp(hi, power)
+}
+
 pub(crate) fn try_wide_csum_words(
     partials: &[Wide], budget: Option<&SpillBudget>,
 ) -> Result<(f64, f64, bool), SpillExhausted> {
@@ -129,7 +148,7 @@ pub(crate) fn try_wide_csum_words(
     }
     let power = expansion_power(partials);
     let (hi, lo, narrow_exact) = try_normalized_wide_words(partials, power, budget)?;
-    let hi_val = shift_wide_exp(hi, power);
+    let hi_val = shift_wide_exp_rounded(hi, lo, power);
     if !hi_val.is_finite() {
         return Ok((hi_val, 0.0, false));
     }

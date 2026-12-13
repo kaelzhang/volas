@@ -1,0 +1,446 @@
+use std::sync::Arc;
+use volas_core::{
+    datetime, BinOp, Buffer, BufferKind, CastTarget, ClipBound, Column, CombineOp, DataFrame,
+    DType, DatetimeParseErrors, DuplicateKeep, FloatNaNMode, Index, Lifetime, MaterializationPlan,
+    MemoryBudget, Operand, QuantileInterpolation, Reduction, ReductionOptions, RowGroups, Scalar,
+    Series, SharingMode, StrBuffer, Tz, UnaryOp, Validity, VolasError,
+};
+
+#[test]
+fn cast_columns_rejects_duplicate_positions_without_panic() {
+    let df = DataFrame::from_columns(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], 3).unwrap();
+    let targets = [
+        (0, CastTarget::DType(DType::F64)),
+        (0, CastTarget::DType(DType::I64)),
+    ];
+    assert!(matches!(df.cast_columns(&targets, 0), Err(VolasError::Value(_))));
+    let targets_str = [
+        (0, CastTarget::DType(DType::Utf8)),
+        (0, CastTarget::DType(DType::F64)),
+    ];
+    assert!(matches!(df.cast_columns(&targets_str, 0), Err(VolasError::Value(_))));
+}
+
+#[test]
+fn buffer_slice_rejects_reversed_and_oob_ranges() {
+    let buf = Buffer::from_vec(vec![1_i64, 2, 3]);
+    for (start, end) in [(2, 1), (0, 4), (3, 4), (4, 4), (0, usize::MAX), (usize::MAX, 0)] {
+        assert!(
+            matches!(buf.slice(start, end), Err(VolasError::Index(_))),
+            "expected Index error for ({start}, {end})"
+        );
+    }
+    assert_eq!(buf.slice(1, 3).unwrap().as_slice(), &[2, 3]);
+    assert_eq!(buf.slice(3, 3).unwrap().as_slice(), &[]);
+}
+
+#[test]
+fn str_buffer_slice_rejects_reversed_and_oob_ranges() {
+    let buf = StrBuffer::from_vec(vec!["a".into(), "b".into()]);
+    for (start, end) in [(2, 1), (0, 3), (2, 3), (3, 3), (0, usize::MAX), (usize::MAX, 0)] {
+        assert!(
+            matches!(buf.slice(start, end), Err(VolasError::Index(_))),
+            "expected Index error for ({start}, {end})"
+        );
+    }
+    assert_eq!(buf.slice(1, 2).unwrap().len(), 1);
+    assert_eq!(buf.slice(2, 2).unwrap().len(), 0);
+}
+
+#[test]
+fn column_export_and_compact_reject_reversed_and_oob_ranges() {
+    let col = Column::i64(vec![1, 2, 3]);
+    let rev = std::ops::Range { start: 2, end: 1 };
+    assert!(matches!(col.check_f64_export(rev.clone(), None), Err(VolasError::Index(_))));
+    assert!(matches!(col.check_f64_export(0..4, None), Err(VolasError::Index(_))));
+    assert!(matches!(col.check_f64_export(0..usize::MAX, None), Err(VolasError::Index(_))));
+
+    let s = Column::str(vec!["a".into(), "b".into()]);
+    assert!(matches!(
+        s.selected_string_bytes(CombineOp::Keep, rev, ReductionOptions::default()),
+        Err(VolasError::Index(_))
+    ));
+    assert!(matches!(
+        s.gather_buffer_kind([2].into_iter(), 0, 0),
+        Err(VolasError::Index(_))
+    ));
+
+    let mut df = DataFrame::from_columns(vec!["a".into()], vec![Column::i64(vec![1, 2, 3])], 3).unwrap();
+    assert!(matches!(df.compact_in_place_fast(2, 1), Err(VolasError::Index(_))));
+    assert!(matches!(df.compact_in_place_fast(0, 4), Err(VolasError::Index(_))));
+}
+
+#[test]
+fn datetime_parse_classifies_extreme_years_and_epoch_overflow() {
+    let format_overflows = [
+        ("+300000000000-01-01", "%Y-%m-%d"),
+        ("-300000000000-01-01", "%Y-%m-%d"),
+        ("+300000000000-001", "%Y-%j"),
+        ("+300000000000-W01-1", "%G-W%V-%u"),
+        ("+300000000000-01-1", "%Y-%W-%u"),
+        ("+300000000000", "%Y"),
+        ("+99999999999999999999-01-01", "%Y-%m-%d"),
+        ("99999999999999999999", "%s"),
+        ("-99999999999999999999", "%s"),
+    ];
+    for (text, fmt) in format_overflows {
+        assert!(
+            matches!(datetime::parse_ns_format(text, fmt), Err(VolasError::Overflow(_))),
+            "expected Overflow for ({text:?}, {fmt:?}), got {:?}",
+            datetime::parse_ns_format(text, fmt)
+        );
+    }
+
+    let plain_overflows = [
+        "+300000000000-01-01",
+        "-300000000000-01-01",
+        "+300000000000-01-01Z",
+        "+300000000000-01-01+08:00",
+        "+99999999999999999999-01-01",
+    ];
+    for text in plain_overflows {
+        assert!(
+            matches!(datetime::parse_ns(text), Err(VolasError::Overflow(_))),
+            "expected Overflow for {text:?}, got {:?}",
+            datetime::parse_ns(text)
+        );
+    }
+
+    // Malformed text or invalid calendar dates must stay Value even with huge numbers.
+    let format_invalids = [
+        ("99999999999999999999abc", "%s"),
+        ("+300000000000-02-30", "%Y-%m-%d"),
+        ("+99999999999999999999-02-30", "%Y-%m-%d"),
+        ("+300000000000-01-01 25:00:00", "%Y-%m-%d %H:%M:%S"),
+    ];
+    for (text, fmt) in format_invalids {
+        assert!(
+            matches!(datetime::parse_ns_format(text, fmt), Err(VolasError::Value(_))),
+            "expected Value for ({text:?}, {fmt:?}), got {:?}",
+            datetime::parse_ns_format(text, fmt)
+        );
+    }
+
+    let plain_invalids = [
+        "+300000000000-02-30",
+        "+99999999999999999999-02-30",
+        "+300000000000-01-01+99:99",
+    ];
+    for text in plain_invalids {
+        assert!(
+            matches!(datetime::parse_ns(text), Err(VolasError::Value(_))),
+            "expected Value for {text:?}, got {:?}",
+            datetime::parse_ns(text)
+        );
+    }
+
+    assert!(matches!(datetime::parse_freq_ns("99999999999999999999s"), Err(VolasError::Overflow(_))));
+    assert!(matches!(datetime::parse_freq_ns("99999999999999999999bogus"), Err(VolasError::Value(_))));
+    assert!(matches!(datetime::epoch_text_to_ns("1e999999999999", "s"), Err(VolasError::Overflow(_))));
+    assert!(matches!(datetime::epoch_text_to_ns("1e-999999999999", "s"), Err(VolasError::PrecisionLoss(_))));
+    assert_eq!(datetime::epoch_text_to_ns("0e-999999999999", "s").unwrap(), 0);
+    assert!(matches!(datetime::epoch_text_to_ns("abc1e999999999999", "s"), Err(VolasError::Value(_))));
+}
+
+#[test]
+fn static_dtype_check_precedes_argument_value_checks() {
+    let s = Column::str(vec!["a".into()]);
+    let dt = Column::datetime(vec![0]).unwrap();
+    let lo = Some(ClipBound::Integer(5));
+    let hi = Some(ClipBound::Integer(1));
+    assert!(matches!(s.clip(lo, hi), Err(VolasError::DType(_))));
+    assert!(matches!(s.unary(UnaryOp::Clip { lower: lo, upper: hi }), Err(VolasError::DType(_))));
+    assert!(matches!(dt.clip(lo, hi), Err(VolasError::DType(_))));
+    assert!(matches!(dt.unary(UnaryOp::Clip { lower: lo, upper: hi }), Err(VolasError::DType(_))));
+
+    let mut budget = MemoryBudget::host_default();
+    assert!(matches!(
+        s.reduce(
+            Reduction::Quantile { q: 2.0, interpolation: QuantileInterpolation::Linear },
+            None,
+            ReductionOptions::default(),
+            &mut budget
+        ),
+        Err(VolasError::DType(_))
+    ));
+
+    assert!(matches!(
+        CastTarget::Datetime { unit: "bad" }.check(DType::Bool),
+        Err(VolasError::DType(_))
+    ));
+    assert!(matches!(
+        CastTarget::Ingest {
+            unit: "bad",
+            format: None,
+            tz: &Tz::Utc,
+            errors: DatetimeParseErrors::Raise,
+            nan_to_na: FloatNaNMode::Preserve,
+        }
+        .check(DType::Bool),
+        Err(VolasError::DType(_))
+    ));
+}
+
+#[test]
+fn empty_f64_column_with_out_of_domain_i64_scalar_matches_all_na() {
+    let empty = Column::f64(vec![]);
+    let all_na = Column::na_of(DType::F64, 1).unwrap();
+    let scalar = Column::i64(vec![(1_i64 << 53) + 1]);
+
+    for reflected in [false, true] {
+        let cell = Operand::Cell { cell: &scalar, reflected };
+        let empty_out = empty.binary(cell, BinOp::Add).unwrap();
+        let all_na_out = all_na.binary(cell, BinOp::Add).unwrap();
+        assert_eq!(empty_out.dtype(), DType::F64);
+        assert_eq!(empty_out.len(), 0);
+        assert_eq!(all_na_out.dtype(), DType::F64);
+        assert_eq!(all_na_out.len(), 1);
+        assert!(!all_na_out.is_valid(0));
+    }
+}
+
+#[test]
+fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
+    let len = 3usize;
+    let width = 2usize;
+    let bad_ranges = [(2, 1), (0, len + 1), (len, len + 1), (len + 1, len + 1), (0, usize::MAX), (usize::MAX, 0)];
+    let bad_pos = [len, len + 1, usize::MAX];
+    let bad_col_pos = [width, width + 1, usize::MAX];
+
+    let buf = Buffer::from_vec(vec![10_i64, 20, 30]);
+    let sbuf = StrBuffer::from_vec(vec!["a".into(), "b".into(), "c".into()]);
+    let val = Validity::from_valid_iter(len, [true, false, true]).unwrap();
+    let col = Column::i64(vec![10, 20, 30]);
+    let scol = Column::str(vec!["a".into(), "b".into(), "c".into()]);
+    let one = Column::i64(vec![99]);
+    let idx = Index::positional(len).unwrap();
+    let df = DataFrame::from_columns(
+        vec!["a".into(), "b".into()],
+        vec![col.clone(), scol.clone()],
+        len,
+    )
+    .unwrap();
+    let other_df = DataFrame::from_columns(
+        vec!["a".into(), "b".into()],
+        vec![Column::i64(vec![40]), Column::str(vec!["d".into()])],
+        1,
+    )
+    .unwrap();
+
+    // Every entry returns Result<(), VolasError> or Result<_, VolasError> mapped to Result<(), String>.
+    type Case = (&'static str, Box<dyn FnMut() -> bool>);
+    let mut cases: Vec<Case> = Vec::new();
+
+    for (start, end) in bad_ranges {
+        let b = buf.clone();
+        cases.push(("Buffer::slice", Box::new(move || b.slice(start, end).is_err())));
+        let sb = sbuf.clone();
+        cases.push(("StrBuffer::slice", Box::new(move || sb.slice(start, end).is_err())));
+        let v = val.clone();
+        cases.push(("Validity::slice", Box::new(move || v.slice(start, end).is_err())));
+        let c = col.clone();
+        cases.push(("Column::slice", Box::new(move || c.slice(start, end).is_err())));
+        let c = col.clone();
+        cases.push(("Column::slice_admitted", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            let (plan, slot) = MaterializationPlan::single("test", 0, BufferKind::Overhead { bytes: 0 });
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
+            let err = c.slice_admitted(start, end, &mut admitted, slot).is_err();
+            admitted.finish();
+            err
+        })));
+        let c = col.clone();
+        cases.push(("Column::check_f64_export", Box::new(move || c.check_f64_export(start..end, None).is_err())));
+        let sc = scol.clone();
+        cases.push(("Column::selected_string_bytes", Box::new(move || {
+            sc.selected_string_bytes(CombineOp::Keep, start..end, ReductionOptions::default()).is_err()
+        })));
+        let mut d = df.clone();
+        cases.push(("DataFrame::compact_in_place_fast", Box::new(move || d.compact_in_place_fast(start, end).is_err())));
+        let d = df.clone();
+        cases.push(("DataFrame::prepare_compact_tail", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            let mut mat = MaterializationPlan::new("test", 0);
+            let idx_slot = mat.push(BufferKind::Overhead { bytes: 0 }, SharingMode::ZeroCopy, Lifetime::Persistent);
+            let col_slot = mat.push(BufferKind::Overhead { bytes: 0 }, SharingMode::ZeroCopy, Lifetime::Persistent);
+            let _ = mat.push(BufferKind::Overhead { bytes: 0 }, SharingMode::ZeroCopy, Lifetime::Persistent);
+            let mut scope = budget.scope();
+            let mut admitted = mat.admit(&mut scope).unwrap();
+            let err = d
+                .prepare_compact_tail(start, end, 0, |_| false, |_| false, &mut admitted, idx_slot, col_slot)
+                .is_err();
+            admitted.finish();
+            err
+        })));
+        let d = df.clone();
+        let o = other_df.clone();
+        cases.push(("DataFrame::plan_append_in_window", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            d.plan_append_in_window(&o, start, end, &mut budget).is_err()
+        })));
+        let mut d = df.clone();
+        let o = other_df.clone();
+        cases.push(("DataFrame::append_in_window", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            d.append_in_window(&o, start, end, &mut budget).is_err()
+        })));
+    }
+
+    for pos in bad_pos {
+        let v = val.clone();
+        cases.push(("Validity::take", Box::new(move || v.take(&[pos]).is_err())));
+        let mut v = val.clone();
+        cases.push(("Validity::set", Box::new(move || v.set(pos, len, false).is_err())));
+        let c = col.clone();
+        cases.push(("Column::numeric_scalar_at", Box::new(move || c.numeric_scalar_at(pos).is_err())));
+        let c = col.clone();
+        cases.push(("Column::take", Box::new(move || c.take(&[pos]).is_err())));
+        let c = col.clone();
+        cases.push(("Column::take_optional", Box::new(move || c.take_optional(&[Some(pos)]).is_err())));
+        let c = col.clone();
+        cases.push(("Column::gather_admitted", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            let (plan, slot) = MaterializationPlan::single("test", 0, BufferKind::Overhead { bytes: 0 });
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
+            let err = c.gather_admitted([pos].into_iter(), 0, 0, &mut admitted, slot).is_err();
+            admitted.finish();
+            err
+        })));
+        let c = col.clone();
+        cases.push(("Column::optional_gather_admitted", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            let (plan, slot) = MaterializationPlan::single("test", 0, BufferKind::Overhead { bytes: 0 });
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
+            let err = c
+                .optional_gather_admitted([Some(pos)].into_iter(), BufferKind::Overhead { bytes: 0 }, &mut admitted, slot)
+                .is_err();
+            admitted.finish();
+            err
+        })));
+        let sc = scol.clone();
+        cases.push(("Column::gather_buffer_kind", Box::new(move || sc.gather_buffer_kind([pos].into_iter(), 0, 0).is_err())));
+        let c = col.clone();
+        cases.push(("Column::reduce_selection", Box::new(move || {
+            c.reduce_selection(CombineOp::Sum, &[pos], ReductionOptions::default()).is_err()
+        })));
+        let c = col.clone();
+        cases.push(("Column::check_fold", Box::new(move || {
+            c.check_fold(pos, CombineOp::Sum, false, std::iter::empty()).is_err()
+        })));
+        let mut c = col.clone();
+        let src = col.clone();
+        cases.push(("Column::set_last_from", Box::new(move || c.set_last_from(&src, pos).is_err())));
+        let mut c = col.clone();
+        let o = one.clone();
+        cases.push(("Column::scatter", Box::new(move || c.scatter(&[pos], &o).is_err())));
+        let mut ser = Series::new(Some("a".into()), col.clone(), Arc::new(idx.clone())).unwrap();
+        let o = one.clone();
+        cases.push(("Series::scatter", Box::new(move || ser.scatter(&[pos], &o).is_err())));
+        let ix = idx.clone();
+        cases.push(("Index::take", Box::new(move || ix.take(&[pos]).is_err())));
+        let d = df.clone();
+        cases.push(("DataFrame::take", Box::new(move || d.take(&[pos]).is_err())));
+        let mut d = df.clone();
+        let src = df.clone();
+        cases.push(("DataFrame::replace_last_row", Box::new(move || d.replace_last_row(&src, pos).is_err())));
+        let mut d = df.clone();
+        cases.push(("CellWrites::data_row_after", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            let writes = d.check_writes(Vec::new(), &mut budget).unwrap();
+            writes.data_row_after(pos).is_err()
+        })));
+        cases.push(("RowGroups::new", Box::new(move || RowGroups::new(&[vec![pos]], len).is_err())));
+        cases.push(("RowGroups::single", Box::new(move || RowGroups::single(&[pos], len).is_err())));
+        cases.push(("RowGroups::from_offsets", Box::new(move || RowGroups::from_offsets(&[pos], &[0, 1], len).is_err())));
+    }
+
+    // Start-cursor APIs reject `len + 1` and `usize::MAX` (`len` is a valid empty-tail cursor).
+    for start in [len + 1, usize::MAX] {
+        let c = col.clone();
+        cases.push(("Column::scatter_growth_bytes", Box::new(move || c.scatter_growth_bytes(start, false).is_err())));
+        let mut c = col.clone();
+        let o = one.clone();
+        cases.push(("Column::write_rows", Box::new(move || c.write_rows(start, &o).is_err())));
+    }
+
+    // Column-position APIs on DataFrame reject `width`, `width + 1`, `usize::MAX`.
+    for pos in bad_col_pos {
+        let mut d = df.clone();
+        let c = col.clone();
+        cases.push(("DataFrame::replace_column_at", Box::new(move || d.replace_column_at(pos, c.clone()).is_err())));
+        let mut d = df.clone();
+        let o = one.clone();
+        cases.push(("DataFrame::write_column_rows", Box::new(move || d.write_column_rows(pos, 0, &o).is_err())));
+        let mut d = df.clone();
+        cases.push(("DataFrame::prepare_column_scatter", Box::new(move || {
+            let ws = MemoryBudget::host_default().workspace("test");
+            d.prepare_column_scatter(pos, 0, false, 0, &ws, "test").is_err()
+        })));
+        let mut d = df.clone();
+        cases.push(("DataFrame::write_admitted_scalar_at", Box::new(move || {
+            d.write_admitted_scalar_at(pos, 0, Scalar::I64(1)).is_err()
+        })));
+        let d = df.clone();
+        cases.push(("DataFrame::row_duplicated", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            d.row_duplicated(Some(&[pos]), DuplicateKeep::First, &mut budget).is_err()
+        })));
+        let d = df.clone();
+        cases.push(("DataFrame::cast_columns(oob)", Box::new(move || {
+            d.cast_columns(&[(pos, CastTarget::DType(DType::F64))], 0).is_err()
+        })));
+    }
+
+    // Duplicate-position contract checks.
+    let d = df.clone();
+    cases.push(("DataFrame::cast_columns(dup)", Box::new(move || {
+        matches!(
+            d.cast_columns(&[(0, CastTarget::DType(DType::F64)), (0, CastTarget::DType(DType::I64))], 0),
+            Err(VolasError::Value(_))
+        )
+    })));
+    cases.push(("RowGroups::from_offsets(reversed)", Box::new(|| {
+        RowGroups::from_offsets(&[0, 1], &[0, 2, 1, 2], 3).is_err()
+    })));
+
+    for (name, mut f) in cases {
+        assert!(f(), "Class A entry {name} must return Err on invalid input");
+    }
+}
+
+#[test]
+fn admitted_scalar_write_and_scatter_reject_unsupported_dtypes_without_panicking() {
+    let ws = MemoryBudget::host_default().workspace("scatter test");
+    let mut dt_df = DataFrame::new(
+        vec!["t".into()],
+        vec![Column::datetime(vec![1_000_000_000]).unwrap()],
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        dt_df.prepare_column_scatter(0, 0, true, 0, &ws, "scatter test"),
+        Err(VolasError::DType(_))
+    ));
+    assert!(matches!(
+        dt_df.write_admitted_scalar_at(0, 0, Scalar::NA(DType::Datetime)),
+        Err(VolasError::DType(_))
+    ));
+
+    let mut str_df = DataFrame::new(
+        vec!["s".into()],
+        vec![Column::str(vec!["a".into()])],
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        str_df.prepare_column_scatter(0, 0, true, 0, &ws, "scatter test"),
+        Err(VolasError::DType(_))
+    ));
+    assert!(matches!(
+        str_df.write_admitted_scalar_at(0, 0, Scalar::NA(DType::Utf8)),
+        Err(VolasError::DType(_))
+    ));
+}

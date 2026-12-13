@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 
 use pyo3::prelude::*;
-use volas_core::DataFrame;
-use volas_directive::CacheWindow;
+use volas_core::{DataFrame, MemoryBudget};
 
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
@@ -19,12 +18,8 @@ impl PyDataFrame {
     }
 
     pub(crate) fn refresh_computed(&mut self, only: Option<&str>) -> PyResult<()> {
-        let window = self.inner.window().map(|w| CacheWindow {
-            retained_start: self.retained_start(),
-            visible_start: self.logical_range().0,
-            capacity: w.capacity(),
-        });
-        let (published, result) = self.inner.refresh_cached(only, window);
+        let mut budget = MemoryBudget::host_default();
+        let (published, result) = self.inner.refresh_cached_reporting(only, &mut budget);
         if published {
             self.record_write();
         }
@@ -49,7 +44,8 @@ impl PyDataFrame {
 #[cfg(test)]
 mod replay_publication_tests {
     use pyo3::exceptions::PyMemoryError;
-    use volas_core::{Column, IndicatorOptions, MemoryBudget};
+    use volas_core::{Column, MemoryBudget};
+    use volas_compute::IndicatorOptions;
     use volas_directive::live::{
         CachePublication, Checkpoint, CheckpointRef, ComputedContinuation, History,
         LiveContinuation, LiveFrame, Reach,

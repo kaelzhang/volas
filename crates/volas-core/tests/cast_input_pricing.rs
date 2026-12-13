@@ -2,8 +2,8 @@
 //! layout: one fallible owner decides which dtypes a datetime ingestion reads, and the
 //! text a cast to `str` writes is priced by the formatter that writes it.
 use volas_core::{
-    datetime::NAT, Buffer, Validity, plan_astype_unbuilt, plan_column_op, plan_cast_unbuilt, text_cast_price, CastTarget, Column,
-    ColumnOp, ColumnOpAction, DType, MemoryBudget, TextCastCell, Tz, VolasError,
+    datetime::NAT, Buffer, Validity, plan_astype_unbuilt, plan_cast_unbuilt, text_cast_price, CastTarget, Column,
+    ColumnOpAction, DType, MemoryBudget, TextCastCell, Tz, VolasError,
 };
 
 const PLAN: &str = include_str!("../src/column/plan.rs");
@@ -127,7 +127,7 @@ fn readable_text_matches_built_plan() {
         let at = format!("{} {col:?}", col.dtype());
         let price = text_cast_price(cells.iter().copied());
         let unbuilt = plan_astype_unbuilt(Some(col.dtype()), col.len(), DType::Utf8, Some(price));
-        let built = plan_column_op(&col, ColumnOp::Astype(DType::Utf8));
+        let built = CastTarget::DType(DType::Utf8).action(&col).unwrap();
         assert_eq!(unbuilt, built, "{at}");
         let out = col.astype(CastTarget::DType(DType::Utf8)).unwrap();
         assert_eq!(out.storage_bytes(), built.persistent_bytes(), "{at}");

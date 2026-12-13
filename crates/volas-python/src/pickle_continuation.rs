@@ -8,7 +8,8 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple};
 use volas_compute::StateWords;
-use volas_core::{Clock, Column, DType, ErrorKind, IndicatorOptions, NanPolicy, VolasError};
+use volas_core::{Column, DType, ErrorKind, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 use volas_directive::exec::{validate_checkpoint_record, validate_state_record_by};
 use volas_directive::live::{
     BoundStateWords, Carried, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedContinuation,
@@ -24,14 +25,6 @@ use crate::pickle::{
 use crate::pickle_admit::{materialize_plain, ColumnPlan, NumpyView, PickleBudget};
 use crate::sequence::sequence_iter;
 
-pub(crate) fn nan_policy_name(value: NanPolicy) -> &'static str {
-    value.as_str()
-}
-
-fn clock_name(clock: Clock) -> &'static str {
-    clock.state_name()
-}
-
 fn read_clock(value: &Bound<'_, PyAny>) -> PyResult<Clock> {
     Clock::parse_state_name(value.extract::<&str>()?)
         .ok_or_else(|| malformed("unknown indicator clock"))
@@ -39,9 +32,9 @@ fn read_clock(value: &Bound<'_, PyAny>) -> PyResult<Clock> {
 
 fn write_options(py: Python<'_>, options: IndicatorOptions) -> PyResult<Bound<'_, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("nan_policy", nan_policy_name(options.nan_policy))?;
-    out.set_item("recursive_clock", clock_name(options.recursive_clock))?;
-    out.set_item("window_clock", clock_name(options.window_clock))?;
+    out.set_item("nan_policy", options.nan_policy.as_str())?;
+    out.set_item("recursive_clock", options.recursive_clock.state_name())?;
+    out.set_item("window_clock", options.window_clock.state_name())?;
     Ok(out)
 }
 
@@ -297,13 +290,13 @@ impl<'py> StateWordsPlan<'py> {
 
 /// Admitted `computed.lost` error charged to [`PickleBudget`] in Phase 1 and copied
 /// fallibly into Rust only in Phase 2.
-struct LostPlan<'py> {
+pub(crate) struct LostPlan<'py> {
     kind: ErrorKind,
     message: Bound<'py, PyString>,
 }
 
 impl<'py> LostPlan<'py> {
-    fn admit(raw: &Bound<'py, PyAny>, budget: &mut PickleBudget) -> PyResult<Option<Self>> {
+    pub(crate) fn admit(raw: &Bound<'py, PyAny>, budget: &mut PickleBudget) -> PyResult<Option<Self>> {
         let Some((kind_py, message)) =
             raw.extract::<Option<(Bound<'py, PyString>, Bound<'py, PyString>)>>()?
         else {
@@ -318,7 +311,7 @@ impl<'py> LostPlan<'py> {
         Ok(Some(Self { kind, message }))
     }
 
-    fn materialize(self) -> PyResult<VolasError> {
+    pub(crate) fn materialize(self) -> PyResult<VolasError> {
         let text = self.message.to_str()?;
         let mut owned = String::new();
         volas_core::reserve_row_storage(text.len(), "lost error", |n| owned.try_reserve_exact(n))

@@ -30,7 +30,7 @@ use crate::pickle_admit::{
     RawSchemaPlan,
 };
 use crate::pickle_continuation::{
-    admit_origin_range, admit_retained_start, admits_carried, nan_policy_name, read_options,
+    admit_origin_range, admit_retained_start, admits_carried, read_options,
     read_source_history, write_computed, write_source_history, ComputedPlan, LeadPlan,
 };
 use crate::sequence::sequence_iter;
@@ -214,13 +214,6 @@ pub(crate) fn error_state(error: &VolasError) -> PyResult<(&'static str, String)
         .ok_or_else(|| malformed("I/O error cannot be serialized in a cached column"))
 }
 
-#[cfg(test)]
-fn error_from_state((kind, message): (String, String)) -> PyResult<VolasError> {
-    volas_core::ErrorKind::parse(&kind)
-        .map(|k| k.into_error(message))
-        .ok_or_else(|| malformed(&format!("error kind {kind:?}")))
-}
-
 // --- DataFrame ---------------------------------------------------------------
 
 /// The directive cached column `name` (holding `held` values, when the frame has it)
@@ -232,7 +225,7 @@ fn rebind(
     empty: &DataFrame,
     name: &str,
     held: Option<volas_core::DType>,
-    options: volas_core::IndicatorOptions,
+    options: volas_compute::IndicatorOptions,
 ) -> PyResult<(volas_directive::Ast, Reach, Arc<str>)> {
     let parsed = volas_directive::parse(name).map_err(pyerr)?;
     let bound = PyDataFrame::bind_data(empty, &parsed)?;
@@ -243,11 +236,15 @@ fn rebind(
             "the cached column {name:?} is not the directive of that name"
         )));
     }
-    let computes = volas_directive::exec::execute(empty, &bound, options)
-        .map_err(pyerr)?
-        .dtype();
-    if let Some(held) = held.filter(|&held| held != computes) {
-        return Err(malformed(&format!("the cached column {name:?} holds {held} values, not the {computes} values its directive computes")));
+    if let Some(held) = held {
+        let computes = volas_directive::exec::execute(empty, &bound, options)
+            .map_err(pyerr)?
+            .dtype();
+        if held != computes {
+            return Err(malformed(&format!(
+                "the cached column {name:?} holds {held} values, not the {computes} values its directive computes"
+            )));
+        }
     }
     let reach = volas_directive::lookback::reach(&bound);
     let key = volas_directive::exec::checkpoint_key(&bound, |name| {
@@ -346,7 +343,7 @@ fn pickle_checkpoint_words(
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let frame = self.inner.frame();
-        let continuation = self.inner.continuation().map_err(pyerr)?;
+        let mut continuation = self.inner.continuation().map_err(pyerr)?;
         if !continuation.computed.is_empty() {
             let empty = self
                 .inner
@@ -354,11 +351,19 @@ impl PyDataFrame {
                 .map_err(pyerr)?
                 .slice_rows(0, 0, SliceMode::ReadOnly)
                 .map_err(pyerr)?;
-            for column in &continuation.computed {
+            for column in &mut continuation.computed {
                 let name = &column.name;
                 let held = frame.column(name).map_err(pyerr)?.dtype();
-                let (_, _, key) = rebind(&empty, name, Some(held), column.options)?;
-                if key != column.binding_key {
+                let stale_cold = continuation.stale_by_write
+                    && column.valid_rows == 0
+                    && column.state.is_none()
+                    && column.state_before_last.is_none()
+                    && column.checkpoint.is_none();
+                let (_, _, key) =
+                    rebind(&empty, name, (!stale_cold).then_some(held), column.options)?;
+                if stale_cold {
+                    column.binding_key = key;
+                } else if key != column.binding_key {
                     return Err(malformed(&format!(
                         "the cached column {name:?} has a mismatched binding key"
                     )));
@@ -417,7 +422,7 @@ impl PyDataFrame {
                 )?;
                 held.set_item("skipna", options.skipna)?;
                 held.set_item("min_count", options.min_count)?;
-                held.set_item("nan_policy", nan_policy_name(options.nan_policy))?;
+                held.set_item("nan_policy", options.nan_policy.as_str())?;
                 let bars = match open {
                     Some(bars) => {
                         let open = PyDict::new(py);
@@ -534,8 +539,15 @@ impl PyDataFrame {
         let mut computed_plans = Vec::with_capacity(raw_computed.len());
         for (name, dict) in raw_computed {
             let options = read_options(&entry(&dict, "options")?)?;
-            let (directive, reach, key) =
-                rebind(&empty, &name, frame_plan.dtype_of(&name), options)?;
+            let stale_cold = stale_by_write
+                && read_count(&dict, "valid_rows")? == 0
+                && entry(&dict, "state")?.is_none()
+                && entry(&dict, "state_before_last")?.is_none()
+                && entry(&dict, "checkpoint")?.is_none();
+            let held = (!stale_cold)
+                .then(|| frame_plan.dtype_of(&name))
+                .flatten();
+            let (directive, reach, key) = rebind(&empty, &name, held, options)?;
             let col = ComputedPlan::admit(
                 &dict,
                 name.clone(),
@@ -904,94 +916,4 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_kept_error_reads_back_as_itself() {
-        crate::entry_budget::initialize();
-        for error in [
-            VolasError::ColumnNotFound("c".into()),
-            VolasError::DType("d".into()),
-            VolasError::UnsupportedDType("u".into()),
-            VolasError::Shape("s".into()),
-            VolasError::Index("i".into()),
-            VolasError::Key("k".into()),
-            VolasError::Value("v".into()),
-            VolasError::Directive("dir".into()),
-            VolasError::Overflow("o".into()),
-            VolasError::PrecisionLoss("pl".into()),
-            VolasError::InvalidCastValue("icv".into()),
-            VolasError::Memory("allocation".into()),
-            VolasError::Parse("p".into()),
-        ] {
-            let (kind, message) = error_state(&error).unwrap();
-            assert_eq!(
-                error_from_state((kind.to_string(), message)).unwrap(),
-                error
-            );
-        }
-        // an I/O failure is not cacheable and is refused rather than silently rewritten
-        let io = VolasError::io(
-            &std::io::Error::other("closed"),
-            std::path::Path::new("a.csv"),
-        );
-        assert!(error_state(&io).is_err());
-        assert!(error_from_state(("bogus".into(), "nope".into())).is_err());
-        let removed =
-            error_from_state(("safe_rescale_not_applicable".into(), String::new())).unwrap_err();
-        assert!(removed
-            .to_string()
-            .contains("invalid volas pickle: error kind \"safe_rescale_not_applicable\""));
-    }
-
-    #[test]
-    fn rebind_refuses_cached_column_resolving_to_bare_data_node() {
-        crate::entry_budget::initialize();
-        Python::attach(|_py| {
-            let empty = DataFrame::new(
-                vec!["close".into(), "MA:02".into()],
-                vec![Column::f64(Vec::new()), Column::f64(Vec::new())],
-                None,
-            )
-            .unwrap();
-            let err = rebind(
-                &empty,
-                "ma:2",
-                Some(volas_core::DType::F64),
-                volas_core::IndicatorOptions::default(),
-            )
-            .unwrap_err();
-            assert!(err
-                .to_string()
-                .contains("the cached column \"ma:2\" is not the directive of that name"));
-        });
-    }
-
-    #[test]
-    fn pickle_state_returns_memory_error_on_allocator_refusal() {
-        crate::entry_budget::initialize();
-        Python::attach(|py| {
-            let n = 1024;
-            let col = Column::from_i64_buffer(
-                volas_core::Buffer::from_vec(vec![1; n]),
-                volas_core::Validity::from_valid_iter(n, std::iter::repeat_n(false, n)).unwrap(),
-            )
-            .unwrap();
-            let (res, fired) = crate::entry_budget::refuse_next_layout(
-                n * size_of::<bool>(), align_of::<bool>(), || column_state(py, &col),
-            );
-            assert!(fired && res.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            for kind in [
-                IndexKind::Int64((0..n as i64).collect::<Vec<_>>().into()),
-                IndexKind::Datetime((0..n as i64).collect::<Vec<_>>().into(), Tz::Naive),
-            ] {
-                let idx = Index::new(None, kind).unwrap();
-                let (res, fired) = crate::entry_budget::refuse_next_layout(
-                    n * size_of::<i64>(), align_of::<i64>(), || index_state(py, &idx),
-                );
-                assert!(fired && res.unwrap_err().is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
-            }
-        });
-    }
-}
+mod tests;

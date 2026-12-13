@@ -2,7 +2,7 @@ use super::*;
 use crate::raw::codec_test_support::{capture_words, resume_batch};
 use crate::raw::indicators::test_support::*;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::IndicatorOptions;
+use crate::IndicatorOptions;
 
 /// SAR resume, fed the carried state of a full compute over the head, reproduces the
 /// tail of a full compute over the whole input — bit-for-bit.
@@ -105,14 +105,14 @@ fn ma_family_state_guards() {
     let data = series(60);
     assert!(ema_final_state(&data, 0).is_none());
 
-    assert!(kama_final_state(&data, 0, 0).is_none());
-    assert!(kama_final_state(&data[..5], 30, 0).is_none());
+    assert!(kama_final_state(&data, 0).is_none());
+    assert!(kama_final_state(&data[..5], 30).is_none());
     let mut nan_head = series(60);
     for x in nan_head.iter_mut().take(3) {
         *x = f64::NAN;
     }
-    let via_head = kama_final_state(&nan_head, 10, 0).unwrap();
-    let via_tail = kama_final_state(&nan_head[3..], 10, 0).unwrap();
+    let via_head = kama_final_state(&nan_head, 10).unwrap();
+    let via_tail = kama_final_state(&nan_head[3..], 10).unwrap();
     assert_eq!(via_head[0].to_bits(), via_tail[0].to_bits(), "kama leading-NaN recursion");
     assert_eq!(via_head[1].to_bits(), via_tail[1].to_bits());
 

@@ -2,7 +2,8 @@
 use crate::indicators as prod;
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::window;
-use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use crate::IndicatorOptions;
 
 fn options() -> ReductionOptions {
     ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() }

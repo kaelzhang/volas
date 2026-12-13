@@ -72,6 +72,10 @@ impl<'a, T: Copy + Default> Partials<'a, T> {
     pub(crate) fn with_budget_ref(budget: Option<BudgetRef<'a>>) -> Self {
         Self { inline: [T::default(); INLINE], len: 0, spill: None, budget }
     }
+
+    pub(crate) fn spill_bytes(&self) -> u128 {
+        self.spill.as_ref().map_or(0, |words| spill_bytes::<T>(words.capacity()))
+    }
 }
 
 impl<'a, T: Copy> Partials<'a, T> {

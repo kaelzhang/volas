@@ -113,14 +113,23 @@ impl GainLossActivity {
             .seen
             .saturating_add(1)
             .min(codec.period.saturating_add(1));
+        if codec.period == 1 {
+            let prior = previous?;
+            if prior.is_nan() || value.is_nan() {
+                return Some(f64::NAN);
+            }
+            if codec.cmo {
+                return Some(crate::raw::indicators::cmo_change(&[prior, value]));
+            }
+            let mut seed = Seed::default();
+            seed.push(prior, value);
+            return Some(seed.finish(1).rsi::<false>());
+        }
         self.poisoned |= value.is_nan();
         if self.poisoned {
             return (self.seen > codec.period).then_some(f64::NAN);
         }
         let prior = previous?;
-        if codec.cmo && codec.period == 1 {
-            return Some(crate::raw::indicators::cmo_change(&[prior, value]));
-        }
         if let Some(pair) = &mut self.pair {
             pair.advance_positions(codec.period, elapsed, value, prior);
         } else {
@@ -182,20 +191,20 @@ impl GainLossActivity {
         }
         let mut out = Self::new();
         out.seen = seen;
+        let identity = codec.period == 1;
         let tag = read_u32(words.get(2))?;
         if tag == 2 {
-            if seen == 0 || !words.sub(3, Self::WORDS - 3).is_zero() {
+            if identity || seen == 0 || !words.sub(3, Self::WORDS - 3).is_zero() {
                 return None;
             }
             out.poisoned = true;
             return Some(out);
         }
         let previous = words.get(3);
-        if previous.is_nan() || (seen == 0 && previous.to_bits() != 0) {
+        if (!identity && previous.is_nan()) || (seen == 0 && previous.to_bits() != 0) {
             return None;
         }
         out.previous = (seen != 0).then_some(previous);
-        let identity = codec.cmo && codec.period == 1;
         match tag {
             0 if seen <= codec.period || identity => {
                 let sums = words.array::<2>(4);

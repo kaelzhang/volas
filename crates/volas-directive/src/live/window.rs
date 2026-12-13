@@ -2,13 +2,15 @@
 //! bounded-window directive admission, hidden-margin column preparation, and
 //! absolute-origin admission.
 
-use volas_core::{Column, DType, Result, VolasError};
+use volas_compute::IndicatorOptions;
+use volas_core::{Column, DType, DataFrame, MemoryBudget, Result, VolasError};
 
 use super::history::History;
 use super::LiveFrame;
 use crate::types::Ast;
 
 /// A bounded frame's retention configuration.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowState {
     /// The output window M — the logical row count once warmed.
@@ -67,8 +69,7 @@ impl WindowState {
         for d in directives {
             any = true;
             let node = crate::parse(d)?;
-            let reach = crate::lookback::reach(&node);
-            max = max.max(reach.lookback).max(reach.resume);
+            max = max.max(Self::declared_margin(&node));
         }
         if !any {
             return Err(VolasError::Value(
@@ -78,11 +79,18 @@ impl WindowState {
         Self::new(window, max)
     }
 
+    /// Lookback margin declared by `node` when constructing a bounded frame
+    /// (covers both lookback and replacement-row resume reach).
+    fn declared_margin(node: &Ast) -> usize {
+        let reach = crate::lookback::reach(node);
+        reach.lookback.max(reach.resume)
+    }
+
     /// Lookback margin required to keep `node` on a bounded frame.
     pub fn kept_margin(node: &Ast) -> usize {
         let reach = crate::lookback::reach(node);
         if reach.history.recursive() {
-            reach.lookback.max(reach.resume)
+            Self::declared_margin(node)
         } else {
             reach.lookback
         }
@@ -215,6 +223,119 @@ fn carried_origin_overflow(origin: usize, height: usize) -> VolasError {
     VolasError::Overflow(format!("{height} rows at position {origin} exceed the float64-exact absolute row limit (2^53)"))
 }
 
+#[cold]
+#[inline(never)]
+fn missing_directive_declaration() -> VolasError {
+    VolasError::Value(
+        "non-default indicator options require a directive in columns or max_lookback".into(),
+    )
+}
+
+/// Lookback configuration for a bounded [`LiveFrame`]: either an explicit
+/// hidden-margin row count or a non-empty list of directive strings whose
+/// warm-up and resume reach determine the margin and which are materialized as
+/// declared computed columns.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundedLookback {
+    /// An explicit hidden-margin row count (`0` keeps no margin beyond the window).
+    Count(usize),
+    /// Declared directive strings whose largest lookback or resume reach sets the margin.
+    Directives(Vec<String>),
+}
+
+/// Validated construction options for a bounded [`LiveFrame`], pairing a
+/// rolling output window with its lookback bound, indicator options, and
+/// optional requirement that at least one declared entry is a computed
+/// directive rather than a plain data column.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct BoundedOptions {
+    state: WindowState,
+    declared: Vec<String>,
+    options: IndicatorOptions,
+    require_directive: bool,
+}
+
+impl BoundedOptions {
+    /// Validate a bounded-window configuration before touching frame data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `window` is `0` (`"window must be a positive integer"`),
+    /// - `lookback` is [`BoundedLookback::Directives`] with an empty list,
+    /// - any directive string fails to parse, or
+    /// - `window` and the derived/explicit margin overflow retention bounds.
+    pub fn new(
+        window: usize,
+        lookback: BoundedLookback,
+        options: IndicatorOptions,
+    ) -> Result<Self> {
+        if window == 0 {
+            return Err(VolasError::Value("window must be a positive integer".into()));
+        }
+        let (state, declared) = match lookback {
+            BoundedLookback::Count(count) => (WindowState::new(window, count)?, Vec::new()),
+            BoundedLookback::Directives(inds) => {
+                if inds.is_empty() {
+                    return Err(VolasError::Value(
+                        "max_lookback=[] declares no directive — pass the directives the frame \
+                         computes, or an int (max_lookback=0 for none)"
+                            .into(),
+                    ));
+                }
+                let state =
+                    WindowState::from_directives(window, inds.iter().map(String::as_str))?;
+                (state, inds)
+            }
+        };
+        Ok(Self {
+            state,
+            declared,
+            options,
+            require_directive: false,
+        })
+    }
+
+    /// Validate a bounded-window configuration whose lookback margin is derived
+    /// from `declared` directive strings.
+    pub fn from_directives(
+        window: usize,
+        declared: &[&str],
+        options: IndicatorOptions,
+    ) -> Result<Self> {
+        Self::new(
+            window,
+            BoundedLookback::Directives(declared.iter().map(|s| (*s).to_owned()).collect()),
+            options,
+        )
+    }
+
+    /// Require that at least one declared entry binds to a computed directive
+    /// (not only plain data columns). Used when non-default [`IndicatorOptions`]
+    /// are supplied.
+    pub fn require_directive(&mut self) -> Result<()> {
+        if self.declared.is_empty() {
+            return Err(missing_directive_declaration());
+        }
+        self.require_directive = true;
+        Ok(())
+    }
+
+    /// Enforce [`Self::require_directive`] on an optional [`BoundedOptions`],
+    /// rejecting `None` or an empty declaration list with the standard error.
+    #[doc(hidden)]
+    pub fn require_directive_in(bounds: &mut Option<Self>) -> Result<()> {
+        let bounds = bounds
+            .as_mut()
+            .filter(|bounds| !bounds.declared.is_empty())
+            .ok_or_else(missing_directive_declaration)?;
+        bounds.require_directive = true;
+        Ok(())
+    }
+}
+
 /// Structured reason why a directive cannot be computed on-demand on a bounded [`LiveFrame`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundRejection {
@@ -248,8 +369,118 @@ impl BoundRejection {
 }
 
 impl LiveFrame {
+    /// Construct a bounded [`LiveFrame`] that keeps the last `window` logical rows
+    /// plus the hidden lookback margin derived from `declared`.
+    ///
+    /// A bounded frame exposes at most `window` logical rows via
+    /// [`LiveFrame::logical_range`], while retaining an additional hidden margin
+    /// equal to the largest lookback or replacement-row resume reach across
+    /// `declared` (and compacting the head whenever physical rows reach the drop
+    /// bound `2 * (window.max(2) + margin)`). Every non-data directive in
+    /// `declared` is materialized as a cached computed column under `options` and
+    /// registered as a declared window column.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `window` is `0` (`VolasError::Value`),
+    /// - `declared` is empty (`VolasError::Value`),
+    /// - `frame` contains conflicting column directive identities (`VolasError::Value`),
+    /// - any directive in `declared` fails to parse or bind (`VolasError::Parse` /
+    ///   `VolasError::Directive` / `VolasError::ColumnNotFound`),
+    /// - a declared directive exceeds the derived margin (`VolasError::Value`),
+    /// - a declared directive's canonical column name matches or shares directive
+    ///   identity with a data column of `frame` (`VolasError::Value`),
+    /// - evaluating or caching a declared directive fails, or
+    /// - `budget` refuses an allocation during caching or initial head compaction
+    ///   (`VolasError::Memory`).
+    pub fn bounded(
+        frame: DataFrame,
+        window: usize,
+        declared: &[&str],
+        options: IndicatorOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let spec = BoundedOptions::from_directives(window, declared, options)?;
+        Self::bounded_with(frame, spec, budget)
+    }
+
+    /// Construct a bounded [`LiveFrame`] from pre-validated [`BoundedOptions`]
+    /// (supporting either declared directives or an explicit lookback row count
+    /// and optional directive-declaration requirement).
+    #[doc(hidden)]
+    pub fn bounded_with(
+        frame: DataFrame,
+        options: BoundedOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        Self::new(frame)?.into_bounded(options, budget)
+    }
+
+    /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
+    /// validating schema identities, installing the window, materializing
+    /// declared directives, and running initial compaction if past the drop bound.
+    #[doc(hidden)]
+    pub fn into_bounded(
+        mut self,
+        BoundedOptions {
+            state,
+            declared,
+            options,
+            require_directive,
+        }: BoundedOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        super::namespace::validate_schema(&self)?;
+        self.install_window(state)?;
+        let mut nodes = Vec::with_capacity(declared.len());
+        for text in &declared {
+            let parsed = crate::parse(text)?;
+            let node = crate::bind::bind_live_frame(&self, &parsed)?;
+            if matches!(node.node(), crate::types::Node::Data(_)) {
+                continue;
+            }
+            self.check_kept(&node, text)?;
+            let storage = crate::stringify(&node);
+            self.check_declarable(&storage, text)?;
+            nodes.push((storage, node));
+        }
+        if require_directive && nodes.is_empty() {
+            return Err(missing_directive_declaration());
+        }
+        for (canonical, node) in &nodes {
+            if self.is_computed(canonical) {
+                self.require_cached_options(canonical, options)?;
+            } else {
+                self.cache_new_in(canonical, node, options, budget)?;
+            }
+            self.declare_window_column(canonical.clone());
+        }
+        self.maybe_compact_in(budget)?;
+        Ok(self)
+    }
+
+    fn check_declarable(&self, canonical: &str, text: &str) -> Result<()> {
+        let Some(actual) = super::namespace::data_column_name(self, canonical, true) else {
+            return Ok(());
+        };
+        if actual == canonical {
+            return Err(VolasError::Value(format!(
+                "cannot declare '{text}': its column name '{canonical}' is a data column of this \
+                 DataFrame. Rename the data column — df.rename(columns={{'{canonical}': \
+                 '{canonical}_data'}}) — or declare another directive."
+            )));
+        }
+        Err(VolasError::Value(format!(
+            "cannot declare '{text}': its column name '{canonical}' shares directive identity \
+             with data column '{actual}' of this DataFrame. Rename the data column — \
+             df.rename(columns={{'{actual}': '{actual}_data'}}) — or declare another directive."
+        )))
+    }
+
     /// Install a bounded [`WindowState`], verify every already-cached computed column fits
     /// within its lookback margin, and seed checkpoints for carried states.
+    #[doc(hidden)]
     pub fn install_window(&mut self, state: WindowState) -> Result<()> {
         for name in self.frame.names() {
             if let Some(directive) = self.computed_directive(name) {
@@ -263,6 +494,7 @@ impl LiveFrame {
     }
 
     /// Verify that `node` fits within this frame's bounded lookback margin (no-op when unbounded).
+    #[doc(hidden)]
     pub fn check_kept(&self, node: &Ast, text: &str) -> Result<()> {
         match self.window.as_ref() {
             Some(w) => w.check_kept(node, text),
@@ -272,6 +504,7 @@ impl LiveFrame {
 
     /// Check whether a directive requested after construction can be computed on-demand
     /// on this frame, returning a structured [`BoundRejection`] if refused.
+    #[doc(hidden)]
     pub fn check_bound_admission(&self, bound: &Ast) -> std::result::Result<(), BoundRejection> {
         let Some(w) = self.window.as_ref() else {
             return Ok(());
@@ -306,6 +539,7 @@ impl LiveFrame {
 
     /// Validate whether a directive requested after construction can be computed on-demand
     /// on this frame, returning a language-neutral [`VolasError`] on refusal.
+    #[doc(hidden)]
     pub fn admit_bound(&self, bound: &Ast, text: &str) -> Result<()> {
         self.check_bound_admission(bound)
             .map_err(|rejection| rejection.into_error(text))
@@ -318,7 +552,17 @@ impl LiveFrame {
     /// rows only: its hidden margin keeps the history it holds — an existing column's own
     /// values converted losslessly into `values.dtype()` (including exact `f64 -> f32`
     /// narrowing) — or, for a new column, missing values.
+    #[doc(hidden)]
     pub fn prepare_whole_column(&self, name: &str, values: Column) -> Result<(Column, usize)> {
+        self.prepare_whole_column_in(name, values, &mut MemoryBudget::host_default())
+    }
+
+    pub(super) fn prepare_whole_column_in(
+        &self,
+        name: &str,
+        values: Column,
+        budget: &mut MemoryBudget,
+    ) -> Result<(Column, usize)> {
         let (start, rows) = self.logical_range();
         if start == 0 {
             if (self.frame.width() > 0 || self.frame.height() > 0) && values.len() != rows {
@@ -346,7 +590,7 @@ impl LiveFrame {
             Ok(old) => {
                 let hidden = old.slice(0, start)?;
                 let kept = hidden
-                    .convert_lossless(dtype, &mut volas_core::MemoryBudget::host_default())
+                    .convert_lossless(dtype, budget)
                     .map_err(|e| e.with_message(hidden_msg()))?;
                 let narrows_float = old.dtype() == DType::F64 && dtype == DType::F32;
                 if narrows_float
@@ -371,18 +615,19 @@ impl LiveFrame {
                 let total_rows = start.saturating_add(values.len());
                 let total_bytes = volas_core::na_storage_bytes(dtype, start)
                     .saturating_add(values.storage_bytes());
-                volas_core::admit_bytes(total_rows, total_bytes, "window column values")?;
+                budget.check_transient(total_rows, total_bytes, "window column values")?;
                 (Column::na_of(dtype, start)?, 0)
             }
         };
-        col.append(&values)?;
+        col.append_in_budget(&values, budget)?;
         Ok((col, protected_rows))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use volas_core::{Column, DType, DataFrame, IndicatorOptions, VolasError};
+    use volas_core::{Column, DType, DataFrame, VolasError};
+    use volas_compute::IndicatorOptions;
 
     use super::*;
 

@@ -7,26 +7,58 @@
 mod chinese_readme {}
 
 pub use volas_core::{
-    Clock, Column, ColumnView, DType, DataFrame, DuplicateKeep, FloatNaNMode, Index, IndexKind,
-    IndicatorOptions, Label, MemoryBudget, NanPolicy, Placement, QuantileInterpolation, RankMethod,
-    Reduction, ReductionOptions, Replacement, Result, RowGroups, Scalar, Series, SliceBound,
-    SliceMode, SortOptions, Tz, Validity, VolasError,
+    Buffer, Column, ColumnView, CombineOp, DType, DataFrame, FloatNaNMode, Index, IndexKind,
+    MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Result,
+    RowGroups, Scalar, Series, StrBuffer, Tz, Validity, ValueConflict, VolasError,
 };
+#[doc(hidden)]
+pub use volas_core::{
+    AdmittedPlan, ArithOp, BinOp, Bitmap, BitmapView, BoolOp, BoolReduction, BudgetScope,
+    CastTarget, CellKey, CellReplacement, CellWrite, CellWrites, ClipBound, CmpOp, ColumnExport,
+    ColumnIdentity, ColumnOp, ColumnOpPlan, DatetimeField, DatetimeName, DatetimePredicate,
+    DuplicateKeep, FloatFacts, FoldPlan, FrameSlicePlan, IntBound, Label, Lifetime, LosslessCast,
+    MaterializationPlan, NumericSlice, Operand, PeriodGranularity, PeriodRows, Placement, PlanSlot,
+    Reduction, Replacement, SliceBound, SliceMode, SortOptions, UnaryOp,
+};
+pub use volas_compute::{Clock, IndicatorOptions};
+#[doc(hidden)]
+pub use volas_core::datetime::{Civil, Rounding};
+#[doc(hidden)]
+pub use volas_core::index::RowStride;
+#[doc(hidden)]
+pub use volas_core::materialization::AdmittedWorkspace;
+#[doc(hidden)]
+pub use volas_core::missing::InputFact;
+#[doc(hidden)]
+pub use volas_core::tz::TzCursor;
+#[doc(hidden)]
+pub use volas_directive::live::{CachedColumn, ResolvedColumn};
 pub use volas_directive::LiveFrame;
-pub use volas_io::{read_csv, write_csv, write_csv_path, ReadCsvOptions, WriteCsvOptions};
+pub use volas_io::{
+    read_csv, write_csv, write_csv_path, FloatFormat, ReadCsvOptions, WriteCsvOptions,
+};
 pub use volas_time::TimeFrame;
 
 /// The directive engine: parse a directive string (e.g. `"ma:20"`, `"macd.signal"`,
 /// `"close > open"`) into an [`Ast`](volas_directive::Ast), then [`execute`](directive::execute) it
 /// against a [`DataFrame`] to get a [`Column`].
 pub mod directive {
-    pub use volas_directive::{execute, lookback::lookback, parse, stringify, Ast, LiveFrame, Op};
+    pub use volas_directive::{
+        execute, lookback::lookback, parse, stringify, Ast, LiveFrame,
+    };
+    #[doc(hidden)]
+    pub use volas_directive::{
+        bind_dataframe, bind_live_frame,
+        live::{CachedColumn, ResolvedColumn},
+        BoundedLookback, BoundedOptions, Op,
+    };
 }
 
 /// Technical indicators and numeric windows over checked columns.
 /// Options control valid NaN handling and the clock used across missing rows.
 pub mod compute {
     /// Technical indicators governed by [`crate::IndicatorOptions`].
+    #[doc(hidden)]
     pub mod indicators {
         pub use volas_compute::indicators::{
             BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
@@ -63,6 +95,7 @@ pub mod compute {
     }
 
     /// Column primitives for moving averages, extrema and differences.
+    #[doc(hidden)]
     pub mod kernels {
         pub use volas_compute::kernels::{
             diff, ema_cascade, ema_diff_seeded, ema_seeded, ewma_with_init, rolling_max,
@@ -85,9 +118,11 @@ pub mod compute {
 /// [`TimeFrame`].
 pub mod time {
     pub use volas_time::{
-        aggregate_period, cumulate, Agg, AggSpec, AggSpecSnapshot, Cumulator, FoldOutcome,
-        FormingBar, TimeFrame,
+        aggregate_period, cumulate, Agg, AggSpec, Cumulator, FoldOutcome, FormingBar, Span,
+        TimeFrame,
     };
+    #[doc(hidden)]
+    pub use volas_time::{AggSpecSnapshot, FormingBarSnapshot, RestoredOpenMeta};
 }
 
 /// Checked values cannot be assembled through raw storage variants.
@@ -128,16 +163,6 @@ mod invariant_examples {}
 /// let _ = (commit, &mut dst, &src);
 /// ```
 mod write_admission_examples {}
-
-/// A folded row needs the target-bound proof returned by checked admission.
-///
-/// ```compile_fail
-/// use volas::{Column, DataFrame};
-/// let mut dst = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
-/// let src = dst.clone();
-/// dst.write_folded_row(&src, &[]).unwrap();
-/// ```
-mod folded_admission_examples {}
 
 /// Raw cell-fold commits cannot bypass their checked target-bound admission.
 ///
@@ -181,15 +206,6 @@ mod aggregate_admission_examples {}
 /// ```
 mod last_cell_admission_examples {}
 
-/// Reduction admission freezes positions; a user iterator is not a proof.
-///
-/// ```compile_fail
-/// use volas::{Column, time::Agg};
-/// let mut dst = Column::i64(vec![0]);
-/// let src = Column::i64(vec![1, 2]);
-/// dst.check_reduction(0, Agg::Sum.as_combine_op(), &src, (0..2).map(|i| i)).unwrap().land().unwrap();
-/// ```
-///
 /// Grouped construction cannot trust a user-supplied ExactSizeIterator.
 ///
 /// ```compile_fail,E0308

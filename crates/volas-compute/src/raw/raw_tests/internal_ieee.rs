@@ -228,12 +228,12 @@ fn generated_typical_price_infinity_is_a_flat_mfi_term() {
     let ws = super::test_ws(1 << 16);
     let mfi_codec = crate::IndicatorCodec::new(
         K::MoneyFlowIndex { period: 2 },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     )
     .unwrap();
     let mut state = mfi_codec.capture(&[&xc, &xc, &xc, &vc], 0, 0..4, &ws).unwrap();
     assert_eq!(
-        mfi_codec.advance_row(&mut state, 4, &[Some(x[4]), Some(x[4]), Some(x[4]), Some(v[4])], volas_core::Clock::Observations, &ws).unwrap(),
+        mfi_codec.advance_row(&mut state, 4, &[Some(x[4]), Some(x[4]), Some(x[4]), Some(v[4])], crate::Clock::Observations, &ws).unwrap(),
         crate::resume::StepOutcome::Value(Some(0.0)),
     );
 }
@@ -265,11 +265,11 @@ fn generated_kst_zero_base_ratio_infinity_matches_every_checkpoint_step() {
     assert_eq!(full[99].to_bits(), 0.0f64.to_bits());
     let ws = super::test_ws(1 << 18);
     let col = volas_core::Column::f64(close.clone());
-    let kst_codec = crate::IndicatorCodec::new(K::Kst, volas_core::IndicatorOptions::default()).unwrap();
+    let kst_codec = crate::IndicatorCodec::new(K::Kst, crate::IndicatorOptions::default()).unwrap();
     let mut state = kst_codec.capture(&[&col], 0, 0..45, &ws).unwrap();
     for (row, expected) in full.iter().enumerate().skip(45) {
         let got = super::unwrap_step(
-            kst_codec.advance_row(&mut state, row, &[Some(close[row])], volas_core::Clock::Observations, &ws).unwrap(),
+            kst_codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap(),
         )
         .unwrap_or(f64::NAN);
         assert_eq!(got.is_nan(), expected.is_nan(), "row {row}");

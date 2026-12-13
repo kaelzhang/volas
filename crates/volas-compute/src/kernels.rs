@@ -1,9 +1,9 @@
 //! Moving averages, extrema and differences over checked columns.
 
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result};
+use volas_core::{Column, MemoryBudget, Result};
+use crate::IndicatorOptions;
 
-use crate::column_kernel::{average::{self, Average}, output, run, technical};
-use crate::missing::{KernelClock, KernelRow};
+use crate::column_kernel::{average::{self, Average}, technical};
 use crate::raw::smoothing::SmoothingCodec;
 use crate::resume::{IndicatorCodec, IndicatorKernel};
 use crate::window::WindowMetric;
@@ -81,18 +81,5 @@ pub fn rolling_mean_std(
 }
 
 pub fn diff(data: &Column, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
-    let len = data.len();
-    run(&[data], 0, KernelClock::Window { span: 2 }, options, 1, budget, |rows, _, admitted, slot| {
-        let mut previous = None;
-        output(admitted, slot, len, (0..len).map(|row| {
-            if rows.row(row) == KernelRow::Gap {
-                if options.window_clock == volas_core::Clock::Positions {
-                    previous = None;
-                }
-                return None;
-            }
-            let value = data.get_f64(row);
-            previous.replace(value).map(|previous| value - previous)
-        }))
-    })
+    crate::indicators::row_entries::lagged([data], 1, true, 0, options, budget, |[current], [previous]| current - previous)
 }

@@ -166,7 +166,8 @@ fn nonnumeric_directive_operands_raise_dtype_error() {
 
 #[test]
 fn execution_data_errors_keep_their_domain_variants() {
-    use volas_core::{IndicatorOptions, NanPolicy, VolasError};
+    use volas_core::{NanPolicy, VolasError};
+    use volas_compute::IndicatorOptions;
 
     let with_nan = DataFrame::new(
         vec!["close".into()],

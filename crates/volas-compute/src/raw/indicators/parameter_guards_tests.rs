@@ -2,7 +2,7 @@ use crate::column_kernel::gain_loss::GainLossCodec;
 use crate::raw::indicators::{self as ind, KdjLine, MaStage, VolatilityCodec};
 use crate::raw::smoothing::SmoothingCodec;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::IndicatorOptions;
+use crate::IndicatorOptions;
 
 #[test]
 fn zero_period_resumes_decline_before_writing() {
@@ -62,7 +62,8 @@ fn zero_period_stages_decline_before_reading() {
         assert!(stage.initial(4, 0).is_none());
         let state = vec![0.; stage.state_len()];
         let mut next = vec![42.; state.len()];
-        assert!(stage.step(0, |_| 1., &state, &mut next).is_none(), "{stage:?}");
+        let budget = volas_numeric::SpillBudget::new(1 << 20);
+        assert!(stage.step(0, |_| 1., &state, &mut next, &budget).unwrap().is_none(), "{stage:?}");
         assert!(next.iter().all(|&x| x == 42.));
         let (own, tail) = state.split_at(state.len() - stage.carried_inputs());
         assert!(stage.step_over(own, tail, &mut next[..own.len()]).is_none(), "{stage:?}");
@@ -75,12 +76,13 @@ fn ema_stage_declines_when_the_carried_seed_is_missing_a_value() {
     let stage = MaStage::ema(2);
     let initial = stage.initial(2, 0).unwrap();
     let mut state = initial.clone();
-    assert!(stage.step(0, |_| 2., &initial, &mut state).unwrap().is_nan());
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    assert!(stage.step(0, |_| 2., &initial, &mut state, &budget).unwrap().unwrap().is_nan());
     let mut next = initial;
-    assert_eq!(stage.step(1, |_| 4., &state, &mut next), Some(3.));
+    assert_eq!(stage.step(1, |_| 4., &state, &mut next, &budget).unwrap(), Some(3.));
 
     *state.last_mut().unwrap() = f64::NAN;
-    assert_eq!(stage.step(1, |_| 4., &state, &mut next), None);
+    assert_eq!(stage.step(1, |_| 4., &state, &mut next, &budget).unwrap(), None);
 }
 
 #[test]
@@ -90,5 +92,6 @@ fn trima_reach_does_not_overflow() {
 
 #[test]
 fn chained_stage_declines_an_unrepresentable_state_length() {
-    assert!(MaStage::new(usize::MAX, 0).unwrap().step_chained(0, 1., &[], &mut []).is_none());
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    assert!(MaStage::new(usize::MAX, 0).unwrap().step_chained(0, 1., &[], &mut [], &budget).unwrap().is_none());
 }

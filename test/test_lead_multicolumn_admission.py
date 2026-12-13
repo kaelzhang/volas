@@ -387,9 +387,12 @@ def test_frame_window_error_precedence_and_edge_dtypes():
     with pytest.raises(TypeError):
         mixed.rolling(2).mean()
     with pytest.raises(TypeError):
-        mixed.expanding().first()
+        mixed.expanding().mean()
     with pytest.raises(TypeError):
         mixed.ewm(span=2).mean()
+    first_out = mixed.expanding().first()
+    assert first_out.dtypes == {"num": "float64", "txt": "str"}
+    assert first_out["txt"].to_list() == ["a", "a", "a"]
 
     flags = volas.DataFrame({"flag": [True, False, True], "narrow": [1.0, 2.0, 3.0]}, dtype=None)
     narrow = flags.astype({"narrow": "float32"})

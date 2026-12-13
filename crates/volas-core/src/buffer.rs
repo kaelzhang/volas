@@ -209,6 +209,7 @@ impl<T: Element> Buffer<T> {
     /// `ptr` must point to `len` initialised, contiguous `T` that stay valid and
     /// immutable for as long as `guard` is alive; `guard` must own that allocation.
     /// The region must be a valid Rust slice, including the `isize::MAX` byte bound.
+    #[doc(hidden)]
     #[inline]
     pub unsafe fn from_foreign(
         ptr: NonNull<T>,
@@ -218,16 +219,19 @@ impl<T: Element> Buffer<T> {
         Buffer::with(ptr, len, Owner::Foreign(guard), UNKNOWN)
     }
 
+    /// Number of elements in this buffer.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether this buffer contains zero elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Borrow the contiguous elements as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: `from_foreign` or checked `from_shared_range` gives a guard that
@@ -238,12 +242,14 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Pointer to the first element (valid for [`len`](Self::len) reads).
+    #[doc(hidden)]
     #[inline]
     pub fn as_ptr(&self) -> *const T {
         self.as_slice().as_ptr()
     }
 
     /// Whether the bytes are a guarded zero-copy view (immutable slab or foreign).
+    #[doc(hidden)]
     #[inline]
     pub fn is_borrowed(&self) -> bool {
         matches!(self.owner, Owner::Foreign(_))
@@ -308,6 +314,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     /// owns the Vec; any external `Arc::make_mut` copies while this view exists.
     /// These immutable ranges remember their own NaN fact and materialize only their
     /// selected range on a write. Empty ranges are valid; invalid ranges are rejected.
+    #[doc(hidden)]
     pub fn from_shared_range(owner: Arc<Vec<T>>, range: std::ops::Range<usize>) -> Option<Self> {
         let values = owner.get(range)?;
         // A slice reference always has a non-null aligned pointer, including when empty.
@@ -377,6 +384,7 @@ impl<T: Element + Send + Sync + 'static> Buffer<T> {
     /// `O(1)` (an `Arc` bump) and exposes no volas-internal type to the export crate.
     /// The export reads the rows this view holds, so they are published: a later
     /// write into them copies first, and appends still land past them in place.
+    #[doc(hidden)]
     #[inline]
     pub fn keepalive(&self) -> Arc<dyn Any + Send + Sync> {
         match &self.owner {
@@ -403,6 +411,7 @@ impl<T: Element> Drop for Buffer<T> {
 
 impl<T: Element + Clone> Buffer<T> {
     /// Consume into an owned `Vec` — no copy when uniquely owned, else one copy.
+    #[doc(hidden)]
     #[inline]
     pub fn into_vec(mut self) -> Vec<T> {
         match self.with_sole_vec(std::mem::take) {
@@ -577,6 +586,7 @@ impl<T: Float + Into<f64>> Buffer<T> {
 
 impl<T: Float> Buffer<T> {
     /// The computation input fact. Remember only Rust-owned bytes.
+    #[doc(hidden)]
     pub fn input_fact(&self) -> InputFact {
         self.known_input_fact()
             .unwrap_or_else(|| self.learn_input_fact())
@@ -604,18 +614,21 @@ impl<T: Float> Buffer<T> {
     }
 
     /// The computation input fact without a scan.
+    #[doc(hidden)]
     #[inline]
     pub fn known_input_fact(&self) -> Option<InputFact> {
         InputFact::from_state(self.input_state() & !TESTED_FLOOR)
     }
 
     /// Whether any computation input is non-finite.
+    #[doc(hidden)]
     #[inline]
     pub fn has_nonfinite(&self) -> bool {
         self.input_fact() == InputFact::NonFinite
     }
 
     /// Whether any computation input is non-finite, when known without scanning.
+    #[doc(hidden)]
     #[inline]
     pub fn known_has_nonfinite(&self) -> Option<bool> {
         self.known_input_fact()
@@ -625,6 +638,7 @@ impl<T: Float> Buffer<T> {
     /// Whether any value is NaN. Scans once, then remembers until the values change —
     /// except for immutable borrowed memory, whose fact is conservatively scanned
     /// on every query rather than remembered.
+    #[doc(hidden)]
     pub fn has_nan(&self) -> bool {
         let state = self.nan_state();
         match state {
@@ -641,6 +655,7 @@ impl<T: Float> Buffer<T> {
     }
 
     /// The NaN fact if it is already known — never scans.
+    #[doc(hidden)]
     pub fn known_has_nan(&self) -> Option<bool> {
         match self.nan_state() {
             NO_NAN => Some(false),
@@ -677,6 +692,7 @@ impl<T: Float> Buffer<T> {
     /// allocation with room, else into a copy), keeping the NaN fact in O(`other`): it
     /// holds a NaN once either part does, and is otherwise what it was. (The states are
     /// ordered `UNKNOWN < NO_NAN < SOME_NAN`, so that is one `max`.)
+    #[doc(hidden)]
     pub fn append(&mut self, other: &[T]) {
         self.own();
         // One cell — the live bar — is read and written in place; a batch takes the
@@ -697,6 +713,7 @@ impl<T: Float> Buffer<T> {
     }
 
     /// Append `len` copies of `value`, keeping the NaN fact.
+    #[doc(hidden)]
     pub fn append_repeated(&mut self, value: T, len: usize) {
         self.own();
         let input = if len > 0 {
@@ -730,6 +747,7 @@ impl<T: Float> Buffer<T> {
     /// write decides it: a NaN written means some NaN; a number written over a
     /// NaN-free buffer keeps it NaN-free; overwriting an old NaN may remove the
     /// last one, so only that case forgets a known NaN.
+    #[doc(hidden)]
     pub fn set(&mut self, i: usize, value: T) {
         self.scatter(&[i], |_| value);
     }
@@ -742,6 +760,7 @@ impl<T: Float> Buffer<T> {
     /// left NaN means some NaN; numbers left over a NaN-free buffer keep it NaN-free;
     /// a known NaN is kept unless the writes cover an old NaN and might remove
     /// the last one.
+    #[doc(hidden)]
     pub fn scatter(&mut self, positions: &[usize], value: impl Fn(usize) -> T) {
         self.own();
         let before = self.nan_state();

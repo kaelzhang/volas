@@ -2,7 +2,7 @@ use std::cell::Cell;
 use crate::indicators as prod;
 use crate::kernels as kprod;
 use crate::raw::indicators::test_support::{budget, col, prop_options, values as col_values};
-use crate::{pass::{States, ValueSink}, raw::{indicators as ind, kernels}};
+use crate::raw::{indicators as ind, kernels};
 
 use crate::raw::indicators::trend::finite_linear::work_counter::measure_finite_composition_work;
 
@@ -51,31 +51,18 @@ fn ordinary_finite_compositions_do_constant_boundary_work() {
             std::mem::swap(&mut previous, &mut next);
         }
 
-        let mut states = States::with_marks(vec![width, 2 * width]);
+        let ws = crate::raw::codec_test_support::workspace();
         let hma_op = ind::FiniteComposition::hma(width).unwrap();
-        let captured = hma_op.series(prices.len(), |_, i| Some(prices[i]), &mut states);
+        let captured = hma_op.series(prices.len(), |_, i| Some(prices[i]), &ws).unwrap();
         let prod_hma = col_values(prod::hma(&col(&prices), width, 0, prop_options(), &mut budget()).unwrap());
         same_bits(&captured, &prod_hma);
 
         {
-            let spans = [width, 2 * width];
-            for capture in [false, true] {
-                let mut states = States::with_marks(spans.to_vec());
-                let (_, [reads, promotions, copied]) = measure_finite_composition_work(|| {
-                    if capture {
-                        hma_op.series(prices.len(), |_, i| Some(prices[i]), &mut states)
-                    } else {
-                        col_values(prod::hma(&col(&prices), width, 0, prop_options(), &mut budget()).unwrap())
-                    }
-                });
-                assert!((total..=64 * total).contains(&reads), "HMA period {width}");
-                assert_eq!(promotions, 0);
-                if capture {
-                    assert!(copied <= (spans.len() + 2) * ind::FiniteComposition::hma(width).unwrap().state_words());
-                } else {
-                    assert_eq!(copied, 0);
-                }
-            }
+            let (_, [reads, promotions, copied]) = measure_finite_composition_work(|| {
+                col_values(prod::hma(&col(&prices), width, 0, prop_options(), &mut budget()).unwrap())
+            });
+            assert!((total..=64 * total).contains(&reads), "HMA period {width}");
+            assert_eq!((promotions, copied), (0, 0));
             let (_, [reads, promotions, copied]) = measure_finite_composition_work(|| {
                 col_values(prod::bbi(&col(&prices), 3, 6, width, width + 1, 0, prop_options(), &mut budget()).unwrap())
             });
@@ -193,8 +180,8 @@ fn trima_near_zero_uses_only_window_boundary_reads() {
             values[..3].fill(f64::NAN);
             let extra = 2 * width + 32;
             if term == tiny { values[extra] = tiny; }
-            let mut states = States::with_marks(vec![width + 8]);
-            let capture = || ind::trima_pass(&values, width, 7, &mut states);
+            let ws = crate::raw::codec_test_support::workspace();
+            let capture = || ind::trima_pass(&values, width, 7, &ws).unwrap();
             let batch = {
                 let (output, [reads, _, _]) = measure_finite_composition_work(capture);
                 assert!(reads <= 4 * values.len(), "width {width}: {reads} capture reads");
@@ -203,18 +190,13 @@ fn trima_near_zero_uses_only_window_boundary_reads() {
             same_bits(&batch, &col_values(prod::trima(&col(&values), width, 7, prop_options(), &mut budget()).unwrap()));
             let mut previous = stage.initial(values.len(), 7).unwrap();
             let mut next = previous.clone();
-            let mut resumed = states.points.at(width + 8).unwrap().to_vec();
-            let mut resumed_next = resumed.clone();
             let reads = Cell::new(0);
             for (row, &expected) in batch.iter().enumerate() {
                 reads.set(0);
-                let got = stage.step(row, |j| { reads.set(reads.get() + 1); values[j] }, &previous, &mut next).unwrap();
+                let spill = volas_numeric::SpillBudget::new(1 << 20);
+                let got = stage.step(row, |j| { reads.set(reads.get() + 1); values[j] }, &previous, &mut next, &spill).unwrap().unwrap();
                 assert!(reads.get() <= 8, "width {width}, row {row}: {} reads", reads.get());
                 assert_eq!(got.to_bits(), expected.to_bits(), "width {width}, row {row}");
-                if row >= width + 8 {
-                    assert_eq!(stage.step(row, |j| values[j], &resumed, &mut resumed_next).unwrap().to_bits(), expected.to_bits());
-                    std::mem::swap(&mut resumed, &mut resumed_next);
-                }
                 if row >= width + 2 {
                     // The inner width is even, so the two parities have equal
                     // weight. One extra unit makes the midpoint round up.
@@ -224,8 +206,6 @@ fn trima_near_zero_uses_only_window_boundary_reads() {
                 }
                 std::mem::swap(&mut previous, &mut next);
             }
-            assert_eq!(previous, resumed);
-            assert_eq!(Some(previous), states.after);
         }
     }
 }
@@ -264,12 +244,10 @@ fn sma_writes_the_prevalidated_output_extent() {
         (vec![f64::NAN, 1.0, 3.0, 5.0, 7.0], 2, vec![f64::NAN, f64::NAN, 2.0, 4.0, 6.0]),
         (vec![1.0, f64::from_bits(0x7ff8_0000_dead_beef), 3.0, 5.0], 2, vec![f64::NAN, f64::NAN, f64::NAN, 4.0]),
     ] {
-        let mut states = States::with_marks((1..input.len()).collect());
+        let ws = crate::raw::codec_test_support::workspace();
         let prod_sma = col_values(kprod::sma(&col(&input), period, 7, prop_options(), &mut budget()).unwrap());
         assert_eq!(prod_sma.len(), input.len());
         same_bits(&prod_sma, &expected);
-        same_bits(&kernels::sma_pass(&input, period, 7, &mut states), &expected);
-        let sink = ValueSink::run(None, |sink| Ok(kernels::sma_pass(&input, period, 7, sink))).unwrap();
-        same_bits(&sink, &expected);
+        same_bits(&kernels::sma_pass(&input, period, 7, &ws).unwrap(), &expected);
     }
 }

@@ -3,17 +3,16 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{
-    CmpOp, DataFrame, FloatNaNMode, IndicatorOptions, ReductionOptions, Tz, VolasError,
-};
-use volas_directive::live::{Derivation, LiveFrame, TfDerivation};
+use volas_core::{CmpOp, DataFrame, FloatNaNMode, ReductionOptions, Tz, VolasError};
+use volas_compute::IndicatorOptions;
+use volas_directive::live::{BoundedOptions, Derivation, LiveFrame, TfDerivation};
 use volas_time::FormingBar;
 
 use crate::coerce::parse_cast_target;
 use crate::convert::index_values;
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
-use crate::frame_bounded::{Bounds, LookbackBound};
+use crate::frame_bounded::LookbackBound;
 use crate::frame_index::{DataFrameAt, DataFrameILoc, DataFrameIat, DataFrameLoc};
 use crate::scalar::tz_from_py;
 use crate::timeframe::{build_agg_spec_for, resolve_time_frame};
@@ -322,7 +321,7 @@ struct BuildSpec<'a, 'py> {
     cumulators: Option<&'a Bound<'py, PyDict>>,
     float_mode: Option<FloatNaNMode>,
     reduction_options: ReductionOptions,
-    bounds: Option<Bounds>,
+    bounds: Option<BoundedOptions>,
 }
 
 impl PyDataFrame {
@@ -447,7 +446,10 @@ impl PyDataFrame {
                 if spec.has_window || spec.time_frame.is_some() {
                     source.read()?;
                 }
-                source.inner.try_clone().map_err(pyerr)?
+                source
+                    .inner
+                    .try_clone(&mut volas_core::MemoryBudget::host_default())
+                    .map_err(pyerr)?
             };
             (df, if spec.time_frame.is_some() { None } else { source.tf.clone() })
         };

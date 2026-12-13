@@ -267,6 +267,16 @@ pub fn outside_f64_domain(x: i64, op: &str) -> VolasError {
     ))
 }
 
+/// Convert a present float at `row` to `bool` under the exactness contract:
+/// `0.0` / `-0.0` -> `false`, nonzero finite / `±inf` -> `true`, `NaN` ->
+/// `InvalidCastValue` with the canonical row-indexed message.
+#[inline]
+pub fn float_to_bool_at(row: usize, value: f64) -> crate::Result<bool> {
+    exact_into(ExactValue::Float(value), ExactTarget::Bool)
+        .map(ExactConverted::as_bool)
+        .map_err(|err| err.map_message(|_| format!("cannot convert NaN at row {row} to bool")))
+}
+
 /// A numeric value tested for exact conversion into an [`ExactTarget`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ExactValue {

@@ -73,12 +73,7 @@ impl CellWrites<'_> {
     /// frame at the row's label. O(columns + cells written).
     pub fn data_row_after(&self, row: usize) -> Result<DataFrame> {
         let frame = self.frame();
-        if row >= frame.height() {
-            return Err(VolasError::Index(format!(
-                "row {row} is out of bounds for height {}",
-                frame.height()
-            )));
-        }
+        crate::bounds::check_pos(row, frame.height(), "row")?;
         let keep: Vec<usize> = (0..frame.columns.len()).collect();
         crate::admit_column_bytes(1, frame.columns.iter(), "frame slice bytes", |c| {
             c.slice_bytes(row, row + 1)
@@ -137,6 +132,7 @@ impl DataFrame {
     /// one or one per row, its rows are in range, and its values convert to the
     /// column's dtype ([`Column::assignable`]); the first failure is the error. A write
     /// selecting no row changes nothing: it is dropped unchecked.
+    #[doc(hidden)]
     pub fn check_writes(
         &mut self,
         writes: Vec<CellWrite>,
@@ -277,19 +273,29 @@ impl DataFrame {
 
     /// Admit and execute per-column cell replacements (`fillna`, `where`, `mask`,
     /// `replace`) across the whole frame under one [`crate::MaterializationPlan`].
+    #[doc(hidden)]
     pub fn replace_cells<'a, F: Fn(usize) -> bool, E>(
         &'a self,
-        mut plan: impl FnMut(usize, &'a Column) -> std::result::Result<CellReplacement<'a, F>, E>,
+        plan: impl FnMut(usize, &'a Column) -> Result<std::result::Result<CellReplacement<'a, F>, E>>,
+    ) -> Result<std::result::Result<Vec<Column>, E>> {
+        self.replace_cells_in_budget(plan, &mut crate::MemoryBudget::host_default())
+    }
+
+    /// [`Self::replace_cells`] bounded by `budget`.
+    #[doc(hidden)]
+    pub fn replace_cells_in_budget<'a, F: Fn(usize) -> bool, E>(
+        &'a self,
+        mut plan: impl FnMut(usize, &'a Column) -> Result<std::result::Result<CellReplacement<'a, F>, E>>,
+        budget: &mut crate::MemoryBudget,
     ) -> Result<std::result::Result<Vec<Column>, E>> {
         let mut plans = Vec::with_capacity(self.width());
         for (pos, col) in self.columns().iter().enumerate() {
-            match plan(pos, col) {
+            match plan(pos, col)? {
                 Ok(planned) => plans.push(planned),
                 Err(error) => return Ok(Err(error)),
             }
         }
         let ops: Vec<crate::ColumnOp> = plans.iter().map(CellReplacement::op).collect();
-        let mut budget = crate::MemoryBudget::host_default();
         let mut scope = budget.scope();
         let mut admitted = crate::ColumnOpPlan::for_ops(self.columns(), &ops, "replaced frame bytes")
             .admit(&mut scope)?;
@@ -306,6 +312,7 @@ impl DataFrame {
     }
 
     /// Rows `[start, end)` at their labels. O(columns * rows).
+    #[doc(hidden)]
     pub fn data_rows(&self, start: usize, end: usize) -> Result<DataFrame> {
         self.slice_rows(start, end, super::SliceMode::ReadOnly)
     }

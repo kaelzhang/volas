@@ -187,25 +187,24 @@ def test_datetime_and_str_to_bool_and_series_str_to_numeric_raise_dtype_error(en
 @pytest.mark.parametrize("entry", ["series", "frame", "exec"])
 @pytest.mark.parametrize("dtype", ["U4", "S4"])
 @pytest.mark.parametrize("na_value", [0, -1, 12345, 3.5])
-def test_non_text_na_value_for_text_targets_formats_like_numpy(entry, dtype, na_value):
+def test_non_text_na_value_for_text_targets_raises_dtype_error(entry, dtype, na_value):
     df = DataFrame({"x": ["ok", None]})
-    got = _export(df, entry, dtype=dtype, na_value=na_value)
-    expected = np.array(["ok", str(na_value)]).astype(dtype)
-    assert got.dtype == expected.dtype
-    np.testing.assert_array_equal(got, expected)
+    with pytest.raises(errors.DTypeError) as ei:
+        _export(df, entry, dtype=dtype, na_value=na_value)
+    assert isinstance(ei.value, TypeError)
 
 
 @pytest.mark.parametrize("entry", ["series", "frame", "exec"])
-def test_non_ascii_non_text_na_value_for_bytes_target_raises_invalid_cast_value_error(entry):
+def test_non_ascii_non_text_na_value_for_bytes_target_raises_dtype_error(entry):
     class _Cafe:
         def __str__(self):
             return "café"
 
     df = DataFrame({"x": ["ok", None]})
     for dtype in ("S8", "S"):
-        with pytest.raises(errors.InvalidCastValueError) as ei:
+        with pytest.raises(errors.DTypeError) as ei:
             _export(df, entry, dtype=dtype, na_value=_Cafe())
-        assert isinstance(ei.value, ValueError)
+        assert isinstance(ei.value, TypeError)
 
 
 @pytest.mark.parametrize("entry", ["series", "frame", "exec"])

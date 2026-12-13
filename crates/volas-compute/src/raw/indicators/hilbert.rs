@@ -63,32 +63,30 @@ pub(crate) const MAMA_LOOKBACK: usize = LB_PERIOD;
 use crate::raw::smoothing::Weighted;
 use volas_numeric::scale::{ScalePower, ScaledState};
 
-/// MAMA batch values and the same terminal state used by row continuation.
-pub fn mama_pass(price: &[f64], fast_limit: f64, slow_limit: f64, want_fama: bool, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+/// MAMA batch values admitted under `workspace`.
+pub fn mama_pass(
+    price: &[f64],
+    fast_limit: f64,
+    slow_limit: f64,
+    want_fama: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = price.len();
-    let Some(values) = states.reserve_output(n) else {
-        return Vec::new();
-    };
+    let values = workspace.alloc_vec(n, 0)?;
     let mut out = crate::buf::OutBuf::from_reserved(values, n, LB_PERIOD);
     if n <= PERIOD_START {
-        return out.finish();
+        return Ok(out.finish());
     }
     let mut average = MamaState::default();
     let mut core = HtCoreState::seed(price, PERIOD_START);
-    let mut from = PERIOD_START;
-    while from < n {
-        let end = states.next_end(from + 1, n);
-        core.steps(price, from..end, |_, i, b| {
-            mama_step(&b, price[i], fast_limit, slow_limit, &mut average);
-            if i >= LB_PERIOD {
-                // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
-                unsafe { out.set(i, average.value(want_fama)) };
-            }
-        });
-        states.record(end - 1, n, |out| { out.extend(core.serialize()); out.extend(average.words()); });
-        from = end;
-    }
-    out.finish()
+    core.steps(price, PERIOD_START..n, |_, i, b| {
+        mama_step(&b, price[i], fast_limit, slow_limit, &mut average);
+        if i >= LB_PERIOD {
+            // SAFETY: `steps` checked its span against `price`, so `i < n`, the buffer's length.
+            unsafe { out.set(i, average.value(want_fama)) };
+        }
+    });
+    Ok(out.finish())
 }
 
 // --- state-carry: resume the Hilbert core (additive; fallback stays correct) ----
@@ -195,7 +193,7 @@ impl TrendModeRun {
 /// Final state for `MAMA`/`FAMA`: core ‖ `[mama, fama, prev_phase, scale]`. The adaptive
 /// `alpha` is a pure function of the (carried) core's `i1`/`q1`, so only the two
 /// running averages and the previous phase are carried. `None` under the warm-up.
-fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
+pub(crate) fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
     let n = price.len();
     if n <= PERIOD_START {
         return None;
@@ -215,9 +213,9 @@ fn mama_final_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<V
     Some(core.serialize_with_tail(&average.words()))
 }
 
-/// Final state for `MAMA`/`FAMA` (alias used by the dispatch table).
-pub(crate) fn mama_state(price: &[f64], fast_limit: f64, slow_limit: f64) -> Option<Vec<f64>> {
-    mama_final_state(price, fast_limit, slow_limit)
+/// Extract the unscaled MAMA value from a serialized MAMA state.
+pub(crate) fn mama_value_from_state(state: &[f64]) -> Option<f64> {
+    Some(MamaState::read_in::<false>(state.get(CORE_STATE_LEN..)?)?.value(false))
 }
 
 /// Dimensionless adaptive smoothing factor `alpha` from the Hilbert core's

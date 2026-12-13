@@ -4,7 +4,7 @@ use volas_core::column::{
     ArithOp, BinOp, BoolOp, CastTarget, CmpOp, UnaryOp as ColumnUnaryOp, arith_f64,
     compare_numeric, kleene, neg_numeric,
 };
-use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, ColumnOpPlan, DType, Result, Scalar, VolasError};
 
 use crate::types::{Op, UnaryOp};
@@ -91,17 +91,12 @@ pub(crate) fn at(column: &Column, row: usize) -> Option<Value> {
 }
 
 fn collect_fixed<T: Copy>(
-    rows: usize, dtype: DType, nullable: bool, default: T, workspace: Option<AdmittedWorkspace>,
+    rows: usize, dtype: DType, nullable: bool, default: T, workspace: &AdmittedWorkspace,
     values: impl Iterator<Item = Result<Option<T>>>,
     column: impl FnOnce(Vec<T>, volas_core::Validity) -> Result<Column>,
 ) -> Result<Column> {
     let plan = ColumnOpPlan::for_fixed_output(dtype, rows, nullable, "directive column operation");
-    let mut host_budget = MemoryBudget::host_default();
-    let mut host_scope = host_budget.scope();
-    let mut admitted = match workspace {
-        Some(workspace) => plan.admit_in_workspace(workspace, 0)?,
-        None => plan.admit(&mut host_scope)?,
-    };
+    let mut admitted = plan.admit_in_workspace(workspace, 0)?;
     let slot = admitted.slot(0);
     let mut out = admitted.plan_mut().alloc_vec(slot, rows)?;
     let validity = if nullable {
@@ -117,7 +112,6 @@ fn collect_fixed<T: Copy>(
         volas_core::Validity::dense()
     };
     admitted.finish();
-    host_scope.commit();
     column(out, validity)
 }
 
@@ -143,17 +137,10 @@ fn arithmetic_op(op: Op) -> Option<ArithOp> {
     })
 }
 
-fn budget(workspace: Option<&AdmittedWorkspace>) -> MemoryBudget {
-    match workspace {
-        Some(workspace) => MemoryBudget::with_cap(Some(workspace.remaining_bytes().unwrap_or(0))),
-        None => MemoryBudget::host_default(),
-    }
-}
-
-pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
+pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, workspace: &AdmittedWorkspace) -> Result<Column> {
     if op == UnaryOp::Neg {
         let dtype = if c.dtype().is_float() { DType::F64 } else { DType::I64 };
-        let mut budget = budget(workspace.as_ref());
+        let mut budget = workspace.sub_budget(c.len(), 0)?;
         let promoted = c.astype_in_budget(CastTarget::DType(dtype), &mut budget)?;
         return promoted.unary_in_budget(ColumnUnaryOp::Neg, &mut budget).map_err(|error| {
             if matches!(error, VolasError::Overflow(_)) {
@@ -170,16 +157,16 @@ pub(crate) fn unary_column(op: UnaryOp, c: &Column, origin: usize, workspace: Op
     collect_fixed(c.len(), DType::Bool, c.null_count() != 0, false, workspace, values, Column::bool_with)
 }
 
-pub(crate) fn binary_column(op: Op, l: &Column, r: &Column, origin: usize, workspace: Option<AdmittedWorkspace>) -> Result<Column> {
+pub(crate) fn binary_column(op: Op, l: &Column, r: &Column, origin: usize, workspace: &AdmittedWorkspace) -> Result<Column> {
     if l.len() != r.len() {
         return Err(VolasError::Shape("directive operands have different lengths".into()));
     }
     if let Some(op) = cmp_op(op) {
-        return l.compare_in_budget(r.into(), op, &mut budget(workspace.as_ref()));
+        return l.compare_in_budget(r.into(), op, &mut workspace.sub_budget(l.len(), 0)?);
     }
     if let Some(op) = arithmetic_op(op) {
         if l.dtype() == DType::F64 && r.dtype() == DType::F64 {
-            return l.arith_in_budget(r.into(), op, &mut budget(workspace.as_ref()));
+            return l.arith_in_budget(r.into(), op, &mut workspace.sub_budget(l.len(), 0)?);
         }
         // Match the hot step's pairwise precision gate and f64 result dtype.
         let apply = |row| arith_f64(l.numeric_scalar_at(row)?, r.numeric_scalar_at(row)?, op)
@@ -242,6 +229,7 @@ mod traversal_tests {
         ];
         let comparisons = [(Op::Lt, CmpOp::Lt), (Op::Le, CmpOp::Le), (Op::Eq, CmpOp::Eq),
             (Op::Ne, CmpOp::Ne), (Op::Ge, CmpOp::Ge), (Op::Gt, CmpOp::Gt)];
+        let workspace = volas_core::MemoryBudget::host_default().workspace("element test");
         for left in &columns {
             for right in &columns {
                 for (op, cmp) in comparisons {
@@ -249,7 +237,7 @@ mod traversal_tests {
                         let l = left.slice(start, end).unwrap();
                         let r = right.slice(start, end).unwrap();
                         let expected = l.compare(&r, cmp).unwrap();
-                        let actual = binary_column(op, &l, &r, 0, None).unwrap();
+                        let actual = binary_column(op, &l, &r, 0, &workspace).unwrap();
                         assert_eq!(actual.as_bool(), expected.as_bool(), "{op:?}, range {start}..{end}");
                         assert_eq!(actual.validity(), expected.validity());
                     }
@@ -260,21 +248,22 @@ mod traversal_tests {
 
     #[test]
     fn crossings_keep_the_prior_row_and_exact_integer_boundary() {
+        let workspace = volas_core::MemoryBudget::host_default().workspace("element test");
         let l = Column::i64(vec![0, 9_007_199_254_740_993, 0]);
         let r = Column::f64(vec![9_007_199_254_740_992.0; 3]);
         for (op, middle, last) in [(Op::Cross, true, true), (Op::CrossUp, true, false), (Op::CrossDown, false, true)] {
-            let result = binary_column(op, &l, &r, 0, None).unwrap();
+            let result = binary_column(op, &l, &r, 0, &workspace).unwrap();
             assert_eq!(result.is_valid(0), op == Op::CrossUp);
             if op == Op::CrossUp { assert_eq!(result.get_f64(0), 0.0); }
             assert_eq!(result.get_f64(1), f64::from(u8::from(middle)));
             assert_eq!(result.get_f64(2), f64::from(u8::from(last)));
-            let slice = binary_column(op, &l.slice(1, 3).unwrap(), &r.slice(1, 3).unwrap(), 0, None).unwrap();
+            let slice = binary_column(op, &l.slice(1, 3).unwrap(), &r.slice(1, 3).unwrap(), 0, &workspace).unwrap();
             // A slice starts a new traversal and must not read outside its boundary.
             if op != Op::CrossDown { assert!(!slice.is_valid(0)); }
         }
         let missing = Column::f64(vec![f64::NAN; 3]);
         for op in [Op::Add, Op::Sub, Op::Mul, Op::Div] {
-            assert!(binary_column(op, &l, &missing, 0, None).is_err());
+            assert!(binary_column(op, &l, &missing, 0, &workspace).is_err());
         }
     }
 }

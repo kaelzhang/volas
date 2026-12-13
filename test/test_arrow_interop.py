@@ -631,9 +631,9 @@ def _utf8(offsets, data):
     ids=["non-monotonic", "bad-utf8", "split-char", "out-of-range"],
 )
 def test_malformed_arrow_strings_raise_value_error_on_every_import_path(arr):
-    with pytest.raises(ValueError, match="Arrow"):
+    with pytest.raises(ValueError, match="invalid string buffer"):
         volas.Series.from_arrow(arr)
-    with pytest.raises(ValueError, match="Arrow"):
+    with pytest.raises(ValueError, match="invalid string buffer"):
         volas.DataFrame.from_arrow(pa.table({"a": arr}))
 
 

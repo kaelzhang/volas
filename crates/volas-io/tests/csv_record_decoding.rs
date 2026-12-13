@@ -48,25 +48,33 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
-fn epoch_rounding_is_exact_without_joining_digits() {
-    for (unit, tie) in [("ns", "2.5"), ("us", "0.0025"), ("ms", "0.0000025"), ("s", "0.0000000025")] {
+fn epoch_parsing_is_exact_without_joining_digits() {
+    for (unit, exact, sub_ns) in [
+        ("ns", "2.", "2.5"),
+        ("us", "0.002", "0.0025"),
+        ("ms", "0.000002", "0.0000025"),
+        ("s", "0.000000002", "0.0000000025"),
+    ] {
         for (sign, multiplier) in [("", 1), ("-", -1)] {
-            for (suffix, expected) in [("0", 2), ("1", 3)] {
-                let text = format!("{sign}{tie}{}{suffix}", "0".repeat(128 * 1024));
-                let (value, peak) = measure(|| epoch_text_to_ns(&text, unit));
-                assert_eq!(value.unwrap(), expected * multiplier);
-                assert_eq!(peak, 0, "epoch conversion allocated {peak} bytes");
-            }
+            let exact_text = format!("{sign}{exact}{}0", "0".repeat(128 * 1024));
+            let (value, peak) = measure(|| epoch_text_to_ns(&exact_text, unit));
+            assert_eq!(value.unwrap(), 2 * multiplier);
+            assert_eq!(peak, 0, "exact epoch conversion allocated {peak} bytes");
+
+            let lossy_text = format!("{sign}{sub_ns}{}1", "0".repeat(128 * 1024));
+            let (err, peak) = measure(|| epoch_text_to_ns(&lossy_text, unit));
+            assert!(matches!(err, Err(VolasError::PrecisionLoss(_))), "{err:?}");
+            assert!(peak < 2048, "epoch error allocated {peak} live bytes");
         }
     }
-    for (text, expected) in [
-        ("+15e-1", 2), ("-15e-1", -2), ("-.5", 0), ("2.499999999999999999999999999999999999999", 2),
-        ("9223372036854775807.4999", i64::MAX), ("-9223372036854775807.4999", i64::MIN + 1),
+    for text in [
+        "+15e-1", "-15e-1", "-.5", "2.499999999999999999999999999999999999999",
+        "9223372036854775807.4999", "-9223372036854775807.4999",
     ] {
-        assert_eq!(epoch_text_to_ns(text, "ns").unwrap(), expected);
+        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::PrecisionLoss(_))), "{text}");
     }
-    for text in ["9223372036854775807.5", "-9223372036854775807.5", "-9223372036854775808"] {
-        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::Overflow(_))));
+    for text in ["9223372036854775808", "-9223372036854775808"] {
+        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::Overflow(_))), "{text}");
     }
     for text in ["\u{1}🧪".repeat(64 * 1024), format!("9223372036854775808.{}", "0".repeat(128 * 1024))] {
         let (error, peak) = measure(|| epoch_text_to_ns(&text, "ns"));

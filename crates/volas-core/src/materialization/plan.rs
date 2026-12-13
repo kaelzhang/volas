@@ -445,7 +445,7 @@ impl MaterializationPlan {
                 scope.check_transient(self.row_count, peak, self.role)?;
             }
         }
-        Ok(self.into_admitted())
+        Ok(self.into_admitted(scope.limit(), scope.cap_source()))
     }
 
     /// Admit a single-shot host-bounded plan whose temporary budget does not outlive
@@ -455,11 +455,12 @@ impl MaterializationPlan {
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
+        let budget = MemoryBudget::host_default();
         let peak = self.peak_bytes();
         if peak > 0 {
-            MemoryBudget::host_default().check_transient(self.row_count, peak, self.role)?;
+            budget.check_transient(self.row_count, peak, self.role)?;
         }
-        Ok(self.into_admitted())
+        Ok(self.into_admitted(budget.limit(), budget.cap_source()))
     }
 
     /// Admit the structural peak and let the workspace use unused request capacity
@@ -477,17 +478,19 @@ impl MaterializationPlan {
     }
 
     /// Redeem the complete peak of a child plan from a previously admitted workspace.
-    pub fn admit_in_workspace(self, workspace: super::AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedPlan> {
+    pub fn admit_in_workspace(self, workspace: &super::AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedPlan> {
         if self.allocation_failed {
             return Err(super::reservation_error(self.row_count, self.role));
         }
         workspace.check(self.row_count, live_bytes.saturating_add(self.peak_bytes()))?;
-        Ok(self.into_admitted())
+        Ok(self.into_admitted(workspace.parent_limit(), workspace.cap_source()))
     }
 
-    fn into_admitted(self) -> AdmittedPlan {
+    fn into_admitted(self, parent_limit: u128, cap_source: super::budget::CapSource) -> AdmittedPlan {
         AdmittedPlan::new(
             self.role,
+            parent_limit,
+            cap_source,
             #[cfg(debug_assertions)]
             self.slots,
         )
@@ -510,7 +513,7 @@ fn a_child_plan_with_failed_metadata_cannot_redeem_the_workspace() {
     // A failed sharing-table or audit-slot reservation invalidates the plan
     // even when the sum of its successfully registered slots is zero.
     child.allocation_failed = true;
-    assert!(matches!(child.admit_in_workspace(workspace, 0),
+    assert!(matches!(child.admit_in_workspace(&workspace, 0),
         Err(crate::VolasError::Memory(message)) if message == "cannot reserve 1 child plan"));
 }
 

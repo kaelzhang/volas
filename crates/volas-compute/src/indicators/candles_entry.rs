@@ -1,12 +1,12 @@
 //! Typed column entry points for candlestick pattern recognizers.
 
-use std::borrow::Cow;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, Result, VolasError};
+use crate::IndicatorOptions;
 
 use crate::column_kernel::batch::evaluate;
-use crate::column_kernel::{contiguous_input, contiguous_input_bytes, dense_output};
+use crate::column_kernel::{contiguous_inputs_bytes, dense_output, stage_contiguous_inputs};
 use crate::missing::{KernelClock, is_dense_float, validate_inputs_at};
 use crate::raw::indicators as raw;
 
@@ -28,15 +28,10 @@ fn evaluate_candle(
         let len = inputs[0].len();
         let clock = KernelClock::Window { span: reach.saturating_add(1) };
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
-        let staging: u128 = inputs.iter().map(|input| contiguous_input_bytes(input)).sum();
+        let staging = contiguous_inputs_bytes(&inputs);
         let output_bytes = len as u128 * size_of::<f64>() as u128;
         return dense_output(len, reach, staging + output_bytes, budget, |workspace| {
-            let mut operands: [Cow<'_, [f64]>; 4] = std::array::from_fn(|_| Cow::Borrowed(&[] as &[f64]));
-            let mut live = 0;
-            for (destination, input) in operands.iter_mut().zip(inputs) {
-                *destination = contiguous_input(input, workspace, live)?;
-                live += contiguous_input_bytes(input);
-            }
+            let (operands, live) = stage_contiguous_inputs(inputs, workspace)?;
             kernel(std::array::from_fn(|i| operands[i].as_ref()), &workspace.with_resident(live))
         });
     }

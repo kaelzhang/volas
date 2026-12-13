@@ -61,7 +61,37 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 
 列构造器：`Column::f64`、`Column::i64`、`Column::bool`、`Column::str`。取值用 `Column::to_f64_vec`（拥有所有权，按 `float64` 精确表示检查整数与 datetime 纪元纳秒值：`±2**53` 内均精确，范围外如 `2**60` 被接受、`2**53 + 1` 返回 `VolasError::PrecisionLoss`）、`Column::as_f64`（借用，非 `f64` 返回 `None`）、`Column::is_valid`（逐单元格 NA 检查）、`Column::len`、`Column::dtype`。
 
-原点追踪与缓存指令位于 `volas::directive::LiveFrame`（也在顶层重导出为 `volas::LiveFrame`），`DataFrame` 保持纯列式表格。开区间终点 `origin + height` 必须能由 `usize` 表示，带缓存指令的帧还要求 `origin + height <= 2^53`。通过 `LiveFrame::append_rows` 或 `LiveFrame::append_folded` 追加行时，若超出该上限会在发布任何行变更前返回 `VolasError::Overflow`。通过 `LiveFrame::with_continuation` 恢复非零原点或延续历史必须在尚未缓存指令、原点为 0 且未保留前导历史的帧上进行（否则返回 `VolasError::Value`）。`LiveFrame::install_computed` 与 `LiveFrame::set_computed` 在 `origin + height` 超出 `2^53` 时返回 `VolasError::Overflow`。
+原点追踪与缓存指令位于 `volas::directive::LiveFrame`（也在顶层重导出为 `volas::LiveFrame`），`DataFrame` 保持纯列式表格。使用 `LiveFrame::new` 创建无界实时帧，或使用 `LiveFrame::bounded(frame, window, declared, options, budget)` 创建固定滚动窗口帧；通过 `LiveFrame::install_computed` 安装缓存指令列，通过 `LiveFrame::append_rows` 或 `LiveFrame::append_folded` 追加实时行，并通过 `LiveFrame::refresh_cached` 刷新过期缓存列。只读与派生访问通过 `frame`、`into_frame`、`data_frame`、`height`、`width`、`origin`、`logical_range`、`is_warmed`、`has_computed`、`is_computed`、`has_stale_computed`、`slice_rows` 和 `try_clone` 完成。
+
+实时流式入口（`bounded`、`install_computed`、`append_rows`、`append_folded`、`refresh_cached`、`slice_rows`、`try_clone`）接收调用方的 `&mut MemoryBudget`，在每一步实时操作中统一执行内存上限；一次性构造和编辑操作则使用宿主机物理内存上限。开区间终点 `origin + height` 必须能由 `usize` 表示，带缓存指令的帧还要求 `origin + height <= 2^53`：`LiveFrame::append_rows` 与 `LiveFrame::append_folded` 若超出该上限会在发布任何行变更前返回 `VolasError::Overflow`，`LiveFrame::install_computed` 在 `origin + height` 超出 `2^53` 时同样返回 `VolasError::Overflow`。
+
+```rust
+use volas::{Column, DataFrame, IndicatorOptions, LiveFrame, MemoryBudget};
+use volas::directive::parse;
+
+let mut budget = MemoryBudget::host_default();
+let initial = DataFrame::new(
+    vec!["close".into()],
+    vec![Column::f64(vec![1.0, 2.0, 3.0])],
+    None,
+).unwrap();
+let mut live = LiveFrame::new(initial).unwrap();
+let ast = (*parse("ma:2").unwrap()).clone();
+live.install_computed("ma:2", ast, IndicatorOptions::default(), &mut budget).unwrap();
+
+let more = DataFrame::new(
+    vec!["close".into()],
+    vec![Column::f64(vec![4.0, 5.0])],
+    None,
+).unwrap();
+live.append_rows(&more, &mut budget).unwrap();
+assert!(live.has_stale_computed());
+live.refresh_cached(None, &mut budget).unwrap();
+assert!(!live.has_stale_computed());
+
+let ma = live.frame().column("ma:2").unwrap().to_f64_vec().unwrap();
+assert_eq!(ma[4], 4.5); // (4.0 + 5.0) / 2
+```
 
 `DataFrame::series(name)` 和 `series_at(position)` 将 Frame 已接纳的形状传给 Series；`series_rows(name, start, end)` 直接提取最终夹取的行范围，不先克隆完整索引。`series_at` 对越界列位置会像索引 `columns()` 一样 panic；任意独立 parts 仍使用受检的 `Series::new`。
 
@@ -72,7 +102,7 @@ assert_eq!(close.as_f64(), Some(&[10.5, 10.5, 13.0][..])); // 借用切片（仅
 
 Rust 写入会在发布前检查完整选择：`Column::scatter` 检查位置和值数量，`DataFrame::append` 在提交前检查 schema、值和一份索引接纳计划。实时累积与未闭合形成柱由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）统一封装，内部折叠布局与开盘周期辅助均为 crate 私有；带缓存指令执行与有界窗口状态由 `volas::directive::LiveFrame` 承担，`DataFrame` 保持纯列式表格。`Series::from_column` 和 `DataFrame::from_columns` 根据接纳的形状构建受检位置索引；NumPy 与 DLPack 导出由 Column owner 完成一次类型分派。DLPack tensor、shape 和 keepalive 共用一份分配；Series factory 继承物理列存储的长度可表示性，任意独立位置长度仍需受检。
 
-单元格折叠由 `Column::check_fold` 校验，操作参数为 `volas_core::CombineOp`（例如由 `volas::time::Agg::as_combine_op` 获得）；分组归约通过 `RowGroups::reduce` 执行。底层折叠提交路径均为私有。
+单元格折叠由 `Column::check_fold` 校验，操作参数为 `volas::CombineOp`（例如由 `volas::time::Agg::as_combine_op` 获得）；分组归约通过 `RowGroups::reduce` 执行。底层折叠提交路径均为私有。
 
 Rust 归约接纳保存不可变位置切片或拥有型 Range，不能依赖任意 Clone 迭代器。`RowGroups::new` / `from_offsets` 一次验证分组数量、非空及每个位置；不可变凭证经 `groups.reduce(&column, op)` / `groups.reduce_with_spare(&column, op, spare_rows, spare_bytes)` 可供同一已接纳源高度的各列复用。密集选择复用输入有限性事实，稀疏选择不会扫描整列。
 
@@ -104,7 +134,7 @@ assert_eq!(checked.unwrap(), volume);
 assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true]).unwrap()).is_err());
 ```
 
-在所有构建模式下，`Column::is_valid` 和 `volas_core::Bitmap::get` 收到越界下标都会触发 panic。`Validity::is_valid` 会检查实际位图的长度。独立的全有效掩码没有长度，读取对应列时才会检查行下标。
+在所有构建模式下，`Column::is_valid` 收到越界下标都会触发 panic。`Validity::is_valid` 会检查实际位图的长度。独立的全有效掩码没有长度，读取对应列时才会检查行下标。
 
 指标的预热行也是 NA——例如 2 周期 SMA 在头部有一个 NA 行：
 
@@ -162,7 +192,7 @@ assert_eq!(stringify(&*ast), "ma:20");
 
 directive 的形态是 `name:arg0,arg1,...@col0,col1,...`——`name` 是指标，`:` 后是它的参数，`@` 后是输入列（各有合理默认，例如 `close`）。多输出指标把每条线暴露为 `name.subcommand`（`macd.signal`、`boll.upper`、`kdj.k`）。所有 directive 的确切参数、默认值与 sub-command 见 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md)。
 
-Rust 调用方通过 `volas::directive::parse` 或 `volas_directive::bind_frame` 获得经过校验、不可变更内部表示的 `volas::directive::Ast`。通过 `node()` 与 `continuation()` 查看它；命令参数提供只读的 `values()`、`spec()` 与 `bare()` 访问器。执行、lookback 与续算 API 都接受 `&Ast`。binder 在绑定时一次性准备续算计划，包括其中的有状态子树及其隐藏输入列。`stringify` 接受 `&Ast` 或宽松的 `&volas_directive::types::Form`，使用同一个规范渲染器。
+`volas::directive::parse` 返回经过校验、不可变更内部表示的 `volas::directive::Ast`。`execute`、`lookback` 与 `stringify` 都接受 `&Ast`。
 
 预热长度（出现第一个有效值之前的行数）无需计算即可获得：
 
@@ -173,14 +203,67 @@ let ast = parse("ma:20").unwrap();
 assert_eq!(lookback(&ast), 19); // 20 周期 SMA 有 19 个预热行
 ```
 
-### 列计算内核
+### 指标选项
 
-directive 和 `compute` 的列入口分别读取有效位与载荷。`IndicatorOptions` 指定有效 NaN 的处理方式与时钟。观测时钟跳过缺失行，位置时钟按经过的行推进。正负无穷作为有效值参与计算。
-[缺失与非有限输入](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)
+directive 引擎分别读取有效位与载荷。`volas::IndicatorOptions` 指定有效 `NaN` 的处理方式（`NanPolicy`：`Propagate`、`Omit`、`Raise`）以及缺失行是否推进 `Clock`（`Observations` 或 `Positions`）。在 `Clock::Observations` 下，缺失行不改变递推状态。正负无穷作为有效值参与计算。参见 [缺失与非有限输入](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)。
 
-窗口调用与参数错误示例见 [compute crate 指南](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)。
+## 通用滚动与 EWM 窗口
 
-## 读取 CSV
+`volas::compute::window` 提供基于行位置的滚动、扩展（`window = usize::MAX`）和指数加权（EWM）列统计：
+
+- **类型化请求**：`WindowRequest::Trailing`（配合 `WindowMetric` 与 `ReductionOptions`）以及 `WindowRequest::Ewm`（配合 `EwmMetric`、`Clock` 与 `NanPolicy`）。通过 `WindowRequest::run`（或 `run_from`）在单列上执行，或通过 `WindowRequest::run_frame` 在整个 `DataFrame` 上执行。
+- **便捷函数**：`count`、`sum`、`mean`、`min`、`max`、`median`、`mode`、`var`、`std`、`sem`、`dev`、`skew`、`kurt`、`nunique`、`quantile`、`rank`、`cov`、`corr`、`ewm_sum`、`ewm_mean`、`ewm_var`、`ewm_std`、`ewm_cov`、`ewm_corr`。
+- **参数校验**：`validate_window`、`validate_alpha`、`validate_quantile` 与 `validate_rank` 可独立于数据校验参数。非法参数（如 `window == 0`、`min_periods > window`、`alpha` 超出 `(0, 1]`、`q` 超出 `[0, 1]`、不支持的 `RankMethod` 或配对列长度不一致）会在读取任何行前被拒绝，并以 `Err(VolasError::Value(_))` 返回（由 `WindowError` 转换而来）。
+
+```rust
+use volas::compute::window::{self, WindowMetric, WindowRequest};
+use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
+
+let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
+let mut budget = MemoryBudget::host_default();
+
+// 便捷函数：2 行向后滚动均值。
+let avg = window::mean(&values, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
+assert!(!avg.is_valid(0));
+assert_eq!(avg.to_f64_vec().unwrap()[3], 3.5);
+
+// 等价的类型化 WindowRequest（支持居中窗口与 run_frame）。
+let req = WindowRequest::Trailing {
+    window: 2,
+    min_periods: 2,
+    center: false,
+    metric: WindowMetric::Mean,
+    options: ReductionOptions::default(),
+};
+let via_req = req.run(&values, None, &mut budget).unwrap();
+assert_eq!(via_req.validity_mask(true).unwrap(), avg.validity_mask(true).unwrap());
+assert_eq!(&via_req.to_f64_vec().unwrap()[1..], &avg.to_f64_vec().unwrap()[1..]);
+
+// 非法参数在读取数据前即返回 VolasError::Value。
+let err = window::mean(&values, 0, 1, ReductionOptions::default(), &mut budget).unwrap_err();
+assert!(matches!(err, VolasError::Value(_)));
+```
+
+## 内存预算
+
+接受 `&mut volas::MemoryBudget` 的接口（如 `volas::compute::window` 函数和 `volas::time::FormingBar`）会将内存分配约束在预算上限之内，超出前返回 `VolasError::Memory`：
+
+- `MemoryBudget::host_default()`——以宿主机物理内存为上限；
+- `MemoryBudget::with_cap(Option<u64>)`——将上限设为 `min(cap, host_memory)`（不会超过宿主机物理内存）；
+- `budget.limit()`、`budget.committed()` 与 `budget.remaining()`——查看生效上限、当前已提交字节数与剩余容量。
+
+```rust
+use volas::MemoryBudget;
+
+let budget = MemoryBudget::with_cap(Some(64 * 1024 * 1024));
+assert!(budget.limit() <= 64 * 1024 * 1024);
+assert_eq!(budget.committed(), 0);
+assert_eq!(budget.remaining(), budget.limit());
+```
+
+一次性构造与编辑操作（`DataFrame::append`、`Column::append`、`Index::new`、`scatter` 等不接收 `MemoryBudget` 的接口）均按宿主机物理内存上限进行分配检查。
+
+## 读写 CSV
 
 ```rust,no_run
 use volas::{read_csv, ReadCsvOptions};
@@ -191,6 +274,26 @@ println!("{} rows x {} cols", df.height(), df.width());
 ```
 
 `path` 接受任意 `AsRef<Path>`（`&str`、`String`、`PathBuf`）。通过 `ReadCsvOptions`（`delimiter`、`has_header`、`na_values`、`keep_default_na`、`nan_to_na`）调整解析。默认保留有效 NaN。
+
+写入 CSV 可使用 `volas::write_csv`（流式写入任意 `std::io::Write`）或 `volas::write_csv_path`（写入文件），通过 `volas::WriteCsvOptions` 与 `volas::FloatFormat` 配置格式：
+
+```rust
+use volas::{write_csv, Column, DataFrame, FloatFormat, WriteCsvOptions};
+
+let df = DataFrame::new(
+    vec!["close".to_string()],
+    vec![Column::f64(vec![1.25, 2.5])],
+    None,
+).unwrap();
+let opts = WriteCsvOptions {
+    float_format: Some(FloatFormat::parse("%.2f").unwrap()),
+    index: false,
+    ..WriteCsvOptions::default()
+};
+let mut buf = Vec::new();
+write_csv(&df, &mut buf, &opts).unwrap();
+assert_eq!(String::from_utf8(buf).unwrap(), "close\n1.25\n2.50\n");
+```
 
 ## 时间框架累积（OHLCV 重采样）
 
@@ -214,7 +317,7 @@ Rust 增量输入可用 `volas::time::Cumulator::append`，开放周期的细粒
 
 `Cumulator::from_frame(&fine, tf, spec)` 构建并摄入初始批次，为消费式输出和首次实时追加预留容量；验证行为与 `new` 后调用 `append` 一致，仍延迟检查未闭合周期的错误。普通 `new` / `append` 构建器保留既有快照容量预算。
 
-`time::Agg::reduce` 拒绝空选择或越界选择。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
+`time::Agg::reduce` 对空选择返回 `NA`（`Agg::Count` 返回 `0`），对越界位置返回错误。`time::aggregate_period` 要求同一周期内非空、严格递增且不含 NaT 的 datetime bar；普通 `Index` 与 `DataFrame` 构造始终要求标签唯一。
 
 ## 错误处理
 
@@ -233,13 +336,12 @@ assert!(bad.is_err());
 
 ## crate 结构
 
-- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`DType`、`Scalar`、`Tz`、`Result`、`VolasError`），以及 `read_csv` 和 `TimeFrame`；
-- `directive`——`parse` / `execute` / `stringify` / `lookback`，以及 `Ast`；
-- `compute`——数值内核与技术指标（纯函数）；
-- `time`——时间框架累积（OHLCV 重采样）；
+- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`DType`、`Scalar`、`Tz`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
+- `directive`——`parse` / `execute` / `stringify` / `lookback`、`Ast` 与 `LiveFrame`；
+- `compute::window`——基于行位置的滚动、扩展与 EWM 窗口统计（`WindowRequest`、`WindowMetric`、`EwmMetric`、窗口函数、参数校验器与 `WindowError`）；
+- `time`——时间框架累积（`cumulate`、`aggregate_period`、`Cumulator`、`FormingBar`、`Agg`、`AggSpec`、`TimeFrame`、`Span`、`FoldOutcome`）。
 
-
-本 crate 通过单一依赖提供经过选择的受检接口，不再重导出完整 core 或其底层存储类型。
+本 crate 是 volas 工作区唯一的公开用户入口，通过单一依赖提供受检接口。内部子 crate 与 `#[doc(hidden)]` 项不属于公开文档 API。
 
 ## 许可证
 

@@ -5,7 +5,8 @@
 //! without range has no swing.
 
 use crate::window;
-use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
+use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
+use crate::Clock;
 
 const NAN: f64 = f64::NAN;
 const INF: f64 = f64::INFINITY;
@@ -152,7 +153,7 @@ fn dpo_carries_an_infinite_displaced_price_into_ieee_arithmetic() {
     let close = [10.0, 20.0, -INF, 30.0, 40.0, 50.0];
     let codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::DetrendedPrice { period: 2 },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     )
     .unwrap();
     let ws = super::test_ws(1 << 16);
@@ -162,7 +163,7 @@ fn dpo_carries_an_infinite_displaced_price_into_ieee_arithmetic() {
     let mut state = codec.capture(&[&col], 0, 0..2, &ws).unwrap();
     for (row, want) in full.iter().enumerate().skip(2) {
         let got = super::unwrap_step(
-            codec.advance_row(&mut state, row, &[Some(close[row])], volas_core::Clock::Observations, &ws).unwrap(),
+            codec.advance_row(&mut state, row, &[Some(close[row])], crate::Clock::Observations, &ws).unwrap(),
         )
         .unwrap_or(f64::NAN);
         same(&[got], &[*want]);

@@ -1,4 +1,5 @@
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result};
+use volas_core::{Column, MemoryBudget, Result};
+use crate::IndicatorOptions;
 
 use crate::column_kernel::admit;
 use crate::missing::{classify_row, validate_inputs, KernelClock, KernelRow};
@@ -345,21 +346,34 @@ impl HilbertActivity {
                 let phase = self.phase.bar(bar);
                 [(phase * DEG2RAD).sin(), ((phase + 45.0) * DEG2RAD).sin()]
             }
-            HilbertLine::TrendLine => [
-                bar.price_units
-                    .unscale(self.trend.push(&self.prices, today, bar)),
-                0.0,
-            ],
+            HilbertLine::TrendLine => {
+                let value = bar
+                    .price_units
+                    .unscale(self.trend.push(&self.prices, today, bar));
+                if value.is_nan() {
+                    self.poisoned = true;
+                }
+                [value, 0.0]
+            }
             HilbertLine::TrendMode => {
                 let phase = self.phase.bar(bar);
                 let trend = self.trend.push(&self.prices, today, bar);
-                [
-                    f64::from(
-                        self.mode
-                            .decide(phase, bar.smooth_period, bar.smoothed, trend),
-                    ),
-                    0.0,
-                ]
+                if phase.is_nan()
+                    || bar.smooth_period.is_nan()
+                    || bar.smoothed.is_nan()
+                    || trend.is_nan()
+                {
+                    self.poisoned = true;
+                    [f64::NAN, 0.0]
+                } else {
+                    [
+                        f64::from(
+                            self.mode
+                                .decide(phase, bar.smooth_period, bar.smoothed, trend),
+                        ),
+                        0.0,
+                    ]
+                }
             }
             HilbertLine::Mama {
                 fast_limit,

@@ -1,5 +1,7 @@
 //! Budgeted branches of an open-period reduction.
 
+use std::sync::OnceLock;
+
 use super::*;
 use volas_core::{
     column::fold::{ColumnFold, FoldCellValue, FoldValue},
@@ -8,11 +10,21 @@ use volas_core::{
         reservation_error,
         state::{share_bytes, StateShare},
     },
-    Scalar,
+    DType, Scalar,
 };
 
 #[derive(Clone)]
 struct FoldText(StateShare<String>);
+
+impl FoldText {
+    fn retained_bytes(&self) -> u128 {
+        self.0.get().len() as u128 + share_bytes::<String>() as u128
+    }
+
+    fn identity(&self) -> usize {
+        self.0.identity()
+    }
+}
 
 impl AsRef<str> for FoldText {
     fn as_ref(&self) -> &str {
@@ -21,7 +33,13 @@ impl AsRef<str> for FoldText {
 }
 
 type FoldState = ColumnFold<FoldText>;
-type FoldBranch = StateShare<Vec<FoldState>>;
+
+struct BranchEntry {
+    state: FoldState,
+    text: Option<FoldText>,
+}
+
+type FoldBranch = StateShare<Vec<BranchEntry>>;
 
 /// The full current reduction and the state immediately before the latest bar.
 /// Cloning shares immutable branches. A candidate only copies the selected branch.
@@ -60,12 +78,28 @@ impl FoldLayout {
                     Ok(text)
                 })?;
             }
-            let mut state = state.try_map_text(|text| retain_text(text, &mut budget))?;
+            let mut prev_text: Option<FoldText> = None;
+            let mut state = state.try_map_text(|text| {
+                let retained = retain_text(text, &mut budget)?;
+                prev_text = Some(retained.clone());
+                Ok(retained)
+            })?;
             if let Some(previous) = &mut previous {
-                previous.push(state.try_clone_in(&mut budget)?);
+                previous.push(BranchEntry {
+                    state: state.try_clone_in(&mut budget)?,
+                    text: prev_text.clone(),
+                });
             }
-            state.push(observation(col, last, source.op), &mut budget, retain_text)?;
-            current.push(state);
+            let mut curr_text = prev_text;
+            state.push(observation(col, last, source.op), &mut budget, |text, b| {
+                let retained = retain_text(text, b)?;
+                curr_text = Some(retained.clone());
+                Ok(retained)
+            })?;
+            current.push(BranchEntry {
+                state,
+                text: curr_text,
+            });
         }
         let current = own_branch(current)?;
         let previous = previous.map(own_branch).transpose()?;
@@ -83,6 +117,23 @@ impl CheckpointFold {
     #[cfg(test)]
     pub(crate) fn has_previous(&self) -> bool {
         self.previous.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn branch_storage_bytes(width: usize) -> u128 {
+        (width as u128).saturating_mul(std::mem::size_of::<BranchEntry>() as u128)
+            .saturating_add(share_bytes::<Vec<BranchEntry>>() as u128)
+    }
+
+    /// Measured retained heap bytes of both checkpoint branches (branch vectors,
+    /// `StateShare` headers, `ColumnFold` float-sum accumulators, and retained
+    /// `FoldText` buffers deduplicated when shared between `current` and `previous`).
+    pub(crate) fn retained_bytes(&self) -> u128 {
+        let mut total = branch_bytes(&self.source, &self.current, None);
+        if let Some(previous) = &self.previous {
+            total = total.saturating_add(branch_bytes(&self.source, previous, Some(&self.current)));
+        }
+        total
     }
 
     /// Check the admitted bar's raw schema and effective aggregation identity.
@@ -188,12 +239,22 @@ impl CheckpointFold {
         let mut values = reserve_values(width, &scope)?;
         let mut candidate = reserve_branch(width, &mut scope)?;
         for (i, (source, &(dst, from, _))) in self.source.iter().zip(ops).enumerate() {
-            let mut state = match base {
-                Some(base) => base[i].try_clone_in(&mut scope)?,
-                None => ColumnFold::new(source.dtype, source.op, self.options, &mut scope)?,
+            let (mut state, mut text) = match base {
+                Some(base) => (
+                    base[i].state.try_clone_in(&mut scope)?,
+                    base[i].text.clone(),
+                ),
+                None => (
+                    ColumnFold::new(source.dtype, source.op, self.options, &mut scope)?,
+                    None,
+                ),
             };
             let input = observation(&raw.columns()[from], raw_row, source.op);
-            state.push(input, &mut scope, retain_text)?;
+            state.push(input, &mut scope, |s, b| {
+                let retained = retain_text(s, b)?;
+                text = Some(retained.clone());
+                Ok(retained)
+            })?;
             let value = state.finish_in_budget(&scope)?;
             if let volas_core::column::fold::FoldValue::Number(volas_core::Scalar::I64(v)) =
                 value.as_fold_value()
@@ -201,10 +262,10 @@ impl CheckpointFold {
                 check_i64(&dst_names[dst], v)?;
             }
             if let Some(prev) = previous.as_deref_mut() {
-                prev.push(self.current.get()[i].finish_in_budget(&scope)?);
+                prev.push(self.current.get()[i].state.finish_in_budget(&scope)?);
             }
             values.push(value);
-            candidate.push(state);
+            candidate.push(BranchEntry { state, text });
         }
         let branch = own_branch(candidate)?;
         scope.commit();
@@ -331,14 +392,59 @@ fn reserve_values(width: usize, budget: &MemoryBudget) -> Result<Vec<FoldCellVal
     reserve_rows(width, "fold candidate values")
 }
 
-fn reserve_branch(width: usize, scope: &mut volas_core::BudgetScope<'_>) -> Result<Vec<FoldState>> {
-    let bytes = width as u128 * std::mem::size_of::<FoldState>() as u128
-        + share_bytes::<Vec<FoldState>>() as u128;
+fn float_sum_accumulator_bytes() -> u128 {
+    static BYTES: OnceLock<u128> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mut probe = MemoryBudget::host_default();
+        let _ = ColumnFold::<()>::new(
+            DType::F64,
+            CombineOp::Sum,
+            ReductionOptions::default(),
+            &mut probe,
+        );
+        probe.committed()
+    })
+}
+
+fn branch_bytes(
+    source: &[SourceColumn],
+    branch: &FoldBranch,
+    dedup_against: Option<&FoldBranch>,
+) -> u128 {
+    let entries = branch.get();
+    let other = dedup_against.map(StateShare::get);
+    let mut total = (entries.capacity() as u128)
+        .saturating_mul(std::mem::size_of::<BranchEntry>() as u128)
+        .saturating_add(share_bytes::<Vec<BranchEntry>>() as u128);
+    let sum_bytes = float_sum_accumulator_bytes();
+    for (i, (col, entry)) in source.iter().zip(entries.iter()).enumerate() {
+        if col.dtype.is_float() && col.op == CombineOp::Sum {
+            total = total.saturating_add(sum_bytes);
+        }
+        if let Some(text) = &entry.text {
+            let shared = other
+                .and_then(|o| o.get(i))
+                .and_then(|o| o.text.as_ref())
+                .is_some_and(|o| o.identity() == text.identity());
+            if !shared {
+                total = total.saturating_add(text.retained_bytes());
+            }
+        }
+    }
+    total
+}
+
+fn reserve_branch(
+    width: usize,
+    scope: &mut volas_core::BudgetScope<'_>,
+) -> Result<Vec<BranchEntry>> {
+    let bytes = width as u128 * std::mem::size_of::<BranchEntry>() as u128
+        + share_bytes::<Vec<BranchEntry>>() as u128;
     scope.charge_persistent(width, bytes, "fold checkpoint state")?;
     reserve_rows(width, "fold checkpoint state")
 }
 
-fn own_branch(states: Vec<FoldState>) -> Result<FoldBranch> {
+fn own_branch(states: Vec<BranchEntry>) -> Result<FoldBranch> {
     #[cfg(test)]
     tests::maybe_fail_own_branch()?;
     StateShare::try_new(states, None, "fold checkpoint state")

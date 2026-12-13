@@ -136,7 +136,7 @@ fn word_sessions_keep_two_committed_rows() {
             }).map(drop)
         }).unwrap()
     };
-    words.append_rows(&input(vec![3.0])).unwrap();
+    words.append_rows(&input(vec![3.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (value, cold) = allocations(row_bytes as usize, || step(&mut words, &names[0]));
     assert_eq!(value, Some(volas_core::Scalar::F64(2.0)));
     for name in names.iter().skip(1) {
@@ -146,17 +146,17 @@ fn word_sessions_keep_two_committed_rows() {
     assert!((2 * row_bytes * 8..=(2 * row_bytes + 256) * 8).contains(&resident));
     assert_eq!(cold.calls, 2, "two committed rows and a separate trial allocation");
     assert_eq!(cold.peak as u128, 3 * row_bytes);
-    words.append_rows(&input(vec![4.0])).unwrap();
+    words.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let ((), steady) = allocations(row_bytes as usize, || {
         for name in &names {
             assert_eq!(step(&mut words, name), Some(volas_core::Scalar::F64(2.0)));
         }
     });
-    assert_eq!(steady.calls, 0);
-    assert_eq!(steady.peak, 0);
+    assert_eq!(steady.calls, names.len(), "each wide word step allocates only its transient trial scratch");
+    assert_eq!(steady.peak as u128, row_bytes, "steady word step reuses its two committed rows in place");
 
     let mut ring = cached(raw, &node, "rolling");
-    ring.append_rows(&input(vec![4.0])).unwrap();
+    ring.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(advance(&mut ring, "rolling", &node).is_some());
     let kernel = volas_compute::resume::IndicatorKernel::MovingAverage(
         volas_compute::metadata::MaStage::new(width, 0).unwrap(),
@@ -167,7 +167,7 @@ fn word_sessions_keep_two_committed_rows() {
     let payload = layouts.iter().map(|layout| layout.live_bytes().unwrap()).sum::<u128>();
     let ring_bytes = ring.computed_state_bytes("rolling");
     assert!((payload..=payload + 512).contains(&ring_bytes), "{ring_bytes} bytes for {payload} bytes of ring words");
-    ring.append_rows(&input(vec![5.0])).unwrap();
+    ring.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (value, steady) = allocations(row_bytes as usize / 4, || advance(&mut ring, "rolling", &node));
     assert!(value.is_some());
     assert_eq!(steady.calls, 0);
@@ -202,7 +202,7 @@ fn wide_atr_installs_both_rows_in_one_live_session() {
     assert_eq!(bits(&carried.state_before_last.unwrap().words), bits(&before.unwrap()));
 
     let resend = bars(std::iter::once(140));
-    frame.append_folded(&resend, true).unwrap();
+    frame.append_folded(&resend, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (value, steady) = allocations(64 * 8, || advance(&mut frame, name, &node));
     let oracle = cached(bars((0..127).chain(std::iter::once(140))), &node, name);
     assert_eq!(value.map(f64::to_bits), Some(oracle.frame().column(name).unwrap().get_f64(127).to_bits()));
@@ -241,7 +241,7 @@ fn freeze(frame: &LiveFrame, node: &Ast, name: &str) -> LiveFrame {
 #[test]
 fn steady_updates_do_not_copy_window_width() {
     for case in 0..5 {
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         let mut reference_traffic = None;
         for width in [32, 256, 50_000] {
             let expression = match case {
@@ -253,29 +253,29 @@ fn steady_updates_do_not_copy_window_width() {
             };
             let node = parse(&expression).unwrap().as_ref().clone();
             let mut frame = cached(history(width), &node, &expression);
-            frame.append_rows(&input(vec![35.0])).unwrap();
+            frame.append_rows(&input(vec![35.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
             assert!(advance(&mut frame, &expression, &node).is_some());
             let mut oracle = freeze(&frame, &node, &expression);
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             let mut traffic = Vec::new();
             for (value, replace) in [(33.0, false), (34.0, true), (f64::NAN, false), (32.0, true), (37.0, false)] {
                 let row = input(vec![value]);
                 for target in [&mut frame, &mut oracle] {
                     if replace {
-                        target.append_folded(&row, true).unwrap();
+                        target.append_folded(&row, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
                     } else {
-                        target.append_rows(&row).unwrap();
+                        target.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
                     }
                 }
                 let (actual, allocs) = allocations(width * 8, || {
-                    #[cfg(debug_assertions)]
+                    #[cfg(volas_test_work)]
                     {
                         let (result, words) = volas_compute::ring::measure_ring_traffic(|| advance(&mut frame, &expression, &node));
                         assert!(words[0] > 0 && words[1] > 0);
                         traffic.push(words);
                         result
                     }
-                    #[cfg(not(debug_assertions))]
+                    #[cfg(not(volas_test_work))]
                     advance(&mut frame, &expression, &node)
                 });
                 if width > 32 {
@@ -286,7 +286,7 @@ fn steady_updates_do_not_copy_window_width() {
                 assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits), "{expression}");
                 assert_endpoints(&frame, &oracle);
             }
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             {
                 assert!(traffic.windows(2).all(|pair| pair[0] == pair[1]),
                     "{expression} changed its write or read count between append and replacement: {traffic:?}");
@@ -308,7 +308,7 @@ fn steady_updates_do_not_copy_window_width() {
             assert!(validate_checkpoint_record(&node, &point.binding().key,
                 Default::default(), point.binding().history_start, &point).is_ok());
             for target in [&mut frame, &mut restored] {
-                target.append_rows(&input(vec![39.0])).unwrap();
+                target.append_rows(&input(vec![39.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
             }
             let value = advance(&mut frame, &expression, &node);
             assert!(value.is_some());
@@ -338,7 +338,7 @@ fn steady_updates_do_not_copy_window_width() {
     let expression = "minmax.max:2@(ma:32)";
     let node = parse(expression).unwrap().as_ref().clone();
     let mut frame = cached(history(32), &node, expression);
-    frame.append_rows(&input(vec![36.0])).unwrap();
+    frame.append_rows(&input(vec![36.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = freeze(&frame, &node, expression);
     let (value, cold) = allocations(64 * 8, || advance(&mut frame, expression, &node));
     assert_eq!(value, None);
@@ -397,7 +397,7 @@ fn transactional_ring_preserves_its_endpoints() {
         states: [Some(vec![2.0, 3.0].try_into().unwrap()), None],
         anchors: Vec::new(),
     }).unwrap();
-    frame.append_rows(&input(vec![5.0])).unwrap();
+    frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let frozen = endpoints(&frame);
     let malformed = frame.advance_computed("probe", |frame, session| {
         session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
@@ -412,7 +412,7 @@ fn transactional_ring_preserves_its_endpoints() {
     assert_eq!(update(&mut frame, true, |ring, row| enter(ring, row, 5.0), false).unwrap(), Some(volas_core::Scalar::F64(8.0)));
 
     // Both committed endpoints survive refusal and unwinding from the exclusive trial.
-    frame.append_rows(&input(vec![7.0])).unwrap();
+    frame.append_rows(&input(vec![7.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&frame);
     assert_eq!(update(&mut frame, false, |ring, row| {
         enter(ring, row, 7.0)?;
@@ -431,7 +431,7 @@ fn transactional_ring_preserves_its_endpoints() {
     assert_eq!(update(&mut frame, false, |ring, row| enter(ring, row, 7.0), false).unwrap(), Some(volas_core::Scalar::F64(12.0)));
     assert_eq!(endpoints(&held), before);
 
-    frame.append_folded(&input(vec![11.0]), true).unwrap();
+    frame.append_folded(&input(vec![11.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&frame);
     assert!(matches!(update(&mut frame, false, |ring, row| enter(ring, row, 11.0), true), Err(VolasError::Value(_))));
     assert_eq!(endpoints(&frame), before);

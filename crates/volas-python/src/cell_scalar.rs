@@ -172,11 +172,6 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         Ok(())
     }
 
-    #[inline]
-    pub(crate) fn is_na(&self) -> PyResult<bool> {
-        Ok(self.is_missing_symbol())
-    }
-
     /// Source admission for datetime columns. A constructor or index label can
     /// opt into parsing bare epoch numbers through the separate label protocol.
     pub(crate) fn datetime_candidate(&self) -> Option<PyResult<i64>> {
@@ -222,10 +217,22 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         Ok((!self.is_text()).then(|| self.value()))
     }
 
+    /// Admit a scalar for a bool column: only a bool scalar is accepted; every
+    /// other type (including integer 0/1 and float 0.0/1.0) raises `DTypeError`.
+    pub(crate) fn bool_cell(&self) -> PyResult<Column> {
+        match self.source {
+            Source::Bool(b) => Ok(Column::bool(vec![b])),
+            _ => {
+                self.numeric_operand()?;
+                Err(pyerr(VolasError::DType("expected a bool".into())))
+            }
+        }
+    }
+
     /// Assignment/append conversion with a fixed target dtype.
     #[inline]
     pub(crate) fn write(&self, target: DType) -> PyResult<Column> {
-        if self.is_na()? {
+        if self.is_missing_symbol() {
             self.require_missing_operand_dtype(target)?;
             return Column::na_of(target, 1).map_err(pyerr);
         }
@@ -250,13 +257,7 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                     .convert_lossless(target, &mut volas_core::MemoryBudget::host_default())
                     .map_err(pyerr)
             }
-            DType::Bool => match self.source {
-                Source::Bool(b) => Ok(Column::bool(vec![b])),
-                _ => {
-                    self.numeric_operand()?;
-                    Err(pyerr(VolasError::DType("expected a bool".into())))
-                }
-            },
+            DType::Bool => self.bool_cell(),
             DType::Utf8 => {
                 let s = self
                     .text()?
@@ -276,15 +277,13 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 return col.compare_str_scalar(&text.to_cow()?, op).map_err(pyerr);
             }
         }
+        if col.dtype() == DType::Datetime {
+            if let Some(text) = self.text()? {
+                return crate::series_support::compare_datetime_text(col, &text.to_cow()?, op);
+            }
+        }
         let cell = self.comparison(col.dtype())?;
-        col.compare(
-            Operand::Cell {
-                cell: &cell,
-                reflected: false,
-            },
-            op,
-        )
-        .map_err(pyerr)
+        col.compare(Operand::Cell { cell: &cell, reflected: false }, op).map_err(pyerr)
     }
 
     /// The one-row comparison operand: a number by its own numeric dtype, or a
@@ -358,9 +357,9 @@ impl<'a, 'py> CellScalar<'a, 'py> {
                 Ok(Column::i64(vec![v]))
             };
         }
-        if scalar.is_na()? {
+        if scalar.is_missing_symbol() {
             scalar.require_missing_operand_dtype(series_dtype)?;
-            let dtype = numpy_bitwise_dtype(value)?.unwrap_or(series_dtype);
+            let dtype = crate::coerce::missing_bitwise_dtype(value, series_dtype)?;
             return Column::na_of(dtype, 1).map_err(pyerr);
         }
         if item.get_type().hasattr("__float__")? {
@@ -495,10 +494,9 @@ pub(crate) fn normalize_numpy_scalar<'py>(
             Ok(item)
         }
         NumpyKind::VarText => {
-            let sentinel = array.dtype().getattr_opt("na_object")?;
-            let sentinel_is_nan = sentinel.as_ref().is_some_and(crate::array_like::is_float_nan);
+            let sentinel = crate::array_like::NaSentinel::from_attr(array.dtype().as_any(), "na_object")?;
             let value = crate::array_like::ndarray_method(array.as_any(), "item", &[], None)?;
-            if crate::array_like::matches_na_sentinel(&value, sentinel.as_ref(), sentinel_is_nan) {
+            if sentinel.matches(&value) {
                 return Ok(array.py().None().into_bound(array.py()));
             }
             Ok(value)
@@ -950,13 +948,8 @@ pub(crate) fn float_operand(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
     }
 }
 
-/// Admit a Python integer into a floating [`ExactTarget`] through core's single
-/// exactness owner, returning `Ok(Ok(f))` when exact or `Ok(Err(volas_err))`
-/// when out of range / inexact.
-pub(crate) fn py_int_to_float_core(
-    idx: &Bound<'_, PyInt>,
-    target: ExactTarget,
-) -> PyResult<volas_core::Result<f64>> {
+/// Admit a Python integer into a floating [`ExactTarget`] through core's exactness owner.
+pub(crate) fn py_int_to_float_core(idx: &Bound<'_, PyInt>, target: ExactTarget) -> PyResult<volas_core::Result<f64>> {
     if let Ok(n) = idx.extract::<i128>() {
         return Ok(exact_into(ExactValue::Int(n), target).map(|c| c.as_f64()));
     }
@@ -968,31 +961,30 @@ pub(crate) fn py_int_to_float_core(
     Ok(exact_wide_int_to_float(as_f64, roundtrip, target, idx))
 }
 
-/// Admit a Python integer into a floating [`ExactTarget`], mapping domain
-/// refusals through `pyerr`.
+/// Validate a Python integer against any floating [`ExactTarget`] (including `FloatWide`)
+/// without narrowing the admitted result through `as_f64`.
+pub(crate) fn py_int_admit_float(idx: &Bound<'_, PyInt>, target: ExactTarget) -> PyResult<()> {
+    if let Ok(n) = idx.extract::<i128>() {
+        exact_into(ExactValue::Int(n), target).map_err(pyerr)?;
+        return Ok(());
+    }
+    py_int_to_float(idx, target).map(|_| ())
+}
+
 pub(crate) fn py_int_to_float(idx: &Bound<'_, PyInt>, target: ExactTarget) -> PyResult<f64> {
     py_int_to_float_core(idx, target)?.map_err(pyerr)
 }
 
-/// Admit a Python integer into a fixed-width integer [`ExactTarget`],
-/// routing both in-`i128` and wide-integer values through core's exactness owner.
 pub(crate) fn py_int_to_int(idx: &Bound<'_, PyInt>, target: ExactTarget) -> PyResult<i128> {
     match idx.extract::<i128>() {
-        Ok(n) => exact_into(ExactValue::Int(n), target)
-            .map(ExactConverted::as_i128)
-            .map_err(pyerr),
+        Ok(n) => exact_into(ExactValue::Int(n), target).map(ExactConverted::as_i128).map_err(pyerr),
         Err(_) => Err(pyerr(exact_wide_int_overflow(target, idx))),
     }
 }
 
-/// An integer past int64 has no column of its own: it may still land in a float
-/// `target` when core's exactness owner accepts it; otherwise it raises.
 pub(crate) fn wide_integer_as_float(idx: &Bound<'_, PyInt>, target: DType) -> PyResult<f64> {
-    let exact = ExactTarget::from_dtype(target).ok_or_else(|| {
-        pyerr(VolasError::DType(format!(
-            "cannot convert integer to {target}"
-        )))
-    })?;
+    let exact = ExactTarget::from_dtype(target)
+        .ok_or_else(|| pyerr(VolasError::DType(format!("cannot convert integer to {target}"))))?;
     if !target.is_float() {
         return Err(pyerr(exact_wide_int_overflow(exact, idx)));
     }

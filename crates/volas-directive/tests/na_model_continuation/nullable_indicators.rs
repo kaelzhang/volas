@@ -30,7 +30,7 @@ fn assert_indicator_continuation(expressions: &[&str]) {
 }
 
 fn assert_indicator_continuation_with_clocks(expressions: &[&str], position_recursion: bool) {
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let data = nullable_bars();
     let since = 0;
@@ -62,7 +62,7 @@ fn assert_indicator_continuation_with_clocks(expressions: &[&str], position_recu
             let mut cached = LiveFrame::new(data.slice_data(0, 89).unwrap()).unwrap();
             let node = install_for_step(&mut cached, expression, options);
             for row in 89..end {
-                cached.append_rows(&data.slice_data(row, row + 1).unwrap()).unwrap();
+                cached.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
                 let output = advance_one(&mut cached, &node).unwrap().expect("cache step publishes NA or a value");
                 match (output, full.numeric_scalar_at(row).unwrap()) {
                     (Scalar::NA(actual), Scalar::NA(expected)) => assert_eq!(actual, expected, "{expression} at {row}"),
@@ -239,11 +239,11 @@ fn momentum_converts_only_the_endpoints_it_reads() {
 
     let mut cached = LiveFrame::new(data.slice_data(0, 2).unwrap()).unwrap();
     let bound = install_for_step(&mut cached, text, options);
-    cached.append_rows(&data.slice_data(2, 3).unwrap()).unwrap();
+    cached.append_rows(&data.slice_data(2, 3).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(advance_one(&mut cached, &bound).unwrap(), Some(Scalar::F64(value)) if value == 3.0));
     let mut saved = cached.computed_state_binding(CACHE, false).unwrap().clone();
     assert_eq!(saved.phase, CheckpointPhase::Forming);
-    cached.append_rows(&data.slice_data(3, 4).unwrap()).unwrap();
+    cached.append_rows(&data.slice_data(3, 4).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     saved.phase = CheckpointPhase::Closed;
     let bad = advance_one(&mut cached, &bound).unwrap_err();
     assert!(matches!(bad, VolasError::PrecisionLoss(ref message) if message.ends_with("at row 3")));
@@ -264,11 +264,11 @@ fn true_range_reads_the_previous_complete_bars_close() {
         ).unwrap();
         let mut cached = LiveFrame::new(data.slice_data(0, 1).unwrap()).unwrap();
         let node = install_for_step(&mut cached, text, options);
-        cached.append_rows(&data.slice_data(1, 2).unwrap()).unwrap();
+        cached.append_rows(&data.slice_data(1, 2).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut cached, &node).unwrap().is_some());
         assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), [None, None]);
 
-        cached.append_rows(&data.slice_data(2, 3).unwrap()).unwrap();
+        cached.append_rows(&data.slice_data(2, 3).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let batch = execute(&data, &node, options);
         let step = advance_one(&mut cached, &node);
         if let Some(value) = expected_last {
@@ -361,7 +361,7 @@ fn cached_tr_and_willr_refresh_require_complete_hlc_observations() {
         let mut cached = LiveFrame::new(rsv_data.slice_data(0, 7).unwrap()).unwrap();
         let node = directive(expr);
         install(&mut cached, &node, options);
-        cached.append_rows(&rsv_data.slice_data(7, 8).unwrap()).unwrap();
+        cached.append_rows(&rsv_data.slice_data(7, 8).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         refresh(&mut cached);
         assert_eq!(float_bits(cached.frame().column(CACHE).unwrap())[7], Some(50.0f64.to_bits()), "{expr}");
         assert_same(cached.frame().column(CACHE).unwrap(), &eval(&rsv_data, expr));
@@ -389,7 +389,7 @@ fn cached_cdp_and_pivot_points_match_batch_under_observation_clock() {
         let mut cached = LiveFrame::new(data.slice_data(0, 5).unwrap()).unwrap();
         let node = directive(expr);
         install(&mut cached, &node, options);
-        cached.append_rows(&data.slice_data(5, 6).unwrap()).unwrap();
+        cached.append_rows(&data.slice_data(5, 6).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         refresh(&mut cached);
         assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), expected, "{expr}");
         assert_same(cached.frame().column(CACHE).unwrap(), &eval(&data, expr));
@@ -398,7 +398,7 @@ fn cached_cdp_and_pivot_points_match_batch_under_observation_clock() {
 
 #[test]
 fn efi_directive_honors_recursive_clock_positions_on_batch_resume_and_step() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let f64_col = |values: &[Option<f64>]| {
         let valid = Validity::from_valid_iter(values.len(), values.iter().map(Option::is_some)).unwrap();
@@ -433,7 +433,7 @@ fn efi_directive_honors_recursive_clock_positions_on_batch_resume_and_step() {
         let mut cached = LiveFrame::new(data.slice_data(0, 4).unwrap()).unwrap();
         let bound = install_for_step(&mut cached, "efi:3", options);
         for (row, &expected_row) in expected.iter().enumerate().take(data.height()).skip(4) {
-            cached.append_rows(&data.slice_data(row, row + 1).unwrap()).unwrap();
+            cached.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             let stepped = advance_one(&mut cached, &bound).unwrap().expect("efi cache step");
             match (stepped, expected_row) {
                 (Scalar::NA(volas_core::DType::F64), None) => {}

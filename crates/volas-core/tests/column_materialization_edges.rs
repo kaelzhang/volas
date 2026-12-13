@@ -2,7 +2,7 @@
 #[path = "support/allocation.rs"]
 mod allocation;
 use volas_core::{
-    plan_column_op, Column, ColumnOp, MaterializationPlan, MemoryBudget, StrBuffer, VolasError,
+    Column, MaterializationPlan, MemoryBudget, StrBuffer, VolasError,
 };
 
 #[test]
@@ -108,7 +108,7 @@ fn same_dtype_casts_plan_zero_persistent_and_transient_storage() {
         Column::bool(vec![true]),
     ] {
         let dtype = col.dtype();
-        let op = plan_column_op(&col, ColumnOp::Astype(dtype));
+        let op = volas_core::CastTarget::DType(dtype).action(&col).unwrap();
         assert_eq!((op.persistent_bytes(), op.transient_bytes()), (0, 0));
         let output = col.astype(volas_core::CastTarget::DType(dtype)).unwrap();
         assert_eq!(output.storage_identity(), col.storage_identity());

@@ -181,9 +181,8 @@ finite-window expression keeps only its terminal continuation states.
 Recovering terminal states for a slice advances only the periods used by the
 history and the replayed rows. A warm-up checkpoint stores raw inputs and can
 replay after a column replacement when both parts share a lossless dtype.
-Rust callers can use `volas_directive::exec::execute_for_cache` for this cache policy;
-`execute_with_states_and_anchors` explicitly requests checkpoints for either kind of
-expression. Both use the same continuation-state representation.
+In Rust, cached directive execution and its continuation checkpoints are
+managed automatically by `volas::LiveFrame`.
 
 Directive evaluation and replay raise `MemoryError` when the required operands,
 results, and continuation storage exceed the host memory budget or a reservation

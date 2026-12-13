@@ -69,6 +69,7 @@ impl PairStatistic {
 #[derive(Default)]
 pub struct SlidingPairState<'a> {
     n: usize,
+    inf_count: usize,
     sx: WideExpansion<'a>,
     sy: WideExpansion<'a>,
     sxx: WideExpansion<'a>,
@@ -81,6 +82,7 @@ impl<'a> SlidingPairState<'a> {
         let empty = || WideExpansion::with_budget(budget);
         Self {
             n: 0,
+            inf_count: 0,
             sx: empty(),
             sy: empty(),
             sxx: empty(),
@@ -114,6 +116,9 @@ impl<'a> SlidingPairState<'a> {
     }
 
     fn try_directive_correlation(&self) -> Result<f64, SpillExhausted> {
+        if self.inf_count != 0 {
+            return Ok(f64::NAN);
+        }
         let value = self.try_read(PairStatistic::Correlation)?;
         Ok(if value.is_nan() { 0.0 } else { value })
     }
@@ -126,11 +131,15 @@ impl<'a> SlidingPairState<'a> {
         correlation: bool,
     ) -> Result<(), SpillExhausted> {
         charge_statistic(1);
+        if row.0.is_nan() || row.1.is_nan() {
+            return Ok(());
+        }
+        self.n = if enter { self.n + 1 } else { self.n - 1 };
         if !row.0.is_finite() || !row.1.is_finite() {
+            self.inf_count = if enter { self.inf_count + 1 } else { self.inf_count - 1 };
             return Ok(());
         }
         let (x, y) = row;
-        self.n = if enter { self.n + 1 } else { self.n - 1 };
         let signed_x = Wide::of(if enter { x } else { -x });
         let signed_y = Wide::of(if enter { y } else { -y });
         self.sx.try_add_bounded(signed_x)?;
@@ -147,6 +156,9 @@ impl<'a> SlidingPairState<'a> {
     }
 
     pub fn try_read(&self, statistic: PairStatistic) -> Result<f64, SpillExhausted> {
+        if self.inf_count != 0 {
+            return Ok(f64::NAN);
+        }
         charge_statistic(
             self.sx.word_count() * self.sy.word_count() * self.sxy.word_count().max(1),
         );
@@ -380,7 +392,9 @@ impl<'a> SlidingCorrel<'a> {
         x: &[f64],
         y: &[f64],
     ) -> Result<f64, SpillExhausted> {
-        if self.totals.count() == period {
+        if self.totals.count() == period && self.totals.inf_count == 0
+            && self.anchor.0.is_finite() && self.anchor.1.is_finite()
+        {
             if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
                 let p = period as f64;
                 let shifted = match &mut self.shifted {
@@ -432,10 +446,10 @@ mod tests {
     use crate::wide::WideSum;
 
     #[test]
-    fn sliding_correlation_skips_nonfinite_rows_in_the_shifted_sums() {
+    fn sliding_correlation_propagates_infinite_rows_to_nan() {
         let rows = [1.0, f64::INFINITY, 2.0];
         let mut correl = SlidingCorrel::default();
-        assert_eq!(correl.try_step(2, 3, &rows, &rows, (1.0, 1.0)).unwrap(), 1.0);
+        assert!(correl.try_step(2, 3, &rows, &rows, (1.0, 1.0)).unwrap().is_nan());
     }
 
     #[test]

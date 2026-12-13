@@ -27,7 +27,7 @@ use crate::frame_budget::HeldPeak;
 use crate::masked_array::MaskedArrayPlan;
 use crate::sequence::{
     admit_cells, declared_cells, declared_len, held_rows_with_layout, is_binary_scalar,
-    is_sequence, CellLayout, LIST_SLOT,
+    is_sequence, CellLayout, SequenceSnapshot, LIST_SLOT,
 };
 use crate::series::PySeries;
 
@@ -48,28 +48,30 @@ pub(crate) enum SequenceCells<'py> {
 }
 
 impl<'py> SequenceCells<'py> {
-    /// The cells' classification ([`CellLayout`]): each cell read once, where it is.
-    fn layout(&self, mode: FloatNaNMode) -> PyResult<CellLayout<'py>> {
+    fn snapshot(&self) -> PyResult<SequenceSnapshot<'py>> {
         match self {
-            Self::List(list) | Self::Read(list) => CellLayout::read(list.iter(), list.len(), mode),
-            Self::Tuple(tuple) => CellLayout::read(tuple.iter(), tuple.len(), mode),
+            Self::List(list) => SequenceSnapshot::from_list(list, "list"),
+            Self::Read(list) => SequenceSnapshot::from_list(list, "sequence"),
+            Self::Tuple(tuple) => SequenceSnapshot::from_tuple(tuple),
         }
+    }
+
+    /// The cells' classification ([`CellLayout`]): snapshotted before any item callback runs.
+    fn layout(&self, mode: FloatNaNMode) -> PyResult<CellLayout<'py>> {
+        let snap = self.snapshot()?;
+        CellLayout::read_snapshot(&snap, mode)
     }
 
     /// The exact text a cast to `str` of the column `layout` builds from the cells writes.
     fn text_price(&self, layout: &CellLayout<'py>) -> PyResult<Option<TextCastPrice>> {
-        match self {
-            Self::List(list) | Self::Read(list) => layout.text_price(list.iter()),
-            Self::Tuple(tuple) => layout.text_price(tuple.iter()),
-        }
+        let snap = self.snapshot()?;
+        layout.text_price(snap.as_slice())
     }
 
-    /// Build the column `layout` classified the cells to, where they are.
+    /// Build the column `layout` classified the cells to, from a fresh snapshot.
     fn build(&self, layout: &CellLayout<'py>, planned: Planned) -> PyResult<Column> {
-        match self {
-            Self::List(list) | Self::Read(list) => layout.build(|| list.iter(), planned),
-            Self::Tuple(tuple) => layout.build(|| tuple.iter(), planned),
-        }
+        let snap = self.snapshot()?;
+        layout.build_snapshot(&snap, planned)
     }
 }
 
@@ -272,7 +274,7 @@ impl<'py> Inspected<'py> {
             };
             let (peak, retained) = input
                 .import_bytes(options)
-                .map_err(crate::arrow::arrow_err)?;
+                .map_err(pyerr)?;
             return Ok(Self::Planned(Box::new(PyColumnPlan::Arrow {
                 input,
                 options,
@@ -395,13 +397,15 @@ impl<'py> PyColumnPlan<'py> {
         held: u128,
         mode: FloatNaNMode,
     ) -> Self {
-        let rows = match &cells {
-            SequenceCells::List(list) | SequenceCells::Read(list) => list.len(),
-            SequenceCells::Tuple(tuple) => tuple.len(),
-        };
+        let rows = layout.rows();
         let retained = layout.column_bytes();
+        // `SequenceCells::build` holds a row-sized `SequenceSnapshot` handle table
+        // while materializing the output column; charge it in the sequential peak.
+        let snapshot_bytes =
+            (rows as u128).saturating_mul(std::mem::size_of::<Bound<'py, PyAny>>() as u128);
+        let peak = retained.saturating_add(snapshot_bytes);
         let budget =
-            ColumnBudget::owned(rows, retained, retained, Materializes::To(layout.dtype()))
+            ColumnBudget::owned(rows, peak, retained, Materializes::To(layout.dtype()))
                 .holding(held.saturating_add(layout.held_bytes()));
         let contract = PlannedSource::new(source, Layout::Any, budget)
             .with_mode(mode)
@@ -489,7 +493,7 @@ impl<'py> PyColumnPlan<'py> {
             } => {
                 *text = input
                     .text_cast_price(options.nan_to_na)
-                    .map_err(crate::arrow::arrow_err)?;
+                    .map_err(pyerr)?;
             }
             Self::Sequence {
                 cells,
@@ -663,7 +667,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                     max_bytes: Some(max_bytes),
                     ..options
                 })
-                .map_err(crate::arrow::arrow_err),
+                .map_err(pyerr),
             Self::ChunkedArrow {
                 value, contract, ..
             } => crate::arrow::column_from_arrow_obj(

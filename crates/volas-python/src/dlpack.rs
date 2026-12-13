@@ -143,6 +143,10 @@ pub(crate) fn column_to_dlpack<'py>(
     let do_copy = copy == Some(true) || !versioned;
     let (data, dtype, len, keepalive) = dl_parts(col, do_copy)?;
     // Native metadata is built after the optional data copy, in one owned block.
+    // SAFETY: `managed_tensor` returns a heap-allocated `DLManagedTensor[Versioned]`
+    // whose keep-alive keeps `data` valid for `len` elements until its deleter runs;
+    // `PyCapsule_New` receives a static NUL-terminated name and matching destructor,
+    // and on NULL return we invoke the matching deleter directly so nothing leaks.
     unsafe {
         let ptr = managed_tensor(data, dtype, len, keepalive, versioned, do_copy);
         let (name, dtor): (&CStr, ffi::PyCapsule_Destructor) = if versioned {

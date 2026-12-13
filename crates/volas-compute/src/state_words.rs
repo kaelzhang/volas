@@ -95,7 +95,9 @@ impl StateWords {
 
     /// Copy two checkpoint endpoints for a caller that owns the returned vectors.
     #[doc(hidden)]
-    pub fn copy_pair(after: &Self, before: Option<&Self>) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+    pub fn copy_pair(
+        after: &Self, before: Option<&Self>, budget: &mut MemoryBudget,
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         const ROLE: &str = "checkpoint replay words";
         let resident = after.allocated_bytes() + before.filter(|words| words.identity() != after.identity())
             .map_or(0, Self::allocated_bytes);
@@ -109,7 +111,6 @@ impl StateWords {
         };
         let after_slot = plan_copy(after);
         let before_slot = before.map(&mut plan_copy);
-        let mut budget = MemoryBudget::host_default();
         let mut scope = budget.scope();
         scope.charge_persistent(1, resident, ROLE)?;
         let mut admitted = plan.admit(&mut scope)?;
@@ -269,20 +270,6 @@ impl StateWordArena {
         let retained = (states as u128 * width as u128).saturating_mul(8)
             .saturating_add(states.div_ceil(per_chunk) as u128 * Self::CHUNK_HEADER);
         (Self::directory_bytes(states).saturating_add(retained), retained)
-    }
-
-    /// Start a standalone publication under the host memory ledger.
-    pub fn try_with_budget(states: usize, words: usize) -> Result<Self> {
-        let mut budget = MemoryBudget::host_default();
-        let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
-        if Self::metadata_bytes(states) > budget.limit() {
-            budget.check_transient(states, bytes, "checkpoint snapshots")?;
-        }
-        // The word bound may be larger than the host. Individual claims still
-        // have to fit physical memory; starting an empty arena costs metadata.
-        let available = bytes.saturating_add(Self::WORDS as u128 * 8).min(budget.limit());
-        let workspace = StateWorkspace::admit("checkpoint snapshots", 0, available, &mut budget)?;
-        Self::new(states, words, workspace)
     }
 
     /// Start a publication in the producing kernel's admitted workspace.
@@ -541,6 +528,19 @@ mod tests {
 #[cfg(test)]
 mod arena_tests {
     use super::*;
+
+    impl StateWordArena {
+        pub(super) fn try_with_budget(states: usize, words: usize) -> Result<Self> {
+            let mut budget = MemoryBudget::host_default();
+            let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
+            if Self::metadata_bytes(states) > budget.limit() {
+                budget.check_transient(states, bytes, "checkpoint snapshots")?;
+            }
+            let available = bytes.saturating_add(Self::WORDS as u128 * 8).min(budget.limit());
+            let workspace = StateWorkspace::admit("checkpoint snapshots", 0, available, &mut budget)?;
+            Self::new(states, words, workspace)
+        }
+    }
 
     #[cfg(volas_test_work)]
     #[test]

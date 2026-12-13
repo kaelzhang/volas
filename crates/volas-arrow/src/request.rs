@@ -16,8 +16,8 @@
 //! details volas does not read.
 
 use arrow_array::ffi::FFI_ArrowSchema;
-use arrow_schema::{ArrowError, DataType};
-use volas_core::{Column, DType, VolasError};
+use arrow_schema::DataType;
+use volas_core::{Column, DType, Result, VolasError};
 
 use crate::ffi::{live_schema, RawSchema, SchemaNode};
 
@@ -27,7 +27,7 @@ use crate::ffi::{live_schema, RawSchema, SchemaNode};
 pub fn owned_column_budget(
     inputs: &[crate::ArrowInput],
     options: crate::ImportOptions,
-) -> Result<(u128, u128), ArrowError> {
+) -> Result<(u128, u128)> {
     crate::import::owned_column_bytes(inputs, crate::ImportOptions { copy: true, ..options })
 }
 
@@ -37,7 +37,7 @@ pub fn owned_column_budget(
 /// # Safety
 /// `schema` is null or points to a live `ArrowSchema` struct (the consumer's, which
 /// this only reads).
-pub unsafe fn check_column_request(schema: *const FFI_ArrowSchema, dtype: DType) -> Result<(), ArrowError> {
+pub unsafe fn check_column_request(schema: *const FFI_ArrowSchema, dtype: DType) -> Result<()> {
     column_request(live_schema(schema)?, dtype, "the series")
 }
 
@@ -51,7 +51,7 @@ pub unsafe fn check_frame_request(
     schema: *const FFI_ArrowSchema,
     names: &[String],
     cols: &[Column],
-) -> Result<(), ArrowError> {
+) -> Result<()> {
     crate::stream::named_columns(names, cols)?;
     let node = SchemaNode::read(live_schema(schema)?)?;
     if node.format != "+s" || node.dictionary.is_some() {
@@ -75,10 +75,10 @@ pub unsafe fn check_frame_request(
     Ok(())
 }
 
-fn incompatible(what: String) -> Result<(), ArrowError> {
-    Err(ArrowError::ExternalError(Box::new(VolasError::DType(format!(
+fn incompatible(what: String) -> Result<()> {
+    Err(VolasError::DType(format!(
         "incompatible Arrow requested_schema: {what}"
-    )))))
+    )))
 }
 
 /// The requested type of one column admits `dtype`'s values. Only a flat type (or a
@@ -87,7 +87,7 @@ fn incompatible(what: String) -> Result<(), ArrowError> {
 ///
 /// # Safety
 /// `s` is a live `ArrowSchema` struct.
-unsafe fn column_request(s: &RawSchema, dtype: DType, what: &str) -> Result<(), ArrowError> {
+unsafe fn column_request(s: &RawSchema, dtype: DType, what: &str) -> Result<()> {
     let node = SchemaNode::read(s)?;
     let flat = |n: &SchemaNode<'_>| !n.format.starts_with('+') && n.n_children() == 0;
     let mut is_flat = flat(&node);
@@ -181,7 +181,7 @@ mod tests {
         for (names, cols) in [(&["a".to_string(), "b".to_string()][..], &cols[..]), (&names[..0], &cols[..]), (&names[..], &two[..1])] {
             // SAFETY: a live schema this test owns.
             let error = unsafe { check_frame_request(&request_a, names, cols) }.map_err(|e| e.to_string());
-            assert_eq!(error, if names.len() == cols.len() { Ok(()) } else { Err(format!("Invalid argument error: {} names for {} columns", names.len(), cols.len())) });
+            assert_eq!(error, if names.len() == cols.len() { Ok(()) } else { Err(format!("value error: {} names for {} columns", names.len(), cols.len())) });
         }
         // SAFETY: a null request is refused before any read.
         let released = unsafe { check_frame_request(std::ptr::null(), &names, &cols) }.unwrap_err();

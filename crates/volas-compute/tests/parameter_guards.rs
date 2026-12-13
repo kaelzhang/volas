@@ -3,10 +3,8 @@
 //! `src/raw/indicators/parameter_guards_tests.rs`.
 
 use volas_compute::window::{self as w, WindowError as E, WindowMetric, WindowRequest};
-use volas_core::{
-    Clock, Column, DType, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod,
-    ReductionOptions, VolasError,
-};
+use volas_core::{Column, DType, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, VolasError};
+use volas_compute::Clock;
 
 fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: E) {
     let error = result.unwrap_err();
@@ -125,9 +123,9 @@ fn quantile_rejects_infinite_q_without_panicking() {
 fn quantile_rejects_unknown_interpolation() {
     let mut budget = MemoryBudget::host_default();
     let options = ReductionOptions::default();
-    assert_eq!(
+    assert_error(
         w::validate_quantile(2.0, QuantileInterpolation::Linear),
-        Err(E::Quantile)
+        E::Quantile,
     );
     for mode in [
         QuantileInterpolation::Linear,
@@ -260,13 +258,13 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
     let mut budget = MemoryBudget::host_default();
     let options = ReductionOptions::default();
     let empty = Column::f64(vec![]);
-    assert_eq!(
+    assert_error(
         w::validate_rank(RankMethod::First),
-        Err(E::Rank("first".into()))
+        E::Rank("first".into()),
     );
-    assert_eq!(
+    assert_error(
         w::validate_rank(RankMethod::Dense),
-        Err(E::Rank("dense".into()))
+        E::Rank("dense".into()),
     );
     for method in [RankMethod::Min, RankMethod::Max] {
         let request = WindowRequest::Trailing {

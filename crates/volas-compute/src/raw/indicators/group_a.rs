@@ -16,16 +16,14 @@ pub(crate) use choppiness::chop_with_workspace;
 /// Fallible workspace-admitted version of [`psy_with`].
 pub(crate) fn psy_with_workspace(
     close: &[f64], n: usize, origin: usize, complete: bool,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let up = missing::map_terms_in(
         close.len(), 1, complete, workspace, 0,
         |i| [close[i], close[i - 1]], |_, [c, p]| psy_value(c, p),
     )?;
     let up_live = up.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = crate::pass::ValueSink::run(workspace.map(|w| w.with_resident(up_live)), |sink| {
-        Ok(kernels::sma_pass(&up, n, origin, sink))
-    })?;
+    let mut out = kernels::sma_pass(&up, n, origin, &workspace.with_resident(up_live))?;
     for x in &mut out { *x *= 100.0; }
     Ok(out)
 }
@@ -34,49 +32,31 @@ pub(crate) fn psy_with_workspace(
 #[inline(always)]
 fn psy_value(current: f64, prior: f64) -> f64 { f64::from(current > prior) }
 
-/// Batch computation with terminal-state publication.
-pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], n: usize, origin: usize, states: &mut S) -> Vec<f64> {
-    if !crate::missing::same_len(&[high, low, close, volume]) { return Vec::new(); }
+/// Batch computation admitted under `workspace`.
+pub fn cmf_pass(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    volume: &[f64],
+    n: usize,
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(Vec::new()); }
     let bars = [high, low, close, volume];
     let rows = close.len();
-    let live = states.resident_bytes();
-    let Some(mut flow) = crate::pass::scratch::<f64>(states, rows, live) else { return Vec::new(); };
+    let mut flow = workspace.alloc_vec::<f64>(rows, 0)?;
     let flow_bytes = flow.capacity() as u128 * 8;
-    let workspace = states.workspace();
     let term_scratch = std::cell::OnceCell::new();
-    let term_budget = || {
-        let ws = workspace.as_ref().ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
-        crate::admission::lazy_sum_recovery(&term_scratch, rows, ws, live + flow_bytes)
-    };
+    let term_budget = || crate::admission::lazy_sum_recovery(&term_scratch, rows, workspace, flow_bytes);
     for row in 0..rows {
-        match mfv_in(bars.map(|column| column[row]), term_budget) {
-            Ok(value) => flow.push(value),
-            Err(error) => {
-                states.allocation_failed(error);
-                return Vec::new();
-            }
-        }
+        flow.push(mfv_in(bars.map(|column| column[row]), term_budget)?);
     }
-    let mut b = states.with_resident(live + flow_bytes, |states| states.child());
-    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, origin, &mut b);
-    if sum_vol.len() != rows { states.adopt_errors(&[&b]); return Vec::new(); }
+    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, origin, &workspace.with_resident(flow_bytes))?;
     let volume_bytes = sum_vol.capacity() as u128 * 8;
-    let mut a = states.with_resident(live + flow_bytes + volume_bytes.max(b.resident_bytes()), |states| states.child());
-    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, origin, &mut a);
+    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, origin, &workspace.with_resident(flow_bytes + volume_bytes))?;
     drop(flow);
-    if sum_mfv.len() != rows { states.adopt_errors(&[&a, &b]); return Vec::new(); }
-    let captured = std::cell::Cell::new((0, 0));
-    states.compose(close.len(), &[&a, &b], 1, |end, out| {
-        let (scanned, mut horizon) = captured.get();
-        // Composition visits available marks and terminals in row order.
-        for row in scanned..end {
-            horizon = cmf_recovery_horizon(bars.map(|column| column[row]), n, horizon);
-        }
-        captured.set((end, horizon));
-        out.push(horizon as f64);
-    });
-    drop((a, b));
-    let live = sum_mfv.capacity() as u128 * 8 + volume_bytes + states.resident_bytes();
+    let live = sum_mfv.capacity() as u128 * 8 + volume_bytes;
     let mut wide = None;
     let mut horizon = 0;
     for (i, (flow, vol)) in sum_mfv.iter_mut().zip(sum_vol).enumerate() {
@@ -86,18 +66,12 @@ pub fn cmf_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], close: &[f
             || (!volume_finite && vol.is_infinite())
             || (!flow_finite && flow.is_infinite()))
         {
-            match cmf_wide(bars, n, i, value, &mut wide, workspace.as_ref(), live) {
-                Ok(value) => value,
-                Err(error) => {
-                    states.allocation_failed(error);
-                    return Vec::new();
-                }
-            }
+            cmf_wide(bars, n, i, value, &mut wide, workspace, live)?
         } else {
             value
         };
     }
-    sum_mfv
+    Ok(sum_mfv)
 }
 
 /// Money-flow terms, volume sums and the flow sums reused as the output.
@@ -121,9 +95,8 @@ fn cmf_recovery_horizon(bar: [f64; 4], n: usize, previous: usize) -> usize {
 fn cmf_wide(
     [high, low, close, volume]: [&[f64]; 4], n: usize, i: usize, value: f64,
     wide: &mut Option<(crate::admission::QuotientRecovery<false>, SlidingWideSum)>,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
-    let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))?;
     cmf_wide_at(|row| [high[row], low[row], close[row], volume[row]], n, i, value, wide, workspace, live)
 }
 
@@ -145,7 +118,7 @@ fn cmf_wide_at(
         *wide = Some((QuotientRecovery::new(n), ring));
         bytes
     };
-    let limit = recovery_capacity(workspace, live.saturating_add(ring_bytes), n, "money flow recovery")?;
+    let limit = recovery_capacity(workspace, live.saturating_add(ring_bytes), n)?;
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
     flow.budget.set_limit(limit).map_err(|_| failure())?;
     flow.sum.try_step_in(i, &flow.budget, |j| {
@@ -167,26 +140,32 @@ fn cmf_wide_at(
     Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(|_| failure())?.unwrap_or(value))
 }
 
-/// Batch computation with terminal-state publication.
-pub fn kst_pass<S: crate::pass::StateSink>(close: &[f64], origin: usize, states: &mut S) -> Vec<f64> {
-    kst_pass_with(close, origin, false, states)
+/// Batch computation admitted under `workspace`.
+pub fn kst_pass(
+    close: &[f64],
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    kst_pass_with(close, origin, false, workspace)
 }
 
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn kst_pass_with<S: crate::pass::StateSink>(close: &[f64], origin: usize, complete: bool, states: &mut S) -> Vec<f64> {
+pub fn kst_pass_with(
+    close: &[f64],
+    _origin: usize,
+    complete: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let rows = close.len();
-    let Some(slide) = Slide::<1>::for_unshifted::<S>(origin, rows) else {
-        return states.output(rows, f64::NAN).unwrap_or_default();
-    };
+    let slide = Slide::<1>::at(0);
     let mut previous = [0.0; KST_STATE_WORDS];
     for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
-    let workspace = states.workspace();
-    crate::raw::working_set::try_row_pass(rows, states, &mut previous, &mut [0.0; KST_STATE_WORDS], 0, |row, prev, next, live| {
+    crate::raw::working_set::try_row_pass(rows, workspace, &mut previous, &mut [0.0; KST_STATE_WORDS], 0, |row, prev, next, live| {
         if complete {
-            kst_step_at_opt::<true>(|j| close[j], row, prev, next, workspace.as_ref(), live)
+            kst_step_at::<true>(|j| close[j], row, prev, next, workspace, live)
         } else {
-            kst_step_at_opt::<false>(|j| close[j], row, prev, next, workspace.as_ref(), live)
+            kst_step_at::<false>(|j| close[j], row, prev, next, workspace, live)
         }
     })
 }
@@ -310,7 +289,6 @@ pub(crate) fn cmf_step_at(
             workspace,
             resident.saturating_add(ring as u128),
             n,
-            "money flow recovery",
         )?;
         Ok(())
     };
@@ -362,15 +340,12 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
     close: impl Fn(usize) -> f64, row: usize, state: &[f64], next: &mut [f64],
     workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
-    kst_step_at_opt::<COMPLETE>(close, row, state, next, Some(workspace), resident)
-}
-
-fn kst_step_at_opt<const COMPLETE: bool>(
-    close: impl Fn(usize) -> f64, row: usize, state: &[f64], next: &mut [f64],
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
-) -> volas_core::Result<Option<f64>> {
     const S: usize = kernels::SMA_STATE;
     if state.len() != KST_STATE_WORDS || next.len() != KST_STATE_WORDS { return Ok(None); }
+    let spill = std::cell::OnceCell::new();
+    let get_spill = || -> volas_core::Result<&volas_numeric::SpillBudget> {
+        crate::admission::lazy_sum_recovery(&spill, row + 1, workspace, resident)
+    };
     let mut staged = [0.0; KST_STATE_WORDS];
     let mut legs = [0.0; 4];
     for (k, (roc, sma)) in KST_LEGS.into_iter().enumerate() {
@@ -380,7 +355,10 @@ fn kst_step_at_opt<const COMPLETE: bool>(
             kst_roc::<COMPLETE>(close(j), close(prior))
         })
         };
-        let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range]) else {
+        let budget = get_spill()?;
+        let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range], budget)
+            .map_err(|_| volas_core::VolasError::Memory("KST recovery exceeds request capacity".into()))?
+        else {
             return Ok(None);
         };
         legs[k] = leg;
@@ -389,9 +367,8 @@ fn kst_step_at_opt<const COMPLETE: bool>(
     let value = if value.is_finite() || row < KST_FIRST {
         value
     } else {
-        let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("KST recovery exceeds request capacity".into()))?;
-        let budget = crate::admission::admit_wide_spill(row + 1, workspace, resident, "KST recovery")?;
-        kst_value_wide(close, row, legs, &budget).map_err(|_| {
+        let budget = get_spill()?;
+        kst_value_wide(close, row, legs, budget).map_err(|_| {
             volas_core::VolasError::Memory("KST recovery exceeds request capacity".into())
         })?
     };
@@ -424,7 +401,7 @@ mod tests {
     use crate::raw::codec_test_support::{capture_words, resume_batch};
     use crate::raw::indicators::test_support::*;
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::IndicatorOptions;
+    use crate::IndicatorOptions;
 
     #[test]
     fn final_state_declines_when_unseeded() {

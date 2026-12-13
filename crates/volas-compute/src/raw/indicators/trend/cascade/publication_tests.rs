@@ -1,7 +1,6 @@
 use super::*;
 use crate::indicators as prod;
-use crate::pass::KernelPass;
-use crate::raw::codec_test_support::{capture_words, workspace};
+use crate::raw::codec_test_support::{capture_words, capture_words_with, workspace};
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::{IndicatorCodec, IndicatorKernel};
 
@@ -39,30 +38,34 @@ fn the_fused_trima_pass_publishes_the_states_the_step_builds() {
     let data: Vec<_> = (0..60).map(|i| 100.0 + 9.0 * (i as f64 / 3.0).sin() + (i % 4) as f64).collect();
     let dc = col(&data);
     let opt = prop_options();
+    let ws = workspace();
     let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
     for period in [2, 5, 8, 9, 16] {
         let stage = super::super::MaStage::new(period, 5).unwrap();
+        let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), opt).unwrap();
         let marks: Vec<usize> = (1..data.len()).collect();
-        let pass = KernelPass::run_marked(&marks, |states| volas_core::Column::f64(trima_pass(&data, period, 3, states))).unwrap();
-        assert_eq!(bits(pass.values.as_f64().unwrap()), bits(&values(prod::trima(&dc, period, 3, opt, &mut budget()).unwrap())));
+        let pass = codec.capture_pass(&[&dc], 3, 0..data.len(), &marks, &ws).unwrap();
+        let pass_vals = values(pass.values);
+        assert_eq!(bits(&pass_vals), bits(&values(prod::trima(&dc, period, 3, opt, &mut budget()).unwrap())));
         for end in 1..=data.len() {
-            let stepped = stage.state(end, 3, |j| data[j]).unwrap();
+            let stepped = capture_words_with(IndicatorKernel::MovingAverage(stage), opt, &[&data[..end]], 3).unwrap();
             let published = match end {
                 e if e == data.len() => pass.after.as_slice(),
                 e if e + 1 == data.len() => pass.before.as_slice(),
-                e => pass.points.at(e).unwrap(),
+                e => pass.points.at(3 + e).unwrap(),
             };
             assert_eq!(bits(published), bits(&stepped), "period {period}: the state after {end} rows");
         }
         // and a state published inside the warm-up continues like the stepped one
-        let mut state = pass.points.at(period / 2 + 1).unwrap().to_vec();
-        let mut next = state.clone();
-        for (row, want) in pass.values.as_f64().unwrap().iter().enumerate().skip(period / 2 + 1) {
-            let got = stage.step(row, |j| data[j], &state, &mut next).unwrap();
+        let mut state = codec.restore(pass.points.at(3 + period / 2 + 1).unwrap(), &ws).unwrap();
+        for (row, want) in pass_vals.iter().enumerate().skip(period / 2 + 1) {
+            let crate::resume::StepOutcome::Value(got) = codec.advance_row(&mut state, 3 + row, &[Some(data[row])], crate::Clock::Observations, &ws).unwrap() else { panic!() };
+            let got = got.unwrap_or(f64::NAN);
             assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "period {period} row {row}");
-            std::mem::swap(&mut state, &mut next);
         }
-        assert_eq!(bits(&state), bits(&stage.state(data.len(), 3, |j| data[j]).unwrap()), "period {period}: the resumed state");
+        let mut final_words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut final_words).unwrap();
+        assert_eq!(bits(&final_words), bits(&pass.after), "period {period}: the resumed state");
     }
 }
 
@@ -70,11 +73,12 @@ fn the_fused_trima_pass_publishes_the_states_the_step_builds() {
 fn a_trima_checkpoint_without_the_numerator_is_declined() {
     let data = [1.0; 16];
     let stage = super::super::MaStage::new(5, 5).unwrap();
-    let mut checkpoint = stage.state(15, 0, |j| data[j]).unwrap();
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let mut checkpoint = stage.state(15, 0, |j| data[j], &spill).unwrap();
     checkpoint.truncate(3 * kernels::SMA_STATE);
     let mut next = [42.0; TRIMA_STATE_WORDS];
     assert!(!stage.admits_state(&checkpoint));
-    assert_eq!(stage.step(15, |j| data[j], &checkpoint, &mut next), None);
+    assert_eq!(stage.step(15, |j| data[j], &checkpoint, &mut next, &spill).unwrap(), None);
     assert_eq!(next, [42.0; TRIMA_STATE_WORDS]);
 }
 
@@ -88,16 +92,17 @@ fn a_trima_state_whose_delayed_slide_claims_a_clean_window_before_its_rows_is_de
     for period in [5, 6, 9] {
         let stage = super::super::MaStage::new(period, 5).unwrap();
         let (a, b) = trima_windows(period);
+        let spill = volas_numeric::SpillBudget::new(1 << 20);
         for row in b..a + b - 1 {
-            let own = stage.state(row, 0, |j| data[j]).unwrap();
+            let own = stage.state(row, 0, |j| data[j], &spill).unwrap();
             let lag = 2 * kernels::SMA_STATE;
             assert!(own[lag + 2] > 0.0, "period {period} row {row}: its own slide counts the missing rows");
             let mut forged = own.clone();
             // a sum no mean of its words gives, so the mean is re-read from the window's rows
             forged[lag..lag + 3].copy_from_slice(&[f64::INFINITY, 0.0, 0.0]);
             let mut next = own.clone();
-            assert_eq!(stage.step(row, |j| data[j], &forged, &mut next), None, "period {period} row {row}");
-            assert!(stage.step(row, |j| data[j], &own, &mut next).is_some(), "period {period} row {row}");
+            assert_eq!(stage.step(row, |j| data[j], &forged, &mut next, &spill).unwrap(), None, "period {period} row {row}");
+            assert!(stage.step(row, |j| data[j], &own, &mut next, &spill).unwrap().is_some(), "period {period} row {row}");
         }
     }
 }
@@ -122,25 +127,27 @@ fn trima_step_resumes_inexact_three_word_inner_window_without_residual() {
     let batch = values(prod::trima(&col(&data), 10, 0, prop_options(), &mut budget()).unwrap());
     assert_eq!(batch[34].to_bits(), 0.0_f64.to_bits());
 
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
     // Resume from k=11 (before win5 leaves outer window) and k=15 (right when s_lag holds win5).
     for split in [11usize, 15] {
-        let mut state = stage.state(split, 0, |j| data[j]).unwrap();
+        let mut state = stage.state(split, 0, |j| data[j], &spill).unwrap();
         let mut next = state.clone();
         for (row, &want) in batch.iter().enumerate().skip(split) {
-            let got = stage.step(row, |j| data[j], &state, &mut next).unwrap();
+            let got = stage.step(row, |j| data[j], &state, &mut next, &spill).unwrap().unwrap();
             assert_eq!(got.to_bits(), want.to_bits(), "split={split} row={row}: got={got:?} want={want:?}");
             std::mem::swap(&mut state, &mut next);
         }
     }
 
-    // Also check KernelPass::run_marked at len=16 (captures terminal state via trima_row).
-    let pass = KernelPass::run_marked(&[], |states| volas_core::Column::f64(trima_pass(&data[..16], 10, 0, states))).unwrap();
-    let mut state = pass.after;
-    let mut next = state.clone();
+    // Also check IndicatorCodec::capture_pass at len=16.
+    let dc = col(&data);
+    let ws = workspace();
+    let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), prop_options()).unwrap();
+    let pass = codec.capture_pass(&[&dc], 0, 0..16, &[], &ws).unwrap();
+    let mut state = codec.restore(&pass.after, &ws).unwrap();
     for (row, &want) in batch.iter().enumerate().skip(16) {
-        let got = stage.step(row, |j| data[j], &state, &mut next).unwrap();
-        assert_eq!(got.to_bits(), want.to_bits(), "pass.after row={row}: got={got:?} want={want:?}");
-        std::mem::swap(&mut state, &mut next);
+        let crate::resume::StepOutcome::Value(got) = codec.advance_row(&mut state, row, &[Some(data[row])], crate::Clock::Observations, &ws).unwrap() else { panic!() };
+        assert_eq!(got.unwrap_or(f64::NAN).to_bits(), want.to_bits(), "pass.after row={row}: got={got:?} want={want:?}");
     }
 }
 
@@ -154,22 +161,23 @@ fn trima_compact_and_wide_checkpoints_resume_through_a_subnormal_tail() {
     data[period + 1] = tiny;
     data[period + 2..].fill(3.0 * tiny);
 
+    let dc = col(&data);
+    let ws = workspace();
+    let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(stage), prop_options()).unwrap();
     let marks = [period, period + 2, 2 * period + 2];
-    let pass = KernelPass::run_marked(&marks, |states| volas_core::Column::f64(trima_pass(&data, period, 0, states))).unwrap();
-    let compact = |state: &[f64]| TrimaNumerator::is_compact(&state[3 * kernels::SMA_STATE..]);
-    assert!(compact(pass.points.at(marks[0]).unwrap()));
-    assert!(!compact(pass.points.at(marks[1]).unwrap()));
-    assert!(compact(pass.points.at(marks[2]).unwrap()));
-    assert_eq!(pass.values.as_f64().unwrap().last().unwrap().to_bits(), (3.0 * tiny).to_bits());
+    let pass = codec.capture_pass(&[&dc], 0, 0..data.len(), &marks, &ws).unwrap();
+    let pass_vals = values(pass.values);
+    assert_eq!(pass_vals.last().unwrap().to_bits(), (3.0 * tiny).to_bits());
 
     for mark in marks {
-        let mut state = pass.points.at(mark).unwrap().to_vec();
-        let mut next = vec![42.0; state.len()];
-        for (row, want) in pass.values.as_f64().unwrap().iter().enumerate().skip(mark) {
-            let got = stage.step(row, |j| data[j], &state, &mut next).unwrap();
-            assert_eq!(got.to_bits(), want.to_bits(), "mark {mark}, row {row}");
-            std::mem::swap(&mut state, &mut next);
+        let mut state = codec.restore(pass.points.at(mark).unwrap(), &ws).unwrap();
+        for (row, want) in pass_vals.iter().enumerate().skip(mark) {
+            let crate::resume::StepOutcome::Value(got) = codec.advance_row(&mut state, row, &[Some(data[row])], crate::Clock::Observations, &ws).unwrap() else { panic!() };
+            assert_eq!(got.unwrap_or(f64::NAN).to_bits(), want.to_bits(), "mark {mark}, row {row}");
         }
-        assert_eq!(state, pass.after);
+        let mut final_words = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut final_words).unwrap();
+        let bits = |v: &[f64]| v.iter().map(|x| if x.is_nan() { None } else { Some(x.to_bits()) }).collect::<Vec<_>>();
+        assert_eq!(bits(&final_words), bits(&pass.after));
     }
 }

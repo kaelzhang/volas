@@ -65,8 +65,9 @@ impl<T: Element + Clone> Buffer<T> {
 
     /// The rows `[start, end)` as a fresh owned buffer. A slice of a buffer known to
     /// hold no NaN holds none either.
+    #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> crate::Result<Buffer<T>> {
-        let count = end - start;
+        let count = crate::bounds::check_range(start, end, self.len(), "buffer slice")?;
         let mut budget = crate::MemoryBudget::host_default();
         let (plan, slot) = crate::MaterializationPlan::single(
             "buffer slice values",

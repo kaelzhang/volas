@@ -2,7 +2,8 @@ use volas_compute::indicators;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_compute::ring::RingSeed;
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("typed indicator checkpoint test", 1);

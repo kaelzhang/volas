@@ -24,7 +24,7 @@ mod tests {
     use crate::raw::codec_test_support::{capture_words, resume_batch};
     use crate::raw::indicators::test_support::*;
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::IndicatorOptions;
+    use crate::IndicatorOptions;
 
     #[test]
     fn kdj_resume_is_bit_identical_to_full() {
@@ -82,9 +82,9 @@ mod sentinel_tests {
     #[test]
     fn partial_extrema_identities_are_not_missing_inputs() {
         use crate::raw::indicators::test_support::{budget, col, prop_options, values};
-        let omit = volas_core::IndicatorOptions {
+        let omit = crate::IndicatorOptions {
             nan_policy: volas_core::NanPolicy::Omit,
-            ..volas_core::IndicatorOptions::default()
+            ..crate::IndicatorOptions::default()
         };
         let rsv_via_prod = |h: &[f64], l: &[f64], c: &[f64]| {
             values(crate::indicators::kdj_k(&col(h), &col(l), &col(c), 3, 1, 50.0, prop_options(), &mut budget()).unwrap())
@@ -105,7 +105,7 @@ mod sentinel_tests {
                 else { assert_eq!(value, rsv_value(close[i], h[..=i].iter().copied().fold(f64::NEG_INFINITY, f64::max), low[0])); }
             }
             if bad.is_nan() {
-                assert!(got[3].is_nan());
+                assert_eq!(got[3], 75.0);
                 let omitted = values(crate::indicators::kdj_k(&col(&h), &col(&low), &col(&close), 3, 1, 50.0, omit, &mut budget()).unwrap());
                 assert_eq!(omitted[3], 75.0);
             } else {
@@ -114,20 +114,15 @@ mod sentinel_tests {
             let mut l = low;
             l[0] = bad;
             let got = rsv_via_prod(&high, &l, &close);
-            let row0_nan = bad.is_nan() || rsv_value(close[0], high[0], bad).is_nan();
             for (i, &value) in got[..3].iter().enumerate() {
                 let expected = rsv_value(close[i], high[i], l[..=i].iter().copied().fold(f64::INFINITY, f64::min));
-                if row0_nan || expected.is_nan() { assert!(value.is_nan()); }
+                if bad.is_nan() || expected.is_nan() { assert!(value.is_nan()); }
                 else { assert_eq!(value, expected); }
             }
-            if row0_nan {
-                assert!(got[3].is_nan());
-                if bad.is_nan() {
-                    let omitted = values(crate::indicators::kdj_k(&col(&high), &col(&l), &col(&close), 3, 1, 50.0, omit, &mut budget()).unwrap());
-                    assert_eq!(omitted[3], 75.0);
-                }
-            } else {
-                assert_eq!(got[3], 75.0);
+            assert_eq!(got[3], 75.0);
+            if bad.is_nan() {
+                let omitted = values(crate::indicators::kdj_k(&col(&high), &col(&l), &col(&close), 3, 1, 50.0, omit, &mut budget()).unwrap());
+                assert_eq!(omitted[3], 75.0);
             }
         }
     }

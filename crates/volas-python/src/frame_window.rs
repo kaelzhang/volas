@@ -3,7 +3,8 @@
 
 use pyo3::prelude::*;
 use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{Clock, DataFrame, MemoryBudget, NanPolicy};
+use volas_core::{DataFrame, MemoryBudget, NanPolicy};
+use volas_compute::Clock;
 
 use crate::convert::PyCount;
 use crate::errors::pyerr;

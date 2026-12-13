@@ -151,16 +151,22 @@ impl<'a> SlidingWideSums<'a, 1> {
     /// Publish an exact finite float64 window for indexed continuation.
     #[cold]
     #[inline(never)]
-    pub fn write_finite_checkpoint(&mut self, words: &mut [f64]) {
-        debug_assert_eq!(words.len(), Self::FINITE_CHECKPOINT_WORDS);
-        debug_assert_eq!(self.missing[0], 0);
+    pub fn write_finite_checkpoint(&mut self, words: &mut [f64]) -> Result<(), super::WideWindowError> {
+        if words.len() != Self::FINITE_CHECKPOINT_WORDS || self.missing[0] != 0 {
+            return Err(super::WideWindowError::Invalid);
+        }
         let sum = &mut self.sums[0];
         sum.compress();
+        if sum.word_count() > 42 {
+            return Err(super::WideWindowError::Invalid);
+        }
         words.fill(0.0);
         words[0] = sum.word_count() as f64;
         for (chunk, word) in words[1..].chunks_exact_mut(2).zip(sum.words_slice()) {
-            chunk.copy_from_slice(&word.try_words().unwrap());
+            let encoded = word.try_words().ok_or(super::WideWindowError::Invalid)?;
+            chunk.copy_from_slice(&encoded);
         }
+        Ok(())
     }
 
     /// Restore a finite window whose next local index is `next` under an optional spill budget.

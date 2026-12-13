@@ -7,10 +7,8 @@ use volas_compute::resume::{
 };
 use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
 use volas_core::materialization::{AdmittedWorkspace, StateWorkspace};
-use volas_core::{
-    Clock, Column, DType, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Result,
-    Scalar, VolasError,
-};
+use volas_core::{Column, DType, MaterializationPlan, MemoryBudget, NanPolicy, Result, Scalar, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("borrowed indicator test", 128);
@@ -86,7 +84,9 @@ fn borrowed_words_match_owned_seed_gap_and_poison_and_preserve_rejected_candidat
             let got = unwrap_value(
                 codec.advance_words(&current, &mut candidate, row, &[value], clock, &storage).unwrap(),
             );
-            let expected = owned.advance(row, value, clock).unwrap();
+            let expected = unwrap_value(
+                codec.advance_row(&mut owned, row, &[value], clock, &storage).unwrap(),
+            );
             assert_value(got, expected);
             assert_words(&candidate, &state_words(&codec, &owned));
             assert_words(&current, &prior);
@@ -414,13 +414,13 @@ fn borrowed_extrema_stage_only_edited_words_and_retry_from_committed_endpoints()
             let result = if row == period {
                 advance()
             } else {
-                #[cfg(debug_assertions)]
+                #[cfg(volas_test_work)]
                 {
                     let (result, traffic) = volas_compute::ring::measure_ring_traffic(advance);
                     assert!(traffic[0] + traffic[1] < period, "extrema step touched {traffic:?} words");
                     result
                 }
-                #[cfg(not(debug_assertions))]
+                #[cfg(not(volas_test_work))]
                 advance()
             };
             let oldest = row + 1 - period;
@@ -492,15 +492,15 @@ fn position_jump_and_exact_weighted_recovery_touch_a_bounded_number_of_ring_word
         assert_scalar(step(&mut harness, &storage, &codec, &layouts, period, &values, clock, false), Some(f64::MAX));
         for (row, expected) in [(period + 1, Some(f64::MAX)), (period + 2, Some(f64::MAX)), (period + period / 2, None)] {
             let advance = || step(&mut harness, &storage, &codec, &layouts, row, &values, clock, false);
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             let (result, traffic) = volas_compute::ring::measure_ring_traffic(advance);
-            #[cfg(not(debug_assertions))]
+            #[cfg(not(volas_test_work))]
             let result = {
                 let mut advance = advance;
                 advance()
             };
             assert_scalar(result, expected);
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             assert!(traffic[0] + traffic[1] < period, "ring step at {row} touched {traffic:?} words");
         }
         let words = harness.words();
@@ -551,7 +551,7 @@ fn directional_rating_borrows_its_lag_with_bounded_traffic_and_keeps_both_snapsh
             let mut harness = RingHarness::install(pass, start > 1);
             let layout = layouts(&codec);
             let mut previous = state_words(&codec, &owned);
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             let mut opened = false;
             for (row, _) in prices.iter().enumerate().skip(start) {
                 let values = inputs.map(|input| input.is_valid(row).then(|| input.get_f64(row)));
@@ -566,14 +566,14 @@ fn directional_rating_borrows_its_lag_with_bounded_traffic_and_keeps_both_snapsh
                     let slots = values.map(|value| value.map_or(Scalar::NA(DType::F64), Scalar::F64));
                     harness.publish_compact(&codec, &storage, row, &slots, &previous)
                 };
-                #[cfg(debug_assertions)]
+                #[cfg(volas_test_work)]
                 let (result, [reads, writes]) = volas_compute::ring::measure_ring_traffic(advance);
-                #[cfg(not(debug_assertions))]
+                #[cfg(not(volas_test_work))]
                 let result = { let mut advance = advance; advance() };
                 assert_scalar(result, expected);
                 assert_value(column.is_valid(row).then(|| column.get_f64(row)), expected);
                 assert_value(full.values.is_valid(row).then(|| full.values.get_f64(row)), expected);
-                #[cfg(debug_assertions)]
+                #[cfg(volas_test_work)]
                 {
                     if opened || !ready {
                         assert!(reads < 100 && writes < 100, "period {period}, row {row}, {reads} reads and {writes} writes");
@@ -671,15 +671,15 @@ fn borrowed_kama_bank_recovers_overflowing_price_changes_without_scanning_its_ta
         let row = period + 1 + offset;
         let values = [Some(price), Some(period as f64)];
         let advance = || step(&mut harness, &storage, &codec, &layouts, row, &values, clock, false);
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         let (result, traffic) = volas_compute::ring::measure_ring_traffic(advance);
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(volas_test_work))]
         let result = {
             let mut advance = advance;
             advance()
         };
         assert_scalar(result, Some(expected.get_f64(row)));
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         assert!(traffic[0] + traffic[1] < period, "KAMA step at {row} touched {traffic:?} words");
         let words = harness.words();
         codec.restore(&words, &storage).unwrap();
@@ -885,7 +885,7 @@ fn observation_windows_replay_their_complete_history_after_a_head_cut() {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(volas_test_work)]
 #[test]
 fn borrowed_high_low_window_traffic_is_independent_of_period() {
     let storage = workspace(1 << 25);

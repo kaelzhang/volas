@@ -9,7 +9,8 @@ use volas_core::materialization::{
     state::{share_bytes, StateReservation, StateShare},
     BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode, StateWorkspace,
 };
-use volas_core::{Column, IndicatorOptions, Result, VolasError};
+use volas_core::{Column, Result, VolasError};
+use volas_compute::IndicatorOptions;
 
 use super::{ComputedMeta, LiveFrame, SourceGeneration, StateBuffer};
 
@@ -149,9 +150,13 @@ impl Checkpoint {
         Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Vec::new() }
     }
 
-    pub(super) fn raw_rows_in_lead(&self, lead_start: Option<usize>) -> usize {
-        lead_start.filter(|_| self.state.is_some())
-            .map_or(0, |start| self.binding().covered.end.saturating_sub(start))
+    /// Lead rows before `self.at + 1` that a stateful checkpoint requires retained in the lead.
+    pub(super) fn lead_rows_required(&self, node: &crate::types::Ast) -> Result<usize> {
+        if self.state.is_none() {
+            return Ok(0);
+        }
+        Ok(crate::replay::checkpoint_raw_start(node, self)?
+            .map_or(0, |s| (self.at + 1).saturating_sub(s)))
     }
 
     pub fn with_raw(binding: CheckpointBinding, raw: Vec<(String, Column)>) -> Result<Self> {
@@ -321,21 +326,33 @@ impl TryFrom<Checkpoint> for CheckpointRef {
 
 impl CheckpointRef {
     pub(crate) fn admit_owned(point: Checkpoint, resident: u128, budget: &mut MemoryBudget) -> Result<Self> {
+        Self::admit_impl(point, resident, false, budget)
+    }
+
+    /// Wrap a checkpoint whose payload is already charged persistently in `budget`,
+    /// admitting only the shared-bank header without double-charging `point.allocated_bytes()`.
+    pub(crate) fn admit_staged(point: Checkpoint, budget: &mut MemoryBudget) -> Result<Self> {
+        Self::admit_impl(point, 0, true, budget)
+    }
+
+    fn admit_impl(point: Checkpoint, resident: u128, staged: bool, budget: &mut MemoryBudget) -> Result<Self> {
         if !point.valid_record() {
             return Err(VolasError::Value("invalid checkpoint record".into()));
         }
-        let resident = resident + point.allocated_bytes();
+        let resident = if staged { resident } else { resident + point.allocated_bytes() };
         let mut plan = MaterializationPlan::new("checkpoint reference", 1);
-        let existing = plan.push(
+        let existing = (resident > 0).then(|| plan.push(
             BufferKind::Overhead { bytes: resident }, SharingMode::Owned, Lifetime::Transient { stage: 0 },
-        );
+        ));
         let header = plan.push(
             BufferKind::Overhead { bytes: Self::HEADER_BYTES as u128 },
             SharingMode::Owned, Lifetime::Persistent,
         );
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(existing, resident);
+        if let Some(slot) = existing {
+            admitted.claim_external(slot, resident);
+        }
         let at = point.at;
         let points = admitted.share(header, CheckpointBank::One(point))?;
         admitted.finish();
@@ -384,10 +401,14 @@ impl PartialEq for CheckpointRef {
 
 impl ComputedMeta {
     pub(super) fn record_checkpoint(
-        &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>, lead_start: Option<usize>,
+        &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>, _lead_start: Option<usize>,
     ) -> bool {
         let was_raw = self.has_raw_checkpoint();
-        self.checkpoint_raw_rows = checkpoint.as_ref().ok().map_or(0, |point| point.raw_rows_in_lead(lead_start));
+        self.checkpoint_lead_rows = checkpoint
+            .as_ref()
+            .ok()
+            .and_then(|point| point.lead_rows_required(&self.directive).ok())
+            .unwrap_or(0);
         (self.checkpoint, self.lost) = match checkpoint {
             Ok(cp) => (Some(cp), None), Err(why) => (None, why),
         };
@@ -406,7 +427,7 @@ impl ComputedMeta {
             state_before_last: self.state_before_last.clone(),
             since: self.since,
             checkpoint: self.checkpoint.clone(),
-            checkpoint_raw_rows: self.checkpoint_raw_rows,
+            checkpoint_lead_rows: self.checkpoint_lead_rows,
             pending: self.pending.clone(),
             anchors,
             lost: self.lost.clone(),
@@ -429,7 +450,7 @@ impl Clone for ComputedMeta {
 }
 
 impl LiveFrame {
-    pub fn computed_anchors(&self, name: &str) -> Option<Anchors> {
+    #[doc(hidden)] pub fn computed_anchors(&self, name: &str) -> Option<Anchors> {
         self.computed_anchors_ref(name).and_then(|anchors| anchors.try_share().ok())
     }
 
@@ -438,7 +459,7 @@ impl LiveFrame {
         Some(&self.computed.get(name)?.anchors)
     }
 
-    pub fn keep_computed_anchors(&self, name: &str, anchors: Vec<Checkpoint>) -> Result<()> {
+    #[doc(hidden)] pub fn keep_computed_anchors(&self, name: &str, anchors: Vec<Checkpoint>) -> Result<()> {
         self.keep_computed_anchors_in(name, anchors, &mut MemoryBudget::host_default())
     }
 
@@ -448,12 +469,35 @@ impl LiveFrame {
         anchors: Vec<Checkpoint>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        self.keep_computed_anchors_impl(name, anchors, false, budget)
+    }
+
+    pub(crate) fn keep_staged_anchors_in(
+        &self,
+        name: &str,
+        anchors: Vec<Checkpoint>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        self.keep_computed_anchors_impl(name, anchors, true, budget)
+    }
+
+    fn keep_computed_anchors_impl(
+        &self,
+        name: &str,
+        anchors: Vec<Checkpoint>,
+        staged: bool,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
         if let Some(meta) = self.computed.get(name) {
             for point in &anchors {
                 self.validate_checkpoint(meta, point)?;
                 self.check_anchor_endpoint(point)?;
             }
-            meta.anchors.keep_all_in(anchors, budget)?;
+            if staged {
+                meta.anchors.keep_staged_in(anchors, budget)?;
+            } else {
+                meta.anchors.keep_all_in(anchors, budget)?;
+            }
         }
         Ok(())
     }
@@ -466,7 +510,7 @@ impl LiveFrame {
         Ok(())
     }
 
-    pub fn computed_checkpoint(&self, name: &str) -> Option<&Checkpoint> {
+    #[doc(hidden)] pub fn computed_checkpoint(&self, name: &str) -> Option<&Checkpoint> {
         self.computed_checkpoint_ref(name).map(std::ops::Deref::deref)
     }
 
@@ -476,7 +520,7 @@ impl LiveFrame {
         (meta.matches_binding(point.binding()) && self.proves_checkpoint(point.binding())).then_some(point)
     }
 
-    pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) -> Result<()> {
+    #[doc(hidden)] pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) -> Result<()> {
         if let Some(meta) = self.computed.get(name) {
             if let Ok(point) = &checkpoint { self.validate_checkpoint(meta, point)?; }
             let lead_start = self.lead.as_ref().map(|lead| self.origin - lead.len());
@@ -489,11 +533,11 @@ impl LiveFrame {
         Ok(())
     }
 
-    pub fn computed_history_lost(&self, name: &str) -> Option<&VolasError> {
+    #[doc(hidden)] pub fn computed_history_lost(&self, name: &str) -> Option<&VolasError> {
         self.computed.get(name)?.lost.as_ref()
     }
 
-    pub fn set_computed_pending(&mut self, name: &str, checkpoint: Option<Checkpoint>) -> Result<()> {
+    #[doc(hidden)] pub fn set_computed_pending(&mut self, name: &str, checkpoint: Option<Checkpoint>) -> Result<()> {
         if let Some(meta) = self.computed.get(name) {
             if let Some(point) = &checkpoint { self.validate_checkpoint(meta, point)?; }
             let meta = self.computed.get_mut(name).expect("tracked column");
@@ -523,7 +567,7 @@ impl LiveFrame {
         owner.keep_all_after(anchors, cap, |anchor_bytes| commit(self, anchor_bytes))
     }
 
-    pub fn take_computed_pending(&mut self, name: &str, at: usize) -> Result<Option<Checkpoint>> {
+    #[doc(hidden)] pub fn take_computed_pending(&mut self, name: &str, at: usize) -> Result<Option<Checkpoint>> {
         let end = self.origin + self.frame.height();
         if !self.has_computed_pending(name, at) { return Ok(None); }
         let meta = self.computed.get_mut(name).expect("tracked column");
@@ -543,12 +587,12 @@ impl LiveFrame {
         }
     }
 
-    pub fn carried_histories(&self) -> Vec<(String, usize, usize)> {
+    #[doc(hidden)] pub fn carried_histories(&self) -> Vec<(String, usize, usize)> {
         self.computed.iter().filter(|(_, m)| m.reach.history.recursive())
             .map(|(name, m)| (name.as_ref().to_owned(), m.reach.resume, m.since)).collect()
     }
 
-    pub fn has_computed_pending(&self, name: &str, at: usize) -> bool {
+    #[doc(hidden)] pub fn has_computed_pending(&self, name: &str, at: usize) -> bool {
         self.computed.get(name).and_then(|meta| meta.pending.as_ref())
             .is_some_and(|point| point.position() == at)
     }
@@ -588,367 +632,4 @@ pub(super) fn stage_replay(
 }
 
 #[cfg(test)]
-mod history_seam_tests {
-    use super::*;
-    use crate::live::{ComputedContinuation, LiveContinuation, SourceHistory};
-    use volas_core::DataFrame;
-
-    fn dummy_ast() -> crate::Ast {
-        (*crate::parse("x").unwrap()).clone()
-    }
-
-    fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoint {
-        let binding = df
-            .checkpoint_binding(Arc::from(name), Default::default(), 0, at + 1)
-            .unwrap();
-        Checkpoint::with_state(binding, words.try_into().unwrap()).unwrap()
-    }
-
-    fn restored_binding(
-        history: &SourceHistory,
-        meta: &ComputedContinuation,
-        at: usize,
-    ) -> CheckpointBinding {
-        CheckpointBinding {
-            key: meta.binding_key.clone(),
-            options: meta.options,
-            source: history.spans[0].generation,
-            history_start: meta.since,
-            covered: meta.since..at + 1,
-            phase: CheckpointPhase::Closed,
-        }
-    }
-
-    #[test]
-    fn testing_a_pending_position_never_reads_its_cold_bank() {
-        let mut frame = LiveFrame::new(
-            DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![1.0; 4])], None).unwrap(),
-        )
-        .unwrap();
-        frame
-            .set_computed(
-                "ema",
-                dummy_ast(),
-                Reach {
-                    lookback: 2,
-                    resume: 0,
-                    continuation: 2,
-                    history: History::Recursive,
-                },
-            )
-            .unwrap();
-        let binding = frame
-            .checkpoint_binding(Arc::from("ema"), Default::default(), 0, 3)
-            .unwrap();
-        let point = Checkpoint::with_state(binding, vec![42.0].try_into().unwrap()).unwrap();
-        frame.set_computed_pending("ema", Some(point)).unwrap();
-        BANK_READS.with(|reads| reads.set(0));
-        assert!(frame.has_computed_pending("ema", 2));
-        assert!(!frame.has_computed_pending("ema", 3));
-        assert!(!frame.has_computed_pending("missing", 2));
-        assert_eq!(
-            BANK_READS.with(std::cell::Cell::get),
-            0,
-            "pending positions belong to hot immutable metadata"
-        );
-        let selected = frame.slice_rows(0, 4).unwrap();
-        BANK_READS.with(|reads| reads.set(0));
-        assert!(selected.has_computed_pending("ema", 2));
-        frame.invalidate_computed_forming_row(3);
-        assert!(frame.has_computed_pending("ema", 2));
-        assert_eq!(
-            BANK_READS.with(std::cell::Cell::get),
-            0,
-            "pending positions belong to hot immutable metadata"
-        );
-    }
-
-    #[test]
-    fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
-        let reach = Reach {
-            lookback: 2,
-            resume: 0,
-            continuation: 2,
-            history: History::Recursive,
-        };
-        let build_cached = |count: usize, origin: usize, height: usize| {
-            let mut names = Vec::with_capacity(count + 1);
-            let mut cols = Vec::with_capacity(count + 1);
-            names.push("x".into());
-            cols.push(Column::i64((0..height as i64).collect()));
-            for i in 0..count {
-                names.push(format!("c{i}"));
-                cols.push(Column::f64(vec![1.0; height]));
-            }
-            let mut df = crate::checkpoint_fixtures::with_origin(
-                DataFrame::new(names, cols, None).unwrap(),
-                origin,
-            );
-            for i in 0..count {
-                df.set_computed(&format!("c{i}"), dummy_ast(), reach)
-                    .unwrap();
-            }
-            df
-        };
-        let take_checks = || RAW_CHECKPOINT_CHECKS.with(|c| c.replace(0));
-
-        for count in [8usize, 16, 32] {
-            let (loop_limit, compact_limit) = (2 * count, 3 * count);
-            // 1. Compaction promoting pending state checkpoints (live EMA path).
-            let mut df = build_cached(count, 0, 6);
-            for i in 0..count {
-                let name = format!("c{i}");
-                df.set_computed_checkpoint(&name, Ok(state_at(&df, &name, 1, vec![1.0])))
-                    .unwrap();
-                df.set_computed_pending(&name, Some(state_at(&df, &name, 2, vec![2.0])))
-                    .unwrap();
-            }
-            take_checks();
-            df.compact_to(3, &mut MemoryBudget::host_default()).unwrap();
-            let compact_checks = take_checks();
-            assert!(
-                compact_checks <= compact_limit,
-                "compaction with pending promotion for {count} columns evaluated has_raw_rows {compact_checks} times (limit {compact_limit})",
-            );
-            for i in 0..count {
-                assert_eq!(df.computed_checkpoint(&format!("c{i}")).unwrap().at, 2);
-            }
-
-            // 2. Compaction replacing existing state checkpoints via set_computed_checkpoint.
-            let mut df_set = build_cached(count, 0, 6);
-            for i in 0..count {
-                let name = format!("c{i}");
-                df_set
-                    .set_computed_checkpoint(&name, Ok(state_at(&df_set, &name, 1, vec![1.0])))
-                    .unwrap();
-            }
-            take_checks();
-            for i in 0..count {
-                let name = format!("c{i}");
-                df_set
-                    .set_computed_checkpoint(&name, Ok(state_at(&df_set, &name, 2, vec![2.0])))
-                    .unwrap();
-            }
-            let replace_checks = take_checks();
-            assert!(
-                replace_checks <= loop_limit,
-                "set_computed_checkpoint replacement loop for {count} columns evaluated has_raw_rows {replace_checks} times (limit {loop_limit})",
-            );
-            df_set
-                .compact_to(3, &mut MemoryBudget::host_default())
-                .unwrap();
-            let set_compact_checks = replace_checks + take_checks();
-            assert!(
-                set_compact_checks <= compact_limit,
-                "compaction with set_computed_checkpoint for {count} columns evaluated has_raw_rows {set_compact_checks} times (limit {compact_limit})",
-            );
-
-            // 3. Initial checkpointing from None across all carried columns.
-            let mut df_init = build_cached(count, 0, 6);
-            take_checks();
-            for i in 0..count {
-                let name = format!("c{i}");
-                df_init
-                    .set_computed_checkpoint(&name, Ok(state_at(&df_init, &name, 2, vec![2.0])))
-                    .unwrap();
-            }
-            let init_checks = take_checks();
-            assert!(
-                init_checks <= count,
-                "initial checkpoint loop for {count} columns evaluated has_raw_rows {init_checks} times (limit {count})",
-            );
-
-            // 4. Restarting one column's history from row 0 on a non-zero-origin frame clears its raw
-            // checkpoint in O(1) without rescanning the other state-checkpointed columns.
-            let shifted_seed = build_cached(count + 1, 2, 3);
-            let mut carried = shifted_seed.continuation().unwrap();
-            carried.source_history.spans[0].rows.start = 0;
-            for meta in &mut carried.computed {
-                meta.since = 0;
-                meta.checkpoint = Some(
-                    Checkpoint::with_state(
-                        restored_binding(&carried.source_history, meta, 1),
-                        vec![1.0].try_into().unwrap(),
-                    )
-                    .unwrap(),
-                );
-            }
-            carried.computed[count].checkpoint = Some(
-                Checkpoint::with_raw(
-                    restored_binding(&carried.source_history, &carried.computed[count], 1),
-                    vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
-                )
-                .unwrap(),
-            );
-            let raw_name = format!("c{count}");
-            let mut shifted = LiveFrame::new(
-                DataFrame::new(
-                    shifted_seed.frame().names().to_vec(),
-                    shifted_seed.frame().columns().to_vec(),
-                    None,
-                )
-                .unwrap(),
-            )
-            .unwrap()
-            .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
-            .unwrap();
-            let tail = Column::f64(vec![1.0, 2.0, 3.0]);
-            let source_binding = shifted
-                .checkpoint_binding(
-                    Arc::from(raw_name.as_str()),
-                    Default::default(),
-                    shifted.origin(),
-                    shifted.origin() + tail.len(),
-                )
-                .unwrap();
-            take_checks();
-            shifted
-                .publish_computed(
-                    &raw_name,
-                    crate::live::CachePublication::Rows {
-                        from: 0,
-                        tail: &tail,
-                        continues: false,
-                        states: crate::live::CacheStates::Words([None, None]),
-                        source_binding: Some(source_binding),
-                        pending: None,
-                        anchors: Vec::new(),
-                    },
-                )
-                .unwrap();
-            let restart_checks = take_checks();
-            assert!(
-                restart_checks <= 1,
-                "restarting one column alongside {count} state checkpoints evaluated has_raw_rows {restart_checks} times (limit 1)",
-            );
-
-            // 5. Removing or overwriting one cached column adjusts raw count in O(1) without rescanning.
-            let mut df_inv = build_cached(count + 1, 0, 3);
-            for i in 0..count {
-                let name = format!("c{i}");
-                df_inv
-                    .set_computed_checkpoint(&name, Ok(state_at(&df_inv, &name, 1, vec![1.0])))
-                    .unwrap();
-            }
-            let raw_binding = df_inv
-                .checkpoint_binding(Arc::from(raw_name.as_str()), Default::default(), 0, 2)
-                .unwrap();
-            df_inv
-                .set_computed_checkpoint(
-                    &raw_name,
-                    Ok(Checkpoint::with_raw(
-                        raw_binding,
-                        vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
-                    )
-                    .unwrap()),
-                )
-                .unwrap();
-            let mut df_inv = df_inv.slice_rows(2, 3).unwrap();
-            let mut df_col = df_inv.clone();
-            let mut df_rec = df_inv.clone();
-
-            take_checks();
-            df_inv.invalidate_computed_on_write(&raw_name).unwrap();
-            let inv_checks = take_checks();
-            assert!(
-                inv_checks <= 1,
-                "invalidate_computed_on_write alongside {count} state checkpoints evaluated has_raw_rows {inv_checks} times (limit 1)",
-            );
-
-            take_checks();
-            df_col
-                .set_data_column(&raw_name, Column::f64(vec![9.0]), 0)
-                .unwrap();
-            let col_checks = take_checks();
-            assert!(
-                col_checks <= 1,
-                "set_column alongside {count} state checkpoints evaluated has_raw_rows {col_checks} times (limit 1)",
-            );
-
-            take_checks();
-            df_rec.set_computed(&raw_name, dummy_ast(), reach).unwrap();
-            let rec_checks = take_checks();
-            assert!(
-                rec_checks <= 1,
-                "set_computed overwrite alongside {count} state checkpoints evaluated has_raw_rows {rec_checks} times (limit 1)",
-            );
-        }
-    }
-
-    #[test]
-    fn installing_a_computed_role_releases_only_its_raw_lead() {
-        let reach = Reach {
-            lookback: 2,
-            resume: 2,
-            continuation: 2,
-            history: History::Window,
-        };
-        let mut base = LiveFrame::new(
-            DataFrame::new(
-                vec!["x".into(), "m".into()],
-                vec![
-                    Column::f64((0..8).map(|i| i as f64).collect()),
-                    Column::f64((0..8).map(|i| i as f64 * 2.0).collect()),
-                ],
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        base.set_computed("m", dummy_ast(), reach).unwrap();
-        let continued = base.slice_rows(4, 8).unwrap();
-
-        let mut source = LiveFrame::new(
-            DataFrame::new(
-                continued.frame().names().to_vec(),
-                continued.frame().columns().to_vec(),
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        source
-            .set_data_column("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0)
-            .unwrap();
-        let mut carried: LiveContinuation = continued.continuation().unwrap();
-        let peer = Column::f64(vec![17.0, 18.0, 19.0]);
-        carried.lead.push(("peer".into(), peer.clone()));
-        carried.source_history.spans[0].rows.start = 0;
-        let cp_binding = CheckpointBinding {
-            key: carried.computed[0].binding_key.clone(),
-            options: carried.computed[0].options,
-            source: carried.source_history.spans[0].generation,
-            history_start: carried.computed[0].since,
-            covered: carried.computed[0].since..4,
-            phase: CheckpointPhase::Closed,
-        };
-        let checkpoint = Checkpoint::with_raw(
-            cp_binding,
-            vec![("peer".into(), Column::f64(vec![16.0, 17.0, 18.0, 19.0]))],
-        )
-        .unwrap();
-        carried.computed[0].checkpoint = Some(checkpoint.clone());
-        let mut df = source
-            .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
-            .unwrap();
-
-        df.set_computed_column(
-            "x",
-            Column::f64(vec![10.0, 11.0, 12.0, 13.0]),
-            (dummy_ast(), reach, Arc::from("x"), Default::default()),
-            &mut MemoryBudget::host_default(),
-        )
-        .unwrap();
-        let saved = df.continuation().unwrap();
-        assert!(df.is_computed("x") && df.is_computed("m"));
-        assert_eq!(saved.lead, [("peer".into(), peer.clone())]);
-        assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
-
-        df.set_data_column("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0]), 0)
-            .unwrap();
-        let saved = df.continuation().unwrap();
-        assert!(!df.is_computed("x") && df.is_computed("m"));
-        assert_eq!(saved.lead, [("peer".into(), peer)]);
-        assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
-    }
-}
+mod history_seam_tests;

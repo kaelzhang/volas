@@ -6,7 +6,8 @@ use crate::raw::kernels::clock;
 use crate::resume::activity::{Deferred, RowInput, read_deferred};
 use crate::resume::{IndicatorCursor, read_optional_row, write_optional_row};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, NanPolicy, Result};
+use volas_core::{NanPolicy, Result};
+use crate::Clock;
 
 #[derive(Clone, Copy)]
 pub(in crate::resume) enum Rolling {
@@ -173,14 +174,14 @@ impl Rolling {
     pub(super) fn step(
         self, spec: WindowSpec, previous: Math, next: Math, newest: Sample, clock: Clock,
         history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
-        workspace: Option<&AdmittedWorkspace>, resident: u128,
+        workspace: &AdmittedWorkspace, resident: u128,
     ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[allow(clippy::too_many_arguments)]
         fn step_rolling(
             rolling: Rolling, spec: WindowSpec, previous: Math, next: Math, newest: Sample, clock: Clock,
             history_start: usize, get: impl Fn(usize) -> Sample, current: &[f64], candidate: &mut [f64],
-            workspace: Option<&AdmittedWorkspace>, resident: u128,
+            workspace: &AdmittedWorkspace, resident: u128,
         ) -> Result<Option<f64>> {
         let row = previous.seen;
         let sample = |j: usize| {
@@ -192,24 +193,26 @@ impl Rolling {
         let bar = |j| {
             sample(j).values.map(|value| value.unwrap_or(f64::NAN))
         };
-        let ws = workspace.expect("rolling workspace");
         let value = match rolling {
-            Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, ws, resident)?,
+            Rolling::Chaikin(period) => raw::cmf_step_at(|j| { let [a, b, c, d, ..] = bar(j); [a, b, c, d] }, period, row, current, candidate, workspace, resident)?,
             Rolling::VolumeRatio(period) => raw::vr_step_at(|j| {
                 let [close, volume, ..] = bar(j);
                 [close, volume]
-            }, period, row, current, candidate, ws, resident)?,
+            }, period, row, current, candidate, workspace, resident)?,
             Rolling::Coppock { period, lags } => raw::coppock_step_at(|j| bar(j)[0],
                 period, lags, row, current, candidate, workspace, resident)?,
-            Rolling::Kst => raw::kst_step_at::<false>(|j| bar(j)[0], row, current, candidate, ws, resident)?,
+            Rolling::Kst => raw::kst_step_at::<false>(|j| bar(j)[0], row, current, candidate, workspace, resident)?,
             Rolling::MoneyFlow(period) => raw::mfi_step_at(|j| {
                 let [a, b, c, d, ..] = bar(j);
                 [a, b, c, d]
-            }, period, row, current, candidate, ws, resident)?,
-            Rolling::AccelerationBand { period, upper } => raw::accbands_step_at(period, upper, row, |j| {
-                let [high, low, ..] = bar(j);
-                [high, low]
-            }, current, candidate),
+            }, period, row, current, candidate, workspace, resident)?,
+            Rolling::AccelerationBand { period, upper } => {
+                let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
+                raw::accbands_step_at(period, upper, row, |j| {
+                    let [high, low, ..] = bar(j);
+                    [high, low]
+                }, current, candidate, &spill)?
+            }
             Rolling::IntradayMomentum(period) => raw::imi_step_at(period, row, |j| {
                 let [open, close, ..] = bar(j);
                 [open, close]
@@ -218,7 +221,7 @@ impl Rolling {
                 let [high, low, volume, ..] = bar(j);
                 let [prior_high, prior_low, ..] = bar(j - 1);
                 [high, low, prior_high, prior_low, volume]
-            }, current, candidate, ws, resident)?,
+            }, current, candidate, workspace, resident)?,
             Rolling::UltimateOscillator(periods) => raw::ultosc_step_at(periods, row + 1, |j| {
                 let [high, low, close, prior, ..] = bar(j - 1);
                 [high, low, close, prior]
@@ -226,7 +229,7 @@ impl Rolling {
             Rolling::WilliamsVariableAccumulationDistribution(period) => raw::wvad_step_at(period, row, |j| {
                 let [open, high, low, close, volume, ..] = bar(j);
                 [open, high, low, close, volume]
-            }, current, candidate, ws, resident)?,
+            }, current, candidate, workspace, resident)?,
             Rolling::Beta(period) => {
                 let first = if clock == Clock::Positions {
                     first_matching(row + 1 - next.len, row, |j| newest.row - sample(j).row == row - j)
@@ -247,7 +250,7 @@ impl Rolling {
                     let retained = (row - previous.len).saturating_sub(first);
                     let lo = j.saturating_sub(absolute - boundary).max(retained);
                     (first_matching(lo, j, |t| position(t) >= boundary), rebuild)
-                }, ws, resident)?
+                }, workspace, resident)?
             }
         };
         if next.len != spec.period { return Ok(None); }
@@ -293,7 +296,8 @@ fn first_matching(mut lo: usize, mut hi: usize, matches: impl Fn(usize) -> bool)
 #[cfg(test)]
 mod tests {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, IndicatorOptions, MaterializationPlan, MemoryBudget};
+    use volas_core::{MaterializationPlan, MemoryBudget};
+    use crate::{Clock, IndicatorOptions};
 
     #[test]
     fn beta_restarts_adjacent_returns_after_a_position_jump() {

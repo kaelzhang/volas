@@ -25,7 +25,7 @@ impl TrueRange {
         options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
         let policy = options.nan_policy;
-        if options.window_clock == volas_core::Clock::Observations && !input.complete(3, policy) {
+        if options.window_clock == crate::Clock::Observations && !input.complete(3, policy) {
             return Ok((false, None));
         }
         let prior = clock::lagged(cursor.last_observation.zip(self.close), absolute, options.window_clock);
@@ -169,6 +169,7 @@ impl Macd {
                 &words.array::<{ Stage::WORDS }>(index * width),
                 &cursor.range(),
                 false,
+                false,
             )
         };
         let slow_stage = stage(slow, 1)?;
@@ -182,11 +183,12 @@ impl Macd {
             return None;
         }
         let signal = if let Some(period) = signal {
-            let stage = Stage::read_extended(
+            let stage = Stage::read(
                 SmoothingCodec::ema(period),
                 &words.array::<{ Stage::WORDS }>(2 * width),
                 &cursor.range(),
                 false,
+                true,
             )?;
             if stage.last_observation() > cursor.last_observation
                 || (remaining != 0 && stage.last_observation().is_some())
@@ -402,11 +404,12 @@ impl Force {
     }
 
     pub(super) fn read(period: usize, words: Words<'_>, cursor: IndicatorCursor) -> Option<Self> {
-        let average = Stage::read_extended(
+        let average = Stage::read(
             SmoothingCodec::ema(period),
             &words.array::<{ Stage::WORDS }>(2),
             &cursor.range(),
             false,
+            true,
         )?;
         let close = if cursor.last_observation.is_some() {
             Some(Deferred::restore(words.array(0))?)
@@ -422,5 +425,234 @@ impl Force {
             return None;
         }
         Some(Self { close, average })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IncreasePrev {
+    F64(f64),
+    I64(i64),
+}
+
+impl IncreasePrev {
+    fn read_row(input: RowInput<'_>, policy: NanPolicy) -> Option<Self> {
+        let filter_nan = |x: f64| (!(x.is_nan() && policy == NanPolicy::Omit)).then_some(Self::F64(x));
+        match input {
+            RowInput::Columns { inputs, row } => {
+                let col = inputs[0];
+                if !col.is_valid(row) {
+                    return None;
+                }
+                if let Some(ints) = col.as_i64() {
+                    Some(Self::I64(ints[row]))
+                } else {
+                    filter_nan(col.get_f64(row))
+                }
+            }
+            RowInput::Scalars(values) => match values[0] {
+                volas_core::Scalar::NA(_) => None,
+                volas_core::Scalar::I64(v) => Some(Self::I64(v)),
+                volas_core::Scalar::I32(v) => Some(Self::F64(f64::from(v))),
+                volas_core::Scalar::F64(v) => filter_nan(v),
+                volas_core::Scalar::F32(v) => filter_nan(f64::from(v)),
+                volas_core::Scalar::Bool(b) => Some(Self::F64(f64::from(u8::from(b)))),
+            },
+            RowInput::Values(values) => values[0].and_then(filter_nan),
+        }
+    }
+
+    fn is_nan(self) -> bool {
+        matches!(self, Self::F64(x) if x.is_nan())
+    }
+
+    fn matches_direction(self, previous: Self, direction: i32) -> bool {
+        use std::cmp::Ordering;
+        let desired = match direction.signum() {
+            1 => Some(Ordering::Greater),
+            -1 => Some(Ordering::Less),
+            _ => None,
+        };
+        let order = match (self, previous) {
+            (Self::I64(a), Self::I64(b)) => Some(a.cmp(&b)),
+            (Self::F64(a), Self::F64(b)) => a.partial_cmp(&b),
+            (Self::I64(a), Self::F64(b)) => (a as f64).partial_cmp(&b),
+            (Self::F64(a), Self::I64(b)) => a.partial_cmp(&(b as f64)),
+        };
+        desired.is_some_and(|want| order == Some(want))
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Increase {
+    prev: Option<IncreasePrev>,
+    observed: usize,
+    last_false: Option<usize>,
+    last_unknown: Option<usize>,
+}
+
+impl Increase {
+    pub(super) const WORDS: usize = 11;
+
+    pub(super) fn advance(
+        &mut self,
+        repeat: usize,
+        direction: i32,
+        cursor: IndicatorCursor,
+        absolute: usize,
+        input: RowInput<'_>,
+        options: IndicatorOptions,
+    ) -> Result<(bool, Option<f64>)> {
+        let curr = IncreasePrev::read_row(input, options.nan_policy);
+        let (is_obs, truth) = if options.window_clock == crate::Clock::Positions {
+            let Some(c) = curr else {
+                self.prev = None;
+                return Ok((false, self.step_kleene(repeat, None)));
+            };
+            let prior = (absolute > 0 && cursor.last_observation == Some(absolute - 1))
+                .then_some(self.prev)
+                .flatten();
+            let truth = if let Some(p) = prior {
+                if options.nan_policy == NanPolicy::Raise && repeat > 0 {
+                    if p.is_nan() {
+                        return Err(volas_core::VolasError::Value(format!(
+                            "NaN in an indicator input at row {}",
+                            absolute - 1
+                        )));
+                    }
+                    if c.is_nan() {
+                        return Err(volas_core::VolasError::Value(format!(
+                            "NaN in an indicator input at row {absolute}"
+                        )));
+                    }
+                }
+                Some(c.matches_direction(p, direction))
+            } else {
+                None
+            };
+            self.prev = Some(c);
+            (true, truth)
+        } else {
+            let Some(c) = curr else {
+                return Ok((false, None));
+            };
+            let truth = if let Some(p) = self.prev {
+                if options.nan_policy == NanPolicy::Raise && repeat > 0 {
+                    if p.is_nan() {
+                        let err_row = cursor.last_observation.unwrap_or(absolute);
+                        return Err(volas_core::VolasError::Value(format!(
+                            "NaN in an indicator input at row {err_row}"
+                        )));
+                    }
+                    if c.is_nan() {
+                        return Err(volas_core::VolasError::Value(format!(
+                            "NaN in an indicator input at row {absolute}"
+                        )));
+                    }
+                }
+                Some(c.matches_direction(p, direction))
+            } else {
+                None
+            };
+            self.prev = Some(c);
+            (true, truth)
+        };
+        Ok((is_obs, self.step_kleene(repeat, truth)))
+    }
+
+    fn step_kleene(&mut self, repeat: usize, truth: Option<bool>) -> Option<f64> {
+        match truth {
+            Some(true) => {}
+            Some(false) => self.last_false = Some(self.observed),
+            None => self.last_unknown = Some(self.observed),
+        }
+        let left = (self.observed + 1).saturating_sub(repeat);
+        let has_false = self.last_false.is_some_and(|at| at >= left);
+        let known = repeat != 0
+            && (has_false || (self.observed + 1 >= repeat && self.last_unknown.is_none_or(|at| at < left)));
+        self.observed += 1;
+        known.then_some(if has_false { 0.0 } else { 1.0 })
+    }
+
+    pub(super) fn write(&self, words: &mut [f64]) {
+        words.fill(0.0);
+        match self.prev {
+            None => {}
+            Some(IncreasePrev::F64(v)) => {
+                words[0] = 1.0;
+                words[1] = v;
+            }
+            Some(IncreasePrev::I64(v)) => {
+                let bits = v as u64;
+                words[0] = 2.0;
+                words[1] = (bits & 0xFFFF_FFFF) as f64;
+                words[2] = (bits >> 32) as f64;
+            }
+        }
+        crate::state_words::write_integer(self.observed, &mut words[3..5]);
+        if let Some(at) = self.last_false {
+            words[5] = 1.0;
+            crate::state_words::write_integer(at, &mut words[6..8]);
+        }
+        if let Some(at) = self.last_unknown {
+            words[8] = 1.0;
+            crate::state_words::write_integer(at, &mut words[9..11]);
+        }
+    }
+
+    pub(super) fn read(words: Words<'_>, cursor: IndicatorCursor) -> Option<Self> {
+        use crate::state_words::{read_integer, read_u32};
+        let prev = match read_u32(words.get(0))? {
+            0 => {
+                if words.get(1).to_bits() != 0 || words.get(2).to_bits() != 0 {
+                    return None;
+                }
+                None
+            }
+            1 => {
+                if words.get(2).to_bits() != 0 {
+                    return None;
+                }
+                Some(IncreasePrev::F64(words.get(1)))
+            }
+            2 => {
+                let lo = read_u32(words.get(1))?;
+                let hi = read_u32(words.get(2))?;
+                Some(IncreasePrev::I64((((hi as u64) << 32) | (lo as u64)) as i64))
+            }
+            _ => return None,
+        };
+        let observed = read_integer(&words.array::<2>(3))?;
+        if observed > cursor.range().len() || (observed == 0 && prev.is_some()) {
+            return None;
+        }
+        let last_false = match read_u32(words.get(5))? {
+            0 => {
+                if words.get(6).to_bits() != 0 || words.get(7).to_bits() != 0 {
+                    return None;
+                }
+                None
+            }
+            1 => {
+                let at = read_integer(&words.array::<2>(6))?;
+                (at < observed).then_some(at)?
+                    .into()
+            }
+            _ => return None,
+        };
+        let last_unknown = match read_u32(words.get(8))? {
+            0 => {
+                if words.get(9).to_bits() != 0 || words.get(10).to_bits() != 0 {
+                    return None;
+                }
+                None
+            }
+            1 => {
+                let at = read_integer(&words.array::<2>(9))?;
+                (at < observed).then_some(at)?
+                    .into()
+            }
+            _ => return None,
+        };
+        Some(Self { prev, observed, last_false, last_unknown })
     }
 }

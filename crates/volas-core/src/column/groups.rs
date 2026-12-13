@@ -22,6 +22,10 @@ enum Groups<'a> {
 
 impl<'a> RowGroups<'a> {
     /// Validate nonempty groups and all source positions.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(group_index, error)` if any group is empty or any position is `>= source_len`.
     pub fn new(groups: &'a [Vec<usize>], source_len: usize) -> GroupResult<Self> {
         validate(groups.iter().map(Vec::as_slice), source_len)?;
         Ok(Self { source_len, rows: Groups::Nested(groups) })
@@ -29,6 +33,11 @@ impl<'a> RowGroups<'a> {
 
     /// Validate flat positions and group offsets, including both endpoints.
     /// Empty grouping is represented by empty positions and offsets `[0]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(group_index, error)` if `offsets` are invalid/non-monotonic, any group is
+    /// empty, or any position is `>= source_len`.
     pub fn from_offsets(positions: &'a [usize], offsets: &'a [usize], source_len: usize) -> GroupResult<Self> {
         if offsets.first() != Some(&0) || offsets.last() != Some(&positions.len()) {
             return Err(group_error(0));
@@ -41,12 +50,14 @@ impl<'a> RowGroups<'a> {
     }
 
     /// Validate a single group without allocating a list of groups.
+    #[doc(hidden)]
     pub fn single(positions: &'a [usize], source_len: usize) -> GroupResult<Self> {
         validate(std::iter::once(positions), source_len)?;
         Ok(Self { source_len, rows: Groups::Single(positions) })
     }
 
     /// Retain an admitted prefix without scanning its positions again.
+    #[doc(hidden)]
     pub fn prefix(&self, count: usize) -> Self {
         let rows = match self.rows {
             Groups::Nested(rows) => Groups::Nested(&rows[..count.min(rows.len())]),
@@ -69,11 +80,21 @@ impl<'a> RowGroups<'a> {
     }
 
     /// Reduce into a fresh column, with first-append headroom for strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(group_index, error)` if `source.len()` mismatches, `op` is unsupported for
+    /// `source`'s dtype, reduction overflows, or allocation fails.
     pub fn reduce(&self, source: &Column, op: CombineOp) -> GroupResult<Column> {
         self.reduce_inner(source, op, 0, 0, true)
     }
 
     /// Reduce with capacity for subsequent rows and UTF-8 payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(group_index, error)` if `source.len()` mismatches, `op` is unsupported for
+    /// `source`'s dtype, reduction overflows, or allocation fails.
     pub fn reduce_with_spare(&self, source: &Column, op: CombineOp, spare_rows: usize, spare_bytes: usize) -> GroupResult<Column> {
         self.reduce_inner(source, op, spare_rows, spare_bytes, false)
     }
@@ -98,6 +119,7 @@ impl<'a> RowGroups<'a> {
     }
 
     /// Bind one column's reduction and capacity to its slot in a shared plan.
+    #[doc(hidden)]
     pub fn plan_fold<'c>(
         &self,
         mat: &mut MaterializationPlan,

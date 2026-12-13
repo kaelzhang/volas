@@ -36,11 +36,13 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if failed {
             std::ptr::null_mut()
         } else {
+            // SAFETY: forwards the caller's layout unchanged to System.
             unsafe { System.alloc(layout) }
         }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: pointer was allocated by System with this layout.
         unsafe { System.dealloc(pointer, layout) };
     }
 }
@@ -246,7 +248,7 @@ fn state_workspace_charges_materialized_owners_and_refunds_the_last_reference() 
 
 #[test]
 fn arena_never_gives_a_writer_room_to_overredeem() {
-    let mut arena = StateWordArena::try_with_budget(1, 1).unwrap();
+    let mut arena = StateWordArena::try_with_workspace(1, 1, workspace(64 * 1024)).unwrap();
     let written = Cell::new(0);
     let result = arena.try_write(1, |words| {
         words.push(1.0)?;
@@ -287,7 +289,7 @@ fn arena_metadata_and_words_are_admitted_together() {
 #[test]
 fn arena_copy_and_new_chunk_failures_preserve_the_previous_range() {
     for fail_at in 1..=4 {
-        let mut arena = StateWordArena::try_with_budget(2, 5000).unwrap();
+        let mut arena = StateWordArena::try_with_workspace(2, 5000, workspace(128 * 1024)).unwrap();
         arena
             .try_write(1000, |words| {
                 words.resize(1000, 2.0)?;
@@ -320,7 +322,7 @@ fn arena_copy_and_new_chunk_failures_preserve_the_previous_range() {
 
 #[test]
 fn an_oversize_copy_cannot_publish_an_arena_range() {
-    let mut arena = StateWordArena::try_with_budget(1, 1).unwrap();
+    let mut arena = StateWordArena::try_with_workspace(1, 1, workspace(64 * 1024)).unwrap();
     assert!(matches!(
         arena.try_write(1, |writer| {
             writer.extend_from_slice(&[0.0, -0.0])?;
@@ -372,8 +374,9 @@ fn an_external_checkpoint_pair_borrows_one_backing_block_during_the_copy() {
         .unwrap()
         .unwrap();
     let before = StateWords::from_shared(values, 0..1).unwrap().unwrap();
+    let mut budget = MemoryBudget::host_default();
     ALLOCATIONS.set(Allocations::default());
-    let (after, before) = StateWords::copy_pair(&after, Some(&before)).unwrap();
+    let (after, before) = StateWords::copy_pair(&after, Some(&before), &mut budget).unwrap();
     let measured = ALLOCATIONS.replace(Allocations::default());
     assert_eq!(after[0].to_bits(), (-0.0f64).to_bits());
     assert_eq!(after[1], 3.0);

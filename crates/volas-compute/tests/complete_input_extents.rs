@@ -6,7 +6,8 @@ use volas_compute::metadata::CumulativeVolume;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, VolasError};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn obv_codec() -> (IndicatorCodec, AdmittedWorkspace) {
     let codec = IndicatorCodec::new(

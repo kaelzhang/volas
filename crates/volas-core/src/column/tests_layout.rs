@@ -332,12 +332,12 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
 
     // 3. column/replace.rs
     {
-        let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap();
+        let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap().unwrap();
         let _g = fail_next_alloc_vec(0);
         assert!(matches!(plan.run(), Err(VolasError::Memory(_))), "replace positions");
     }
     {
-        let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap();
+        let plan = i64_col.plan_replace(|i| i != 1, || Ok::<_, VolasError>(Column::i64(vec![9]))).unwrap().unwrap();
         assert!(matches!(plan.run_in_budget(&mut MemoryBudget::with_cap(Some(8))), Err(VolasError::Memory(_))));
     }
 

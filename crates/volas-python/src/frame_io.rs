@@ -1,9 +1,11 @@
 //! `DataFrame` import / export (NumPy, CSV, pandas, Arrow) and directive evaluation.
 
+use numpy::PyUntypedArrayMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
 use pyo3::Borrowed;
-use volas_core::{Column, ColumnView, DataFrame, IndicatorOptions, MemoryBudget, VolasError};
+use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::parse;
 
 use crate::convert::borrowed;
@@ -243,7 +245,7 @@ impl PyDataFrame {
         &self,
         py: Python<'py>,
         directive: &str,
-        dtype: Option<&str>,
+        dtype: Option<Bound<'py, PyAny>>,
         na_value: Option<Bound<'py, PyAny>>,
         nan_policy: &str,
         ignore_na: bool,
@@ -251,15 +253,7 @@ impl PyDataFrame {
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = crate::reduction::indicator_options(nan_policy, ignore_na, window_basis)?;
         let dtype = dtype
-            .map(|name| {
-                Ok::<_, PyErr>(
-                    crate::numpy_export::requested_descr(
-                        py,
-                        pyo3::types::PyString::new(py, name).as_any(),
-                    )?
-                    .into_any(),
-                )
-            })
+            .map(|dt| Ok::<_, PyErr>(crate::numpy_export::requested_descr(py, &dt)?.into_any()))
             .transpose()?;
         let col = self.evaluate_export(py, directive, options)?;
         if dtype.is_none() && na_value.is_none() {
@@ -292,7 +286,9 @@ impl PyDataFrame {
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
         Ok(Self::from_parts(
-            self.inner.try_clone().map_err(pyerr)?,
+            self.inner
+                .try_clone(&mut volas_core::MemoryBudget::host_default())
+                .map_err(pyerr)?,
             self.tf.clone(),
         ))
     }
@@ -463,10 +459,9 @@ impl PyDataFrame {
     pub(crate) fn to_numpy<'py>(
         &self,
         py: Python<'py>,
-        dtype: Option<&str>,
+        dtype: Option<Bound<'py, PyAny>>,
         na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
         self.export_numpy(py, dtype.as_ref(), na_value)
     }
 
@@ -489,7 +484,7 @@ impl PyDataFrame {
         export: &str,
         na_value: Option<Bound<'py, PyAny>>,
         directive: Option<&str>,
-        dtype: Option<&str>,
+        dtype: Option<Bound<'py, PyAny>>,
     ) -> PyResult<u128> {
         use crate::export_plan::{Catalog, FrameExport};
         let export = FrameExport::requested(export, na_value.is_some(), dtype.is_some())?;
@@ -499,11 +494,10 @@ impl PyDataFrame {
         let explicit = |cols: &[Column],
                         names: crate::numpy_export::ColumnNames<'_>,
                         height: usize,
-                        dtype: &str,
+                        dtype: &Bound<'py, PyAny>,
                         frame: bool|
          -> PyResult<u128> {
-            let dtype = PyString::new(py, dtype).into_any();
-            crate::numpy_export::explicit_export(py, cols, names, height, &dtype, fill, frame)?
+            crate::numpy_export::explicit_export(py, cols, names, height, dtype, fill, frame)?
                 .peak(cols, names)
         };
         let exec = || -> PyResult<Column> {
@@ -511,7 +505,8 @@ impl PyDataFrame {
                 .ok_or_else(|| crate::errors::val_err("an exec plan needs its directive"))?;
             self.evaluate_export(py, directive, IndicatorOptions::default())
         };
-        let typed = dtype.unwrap_or("object");
+        let typed = dtype.unwrap_or_else(|| PyString::new(py, "object").into_any());
+        let typed = &typed;
         Ok(match export {
             FrameExport::Numpy => {
                 crate::numpy_export::matrix_plan(py, df.columns(), df.height(), fill)?.peak()
@@ -615,6 +610,9 @@ impl PyDataFrame {
             visit_fill_columns(df, columns, |_, _| Ok(()))?;
             FillSelection::Borrowed(columns)
         };
+        if let Ok(arr) = out.cast::<numpy::PyUntypedArray>() {
+            crate::export_target::reject_void_dtype(&arr.dtype())?;
+        }
         let float_target = numpy::dtype::<f64>(out.py());
         selection.visit(df, |_, j| {
             let dtype = view.cells(j).0.dtype();
@@ -718,8 +716,9 @@ impl PyDataFrame {
             let col = if start == 0 {
                 self.inner.execute_at(&frame, 0, &bound, options, 0)
             } else {
+                let ws = volas_core::MemoryBudget::host_default().workspace("frame slice");
                 let (retained, resident) = frame
-                    .slice_data_for_execution(start, frame.height(), None, 0)
+                    .slice_data_for_execution(start, frame.height(), &ws, 0)
                     .map_err(pyerr)?;
                 self.inner
                     .execute_at(&retained, start, &bound, options, resident)

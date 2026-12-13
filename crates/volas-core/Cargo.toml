@@ -1,6 +1,7 @@
 [package]
 name = "volas-core"
-description = "Pure-Rust data model for volas: DataFrame / Series / Index"
+description = "Internal sub-crate of volas: pure-Rust data model (DataFrame / Series / Index)"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

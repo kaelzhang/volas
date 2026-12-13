@@ -43,7 +43,8 @@ fn ohlc(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 fn rolling_max_min_van_herk_fast_path_matches_separate_kernels() {
     let (_, high, low, _) = ohlc(64);
     let opt = prop_options();
-    let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, None, 0).unwrap();
+    let ws = crate::raw::codec_test_support::workspace();
+    let (hh, ll) = kernels::rolling_max_min_in(&high, &low, 17, &ws, 0).unwrap();
     let want_h = values(prod_kern::rolling_max(&col(&high), 17, opt, &mut budget()).unwrap());
     let want_l = values(prod_kern::rolling_min(&col(&low), 17, opt, &mut budget()).unwrap());
     assert_f64_same(&hh, &want_h);
@@ -182,7 +183,7 @@ fn stochastic_public_fallbacks_cover_none_and_flat_generic_paths() {
 fn atr_resume_one_guards_and_matches_vec_resume() {
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let h = [10.0, 11.0, 12.0];
     let l = [9.0, 9.5, 10.0];
     let c = [9.5, 10.5, 11.5];
@@ -205,7 +206,7 @@ fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
     use crate::column_kernel::gain_loss::GainLossCodec;
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let c: Vec<f64> = (0..20).map(|i| 10.0 + (i as f64) * 0.5 + (i % 3) as f64).collect();
     let ws = workspace();
     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -237,7 +238,7 @@ fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
 fn scalar_resume_one_guards_and_inline_branches() {
     use crate::raw::codec_test_support::{capture_words, resume_one, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let d: Vec<f64> = (0..60).map(|i| 100.0 + i as f64).collect();
     let h: Vec<f64> = (0..60).map(|i| 101.0 + i as f64).collect();
     let l: Vec<f64> = (0..60).map(|i| 99.0 + i as f64).collect();

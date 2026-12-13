@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use volas_compute::StateWords;
-use volas_core::{Column, DType, IndicatorOptions, MemoryBudget, Result, SeededHashMap, VolasError};
+use volas_core::{Column, DType, MemoryBudget, Result, SeededHashMap, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::types::Ast;
 
 use super::{
     Anchors, Checkpoint, CheckpointBinding, ComputedMeta, LiveFrame, Reach,
-    StateBuffer, StateSnapshot, STALE_BY_APPEND, STALE_BY_WRITE,
+    StateBuffer, StateSnapshot, StaleCause,
 };
 
 #[derive(Clone, Debug)]
@@ -30,8 +31,13 @@ impl ComputedMeta {
         StateBuffer::resident_bytes([self.state.as_ref(), self.state_before_last.as_ref()])
     }
 
+    /// Invariant: `self.first_present` is always `None` or `Some(at)` with `at >= self.since`.
     pub(super) fn first_present_before(&self, end: usize) -> Option<usize> {
-        self.first_present.filter(|&at| at < end)
+        self.first_present.filter(|&at| at >= self.since && at < end)
+    }
+
+    pub(super) fn restore_first_present(&mut self, at: Option<usize>) {
+        self.first_present = at.filter(|&p| p >= self.since);
     }
 
     pub(super) fn note_written(&mut self, col: &Column, origin: usize, from: usize, end: usize) {
@@ -65,7 +71,7 @@ impl ComputedMeta {
     #[inline(never)]
     pub(super) fn restart_history(&mut self, origin: usize) {
         self.since = origin;
-        self.first_present = self.first_present.filter(|&at| at < origin);
+        self.first_present = None;
         self.state = None;
         self.state_before_last = None;
         self.state_bindings = None;
@@ -76,7 +82,7 @@ impl ComputedMeta {
     }
 
     fn rewind_endpoint(&mut self, at: usize, row: usize) {
-        self.first_present = self.first_present.filter(|&first| first < at);
+        self.first_present = self.first_present.filter(|&first| first >= self.since && first < at);
         if self.valid_rows <= row { return; }
         self.valid_rows = row;
         let before = row > 0 && self.proof_at(at, false).is_some();
@@ -132,6 +138,7 @@ impl LiveFrame {
         self.refresh_first_computed();
     }
 
+    #[doc(hidden)]
     pub fn set_computed(&mut self, name: &str, directive: Ast, reach: Reach) -> Result<()> {
         let Some(pos) = self.frame.column_pos(name) else { return Ok(()) };
         self.check_computed_positions()?;
@@ -167,8 +174,9 @@ impl LiveFrame {
             }
             Vec::new()
         };
+        let mut scope = budget.scope();
         let next_lead = if was_computed {
-            self.prepared_trimmed_lead(|k| k == name, budget)?
+            self.prepared_trimmed_lead(|k| k == name, &mut scope)?
         } else {
             None
         };
@@ -176,8 +184,8 @@ impl LiveFrame {
         let from = self.column_replacement_start(pos, name, values.as_ref(), identity, protected_rows);
         let changed = from.map(|at| {
             Ok::<_, VolasError>((
-                self.source.rewrite(at, self.origin + self.frame.height(), budget)?,
-                self.prepare_cached_suffix_in(at, budget)?,
+                self.source.rewrite(at, self.origin + self.frame.height(), &mut scope)?,
+                self.prepare_cached_suffix_in(at, &mut scope)?,
             ))
         }).transpose()?;
         let has_values = values.is_some();
@@ -201,12 +209,13 @@ impl LiveFrame {
             self.source = source;
             self.install_kept_anchors(anchors);
             if !self.computed.is_empty() || computed.is_none() {
-                self.invalidate_cached_suffix(at, STALE_BY_WRITE);
+                self.invalidate_cached_suffix(at, StaleCause::Write);
             }
         }
         if let Some(identity) = computed {
             self.record_computed(name, identity);
         }
+        scope.commit();
         Ok(())
     }
 
@@ -276,7 +285,7 @@ impl LiveFrame {
                 state_before_last: None,
                 since: self.origin,
                 checkpoint: None,
-                checkpoint_raw_rows: 0,
+                checkpoint_lead_rows: 0,
                 pending: None,
                 anchors: Anchors::default(),
                 lost: None,
@@ -292,14 +301,17 @@ impl LiveFrame {
         self.refresh_first_computed();
     }
 
+    #[doc(hidden)]
     pub fn computed_options(&self, name: &str) -> Option<IndicatorOptions> {
         Some(self.computed.get(name)?.options)
     }
 
+    #[doc(hidden)]
     pub fn computed_binding_key(&self, name: &str) -> Option<&str> {
         Some(&self.computed.get(name)?.binding_key)
     }
 
+    #[doc(hidden)]
     pub fn computed_state_binding(&self, name: &str, previous: bool) -> Option<&CheckpointBinding> {
         let meta = self.computed.get(name)?;
         if previous && meta.state_before_last.is_none() { return None; }
@@ -341,18 +353,21 @@ impl LiveFrame {
     #[doc(hidden)]
     #[inline]
     pub fn is_stale_by_write(&self) -> bool {
-        self.stale_by == STALE_BY_WRITE
+        self.stale_by == StaleCause::Write
     }
 
+    /// Whether any cached computed column has stale rows waiting for a refresh.
     pub fn has_stale_computed(&self) -> bool {
         let height = self.frame.height();
         self.computed.values().any(|m| m.valid_rows < height)
     }
 
+    #[doc(hidden)]
     pub fn stale_cause(&self) -> Option<&'static str> {
-        self.has_stale_computed().then_some(self.stale_by)
+        self.has_stale_computed().then_some(self.stale_by.as_str())
     }
 
+    #[doc(hidden)]
     pub fn computed_resume_state(&self, name: &str) -> Option<(&[f64], usize)> {
         Some((self.computed_resume_buffer(name)?.words()?, self.origin))
     }
@@ -388,18 +403,22 @@ impl LiveFrame {
         })
     }
 
+    #[doc(hidden)]
     pub fn computed_since(&self, name: &str) -> Option<usize> {
         Some(self.computed.get(name)?.since)
     }
 
+    #[doc(hidden)]
     pub fn computed_directive(&self, name: &str) -> Option<&Ast> {
         self.computed.get(name).map(|meta| &*meta.directive)
     }
 
+    #[doc(hidden)]
     pub fn computed_first_present(&self, name: &str) -> Option<usize> {
         self.computed.get(name)?.first_present
     }
 
+    #[doc(hidden)]
     pub fn computed_warmed_at(&self, name: &str, row: usize) -> bool {
         self.computed.get(name).is_some_and(|meta| {
             if meta.first_present.is_none_or(|first| first > row) || meta.lost.is_some() {
@@ -419,6 +438,7 @@ impl LiveFrame {
         })
     }
 
+    #[doc(hidden)]
     pub fn computed_columns(&self) -> Vec<(String, ComputedMeta)> {
         self.computed
             .iter()
@@ -426,12 +446,14 @@ impl LiveFrame {
             .collect()
     }
 
+    #[doc(hidden)]
     pub fn stale_computed_columns(&self, only: Option<&str>) -> Vec<StaleComputed> {
         self.stale_metadata(only)
             .map(|(name, meta)| stale_snapshot(name.as_ref().to_owned(), meta, self.origin))
             .collect()
     }
 
+    #[doc(hidden)]
     pub fn shared_stale_computed_columns(&self, only: Option<&str>) -> impl Iterator<Item = StaleComputed<Arc<str>>> + use<> {
         let mut items = self.stale_metadata(only)
             .map(|(name, meta)| stale_snapshot(Arc::clone(name), meta, self.origin));
@@ -465,7 +487,7 @@ impl LiveFrame {
 
     pub(super) fn invalidate_computed_forming_row(&mut self, last_row: usize) {
         debug_assert_eq!(last_row + 1, self.frame.height());
-        self.invalidate_cached_suffix(self.origin + last_row, STALE_BY_APPEND);
+        self.invalidate_cached_suffix(self.origin + last_row, StaleCause::Append);
     }
 
     pub(super) fn remove_computed_role(&mut self, col: usize) {
@@ -476,6 +498,7 @@ impl LiveFrame {
         }
     }
 
+    #[doc(hidden)]
     pub fn invalidate_computed_on_write(&mut self, written_name: &str) -> Result<()> {
         let Some(pos) = self.frame.column_pos(written_name) else { return Ok(()); };
         let at = self.changed_column_start(written_name);
@@ -489,7 +512,7 @@ impl LiveFrame {
         }
         self.source = source;
         self.install_kept_anchors(anchors);
-        self.invalidate_cached_suffix(at, STALE_BY_WRITE);
+        self.invalidate_cached_suffix(at, StaleCause::Write);
         Ok(())
     }
 
@@ -516,9 +539,20 @@ impl LiveFrame {
         }
     }
 
-    pub(super) fn invalidate_cached_suffix(&mut self, at: usize, cause: &'static str) {
-        if cause == STALE_BY_WRITE || !self.is_stale_by_write() || !self.has_stale_computed() {
-            self.stale_by = cause;
+    pub(super) fn note_append(&mut self) {
+        if self.stale_by != StaleCause::Write || !self.has_stale_computed() {
+            self.stale_by = StaleCause::Append;
+        }
+    }
+
+    pub(super) fn note_write(&mut self) {
+        self.stale_by = StaleCause::Write;
+    }
+
+    pub(super) fn invalidate_cached_suffix(&mut self, at: usize, cause: StaleCause) {
+        match cause {
+            StaleCause::Append => self.note_append(),
+            StaleCause::Write => self.note_write(),
         }
         let row = at.saturating_sub(self.origin);
         let mut removed_raw = 0;
@@ -536,9 +570,7 @@ impl LiveFrame {
     }
 
     pub(super) fn revisit_computed_forming_row(&mut self) {
-        if !self.is_stale_by_write() || !self.has_stale_computed() {
-            self.stale_by = STALE_BY_APPEND;
-        }
+        self.note_append();
         let row = self.frame.height() - 1;
         for meta in self.computed.values_mut() {
             meta.rewind_endpoint(self.origin + row, row);
@@ -600,5 +632,43 @@ pub(super) fn same_cell(left: &Column, row: usize, right: &Column, other: usize)
             left.get_f64(row).to_bits() == right.get_f64(other).to_bits()
         }
         _ => left.cell_key(row) == right.cell_key(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volas_core::DataFrame;
+
+    #[test]
+    fn replace_column_role_rolls_back_budget_on_failure() {
+        let values: Vec<f64> = (1..=32).map(|i| i as f64).collect();
+        let df = DataFrame::new(vec!["close".into()], vec![Column::f64(values)], None).unwrap();
+        let mut live = LiveFrame::new(df).unwrap();
+        let options = IndicatorOptions::default();
+        let ast = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| live.frame().has_column(c)).unwrap();
+        crate::PreparedCache::prepare(&live, &ast, "ema:5", 0, options)
+            .unwrap()
+            .publish(&mut live)
+            .unwrap();
+        let mut host = MemoryBudget::host_default();
+        live.compact_to(16, &mut host).unwrap();
+
+        // Find a cap where self.source.rewrite succeeds (charging budget) or prepared_trimmed_lead
+        // charges budget, then a subsequent step fails, or directly trigger a tight budget failure.
+        let pos = live.frame().column_pos("close").unwrap();
+        let replacement = Column::f64(vec![99.0; 16]);
+        for cap in [128_u64, 256, 512, 1024, 2048] {
+            let mut probe = live.clone();
+            let mut budget = MemoryBudget::with_cap(Some(cap));
+            let res = probe.replace_column_role(pos, "close", Some(replacement.clone()), None, 0, &mut budget);
+            if res.is_err() {
+                assert_eq!(
+                    budget.committed(),
+                    0,
+                    "failed replace_column_role at cap={cap} must not leak committed budget"
+                );
+            }
+        }
     }
 }

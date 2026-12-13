@@ -22,6 +22,7 @@ pub(crate) mod statistic;
 mod stochastic;
 mod transform;
 pub(crate) mod trend;
+pub(crate) use trend::{FiniteKind, MaKind, RecursiveKind};
 pub(crate) mod volume;
 
 pub use bands::*;
@@ -105,17 +106,17 @@ pub(crate) mod test_support {
         (0..col.len()).map(|row| if col.is_valid(row) { col.get_f64(row) } else { f64::NAN }).collect()
     }
 
-    pub fn prop_options() -> volas_core::IndicatorOptions {
-        volas_core::IndicatorOptions {
+    pub fn prop_options() -> crate::IndicatorOptions {
+        crate::IndicatorOptions {
             nan_policy: volas_core::NanPolicy::Propagate,
-            ..volas_core::IndicatorOptions::default()
+            ..crate::IndicatorOptions::default()
         }
     }
 
-    pub fn obs_options() -> volas_core::IndicatorOptions {
-        volas_core::IndicatorOptions {
+    pub fn obs_options() -> crate::IndicatorOptions {
+        crate::IndicatorOptions {
             nan_policy: volas_core::NanPolicy::Omit,
-            ..volas_core::IndicatorOptions::default()
+            ..crate::IndicatorOptions::default()
         }
     }
 
@@ -185,7 +186,8 @@ mod tests {
 
     #[test]
     fn increase_is_the_kleene_and_of_its_steps() {
-        use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Validity};
+        use volas_core::{Column, MemoryBudget, Validity};
+        use crate::{Clock, IndicatorOptions};
         let (t, f) = (Some(true), Some(false));
         let x = Column::f64_with(
             vec![1.0, 2.0, 3.0, 2.0, 0.0, 5.0, 6.0],
@@ -208,7 +210,8 @@ mod tests {
 
     #[test]
     fn nan_delta_and_oversized_windows() {
-        use volas_core::{Column, IndicatorOptions, MemoryBudget};
+        use volas_core::{Column, MemoryBudget};
+        use crate::IndicatorOptions;
         // rsi skips NaN deltas (the `continue` branch)
         let r = values(prod::rsi(&col(&[1.0, f64::NAN, 3.0, 4.0, 5.0]), 2, prop_options(), &mut budget()).unwrap());
         assert_eq!(r.len(), 5);

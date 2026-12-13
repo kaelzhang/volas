@@ -1,6 +1,7 @@
 [package]
 name = "volas-time"
-description = "Time-frame cumulation (OHLCV resampling) for volas"
+description = "Internal sub-crate of volas: time-frame cumulation (OHLCV resampling)"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -116,13 +116,24 @@ def test_migration_table_keeps_the_arithmetic_recovery_column():
 def test_rust_guide_names_the_owning_crate_for_lower_level_symbols(language):
     path = _REPO / "crates/volas" / language
     symbols = (
-        "volas::time::FormingBar", "volas::directive::LiveFrame",
-        "volas_core::Bitmap", "volas_core::CombineOp",
-        "volas_directive::bind_frame", "volas_directive::types::Form",
+        "volas::time::FormingBar",
+        "volas::directive::LiveFrame",
+        "volas::CombineOp",
+        "volas::compute::window",
+        "volas::directive::parse",
+        "#[doc(hidden)]",
     )
     text = path.read_text()
     missing = [symbol for symbol in symbols if symbol not in text]
-    assert not missing, f"{path.name} leaves import paths ambiguous: {missing}"
+    assert not missing, f"{path.name} is missing documented facade paths: {missing}"
+    subcrate_paths = re.findall(
+        r"\bvolas_(?:core|compute|directive|time|io|numeric|arrow)::\S+", text
+    )
+    assert not subcrate_paths, f"{path.name} must not expose internal sub-crate paths: {subcrate_paths}"
+    hidden = [
+        item for item in ("Bitmap", "bind_frame", "types::Form") if item in text
+    ]
+    assert not hidden, f"{path.name} must not document hidden/internal items: {hidden}"
 
 
 @pytest.mark.parametrize("page", ["dataframe-api", "series-api", "interop"])
@@ -181,9 +192,15 @@ def test_arrow_import_signatures_show_copy_and_max_bytes_as_keyword_only(page, c
 
 def test_migration_names_the_rust_statistics_owner():
     text = (_REPO / "docs/migration-3-to-4.md").read_text()
-    section = text.split("\n### Depend on volas-numeric for numeric helpers\n", 1)[1].split("\n### ", 1)[0]
-    assert "`volas_numeric::moments`" in section
-    assert "use volas_numeric::moments::{try_std_ddof, try_var_ddof};" in section
+    rust_section = text.split("\n## Rust crates\n", 1)[1].split("\n## ", 1)[0]
+    intro = rust_section.split("\n### ", 1)[0]
+    assert "`volas-numeric`" in intro
+    assert "`#[doc(hidden)]`" in intro
+    assert "not part of the documented API" in intro
+    assert "`volas::compute::window`" in rust_section
+    assert "`WindowRequest`" in rust_section
+    assert "volas_numeric::" not in text
+    assert "Depend on volas-numeric" not in text
 
 
 def test_compute_crate_documentation_names_the_core_dependency():

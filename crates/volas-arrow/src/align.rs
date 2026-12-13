@@ -9,25 +9,25 @@
 
 use arrow_buffer::{i256, Buffer};
 use arrow_data::{layout, ArrayData, BufferSpec};
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::DataType;
 use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Result, VolasError};
 
 use crate::ffi::malformed;
-use crate::refused;
 
 /// The widest alignment Arrow gives a buffer.
 const ARROW_ALIGNMENT: usize = 8;
 
 /// Buffer `what`, of `width`-byte items, at `p` — one arrow-rs reads before it builds
 /// the array: present and on Arrow's alignment.
-pub(crate) fn present(p: *const u8, width: usize, what: &str) -> Result<(), ArrowError> {
+pub(crate) fn present(p: *const u8, width: usize, what: &str) -> Result<()> {
     if p.is_null() {
         return malformed(format!("the {what} buffer is missing"));
     }
     on_arrow_alignment(p as usize, width, what)
 }
 
-fn on_arrow_alignment(address: usize, width: usize, what: &str) -> Result<(), ArrowError> {
+fn on_arrow_alignment(address: usize, width: usize, what: &str) -> Result<()> {
     let align = width.clamp(1, ARROW_ALIGNMENT);
     if address.is_multiple_of(align) {
         return Ok(());
@@ -50,7 +50,7 @@ fn borrowable(buffer: &Buffer, spec: &BufferSpec) -> bool {
 /// layout: `None` when Rust borrows every buffer where it lies, else the bytes of the
 /// live slices the import copies first — the window of each buffer Arrow aligns but
 /// Rust reads on a wider alignment. A buffer below Arrow's alignment is refused.
-pub(crate) fn unborrowable(data: &ArrayData) -> Result<Option<u128>, ArrowError> {
+pub(crate) fn unborrowable(data: &ArrayData) -> Result<Option<u128>> {
     let mut copies = None;
     for (buffer, spec) in data.buffers().iter().zip(layout(data.data_type()).buffers) {
         let BufferSpec::FixedWidth { byte_width, .. } = spec else { continue };
@@ -85,9 +85,9 @@ fn role(dtype: &DataType) -> &'static str {
 /// and grows by the copies. Validity keeps its window; a string view's data buffers
 /// stay where they lie (its views name them by position, not by the array's window).
 /// Nothing reads the result until the caller has validated it in full.
-pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayData, ArrowError> {
+pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayData> {
     let mut children = Vec::new();
-    children.try_reserve_exact(data.child_data().len()).map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+    children.try_reserve_exact(data.child_data().len()).map_err(|e| VolasError::Memory(e.to_string()))?;
     for child in data.child_data() {
         children.push(realigned(child, scratch, live)?);
     }
@@ -95,7 +95,7 @@ pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mu
     let mut builder = data.clone().into_builder().child_data(children);
     if data.buffers().iter().zip(&specs).any(|(buffer, spec)| !borrowable(buffer, spec)) {
         let mut buffers = Vec::new();
-        buffers.try_reserve_exact(data.buffers().len()).map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+        buffers.try_reserve_exact(data.buffers().len()).map_err(|e| VolasError::Memory(e.to_string()))?;
         for (i, buffer) in data.buffers().iter().enumerate() {
             buffers.push(match specs.get(i) {
                 // a string view's data buffers, or a string's values: named by content
@@ -109,11 +109,9 @@ pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mu
                     }
                 }
                 Some(spec) => {
-                    return Err(ArrowError::ExternalError(Box::new(
-                        volas_core::VolasError::UnsupportedDType(format!(
-                            "recentring a {:?} array with a {spec:?} buffer",
-                            data.data_type()
-                        )),
+                    return Err(VolasError::UnsupportedDType(format!(
+                        "recentring a {:?} array with a {spec:?} buffer",
+                        data.data_type()
                     )))
                 }
             });
@@ -127,7 +125,7 @@ pub(crate) fn realigned(data: &ArrayData, scratch: &AdmittedWorkspace, live: &mu
 
 /// The byte range `(start, len)` of a fixed-width buffer's window: `len` items of
 /// `width` bytes from item `offset`.
-fn live_slice(buffer: &Buffer, offset: usize, len: usize, width: usize) -> Result<(usize, usize), ArrowError> {
+fn live_slice(buffer: &Buffer, offset: usize, len: usize, width: usize) -> Result<(usize, usize)> {
     let range = offset.checked_mul(width).zip(len.checked_mul(width));
     match range.filter(|&(start, bytes)| start.checked_add(bytes).is_some_and(|end| end <= buffer.len())) {
         Some(range) => Ok(range),
@@ -137,29 +135,27 @@ fn live_slice(buffer: &Buffer, offset: usize, len: usize, width: usize) -> Resul
 
 /// `bytes` — items `byte_width` wide — copied into a fresh allocation on `alignment`,
 /// reserved fallibly within `scratch`.
-fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<Buffer, ArrowError> {
+fn copy(bytes: &[u8], byte_width: usize, alignment: usize, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<Buffer> {
     const WORD: usize = size_of::<i128>();
     if alignment > align_of::<i128>() || !byte_width.is_multiple_of(WORD) {
-        return Err(ArrowError::ExternalError(Box::new(
-            volas_core::VolasError::UnsupportedDType(format!(
-                "copying {byte_width}-byte items to a {alignment}-byte alignment"
-            )),
+        return Err(VolasError::UnsupportedDType(format!(
+            "copying {byte_width}-byte items to a {alignment}-byte alignment"
         )));
     }
     let words = bytes.len() / WORD;
-    let mut aligned: Vec<i128> = scratch.alloc_vec(words, *live).map_err(refused)?;
+    let mut aligned: Vec<i128> = scratch.alloc_vec(words, *live)?;
     aligned.extend(bytes.chunks_exact(WORD).map(|word| i128::from_ne_bytes(word.try_into().expect("a 16-byte word"))));
     *live = live.saturating_add(bytes.len() as u128);
     Ok(Buffer::from_vec(aligned))
 }
 
 /// Item `i` of `a`'s window in its first buffer, `W` bytes wide, read where it lies.
-pub(crate) fn item<const W: usize>(a: &ArrayData, i: usize) -> Result<[u8; W], ArrowError> {
+pub(crate) fn item<const W: usize>(a: &ArrayData, i: usize) -> Result<[u8; W]> {
     buffer_item(a.buffers().first(), a.offset(), i)
 }
 
 /// Item `i` in a fixed-width window beginning at `offset`.
-pub(crate) fn buffer_item<const W: usize>(buffer: Option<&Buffer>, offset: usize, i: usize) -> Result<[u8; W], ArrowError> {
+pub(crate) fn buffer_item<const W: usize>(buffer: Option<&Buffer>, offset: usize, i: usize) -> Result<[u8; W]> {
     let at = offset.checked_add(i).and_then(|j| j.checked_mul(W));
     let bytes = at.and_then(|at| buffer?.as_slice().get(at..)?.first_chunk::<W>());
     match bytes {
@@ -170,7 +166,7 @@ pub(crate) fn buffer_item<const W: usize>(buffer: Option<&Buffer>, offset: usize
 
 /// Bit `i` of `a`'s window in its first buffer (a bool array's values), read where
 /// it lies.
-pub(crate) fn bit(a: &ArrayData, i: usize) -> Result<bool, ArrowError> {
+pub(crate) fn bit(a: &ArrayData, i: usize) -> Result<bool> {
     let j = a.offset().checked_add(i);
     match j.and_then(|j| Some((a.buffers().first()?.as_slice().get(j / 8)?, j % 8))) {
         Some((byte, bit)) => Ok((byte >> bit) & 1 == 1),
@@ -190,7 +186,7 @@ pub(crate) fn decimal256(bytes: [u8; 32]) -> i256 {
 /// Logical row `i` of `data`, through its dictionary keys, as the leaf array and the
 /// leaf's own row; `None` for a missing key. Each key is read where it lies and
 /// checked against its dictionary.
-pub(crate) fn leaf_row(data: &ArrayData, i: usize) -> Result<Option<(&ArrayData, usize)>, ArrowError> {
+pub(crate) fn leaf_row(data: &ArrayData, i: usize) -> Result<Option<(&ArrayData, usize)>> {
     let (mut a, mut i) = (data, i);
     while let DataType::Dictionary(key, _) = a.data_type() {
         if a.is_null(i) {
@@ -208,7 +204,7 @@ pub(crate) fn leaf_row(data: &ArrayData, i: usize) -> Result<Option<(&ArrayData,
     Ok(Some((a, i)))
 }
 
-fn key_at(a: &ArrayData, key: &DataType, i: usize) -> Result<i128, ArrowError> {
+fn key_at(a: &ArrayData, key: &DataType, i: usize) -> Result<i128> {
     macro_rules! key {
         ($ty:ty) => {
             <$ty>::from_ne_bytes(item(a, i)?) as i128
@@ -224,25 +220,47 @@ fn key_at(a: &ArrayData, key: &DataType, i: usize) -> Result<i128, ArrowError> {
         DataType::UInt32 => key!(u32),
         DataType::UInt64 => key!(u64),
         other => {
-            return Err(ArrowError::ExternalError(Box::new(
-                volas_core::VolasError::UnsupportedDType(format!(
-                    "dictionary keys of type {other:?}"
-                )),
+            return Err(VolasError::UnsupportedDType(format!(
+                "dictionary keys of type {other:?}"
             )))
         }
     })
 }
 
+/// Decoded 16-byte Arrow `Utf8View` header.
+#[derive(Clone, Copy)]
+pub(crate) struct View {
+    pub(crate) len: u32,
+    pub(crate) prefix: [u8; 4],
+    pub(crate) buf_index: u32,
+    pub(crate) offset: u32,
+}
+
+impl View {
+    pub(crate) const INLINE_LIMIT: usize = 12;
+
+    pub(crate) fn decode(raw: [u8; 16]) -> Self {
+        Self {
+            len: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            prefix: [raw[4], raw[5], raw[6], raw[7]],
+            buf_index: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            offset: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        }
+    }
+
+    pub(crate) fn is_inline(self) -> bool {
+        (self.len as usize) <= Self::INLINE_LIMIT
+    }
+}
+
 /// Price the text of a string view column, including dictionary selections,
 /// using the same checked window reads regardless of the views' alignment.
-pub(crate) fn view_text_bytes(data: &ArrayData) -> Result<u128, ArrowError> {
+pub(crate) fn view_text_bytes(data: &ArrayData) -> Result<u128> {
     let mut text = 0u128;
     for i in 0..data.len() {
         if let Some((leaf, j)) = leaf_row(data, i)?.filter(|(leaf, j)| leaf.is_valid(*j)) {
-            // The low 32 bits of a view encode its little-endian byte length.
-            let raw = item::<16>(leaf, j)?;
-            let len = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-            text = text.saturating_add(u128::from(len));
+            let view = View::decode(item::<16>(leaf, j)?);
+            text = text.saturating_add(u128::from(view.len));
         }
     }
     Ok(text)

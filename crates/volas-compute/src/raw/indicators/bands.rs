@@ -52,10 +52,17 @@ pub(crate) fn project_bollinger(
     boll_project_wide(mean, moment.sqrt() / Wide::of(period as f64), times, line)
 }
 
-/// Bollinger band projection with optional continuation-state publication.
-pub fn boll_band_pass(close: &[f64], period: usize, times: f64, line: BollLine, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+/// Bollinger band projection admitted under `workspace`.
+pub fn boll_band_pass(
+    close: &[f64],
+    period: usize,
+    times: f64,
+    line: BollLine,
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     kernels::rolling_dispersion_projected(
-        close, period, origin, states,
+        close, period, origin, workspace,
         |m, s| boll_project(m, s, times, line),
         |m, s| boll_needs_wide(m, s, times, line),
         |m, s| boll_project_wide(m, s, times, line),
@@ -139,44 +146,44 @@ fn accband_wide(high: f64, low: f64, upper: bool) -> volas_numeric::wide::Wide {
 /// Batch pass for either outer edge. Use a proven input magnitude band
 /// when the caller already has one, so every intermediate stays in range.
 #[allow(clippy::too_many_arguments)]
-pub fn accbands_band_pass<S: crate::pass::StateSink>(high: &[f64], low: &[f64], period: usize, origin: usize, upper: bool, within_band: bool, states: &mut S) -> Vec<f64> {
-    if high.len() != low.len() { return Vec::new(); }
-    let live = states.resident_bytes();
-    let Some(mut raw) = crate::pass::scratch::<f64>(states, high.len(), live) else { return Vec::new(); };
+pub fn accbands_band_pass(
+    high: &[f64],
+    low: &[f64],
+    period: usize,
+    origin: usize,
+    upper: bool,
+    within_band: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    if high.len() != low.len() { return Ok(Vec::new()); }
+    let mut raw = workspace.alloc_vec::<f64>(high.len(), 0)?;
     let finite = if within_band {
         accbands_raw::<true>(high, low, upper, &mut raw)
     } else {
         accbands_raw::<false>(high, low, upper, &mut raw)
     };
-    let mut out = states.with_resident(raw.capacity() as u128 * 8, |states| {
-        kernels::sma_internal_pass(&raw, period, origin, states)
-    });
+    let mut out = kernels::sma_internal_pass(
+        &raw,
+        period,
+        origin,
+        &workspace.with_resident(raw.capacity() as u128 * 8),
+    )?;
     drop(raw);
     if !finite {
-        let live = crate::pass::output_resident(states, &out);
-        let spill = crate::admission::require_workspace(states.workspace(), "accbands recovery")
-            .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "accbands recovery"));
-        match spill {
-            Ok(spill) => {
-                if volas_numeric::window::try_repair_wide_means(
-                    &mut out,
-                    period,
-                    &spill,
-                    |i| accband_wide(high[i], low[i], upper),
-                ).is_err() {
-                    states.allocation_failed(volas_core::VolasError::Memory(
-                        "cannot reserve accbands recovery".into(),
-                    ));
-                    return Vec::new();
-                }
-            }
-            Err(error) => {
-                states.allocation_failed(error);
-                return Vec::new();
-            }
+        let live = out.capacity() as u128 * 8;
+        let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
+        if volas_numeric::window::try_repair_wide_means(
+            &mut out,
+            period,
+            &spill,
+            |i| accband_wide(high[i], low[i], upper),
+        ).is_err() {
+            return Err(volas_core::VolasError::Memory(
+                "cannot reserve accbands recovery".into(),
+            ));
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -211,17 +218,21 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
 
 pub(crate) fn accbands_step_at(
     period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
-) -> Option<f64> {
-    let value = kernels::sma_step(period, row, |j| {
+    budget: &volas_numeric::SpillBudget,
+) -> volas_core::Result<Option<f64>> {
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve acceleration band recovery".into());
+    let Some(value) = kernels::sma_step(period, row, |j| {
         let [high, low] = get(j);
         accband_edge::<false>(high, low, upper)
-    }, state, next)?;
-    Some(if value.is_finite() || row + 1 < period { value } else {
-        volas_numeric::wide::wide_mean((row + 1 - period..=row).map(|j| {
+    }, state, next, budget).map_err(memory)? else {
+        return Ok(None);
+    };
+    Ok(Some(if value.is_finite() || row + 1 < period { value } else {
+        volas_numeric::wide::try_wide_mean_in((row + 1 - period..=row).map(|j| {
             let [high, low] = get(j);
             accband_wide(high, low, upper)
-        }), period).value()
-    })
+        }), period, budget).map_err(memory)?.value()
+    }))
 }
 
 pub fn accbands_band_state_admits(period: usize, state: &[f64]) -> bool {

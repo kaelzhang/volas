@@ -1,7 +1,6 @@
 use volas_core::Column;
 use crate::indicators as prod;
 use crate::kernels as kprod;
-use crate::pass::{StateSink, StateSinkTestExt, States};
 use crate::raw::codec_test_support::{capture_words, column_values};
 use crate::raw::indicators::test_support::{budget, col, obs_options, prop_options, values};
 use crate::raw::{indicators as ind, kernels};
@@ -173,7 +172,7 @@ fn smi_validates_and_captures_marks_at_the_pass_boundary() {
     let refs: Vec<&Column> = cols.iter().collect();
     let codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::StochasticMomentum { period: 3, smoothing: 2, signal: Some(2) },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     ).unwrap();
     let ws = crate::raw::codec_test_support::workspace();
     let canonical = codec.capture_pass(&refs, 0, 0..32, &[10, 15], &ws).unwrap();
@@ -182,22 +181,6 @@ fn smi_validates_and_captures_marks_at_the_pass_boundary() {
         codec.capture_pass(&refs, 0, 0..32, &[15, 10, 15, usize::MAX, 0], &ws),
         Err(volas_core::VolasError::Value(_))
     ));
-}
-
-#[test]
-fn shifted_mark_schedules_keep_each_remaining_row_once() {
-    let parent = States::with_marks(vec![8, 6, 0, 4, 6, usize::MAX]);
-    let mut child = parent.shifted(4);
-    assert_eq!(child.marks(), [2, 4, usize::MAX - 4]);
-    for row in 0..6 {
-        child.record(row, 6, |words| words.push(row as f64));
-    }
-    child.restore_offset(4);
-    assert_eq!(
-        child.points.iter().map(|(end, _)| end).collect::<Vec<_>>(),
-        [6, 8]
-    );
-    assert_eq!(parent.marks(), [4, 6, 8, usize::MAX]);
 }
 
 fn encode_words(codec: &IndicatorCodec, state: &crate::IndicatorState) -> Vec<f64> {
@@ -256,7 +239,7 @@ fn first_complete_window_keeps_early_checkpoints() {
 
 #[test]
 fn empty_history_does_not_admit_zero_period() {
-    let opt = volas_core::IndicatorOptions::default();
+    let opt = crate::IndicatorOptions::default();
     for (name, kernel) in [
         ("mass_index", IndicatorKernel::MassIndex { period: 0 }),
         ("sum", IndicatorKernel::WindowReduction { period: 0, reduction: volas_core::Reduction::Sum }),
@@ -297,7 +280,7 @@ fn sma_values_need_no_absolute_position() {
     for data in [[2.0, 4.0, 6.0, 8.0], [2.0, f64::NAN, 6.0, 8.0]] {
         let dc = col(&data);
         let ref_vals = values(kprod::sma(&dc, 2, 0, opt, &mut budget()).unwrap());
-        assert_eq!(bits(&kernels::sma_pass(&data, 2, value_only_origin, &mut ())), bits(&ref_vals));
+        assert_eq!(bits(&kernels::sma_pass(&data, 2, value_only_origin, &ws).unwrap()), bits(&ref_vals));
         assert!(kprod::sma(&dc, 2, value_only_origin, opt, &mut budget()).is_err());
         assert!(codec.capture_pass(&[&dc], value_only_origin, 0..4, &[], &ws).is_err());
     }
@@ -327,19 +310,12 @@ fn dpo_values_need_no_absolute_position() {
 }
 
 #[test]
-fn shifting_a_value_only_sink_keeps_publication_disabled() {
-    ().shifted(4);
-    ().restore_offset(4);
-    assert!(().marks().is_empty());
-    assert_eq!(().next_end(5, 8), 8);
-}
-
-#[test]
 fn accbands_zero_period_stays_missing_after_an_overflowing_edge() {
     // High = 2·low, so the upper edge is 7/3 times high and overflows.
-    let out = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
-        Ok(ind::accbands_band_pass(&[f64::MAX], &[f64::MAX / 2.0], 0, 0, true, false, sink))
-    }).unwrap();
+    let out = ind::accbands_band_pass(
+        &[f64::MAX], &[f64::MAX / 2.0], 0, 0, true, false,
+        &crate::raw::codec_test_support::workspace(),
+    ).unwrap();
     assert_eq!(bits(&out), [f64::NAN.to_bits()]);
 }
 
@@ -375,7 +351,8 @@ fn trima_repairs_an_outer_sum_that_overflows_before_the_old_mean_leaves() {
 
 #[test]
 fn finite_sum_reserves_its_result_without_a_recovery_workspace() {
-    use volas_core::{BufferKind, IndicatorOptions, MemoryBudget, Reduction, VolasError};
+    use volas_core::{BufferKind, MemoryBudget, Reduction, VolasError};
+    use crate::IndicatorOptions;
 
     let prices = Column::f64(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0]);
     let codec = IndicatorCodec::new(

@@ -5,7 +5,8 @@ use std::cell::Cell;
 use volas_compute::resume::{write_ring_state, IndicatorCodec, StepOutcome as ComputeStepOutcome};
 use volas_compute::ring::{RingLayout, RingSeed, RingSnapshot, RingStep};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{DType, IndicatorOptions, Result, Scalar, VolasError};
+use volas_core::{DType, Result, Scalar, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::exec_resume::{bound, holds_operands, recurrence, row};
 use crate::live::{CacheSession, LiveFrame};
@@ -95,7 +96,7 @@ pub(crate) fn advance(
                                     ),
                                     absolute
                                 )?);
-                                Ok(Some(scalar(value)))
+                                Ok(Some(scalar(value, codec.output_dtype())))
                             })
                         },
                     )
@@ -122,7 +123,7 @@ pub(crate) fn advance(
                         },
                         encode_recurrence,
                         |_, ring, workspace_in, resident| {
-                            let storage = recovery_storage(&workspace, workspace_in, resident);
+                            let storage = workspace_in.with_resident(resident);
                             let inputs = continued!(observations(df, command, at, |_, _| None)?);
                             let value = continued!(recurrence::resume_value(
                                 advance_words(
@@ -136,7 +137,7 @@ pub(crate) fn advance(
                                 ),
                                 absolute
                             )?);
-                            Ok(Some(scalar(value)))
+                            Ok(Some(scalar(value, codec.output_dtype())))
                         },
                     )
                     .map(StepOutcome::stepped);
@@ -161,7 +162,7 @@ pub(crate) fn advance(
                     },
                     encode_own,
                     |_, ring, workspace_in, resident| {
-                        let storage = recovery_storage(&workspace, workspace_in, resident);
+                        let storage = workspace_in.with_resident(resident);
                         let inputs = continued!(observations(df, command, at, |_, _| None)?);
                         let value = continued!(recurrence::resume_value(
                             codec.advance_scalar_ring(
@@ -175,7 +176,7 @@ pub(crate) fn advance(
                             ),
                             absolute
                         )?);
-                        Ok(Some(scalar(value)))
+                        Ok(Some(scalar(value, codec.output_dtype())))
                     },
                 )
                 .map(StepOutcome::stepped)
@@ -212,24 +213,13 @@ fn words_for_prefix(codec: &IndicatorCodec, prefix: usize) -> Result<usize> {
         .ok_or_else(capacity_error)
 }
 
-fn recovery_storage(
-    fallback: &AdmittedWorkspace,
-    caller: Option<&AdmittedWorkspace>,
-    resident: u128,
-) -> AdmittedWorkspace {
-    if let Some(caller) = caller {
-        return caller.with_resident(resident);
+fn scalar(value: Option<f64>, dtype: DType) -> Scalar {
+    match (dtype, value) {
+        (DType::Bool, Some(v)) => Scalar::Bool(v != 0.0),
+        (DType::Bool, None) => Scalar::NA(DType::Bool),
+        (_, Some(v)) => Scalar::F64(v),
+        (_, None) => Scalar::NA(DType::F64),
     }
-    // The host workspace already accounts for the committed session. A cold
-    // open or wide trial can add more resident storage during the transaction.
-    let baseline = u128::from(
-        volas_core::host_memory().saturating_sub(fallback.remaining_bytes().unwrap_or(0)),
-    );
-    fallback.with_resident(resident.saturating_sub(baseline))
-}
-
-fn scalar(value: Option<f64>) -> Scalar {
-    value.map_or(Scalar::NA(DType::F64), Scalar::F64)
 }
 
 fn cursor_matches(codec: &IndicatorCodec, words: &[f64], since: usize, next: usize) -> bool {
@@ -299,7 +289,7 @@ fn advance_words(
     index: usize,
     absolute: usize,
     inputs: &[Scalar],
-    clock: volas_core::Clock,
+    clock: volas_compute::Clock,
     workspace: &AdmittedWorkspace,
 ) -> Result<ComputeStepOutcome> {
     ring.hold_row(index)?;
@@ -422,7 +412,7 @@ fn advance_chain(
             |words, seeds| decode_chain(plan, words, seeds, since, absolute, options),
             encode_chain,
             |df, ring, workspace_in, resident| {
-                let storage = recovery_storage(&workspace, workspace_in, resident);
+                let storage = workspace_in.with_resident(resident);
                 let next_index = Cell::new(0);
                 let find_output = |ring: &RingStep<'_>, slot: usize, wanted: usize| {
                     let index = *stage_outputs.get(slot)?;
@@ -645,6 +635,7 @@ mod tests {
         .unwrap();
         data.append_rows(
             &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap(),
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
 

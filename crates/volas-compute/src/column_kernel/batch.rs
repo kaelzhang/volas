@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{AdmittedPlan, Clock, Column, IndicatorOptions, MemoryBudget, PlanSlot, Result, VolasError};
+use volas_core::{Column, MemoryBudget, Result, VolasError};
+use crate::{Clock, IndicatorOptions};
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
 
-use super::{admit, contiguous_input, contiguous_input_bytes, output};
+use super::{admit, contiguous_inputs_bytes, output, stage_contiguous_inputs};
 use crate::missing::is_dense_float;
 
 pub(crate) enum Layout<'a> {
@@ -39,67 +40,12 @@ impl Layout<'_> {
     }
 }
 
-pub(crate) trait Lines {
-    type Columns;
-    const COUNT: usize;
-
-    fn publish(
-        self, admitted: &mut AdmittedPlan, first: PlanSlot, len: usize,
-        read: impl Fn(&[f64], usize) -> Option<f64>,
-    ) -> Result<Self::Columns>;
-}
-
-impl Lines for Vec<f64> {
-    type Columns = Column;
-    const COUNT: usize = 1;
-
-    fn publish(
-        self, admitted: &mut AdmittedPlan, first: PlanSlot, len: usize,
-        read: impl Fn(&[f64], usize) -> Option<f64>,
-    ) -> Result<Column> {
-        output(admitted, first, len, (0..len).map(|row| read(&self, row)))
-    }
-}
-
-impl Lines for (Vec<f64>, Vec<f64>) {
-    type Columns = (Column, Column);
-    const COUNT: usize = 2;
-
-    fn publish(
-        self, admitted: &mut AdmittedPlan, first: PlanSlot, len: usize,
-        read: impl Fn(&[f64], usize) -> Option<f64>,
-    ) -> Result<Self::Columns> {
-        Ok((
-            self.0.publish(admitted, first, len, &read)?,
-            self.1.publish(admitted, first.offset(1), len, read)?,
-        ))
-    }
-}
-
-impl Lines for Option<Vec<f64>> {
-    type Columns = Option<Column>;
-    const COUNT: usize = 1;
-
-    fn publish(
-        self, admitted: &mut AdmittedPlan, first: PlanSlot, len: usize,
-        read: impl Fn(&[f64], usize) -> Option<f64>,
-    ) -> Result<Self::Columns> {
-        match self {
-            Some(values) => values.publish(admitted, first, len, read).map(Some),
-            None => {
-                admitted.claim_external(first, 0);
-                Ok(None)
-            }
-        }
-    }
-}
-
 /// Generic kernels receive equal-length operands. Output readiness depends on
 /// the span or seed, and each output is projected onto the original labels.
-pub(crate) fn evaluate<const N: usize, T: Lines>(
+pub(crate) fn evaluate<const N: usize>(
     inputs: [&Column; N], lookback: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace) -> Result<T>,
-) -> Result<T::Columns> {
+    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace) -> Result<Vec<f64>>,
+) -> Result<Column> {
     evaluate_with_layout(inputs, lookback, None, origin, options, budget, |inputs, workspace, _| kernel(inputs, workspace))
 }
 
@@ -113,32 +59,37 @@ pub(crate) fn evaluate_with_support<const N: usize>(
         |inputs, workspace, _| kernel(inputs, workspace))
 }
 
-pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
+pub(crate) fn evaluate_with_layout<const N: usize>(
     inputs: [&Column; N], lookback: usize, support: Option<[&[(usize, usize)]; N]>,
     origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
-    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<T>,
-) -> Result<T::Columns> {
+    kernel: impl FnOnce([&[f64]; N], AdmittedWorkspace, &Layout<'_>) -> Result<Vec<f64>>,
+) -> Result<Column> {
     let len = inputs[0].len();
     let clock = KernelClock::Window { span: lookback.saturating_add(1) };
     if inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
-        let staging: u128 = inputs.iter().map(|input| contiguous_input_bytes(input)).sum();
-        let output_bytes = len as u128 * T::COUNT as u128 * size_of::<f64>() as u128;
-        return admit(len, T::COUNT, staging + output_bytes, budget, |workspace, admitted, first| {
-            let mut operands: [Cow<'_, [f64]>; N] = std::array::from_fn(|_| Cow::Borrowed(&[] as &[f64]));
-            let mut live = 0;
-            for (destination, input) in operands.iter_mut().zip(inputs) {
-                *destination = contiguous_input(input, workspace, live)?;
-                live += contiguous_input_bytes(input);
-            }
+        let staging = contiguous_inputs_bytes(&inputs);
+        let output_bytes = len as u128 * size_of::<f64>() as u128;
+        return admit(len, 1, staging + output_bytes, budget, |workspace, admitted, first| {
+            let (operands, live) = stage_contiguous_inputs(inputs, workspace)?;
             let values = kernel(std::array::from_fn(|i| operands[i].as_ref()), workspace.with_resident(live), &Layout::Positions(0..len))?;
-            values.publish(admitted, first, len, |output, row| {
-                if row < lookback { None } else { output.get(row).copied() }
-            })
+            output(admitted, first, len, (0..len).map(|row| {
+                if row < lookback { None } else { values.get(row).copied() }
+            }))
         });
     }
     let positional_support = support.is_some() && options.window_clock == Clock::Positions;
-    super::run_with_validation(&inputs, origin, clock, options, T::COUNT, !positional_support, budget, |plan, workspace, admitted, first| {
+    if positional_support {
+        validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
+        validate_positional_support(
+            &inputs,
+            lookback,
+            support.expect("positional support"),
+            origin,
+            options.nan_policy,
+        )?;
+    }
+    super::run_with_validation(&inputs, origin, clock, options, 1, !positional_support, budget, |plan, workspace, admitted, first| {
         let layout = if options.window_clock == Clock::Positions {
             Layout::Positions(0..len)
         } else {
@@ -206,41 +157,9 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
                 live += classes.capacity() as u128 * size_of::<(usize, usize)>() as u128;
             }
         }
-        if positional_support {
-            let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
-            if options.nan_policy == volas_core::NanPolicy::Raise || integers {
-                let ranges_by_slot = support.expect("positional support");
-                let mut checked = [0usize; 16];
-                for i in lookback..count {
-                    if !operand_classes.is_empty() {
-                        let has_gap = ranges_by_slot.iter().enumerate().any(|(slot, ranges)| {
-                            ranges.iter().any(|&(nearest, farthest)| {
-                                operand_classes[i - nearest + 1][slot].0 != operand_classes[i - farthest][slot].0
-                            })
-                        });
-                        if has_gap { continue; }
-                    }
-                    let mut range_idx = 0usize;
-                    for (slot, ranges) in ranges_by_slot.iter().enumerate() {
-                        for &(nearest, farthest) in *ranges {
-                            let lo = i - farthest;
-                            let hi = i - nearest;
-                            let start = if range_idx < checked.len() { lo.max(checked[range_idx]) } else { lo };
-                            for j in start..=hi {
-                                crate::missing::validate_row_at(&[inputs[slot]], j, origin + j, options.nan_policy)?;
-                            }
-                            if range_idx < checked.len() {
-                                checked[range_idx] = hi + 1;
-                            }
-                            range_idx += 1;
-                        }
-                    }
-                }
-            }
-        }
-        workspace.check(count, live + count as u128 * T::COUNT as u128 * size_of::<f64>() as u128)?;
+        workspace.check(count, live + count as u128 * size_of::<f64>() as u128)?;
         let result = kernel(std::array::from_fn(|i| values[i].as_ref()), workspace.with_resident(live), &layout)?;
-        result.publish(admitted, first, len, |output, row| {
+        output(admitted, first, len, (0..len).map(|row| {
             if !positional_support && plan.row(row) == KernelRow::Gap {
                 return None;
             }
@@ -269,7 +188,46 @@ pub(crate) fn evaluate_with_layout<const N: usize, T: Lines>(
                     return Some(f64::NAN);
                 }
             }
-            output.get(i).copied()
-        })
+            result.get(i).copied()
+        }))
     })
+}
+
+fn validate_positional_support<const N: usize>(
+    inputs: &[&Column; N],
+    lookback: usize,
+    ranges_by_slot: [&[(usize, usize)]; N],
+    origin: usize,
+    nan_policy: volas_core::NanPolicy,
+) -> Result<()> {
+    let len = inputs[0].len();
+    let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
+    if (nan_policy != volas_core::NanPolicy::Raise && !integers) || lookback >= len {
+        return Ok(());
+    }
+    let has_gap = |i: usize| {
+        ranges_by_slot.iter().enumerate().any(|(slot, ranges)| {
+            ranges.iter().any(|&(nearest, farthest)| {
+                ((i - farthest)..=(i - nearest)).any(|r| {
+                    crate::missing::classify_row(&[inputs[slot]], r, nan_policy) == KernelRow::Gap
+                })
+            })
+        })
+    };
+    for j in 0..len {
+        for (slot, input) in inputs.iter().enumerate() {
+            let Err(err) = crate::missing::validate_row_at(&[input], j, origin + j, nan_policy) else {
+                continue;
+            };
+            let used = ranges_by_slot[slot].iter().any(|&(nearest, farthest)| {
+                let lo = j.saturating_add(nearest).max(lookback);
+                let hi = j.saturating_add(farthest).min(len - 1);
+                lo <= hi && (lo..=hi).any(|i| !has_gap(i))
+            });
+            if used {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
 }

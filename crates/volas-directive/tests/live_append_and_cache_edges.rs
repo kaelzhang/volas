@@ -118,7 +118,7 @@ fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
             LiveFrame::with_window(frame(&[1, 2, 3], strings), WindowState::new(2, 1).unwrap())
                 .unwrap();
         let before = target.frame().clone();
-        let err = target.append_rows(&frame(&[4, 1], strings)).unwrap_err();
+        let err = target.append_rows(&frame(&[4, 1], strings), &mut volas_core::MemoryBudget::host_default()).unwrap_err();
         assert!(err.to_string().contains("hidden margin"), "{err}");
         assert!(target.frame().equals(&before));
         assert!(checked_frame(&[4, 1, 4], strings).is_err());
@@ -127,7 +127,7 @@ fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
         let mut target =
             LiveFrame::with_window(frame(&[1, 2, 3], strings), WindowState::new(2, 0).unwrap())
                 .unwrap();
-        target.append_rows(&frame(&[1, 4], strings)).unwrap();
+        target.append_rows(&frame(&[1, 4], strings), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(target.height(), 4);
         assert_eq!(target.origin(), 1);
     }
@@ -140,7 +140,7 @@ fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
     )
     .unwrap();
     let before = target.frame().clone();
-    let err = target.append_rows(&rows).unwrap_err();
+    let err = target.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(
         err.to_string().contains("not exactly representable"),
         "{err}"
@@ -166,7 +166,7 @@ fn dropped_prefix_reuse_compacts_only_when_needed() {
         let mut target =
             LiveFrame::with_window(frame(&[1, 2, 3], strings), WindowState::new(2, 0).unwrap())
                 .unwrap();
-        target.append_rows(&frame(&[3, 1, 4], strings)).unwrap();
+        target.append_rows(&frame(&[3, 1, 4], strings), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(target
             .frame()
             .index()
@@ -296,7 +296,7 @@ fn a_cached_int_directive_appends_and_refreshes() {
     )
     .unwrap();
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
-    live.append_rows(&bar).unwrap();
+    live.append_rows(&bar, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(
         !live.frame().column("5").unwrap().is_valid(2),
         "a stale placeholder is missing"
@@ -428,7 +428,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     set_states(&mut live, "value", Some(vec![10.0]), Some(vec![9.0]));
     live.append_rows(
         &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap(),
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let stepped = live.advance_computed("value", |frame, session| {
         session.step_words(frame, |_, prev, _, next| {
@@ -480,7 +480,7 @@ fn refold_rejects_an_interior_row_without_disturbing_computed_state() {
     )
     .unwrap();
     let before = live.continuation().unwrap();
-    assert!(live.append_folded(&src, false).is_err());
+    assert!(live.append_folded(&src, false, &mut volas_core::MemoryBudget::host_default()).is_err());
     assert_eq!(
         live.frame().column("x").unwrap().as_f64().unwrap(),
         &[1., 2., 3.]

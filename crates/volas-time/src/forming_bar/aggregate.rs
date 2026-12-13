@@ -37,7 +37,7 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
     pub(crate) fn output_floor(bars: &DataFrame, rows: usize, spec: &AggSpec) -> u128 {
         let frames = 1 + u128::from(rows > 1);
         let frame = frame_output_floor(bars, 1, |name, dtype| {
-            spec.agg_for(name).as_combine_op().result_dtype(dtype)
+            spec.op_for(name).result_dtype(dtype)
         });
         frame * frames
             + std::mem::size_of::<i64>() as u128
@@ -92,11 +92,11 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
                 .names()
                 .iter()
                 .enumerate()
-                .map(|(i, name)| (i, i, spec.agg_for(name).as_combine_op())),
+                .map(|(i, name)| (i, i, spec.op_for(name))),
         );
         let layout = FoldLayout::new(
             self.bars,
-            |name| spec.agg_for(name).as_combine_op(),
+            |name| spec.op_for(name),
             spec.reduction_options(),
         )?;
         let checkpoint = layout.seed_checkpoint(self.bars, self.positions, budget)?;
@@ -226,10 +226,25 @@ impl RunningAggregate {
     }
 
     pub(crate) fn retained_bytes(&self) -> u128 {
-        super::frame_storage_bytes(&self.current).saturating_add(
+        let mut total = super::frame_storage_bytes(&self.current);
+        if !std::sync::Arc::ptr_eq(self.before_last.index(), self.current.index()) {
+            total = total.saturating_add(volas_core::index_storage_bytes(self.before_last.index()));
+        }
+        for (before_col, current_col) in self
+            .before_last
+            .columns()
+            .iter()
+            .zip(self.current.columns())
+        {
+            if before_col.storage_identity() != current_col.storage_identity() {
+                total = total.saturating_add(before_col.storage_bytes());
+            }
+        }
+        total = total.saturating_add(
             (self.ops.capacity() as u128)
                 .saturating_mul(std::mem::size_of::<(usize, usize, CombineOp)>() as u128),
-        )
+        );
+        total.saturating_add(self.checkpoint.retained_bytes())
     }
 
     #[cfg(test)]

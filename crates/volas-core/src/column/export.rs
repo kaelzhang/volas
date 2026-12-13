@@ -101,7 +101,9 @@ impl Column {
     }
 
     /// Validate float64 exactness before writing to caller-owned storage.
+    #[doc(hidden)]
     pub fn check_f64_export(&self, range: Range<usize>, name: Option<&str>) -> Result<()> {
+        crate::bounds::check_range(range.start, range.end, self.len(), "f64 export range")?;
         if let ColumnValues::I64(v) | ColumnValues::Datetime(v) = &self.data {
             let start = range.start;
             for (i, &x) in v.as_slice()[range].iter().enumerate() {
@@ -181,6 +183,7 @@ fn in_bounds(range: Range<usize>, len: usize) -> usize {
 impl Column {
     /// Consume the column with one type dispatch. A unique numeric buffer moves
     /// directly to the consumer, without copying its values.
+    #[doc(hidden)]
     #[inline]
     pub fn into_export<E: ColumnExport>(self, export: E) -> E::Output {
         if let ColumnValues::F64(v) = self.data { return export.f64(v, &self.validity); }

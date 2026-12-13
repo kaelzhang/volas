@@ -205,7 +205,7 @@ def test_reintroduced_ohlcv_columns_use_the_default_on_append(operation, name, v
 
 @pytest.mark.parametrize(('missing', 'error'), [
     ('ohlcv_defaults', r'invalid time frame record fields'),
-    ('volume', r'cumulators.*missing OHLCV assignment.*volume'),
+    ('volume', r'aggregation spec.*missing OHLCV assignment.*volume'),
 ])
 def test_time_frame_restore_rejects_incomplete_aggregator_snapshots(missing, error):
     source = DataFrame({'volume': [1.]}, index=_timestamps(0), time_frame='5m')
@@ -227,10 +227,9 @@ def test_time_frame_restore_rejects_overrides_for_absent_columns(name, agg):
     # The snapshot already contains the five OHLCV defaults.
     held['by_name'] = [(col, rule) for col, rule in held['by_name'] if col != name]
     held['by_name'].append((name, agg))
-    message = rf'cumulators: column "{name}" does not exist in the frame'
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=rf'(?:cumulators|aggregation spec): column "{name}" does not exist in the frame'):
         DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m', cumulators={name: agg})
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=rf'aggregation spec: column "{name}" does not exist in the frame'):
         restore(state)
 
 
@@ -239,7 +238,7 @@ def test_time_frame_restore_rejects_absent_baseline_name_in_literal_policy():
     restore, (state,) = source.__reduce__()
     state['time_frame']['ohlcv_defaults'] = False
     state['time_frame']['by_name'] = [('volume', 'sum')]
-    with pytest.raises(ValueError, match=r'cumulators: column "volume" does not exist in the frame'):
+    with pytest.raises(ValueError, match=r'aggregation spec: column "volume" does not exist in the frame'):
         restore(state)
 
 

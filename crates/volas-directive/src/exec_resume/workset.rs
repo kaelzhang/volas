@@ -2,7 +2,8 @@
 
 use crate::operands::Frame;
 use crate::types::{Bound, Command, Node};
-use volas_core::{DType, IndicatorOptions, ValiditySpec};
+use volas_core::{DType, ValiditySpec};
+use volas_compute::IndicatorOptions;
 
 fn direct_column<'a>(
     frame: Frame<'a>, operand: Option<&crate::types::BoundNode>, default: &str,
@@ -35,14 +36,9 @@ pub(super) fn window_scratch(df: Option<Frame<'_>>, cmd: &Command<Bound>, rows: 
     };
     // Parameter/domain errors are reported by run, before allocating.
     let peak = match source {
-        Some(source) => request.peak_bytes(source, None),
-        None => request.peak_bytes_for_extent(rows, DType::F64, None),
+        Some(source) => request.peak_bytes_with_options(source, None, options),
+        None => request.peak_bytes_for_extent_with_options(rows, DType::F64, None, options),
     };
     let scratch = peak.map_or(0, |peak| peak.saturating_sub(output.bytes()));
-    let compact = if options.window_clock == volas_core::Clock::Observations {
-        rows as u128 * (size_of::<usize>() as u128 + 8)
-    } else {
-        0
-    };
-    Some(scratch.saturating_add(compact))
+    Some(scratch)
 }

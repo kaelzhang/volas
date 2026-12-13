@@ -222,7 +222,7 @@ mod tests {
                         return false;
                     };
                     let weight = if WEIGHTED { (j + 1) as f64 } else { 1.0 };
-                    reference.add_weighted_ratio(Wide::of(*num), Wide::of(*den), Wide::of(weight));
+                    reference.try_add_weighted_ratio_in(Wide::of(*num), Wide::of(*den), Wide::of(weight), &budget).unwrap();
                     true
                 });
                 assert_eq!(
@@ -312,7 +312,7 @@ fn sliding_quotient_sum_preserves_ieee_non_finite_divisors() {
         let mut sum = SlidingQuotientSum::<false>::new(1);
         sum.try_step_in(0, &budget, |_| {
             let mut term = QuotientSum::default();
-            term.add_wide(Wide::of(special));
+            term.try_add_wide_in(Wide::of(special), &budget)?;
             Ok(Some(term))
         }).unwrap();
         for divisor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

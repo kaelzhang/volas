@@ -252,7 +252,7 @@ fn unclassified_raw_indicators_match_full_history_execution_bit_for_bit() {
     let df = ohlcv(80);
     let input = |name| df.column(name).unwrap();
     let (high, low, close) = (input("high"), input("low"), input("close"));
-    let options = volas_core::IndicatorOptions::default();
+    let options = volas_compute::IndicatorOptions::default();
     let mut budget = volas_core::MemoryBudget::host_default();
     for (text, raw) in [
         ("chop:5", ind::chop(high, low, close, 5, 0, options, &mut budget).unwrap().to_f64_vec().unwrap()),
@@ -360,7 +360,7 @@ fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
     assert!(chain.state.as_deref().unwrap().len() < 100);
 
     let extended = ohlcv(21);
-    let options = volas_core::IndicatorOptions::default();
+    let options = volas_compute::IndicatorOptions::default();
     let point = volas_directive::exec::capture(&extended, &node, 20, options).unwrap().unwrap();
     let (tail, next) = execute_resume(
         &extended, &node, &point, 20..21, 0, options, &mut volas_core::MemoryBudget::host_default(),

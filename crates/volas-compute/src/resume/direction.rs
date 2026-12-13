@@ -185,7 +185,7 @@ impl Direction {
                 if self.lag.len() == self.lag.capacity() {
                     let needed = self.lag.len() + 1;
                     let admitted =
-                        workspace.remaining_bytes().unwrap_or(0) as u128 / Self::lag_bytes(1);
+                        workspace.remaining_for(1, 0).unwrap_or(0) / Self::lag_bytes(1);
                     let admitted = usize::try_from(admitted).unwrap_or(usize::MAX);
                     let capacity = self
                         .lag

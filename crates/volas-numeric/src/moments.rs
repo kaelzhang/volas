@@ -111,9 +111,17 @@ pub fn mean(v: &[f64]) -> f64 {
 /// [`mean`] whose plain sum is not finite.
 #[cold]
 #[inline(never)]
-fn mean_wide(v: &[f64], mean: f64) -> f64 {
-    if v.iter().any(|x| !x.is_finite()) {
-        return mean;
+fn mean_wide(v: &[f64], _mean: f64) -> f64 {
+    let mut special = 0.0;
+    let mut has_nonfinite = false;
+    for &x in v {
+        if !x.is_finite() {
+            has_nonfinite = true;
+            special += x;
+        }
+    }
+    if has_nonfinite {
+        return special / v.len() as f64;
     }
     crate::algebra::wide_ordered_mean(v.iter().copied(), v.len() as f64)
 }

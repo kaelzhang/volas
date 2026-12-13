@@ -1,8 +1,6 @@
 use crate::indicators as prod;
-use crate::pass::{KernelPass, States};
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::raw::indicators::{boll_band_pass, bop_value, relative_vigor_pass, stddev_pass, BollLine};
-use crate::raw::kernels::sma_pass;
 
 #[test]
 fn bop_repairs_overflowing_differences_without_changing_other_rows() {
@@ -35,14 +33,14 @@ fn bollinger_edges_with_infinite_multipliers_keep_their_ieee_result() {
     assert!(prod::boll_upper(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
     assert!(prod::boll_lower(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
     let ws = crate::raw::codec_test_support::workspace();
-    assert_eq!(crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, 0, s))).unwrap()[1], f64::INFINITY);
-    assert_eq!(crate::pass::ValueSink::run(Some(ws), |s| Ok(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, 0, s))).unwrap()[1], f64::NEG_INFINITY);
+    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, 0, &ws).unwrap()[1], f64::INFINITY);
+    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, 0, &ws).unwrap()[1], f64::NEG_INFINITY);
 }
 
 #[test]
 fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
     let ws = crate::raw::codec_test_support::workspace();
-    assert_eq!(crate::pass::ValueSink::run(Some(ws), |s| Ok(stddev_pass(&[f64::MAX; 2], 2, f64::INFINITY, 0, s))).unwrap()[1], 0.0);
+    assert_eq!(stddev_pass(&[f64::MAX; 2], 2, f64::INFINITY, 0, &ws).unwrap()[1], 0.0);
 }
 
 #[test]
@@ -59,24 +57,27 @@ fn squeeze_containment_propagates_nan_widths_with_an_overflowed_atr() {
 
 #[test]
 fn relative_vigor_pass_captures_the_row_before_its_first_ready_row() {
-    let pass = KernelPass::run(|states| {
-        volas_core::Column::f64(relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, 0, states))
-    })
-    .expect("both terminal states must be present on the first ready row");
-    assert_eq!(pass.values.get_f64(3), 0.5);
+    let ws = crate::raw::codec_test_support::workspace();
+    let got = relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, 0, &ws).unwrap();
+    assert_eq!(got[3], 0.5);
 }
 
 #[test]
 fn sma_pass_captures_marks_in_the_leading_missing_prefix() {
+    use crate::raw::codec_test_support::{capture_words_with, workspace};
+    use crate::raw::indicators::MaStage;
+    use crate::{IndicatorCodec, IndicatorKernel};
     let mut data = vec![f64::NAN; 520];
     data.extend([4.0; 40]);
-    let pass = KernelPass::run_marked(&[256, 512, 520, 524], |states| {
-        volas_core::Column::f64(sma_pass(&data, 5, 17, states))
-    })
-    .unwrap();
+    let dc = col(&data);
+    let ws = workspace();
+    let opt = prop_options();
+    let kernel = IndicatorKernel::MovingAverage(MaStage::new(5, 0).unwrap());
+    let codec = IndicatorCodec::new(kernel.clone(), opt).unwrap();
+    let pass = codec.capture_pass(&[&dc], 17, 0..data.len(), &[256, 512, 520, 524], &ws).unwrap();
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     for end in [256, 512, 520, 524] {
-        let mut prefix = States::default();
-        sma_pass(&data[..end], 5, 17, &mut prefix);
-        assert_eq!(pass.points.at(end), prefix.after.as_deref(), "at {end}");
+        let prefix = capture_words_with(kernel.clone(), opt, &[&data[..end]], 17).unwrap();
+        assert_eq!(bits(pass.points.at(17 + end).unwrap()), bits(&prefix), "at {end}");
     }
 }

@@ -3,15 +3,14 @@
 use std::sync::Arc;
 
 use volas_compute::StateWords;
-use volas_core::{
-    Column, DType, IndicatorOptions, MemoryBudget, Result, SeededHashMap, SliceMode, VolasError,
-};
+use volas_core::{Column, DType, MemoryBudget, Result, SeededHashMap, SliceMode, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::types::Ast;
 
 use super::{
     Anchors, Checkpoint, CheckpointBinding, CheckpointRef, ComputedMeta, LiveFrame, Reach,
-    StateBuffer, STALE_BY_APPEND,
+    StateBuffer, StaleCause,
 };
 
 pub enum CacheStates<'a> {
@@ -67,6 +66,7 @@ pub struct RawCheckpointRebind<'a> {
 }
 
 impl LiveFrame {
+    #[doc(hidden)]
     pub fn publish_computed(
         &mut self,
         name: &str,
@@ -329,7 +329,7 @@ impl LiveFrame {
         let first_present = meta.first_present_before(origin + from);
         meta.restart_history(since);
         meta.binding_key = Arc::clone(key);
-        meta.first_present = first_present;
+        meta.restore_first_present(first_present);
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, from, height);
@@ -425,7 +425,7 @@ impl LiveFrame {
             .expect("validated cached column");
         meta.binding_key = key;
         meta.checkpoint = Some(checkpoint);
-        meta.checkpoint_raw_rows = 0;
+        meta.checkpoint_lead_rows = 0;
         meta.lost = None;
         meta.pending = pending;
         meta.anchors = history;
@@ -605,7 +605,7 @@ impl LiveFrame {
             computed: SeededHashMap::default(),
             first_computed: None,
             origin: self.origin,
-            stale_by: STALE_BY_APPEND,
+            stale_by: StaleCause::Append,
             lead: self.lead.clone(),
             raw_checkpoints: 0,
             source,

@@ -131,7 +131,7 @@ fn cached_after_append(name: &str) -> LiveFrame {
         },
     )
     .unwrap();
-    df.append_rows(&frame(vec![8.0])).unwrap();
+    df.append_rows(&frame(vec![8.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     df
 }
 
@@ -206,7 +206,7 @@ fn a_resident_step_reuses_its_staged_slot() {
     let proof = df.computed_state_binding("ema:3", false).unwrap().clone();
     let replacement =
         DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap();
-    df.append_folded(&replacement, true).unwrap();
+    df.append_folded(&replacement, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
         None
@@ -216,7 +216,7 @@ fn a_resident_step_reuses_its_staged_slot() {
 
     let replacement =
         DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0])], None).unwrap();
-    df.append_folded(&replacement, true).unwrap();
+    df.append_folded(&replacement, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         advance_cached_session(&mut df, None, "ema:3", &ema, (3, 0)).unwrap(),
         Some(7.0)

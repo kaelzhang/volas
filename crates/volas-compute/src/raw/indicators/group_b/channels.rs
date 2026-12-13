@@ -17,7 +17,7 @@ pub enum MikeLine {
 /// Fallible workspace-admitted version of [`mike_with`].
 pub(crate) fn mike_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], n: usize, line: MikeLine, complete: bool,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let start = n.saturating_sub(1).min(high.len());
@@ -43,13 +43,10 @@ pub(crate) fn mike_with_workspace(
 fn mike_level(
     [high, low, close]: [&[f64]; 3], start: usize, complete: bool,
     extremes: impl Fn(usize) -> [f64; 2], weights: [f64; 5], line: MikeLine,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = high.len();
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, live)?,
-        None => volas_core::reserve_rows(n, "mike output")?,
-    };
+    let mut out = workspace.alloc_vec(n, live)?;
     out.resize(start.min(n), f64::NAN);
     out.extend((start.min(n)..n).map(|i| {
         let [a, b] = extremes(i);
@@ -73,15 +70,12 @@ fn mike_level(
 /// ordinary loop vectorizable and fit the operands only for non-finite outputs.
 fn mike_strong(
     first: &[f64], second: &[f64], period: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     let n = first.len();
     let start = period.saturating_sub(1).min(n);
     let mut finite = missing::Finiteness::default();
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, live)?,
-        None => volas_core::reserve_rows(n, "mike strong output")?,
-    };
+    let mut out = workspace.alloc_vec(n, live)?;
     out.resize(start, f64::NAN);
     let rows = first[start..].iter().zip(&second[start..n]);
     out.extend(rows.map(|(&a, &b)| {
@@ -143,7 +137,7 @@ pub(crate) fn ichimoku_with_workspace(
     senkou_b: usize,
     line: IchimokuLine,
     complete: bool,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let midpoint = |period| -> volas_core::Result<Vec<f64>> {

@@ -1,6 +1,7 @@
 [package]
 name = "volas-numeric"
-description = "Exact and extended-exponent floating-point arithmetic, decimal rounding, and FMA dispatch for volas"
+description = "Internal sub-crate of volas: exact and extended-exponent floating-point arithmetic, decimal rounding, and FMA dispatch"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

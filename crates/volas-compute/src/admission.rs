@@ -22,7 +22,7 @@ pub(crate) fn sum_recovery_limit(
     workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<u128> {
-    recovery_capacity(workspace, resident, rows, "indicator sum recovery")
+    recovery_capacity(workspace, resident, rows)
 }
 
 pub(crate) fn lazy_sum_recovery<'a>(
@@ -40,18 +40,8 @@ pub(crate) fn recovery_capacity(
     workspace: &AdmittedWorkspace,
     resident: u128,
     rows: usize,
-    _role: &'static str,
 ) -> Result<u128> {
-    workspace.check(rows, resident)?;
-    Ok(u128::from(workspace.remaining_bytes().expect("checked workspace")) - resident)
-}
-
-/// Require an admitted workspace from a state sink before entering recovery.
-pub(crate) fn require_workspace(
-    workspace: Option<AdmittedWorkspace>,
-    role: &'static str,
-) -> Result<AdmittedWorkspace> {
-    workspace.ok_or_else(|| VolasError::Memory(format!("cannot reserve {role}")))
+    workspace.remaining_for(rows, resident)
 }
 
 /// Admit and construct `N` compact `SlidingWideSum` rings under `workspace`,
@@ -66,7 +56,7 @@ pub(crate) fn admit_wide_rings<const N: usize>(
     let per_ring = SlidingWideSum::compact_storage(period).ok_or_else(memory)?;
     let total = (N as u128).checked_mul(per_ring as u128).ok_or_else(memory)?;
     let needed = live.checked_add(total).ok_or_else(memory)?;
-    recovery_capacity(workspace, needed, period, role)?;
+    recovery_capacity(workspace, needed, period)?;
     let mut rings = Vec::with_capacity(N);
     for _ in 0..N {
         rings.push(SlidingWideSum::try_new(period, per_ring).map_err(|_| memory())?);
@@ -80,9 +70,8 @@ pub(crate) fn admit_wide_spill(
     rows: usize,
     workspace: &AdmittedWorkspace,
     live: u128,
-    role: &'static str,
 ) -> Result<SpillBudget> {
-    Ok(SpillBudget::new(recovery_capacity(workspace, live, rows, role)?))
+    Ok(SpillBudget::new(recovery_capacity(workspace, live, rows)?))
 }
 
 pub(crate) struct QuotientRecovery<const WEIGHTED: bool> {

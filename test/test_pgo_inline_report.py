@@ -14,7 +14,7 @@ from build_config import sha, source_hash  # noqa: E402
 FOLD_CONTAINER = (
     "volas_rs::frame_tf::_$LT$impl$u20$volas_rs..frame..PyDataFrame$GT$::fold_append_in_budget"
 )
-EXECUTE_CONTAINER = "volas_directive::exec::execute_frame"
+EXECUTE_CONTAINER = "volas_directive::exec::execute_frame_in"
 FORMING_CANDIDATE = "volas_time::fold_input::bound::CheckpointFold::candidate"
 FORMING_LAND = "volas_time::fold_input::bound::PreparedCheckpoint::land_checked"
 FORMING_FOLD = "volas_time::forming_bar::FormingBar::fold_bar_inner"

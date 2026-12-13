@@ -73,7 +73,6 @@ mod timezone;
 mod window;
 
 use errors::{directive_value_err, pyerr};
-use format::parse_float_format;
 use frame::PyDataFrame;
 use frame_index::{DataFrameAt, DataFrameILoc, DataFrameIat, DataFrameLoc};
 use frame_row::PyRow;
@@ -86,16 +85,11 @@ use timeframe::PyTimeFrame;
 
 /// Parse an optional printf-style `float_format` spec (shared by `to_csv` /
 /// `to_string`), raising a `ValueError` on an unsupported form.
-fn parse_ff(float_format: Option<&str>) -> PyResult<Option<(Option<usize>, char)>> {
-    match float_format {
-        Some(f) => Ok(Some(parse_float_format(f).ok_or_else(|| {
-            crate::errors::val_err(format!(
-                "unsupported float_format \"{f}\": expected %[.N]f, %[.N]e or %[.N]g with N <= {}",
-                format::MAX_FLOAT_PRECISION
-            ))
-        })?)),
-        None => Ok(None),
-    }
+fn parse_ff(float_format: Option<&str>) -> PyResult<Option<volas_io::FloatFormat>> {
+    float_format
+        .map(volas_io::FloatFormat::parse)
+        .transpose()
+        .map_err(pyerr)
 }
 
 /// Convert epoch numbers or datetime strings to a datetime `Series`, mirroring

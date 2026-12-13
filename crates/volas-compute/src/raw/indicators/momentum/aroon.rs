@@ -9,23 +9,20 @@
 use volas_core::materialization::AdmittedWorkspace;
 use crate::missing;
 
-fn reserve_output(n: usize, workspace: Option<&AdmittedWorkspace>) -> volas_core::Result<Vec<f64>> {
-    match workspace {
-        Some(workspace) => workspace.alloc_vec(n, 0),
-        None => volas_core::reserve_rows(n, "aroon indicator output"),
-    }
+fn reserve_output(n: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    workspace.alloc_vec(n, 0)
 }
 
 /// Aroon Up with an admitted workspace.
 pub(crate) fn aroon_up_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
     if high.len() != low.len() { return Ok(Vec::new()); }
-    aroon_line::<true>(high, period, false, Some(workspace))
+    aroon_line::<true>(high, period, false, workspace)
 }
 
 /// Aroon Down with an admitted workspace.
 pub(crate) fn aroon_down_in(high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
     if high.len() != low.len() { return Ok(Vec::new()); }
-    aroon_line::<false>(low, period, false, Some(workspace))
+    aroon_line::<false>(low, period, false, workspace)
 }
 
 /// Whether `candidate` takes over from `extreme`: the highest for `UP`, the lowest
@@ -57,7 +54,7 @@ const SHORT_SERIES: usize = 128;
 const SHORT_PERIOD: usize = 16;
 
 fn aroon_line<const UP: bool>(
-    series: &[f64], period: usize, complete: bool, workspace: Option<&AdmittedWorkspace>,
+    series: &[f64], period: usize, complete: bool, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = series.len();
     let reserved = reserve_output(n, workspace)?;
@@ -81,7 +78,7 @@ fn aroon_line<const UP: bool>(
 /// from the window's first bar to the block's end, and this block's up to today.
 /// Both are selected, never branched on, and each bar is read twice.
 fn aroon_blocks<const UP: bool>(
-    series: &[f64], period: usize, mut out: Vec<f64>, workspace: Option<&AdmittedWorkspace>,
+    series: &[f64], period: usize, mut out: Vec<f64>, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let width = period + 1;
     let factor = 100.0 / period as f64;
@@ -101,10 +98,7 @@ fn aroon_blocks<const UP: bool>(
     // `tail[j]`: the extreme of the previous block from its bar `j` to its end, with
     // its row. `tail[width]` is the empty rest of a block: no bar, beaten by any.
     let live = out.capacity() as u128 * size_of::<f64>() as u128;
-    let mut tail = match workspace {
-        Some(workspace) => workspace.alloc_vec(width + 1, live)?,
-        None => volas_core::reserve_rows(width + 1, "aroon block suffix")?,
-    };
+    let mut tail = workspace.alloc_vec(width + 1, live)?;
     tail.resize(width + 1, (never, 0usize));
     let mut base = 0usize;
     for block in blocks {
@@ -173,11 +167,11 @@ fn aroon_rescan<const UP: bool>(window: &[f64]) -> (usize, f64) {
 pub(crate) fn aroonosc_in(
     high: &[f64], low: &[f64], period: usize, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    aroonosc_core(high, low, period, false, Some(workspace))
+    aroonosc_core(high, low, period, false, workspace)
 }
 
 fn aroonosc_core(
-    high: &[f64], low: &[f64], period: usize, complete: bool, workspace: Option<&AdmittedWorkspace>,
+    high: &[f64], low: &[f64], period: usize, complete: bool, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     // The tracker reads its inputs unchecked: inputs of unequal length line up no row.
     if !crate::missing::same_len(&[high, low]) {

@@ -1,5 +1,5 @@
 use volas_compute::{StateWordArena, StateWordWriter, StateWords};
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
+use volas_core::materialization::AdmittedWorkspace;
 
 /// Framed continuation snapshots share immutable word chunks. The byte layout
 /// is exactly this module's ordinary node/chain wire format; core stores only slices.
@@ -58,27 +58,11 @@ impl FramedPoints {
     }
 
     pub fn try_with_plan(
-        count: usize, planned_words: usize, workspace: Option<AdmittedWorkspace>,
+        count: usize, planned_words: usize, workspace: AdmittedWorkspace,
     ) -> volas_core::Result<Self> {
         let row_bytes = count as u128 * size_of::<usize>() as u128;
         let bytes = Self::metadata_bytes(count) + planned_words as u128 * 8;
-        let workspace = match workspace {
-            Some(workspace) => {
-                workspace.check(count, bytes)?;
-                workspace
-            }
-            None => {
-                let mut plan = MaterializationPlan::new("checkpoint snapshots", count);
-                let slot = plan.push_workspace(0, bytes);
-                let mut budget = MemoryBudget::host_default();
-                let mut scope = budget.scope();
-                let mut admitted = plan.admit(&mut scope)?;
-                let workspace = admitted.workspace(slot)?;
-                admitted.finish();
-                scope.commit();
-                workspace
-            }
-        };
+        workspace.check(count, bytes)?;
         let rows = workspace.alloc_vec(count, 0)?;
         let arena_workspace = workspace.with_resident(row_bytes);
         let words = StateWordArena::try_with_workspace(count, planned_words, arena_workspace)?;
@@ -116,17 +100,16 @@ impl FramedPoints {
     pub fn try_transform(
         &mut self,
         widths: Vec<usize>,
-        workspace: Option<AdmittedWorkspace>,
+        workspace: AdmittedWorkspace,
         mut write: impl FnMut(usize, &[f64], &mut StateWordWriter<'_>) -> volas_core::Result<bool>,
     ) -> volas_core::Result<()> {
         let planned_words = widths.iter().copied().fold(0usize, usize::saturating_add);
         let resident = self.allocated_bytes()
             + widths.capacity() as u128 * size_of::<usize>() as u128;
-        let base = workspace.unwrap_or_else(|| self.workspace.clone());
         let mut next = Self::try_with_plan(
             self.rows.len(),
             planned_words,
-            Some(base.with_resident(resident)),
+            workspace.with_resident(resident),
         )?;
         for ((end, state), width) in self.iter().zip(widths) {
             if width == 0 { continue; }
@@ -134,11 +117,12 @@ impl FramedPoints {
                 next.rows.push(end);
             }
         }
-        next.workspace = base;
+        next.workspace = self.workspace.clone();
         *self = next;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn finish(self) -> volas_core::Result<FramedBatch> {
         let workspace = self.workspace.clone();
         self.finish_in(workspace)
@@ -157,6 +141,7 @@ impl FramedPoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volas_core::materialization::{MaterializationPlan, MemoryBudget};
 
     #[test]
     fn try_transform_counts_existing_arena_bytes_against_budget() {
@@ -174,7 +159,7 @@ mod tests {
         admitted.finish();
         scope.commit();
 
-        let mut points = FramedPoints::try_with_plan(count, count * width, Some(workspace)).unwrap();
+        let mut points = FramedPoints::try_with_plan(count, count * width, workspace.clone()).unwrap();
         let payload = vec![1.0; width];
         for row in 0..count {
             points.push(row, &payload).unwrap();
@@ -184,7 +169,7 @@ mod tests {
             "test setup must have 2 * allocated_bytes > cap"
         );
         let widths = vec![width; count];
-        let err = points.try_transform(widths, None, |_, state, words| {
+        let err = points.try_transform(widths, workspace, |_, state, words| {
             words.extend_from_slice(state)?;
             Ok(true)
         });
@@ -192,5 +177,43 @@ mod tests {
             matches!(err, Err(volas_core::VolasError::Memory(_))),
             "expected Memory error when old and new arenas together exceed cap, got {err:?}"
         );
+    }
+
+    #[test]
+    fn try_transform_does_not_pin_transient_workspace_into_finish() {
+        let count = 32usize;
+        let width = 64usize;
+        let base_cap = 512 * 1024u128;
+        let mut plan = MaterializationPlan::new("points finish workspace test", count);
+        let slot = plan.push_workspace(0, base_cap);
+        let mut budget = MemoryBudget::with_cap(Some(base_cap as u64 + 65536));
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let base_ws = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        scope.commit();
+
+        let mut points = FramedPoints::try_with_plan(count, count * width, base_ws.clone()).unwrap();
+        let payload = vec![1.0; width];
+        for row in 0..count {
+            points.push(row, &payload).unwrap();
+        }
+        // Pass a transient workspace carrying large temporary resident bytes (simulating b + snapshots).
+        let transient_resident = 384 * 1024u128;
+        let transient_ws = base_ws.with_resident(transient_resident);
+        let widths = vec![width; count];
+        points.try_transform(widths, transient_ws, |_, state, words| {
+            words.extend_from_slice(state)?;
+            Ok(true)
+        }).unwrap();
+        // After transient buffers are dropped, a subsequent transform (or finish) using self.workspace
+        // must NOT still carry the transient 256 KiB resident charge.
+        let bigger = vec![width * 12; count];
+        points.try_transform(bigger, base_ws, |_, state, words| {
+            for _ in 0..12 { words.extend_from_slice(state)?; }
+            Ok(true)
+        }).expect("try_transform must not pin transient workspace into self.workspace");
+        let batch = points.finish().expect("finish must succeed on base workspace");
+        assert_eq!(batch.iter().count(), count);
     }
 }

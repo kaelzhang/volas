@@ -5,10 +5,8 @@ use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed};
 use volas_compute::window::{EwmMetric, WindowMetric, WindowRequest};
 use volas_compute::{IndicatorCodec, IndicatorKernel, write_ring_state};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, StateWorkspace};
-use volas_core::{
-    Clock, Column, DType, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions,
-    VolasError,
-};
+use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn budget() -> MemoryBudget {
     MemoryBudget::host_default()

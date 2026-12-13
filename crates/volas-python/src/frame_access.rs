@@ -1,13 +1,11 @@
 //! `DataFrame` element access and the live-stream lifecycle
 //! (`__getitem__`/`__setitem__`, `append`, `fulfill`).
 
-use std::sync::Arc;
-
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Series, VolasError};
-use volas_directive::live::{LiveFrame, TfDerivation};
-use volas_directive::parse;
+use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_compute::IndicatorOptions;
+use volas_directive::live::{CachedColumn, LiveFrame, ResolvedColumn, TfDerivation};
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::borrowed;
@@ -18,23 +16,6 @@ use crate::frame_index::slice_rows;
 use crate::frame_row::PyRow;
 use crate::series::PySeries;
 use crate::series_support::{bool_mask_key, require_aligned, snapshot_self_alias};
-
-/// A requested name, resolved against the frame (see `PyDataFrame::resolve`).
-enum Resolved {
-    /// An existing column: data, or a cached directive under its canonical name.
-    Column(String),
-    /// A new directive: original text, bound tree, and its final storage label.
-    New(String, std::sync::Arc<volas_directive::Ast>, String),
-}
-
-/// Publication identifies installed values without constructing an unused Series.
-/// Detached results have not inherited the frame's shape and remain checked.
-pub(crate) enum CachedColumn {
-    Frame(String),
-    Detached(String, Column),
-}
-
-use volas_directive::PreparedCache;
 
 #[pymethods]
 impl PyDataFrame {
@@ -109,66 +90,13 @@ impl PyDataFrame {
         } else {
             crate::coerce::pyany_to_column_named(value, None, Some(&name))?
         };
-        let converts_cached_column = this.inner.is_computed(&name);
-        if converts_cached_column && this.inner.window().is_some() {
+        if this.inner.is_computed(&name) && this.inner.window().is_some() {
             this.require_fresh()?;
         }
-        let (col, protected_rows) = this
-            .inner
-            .prepare_whole_column(&name, values)
+        this.inner
+            .assign_column_with_tf(&name, values, this.tf.as_mut(), &mut MemoryBudget::host_default())
             .map_err(pyerr)?;
-        // A data column under a name a cached directive reads as a command is refused;
-        // replacing a column stales the caches that may read it (inside `set_data_column`).
-        let names = [name.as_str()];
-        let introduced = if converts_cached_column || !this.inner.frame().has_column(&name) {
-            &names[..]
-        } else {
-            &[]
-        };
-        let adds_rows =
-            this.inner.frame().height() == 0 && this.inner.frame().width() == 0 && !col.is_empty();
-        this.admit_assignment(introduced, adds_rows)?;
-        // A time-frame frame takes the column through `FormingBar::follow`: the open
-        // period follows the forming cell it leaves, or the write is refused unchanged.
-        match this.tf.as_mut() {
-            Some(tfs) => {
-                let mut next = this.inner.try_clone().map_err(pyerr)?;
-                next.set_data_column(&name, col, protected_rows)
-                    .map_err(pyerr)?;
-                let after = next
-                    .frame()
-                    .height()
-                    .checked_sub(1)
-                    .map(|last| next.data_slice(last, last + 1).map_err(pyerr))
-                    .transpose()?;
-                let empty_next = if next.frame().height() == 0 {
-                    Some(next.data_frame().map_err(pyerr)?)
-                } else {
-                    None
-                };
-                let staged_tf = PyDataFrame::stage_tf_follow(
-                    &this.inner,
-                    tfs,
-                    after.as_ref(),
-                    empty_next.as_deref(),
-                    &mut MemoryBudget::host_default(),
-                )?;
-                this.inner = next;
-                *tfs = staged_tf;
-            }
-            None => this
-                .inner
-                .set_data_column(&name, col, protected_rows)
-                .map_err(pyerr)?,
-        }
         this.record_write();
-        if converts_cached_column {
-            this.prune_window_declarations();
-        }
-        this.observe_warmup();
-        if adds_rows {
-            this.maybe_compact()?;
-        }
         Ok(())
     }
 
@@ -360,25 +288,13 @@ impl PyDataFrame {
     /// An existing physical column named by exact label or an equivalent directive.
     /// Never computes; data columns take precedence over cached directives.
     pub(crate) fn column_name(&self, name: &str) -> Option<String> {
-        Self::column_name_in(&self.inner, name)
-    }
-
-    fn column_name_in(frame: &LiveFrame, name: &str) -> Option<String> {
-        match Self::resolve_on(frame, name).ok()? {
-            Resolved::Column(actual) => Some(actual),
-            Resolved::New(..) => None,
-        }
+        self.inner.column_name(name)
     }
 
     /// Named selection on a live frame (exact label, data alias, or cached directive).
     #[inline]
     pub(crate) fn live_column_position(&self, name: &str) -> PyResult<usize> {
-        if let Some(position) = self.inner.frame().column_pos(name) {
-            return Ok(position);
-        }
-        Self::column_name_in(&self.inner, name)
-            .and_then(|actual| self.inner.frame().column_pos(&actual))
-            .ok_or_else(|| pyerr(VolasError::ColumnNotFound(name.to_string())))
+        self.inner.column_position(name).map_err(pyerr)
     }
 
     /// Named selection on a tabular DataFrame; exact labels retain the O(1)
@@ -388,141 +304,69 @@ impl PyDataFrame {
         if let Some(position) = frame.column_pos(name) {
             return Ok(position);
         }
-        let canonical = crate::frame_identity::data_identity(name);
-        frame
-            .names()
-            .iter()
-            .position(|actual| crate::frame_identity::data_identity(actual) == canonical)
+        volas_directive::live::namespace::data_column_name_in(frame, name, false)
+            .and_then(|actual| frame.column_pos(&actual))
             .ok_or_else(|| pyerr(VolasError::ColumnNotFound(name.to_string())))
     }
 
-    /// The one path every append form takes once its rows are built: a time-frame frame
-    /// folds them, any other frame appends them keyed by label; then a windowed frame
-    /// compacts. The rows are checked whole before the first write, so on an error the
-    /// frame is unchanged.
+    /// The one path every append form takes once its rows are built: delegates to
+    /// [`LiveFrame::append_rows_with_tf`].
     pub(crate) fn append_rows(&mut self, rows: &DataFrame) -> PyResult<()> {
-        if self.tf.is_some() {
-            self.fold_append(rows)?;
-        } else {
-            self.inner.append_rows(rows).map_err(pyerr)?;
-        }
-        if rows.height() != 0 {
+        let mutated = self
+            .inner
+            .append_rows_with_tf(
+                rows,
+                self.tf.as_deref_mut(),
+                &mut MemoryBudget::host_default(),
+            )
+            .map_err(pyerr)?;
+        if mutated {
             self.record_write();
-            self.observe_warmup();
         }
-        self.maybe_compact()?;
         Ok(())
     }
 
-    /// Resolve `name` (a real column or a directive), materializing + caching a
-    /// directive on first use and refreshing a cached directive's stale tail
-    /// (O(lookback); a no-op for a plain column or an already-fresh one). Returns
-    /// the installed identity or a detached computation. Shared by the
-    /// single-name and list forms of `__getitem__` so both auto-refresh identically
-    /// after an append.
     fn materialize_refresh(&mut self, name: &str) -> PyResult<CachedColumn> {
-        match self.resolve(name)? {
-            Resolved::Column(name) => {
-                self.refresh_computed(Some(&name))?;
-                Ok(CachedColumn::Frame(name))
-            }
-            Resolved::New(text, node, storage) => {
-                self.admit_bound(&node, &text)?;
-                self.cache_new(&storage, &node, IndicatorOptions::default())
-            }
+        let resolved = self.inner.resolve_name(name).map_err(pyerr)?;
+        if let ResolvedColumn::New { ref text, ref directive, .. } = resolved {
+            self.admit_bound(directive, text)?;
         }
+        let (cached, mutated) = self
+            .inner
+            .finish_materialize_refresh(resolved)
+            .map_err(pyerr)?;
+        if mutated {
+            self.record_write();
+        }
+        Ok(cached)
     }
 
-    /// Installed values retain the frame's proof. A detached computation has no
-    /// such proof and uses the arbitrary-parts constructor over the final extent.
     fn present_cached(&self, cached: CachedColumn) -> PyResult<PySeries> {
         match cached {
             CachedColumn::Frame(name) => self.present_series(name),
-            CachedColumn::Detached(name, col) => {
-                let frame = self.inner.frame();
-                let (data, index) = match self.inner.window() {
-                    Some(_) => {
-                        let (start, len) = self.logical_range();
-                        (
-                            col.slice(start, start + len).map_err(pyerr)?,
-                            Arc::new(frame.index().try_slice(start, start + len).map_err(pyerr)?),
-                        )
-                    }
-                    None => (col, Arc::clone(frame.index())),
-                };
-                Ok(PySeries {
-                    inner: Series::new(Some(name), data, index).map_err(pyerr)?,
-                })
-            }
+            CachedColumn::Detached(name, col) => Ok(PySeries {
+                inner: self.inner.present_detached(name, col).map_err(pyerr)?,
+            }),
         }
     }
 
-    /// Compute the new directive `node` (spelled `text`) over the binding frame and cache
-    /// it, returning the installed identity or the detached computation.
+    #[cfg(test)]
     pub(crate) fn cache_new(
         &mut self,
         storage: &str,
         node: &std::sync::Arc<volas_directive::Ast>,
         options: IndicatorOptions,
     ) -> PyResult<CachedColumn> {
-        let new = self.compute_new(node, storage, options)?;
-        self.cache(new)
-    }
-
-    /// What a requested name reads: an existing column (data, or a cached directive under
-    /// its canonical name), or a new directive to compute. Writes nothing.
-    fn resolve(&self, name: &str) -> PyResult<Resolved> {
-        Self::resolve_on(&self.inner, name)
-    }
-
-    fn resolve_on(frame: &LiveFrame, name: &str) -> PyResult<Resolved> {
-        if frame.frame().has_column(name) {
-            return Ok(Resolved::Column(name.to_string()));
+        let (cached, mutated) = self.inner.cache_new(storage, node, options).map_err(pyerr)?;
+        if mutated {
+            self.record_write();
         }
-        if let Some(actual) = volas_directive::live::namespace::data_column_name(frame, name, false) {
-            return Ok(Resolved::Column(actual));
-        }
-        let parsed = parse(name).map_err(pyerr)?;
-        let bound = Self::bind(frame, &parsed)?;
-        let storage = volas_directive::stringify(&bound);
-        if frame.is_computed(&storage) {
-            return Ok(Resolved::Column(storage));
-        }
-        Ok(Resolved::New(
-            name.to_string(),
-            std::sync::Arc::new(bound),
-            storage,
-        ))
+        Ok(cached)
     }
 
-    fn compute_new(
-        &self,
-        node: &volas_directive::Ast,
-        storage: &str,
-        options: IndicatorOptions,
-    ) -> PyResult<PreparedCache> {
-        PreparedCache::prepare(&self.inner, node, storage, self.retained_start(), options)
-            .map_err(pyerr)
-    }
-
-    /// A column already owning the canonical identity keeps it.
-    fn cache(&mut self, new: PreparedCache) -> PyResult<CachedColumn> {
-        if volas_directive::live::namespace::identity_owner(&self.inner, new.name()).is_some() {
-            let (name, col) = new.into_values();
-            return Ok(CachedColumn::Detached(name, col));
-        }
-        let name = new.publish(&mut self.inner).map_err(pyerr)?;
-        self.record_write();
-        Ok(CachedColumn::Frame(name))
-    }
-
-    /// `df[[...]]` (and the constructor's `columns=`): the named columns / directives
-    /// as a plain frame over the visible rows. Every entry is resolved and every new
-    /// directive computed before any is cached, so a bad entry caches nothing; cached
-    /// entries are refreshed like single-column reads.
+    /// `df[[...]]` (and the constructor's `columns=`): delegates resolution, caching,
+    /// refresh, and projection to [`LiveFrame`].
     pub(crate) fn project(&mut self, list: &[String]) -> PyResult<PyDataFrame> {
-        // Stage refresh and cache writes on shared buffers; publish only after every
-        // bound storage name, selection and schema invariant has succeeded.
         let mut next = self.copy()?;
         let data = next.project_staged(list, None)?;
         let result = next.derive_new_series(data, TfDerivation::Project)?;
@@ -532,8 +376,6 @@ impl PyDataFrame {
         Ok(result)
     }
 
-    /// The staged source starts with no writes. Only return a cache to install
-    /// when the projection materialized or refreshed a column.
     pub(crate) fn into_projection_cache(self) -> Option<LiveFrame> {
         (self.revision() != 0).then_some(self.inner)
     }
@@ -548,63 +390,30 @@ impl PyDataFrame {
         list: &[String],
         options: Option<IndicatorOptions>,
     ) -> PyResult<DataFrame> {
-        let resolved = list
-            .iter()
-            .map(|n| self.resolve(n))
-            .collect::<PyResult<Vec<_>>>()?;
-        if let Some(options) = options {
-            for entry in &resolved {
-                if let Resolved::Column(name) = entry {
-                    self.require_cached_options(name, options)?;
-                }
+        let resolved = self.inner.resolve_names(list).map_err(pyerr)?;
+        for entry in &resolved {
+            if let ResolvedColumn::New { text, directive, .. } = entry {
+                self.admit_bound(directive, text)?;
             }
         }
-        let options = options.unwrap_or_default();
-        let names: Vec<String> = resolved
-            .iter()
-            .map(|r| match r {
-                Resolved::Column(name) | Resolved::New(_, _, name) => name.clone(),
-            })
-            .collect();
-        volas_directive::live::namespace::validate_data_names(names.iter().map(String::as_str)).map_err(pyerr)?;
-        let mut computed: Vec<PreparedCache> = Vec::new();
-        for r in &resolved {
-            if let Resolved::New(text, node, storage) = r {
-                self.admit_bound(node, text)?;
-                if !computed.iter().any(|c| c.name() == storage) {
-                    computed.push(self.compute_new(node, storage, options)?);
-                }
-            }
+        let (projected, mutated) = self
+            .inner
+            .project_resolved(&resolved, options)
+            .map_err(pyerr)?;
+        if mutated {
+            self.record_write();
         }
-        for c in computed {
-            self.cache(c)?;
-        }
-        for name in &names {
-            self.refresh_computed(Some(name))?;
-        }
-        let (start, len) = self.logical_range();
-        self.inner
-            .project(&names, start, start + len)
-            .map_err(pyerr)
+        Ok(projected)
     }
 
-    /// A persistent declaration's options participate in its identity.
     pub(crate) fn require_cached_options(
         &self,
         name: &str,
         requested: IndicatorOptions,
     ) -> PyResult<()> {
-        if self.inner.is_computed(name)
-            && self
-                .inner
-                .computed_options(name)
-                .is_some_and(|opts| opts != requested)
-        {
-            return Err(crate::directive_value_err(format!(
-                "cached directive {name:?} has different options; rebuild its declaration or use another name"
-            )));
-        }
-        Ok(())
+        self.inner
+            .require_cached_options(name, requested)
+            .map_err(pyerr)
     }
 
     /// Bind a new directive (`node`) against `frame`: a physical data column owns
@@ -614,10 +423,7 @@ impl PyDataFrame {
         frame: &LiveFrame,
         node: &volas_directive::Ast,
     ) -> PyResult<volas_directive::Ast> {
-        volas_directive::bind_frame_resolved(node, &|n| {
-            volas_directive::live::namespace::data_column_name(frame, n, true)
-        })
-            .map_err(pyerr)
+        volas_directive::bind_live_frame(frame, node).map_err(pyerr)
     }
 
     /// Bind a directive against a pure data-column tabular [`DataFrame`].
@@ -625,17 +431,7 @@ impl PyDataFrame {
         frame: &DataFrame,
         node: &volas_directive::Ast,
     ) -> PyResult<volas_directive::Ast> {
-        volas_directive::bind_frame_resolved(node, &|n| {
-            if frame.has_column(n) {
-                return Some(n.to_string());
-            }
-            frame
-                .names()
-                .iter()
-                .find(|actual| crate::frame_identity::data_identity(actual) == n)
-                .cloned()
-        })
-        .map_err(pyerr)
+        volas_directive::bind_dataframe(frame, node).map_err(pyerr)
     }
 }
 
@@ -772,7 +568,7 @@ mod tests {
             )
             .unwrap();
             let mut df = PyDataFrame::plain(inner).unwrap();
-            let node = std::sync::Arc::new((*parse("1").unwrap()).clone());
+            let node = std::sync::Arc::new((*volas_directive::parse("1").unwrap()).clone());
             let cached = df
                 .cache_new("1", &node, IndicatorOptions::default())
                 .unwrap();

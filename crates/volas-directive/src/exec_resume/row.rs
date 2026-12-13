@@ -34,7 +34,12 @@ pub(super) fn evaluate(
         // evaluator on a bounded window. Their stateful operands are handled by the plan.
         Node::Command(cmd) => {
             let slot = continued!(cmd.args.slot);
-            continued!(slots(slot, row)).map_or(Value::NA, Value::Float)
+            let value = continued!(slots(slot, row));
+            if cmd.name == "increase" {
+                Value::Bool(value.map(|v| v != 0.0))
+            } else {
+                value.map_or(Value::NA, Value::Float)
+            }
         }
     }))
 }

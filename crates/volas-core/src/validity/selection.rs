@@ -16,13 +16,10 @@ impl MissingPrefix {
 
 impl Validity {
     /// Gather present-flags at `idx` (fancy indexing / dropna). Dense stays dense.
+    #[doc(hidden)]
     pub fn take(&self, idx: &[usize]) -> Result<Validity> {
         if let Some(len) = self.covered_len() {
-            if let Some(&bad) = idx.iter().find(|&&i| i >= len) {
-                return Err(crate::VolasError::Index(format!(
-                    "validity take index {bad} out of bounds for length {len}"
-                )));
-            }
+            crate::bounds::check_positions(idx.iter().copied(), len, "validity take index")?;
         }
         self.take_indices(idx.iter().copied())
     }
@@ -47,25 +44,16 @@ impl Validity {
     }
 
     /// Present-flags over `[start, end)` (slicing). Dense stays dense.
+    #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> Result<Validity> {
-        if start > end {
-            return Err(crate::VolasError::Index(format!(
-                "validity slice start {start} exceeds end {end}"
-            )));
-        }
-        if let Some(len) = self.covered_len() {
-            if end > len {
-                return Err(crate::VolasError::Index(format!(
-                    "validity slice end {end} exceeds length {len}"
-                )));
-            }
-        }
+        let len = self.covered_len().unwrap_or(usize::MAX);
+        let count = crate::bounds::check_range(start, end, len, "validity slice")?;
         if let ValidityStorage::Prefix(prefix) = self.0 {
             return Ok(prefix.slice(start, end));
         }
         match self.bitmap() {
             None => Ok(Validity::dense()),
-            Some(bm) => Validity::from_valid_iter(end - start, (start..end).map(|i| bm.get(i))),
+            Some(bm) => Validity::from_valid_iter(count, (start..end).map(|i| bm.get(i))),
         }
     }
 

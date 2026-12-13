@@ -6,7 +6,8 @@
 
 use crate::{raw::indicators as ind, window};
 use volas_numeric::isa;
-use volas_core::{Clock, Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
+use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, Validity};
+use crate::Clock;
 
 /// Series whose exact sums, products and remainders exercise every `mul_add`: a level
 /// that dwarfs its spread, ties, huge and tiny magnitudes, missing and infinite rows.

@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::exec::{evaluate_node, operand, require_numeric};
 use crate::live::LiveFrame;
@@ -42,31 +43,9 @@ pub(crate) struct Frame<'a> {
     slots: &'a [Column],
     offset: usize,
     chain_stage: bool,
-    storage: Option<&'a AdmittedWorkspace>,
+    storage: &'a AdmittedWorkspace,
     resident: u128,
     options: IndicatorOptions,
-}
-
-impl<'a> From<&'a DataFrame> for Frame<'a> {
-    fn from(data: &'a DataFrame) -> Self {
-        Self::with_slots(data, &[])
-    }
-}
-
-impl<'a> From<&'a LiveFrame> for Frame<'a> {
-    fn from(live: &'a LiveFrame) -> Self {
-        Self {
-            data: live.frame(),
-            origin: live.origin(),
-            proof: Some(live),
-            slots: &[],
-            offset: 0,
-            chain_stage: false,
-            storage: None,
-            resident: 0,
-            options: IndicatorOptions::default(),
-        }
-    }
 }
 
 impl std::ops::Deref for Frame<'_> {
@@ -78,11 +57,29 @@ impl std::ops::Deref for Frame<'_> {
 }
 
 impl<'a> Frame<'a> {
-    pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column]) -> Self {
-        Self { data, origin: 0, proof: None, slots, offset: 0, chain_stage: false, storage: None, resident: 0, options: IndicatorOptions::default() }
+    pub(crate) fn new(data: &'a DataFrame, storage: &'a AdmittedWorkspace) -> Self {
+        Self::with_slots(data, &[], storage)
     }
 
-    pub(crate) fn with_storage<'b>(self, storage: Option<&'b AdmittedWorkspace>) -> Frame<'b>
+    pub(crate) fn live(live: &'a LiveFrame, storage: &'a AdmittedWorkspace) -> Self {
+        Self {
+            data: live.frame(),
+            origin: live.origin(),
+            proof: Some(live),
+            slots: &[],
+            offset: 0,
+            chain_stage: false,
+            storage,
+            resident: 0,
+            options: IndicatorOptions::default(),
+        }
+    }
+
+    pub(crate) fn with_slots(data: &'a DataFrame, slots: &'a [Column], storage: &'a AdmittedWorkspace) -> Self {
+        Self { data, origin: 0, proof: None, slots, offset: 0, chain_stage: false, storage, resident: 0, options: IndicatorOptions::default() }
+    }
+
+    pub(crate) fn with_storage<'b>(self, storage: &'b AdmittedWorkspace) -> Frame<'b>
     where 'a: 'b {
         Frame { data: self.data, origin: self.origin, proof: self.proof, slots: self.slots, offset: self.offset, chain_stage: self.chain_stage, storage, resident: 0, options: self.options }
     }
@@ -90,11 +87,6 @@ impl<'a> Frame<'a> {
     pub(crate) fn inherit_storage<'b>(self, source: Frame<'b>) -> Frame<'b>
     where 'a: 'b {
         self.with_storage(source.storage).with_resident(source.resident).with_options(source.options)
-    }
-
-    pub(crate) fn with_fallback_storage<'b>(self, storage: Option<&'b AdmittedWorkspace>) -> Frame<'b>
-    where 'a: 'b {
-        if self.storage.is_some() { self } else { self.with_storage(storage) }
     }
 
     pub(crate) fn with_options(mut self, options: IndicatorOptions) -> Self {
@@ -106,16 +98,17 @@ impl<'a> Frame<'a> {
         self.options
     }
 
-    pub(crate) fn storage(self) -> Option<AdmittedWorkspace> {
-        self.storage.map(|storage| storage.with_resident(self.resident))
+    pub(crate) fn storage(self) -> AdmittedWorkspace {
+        self.storage.with_resident(self.resident)
     }
 
-    /// Single memory-budget entry point for directive execution.
-    pub(crate) fn budget(self) -> MemoryBudget {
-        match self.storage() {
-            Some(workspace) => MemoryBudget::with_cap(Some(workspace.remaining_bytes().unwrap_or(0))),
-            None => MemoryBudget::host_default(),
-        }
+    pub(crate) fn storage_ref(self) -> &'a AdmittedWorkspace {
+        self.storage
+    }
+
+    /// Single workspace -> sub-budget delegation owned by core materialization.
+    pub(crate) fn sub_budget(self, count: usize) -> Result<MemoryBudget> {
+        self.storage.sub_budget(count, self.resident)
     }
 
     pub(crate) fn resident(self) -> u128 { self.resident }
@@ -125,16 +118,8 @@ impl<'a> Frame<'a> {
         self
     }
 
-    pub(crate) fn alloc<T>(self, count: usize, role: &'static str, live_bytes: u128) -> Result<Vec<T>> {
-        match self.storage() {
-            Some(workspace) => workspace.alloc_vec(count, live_bytes),
-            None => {
-                if live_bytes != 0 {
-                    volas_core::admit_bytes(count, live_bytes.saturating_add(count as u128 * size_of::<T>() as u128), role)?;
-                }
-                volas_core::reserve_rows(count, role)
-            }
-        }
+    pub(crate) fn alloc<T>(self, count: usize, _role: &'static str, live_bytes: u128) -> Result<Vec<T>> {
+        self.storage().alloc_vec(count, live_bytes)
     }
 
     pub(crate) fn repeat<T: Copy>(self, value: T, count: usize, role: &'static str, live_bytes: u128) -> Result<Vec<T>> {
@@ -143,16 +128,8 @@ impl<'a> Frame<'a> {
         Ok(values)
     }
 
-    pub(crate) fn reserve<T>(self, values: &mut Vec<T>, additional: usize, role: &'static str, live_bytes: u128) -> Result<()> {
-        match self.storage() {
-            Some(workspace) => workspace.reserve(values, additional, live_bytes),
-            None => {
-                let count = values.len().saturating_add(additional);
-                let bytes = count.max(values.capacity()) as u128 * size_of::<T>() as u128;
-                volas_core::admit_bytes(count, live_bytes.saturating_add(bytes), role)?;
-                volas_core::reserve_row_storage(additional, role, |n| values.try_reserve_exact(n))
-            }
-        }
+    pub(crate) fn reserve<T>(self, values: &mut Vec<T>, additional: usize, _role: &'static str, live_bytes: u128) -> Result<()> {
+        self.storage().reserve(values, additional, live_bytes)
     }
 
     pub(crate) fn sliced<'b>(self, data: &'b DataFrame, start: usize) -> Frame<'b>
@@ -227,13 +204,11 @@ pub(crate) struct Operands<'a> {
 }
 
 impl<'a> Operands<'a> {
-    pub(crate) fn new(df: impl Into<Frame<'a>>, series: &'a [BoundNode]) -> Self {
-        let df = df.into();
+    pub(crate) fn new(df: Frame<'a>, series: &'a [BoundNode]) -> Self {
         Self::rows(df, series, 0, df.height())
     }
 
-    pub(crate) fn rows(df: impl Into<Frame<'a>>, series: &'a [BoundNode], start: usize, end: usize) -> Self {
-        let df = df.into();
+    pub(crate) fn rows(df: Frame<'a>, series: &'a [BoundNode], start: usize, end: usize) -> Self {
         let end = end.min(df.height());
         Self { df, series, start: start.min(end), end, window: OnceCell::new() }
     }
@@ -284,9 +259,8 @@ impl<'a> Operands<'a> {
         if start == 0 && end == input.len() {
             return Ok(input);
         }
-        if let Some(workspace) = self.df.with_resident(resident).storage() {
-            workspace.check(self.len(), input.slice_bytes(start, end))?;
-        }
+        let workspace = self.df.with_resident(resident).storage();
+        workspace.check(self.len(), input.slice_bytes(start, end))?;
         input.slice(start, end).map(Cow::Owned)
     }
 

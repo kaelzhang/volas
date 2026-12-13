@@ -1,7 +1,7 @@
 [package]
 name = "volas-compute"
 readme = "README.md"
-description = "Numeric kernels and technical indicators for volas (pure functions over slices)"
+description = "Internal sub-crate of volas: numeric kernels and technical indicators (pure functions over slices)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

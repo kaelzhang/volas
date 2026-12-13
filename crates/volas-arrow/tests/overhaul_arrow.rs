@@ -9,7 +9,7 @@ use arrow_array::{
     Float64Array, Int64Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampSecondArray,
 };
-use arrow_schema::{ArrowError, DataType, TimeUnit};
+use arrow_schema::{DataType, TimeUnit};
 use volas_arrow::{
     column_from_arrow, column_from_c_capsules_with, owned_column_budget, schema_dtype, ArrowInput,
     ImportOptions,
@@ -195,11 +195,7 @@ fn schema_dtype_maps_supported_types_and_rejects_decimal32_and_decimal64() {
         // SAFETY: `schema` is live for the duration of this call.
         let err = unsafe { schema_dtype(&schema) }.unwrap_err();
         assert!(
-            matches!(
-                &err,
-                ArrowError::ExternalError(inner)
-                    if matches!(inner.downcast_ref::<VolasError>(), Some(VolasError::UnsupportedDType(_)))
-            ),
+            matches!(&err, VolasError::UnsupportedDType(_)),
             "expected UnsupportedDType for {raw_fmt:?}, got {err:?}",
         );
     }

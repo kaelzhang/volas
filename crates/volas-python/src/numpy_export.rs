@@ -7,7 +7,7 @@ use numpy::{PyArrayDescr, PyArrayDescrMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyFloat, PyInt};
 use volas_core::{
-    Buffer as ColumnBuffer, Column, ColumnExport, ColumnView, DType, StrBuffer, Validity,
+    Buffer as ColumnBuffer, Column, ColumnExport, ColumnView, DType, Scalar, StrBuffer, Validity,
 };
 
 use crate::convert::scalar_to_py;
@@ -41,7 +41,7 @@ pub(crate) fn column_to_numpy<'py>(
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let cols = std::slice::from_ref(col);
-    let target = DefaultTarget::resolve(cols, fill, false)?;
+    let target = DefaultTarget::resolve(cols, fill, BareAdmission::Check)?;
     let mut plan = ExportPlan::new(col.len());
     target.plan(&mut plan, py, cols, col.len())?;
     let mut build = plan.admit("NumPy array cells")?;
@@ -56,7 +56,7 @@ pub(crate) fn default_plan(
     fill: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<ExportPlan> {
     let cols = std::slice::from_ref(col);
-    let target = DefaultTarget::resolve(cols, fill, false)?;
+    let target = DefaultTarget::resolve(cols, fill, BareAdmission::Check)?;
     let mut plan = ExportPlan::new(col.len());
     target.plan(&mut plan, py, cols, col.len())?;
     Ok(plan)
@@ -86,9 +86,22 @@ enum DefaultTarget<'py> {
     Object(Option<Bound<'py, PyAny>>),
 }
 
+/// Whether [`DefaultTarget::resolve`] must run [`admit_bare`] (required on
+/// unmasked bare exports; skipped when a caller either already admitted during
+/// planning or exports an out-of-band mask).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BareAdmission {
+    Check,
+    Skip,
+}
+
 impl<'py> DefaultTarget<'py> {
-    fn resolve(cols: &[Column], fill: Option<&Bound<'py, PyAny>>, masked: bool) -> PyResult<Self> {
-        if !masked {
+    fn resolve(
+        cols: &[Column],
+        fill: Option<&Bound<'py, PyAny>>,
+        bare: BareAdmission,
+    ) -> PyResult<Self> {
+        if bare == BareAdmission::Check {
             for col in cols {
                 admit_bare(col, fill.is_some())?;
             }
@@ -121,10 +134,8 @@ impl<'py> DefaultTarget<'py> {
             DType::I32 => {
                 if let Some(int) = crate::convert::index_integer(fill)? {
                     match crate::convert::try_py_int_i64(&int) {
-                        Some(v) => match i32::try_from(v) {
-                            Ok(v) => Self::I32(v),
-                            Err(_) => Self::I64(v),
-                        },
+                        Some(v) if Scalar::I64(v).fits_dtype(DType::I32) => Self::I32(v as i32),
+                        Some(v) => Self::I64(v),
                         None => Self::Object(Some(fill.clone())),
                     }
                 } else if let Some(v) = float_scalar(fill)? {
@@ -159,9 +170,8 @@ impl<'py> DefaultTarget<'py> {
                         Self::Object(Some(fill.clone()))
                     }
                 } else if let Some(v) = float_scalar(fill)? {
-                    let narrow = v as f32;
-                    if v.is_nan() || f64::from(narrow) == v {
-                        Self::F32(narrow)
+                    if Scalar::F64(v).fits_dtype(DType::F32) {
+                        Self::F32(v as f32)
                     } else {
                         Self::F64(v)
                     }
@@ -367,9 +377,8 @@ fn integer_fits_f32(int: &Bound<'_, PyInt>) -> PyResult<Option<f32>> {
 
 fn all_i64_fit_f64(cols: &[Column]) -> bool {
     cols.iter().all(|col| match col.view() {
-        ColumnView::I64(values, valid) => (0..values.len()).all(|row| {
-            !valid.is_valid(row) || volas_core::numeric::i64_to_f64_exact(values[row]).is_some()
-        }),
+        ColumnView::I64(values, valid) => (0..values.len())
+            .all(|row| !valid.is_valid(row) || Scalar::I64(values[row]).fits_dtype(DType::F64)),
         _ => true,
     })
 }
@@ -457,7 +466,7 @@ pub(crate) fn list_default(
     fill: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let cols = std::slice::from_ref(col);
-    let target = DefaultTarget::resolve(cols, fill, false)?;
+    let target = DefaultTarget::resolve(cols, fill, BareAdmission::Check)?;
     target.plan(plan, py, cols, col.len())
 }
 
@@ -492,7 +501,9 @@ pub(crate) fn build_default<'py>(
     col: &Column,
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    DefaultTarget::resolve(std::slice::from_ref(col), fill, true)?.build_column(py, build, col)
+    // Callers either admitted during planning (`list_default`) or export a masked array.
+    DefaultTarget::resolve(std::slice::from_ref(col), fill, BareAdmission::Skip)?
+        .build_column(py, build, col)
 }
 
 /// The default target of a frame or row after bare-export admission.
@@ -509,7 +520,12 @@ impl<'py> MatrixPlan<'py> {
         fill: Option<&Bound<'py, PyAny>>,
         masked: bool,
     ) -> PyResult<Self> {
-        let target = DefaultTarget::resolve(cols, fill, masked)?;
+        let bare = if masked {
+            BareAdmission::Skip
+        } else {
+            BareAdmission::Check
+        };
+        let target = DefaultTarget::resolve(cols, fill, bare)?;
         let itemsize = target.dtype().map_or(size_of::<usize>(), source_dtype_size);
         let cells = admit_shape(&[height, cols.len()], itemsize)?;
         let mut buffers = ExportPlan::new(cells);
@@ -702,7 +718,9 @@ pub(crate) fn requested_descr<'py>(
         }
         Err(err) => return Err(err),
     };
-    Ok(parsed.cast_into::<PyArrayDescr>()?)
+    let descr = parsed.cast_into::<PyArrayDescr>()?;
+    crate::export_target::reject_void_dtype(&descr)?;
+    Ok(descr)
 }
 
 /// Resolve a NumPy array protocol request for an export that allocates: the element

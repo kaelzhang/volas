@@ -8,6 +8,7 @@ use super::{CheckpointRef, CompactionCheckpoint, ComputedMeta, LiveFrame};
 impl LiveFrame {
     /// Seal any recursive cached column whose history started before this frame's
     /// retained rows and that carries a terminal state without an explicit checkpoint.
+    #[doc(hidden)]
     pub fn checkpoint_carried_states(&mut self) -> Result<()> {
         let staged = self.stage_carried_checkpoints()?;
         self.commit_carried_checkpoints(staged);
@@ -60,6 +61,7 @@ impl LiveFrame {
     /// recursive column's checkpoint to the new head atomically before dropping rows.
     ///
     /// On any error (including memory admission failure), `self` is completely unchanged.
+    #[doc(hidden)]
     pub fn compact_to(&mut self, keep: usize, budget: &mut MemoryBudget) -> Result<()> {
         let height = self.frame.height();
         if keep >= height {
@@ -88,6 +90,7 @@ impl LiveFrame {
             return Ok(());
         }
 
+        let last_row = origin + height - 1;
         let held = origin.saturating_sub(self.lead_rows());
         let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
         let mut scope = budget.scope();
@@ -98,8 +101,10 @@ impl LiveFrame {
                     continue;
                 }
                 let name = name_arc.as_ref();
-                let end = head + meta.reach.resume - origin;
-                let at = origin + end - 1;
+                // Compaction invariant: never choose a checkpoint target past `last_row`.
+                // When `keep < meta.reach.resume`, seal at `head - 1` (consistent with
+                // `slice_rows`) so writes at row 0 of the new tail still replay cleanly.
+                let at = compaction_checkpoint_target(head, last_row, meta.reach.resume);
                 if let Some(point) = self.computed_pending_checkpoint(name, at) {
                     let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
                     if raw_start.is_none_or(|s| s >= head) {
@@ -140,9 +145,13 @@ impl LiveFrame {
                 {
                     continue;
                 }
-                let checkpoint_at = self
-                    .computed_checkpoint(name)
-                    .map_or(at, |cp| cp.at.max(at));
+                let covered = crate::exec_resume::uses_covered_prefix(&meta.directive);
+                let checkpoint_at = if at < head && !covered {
+                    at
+                } else {
+                    self.computed_checkpoint(name)
+                        .map_or(at, |cp| cp.at.max(at))
+                };
                 let staged = match crate::replay::stage_checkpoint_for_retention_in(
                     self,
                     name,
@@ -221,7 +230,7 @@ impl LiveFrame {
                     self.validate_checkpoint(meta, point)?;
                     self.check_anchor_endpoint(point)?;
                 }
-                record.anchors.keep_all_in(anchors, &mut scope)?;
+                record.anchors.keep_staged_in(anchors, &mut scope)?;
             }
         }
         let mut mat = volas_core::MaterializationPlan::new("frame slice bytes", kept);
@@ -289,8 +298,8 @@ impl LiveFrame {
                 {
                     let end = at + 1;
                     if raw_start.is_none_or(|s| (held.max(meta.since)..=end).contains(&s)) {
-                        let raw_rows = raw_start.map_or(0, |s| end - s);
-                        return Some((point, raw_rows));
+                        let lead_rows = raw_start.map_or(0, |s| end.saturating_sub(s));
+                        return Some((point, lead_rows));
                     }
                 }
             }
@@ -303,7 +312,8 @@ impl LiveFrame {
     /// Refresh each cold stale computed column on a windowed frame so its warm-up
     /// position is recorded before compaction can drop the rows it reads.
     /// Returns `true` if any column was published.
-    pub fn observe_warmup(&mut self) -> bool {
+    #[doc(hidden)]
+    pub fn observe_warmup(&mut self, budget: &mut MemoryBudget) -> bool {
         let Some(w) = self.window.as_ref() else {
             return false;
         };
@@ -312,6 +322,20 @@ impl LiveFrame {
             visible_start: self.logical_range().0,
             capacity: w.capacity(),
         };
-        crate::frame_runtime::observe_cold(self, Some(window))
+        crate::frame_runtime::observe_cold(self, Some(window), budget)
+    }
+}
+
+/// Choose a valid retention checkpoint row within `..=last_row`:
+/// `head + resume_reach - 1` when it fits inside the retained tail, or `head - 1`
+/// when `keep < resume_reach` so the checkpoint precedes the new origin and survives
+/// writes at row 0 of the compacted frame.
+#[inline]
+fn compaction_checkpoint_target(head: usize, last_row: usize, resume_reach: usize) -> usize {
+    let desired = head.saturating_add(resume_reach).saturating_sub(1);
+    if desired <= last_row {
+        desired
+    } else {
+        head.saturating_sub(1)
     }
 }

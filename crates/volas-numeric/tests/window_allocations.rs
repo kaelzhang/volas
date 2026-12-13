@@ -14,10 +14,12 @@ struct CountingAllocator;
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get().map(|n| n + 1)));
+        // SAFETY: forwards the caller's layout unchanged to System.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: pointer was allocated by System with this layout.
         unsafe { System.dealloc(pointer, layout) }
     }
 }

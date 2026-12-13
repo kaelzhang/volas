@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use volas_core::{
-    CellWrite, Column, DType, DataFrame, Index, IndexKind, IndicatorOptions, MaterializationPlan,
-    MemoryBudget, NanPolicy, Scalar, VolasError,
-};
+use volas_core::{CellWrite, Column, DType, DataFrame, Index, IndexKind, MaterializationPlan, MemoryBudget, NanPolicy, Scalar, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::{
     CachePublication, CacheStates, Checkpoint, CheckpointPhase, History, LiveFrame, Reach,
     SourceGeneration,
@@ -71,7 +69,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
             },
         )
         .unwrap();
-    frame.append_rows(&source(vec![2.0])).unwrap();
+    frame.append_rows(&source(vec![2.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let wrong = frame.advance_computed("y", |frame, session| {
         session
             .step_words(frame, |_, _, _, next| {
@@ -110,11 +108,13 @@ fn checkpoints_share_the_prefix_and_reject_a_different_branch_or_revised_row() {
         .checkpoint_binding(key.clone(), options, 0, 2)
         .unwrap();
     assert_eq!(forming.phase, CheckpointPhase::Forming);
-    let mut fork = frame.try_clone().unwrap();
+    let mut fork = frame
+        .try_clone(&mut volas_core::MemoryBudget::host_default())
+        .unwrap();
     assert!(fork.proves_checkpoint(&forming));
 
-    frame.append_rows(&make(2, vec![3.0])).unwrap();
-    fork.append_rows(&make(2, vec![30.0])).unwrap();
+    frame.append_rows(&make(2, vec![3.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    fork.append_rows(&make(2, vec![30.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(frame.proves_checkpoint(&forming) && fork.proves_checkpoint(&forming));
     assert_eq!(
         frame
@@ -126,9 +126,9 @@ fn checkpoints_share_the_prefix_and_reject_a_different_branch_or_revised_row() {
     let last = frame.checkpoint_binding(key, options, 0, 3).unwrap();
     assert!(!fork.proves_checkpoint(&last));
 
-    frame.append_folded(&make(2, vec![3.0]), true).unwrap();
+    frame.append_folded(&make(2, vec![3.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(frame.proves_checkpoint(&last));
-    frame.append_folded(&make(2, vec![4.0]), true).unwrap();
+    frame.append_folded(&make(2, vec![4.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!frame.proves_checkpoint(&last));
     assert!(frame.proves_checkpoint(&forming));
 }
@@ -184,7 +184,7 @@ fn publication_and_forming_rewind_keep_the_closed_proof() {
     assert!(frame.set_computed_pending("y", Some(wrong)).is_err());
     assert!(frame.has_computed_pending("y", 2));
 
-    frame.append_folded(&make(vec![30.0]), true).unwrap();
+    frame.append_folded(&make(vec![30.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(frame.computed_state_binding("y", false), Some(&closed));
     assert!(frame.computed_state_binding("y", true).is_none());
     assert!(!frame.has_computed_pending("y", 2));
@@ -274,10 +274,10 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
         )
         .unwrap();
     frame.set_computed_checkpoint("y", Ok(raw.clone())).unwrap();
-    let left = frame.slice_rows(2, 4).unwrap();
+    let left = frame.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(left.computed_checkpoint("y"), Some(&raw));
     assert_eq!(left.computed_state_binding("y", false), Some(&proof));
-    let cropped = frame.slice_rows(0, 3).unwrap();
+    let cropped = frame.slice_rows(0, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(cropped.computed_state_binding("y", false).is_none());
     assert!(!cropped.proves_checkpoint(&proof));
     assert_eq!(
@@ -420,7 +420,7 @@ fn positional_append_keeps_proof_until_a_covered_cell_changes() {
         )
         .unwrap();
 
-    frame.append_rows(&make(vec![3.0])).unwrap();
+    frame.append_rows(&make(vec![3.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(frame.proves_checkpoint(&forming));
     let closed = frame.computed_state_binding("y", false).unwrap();
     assert_eq!(closed.phase, CheckpointPhase::Closed);
@@ -459,10 +459,10 @@ fn same_label_append_revises_the_forming_row_before_sealing_it() {
         .checkpoint_binding(key.clone(), options, 0, 2)
         .unwrap();
 
-    frame.append_rows(&make(vec![20], vec![0.0])).unwrap();
+    frame.append_rows(&make(vec![20], vec![0.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(frame.proves_checkpoint(&forming));
     frame
-        .append_rows(&make(vec![20, 30], vec![-0.0, 3.0]))
+        .append_rows(&make(vec![20, 30], vec![-0.0, 3.0]), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame.proves_checkpoint(&first));
     assert!(!frame.proves_checkpoint(&forming));
@@ -489,26 +489,26 @@ fn folded_forming_row_keeps_proof_for_identical_validity_and_value_bits() {
         .checkpoint_binding(key.clone(), options, 0, 1)
         .unwrap();
     frame
-        .append_folded(&make(Column::f64(vec![nan])), true)
+        .append_folded(&make(Column::f64(vec![nan])), true, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame.proves_checkpoint(&forming));
     frame
         .append_folded(
             &make(Column::f64(vec![f64::from_bits(nan.to_bits() + 1)])),
             true,
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(!frame.proves_checkpoint(&forming));
     let valid = frame
         .checkpoint_binding(key.clone(), options, 0, 1)
         .unwrap();
     frame
-        .append_folded(&make(Column::na_of(DType::F64, 1).unwrap()), true)
+        .append_folded(&make(Column::na_of(DType::F64, 1).unwrap()), true, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(!frame.proves_checkpoint(&valid));
     let missing = frame.checkpoint_binding(key, options, 0, 1).unwrap();
     frame
-        .append_folded(&make(Column::na_of(DType::F64, 1).unwrap()), true)
+        .append_folded(&make(Column::na_of(DType::F64, 1).unwrap()), true, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame.proves_checkpoint(&missing));
 }
@@ -516,7 +516,10 @@ fn folded_forming_row_keeps_proof_for_identical_validity_and_value_bits() {
 #[test]
 fn append_new_prices_a_fork_even_without_column_or_index_growth() {
     let make = |start| DataFrame::new(Vec::new(), Vec::new(), Some(range_index(start, 1))).unwrap();
-    let mut frame = LiveFrame::new(make(0)).unwrap().try_clone().unwrap();
+    let mut frame = LiveFrame::new(make(0))
+        .unwrap()
+        .try_clone(&mut volas_core::MemoryBudget::host_default())
+        .unwrap();
     let incoming = make(1);
     let key: Arc<str> = Arc::from("y");
     let options = IndicatorOptions::default();
@@ -524,7 +527,7 @@ fn append_new_prices_a_fork_even_without_column_or_index_growth() {
         .checkpoint_binding(key.clone(), options, 0, 1)
         .unwrap();
 
-    frame.append_rows(&incoming).unwrap();
+    frame.append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(frame.proves_checkpoint(&forming));
     let appended = frame.checkpoint_binding(key, options, 0, 2).unwrap();
     assert_ne!(appended.source, forming.source);
@@ -532,7 +535,7 @@ fn append_new_prices_a_fork_even_without_column_or_index_growth() {
     // Slicing the forked multi-span directory into a zero-cap budget refuses before allocating.
     let mut zero = MemoryBudget::with_cap(Some(0));
     assert!(matches!(
-        frame.slice_rows_in_budget(0, 2, &mut zero),
+        frame.slice_rows(0, 2, &mut zero),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(zero.committed(), 0);
@@ -541,28 +544,32 @@ fn append_new_prices_a_fork_even_without_column_or_index_growth() {
 #[test]
 fn execution_slice_admits_the_directory_and_reports_it_as_resident() {
     let make = |start| DataFrame::new(Vec::new(), Vec::new(), Some(range_index(start, 1))).unwrap();
-    let mut frame = LiveFrame::new(make(0)).unwrap().try_clone().unwrap();
-    frame.append_rows(&make(1)).unwrap();
+    let mut frame = LiveFrame::new(make(0))
+        .unwrap()
+        .try_clone(&mut volas_core::MemoryBudget::host_default())
+        .unwrap();
+    frame.append_rows(&make(1), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = frame.continuation().unwrap().source_history;
 
     // LiveFrame::slice_rows_in_budget admits the multi-span source directory into the caller's budget.
     let mut measure = MemoryBudget::host_default();
-    let sliced = frame.slice_rows_in_budget(0, 2, &mut measure).unwrap();
+    let sliced = frame.slice_rows(0, 2, &mut measure).unwrap();
     let dir_bytes = measure.committed();
     assert!(dir_bytes > 0);
     assert_eq!(sliced.continuation().unwrap().source_history, before);
     let mut tight_budget = MemoryBudget::with_cap(Some(dir_bytes as u64 - 1));
     assert!(matches!(
-        frame.slice_rows_in_budget(0, 2, &mut tight_budget),
+        frame.slice_rows(0, 2, &mut tight_budget),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(tight_budget.committed(), 0);
 
     // Pure DataFrame::slice_data_for_execution admits index slice bytes against AdmittedWorkspace.
     let index_bytes = frame.frame().index().slice_bytes(0, 2);
+    let host_ws = volas_core::MemoryBudget::host_default().workspace("frame slice");
     let (_, bytes) = frame
         .frame()
-        .slice_data_for_execution(0, 2, None, 0)
+        .slice_data_for_execution(0, 2, &host_ws, 0)
         .unwrap();
     assert_eq!(bytes, index_bytes);
     let resident = 64;
@@ -571,14 +578,14 @@ fn execution_slice_admits_the_directory_and_reports_it_as_resident() {
         assert!(matches!(
             frame
                 .frame()
-                .slice_data_for_execution(0, 2, Some(tight), resident),
+                .slice_data_for_execution(0, 2, &tight, resident),
             Err(VolasError::Memory(_))
         ));
     }
     let exact = execution_workspace(resident + bytes);
     let (_, charged) = frame
         .frame()
-        .slice_data_for_execution(0, 2, Some(exact), resident)
+        .slice_data_for_execution(0, 2, &exact, resident)
         .unwrap();
     assert_eq!(charged, bytes);
 }
@@ -591,13 +598,13 @@ fn forming_probe_charges_the_callers_budget_and_reuses_its_generation() {
     .unwrap();
     let mut budget = MemoryBudget::with_cap(Some(0));
     assert!(matches!(
-        frame.slice_rows_in_budget(1, 2, &mut budget),
+        frame.slice_rows(1, 2, &mut budget),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(budget.committed(), 0);
 
     let mut budget = MemoryBudget::host_default();
-    let probe = frame.slice_rows_in_budget(1, 2, &mut budget).unwrap();
+    let probe = frame.slice_rows(1, 2, &mut budget).unwrap();
     let proof = frame
         .checkpoint_binding("x".into(), IndicatorOptions::default(), 0, 2)
         .unwrap();

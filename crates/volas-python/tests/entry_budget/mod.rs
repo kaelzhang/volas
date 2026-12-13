@@ -76,7 +76,11 @@ fn explicit_export_queries_missing_only_when_needed() {
                             unreachable!()
                         };
                         assert_eq!(values.known_has_nan(), None);
-                        let fill = 0i64.into_pyobject(py).unwrap().into_any();
+                        let fill = if dtype == "U" {
+                            "0".into_pyobject(py).unwrap().into_any()
+                        } else {
+                            0i64.into_pyobject(py).unwrap().into_any()
+                        };
                         let output = columns_to_numpy_with(
                             py,
                             std::slice::from_ref(&col),

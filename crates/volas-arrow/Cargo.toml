@@ -1,6 +1,7 @@
 [package]
 name = "volas-arrow"
-description = "Zero-copy Arrow C-Data bridge for volas columns"
+description = "Internal sub-crate of volas: zero-copy Arrow C-Data bridge for volas columns"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

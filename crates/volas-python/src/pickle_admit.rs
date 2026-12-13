@@ -24,28 +24,42 @@ use crate::sequence::{declared_len, sequence_iter, Utf8Counter};
 mod index;
 pub(crate) use index::IndexPlan;
 
-/// Cumulative byte budget for one `_unpickle` call, bounded by the host's physical
-/// memory through [`volas_core::admit_bytes`].
+/// Cumulative byte budget for one `_unpickle` call, backed by [`volas_core::MemoryBudget`].
 pub(crate) struct PickleBudget {
-    used: u128,
+    budget: volas_core::MemoryBudget,
     workspace: u128,
 }
 
 impl PickleBudget {
     pub(crate) fn new() -> Self {
         Self {
-            used: 0,
+            budget: volas_core::MemoryBudget::host_default(),
+            workspace: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cap(cap: u64) -> Self {
+        Self {
+            budget: volas_core::MemoryBudget::with_cap(Some(cap)),
             workspace: 0,
         }
     }
 
     /// Charge `bytes` for `count` items of `storage`, refusing past physical memory
     /// before anything is allocated.
-    pub(crate) fn charge(&mut self, count: usize, bytes: u128, storage: &str) -> PyResult<()> {
-        let total = self.used.saturating_add(bytes);
-        volas_core::admit_bytes(count, total.saturating_add(self.workspace), storage)
+    pub(crate) fn charge(
+        &mut self,
+        count: usize,
+        bytes: u128,
+        storage: &'static str,
+    ) -> PyResult<()> {
+        self.budget
+            .check_transient(count, bytes.saturating_add(self.workspace), storage)
             .map_err(pyerr)?;
-        self.used = total;
+        let mut scope = self.budget.scope();
+        scope.charge_persistent(count, bytes, storage).map_err(pyerr)?;
+        scope.commit();
         Ok(())
     }
 
@@ -55,10 +69,11 @@ impl PickleBudget {
         &self,
         count: usize,
         bytes: u128,
-        storage: &str,
+        storage: &'static str,
     ) -> PyResult<()> {
-        let total = self.used.saturating_add(bytes);
-        volas_core::admit_bytes(count, total, storage).map_err(pyerr)
+        self.budget
+            .check_transient(count, bytes, storage)
+            .map_err(pyerr)
     }
 
     /// A backed checkpoint's replay workspace must fit beside the final resident data.
@@ -66,7 +81,7 @@ impl PickleBudget {
         &mut self,
         count: usize,
         bytes: u128,
-        storage: &str,
+        storage: &'static str,
     ) -> PyResult<()> {
         self.check_additional(count, bytes, storage)?;
         self.workspace = self.workspace.max(bytes);

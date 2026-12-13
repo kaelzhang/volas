@@ -13,10 +13,10 @@ use arrow_buffer::{i256, Buffer, MutableBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    column_from_c_capsules_with, frame_from_c_stream_with, ArrowError, ArrowInput, FFI_ArrowArray,
+    column_from_c_capsules_with, frame_from_c_stream_with, ArrowInput, FFI_ArrowArray,
     FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::{text_cast_price, Column, ColumnView, DType, TextCastCell};
+use volas_core::{text_cast_price, Column, ColumnView, DType, Result, TextCastCell, VolasError};
 
 const BATCH_ROWS: [usize; 3] = [257, 509, 1021];
 const ROWS: usize = BATCH_ROWS[0] + BATCH_ROWS[1] + BATCH_ROWS[2];
@@ -206,7 +206,7 @@ fn working_batch(index: usize, malformed: bool) -> ArrayData {
     batch(vec![decimal, views])
 }
 
-type StreamResult = Result<(Vec<String>, Vec<Column>, usize), ArrowError>;
+type StreamResult = Result<(Vec<String>, Vec<Column>, usize)>;
 
 fn import_stream(batches: Vec<ArrayData>, options: ImportOptions) -> StreamResult {
     let mut stream = stream(batches);
@@ -285,7 +285,7 @@ fn only_the_current_arrow_batch_owns_realigned_buffers() {
 
         for malformed in [0, 2] {
             let (result, events) = traced_import(copy, peak, Some(malformed));
-            assert!(matches!(result, Err(ArrowError::InvalidArgumentError(message)) if message.contains("Mismatch between embedded prefix and data")));
+            assert!(matches!(result, Err(VolasError::Value(message)) if message.contains("Mismatch between embedded prefix and data")));
             assert_eq!(events.iter().filter(|event| matches!(event, Event::BatchReleased(_))).count(), 3, "{events:?}");
             let expected_copies = 2 * (malformed + 1);
             assert_eq!(events.iter().filter(|event| matches!(event, Event::Copy(_))).count(), expected_copies, "{events:?}");
@@ -295,14 +295,14 @@ fn only_the_current_arrow_batch_owns_realigned_buffers() {
     }
 }
 
-fn read_input(data: &ArrayData) -> Result<ArrowInput, ArrowError> {
-    let (mut array, schema) = to_ffi(data)?;
+fn read_input(data: &ArrayData) -> Result<ArrowInput> {
+    let (mut array, schema) = to_ffi(data).map_err(|e| VolasError::Value(e.to_string()))?;
     // SAFETY: the array and schema are live, disjoint and stay alive through the call.
     unsafe { ArrowInput::from_c_capsules((&mut array as *mut FFI_ArrowArray).cast(), (&schema as *const FFI_ArrowSchema).cast()) }
 }
 
-fn read_column(data: &ArrayData, options: ImportOptions) -> Result<Column, ArrowError> {
-    let (mut array, schema) = to_ffi(data)?;
+fn read_column(data: &ArrayData, options: ImportOptions) -> Result<Column> {
+    let (mut array, schema) = to_ffi(data).map_err(|e| VolasError::Value(e.to_string()))?;
     // SAFETY: this test hands over the array with its matching live schema.
     unsafe {
         column_from_c_capsules_with(

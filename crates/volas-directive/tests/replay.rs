@@ -278,7 +278,7 @@ fn a_replay_gives_the_states_a_full_computation_ends_with() {
     assert_eq!(ends.last.as_deref(), want_state.as_deref());
     assert_eq!(ends.before_last.as_deref(), want_before.as_deref());
     // a selection's first row: replayed over its lead, with no state before it
-    let sub = df.slice_rows(10, 30).unwrap();
+    let sub = df.slice_rows(10, 30, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (_, first, _, _) = execute_for_cache(&raw.slice_data(0, 11).unwrap(), &node, Default::default()).unwrap();
     let sub_ends = states_at(&sub, "ema:5", 1).unwrap().unwrap();
     assert_eq!(sub_ends.last.as_deref(), first.as_deref());
@@ -553,7 +553,7 @@ fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
         let (column, state, before, anchors) =
             execute_with_states_and_anchors(&raw, &node, Default::default()).unwrap();
         checkpoints::install_words(&mut df, text, &node, column, [state, before], anchors);
-        let part = df.slice_rows(900, 1100).unwrap();
+        let part = df.slice_rows(900, 1100, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let got = states_at(&part, text, part.height()).unwrap().unwrap();
         assert_eq!(format!("{:?}", got.last), format!("{:?}", state_words(&raw, &node, 1100)), "{text}");
         assert_eq!(format!("{:?}", got.before_last), format!("{:?}", state_words(&raw, &node, 1099)), "{text}");
@@ -648,7 +648,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                     );
                 }
                 let expected = execute(&raw, &node, Default::default()).unwrap().to_f64_vec().unwrap();
-                let mut part = cached.slice_rows(600, 900).unwrap();
+                let mut part = cached.slice_rows(600, 900, &mut volas_core::MemoryBudget::host_default()).unwrap();
                 let carried = states_at(&part, text, part.height()).unwrap().unwrap();
                 assert_eq!(
                     format!("{:?}", carried.last.unwrap()),
@@ -660,8 +660,9 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                     vec![raw.column("close").unwrap().slice(900, 1800).unwrap()],
                     None,
                 ).unwrap();
-                part.append_rows(&rows).unwrap();
-                let (_, refreshed) = part.refresh_cached(Some(text), None);
+                part.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()).unwrap();
+                let refreshed =
+                    part.refresh_cached(Some(text), &mut volas_core::MemoryBudget::host_default());
                 refreshed.unwrap();
                 let tail = part.frame().column(text).unwrap().slice(300, part.height()).unwrap();
                 assert!(
@@ -829,7 +830,7 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
                     }
                 },
             ).unwrap();
-        frame.append_rows(&source_raw.slice_data(580, 640).unwrap()).unwrap();
+        frame.append_rows(&source_raw.slice_data(580, 640).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(frame.lead_rows(), lead);
         assert!(frame.has_stale_computed());
         let before = frame.continuation().unwrap();
@@ -881,8 +882,8 @@ fn refreshing_a_widened_suffix_rebinds_its_raw_boundary() {
     let (mut frame, node) = warming_integer_checkpoint();
     let text = "ema:3+wma:600";
     let extra = DataFrame::new(vec!["close".into()], vec![Column::i64((581..=620).collect())], None).unwrap();
-    frame.append_rows(&extra).unwrap();
-    frame.refresh_cached(Some(text), None).1.unwrap();
+    frame.append_rows(&extra, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    frame.refresh_cached(Some(text), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(frame.computed_resume_buffer(text).is_some());
     let old = frame.computed_checkpoint(text).unwrap().binding().clone();
 
@@ -890,7 +891,8 @@ fn refreshing_a_widened_suffix_rebinds_its_raw_boundary() {
     let mut prices: Vec<f64> = (1..620).map(f64::from).collect();
     prices.push(620.5);
     frame.set_data_column("close", Column::f64(prices[550..].to_vec()), edit).unwrap();
-    let (published, refresh) = frame.refresh_cached(Some(text), None);
+    let (published, refresh) =
+        frame.refresh_cached_reporting(Some(text), &mut volas_core::MemoryBudget::host_default());
     refresh.unwrap();
     assert!(published);
     let boundary = frame.computed_checkpoint(text).unwrap();
@@ -939,11 +941,11 @@ fn data_writes_cannot_make_a_widened_raw_checkpoint_inexact() {
     let mut source = LiveFrame::new(raw.clone()).unwrap();
     let (values, _, _, anchors) = execute_for_cache(&raw, &node, Default::default()).unwrap();
     checkpoints::install_words(&mut source, text, &node, values, [None, None], anchors);
-    let mut frame = source.slice_rows(550, 580).unwrap();
+    let mut frame = source.slice_rows(550, 580, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.set_data_column("close", Column::i64(vec![1; 30]), 0).unwrap();
     let before = frame.frame().clone();
     let incoming = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![(1i64 << 53) + 1])], None).unwrap();
-    assert!(matches!(frame.append_rows(&incoming), Err(volas_core::VolasError::PrecisionLoss(_))));
+    assert!(matches!(frame.append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()), Err(volas_core::VolasError::PrecisionLoss(_))));
     assert!(frame.frame().equals(&before));
 }
 

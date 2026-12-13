@@ -123,13 +123,13 @@ print(built.dtype, built.isna().to_list().index(True), built.to_list()[{missing_
 
 
 def test_normalized_cells_do_not_materialize_intermediate_lists():
-    # 0-d NumPy scalars, volas.NA and NaT among floats: each cell normalized once into
+    # 0-d NumPy scalars, volas.NA and masked scalars among floats: each cell normalized once into
     # the compact hold, no normalized copy of the list and no row-sized flags
     rows = 200_000
     lines = probe(f'''
 cells = [np.array(i + 0.5) for i in range({rows})]
 cells[1] = volas.NA
-cells[2] = np.datetime64("NaT")
+cells[2] = np.ma.masked
 cells[3] = None
 tracemalloc.start()
 col = volas.DataFrame({{"a": cells}})["a"]

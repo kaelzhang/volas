@@ -24,30 +24,31 @@ fn raw_entries_do_not_index_past_an_input() {
         }};
     }
 
-    probe!("accbands_band_pass", 2, |input, _state| ind::accbands_band_pass(input[0], input[1], 3, 0, false, false, &mut ()));
-    probe!("emv_pass", 3, |input, _state| ind::emv_pass(input[0], input[1], input[2], 3, 0, &mut ()));
-    probe!("emv_pass_with", 3, |input, _state| ind::emv_pass_with(input[0], input[1], input[2], 3, 0, None, &mut ()));
-    probe!("cmf_pass", 4, |input, _state| ind::cmf_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ()));
-    probe!("relative_vigor_pass", 4, |input, _state| ind::relative_vigor_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ()));
-    probe!("relative_vigor_pass_with", 4, |input, _state| ind::relative_vigor_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &mut ()));
-    probe!("relative_vigor_signal_pass", 4, |input, _state| ind::relative_vigor_signal_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ()));
-    probe!("relative_vigor_signal_pass_with", 4, |input, _state| ind::relative_vigor_signal_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &mut ()));
-    probe!("vr_pass_with", 2, |input, _state| ind::vr_pass_with(input[0], input[1], 3, 0, false, &mut ()));
-    probe!("wvad_pass", 5, |input, _state| ind::wvad_pass(input[0], input[1], input[2], input[3], input[4], 3, 0, &mut ()));
-    probe!("wvad_pass_with", 5, |input, _state| ind::wvad_pass_with(input[0], input[1], input[2], input[3], input[4], 3, 0, None, &mut ()));
-    probe!("ichimoku_with_workspace", 3, |input, _state| ind::ichimoku_with_workspace(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false, None).unwrap());
-    probe!("mfi_pass", 4, |input, _state| ind::mfi_pass(input[0], input[1], input[2], input[3], 3, 0, &mut ()));
-    probe!("mfi_pass_with", 4, |input, _state| ind::mfi_pass_with(input[0], input[1], input[2], input[3], 3, 0, None, &mut ()));
-    probe!("imi_pass", 2, |input, _state| ind::imi_pass(input[0], input[1], 3, 0, &mut ()));
-    probe!("imi_pass_with", 2, |input, _state| ind::imi_pass_with(input[0], input[1], 3, 0, false, &mut ()));
-    probe!("cci_pass", 3, |input, _state| ind::cci_pass(input[0], input[1], input[2], 3, 0, &mut ()));
-    probe!("cci_pass_with", 3, |input, _state| ind::cci_pass_with(input[0], input[1], input[2], 3, 0, false, &mut ()));
+    let ws = crate::raw::codec_test_support::workspace();
+    probe!("accbands_band_pass", 2, |input, _state| ind::accbands_band_pass(input[0], input[1], 3, 0, false, false, &ws));
+    probe!("emv_pass", 3, |input, _state| ind::emv_pass(input[0], input[1], input[2], 3, 0, &ws));
+    probe!("emv_pass_with", 3, |input, _state| ind::emv_pass_with(input[0], input[1], input[2], 3, 0, None, &ws));
+    probe!("cmf_pass", 4, |input, _state| ind::cmf_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
+    probe!("relative_vigor_pass", 4, |input, _state| ind::relative_vigor_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
+    probe!("relative_vigor_pass_with", 4, |input, _state| ind::relative_vigor_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &ws));
+    probe!("relative_vigor_signal_pass", 4, |input, _state| ind::relative_vigor_signal_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
+    probe!("relative_vigor_signal_pass_with", 4, |input, _state| ind::relative_vigor_signal_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &ws));
+    probe!("vr_pass_with", 2, |input, _state| ind::vr_pass_with(input[0], input[1], 3, 0, false, &ws));
+    probe!("wvad_pass", 5, |input, _state| ind::wvad_pass(input[0], input[1], input[2], input[3], input[4], 3, 0, &ws));
+    probe!("wvad_pass_with", 5, |input, _state| ind::wvad_pass_with(input[0], input[1], input[2], input[3], input[4], 3, 0, None, &ws));
+    probe!("ichimoku_with_workspace", 3, |input, _state| ind::ichimoku_with_workspace(input[0], input[1], input[2], 3, 3, 3, ind::IchimokuLine::Tenkan, false, &ws).unwrap());
+    probe!("mfi_pass", 4, |input, _state| ind::mfi_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
+    probe!("mfi_pass_with", 4, |input, _state| ind::mfi_pass_with(input[0], input[1], input[2], input[3], 3, 0, None, &ws));
+    probe!("imi_pass", 2, |input, _state| ind::imi_pass(input[0], input[1], 3, 0, &ws));
+    probe!("imi_pass_with", 2, |input, _state| ind::imi_pass_with(input[0], input[1], 3, 0, false, &ws));
+    probe!("cci_pass", 3, |input, _state| ind::cci_pass(input[0], input[1], input[2], 3, 0, &ws));
+    probe!("cci_pass_with", 3, |input, _state| ind::cci_pass_with(input[0], input[1], input[2], 3, 0, false, &ws));
     probe!("tr_at", 3, |input, _state| ind::tr_at(input[0], input[1], input[2], 3));
-    probe!("rolling_max_min_in", 2, |input, _state| kernels::rolling_max_min_in(input[0], input[1], 3, None, 0).unwrap());
-    probe!("beta_pass", 2, |input, _state| ind::beta_pass(input[0], input[1], 3, 0, &mut ()));
+    probe!("rolling_max_min_in", 2, |input, _state| kernels::rolling_max_min_in(input[0], input[1], 3, &ws, 0).unwrap());
+    probe!("beta_pass", 2, |input, _state| ind::beta_pass(input[0], input[1], 3, 0, &ws));
     // the entries that take their aligned columns as one array
-    probe!("relative_vigor_batch", 4, |input, _state| ind::relative_vigor_batch([input[0], input[1], input[2], input[3]], 3, 0, None, true, &mut ()));
-    probe!("ultosc_pass_with", 3, |input, _state| ind::ultosc_pass_with([input[0], input[1], input[2]], [3, 3, 3], 0, false, &mut ()));
+    probe!("relative_vigor_batch", 4, |input, _state| ind::relative_vigor_batch([input[0], input[1], input[2], input[3]], 3, 0, None, true, &ws));
+    probe!("ultosc_pass_with", 3, |input, _state| ind::ultosc_pass_with([input[0], input[1], input[2]], [3, 3, 3], 0, false, &ws));
     // Production IndicatorCodec capture/resume reject unaligned inputs without panicking.
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
     use crate::IndicatorKernel as K;

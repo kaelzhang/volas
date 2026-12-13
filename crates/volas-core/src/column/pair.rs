@@ -173,7 +173,7 @@ impl<'a> Pair<'a> {
             if let Some(values) = column.as_f64() {
                 return Ok(Cow::Borrowed(values));
             }
-            if !valid.has_nulls() {
+            if !valid.has_nulls() && self.rows > 0 {
                 return column.f64_domain(name);
             }
             let is_cell = self.cell == Some(side);

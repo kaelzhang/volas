@@ -577,6 +577,7 @@ impl<T: Element> Buffer<T> {
 
     /// Overwrite row `i` — in place when no other view can read it, else
     /// copy-on-write. The NaN fact is forgotten. One bounds check, one write.
+    #[doc(hidden)]
     #[inline]
     pub fn put(&mut self, i: usize, value: T) {
         self.forget_valid_float_facts();
@@ -606,6 +607,7 @@ impl<T: Element> Buffer<T> {
     /// Mutable access to rows `[from, len)` — in place when no other view can read
     /// them (always so for rows appended since the last clone or export), else
     /// copy-on-write. The values may change, so the NaN fact is forgotten.
+    #[doc(hidden)]
     #[inline]
     pub fn tail_mut(&mut self, from: usize) -> &mut [T] {
         self.forget_valid_float_facts();
@@ -617,6 +619,7 @@ impl<T: Element> Buffer<T> {
     /// Overwrite the value at each of `positions` with `value(k)` for the `k`-th of
     /// them (a later repeat of a position wins), as [`tail_mut`](Self::tail_mut)
     /// from the lowest of them.
+    #[doc(hidden)]
     pub fn write_at(&mut self, positions: &[usize], value: impl Fn(usize) -> T) {
         let from = positions.iter().copied().min().unwrap_or(self.len);
         let rows = self.tail_mut(from);
@@ -627,6 +630,7 @@ impl<T: Element> Buffer<T> {
 
     /// Append `other`'s values — in place when this view sits at the end of its
     /// allocation with room, else into a copy. The NaN fact is forgotten.
+    #[doc(hidden)]
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[T]) {
         self.set_nan_state(UNKNOWN);
@@ -635,6 +639,7 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Append `len` copies of `value`, as [`extend_from_slice`](Self::extend_from_slice).
+    #[doc(hidden)]
     #[inline]
     pub fn extend_repeated(&mut self, value: T, len: usize) {
         self.set_nan_state(UNKNOWN);
@@ -661,6 +666,7 @@ impl<T: Element> Buffer<T> {
     }
 
     /// Append each of `values` in turn, as [`extend_from_slice`](Self::extend_from_slice).
+    #[doc(hidden)]
     pub fn extend(&mut self, values: impl IntoIterator<Item = T>) {
         let mut end = self.appender();
         for value in values {
@@ -701,6 +707,7 @@ impl<T: Element> Buffer<T> {
     /// rows stay untouched for any other view that holds them; when no other view
     /// can, the end of the allocation moves back with this view. A known NaN may
     /// have been dropped, so only its absence stays known.
+    #[doc(hidden)]
     pub fn truncate(&mut self, len: usize) {
         if len >= self.len {
             return;

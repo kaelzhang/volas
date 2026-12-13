@@ -71,7 +71,16 @@ t.dt.floor('15min')        # datetime Series aligned to the 15-minute bar
 ```
 
 Integer subscripts on a Series read and write by position. Use `series.loc[k]`
-to address an integer label. Linear `series.interpolate()` fills interior
+to address an integer label. On a `DatetimeIndex`, text with nonzero fractional
+digits beyond nanoseconds (position 10+) raises `KeyError` on exact lookup
+(`s.loc[T]`, `s.at[T]`), while label slicing `s.loc[T:]` starts at the first label
+`>= T` (`ceil`) and `s.loc[:T]` ends at the last label `<= T` (`floor`). Comparing
+a datetime Series with such text evaluates exactly against `floor` / `ceil`
+(`>=`/`>` use `ceil`, `<=`/`<` use `floor`, `==` all `False`, `!=` all `True`,
+preserving NA), while writes and value creation still raise `PrecisionLossError`
+(trailing zeros are exact). `Series.isin` follows `==` admission (parsing datetime
+text with `==`'s rules and raising `DTypeError` on incompatible dtypes, including
+`NaT` on non-datetime Series). Linear `series.interpolate()` fills interior
 gaps and leaves leading and trailing gaps missing. For pandas' default
 trailing fill, use `series.interpolate().ffill()`. See
 [Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#at-a-glance).

@@ -144,77 +144,61 @@ pub(crate) fn willr_value<const BANDED: bool>(highest: f64, lowest: f64, close: 
     }
 }
 
-/// Batch computation with terminal-state publication.
-pub fn imi_pass<S: crate::pass::StateSink>(
+/// Batch computation admitted under `workspace`.
+pub fn imi_pass(
     open: &[f64],
     close: &[f64],
     period: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
-    imi_pass_with(open, close, period, origin, false, states)
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    imi_pass_with(open, close, period, origin, false, workspace)
 }
 
 /// The IMI batch pass, using an available input magnitude bound.
-pub fn imi_pass_with<S: crate::pass::StateSink>(
+pub fn imi_pass_with(
     open: &[f64],
     close: &[f64],
     period: usize,
     origin: usize,
     bounded: bool,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     if open.len() != close.len() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if bounded {
-        imi_slide::<true, S>(open, close, period, origin, states)
+        imi_slide::<true>(open, close, period, origin, workspace)
     } else {
-        imi_slide::<false, S>(open, close, period, origin, states)
+        imi_slide::<false>(open, close, period, origin, workspace)
     }
 }
 
-fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
+fn imi_slide<const BOUNDED: bool>(
     open: &[f64],
     close: &[f64],
     period: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    if period == 0 || period > n || origin.checked_add(n).is_none() {
-        return states.output(n, f64::NAN).unwrap_or_default();
+    if period == 0 || period > n {
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
     let lookback = period - 1;
-    // Each bar's up / down move; the window sums slide (add the entering bar, drop the leaving
-    // one) -> O(n) instead of re-scanning the window each bar, exact ([`Csum`], re-anchored
-    // at absolute positions) so a window's sums are its own however long the slide.
     let updown = |i: usize| -> (f64, f64) {
         let [u, d] = imi_updown(open[i], close[i]);
         (u, d)
     };
-    let Some(values) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &values);
-    let spill = match crate::admission::require_workspace(states.workspace(), "intraday momentum recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "intraday momentum recovery"))
-    {
-        Ok(budget) => budget,
-        Err(error) => {
-            states.allocation_failed(error);
-            return Vec::new();
-        }
-    };
+    let values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = values.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let budget = Some(&spill);
     let (mut up_sum, mut down_sum) = (Csum::default(), Csum::default());
     for i in 0..lookback {
         let (u, d) = updown(i);
         up_sum.add(u);
         down_sum.add(d);
-        states.record(i, n, |out| {
-            Slide::append_components(out, [up_sum, down_sum], 0, origin + i + 1)
-        });
     }
     let mut out = crate::buf::OutBuf::from_initialized(values, lookback);
     let mut wide = None;
@@ -225,37 +209,28 @@ fn imi_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
         if !(up_sum.is_exact() && down_sum.is_exact()) {
             drop(wide);
             drop(out);
-            return imi_nonfinite(open, close, period, origin, states);
+            return imi_nonfinite(open, close, period, origin, workspace);
         }
         let (up, down) = (up_sum.value(), down_sum.value());
         let value = if BOUNDED {
             imi_value(up, down)
         } else {
-            match imi_read(open, close, period, today, [up, down], &mut wide, budget) {
-                Ok(v) => v,
-                Err(_) => {
-                    states.allocation_failed(volas_core::VolasError::Memory(
-                        "cannot reserve intraday momentum recovery".into(),
-                    ));
-                    return Vec::new();
-                }
-            }
+            imi_read(open, close, period, today, [up, down], &mut wide, budget).map_err(|_| {
+                volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into())
+            })?
         };
         // SAFETY: `today < n`, the buffer's length.
         unsafe { out.set(today, value) };
         let (lu, ld) = updown(today - lookback);
         up_sum.sub(lu);
         down_sum.sub(ld);
-        states.record(today, n, |out| {
-            Slide::append_components(out, [up_sum, down_sum], 0, origin + today + 1)
-        });
     }
     if up_sum.value().is_finite() && down_sum.value().is_finite() {
-        return out.finish();
+        return Ok(out.finish());
     }
     drop(wide);
     drop(out);
-    imi_nonfinite(open, close, period, origin, states)
+    imi_nonfinite(open, close, period, origin, workspace)
 }
 
 #[cold]
@@ -265,24 +240,12 @@ fn imi_nonfinite(
     close: &[f64],
     period: usize,
     origin: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    states.restart();
-    // A non-finite bar entered: window-local careful path (see `crate::guard`).
-    let Some(mut values) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &values);
-    let spill = match crate::admission::require_workspace(states.workspace(), "intraday momentum recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "intraday momentum recovery"))
-    {
-        Ok(budget) => budget,
-        Err(error) => {
-            states.allocation_failed(error);
-            return Vec::new();
-        }
-    };
+    let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = values.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let budget = Some(&spill);
     let memory =
         || volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into());
@@ -301,18 +264,15 @@ fn imi_nonfinite(
         }) {
             Window::Partial => {
                 if failure.get() {
-                    states.allocation_failed(memory());
-                    return Vec::new();
+                    return Err(memory());
                 }
-                states.record(i, n, |out| slide.append_state(out));
                 continue;
             }
             Window::Sums(sums) => {
                 if failure.get() {
-                    states.allocation_failed(memory());
-                    return Vec::new();
+                    return Err(memory());
                 }
-                match imi_read(
+                imi_read(
                     open,
                     close,
                     period,
@@ -320,32 +280,19 @@ fn imi_nonfinite(
                     sums.map(|s| s.value()),
                     &mut wide,
                     budget,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        states.allocation_failed(memory());
-                        return Vec::new();
-                    }
-                }
+                )
+                .map_err(|_| memory())?
             }
             Window::Bad => {
                 if failure.get() {
-                    states.allocation_failed(memory());
-                    return Vec::new();
+                    return Err(memory());
                 }
-                match imi_wide(open, close, period, i, &mut wide, budget) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        states.allocation_failed(memory());
-                        return Vec::new();
-                    }
-                }
+                imi_wide(open, close, period, i, &mut wide, budget).map_err(|_| memory())?
             }
         };
         *slot = value;
-        states.record(i, n, |out| slide.append_state(out));
     }
-    values
+    Ok(values)
 }
 
 mod cci;
@@ -363,7 +310,7 @@ pub(crate) fn imi_step_at(
     get: impl Fn(usize) -> [f64; 2],
     state: &[f64],
     next: &mut [f64],
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     let term = |j| {
@@ -375,13 +322,7 @@ pub(crate) fn imi_step_at(
     else {
         return Ok(None);
     };
-    let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into()))?;
-    let spill = crate::admission::admit_wide_spill(
-        period,
-        ws,
-        resident,
-        "intraday momentum recovery",
-    )?;
+    let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
     let failure = std::cell::Cell::new(false);
     let mut slide_recovery = None;
     let sums = match slide.row_with_recovery(Order::AddReadDrop, period, row, term, |_| {

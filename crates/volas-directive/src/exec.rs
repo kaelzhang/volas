@@ -6,7 +6,8 @@ use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
 use volas_core::Column;
 use volas_core::ColumnView;
 use volas_core::DataFrame;
-use volas_core::{IndicatorOptions, MemoryBudget, Result, VolasError};
+use volas_core::{MemoryBudget, Result, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_time::Span;
 
 pub use crate::exec_resume::plan::DirectiveExecPlan;
@@ -16,25 +17,40 @@ pub use crate::exec_resume::{execute_for_live_cache, resume_cache, uses_resume_c
 /// Execute a directive node against `df`.
 ///
 /// Numbers keep their exactness: an integer literal is an int64 column, a
-/// comparison orders integers exactly ([`Column::order_rows`]), and an int64
-/// converted to float64 for arithmetic or an indicator must be exactly representable.
-/// Booleans carry presence: a comparison with a
-/// missing operand is missing, and `~ & | ^` use Kleene logic.
+/// comparison orders integers exactly, and an int64 converted to float64 for
+/// arithmetic or an indicator must be exactly representable. Booleans carry
+/// presence: a comparison with a missing operand is missing, and `~ & | ^` use
+/// Kleene logic.
+///
+/// # Errors
+///
+/// Returns an error if a referenced column is missing, types or options are invalid,
+/// an exact numeric conversion fails, a NaN policy rejects input, or allocation fails.
 pub fn execute(df: &DataFrame, node: &Ast, options: IndicatorOptions) -> Result<Column> {
     execute_with_resident(df, node, options, 0)
 }
 
 /// Execute a directive node against `df` within the caller's `budget`.
 pub(crate) fn execute_in(df: &DataFrame, node: &Ast, options: IndicatorOptions, budget: &mut MemoryBudget) -> Result<Column> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    execute_frame_in(Frame::from(df).with_options(options), &node, 0, budget)
+    execute_with_resident_in(df, node, options, 0, budget)
 }
 
 /// Execute while the caller's scratch input remains live.
 #[doc(hidden)]
 pub fn execute_with_resident(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<Column> {
+    execute_with_resident_in(df, node, options, resident, &mut MemoryBudget::host_default())
+}
+
+pub(crate) fn execute_with_resident_in(
+    df: &DataFrame,
+    node: &Ast,
+    options: IndicatorOptions,
+    resident: u128,
+    budget: &mut MemoryBudget,
+) -> Result<Column> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    execute_frame(Frame::from(df).with_options(options), &node, resident)
+    let ws = budget.workspace("directive execution");
+    execute_frame_in(Frame::new(df, &ws).with_options(options), &node, resident, budget)
 }
 
 /// Check clock capabilities for the normalized commands before admission.
@@ -60,11 +76,6 @@ pub(crate) fn validate_clocks(df: Frame<'_>, node: &BoundNode) -> Result<()> {
 }
 
 #[inline(never)]
-pub(crate) fn execute_frame(frame: Frame<'_>, node: &Ast, resident: u128) -> Result<Column> {
-    execute_frame_in(frame, node, resident, &mut MemoryBudget::host_default())
-}
-
-#[inline(never)]
 pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, resident: u128, budget: &mut MemoryBudget) -> Result<Column> {
     use crate::exec_resume::plan::ExecMode;
     validate_clocks(frame, node.node())?;
@@ -75,7 +86,7 @@ pub(crate) fn execute_frame_in(frame: Frame<'_>, node: &Ast, resident: u128, bud
     }
     let mut scope = budget.scope();
     let storage = DirectiveExecPlan::execution_with_resident_in(frame, node, frame.height(), ExecMode::Stateless, resident, &mut scope)?;
-    let out = evaluate_node(frame.with_storage(Some(&storage)).with_resident(resident), node.node())?;
+    let out = evaluate_node(frame.with_storage(&storage).with_resident(resident), node.node())?;
     scope.commit();
     Ok(out)
 }
@@ -148,9 +159,8 @@ pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
                 if start == 0 && end == column.len() {
                     return Ok(column.clone());
                 }
-                if let Some(workspace) = df.storage() {
-                    workspace.check(df.height(), column.slice_bytes(start, end))?;
-                }
+                let workspace = df.storage();
+                workspace.check(df.height(), column.slice_bytes(start, end))?;
                 column.slice(start, end)
             }
             None => dispatch(df, cmd),
@@ -158,7 +168,8 @@ pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
         Node::Unary { op, operand } => {
             let c = evaluate_node(df, operand)?;
             require_numeric(&c)?; // a str/datetime operand can't go through the f64 funnel
-            crate::element::unary_column(*op, &c, df.origin(), df.with_resident(evaluated_bytes(df, operand, &c)).storage())
+            let workspace = df.with_resident(evaluated_bytes(df, operand, &c)).storage();
+            crate::element::unary_column(*op, &c, df.origin(), &workspace)
         }
         Node::Binary { left, op, right } => {
             let l = evaluate_node(df, left)?;
@@ -166,7 +177,8 @@ pub(crate) fn evaluate_node(df: Frame<'_>, node: &BoundNode) -> Result<Column> {
             let r = evaluate_node(df, right)?;
             require_numeric(&l)?; // both operands must be numeric (or bool); no
             require_numeric(&r)?; // silent str -> NaN arithmetic / comparison
-            crate::element::binary_column(*op, &l, &r, df.origin(), df.with_resident(evaluated_bytes(df, right, &r)).storage())
+            let workspace = df.with_resident(evaluated_bytes(df, right, &r)).storage();
+            crate::element::binary_column(*op, &l, &r, df.origin(), &workspace)
         }
     }
 }
@@ -224,7 +236,7 @@ pub(crate) fn require_numeric(col: &Column) -> Result<()> {
 
 /// Execute a generic moving average with admitted typed inputs.
 pub(crate) fn ma_complete(frame: Frame<'_>, data: &Column, period: usize, matype: usize, origin: usize) -> Result<Column> {
-    let mut budget = frame.budget();
+    let mut budget = frame.sub_budget(data.len())?;
     volas_compute::indicators::generic_ma(data, period, matype, origin, frame.options(), &mut budget)
 }
 
@@ -262,7 +274,7 @@ fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand
                 if let std::borrow::Cow::Owned(column) = &$input {
                     owned += column.storage_bytes();
                 })+
-                let mut budget = df.with_resident(owned).budget();
+                let mut budget = df.with_resident(owned).sub_budget(operands.len())?;
                 $function($(&$input,)+ $($argument,)* options, &mut budget)
             })()
         };
@@ -364,10 +376,9 @@ fn execute_inputs(ops: &Operands, cmd: &crate::exec_resume::BoundCommand) -> Res
 }
 
 pub use crate::exec_resume::{
-    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns, checkpoints,
+    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns,
     execute_for_cache, execute_resume, execute_with_states_and_anchors,
-    execute_with_states_and_anchors_in, replay, replay_live, TerminalStates, WithCheckpoints,
-    WithStates,
+    execute_with_states_and_anchors_in, replay, replay_live, WithCheckpoints, WithStates,
 };
 pub use crate::exec_resume::{validate_checkpoint_record, validate_state_record_by};
 
@@ -572,7 +583,7 @@ mod tests {
         // directly: the underflow-prone tools, the ADX/ADXR pair, and the
         // EMA-cascade warm-up (via DEMA / TEMA / T3).
         let mut budget = volas_core::MemoryBudget::with_cap(None);
-        let opts = volas_core::IndicatorOptions::default();
+        let opts = volas_compute::IndicatorOptions::default();
         let assert_guarded = |res: Result<Column>| match res {
             Ok(col) => assert!((0..col.len()).all(|i| !col.is_valid(i))),
             Err(VolasError::Value(_)) => {}
@@ -623,11 +634,12 @@ mod tests {
         ] {
             assert!(is_err(d), "{d} must be rejected");
         }
-        // second-moment / regression windows need >= 2 samples.
+        // second-moment / dispersion windows need >= 2 samples.
         for d in [
-            "linearreg:1", "linearreg_slope:1", "tsf:1", "var:1", "stddev:1",
+            "var:1", "stddev:1",
             "correl:1@close,close", "beta:1@close,close", "cci:1",
             "aroon.up:1", "aroonosc:1", "change:1", "hv:1",
+            "linearreg:1", "linearreg_slope:1", "linearreg_intercept:1", "linearreg_angle:1", "tsf:1",
         ] {
             assert!(is_err(d), "{d} must be rejected");
         }
@@ -893,7 +905,9 @@ mod tests {
 
     #[test]
     fn empty_name_is_an_error() {
-        assert!(evaluate_node((&stock()).into(), &Node::Name(String::new())).is_err());
+        let df = stock();
+        let ws = MemoryBudget::host_default().workspace("test");
+        assert!(evaluate_node(Frame::new(&df, &ws), &Node::Name(String::new())).is_err());
     }
 
     /// `initial_state` / `execute_resume` decline (return `None`, so the engine keeps the
@@ -951,16 +965,17 @@ mod workspace_tests {
     fn complete_average_checks_the_output_budget_and_rejects_unknown_types() {
         let values = [1.0, 2.0, 4.0];
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(values.to_vec())], None).unwrap();
-        let frame = Frame::from(&df);
+        let host_ws = MemoryBudget::host_default().workspace("test");
+        let frame = Frame::new(&df, &host_ws);
         let column = df.column("close").unwrap();
         let short = crate::exec_resume::plan::test_workspace(16);
-        assert!(matches!(ma_complete(frame.with_storage(Some(&short)), column, 2, 0, 0), Err(VolasError::Memory(_))));
+        assert!(matches!(ma_complete(frame.with_storage(&short), column, 2, 0, 0), Err(VolasError::Memory(_))));
 
         assert!(matches!(ma_complete(frame, column, 2, 99, 0), Err(VolasError::Value(_))));
         let expected = [None, Some(1.5_f64.to_bits()), Some(3.0_f64.to_bits())];
         let plain = ma_complete(frame, column, 2, 0, 0).unwrap();
         let planned = crate::exec_resume::plan::test_workspace(1024 * 1024);
-        let admitted = ma_complete(frame.with_storage(Some(&planned)), column, 2, 0, 0).unwrap();
+        let admitted = ma_complete(frame.with_storage(&planned), column, 2, 0, 0).unwrap();
         assert_eq!(plain.len(), expected.len());
         assert_eq!(admitted.len(), expected.len());
         for (row, expected) in expected.into_iter().enumerate() {
@@ -973,7 +988,7 @@ mod workspace_tests {
     fn directive_operators_refuse_output_when_the_root_has_no_room() {
         let df = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, f64::NAN])], None).unwrap();
         let storage = crate::exec_resume::plan::test_workspace(0);
-        let frame = Frame::from(&df).with_storage(Some(&storage));
+        let frame = Frame::new(&df, &storage);
         for text in ["-close", "~close", "close + close", "close == close"] {
             let node = crate::parse(text).unwrap();
             assert!(matches!(evaluate_node(frame, node.node()), Err(VolasError::Memory(_))), "{text}");

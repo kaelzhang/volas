@@ -2,7 +2,8 @@ use crate::raw::codec_test_support::{capture_words_with, column_values_with, res
 use crate::raw::indicators::test_support::{budget, col, values};
 use crate::raw::indicators::VolatilityCodec;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::{IndicatorOptions, NanPolicy};
+use volas_core::NanPolicy;
+use crate::IndicatorOptions;
 
 fn assert_same_bits(actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len());

@@ -2,7 +2,8 @@ use crate::column_kernel::gain_loss::GainLossCodec;
 use crate::raw::codec_test_support::{capture_words, capture_words_with, resume_batch, resume_one_with, workspace};
 use crate::raw::indicators::*;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::{Clock, IndicatorOptions, NanPolicy};
+use volas_core::NanPolicy;
+use crate::{Clock, IndicatorOptions};
 
 #[test]
 fn ema_and_smma_single_rows_require_the_full_checkpoint() {

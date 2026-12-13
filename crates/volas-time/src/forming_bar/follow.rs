@@ -1,5 +1,5 @@
 use volas_core::{
-    grow_vec_with_base, reserve_row_storage, BufferKind, Column, DType, DataFrame, IndexKind,
+    grow_vec_with_base, reserve_row_storage, BufferKind, Column, DType, DataFrame,
     Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode, Tz,
     VolasError,
 };
@@ -8,8 +8,8 @@ use crate::fold_input::{single_row_slice, FoldLayout};
 use crate::time_frame::period_key;
 
 use super::{
-    check_tz_awareness, defer_non_memory, materialize_new_period, row_out_of_bounds,
-    validate_open_bars, FoldOutcome, FormingBar, FormingState, RunningAggregate, TimedBar,
+    defer_non_memory, materialize_new_period, row_out_of_bounds, validate_open_bars_input,
+    FoldOutcome, FormingBar, FormingState, RunningAggregate, TimedBar,
 };
 
 enum FollowColumn<'a> {
@@ -33,6 +33,7 @@ impl FormingBar {
     /// schema when the frame is empty after a schema write.
     ///
     /// Atomic: on any error, `self` is unchanged.
+    #[doc(hidden)]
     pub fn follow(
         &mut self,
         before: Option<&DataFrame>,
@@ -58,8 +59,7 @@ impl FormingBar {
             ..
         } = &self.state
         else {
-            self.spec.check(after)?;
-            let tz = validate_open_bars(after)?;
+            let tz = validate_open_bars_input(after, &self.spec)?;
             let key = period_key(after, self.time_frame, &tz)?;
             let cloned = after.try_clone()?;
             self.state = FormingState::Open {
@@ -101,17 +101,17 @@ impl FormingBar {
         };
         for (name, cell) in after.names().iter().zip(after.columns()) {
             let dtype = cell.dtype();
-            let op = self.spec.agg_for(name).as_combine_op();
+            let op = self.spec.op_for(name);
             if !op.supports(dtype) {
                 return Err(VolasError::DType(format!(
-                    "cumulators: cannot {} the {dtype} column {name:?}",
+                    "aggregation spec: cannot {} the {dtype} column {name:?}",
                     op.name()
                 )));
             }
             let expected = op.result_dtype(dtype);
             if expected != dtype {
                 return Err(VolasError::DType(format!(
-                    "cumulators: {} column {name:?} requires {expected}, got {dtype}",
+                    "aggregation spec: {} column {name:?} requires {expected}, got {dtype}",
                     op.name()
                 )));
             }
@@ -177,12 +177,7 @@ impl FormingBar {
                     } else if n == 1 && !is_count {
                         cell.clone()
                     } else {
-                        return Err(VolasError::Value(format!(
-                            "cannot overwrite column {name:?} of the forming row: it is the cumulation \
-                             of the {n} fine bars folded into the open period, so no single value \
-                             replaces it exactly. Write to closed rows, or re-send the latest fine bar \
-                             with corrected values."
-                        )));
+                        return Err(forming_row_overwrite_error(name, n));
                     }
                 }
                 FollowColumn::Retain { casts, cell } => {
@@ -202,12 +197,7 @@ impl FormingBar {
                         Some(bars) => bars,
                         None if n == 1 => cell.clone(),
                         None => {
-                            return Err(VolasError::Value(format!(
-                                "cannot overwrite column {name:?} of the forming row: it is the cumulation \
-                                 of the {n} fine bars folded into the open period, so no single value \
-                                 replaces it exactly. Write to closed rows, or re-send the latest fine bar \
-                                 with corrected values."
-                            )));
+                            return Err(forming_row_overwrite_error(name, n));
                         }
                     }
                 }
@@ -234,6 +224,7 @@ impl FormingBar {
     ///   frame's current forming (last) row and `coarse_rows[1..]` are appended.
     /// - When `replaces_forming` is `false`, all `coarse_rows` are appended.
     /// - On any error, `self` is unchanged.
+    #[doc(hidden)]
     pub fn fold_batch(
         &mut self,
         fine: &DataFrame,
@@ -247,7 +238,26 @@ impl FormingBar {
     /// Like [`fold_batch`](Self::fold_batch), invoking `check_i64` for every
     /// `i64` column value in destination order on each intermediate bar before
     /// reducing later columns or bars.
+    #[doc(hidden)]
     pub fn fold_batch_checked(
+        &mut self,
+        fine: &DataFrame,
+        target_tz: &Tz,
+        target_index_name: Option<&str>,
+        budget: &mut MemoryBudget,
+        check_i64: impl FnMut(&str, i64) -> Result<()>,
+    ) -> Result<(DataFrame, bool)> {
+        if fine.height() <= 1 {
+            return self.fold_batch_in_place(fine, target_tz, target_index_name, budget, check_i64);
+        }
+        let mut staged = self.clone();
+        let result =
+            staged.fold_batch_in_place(fine, target_tz, target_index_name, budget, check_i64)?;
+        *self = staged;
+        Ok(result)
+    }
+
+    fn fold_batch_in_place(
         &mut self,
         fine: &DataFrame,
         target_tz: &Tz,
@@ -255,19 +265,11 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         mut check_i64: impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<(DataFrame, bool)> {
-        let (fine_ts, fine_tz): (&[i64], &Tz) = match fine.index().kind() {
-            IndexKind::Datetime(v, tz) => (v.as_slice(), tz),
-            _ => {
-                return Err(VolasError::Value(
-                    "append to a time_frame DataFrame requires a DatetimeIndex".into(),
-                ));
-            }
-        };
-        check_tz_awareness(fine_tz, target_tz)?;
+        let (fine_ts, _fine_tz) = self.validate_fine_batch(fine, target_tz, budget)?;
         if let (Some(&first), Some(prev)) = (fine_ts.first(), self.last_ts()) {
             if first < prev {
                 return Err(VolasError::Value(
-                    "cannot append an out-of-order bar to a time_frame DataFrame \
+                    "cannot append an out-of-order bar to a period-aggregated DataFrame \
                      (its timestamp precedes the forming period's latest bar); handle late / \
                      re-ordered feed data before folding so the OHLCV stays monotonic"
                         .into(),
@@ -275,7 +277,7 @@ impl FormingBar {
             }
         }
         if fine.height() == 0 {
-            let schema_src = self.bars().or(self.empty_raw_seed()).unwrap_or(fine);
+            let schema_src = self.raw_bars_or_seed().unwrap_or(fine);
             let empty =
                 self.spec
                     .empty_aggregate_frame_on(schema_src, target_tz, target_index_name)?;
@@ -300,13 +302,12 @@ impl FormingBar {
             });
         }
 
-        let mut staged = self.clone();
-        let had_open = staged.bars().is_some();
+        let had_open = self.bars().is_some();
         let mut replaces_forming = false;
         let mut scope = budget.scope();
         let mut out_rows: Vec<DataFrame> = Vec::new();
         for i in 0..fine.height() {
-            match staged.fold_bar_on_grid(
+            match self.fold_bar_on_grid(
                 fine,
                 i,
                 target_tz,
@@ -355,7 +356,6 @@ impl FormingBar {
             combined.append_new_with_budget(&row, Some(&mut scope))?;
         }
         scope.commit();
-        *self = staged;
         Ok((combined, replaces_forming))
     }
 
@@ -366,6 +366,7 @@ impl FormingBar {
     /// periods) are released by lifetime when `publish` finishes; this forming
     /// bar's retained state and `publish`'s own persistent charges stay committed
     /// on `budget`. On any error, `self` and `budget` are unchanged.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn fold_batch_into<T, E>(
         &mut self,
@@ -382,7 +383,7 @@ impl FormingBar {
         let mut staged = self.clone();
         let mut stage_scope = outer.scope();
         let (rows, replaces_forming) = staged
-            .fold_batch_checked(
+            .fold_batch_in_place(
                 fine,
                 target_tz,
                 target_index_name,
@@ -396,22 +397,19 @@ impl FormingBar {
             outer.commit();
             return Ok(());
         }
-        if rows.height() == 1 {
-            stage_scope.commit();
-            publish(target, &rows, replaces_forming, &mut outer)?;
-            drop(rows);
-            *self = staged;
-            outer.commit();
-            return Ok(());
-        }
+        let open_rows = staged.bars().map_or(0, DataFrame::height);
+        let target_retained = if staged.open_key() == self.open_key() {
+            staged.retained_bytes().saturating_sub(self.retained_bytes())
+        } else {
+            staged.retained_bytes()
+        };
         stage_scope.mark_transient();
+        stage_scope
+            .charge_persistent(open_rows, target_retained, "forming bar state")
+            .map_err(&mut map_err)?;
         publish(target, &rows, replaces_forming, &mut stage_scope)?;
         drop(rows);
         stage_scope.commit();
-        let open_rows = staged.bars().map_or(0, DataFrame::height);
-        outer
-            .charge_persistent(open_rows, staged.retained_bytes(), "forming bar state")
-            .map_err(&mut map_err)?;
         *self = staged;
         outer.commit();
         Ok(())
@@ -471,7 +469,7 @@ impl FormingBar {
                 seed.index().name().or_else(|| grid.and_then(|(_, n)| n)),
             ),
             FormingState::Unseeded => {
-                let bar_tz = validate_open_bars(single)?;
+                let bar_tz = validate_open_bars_input(single, &self.spec)?;
                 let (tz, name) = match grid {
                     Some((target_tz, target_name)) => {
                         (target_tz.clone(), target_name.or_else(|| single.index().name()))
@@ -488,12 +486,12 @@ impl FormingBar {
             &mut layout,
             schema_ref,
             single,
-            |n| self.spec.agg_for(n).as_combine_op(),
+            |n| self.spec.op_for(n),
             self.spec.reduction_options(),
             &mut scope,
         )?;
         scope.mark_transient();
-        let proof = admitted.bar(0)?;
+        let proof = admitted.bar()?;
         let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
         let (next_open, new_row, next_agg) =
             materialize_new_period(&proof, &timed, index_name, &mut scope)?;
@@ -515,19 +513,23 @@ impl FormingBar {
         let mut names = Vec::new();
         let mut columns = Vec::new();
         for (name, display) in frame.names().iter().zip(frame.columns()) {
-            let op = self.spec.agg_for(name).as_combine_op();
+            let op = self.spec.op_for(name);
             let dtype = held
                 .and_then(|h| h.column(name).ok())
                 .map(Column::dtype)
                 .filter(|&dtype| op.supports(dtype) && op.result_dtype(dtype) == display.dtype())
                 .unwrap_or(display.dtype());
             if !op.supports(dtype) {
-                return Err(op.unsupported(dtype));
+                return Err(VolasError::DType(format!(
+                    "aggregation spec: cannot {} the {dtype} column {name:?}",
+                    op.name()
+                )));
             }
             let expected = self.spec.result_dtype(name, dtype);
             if expected != display.dtype() {
                 return Err(VolasError::DType(format!(
-                    "fold column {name:?} requires {expected}, got {}",
+                    "aggregation spec: {} column {name:?} requires {expected}, got {}",
+                    op.name(),
                     display.dtype(),
                 )));
             }
@@ -548,4 +550,13 @@ impl FormingBar {
             _ => None,
         }
     }
+}
+
+fn forming_row_overwrite_error(name: &str, n: usize) -> VolasError {
+    VolasError::Value(format!(
+        "cannot overwrite column {name:?} of the forming row: it is the cumulation \
+         of the {n} fine bars folded into the open period, so no single value \
+         replaces it exactly. Write to closed rows, or re-send the latest fine bar \
+         with corrected values."
+    ))
 }

@@ -1,9 +1,35 @@
 use super::*;
 use crate::column_kernel::{admit, output, run};
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, classify_row, validate_inputs, validate_row_at};
-use volas_core::{Clock, NanPolicy};
+use volas_core::NanPolicy;
+use crate::Clock;
 
-fn lagged<const N: usize>(
+fn validate_lagged_pairs<const N: usize>(
+    inputs: [&Column; N], lag: usize, reads_current: bool, current_blocks_gap: bool,
+    origin: usize, options: IndicatorOptions, classify: impl Fn(usize) -> KernelRow,
+) -> Result<()> {
+    let len = inputs[0].len();
+    let check = |(prior, row)| -> Result<()> {
+        let previous = classify(prior);
+        let current = classify(row);
+        if previous == KernelRow::Gap || (current_blocks_gap && current == KernelRow::Gap) {
+            return Ok(());
+        }
+        validate_row_at(&inputs, prior, origin + prior, options.nan_policy)?;
+        if reads_current {
+            validate_row_at(&inputs, row, origin + row, options.nan_policy)?;
+        }
+        Ok(())
+    };
+    if options.window_clock == Clock::Positions {
+        (lag..len).map(|row| (row - lag, row)).try_for_each(check)
+    } else {
+        let observations = (0..len).filter(|&row| classify(row) != KernelRow::Gap);
+        observations.clone().zip(observations.skip(lag)).try_for_each(check)
+    }
+}
+
+pub(crate) fn lagged<const N: usize>(
     inputs: [&Column; N], lag: usize, reads_current: bool, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
     evaluate: impl Fn([f64; N], [f64; N]) -> f64,
@@ -19,24 +45,7 @@ fn lagged<const N: usize>(
     let current_blocks_gap = reads_current || options.window_clock == Clock::Observations;
     let integers = inputs.iter().any(|input| input.dtype() == volas_core::DType::I64);
     if options.nan_policy == NanPolicy::Raise || integers {
-        let check = |(prior, row)| -> Result<()> {
-            let previous = classify(prior);
-            let current = classify(row);
-            if previous == KernelRow::Gap || (current_blocks_gap && current == KernelRow::Gap) {
-                return Ok(());
-            }
-            validate_row_at(&inputs, prior, origin + prior, options.nan_policy)?;
-            if reads_current {
-                validate_row_at(&inputs, row, origin + row, options.nan_policy)?;
-            }
-            Ok(())
-        };
-        if options.window_clock == Clock::Positions {
-            (lag..len).map(|row| (row - lag, row)).try_for_each(check)?;
-        } else {
-            let observations = (0..len).filter(|&row| classify(row) != KernelRow::Gap);
-            observations.clone().zip(observations.skip(lag)).try_for_each(check)?;
-        }
+        validate_lagged_pairs(inputs, lag, reads_current, current_blocks_gap, origin, options, classify)?;
     }
     let eval_pair = |row: usize, current_class: KernelRow, prior: usize, prior_class: KernelRow| {
         match (current_class, prior_class) {
@@ -173,6 +182,9 @@ pub fn ichimoku(
     if high.len() != close.len() || low.len() != close.len() {
         return Err(VolasError::Shape("Ichimoku operand lengths differ".into()));
     }
+    for col in [high, low, close] {
+        col.require_numeric()?;
+    }
     match line {
         IchimokuLine::Tenkan => midprice(high, low, tenkan, origin, options, budget),
         IchimokuLine::Kijun => midprice(high, low, kijun, origin, options, budget),
@@ -191,7 +203,7 @@ pub fn ichimoku(
                 };
                 workspace.check(high.len(), crate::raw::KernelWorkset::values(high.len()).peak_bytes * lines + suffix)?;
                 // These two lines do not use the close.
-                raw::ichimoku_with_workspace(high, low, high, tenkan, kijun, senkou_b, line, false, Some(&workspace))
+                raw::ichimoku_with_workspace(high, low, high, tenkan, kijun, senkou_b, line, false, &workspace)
             })
         }
     }
@@ -277,14 +289,21 @@ fn kdj(
     IndicatorCodec::new(kernel, options)?.column(&inputs, 0, budget)
 }
 
+enum KleeneStep {
+    Truth(bool),
+    Unknown,
+    Gap,
+}
+
 /// Apply O(1) trailing Kleene AND over the last `period` three-valued truths,
 /// admitting the output boolean column and validity bitmap through `budget`.
+/// `KleeneStep::Gap` emits NA without advancing the observation clock.
 fn kleene_all_column(
     role: &'static str,
     rows: usize,
     period: usize,
     budget: &mut MemoryBudget,
-    mut truth_at: impl FnMut(usize) -> Option<bool>,
+    mut step_at: impl FnMut(usize) -> KleeneStep,
 ) -> Result<Column> {
     use volas_core::{BufferKind, DType, Lifetime, MaterializationPlan, SharingMode, ValiditySpec};
 
@@ -298,17 +317,23 @@ fn kleene_all_column(
     let mut values = admitted.alloc_vec(slot, rows)?;
     let mut validity = admitted.alloc_validity_builder(slot, rows)?;
 
-    let (mut last_false, mut last_unknown) = (None, None);
+    let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
     for row in 0..rows {
-        match truth_at(row) {
-            Some(true) => {}
-            Some(false) => last_false = Some(row),
-            None => last_unknown = Some(row),
+        match step_at(row) {
+            KleeneStep::Gap => {
+                values.push(false);
+                validity.extend([false]);
+                continue;
+            }
+            KleeneStep::Truth(true) => {}
+            KleeneStep::Truth(false) => last_false = Some(observed),
+            KleeneStep::Unknown => last_unknown = Some(observed),
         }
-        let left = (row + 1).saturating_sub(period);
+        let left = (observed + 1).saturating_sub(period);
         let has_false = last_false.is_some_and(|at| at >= left);
         let known = period != 0 && (has_false
-            || (row + 1 >= period && last_unknown.is_none_or(|at| at < left)));
+            || (observed + 1 >= period && last_unknown.is_none_or(|at| at < left)));
+        observed += 1;
         values.push(known && !has_false);
         validity.extend([known]);
     }
@@ -341,23 +366,7 @@ pub fn increase_from(
     let integers = data.as_i64();
     let classify = |row| classify_row(&[data], row, options.nan_policy);
     if options.nan_policy == NanPolicy::Raise && repeat > 0 && integers.is_none() {
-        if options.window_clock == Clock::Positions {
-            for row in 1..len {
-                if classify(row - 1) != KernelRow::Gap && classify(row) != KernelRow::Gap {
-                    validate_row_at(&[data], row - 1, origin + row - 1, options.nan_policy)?;
-                    validate_row_at(&[data], row, origin + row, options.nan_policy)?;
-                }
-            }
-        } else {
-            let mut prev: Option<usize> = None;
-            for row in 0..len {
-                if classify(row) == KernelRow::Gap { continue; }
-                if let Some(p) = prev.replace(row) {
-                    validate_row_at(&[data], p, origin + p, options.nan_policy)?;
-                    validate_row_at(&[data], row, origin + row, options.nan_policy)?;
-                }
-            }
-        }
+        validate_lagged_pairs([data], 1, true, true, origin, options, classify)?;
     }
     let desired = match direction.signum() {
         1 => Some(Ordering::Greater),
@@ -371,53 +380,22 @@ pub fn increase_from(
         };
         desired.is_some_and(|want| order == Some(want))
     };
-    if options.window_clock == Clock::Positions {
-        return kleene_all_column("increase output", len, repeat, budget, |row| {
-            let previous = row.checked_sub(1)
-                .filter(|&p| classify(p) != KernelRow::Gap && classify(row) != KernelRow::Gap)?;
-            Some(compare(row, previous))
-        });
-    }
-    let output = volas_core::materialization::BufferKind::FixedColumn {
-        dtype: volas_core::DType::Bool,
-        rows: len,
-        spare: 0,
-        validity: volas_core::materialization::ValiditySpec::Bitmap { rows: len },
-    };
-    let mut plan = volas_core::materialization::MaterializationPlan::new("increase output", len);
-    let slot = plan.push(output, volas_core::SharingMode::Owned, volas_core::Lifetime::Persistent);
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope)?;
-    let mut values = admitted.alloc_vec(slot, len)?;
-    let mut validity = admitted.alloc_validity_builder(slot, len)?;
     let mut prev_row: Option<usize> = None;
-    let mut observed = 0usize;
-    let mut last_false: Option<usize> = None;
-    let mut last_unknown: Option<usize> = None;
-    for row in 0..len {
-        if classify(row) == KernelRow::Gap {
-            values.push(false);
-            validity.extend([false]);
-            continue;
+    kleene_all_column("increase output", len, repeat, budget, |row| {
+        if options.window_clock == Clock::Positions {
+            match row.checked_sub(1).filter(|&p| classify(p) != KernelRow::Gap && classify(row) != KernelRow::Gap) {
+                Some(previous) => KleeneStep::Truth(compare(row, previous)),
+                None => KleeneStep::Unknown,
+            }
+        } else if classify(row) == KernelRow::Gap {
+            KleeneStep::Gap
+        } else {
+            match prev_row.replace(row) {
+                Some(previous) => KleeneStep::Truth(compare(row, previous)),
+                None => KleeneStep::Unknown,
+            }
         }
-        let step = prev_row.replace(row).map(|previous| compare(row, previous));
-        match step {
-            Some(true) => {}
-            Some(false) => last_false = Some(observed),
-            None => last_unknown = Some(observed),
-        }
-        let left = (observed + 1).saturating_sub(repeat);
-        let has_false = last_false.is_some_and(|at| at >= left);
-        let known = repeat != 0 && (has_false
-            || (observed + 1 >= repeat && last_unknown.is_none_or(|at| at < left)));
-        observed += 1;
-        values.push(known && !has_false);
-        validity.extend([known]);
-    }
-    let result = Column::bool_with(values, validity.finish())?;
-    admitted.finish();
-    scope.commit();
-    Ok(result)
+    })
 }
 
 /// Apply Kleene AND to the last `period` truth values of a numeric or boolean column.
@@ -425,7 +403,12 @@ pub fn repeat(
     data: &Column, period: usize, budget: &mut MemoryBudget,
 ) -> Result<Column> {
     data.require_numeric()?;
-    kleene_all_column("repeat output", data.len(), period, budget, |row| data.truth_at(row))
+    kleene_all_column("repeat output", data.len(), period, budget, |row| {
+        match data.truth_at(row) {
+            Some(b) => KleeneStep::Truth(b),
+            None => KleeneStep::Unknown,
+        }
+    })
 }
 
 #[cfg(test)]

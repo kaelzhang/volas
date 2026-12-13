@@ -83,7 +83,7 @@ Which gets the 2-period simple moving average on column `"close"`.
   it raises while one of its cached directive columns is stale.
 - **index** `Optional[list | np.ndarray] = None` Row labels (int64, string or datetime),
   one per row. A label names one row: a repeated label raises `ValueError`, consecutive
-  or not. Datetime labels must strictly increase and cannot contain NaT; missing or out-of-order labels raise `ValueError` at construction. `set_index`, `read_csv(index_col=...)` and
+  or not. Datetime labels must strictly increase and cannot contain NaT; missing or out-of-order labels raise `ValueError` at construction. Datetime text with nonzero fractional digits beyond nanoseconds (position 10+) raises `KeyError` on exact lookup (`df.loc[T]`, `df.at[T, col]`), while label slicing `df.loc[T:]` starts at the first label `>= T` (`ceil`) and `df.loc[:T]` ends at the last label `<= T` (`floor`). `set_index`, `read_csv(index_col=...)` and
   `DataFrame.from_pandas` label a frame the same way. Bars sent again (the same
   timestamp twice) are fed to a frame with `append`, where a row labelled like the last
   one replaces it, or to a time-frame frame, whose fold keeps the last of them.
@@ -686,8 +686,8 @@ A frame derived from another either **continues its series** or **starts a new o
   `nlargest`), `astype`, `rename`, `set_index` / `reset_index`, a new `index=` or `dtype=`,
   `tz_localize` / `tz_convert`, and every **value transform** that builds a frame from
   the cells (`fillna`, `ffill` / `bfill`, `isna` / `notna`, `round`, `abs`, `clip`,
-  `cumsum` / `cummax` / `cummin` / `cumprod`, `diff`, `shift`, `rank`, `isin`, `replace`,
-  `interpolate`, `where` / `mask`, `df == x` / `df != x`, the `rolling` / `expanding` /
+  `cumsum` / `cummax` / `cummin` / `cumprod`, `diff`, `shift`, `rank`, `isin` (which follows `==` admission per column, parsing datetime text with `==`'s rules and raising `DTypeError` on incompatible dtypes), `replace`,
+  `interpolate`, `where` / `mask`, `df == x` / `df != x` (comparing datetime columns against sub-nanosecond text exactly via `floor` / `ceil`), the `rolling` / `expanding` /
   `ewm` aggregations). A value transform reads every column as a projection gives it: a
   cached column's transformed values are a plain data column under its name, never
   continued. A cached column read as a Series (`df['ma:5']`) is its values: `to_frame()` /

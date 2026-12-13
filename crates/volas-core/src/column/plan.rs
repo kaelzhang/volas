@@ -15,17 +15,6 @@ use super::{BinOp, ClipBound};
 use crate::stats::RankMethod;
 use crate::{FloatNaNMode, ReductionOptions};
 
-/// Output storage class for a frame-level window aggregation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowOutputKind {
-    /// Floating-point (`f64`) output (e.g. `sum`, `mean`, `std`, `var`, `ewm`).
-    F64,
-    /// Nullable 64-bit integer output (e.g. `count`, `nunique`).
-    I64,
-    /// Preserves the input column's dtype (e.g. `min`, `max`, `first`, `last`).
-    SameDType,
-}
-
 /// A self-contained element-wise or running operation a column applies to
 /// itself; [`Column::unary_in_budget`] admits its plan before running it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,11 +73,9 @@ pub enum ColumnOp {
     /// Element-wise logic (`& | ^`) with a right operand of dtype `rhs` (`None`: an
     /// untyped missing cell); its output dtype is the bitwise dtype rule's.
     Logical { rhs: Option<DType> },
-    Astype(DType),
     /// Linear interpolation of the missing float64 rows.
     Interpolate,
     IsIn,
-    WindowAgg(WindowOutputKind),
     /// A scalar replacement ([`Column::plan_replace`]) of `matched` rows, writing
     /// a missing cell when `missing`; a text column's rewritten payload is `payload`.
     Replace { matched: usize, payload: u128, missing: bool },
@@ -111,10 +98,8 @@ impl ColumnOp {
             Self::Unary(UnaryOp::NaMask { .. }) => "missing-mask values",
             Self::Arith { .. } => "arithmetic values",
             Self::Compare => "compared values",
-            Self::Astype(_) => "cast values",
             Self::Interpolate => "interpolated values",
             Self::IsIn => "membership values",
-            Self::WindowAgg(_) => "windowed values",
             Self::Replace { .. } => "replaced values",
         }
     }
@@ -200,7 +185,6 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
     match op {
         ColumnOp::Unary(op) => plan_unary(col, op),
         ColumnOp::Arith { op, rhs } => plan_arith(col, op, rhs),
-        ColumnOp::Astype(target) => plan_astype(col, target),
         ColumnOp::Interpolate => {
             if col.require_numeric().is_ok() {
                 ColumnOpAction::Materialize {
@@ -218,22 +202,6 @@ pub fn plan_column_op(col: &Column, op: ColumnOp) -> ColumnOpAction {
         // Price values and validity in the admitted dtype, with one scratch
         // presence flag per row. Refused pairs have no result to price.
         ColumnOp::Logical { rhs } => logical_output(dtype, rhs, n),
-        ColumnOp::WindowAgg(kind) => match kind {
-            WindowOutputKind::F64 => ColumnOpAction::Materialize {
-                persistent: fixed_dense(DType::F64, n),
-                transient: 0,
-            },
-            WindowOutputKind::I64 => ColumnOpAction::Materialize {
-                persistent: fixed_maybe_masked(DType::I64, n, true),
-                transient: 0,
-            },
-            WindowOutputKind::SameDType => {
-                ColumnOpAction::Materialize {
-                    persistent: fixed_maybe_masked(dtype, n, true),
-                    transient: 0,
-                }
-            }
-        },
         ColumnOp::Replace { matched, payload, missing } => plan_replace(col, matched, payload, missing),
     }
 }
@@ -244,9 +212,6 @@ pub(crate) fn scan_lower_bound(col: &Column, op: ColumnOp) -> Option<ColumnOpAct
     let dtype = col.dtype();
     let rows = col.len();
     match op {
-        ColumnOp::Astype(target) if dtype.check_cast(target).is_ok() => {
-            Some(cast_layout(CastTarget::DType(target), dtype, rows).preflight())
-        }
         ColumnOp::Unary(UnaryOp::CumMin | UnaryOp::CumMax) => {
             Some(ColumnOpAction::Materialize {
                 persistent: col.cumulative_extreme_lower_kind(ReductionOptions::default()),
@@ -469,10 +434,6 @@ fn plan_cum_extreme(col: &Column, want_max: bool, options: ReductionOptions) -> 
         persistent: col.cum_extreme_buffer_kind(want_max, options),
         transient: 0,
     }
-}
-
-fn plan_astype(col: &Column, target: DType) -> ColumnOpAction {
-    cast_layout(CastTarget::DType(target), col.dtype(), col.len()).for_column(col)
 }
 
 /// The destination layout known from the input declaration, including where
@@ -739,7 +700,7 @@ impl ColumnOpPlan {
     }
 
     /// Execute a column operation using storage admitted by its enclosing operation.
-    pub fn admit_in_workspace(self, workspace: AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedColumnOps> {
+    pub fn admit_in_workspace(self, workspace: &AdmittedWorkspace, live_bytes: u128) -> Result<AdmittedColumnOps> {
         self.admit_with(|plan| plan.admit_in_workspace(workspace, live_bytes))
     }
 

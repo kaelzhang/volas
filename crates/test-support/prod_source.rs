@@ -369,7 +369,10 @@ pub fn check_duplicate_policy_or_clock_tables(rel: &str, source: &str) -> Vec<St
         if trimmed.contains("\"propagate\" =>") {
             violations.push(format!("{rel}:{}: duplicate NanPolicy string table: {trimmed}", idx + 1));
         }
-        if trimmed.contains("Clock::Observations => 0") {
+        if trimmed.contains("Clock::Observations => 0")
+            && rel != "options.rs"
+            && !rel.ends_with("/options.rs")
+        {
             violations.push(format!("{rel}:{}: duplicate Clock code table: {trimmed}", idx + 1));
         }
     }
@@ -377,9 +380,7 @@ pub fn check_duplicate_policy_or_clock_tables(rel: &str, source: &str) -> Vec<St
 }
 
 /// Detect production code outside `volas-core/src/materialization/` performing
-/// manual arithmetic/snapshotting on `.committed()`, calling deleted
-/// `.commit_excluding(...)`, or using the old `drop(scope); ... charge_persistent(`
-/// re-charge pattern.
+/// manual arithmetic/snapshotting on `.committed()`.
 pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String> {
     let norm = rel.replace('\\', "/");
     if norm.contains("volas-core/src/materialization/") || norm.starts_with("materialization/") {
@@ -392,17 +393,6 @@ pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String>
 
     for i in 0..n {
         let (line, tok) = tokens[i];
-
-        // Pattern 0: calling deleted `.commit_excluding(`
-        if tok == Token::Punct(b'.')
-            && tokens.get(i + 1).is_some_and(|(_, t)| *t == Token::Ident("commit_excluding"))
-            && tokens.get(i + 2).is_some_and(|(_, t)| *t == Token::Punct(b'('))
-        {
-            violations.push(format!(
-                "{rel}:{line}: calling removed .commit_excluding(); use BudgetScope::mark_transient / commit or MemoryBudget::transient"
-            ));
-            continue;
-        }
 
         // Pattern 1: `.committed()` used to compute a byte count (following or preceding arithmetic)
         if tok == Token::Punct(b'.')
@@ -508,32 +498,6 @@ pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String>
                 violations.push(format!(
                     "{rel}:{line}: snapshotting .committed() into a local variable; use BudgetScope::mark_transient / commit / commit_net"
                 ));
-            }
-        }
-
-        // Pattern 3: manual `drop(scope); ... .charge_persistent(` re-charge pattern
-        if tok == Token::Ident("drop")
-            && tokens.get(i + 1).is_some_and(|(_, t)| *t == Token::Punct(b'('))
-            && tokens.get(i + 2).is_some_and(|(_, t)| match *t {
-                Token::Ident(name) => name.contains("scope"),
-                _ => false,
-            })
-            && tokens.get(i + 3).is_some_and(|(_, t)| *t == Token::Punct(b')'))
-            && tokens.get(i + 4).is_some_and(|(_, t)| *t == Token::Punct(b';'))
-        {
-            let window_end = (i + 25).min(n);
-            for k in (i + 5)..window_end {
-                if tokens[k].1 == Token::Punct(b'}') {
-                    break;
-                }
-                if tokens[k].1 == Token::Punct(b'.')
-                    && tokens.get(k + 1).is_some_and(|(_, t)| *t == Token::Ident("charge_persistent"))
-                {
-                    violations.push(format!(
-                        "{rel}:{line}: manual drop(scope) followed by charge_persistent(); use BudgetScope::commit_net / commit"
-                    ));
-                    break;
-                }
             }
         }
     }

@@ -21,7 +21,7 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
     };
     Ok(match spec {
         StageSpec::Smooth { codec, kind, .. } => {
-            let mut stages = [Stage::cascade(codec, kind == 8); 6];
+            let mut stages = [Stage::cascade(codec, kind.is_t3()); 6];
             for (stage, words) in stages.iter_mut().zip(current.chunks_exact(Stage::WORDS)) {
                 *stage = spec.read_smooth(words, &cursor.range())
                     .ok_or_else(super::invalid_state)?;
@@ -36,7 +36,7 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
             let mut stages = [Stage::periodic(super::mass_cascade()); 2];
             for (i, stage) in stages.iter_mut().enumerate() {
                 let start = i * Stage::WORDS;
-                *stage = Stage::read_extended(super::mass_cascade(), &current[start..start + Stage::WORDS], &cursor.range(), false)
+                *stage = Stage::read(super::mass_cascade(), &current[start..start + Stage::WORDS], &cursor.range(), false, true)
                     .ok_or_else(super::invalid_state)?;
             }
             let value = super::pipeline::mass_ratio(&mut stages, absolute, smooth_input(value, values), clock, policy)?;

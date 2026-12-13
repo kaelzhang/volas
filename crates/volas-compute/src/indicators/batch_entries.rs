@@ -22,9 +22,7 @@ pub fn accbands_lower(
     validate_period(period)?;
     evaluate([high, low], warmup(period), origin, options, budget, |[high, low], workspace| {
         workspace.check(high.len(), raw::accbands_workset(high.len()).peak_bytes)?;
-        crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(raw::accbands_band_pass(high, low, period, origin, false, false, sink))
-        })
+        raw::accbands_band_pass(high, low, period, origin, false, false, &workspace)
     })
 }
 pub fn accbands_upper(
@@ -34,9 +32,7 @@ pub fn accbands_upper(
     validate_period(period)?;
     evaluate([high, low], warmup(period), origin, options, budget, |[high, low], workspace| {
         workspace.check(high.len(), raw::accbands_workset(high.len()).peak_bytes)?;
-        crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(raw::accbands_band_pass(high, low, period, origin, true, false, sink))
-        })
+        raw::accbands_band_pass(high, low, period, origin, true, false, &workspace)
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -49,7 +45,7 @@ pub fn alma(
     evaluate([close], warmup(period), origin, options, budget, |[close], workspace| {
         let peak = crate::raw::KernelWorkset::with_scratch::<f64>(close.len(), period.min(close.len())).peak_bytes;
         workspace.check(close.len(), peak)?;
-        raw::alma_with_workspace(close, period, offset, sigma, Some(&workspace))
+        raw::alma_with_workspace(close, period, offset, sigma, &workspace)
     })
 }
 pub fn aroon_down(
@@ -121,12 +117,10 @@ pub fn beta(
     evaluate_with_layout([x, y], period, None, origin, options, budget, |[x, y], workspace, layout| {
         let peak = crate::raw::KernelWorkset::with_scratch::<(f64, f64)>(x.len(), period.min(x.len())).peak_bytes;
         workspace.check(x.len(), peak)?;
-        crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(match layout {
-                Layout::Positions(rows) => raw::beta_pass(x, y, period, origin.saturating_add(rows.start), sink),
-                Layout::Selected(positions) => raw::beta_selected_pass(x, y, period, origin, positions, sink),
-            })
-        })
+        match layout {
+            Layout::Positions(rows) => raw::beta_pass(x, y, period, origin.saturating_add(rows.start), &workspace),
+            Layout::Selected(positions) => raw::beta_selected_pass(x, y, period, origin, positions, &workspace),
+        }
     })
 }
 pub fn brar_ar(
@@ -136,7 +130,7 @@ pub fn brar_ar(
     validate_period(n)?;
     evaluate([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
         workspace.check(open.len(), raw_lines(open.len(), 4).peak_bytes)?;
-        raw::brar_ar_with_workspace(open, high, low, n, origin, Some(&workspace))
+        raw::brar_ar_with_workspace(open, high, low, n, origin, &workspace)
     })
 }
 pub fn brar_br(
@@ -150,7 +144,7 @@ pub fn brar_br(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             workspace.check(high.len(), raw_lines(high.len(), 4).peak_bytes)?;
-            raw::brar_br_with_workspace(high, low, close, n, origin, Some(&workspace))
+            raw::brar_br_with_workspace(high, low, close, n, origin, &workspace)
         },
     )
 }
@@ -161,9 +155,7 @@ pub fn cci(
     validate_period(period)?;
     evaluate([high, low, close], warmup(period), origin, options, budget, |[high, low, close], workspace| {
         workspace.check(high.len(), raw::cci_workset(high.len(), period).peak_bytes)?;
-        crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(raw::cci_pass(high, low, close, period, origin, sink))
-        })
+        raw::cci_pass(high, low, close, period, origin, &workspace)
     })
 }
 pub fn chop(
@@ -177,7 +169,7 @@ pub fn chop(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 6).peak_bytes)?;
-            raw::chop_with_workspace(high, low, close, n, origin, None, Some(&workspace))
+            raw::chop_with_workspace(high, low, close, n, origin, None, &workspace)
         },
     )
 }
@@ -190,9 +182,7 @@ pub fn cmf(
     evaluate([high, low, close, volume], warmup(n), origin, options, budget,
         |[high, low, close, volume], workspace| {
             workspace.check(high.len(), raw::cmf_workset(high.len()).peak_bytes)?;
-            crate::pass::ValueSink::run(Some(workspace), |sink| {
-                Ok(raw::cmf_pass(high, low, close, volume, n, origin, sink))
-            })
+            raw::cmf_pass(high, low, close, volume, n, origin, &workspace)
         })
 }
 pub fn cog(
@@ -216,9 +206,7 @@ pub fn coppock(
     crate::column_kernel::batch::evaluate_with_support([close], lookback, [lags.as_slice()], origin, options, budget,
         |[close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 4).peak_bytes)?;
-            crate::pass::ValueSink::run(Some(workspace), |sink| {
-                Ok(raw::coppock_pass(close, w, roc_long, roc_short, origin, sink))
-            })
+            raw::coppock_pass(close, w, roc_long, roc_short, origin, &workspace)
         })
 }
 pub fn correl(
@@ -288,7 +276,7 @@ pub fn iii(
 ) -> Result<Column> {
     evaluate([high, low, close, volume], 0, origin, options, budget, |[high, low, close, volume], workspace| {
         workspace.check(close.len(), crate::raw::KernelWorkset::values(close.len()).peak_bytes)?;
-        raw::iii_with_workspace(high, low, close, volume, Some(&workspace))
+        raw::iii_with_workspace(high, low, close, volume, &workspace)
     })
 }
 pub fn imi(
@@ -298,9 +286,7 @@ pub fn imi(
     validate_period(period)?;
     evaluate([open, close], warmup(period), origin, options, budget, |[open, close], workspace| {
         workspace.check(close.len(), raw_lines(close.len(), 3).peak_bytes)?;
-        crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(raw::imi_pass(open, close, period, origin, sink))
-        })
+        raw::imi_pass(open, close, period, origin, &workspace)
     })
 }
 pub fn kst(
@@ -308,9 +294,7 @@ pub fn kst(
 ) -> Result<Column> {
     evaluate([close], 44, origin, options, budget, |[close], workspace| {
         workspace.check(close.len(), raw_lines(close.len(), 6).peak_bytes)?;
-        crate::pass::ValueSink::run(Some(workspace), |sink| {
-            Ok(raw::kst_pass(close, origin, sink))
-        })
+        raw::kst_pass(close, origin, &workspace)
     })
 }
 
@@ -383,6 +367,9 @@ pub fn mike(
     if high.len() != close.len() || low.len() != close.len() {
         return Err(VolasError::Shape("MIKE operand lengths differ".into()));
     }
+    for col in [high, low, close] {
+        col.require_numeric()?;
+    }
     let span = [(0, warmup(n))];
     let current = [(0, 0)];
     match line {
@@ -391,7 +378,7 @@ pub fn mike(
                 let len = high.len();
                 let peak = (len as u128 * 24).max(len as u128 * 16 + len.min(n) as u128 * 16);
                 workspace.check(len, peak)?;
-                raw::mike_with_workspace(high, low, high, n, line, false, Some(&workspace))
+                raw::mike_with_workspace(high, low, high, n, line, false, &workspace)
             })
         }
         _ => {
@@ -406,7 +393,7 @@ pub fn mike(
                         (len as u128 * 24).max(len as u128 * 16 + len.min(n) as u128 * 16)
                     };
                     workspace.check(len, peak)?;
-                    raw::mike_with_workspace(high, low, close, n, line, false, Some(&workspace))
+                    raw::mike_with_workspace(high, low, close, n, line, false, &workspace)
                 })
         }
     }
@@ -429,7 +416,7 @@ pub fn psy(
     validate_period(n)?;
     evaluate([close], n, origin, options, budget, |[close], workspace| {
         workspace.check(close.len(), raw_lines(close.len(), 2).peak_bytes)?;
-        raw::psy_with_workspace(close, n, origin, false, Some(&workspace))
+        raw::psy_with_workspace(close, n, origin, false, &workspace)
     })
 }
 pub fn rci(
@@ -442,7 +429,7 @@ pub fn rci(
             close.len(), period.min(close.len()),
         ).peak_bytes;
         workspace.check(close.len(), peak)?;
-        raw::rci_with_workspace(close, period, Some(&workspace))
+        raw::rci_with_workspace(close, period, &workspace)
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -454,9 +441,7 @@ pub fn relative_vigor(
     evaluate([open, high, low, close], n.saturating_add(2), origin, options, budget,
         |[open, high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 7).peak_bytes)?;
-            crate::pass::ValueSink::run(Some(workspace), |sink| {
-                Ok(raw::relative_vigor_pass(open, high, low, close, n, origin, sink))
-            })
+            raw::relative_vigor_pass(open, high, low, close, n, origin, &workspace)
         })
 }
 #[allow(clippy::too_many_arguments)]
@@ -468,9 +453,7 @@ pub fn relative_vigor_signal(
     evaluate([open, high, low, close], n.saturating_add(5), origin, options, budget,
         |[open, high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 8).peak_bytes)?;
-            crate::pass::ValueSink::run(Some(workspace), |sink| {
-                Ok(raw::relative_vigor_signal_pass(open, high, low, close, n, origin, sink))
-            })
+            raw::relative_vigor_signal_pass(open, high, low, close, n, origin, &workspace)
         })
 }
 #[allow(clippy::too_many_arguments)]
@@ -481,7 +464,7 @@ pub fn rsv(
     validate_period(period)?;
     evaluate([high, low, close], warmup(period), origin, options, budget, |[high, low, close], workspace| {
         workspace.check(close.len(), raw_lines(close.len(), 4).peak_bytes)?;
-        raw::rsv_with_workspace(high, low, close, period, Some(&workspace))
+        raw::rsv_with_workspace(high, low, close, period, &workspace)
     })
 }
 pub fn sar(
@@ -523,7 +506,7 @@ pub fn swma(
 ) -> Result<Column> {
     evaluate([close], 3, origin, options, budget, |[close], workspace| {
         workspace.check(close.len(), crate::raw::KernelWorkset::values(close.len()).peak_bytes)?;
-        raw::swma_with_workspace(close, false, Some(&workspace))
+        raw::swma_with_workspace(close, false, &workspace)
     })
 }
 pub fn tema(
@@ -562,11 +545,11 @@ pub fn ttm_squeeze_momentum(
                 Layout::Positions(rows) => {
                     let [high, low, close] = bars;
                     raw::ttm_squeeze_momentum_with_workspace(
-                        high, low, close, n, origin.saturating_add(rows.start), Some(&workspace),
+                        high, low, close, n, origin.saturating_add(rows.start), &workspace,
                     )
                 }
                 Layout::Selected(positions) => {
-                    raw::ttm_squeeze_momentum_selected_with_workspace(bars, n, origin, positions, Some(&workspace))
+                    raw::ttm_squeeze_momentum_selected_with_workspace(bars, n, origin, positions, &workspace)
                 }
             }
         })
@@ -588,10 +571,10 @@ pub fn ttm_squeeze_on(
             workspace.check(close.len(), raw_lines(close.len(), 9).peak_bytes)?;
             match layout {
                 Layout::Positions(rows) => raw::ttm_squeeze_on_with_workspace(
-                    [high, low, close], n, [bb_mult, kc_mult], origin.saturating_add(rows.start), Some(&workspace),
+                    [high, low, close], n, [bb_mult, kc_mult], origin.saturating_add(rows.start), &workspace,
                 ),
                 Layout::Selected(positions) => raw::ttm_squeeze_on_selected_with_workspace(
-                    [high, low, close], n, [bb_mult, kc_mult], origin, positions, Some(&workspace),
+                    [high, low, close], n, [bb_mult, kc_mult], origin, positions, &workspace,
                 ),
             }
         },
@@ -619,7 +602,7 @@ pub fn vortex(
         [high_support.as_slice(), low_support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 8).peak_bytes)?;
-            raw::vortex_with_workspace([high, low, close], n, plus, origin, false, Some(&workspace))
+            raw::vortex_with_workspace([high, low, close], n, plus, origin, false, &workspace)
         },
     )
 }
@@ -656,9 +639,7 @@ pub fn wvad(
     evaluate([open, high, low, close, volume], warmup(n), origin, options, budget,
         |[open, high, low, close, volume], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 3).peak_bytes)?;
-            crate::pass::ValueSink::run(Some(workspace), |sink| {
-                Ok(raw::wvad_pass(open, high, low, close, volume, n, origin, sink))
-            })
+            raw::wvad_pass(open, high, low, close, volume, n, origin, &workspace)
         })
 }
 

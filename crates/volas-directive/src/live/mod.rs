@@ -3,10 +3,8 @@
 
 use std::sync::Arc;
 
-use volas_core::{
-    Column, DataFrame, IndicatorOptions, MaterializationPlan, MemoryBudget, Result, SeededHashMap,
-    SliceMode, VolasError,
-};
+use volas_core::{Column, DataFrame, MaterializationPlan, MemoryBudget, Result, SeededHashMap, SliceMode, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::types::Ast;
 
@@ -20,6 +18,7 @@ mod lead;
 mod mutate;
 pub mod namespace;
 mod publish;
+mod service;
 mod snapshot;
 mod state_binding;
 mod state_buffer;
@@ -35,12 +34,27 @@ pub use self::history::{
 };
 pub(crate) use self::lead::{lead_frame_in, lead_frame_metadata_bytes};
 pub use self::publish::{CachePublication, CacheStates, RawCheckpointRebind};
+pub use self::service::{CachedColumn, ResolvedColumn};
 pub use self::snapshot::{BoundStateWords, Carried, ComputedContinuation, LiveContinuation};
 pub use self::state_buffer::{StateBuffer, StateSnapshot};
-pub use self::window::{BoundRejection, WindowState};
+pub use self::window::BoundRejection;
+#[doc(hidden)]
+pub use self::window::{BoundedLookback, BoundedOptions, WindowState};
 
-pub(super) const STALE_BY_APPEND: &str = "an append";
-pub(super) const STALE_BY_WRITE: &str = "a column write";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StaleCause {
+    Append,
+    Write,
+}
+
+impl StaleCause {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Append => "an append",
+            Self::Write => "a column write",
+        }
+    }
+}
 
 /// Metadata for a materialized (cached) directive column.
 #[derive(Debug)]
@@ -59,7 +73,7 @@ pub struct ComputedMeta {
     pub state_before_last: Option<StateBuffer>,
     pub since: usize,
     pub(super) checkpoint: Option<CheckpointRef>,
-    pub(super) checkpoint_raw_rows: usize,
+    pub(super) checkpoint_lead_rows: usize,
     pub(super) pending: Option<CheckpointRef>,
     pub(super) anchors: Anchors,
     pub(super) lost: Option<VolasError>,
@@ -73,7 +87,7 @@ pub struct LiveFrame {
     pub(super) computed: SeededHashMap<Arc<str>, ComputedMeta>,
     pub(super) first_computed: Option<usize>,
     pub(super) origin: usize,
-    pub(super) stale_by: &'static str,
+    pub(super) stale_by: StaleCause,
     lead: Option<lead::Lead>,
     pub(super) raw_checkpoints: usize,
     source: generation::SourceDirectory,
@@ -82,7 +96,7 @@ pub struct LiveFrame {
 
 impl Clone for LiveFrame {
     fn clone(&self) -> Self {
-        self.try_clone()
+        self.try_clone(&mut MemoryBudget::host_default())
             .expect("LiveFrame::clone failed to fork continuation state")
     }
 }
@@ -94,6 +108,10 @@ type ContinuedColumns = (
 
 impl LiveFrame {
     /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Memory`] if initial source tracking storage cannot be allocated.
     pub fn new(frame: DataFrame) -> Result<Self> {
         let source = generation::SourceDirectory::new(0..frame.height())?;
         Ok(Self {
@@ -101,7 +119,7 @@ impl LiveFrame {
             computed: SeededHashMap::default(),
             first_computed: None,
             origin: 0,
-            stale_by: STALE_BY_APPEND,
+            stale_by: StaleCause::Append,
             lead: None,
             raw_checkpoints: 0,
             source,
@@ -110,6 +128,7 @@ impl LiveFrame {
     }
 
     /// Wrap a pure tabular [`DataFrame`] with a bounded [`WindowState`].
+    #[doc(hidden)]
     pub fn with_window(frame: DataFrame, window: WindowState) -> Result<Self> {
         let mut live = Self::new(frame)?;
         live.window = Some(window);
@@ -128,12 +147,13 @@ impl LiveFrame {
         self.frame.width()
     }
 
-    /// Fallible clone sharing copy-on-write column buffers and forking continuation state.
-    pub fn try_clone(&self) -> Result<Self> {
-        self.try_clone_in(&mut MemoryBudget::host_default())
-    }
-
-    pub(crate) fn try_clone_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+    /// Fallible clone sharing copy-on-write column buffers and forking continuation state
+    /// within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Memory`] if cloning frame metadata or continuation state exceeds `budget`.
+    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let mut computed = SeededHashMap::default();
         for (k, v) in &self.computed {
             computed.insert(Arc::clone(k), v.forked_in(self.origin, budget)?);
@@ -153,6 +173,7 @@ impl LiveFrame {
 
     /// Install a bounded [`WindowState`] on this live frame, recording any
     /// already-cached computed columns as declared if `window.declared()` is empty.
+    #[doc(hidden)]
     pub fn set_window(&mut self, mut window: WindowState) {
         if window.declared().is_empty() && !self.computed.is_empty() {
             let cached: Vec<String> = self
@@ -168,6 +189,7 @@ impl LiveFrame {
     }
 
     /// Record a canonical declared column name on this frame's bounded window.
+    #[doc(hidden)]
     pub fn declare_window_column(&mut self, canonical: String) {
         if let Some(window) = &mut self.window {
             window.add_declared(canonical);
@@ -175,6 +197,7 @@ impl LiveFrame {
     }
 
     /// Keep only window declarations whose cached column is still computed on this frame.
+    #[doc(hidden)]
     pub fn prune_window_declarations(&mut self) {
         let Some(mut window) = self.window.take() else {
             return;
@@ -193,6 +216,7 @@ impl LiveFrame {
     }
 
     /// Physical start row of the currently retained window and lookback margin.
+    #[doc(hidden)]
     #[inline]
     pub fn retained_start(&self) -> usize {
         self.window.as_ref().map_or(0, |w| {
@@ -212,36 +236,43 @@ impl LiveFrame {
             .all(|name| self.computed_warmed_at(name, first_visible))
     }
 
+    /// Borrow the underlying [`DataFrame`], including any cached computed columns.
     #[inline]
     pub fn frame(&self) -> &DataFrame {
         &self.frame
     }
 
+    /// Consume this live frame and return its underlying [`DataFrame`].
     #[inline]
     pub fn into_frame(self) -> DataFrame {
         self.frame
     }
 
+    /// Absolute row index of row `0` in the current physical frame.
     #[inline]
     pub fn origin(&self) -> usize {
         self.origin
     }
 
+    #[doc(hidden)]
     #[inline]
     pub fn window(&self) -> Option<&WindowState> {
         self.window.as_ref()
     }
 
+    /// Whether this live frame currently holds any cached computed columns.
     #[inline]
     pub fn has_computed(&self) -> bool {
         !self.computed.is_empty()
     }
 
+    /// Whether `name` is currently a cached computed column on this live frame.
     #[inline]
     pub fn is_computed(&self, name: &str) -> bool {
         self.computed.contains_key(name)
     }
 
+    #[doc(hidden)]
     #[inline]
     pub fn is_computed_at(&self, pos: usize) -> bool {
         self.frame
@@ -288,13 +319,13 @@ impl LiveFrame {
         self.source.select(retained, hidden, budget)
     }
 
-    /// Derive a contiguous slice `[start, end)` continuing this frame's series.
-    pub fn slice_rows(&self, start: usize, end: usize) -> Result<Self> {
-        self.slice_rows_in_budget(start, end, &mut MemoryBudget::host_default())
-    }
-
     /// Derive a contiguous slice `[start, end)` continuing this frame's series within `budget`.
-    pub fn slice_rows_in_budget(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `start > end` or `end > self.height()`, or
+    /// [`VolasError::Memory`] if slicing or retaining lead history exceeds `budget`.
+    pub fn slice_rows(
         &self,
         start: usize,
         end: usize,
@@ -389,33 +420,21 @@ impl LiveFrame {
                             },
                         };
                         if let Some(point) = promoted {
-                            let raw_rows = if point.has_raw_rows() {
-                                point.raw_rows_in_lead(Some(held))
-                            } else {
-                                crate::replay::checkpoint_raw_start(&meta.directive, &point)?
-                                    .map_or(0, |s| (point.position() + 1).saturating_sub(s))
-                            };
-                            record.checkpoint_raw_rows = raw_rows;
+                            record.checkpoint_lead_rows = point.lead_rows_required(&meta.directive)?;
                             record.checkpoint = Some(point);
                             record.pending = None;
                             record.lost = None;
                         }
                     }
                     CompactionCheckpoint::Set(Ok(cp)) => {
-                        let raw_rows = if cp.has_raw_rows() {
-                            cp.raw_rows_in_lead(Some(held))
-                        } else {
-                            crate::replay::checkpoint_raw_start(&meta.directive, &cp)?
-                                .map_or(0, |s| (cp.at + 1).saturating_sub(s))
-                        };
-                        record.checkpoint_raw_rows = raw_rows;
-                        record.checkpoint = Some(CheckpointRef::admit_owned(cp, 0, budget)?);
+                        record.checkpoint_lead_rows = cp.lead_rows_required(&meta.directive)?;
+                        record.checkpoint = Some(CheckpointRef::admit_staged(cp, budget)?);
                         record.pending = None;
                         record.lost = None;
                     }
                     CompactionCheckpoint::Set(Err(why)) => {
                         record.checkpoint = None;
-                        record.checkpoint_raw_rows = 0;
+                        record.checkpoint_lead_rows = 0;
                         record.pending = None;
                         record.lost = why;
                     }
@@ -430,10 +449,10 @@ impl LiveFrame {
                     .as_ref()
                     .filter(|cp| cp.position() < new_origin)
                     .cloned();
-                if let Some((point, raw_rows)) =
+                if let Some((point, lead_rows)) =
                     self.reusable_retention_checkpoint(meta, own, anchor, held, earliest)
                 {
-                    record.checkpoint_raw_rows = raw_rows;
+                    record.checkpoint_lead_rows = lead_rows;
                     record.checkpoint = Some(point);
                 } else if meta.since < earliest {
                     match crate::replay::stage_checkpoint_for_retention_in(
@@ -444,12 +463,7 @@ impl LiveFrame {
                         budget,
                     ) {
                         Ok(Some((cp, anchors))) => {
-                            let raw_rows = if cp.has_raw_rows() {
-                                cp.raw_rows_in_lead(Some(held))
-                            } else {
-                                crate::replay::checkpoint_raw_start(&meta.directive, &cp)?
-                                    .map_or(0, |s| (cp.at + 1) - s)
-                            };
+                            let lead_rows = cp.lead_rows_required(&meta.directive)?;
                             let mut staged_bytes = crate::exec_resume::history::checkpoint_bytes(&cp);
                             if !anchors.is_empty() {
                                 staged_bytes = staged_bytes.saturating_add(
@@ -459,11 +473,11 @@ impl LiveFrame {
                                         .sum::<u128>(),
                                 );
                             }
-                            record.checkpoint_raw_rows = raw_rows;
-                            record.checkpoint = Some(CheckpointRef::admit_owned(cp, 0, budget)?);
                             if staged_bytes > 0 {
                                 budget.charge_persistent(1, staged_bytes, "staged slice checkpoints")?;
                             }
+                            record.checkpoint_lead_rows = lead_rows;
+                            record.checkpoint = Some(CheckpointRef::admit_staged(cp, budget)?);
                             if !anchors.is_empty() {
                                 volas_core::reserve_row_storage(1, "staged slice anchors", |n| {
                                     staged_anchors.try_reserve(n)
@@ -474,7 +488,7 @@ impl LiveFrame {
                         Ok(None) => {}
                         Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
                             record.checkpoint = None;
-                            record.checkpoint_raw_rows = 0;
+                            record.checkpoint_lead_rows = 0;
                             record.pending = None;
                             record.lost = Some(error);
                         }
@@ -612,7 +626,7 @@ impl LiveFrame {
             admitted.finish();
             let sliced = self.frame.same_schema(columns, index)?;
             for (name, anchors) in staged_anchors {
-                self.keep_computed_anchors_in(&name, anchors, &mut scope)?;
+                self.keep_staged_anchors_in(&name, anchors, &mut scope)?;
             }
             scope.commit();
             let mut live = Self {
@@ -678,6 +692,7 @@ impl LiveFrame {
     }
 
     /// Compact the head of a windowed frame once physical height reaches `drop_bound()`.
+    #[doc(hidden)]
     pub fn compact_tail(&mut self, budget: &mut MemoryBudget) -> Result<()> {
         let Some(window) = self.window.as_ref() else {
             return Ok(());
@@ -689,16 +704,42 @@ impl LiveFrame {
         self.compact_to(capacity, budget)
     }
 
-    /// Refresh stale cached columns on this live frame.
+    /// Recompute the stale tail of cached directive columns on this live frame.
+    ///
+    /// When `only` is `Some(name)`, only that cached column is refreshed; when `None`,
+    /// every stale cached column is refreshed. Each column refresh is a single
+    /// transaction: either its updated values and continuation state are published
+    /// together, or the column is left unchanged. Any memory allocation required for
+    /// recomputation or publication is charged to `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if evaluating a stale directive fails (for example due to
+    /// numeric overflow, precision loss, NaN policy, or missing history/checkpoint
+    /// state) or if `budget` refuses an allocation.
     pub fn refresh_cached(
         &mut self,
         only: Option<&str>,
-        window: Option<crate::frame_runtime::CacheWindow>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let window = self.cache_window();
+        crate::frame_runtime::refresh_cached(self, only, window, budget).1
+    }
+
+    /// Refresh stale cached columns on this live frame, returning whether any column
+    /// was published alongside the refresh result.
+    #[doc(hidden)]
+    pub fn refresh_cached_reporting(
+        &mut self,
+        only: Option<&str>,
+        budget: &mut MemoryBudget,
     ) -> (bool, Result<()>) {
-        crate::frame_runtime::refresh_cached(self, only, window)
+        let window = self.cache_window();
+        crate::frame_runtime::refresh_cached(self, only, window, budget)
     }
 
     /// Replay a cached directive column from its retained checkpoint or frame history.
+    #[doc(hidden)]
     pub fn replay_cached(
         &mut self,
         name: &str,
@@ -711,6 +752,13 @@ impl LiveFrame {
     }
 
     /// Evaluate and install a directive as a cached computed column on this live frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Overflow`] if `self.origin() + self.height()` exceeds `2^53`,
+    /// [`VolasError::Value`] if the column conflicts with active continuation history or window
+    /// bounds, [`VolasError::Memory`] if allocation exceeds `budget`, or any directive binding or
+    /// evaluation error.
     pub fn install_computed(
         &mut self,
         name: &str,
@@ -722,6 +770,7 @@ impl LiveFrame {
     }
 
     /// Execute a bound directive over `data` starting at `self.origin() + offset`.
+    #[doc(hidden)]
     pub fn execute_at(
         &self,
         data: &DataFrame,
@@ -731,13 +780,16 @@ impl LiveFrame {
         resident: u128,
     ) -> Result<Column> {
         let bound = crate::bind::bind_for_execution(data, node)?;
-        crate::exec::execute_frame(
-            crate::operands::Frame::from(data)
+        let mut budget = MemoryBudget::host_default();
+        let ws = budget.workspace("directive execution");
+        crate::exec::execute_frame_in(
+            crate::operands::Frame::new(data, &ws)
                 .with_origin(self.origin + offset)
                 .with_proof(self)
                 .with_options(options),
             &bound,
             resident,
+            &mut budget,
         )
     }
 }

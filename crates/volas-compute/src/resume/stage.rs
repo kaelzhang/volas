@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Result};
+use volas_core::Result;
+use crate::Clock;
 
 use super::classic::Streak;
 use super::ring::{Window, WindowKind, WindowSpec};
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::column_kernel::gain_loss::GainLossActivity;
 use crate::column_kernel::hilbert::HilbertActivity;
-use crate::raw::indicators::MaStage;
+use crate::raw::indicators::{FiniteKind, MaKind, MaStage, RecursiveKind};
 use crate::raw::smoothing::{SmoothingCodec, Stage};
 
 impl StageSpecs {
@@ -143,8 +144,9 @@ impl StageSpecs {
             let count = self.len() as u128;
             // Each bank has either uniform stage widths or widths linear in
             // period, plus the finite window's packed validity track.
-            let (words, bytes) = if matches!(matype, 0 | 2 | 5 | 6) {
-                ring::bank_sizes(min_period, max_period, matype)?
+            let ma_kind = MaKind::from_matype(matype).expect("validated MAVP matype");
+            let (words, bytes) = if ma_kind.is_windowed() {
+                ring::bank_sizes(min_period, max_period, ma_kind)?
             } else {
                 let identity = usize::from(min_period == 1);
                 let (first_words, first_bytes) = if identity == 1 {
@@ -207,7 +209,7 @@ impl StageSpecs {
                 min_period,
                 max_period,
                 matype,
-            } => !(matype == 7 && min_period <= max_period && max_period > 1),
+            } => !(MaKind::from_matype(matype).is_some_and(MaKind::is_mama) && min_period <= max_period && max_period > 1),
         }
     }
 
@@ -218,7 +220,7 @@ impl StageSpecs {
                 let stage = stages[index];
                 if stage.parameters().0 == 1 {
                     // The other recursive leg carries any permanent NaN poison.
-                    StageSpec::Window(WindowSpec::new(1, 1, WindowKind::Average(0)))
+                    StageSpec::Window(WindowSpec::new(1, 1, WindowKind::Average(FiniteKind::Sma)))
                 } else {
                     StageSpec::ma_with_precision(stage, true).bank()
                 }
@@ -247,26 +249,23 @@ impl StageSpec {
     }
 
     pub(super) fn ma_with_precision(stage: MaStage, extended: bool) -> Self {
-        let (period, kind) = stage.parameters();
-        match kind {
-            1 | 3 | 4 | 8 => Self::Smooth {
-                codec: SmoothingCodec::ema(period),
-                kind,
-                stages: match kind {
-                    3 => 2,
-                    4 => 3,
-                    8 => 6,
-                    _ => 1,
+        let (period, _) = stage.parameters();
+        match stage.kind() {
+            MaKind::Recursive(kind) => match kind.cascade_stages() {
+                Some(stages) => Self::Smooth {
+                    codec: SmoothingCodec::ema(period),
+                    kind,
+                    stages,
+                    extended: extended || !matches!(kind, RecursiveKind::Dema | RecursiveKind::Tema),
                 },
-                extended: extended || !matches!(kind, 3 | 4),
+                None if kind == RecursiveKind::Kama => Self::Window(WindowSpec::new(
+                    period.saturating_add(1),
+                    1,
+                    WindowKind::Kama,
+                )),
+                None => Self::Mama,
             },
-            6 => Self::Window(WindowSpec::new(
-                period.saturating_add(1),
-                1,
-                WindowKind::Kama,
-            )),
-            7 => Self::Mama,
-            _ => Self::Window(WindowSpec::new(period, 1, WindowKind::Average(kind))),
+            MaKind::Finite(kind) => Self::Window(WindowSpec::new(period, 1, WindowKind::Average(kind))),
         }
     }
 
@@ -314,7 +313,7 @@ impl StageSpec {
     pub(super) fn start(self, workspace: &AdmittedWorkspace) -> Result<StageState> {
         Ok(match self {
             Self::Smooth { codec, kind, .. } => {
-                StageState::Smooth([Stage::cascade(codec, kind == 8); 6])
+                StageState::Smooth([Stage::cascade(codec, kind.is_t3()); 6])
             }
             Self::Mama => StageState::Mama(HilbertActivity::new(MAMA_STAGE)),
             Self::MassCascade => StageState::Smooth([Stage::periodic(mass_cascade()); 6]),
@@ -336,7 +335,7 @@ impl StageSpec {
                 stages: count,
                 ..
             } => {
-                let mut stages = [Stage::cascade(codec, kind == 8); 6];
+                let mut stages = [Stage::cascade(codec, kind.is_t3()); 6];
                 let mut end = cursor
                     .last_observation
                     .map_or(cursor.history_start, |row| row + 1);
@@ -356,18 +355,20 @@ impl StageSpec {
                 Ok(StageState::Smooth(stages))
             }
             Self::MassCascade => {
-                let first = Stage::read_extended(
+                let first = Stage::read(
                     mass_cascade(),
                     &words.array::<{ Stage::WORDS }>(0),
                     &cursor.range(),
                     false,
+                    true,
                 )
                 .ok_or_else(super::invalid_state)?;
-                let second = Stage::read_extended(
+                let second = Stage::read(
                     mass_cascade(),
                     &words.array::<{ Stage::WORDS }>(Stage::WORDS),
                     &cursor.range(),
                     false,
+                    true,
                 )
                 .ok_or_else(super::invalid_state)?;
                 if first.last_observation() != cursor.last_observation
@@ -450,15 +451,12 @@ impl StageSpec {
         else {
             unreachable!("smoothing specification");
         };
-        if extended {
-            Stage::read_extended(codec, words, range, kind == 8)
-        } else {
-            Stage::read(codec, words, range, kind == 8)
-        }
+        Stage::read(codec, words, range, kind.is_t3(), extended)
     }
 }
 
 impl StageState {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
         &mut self,
         spec: StageSpec,
@@ -467,6 +465,7 @@ impl StageState {
         value: Option<f64>,
         clock: Clock,
         options: IndicatorOptions,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Option<Projection>> {
         Ok(match (self, spec) {
             (Self::Smooth(stages), spec @ StageSpec::Smooth { .. }) => {
@@ -499,7 +498,7 @@ impl StageState {
                     &[value],
                     options.window_clock,
                     clock,
-                    None,
+                    workspace,
                 )?
                 .map(Projection::value),
             _ => unreachable!("stage and mathematical state have the same specification"),

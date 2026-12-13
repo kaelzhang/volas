@@ -39,7 +39,7 @@ impl VolatilityActivity {
     ) -> Result<Option<f64>> {
         let minimum = codec.seed_rows();
         let seen = self.seen.saturating_add(1).min(minimum);
-        if self.poisoned || values.iter().any(|value| value.is_nan()) {
+        if !codec.is_memoryless_tr() && (self.poisoned || values.iter().any(|value| value.is_nan())) {
             self.poisoned = true;
             self.seed = Vec::new();
             self.live = None;
@@ -88,7 +88,7 @@ impl VolatilityActivity {
         let minimum = codec.seed_rows();
         let seen = read_integer(&current[1..3]).ok_or_else(invalid_state)?;
         let next_seen = seen.saturating_add(1).min(minimum);
-        let poisoned = current[0] == 2.0 || values.iter().any(|value| value.is_nan());
+        let poisoned = !codec.is_memoryless_tr() && (current[0] == 2.0 || values.iter().any(|value| value.is_nan()));
 
         if poisoned {
             candidate.fill(0.0);
@@ -146,7 +146,8 @@ impl VolatilityActivity {
         match read_u32(words.get(0)) {
             Some(0) if seen < codec.seed_rows() => {
                 let used = 3 * seen;
-                ((0..used).all(|i| !payload.get(i).is_nan()) && payload.sub(used, payload.len - used).is_zero())
+                ((codec.is_memoryless_tr() || (0..used).all(|i| !payload.get(i).is_nan()))
+                    && payload.sub(used, payload.len - used).is_zero())
                     .then_some((seen, 0, None))
             }
             Some(1) if seen == codec.seed_rows() => {

@@ -3,10 +3,8 @@
 use volas_compute::indicators;
 use volas_compute::kernels;
 use volas_compute::window::{self, WindowError, WindowMetric, WindowRequest};
-use volas_core::{
-    Column, IndicatorOptions, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod,
-    ReductionOptions, Validity, VolasError,
-};
+use volas_core::{Column, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Validity, VolasError};
+use volas_compute::IndicatorOptions;
 
 #[test]
 fn rolling_max_period_10_respects_nan_policy_propagate_and_raise() {
@@ -119,28 +117,28 @@ fn resolve_alpha_validates_all_decay_spellings() {
 
     assert!(matches!(
         window::resolve_alpha(None, None, None, None),
-        Err(WindowError::DecaySpec(_)),
+        Err(VolasError::Value(_)),
     ));
     assert!(matches!(
         window::resolve_alpha(Some(1.0), Some(2.0), None, None),
-        Err(WindowError::DecaySpec(_)),
+        Err(VolasError::Value(_)),
     ));
     assert!(matches!(
         window::resolve_alpha(Some(-1.0), None, None, None),
-        Err(WindowError::DecaySpec(_)),
+        Err(VolasError::Value(_)),
     ));
     assert!(matches!(
         window::resolve_alpha(None, Some(0.5), None, None),
-        Err(WindowError::DecaySpec(_)),
+        Err(VolasError::Value(_)),
     ));
     assert!(matches!(
         window::resolve_alpha(None, None, Some(0.0), None),
-        Err(WindowError::DecaySpec(_)),
+        Err(VolasError::Value(_)),
     ));
-    assert!(matches!(
+    assert_eq!(
         window::resolve_alpha(None, None, None, Some(0.0)),
-        Err(WindowError::Alpha),
-    ));
+        Err(WindowError::Alpha.into()),
+    );
 }
 
 #[test]
@@ -148,18 +146,24 @@ fn validate_rank_rejects_first_and_dense_and_quantile_uses_typed_interpolation()
     assert!(window::validate_rank(RankMethod::Average).is_ok());
     assert!(window::validate_rank(RankMethod::Min).is_ok());
     assert!(window::validate_rank(RankMethod::Max).is_ok());
-    assert!(matches!(window::validate_rank(RankMethod::First), Err(WindowError::Rank(_))));
-    assert!(matches!(window::validate_rank(RankMethod::Dense), Err(WindowError::Rank(_))));
+    assert_eq!(
+        window::validate_rank(RankMethod::First),
+        Err(WindowError::Rank("first".into()).into()),
+    );
+    assert_eq!(
+        window::validate_rank(RankMethod::Dense),
+        Err(WindowError::Rank("dense".into()).into()),
+    );
 
     assert!(window::validate_quantile(0.5, QuantileInterpolation::Linear).is_ok());
-    assert!(matches!(
+    assert_eq!(
         window::validate_quantile(-0.1, QuantileInterpolation::Midpoint),
-        Err(WindowError::Quantile),
-    ));
-    assert!(matches!(
+        Err(WindowError::Quantile.into()),
+    );
+    assert_eq!(
         window::validate_quantile(f64::NAN, QuantileInterpolation::Nearest),
-        Err(WindowError::Quantile),
-    ));
+        Err(WindowError::Quantile.into()),
+    );
 
     let col = Column::f64(vec![3.0, 1.0, 2.0, 2.0]);
     let mut budget = MemoryBudget::with_cap(None);

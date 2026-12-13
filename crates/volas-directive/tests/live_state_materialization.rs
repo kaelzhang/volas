@@ -113,7 +113,7 @@ fn make_ring_buffer(count: usize, value: f64) -> StateBuffer {
         Column::f64(vec![1.0]),
         [Some(vec![value; count].try_into().unwrap()), None],
     );
-    frame.append_rows(&make(2.0)).unwrap();
+    frame.append_rows(&make(2.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let layout = [RingLayout {
         reach: 0,
         slots: 0,
@@ -427,7 +427,7 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
         Some(vec![2.0])
     );
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
-    frame.append_folded(&bar, true).unwrap();
+    frame.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let step = frame
         .advance_computed("ema", |df, session| {
             session
@@ -535,7 +535,7 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
         frame
             .append_rows(
                 &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap(),
-            )
+             &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let held = frame.computed_resume_buffer("ema").unwrap().clone();
         (frame, held)

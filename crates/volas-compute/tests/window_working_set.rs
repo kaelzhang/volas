@@ -3,7 +3,8 @@ use std::cell::Cell;
 use std::ptr;
 
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{Clock, Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_compute::Clock;
 use volas_numeric::wide::{Wide, WideSum};
 
 thread_local! {

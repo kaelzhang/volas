@@ -80,17 +80,14 @@ fn van_herk_in(
     out: &mut [f64],
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     live: u128,
 ) -> volas_core::Result<()> {
     let n = src.len();
     if period == 0 || period > n {
         return Ok(());
     }
-    let mut suffix = match workspace {
-        Some(workspace) => workspace.alloc_vec(period, live)?,
-        None => volas_core::reserve_rows(period, "van herk suffix")?,
-    };
+    let mut suffix = workspace.alloc_vec(period, live)?;
     suffix.resize(period, ident);
     let mut previous = &src[..period];
     let first = previous.iter().copied().fold(ident, &reduce);
@@ -128,32 +125,23 @@ pub(crate) fn rolling_max_min_in(
     high: &[f64],
     low: &[f64],
     period: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     live: u128,
 ) -> volas_core::Result<(Vec<f64>, Vec<f64>)> {
     let n = high.len();
     if n != low.len() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut hh = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, live)?,
-        None => volas_core::reserve_rows(n, "rolling extrema high")?,
-    };
+    let mut hh = workspace.alloc_vec(n, live)?;
     let hh_live = live.saturating_add(hh.capacity() as u128 * size_of::<f64>() as u128);
-    let mut ll = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, hh_live)?,
-        None => volas_core::reserve_rows(n, "rolling extrema low")?,
-    };
+    let mut ll = workspace.alloc_vec(n, hh_live)?;
     hh.resize(n, f64::NAN);
     ll.resize(n, f64::NAN);
     if period == 0 || period > n {
         return Ok((hh, ll));
     }
     let both_live = hh_live.saturating_add(ll.capacity() as u128 * size_of::<f64>() as u128);
-    let mut suffix = match workspace {
-        Some(workspace) => workspace.alloc_vec(period, both_live)?,
-        None => volas_core::reserve_rows(period, "rolling extrema suffix")?,
-    };
+    let mut suffix = workspace.alloc_vec(period, both_live)?;
     suffix.resize(period, (f64::NEG_INFINITY, f64::INFINITY));
     rolling_max_min_into(high, low, period, &mut hh, &mut ll, &mut suffix);
     Ok((hh, ll))
@@ -232,13 +220,10 @@ fn rolling_extremum_in(
     period: usize,
     reduce: impl Fn(f64, f64) -> f64,
     ident: f64,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let mut result = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, 0)?,
-        None => volas_core::reserve_rows(n, "rolling extremum output")?,
-    };
+    let mut result = workspace.alloc_vec(n, 0)?;
     result.resize(n, f64::NAN);
     if period == 0 || period > n {
         return Ok(result);
@@ -255,7 +240,7 @@ fn rolling_extremum_in(
 pub(crate) fn rolling_min_in(
     data: &[f64],
     period: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     rolling_extremum_in(data, period, f64::min, f64::INFINITY, workspace)
 }
@@ -264,7 +249,7 @@ pub(crate) fn rolling_min_in(
 pub(crate) fn rolling_max_in(
     data: &[f64],
     period: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     rolling_extremum_in(data, period, f64::max, f64::NEG_INFINITY, workspace)
 }

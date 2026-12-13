@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::exact::{Center, Csum, Exact};
+use crate::exact::{Center, Csum};
 use crate::ieee::{BAND_LIMIT, binade, shift, two_sum};
 use crate::scale::widened;
 use crate::wide::{Wide, WideExpansion, WideSum};
@@ -184,13 +184,33 @@ pub fn value_minus_window_mean(value: f64, sum: &Csum, period: usize, recover: i
     delta
 }
 
-/// Exact comparison of `cur[0] + cur[1] + cur[2]` against `prev[0] + prev[1] + prev[2]`
-/// for finite operands. A non-finite operand makes the comparison indeterminate.
+/// Exact comparison of `cur[0] + cur[1] + cur[2]` against `prev[0] + prev[1] + prev[2]`.
+/// Signed infinities participate per IEEE 754; returns `None` only when either sum is `NaN`.
 #[cold]
 #[inline(never)]
 pub fn compare_sum3(cur: [f64; 3], prev: [f64; 3]) -> Option<Ordering> {
-    if cur.iter().chain(&prev).any(|x| !x.is_finite()) {
-        return None;
+    let special = |xs: [f64; 3]| -> Option<f64> {
+        let (mut pos, mut neg) = (false, false);
+        for x in xs {
+            if x.is_nan() {
+                return Some(f64::NAN);
+            }
+            if x.is_infinite() {
+                if x.is_sign_positive() { pos = true; } else { neg = true; }
+            }
+        }
+        match (pos, neg) {
+            (true, true) => Some(f64::NAN),
+            (true, false) => Some(f64::INFINITY),
+            (false, true) => Some(f64::NEG_INFINITY),
+            (false, false) => None,
+        }
+    };
+    let (cs, ps) = (special(cur), special(prev));
+    if cs.is_some() || ps.is_some() {
+        let cv = cs.unwrap_or(0.0);
+        let pv = ps.unwrap_or(0.0);
+        return cv.partial_cmp(&pv);
     }
     let mut sum = WideSum::default();
     for x in cur {
@@ -370,20 +390,25 @@ pub fn scaled_ratio_product(a: f64, b: f64, c: f64, d: f64, factor: f64) -> f64 
 }
 
 /// The mean `Σ weight·value / n` of a window from its exact sum, or — where finite rows
-/// carried that sum past the range — from the window's own `rows` (`(weight, value)`).
+/// carried that sum past the range — from the window's own `rows` (`(weight, value)`)
+/// under `budget`.
 #[inline(always)]
-pub fn mean<R: Iterator<Item = (f64, f64)>>(sum: &crate::exact::Csum, n: f64, rows: impl FnOnce() -> R) -> f64 {
+pub fn try_mean_in<R: Iterator<Item = (f64, f64)>>(
+    sum: &crate::exact::Csum, n: f64, rows: impl FnOnce() -> R, budget: &crate::SpillBudget,
+) -> Result<f64, crate::SpillExhausted> {
     let mean = sum.mean(n);
     // Self-subtraction is zero exactly for a finite mean.
     #[allow(clippy::eq_op)]
-    if mean - mean == 0.0 { mean } else { mean_of(rows(), n) }
+    if mean - mean == 0.0 { Ok(mean) } else { try_mean_of_in(rows(), n, budget) }
 }
 
-/// Read a weighted sum from its original factors and divide before rounding.
+/// Read a weighted sum from its original factors and divide before rounding under `budget`.
 #[cold]
 #[inline(never)]
-pub fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
-    let mut sum = Exact::default();
+pub fn try_mean_of_in(
+    rows: impl Iterator<Item = (f64, f64)>, n: f64, budget: &crate::SpillBudget,
+) -> Result<f64, crate::SpillExhausted> {
+    let mut sum = crate::exact::ExactExpansion::with_budget(Some(budget));
     #[cfg(any(test, volas_test_work))]
     let mut visited = 0usize;
     for (w, v) in rows {
@@ -391,11 +416,11 @@ pub fn mean_of(rows: impl Iterator<Item = (f64, f64)>, n: f64) -> f64 {
         {
             visited += 1;
         }
-        sum.add_product(w, v);
+        sum.try_add_product(w, v)?;
     }
     #[cfg(any(test, volas_test_work))]
     crate::exact::work::count_work(visited);
-    sum.divided_by(Wide::of(n))
+    sum.try_divided_by(Wide::of(n))
 }
 
 /// The values from `start` of a pass that wrote one that is not finite, formed again

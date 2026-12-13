@@ -352,6 +352,7 @@ impl Index {
     }
 
     /// Fallible `[start, end)` slice admitted against `budget`.
+    #[doc(hidden)]
     pub fn try_slice_in_budget(
         &self,
         start: usize,
@@ -363,6 +364,7 @@ impl Index {
     }
 
     /// Fallible `[start, end)` slice admitted against host physical memory.
+    #[doc(hidden)]
     pub fn try_slice(&self, start: usize, end: usize) -> Result<Index> {
         self.try_slice_in_budget(start, end, &mut crate::MemoryBudget::host_default())
     }

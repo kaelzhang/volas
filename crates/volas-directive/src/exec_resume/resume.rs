@@ -5,7 +5,8 @@ use std::ops::Range;
 use crate::live::Checkpoint;
 use crate::operands::Frame;
 use crate::types::Ast;
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Result};
+use volas_core::{Column, DataFrame, MemoryBudget, Result};
+use volas_compute::IndicatorOptions;
 
 use super::bound;
 
@@ -21,7 +22,8 @@ pub fn execute_resume(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Option<(Column, Checkpoint)>> {
-    execute_resume_in(Frame::from(df).with_options(options), node, state, rows, since, budget)
+    let ws = budget.workspace("directive resume");
+    execute_resume_in(Frame::new(df, &ws).with_options(options), node, state, rows, since, budget)
 }
 
 pub(crate) fn execute_resume_in(
@@ -66,19 +68,18 @@ pub(crate) fn execute_resume_in(
         }
         _ => return Ok(None),
     };
-    let admitted = frame.with_storage(Some(&storage));
+    let admitted = frame.with_storage(&storage);
     let Some((values, point)) = super::history::replay_in(admitted, &node, state, end, since)?
     else { return Ok(None); };
     // An explicit checkpoint can be taken to a frame whose covered head was
     // removed. The cache path keeps raw coverage for as long as it is available.
     let resident = values.allocated_bytes() + super::history::checkpoint_bytes(state);
     let closed_at = point.binding().covered.end;
-    let point = super::history::retain_checkpoint_in(
+    let point = super::history::retain_checkpoint(
         admitted.with_resident(resident),
         &node,
         point,
         closed_at,
-        &mut scope,
     )?;
     scope.charge_persistent(
         values.len(),

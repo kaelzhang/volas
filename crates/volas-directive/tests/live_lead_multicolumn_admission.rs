@@ -90,7 +90,7 @@ fn lead_before_and_combined_slice_plus_lead_admit_total_bytes() {
         lead_rows,
     );
     assert!(matches!(
-        df.slice_rows(nrows - 1, nrows),
+        df.slice_rows(nrows - 1, nrows, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
     let mut compact_df = df.clone();
@@ -109,7 +109,7 @@ fn lead_before_and_combined_slice_plus_lead_admit_total_bytes() {
         Column::f64(vec![1.0; nrows]),
         lead_rows,
     );
-    assert!(matches!(combo.slice_rows(4, 8), Err(VolasError::Memory(_))));
+    assert!(matches!(combo.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
     let mut combo_compact = combo.clone();
     assert!(matches!(
         combo_compact.compact_to(4, &mut MemoryBudget::host_default()),
@@ -135,7 +135,7 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
     install_window(&mut df, "ma_long", Column::f64(vec![2.0; nrows]), full_lead);
 
     // 2 * 6 >= 10 -> zero-copy shared lead, while visible row 9 is empty.
-    let mut sub = df.slice_rows(nrows - 1, nrows).unwrap();
+    let mut sub = df.slice_rows(nrows - 1, nrows, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(sub.lead_rows(), full_lead);
 
     // drop_columns triggers Lead::trimmed(3) -> MemoryError, no panic.
@@ -268,7 +268,7 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
         .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
         .unwrap();
     // Selecting [1, 4) needs 1 own row + 2 older lead rows + 2 raw checkpoint rows -> MemoryError.
-    assert!(matches!(frame.slice_rows(1, 4), Err(VolasError::Memory(_))));
+    assert!(matches!(frame.slice_rows(1, 4, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
     // Also exercise led with fixed-width numeric join + absent lead column.
     let small_vis = with_origin(
         DataFrame::new(
@@ -303,7 +303,7 @@ fn small_frame_lead_trim_succeeds_across_column_and_cell_writes() {
     install_window(&mut base, "ma_long", Column::f64(vec![2.0; 10]), 6);
 
     // set_data_column on ma_long trims lead from 6 to 2.
-    let mut via_set = base.slice_rows(9, 10).unwrap();
+    let mut via_set = base.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(via_set.lead_rows(), 6);
     via_set
         .set_data_column("ma_long", Column::f64(vec![9.0]), 0)
@@ -311,14 +311,14 @@ fn small_frame_lead_trim_succeeds_across_column_and_cell_writes() {
     assert_eq!(via_set.lead_rows(), 2);
 
     // set_computed on existing ma_long resets since=origin and trims lead from 6 to 2.
-    let mut via_mark = base.slice_rows(9, 10).unwrap();
+    let mut via_mark = base.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     via_mark
         .set_computed("ma_long", dummy_ast(), window_reach(6))
         .unwrap();
     assert_eq!(via_mark.lead_rows(), 2);
 
     // apply_cell_writes on ma_long trims lead from 6 to 2; then on ma_short trims lead to 0.
-    let mut via_cell = base.slice_rows(9, 10).unwrap();
+    let mut via_cell = base.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let pos_long = via_cell
         .frame()
         .names()

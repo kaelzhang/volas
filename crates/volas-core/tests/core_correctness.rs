@@ -177,20 +177,19 @@ fn exact_into_float_wide_preserves_64_bit_integer_precision() {
 #[test]
 fn plan_replace_rejects_non_unit_replacement_column_without_panicking() {
     let col = Column::str(vec!["a".into()]);
-    let planned = col
+    let err = col
         .plan_replace(|_| true, || Ok::<_, VolasError>(Column::str(vec![])))
-        .unwrap();
-    let _ = planned.op();
-    let err = planned.run().unwrap_err();
+        .err()
+        .expect("empty replacement cell must fail at plan_replace");
     assert!(matches!(err, VolasError::Shape(_)), "got {err:?}");
 
-    let planned2 = col
+    let err2 = col
         .plan_replace(
             |_| true,
             || Ok::<_, VolasError>(Column::str(vec!["x".into(), "y".into()])),
         )
-        .unwrap();
-    let err2 = planned2.run().unwrap_err();
+        .err()
+        .expect("multi-row replacement cell must fail at plan_replace");
     assert!(matches!(err2, VolasError::Shape(_)), "got {err2:?}");
 }
 
@@ -213,4 +212,162 @@ fn validity_slice_and_and_validate_bounds_and_lengths() {
     assert!(matches!(b.and(&a), Err(VolasError::Shape(_))));
     assert!(matches!(v.take(&[3]), Err(VolasError::Index(_))));
     assert!(matches!(p.take(&[3]), Err(VolasError::Index(_))));
+}
+
+#[test]
+fn integer_sum_and_prod_accumulate_widely_and_check_only_final_result() {
+    use volas_core::{MemoryBudget, Reduction, ReductionOptions, Scalar};
+    let mut budget = MemoryBudget::host_default();
+    let opts = ReductionOptions::default();
+
+    let col = Column::i64(vec![i64::MAX, 1, -1]);
+    assert_eq!(
+        col.reduce(Reduction::Sum, None, opts, &mut budget).unwrap(),
+        Scalar::I64(i64::MAX)
+    );
+    let col_min = Column::i64(vec![i64::MIN, -1, 1]);
+    assert_eq!(
+        col_min.reduce(Reduction::Sum, None, opts, &mut budget).unwrap(),
+        Scalar::I64(i64::MIN)
+    );
+    let col_over = Column::i64(vec![i64::MAX, 1]);
+    assert!(matches!(
+        col_over.reduce(Reduction::Sum, None, opts, &mut budget),
+        Err(VolasError::Overflow(_))
+    ));
+
+    let prod_flip = Column::i64(vec![i64::MIN, -1, -1]);
+    assert_eq!(
+        prod_flip.reduce(Reduction::Prod, None, opts, &mut budget).unwrap(),
+        Scalar::I64(i64::MIN)
+    );
+    let prod_zero = Column::i64(vec![i64::MAX, 2, 0]);
+    assert_eq!(
+        prod_zero.reduce(Reduction::Prod, None, opts, &mut budget).unwrap(),
+        Scalar::I64(0)
+    );
+    let prod_over = Column::i64(vec![i64::MAX, 2]);
+    assert!(matches!(
+        prod_over.reduce(Reduction::Prod, None, opts, &mut budget),
+        Err(VolasError::Overflow(_))
+    ));
+}
+
+#[test]
+fn float32_unary_reductions_return_float32_in_core() {
+    use volas_core::{reduce_scalars, MemoryBudget, QuantileInterpolation, Reduction, ReductionOptions, Scalar};
+    let mut budget = MemoryBudget::host_default();
+    let opts = ReductionOptions::default();
+    let col = Column::f32(vec![1.0, 2.0, 3.0, 4.0]);
+    for op in [
+        Reduction::Sum,
+        Reduction::Prod,
+        Reduction::Min,
+        Reduction::Max,
+        Reduction::Mean,
+        Reduction::Var { ddof: 1 },
+        Reduction::Std { ddof: 1 },
+        Reduction::Sem { ddof: 1 },
+        Reduction::Skew,
+        Reduction::Kurt,
+        Reduction::Median,
+        Reduction::Quantile { q: 0.5, interpolation: QuantileInterpolation::Linear },
+    ] {
+        let val = col.reduce(op, None, opts, &mut budget).unwrap();
+        assert_eq!(val.dtype(), DType::F32, "Column::reduce({op:?}) on F32 must return F32, got {val:?}");
+    }
+    let scalars = [Scalar::F32(1.0), Scalar::F32(2.0), Scalar::F32(3.0)];
+    let mean = reduce_scalars(&scalars, Reduction::Mean, opts, &mut budget).unwrap();
+    assert_eq!(mean, Scalar::F32(2.0));
+}
+
+#[test]
+fn datetime_text_sub_nanosecond_precision_loss_is_uniform_across_all_entries() {
+    use volas_core::{datetime, CastTarget, DatetimeParseErrors, FloatNaNMode, Tz};
+    let expected = datetime::parse_ns("2024-01-07 00:00:00.123456789").unwrap();
+
+    // 1. Auto-infer
+    assert!(matches!(
+        datetime::parse_ns("2024-01-07 00:00:00.1234567891"),
+        Err(VolasError::PrecisionLoss(_))
+    ));
+    assert_eq!(
+        datetime::parse_ns("2024-01-07 00:00:00.123456789000").unwrap(),
+        expected
+    );
+    assert!(matches!(
+        datetime::parse_ns("2024-01-07T00:00:00.1234567891Z"),
+        Err(VolasError::PrecisionLoss(_))
+    ));
+
+    // 2. Explicit formats: %+, %.f, %f
+    for (lossy, exact, fmt) in [
+        ("2024-01-07T00:00:00.1234567891Z", "2024-01-07T00:00:00.123456789000Z", "%+"),
+        ("2024-01-07 00.1234567891", "2024-01-07 00.123456789000", "%F %S%.f"),
+        ("2024-01-07 00 1234567891", "2024-01-07 00 123456789000", "%F %S %f"),
+    ] {
+        assert!(
+            matches!(datetime::parse_ns_format(lossy, fmt), Err(VolasError::PrecisionLoss(_))),
+            "lossy {lossy} with {fmt} must raise PrecisionLoss"
+        );
+        assert_eq!(
+            datetime::parse_ns_format(exact, fmt).unwrap(),
+            expected,
+            "trailing zeros {exact} with {fmt} must be accepted"
+        );
+    }
+
+    // 3. Epoch text
+    for (lossy, exact, unit, want) in [
+        ("1.0000000001", "1.000000000000", "s", 1_000_000_000i64),
+        ("1.0000001", "1.000000000", "ms", 1_000_000i64),
+        ("1.0001", "1.000000", "us", 1_000i64),
+        ("1.5", "1.000", "ns", 1i64),
+        ("1e-10", "0e-10", "s", 0i64),
+    ] {
+        assert!(
+            matches!(datetime::epoch_text_to_ns(lossy, unit), Err(VolasError::PrecisionLoss(_))),
+            "epoch {lossy} ({unit}) must raise PrecisionLoss"
+        );
+        assert_eq!(
+            datetime::epoch_text_to_ns(exact, unit).unwrap(),
+            want,
+            "epoch {exact} ({unit}) trailing zeros must be accepted"
+        );
+    }
+
+    // 4. errors='coerce' converts PrecisionLoss to NA
+    let col = Column::str(vec![
+        "2024-01-07 00:00:00.1234567891".into(),
+        "2024-01-07 00:00:00.123456789000".into(),
+    ]);
+    let target = CastTarget::Ingest {
+        unit: "ns",
+        format: None,
+        tz: &Tz::Utc,
+        errors: DatetimeParseErrors::Coerce,
+        nan_to_na: FloatNaNMode::Preserve,
+    };
+    let coerced = col.astype(target).unwrap();
+    assert!(!coerced.is_valid(0));
+    assert!(coerced.is_valid(1));
+    assert_eq!(coerced.as_datetime().unwrap()[1], expected);
+}
+
+#[test]
+fn scalar_fits_dtype_reports_exact_lossless_fit() {
+    use volas_core::Scalar;
+    assert!(Scalar::NA(DType::F64).fits_dtype(DType::Utf8));
+    assert!(Scalar::Bool(true).fits_dtype(DType::Bool));
+    assert!(!Scalar::Bool(true).fits_dtype(DType::I64));
+    assert!(Scalar::I32(1 << 24).fits_dtype(DType::F32));
+    assert!(!Scalar::I32((1 << 24) + 1).fits_dtype(DType::F32));
+    assert!(Scalar::I64(1 << 53).fits_dtype(DType::F64));
+    assert!(!Scalar::I64((1 << 53) + 1).fits_dtype(DType::F64));
+    assert!(Scalar::I64(i64::from(i32::MAX)).fits_dtype(DType::I32));
+    assert!(!Scalar::I64(i64::from(i32::MAX) + 1).fits_dtype(DType::I32));
+    assert!(Scalar::F64(1.5).fits_dtype(DType::F32));
+    assert!(Scalar::F64(f64::NAN).fits_dtype(DType::F32));
+    assert!(!Scalar::F64(0.1).fits_dtype(DType::F32));
+    assert!(!Scalar::F64(1.0).fits_dtype(DType::I64));
 }

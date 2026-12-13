@@ -120,29 +120,29 @@ fn rolling_frame() -> LiveFrame {
 fn selection_reports_a_refused_shared_slab_before_exposing_its_columns() {
     let frame = rolling_frame();
     // Two visible values and one preceding raw value share one 24-byte slab.
-    let (result, fired) = refuse_next_layout(24, 8, || frame.slice_rows(1, 2));
+    let (result, fired) = refuse_next_layout(24, 8, || frame.slice_rows(1, 2, &mut volas_core::MemoryBudget::host_default()));
     assert!(fired);
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(
         frame.frame().column("price").unwrap().as_f64().unwrap(),
         &[5., 7., 11.]
     );
-    let (selected, _, _) = measure(|| frame.slice_rows(1, 2).unwrap());
+    let (selected, _, _) = measure(|| frame.slice_rows(1, 2, &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!((selected.height(), selected.lead_rows()), (1, 1));
 }
 
 #[test]
 fn selection_reports_a_refused_older_lead_after_reserving_visible_values() {
-    let first = rolling_frame().slice_rows(1, 3).unwrap();
+    let first = rolling_frame().slice_rows(1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Refuse the 8-byte older one-row lead allocation after visible values are reserved.
-    let (result, fired) = refuse_next_layout(8, 8, || first.slice_rows(0, 2));
+    let (result, fired) = refuse_next_layout(8, 8, || first.slice_rows(0, 2, &mut volas_core::MemoryBudget::host_default()));
     assert!(fired);
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(
         first.frame().column("price").unwrap().as_f64().unwrap(),
         &[7., 11.]
     );
-    let selected = first.slice_rows(0, 2).unwrap();
+    let selected = first.slice_rows(0, 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((selected.origin(), selected.lead_rows()), (1, 1));
 }
 

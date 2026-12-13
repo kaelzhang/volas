@@ -14,7 +14,7 @@ pub(crate) struct AnchorPlan {
 
 fn codec(
     node: &Ast,
-    options: volas_core::IndicatorOptions,
+    options: volas_compute::IndicatorOptions,
 ) -> Option<volas_compute::resume::IndicatorCodec> {
     let Continuation::Own(cmd) = node.continuation() else {
         return None;
@@ -51,7 +51,7 @@ pub(super) fn max_seeded_words(node: &Ast) -> u128 {
 pub(super) fn terminal_bytes(
     node: &Ast,
     rows: usize,
-    options: volas_core::IndicatorOptions,
+    options: volas_compute::IndicatorOptions,
 ) -> u128 {
     match node.continuation() {
         Continuation::None => 0,
@@ -110,7 +110,7 @@ impl AnchorPlan {
     pub(crate) fn for_marks(
         node: &Ast,
         marks: &[usize],
-        options: volas_core::IndicatorOptions,
+        options: volas_compute::IndicatorOptions,
     ) -> Self {
         Self::framing(node, marks.len(), Some(marks), options)
     }
@@ -119,7 +119,7 @@ impl AnchorPlan {
         node: &Ast,
         count: usize,
         marks: Option<&[usize]>,
-        options: volas_core::IndicatorOptions,
+        options: volas_compute::IndicatorOptions,
     ) -> Self {
         if count == 0 {
             return Self::default();

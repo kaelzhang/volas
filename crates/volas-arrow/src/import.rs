@@ -9,17 +9,17 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, TimestampNanosecondType};
 use arrow_array::{make_array, Array, ArrayRef};
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, DataType, TimeUnit};
+use arrow_schema::{DataType, TimeUnit};
 use volas_core::materialization::{AdmittedWorkspace, WorkspaceSlot};
 use volas_core::{
-    AdmittedPlan, BufferKind, Column, FloatNaNMode, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
-    TextCastPrice, Validity, ValiditySpec,
+    AdmittedPlan, BufferKind, Column, FloatNaNMode, Lifetime, MaterializationPlan, MemoryBudget,
+    PlanSlot, Result, SharingMode, TextCastPrice, Validity, ValiditySpec, VolasError,
 };
 
 use crate::align;
 use crate::chunks::{self, Owned, Writer};
 use crate::ffi::validate_imported;
-use crate::{borrow_primitive, refused};
+use crate::borrow_primitive;
 
 /// How an Arrow import takes its data: whether it borrows or copies, and how many bytes
 /// it may materialize.
@@ -48,7 +48,7 @@ impl Default for ImportOptions {
 
 /// Import immutable Arrow data, borrowing matching buffers by default.
 /// The producer and every alias must never write borrowed memory while columns or views survive.
-pub fn column_from_arrow(src: &ArrayRef) -> Result<Column, ArrowError> {
+pub fn column_from_arrow(src: &ArrayRef) -> Result<Column> {
     column_from_arrow_with(src, ImportOptions::default())
 }
 
@@ -57,7 +57,7 @@ pub fn column_from_arrow(src: &ArrayRef) -> Result<Column, ArrowError> {
 /// needing conversion still copy. An import that would materialize more than its
 /// budget (`max_bytes`, at most the host's physical memory) is refused before it
 /// allocates.
-pub fn column_from_arrow_with(src: &ArrayRef, options: ImportOptions) -> Result<Column, ArrowError> {
+pub fn column_from_arrow_with(src: &ArrayRef, options: ImportOptions) -> Result<Column> {
     column_from_imported(Imported::Readable(src.clone()), options)
 }
 
@@ -76,7 +76,7 @@ impl Imported {
     /// A column a foreign producer handed over (a C-Data array, or a stream batch's
     /// column) as arrow-rs built it, unchecked: its buffers held to Arrow's alignment,
     /// and validated now unless one lies where Rust cannot borrow it.
-    pub(crate) fn foreign(data: ArrayData) -> Result<Self, ArrowError> {
+    pub(crate) fn foreign(data: ArrayData) -> Result<Self> {
         Ok(match align::unborrowable(&data)? {
             None => Self::Readable(make_array(validate_imported(data)?)),
             Some(copies) => Self::Unaligned { data, copies },
@@ -115,7 +115,7 @@ impl Imported {
         }
     }
 
-    pub(crate) fn needs_validity(&self, mode: FloatNaNMode) -> Result<bool, ArrowError> {
+    pub(crate) fn needs_validity(&self, mode: FloatNaNMode) -> Result<bool> {
         chunks::needs_validity(self, mode)
     }
 
@@ -128,11 +128,10 @@ impl Imported {
 
     /// The column as an array read in place: an unaligned one first copied within
     /// `scratch` (`live` bytes of which are held) and validated.
-    fn readable(&self, scratch: Option<&AdmittedWorkspace>, live: &mut u128) -> Result<ArrayRef, ArrowError> {
+    fn readable(&self, scratch: &AdmittedWorkspace, live: &mut u128) -> Result<ArrayRef> {
         match self {
             Self::Readable(src) => Ok(src.clone()),
             Self::Unaligned { data, .. } => {
-                let scratch = scratch.expect("an import with an unaligned column admits its copies");
                 Ok(make_array(validate_imported(align::realigned(data, scratch, live)?)?))
             }
         }
@@ -142,11 +141,11 @@ impl Imported {
 /// Import one admitted column. Dense floating-point storage read in place needs only
 /// its value buffer and coordinates, so its final owner borrows that buffer without a
 /// plan: a borrow materializes nothing.
-pub(crate) fn column_from_imported(column: Imported, options: ImportOptions) -> Result<Column, ArrowError> {
+pub(crate) fn column_from_imported(column: Imported, options: ImportOptions) -> Result<Column> {
     if let Some(src) = column.array().filter(|src| !options.copy && options.nan_to_na == FloatNaNMode::Preserve && src.null_count() == 0) {
         match src.data_type() {
-            DataType::Float64 => return Column::from_f64_buffer(borrow_primitive(src.as_primitive::<Float64Type>().values()), Validity::dense()).map_err(invalid),
-            DataType::Float32 => return Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values()), Validity::dense()).map_err(invalid),
+            DataType::Float64 => return Column::from_f64_buffer(borrow_primitive(src.as_primitive::<Float64Type>().values()), Validity::dense()),
+            DataType::Float32 => return Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values()), Validity::dense()),
             _ => {}
         }
     }
@@ -155,12 +154,12 @@ pub(crate) fn column_from_imported(column: Imported, options: ImportOptions) -> 
 
 /// One batch can borrow a matching column. Everything that needs to copy uses
 /// the same storage plan and writer as a multi-batch import.
-pub(crate) fn import_batch(columns: Vec<Imported>, options: ImportOptions) -> Result<Vec<Column>, ArrowError> {
+pub(crate) fn import_batch(columns: Vec<Imported>, options: ImportOptions) -> Result<Vec<Column>> {
     import_batches(vec![columns], 0, options)
 }
 
 /// What importing `columns` (one batch) under `options` takes: `(peak, retained)`.
-pub(crate) fn import_bytes(columns: &[Imported], options: ImportOptions) -> Result<(u128, u128), ArrowError> {
+pub(crate) fn import_bytes(columns: &[Imported], options: ImportOptions) -> Result<(u128, u128)> {
     let batches = [columns];
     let planned = plan(&batches, 0, options)?;
     Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
@@ -172,14 +171,14 @@ pub(crate) fn import_bytes(columns: &[Imported], options: ImportOptions) -> Resu
 pub(crate) fn owned_column_bytes(
     inputs: &[crate::ArrowInput],
     options: ImportOptions,
-) -> Result<(u128, u128), ArrowError> {
+) -> Result<(u128, u128)> {
     if inputs.is_empty() {
         return Ok((0, 0));
     }
     let first_dtype = inputs[0].imported().data_type();
     for input in &inputs[1..] {
         if input.imported().data_type() != first_dtype {
-            return Err(ArrowError::InvalidArgumentError(format!(
+            return Err(VolasError::Value(format!(
                 "Arrow column chunks have mismatched types: {first_dtype:?} vs {:?}",
                 input.imported().data_type()
             )));
@@ -211,12 +210,16 @@ pub(crate) fn owned_column_bytes(
 /// for a multi-batch import). Keep the producer batches through pricing. After
 /// admitting final storage and the largest batch's copies, write and release
 /// one batch at a time.
-pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: ImportOptions) -> Result<Vec<Column>, ArrowError> {
+pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: ImportOptions) -> Result<Vec<Column>> {
     let Planned { buffers, columns, copies } = plan(&batches, rows, options)?;
     let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    let fallback_workspace = budget.workspace("arrow import alignment");
     let mut scope = budget.scope();
     let mut admitted = admit_import(buffers, &mut scope)?;
-    let scratch = copies.map(|slot| admitted.workspace(slot)).transpose().map_err(refused)?;
+    let scratch = match copies {
+        Some(slot) => admitted.workspace(slot)?,
+        None => fallback_workspace,
+    };
     let mut builds = reserved(columns.len())?;
     for (storage, slot) in columns {
         builds.push(match storage {
@@ -231,7 +234,7 @@ pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: 
         let mut live = 0;
         let mut readable = reserved(batch.len())?;
         for column in &batch {
-            readable.push(column.readable(scratch.as_ref(), &mut live)?);
+            readable.push(column.readable(&scratch, &mut live)?);
         }
         for (build, src) in builds.iter_mut().zip(&readable) {
             if let Build::Writing(writer) = build {
@@ -243,7 +246,7 @@ pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: 
     for build in builds {
         output.push(match build {
             Build::Borrowed(column) => column,
-            Build::Writing(writer) => writer.finish().map_err(invalid)?,
+            Build::Writing(writer) => writer.finish()?,
         });
     }
     admitted.finish();
@@ -251,9 +254,9 @@ pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: 
     Ok(output)
 }
 
-fn reserved<T>(len: usize) -> Result<Vec<T>, ArrowError> {
+fn reserved<T>(len: usize) -> Result<Vec<T>> {
     let mut values = Vec::new();
-    values.try_reserve_exact(len).map_err(|err| ArrowError::MemoryError(err.to_string()))?;
+    values.try_reserve_exact(len).map_err(|err| VolasError::Memory(err.to_string()))?;
     Ok(values)
 }
 
@@ -281,7 +284,7 @@ struct Planned<'a> {
 }
 
 /// Plan the import of `batches` (at least one, all with the first's columns).
-fn plan<B: AsRef<[Imported]>>(batches: &[B], rows: usize, options: ImportOptions) -> Result<Planned<'_>, ArrowError> {
+fn plan<B: AsRef<[Imported]>>(batches: &[B], rows: usize, options: ImportOptions) -> Result<Planned<'_>> {
     let first = batches[0].as_ref();
     let single = batches.len() == 1;
     let mut buffers = MaterializationPlan::new("Arrow import", rows);
@@ -346,11 +349,11 @@ fn shared(src: &ArrayRef) -> Option<Shared> {
 /// A column over `src`'s buffers in the layout [`shared`] found.
 fn borrow(
     src: &ArrayRef, layout: Shared, slot: PlanSlot, admitted: &mut AdmittedPlan, mask: bool, mode: FloatNaNMode,
-) -> Result<Column, ArrowError> {
+) -> Result<Column> {
     let validity = if mask {
         admitted.alloc_validity_from_iter(slot, src.len(), (0..src.len()).map(|i| {
             chunks::present(src, i, mode)
-        })).map_err(refused)?
+        }))?
     } else {
         Validity::dense()
     };
@@ -362,28 +365,24 @@ fn borrow(
         Shared::Instant => Column::from_datetime_buffer(
             borrow_primitive(src.as_primitive::<TimestampNanosecondType>().values()), validity,
         ),
-    }.map_err(invalid)
-}
-
-pub(crate) fn invalid(error: volas_core::VolasError) -> ArrowError {
-    ArrowError::ExternalError(Box::new(error))
+    }
 }
 
 /// The price of casting the decoded Arrow cells to text, before materialization.
-pub(crate) fn text_cast_price(column: &Imported, mode: FloatNaNMode) -> Result<Option<TextCastPrice>, ArrowError> {
+pub(crate) fn text_cast_price(column: &Imported, mode: FloatNaNMode) -> Result<Option<TextCastPrice>> {
     chunks::text_cast_price(&column.data(), mode)
 }
 
 pub(crate) fn admit_import(
     plan: MaterializationPlan,
     scope: &mut volas_core::BudgetScope<'_>,
-) -> Result<AdmittedPlan, ArrowError> {
+) -> Result<AdmittedPlan> {
     let peak = plan.peak_bytes();
     plan.admit(scope).map_err(|error| {
         scope
             .over_budget_message(peak, "the Arrow import", "max_bytes")
-            .map(ArrowError::InvalidArgumentError)
-            .unwrap_or_else(|| refused(error))
+            .map(VolasError::Value)
+            .unwrap_or(error)
     })
 }
 

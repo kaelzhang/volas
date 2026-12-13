@@ -38,7 +38,7 @@ def test_all_aggregators_and_dtypes_restore_a_revised_missing_or_extreme_bar(agg
     spec = {'v': agg}
     supported = agg in ('first', 'last') or (dtype not in ('boolean', 'string') and not (dtype == 'datetime64[ns]' and agg == 'sum'))
     if not supported:
-        with pytest.raises(TypeError, match='cumulators: cannot'):
+        with pytest.raises(TypeError, match='aggregation spec: cannot'):
             fine.cumulate('1d', cumulators=spec)
         return
     live = fine.iloc[:1].cumulate('1d', cumulators=spec)

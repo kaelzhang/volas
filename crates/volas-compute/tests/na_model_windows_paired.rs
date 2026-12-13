@@ -1,6 +1,7 @@
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Reduction, ReductionOptions};
+use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn admitted_math(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
     let mut plan = volas_core::MaterializationPlan::new("indicator test workspace", 128);

@@ -122,6 +122,7 @@ fn floor_from_remainder(x: f64, y: f64, quotient: f64) -> f64 {
 
 impl Scalar {
     /// The dtype the value is carried in.
+    #[doc(hidden)]
     pub fn dtype(&self) -> DType {
         match self {
             Scalar::NA(dtype) => *dtype,
@@ -130,6 +131,32 @@ impl Scalar {
             Scalar::I64(_) => DType::I64,
             Scalar::I32(_) => DType::I32,
             Scalar::Bool(_) => DType::Bool,
+        }
+    }
+
+    /// Whether this scalar fits `target` losslessly without changing its domain.
+    #[doc(hidden)]
+    pub fn fits_dtype(self, target: DType) -> bool {
+        use crate::numeric::{exact_into, ExactTarget, ExactValue};
+        match (self, target) {
+            (Scalar::NA(_), _) => true,
+            (Scalar::Bool(_), DType::Bool) => true,
+            (Scalar::I32(_), DType::I32 | DType::I64 | DType::F64) => true,
+            (Scalar::I32(v), DType::F32) => {
+                exact_into(ExactValue::Int(i128::from(v)), ExactTarget::F32).is_ok()
+            }
+            (Scalar::I64(_), DType::I64) => true,
+            (Scalar::I64(v), DType::I32) => i32::try_from(v).is_ok(),
+            (Scalar::I64(v), DType::F32) => {
+                exact_into(ExactValue::Int(i128::from(v)), ExactTarget::F32).is_ok()
+            }
+            (Scalar::I64(v), DType::F64) => {
+                exact_into(ExactValue::Int(i128::from(v)), ExactTarget::F64).is_ok()
+            }
+            (Scalar::F32(_), DType::F32 | DType::F64) => true,
+            (Scalar::F64(_), DType::F64) => true,
+            (Scalar::F64(v), DType::F32) => v.is_nan() || f64::from(v as f32) == v,
+            _ => false,
         }
     }
 }
@@ -166,6 +193,7 @@ fn mixed_bitwise_dtype_error() -> VolasError {
 impl DType {
     /// The output dtype for bitwise operands. A unary operation or untyped
     /// missing scalar passes `None`.
+    #[doc(hidden)]
     pub fn bitwise_output(self, rhs: Option<Self>) -> Result<Self> {
         use DType::{Bool, I32, I64};
         match (self, rhs.unwrap_or(self)) {
@@ -285,6 +313,7 @@ impl Column {
     /// `Str` / `Datetime` column would funnel through `to_f64_vec` to `NaN` (str) or
     /// a quantized epoch (datetime), which the API contract forbids as a silent
     /// lossy conversion.
+    #[doc(hidden)]
     pub fn require_numeric(&self) -> Result<()> {
         if self.dtype().is_numeric() || matches!(self.data, ColumnValues::Bool(_)) {
             Ok(())
@@ -332,6 +361,7 @@ impl Column {
 
     /// Element-wise comparison of a `Str` column against one scalar `&str`,
     /// without broadcasting the scalar across rows; the mask is admitted first.
+    #[doc(hidden)]
     pub fn compare_str_scalar(&self, target: &str, op: CmpOp) -> Result<Column> {
         let ColumnValues::Str(a) = &self.data else {
             return Err(VolasError::DType(format!(
@@ -357,6 +387,7 @@ impl Column {
     /// `2^53 + 1 > 2^53`), float against float by value. [`compare`](Self::compare)
     /// maps unordered valid floats to IEEE booleans and keeps absent pairs unknown. Two incompatible kinds are a [`VolasError::DType`];
     /// unequal lengths a [`VolasError::Shape`].
+    #[doc(hidden)]
     pub fn order_rows(&self, other: &Column) -> Result<Vec<Option<Ordering>>> {
         Pair::of(self, Operand::Column(other)).map_order_rows(|o| o)
     }
@@ -366,6 +397,7 @@ impl Column {
     /// supertype of the parts (all int64 → int64, int32 → int32, all bool → bool, any float →
     /// float), and every value converts to it losslessly: an
     /// integer past the float's exact range raises. A typed NA becomes a missing result cell.
+    #[doc(hidden)]
     pub fn from_scalars(parts: &[(DType, Scalar)]) -> Result<Column> {
         let target = if !parts.is_empty() && parts.iter().all(|p| p.0 == DType::Bool) {
             DType::Bool // bool min / max stay bool (pandas)
@@ -452,6 +484,7 @@ impl Column {
     /// over every cell, pandas `axis=None`): of their one dtype when they share it,
     /// else of their supertype. Each conversion must be lossless, including
     /// integers converted to float. No parts make an empty float64 column.
+    #[doc(hidden)]
     pub fn concat(parts: &[&Column]) -> Result<Column> {
         let total_rows = parts
             .iter()
@@ -479,6 +512,7 @@ impl Column {
     /// non-increasing (pandas `is_monotonic_*`), by each dtype's own order through
     /// [`compare`](Self::compare) — exact for int64, lexical for str, by instant for
     /// datetime. Any missing cell makes it false (pandas).
+    #[doc(hidden)]
     pub fn is_monotonic(&self, increasing: bool) -> bool {
         let n = self.len();
         if self.has_missing() || self.has_nan() {
@@ -492,6 +526,7 @@ impl Column {
     }
 
     /// Check the dtype used by bitwise operations and single-cell truth.
+    #[doc(hidden)]
     pub fn require_bitwise_dtype(&self) -> Result<()> {
         self.dtype().bitwise_output(None).map(|_| ())
     }
@@ -527,6 +562,7 @@ impl Column {
     /// value, a number `x != 0` (IEEE `NaN != 0.0` is `true`, as Python `bool(float('nan'))`),
     /// a str `!s.is_empty()`, a datetime `ns != 0` (Python truthiness); a missing
     /// cell (`NA`) is never read as a value, whatever payload it carries.
+    #[doc(hidden)]
     pub fn truth_at(&self, i: usize) -> Option<bool> {
         if !self.is_valid(i) {
             return None;
@@ -540,14 +576,17 @@ impl Column {
         })
     }
 
+    #[doc(hidden)]
     pub fn sum(&self) -> Result<Scalar> {
         self.reduce(reduce::Reduction::Sum, None, Default::default(), &mut MemoryBudget::host_default())
     }
 
+    #[doc(hidden)]
     pub fn prod(&self) -> Result<Scalar> {
         self.reduce(reduce::Reduction::Prod, None, Default::default(), &mut MemoryBudget::host_default())
     }
 
+    #[doc(hidden)]
     pub fn extreme(&self, want_max: bool) -> Scalar {
         let operation = if want_max { reduce::Reduction::Max } else { reduce::Reduction::Min };
         self.reduce(operation, None, Default::default(), &mut MemoryBudget::host_default())

@@ -5,7 +5,8 @@
 use crate::indicators;
 use crate::raw::indicators as ind;
 use crate::raw::kernels;
-use volas_core::{Column, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, MemoryBudget};
+use crate::IndicatorOptions;
 
 fn bars(n: usize) -> [Vec<f64>; 4] {
     let wave = |i: usize, k: usize| 100.0 + 9.0 * ((i * (k + 3)) as f64 * 0.37).sin() + (i % 7) as f64;
@@ -75,7 +76,8 @@ fn a_step_declines_a_state_of_another_shape_at_every_row() {
 #[test]
 fn inputs_of_unequal_length_are_rejected_before_observation() {
     use crate::indicators;
-    use volas_core::{Column, IndicatorOptions, MemoryBudget, Validity, VolasError};
+    use volas_core::{Column, MemoryBudget, Validity, VolasError};
+    use crate::IndicatorOptions;
     let long = Column::f64_with(vec![1.0, f64::NAN, 3.0, 4.0],
         Validity::from_valid_iter(4, [true, false, true, true]).unwrap()).unwrap();
     let short = Column::f64(vec![1.0, 2.0]);
@@ -97,7 +99,8 @@ fn inputs_of_unequal_length_are_rejected_before_observation() {
 fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
     use crate::raw::codec_test_support::{capture_words_with, resume_batch_with};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{IndicatorOptions, NanPolicy};
+    use volas_core::NanPolicy;
+    use crate::IndicatorOptions;
     let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
     let price: Vec<f64> = (0..200).map(|i| 100.0 + 9.0 * (i as f64 * 0.3).sin() + (i % 5) as f64).collect();
     let dcp_k = IndicatorKernel::Hilbert { line: ind::HilbertLine::DcPhase, second: false };
@@ -127,7 +130,7 @@ fn a_hilbert_resume_declines_a_state_outside_the_cycle_range() {
 fn a_resume_declines_a_state_of_another_length() {
     use crate::raw::codec_test_support::{capture_words, resume_batch, workspace};
     use crate::{IndicatorCodec, IndicatorKernel as K};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let [h, l, c, v] = bars(60);
     let (h, l, c, v) = (&h[..], &l[..], &c[..], &v[..]);
     let from = 40;
@@ -233,7 +236,8 @@ fn keltner_resumes_decline_invalid_extents() {
 fn sar_resume_reads_only_the_tail_after_the_validated_state() {
     use crate::raw::codec_test_support::{capture_words, resume_batch_with};
     use crate::IndicatorKernel as K;
-    use volas_core::{IndicatorOptions, NanPolicy};
+    use volas_core::NanPolicy;
+    use crate::IndicatorOptions;
     let data = [1.0, 1.0, 1.0, 1.0, f64::NAN];
     let sar_k = K::Sar { acceleration: 0.02, maximum: 0.2 };
     let prop = IndicatorOptions { nan_policy: NanPolicy::Propagate, ..IndicatorOptions::default() };
@@ -250,7 +254,7 @@ fn sar_resume_reads_only_the_tail_after_the_validated_state() {
 fn adxr_declines_past_the_end() {
     let codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::Directional { line: ind::DirectionalLine::Adxr, period: 2 },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     )
     .unwrap();
     let ws = super::test_ws(1 << 14);
@@ -293,31 +297,25 @@ fn atr_and_smi_capture_decline_unequal_slices() {
 
 #[test]
 fn recursive_ppo_declines_extreme_positions_without_panicking() {
-    use crate::pass::States;
+    let ws = crate::raw::codec_test_support::workspace();
 
     for matype in [1, 3, 4, 6, 7, 8] {
         let ppo_id = ind::RecursivePpo::new(1, 2, matype).unwrap();
         let ppo_pair = ind::RecursivePpo::new(2, 3, matype).unwrap();
 
-        // Batch pass at usize::MAX (finite near-decay input triggering wide_pass, and checkpointed batch):
-        // must yield NaN without panicking and without publishing any checkpoint.
-        let mut sink = States::with_marks(vec![1]);
+        // Batch pass at usize::MAX (finite near-decay input triggering wide_pass):
+        // must yield NaN without panicking.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ppo_id.pass(&[1e-300], usize::MAX, false, &mut sink)
+            ppo_id.pass(&[1e-300], usize::MAX, false, &ws).unwrap()
         }));
         let values = res.unwrap_or_else(|_| panic!("matype {matype}: pass panicked at usize::MAX"));
         assert!(all_missing(&values, 1), "matype {matype}: {values:?}");
-        assert!(sink.after.is_none() && sink.before.is_none() && sink.points.at(1).is_none(),
-            "matype {matype}: published checkpoint at usize::MAX");
 
-        let mut sink2 = States::with_marks(vec![1]);
         let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ppo_pair.pass(&[1.0, 2.0], usize::MAX - 1, false, &mut sink2)
+            ppo_pair.pass(&[1.0, 2.0], usize::MAX - 1, false, &ws).unwrap()
         }));
         let values2 = res2.unwrap_or_else(|_| panic!("matype {matype}: pass panicked at usize::MAX - 1"));
         assert!(all_missing(&values2, 2), "matype {matype}: {values2:?}");
-        assert!(sink2.after.is_none() && sink2.before.is_none() && sink2.points.at(1).is_none(),
-            "matype {matype}: published checkpoint at usize::MAX - 1");
 
         // State capture at extreme positions must decline, for both finite and missing inputs.
         assert!(ppo_id.state(&[1e-300], usize::MAX).is_none(), "matype {matype}: state finite at usize::MAX");
@@ -427,7 +425,7 @@ fn sarext_raw_series_entries_decline_invalid_parameters_without_panicking() {
 #[test]
 fn sarext_raw_state_and_resume_entries_decline_invalid_parameters() {
     use crate::{IndicatorCodec, IndicatorKernel as K};
-    use volas_core::IndicatorOptions;
+    use crate::IndicatorOptions;
     let opts = IndicatorOptions::default();
     for (label, p) in bad_sarext_param_sets() {
         let kernel = K::SarExt { start_value: p[0], offset_on_reverse: p[1], long: [p[2], p[3], p[4]], short: [p[5], p[6], p[7]] };
@@ -461,7 +459,7 @@ fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_pan
     use crate::raw::codec_test_support::{capture_words, workspace};
     use crate::raw::indicators::test_support::{budget, col, prop_options, values};
     use crate::{IndicatorCodec, IndicatorKernel as K};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
 
     let opt = prop_options();
     let high = [1e308, 1e308, 1e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308, 1.5e308];
@@ -506,7 +504,7 @@ fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_pan
 #[test]
 fn sar_raw_and_complete_entries_decline_invalid_parameters() {
     use crate::{IndicatorCodec, IndicatorKernel as K};
-    use volas_core::IndicatorOptions;
+    use crate::IndicatorOptions;
     let high = [10.0, 12.0, 14.0, 13.0, 15.0];
     let low = [8.0, 9.0, 11.0, 10.0, 12.0];
     let mut gapped_low = low;

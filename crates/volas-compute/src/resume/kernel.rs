@@ -6,7 +6,8 @@ use super::{Activity, BINDING, Direction, HEADER, SCHEMA, IndicatorKernel, Pipel
 use super::ring::Rolling;
 use crate::raw::indicators::{BollLine, DirectionalLine, FiniteComposition, KdjLine, MaStage};
 use crate::raw::smoothing::SmoothingCodec;
-use volas_core::{Clock, IndicatorOptions, NanPolicy, Reduction, Result, VolasError};
+use volas_core::{NanPolicy, Reduction, Result, VolasError};
+use crate::{Clock, IndicatorOptions};
 
 pub(super) const TAG_RECURSIVE_PPO: u32 = 7;
 pub(super) const TAG_MAVP: u32 = 8;
@@ -85,11 +86,20 @@ pub enum RetentionPolicy {
     CoveredPrefix,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowValidation {
+    Batch,
+    UltimateOscillator,
+    Rolling,
+    Directional,
+    Activity,
+}
+
 #[derive(Clone, Copy)]
 struct KernelMeta {
     inputs: usize,
     recursive_position_clock: bool,
-    validates_per_row: bool,
+    row_validation: RowValidation,
 }
 
 impl IndicatorKernel {
@@ -148,18 +158,27 @@ impl IndicatorKernel {
                     | Self::Tsi { .. }
             )
         };
-        let validates_per_row = self.rolling().is_some()
-            || matches!(
-                self,
-                Self::Directional { .. }
-                    | Self::CumulativeVolume(_)
-                    | Self::Tillson { .. }
-                    | Self::TrueRange
-                    | Self::AccumulativeSwing { .. }
-                    | Self::ElderForce { .. }
-            )
-            || matches!(self, Self::Volatility(codec) if codec.channel());
-        KernelMeta { inputs, recursive_position_clock, validates_per_row }
+        let row_validation = if matches!(self, Self::UltimateOscillator { .. }) {
+            RowValidation::UltimateOscillator
+        } else if self.rolling().is_some() {
+            RowValidation::Rolling
+        } else if matches!(self, Self::Directional { .. }) {
+            RowValidation::Directional
+        } else if matches!(
+            self,
+            Self::CumulativeVolume(_)
+                | Self::Tillson { .. }
+                | Self::TrueRange
+                | Self::Increase { .. }
+                | Self::AccumulativeSwing { .. }
+                | Self::ElderForce { .. }
+        ) || matches!(self, Self::Volatility(codec) if codec.channel())
+        {
+            RowValidation::Activity
+        } else {
+            RowValidation::Batch
+        };
+        KernelMeta { inputs, recursive_position_clock, row_validation }
     }
 
     /// Single source of truth for whether a kernel's checkpoint width varies
@@ -187,8 +206,8 @@ impl IndicatorKernel {
         self.static_meta().inputs
     }
 
-    pub(super) fn validates_operands_per_row(&self) -> bool {
-        self.static_meta().validates_per_row
+    pub(super) fn row_validation(&self) -> RowValidation {
+        self.static_meta().row_validation
     }
 
     pub(super) fn window(&self) -> Option<WindowSpec> {
@@ -233,7 +252,7 @@ impl IndicatorKernel {
 
     pub(super) fn stage_specs(&self) -> Option<StageSpecs> {
         match *self {
-            Self::Smoothing(codec) => Some(StageSpecs::One(StageSpec::Smooth { codec, kind: 1, stages: 1, extended: true })),
+            Self::Smoothing(codec) => Some(StageSpecs::One(StageSpec::Smooth { codec, kind: crate::raw::indicators::RecursiveKind::Ema, stages: 1, extended: true })),
             Self::MovingAverage(stage) => Some(StageSpecs::One(StageSpec::ma(stage))),
             Self::RecursivePpo(ppo) => Some(StageSpecs::Ppo(ppo.stages().0)),
             Self::Mavp { min_period, max_period, matype } => Some(StageSpecs::Mavp { min_period, max_period, matype }),
@@ -242,9 +261,14 @@ impl IndicatorKernel {
     }
 
     pub(super) fn clock(&self, options: IndicatorOptions) -> Clock {
+        if matches!(self, Self::Increase { .. }) {
+            return options.window_clock;
+        }
         self.window().map_or_else(|| {
             if let Self::Mavp { min_period, matype, .. } = *self {
-                if matches!(matype, 0 | 2 | 5) || (min_period == 1 && matches!(self, Self::Mavp { max_period: 1, .. })) {
+                if crate::raw::indicators::MaKind::from_matype(matype).is_some_and(crate::raw::indicators::MaKind::is_finite)
+                    || (min_period == 1 && matches!(self, Self::Mavp { max_period: 1, .. }))
+                {
                     return options.window_clock;
                 }
             }
@@ -264,8 +288,8 @@ impl IndicatorKernel {
         match *self {
             Self::Smoothing(codec) => Some(codec),
             Self::MovingAverage(stage) => {
-                let (period, kind) = stage.parameters();
-                (kind == 1).then(|| SmoothingCodec::ema(period))
+                let (period, _) = stage.parameters();
+                stage.kind().is_ema().then(|| SmoothingCodec::ema(period))
             }
             _ => None,
         }
@@ -311,9 +335,10 @@ impl IndicatorKernel {
         match *self {
             Self::HistoricalVolatility { period, .. } if options.nan_policy == NanPolicy::Omit => {
                 // A log return participates only when both neighboring participating
-                // prices are strictly positive (including +inf).
+                // prices are strictly positive and not both +inf (+inf - +inf = NaN).
                 let close = inputs[0];
-                let mut previous = false;
+                let mut prev_pos = false;
+                let mut prev_inf = false;
                 let mut remaining = period.saturating_sub(1);
                 if remaining == 0 {
                     return Ok(rows.start);
@@ -324,13 +349,15 @@ impl IndicatorKernel {
                     }
                     let price = close.get_f64(row);
                     let positive = price > 0.0;
-                    if previous && positive {
+                    let is_inf = price.is_infinite();
+                    if prev_pos && positive && !(prev_inf && is_inf) {
                         remaining = remaining.saturating_sub(1);
                     }
                     if remaining == 0 {
                         return Ok((row + 1).max(rows.start));
                     }
-                    previous = positive;
+                    prev_pos = positive;
+                    prev_inf = positive && is_inf;
                 }
                 Ok(usize::MAX)
             }
@@ -601,7 +628,9 @@ impl IndicatorKernel {
             }
             Self::LinearRegression { period, line } => {
                 use crate::raw::indicators::LinregLine;
-                crate::column_kernel::period(period)?;
+                if period < 2 {
+                    return Err(VolasError::Value("linear regression period must be >= 2".into()));
+                }
                 let line = match line {
                     LinregLine::Value => 0,
                     LinregLine::Slope => 1,
@@ -701,6 +730,15 @@ impl IndicatorKernel {
                 let (kind, fast, slow) = kind.parameters()?;
                 args[..3].copy_from_slice(&[kind, fast, slow]);
                 (11.0, 0.0)
+            }
+            Self::Increase { repeat, direction } => {
+                let dir = match direction.signum() {
+                    1 => 1,
+                    -1 => 2,
+                    _ => 0,
+                };
+                args[..2].copy_from_slice(&[repeat, dir]);
+                (56.0, 0.0)
             }
         };
         words[4] = tag;

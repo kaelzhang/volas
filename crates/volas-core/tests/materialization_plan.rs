@@ -5,7 +5,7 @@ use volas_core::{
     ClipBound, grow_hashset, grow_hashset_in_budget, grow_vec_with_base,
     plan_column_op, AdmittedPlan, BufferKind, Column, ColumnOp, ColumnOpAction, ColumnOpPlan,
     DType, Lifetime, MaterializationPlan, MemoryBudget, RankMethod, ShareKey, SharingMode,
-    UnaryOp, Validity, ValiditySpec, VolasError, WindowOutputKind,
+    UnaryOp, Validity, ValiditySpec, VolasError,
 };
 
 #[test]
@@ -355,7 +355,7 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     );
     assert!(plan_column_op(&i64_col, ColumnOp::Unary(UnaryOp::FillDir { forward: true })).persistent_bytes() > 0);
 
-    // CumMax / CumMin, Shift, Interpolate, Rank, IsNa, Compare, IsIn, WindowAgg.
+    // CumMax / CumMin, Shift, Interpolate, Rank, IsNa, Compare, IsIn.
     assert!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumMax)).persistent_bytes() > 0);
     assert_eq!(plan_column_op(&dt_col, ColumnOp::Unary(UnaryOp::CumMin)).transient_bytes(), 0);
     assert_eq!(plan_column_op(&f32_col, ColumnOp::Unary(UnaryOp::CumMax)).transient_bytes(), 0);
@@ -366,18 +366,6 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     assert_eq!(f64_col.plan_comparison((&f64_col).into()).unwrap().peak_bytes(), n as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::IsIn).persistent_bytes(), n as u128);
     assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(), str_col.shift_bytes(1));
-    assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::WindowAgg(WindowOutputKind::F64)).persistent_bytes(),
-        (n * 8) as u128
-    );
-    assert_eq!(
-        plan_column_op(&f64_col, ColumnOp::WindowAgg(WindowOutputKind::I64)).persistent_bytes(),
-        (n * 8) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
-    );
-    assert_eq!(
-        plan_column_op(&i32_col, ColumnOp::WindowAgg(WindowOutputKind::SameDType)).persistent_bytes(),
-        (n * 4) as u128 + ValiditySpec::Bitmap { rows: n }.bytes()
-    );
     assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumProd)), ColumnOpAction::ZeroCopy);
 }
 

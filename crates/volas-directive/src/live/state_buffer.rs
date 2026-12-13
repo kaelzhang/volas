@@ -1,8 +1,6 @@
 //! Physical storage for a carried state, including its share and heap capacity.
 
-use std::cell::RefCell;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use volas_compute::ring::{RingBuffer, RingEncode, RingLayout, RingRow, RingSeed, RingStep};
 use volas_core::materialization::{
@@ -165,100 +163,33 @@ impl WordSession {
     }
 }
 
-const WORD_POOL_BYTES: u64 = 1024 * 1024;
 const INLINE_WORDS: usize = 64;
-static ACTIVE_WORD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    static WORD_POOL: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Taken out of the pool for the whole transaction, including caller code.
+/// Scratch buffer for one word-step transaction.
 pub(super) struct WordScratch {
     inline: [f64; INLINE_WORDS],
     len: usize,
     words: Vec<f64>,
-    charged: u64,
 }
 
 impl WordScratch {
     pub(super) fn take(
         len: usize,
         resident: u128,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
-        let mut scratch = Self {
+        let mut words = Vec::new();
+        if len > INLINE_WORDS {
+            words = workspace.alloc_vec(len, resident)?;
+            words.resize(len, 0.0);
+        } else {
+            workspace.check(len, resident)?;
+        }
+        Ok(Self {
             inline: [0.0; INLINE_WORDS],
             len,
-            words: Vec::new(),
-            charged: 0,
-        };
-        if len <= INLINE_WORDS {
-            scratch.charge(len, resident, 0, workspace)?;
-            return Ok(scratch);
-        }
-        scratch.words = WORD_POOL.with_borrow_mut(std::mem::take);
-        if scratch.words.capacity() < len {
-            scratch.words = Vec::new();
-        }
-        if workspace.is_some_and(|space| {
-            space
-                .check(
-                    len,
-                    resident + Self::active_bytes() + vec_bytes(&scratch.words),
-                )
-                .is_err()
-        }) {
-            scratch.words = Vec::new();
-        }
-        scratch.charge(
-            len,
-            resident,
-            (len as u128 * 8).max(vec_bytes(&scratch.words)),
-            workspace,
-        )?;
-        if scratch.words.capacity() < len {
-            volas_core::reserve_row_storage(len, "continuation scratch", |n| {
-                scratch.words.try_reserve_exact(n)
-            })?;
-            scratch.charge(len, resident, vec_bytes(&scratch.words), workspace)?;
-        }
-        scratch.words.resize(len, 0.0);
-        Ok(scratch)
-    }
-
-    fn charge(
-        &mut self,
-        len: usize,
-        resident: u128,
-        bytes: u128,
-        workspace: Option<&AdmittedWorkspace>,
-    ) -> Result<()> {
-        let added = bytes - u128::from(self.charged);
-        let mut active = ACTIVE_WORD_BYTES.load(Ordering::Relaxed);
-        loop {
-            let peak = resident + u128::from(active) + added;
-            match workspace {
-                Some(workspace) => workspace.check(len, peak)?,
-                None => MemoryBudget::host_default().check_transient(len, peak, "continuation scratch")?,
-            }
-            let added = added as u64;
-            if added == 0 {
-                return Ok(());
-            }
-            match ACTIVE_WORD_BYTES.compare_exchange_weak(
-                active,
-                active + added,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.charged += added;
-                    return Ok(());
-                }
-                Err(observed) => active = observed,
-            }
-        }
+            words,
+        })
     }
 
     pub(super) fn words(&mut self) -> &mut [f64] {
@@ -269,27 +200,19 @@ impl WordScratch {
         }
     }
 
-    pub(super) fn active_bytes() -> u128 {
-        u128::from(ACTIVE_WORD_BYTES.load(Ordering::Relaxed))
+    pub(super) fn allocated_bytes(&self) -> u128 {
+        vec_bytes(&self.words)
     }
 }
 
-impl Drop for WordScratch {
-    fn drop(&mut self) {
-        if self.len <= INLINE_WORDS {
-            return;
-        }
-        ACTIVE_WORD_BYTES.fetch_sub(self.charged, Ordering::Relaxed);
-        if vec_bytes(&self.words) <= u128::from(WORD_POOL_BYTES) {
-            let _ = WORD_POOL.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.capacity() < self.words.capacity() {
-                    self.words.clear();
-                    *pool = std::mem::take(&mut self.words);
-                }
-            });
-        }
-    }
+fn state_workspace_for(
+    role: &'static str,
+    resident: u128,
+    bytes: u128,
+    workspace: &AdmittedWorkspace,
+) -> Result<StateWorkspace> {
+    let mut sub = workspace.sub_budget(1, resident)?;
+    StateWorkspace::admit(role, 0, bytes, &mut sub)
 }
 
 impl StateBuffer {
@@ -339,19 +262,19 @@ impl StateBuffer {
         if let Some(words) = self.words() {
             return Ok(StateSnapshot(SnapshotWords::Borrowed(words)));
         }
-        let workspace = workspace
-            .with_resident(resident.saturating_add(self.workspace_resident(Some(workspace))));
-        self.snapshot_vec(&mut StateWorkspace::within(
+        let resident = resident.saturating_add(self.workspace_resident(workspace));
+        self.snapshot_vec(&mut state_workspace_for(
             "continuation snapshot",
-            &workspace,
+            resident,
+            self.snapshot_bytes(),
+            workspace,
         )?)
     }
 
-    pub(super) fn workspace_resident(&self, workspace: Option<&AdmittedWorkspace>) -> u128 {
-        if workspace.is_some_and(|workspace| {
-            StateWorkspace::within("continuation state", workspace)
-                .is_ok_and(|state| state.owns(&self.0))
-        }) {
+    pub(super) fn workspace_resident(&self, workspace: &AdmittedWorkspace) -> u128 {
+        if StateWorkspace::within("continuation state", workspace)
+            .is_ok_and(|state| state.owns(&self.0))
+        {
             0
         } else {
             self.allocated_bytes()
@@ -509,7 +432,7 @@ impl StateBuffer {
     pub(super) fn copy_word_session(
         &self,
         resident: u128,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
         let width = self.snapshot_len();
         let role = "live continuation state";
@@ -517,10 +440,7 @@ impl StateBuffer {
             .checked_mul(2)
             .ok_or_else(|| volas_core::materialization::reservation_error(width, role))?;
         let bytes = Self::FROZEN_HEADER_BYTES as u128 + count as u128 * size_of::<f64>() as u128;
-        let mut workspace = match workspace {
-            Some(workspace) => StateWorkspace::within(role, &workspace.with_resident(resident))?,
-            None => StateWorkspace::admit_host(role, resident, bytes)?,
-        };
+        let mut workspace = state_workspace_for(role, resident, bytes, workspace)?;
         let mut reservation = workspace.claim(width, bytes)?;
         let mut words = reservation.alloc_vec(count)?;
         words.resize(count, 0.0);
@@ -582,17 +502,15 @@ impl StateBuffer {
         slot: &mut Option<Self>,
         session: InlineRecurrence,
         resident: u128,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<()> {
         *slot = None;
-        let bytes = Self::INLINE_HEADER_BYTES;
-        let mut workspace = match workspace {
-            Some(workspace) => StateWorkspace::within(
-                "live continuation state",
-                &workspace.with_resident(resident),
-            )?,
-            None => StateWorkspace::admit_host("live continuation state", resident, bytes)?,
-        };
+        let mut workspace = state_workspace_for(
+            "live continuation state",
+            resident,
+            Self::INLINE_HEADER_BYTES,
+            workspace,
+        )?;
         Self::stage_inline(slot, session, &mut workspace)
     }
 
@@ -739,7 +657,7 @@ impl StateBuffer {
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
         encode: RingEncode,
         resident: u128,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Option<Self>> {
         if layouts.is_empty() {
             return Ok(None);
@@ -754,32 +672,20 @@ impl StateBuffer {
             _ => None,
         };
         let ring_bytes = RingBuffer::required_bytes(layouts)?;
-        let encoded = if workspace.is_none() && shared.is_none() && self.words().is_none() {
-            self.snapshot_bytes()
-        } else {
-            0
-        };
         let words = if shared.is_none() {
             let extra = resident.saturating_sub(self.workspace_resident(workspace));
-            Some(match workspace {
-                Some(workspace) => self.snapshot_in(extra, workspace)?,
-                None => self.snapshot(extra, &mut MemoryBudget::host_default())?,
-            })
+            Some(self.snapshot_in(extra, workspace)?)
         } else {
             None
         };
         let seed_bytes = layouts.len() as u128 * RingLayout::SEED_BYTES_PER_NODE;
         let total_ring_bytes = ring_bytes.saturating_add(Self::FROZEN_HEADER_BYTES as u128);
-        let peak = total_ring_bytes.saturating_add(seed_bytes);
-        let mut workspace = match workspace {
-            Some(workspace) => StateWorkspace::within(
-                "rolling continuation state",
-                &workspace.with_resident(resident + encoded),
-            )?,
-            None => {
-                StateWorkspace::admit_host("rolling continuation state", resident + encoded, peak)?
-            }
-        };
+        let mut workspace = state_workspace_for(
+            "rolling continuation state",
+            resident,
+            seed_bytes.saturating_add(total_ring_bytes),
+            workspace,
+        )?;
         let (mut seeds, _seed_charge) = {
             let mut reservation = workspace.claim(layouts.len(), seed_bytes)?;
             let mut seeds = reservation.alloc_vec(layouts.len())?;

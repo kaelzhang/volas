@@ -5,13 +5,10 @@ use volas_numeric::wide::Wide;
 /// Fallible workspace-admitted version of [`alma`].
 pub(crate) fn alma_with_workspace(
     close: &[f64], period: usize, offset: f64, sigma: f64,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, 0)?,
-        None => volas_core::reserve_rows(n, "alma output")?,
-    };
+    let mut out = workspace.alloc_vec(n, 0)?;
     out.resize(n, f64::NAN);
     if period == 0 || period > n {
         return Ok(out);
@@ -20,10 +17,7 @@ pub(crate) fn alma_with_workspace(
     let s = period as f64 / sigma;
     let width = 2.0 * s * s;
     let out_live = out.capacity() as u128 * size_of::<f64>() as u128;
-    let mut w = match workspace {
-        Some(workspace) => workspace.alloc_vec(period, out_live)?,
-        None => volas_core::reserve_rows(period, "alma weights")?,
-    };
+    let mut w = workspace.alloc_vec(period, out_live)?;
     w.resize(period, 0.0);
     let mut norm = Csum::default();
     for (i, wi) in w.iter_mut().enumerate() {
@@ -49,10 +43,7 @@ pub(crate) fn alma_with_workspace(
     if smallest < f64::MIN_POSITIVE || (raw_underflow && !shifted) {
         let nearest = nearest_distance(m, period);
         let live = out_live + w.capacity() as u128 * size_of::<f64>() as u128;
-        let mut weights = match workspace {
-            Some(workspace) => workspace.alloc_vec(period, live)?,
-            None => volas_core::reserve_rows(period, "alma wide weights")?,
-        };
+        let mut weights = workspace.alloc_vec(period, live)?;
         weights.extend(w.iter().enumerate().map(|(i, &weight)| {
             let d = i as f64 - m;
             let log = if shifted { relative_log_weight(d.abs(), nearest, s) } else { -(d * d) / width };

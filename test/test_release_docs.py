@@ -64,7 +64,8 @@ def test_numeric_path_check_recognizes_removed_statistics_members(text, expected
 
 def test_mode_directive_documents_the_full_window_missing_rule():
     data = volas.DataFrame({"close": [1., 1., None, 1., 2., 1.]})
-    assert data["mode:3"].to_list() == [volas.NA] * 5 + [1.]
+    assert data["mode:3"].to_list() == [volas.NA] * 3 + [1., 1., 1.]
+    assert volas.DataFrame({"close": [1., 1., None, 1., 2., 1.]}).exec("mode:3", dtype="object", window_basis="rows").tolist() == [volas.NA] * 5 + [1.]
     nan_data = volas.DataFrame({"close": [1., 1., float("nan"), 1., 2., 1.]})
     mode_out = nan_data["mode:3"]
     assert mode_out.isna().to_list() == [True, True, False, False, False, False]
@@ -77,72 +78,122 @@ def test_mode_directive_documents_the_full_window_missing_rule():
     assert "](indicator-inputs.md)" in body
 
 
-@pytest.mark.parametrize(("section", "details"), [
-    ("Rust crates", ("`ndarray`", "`ArrayView1<f64>`", "`&[f64]`", "`Vec<f64>`",
-                     "`sma`", "`rolling_std`", "`rolling_mean_std`", "`origin`",
-                     "`ema_cascade_step`", "`k: f64`", "`period: NonZeroUsize`", "`volas_compute::raw`")),
-    ("Rust crates", ("`volas::core`", "`volas_core`", "`volas::Column`")),
-    ("Rust crates", ("`ColumnView`", "`.view()`", "`Series::new`", "`Result<Self>`",
-                     "`name()`", "`data()`", "`index()`")),
-    ("Rust crates", ("`chrono`", "`chrono-tz`", "`thiserror`", "`Copy`", "`Arc<ZoneRules>`",
-                     "`TZDIR`", "`Tz::from_tzif`")),
-    ("Python package", ("`tzdata`", "runtime dependency", "`zoneinfo.TZPATH`")),
+@pytest.mark.parametrize(("section", "details", "forbidden"), [
+    ("Rust crates", (
+        "`ndarray`", "`volas::directive::{parse, execute}`", "`volas::IndicatorOptions`",
+        "`volas::LiveFrame`", "`volas::compute::window`", "`WindowRequest`",
+        "`&Column`", "`&mut MemoryBudget`", "`Clock::Observations`",
+        "`MemoryBudget::host_default()`", "`#[doc(hidden)]`", "not part of the documented API",
+    ), (
+        "volas_compute::", "volas::compute::indicators", "volas::compute::kernels",
+        "IndicatorCodec", "ema_cascade_step", "rolling_mean_std",
+    )),
+    ("Rust crates", (
+        "`volas::core`", "`volas::Column`", "`volas::DataFrame`", "`volas::Series`",
+        "`volas::LiveFrame`", "`volas::directive`", "`volas::compute::window`",
+        "`volas::time`", "depend only on `volas`",
+    ), (
+        "volas_core::", "`volas_core`",
+    )),
+    ("Rust crates", (
+        "`ColumnView`", "`.view()`", "`Series::new`", "`Result<Self>`",
+        "`name()`", "`data()`", "`index()`",
+    ), ()),
+    ("Rust crates", (
+        "`chrono`", "`chrono-tz`", "`thiserror`", "`Copy`", "`Clone`",
+        "`Tz::Named`", "`TZDIR`", "`Tz::parse`", "`Tz::fixed`",
+    ), (
+        "Tz::from_tzif", "Arc<ZoneRules>",
+    )),
+    ("Python package", ("`tzdata`", "runtime dependency", "`zoneinfo.TZPATH`"), ()),
 ], ids=["compute-kernels", "umbrella-core", "column-and-series", "rust-time-zone", "python-tzdata"])
-def test_migration_guide_covers_breaking_changes(section, details):
+def test_migration_guide_covers_breaking_changes(section, details, forbidden):
     migration = (DOCS / "migration-3-to-4.md").read_text()
     focused = migration.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
     assert not (missing := [detail for detail in details if detail not in focused]), missing
+    assert not (leaked := [item for item in forbidden if item in focused]), leaked
 
 
-@pytest.mark.parametrize(("area", "details"), [
-    ("`volas_compute` resume functions", (
+@pytest.mark.parametrize(("area", "details", "forbidden"), [
+    ("Indicator evaluation and resume", (
         "`(Vec<f64>, Vec<f64>)`",
-        "`volas_compute::{raw, pass, missing}`",
-        "no longer public",
-        "`volas_compute::indicators::*`",
-        "`volas_compute::kernels::*`",
-        "`IndicatorOptions`",
-        "`MemoryBudget`",
-        "`volas_compute::IndicatorCodec`",
-        "`advance_row`",
-        "`advance_words`",
-        "`write_words`",
+        "raw kernel modules",
+        "`volas::directive::{parse, execute}`",
+        "`volas::IndicatorOptions`",
+        "`volas::LiveFrame`",
+        "Recapture persisted 3.x state",
+    ), (
+        "volas_compute::",
+        "IndicatorCodec",
+        "advance_row",
+        "advance_words",
+        "write_words",
+        "volas::compute::indicators",
+        "volas::compute::kernels",
     )),
-    ("Rust directive execution", (
+    ("Legacy Rust directive helpers", (
         "`execute_refresh`", "`execute_resume_one`", "`execute_resume_one_node`",
-        "`execute_resume_default_series`", "`execute_resume_default_series_one`", "`execute_resume_value`",
-        "`exec::execute_resume`", "`row..row + 1`", "`since`", "`refresh_frame`",
-        "source-bound checkpoint", "memory budget", "nullable column",
-        "`Ok(None)`", "`Err(VolasError::Memory(_))`",
+        "`execute_resume_default_series`", "`execute_resume_default_series_one`",
+        "`execute_resume_value`", "removed",
+        "`volas::directive::execute`", "`volas::LiveFrame`",
+    ), (
+        "exec::execute_resume", "refresh_frame", "volas_directive::",
     )),
-    ("Indicator input extents and continuation outputs", (
-        "shorter column", "equal-length columns", "valid row bounds",
-        "`volas_compute::indicators::*`", "`volas_compute::IndicatorCodec`",
-        "`Err`", "without mutating caller buffers",
+    ("Candle inputs and EMA cascades", (
+        "equal OHLC column lengths", "`VolasError::Shape`",
+        "Multi-stage EMA directives", "first seed",
+    ), (
+        "volas_compute::indicators", "volas_compute::IndicatorCodec",
+    )),
+    ("Cached Rust state and checkpoints", (
+        "`volas::LiveFrame`", "`LiveFrame::install_computed`",
+        "`LiveFrame::refresh_cached`", "`&mut MemoryBudget`",
+        "Internal checkpoint and state-buffer types are not part of the documented API",
+    ), (
+        "volas_directive::", "volas_compute::",
     )),
     ("Rust computed columns", (
-        "`volas_directive::LiveFrame`",
-        "`LiveFrame::set_computed(&mut self, name: &str, directive: Ast, reach: Reach) -> Result<()>`",
-        "`volas_directive::lookback::reach`", "`Ok(())`", "`VolasError::Overflow`",
-        "`LiveFrame::install_computed`", "`LiveFrame::publish_computed`",
-        "`LiveFrame::advance_computed`", "`LiveFrame::refresh_cached`",
+        "`volas::LiveFrame`",
+        "`volas::directive::Ast`",
+        "`LiveFrame::install_computed(&mut self, name, ast, options, budget) -> Result<()>`",
+        "`LiveFrame::bounded`",
+        "`LiveFrame::refresh_cached(&mut self, only, budget) -> Result<()>`",
+        "`VolasError::Overflow`",
+        "`2^53`",
+    ), (
+        "volas_directive::",
+        "set_computed",
+        "publish_computed",
+        "advance_computed",
+        "with_continuation",
+        "compact_tail",
     )),
     ("Core table and error APIs", (
-        "`Column::{neg, concat, top_positions, join_lossless}`",
+        "`volas::DataFrame`",
+        "`DataFrame::set_column`",
+        "`VolasError::Io(_)`",
+        "`volas::LiveFrame`",
+        "`volas::time::Agg::name`",
+    ), (
+        "join_lossless", "top_positions", "Column::{neg",
     )),
     ("Names of cumulative indexes", (
         "The first aggregate row uses the destination index name",
         "keeps its index name when it starts a later period",
-    )),
+    ), ()),
     ("Command and subcommand spelling", (
         "`MACD.SIGNAL`", "`macd.signal`", "ASCII", "Column names remain case-sensitive",
-    )),
-], ids=["raw-option", "directive-range", "raw-extents", "computed-result", "lossless-join", "index-name", "subcommand-case"])
-def test_migration_guide_describes_current_rust_continuation_calls(area, details):
+    ), ()),
+], ids=[
+    "raw-option", "directive-range", "raw-extents", "cached-state",
+    "computed-result", "lossless-join", "index-name", "subcommand-case",
+])
+def test_migration_guide_describes_current_rust_continuation_calls(area, details, forbidden):
     migration = (DOCS / "migration-3-to-4.md").read_text()
     row = next((line for line in migration.splitlines() if line.startswith(f"| {area} |")), "")
     assert row, f"missing migration row for {area}"
     assert not (missing := [detail for detail in details if detail not in row]), missing
+    assert not (leaked := [item for item in forbidden if item in migration]), leaked
 
 
 def test_pandas_differences_indexes_every_topic():

@@ -100,6 +100,7 @@ impl Column {
     /// column (including a nullable float64 column) is converted once so missing
     /// cells read as `NaN` rather than raw storage placeholders (see
     /// [`to_f64_domain`](Self::to_f64_domain)).
+    #[doc(hidden)]
     pub fn f64_domain(&self, op: &str) -> Result<std::borrow::Cow<'_, [f64]>> {
         match &self.data {
             ColumnValues::F64(v) if !self.validity.has_nulls() => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
@@ -109,6 +110,7 @@ impl Column {
 
     /// Apply the self-contained operation `op` after admitting its planned
     /// output and scratch against `budget`; a refused plan allocates nothing.
+    #[doc(hidden)]
     pub fn unary_in_budget(&self, op: UnaryOp, budget: &mut MemoryBudget) -> Result<Column> {
         let operation = ColumnOp::Unary(op);
         match op {
@@ -137,12 +139,14 @@ impl Column {
     }
 
     /// [`unary_in_budget`](Self::unary_in_budget) against the host's physical memory.
+    #[doc(hidden)]
     pub fn unary(&self, op: UnaryOp) -> Result<Column> {
         self.unary_in_budget(op, &mut MemoryBudget::host_default())
     }
 
     /// Element-wise arithmetic with `rhs` after admitting the output and every
     /// row-sized operand conversion against `budget`.
+    #[doc(hidden)]
     pub fn arith_in_budget(&self, rhs: Operand<'_>, op: ArithOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
         let pair = Pair::of(self, rhs);
@@ -174,6 +178,7 @@ impl Column {
 
     /// The planned operation of arithmetic `op` with `rhs` (the operation
     /// [`arith_in_budget`](Self::arith_in_budget) admits).
+    #[doc(hidden)]
     pub fn arith_op(&self, rhs: Operand<'_>, op: ArithOp) -> ColumnOp {
         ColumnOp::Arith { op, rhs: self.arith_shape(rhs, op) }
     }
@@ -188,6 +193,7 @@ impl Column {
     }
 
     /// Plan a Boolean comparison from the validity of both operands.
+    #[doc(hidden)]
     pub fn plan_comparison(&self, rhs: Operand<'_>) -> Result<ColumnOpPlan> {
         rhs.require_rows(self.len())?;
         let pair = Pair::of(self, rhs);
@@ -198,12 +204,14 @@ impl Column {
     }
 
     /// Compare matching cells, admitting the Boolean output and its validity.
+    #[doc(hidden)]
     pub fn compare_in_budget(&self, rhs: Operand<'_>, op: CmpOp, budget: &mut MemoryBudget) -> Result<Column> {
         let plan = self.plan_comparison(rhs)?;
         self.admitted_plan_beside(plan, Some(Pair::of(self, rhs).right), budget, |column| column.compare_kernel(rhs, op))
     }
 
     /// Bitwise operations with `rhs` after admitting the typed result against `budget`.
+    #[doc(hidden)]
     pub fn logical_in_budget(&self, rhs: Operand<'_>, op: BoolOp, budget: &mut MemoryBudget) -> Result<Column> {
         rhs.require_rows(self.len())?;
         let right = match rhs {
@@ -223,12 +231,14 @@ impl Column {
     /// `bool ∘ number` promotes (bool acts as 0/1). Integer ops are checked: an
     /// overflow is a [`VolasError::Overflow`] (pandas wraps). Unequal
     /// lengths are a [`VolasError::Shape`] error. Admitted against the host.
+    #[doc(hidden)]
     pub fn binary<'a>(&self, rhs: impl Into<Operand<'a>>, op: BinOp) -> Result<Column> {
         self.arith_in_budget(rhs.into(), ArithOp::Bin(op), &mut MemoryBudget::host_default())
     }
 
     /// True division `self / rhs` (pandas `/`): always float. `bool / bool` is
     /// an error, matching pandas (division is not defined on bool).
+    #[doc(hidden)]
     pub fn div<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
         self.arith_in_budget(rhs.into(), ArithOp::Div, &mut MemoryBudget::host_default())
     }
@@ -239,11 +249,13 @@ impl Column {
     /// result to float64 (`inf` / `-inf` / `nan`). Anything involving a float is
     /// float64. NA in either operand propagates. `bool // bool` is an error, like
     /// true division.
+    #[doc(hidden)]
     pub fn floordiv<'a>(&self, rhs: impl Into<Operand<'a>>) -> Result<Column> {
         self.arith_in_budget(rhs.into(), ArithOp::FloorDiv, &mut MemoryBudget::host_default())
     }
 
     /// Compare matching cells in their exact value domains. NA yields Boolean NA.
+    #[doc(hidden)]
     pub fn compare<'a>(&self, rhs: impl Into<Operand<'a>>, op: CmpOp) -> Result<Column> {
         self.compare_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
     }
@@ -254,11 +266,13 @@ impl Column {
     /// Mixing boolean and integer operands or using another dtype raises
     /// [`VolasError::DType`]. An untyped missing scalar keeps the column dtype.
     /// Unequal lengths raise [`VolasError::Shape`].
+    #[doc(hidden)]
     pub fn logical<'a>(&self, rhs: impl Into<Operand<'a>>, op: BoolOp) -> Result<Column> {
         self.logical_in_budget(rhs.into(), op, &mut MemoryBudget::host_default())
     }
 
     /// Bitwise complement (`~`), preserving boolean or integer dtype and validity.
+    #[doc(hidden)]
     pub fn not(&self) -> Result<Column> {
         self.unary(UnaryOp::Not)
     }
@@ -266,24 +280,28 @@ impl Column {
     /// Cumulative sum (pandas `cumsum`, skipna), dtype-preserving (`bool` -> int64
     /// counting trues). Missing values are skipped and stay missing (NA in → NA out).
     /// An integer overflow is an error.
+    #[doc(hidden)]
     pub fn cumsum(&self) -> Result<Column> {
         self.unary(UnaryOp::CumSum)
     }
 
     /// Cumulative maximum (pandas `cummax`), dtype-preserving (`bool` running OR).
     /// Missing values are skipped and stay missing.
+    #[doc(hidden)]
     pub fn cummax(&self) -> Result<Column> {
         self.unary(UnaryOp::CumMax)
     }
 
     /// Cumulative minimum (pandas `cummin`), dtype-preserving (`bool` running AND).
     /// Missing values are skipped and stay missing.
+    #[doc(hidden)]
     pub fn cummin(&self) -> Result<Column> {
         self.unary(UnaryOp::CumMin)
     }
 
     /// Cumulative product (pandas `cumprod`), dtype-preserving (`bool` -> int64).
     /// Missing values are skipped and stay missing. An integer overflow is an error.
+    #[doc(hidden)]
     pub fn cumprod(&self) -> Result<Column> {
         self.unary(UnaryOp::CumProd)
     }
@@ -292,6 +310,7 @@ impl Column {
     /// missing value stays missing; `abs(i64::MIN)` has no int64 result, so it is an
     /// overflow error (pandas returns `i64::MIN`); a `bool` column is
     /// unchanged (`abs(bool) == bool`).
+    #[doc(hidden)]
     pub fn abs(&self) -> Result<Column> {
         self.unary(UnaryOp::Abs)
     }
@@ -300,6 +319,7 @@ impl Column {
     /// (`0.0` gives `-0.0`; a missing value stays missing), and `-i64::MIN` has no
     /// int64 result, so it is an overflow error. A bool, str or
     /// datetime column has no negation (pandas raises for all three).
+    #[doc(hidden)]
     pub fn neg(&self) -> Result<Column> {
         self.unary(UnaryOp::Neg)
     }
@@ -309,6 +329,7 @@ impl Column {
     /// `round`), and for ints an identity at `decimals >= 0` or a banker's round
     /// to the nearest power-of-ten multiple at negative `decimals`. A result past the
     /// dtype's range is an overflow.
+    #[doc(hidden)]
     pub fn round(&self, decimals: i32) -> Result<Column> {
         self.unary(UnaryOp::Round { decimals })
     }
@@ -320,19 +341,21 @@ impl Column {
     /// A `NaN` bound is no bound (pandas). A float32 column keeps its dtype only while
     /// every bound lies in the float32 range: a finite bound past it would clamp
     /// finite values to `±inf`, so the result is float64.
+    #[doc(hidden)]
     pub fn clip(&self, lower: Option<ClipBound>, upper: Option<ClipBound>) -> Result<Column> {
-        ClipBound::validate_interval(lower, upper)?;
         self.unary(UnaryOp::Clip { lower, upper })
     }
 
     /// Shift values by `n` periods (pandas `shift`), dtype-preserving for every
     /// dtype. Vacated cells become NA. Shifted cells keep their original validity.
+    #[doc(hidden)]
     pub fn shift(&self, n: isize) -> Result<Column> {
         self.unary(UnaryOp::Shift { n })
     }
 
     /// Compute `x[i] - x[i-n]`, or XOR for Boolean cells. A vacant or missing
     /// operand produces NA.
+    #[doc(hidden)]
     pub fn diff(&self, n: isize) -> Result<Column> {
         self.unary(UnaryOp::Diff { n })
     }
@@ -342,6 +365,7 @@ impl Column {
     /// to float (a non-integral fill). A float32 column takes the fill through the
     /// lossless conversion ([`convert_lossless`](Self::convert_lossless)): rounded to
     /// float32, a finite value past its range an `Overflow` error.
+    #[doc(hidden)]
     pub fn fillna(&self, value: f64) -> Result<Column> {
         self.unary(UnaryOp::FillNa { value })
     }
@@ -349,6 +373,7 @@ impl Column {
     /// Forward-fill (`forward = true`, pandas `ffill`) or backward-fill (`bfill`)
     /// missing cells from the nearest present value in that direction,
     /// dtype-preserving; leading / trailing cells with no source stay missing.
+    #[doc(hidden)]
     pub fn fill_dir(&self, forward: bool) -> Result<Column> {
         self.unary(UnaryOp::FillDir { forward })
     }
@@ -357,11 +382,13 @@ impl Column {
     /// numeric by value, `str` lexically, `datetime` by raw `i64`, `bool` by
     /// `false < true`. The result is always `f64` (ties can average to `x.5`), so
     /// rank is order-based, not a numeric-arithmetic op.
+    #[doc(hidden)]
     pub fn rank(&self, method: RankMethod, ascending: bool, pct: bool) -> Result<Column> {
         self.unary(UnaryOp::Rank { method, ascending, pct })
     }
 
     /// The Boolean mask of valid (`present = true`) or missing cells for any dtype.
+    #[doc(hidden)]
     pub fn na_mask(&self, present: bool) -> Result<Column> {
         self.unary(UnaryOp::NaMask { present })
     }

@@ -1,12 +1,12 @@
 //! Python boundary for bounded rolling-window frames (`window=` / `max_lookback=`).
-//! Retention state (`WindowState`), compaction, warm-up observation, and checkpoint
-//! carryover all live in `volas_directive::live::{LiveFrame, WindowState}`.
+//! Bounded-window construction rules, retention state, compaction, warm-up
+//! observation, and checkpoint carryover all live in `volas_directive::live`.
 
 use pyo3::prelude::*;
-use volas_core::{IndicatorOptions, MemoryBudget};
-use volas_directive::live::{BoundRejection, WindowState};
+use volas_compute::IndicatorOptions;
+use volas_core::MemoryBudget;
+use volas_directive::live::{BoundRejection, BoundedLookback, BoundedOptions};
 use volas_directive::types::Ast;
-use volas_directive::{parse, stringify};
 
 use crate::errors::pyerr;
 use crate::frame::PyDataFrame;
@@ -33,21 +33,6 @@ impl<'py> FromPyObject<'_, 'py> for LookbackBound {
     }
 }
 
-/// A windowed frame's construction arguments, validated: its retention and the declared
-/// directives (`max_lookback=[...]`), parsed.
-pub(crate) struct Bounds {
-    state: WindowState,
-    declared: Vec<String>,
-    options: IndicatorOptions,
-    require_directive: bool,
-}
-
-fn missing_directive_declaration() -> PyErr {
-    crate::errors::val_err(
-        "non-default indicator options require a directive in columns or max_lookback",
-    )
-}
-
 fn format_bound_rejection(rejection: BoundRejection, text: &str) -> PyErr {
     if rejection.is_declared {
         return crate::errors::val_err(format!(
@@ -64,23 +49,17 @@ fn format_bound_rejection(rejection: BoundRejection, text: &str) -> PyErr {
     ))
 }
 
-pub(crate) fn require_directive_declaration(bounds: &mut Option<Bounds>) -> PyResult<()> {
-    let bounds = bounds
-        .as_mut()
-        .filter(|bounds| !bounds.declared.is_empty())
-        .ok_or_else(missing_directive_declaration)?;
-    bounds.require_directive = true;
-    Ok(())
+pub(crate) fn require_directive_declaration(bounds: &mut Option<BoundedOptions>) -> PyResult<()> {
+    BoundedOptions::require_directive_in(bounds).map_err(pyerr)
 }
 
-/// Validate the windowing arguments — before any data is touched. `max_lookback` only
-/// applies with `window`; with `window` it is required, an int or a non-empty list of
-/// directives (whose largest lookback or resume reach is the margin).
+/// Validate the Python windowing arguments before any data is touched and build
+/// `volas_directive::live::BoundedOptions`.
 pub(crate) fn bounds(
     window: Option<crate::convert::PyCount>,
     max_lookback: Option<LookbackBound>,
     options: IndicatorOptions,
-) -> PyResult<Option<Bounds>> {
+) -> PyResult<Option<BoundedOptions>> {
     let Some(w) = window else {
         if max_lookback.is_some() {
             return Err(crate::errors::val_err(
@@ -90,100 +69,38 @@ pub(crate) fn bounds(
         return Ok(None);
     };
     let w = w.into_positive("window")?;
-    let (state, declared) = match max_lookback {
+    let lookback = match max_lookback {
         None => {
             return Err(crate::errors::val_err(
                 "a windowed frame needs its lookback bound — pass max_lookback= \
                  (an int, or a list of directives to derive it from)",
             ))
         }
-        Some(LookbackBound::Count(l)) => (
-            WindowState::new(w, l.into_non_negative("max_lookback")?).map_err(pyerr)?,
-            Vec::new(),
-        ),
-        Some(LookbackBound::Directives(inds)) => {
-            if inds.is_empty() {
-                return Err(crate::errors::val_err(
-                    "max_lookback=[] declares no directive — pass the directives the frame \
-                     computes, or an int (max_lookback=0 for none)",
-                ));
-            }
-            let state = WindowState::from_directives(w, inds.iter().map(String::as_str))
-                .map_err(pyerr)?;
-            (state, inds)
+        Some(LookbackBound::Count(l)) => {
+            BoundedLookback::Count(l.into_non_negative("max_lookback")?)
         }
+        Some(LookbackBound::Directives(inds)) => BoundedLookback::Directives(inds),
     };
-    Ok(Some(Bounds {
-        state,
-        declared,
-        options,
-        require_directive: false,
-    }))
+    BoundedOptions::new(w, lookback, options)
+        .map(Some)
+        .map_err(pyerr)
 }
 
 impl PyDataFrame {
     /// This freshly built frame, bounded by `bounds` when given.
-    pub(crate) fn bounded(mut self, bounds: Option<Bounds>) -> PyResult<Self> {
-        volas_directive::live::namespace::validate_schema(&self.inner).map_err(pyerr)?;
-        if let Some(b) = bounds {
-            self.bound(b)?;
-        }
-        Ok(self)
-    }
-
-    fn bound(
-        &mut self,
-        Bounds {
-            state,
-            declared,
-            options,
-            require_directive,
-        }: Bounds,
-    ) -> PyResult<()> {
-        self.inner.install_window(state).map_err(pyerr)?;
-        let mut nodes = Vec::with_capacity(declared.len());
-        for text in &declared {
-            let parsed = parse(text).map_err(pyerr)?;
-            let node = Self::bind(&self.inner, &parsed)?;
-            if matches!(node.node(), volas_directive::types::Node::Data(_)) {
-                continue;
+    pub(crate) fn bounded(self, bounds: Option<BoundedOptions>) -> PyResult<Self> {
+        let tf = self.tf;
+        let inner = match bounds {
+            Some(b) => self
+                .inner
+                .into_bounded(b, &mut MemoryBudget::host_default())
+                .map_err(pyerr)?,
+            None => {
+                volas_directive::live::namespace::validate_schema(&self.inner).map_err(pyerr)?;
+                self.inner
             }
-            self.inner.check_kept(&node, text).map_err(pyerr)?;
-            let storage = stringify(&node);
-            self.check_declarable(&storage, text)?;
-            nodes.push((storage, std::sync::Arc::new(node)));
-        }
-        if require_directive && nodes.is_empty() {
-            return Err(missing_directive_declaration());
-        }
-        for (canonical, node) in &nodes {
-            if self.inner.is_computed(canonical) {
-                self.require_cached_options(canonical, options)?;
-            } else {
-                self.cache_new(canonical, node, options)?;
-            }
-            self.inner.declare_window_column(canonical.clone());
-        }
-        self.maybe_compact()?;
-        Ok(())
-    }
-
-    fn check_declarable(&self, canonical: &str, text: &str) -> PyResult<()> {
-        let Some(actual) = volas_directive::live::namespace::data_column_name(&self.inner, canonical, true) else {
-            return Ok(());
         };
-        if actual == canonical {
-            return Err(crate::errors::val_err(format!(
-                "cannot declare '{text}': its column name '{canonical}' is a data column of this \
-                 DataFrame. Rename the data column — df.rename(columns={{'{canonical}': \
-                 '{canonical}_data'}}) — or declare another directive."
-            )));
-        }
-        Err(crate::errors::val_err(format!(
-            "cannot declare '{text}': its column name '{canonical}' shares directive identity \
-             with data column '{actual}' of this DataFrame. Rename the data column — \
-             df.rename(columns={{'{actual}': '{actual}_data'}}) — or declare another directive."
-        )))
+        Ok(Self::from_parts(inner, tf))
     }
 
     /// Whether a directive requested after construction can be computed exactly on this frame.
@@ -193,36 +110,13 @@ impl PyDataFrame {
             .map_err(|rejection| format_bound_rejection(rejection, text))
     }
 
-    /// Keep only declarations whose cached column survived a successful data write.
-    pub(crate) fn prune_window_declarations(&mut self) {
-        self.inner.prune_window_declarations();
-    }
-
     /// The physical start of the currently retained window and margin.
     pub(crate) fn retained_start(&self) -> usize {
         self.inner.retained_start()
     }
 
-    /// After a data change of a bounded frame: refresh cold cached columns so their
-    /// warm-up positions are recorded before compaction drops prior rows.
-    pub(crate) fn observe_warmup(&mut self) {
-        if self.inner.observe_warmup() {
-            self.record_write();
-        }
-    }
-
     /// After rows were added: compact the head once physical rows reach the drop bound.
-    pub(crate) fn maybe_compact(&mut self) -> PyResult<()> {
-        let Some(w) = self.inner.window() else {
-            return Ok(());
-        };
-        if self.inner.frame().height() >= w.drop_bound() {
-            let keep = w.capacity();
-            self.compact(keep)?;
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn compact(&mut self, keep: usize) -> PyResult<()> {
         self.inner
             .compact_to(keep, &mut MemoryBudget::host_default())
@@ -237,6 +131,8 @@ mod compact_atomicity_tests {
     use pyo3::exceptions::PyMemoryError;
     use pyo3::prelude::*;
     use volas_core::{host_memory, Column, DataFrame};
+    use volas_directive::live::WindowState;
+    use volas_directive::{parse, stringify};
 
     use super::*;
 

@@ -25,7 +25,7 @@ use crate::{host_memory, Result, VolasError};
 use super::state::{Capacity, StateShare};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CapSource {
+pub(super) enum CapSource {
     HostPhysical(u64),
     ExplicitCap { cap: u64, host: u64 },
 }
@@ -102,6 +102,41 @@ impl MemoryBudget {
         self.limit
     }
 
+    /// Derive a read-only workspace ceiling from this budget's remaining capacity,
+    /// preserving the source budget's effective limit and cap source.
+    #[doc(hidden)]
+    #[inline]
+    pub fn workspace(&self, role: &'static str) -> super::AdmittedWorkspace {
+        super::AdmittedWorkspace::from_budget(role, self)
+    }
+
+    #[inline]
+    pub(super) fn from_derived(parent_limit: u128, remaining: u128, cap_source: CapSource) -> Self {
+        Self {
+            limit: parent_limit,
+            inline_plan_committed: parent_limit.saturating_sub(remaining),
+            cap_source,
+            state_capacity: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn cap_source(&self) -> CapSource {
+        self.cap_source
+    }
+
+    /// Run `f` against this budget and return both its result and the net
+    /// committed byte delta produced during the call.
+    #[inline]
+    pub(crate) fn measure_committed<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, u128)> {
+        let before = self.committed();
+        let value = f(self)?;
+        Ok((value, self.committed().saturating_sub(before)))
+    }
+
     /// Persistent bytes currently committed in this budget (unified total of
     /// active plan/scope charges and live RAII `StateShare` allocations).
     #[inline]
@@ -162,6 +197,7 @@ impl MemoryBudget {
     }
 
     /// Begin a rollback-protected nested scope on this budget.
+    #[doc(hidden)]
     #[inline]
     pub fn scope(&mut self) -> BudgetScope<'_> {
         let entry_plan = self.plan_committed();
@@ -178,6 +214,7 @@ impl MemoryBudget {
     /// released when `f` returns (on both success and failure). Live RAII
     /// `StateShare` allocations returned by `f` remain governed by their own
     /// ownership lifetime.
+    #[doc(hidden)]
     #[inline]
     pub fn transient<R>(&mut self, f: impl FnOnce(&mut BudgetScope<'_>) -> R) -> R {
         let mut scope = self.scope();
@@ -185,6 +222,7 @@ impl MemoryBudget {
     }
 
     /// Verify that `committed + bytes <= limit` without increasing `committed`.
+    #[doc(hidden)]
     #[inline]
     pub fn check_transient(&self, count: usize, bytes: u128, role: &'static str) -> Result<()> {
         self.check_transient_str(count, bytes, role)
@@ -199,6 +237,35 @@ impl MemoryBudget {
         } else {
             Err(self.over_limit(count, role, total))
         }
+    }
+
+    /// Reserve room in `out` for `bytes` additional UTF-8 bytes under this budget,
+    /// accounting for `overhead` already-live transient bytes and capping geometric
+    /// doubling at the remaining headroom so peak `(overhead + old_cap + new_cap)`
+    /// stays within [`Self::limit`].
+    #[doc(hidden)]
+    pub fn reserve_text(
+        &self,
+        out: &mut String,
+        bytes: usize,
+        overhead: u128,
+        role: &'static str,
+    ) -> Result<()> {
+        let capacity = out.capacity();
+        if bytes <= capacity - out.len() {
+            return Ok(());
+        }
+        let old_cap = capacity as u128;
+        let needed = (out.len() as u128).saturating_add(bytes as u128);
+        let remaining = self.remaining().min(isize::MAX as u128);
+        let max_grown = remaining.saturating_sub(overhead.saturating_add(old_cap));
+        let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
+        let peak = overhead.saturating_add(old_cap).saturating_add(grown);
+        self.check_transient(bytes, peak, role)?;
+        let additional = grown
+            .saturating_sub(out.len() as u128)
+            .min(usize::MAX as u128) as usize;
+        super::reserve_row_storage(additional, role, |n| out.try_reserve_exact(n))
     }
 
     /// Atomically check `committed + peak <= limit`, then commit `persistent`.
@@ -229,6 +296,7 @@ impl MemoryBudget {
     /// Format an over-budget refusal message for a plan requiring `peak` additional
     /// bytes when `committed + peak > limit`. Returns `None` if `peak` fits within
     /// the budget.
+    #[doc(hidden)]
     pub fn over_budget_message(
         &self,
         peak: u128,
@@ -626,5 +694,50 @@ mod tests {
             drop(held);
             assert_eq!(budget.committed(), base_plan + plan_bytes);
         }
+    }
+
+    #[test]
+    fn workspace_sub_budget_preserves_caller_cap_source_and_limit() {
+        let mut budget = MemoryBudget::with_cap(Some(1024));
+        charge_base(&mut budget, 400, "base");
+        let ws = budget.workspace("derived");
+        assert_eq!(ws.remaining_for(1, 124).unwrap(), 500);
+        let sub = ws.sub_budget(1, 124).unwrap();
+        assert_eq!(sub.limit(), 1024);
+        assert_eq!(sub.remaining(), 500);
+        let err = sub.check_transient(1, 501, "child").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("memory budget of 1024 bytes"), "expected caller cap 1024 in {msg:?}");
+        assert!(!msg.contains("500 bytes"), "must not forge local remaining cap in {msg:?}");
+
+        // Over-budget at sub_budget boundary fails immediately without fabricating 0 bytes.
+        let err = ws.sub_budget(1, 700).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cannot reserve 1 derived"), "unexpected {msg:?}");
+        assert!(!msg.contains("memory budget of 0 bytes"), "unexpected {msg:?}");
+
+        // Host-default workspace never reports an explicit memory budget.
+        let host_budget = MemoryBudget::host_default();
+        let host_ws = host_budget.workspace("host derived");
+        let host_sub = host_ws.sub_budget(1, 64).unwrap();
+        let err = host_sub.check_transient(1, u128::from(host_memory()), "too big").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("physical memory"), "expected physical memory in {msg:?}");
+        assert!(!msg.contains("exceed the memory budget of"), "must not forge explicit cap in {msg:?}");
+    }
+
+    #[test]
+    fn reserve_text_caps_geometric_growth_at_remaining_budget() {
+        let budget = MemoryBudget::with_cap(Some(130));
+        let mut out = String::with_capacity(60);
+        out.push_str(&"a".repeat(60));
+        // Doubling to 120 would peak at 60 + 120 = 180 > 130, so growth caps at 70 (peak 130).
+        budget.reserve_text(&mut out, 1, 0, "text bytes").unwrap();
+        assert!(out.capacity() >= 61 && out.capacity() <= 70);
+        // With 10 bytes of overhead, peak 10 + cap + needed > 130 must fail.
+        let tight = MemoryBudget::with_cap(Some(100));
+        let mut s = String::with_capacity(60);
+        s.push_str(&"a".repeat(60));
+        assert!(matches!(tight.reserve_text(&mut s, 1, 0, "text bytes"), Err(VolasError::Memory(_))));
     }
 }

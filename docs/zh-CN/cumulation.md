@@ -36,7 +36,7 @@ print(csv)
 
 第二条 `00:04` 记录覆盖第一条。
 
-普通 DataFrame 的 datetime 索引必须严格递增且不含 NaT，不能存储上面的重复时间戳；先在原始数据中为每个时间戳保留最终记录，再将 date 提升为索引。Python 的实时重发通过 `append` 进入，沿既有替换 / 折叠规则保持 frame 标签合法；Rust 侧由 `volas_time::FormingBar`（`fold_bar` / `rollover` / `refold`）统一维护实时形成柱。
+普通 DataFrame 的 datetime 索引必须严格递增且不含 NaT，不能存储上面的重复时间戳；先在原始数据中为每个时间戳保留最终记录，再将 date 提升为索引。Python 的实时重发通过 `append` 进入，沿既有替换 / 折叠规则保持 frame 标签合法；Rust 侧由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）统一维护实时形成柱。
 
 首条聚合行使用目标索引名。进入下一周期时保留当前聚合的索引名。
 
@@ -213,8 +213,8 @@ df.cumulate(TimeFrame.m5)     # 与 df.cumulate('5m') 相同
 每个桶都按 **frame 所在时区的本地挂钟时间**对齐，但存储仍保持 UTC：日内小时桶（`2h`/`4h`/`6h`/`8h`/`12h`）从本地 `00` 开始，按本地小时步进；`3d` 从该时区下的 Unix 纪元日开始，计算连续 3 个本地民用日的桶（不在月边界重置）；`1w` 按本地民用时间从周一开始。因此日 / 周 bar 会跟随本地交易日，而具名时区会让小时桶具备 DST 意识（重复与被跳过的小时见 [bar 标签是周期起点](#bar-标签是周期起点)）。网格始终属于 **frame 自身**的时区：append 到 tf 感知 frame 的 bar 按其瞬时落到这张网格上，与该 bar 自身索引携带的时区无关。
 
 
-Rust 的 `volas_time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增、不含 NaT，且所有 bar 属于同一网格周期；普通 frame 不接受重复标签。无效周期输入返回 `VolasError::Value`；`Agg::reduce` 对空选择返回 `NA`（`Agg::Count` 返回 `0`），对越界位置返回错误。
+Rust 的 `volas::time::aggregate_period` 要求非空 frame，其受检 DatetimeIndex 严格递增、不含 NaT，且所有 bar 属于同一网格周期；普通 frame 不接受重复标签。无效周期输入返回 `VolasError::Value`；`Agg::reduce` 对空选择返回 `NA`（`Agg::Count` 返回 `0`），对越界位置返回错误。
 
 空的时间帧在派生及 pickle 往返后仍保留细 bar 的列序、dtype 和时间索引。首次追加按原始 schema 准入，例如源列为 `float32` 时，`count` 的显示列为 `int64`，追加值仍须满足 `float32` 的范围。
 
-Rust 侧的实时形成柱状态统一由 `volas_time::FormingBar`（`fold_bar` / `rollover` / `refold`）维护。
+Rust 侧的实时形成柱状态统一由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）维护。

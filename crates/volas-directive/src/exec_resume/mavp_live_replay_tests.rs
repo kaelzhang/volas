@@ -14,7 +14,7 @@ fn check_terminal_replay_cost(text: &str, start: usize) {
     assert_eq!(work, 39 * start, "slice starting at {start}");
     let states = crate::replay::states_at(&slice, text, slice.height()).unwrap().unwrap();
     assert_eq!(BOUNDARY_ADVANCES.get(), 0, "terminal replay starting at {start}");
-    let expected = crate::exec_resume::execute_with_states(&frame.frame().slice_data(0, 700).unwrap(), &node, volas_core::IndicatorOptions::default()).unwrap();
+    let expected = crate::exec_resume::execute_with_states(&frame.frame().slice_data(0, 700).unwrap(), &node, volas_compute::IndicatorOptions::default()).unwrap();
     assert_eq!(states.last.as_deref(), expected.1.as_deref());
     assert_eq!(states.before_last.as_deref(), expected.2.as_deref());
 }

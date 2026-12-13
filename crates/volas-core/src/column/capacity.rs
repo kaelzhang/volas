@@ -102,6 +102,7 @@ pub fn admit_column_bytes<'a>(
 
 impl Column {
     /// Storage identity for deduplicating `Arc`-shared columns across a frame.
+    #[doc(hidden)]
     #[inline]
     pub fn storage_identity(&self) -> ColumnIdentity {
         let vid = validity_id(&self.validity);
@@ -149,12 +150,14 @@ impl Column {
     }
 
     /// Capacity of the owned or shared backing allocations held by this column.
+    #[doc(hidden)]
     pub fn allocated_bytes(&self) -> u128 {
         let payload = dispatch_fixed_buffer!(&self.data, b => b.allocated_bytes(), Str(b) => b.allocated_bytes());
         payload + self.validity.allocated_bytes()
     }
 
     /// Exact byte footprint of materializing this whole column.
+    #[doc(hidden)]
     #[inline]
     pub fn storage_bytes(&self) -> u128 {
         self.slice_bytes(0, self.len())
@@ -192,12 +195,14 @@ impl Column {
     }
 
     /// Exact byte footprint of materializing `[start, end)`.
+    #[doc(hidden)]
     #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
         self.slice_buffer_kind(start, end, 0).bytes()
     }
 
     /// Exact byte footprint of materializing `[start, end)` with `spare` live float capacity.
+    #[doc(hidden)]
     #[inline]
     pub fn slice_with_spare_bytes(&self, start: usize, end: usize, spare: usize) -> u128 {
         self.slice_buffer_kind(start, end, spare).bytes()
@@ -264,6 +269,7 @@ impl Column {
     }
 
     /// Exact byte footprint of materializing [`Column::shift`].
+    #[doc(hidden)]
     #[inline]
     pub fn shift_bytes(&self, n: isize) -> u128 {
         self.shift_buffer_kind(n).bytes()
@@ -278,13 +284,21 @@ impl Column {
         bytes: usize,
     ) -> Result<crate::BufferKind> {
         let count = rows.len();
+        let len = self.len();
         Ok(match &self.data {
             ColumnValues::Str(b) => {
                 let v = &self.validity;
-                let data: u128 = rows.filter(|&i| v.is_valid_in_bounds(i)).map(|i| b.get(i).len() as u128).sum();
+                let mut data = 0u128;
+                for i in rows {
+                    crate::bounds::check_pos(i, len, "column gather position")?;
+                    if v.is_valid_in_bounds(i) {
+                        data += b.get(i).len() as u128;
+                    }
+                }
                 super::gather::str_gather_buffer_kind(count, data, spare, bytes, v.has_nulls())?
             }
             _ => {
+                crate::bounds::check_positions(rows, len, "column gather position")?;
                 let total = count
                     .checked_add(spare)
                     .ok_or_else(|| crate::materialization::reservation_error(count, "column values"))?;
@@ -309,6 +323,7 @@ impl Column {
     }
 
     /// Exact byte footprint of materializing a gather over `rows`.
+    #[doc(hidden)]
     pub fn gather_bytes(&self, rows: impl ExactSizeIterator<Item = usize>) -> u128 {
         self.gather_buffer_kind(rows, 0, 0).map_or(u128::MAX, crate::BufferKind::bytes)
     }
@@ -355,11 +370,13 @@ impl Column {
 
     /// Exact byte footprint of materializing [`Column::fill_dir`] (`0` when no
     /// cell is missing and the column is cloned zero-copy).
+    #[doc(hidden)]
     pub fn fill_dir_bytes(&self, forward: bool) -> u128 {
         self.fill_dir_buffer_kind(forward).bytes()
     }
 
     /// Exact byte footprint of materializing [`Column::cum_extreme`].
+    #[doc(hidden)]
     pub fn cum_extreme_bytes(&self, want_max: bool) -> u128 {
         self.cum_extreme_buffer_kind(want_max, crate::ReductionOptions::default()).bytes()
     }
@@ -486,10 +503,11 @@ impl Column {
     #[doc(hidden)]
     pub fn scatter_growth_bytes(&self, from: usize, has_missing: bool) -> Result<u128> {
         let len = self.len();
+        crate::bounds::check_start(from, len, "scatter start")?;
         let data_bytes = dispatch_fixed_buffer!(
             &self.data,
             b => b.growth_bytes(from, 0)?,
-            Str(_s) => unreachable!("strings rebuild rather than scatter in place") // LCOV_EXCL_LINE
+            Str(_s) => return Err(VolasError::DType("cannot scatter in place into a string column".into()))
         );
         Ok(data_bytes.saturating_add(self.validity.scatter_growth_bytes(len, from, has_missing)?))
     }
@@ -517,7 +535,7 @@ impl Column {
         dispatch_fixed_buffer!(
             &mut self.data,
             b => b.try_reserve_from_admitted(from, 0, admitted, slot)?,
-            Str(_s) => unreachable!("strings rebuild rather than scatter in place") // LCOV_EXCL_LINE
+            Str(_s) => return Err(VolasError::DType("cannot scatter in place into a string column".into()))
         );
         self.validity.stage_scatter_admitted(len, from, has_missing, admitted, slot)
     }

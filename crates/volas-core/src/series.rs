@@ -21,6 +21,10 @@ pub struct Series {
 
 impl Series {
     /// Build a series from equally sized data and a checked index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `data.len() != index.len()`.
     #[inline]
     pub fn new(name: Option<String>, data: Column, index: Arc<Index>) -> Result<Self> {
         let data_len = data.len();
@@ -47,14 +51,17 @@ impl Series {
     pub fn index(&self) -> &Arc<Index> { &self.index }
 
     /// Consume the series and take its column values.
+    #[doc(hidden)]
     pub fn into_data(self) -> Column { self.data }
 
     /// Return a renamed series, preserving its checked values and labels.
+    #[doc(hidden)]
     pub fn with_name(&self, name: Option<String>) -> Self {
         Self { name, data: self.data.clone(), index: Arc::clone(&self.index) }
     }
 
     /// Build a float series with an implicit range index.
+    #[doc(hidden)]
     pub fn from_f64(name: Option<String>, values: Vec<f64>) -> Result<Self> {
         Self::from_column(name, Column::f64(values))
     }
@@ -62,6 +69,10 @@ impl Series {
     /// Admit a column with a fresh checked positional index. Its length supplies
     /// both parts of the shape. Valid physical column storage also proves the
     /// positional labels fit i64, so neither fact needs revalidation.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible for valid [`Column`] values; returns `Result` for API consistency.
     #[inline]
     pub fn from_column(name: Option<String>, data: Column) -> Result<Self> {
         let index = Arc::new(Index::for_column(&data));
@@ -87,11 +98,17 @@ impl Series {
     ///
     /// A single value broadcasts; otherwise values must cover the selected rows.
     /// Invalid positions or a lossy conversion leave the series unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] on out-of-bounds positions or mismatched value length,
+    /// or an error if `values` cannot be converted to this series's dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
         self.data.scatter(positions, values)
     }
 
     /// Drop missing values and preserve the labels at the retained positions.
+    #[doc(hidden)]
     pub fn drop_missing(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let count = self.len() - self.data.null_count();
         if count == self.len() {
@@ -133,6 +150,7 @@ impl Series {
 
     /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
     /// timezone when `tz` is `None`), returning a new Series.
+    #[doc(hidden)]
     pub fn tz_localize(&self, tz: Option<crate::Tz>, budget: &mut MemoryBudget) -> Result<Series> {
         let index = self.index.tz_localize(tz, budget)?;
         Series::new(self.name.clone(), self.data.clone(), Arc::new(index))
@@ -140,6 +158,7 @@ impl Series {
 
     /// Change an aware `DatetimeIndex`'s display timezone without moving any
     /// instant (pandas `tz_convert`), returning a new Series.
+    #[doc(hidden)]
     pub fn tz_convert(&self, tz: crate::Tz) -> Result<Series> {
         let index = self.index.tz_convert(tz)?;
         Series::new(self.name.clone(), self.data.clone(), Arc::new(index))
@@ -147,6 +166,7 @@ impl Series {
 
     /// Decompose a `datetime64[ns]` Series into an ISO calendar `DataFrame`
     /// with `year`, `week`, and `day` `int64` columns sharing this Series's index.
+    #[doc(hidden)]
     pub fn dt_isocalendar(&self, budget: &mut MemoryBudget) -> Result<crate::DataFrame> {
         let mut scope = budget.scope();
         let [year, week, day] = self.data.dt_isocalendar(&mut scope)?;

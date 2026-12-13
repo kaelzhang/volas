@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::column::reduce::{reduce_scalars, Reduction, ReductionOptions};
+use crate::column::reduce::{
+    reduce_bool_scalars, reduce_scalars, BoolReduction, QuantileInterpolation, Reduction,
+    ReductionOptions,
+};
 use crate::column::{Column, ColumnIdentity, Scalar};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
@@ -38,8 +41,138 @@ fn str_index_in_budget(names: &[String], scope: &mut BudgetScope<'_>) -> Result<
     Index::new_in_budget(None, IndexKind::Str(builder.finish()), scope)
 }
 
+const DESCRIBE_LABELS: [&str; 8] = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"];
+
+impl Column {
+    /// Summarize a numeric (including `bool`) column into the 8-row `describe`
+    /// column (`count`, `mean`, `std`, `min`, `25%`, `50%`, `75%`, `max`).
+    #[doc(hidden)]
+    pub fn describe(&self, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Column> {
+        self.require_numeric()?;
+        let mut scope = budget.scope();
+        let mut reduce = |operation| self.reduce(operation, None, options, &mut scope);
+        let values = [
+            Scalar::F64(self.count() as f64),
+            reduce(Reduction::Mean)?,
+            reduce(Reduction::Std { ddof: 1 })?,
+            reduce(Reduction::Min)?,
+            reduce(Reduction::Quantile { q: 0.25, interpolation: QuantileInterpolation::Linear })?,
+            reduce(Reduction::Median)?,
+            reduce(Reduction::Quantile { q: 0.75, interpolation: QuantileInterpolation::Linear })?,
+            reduce(Reduction::Max)?,
+        ];
+        let parts = values.map(|value| (DType::F64, value));
+        let out = Column::from_scalars(&parts)?;
+        scope.commit();
+        Ok(out)
+    }
+}
+
 impl DataFrame {
+    /// Reduce each numeric (including `bool`) column to one scalar, returning a
+    /// `Series` indexed by those column names.
+    #[doc(hidden)]
+    pub fn reduce_columns(
+        &self,
+        operation: Reduction,
+        options: ReductionOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Series> {
+        let mut scope = budget.scope();
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for (name, col) in self
+            .names()
+            .iter()
+            .zip(self.columns())
+            .filter(|(_, col)| col.require_numeric().is_ok())
+        {
+            let value = col.reduce(operation, None, options, &mut scope)?;
+            names.push(name.clone());
+            values.push((value.dtype(), value));
+        }
+        let data = Column::from_scalars(&values)?;
+        let index = str_index_in_budget(&names, &mut scope)?;
+        let series = Series::new(None, data, Arc::new(index))?;
+        scope.commit();
+        Ok(series)
+    }
+
+    /// Reduce each numeric (including `bool`) column with three-valued Kleene
+    /// `Any` / `All`, returning a `Series` indexed by those column names.
+    #[doc(hidden)]
+    pub fn reduce_bool_columns(
+        &self,
+        operation: BoolReduction,
+        skipna: bool,
+        budget: &mut MemoryBudget,
+    ) -> Result<Series> {
+        let mut scope = budget.scope();
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for (name, col) in self
+            .names()
+            .iter()
+            .zip(self.columns())
+            .filter(|(_, col)| col.require_numeric().is_ok())
+        {
+            let value = col.reduce_bool(operation, skipna);
+            names.push(name.clone());
+            values.push((DType::Bool, value));
+        }
+        let data = Column::from_scalars(&values)?;
+        let index = str_index_in_budget(&names, &mut scope)?;
+        let series = Series::new(None, data, Arc::new(index))?;
+        scope.commit();
+        Ok(series)
+    }
+
+    /// Reduce every cell of every numeric (including `bool`) column with
+    /// three-valued Kleene `Any` / `All`.
+    #[doc(hidden)]
+    pub fn reduce_bool_all(&self, operation: BoolReduction, skipna: bool) -> Scalar {
+        let col_results: Vec<Scalar> = self
+            .columns()
+            .iter()
+            .filter(|col| col.require_numeric().is_ok())
+            .map(|col| col.reduce_bool(operation, skipna))
+            .collect();
+        reduce_bool_scalars(&col_results, operation, skipna)
+    }
+
+    /// Summarize each numeric (including `bool`) column with counts, moments,
+    /// and quantiles. Returns a 0×0 frame when the frame has no numeric columns.
+    #[doc(hidden)]
+    pub fn describe(
+        &self,
+        options: ReductionOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
+        let mut scope = budget.scope();
+        let mut names = Vec::new();
+        let mut cols = Vec::new();
+        for (name, col) in self
+            .names()
+            .iter()
+            .zip(self.columns())
+            .filter(|(_, col)| col.require_numeric().is_ok())
+        {
+            names.push(name.clone());
+            cols.push(col.describe(options, &mut scope)?);
+        }
+        let index = if cols.is_empty() {
+            Index::new(None, IndexKind::Str(Vec::<String>::new().into()))?
+        } else {
+            let labels: Vec<String> = DESCRIBE_LABELS.iter().map(|&s| s.to_owned()).collect();
+            str_index_in_budget(&labels, &mut scope)?
+        };
+        let frame = DataFrame::new(names, cols, Some(index))?;
+        scope.commit();
+        Ok(frame)
+    }
+
     /// Reduce every cell of every numeric (including `bool`) column into one scalar.
+    #[doc(hidden)]
     pub fn reduce_all(
         &self,
         operation: Reduction,
@@ -72,6 +205,7 @@ impl DataFrame {
     /// Return a `Series` indexed by column names holding the row label of each
     /// column's first maximum (`want_max = true`) or minimum (`want_max = false`).
     /// Label values follow the frame index's dtype, including exact epoch nanoseconds.
+    #[doc(hidden)]
     pub fn idx_extreme(
         &self,
         want_max: bool,
@@ -175,6 +309,7 @@ impl DataFrame {
 
     /// Compute a square pairwise reduction (`Reduction::Corr` or `Reduction::Cov`)
     /// across all numeric (including `bool`) columns.
+    #[doc(hidden)]
     pub fn pairwise(
         &self,
         operation: Reduction,
@@ -285,6 +420,7 @@ impl DataFrame {
 
     /// Per-column count of distinct present values (excluding NA), sharing work
     /// across columns that alias the same backing storage.
+    #[doc(hidden)]
     pub fn nunique(&self, budget: &mut MemoryBudget) -> Result<Series> {
         let width = self.width();
         let mut scope = budget.scope();

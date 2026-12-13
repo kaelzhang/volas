@@ -37,7 +37,8 @@ pub use quotient::SlidingQuotientSum;
 pub use shifted::SlidingShiftedSums;
 pub use sum::{try_repair_wide_means, SlidingSumState};
 pub use variance::{
-    window_shifted_mean_std, window_shifted_var_stat, SlidingVariance, UnanchoredVariance,
+    try_window_shifted_mean_std_in, try_window_shifted_var_stat_in, SlidingVariance,
+    UnanchoredVariance,
 };
 pub use weighted::{SlidingLinearState, SlidingWmaState};
 pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError};
@@ -277,13 +278,6 @@ fn csum_from_scaled(sum: Csum, exp: i32) -> Csum {
     let exact =
         sum.is_exact() && (lo == 0.0 || (shift(lo_val, -exp) == lo && hi_val + lo_val == hi_val));
     Csum::from_parts(hi_val, lo_val, exact)
-}
-
-/// Convert a `WideSum` into an unscaled `Csum` matching `Csum::from_exact`.
-#[inline]
-fn csum_from_wide(sum: &WideSum) -> Csum {
-    let (h, l, exact) = sum.csum_words();
-    Csum::from_parts(h, l, exact)
 }
 
 /// Evaluate a homogeneous variance statistic (`degree = 2` for variance, `1` for std/sem)

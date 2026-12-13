@@ -2,15 +2,17 @@
 
 use crate::exact::{Csum, RecoveryBox};
 use crate::ieee::shift;
-use crate::partials::{BudgetRef, ordinary};
+use crate::partials::BudgetRef;
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    ExpWindow, LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled, csum_from_wide,
+    ExpWindow, LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled,
     decide_segment, exact_mean_from_csum, fits_scale, lossless_scale_exp,
     pick_scale, segment_end,
 };
+
+use super::shifted::NonFinite;
 
 // --- Linear weights in observation order ---------------------------
 
@@ -23,6 +25,7 @@ enum WmaMode<'a> {
 pub struct SlidingWmaState<'a> {
     budget: Option<&'a SpillBudget>,
     mode: WmaMode<'a>,
+    nonfinite: NonFinite,
     next_row: usize,
     seg_end: usize,
 }
@@ -38,6 +41,7 @@ impl<'a> SlidingWmaState<'a> {
         Self {
             budget,
             mode: WmaMode::Scaled { exp: 0, sum: Csum::default(), wsum: Csum::default() },
+            nonfinite: NonFinite::default(),
             next_row: usize::MAX,
             seg_end: 0,
         }
@@ -81,6 +85,12 @@ impl<'a> SlidingWmaState<'a> {
             let leaving = data[i - period];
             let has_in = entering.is_finite();
             let has_out = leaving.is_finite();
+            if !has_out {
+                this.nonfinite.sub(leaving);
+            }
+            if !has_in {
+                this.nonfinite.add(entering);
+            }
             match &mut this.mode {
                 WmaMode::Scaled { exp, sum, wsum } => {
                     charge(1);
@@ -128,16 +138,20 @@ impl<'a> SlidingWmaState<'a> {
         let row = |j: usize| data[j];
         if let ScaleChoice::Common(exp) = pick_scale(start..seg_end, LINEAR_SPAN, &row) {
             let (mut sum, mut wsum) = (Csum::default(), Csum::default());
+            let mut nonfinite = NonFinite::default();
             charge(period);
             for (offset, &x) in data[start..=i].iter().enumerate() {
                 if x.is_finite() {
                     let s = shift(x, -exp);
                     sum.add(s);
                     wsum.add_prod(s, (offset + 1) as f64);
+                } else {
+                    nonfinite.add(x);
                 }
             }
             if sum.is_exact() && wsum.is_exact() {
                 self.mode = WmaMode::Scaled { exp, sum, wsum };
+                self.nonfinite = nonfinite;
                 self.seg_end = seg_end;
                 self.next_row = i + 1;
                 return Ok(());
@@ -152,12 +166,15 @@ impl<'a> SlidingWmaState<'a> {
         let start = i + 1 - period;
         let mut sum = WideExpansion::with_budget(self.budget);
         let mut wsum = WideExpansion::with_budget(self.budget);
+        let mut nonfinite = NonFinite::default();
         charge(period);
         for (offset, &x) in data[start..=i].iter().enumerate() {
             if x.is_finite() {
                 let w = Wide::of(x);
                 sum.try_add_bounded(w)?;
                 wsum.try_add_float_product_bounded(w, Wide::of((offset + 1) as f64))?;
+            } else {
+                nonfinite.add(x);
             }
         }
         sum.compress();
@@ -165,23 +182,27 @@ impl<'a> SlidingWmaState<'a> {
         let sum = RecoveryBox::try_new(sum, self.budget)?;
         let wsum = RecoveryBox::try_new(wsum, self.budget)?;
         self.mode = WmaMode::Wide { sum, wsum };
+        self.nonfinite = nonfinite;
         self.seg_end = segment_end(i, period, data.len());
         self.next_row = i + 1;
         Ok(())
     }
 
     pub fn try_mean(&self, denom: f64) -> Result<f64, SpillExhausted> {
+        if self.nonfinite.any() {
+            return Ok(self.nonfinite.special() / denom);
+        }
         match &self.mode {
             WmaMode::Scaled { exp, wsum, .. } => Ok(exact_mean_from_csum(*wsum, *exp, denom)),
             WmaMode::Wide { wsum, .. } => wsum.try_divided_by_wide(Wide::of(denom)),
         }
     }
 
-    pub fn mean(&self, denom: f64) -> f64 {
-        ordinary(self.try_mean(denom))
-    }
-
     pub fn try_csum_states(&self) -> Result<(Csum, Csum), SpillExhausted> {
+        if self.nonfinite.any() {
+            let s = Csum::from_parts(self.nonfinite.special(), 0.0, false);
+            return Ok((s, s));
+        }
         match &self.mode {
             WmaMode::Scaled { exp, sum, wsum } => {
                 Ok((csum_from_scaled(*sum, *exp), csum_from_scaled(*wsum, *exp)))
@@ -191,22 +212,6 @@ impl<'a> SlidingWmaState<'a> {
                 let (h2, l2, e2) = wsum.try_csum_words()?;
                 Ok((Csum::from_parts(h1, l1, e1), Csum::from_parts(h2, l2, e2)))
             }
-        }
-    }
-}
-
-impl SlidingWmaState<'static> {
-    /// Ensure the sliding WMA sums cover `[i + 1 - period ..= i]` (clean window).
-    pub fn step(&mut self, i: usize, period: usize, data: &[f64]) {
-        ordinary(self.try_step(i, period, data));
-    }
-
-    pub fn csum_states(&self) -> (Csum, Csum) {
-        match &self.mode {
-            WmaMode::Scaled { exp, sum, wsum } => {
-                (csum_from_scaled(*sum, *exp), csum_from_scaled(*wsum, *exp))
-            }
-            WmaMode::Wide { sum, wsum } => (csum_from_wide(sum), csum_from_wide(wsum)),
         }
     }
 }
@@ -297,6 +302,7 @@ impl<'a> SlidingLinearState<'a> {
                     return self.slide_one_values(seq, period, entering, leaving, self.seg_end, &window);
                 }
                 if seq < self.seg_end {
+                    self.bounds.try_advance(seq, period, if entering.is_finite() { entering } else { 0.0 })?;
                     return self.promote_wide_values(seq, period, seq.saturating_add(period), &window);
                 }
             }
@@ -354,12 +360,6 @@ impl<'a> SlidingLinearState<'a> {
                     }
                     if has_out {
                         sum_y.try_add_bounded(Wide::of(-leaving))?;
-                    }
-                    if sum_y.word_count() > 96 {
-                        sum_y.compress();
-                    }
-                    if sum_xy.word_count() > 96 {
-                        sum_xy.compress();
                     }
                 }
             }

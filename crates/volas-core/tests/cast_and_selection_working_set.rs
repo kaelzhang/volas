@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use allocation::{measure, measure_peak};
 use volas_core::{
-    datetime::NAT, plan_cast_unbuilt, text_cast_price, BoolOp, CastTarget, Column, ColumnOp,
+    datetime::NAT, plan_cast_unbuilt, text_cast_price, BoolOp, CastTarget, Column,
     ColumnOpPlan, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, Operand, Series,
-    StrBuffer, TextCastCell, Tz, VolasError, WindowOutputKind,
+    StrBuffer, TextCastCell, Tz, VolasError,
 };
 
 fn timestamps(epochs: Vec<i64>) -> Column {
@@ -148,17 +148,7 @@ fn float_bitwise_and_window_admission_have_named_failures() {
             }
         }
     }
-
-    let op = ColumnOp::WindowAgg(WindowOutputKind::F64);
-    assert_eq!(op.role(), "windowed values");
-    let plan = ColumnOpPlan::for_columns(&[f64s], op, op.role());
-    assert_eq!(plan.peak_bytes(), (2 * size_of::<f64>()) as u128);
-    let mut budget = MemoryBudget::with_cap(Some(0));
-    {
-        let mut scope = budget.scope();
-        assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(message)) if message.contains("windowed values")));
-    }
-    assert_eq!(budget.committed(), 0);
+    let _ = f64s;
 }
 
 #[test]

@@ -3,7 +3,8 @@ use volas_compute::metadata::LinregLine;
 use volas_compute::resume::StepOutcome;
 use volas_compute::{IndicatorCodec, IndicatorKernel, kernels};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_core::{Column, MemoryBudget, NanPolicy, Validity, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn budget() -> MemoryBudget {
     MemoryBudget::host_default()
@@ -102,25 +103,49 @@ fn ema_period_one_is_identity_and_recovers_after_nan() {
 }
 
 #[test]
-fn linearreg_period_one_matches_between_batch_and_resume() {
+fn linearreg_family_rejects_period_below_two() {
     let mut b = budget();
     let opts = IndicatorOptions::default();
     let col = Column::f64(vec![1.0, 2.0, 3.0]);
-    for (line, expected) in [
-        (LinregLine::Value, [1.0, 2.0, 3.0]),
-        (LinregLine::Intercept, [1.0, 2.0, 3.0]),
-        (LinregLine::Forecast, [1.0, 2.0, 3.0]),
-        (LinregLine::Slope, [0.0, 0.0, 0.0]),
-        (LinregLine::Angle, [0.0, 0.0, 0.0]),
-    ] {
-        let codec = IndicatorCodec::new(IndicatorKernel::LinearRegression { period: 1, line }, opts).unwrap();
-        let batch = to_opt_f64(&codec.column(&[&col], 0, &mut b).unwrap());
-        assert_eq!(batch, expected.map(Some));
-
-        let ws = ample_workspace();
+    type BatchLinregFn = fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>;
+    let batch_fns: [(&str, BatchLinregFn); 5] = [
+        ("linearreg", indicators::linearreg),
+        ("linearreg_slope", indicators::linearreg_slope),
+        ("linearreg_intercept", indicators::linearreg_intercept),
+        ("linearreg_angle", indicators::linearreg_angle),
+        ("tsf", indicators::tsf),
+    ];
+    let lines = [
+        LinregLine::Value,
+        LinregLine::Slope,
+        LinregLine::Intercept,
+        LinregLine::Angle,
+        LinregLine::Forecast,
+    ];
+    for period in [0usize, 1] {
+        for (name, f) in batch_fns {
+            assert!(
+                matches!(f(&col, period, 0, opts, &mut b), Err(VolasError::Value(_))),
+                "{name} batch must reject period {period}"
+            );
+        }
+        for line in lines {
+            assert!(
+                matches!(
+                    IndicatorCodec::new(IndicatorKernel::LinearRegression { period, line }, opts),
+                    Err(VolasError::Value(_))
+                ),
+                "resume codec for {line:?} must reject period {period}"
+            );
+        }
+    }
+    let ws = ample_workspace();
+    for (line, (_, f)) in lines.into_iter().zip(batch_fns) {
+        let batch = to_opt_f64(&f(&col, 2, 0, opts, &mut b).unwrap());
+        let codec = IndicatorCodec::new(IndicatorKernel::LinearRegression { period: 2, line }, opts).unwrap();
         let mut state = codec.capture(&[&col], 0, 0..2, &ws).unwrap();
         let step = codec.advance_row(&mut state, 2, &[Some(3.0)], opts.window_clock, &ws).unwrap();
-        assert_eq!(step, StepOutcome::Value(Some(expected[2])));
+        assert_eq!(step, StepOutcome::Value(batch[2]), "period 2 {line:?}");
     }
 }
 

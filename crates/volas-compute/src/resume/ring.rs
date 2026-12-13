@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Reduction, Result};
+use volas_core::{Reduction, Result};
+use crate::Clock;
 use volas_numeric::exact::{Csum, square_terms};
 use volas_numeric::wide::Wide;
 
@@ -13,7 +14,7 @@ use super::{
     invalid_state, read_integer, read_position, read_u32, write_integer,
 };
 use crate::window::classify::{SampleClass as Class, classify_sample};
-use crate::raw::indicators::{BollLine, FiniteComposition, PowerSums};
+use crate::raw::indicators::{BollLine, FiniteComposition, FiniteKind, MaKind, PowerSums};
 
 use crate::raw::exact_average::Numerator;
 
@@ -33,15 +34,15 @@ const COUNTS: usize = 14;
 const SUMS: usize = 8;
 const SUMMARY: usize = COUNTS + 3 * SUMS;
 
-pub(super) fn bank_sizes(first: usize, last: usize, kind: usize) -> Result<(u128, u128)> {
+pub(super) fn bank_sizes(first: usize, last: usize, kind: MaKind) -> Result<(u128, u128)> {
     let count = (last - first + 1) as u128;
     let identity = u128::from(first == 1);
-    let (first_span, last_span, extra) = if kind == 6 {
-        if last == 1 { return bank_sizes(1, 1, 0); }
+    let (first_span, last_span, extra) = if kind.is_kama() {
+        if last == 1 { return bank_sizes(1, 1, MaKind::Finite(FiniteKind::Sma)); }
         let last_span = last.checked_add(1).ok_or_else(capacity_error)?;
         (first.max(2) + 1, last_span, Kama::WORDS)
     } else {
-        (first.max(2), last, numerators(kind) * Numerator::WORDS)
+        (first.max(2), last, kind.finite().expect("finite average").numerators() * Numerator::WORDS)
     };
     let windows = count - identity;
     let spans = windows.checked_mul(first_span as u128 + last_span as u128)
@@ -80,13 +81,9 @@ pub(super) fn reduction_parameters(reduction: Reduction) -> Option<(usize, usize
     })
 }
 
-fn numerators(kind: usize) -> usize {
-    match kind { 0 => 1, 2 => 2, 5 => 4, _ => unreachable!("finite average") }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum WindowKind {
-    Average(usize),
+    Average(FiniteKind),
     Kama,
     Boll(f64, BollLine),
     Reduction(Reduction),
@@ -338,11 +335,6 @@ impl Auxiliary {
     }
 }
 
-struct LinregAmortized {
-    state: volas_numeric::window::SlidingLinearState<'static>,
-    budget: std::sync::Arc<volas_numeric::SpillBudget>,
-}
-
 pub(super) struct Window {
     rows: Rows,
     math: Math,
@@ -352,7 +344,7 @@ pub(super) struct Window {
     width: usize,
     extent: usize,
     prior_close: [f64; Rolling::CLOSE_WORDS],
-    linreg_recovery: Option<LinregAmortized>,
+    linreg_recovery: Option<crate::raw::indicators::LinregRecovery>,
 }
 
 impl WindowSpec {
@@ -366,7 +358,7 @@ impl WindowSpec {
 
     pub(super) fn bank_average(mut self) -> Self {
         if let WindowKind::Average(kind) = self.kind {
-            if self.period > 1 { self.exact_width = numerators(kind) * Numerator::WORDS; }
+            if self.period > 1 { self.exact_width = kind.numerators() * Numerator::WORDS; }
         }
         self
     }
@@ -427,7 +419,8 @@ impl WindowSpec {
         let get = |i| prior.read_sample(current, SUMMARY, i);
         let newest = Sample::new(absolute, &[value]);
         let push = clock == Clock::Positions || value.is_some();
-        let (math, expired) = spec.advance(old, cursor, newest, clock, clock, get, push);
+        let (math, expired) = spec.advance(old, cursor, newest, clock, clock, get, push, &volas_numeric::SpillBudget::new(0))
+            .expect("scalar extrema window never spills");
         let retained = |i| if push && i + 1 == math.len { newest } else { get(expired + i) };
         math.write(spec, next);
         write_payload(spec, retained, math.len, &mut next[SUMMARY..]);
@@ -624,10 +617,10 @@ impl Window {
 
     pub(super) fn allocated_bytes(&self) -> u128 {
         self.base_allocated_bytes()
-            + self.linreg_recovery.as_ref().map_or(0, |r| r.budget.live_bytes())
+            + self.linreg_recovery.as_ref().map_or(0, crate::raw::indicators::LinregRecovery::live_bytes)
     }
 
-    pub(super) fn reserve_extent(&mut self, spec: WindowSpec, workspace: Option<&AdmittedWorkspace>) -> Result<()> {
+    pub(super) fn reserve_extent(&mut self, spec: WindowSpec, workspace: &AdmittedWorkspace) -> Result<()> {
         if spec.extent <= self.extent { return Ok(()); }
         let RowValues::Optional(values) = &mut self.rows.values else {
             unreachable!("scalar capture reserves the entire input extent before the pass")
@@ -638,8 +631,7 @@ impl Window {
         let live = self.rows.positions.capacity().max(spec.extent) as u128 * size_of::<usize>() as u128
             + values.capacity().max(payload) as u128 * size_of::<Option<f64>>() as u128
             + (auxiliary.capacity().max(words) as u128 + 2 * self.width as u128) * size_of::<f64>() as u128;
-        if let Some(workspace) = workspace { workspace.check(spec.extent, live)?; }
-        else { volas_core::admit_bytes(spec.extent, live, "indicator window")?; }
+        workspace.check(spec.extent, live)?;
         self.rows.positions.try_reserve_exact(spec.extent - self.rows.positions.len()).map_err(|_| capacity_error())?;
         values.try_reserve_exact(payload - values.len()).map_err(|_| capacity_error())?;
         let old_words = auxiliary.len();
@@ -695,8 +687,8 @@ impl Window {
 
     pub(super) fn advance_ultimate(
         &mut self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize,
-        input: super::activity::RowInput<'_>, options: volas_core::IndicatorOptions,
-        workspace: Option<&AdmittedWorkspace>,
+        input: super::activity::RowInput<'_>, options: crate::IndicatorOptions,
+        workspace: &AdmittedWorkspace,
     ) -> Result<(IndicatorCursor, Option<f64>)> {
         cursor.candidate(absolute, false)?;
         let clock = options.window_clock;
@@ -728,55 +720,59 @@ impl Window {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn preview(
         &self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize, values: &[Option<f64>],
-        clock: Clock, recursive_clock: Clock,
+        clock: Clock, recursive_clock: Clock, budget: &volas_numeric::SpillBudget,
     ) -> Result<Option<WindowUpdate>> {
         let clock = spec.clock(clock);
         if clock == Clock::Observations && values.iter().any(Option::is_none) { return Ok(None); }
         if read_position(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
         let newest = Sample::new(absolute, values);
-        let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true);
+        let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true, budget)
+            .map_err(|_| volas_core::VolasError::Memory("cannot reserve window recovery".into()))?;
         Ok(Some(WindowUpdate { math, expired, newest }))
     }
 
     pub(super) fn project_update(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-    ) -> Option<super::pipeline::Projection> {
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<Option<super::pipeline::Projection>> {
         let WindowUpdate { math, expired, newest } = *update;
-        spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), |i| {
+        spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), budget, |i| {
             if i == math.len - 1 { newest } else { self.rows.sample(expired + i) }
         })
     }
 
     pub(super) fn project_pending(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-    ) -> Option<super::pipeline::Projection> {
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<Option<super::pipeline::Projection>> {
         if !spec.kind.has_extrema_pair() {
-            return self.project_update(spec, update, clock, history_start);
+            return self.project_update(spec, update, clock, history_start, budget);
         }
         let WindowUpdate { math, expired, newest } = *update;
         let first = self.rows.positions.get(expired).copied().unwrap_or(newest.row);
         let oldest = math.seen - math.len + 1;
         let indexed = spec.kind.indexed_extrema();
         if math.flat == math.len {
-            return extrema::project_pair(spec, math, newest, spec.clock(clock), history_start, first, || {
+            return Ok(extrema::project_pair(spec, math, newest, spec.clock(clock), history_start, first, || {
                 let high = newest.values[0].expect("complete flat extrema window");
                 let low = newest.values[usize::from(!indexed)].expect("complete flat extrema window");
                 (high, low)
-            });
+            }));
         }
         let (high, low) = self.auxiliary.pair(spec.queue_words());
         let read = indexed.then_some(|id| {
             self.rows.sample(expired + (id - oldest)).values[0].expect("retained scalar")
         });
         let queue_first = if indexed { oldest } else { first };
-        extrema::project_pair(spec, math, newest, spec.clock(clock), history_start, first, || {
+        Ok(extrema::project_pair(spec, math, newest, spec.clock(clock), history_start, first, || {
             let high = extrema::preview_front(high, spec.extent, queue_first, newest.values[0].unwrap(), false, read);
             let low_slot = usize::from(!indexed);
             let low = extrema::preview_front(low, spec.extent, queue_first, newest.values[low_slot].unwrap(), true, read);
             (high, low)
-        })
+        }))
     }
 
     pub(super) fn commit_pending(&mut self, spec: WindowSpec, update: WindowUpdate) {
@@ -804,71 +800,13 @@ impl Window {
         line: crate::raw::indicators::LinregLine,
         update: &mut WindowUpdate,
         clock: Clock,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
-        use crate::raw::indicators::{
-            linreg_recover_project, linreg_sums_iter, linreg_try_fast_project,
-        };
-        let memory = || volas_core::VolasError::Memory("cannot reserve linear regression recovery".into());
         let base_bytes = self.base_allocated_bytes();
         let seq = update.math.seen - 1;
         let entering = update.newest.values[0].unwrap_or(f64::NAN);
         let leaving = (update.expired == 1 && self.math.len == spec.period)
             .then(|| self.rows.sample(0).values[0].unwrap_or(f64::NAN));
-        let window = |j: usize| {
-            if j + 1 == update.math.len {
-                entering
-            } else {
-                self.rows.sample(update.expired + j).values[0].unwrap_or(f64::NAN)
-            }
-        };
-        let mut stepped = false;
-        let step_amort = |slot: &mut Option<LinregAmortized>| -> Result<()> {
-            let ws = workspace.ok_or_else(memory)?;
-            let limit = crate::admission::recovery_capacity(ws, base_bytes, spec.period, "linear regression recovery")?;
-            let amort = if let Some(amort) = slot.as_mut() {
-                amort.budget.set_limit(limit).map_err(|_| memory())?;
-                amort
-            } else {
-                let budget = std::sync::Arc::new(volas_numeric::SpillBudget::new(limit));
-                let state = volas_numeric::window::SlidingLinearState::with_shared_budget(budget.clone());
-                slot.insert(LinregAmortized { state, budget })
-            };
-            if amort.state.try_step_stream(seq, spec.period, entering, leaving, window).is_err() {
-                *slot = None;
-                return Err(memory());
-            }
-            Ok(())
-        };
-        if update.math.len == spec.period {
-            if self.linreg_recovery.is_some() {
-                step_amort(&mut self.linreg_recovery)?;
-                stepped = true;
-            } else if !(update.math.sums[0].is_exact() && update.math.sums[7].is_exact()) {
-                let (sum_y, sum_xy) = linreg_sums_iter(
-                    (0..spec.period).map(|j| {
-                        let v = window(j);
-                        v.is_finite().then_some(v)
-                    }),
-                    spec.period,
-                );
-                update.math.sums[0] = sum_y;
-                update.math.sums[7] = sum_xy;
-                if !(sum_y.is_exact() && sum_xy.is_exact()) {
-                    step_amort(&mut self.linreg_recovery)?;
-                    stepped = true;
-                }
-            }
-            if stepped {
-                let amort = self.linreg_recovery.as_ref().expect("stepped linreg recovery");
-                let pair = amort.state.try_csum_states().map_err(|_| {
-                    self.linreg_recovery = None;
-                    memory()
-                })?;
-                update.math.sums[0] = pair.0;
-                update.math.sums[7] = pair.1;
-            }
-        }
         let first_row = || {
             if update.math.len == 1 {
                 update.newest.row
@@ -876,38 +814,43 @@ impl Window {
                 self.rows.sample(update.expired).row
             }
         };
-        if !spec.full_window(update.math, update.newest, clock, first_row) {
-            return Ok(None);
-        }
-        if update.math.nans != 0 || update.math.positive != 0 || update.math.negative != 0 {
-            return Ok(Some(f64::NAN));
-        }
+        let full_window = spec.full_window(update.math, update.newest, clock, first_row);
+        let has_nonfinite = update.math.nans != 0 || update.math.positive != 0 || update.math.negative != 0;
         let k = update.math.sums[4].words().0;
-        let flat = (update.math.flat == spec.period && spec.period > 1).then_some(entering);
-        match linreg_try_fast_project::<false>(
-            spec.period, line, k, &update.math.sums[0], &update.math.sums[7], flat,
-        ) {
-            Ok(value) => Ok(Some(value)),
-            Err(fit_finite) => {
-                if !stepped {
-                    step_amort(&mut self.linreg_recovery)?;
-                }
-                let amort = self.linreg_recovery.as_ref().expect("stepped linreg recovery");
-                let value = linreg_recover_project(&amort.state, spec.period, line, k, fit_finite, &amort.budget)
-                    .map_err(|_| memory())?;
-                Ok(Some(value))
-            }
-        }
+        let flat = (update.math.flat == spec.period).then_some(entering);
+        let [sum_y, .., sum_xy] = &mut update.math.sums;
+        let window_has_period = update.math.len == spec.period;
+        let rows = &self.rows;
+        let expired = update.expired;
+        let len = update.math.len;
+        crate::raw::indicators::linreg_step_and_project(
+            &mut self.linreg_recovery,
+            spec.period,
+            line,
+            seq,
+            k,
+            window_has_period,
+            full_window,
+            has_nonfinite,
+            flat,
+            entering,
+            leaving,
+            sum_y,
+            sum_xy,
+            || crate::admission::recovery_capacity(workspace, base_bytes, spec.period),
+            |j| if j + 1 == len { entering } else { rows.sample(expired + j).values[0].unwrap_or(f64::NAN) },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(&mut self, spec: WindowSpec, kernel: Option<&FiniteComposition>, cursor: IndicatorCursor,
         absolute: usize, values: &[Option<f64>], clock: Clock, recursive_clock: Clock,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
-        let Some(mut update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock)? else { return Ok(None); };
+        let spill = crate::admission::admit_wide_spill(spec.period, workspace, self.allocated_bytes())?;
+        let Some(mut update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, &spill)? else { return Ok(None); };
         self.reserve_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace)?;
-        if let Some(workspace) = workspace { workspace.check(1, self.allocated_bytes())?; }
+        workspace.check(1, self.allocated_bytes())?;
         let storage = spec.for_prefix(self.extent);
         let value = if let Some(kernel) = kernel {
             spec.step_composition(kernel, cursor, spec.clock(clock), &self.composition, &mut self.candidate,
@@ -920,16 +863,16 @@ impl Window {
             self.auxiliary.fixed_mut().copy_from_slice(next);
             value
         } else if spec.kind.bar_window() {
-            let recovery = workspace.and_then(AdmittedWorkspace::remaining_bytes)
-                .map_or(0, |bytes| u128::from(bytes).saturating_sub(self.allocated_bytes()));
+            let recovery = workspace.remaining_for(1, self.allocated_bytes()).unwrap_or(0);
             spec.project_bars(update.math, update.newest, clock, recovery, |i| {
                 if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
             })?
         } else if let WindowKind::LinearRegression(line) = spec.kind {
             self.step_linreg(spec, line, &mut update, clock, workspace)?
         } else {
+            let spill = crate::admission::admit_wide_spill(spec.period, workspace, self.allocated_bytes())?;
             storage.advance_auxiliary(self.auxiliary.fixed_mut(), self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
-            self.project_update(storage, &update, clock, cursor.history_start).map(|output| output.value)
+            self.project_update(storage, &update, clock, cursor.history_start, &spill)?.map(|output| output.value)
         };
         self.commit(update);
         std::mem::swap(&mut self.composition, &mut self.candidate);

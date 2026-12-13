@@ -1,4 +1,5 @@
-use volas_core::{IndicatorOptions, Result};
+use volas_core::Result;
+use crate::IndicatorOptions;
 
 use volas_numeric::scale::{ScalePower, ScaledState};
 use volas_numeric::wide::Wide;

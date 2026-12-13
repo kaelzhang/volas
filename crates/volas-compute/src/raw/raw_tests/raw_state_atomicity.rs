@@ -9,7 +9,7 @@ const SENTINEL: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
 fn index_resume_rejects_the_largest_row_without_writing_state() {
     use crate::raw::codec_test_support::{capture_words, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let kernel = IndicatorKernel::ExtremeIndex { period: 1, maximum: true };
     let codec = IndicatorCodec::new(kernel.clone(), IndicatorOptions::default()).unwrap();
     let ws = workspace();
@@ -24,7 +24,8 @@ fn finite_ma_steps_reject_the_largest_row_before_reading_a_term() {
         let stage = ind::MaStage::new(2, matype).unwrap();
         let state = stage.initial(stage.lookback() + 1, 0).unwrap();
         let mut next = vec![42.0; state.len()];
-        let result = stage.step(usize::MAX, |_| panic!("invalid row reached the term"), &state, &mut next);
+        let budget = volas_numeric::SpillBudget::new(1 << 20);
+        let result = stage.step(usize::MAX, |_| panic!("invalid row reached the term"), &state, &mut next, &budget).unwrap();
         assert_eq!(result, None, "matype {matype}");
         assert_eq!(next, vec![42.0; state.len()], "matype {matype}");
     }
@@ -56,7 +57,7 @@ fn check_codec(
     ws: &volas_core::materialization::AdmittedWorkspace,
     faults: &mut Vec<String>,
 ) {
-    let codec = crate::IndicatorCodec::new(kernel, volas_core::IndicatorOptions::default()).unwrap();
+    let codec = crate::IndicatorCodec::new(kernel, crate::IndicatorOptions::default()).unwrap();
     let borrowed = codec.ring_node_count().unwrap() == 0;
     for len in 0..=96 {
         for word in std::iter::once(len).chain(0..len.min(24)) {
@@ -69,7 +70,7 @@ fn check_codec(
                     let _ = codec.restore(&state, ws);
                     if borrowed {
                         let mut next = vec![SENTINEL; state.len()];
-                        if codec.advance_words(&state, &mut next, row, &row_vals, volas_core::Clock::Observations, ws).is_err()
+                        if codec.advance_words(&state, &mut next, row, &row_vals, crate::Clock::Observations, ws).is_err()
                             && next.iter().any(|x| x.to_bits() != SENTINEL.to_bits())
                         {
                             return false;
@@ -176,10 +177,11 @@ fn declined_stage_steps_preserve_outputs() {
     let data = std::array::from_fn::<_, 64, _>(|i| 3.0 + (i % 7) as f64);
     let term = |i: usize| data.get(i).copied().unwrap_or(f64::NAN);
     let mut faults = Vec::new();
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
     for matype in 0..=8 {
         let stage = ind::MaStage::new(3, matype).unwrap();
-        check_step(&format!("MaStage({matype}).step"), &data, |state, next, row| stage.step(row, term, state, next), &mut faults);
-        check_step(&format!("MaStage({matype}).step_chained"), &data, |state, next, row| stage.step_chained(row, term(row), state, next), &mut faults);
+        check_step(&format!("MaStage({matype}).step"), &data, |state, next, row| stage.step(row, term, state, next, &budget).unwrap(), &mut faults);
+        check_step(&format!("MaStage({matype}).step_chained"), &data, |state, next, row| stage.step_chained(row, term(row), state, next, &budget).unwrap(), &mut faults);
         check_step(&format!("MaStage({matype}).step_over"), &data, |state, next, _| {
             let own = state.len().checked_sub(stage.carried_inputs())?;
             stage.step_over(&state[..own], &state[own..], &mut next[..own])
@@ -201,7 +203,8 @@ fn a_stage_seed_from_missing_carried_inputs_declines_without_writing() {
         state[0] = (carried - 2) as f64; // one row short of the seed
         state[at..].fill(f64::NAN);
         let mut next = vec![SENTINEL; state.len()];
-        match stage.step(0, |_| 1.0, &state, &mut next) {
+        let budget = volas_numeric::SpillBudget::new(1 << 20);
+        match stage.step(0, |_| 1.0, &state, &mut next, &budget).unwrap() {
             None => {
                 declined += 1;
                 assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()), "ma(3, {matype}) wrote a declined seed");
@@ -216,12 +219,13 @@ fn a_stage_seed_from_missing_carried_inputs_declines_without_writing() {
 fn a_declined_mama_stage_preserves_both_ordinary_and_shared_tail_outputs() {
     let data = std::array::from_fn::<_, 64, _>(|i| 10.0 + (i % 5) as f64);
     let stage = ind::MaStage::new(3, 7).unwrap();
-    let mut state = stage.state(data.len() - 1, 0, |i| data[i]).unwrap();
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut state = stage.state(data.len() - 1, 0, |i| data[i], &budget).unwrap();
     let own_len = 1 + ind::MAMA_STATE_LEN;
     state[own_len - 2] = 42.0; // MAMA's scale marker
     let (own, tail) = state.split_at(own_len);
     let mut next = vec![SENTINEL; state.len()];
-    let full = stage.step(data.len() - 1, |i| data[i], &state, &mut next);
+    let full = stage.step(data.len() - 1, |i| data[i], &state, &mut next, &budget).unwrap();
     let untouched = next.iter().all(|x| x.to_bits() == SENTINEL.to_bits());
     next.fill(SENTINEL);
     let shared = stage.step_over(own, tail, &mut next[..own_len]);

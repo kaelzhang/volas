@@ -68,9 +68,9 @@ impl HilbertVar {
         debug_assert!(idx < 3);
         let temp = A * input;
         let buf = &mut self.even;
-        // `hilbert_idx` is a 0..3 ring cursor maintained by `HtCoreState::step`;
-        // avoid four bounds checks per bar across the Hilbert channels.
+        // SAFETY: `idx < 3 == self.even.len()` is maintained by `HtCoreState::step`.
         let mut out = -unsafe { *buf.get_unchecked(idx) };
+        // SAFETY: `idx < 3 == self.even.len()` is maintained by `HtCoreState::step`.
         unsafe {
             *buf.get_unchecked_mut(idx) = temp;
         }
@@ -89,8 +89,9 @@ impl HilbertVar {
         debug_assert!(idx < 3);
         let temp = A * input;
         let buf = &mut self.odd;
-        // Same invariant as the even channel: `idx` is the 3-slot Hilbert ring.
+        // SAFETY: `idx < 3 == self.odd.len()` is maintained by `HtCoreState::step`.
         let mut out = -unsafe { *buf.get_unchecked(idx) };
+        // SAFETY: `idx < 3 == self.odd.len()` is maintained by `HtCoreState::step`.
         unsafe {
             *buf.get_unchecked_mut(idx) = temp;
         }
@@ -552,13 +553,6 @@ impl HtCoreState {
         }
     }
 
-    /// Serialise to `CORE_STATE_LEN` `f64` words (see the type doc for the layout).
-    pub(crate) fn serialize(&self) -> Vec<f64> {
-        let mut v = vec![0.0; CORE_STATE_LEN];
-        self.write_state(&mut v);
-        v
-    }
-
     /// Serialise into a buffer that also holds a derived indicator's state.
     pub(crate) fn serialize_with_tail(&self, tail: &[f64]) -> Vec<f64> {
         let mut v = vec![0.0; CORE_STATE_LEN + tail.len()];
@@ -819,6 +813,9 @@ pub(crate) const DCPHASE_STATE_LEN: usize = 2 + SMOOTH_PRICE_SIZE;
 /// is bounded.
 #[inline]
 fn trendline_avg(price: &[f64], today: usize, smooth_period: f64, price_units: ScalePower) -> f64 {
+    if !smooth_period.is_finite() {
+        return f64::NAN;
+    }
     let dc_period_int = (smooth_period + 0.5) as usize;
     if dc_period_int == 0 {
         return 0.0;

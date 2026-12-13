@@ -8,7 +8,7 @@
 use crate::raw::codec_test_support::{col_to_vec, to_columns, workspace};
 use crate::raw::indicators as raw;
 use crate::{IndicatorCodec, IndicatorKernel as K};
-use volas_core::{Clock, IndicatorOptions};
+use crate::{Clock, IndicatorOptions};
 
 const SENTINEL: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
 
@@ -119,7 +119,7 @@ fn supertrend_finite_infinite_bands_resume_in_both_domains() {
     for want_direction in [false, true] {
         let full = col_to_vec(&crate::indicators::supertrend(
             &volas_core::Column::f64(h.to_vec()), &volas_core::Column::f64(l.to_vec()), &volas_core::Column::f64(c.to_vec()),
-            1, 3.0, want_direction, volas_core::IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..volas_core::IndicatorOptions::default() },
+            1, 3.0, want_direction, crate::IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..crate::IndicatorOptions::default() },
             &mut volas_core::MemoryBudget::host_default(),
         ).unwrap());
         let expected_bar2 = if want_direction { -1.0 } else { 2.5 };

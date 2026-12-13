@@ -1,8 +1,10 @@
-//! volas-core: the pure-Rust data model behind the `volas` Python package.
+//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
 //!
-//! Storage primitives only (no pyo3, no numeric kernels, no directive engine) so
-//! it builds and unit-tests with plain `cargo test` and is reusable as a library.
+//! The pure-Rust data model behind `volas`: storage primitives only (no pyo3,
+//! no numeric kernels, no directive engine) so it builds and unit-tests with
+//! plain `cargo test`.
 
+pub(crate) mod bounds;
 mod buffer;
 #[cfg(test)]
 extern crate self as volas_core;
@@ -43,7 +45,7 @@ pub use column::{
     AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
     ColumnView, CombineOp, FoldPlan, LosslessCast, Operand, OperandShape, RowGroups, Scalar,
-    UnaryOp, WindowOutputKind,
+    UnaryOp,
 };
 pub use column::{arith_f64, bitwise_dtype_error, compare_numeric, kleene, neg_numeric, plan_cast_unbuilt, CellKey, Placement, SortOptions};
 pub use column::reduce::{
@@ -51,13 +53,16 @@ pub use column::reduce::{
     QuantileInterpolation, Reduction, ReductionOptions,
 };
 pub use column::selection::Replacement;
-pub use missing::{Clock, FloatFacts, FloatNaNMode, IndicatorOptions, NanPolicy};
+pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
 pub use stats::RankMethod;
 pub use numeric::{binary_supertype, f16_bits_to_f64, fits, Numeric};
 pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 pub use dataframe::{CellWrite, CellWrites, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode};
 pub use dtype::DType;
 pub use error::{ErrorKind, IoFailure, Result, ValueConflict, VolasError};
-pub use index::{admit_rows, Index, IndexKind, IntBound, Label, NumericSlice, SliceBound, MAX_ROWS};
+pub use index::{
+    admit_rows, Index, IndexKind, IntBound, Label, NumericSlice, PeriodGranularity, PeriodRows,
+    SliceBound, MAX_ROWS,
+};
 pub use series::Series;
 pub use tz::Tz;

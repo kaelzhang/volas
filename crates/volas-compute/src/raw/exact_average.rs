@@ -173,10 +173,12 @@ impl Numerator {
 
 /// The exact finite leg of a contiguous oscillator. It advances directly
 /// over the borrowed input alongside the original rounded batch values.
+use crate::raw::indicators::FiniteKind;
+
 pub(crate) struct RollingNumerator<'a> {
     source: &'a [f64],
     period: usize,
-    kind: usize,
+    kind: FiniteKind,
     total: Numerator,
     weighted: Numerator,
     left: Numerator,
@@ -184,8 +186,8 @@ pub(crate) struct RollingNumerator<'a> {
 }
 
 impl<'a> RollingNumerator<'a> {
-    pub(crate) fn new(source: &'a [f64], period: usize, kind: usize) -> Option<Self> {
-        matches!(kind, 0 | 2 | 5).then(|| Self {
+    pub(crate) fn new(source: &'a [f64], period: usize, kind: Option<FiniteKind>) -> Option<Self> {
+        kind.map(|kind| Self {
             source,
             period,
             kind,
@@ -205,12 +207,12 @@ impl<'a> RollingNumerator<'a> {
             let start = row - period;
             let outgoing = self.source[start];
             match self.kind {
-                0 => {}
-                2 => {
+                FiniteKind::Sma => {}
+                FiniteKind::Wma => {
                     self.weighted.sub(self.total);
                     self.weighted.add_product(incoming, period);
                 }
-                5 => {
+                FiniteKind::Trima => {
                     self.weighted.sub(self.left);
                     self.weighted.add(self.right);
                     self.weighted.add_product(incoming, 1);
@@ -221,12 +223,11 @@ impl<'a> RollingNumerator<'a> {
                         self.right.add_product(incoming, 1);
                     }
                 }
-                _ => unreachable!("validated finite average"),
             }
             self.total.add_product(-outgoing, 1);
-        } else if self.kind == 2 {
+        } else if self.kind == FiniteKind::Wma {
             self.weighted.add_product(incoming, row + 1);
-        } else if self.kind == 5 {
+        } else if self.kind == FiniteKind::Trima {
             self.weighted
                 .add_product(incoming, (row + 1).min(period - row).min(half));
             if row < half {
@@ -241,13 +242,12 @@ impl<'a> RollingNumerator<'a> {
             return None;
         }
         Some(match self.kind {
-            0 => (self.total, [period, 1]),
-            2 => (
+            FiniteKind::Sma => (self.total, [period, 1]),
+            FiniteKind::Wma => (
                 self.weighted,
                 [half, period + usize::from(period.is_multiple_of(2))],
             ),
-            5 => (self.weighted, [half, period / 2 + 1]),
-            _ => unreachable!("validated finite average"),
+            FiniteKind::Trima => (self.weighted, [half, period / 2 + 1]),
         })
     }
 }

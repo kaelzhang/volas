@@ -13,16 +13,19 @@ pub enum DuplicateKeep {
 
 impl Column {
     /// Count valid cells, including NaN and infinity.
+    #[doc(hidden)]
     pub fn count(&self) -> usize {
         self.len() - self.null_count()
     }
 
     /// Number of distinct present values (pandas `nunique`, `dropna=True`).
+    #[doc(hidden)]
     pub fn nunique(&self) -> Result<usize> {
         self.nunique_in_budget(&crate::MemoryBudget::host_default())
     }
 
     /// Number of distinct present values bounded by `budget`.
+    #[doc(hidden)]
     pub fn nunique_in_budget(&self, budget: &MemoryBudget) -> Result<usize> {
         Ok(self
             .group_records_in_budget(budget)?
@@ -34,11 +37,13 @@ impl Column {
     /// First-appearance index of each distinct value (pandas `unique` order),
     /// **including one missing slot** if the column has any NA — so `take`ing these
     /// indices yields the distinct values with a single `NA` where present.
+    #[doc(hidden)]
     pub fn unique_indices(&self) -> Result<Vec<usize>> {
         self.unique_indices_in_budget(&crate::MemoryBudget::host_default())
     }
 
     /// First-appearance indices bounded by `budget`.
+    #[doc(hidden)]
     pub fn unique_indices_in_budget(&self, budget: &MemoryBudget) -> Result<Vec<usize>> {
         let records = self.group_records_in_budget(budget)?;
         let bytes = records.capacity() as u128 * size_of::<(usize, usize, bool)>() as u128
@@ -73,6 +78,7 @@ impl Column {
     /// floats are kept as their own group. When `sort` is true, rows are sorted
     /// stably by count (`ascending` or descending), preserving first-appearance
     /// order on ties.
+    #[doc(hidden)]
     pub fn value_counts(
         &self,
         sort: bool,
@@ -143,6 +149,7 @@ impl Column {
     ///
     /// When `dropna` is true, missing (`NA`) cells are excluded from frequency
     /// counts; valid `NaN` floats participate as their own distinct group.
+    #[doc(hidden)]
     pub fn mode(&self, dropna: bool, budget: &mut MemoryBudget) -> Result<Column> {
         let mut records = self.group_records_in_budget(budget)?;
         if dropna {
@@ -203,6 +210,7 @@ impl Column {
     ///
     /// Exact integer values match across numeric widths and `Bool`; `NA` matches
     /// only when `values` contains `NA`, and valid `NaN` matches valid `NaN`.
+    #[doc(hidden)]
     pub fn isin(&self, values: &Column, budget: &mut MemoryBudget) -> Result<Column> {
         let mut seen = crate::SeededHashSet::<CellKey<'_>>::default();
         let mut has_na = false;
@@ -263,6 +271,7 @@ impl Column {
     ///
     /// Missing (`NA`) cells share one identity and valid `NaN` floats share one
     /// identity (matching [`crate::DataFrame::row_duplicated`]).
+    #[doc(hidden)]
     pub fn duplicated(
         &self,
         keep: DuplicateKeep,
@@ -312,6 +321,7 @@ impl Column {
     ///
     /// Missing (`NA`) cells count as one shared identity and valid `NaN` floats
     /// count as one shared identity.
+    #[doc(hidden)]
     pub fn is_unique(&self, budget: &MemoryBudget) -> Result<bool> {
         let n = self.len();
         if n <= 1 {
@@ -338,11 +348,13 @@ impl Column {
     }
 
     /// Stably order positions with independently placed NA and NaN groups.
+    #[doc(hidden)]
     pub fn argsort(&self, options: SortOptions) -> Result<Vec<usize>> {
         self.argsort_in_budget(options, &mut crate::MemoryBudget::host_default())
     }
 
     /// Stable sort positions admitted against `budget`.
+    #[doc(hidden)]
     pub fn argsort_in_budget(
         &self,
         options: SortOptions,
@@ -400,6 +412,7 @@ impl Column {
     }
 
     /// The first `n` ordinary values in the requested order, with ties by input position.
+    #[doc(hidden)]
     pub fn top_positions(&self, n: usize, smallest: bool) -> Result<Vec<usize>> {
         self.require_numeric()?;
         let mut positions = self.argsort(SortOptions {
@@ -446,6 +459,7 @@ impl Column {
     /// running extreme of the present values seen so far; a missing cell stays
     /// missing (skipped, not filled — pandas `cummax([3, NA, 5]) == [3, NA, 5]`).
     /// Built by gathering the running extreme of each valid row.
+    #[doc(hidden)]
     pub fn cum_extreme(&self, want_max: bool) -> Result<Column> {
         let operation = if want_max {
             crate::Reduction::Max
@@ -486,6 +500,7 @@ impl Column {
     /// Equality for change detection: present floats must have identical bits
     /// (including the sign of zero). Missing payloads are immaterial, just as in
     /// [`equals`](Self::equals); other dtypes retain their native value comparison.
+    #[doc(hidden)]
     pub fn equals_exact(&self, other: &Column) -> bool {
         match (&self.data, &other.data) {
             (ColumnValues::F64(a), ColumnValues::F64(b)) => {
@@ -515,6 +530,7 @@ impl Column {
     /// presence only — never by the payload it happens to hold (two all-NA int
     /// columns are equal whatever their placeholders) — and `NaN == NaN`, unlike the
     /// derived structural `PartialEq`.
+    #[doc(hidden)]
     pub fn equals(&self, other: &Column) -> bool {
         let n = self.len();
         if other.len() != n {

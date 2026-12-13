@@ -41,6 +41,7 @@ impl StrBuffer {
 
     /// Build from borrowed slices after admitting total offset + UTF-8 bytes
     /// against the host's physical memory and reserving storage fallibly.
+    #[doc(hidden)]
     pub fn try_from_slices<'a>(iter: impl ExactSizeIterator<Item = &'a str> + Clone) -> Result<Self> {
         let count = iter.len();
         let data_bytes: u128 = iter.clone().map(|s| s.len() as u128).sum();
@@ -82,6 +83,7 @@ impl StrBuffer {
     /// (the Arrow format allows anything there), so when one is not valid UTF-8 the
     /// buffer is repacked with every missing cell as an empty span; a buffer that is
     /// already sound stays a zero-copy borrow.
+    #[doc(hidden)]
     pub fn try_from_buffers(
         offsets: Buffer<i64>,
         data: Buffer<u8>,
@@ -148,16 +150,19 @@ impl StrBuffer {
     }
 
     /// The raw offset / data buffers (for a zero-copy Arrow export).
+    #[doc(hidden)]
     #[inline]
     pub fn buffers(&self) -> (&Buffer<i64>, &Buffer<u8>) {
         (&self.offsets, &self.data)
     }
 
+    /// Number of strings stored in this buffer.
     #[inline]
     pub fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
+    /// Whether this buffer contains zero strings.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -181,6 +186,7 @@ impl StrBuffer {
     /// `i < self.len()`. The offsets are a structural invariant — monotonic with
     /// `offsets[len] == data.len()` — so `i < len` makes both offset reads and the
     /// `[s..e]` data span in bounds; only the redundant checks are elided.
+    #[doc(hidden)]
     #[inline]
     pub unsafe fn get_unchecked(&self, i: usize) -> &str {
         let off = self.offsets.as_slice();
@@ -217,6 +223,7 @@ impl StrBuffer {
     }
 
     /// Materialize owned `String`s (only where a `Vec<String>` is genuinely needed).
+    #[doc(hidden)]
     pub fn to_vec(&self) -> Vec<String> {
         self.iter().map(String::from).collect()
     }
@@ -226,6 +233,7 @@ impl StrBuffer {
     }
 
     /// Exact offset + UTF-8 byte footprint of this buffer.
+    #[doc(hidden)]
     #[inline]
     pub fn storage_bytes(&self) -> u128 {
         (self.offsets.len() as u128)
@@ -234,6 +242,7 @@ impl StrBuffer {
     }
 
     /// Exact offset + UTF-8 byte footprint of materializing `[start, end)`.
+    #[doc(hidden)]
     #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
         let off = self.offsets.as_slice();
@@ -259,8 +268,9 @@ impl StrBuffer {
 
     /// A contiguous sub-range `[start, end)` as a fresh `StrBuffer`, admitting
     /// total offset + UTF-8 bytes against host memory before reserving.
+    #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> Result<StrBuffer> {
-        let count = end - start;
+        let count = crate::bounds::check_range(start, end, self.len(), "string buffer slice")?;
         let payload_bytes = self.slice_payload_bytes(start, end);
         crate::materialization::with_single_admitted(
             "string bytes",
@@ -356,6 +366,7 @@ impl StrBuffer {
     ///
     /// When a buffer cannot grow. The cells appended before then stay whole, and the
     /// offsets still end at the data's length (see [`Appending`]).
+    #[doc(hidden)]
     pub fn extend<S: AsRef<str>>(&mut self, items: impl IntoIterator<Item = S>) {
         let mut run = Appending { data: self.data.appender(), offsets: self.offsets.appender() };
         for s in items {
@@ -396,6 +407,7 @@ impl StrBuffer {
     /// leaves the old cell in place; the rest are writes no view but this one can see.
     /// The data is shortened last, so the end it gives back to other views is never
     /// one this rewrite still has to win.
+    #[doc(hidden)]
     pub fn set_last(&mut self, s: &str) {
         if let Err(error) = self.try_set_last(s) {
             panic!("{error}");
@@ -404,6 +416,7 @@ impl StrBuffer {
 
     /// Fallible form of [`Self::set_last`]: returns an error instead of panicking if
     /// reserving copy-on-write or payload growth fails.
+    #[doc(hidden)]
     pub fn try_set_last(&mut self, s: &str) -> Result<()> {
         let n = self.len();
         if n == 0 {

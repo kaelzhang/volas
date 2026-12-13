@@ -2,7 +2,8 @@
 //! into volas-compute (symmetric_four_mean -> swma, weighted_average_ratio_product -> ultosc).
 
 use volas_compute::indicators::{swma, ultosc};
-use volas_core::{Column, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, MemoryBudget};
+use volas_compute::IndicatorOptions;
 
 #[test]
 fn symmetric_mean_cancels_opposite_pairs_after_plain_rounding() {

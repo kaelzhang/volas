@@ -74,14 +74,17 @@ impl Live {
         Ok(text)
     }
 
-    pub(super) fn release(&mut self, bytes: u128) {
-        debug_assert!(
-            self.bytes >= bytes,
-            "CSV live byte accounting underflow: {} < {}",
-            self.bytes,
-            bytes
-        );
-        self.bytes = self.bytes.saturating_sub(bytes);
+    pub(super) fn release(&mut self, bytes: u128) -> Result<()> {
+        match self.bytes.checked_sub(bytes) {
+            Some(remaining) => {
+                self.bytes = remaining;
+                Ok(())
+            }
+            None => Err(VolasError::Value(format!(
+                "CSV live byte accounting underflow: {} < {bytes}",
+                self.bytes
+            ))),
+        }
     }
 }
 
@@ -208,8 +211,8 @@ impl<'a, R: Read> Records<'a, R> {
         }
     }
 
-    pub(super) fn finish(self, live: &mut Live) {
-        live.release(vec_bytes(&self.input) + vec_bytes(&self.output) + vec_bytes(&self.ends));
+    pub(super) fn finish(self, live: &mut Live) -> Result<()> {
+        live.release(vec_bytes(&self.input) + vec_bytes(&self.output) + vec_bytes(&self.ends))
     }
 }
 
@@ -307,7 +310,7 @@ pub(super) fn column_names(record: &Record<'_>, live: &mut Live) -> Result<(Vec<
                 next.set(suffix);
                 return Ok(Some(candidate));
             }
-            live.release(candidate.capacity() as u128);
+            live.release(candidate.capacity() as u128)?;
         }
     };
     for name in record.iter() {
@@ -324,13 +327,13 @@ pub(super) fn column_names(record: &Record<'_>, live: &mut Live) -> Result<(Vec<
         write!(placeholder, "Unnamed: {i}").expect("writing to a string");
         *name = match duplicate(&placeholder, live)? {
             Some(name) => {
-                live.release(placeholder.capacity() as u128);
+                live.release(placeholder.capacity() as u128)?;
                 name
             }
             None => placeholder,
         };
     }
-    live.release(table_bytes);
+    live.release(table_bytes)?;
     Ok((names, blanks))
 }
 

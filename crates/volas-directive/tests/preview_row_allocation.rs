@@ -1,9 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use volas_core::{
-    CellWrite, Column, DataFrame, IndicatorOptions, MemoryBudget, SliceMode, VolasError,
-};
+use volas_core::{CellWrite, Column, DataFrame, MemoryBudget, SliceMode, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::LiveFrame;
 use volas_directive::parse;
 

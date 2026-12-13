@@ -3,7 +3,7 @@ use std::io::Cursor;
 use volas_core::{Column, DataFrame, Index, MemoryBudget, Tz, Validity, VolasError};
 use volas_io::{
     frame_to_csv_string, read_csv, read_csv_table_from_reader, write_csv, write_csv_path,
-    DateParse, ReadCsvOptions, WriteCsvOptions,
+    DateParse, FloatFormat, ReadCsvOptions, WriteCsvOptions,
 };
 
 #[test]
@@ -76,7 +76,7 @@ fn write_csv_handles_formatting_options_and_single_empty_field() {
         &WriteCsvOptions {
             sep: b';',
             na_rep: "MISSING",
-            float_format: Some((Some(2), 'f')),
+            float_format: Some(FloatFormat::new(Some(2), 'f').unwrap()),
             header: true,
             index: false,
             columns: None,
@@ -140,4 +140,27 @@ fn date_parse_text_reads_nat_as_na_even_without_default_na() {
         assert!(!col.is_valid(1), "NaT must be NA (keep_default_na={keep_default_na})");
         assert!(!col.is_valid(2), "nAt must be NA (keep_default_na={keep_default_na})");
     }
+}
+
+#[test]
+fn static_options_validated_before_shape_and_float_format_enforces_invariants() {
+    let table = read_csv_table_from_reader(
+        Cursor::new("a\n1\n"),
+        &ReadCsvOptions::default(),
+        MemoryBudget::host_default(),
+    )
+    .unwrap();
+    // Invalid epoch unit is rejected before column-not-found shape checks.
+    let err = table
+        .into_frame(&[("missing".into(), DateParse::Epoch("bogus".into()))], None)
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Value(_)), "{err:?}");
+
+    assert!(FloatFormat::parse("%.2f").is_ok());
+    assert!(FloatFormat::parse("%e").is_ok());
+    assert!(FloatFormat::parse("%.3g").is_ok());
+    assert!(FloatFormat::parse("%.2d").is_err());
+    assert!(FloatFormat::parse("2f").is_err());
+    assert!(FloatFormat::new(Some(volas_io::MAX_FLOAT_PRECISION + 1), 'f').is_err());
+    assert!(FloatFormat::new(Some(2), 'x').is_err());
 }

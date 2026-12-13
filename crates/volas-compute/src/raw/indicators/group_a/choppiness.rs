@@ -9,7 +9,7 @@ use volas_numeric::window::SlidingWideSum;
 /// Source: TradingView — Choppiness Index.
 pub(crate) fn chop_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize,
-    fact: Option<InputFact>, workspace: Option<&AdmittedWorkspace>,
+    fact: Option<InputFact>, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
@@ -44,7 +44,6 @@ pub(crate) fn chop_with_workspace(
         *total = std::hint::select_unpredictable(recover, f64::INFINITY, ratio);
     }
     if volas_core::missing::any_nonfinite(ready) {
-        let workspace = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve choppiness recovery".into()))?;
         chop_finish_wide([high, low, close], &tr, [&hh, &ll], n, denom, ready, workspace, live)?;
     } else {
         for ratio in ready {
@@ -117,7 +116,7 @@ mod tests {
             .admit_with_conditional_workspace(&mut scope, scratch)
             .expect("tiny workspace admits");
         let err = chop_with_workspace(
-            &high, &low, &close, 4, 0, Some(InputFact::WithinBand), Some(&workspace),
+            &high, &low, &close, 4, 0, Some(InputFact::WithinBand), &workspace,
         )
         .expect_err("ratios output buffer must fail admission under a 64-byte workspace");
         assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");

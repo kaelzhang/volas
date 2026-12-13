@@ -14,7 +14,7 @@ use crate::exact::RecoveryBox;
 use crate::exact::{shift_row, spread, Csum};
 use crate::exact::{shifted_terms, square_terms, try_comoment};
 use crate::ieee::shift;
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
@@ -126,46 +126,46 @@ fn try_wide_window_sums_in<'a>(
     Ok((sum, sq))
 }
 
-fn wide_window_sums(rows: impl Iterator<Item = f64>) -> (WideSum, WideSum) {
-    crate::partials::ordinary(try_wide_window_sums_in(rows, None))
-}
-
 /// Single-window `var` / `stddev` recovery using the exact same span rule as
-/// [`SlidingVariance`], so single-row `var_step` resumes match batch bit for bit.
+/// [`SlidingVariance`], bounded by `budget`, so single-row `var_step` resumes
+/// match batch bit for bit.
 #[cold]
 #[inline(never)]
-pub fn window_shifted_var_stat(
+pub fn try_window_shifted_var_stat_in(
     rows: impl Iterator<Item = f64> + Clone,
     k: f64,
     period: usize,
     stddev: Option<f64>,
-) -> f64 {
+    budget: &SpillBudget,
+) -> Result<f64, SpillExhausted> {
     if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k) {
-        return read_scaled_var_stat(&sums, shift(k, -exp), exp, period, stddev);
+        return Ok(read_scaled_var_stat(&sums, shift(k, -exp), exp, period, stddev));
     }
-    let (sum, sq) = wide_window_sums(rows);
-    let moment = sq.comoment_wide_bounded(&sum, &sum, period as f64);
-    var_stat_from_moment(moment, period, stddev)
+    let (sum, sq) = try_wide_window_sums_in(rows, Some(budget))?;
+    let moment = sq.try_comoment_wide_bounded(&sum, &sum, period as f64)?;
+    Ok(var_stat_from_moment(moment, period, stddev))
 }
 
 /// Single-window `(mean, std)` recovery using the exact same span rule as
-/// [`SlidingVariance`], so `mean_std_row` resumes match batch bit for bit.
+/// [`SlidingVariance`], bounded by `budget`, so `mean_std_row` resumes match
+/// batch bit for bit.
 #[cold]
 #[inline(never)]
-pub fn window_shifted_mean_std(
+pub fn try_window_shifted_mean_std_in(
     rows: impl Iterator<Item = f64> + Clone,
     k: f64,
     period: usize,
     ddof: usize,
-) -> (f64, f64) {
+    budget: &SpillBudget,
+) -> Result<(f64, f64), SpillExhausted> {
     if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k) {
-        return read_scaled_mean_std(&sums, shift(k, -exp), exp, period, ddof);
+        return Ok(read_scaled_mean_std(&sums, shift(k, -exp), exp, period, ddof));
     }
-    let (sum, sq) = wide_window_sums(rows);
+    let (sum, sq) = try_wide_window_sums_in(rows, Some(budget))?;
     let p = period as f64;
-    let moment = sq.comoment_wide_bounded(&sum, &sum, p);
+    let moment = sq.try_comoment_wide_bounded(&sum, &sum, p)?;
     let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
-    (sum.divided_by_wide(Wide::of(p)), std)
+    Ok((sum.try_divided_by_wide(Wide::of(p))?, std))
 }
 
 /// Recovery for full finite windows with a periodically renewed anchor.
@@ -314,6 +314,8 @@ pub struct UnanchoredVariance<'a> {
     next_row: usize,
     seg_end: usize,
     count: usize,
+    pos_inf: usize,
+    neg_inf: usize,
 }
 
 impl<'a> UnanchoredVariance<'a> {
@@ -327,6 +329,8 @@ impl<'a> UnanchoredVariance<'a> {
             next_row: usize::MAX,
             seg_end: 0,
             count: 0,
+            pos_inf: 0,
+            neg_inf: 0,
         }
     }
 
@@ -400,11 +404,17 @@ impl<'a> UnanchoredVariance<'a> {
             let leaving = if rolling && i >= window { row(i - window) } else { f64::NAN };
             let has_in = entering.is_finite();
             let has_out = rolling && i >= window && leaving.is_finite();
-            if has_out {
+            if rolling && i >= window && !leaving.is_nan() {
                 this.count -= 1;
+                if leaving.is_infinite() {
+                    if leaving.is_sign_positive() { this.pos_inf -= 1; } else { this.neg_inf -= 1; }
+                }
             }
-            if has_in {
+            if !entering.is_nan() {
                 this.count += 1;
+                if entering.is_infinite() {
+                    if entering.is_sign_positive() { this.pos_inf += 1; } else { this.neg_inf += 1; }
+                }
             }
             match &mut this.mode {
                 VarMode::Scaled { exp, sums } => {
@@ -461,6 +471,7 @@ impl<'a> UnanchoredVariance<'a> {
             ScaleChoice::Common(exp) => {
                 let mut sums = [Csum::default(); 3];
                 let mut count = 0usize;
+                let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
                 charge(i + 1 - start);
                 for j in start..=i {
                     let x = row(j);
@@ -469,9 +480,14 @@ impl<'a> UnanchoredVariance<'a> {
                         for (s, t) in sums.iter_mut().zip(square_terms(shift(x, -exp))) {
                             s.add(t);
                         }
+                    } else if x.is_infinite() {
+                        count += 1;
+                        if x.is_sign_positive() { pos_inf += 1; } else { neg_inf += 1; }
                     }
                 }
                 self.count = count;
+                self.pos_inf = pos_inf;
+                self.neg_inf = neg_inf;
                 if sums.iter().all(Csum::is_exact) {
                     self.mode = VarMode::Scaled { exp, sums };
                     self.seg_end = seg_end;
@@ -500,6 +516,7 @@ impl<'a> UnanchoredVariance<'a> {
             WideExpansion::with_budget(self.budget),
         );
         let mut count = 0usize;
+        let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
         charge(i + 1 - start);
         for j in start..=i {
             let x = row(j);
@@ -508,6 +525,9 @@ impl<'a> UnanchoredVariance<'a> {
                 let w = Wide::of(x);
                 sum.try_add_bounded(w)?;
                 sq.try_add_float_product_bounded(w, w)?;
+            } else if x.is_infinite() {
+                count += 1;
+                if x.is_sign_positive() { pos_inf += 1; } else { neg_inf += 1; }
             }
         }
         sum.compress();
@@ -517,6 +537,8 @@ impl<'a> UnanchoredVariance<'a> {
             sq: RecoveryBox::try_new(sq, self.budget)?,
         };
         self.count = count;
+        self.pos_inf = pos_inf;
+        self.neg_inf = neg_inf;
         self.mode = mode;
         self.seg_end = if window == usize::MAX {
             n
@@ -533,6 +555,9 @@ impl<'a> UnanchoredVariance<'a> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn moment(this: &UnanchoredVariance<'_>) -> Result<Wide, SpillExhausted> {
+            if this.pos_inf != 0 || this.neg_inf != 0 {
+                return Ok(Wide::of(f64::NAN));
+            }
             let n = this.count as f64;
             match &this.mode {
                 VarMode::Scaled { exp, sums } => {
@@ -552,6 +577,15 @@ impl<'a> UnanchoredVariance<'a> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn mean_and_moment(this: &UnanchoredVariance<'_>) -> Result<(Wide, Wide), SpillExhausted> {
+            if this.pos_inf != 0 || this.neg_inf != 0 {
+                let mean = match (this.pos_inf > 0, this.neg_inf > 0) {
+                    (true, true) => f64::NAN,
+                    (true, false) => f64::INFINITY,
+                    (false, true) => f64::NEG_INFINITY,
+                    (false, false) => unreachable!(),
+                };
+                return Ok((Wide::of(mean), Wide::of(f64::NAN)));
+            }
             let mean = match &this.mode {
                 VarMode::Scaled { exp, sums } => wide_mean_from_csum(sums[0], *exp, this.count as f64),
                 VarMode::Wide { sum, .. } => sum.try_mean(this.count)?,

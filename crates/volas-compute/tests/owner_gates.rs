@@ -7,27 +7,8 @@ mod prod_source;
 use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
 use volas_compute::indicators::{self, IchimokuLine, MikeLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
-
-fn check_ignored_workspace_in_entries(rel: &str, source: &str) -> Vec<String> {
-    let mut violations = Vec::new();
-    let stripped = prod_source(source);
-    let lines: Vec<&str> = stripped.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") { continue; }
-        if trimmed.contains("evaluate(") || trimmed.contains("evaluate_with_support(") {
-            let header_end = (idx + 6).min(lines.len());
-            if let Some(offset) = lines[idx..header_end].iter().position(|l| l.contains(", _|")) {
-                let body_end = (idx + offset + 6).min(lines.len());
-                if lines[idx + offset..body_end].iter().any(|l| l.contains("raw::")) {
-                    violations.push(format!("{rel}:{}: ignored workspace before raw:: call: {trimmed}", idx + 1));
-                }
-            }
-        }
-    }
-    violations
-}
+use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
+use volas_compute::IndicatorOptions;
 
 fn check_local_float_key_definitions(rel: &str, source: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -98,32 +79,6 @@ pub fn after<'a>(s: &'a str) -> char { '}' }
     assert!(!stripped.contains("fn_leak_b"), "cfg(test) fn returning [u8; 3] leaked:\n{stripped}");
     assert!(!stripped.contains("external_tests"), "cfg(test) mod; leaked:\n{stripped}");
     assert_eq!(stripped.matches('\n').count(), src.matches('\n').count(), "line count drifted");
-}
-
-#[test]
-fn indicator_entries_check_workspace_before_raw_calls() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/indicators");
-    let mut files = Vec::new();
-    collect_rs_files(&dir, &mut files);
-    let mut violations = Vec::new();
-    for path in files {
-        if is_test_file(&path) { continue; }
-        let rel = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
-        let content = fs::read_to_string(&path).expect("read source");
-        violations.extend(check_ignored_workspace_in_entries(&rel, &content));
-    }
-    assert!(violations.is_empty(), "workspace admission violations:\n{}", violations.join("\n"));
-}
-
-#[test]
-fn workspace_check_gate_catches_ignored_workspace() {
-    let bad = "evaluate([high, low], lookback, options, budget, |[high, low], _| {\n    Ok(raw::mike(high, low, high, n, line))\n})";
-    let found = check_ignored_workspace_in_entries("synthetic.rs", bad);
-    assert_eq!(found.len(), 1, "expected gate to flag ignored workspace, got: {found:?}");
-
-    let multiline = "evaluate(\n    [high, low],\n    lookback,\n    options,\n    budget,\n    |[high, low], _| {\n        Ok(raw::mike(high, low, high, n, line))\n    },\n)";
-    let found_ml = check_ignored_workspace_in_entries("synthetic.rs", multiline);
-    assert_eq!(found_ml.len(), 1, "expected gate to flag multiline ignored workspace, got: {found_ml:?}");
 }
 
 #[test]

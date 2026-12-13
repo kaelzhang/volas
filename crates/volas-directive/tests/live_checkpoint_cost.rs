@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use allocation::measure;
 use volas_compute::StateWords;
-use volas_core::{
-    Column, ColumnView, DataFrame, IndicatorOptions, MemoryBudget, Scalar, VolasError,
-};
+use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, Scalar, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::{
     Anchors, CachePublication, CacheStates, Checkpoint, CheckpointBinding, CheckpointPhase,
     CheckpointRef, ComputedMeta, History, LiveFrame, Reach, SourceGeneration, ANCHOR_CHUNK_POINTS,
@@ -110,7 +109,7 @@ fn selecting_many_float_inputs_copies_their_bounded_history_together() {
             },
         )
         .unwrap();
-    let (tail, calls, _) = measure(|| frame.slice_rows(900, 1000).unwrap());
+    let (tail, calls, _) = measure(|| frame.slice_rows(900, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(tail.lead_rows(), 20);
     assert!(
         calls <= 20,
@@ -137,7 +136,7 @@ fn an_interior_copy_and_its_raw_history_share_their_value_owner() {
             },
         )
         .unwrap();
-    let (copy, calls, _) = measure(|| frame.slice_rows(900, 950).unwrap());
+    let (copy, calls, _) = measure(|| frame.slice_rows(900, 950, &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(copy.lead_rows(), 20);
     assert_eq!(copy.height(), 50);
     assert!(
@@ -243,7 +242,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
             },
         )
         .unwrap();
-    let (_, frame_calls, frame_bytes) = measure(|| parent.try_clone().unwrap());
+    let (_, frame_calls, frame_bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let anchors = parent.computed_anchors_ref("ema").unwrap();
     for (at, value) in [(511, -0.0), (1023, 2.0)] {
         // Separate publications create two banks, the minimum heap directory.
@@ -251,8 +250,8 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
             .keep_all(vec![state_at(&parent, "ema", at, vec![value])])
             .unwrap();
     }
-    let (first, first_calls, first_bytes) = measure(|| parent.try_clone().unwrap());
-    let (second, calls, bytes) = measure(|| parent.try_clone().unwrap());
+    let (first, first_calls, first_bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
+    let (second, calls, bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     eprintln!(
         "copies without anchors {frame_calls}/{frame_bytes} B, first {first_calls}/{first_bytes} B, repeat {calls}/{bytes} B"
     );
@@ -271,7 +270,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
         });
     assert!(fired && matches!(declined, Err(VolasError::Memory(_))));
     assert_eq!(anchors.nearest(1024).unwrap().at, 1023);
-    let (_, calls, bytes) = measure(|| parent.try_clone().unwrap());
+    let (_, calls, bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(
         (calls, bytes),
         (frame_calls, frame_bytes),
@@ -290,7 +289,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     }
 
     // When the last snapshot goes away, the publisher can write its directory in place.
-    drop(parent.try_clone().unwrap());
+    drop(parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let open_bank = anchors.nearest(1024).unwrap();
     let last = CheckpointRef::try_from(state_at(&parent, "ema", 1025, vec![4.0])).unwrap();
     let (_, calls, bytes) = measure(|| anchors.keep(last).unwrap());
@@ -427,7 +426,7 @@ fn large_float_row_selections_do_not_allocate_per_column() {
             .unwrap();
     }
     for (start, end) in [(250_000, 500_000), (750_000, 1_000_000)] {
-        let (mut copy, calls, bytes) = measure(|| frame.slice_rows(start, end).unwrap());
+        let (mut copy, calls, bytes) = measure(|| frame.slice_rows(start, end, &mut volas_core::MemoryBudget::host_default()).unwrap());
         assert_eq!(
             (copy.height(), copy.width(), copy.lead_rows()),
             (250_000, 12, 20)
@@ -503,7 +502,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         let row = DataFrame::new(vec!["close".into()], vec![raw(1, 3.0)], None).unwrap();
         let (_, calls, bytes) = measure(|| {
             for _ in 0..16 {
-                kept.append_rows(&row).unwrap();
+                kept.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
             }
         });
         eprintln!(
@@ -559,7 +558,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
         next[0] = old[0] + 1.0;
         Ok(Some(Scalar::F64(next[0])))
     };
-    frame.append_rows(&row).unwrap();
+    frame.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame
         .advance_computed("ema", |f, s| {
             s.step_words(f, step)?;
@@ -569,7 +568,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
         .unwrap();
     let mut budget = MemoryBudget::host_default();
     frame.compact_to(16, &mut budget).unwrap();
-    frame.append_rows(&row).unwrap();
+    frame.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (value, calls, bytes) = measure(|| {
         frame
             .advance_computed("ema", |f, s| {
@@ -644,7 +643,7 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
             .unwrap();
             assert!(frame.frame().column("close").unwrap().has_nan());
             if borrowed {
-                frame = frame.slice_rows(0, size).unwrap();
+                frame = frame.slice_rows(0, size, &mut volas_core::MemoryBudget::host_default()).unwrap();
             }
             let parent = shared.then(|| frame.clone());
             let (_, _, bytes) = measure(|| frame.compact_to(16, &mut budget).unwrap());

@@ -3,7 +3,8 @@ use crate::{
     indicators, raw::indicators as raw, write_ring_state, IndicatorCodec, IndicatorKernel,
 };
 use volas_core::materialization::{AdmittedWorkspace, StateWorkspace};
-use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
+use crate::{Clock, IndicatorOptions};
 
 fn samples(values: &[f64], present: &[bool]) -> Column {
     let validity = Validity::from_valid_iter(values.len(), present.iter().copied()).unwrap();
@@ -220,12 +221,13 @@ fn stochastic_smoothing_checks_a_generated_nan_in_its_own_input() {
 fn typed_t3_and_recursive_ppo_preserve_dense_finite_projection_bits() {
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::host_default();
+    let ws = crate::raw::codec_test_support::workspace();
     for scale in [1.0, f64::from_bits(1), f64::MAX / 32.0] {
         let data: Vec<_> = (0..90).map(|i| f64::from(i % 11 + 1) * scale).collect();
         let source = Column::f64(data.clone());
         for factor in [0.7, 0.9] {
             let actual = indicators::t3(&source, 3, factor, options, &mut budget).unwrap();
-            for (row, wanted) in raw::t3_pass(&data, 3, factor, &mut ()).into_iter().enumerate() {
+            for (row, wanted) in raw::t3_pass(&data, 3, factor, &ws).unwrap().into_iter().enumerate() {
                 exact(&actual, row, (row >= 12).then_some(wanted));
             }
         }
@@ -234,7 +236,7 @@ fn typed_t3_and_recursive_ppo_preserve_dense_finite_projection_bits() {
             let warmup = kernel.stages().0.into_iter().map(|stage| stage.lookback()).max().unwrap();
             let codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(kernel), options).unwrap();
             let actual = codec.column(&[&source], 0, &mut budget).unwrap();
-            for (row, wanted) in kernel.pass(&data, 0, false, &mut ()).into_iter().enumerate() {
+            for (row, wanted) in kernel.pass(&data, 0, false, &ws).unwrap().into_iter().enumerate() {
                 exact(&actual, row, (row >= warmup).then_some(wanted));
             }
         }
@@ -247,8 +249,9 @@ fn adaptive_averages_match_finite_arithmetic_and_hold_on_a_gap() {
     let source = Column::f64(data.clone());
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::host_default();
+    let ws = crate::raw::codec_test_support::workspace();
     let kama = indicators::kama(&source, 4, 0, options, &mut budget).unwrap();
-    for (row, wanted) in raw::kama_pass(&data, 4, 0, &mut ()).into_iter().enumerate() {
+    for (row, wanted) in raw::kama_pass(&data, 4, 0, &ws).unwrap().into_iter().enumerate() {
         exact(&kama, row, (row >= 4).then_some(wanted));
     }
     let mut with_gap = data.clone();

@@ -247,7 +247,7 @@ fn a_chain_cursor_must_hold_at_least_one_row() {
     let node = parse("llv:20@(ema:3)").unwrap();
     let raw = capture(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     assert!(raw.state.is_none() && raw.raw_rows == CUT);
-    let options = volas_core::IndicatorOptions { window_clock: volas_core::Clock::Positions, ..Default::default() };
+    let options = volas_compute::IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..Default::default() };
     let checkpoint = capture(&frame, &node, CUT, options).unwrap().unwrap();
     assert!(valid(&node, &checkpoint));
     let mut state = checkpoint.state.as_deref().unwrap().to_vec();

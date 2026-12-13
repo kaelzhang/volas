@@ -120,6 +120,7 @@ pub(in crate::column) fn truth_of_i64(x: i64) -> bool { x != 0 }
 impl Scalar {
     /// Single scalar truthiness mapping shared with [`Column::truth_at`]:
     /// `Bool(b) => Some(b)`, numbers `x != 0` (`NaN != 0.0` is `true`), `NA(_) => None`.
+    #[doc(hidden)]
     #[inline]
     pub fn truth(&self) -> Option<bool> {
         match *self {
@@ -230,23 +231,38 @@ mod pair;
 use pair::{CellSide, Pair};
 
 impl Column {
+    /// Build an `F64` column with an explicit [`Validity`] mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `values.len()`.
     pub fn f64_with(values: Vec<f64>, validity: Validity) -> Result<Self> {
         let values = if validity.has_inline_missing_prefix() { Buffer::from_unique_vec(values) } else { Buffer::from_vec(values) };
         Self::from_f64_buffer(values, validity)
     }
 
+    /// Build an `F32` column with an explicit [`Validity`] mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `values.len()`.
     pub fn f32_with(values: Vec<f32>, validity: Validity) -> Result<Self> {
         Self::from_f32_buffer(Buffer::from_vec(values), validity)
     }
 
+    /// Build a `Datetime` column (UTC epoch nanoseconds) with an explicit [`Validity`] mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `values.len()`, or
+    /// [`VolasError::Overflow`] if any valid timestamp falls outside the supported datetime range.
     pub fn datetime_with(values: Vec<i64>, validity: Validity) -> Result<Self> {
         Self::from_datetime_buffer(Buffer::from_vec(values), validity)
     }
 
+    #[doc(hidden)]
     pub fn numeric_scalar_at(&self, row: usize) -> Result<Scalar> {
-        if row >= self.len() {
-            return Err(VolasError::Index(format!("row {row} out of bounds for length {}", self.len())));
-        }
+        crate::bounds::check_pos(row, self.len(), "row")?;
         if !self.dtype().is_numeric() && self.dtype() != DType::Bool {
             return Err(VolasError::DType(format!("expected a numeric column, got {}", self.dtype())));
         }
@@ -261,6 +277,7 @@ impl Column {
         })
     }
 
+    #[doc(hidden)]
     pub fn valid_float_facts(&self) -> FloatFacts {
         match &self.data {
             ColumnValues::F64(v) => v.valid_float_facts(&self.validity).float_facts(),
@@ -300,7 +317,7 @@ impl Column {
 
     /// Write a single scalar into an already-admitted row (caller must have
     /// staged growth/validity via [`Self::stage_scatter_admitted`]).
-    pub(crate) fn write_admitted_scalar(&mut self, row: usize, value: Scalar) {
+    pub(crate) fn write_admitted_scalar(&mut self, row: usize, value: Scalar) -> Result<()> {
         let len = self.len();
         match (&mut self.data, value) {
             (ColumnValues::F64(buf), Scalar::F64(v)) => {
@@ -331,8 +348,15 @@ impl Column {
                 | ColumnValues::Bool(_),
                 Scalar::NA(_),
             ) => { self.validity.set_in_bounds(row, len, false); }
-            _ => unreachable!("scalar dtype was checked before staging"),
+            _ => {
+                return Err(VolasError::DType(format!(
+                    "cannot write a {} scalar into a {} column",
+                    value.dtype(),
+                    self.dtype()
+                )));
+            }
         }
+        Ok(())
     }
 
     /// Convert a validated non-null label column into an [`crate::IndexKind`] without copying.
@@ -353,6 +377,7 @@ impl Column {
     /// Publish `f64` values already allocated under `slot` with a leading
     /// `missing` warm-up prefix, without another allocation. The first clone or
     /// export can share the values in place.
+    #[doc(hidden)]
     pub fn from_admitted_f64_with_missing_prefix(
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
@@ -375,6 +400,7 @@ impl Column {
         Self { data: ColumnValues::Str(values), validity: Validity::dense() }
     }
 
+    #[doc(hidden)]
     pub fn cell_key(&self, row: usize) -> Option<CellKey<'_>> {
         if !self.is_valid(row) { return None; }
         Some(match &self.data {
@@ -389,6 +415,7 @@ impl Column {
     }
 
     /// The key for membership tests, sharing exact integer keys across numeric widths and Bool.
+    #[doc(hidden)]
     pub fn membership_key(&self, row: usize) -> Option<CellKey<'_>> {
         Some(match self.cell_key(row)? {
             CellKey::Bool(value) => CellKey::Int(i64::from(value)),
@@ -397,6 +424,7 @@ impl Column {
         })
     }
 
+    #[doc(hidden)]
     pub fn true_positions(&self, budget: &mut MemoryBudget) -> Result<Vec<usize>> {
         if self.dtype() != DType::Bool { return Err(VolasError::DType("filter requires a Boolean column".into())); }
         let count = (0..self.len()).filter(|&row| self.truth_at(row) == Some(true)).count();
@@ -414,6 +442,7 @@ impl Column {
         Ok(out)
     }
 
+    #[doc(hidden)]
     pub fn isnan_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
         self.admitted(ColumnOp::IsIn, budget, |col| {
             Ok(Column::bool(stats::collect_rows(
@@ -422,6 +451,7 @@ impl Column {
         })
     }
 
+    #[doc(hidden)]
     pub fn isfinite_in_budget(&self, budget: &mut MemoryBudget) -> Result<Column> {
         self.admitted(ColumnOp::IsIn, budget, |col| {
             Ok(Column::bool(stats::collect_rows(
@@ -431,8 +461,10 @@ impl Column {
         })
     }
 
+    #[doc(hidden)]
     pub fn na_count(&self) -> usize { self.null_count() }
 
+    #[doc(hidden)]
     pub fn nan_count(&self) -> usize {
         if !self.dtype().is_float() { return 0; }
         (0..self.len()).filter(|&row| self.valid_float_at(row).is_some_and(f64::is_nan)).count()
@@ -473,6 +505,7 @@ impl Column {
     pub(crate) fn is_valid_in_bounds(&self, i: usize) -> bool { self.validity.is_valid_in_bounds(i) }
 
     /// Whether cell `row` is a present (non-NA) IEEE floating-point `NaN`.
+    #[doc(hidden)]
     #[inline]
     pub fn is_nan_at(&self, row: usize) -> bool {
         if !self.is_valid(row) { return false; }
@@ -485,6 +518,9 @@ impl Column {
 
     /// A dense mask that marks each present cell when `present` is true, or
     /// each missing cell otherwise. Dispatch on the storage once for the column.
+    ///
+    /// # Errors
+    ///
     /// Returns [`VolasError::Memory`] if the mask cannot be admitted or reserved.
     pub fn validity_mask(&self, present: bool) -> Result<Vec<bool>> {
         let validity = &self.validity;
@@ -519,11 +555,13 @@ impl Column {
     pub fn null_count(&self) -> usize { self.validity.null_count() }
 
     /// Whether the column has any missing cells.
+    #[doc(hidden)]
     pub fn has_missing(&self) -> bool { self.validity.has_nulls() }
 
     fn with_validity(mut self, validity: Validity) -> Column { self.validity = validity; self }
 
     /// The validity of the column's rows.
+    #[doc(hidden)]
     #[inline]
     pub fn validity(&self) -> &Validity { &self.validity }
 
@@ -553,6 +591,7 @@ impl Column {
     }
 
     /// Whether any valid float cell contains an IEEE NaN.
+    #[doc(hidden)]
     pub fn has_nan(&self) -> bool {
         let valid = &self.validity;
         match &self.data {
@@ -565,6 +604,7 @@ impl Column {
     }
 
     /// The NaN fact when already known for the valid cells.
+    #[doc(hidden)]
     pub fn known_has_nan(&self) -> Option<bool> {
         let valid = &self.validity;
         match &self.data {
@@ -592,6 +632,7 @@ impl Column {
     }
 
     /// An input column's numeric fact, learning it on the first query.
+    #[doc(hidden)]
     pub fn input_fact(&self) -> InputFact {
         let valid = &self.validity;
         match &self.data {
@@ -604,6 +645,7 @@ impl Column {
     }
 
     /// Also establish a lower bound on nonzero values, remembering it on demand.
+    #[doc(hidden)]
     pub fn input_fact_with_floor(&self) -> InputFact {
         let valid = &self.validity;
         match &self.data {
@@ -617,6 +659,7 @@ impl Column {
     }
 
     /// The numeric input fact already known for a column, without a scan.
+    #[doc(hidden)]
     pub fn known_input_fact(&self) -> Option<InputFact> {
         let valid = &self.validity;
         match &self.data {
@@ -635,9 +678,11 @@ impl Column {
     }
 
     /// Whether an input column has a valid NaN or infinity.
+    #[doc(hidden)]
     pub fn has_nonfinite(&self) -> bool { self.input_fact() == crate::missing::InputFact::NonFinite }
 
     /// Whether any input is non-finite, when already known without scanning.
+    #[doc(hidden)]
     pub fn known_has_nonfinite(&self) -> Option<bool> {
         self.known_input_fact().map(|fact| fact == crate::missing::InputFact::NonFinite)
     }
@@ -645,6 +690,11 @@ impl Column {
     /// Materialize the default float64 export. A present int64 or datetime epoch
     /// nanosecond count that float64 cannot hold exactly raises [`VolasError::PrecisionLoss`].
     /// Bool becomes 0/1, and null / NaT or string values become NaN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::PrecisionLoss`] if a valid integer or datetime value cannot be
+    /// represented exactly in `f64`, or [`VolasError::Memory`] if allocation fails.
     pub fn to_f64_vec(&self) -> Result<Vec<f64>> {
         self.admit_f64_copy()?;
         self.export_f64(0..self.len(), None, export::CollectF64)?
@@ -672,6 +722,7 @@ impl Column {
     /// `|x| > 2^53` raises ([`outside_f64_domain`]) — its float64
     /// image is not the value, so the result would not be a function of the input.
     /// int32 / bool / float inputs always fit; missing cells read as `NaN`.
+    #[doc(hidden)]
     pub fn to_f64_domain(&self, op: &str) -> Result<Vec<f64>> {
         self.admit_f64_copy()?;
         self.check_f64_domain(op)?;
@@ -680,6 +731,7 @@ impl Column {
 
     /// The check of [`to_f64_domain`](Self::to_f64_domain) alone, for a reader that
     /// converts later (or never, for an `F64` column it borrows).
+    #[doc(hidden)]
     pub fn check_f64_domain(&self, op: &str) -> Result<()> {
         if let ColumnValues::I64(v) = &self.data {
             if let Some(x) = present(v, &self.validity).find(|&x| !in_f64_domain(x)) {
@@ -834,5 +886,5 @@ pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, Colum
 pub mod plan;
 pub use plan::{
     plan_astype_unbuilt, plan_cast_unbuilt, plan_column_op, AdmittedColumnOps, ArithOp, ColumnOp,
-    ColumnOpAction, ColumnOpPlan, OperandShape, UnaryOp, WindowOutputKind,
+    ColumnOpAction, ColumnOpPlan, OperandShape, UnaryOp,
 };

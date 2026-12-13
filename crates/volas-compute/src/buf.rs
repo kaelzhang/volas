@@ -149,6 +149,7 @@ mod tests {
             fill(slots);
             #[cfg(debug_assertions)]
             for (i, s) in slots.iter().enumerate() {
+                // SAFETY: every slot was poisoned before `fill`, so it is initialized for read-back.
                 let bits = unsafe { s.assume_init() }.to_bits();
                 assert!(
                     bits != POISON.to_bits(),
@@ -156,6 +157,7 @@ mod tests {
                 );
             }
         }
+        // SAFETY: `fill` initialized all `n <= v.capacity()` slots (checked above in debug).
         unsafe {
             v.set_len(n);
         }

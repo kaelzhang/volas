@@ -102,7 +102,7 @@ fn repeated_same_label_append_republishes_one_row_with_both_source_proofs() {
             },
         )
         .unwrap();
-    frame.append_rows(&labeled(vec![30], vec![4.0])).unwrap();
+    frame.append_rows(&labeled(vec![30], vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(advance(&mut frame).unwrap(), Some(Scalar::F64(7.0)));
     let previous = frame.computed_state_binding("total", true).unwrap().clone();
     let mut last = frame
@@ -110,7 +110,7 @@ fn repeated_same_label_append_republishes_one_row_with_both_source_proofs() {
         .unwrap()
         .clone();
     for (value, changed) in [(4.0, false), (6.0, true), (6.0, false)] {
-        frame.append_rows(&labeled(vec![30], vec![value])).unwrap();
+        frame.append_rows(&labeled(vec![30], vec![value]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(frame.height(), 3);
         assert_eq!(frame.proves_checkpoint(&last), !changed);
         assert_eq!(
@@ -178,7 +178,7 @@ fn publication_requires_a_decided_source() {
         "a required staged commit must be checked"
     );
     let mut frame = frozen(vec![3.0], vec![1.0]);
-    frame.append_rows(&input(vec![4.0])).unwrap();
+    frame.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(total_step(&mut frame).unwrap(), Some(Scalar::F64(7.0))); // copied committed activity
     assert_eq!(
         endpoints(&frame)
@@ -187,10 +187,10 @@ fn publication_requires_a_decided_source() {
         Some(vec![3.0])
     );
 
-    frame.append_rows(&input(vec![5.0])).unwrap();
+    frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(total_step(&mut frame).unwrap(), Some(Scalar::F64(12.0))); // exclusive staged activity
     let shared = frame.clone();
-    frame.append_rows(&input(vec![6.0])).unwrap();
+    frame.append_rows(&input(vec![6.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(advance(&mut frame).unwrap(), Some(Scalar::F64(18.0))); // staged in a word copy
     assert_eq!(
         endpoints(&shared)
@@ -205,7 +205,7 @@ fn publication_requires_a_decided_source() {
         Some(vec![7.0])
     );
 
-    frame.append_rows(&input(vec![7.0])).unwrap();
+    frame.append_rows(&input(vec![7.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&frame);
     assert_eq!(
         frame
@@ -245,7 +245,7 @@ fn publication_requires_a_decided_source() {
     assert_eq!(endpoints(&frame), before);
 
     let mut nested = frozen(vec![3.0], vec![1.0]);
-    nested.append_rows(&input(vec![8.0])).unwrap();
+    nested.append_rows(&input(vec![8.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame
             .advance_computed("total", |frame, session| {
@@ -267,7 +267,7 @@ fn publication_requires_a_decided_source() {
         Some(vec![18.0])
     );
 
-    frame.append_folded(&input(vec![10.0]), true).unwrap();
+    frame.append_folded(&input(vec![10.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame
             .advance_computed("total", |frame, session| {
@@ -370,7 +370,7 @@ fn bits(words: &[f64]) -> Vec<u64> {
 #[test]
 fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
     let mut frame = frozen(vec![3.0], vec![1.0]);
-    frame.append_rows(&input(vec![4.0])).unwrap();
+    frame.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&frame);
     let tail = Column::f64(vec![7.0]);
     let state = StateWords::try_from(vec![7.0]).unwrap();
@@ -452,7 +452,7 @@ fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
 fn frozen_state_seeds_every_storage_word() {
     let values = [11.0, -0.0, f64::from_bits(0x7ff8_0000_0000_1024)];
     let mut frame = frozen(values.to_vec(), vec![0.0; 3]);
-    frame.append_rows(&input(vec![9.0])).unwrap();
+    frame.append_rows(&input(vec![9.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         staged_tape(&mut frame, 3, true),
         Err(VolasError::Value(_))
@@ -487,7 +487,7 @@ fn frozen_state_seeds_every_storage_word() {
     assert_eq!(bits(&endpoints(&frame).state.unwrap().words), bits(&values));
 
     let held = frame.clone();
-    frame.append_rows(&input(vec![10.0])).unwrap();
+    frame.append_rows(&input(vec![10.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(staged_tape(&mut frame, 4, false).unwrap(), None);
     assert!(matches!(
         staged_tape(&mut frame, 3, true),
@@ -501,7 +501,7 @@ fn frozen_state_seeds_every_storage_word() {
     assert_eq!(bits(&endpoints(&held).state.unwrap().words), bits(&values));
 
     let mut frame = frozen(Vec::new(), Vec::new());
-    frame.append_rows(&input(vec![9.0])).unwrap();
+    frame.append_rows(&input(vec![9.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         staged_tape(&mut frame, 0, false).unwrap(),
         Some(Scalar::F64(8.0))

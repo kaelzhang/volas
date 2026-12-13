@@ -122,7 +122,7 @@ fn quotient_and_interpolation_limbs_respect_budget_and_boundaries() {
     let build_cancel = || {
         let mut s = QuotientSum::default();
         for k in [3.0, 6.0, -2.0] {
-            s.add_weighted_ratio(Wide::of(big), Wide::of(k * tiny), Wide::of(1.0));
+            s.try_add_weighted_ratio_in(Wide::of(big), Wide::of(k * tiny), Wide::of(1.0), &ample).unwrap();
         }
         s
     };

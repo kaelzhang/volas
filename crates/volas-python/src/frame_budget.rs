@@ -177,13 +177,14 @@ impl<'a> FrameBudget<'a> {
     /// its own admission ([`ColumnPlan::admit_single`]), then the frame's peak — and start
     /// building it.
     fn admit<P: ColumnPlan, E: ColumnPlan>(plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>) -> PyResult<FrameBuild<'a>> {
-        let host = u128::from(volas_core::host_memory());
+        let budget = volas_core::MemoryBudget::host_default();
+        let host = budget.limit();
         let columns = plans.iter().map(|plan| single(plan, host)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|plan| single(plan, host)).transpose()?;
         let frame = Self::new(columns, index, cast);
-        volas_core::admit_bytes(frame.rows(), frame.peak()?, STORAGE).map_err(pyerr)?;
+        budget.check_transient(frame.rows(), frame.peak()?, STORAGE).map_err(pyerr)?;
         let held_later = frame.columns.iter().chain(&frame.index).fold(0u128, |held, b| held.saturating_add(b.held));
-        Ok(FrameBuild { remaining: frame.retained(), held_later, used: 0, host, frame })
+        Ok(FrameBuild { remaining: frame.retained(), held_later, budget, frame })
     }
 }
 
@@ -243,8 +244,7 @@ fn single(plan: &impl ColumnPlan, host: u128) -> PyResult<ColumnBudget> {
 /// yet built are priced at, and what the inputs not yet built hold.
 struct FrameBuild<'a> {
     frame: FrameBudget<'a>,
-    host: u128,
-    used: u128,
+    budget: volas_core::MemoryBudget,
     remaining: u128,
     held_later: u128,
 }
@@ -256,9 +256,10 @@ impl FrameBuild<'_> {
     fn column(&mut self, b: ColumnBudget) -> PyResult<u64> {
         self.remaining = self.remaining.saturating_sub(b.retained);
         self.held_later = self.held_later.saturating_sub(b.held);
-        let building = self.used.saturating_add(b.peak).saturating_add(self.held_later);
-        volas_core::admit_bytes(b.rows, building, STORAGE).map_err(pyerr)?;
-        Ok(self.host.saturating_sub(self.others()) as u64)
+        self.budget
+            .check_transient(b.rows, b.peak.saturating_add(self.held_later), STORAGE)
+            .map_err(pyerr)?;
+        Ok(self.budget.remaining().saturating_sub(self.pending()) as u64)
     }
 
     /// Count the column `col` of budget `b` built, refusing the frame once what it uses
@@ -267,29 +268,44 @@ impl FrameBuild<'_> {
         if b.borrowed {
             return Ok(());
         }
-        self.used = self.used.saturating_add(col.storage_bytes());
-        volas_core::admit_bytes(col.len(), self.others(), STORAGE).map_err(pyerr)
+        let bytes = col.storage_bytes();
+        let mut scope = self.budget.scope();
+        scope.charge_persistent(col.len(), bytes, STORAGE).map_err(pyerr)?;
+        scope.commit();
+        self.budget
+            .check_transient(col.len(), self.pending(), STORAGE)
+            .map_err(pyerr)
     }
 
-    /// What the columns built use, and what the inputs not yet built are priced at or hold.
-    fn others(&self) -> u128 {
-        self.used.saturating_add(self.remaining).saturating_add(self.held_later).saturating_add(self.frame.index.map_or(0, ColumnBudget::index_retained))
+    /// What the inputs not yet built are priced at or hold.
+    fn pending(&self) -> u128 {
+        self.remaining
+            .saturating_add(self.held_later)
+            .saturating_add(self.frame.index.map_or(0, ColumnBudget::index_retained))
     }
 
     /// Admit building the index of budget `eb` (after every column), and the bytes the
     /// frame leaves it: the host's memory less what the columns built use.
     fn index(&self, eb: ColumnBudget) -> PyResult<u64> {
-        volas_core::admit_bytes(eb.rows, self.used.saturating_add(eb.index_peak()), STORAGE).map_err(pyerr)?;
-        Ok(self.host.saturating_sub(self.used) as u64)
+        self.budget
+            .check_transient(eb.rows, eb.index_peak(), STORAGE)
+            .map_err(pyerr)?;
+        Ok(self.budget.remaining() as u64)
     }
 
     /// Count the index labels `col` of budget `eb` built: `int32` labels are kept widened.
-    fn index_built(&mut self, eb: ColumnBudget, col: &Column) {
-        if col.dtype() == DType::I32 {
-            self.used = self.used.saturating_add((col.len() as u128).saturating_mul(8));
+    fn index_built(&mut self, eb: ColumnBudget, col: &Column) -> PyResult<()> {
+        let bytes = if col.dtype() == DType::I32 {
+            (col.len() as u128).saturating_mul(8)
         } else if !eb.borrowed {
-            self.used = self.used.saturating_add(col.storage_bytes());
-        }
+            col.storage_bytes()
+        } else {
+            return Ok(());
+        };
+        let mut scope = self.budget.scope();
+        scope.charge_persistent(col.len(), bytes, STORAGE).map_err(pyerr)?;
+        scope.commit();
+        Ok(())
     }
 }
 
@@ -334,12 +350,12 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
         Some(plan) => {
             let eb = plan.budget();
             let col = plan.build(build.index(eb)?, None)?;
-            build.index_built(eb, &col);
+            build.index_built(eb, &col)?;
             Some(col)
         }
         None => None,
     };
-    Ok((cols, labels, build.used))
+    Ok((cols, labels, build.budget.committed()))
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Scaled numerator and width cascades for stochastic momentum.
 
-use volas_core::{IndicatorOptions, Result};
+use volas_core::Result;
+use crate::IndicatorOptions;
 use volas_numeric::algebra::{doubled_minus_midpoint, ratio_product};
 use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{Magnitude, ScalePower};
@@ -140,11 +141,12 @@ impl Momentum {
             .map_or(cursor.history_start, |row| row + 1);
         let range = cursor.history_start..end;
         for (i, stage) in activity.stages.iter_mut().enumerate() {
-            *stage = Stage::read_extended(
+            *stage = Stage::read(
                 codec,
                 &words.array::<{ Stage::WORDS }>(i * Stage::WORDS),
                 &range,
                 false,
+                true,
             )?;
         }
         for pair in activity.stages.chunks_exact(2) {

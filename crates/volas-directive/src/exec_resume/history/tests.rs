@@ -35,7 +35,7 @@ fn replay_live_refuses_the_retained_copy_without_consuming_the_checkpoint() {
     )
     .unwrap();
     let cap = super::super::plan::test_workspace(size_of_val(state.as_slice()) * 2 - 1);
-    let frame = Frame::from(&live).with_storage(Some(&cap));
+    let frame = Frame::live(&live, &cap);
     let replayed = replay_for(frame, &node, &checkpoint, 8, 0, 0)
         .unwrap()
         .unwrap();
@@ -69,7 +69,7 @@ fn chain_live_refuses_to_grow_the_copy_beside_retained_words() {
     .unwrap();
     let words = checkpoint.state.as_deref().unwrap();
     let cap = super::super::plan::test_workspace(size_of_val(words) + size_of::<f64>());
-    let frame = Frame::from(&live).with_storage(Some(&cap));
+    let frame = Frame::live(&live, &cap);
     assert!(matches!(
         super::super::chain::live(frame, &node, words),
         Err(VolasError::Memory(_))
@@ -84,7 +84,9 @@ fn a_wide_prefix_replay_publishes_a_checkpoint_on_its_final_grid_row() {
     let grid = AnchorSchedule::new(&node);
     let end = grid.next_end(0, 0).unwrap();
     let df = DataFrame::from_columns(Vec::new(), Vec::new(), end + 2).unwrap();
-    let (last, anchors) = replay_anchored_prefix((&df).into(), &node, 0, end - 1, end + 1, &mut MemoryBudget::host_default())
+    let mut budget = MemoryBudget::host_default();
+    let ws = budget.workspace("test");
+    let (last, anchors) = replay_anchored_prefix(Frame::new(&df, &ws), &node, 0, end - 1, end + 1, &mut budget)
         .unwrap()
         .unwrap();
     assert_eq!(last.at, end - 1);
@@ -127,11 +129,13 @@ fn raw_anchor_replay_declines_when_the_next_grid_point_overflows() {
         vec![("close".into(), col.slice(0, 1).unwrap())],
     )
     .unwrap();
-    assert!(join_raw((&df).into(), &node, &raw, 2, RawMarks::None, 0, &mut MemoryBudget::host_default())
+    let mut budget = MemoryBudget::host_default();
+    let ws = budget.workspace("test");
+    assert!(join_raw(Frame::live(&df, &ws), &node, &raw, 2, RawMarks::None, 0, &mut budget)
         .unwrap()
         .is_some());
     assert!(
-        replay_raw_anchors((&df).into(), &node, &raw, origin + 1, origin + 1, &mut MemoryBudget::host_default())
+        replay_raw_anchors(Frame::live(&df, &ws), &node, &raw, origin + 1, origin + 1, &mut budget)
             .unwrap()
             .is_none()
     );
@@ -144,8 +148,9 @@ fn checkpoint_rejects_an_end_outside_the_frame_before_offsetting_it() {
         1,
     );
     let node = crate::parse("ema:5").unwrap();
+    let ws = MemoryBudget::host_default().workspace("test");
     assert!(
-        checkpoint_in((&df).into(), &node, Some(vec![]), usize::MAX, true)
+        checkpoint_in(Frame::live(&df, &ws), &node, Some(vec![]), usize::MAX, true)
             .unwrap()
             .is_none()
     );
@@ -171,7 +176,8 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
         )]
     };
     let own = Checkpoint::with_raw(binding(&live, &node, 0, 10), raw(10)).unwrap();
-    assert!(replay_in(Frame::from(&live), &node, &own, 20, 0)
+    let ws = MemoryBudget::host_default().workspace("test");
+    assert!(replay_in(Frame::live(&live, &ws), &node, &own, 20, 0)
         .unwrap()
         .is_some());
     let sealed = capture(&df, &node, 10, Default::default())
@@ -303,7 +309,8 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
         .unwrap()
         .unwrap();
     let prefix = LiveFrame::new(full.slice_data(0, 604).unwrap()).unwrap();
-    let raw_cp = checkpoint_in(Frame::from(&prefix), &node, None, 550, true)
+    let ws = MemoryBudget::host_default().workspace("test");
+    let raw_cp = checkpoint_in(Frame::live(&prefix, &ws), &node, None, 550, true)
         .unwrap()
         .unwrap();
     let tail_short = retained(&prefix, 550);
@@ -314,7 +321,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
 
     // Reject unsupported directives and state checkpoints
     assert!(replay_raw_in(
-        (&tail_short).into(),
+        Frame::live(&tail_short, &ws),
         &crate::parse("close + 1").unwrap(),
         &raw_cp,
         tail_short.height(),
@@ -325,7 +332,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     let seeded_cp =
         Checkpoint::with_state(raw_cp.binding().clone(), vec![1.0].try_into().unwrap()).unwrap();
     assert!(replay_raw_in(
-        (&tail_short).into(),
+        Frame::live(&tail_short, &ws),
         &node,
         &seeded_cp,
         tail_short.height(),
@@ -337,7 +344,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     // Pending before height-1 (both fallback and same-pass snapshot), at height-2, and at height-1
     for pending in [None, Some(600), Some(602), Some(603)] {
         let (values, last, before, kept) = replay_raw_in(
-            (&tail_short).into(),
+            Frame::live(&tail_short, &ws),
             &node,
             &raw_cp,
             tail_short.height(),
@@ -356,12 +363,12 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     }
     let short_node = crate::parse("ema:3+wma:20").unwrap();
     let short_source = LiveFrame::new(full.slice_data(0, 80).unwrap()).unwrap();
-    let short_raw = checkpoint_in(Frame::from(&short_source), &short_node, None, 15, true)
+    let short_raw = checkpoint_in(Frame::live(&short_source, &ws), &short_node, None, 15, true)
         .unwrap()
         .unwrap();
     let short_tail = retained(&short_source, 15);
     let (_, _, _, snap_kept) = replay_raw_in(
-        (&short_tail).into(),
+        Frame::live(&short_tail, &ws),
         &short_node,
         &short_raw,
         short_tail.height(),
@@ -374,7 +381,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
 
     // Single-pass state recovery from a raw warm-up checkpoint
     let bits = |v: Option<Vec<f64>>| v.map(|w| w.into_iter().map(f64::to_bits).collect::<Vec<_>>());
-    let (after, before) = replay_raw_states((&tail_short).into(), &node, &raw_cp, 603, true)
+    let (after, before) = replay_raw_states(Frame::live(&tail_short, &ws), &node, &raw_cp, 603, true)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -416,12 +423,12 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
         .unwrap();
     assert_eq!(anchor + 1, seeded.len().max(crate::live::ANCHOR_SPACING));
     let wide_live = LiveFrame::new(wide.clone()).unwrap();
-    let raw_cp = checkpoint_in(Frame::from(&wide_live), &node, None, 550, true)
+    let raw_cp = checkpoint_in(Frame::live(&wide_live, &ws), &node, None, 550, true)
         .unwrap()
         .unwrap();
     let tail_long = retained(&wide_live, 550);
     let (pt_after, anchors_after) =
-        replay_raw_anchors((&tail_long).into(), &node, &raw_cp, anchor + 7, last, &mut MemoryBudget::host_default())
+        replay_raw_anchors(Frame::live(&tail_long, &ws), &node, &raw_cp, anchor + 7, last, &mut MemoryBudget::host_default())
             .unwrap()
             .unwrap();
     assert_eq!(pt_after.at, anchor + 7);
@@ -431,7 +438,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
         vec![anchor]
     );
     let (pt_warm, anchors_warm) =
-        replay_raw_anchors((&tail_long).into(), &node, &raw_cp, anchor + 217, last, &mut MemoryBudget::host_default())
+        replay_raw_anchors(Frame::live(&tail_long, &ws), &node, &raw_cp, anchor + 217, last, &mut MemoryBudget::host_default())
             .unwrap()
             .unwrap();
     assert_eq!(pt_warm.at, anchor + 217);
@@ -440,7 +447,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
         vec![anchor]
     );
     let (pt_exact, anchors_exact) =
-        replay_raw_anchors((&tail_long).into(), &node, &raw_cp, anchor, last, &mut MemoryBudget::host_default())
+        replay_raw_anchors(Frame::live(&tail_long, &ws), &node, &raw_cp, anchor, last, &mut MemoryBudget::host_default())
             .unwrap()
             .unwrap();
     assert_eq!(pt_exact.at, anchor);
@@ -464,12 +471,12 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     )
     .unwrap();
     let mavp_live = LiveFrame::new(mavp_full).unwrap();
-    let mavp_raw = checkpoint_in(Frame::from(&mavp_live), &mavp, None, 520, true)
+    let mavp_raw = checkpoint_in(Frame::live(&mavp_live, &ws), &mavp, None, 520, true)
         .unwrap()
         .unwrap();
     let mavp_tail = retained(&mavp_live, 520);
     let (mavp_pt, mavp_anchors) =
-        replay_raw_anchors((&mavp_tail).into(), &mavp, &mavp_raw, 555, 559, &mut MemoryBudget::host_default())
+        replay_raw_anchors(Frame::live(&mavp_tail, &ws), &mavp, &mavp_raw, 555, 559, &mut MemoryBudget::host_default())
             .unwrap()
             .unwrap();
     assert_eq!(mavp_pt.at, 555);
@@ -489,7 +496,8 @@ fn replay_raw_seals_pending_checkpoint_for_deferred_prefix_directives() {
     let full_live = LiveFrame::new(full.clone()).unwrap();
     let tail = retained(&full_live, 10);
     let node = crate::parse("mavp:2,10,1@close,p").unwrap();
-    let raw_cp = checkpoint_in(Frame::from(&full_live), &node, None, 10, true)
+    let ws = MemoryBudget::host_default().workspace("test");
+    let raw_cp = checkpoint_in(Frame::live(&full_live, &ws), &node, None, 10, true)
         .unwrap()
         .unwrap();
     let expected = crate::execute(&full, &node, Default::default())
@@ -500,13 +508,13 @@ fn replay_raw_seals_pending_checkpoint_for_deferred_prefix_directives() {
     // Pending at row 24 (before period 8 first appears at row 25) must carry dormant seeds.
     for pending in [24, 38, 39] {
         let (values, _, _, kept) =
-            replay_raw_in((&tail).into(), &node, &raw_cp, tail.height(), Some(pending))
+            replay_raw_in(Frame::live(&tail, &ws), &node, &raw_cp, tail.height(), Some(pending))
                 .unwrap()
                 .unwrap();
         assert_eq!(values.to_f64_vec().unwrap(), expected[10..]);
         let kept = kept.expect("pending checkpoint");
         assert_eq!(kept.at, pending);
-        let (after, _) = replay_in((&tail).into(), &node, &kept, tail.height(), 0)
+        let (after, _) = replay_in(Frame::live(&tail, &ws), &node, &kept, tail.height(), 0)
             .unwrap()
             .expect("sealed pending checkpoint must replay newly selected period 8");
         assert_eq!(after.to_f64_vec().unwrap(), expected[pending + 1..]);
@@ -515,6 +523,7 @@ fn replay_raw_seals_pending_checkpoint_for_deferred_prefix_directives() {
 
 #[test]
 fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
+    let ws = MemoryBudget::host_default().workspace("test");
     for origin in [0usize, 100] {
         for expr in ["ma:550@(mavp:2,3,1@(1),(2))", "mavp:2,3,1@(ma:550@(1)),(2)"] {
             let full = with_origin(
@@ -532,7 +541,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
                 .to_f64_vec()
                 .unwrap();
 
-            let cp = checkpoint_in((&full).into(), &node, None, 520, true)
+            let cp = checkpoint_in(Frame::live(&full, &ws), &node, None, 520, true)
                 .unwrap()
                 .unwrap();
             assert_eq!((cp.at, cp.raw_rows, cp.raw.len()), (origin + 519, 520, 0));
@@ -546,7 +555,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
             assert!(!admits_checkpoint(&node, &mixed));
 
             let tail = retained(&full, 520);
-            let (vals, next) = replay_in((&tail).into(), &node, &cp, tail.height(), origin)
+            let (vals, next) = replay_in(Frame::live(&tail, &ws), &node, &cp, tail.height(), origin)
                 .unwrap()
                 .unwrap();
             assert_eq!(next.at, origin + 559);
@@ -559,7 +568,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
                 .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
 
             let (live_vals, after, before) =
-                replay_live_in((&tail).into(), &node, &cp, tail.height(), origin)
+                replay_live_in(Frame::live(&tail, &ws), &node, &cp, tail.height(), origin)
                     .unwrap()
                     .unwrap();
             assert!(after.is_some() && before.is_some());
@@ -571,7 +580,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
                 .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())));
 
             let (raw_vals, _, _, kept) = replay_raw_in(
-                (&tail).into(),
+                Frame::live(&tail, &ws),
                 &node,
                 &cp,
                 tail.height(),
@@ -589,14 +598,14 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
             assert!(kept.unwrap().state.is_some());
 
             let (anchor_pt, _) =
-                replay_raw_anchors((&tail).into(), &node, &cp, origin + 555, origin + 559, &mut MemoryBudget::host_default())
+                replay_raw_anchors(Frame::live(&tail, &ws), &node, &cp, origin + 555, origin + 559, &mut MemoryBudget::host_default())
                     .unwrap()
                     .unwrap();
             assert_eq!(anchor_pt.at, origin + 555);
             assert!(anchor_pt.state.is_some());
 
             let (st_after, st_before) =
-                replay_raw_states((&tail).into(), &node, &cp, origin + 559, true)
+                replay_raw_states(Frame::live(&tail, &ws), &node, &cp, origin + 559, true)
                     .unwrap()
                     .unwrap();
             assert!(!st_after.is_empty() && st_before.is_some());
@@ -613,7 +622,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
         Checkpoint::with_raw(binding, vec![("close".into(), Column::f64(vec![1.0; 5]))]).unwrap();
     bad_cp.raw = short_column;
     assert!(replay_raw(&df, &ema, &bad_cp, None).unwrap().is_none());
-    assert!(replay_raw_states((&df).into(), &ema, &bad_cp, 9, true)
+    assert!(replay_raw_states(Frame::new(&df, &ws), &ema, &bad_cp, 9, true)
         .unwrap()
         .is_none());
     assert!(!admits_checkpoint(&ema, &bad_cp));
@@ -647,12 +656,13 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let tail = retained(&full, over_work);
     let cp = Checkpoint::with_raw(binding(&full, &ema, 0, over_work), vec![]).unwrap();
 
+    let ws = MemoryBudget::host_default().workspace("test");
     for res in [
-        replay_raw_in((&tail).into(), &ema, &cp, tail.height(), None).map(|_| ()),
-        replay_in((&tail).into(), &ema, &cp, tail.height(), 0).map(|_| ()),
-        replay_live_in((&tail).into(), &ema, &cp, tail.height(), 0).map(|_| ()),
-        replay_raw_anchors((&tail).into(), &ema, &cp, over_work, over_work, &mut MemoryBudget::host_default()).map(|_| ()),
-        replay_raw_states((&tail).into(), &ema, &cp, over_work, true).map(|_| ()),
+        replay_raw_in(Frame::live(&tail, &ws), &ema, &cp, tail.height(), None).map(|_| ()),
+        replay_in(Frame::live(&tail, &ws), &ema, &cp, tail.height(), 0).map(|_| ()),
+        replay_live_in(Frame::live(&tail, &ws), &ema, &cp, tail.height(), 0).map(|_| ()),
+        replay_raw_anchors(Frame::live(&tail, &ws), &ema, &cp, over_work, over_work, &mut MemoryBudget::host_default()).map(|_| ()),
+        replay_raw_states(Frame::live(&tail, &ws), &ema, &cp, over_work, true).map(|_| ()),
     ] {
         assert!(matches!(res, Err(VolasError::Memory(_))), "{res:?}");
     }
@@ -664,11 +674,11 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let tail_over = retained(&full, over_raw);
     let cp_over = Checkpoint::with_raw(binding(&full, &mavp, 0, over_raw), vec![]).unwrap();
     assert!(matches!(
-        replay_live_in((&tail_over).into(), &mavp, &cp_over, 1, 0),
+        replay_live_in(Frame::live(&tail_over, &ws), &mavp, &cp_over, 1, 0),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        replay_raw_anchors((&tail_over).into(), &mavp, &cp_over, over_raw, over_raw, &mut MemoryBudget::host_default()),
+        replay_raw_anchors(Frame::live(&tail_over, &ws), &mavp, &cp_over, over_raw, over_raw, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 
@@ -716,7 +726,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     )
     .unwrap();
     assert!(replay_raw_in(
-        (&df_f64).into(),
+        Frame::live(&df_f64, &ws),
         &ema_close,
         &missing_col_cp,
         df_f64.height(),
@@ -730,7 +740,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     )
     .unwrap();
     assert!(replay_raw_in(
-        (&df_f64).into(),
+        Frame::live(&df_f64, &ws),
         &ema_close,
         &bad_dtype_cp,
         df_f64.height(),
@@ -746,7 +756,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let mut dup_col_cp = missing_col_cp;
     dup_col_cp.raw = duplicate;
     assert!(replay_raw_in(
-        (&df_f64).into(),
+        Frame::live(&df_f64, &ws),
         &ema_close,
         &dup_col_cp,
         df_f64.height(),
@@ -758,7 +768,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let no_col_cp = Checkpoint::with_raw(raw_binding, vec![]).unwrap();
     let empty_df = with_origin(DataFrame::from_columns(vec![], vec![], 3).unwrap(), 2);
     assert!(replay_raw_in(
-        (&empty_df).into(),
+        Frame::live(&empty_df, &ws),
         &ema_close,
         &no_col_cp,
         empty_df.height(),
@@ -767,19 +777,19 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     .unwrap()
     .is_none());
     assert!(
-        replay_raw_anchors((&empty_df).into(), &ema_close, &no_col_cp, 4, 4, &mut MemoryBudget::host_default())
+        replay_raw_anchors(Frame::live(&empty_df, &ws), &ema_close, &no_col_cp, 4, 4, &mut MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        replay_raw_states((&empty_df).into(), &ema_close, &no_col_cp, 4, true)
+        replay_raw_states(Frame::live(&empty_df, &ws), &ema_close, &no_col_cp, 4, true)
             .unwrap()
             .is_none()
     );
-    assert!(replay_in((&empty_df).into(), &ema_close, &no_col_cp, 3, 0)
+    assert!(replay_in(Frame::live(&empty_df, &ws), &ema_close, &no_col_cp, 3, 0)
         .unwrap()
         .is_none());
-    assert!(replay_in((&empty_df).into(), &ema_close, &no_col_cp, 0, 0)
+    assert!(replay_in(Frame::live(&empty_df, &ws), &ema_close, &no_col_cp, 0, 0)
         .unwrap()
         .is_none());
 }
@@ -792,14 +802,15 @@ fn replay_raw_anchors_refuses_huge_zero_column_frames_before_allocating_marks() 
     let tail = retained(&full, 10);
     let ema = crate::parse("ema:5@(1)").unwrap();
     let raw_cp = Checkpoint::with_raw(binding(&full, &ema, 0, 10), Vec::new()).unwrap();
+    let ws = MemoryBudget::host_default().workspace("test");
     assert!(matches!(
-        replay_raw_anchors((&tail).into(), &ema, &raw_cp, huge_rows - 2, huge_rows - 1, &mut MemoryBudget::host_default()),
+        replay_raw_anchors(Frame::live(&tail, &ws), &ema, &raw_cp, huge_rows - 2, huge_rows - 1, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
     let mavp = crate::parse("mavp:2,6,1@(1),(2)").unwrap();
     let raw_cp = Checkpoint::with_raw(binding(&full, &mavp, 0, 10), Vec::new()).unwrap();
     assert!(matches!(
-        replay_raw_anchors((&tail).into(), &mavp, &raw_cp, huge_rows - 2, huge_rows - 1, &mut MemoryBudget::host_default()),
+        replay_raw_anchors(Frame::live(&tail, &ws), &mavp, &raw_cp, huge_rows - 2, huge_rows - 1, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 }
@@ -925,12 +936,13 @@ fn replay_raw_pass_saturates_keep_when_end_below_resume_reach() {
         df.has_column(n)
     })
     .unwrap();
-    let raw_cp = checkpoint_in(Frame::from(&live), &node, None, 1, true)
+    let ws = MemoryBudget::host_default().workspace("test");
+    let raw_cp = checkpoint_in(Frame::live(&live, &ws), &node, None, 1, true)
         .unwrap()
         .unwrap();
     let tail = retained(&live, 1);
     let res = replay_raw_in(
-        Frame::from(&tail),
+        Frame::live(&tail, &ws),
         &node,
         &raw_cp,
         3,
@@ -951,13 +963,15 @@ fn replay_anchored_prefix_includes_periodic_anchor_when_at_equals_last_row() {
     )
     .unwrap();
     let live = LiveFrame::new(df).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let ws = budget.workspace("test");
     let (_, anchors) = replay_anchored_prefix(
-        Frame::from(&live),
+        Frame::live(&live, &ws),
         &node,
         0,
         last_row,
         last_row,
-        &mut MemoryBudget::host_default(),
+        &mut budget,
     )
     .unwrap()
     .unwrap();

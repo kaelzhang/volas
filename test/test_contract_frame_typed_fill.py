@@ -38,9 +38,13 @@ def test_frame_fillna_na_is_noop():
     assert out["s"].isna().to_list() == [False, True, False]
 
 
-def test_frame_fillna_bool_zero_keeps_bool():
-    out = DataFrame({"b": [True, None, False]}).fillna(0.0)
+def test_frame_fillna_bool_only_accepts_bool():
+    out = DataFrame({"b": [True, None, False]}).fillna(False)
     assert out["b"].dtype == "bool" and out["b"].to_list() == [True, False, False]
+    with pytest.raises(volas.DTypeError):
+        DataFrame({"b": [True, None, False]}).fillna(0)
+    with pytest.raises(volas.DTypeError):
+        DataFrame({"b": [True, None, False]}).fillna(0.0)
 
 
 def test_series_where_checks_only_selected_bool_replacements():

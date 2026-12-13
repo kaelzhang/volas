@@ -3,7 +3,8 @@
 //! moved to inner unit tests in `src/raw/indicators/numerics_tests.rs`.
 
 use volas_compute::{indicators, window};
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions};
+use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn assert_same_bits(actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len());

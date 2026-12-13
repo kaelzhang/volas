@@ -1,9 +1,8 @@
 //! Typed indicator activity and the current mathematical checkpoint format.
 
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{
-    Clock, Column, IndicatorOptions, MemoryBudget, NanPolicy, Reduction, Result, Scalar, VolasError,
-};
+use volas_core::{Column, MemoryBudget, NanPolicy, Reduction, Result, Scalar, VolasError};
+use crate::{Clock, IndicatorOptions};
 
 use crate::column_kernel::gain_loss::{GainLossActivity, GainLossCodec};
 use crate::column_kernel::hilbert::HilbertActivity;
@@ -169,6 +168,17 @@ pub enum IndicatorKernel {
     UltimateOscillator { periods: [usize; 3] },
     WilliamsVariableAccumulationDistribution { period: usize },
     Beta { period: usize },
+    Increase { repeat: usize, direction: i32 },
+}
+
+impl IndicatorKernel {
+    /// Output column dtype produced by this kernel (`DType::Bool` for `Increase`, `DType::F64` otherwise).
+    pub fn output_dtype(&self) -> volas_core::DType {
+        match self {
+            Self::Increase { .. } => volas_core::DType::Bool,
+            _ => volas_core::DType::F64,
+        }
+    }
 }
 
 pub struct IndicatorCodec {
@@ -199,7 +209,7 @@ const HEADER: usize = BINDING + 7;
 
 #[derive(Clone, Copy)]
 enum StageSpec {
-    Smooth { codec: SmoothingCodec, kind: usize, stages: usize, extended: bool },
+    Smooth { codec: SmoothingCodec, kind: crate::raw::indicators::RecursiveKind, stages: usize, extended: bool },
     Mama,
     MassCascade,
     Initialized { period: usize, init: f64 },
@@ -252,7 +262,7 @@ fn read_position(word: f64) -> Option<usize> {
 impl IndicatorCodec {
     pub fn new(kernel: IndicatorKernel, options: IndicatorOptions) -> Result<Self> {
         if let IndicatorKernel::MovingAverageDifference { fast, slow, signal, histogram } = kernel {
-            let finite = |stage: MaStage| matches!(stage.parameters().1, 0 | 2 | 5);
+            let finite = |stage: MaStage| stage.kind().is_finite();
             if (!histogram || signal.is_some()) && finite(fast) && finite(slow) && signal.is_none_or(finite) {
                 return Self::finite_difference(kernel, fast, slow, signal, histogram, options);
             }
@@ -513,7 +523,7 @@ impl IndicatorCodec {
         clock: Clock, workspace: &AdmittedWorkspace) -> Result<StepOutcome> {
         self.require_state(state)?;
         self.check_live_step(state, workspace)?;
-        into_step_outcome(state.step(absolute, values, clock, Some(workspace)))
+        into_step_outcome(state.step(absolute, values, clock, workspace))
     }
 
     /// Advance from native numeric slots, validating a slot only when the kernel reads it.
@@ -523,7 +533,7 @@ impl IndicatorCodec {
     ) -> Result<StepOutcome> {
         self.require_state(state)?;
         self.check_live_step(state, workspace)?;
-        into_step_outcome(state.step_input(absolute, RowInput::Scalars(values), clock, Some(workspace)))
+        into_step_outcome(state.step_input(absolute, RowInput::Scalars(values), clock, workspace))
     }
 
     /// Advance a kernel with no rolling layout, using caller-owned checkpoint storage.
@@ -561,7 +571,7 @@ impl IndicatorCodec {
             let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
             let mut state = StageState::Smooth([stage; 6]);
             let options = IndicatorOptions { recursive_clock: clock, ..self.options };
-            let result = state.advance(spec, cursor, absolute, values[0], clock, options)?;
+            let result = state.advance(spec, cursor, absolute, values[0], clock, options, workspace)?;
             let StageState::Smooth(stages) = state else { unreachable!("smoothing stage") };
             smoothing::write(codec, self.options, next, &stages[0], candidate);
             return Ok(result.map(|projection| projection.value));

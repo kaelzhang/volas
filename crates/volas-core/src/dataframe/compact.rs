@@ -12,6 +12,7 @@ use super::{DataFrame, SliceMode};
 impl DataFrame {
     /// Materialize rows `[start, end)` as an independent table copy with the
     /// requested [`SliceMode`] layout, admitted against host physical memory.
+    #[doc(hidden)]
     pub fn slice_rows(&self, start: usize, end: usize, mode: SliceMode) -> Result<DataFrame> {
         self.slice_rows_in_budget(start, end, mode, &mut MemoryBudget::host_default())
     }
@@ -22,6 +23,7 @@ impl DataFrame {
     /// [`SliceMode::ReadOnly`] may pool all-valid `F64` columns into one shared
     /// contiguous slab with no trailing spare capacity; [`SliceMode::LiveAppend`]
     /// gives every column its own mutable buffer with 1x trailing spare capacity.
+    #[doc(hidden)]
     pub fn slice_rows_in_budget(
         &self,
         start: usize,
@@ -141,6 +143,7 @@ impl DataFrame {
     /// index slicing needs no buffer copy.
     #[doc(hidden)]
     pub fn compact_in_place_fast(&mut self, start: usize, end: usize) -> Result<()> {
+        let kept = crate::bounds::check_range(start, end, self.height, "compact slice")?;
         let index = self.index.try_slice(start, end)?;
         for column in &mut self.columns {
             column.compact_in_place(start, end);
@@ -149,7 +152,7 @@ impl DataFrame {
             Some(current) => *current = index,
             None => self.index = Arc::new(index),
         }
-        self.height = end - start;
+        self.height = kept;
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
@@ -220,6 +223,7 @@ impl DataFrame {
         index_slot: crate::PlanSlot,
         first_col_slot: crate::PlanSlot,
     ) -> Result<(crate::Index, CompactReplacements)> {
+        crate::bounds::check_range(start, end, self.height, "compact slice")?;
         let index = self
             .index
             .try_slice_admitted(start, end, admitted, index_slot)?;

@@ -1,14 +1,19 @@
-//! Missing-value policies, clock modes, indicator options, and float fact metadata.
+//! Missing-value policies and float fact metadata.
 
+/// Policy controlling how valid floating-point `NaN` values are treated during computation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NanPolicy {
+    /// Propagate valid `NaN` values according to IEEE-754 arithmetic.
     Propagate,
+    /// Ignore valid `NaN` values as if they were absent from the reduction or window.
     Omit,
+    /// Reject valid `NaN` inputs with [`crate::VolasError::Value`].
     Raise,
 }
 
 impl NanPolicy {
     /// Parse a user-facing `nan_policy` string (`"propagate"`, `"omit"`, or `"raise"`).
+    #[doc(hidden)]
     pub fn parse(value: &str) -> crate::Result<Self> {
         match value {
             "propagate" => Ok(Self::Propagate),
@@ -21,6 +26,7 @@ impl NanPolicy {
     }
 
     /// Canonical string representation (`"propagate"`, `"omit"`, or `"raise"`).
+    #[doc(hidden)]
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -31,49 +37,13 @@ impl NanPolicy {
     }
 
     /// Stable numeric code for state-word encoding (`0` / `1` / `2`).
+    #[doc(hidden)]
     #[inline]
     pub const fn code(self) -> u8 {
         match self {
             Self::Propagate => 0,
             Self::Omit => 1,
             Self::Raise => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Clock {
-    Observations,
-    Positions,
-}
-
-impl Clock {
-    /// Stable numeric code for state-word encoding (`0` = observations, `1` = positions).
-    #[inline]
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Observations => 0,
-            Self::Positions => 1,
-        }
-    }
-
-    /// Canonical state-serialization name (`"observations"` or `"positions"`).
-    /// Note: the public `window_basis` parameter uses `"rows"` for [`Clock::Positions`].
-    #[inline]
-    pub const fn state_name(self) -> &'static str {
-        match self {
-            Self::Observations => "observations",
-            Self::Positions => "positions",
-        }
-    }
-
-    /// Parse a state-serialization name produced by [`Self::state_name`].
-    #[inline]
-    pub fn parse_state_name(value: &str) -> Option<Self> {
-        match value {
-            "observations" => Some(Self::Observations),
-            "positions" => Some(Self::Positions),
-            _ => None,
         }
     }
 }
@@ -91,27 +61,18 @@ pub fn float_key(value: f64) -> u64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IndicatorOptions {
-    pub nan_policy: NanPolicy,
-    pub recursive_clock: Clock,
-    pub window_clock: Clock,
-}
-
-impl Default for IndicatorOptions {
-    fn default() -> Self {
-        Self { nan_policy: NanPolicy::Propagate, recursive_clock: Clock::Observations, window_clock: Clock::Observations }
-    }
-}
-
+/// Mode controlling whether floating-point `NaN` values are preserved or imported as missing (`NA`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatNaNMode {
+    /// Keep floating-point `NaN` as a valid (present) value.
     Preserve,
+    /// Convert floating-point `NaN` to missing (`NA`) on import.
     AsNA,
 }
 
 impl FloatNaNMode {
     /// Whether an otherwise valid floating-point input becomes NA during import.
+    #[doc(hidden)]
     #[inline]
     pub fn is_na(self, value: impl Into<f64>) -> bool {
         self == Self::AsNA && value.into().is_nan()

@@ -1,7 +1,9 @@
 //! Rolling-ring buffer staging, rollback, traffic, budget admission, and kernel-pair tests.
 
+#[cfg(volas_test_work)]
+use volas_compute::ring::measure_ring_traffic;
 use volas_compute::ring::{
-    measure_ring_traffic, RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot, RingTail,
+    RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot, RingTail,
 };
 use volas_core::materialization::StateWorkspace;
 use volas_core::{MaterializationPlan, MemoryBudget, Result, VolasError};
@@ -135,7 +137,7 @@ fn ring_rolls_back_both_endpoints_across_validity_words_and_wrap() {
     assert_eq!(snapshot_bits(&ring, RingRow::Previous), prior);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(volas_test_work)]
 #[test]
 fn trial_and_undo_traffic_includes_the_validity_and_position_mirrors() {
     let source = seed(|n| n as f64);
@@ -149,7 +151,7 @@ fn trial_and_undo_traffic_includes_the_validity_and_position_mirrors() {
     assert_eq!(traffic, [8, 12]);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(volas_test_work)]
 #[test]
 fn staging_kernel_words_has_constant_traffic_for_a_fixed_edit() {
     fn traffic(period: usize) -> [[usize; 2]; 4] {

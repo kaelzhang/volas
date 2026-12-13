@@ -295,9 +295,9 @@ open_bad = {
     'index': {'kind': 'datetime', 'name': None, 'labels': later, 'tz': None},
 }
 st['time_frame'] = {**st['time_frame'], 'open': open_bad}
-run_expect(st, ValueError, '"open" holds other bars')
+run_expect(st, ValueError, 'open-period bars do not match the forming period')
 """,
-        '"open" holds other bars',
+        'open-period bars do not match the forming period',
     ),
 ]
 
@@ -574,7 +574,7 @@ def test_unpickle_malformed_and_mutated_edge_cases():
         **tf_st['time_frame']['open'],
         'index': {'kind': 'int64', 'name': None, 'labels': np.array([0], dtype=np.int64)},
     }
-    with pytest.raises(ValueError, match='without a DatetimeIndex'):
+    with pytest.raises(ValueError, match='open-period bars require a DatetimeIndex'):
         volas_rs._unpickle({**tf_st, 'time_frame': {**tf_st['time_frame'], 'open': open_int_idx}})
     int_df_st = dict(DataFrame({'close': [1.0]}, index=[10]).__reduce__()[1][0])
     with pytest.raises(ValueError, match='DatetimeIndex'):

@@ -17,13 +17,13 @@ fn timed_bar_rejects_non_datetime_and_awareness_mismatch() {
     let ranged = DataFrame::new(vec!["volume".into()], vec![Column::f64(vec![1.])], None).unwrap();
     let ranged_layout = FoldLayout::new(&ranged, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let admitted = ranged_layout.admit(&ranged, &ranged).unwrap();
-    let proof = admitted.bar(0).unwrap();
+    let proof = admitted.bar().unwrap();
     assert!(TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).is_err());
 
     let utc = vol_bar(0, 2.);
     let layout = FoldLayout::new(&utc, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let admitted = layout.admit(&utc, &utc).unwrap();
-    let proof = admitted.bar(0).unwrap();
+    let proof = admitted.bar().unwrap();
     assert!(TimedBar::new(&proof, TimeFrame::Min5, &Tz::Naive).is_err());
     assert!(proof.reduced(Index::positional(0).unwrap()).is_err());
 }
@@ -40,7 +40,7 @@ fn running_aggregate_prefix_and_publish_bar_guards() {
     let layout = FoldLayout::new(&open, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let rows = vol_bar(MIN, 2.);
     let admitted = layout.admit(&open, &rows).unwrap();
-    let proof = admitted.bar(0).unwrap();
+    let proof = admitted.bar().unwrap();
     let wrong_grid = TimedBar::new(&proof, TimeFrame::Min1, &Tz::Utc).unwrap();
     let append = proof.prepare_append(&mut open).unwrap();
     assert!(agg
@@ -66,7 +66,7 @@ fn prepare_checkpoint_rejects_mismatched_previous_or_ops() {
     let mut budget = MemoryBudget::host_default();
     let mut checkpoint = layout.seed_checkpoint(&before, &[0], &mut budget).unwrap();
     let input = layout.admit(&before, &src).unwrap();
-    let bar = input.bar(0).unwrap();
+    let bar = input.bar().unwrap();
     for mut previous in [make("y", vec![1]), make("x", vec![1, 2])] {
         assert!(bar.prepare_checkpoint(&mut target, &mut previous, &ops, &mut checkpoint, false).is_err());
         assert!(target.equals(&before));
@@ -88,7 +88,7 @@ fn from_current_respects_passed_budget_for_ops_storage() {
     .unwrap();
     let layout = FoldLayout::new(&bar, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let admitted = layout.admit(&bar, &bar).unwrap();
-    let proof = admitted.bar(0).unwrap();
+    let proof = admitted.bar().unwrap();
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
 
     // Measure checkpoint bytes alone.
@@ -217,7 +217,7 @@ fn check_mapped_fold_checkpoint(replace: bool) {
     let mut checkpoint = layout.seed_checkpoint(&raw, &[0, 1], &mut budget).unwrap();
     let selected = source.select(&["x".into()]).unwrap();
     let admitted = layout.admit(&current, &selected).unwrap();
-    let bar = admitted.bar(0).unwrap();
+    let bar = admitted.bar().unwrap();
     let plan = bar
         .prepare_checkpoint(
             &mut current,
@@ -282,7 +282,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
 
     // Replacing a short string with another short string must never admit or copy `before`'s 64 KiB payload.
     let admitted = layout.admit(&current, &src_short).unwrap();
-    let bar = admitted.bar(0).unwrap();
+    let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
         .prepare_checkpoint(&mut current, &mut before, &ops, &mut checkpoint, true)
@@ -297,7 +297,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
 
     // Replacing with <NA> must clear `current`'s stored payload rather than copying `before`.
     let admitted = layout.admit(&current, &src_na).unwrap();
-    let bar = admitted.bar(0).unwrap();
+    let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
         .prepare_checkpoint(&mut current, &mut before, &ops, &mut checkpoint, true)
@@ -343,7 +343,7 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
         .unwrap();
 
     let admitted = layout.admit(&current, &incoming).unwrap();
-    let bar = admitted.bar(0).unwrap();
+    let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
         .prepare_checkpoint(&mut current, &mut before, &ops, &mut checkpoint, false)
@@ -383,7 +383,7 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
     let layout =
         FoldLayout::new(&target, |_| CombineOp::Replace, ReductionOptions::default()).unwrap();
     let admitted = layout.admit(&target, &incoming).unwrap();
-    let bar = admitted.bar(0).unwrap();
+    let bar = admitted.bar().unwrap();
     let mut checkpoint = layout
         .seed_checkpoint(&current, &[0], &mut MemoryBudget::host_default())
         .unwrap();
@@ -420,7 +420,7 @@ fn refused_fold_range_append_preserves_source_history_and_refunds_budget() {
     )
     .unwrap();
     let bars = layout.admit(&unedited, &incoming).unwrap();
-    let bar = bars.bar(0).unwrap();
+    let bar = bars.bar().unwrap();
     let mut column_budget = MemoryBudget::host_default();
     bar.prepare_append(&mut unedited)
         .unwrap()
@@ -460,7 +460,7 @@ fn dropping_a_reserved_raw_append_leaves_the_directory_unpublished() {
     let layout =
         FoldLayout::new(&raw, |_| CombineOp::Replace, ReductionOptions::default()).unwrap();
     let bars = layout.admit(&raw, &incoming).unwrap();
-    let bar = bars.bar(0).unwrap();
+    let bar = bars.bar().unwrap();
     let mut budget = MemoryBudget::host_default();
 
     let reserved = bar
@@ -844,7 +844,7 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         .fold_batch(&empty(Tz::Naive), &Tz::Utc, None, &mut budget)
         .unwrap_err();
     assert!(
-        matches!(&err, VolasError::Value(m) if m == "cannot append a tz-naive bar to a tz-aware time_frame DataFrame"),
+        matches!(&err, VolasError::Value(m) if m == "cannot append a tz-naive bar to a tz-aware period-aggregated DataFrame"),
         "expected tz-naive/tz-aware mismatch for empty batch, got {err:?}"
     );
 
@@ -852,7 +852,7 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         .fold_batch(&empty(Tz::Utc), &Tz::Naive, None, &mut budget)
         .unwrap_err();
     assert!(
-        matches!(&err, VolasError::Value(m) if m == "cannot append a tz-aware bar to a tz-naive time_frame DataFrame"),
+        matches!(&err, VolasError::Value(m) if m == "cannot append a tz-aware bar to a tz-naive period-aggregated DataFrame"),
         "expected tz-aware/tz-naive mismatch for empty batch, got {err:?}"
     );
 
@@ -860,7 +860,7 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         .fold_batch(&single(Tz::Utc), &Tz::Naive, None, &mut budget)
         .unwrap_err();
     assert!(
-        matches!(&err, VolasError::Value(m) if m == "cannot append a tz-aware bar to a tz-naive time_frame DataFrame"),
+        matches!(&err, VolasError::Value(m) if m == "cannot append a tz-aware bar to a tz-naive period-aggregated DataFrame"),
         "expected tz-aware/tz-naive mismatch for non-empty batch, got {err:?}"
     );
     assert!(fb.bars().is_none());

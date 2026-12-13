@@ -6,7 +6,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use volas_compute::indicators::{self, IchimokuLine};
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, IndicatorOptions, MemoryBudget, VolasError};
+use volas_core::{Column, MemoryBudget, VolasError};
+use volas_compute::IndicatorOptions;
 
 thread_local! {
     static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -33,6 +34,7 @@ unsafe impl GlobalAlloc for PeakAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards the caller's layout unchanged to System.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             let _ = USAGE.try_with(|usage| {
@@ -51,10 +53,12 @@ unsafe impl GlobalAlloc for PeakAllocator {
                 usage.set(Some((live.saturating_sub(layout.size()), peak)));
             }
         });
+        // SAFETY: ptr was allocated by System with this layout.
         unsafe { System.dealloc(ptr, layout) };
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: ptr and layout came from System; new_size satisfies GlobalAlloc::realloc.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
             let _ = USAGE.try_with(|usage| {

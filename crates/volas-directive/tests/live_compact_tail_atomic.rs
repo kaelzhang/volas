@@ -648,7 +648,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
     base.set_computed("ma", dummy_ast(), reach_win).unwrap();
 
     // Slice [4..12]: origin=4, height=8, lead holds rows [0..4] (4 rows).
-    let mut sub = base.slice_rows(4, 12).unwrap();
+    let mut sub = base.slice_rows(4, 12, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((sub.origin(), sub.height(), sub.lead_rows()), (4, 8, 4));
     // Add columns absent from `sub`'s lead so `lead.tail_bytes` hits the `None` branch.
     sub.set_data_column("new_str", Column::str(vec!["a".into(); 8]), 0)

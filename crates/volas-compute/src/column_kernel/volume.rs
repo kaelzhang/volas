@@ -1,5 +1,6 @@
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{IndicatorOptions, NanPolicy, Result};
+use volas_core::{NanPolicy, Result};
+use crate::IndicatorOptions;
 use volas_numeric::scale::{ScaledState, Total};
 use volas_numeric::{wide::Wide, SpillBudget};
 
@@ -295,6 +296,6 @@ fn flow(
         let (value, recovery) = money_flow_checked(high, low, close, volume);
         return Ok(Some(if recovery { 0.0 } else { value }));
     };
-    let spill = SpillBudget::new(u128::from(workspace.remaining_bytes().unwrap_or(0)));
+    let spill = SpillBudget::new(workspace.remaining_for(1, 0).unwrap_or(0));
     money_flow_volume_in(values, || Ok(&spill)).map(Some)
 }

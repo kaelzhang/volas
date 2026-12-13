@@ -27,23 +27,24 @@ impl WorkspaceSlot {
 #[derive(Clone)]
 pub struct AdmittedWorkspace {
     role: &'static str,
+    parent_limit: u128,
     remaining: Option<u64>,
+    cap_source: super::budget::CapSource,
     state_capacity: Option<super::state::StateShare<super::state::Capacity>>,
     state_budget: Option<super::state::StateShare<super::state::Capacity>>,
 }
 
 impl AdmittedWorkspace {
-    /// Host headroom for transient scratch, with no state credit ledger to allocate.
-    #[doc(hidden)]
-    pub fn host_scratch(role: &'static str, resident: u128) -> Result<Self> {
-        let budget = super::MemoryBudget::host_default();
-        budget.check_transient(1, resident, role)?;
-        Ok(Self {
+    #[inline]
+    pub(super) fn from_budget(role: &'static str, budget: &super::MemoryBudget) -> Self {
+        Self {
             role,
-            remaining: Some((budget.remaining() - resident) as u64),
+            parent_limit: budget.limit(),
+            remaining: Some(u64::try_from(budget.remaining()).unwrap_or(u64::MAX)),
+            cap_source: budget.cap_source(),
             state_capacity: None,
             state_budget: None,
-        })
+        }
     }
 
     /// Heap storage for the workspace's shared capacity token.
@@ -52,23 +53,37 @@ impl AdmittedWorkspace {
         super::state::share_bytes::<super::state::Capacity>() as u128
     }
 
-    /// Remaining capacity after accounting for the caller's live buffers.
-    #[doc(hidden)]
-    pub fn remaining_bytes(&self) -> Option<u64> {
-        self.remaining
+    #[inline]
+    pub(super) fn parent_limit(&self) -> u128 {
+        self.parent_limit
+    }
+
+    #[inline]
+    pub(super) fn cap_source(&self) -> super::budget::CapSource {
+        self.cap_source
     }
 
     pub(crate) fn capacity(&self) -> u128 {
         self.remaining.map_or(0, u128::from)
     }
 
-    /// Bound a child materialization plan and its incremental allocations together.
+    /// Derive a child [`super::MemoryBudget`] bounded by this workspace's remaining
+    /// capacity after `live_bytes`, preserving the source budget's limit and cap source.
     #[doc(hidden)]
-    pub fn memory_budget(&self, count: usize, live_bytes: u128) -> Result<super::MemoryBudget> {
+    pub fn sub_budget(&self, count: usize, live_bytes: u128) -> Result<super::MemoryBudget> {
+        let remaining = self.remaining_for(count, live_bytes)?;
+        Ok(super::MemoryBudget::from_derived(
+            self.parent_limit,
+            remaining,
+            self.cap_source,
+        ))
+    }
+
+    /// Checked remaining byte headroom after accounting for `live_bytes`.
+    #[doc(hidden)]
+    pub fn remaining_for(&self, count: usize, live_bytes: u128) -> Result<u128> {
         self.check(count, live_bytes)?;
-        Ok(super::MemoryBudget::with_cap(Some(
-            (self.capacity() - live_bytes) as u64,
-        )))
+        Ok(self.capacity() - live_bytes)
     }
 
     pub(super) fn state_capacity(
@@ -110,10 +125,19 @@ impl AdmittedWorkspace {
 
     /// Check a concurrent allocation against this workspace's admitted capacity.
     pub fn check(&self, count: usize, bytes: u128) -> Result<()> {
-        if self
-            .remaining
-            .is_none_or(|remaining| bytes > u128::from(remaining))
-        {
+        let Some(remaining) = self.remaining else {
+            if self.state_capacity.is_none() {
+                super::MemoryBudget::from_derived(self.parent_limit, 0, self.cap_source)
+                    .check_transient(count, bytes.max(1), self.role)?;
+            }
+            return Err(reservation_error(count, self.role));
+        };
+        let capacity = u128::from(remaining);
+        if bytes > capacity {
+            if self.state_capacity.is_none() {
+                super::MemoryBudget::from_derived(self.parent_limit, capacity, self.cap_source)
+                    .check_transient(count, bytes, self.role)?;
+            }
             return Err(reservation_error(count, self.role));
         }
         Ok(())
@@ -258,6 +282,8 @@ impl<const N: usize> SmallSlots<N> {
 /// heap allocation.
 pub struct AdmittedPlan {
     role: &'static str,
+    parent_limit: u128,
+    cap_source: super::budget::CapSource,
     #[cfg(debug_assertions)]
     slots: SmallSlots<8>,
 }
@@ -290,7 +316,9 @@ impl AdmittedPlan {
         self.charge_slot(transient_slot, transient);
         Ok(AdmittedWorkspace {
             role: self.role,
+            parent_limit: self.parent_limit,
             remaining: Some(capacity),
+            cap_source: self.cap_source,
             state_capacity: Some(state_capacity),
             state_budget: None,
         })
@@ -313,10 +341,14 @@ impl AdmittedPlan {
     #[inline]
     pub(super) fn new(
         role: &'static str,
+        parent_limit: u128,
+        cap_source: super::budget::CapSource,
         #[cfg(debug_assertions)] slots: SmallSlots<8>,
     ) -> Self {
         Self {
             role,
+            parent_limit,
+            cap_source,
             #[cfg(debug_assertions)]
             slots,
         }

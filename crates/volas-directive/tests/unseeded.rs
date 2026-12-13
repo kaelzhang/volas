@@ -21,9 +21,10 @@ fn missing_history_carries_a_bounded_seed_through_completion() {
         PreparedCache::prepare(&live, &node, d, 0, Default::default()).unwrap().publish(&mut live).unwrap();
         for row in 100..full.len() {
             // The caller has discarded all but its latest raw rows.
-            live = live.slice_rows(live.height() - 2, live.height()).unwrap();
-            live.append_rows(&df.slice_data(row, row + 1).unwrap()).unwrap();
-            let (published, res) = live.refresh_cached(Some(d), None);
+            live = live.slice_rows(live.height() - 2, live.height(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+            live.append_rows(&df.slice_data(row, row + 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+            let (published, res) =
+                live.refresh_cached_reporting(Some(d), &mut volas_core::MemoryBudget::host_default());
             res.unwrap();
             assert!(published, "{d}: row {row}");
             let out = live.frame().column(d).unwrap();

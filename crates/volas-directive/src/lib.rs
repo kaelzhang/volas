@@ -1,5 +1,7 @@
-//! volas-directive: parse `"ma:5@close"`-style strings into an AST and execute
-//! them against a `volas_core::DataFrame`.
+//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
+//!
+//! Parses `"ma:5@close"`-style directive strings into an AST and executes them
+//! against a `volas_core::DataFrame`.
 
 mod bind;
 mod operands;
@@ -15,17 +17,20 @@ pub mod spec;
 pub mod stringify;
 pub mod types;
 
-pub use bind::{bind_command, bind_form, bind_frame, bind_frame_resolved, canonical_data_name, check_bare, is_bare_command, uses_command_shadow};
+pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_resolved, bind_live_frame, canonical_data_name, check_bare, is_bare_command, uses_command_shadow};
 pub use exec::execute;
-pub use exec_resume::inputs_present;
-pub use frame_runtime::{CacheWindow, PreparedCache};
+pub use frame_runtime::PreparedCache;
 #[doc(hidden)]
-pub use frame_runtime::advance_cached;
-pub use live::{namespace, ComputedMeta, LiveFrame, WindowState};
+pub use frame_runtime::{advance_cached, CacheWindow};
+pub use live::{namespace, ComputedMeta, LiveFrame};
+#[doc(hidden)]
+pub use live::{BoundedLookback, BoundedOptions, WindowState};
 pub use parser::{parse, parse_cst};
-pub use replay::{checkpoint_at, refresh_frame, stage_checkpoint_at, states_at};
+pub use replay::{checkpoint_at, refresh_frame};
+#[doc(hidden)]
+pub use replay::{stage_checkpoint_at, states_at};
 pub use stringify::stringify;
-pub use types::{Ast, ChainPlan, Continuation, Op};
+pub use types::{Ast, Continuation, Op};
 
 #[cfg(test)]
 extern crate self as volas_directive;

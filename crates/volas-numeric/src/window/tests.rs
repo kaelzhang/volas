@@ -90,14 +90,15 @@ mod moved_tests {
 
     #[test]
     fn a_mean_past_the_range_is_read_from_scaled_rows() {
+        let budget = crate::SpillBudget::new(1 << 20);
         let sum = crate::exact::Csum::of([1e308, 1e308, 1.5e308]);
         assert!(!sum.mean(3.0).is_finite());
-        let got = mean(&sum, 3.0, || [1e308, 1e308, 1.5e308].into_iter().map(|x| (1.0, x)));
+        let got = try_mean_in(&sum, 3.0, || [1e308, 1e308, 1.5e308].into_iter().map(|x| (1.0, x)), &budget).unwrap();
         assert!((got / 1e308 - 3.5 / 3.0).abs() < 1e-15, "{got}");
         let small = crate::exact::Csum::of([1.0, 2.0]);
-        assert_eq!(mean(&small, 2.0, std::iter::empty::<(f64, f64)>), 1.5);
+        assert_eq!(try_mean_in(&small, 2.0, std::iter::empty::<(f64, f64)>, &budget).unwrap(), 1.5);
         // weighted: (1·a + 2·b) / 3
-        assert_eq!(mean_of([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0), 1e308);
+        assert_eq!(try_mean_of_in([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0, &budget).unwrap(), 1e308);
         let mut normalized = [3.0, -8.0];
         let scale = scale_in_place(&mut normalized);
         assert_eq!((normalized, scale), ([0.375, -1.0], 8.0));

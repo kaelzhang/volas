@@ -8,12 +8,14 @@ use crate::strbuf::{StrBuffer, StrCells};
 use crate::tz::Tz;
 mod admission;
 mod numeric;
+mod period;
 mod range;
 pub(crate) use admission::{AppendMode, AppendPlan, PreparedIndex};
 use admission::ValidatedLabels;
 #[doc(hidden)]
 pub use admission::{AppendTail, IndexInput, RangeStep, Replacement, RowPlan};
 pub use numeric::{IntBound, NumericSlice};
+pub use period::{PeriodGranularity, PeriodRows};
 pub use range::{RangeLabels, RowSelection, RowStride};
 
 /// The most rows a frame (and the index it shares with its series) holds: every row of
@@ -271,7 +273,7 @@ impl DType {
     /// labels; float and bool values are no labels. The one rule
     /// [`Index::from_column_tz`] applies, published so that a caller planning an index
     /// refuses it by its dtype before reading a value.
-    pub fn check_label(self) -> Result<()> {
+    #[doc(hidden)] pub fn check_label(self) -> Result<()> {
         match self {
             DType::Datetime | DType::I64 | DType::I32 | DType::Utf8 => Ok(()),
             other => Err(VolasError::DType(format!(
@@ -282,16 +284,15 @@ impl DType {
 }
 
 impl Index {
-    /// Construct an index after validating every label invariant.
-    /// Datetime labels are present and strictly increasing; integer and string
-    /// labels are unique. All explicit-label construction uses this owner.
+    /// Construct an index after validating every label invariant (datetime: no NaT, strictly
+    /// increasing; integer/string: unique). # Errors: returns `Value`/`Overflow`/`Memory` on invalid labels or OOM.
     #[inline]
     pub fn new(name: Option<String>, kind: IndexKind) -> Result<Index> {
         Self::new_in_budget(name, kind, &crate::MemoryBudget::host_default())
     }
 
     /// Construct an index after validating every label invariant against `budget`.
-    #[inline]
+    #[doc(hidden)] #[inline]
     pub fn new_in_budget(
         name: Option<String>,
         kind: IndexKind,
@@ -302,14 +303,14 @@ impl Index {
 
     /// Construct a checked, unnamed positional index without moving a generic
     /// label descriptor across the admission boundary.
-    #[inline]
+    #[doc(hidden)] #[inline]
     pub fn positional(len: usize) -> Result<Self> {
         ValidatedLabels::range(0, len).map(|labels| Self::from_validated(None, labels))
     }
 
     /// An explicitly labelled arithmetic range. Even if its first label is
     /// zero, append treats these labels as explicit integers.
-    pub fn integer_range(name: Option<String>, first: i64, step: i128, len: usize) -> Result<Self> {
+    #[doc(hidden)] pub fn integer_range(name: Option<String>, first: i64, step: i128, len: usize) -> Result<Self> {
         match i64::try_from(step) {
             Ok(step) => Self::new(name, IndexKind::IntRange(RangeLabels::checked(first, step, len)?)),
             // A stride wider than int64 cannot fit more than two i64 labels.
@@ -326,7 +327,7 @@ impl Index {
     }
 
     /// The first label, signed stride, and length, for a range-backed axis.
-    pub fn range_parameters(&self) -> Option<(i64, i64, usize)> {
+    #[doc(hidden)] pub fn range_parameters(&self) -> Option<(i64, i64, usize)> {
         self.range_labels().map(RangeLabels::parts)
     }
 
@@ -355,7 +356,7 @@ impl Index {
     }
 
     /// Whether this index carries the checked strictly increasing datetime fact.
-    pub fn is_strict_datetime(&self) -> bool {
+    #[doc(hidden)] pub fn is_strict_datetime(&self) -> bool {
         matches!(self.kind, IndexKind::Datetime(..)) && self.order.increasing
     }
 
@@ -385,7 +386,7 @@ impl Index {
     }
 
     /// Return this index with its name set (builder; consumes `self`).
-    pub fn with_name(mut self, name: Option<String>) -> Index {
+    #[doc(hidden)] pub fn with_name(mut self, name: Option<String>) -> Index {
         self.name = name;
         self
     }
@@ -393,7 +394,7 @@ impl Index {
     /// Build an unnamed index from a column (for `set_index`): a `Datetime`
     /// column becomes a `DatetimeIndex`, an `I64` column an `Int64Index`, a `Str`
     /// column a string index. Float / bool columns are not valid labels.
-    pub fn from_column(col: &Column) -> Result<Index> {
+    #[doc(hidden)] pub fn from_column(col: &Column) -> Result<Index> {
         Index::from_column_tz(col, Tz::Naive)
     }
 
@@ -404,7 +405,7 @@ impl Index {
     /// has no missing-label representation, so building one would silently turn
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
-    pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
+    #[doc(hidden)] pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
         col.dtype().check_label()?;
         let kind_name = match col.dtype() {
             DType::Datetime => "datetime",
@@ -428,7 +429,7 @@ impl Index {
 
     /// Return this index with its timezone set (no-op for a non-datetime index);
     /// the name is preserved.
-    pub fn with_tz(mut self, tz: Tz) -> Index {
+    #[doc(hidden)] pub fn with_tz(mut self, tz: Tz) -> Index {
         if let IndexKind::Datetime(_, cur) = &mut self.kind {
             *cur = tz;
         }
@@ -449,7 +450,7 @@ impl Index {
     /// The label at position `i` (for membership tests like `drop`).
     ///
     /// Panics if `i` is outside the index.
-    pub fn label_at(&self, i: usize) -> Label {
+    #[doc(hidden)] pub fn label_at(&self, i: usize) -> Label {
         #[cfg(test)]
         tests_cost::record_label_read();
         match &self.kind {
@@ -474,7 +475,7 @@ impl Index {
 
     /// Materialize the numeric labels as `i64`. Numeric indexes only — string
     /// indexes are handled by their own paths (`label_slice` / `append` guard).
-    pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
+    #[doc(hidden)] pub fn to_i64_labels(&self) -> Result<Vec<i64>> {
         use admission::IndexLabels;
         match self.kind.labels() {
             IndexLabels::Range(labels) => labels.materialize(labels.len()),
@@ -488,12 +489,12 @@ impl Index {
     }
 
     /// Byte footprint of materializing `[start, end)` of this index.
-    #[inline]
+    #[doc(hidden)] #[inline]
     pub fn slice_bytes(&self, start: usize, end: usize) -> u128 {
         self.slice_buffer_kind(start, end).bytes()
     }
 
-    /// Gather the given positions (the name and a datetime tz are preserved).
+    /// Gather the given positions (preserving name and datetime tz). # Errors: `Shape`/`Value`/`Memory` on out-of-bounds or invalid labels.
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
         self.take_validated(idx)
     }
@@ -502,7 +503,7 @@ impl Index {
     /// `RangeIndex` equals the same integer labels materialized as `Int64`, but an
     /// integer index never equals a datetime or string index. The index *name* and
     /// a datetime *tz* (display metadata) are ignored.
-    pub fn label_eq(&self, other: &Index) -> bool {
+    #[doc(hidden)] pub fn label_eq(&self, other: &Index) -> bool {
         use IndexKind::*;
         match (&self.kind, &other.kind) {
             (Int64(a), Int64(b)) => a == b,
@@ -524,7 +525,7 @@ impl Index {
     /// index name and display zone ignored), and a tz-naive datetime index never
     /// aligns with a tz-aware one (a wall clock is not an instant). volas pairs by
     /// position and never re-aligns by label, so anything else is an error.
-    pub fn require_aligned(&self, other: &Index) -> Result<()> {
+    #[doc(hidden)] pub fn require_aligned(&self, other: &Index) -> Result<()> {
         if let (IndexKind::Datetime(_, a), IndexKind::Datetime(_, b)) = (&self.kind, &other.kind) {
             if a.is_aware() != b.is_aware() {
                 return Err(VolasError::Value(
@@ -548,7 +549,7 @@ impl Index {
 
     /// The positions that sort the index by label (`sort_index`). Numeric kinds
     /// sort numerically, a string index lexicographically.
-    pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
+    #[doc(hidden)] pub fn argsort(&self, ascending: bool) -> Result<Vec<usize>> {
         let mut idx = crate::reserve_rows(self.len(), "row positions for index sorting")?;
         idx.extend(0..self.len());
         let cmp_dir = |o: std::cmp::Ordering| if ascending { o } else { o.reverse() };
@@ -567,7 +568,7 @@ impl Index {
     }
 
     /// Materialize the labels as a [`Column`] (for `reset_index`).
-    pub fn to_column(&self) -> Result<Column> {
+    #[doc(hidden)] pub fn to_column(&self) -> Result<Column> {
         Ok(match &self.kind {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => Column::i64(self.to_i64_labels()?),
             IndexKind::Int64(v) => Column::from_dense_i64_buffer(v.clone()),
@@ -589,7 +590,7 @@ impl Index {
     ///
     /// The order of explicit labels (a datetime index only increases, an integer or
     /// string one stays unique) is checked by this owner's append admission plan.
-    pub fn check_append(&self, other: &Index) -> Result<()> {
+    #[doc(hidden)] pub fn check_append(&self, other: &Index) -> Result<()> {
         use IndexKind::*;
         match (&self.kind, &other.kind) {
             (Range { .. }, Range { .. } | Int64(_) | IntRange(_))
@@ -618,7 +619,7 @@ impl Index {
     /// Whether these are rows without labels of their own: a `RangeIndex` from 0 (a
     /// fresh frame's positions), which an append continues from the frame's last label.
     /// A `RangeIndex` starting later (a slice) carries its labels.
-    pub fn is_unlabelled(&self) -> bool {
+    #[doc(hidden)] pub fn is_unlabelled(&self) -> bool {
         matches!(self.kind, IndexKind::Range { start: 0, .. })
     }
 
@@ -633,11 +634,9 @@ impl Index {
         }
     }
 
-    /// Extend in place by the labels of `other` — the amortized-O(1) live append; the
-    /// growing index keeps its own name (so appending an unnamed bar to a named index
-    /// does not drop the name) and a datetime index its zone. `other` must pass
-    /// [`check_append`](Self::check_append), which this checks first, so on an error
-    /// the index is unchanged.
+    /// Extend in place by the labels of `other`, keeping this index's name and tz.
+    /// Validates before mutating so on error the index is unchanged.
+    /// # Errors: returns `Value`/`DType`/`Overflow`/`Memory` if `other` violates kind, timezone, ordering, or uniqueness rules.
     pub fn extend(&mut self, other: &Index) -> Result<()> {
         let plan = self.plan_append(other, AppendMode::Extend)?;
         let prepared = self.prepare_append(&plan)?;
@@ -647,7 +646,7 @@ impl Index {
 
     /// Reinterpret a naive `DatetimeIndex`'s wall clock as `tz` (or strip the
     /// timezone when `tz` is `None`), admitted against `budget`.
-    pub fn tz_localize(&self, tz: Option<Tz>, budget: &mut crate::MemoryBudget) -> Result<Index> {
+    #[doc(hidden)] pub fn tz_localize(&self, tz: Option<Tz>, budget: &mut crate::MemoryBudget) -> Result<Index> {
         let (values, cur) = match &self.kind {
             IndexKind::Datetime(v, cur) => (v, cur),
             _ => return Err(VolasError::DType("tz_localize requires a DatetimeIndex".into())),
@@ -675,7 +674,7 @@ impl Index {
     }
 
     /// Change an aware `DatetimeIndex`'s display timezone without moving any instant.
-    pub fn tz_convert(&self, tz: Tz) -> Result<Index> {
+    #[doc(hidden)] pub fn tz_convert(&self, tz: Tz) -> Result<Index> {
         match &self.kind {
             IndexKind::Datetime(_, cur) if cur.is_aware() => Ok(self.clone().with_tz(tz)),
             IndexKind::Datetime(..) => Err(VolasError::DType(
@@ -689,7 +688,7 @@ impl Index {
     /// window's retained or visible rows). `None` when none there has it, or the kinds
     /// differ. Searched by the stored [`LabelOrder`]: O(log rows) over ordered labels
     /// (a time series), a scan over unordered ones — never a copy of the labels.
-    pub fn position_in(&self, label: &Label, rows: std::ops::Range<usize>) -> Option<usize> {
+    #[doc(hidden)] pub fn position_in(&self, label: &Label, rows: std::ops::Range<usize>) -> Option<usize> {
         let first = rows.start;
         match (&self.kind, label) {
             (IndexKind::Range { start, len }, Label::I64(v)) => {
@@ -712,7 +711,7 @@ impl Index {
 
     /// Position of the first label exactly equal to `label` ([`position_in`](Self::position_in)
     /// every row). Returns `None` if the label's kind does not match the index's kind.
-    pub fn position_of(&self, label: &Label) -> Option<usize> {
+    #[doc(hidden)] pub fn position_of(&self, label: &Label) -> Option<usize> {
         self.position_in(label, 0..self.len())
     }
 
@@ -732,7 +731,7 @@ impl Index {
     ///
     /// A bound of the other label kind (a string against a numeric index, or the
     /// reverse) is a [`VolasError::DType`].
-    pub fn label_slice(
+    #[doc(hidden)] pub fn label_slice(
         &self,
         lo: Option<&SliceBound>,
         hi: Option<&SliceBound>,

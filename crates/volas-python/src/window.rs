@@ -15,11 +15,8 @@ use crate::series_support::{col_to_series, require_aligned};
 
 use pyo3::prelude::*;
 use volas_compute::window::{self as w, EwmMetric, WindowMetric, WindowRequest};
-use volas_core::{
-    Clock, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Series,
-};
-
-pub(crate) fn window_err(err: w::WindowError) -> PyErr { crate::errors::val_err(err.to_string()) }
+use volas_core::{MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Series};
+use volas_compute::Clock;
 
 /// Single owner of `rolling(window, min_periods, center, skipna, min_count, nan_policy)`
 /// argument validation shared by `Series.rolling` and `DataFrame.rolling`.
@@ -36,7 +33,7 @@ pub(crate) fn parse_rolling_spec(
         Some(m) => m.into_non_negative("min_periods")?,
         None => window,
     };
-    w::validate_window(window, min_periods).map_err(window_err)?;
+    w::validate_window(window, min_periods).map_err(pyerr)?;
     let options = crate::reduction::options(skipna, min_count, nan_policy)?;
     Ok(WinSpec { window, min_periods, center, options })
 }
@@ -81,7 +78,7 @@ pub(crate) fn parse_ewm_spec(
     nan_policy: &str,
 ) -> PyResult<EwmSpec> {
     let min_periods = min_periods.into_non_negative("min_periods")?;
-    let alpha = w::resolve_alpha(com, span, halflife, alpha).map_err(window_err)?;
+    let alpha = w::resolve_alpha(com, span, halflife, alpha).map_err(pyerr)?;
     let nan_policy = crate::reduction::nan_policy(nan_policy)?;
     Ok(EwmSpec {
         alpha,
@@ -111,7 +108,7 @@ pub(crate) fn parse_window_rank_method(method: &str) -> PyResult<RankMethod> {
             "rank method must be 'average', 'min' or 'max', got {method:?}"
         ))
     })?;
-    w::validate_rank(parsed).map_err(window_err)?;
+    w::validate_rank(parsed).map_err(pyerr)?;
     Ok(parsed)
 }
 

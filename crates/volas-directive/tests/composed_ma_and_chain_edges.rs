@@ -12,7 +12,7 @@ use volas_directive::{exec, parse};
 fn execute_with_states(
     df: &DataFrame,
     node: &Ast,
-    options: volas_core::IndicatorOptions,
+    options: volas_compute::IndicatorOptions,
 ) -> volas_core::Result<exec::WithStates> {
     let (col, after, before, _) = exec::execute_with_states_and_anchors(df, node, options)?;
     Ok((col, after, before))

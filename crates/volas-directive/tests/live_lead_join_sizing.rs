@@ -93,11 +93,11 @@ fn lead_history_join_allocates_exact_single_capacity() {
         .unwrap();
 
     // First slice creates a shared lead of n + 1 rows; second slice joins n older rows + 1 own row.
-    let sub1 = base.slice_rows(n + 1, 2 * n + 2).unwrap();
+    let sub1 = base.slice_rows(n + 1, 2 * n + 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(sub1.lead_rows(), n + 1);
 
     let exact_bytes = (n + 1) * std::mem::size_of::<f64>();
-    let (sub2, _, _, largest) = measure_allocs(|| sub1.slice_rows(1, 2));
+    let (sub2, _, _, largest) = measure_allocs(|| sub1.slice_rows(1, 2, &mut volas_core::MemoryBudget::host_default()));
     let sub2 = sub2.unwrap();
     assert_eq!(sub2.lead_rows(), n + 1);
     assert!(
@@ -106,7 +106,7 @@ fn lead_history_join_allocates_exact_single_capacity() {
     );
 
     // LiveFrame::led must also allocate exact 1x when joining lead + visible rows.
-    let vis = sub1.slice_rows(0, 1).unwrap();
+    let vis = sub1.slice_rows(0, 1, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let exact_led = (n + 1 + 1) * std::mem::size_of::<f64>();
     let (joined, _, _, largest_led) = measure_allocs(|| sub1.led(&vis, n + 1));
     let joined = joined.unwrap();

@@ -153,14 +153,18 @@ def test_pandas_categorical_codes_keep_integer_precision_and_all_missing_string_
         assert frame["strings"].to_list() == [volas.NA] * 3
 
 
-def test_pandas_sparse_missing_fill_stays_missing_under_override():
+def test_pandas_sparse_nan_fill_honours_nan_to_na_override():
     pd = pytest.importorskip("pandas")
     source = pd.arrays.SparseArray(np.array([1.25, np.nan, np.inf], dtype=np.float32), fill_value=np.nan)
-    for mode in (None, False, True):
+    for mode in (None, True):
         col = volas.DataFrame({"x": source}, nan_to_na=mode)["x"]
         assert col.dtype == "float32"
         assert_states(col, [False, True, False], [False] * 3)
         assert col.to_list()[-1] == math.inf
+    preserved = volas.DataFrame({"x": source}, nan_to_na=False)["x"]
+    assert preserved.dtype == "float32"
+    assert_states(preserved, [False, False, False], [False, True, False])
+    assert preserved.to_list()[-1] == math.inf
 
 
 @pytest.mark.parametrize("width", [32, 64])

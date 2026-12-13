@@ -37,8 +37,8 @@ def test_text_export_preserves_numpy_descriptor_and_cells(dtype):
         np.testing.assert_array_equal(result, expected)
 
 
-@pytest.mark.parametrize('dtype', ['V0', 'V8', '?'])
-def test_void_and_bool_export_keep_numpy_conversion(dtype):
+@pytest.mark.parametrize('dtype', ['?'])
+def test_bool_export_keeps_numpy_conversion(dtype):
     cells = np.array([257, 0, -1], dtype=np.int64)
     frame = DataFrame({'value': cells})
     expected = cells.astype(dtype)
@@ -168,3 +168,66 @@ def test_subarray_dtype_export_valid_values_and_fills():
     assert out_dt.shape == (2, 2) and out_dt.dtype == np.dtype('datetime64[s]')
     assert out_dt[0, 0] == np.datetime64('2024-01-01T00:00:01', 's')
     assert np.isnat(out_dt[1]).all()
+
+
+@pytest.mark.parametrize('dtype', ['f4,f4', 'i4,f8', 'S4,S4', '(2,)f4,f4'])
+def test_structured_void_dtype_export_raises_unsupported(dtype):
+    df = DataFrame({'x': [1.0, 2.0], 's': ['ok', 'hi']})
+    s = df['x']
+    row = df.iloc[0]
+    with pytest.raises(errors.UnsupportedDTypeError):
+        s.to_numpy(dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        df.to_numpy(dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        row.to_numpy(dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        np.asarray(s, dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        np.asarray(df, dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        np.asarray(row, dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        df.exec('x', dtype=dtype)
+    out = np.empty((2, 1), dtype=dtype)
+    with pytest.raises(errors.UnsupportedDTypeError):
+        df.fill_into(out, columns=['x'])
+    with pytest.raises(errors.UnsupportedDTypeError):
+        df.fill_into(out, columns=['s'])
+
+
+def test_export_na_value_matrix_never_panics():
+    df_f = DataFrame({'x': [1.0, None]})
+    df_i = DataFrame({'x': [1, None]})
+    df_s = DataFrame({'x': ['a', None]})
+    targets = [
+        '?', 'i1', 'i4', 'i8', 'u1', 'u8',
+        'f2', 'f4', 'f8', 'longdouble',
+        'c8', 'c16', 'clongdouble',
+        'datetime64[ns]', 'timedelta64[ns]', 'U4', 'S4', 'T', 'O', 'V0', np.dtype((np.void, 4)), 'f4,f4',
+    ]
+    na_values = [
+        0, 2**65, 0.0, float('nan'), float('inf'), 'x', 'é', True, None,
+        np.datetime64('NaT'), np.timedelta64('NaT'),
+        np.int64(0), np.float64(1.5), np.bool_(False), np.complex128(1 + 2j), np.bytes_(b'a'),
+    ]
+    allowed = (errors.VolasError, TypeError, ValueError, OverflowError)
+    for frame in (df_f, df_i, df_s):
+        series = frame['x']
+        for target in targets:
+            for na_value in na_values:
+                try:
+                    series.to_numpy(dtype=target, na_value=na_value)
+                except allowed:
+                    pass
+                try:
+                    frame.to_numpy(dtype=target, na_value=na_value)
+                except allowed:
+                    pass
+    for out_dtype in ('f4', 'f8', 'i4', 'f4,f4', 'longdouble'):
+        out = np.empty((2, 1), dtype=out_dtype)
+        for na_value in na_values:
+            try:
+                df_f.fill_into(out, na_value=na_value)
+            except allowed:
+                pass

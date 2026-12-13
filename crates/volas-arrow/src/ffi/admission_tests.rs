@@ -5,6 +5,7 @@
 //! panic or a read outside the memory the array declares.
 
 use super::*;
+use arrow_array::ffi::to_ffi;
 use arrow_array::Array;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ffi::CStr;
@@ -82,7 +83,7 @@ fn raw_array(length: i64, offset: i64, buffers: &mut [*const c_void]) -> RawArra
 }
 
 /// Import `raw` as `dtype`, both ways (borrowing, copying); a panic fails the test.
-fn import_raw(dtype: &DataType, raw: RawArray) -> Result<Vec<Option<String>>, String> {
+fn import_raw(dtype: &DataType, raw: RawArray) -> std::result::Result<Vec<Option<String>>, String> {
     let schema = FFI_ArrowSchema::try_from(dtype).unwrap();
     // SAFETY: `RawArray` is the C-Data array struct `FFI_ArrowArray` wraps, field for
     // field; it and every buffer it points to live until the import returns.
@@ -99,7 +100,7 @@ fn import_raw(dtype: &DataType, raw: RawArray) -> Result<Vec<Option<String>>, St
     column.map(|c| (0..c.len()).map(|i| c.str_at(i).map(str::to_owned)).collect()).map_err(|e| e.to_string())
 }
 
-fn import(dtype: &DataType, length: i64, offset: i64, buffers: &mut [*const c_void]) -> Result<Vec<Option<String>>, String> {
+fn import(dtype: &DataType, length: i64, offset: i64, buffers: &mut [*const c_void]) -> std::result::Result<Vec<Option<String>>, String> {
     import_raw(dtype, raw_array(length, offset, buffers))
 }
 
@@ -367,7 +368,7 @@ fn a_null_array_declaring_a_buffer_is_refused_before_it_is_read() {
     let mut one = [stray.as_ptr().cast::<c_void>()];
     for null_count in [0, -1, 1] {
         let raw = RawArray { null_count, ..raw_array(1 << 30, 0, &mut one) };
-        assert_eq!(import_raw(&DataType::Null, raw), Err("Invalid argument error: malformed Arrow array: a 'n' array has 0 buffers, got 1".into()));
+        assert_eq!(import_raw(&DataType::Null, raw), Err("value error: malformed Arrow array: a 'n' array has 0 buffers, got 1".into()));
     }
 }
 

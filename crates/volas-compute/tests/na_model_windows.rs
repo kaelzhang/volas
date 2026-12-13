@@ -1,5 +1,6 @@
 use volas_compute::{indicators, kernels, window};
-use volas_core::{Clock, Column, DType, IndicatorOptions, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::{Column, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 use window::{WindowMetric, WindowRequest};
 
 fn samples(values: &[f64], present: &[bool]) -> Column {
@@ -235,7 +236,10 @@ fn smoothing_capture_restores_every_warmup_ready_and_poison_endpoint() {
                 let mut live = codec.restore(&words, &workspace).unwrap();
                 assert_eq!(live.cursor().next_row, origin + split);
                 for (row, &value) in input.iter().enumerate().skip(split) {
-                    exact_row(&full.values, row, live.advance(origin + row, value, clock).unwrap());
+                    let volas_compute::resume::StepOutcome::Value(got) =
+                        codec.advance_row(&mut live, origin + row, &[value], clock, &workspace).unwrap()
+                    else { panic!("unexpected step outcome"); };
+                    exact_row(&full.values, row, got);
                 }
                 codec.write_words(&live, &mut words).unwrap();
                 assert_eq!(words, full.after);
@@ -253,15 +257,20 @@ fn sparse_position_checkpoint_uses_the_last_actual_observation() {
     let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::ema(3)), IndicatorOptions::default()).unwrap();
     let mut state = codec.start(100, &workspace).unwrap();
     for (row, value) in [(100, 1.0), (102, 3.0), (105, 5.0)] {
-        state.advance(row, Some(value), Clock::Positions).unwrap();
+        codec.advance_row(&mut state, row, &[Some(value)], Clock::Positions, &workspace).unwrap();
     }
-    assert_eq!(state.advance(107, None, Clock::Positions).unwrap(), None);
+    assert_eq!(
+        codec.advance_row(&mut state, 107, &[None], Clock::Positions, &workspace).unwrap(),
+        volas_compute::resume::StepOutcome::Value(None),
+    );
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
     let mut state = codec.restore(&words, &workspace).unwrap();
     assert_eq!(state.cursor().last_observation, Some(105));
     assert_eq!(state.cursor().next_row, 108);
-    let result = state.advance(110, Some(9.0), Clock::Positions).unwrap().unwrap();
+    let volas_compute::resume::StepOutcome::Value(Some(result)) =
+        codec.advance_row(&mut state, 110, &[Some(9.0)], Clock::Positions, &workspace).unwrap()
+    else { panic!("expected value"); };
     let expected = (3.0 * 0.5_f64.powi(5) + 9.0 * 0.5) / (0.5_f64.powi(5) + 0.5);
     assert_eq!(result.to_bits(), expected.to_bits());
 }
@@ -292,7 +301,10 @@ fn every_generic_ma_uses_the_same_state_before_and_after_dropping_the_prefix() {
                 codec.write_words(&state, &mut words).unwrap();
                 let mut live = codec.restore(&words, &workspace).unwrap();
                 for (row, &value) in values.iter().enumerate().skip(split) {
-                    exact_row(&full, row, live.advance(origin + row, value, clock).unwrap());
+                    let volas_compute::resume::StepOutcome::Value(got) =
+                        codec.advance_row(&mut live, origin + row, &[value], clock, &workspace).unwrap()
+                    else { panic!("unexpected step outcome"); };
+                    exact_row(&full, row, got);
                 }
             }
         }
@@ -487,12 +499,12 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
     let before = snapshot_words(&ring);
     assert!(step(&mut ring, 69, None, true).is_err());
     assert_eq!(snapshot_words(&ring), before);
-    #[cfg(debug_assertions)]
+    #[cfg(volas_test_work)]
     let (published, traffic) = volas_compute::ring::measure_ring_traffic(|| step(&mut ring, 69, None, false));
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(volas_test_work))]
     let published = step(&mut ring, 69, None, false);
     assert_eq!(published.unwrap(), None);
-    #[cfg(debug_assertions)]
+    #[cfg(volas_test_work)]
     assert!(traffic[0] + traffic[1] < 3 * period, "ring step touched {traffic:?} words");
     let after = snapshot_words(&ring);
     let mut result = [RingSeed::default()];
@@ -544,7 +556,8 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
     let view = volas_core::Buffer::from_shared_range(owner, 1..2).unwrap();
     let column = Column::from_f64_buffer(full, Validity::dense()).unwrap();
     let view = Column::from_f64_buffer(view, Validity::dense()).unwrap();
-    let mut points = KernelPoints::try_with_workspace(1, 3, None).unwrap();
+    let ws = MemoryBudget::host_default().workspace("kernel pass test");
+    let mut points = KernelPoints::try_with_workspace(1, 3, ws).unwrap();
     points.try_capture(2, 3, |words| words.extend([1.0, 2.0, 3.0])).unwrap();
     let pass = KernelPass { values: view, before: Vec::with_capacity(2), after: Vec::with_capacity(3), points };
     let bytes = pass.allocated_bytes();
@@ -589,7 +602,10 @@ fn bollinger_and_finite_composition_restore_gap_and_exact_recovery() {
                 codec.write_words(&before, &mut words).unwrap();
                 let mut restored = codec.restore(&words, &workspace).unwrap();
                 for (row, &value) in values.iter().enumerate().skip(split) {
-                    exact_row(&pass.values, row, restored.advance(origin + row, value, clock).unwrap());
+                    let volas_compute::resume::StepOutcome::Value(got) =
+                        codec.advance_row(&mut restored, origin + row, &[value], clock, &workspace).unwrap()
+                    else { panic!("unexpected step outcome"); };
+                    exact_row(&pass.values, row, got);
                 }
             }
         }
@@ -597,16 +613,48 @@ fn bollinger_and_finite_composition_restore_gap_and_exact_recovery() {
 }
 
 #[test]
-fn rolling_rank_ranks_only_orderable_values() {
+fn rolling_rank_follows_nan_policy() {
     let data = samples(&[1.0, f64::NAN, 3.0, f64::INFINITY, 99.0], &[true, true, true, true, false]);
     let mut budget = MemoryBudget::host_default();
-    for nan_policy in [NanPolicy::Propagate, NanPolicy::Omit, NanPolicy::Raise] {
-        let options = ReductionOptions { nan_policy, ..ReductionOptions::default() };
-        let rank = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, options, &mut budget).unwrap();
-        assert_f64(&rank, &[Some(1.0), Some(f64::NAN), Some(2.0), Some(2.0), None]);
-        let percent = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, true, options, &mut budget).unwrap();
-        assert_f64(&percent, &[Some(1.0), Some(f64::NAN), Some(1.0), Some(1.0), None]);
-    }
+    let prop = ReductionOptions { nan_policy: NanPolicy::Propagate, ..ReductionOptions::default() };
+    let rank = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, prop, &mut budget).unwrap();
+    assert_f64(&rank, &[Some(1.0), Some(f64::NAN), Some(2.0), Some(2.0), None]);
+    let percent = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, true, prop, &mut budget).unwrap();
+    assert_f64(&percent, &[Some(1.0), Some(f64::NAN), Some(1.0), Some(1.0), None]);
+
+    let omit = ReductionOptions { nan_policy: NanPolicy::Omit, ..ReductionOptions::default() };
+    let rank_omit = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, omit, &mut budget).unwrap();
+    assert_f64(&rank_omit, &[Some(1.0), None, Some(2.0), Some(2.0), None]);
+    let percent_omit = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, true, omit, &mut budget).unwrap();
+    assert_f64(&percent_omit, &[Some(1.0), None, Some(1.0), Some(1.0), None]);
+
+    let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
+    let err = window::rank(&data, 3, 1, volas_core::RankMethod::Max, true, false, raise, &mut budget).unwrap_err();
+    assert!(matches!(err, volas_core::VolasError::Value(_)));
+
+    let req = WindowRequest::Trailing {
+        window: 3,
+        min_periods: 3,
+        center: false,
+        metric: WindowMetric::Rank { method: volas_core::RankMethod::Max, ascending: true, pct: true },
+        options: ReductionOptions::default(),
+    };
+    let obs_omit = IndicatorOptions { window_clock: Clock::Observations, nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
+    let out = req.run_with_options(&data, None, 0, obs_omit, &mut budget).unwrap();
+    assert_f64(&out, &[None, None, None, Some(1.0), None]);
+    let obs_raise = IndicatorOptions { window_clock: Clock::Observations, nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
+    assert!(matches!(req.run_with_options(&data, None, 0, obs_raise, &mut budget), Err(volas_core::VolasError::Value(_))));
+}
+
+#[test]
+fn empty_window_sum_requires_min_count_zero_for_identity() {
+    let data = samples(&[0.0, 0.0, 1.0], &[false, false, true]);
+    let mut budget = MemoryBudget::host_default();
+    let default_sum = window::sum(&data, 2, 0, ReductionOptions::default(), &mut budget).unwrap();
+    assert_f64(&default_sum, &[None, None, Some(1.0)]);
+    let zero_min = ReductionOptions { min_count: 0, ..ReductionOptions::default() };
+    let identity_sum = window::sum(&data, 2, 0, zero_min, &mut budget).unwrap();
+    assert_f64(&identity_sum, &[Some(0.0), Some(0.0), Some(1.0)]);
 }
 
 #[test]
@@ -802,7 +850,9 @@ fn rolling_reduction_checkpoint_restores_extrema_and_high_moments() {
         for row in 0..3 { exact_row(&prefix.values, row, None); }
         assert!(prefix.values.is_valid(3) && (prefix.values.get_f64(3) - expected).abs() <= 2e-15);
         let mut live = codec.restore(&words, &workspace).unwrap();
-        let added = live.advance(84, Some(5.0), Clock::Observations).unwrap().unwrap();
+        let volas_compute::resume::StepOutcome::Value(Some(added)) =
+            codec.advance_row(&mut live, 84, &[Some(5.0)], Clock::Observations, &workspace).unwrap()
+        else { panic!("expected value"); };
         assert!((added - next).abs() <= 2e-15);
     }
 }

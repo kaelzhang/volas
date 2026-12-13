@@ -240,7 +240,7 @@ impl<'a> SlidingReduction<'a> {
         spill: &'a volas_numeric::SpillBudget,
         source: Option<&'a Column>,
     ) -> Result<Self> {
-        super::validate_window(window, 1).map_err(super::operation::window_error)?;
+        super::validate_window(window, 1)?;
         let paired = matches!(reduction, Reduction::Cov { .. } | Reduction::Corr);
         if paired != other.is_some()
             || !numeric(dtype)
@@ -550,7 +550,8 @@ impl<'a> SlidingReduction<'a> {
                 }
                 Accumulator::Mean { narrow, exact } => {
                     let mean = if narrow.is_exact() {
-                        narrow.mean(this.present as f64)
+                        let m = narrow.mean(this.present as f64);
+                        if m.is_finite() { m } else { exact.mean([this.present, 1]) }
                     } else {
                         exact.mean([this.present, 1])
                     };
@@ -738,7 +739,7 @@ mod tests {
     #[test]
     fn exact_integer_min_and_sum_remove_the_original_scalar() {
         let space = workspace();
-        let spill = crate::admission::admit_wide_spill(2, &space, 0, "sliding test").unwrap();
+        let spill = crate::admission::admit_wide_spill(2, &space, 0).unwrap();
         let options = ReductionOptions::default();
         let large = SlidingObservation::Single(Scalar::I64((1 << 54) + 1));
         let next = SlidingObservation::Single(Scalar::I64((1 << 54) + 2));
@@ -765,7 +766,7 @@ mod tests {
     #[test]
     fn pair_admission_raises_only_for_joint_observations_and_rejects_wrong_removal() {
         let space = workspace();
-        let spill = crate::admission::admit_wide_spill(3, &space, 0, "sliding test").unwrap();
+        let spill = crate::admission::admit_wide_spill(3, &space, 0).unwrap();
         let options = ReductionOptions {
             nan_policy: NanPolicy::Raise,
             ..ReductionOptions::default()

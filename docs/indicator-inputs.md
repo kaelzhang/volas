@@ -9,34 +9,19 @@ from carried state, a live append, a `time_frame` frame's forming bar and a boun
 
 ## Rust indicator continuations
 
-Use a state produced by the same indicator with the same parameters. Pass
-equal-length input columns and a row or resume position within their bounds.
-A resume at the length has an empty tail. The state and its history must
-still meet the indicator's requirements, including when the current row is
-missing.
+In Rust, compute indicators through the directive engine
+(`volas::directive::{parse, execute}` with `volas::IndicatorOptions`) for
+one-shot batch evaluation, and through `volas::LiveFrame`
+(`volas::directive::LiveFrame`) for cached incremental continuation across
+appends and bounded windows.
 
-A cached continuation can hold live state or frozen words. Borrow existing
-words with `StateBuffer::words`, or call `StateBuffer::snapshot` with a
-materialization budget to encode live state explicitly. The snapshot budget
-covers the resident state and the new words while both are held. An encoded
-state or checkpoint can be attached to a frame through a fallible constructor.
-See [Rust API and carried state](migration-3-to-4.md#rust-api-and-carried-state).
-
-Directive chains publish a before-last cursor only when at least one row
-precedes the last row. Recursive `mavp` can recover a newly requested stage
-from the available prefix when given an admitted state.
-
-Batch indicator entry points in `volas_compute::indicators` and
-`volas_compute::kernels` validate equal input column lengths (including the
-candlestick recognizers), positive periods, and options, returning
-`VolasError::Shape` or `VolasError::Value` on invalid inputs. Stateful
-continuations run through `volas_compute::IndicatorCodec` (or
-`volas_directive::exec::execute_resume` for directive trees): an invalid
-position, input shape, period, or carried state returns an error or declines
-without mutating caller state. An EMA cascade
-(`volas_compute::kernels::ema_cascade`) emits its first value when its final
-stage has seeded; a valid `NaN` supplied to an already seeded recursive stage
-participates in its IEEE arithmetic according to `IndicatorOptions::nan_policy`.
+`volas::directive::parse` and `volas::directive::execute` validate input
+columns, positive periods (the `linearreg` family — `linearreg`,
+`linearreg_slope`, `linearreg_intercept`, `linearreg_angle`, `tsf` — requires
+`period >= 2`), and options, returning `VolasError::Shape` or
+`VolasError::Value` on invalid inputs. A valid `NaN` supplied to an already
+seeded recursive stage participates in its IEEE arithmetic according to
+`IndicatorOptions::nan_policy`.
 
 EMA, SMMA, `ma` with EMA, and the Keltner middle line retain their activity
 as a significand and a binary exponent. Each output is a binary64 projection.
@@ -44,36 +29,12 @@ A decay can project to signed zero while the recurrence still carries a
 nonzero value, including when it crosses an append, slice or pickle boundary.
 Ordinary values use the same unfused EMA and Wilder expressions.
 EFI uses the same EMA activity for each bar's force. A later force that
-exceeds the float64 range cannot change previously computed rows. Its Rust
-continuation stores the three EMA words followed by the previous close.
+exceeds the float64 range cannot change previously computed rows.
 
-State capture for a chained moving average can decline when the supplied
-history cannot hold its ring or recursive seed (`volas_compute::IndicatorCodec`
-and `volas_directive::exec::execute_with_states_and_anchors` omit or decline
-states whose period exceeds the available prefix). A stochastic second stage or DKX
-smoothing with a period larger than the number of rows also declines state
-capture. HMA applies the row bound to its final square-root-period WMA's input
-ring.
-
-Keep the absolute positions used by a kernel within `usize`. A batch pass
-that cannot represent a needed position returns an error or declines without
-publishing a checkpoint. A scalar or resumed position must also fit the
-supplied columns.
-
-Use `volas_directive::exec::execute_resume` with a one-row range to resume a
-single row. Compare the returned column's validity separately from the bits of
-its valid numerical values. A declined continuation returns `Ok(None)` and
-leaves the supplied checkpoint and budget balance intact. Admission or recovery
-allocation failure returns `Err(VolasError::Memory(_))`. Recompute from the
-required source history after a semantic decline.
-
-A marked batch pass can publish states before the first complete window,
-including the state before the first value of SUM, variance, BETA, IMI, CCI and
-MFI. Its carried rings have their full width, zero-padded for rows that precede
-the start of the input. Use `volas_directive::exec::execute_with_states_and_anchors`
-(or `volas_directive::exec::execute_with_states_and_anchors_in` with an explicit
-`MemoryBudget`) to capture terminal states and periodic anchor checkpoints over
-validated frames.
+Row positions must fit within `usize` (and `origin + height <= 2^53` for cached
+directives on a `LiveFrame`); allocations are checked against the memory budget
+and return `Err(VolasError::Memory(_))` if exceeded. See
+[Rust API and carried state](migration-3-to-4.md#rust-api-and-carried-state).
 
 ## Missing and non-finite inputs
 
@@ -114,7 +75,10 @@ policy above before the term is evaluated.
 
 ATR seeds from the first `period` true ranges after the first complete price bar.
 At period 1 there is no smoothing: `atr:1` is the current true range and `smma:1`
-is the current input on complete rows.
+is the current input on complete rows. Likewise, `rsi:1` and `cmo:1` have no
+recursive smoothing state: they depend only on the current two-bar change, so a
+valid `NaN` affects only the steps that contain it and output recovers afterwards
+(periods greater than 1 keep recursive propagation).
 NATR uses this same ATR; its documented period-1
 normalization remains `TR/close·100`. The period-1 directional sums likewise use
 the current movement; a direction with no movement has DI zero without dividing by
@@ -187,7 +151,9 @@ It is a function of the absolute position alone, so the full computation, a resu
 live append, a slice and a bounded frame all shift by the same value and agree bit for
 bit. `Σx` stays an exact sum (so `boll`'s middle band is `ma`'s exact mean), `Σd²` is
 the exact sum of the rounded squares, and `Σd` is taken from `Σx`'s exact value less
-the exact product `n·K`. The regression slides the exact sums `Σy` and `Σ age·y` (the
+the exact product `n·K`. The `linearreg` family (`linearreg`, `linearreg_slope`,
+`linearreg_intercept`, `linearreg_angle`, `tsf`; `period` must be `>= 2`) slides
+the exact sums `Σy` and `Σ age·y` (the
 weighted terms are exact products, so no shift is needed to keep them exact) and reads
 them on the data shifted by the same anchor value `K`: `Σd = Σy − n·K` and `Σ age·d =
 Σ age·y − K·Σage` from their exact words, then `m = (n·Σ age·d − Σage·Σd) / divisor`
@@ -314,8 +280,8 @@ every magnitude a float holds, on every path:
 - **Sums and compositions near `1.8e308`** — a typical price `(h + l + c)/3`, a pivot or
   CDP level `2·PP − L`, an SMA seed `Σx / n`, DEMA's `2·e1 − e2`, an EMA step
   `(x − prev)·k + prev` between opposite extremes, `price · volume` in VWMA / MFI / EFI,
-  the window sums of CMF / VR / BRAR / Vortex / CHOP. The indicator kernels use
-  `volas-numeric` for shared floating-point arithmetic, scaling, and sliding sums:
+  the window sums of CMF / VR / BRAR / Vortex / CHOP. The indicator kernels share
+  high-precision floating-point arithmetic, scaling, and sliding sums:
   - VWMA and MFI recover from a subnormal or overflowing price-volume product
     or subtotal by carrying exponents through the ratio. A zero product from a
     zero operand keeps its ordinary interpretation.
@@ -335,7 +301,7 @@ every magnitude a float holds, on every path:
     VR, Vortex, BRAR and Relative Vigor recover the quotient if either side
     rounded to zero or into the subnormal range, including in-band Relative Vigor
     batch and signal calculation. BRAR retains subnormal remainders when
-    overflowing differences cancel. The raw Rust TSI and Mass Index use the
+    overflowing differences cancel. TSI and Mass Index use the
     leading NaN warm-up of their derived inputs even when finite prices produce
     an overflowing difference. The ACCBANDS factor scales its
     operands by a common power of two and recovers a range erased by fitting;
@@ -430,7 +396,7 @@ every magnitude a float holds, on every path:
   - KST and Coppock carry oversized single-bar rates of change through their
     weighted windows and preserve the offset when opposite rates cancel; KST
     also carries them across legs so cancellation can reveal a finite result
-    within or across legs, and its four-leg sum and the Rust KDJ J-line
+    within or across legs, and its four-leg sum and the KDJ J-line
     projection recover from overflowing intermediate products when the result
     fits in float64.
   - Connors RSI orders the one-bar price ratios before converting to percent and
@@ -447,9 +413,7 @@ every magnitude a float holds, on every path:
     before subnormal rounding. Independent averages can keep different
     scales until the ratio is formed. A composed KAMA signal keeps its price
     differences in their original units when the average needs to change scale.
-    Cached and pickled continuations
-    carry those scales. The Rust `natr_resume` and `kcw_resume` families
-    use the states from `natr_final_state` and `kcw_final_state`.
+    Cached and pickled continuations carry those scales.
   - BRAR and Relative Vigor retain exponents through the window's weighted
     differences and read their ratio before rounding. The Relative Vigor signal
     retains the exponent of an overflowing ratio through its signal average. CMF retains exponents

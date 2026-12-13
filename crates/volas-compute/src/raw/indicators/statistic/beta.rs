@@ -7,38 +7,38 @@ use volas_numeric::exact::{deviation, Anchors, Csum};
 use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
 use volas_numeric::wide::Wide;
 
-/// Batch computation with terminal-state publication on sparse observed positions.
-pub(crate) fn beta_selected_pass<S: crate::pass::StateSink>(
+/// Batch computation on sparse observed positions admitted under `workspace`.
+pub(crate) fn beta_selected_pass(
     x: &[f64],
     y: &[f64],
     period: usize,
     origin: usize,
     positions: &[usize],
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let Some(n) = (x.len() == y.len() && x.len() == positions.len()).then_some(x.len()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let reach = positions.last().copied().unwrap_or(0);
     if period == 0 || period >= n || origin.checked_add(reach).is_none() {
-        return states.output(n, f64::NAN).unwrap_or_default();
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
-    beta_careful_with(x, y, period, origin, Some(positions), states)
+    beta_careful_with(x, y, period, origin, Some(positions), workspace)
 }
 
-/// Batch computation with terminal-state publication.
-pub fn beta_pass<S: crate::pass::StateSink>(
+/// Batch computation admitted under `workspace`.
+pub fn beta_pass(
     x: &[f64],
     y: &[f64],
     period: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let Some(n) = (x.len() == y.len()).then_some(x.len()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
-        return states.output(n, f64::NAN).unwrap_or_default();
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
     let mut pass = BetaPass {
         sums: [Csum::default(); 4],
@@ -48,40 +48,22 @@ pub fn beta_pass<S: crate::pass::StateSink>(
         prev: (x[0], y[0]),
         next_slot: 0,
     };
-    let Some(mut out) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let Some(mut ring) =
-        crate::pass::scratch::<(f64, f64)>(states, period, crate::pass::output_resident(states, &out))
-    else {
-        return Vec::new();
-    };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let mut ring = workspace.alloc_vec::<(f64, f64)>(period, out.capacity() as u128 * 8)?;
     ring.resize(period, (0.0, 0.0));
-    states.record(0, n, |out| pass.append_state(out, origin));
-    let mut from = 0;
-    while from < n - 1 {
-        let end = states.next_end(from + 2, n) - 1;
-        if !beta_span(
-            &mut pass,
-            from,
-            &x[from + 1..=end],
-            &y[from + 1..=end],
-            &mut ring,
-            &mut out,
-        ) {
-            return beta_careful(x, y, period, origin, states);
-        }
-        states.record(end, n, |out| pass.append_state(out, origin + end));
-        from = end;
+    if !beta_span(&mut pass, 0, &x[1..n], &y[1..n], &mut ring, &mut out) {
+        drop((ring, out));
+        return beta_careful(x, y, period, origin, workspace);
     }
     // Retiring the final return can overflow the state after a valid reading.
     if pass.sums.iter().all(|a| a.value().is_finite()) {
-        return out;
+        return Ok(out);
     }
-    beta_careful(x, y, period, origin, states)
+    drop((ring, out));
+    beta_careful(x, y, period, origin, workspace)
 }
 
-/// The numerical state between two publication boundaries of a batch pass.
+/// The numerical state of a batch pass.
 #[derive(Clone, Copy)]
 struct BetaPass {
     sums: [Csum; 4],
@@ -90,13 +72,6 @@ struct BetaPass {
     shift: (f64, f64),
     prev: (f64, f64),
     next_slot: usize,
-}
-
-impl BetaPass {
-    fn append_state(&self, out: &mut Vec<f64>, pos: usize) {
-        Slide::append_components(out, self.sums, 0, pos);
-        out.push(self.y_peak);
-    }
 }
 
 volas_numeric::fma_dispatch! {
@@ -170,9 +145,9 @@ fn beta_careful(
     y: &[f64],
     period: usize,
     origin: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    beta_careful_with(x, y, period, origin, None, states)
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    beta_careful_with(x, y, period, origin, None, workspace)
 }
 
 #[cold]
@@ -183,25 +158,14 @@ fn beta_careful_with(
     period: usize,
     origin: usize,
     positions: Option<&[usize]>,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = x.len();
     let n_ret = n - 1;
     let p = period as f64;
-    states.restart();
-    let Some(mut out) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::require_workspace(states.workspace(), "beta recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "beta recovery"))
-    {
-        Ok(spill) => spill,
-        Err(err) => {
-            states.allocation_failed(err);
-            return Vec::new();
-        }
-    };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = out.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let memory = || volas_core::VolasError::Memory("cannot reserve beta recovery".into());
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::with_budget(Some(&spill));
     let mut y_peak = 0.0_f64;
@@ -220,10 +184,6 @@ fn beta_careful_with(
         }
     };
     let wide_ret = |t: usize| (wide_return([x[t], x[t + 1]]), wide_return([y[t], y[t + 1]]));
-    states.record(0, n, |buf| {
-        Slide::append_components(buf, shifted.state_sums(), bad, origin);
-        buf.push(y_peak);
-    });
     for j in 0..n_ret {
         let anchor = match positions {
             Some(pos) => {
@@ -247,34 +207,28 @@ fn beta_careful_with(
         let ok = complete(x, y, j);
         let entering = if ok {
             if !anchor && peak_win.try_advance(j, period, sq).is_err() {
-                states.allocation_failed(memory());
-                return Vec::new();
+                return Err(memory());
             }
             Some(terms)
         } else {
             bad += 1;
             if !anchor && peak_win.try_advance(j, period, 0.0).is_err() {
-                states.allocation_failed(memory());
-                return Vec::new();
+                return Err(memory());
             }
             None
         };
         let full = j + 1 >= period;
         let start = (j + 1).saturating_sub(period);
         let peak_cell = Cell::new(y_peak);
-        let cur_sums = match shifted.try_step(anchor, full, start..=j, None, entering, |t| {
-            let (t_terms, t_sq) = beta_terms(beta_returns::<true>(x, y, t), k);
-            if anchor {
-                peak_cell.set(peak_cell.get().max(t_sq));
-            }
-            complete(x, y, t).then_some(t_terms)
-        }) {
-            Ok(sums) => sums,
-            Err(_) => {
-                states.allocation_failed(memory());
-                return Vec::new();
-            }
-        };
+        let cur_sums = shifted
+            .try_step(anchor, full, start..=j, None, entering, |t| {
+                let (t_terms, t_sq) = beta_terms(beta_returns::<true>(x, y, t), k);
+                if anchor {
+                    peak_cell.set(peak_cell.get().max(t_sq));
+                }
+                complete(x, y, t).then_some(t_terms)
+            })
+            .map_err(|_| memory())?;
         if anchor {
             y_peak = peak_cell.get();
             if peak_win
@@ -289,8 +243,7 @@ fn beta_careful_with(
                 })
                 .is_err()
             {
-                states.allocation_failed(memory());
-                return Vec::new();
+                return Err(memory());
             }
         }
         if full {
@@ -299,8 +252,7 @@ fn beta_careful_with(
                     .try_advance_passthrough(j, period, n_ret, &plain_ret, &wide_ret)
                     .is_err()
             {
-                states.allocation_failed(memory());
-                return Vec::new();
+                return Err(memory());
             }
             let v = if bad != 0 {
                 f64::NAN
@@ -310,13 +262,9 @@ fn beta_careful_with(
             }) {
                 value
             } else {
-                match amort.try_step(j, period, n_ret, &plain_ret, &wide_ret) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        states.allocation_failed(memory());
-                        return Vec::new();
-                    }
-                }
+                amort
+                    .try_step(j, period, n_ret, &plain_ret, &wide_ret)
+                    .map_err(|_| memory())?
             };
             out[j + 1] = v;
             let old = j + 1 - period;
@@ -325,19 +273,14 @@ fn beta_careful_with(
                     .try_retire(beta_terms(beta_returns::<true>(x, y, old), k).0)
                     .is_err()
                 {
-                    states.allocation_failed(memory());
-                    return Vec::new();
+                    return Err(memory());
                 }
             } else {
                 bad -= 1;
             }
         }
-        states.record(j + 1, n, |buf| {
-            Slide::append_components(buf, shifted.state_sums(), bad, origin + j + 1);
-            buf.push(y_peak);
-        });
     }
-    out
+    Ok(out)
 }
 
 /// The one-bar return of `arr` at bar `i` (`>= 1`); 0 after a zero price (tested exactly:
@@ -461,7 +404,7 @@ fn beta_recover_at(
 ) -> volas_core::Result<f64> {
     #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_work(period);
-    let spill = crate::admission::admit_wide_spill(period, workspace, resident, "beta quotient recovery")?;
+    let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
     let rows = j + 1 - period..=j;
     centered_quotient_ratio(
         rows.map(|i| {

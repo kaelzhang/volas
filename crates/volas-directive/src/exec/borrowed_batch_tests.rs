@@ -19,15 +19,16 @@ fn borrowed_batch_matches_the_planned_values_and_admits_its_output() {
     for options in [
         IndicatorOptions::default(),
         IndicatorOptions {
-            window_clock: volas_core::Clock::Positions,
-            recursive_clock: volas_core::Clock::Positions,
+            window_clock: volas_compute::Clock::Positions,
+            recursive_clock: volas_compute::Clock::Positions,
             nan_policy: volas_core::NanPolicy::Raise,
         },
     ] {
         for expr in ["ma:8", "ma:8@open", "ema:8", "sum:8", "sum:8@open"] {
             let node = parse(expr).unwrap();
             let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-            let frame = Frame::from(&df).with_origin(391).with_options(options);
+            let ws = MemoryBudget::host_default().workspace("test");
+            let frame = Frame::new(&df, &ws).with_origin(391).with_options(options);
             let mut short = MemoryBudget::with_cap(Some(1));
             let rejected = execute_borrowed_batch(frame, bound.node(), &mut short).unwrap();
             assert!(matches!(rejected, Err(VolasError::Memory(_))), "{expr}");
@@ -46,7 +47,8 @@ fn borrowed_batch_matches_the_planned_values_and_admits_its_output() {
 #[test]
 fn borrowed_batch_leaves_other_inputs_and_errors_to_the_plan() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 5.0]));
-    let frame = Frame::from(&df);
+    let ws = MemoryBudget::host_default().workspace("test");
+    let frame = Frame::new(&df, &ws);
     let mut budget = MemoryBudget::host_default();
     for expr in ["ma:3,7", "ema:2@(close + 1)", "sum:2@(ma:2)", "sum:2@missing", "sum:2 + 1", "beta:2@close,open"] {
         let node = parse(expr).unwrap();
@@ -57,7 +59,7 @@ fn borrowed_batch_leaves_other_inputs_and_errors_to_the_plan() {
     assert!(matches!(parse("sum:2@close,open"), Err(VolasError::Directive(_))));
 
     let options = IndicatorOptions {
-        recursive_clock: volas_core::Clock::Positions,
+        recursive_clock: volas_compute::Clock::Positions,
         ..Default::default()
     };
     let node = parse("sum:2@(ma:3,7)").unwrap();
@@ -79,7 +81,8 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
         let df = frame(close);
         let node = parse("sum:2").unwrap();
         let bound = crate::bind::bind_for_execution(&df, &node).unwrap();
-        assert!(execute_borrowed_batch((&df).into(), bound.node(), &mut MemoryBudget::host_default()).is_none());
+        let ws = MemoryBudget::host_default().workspace("test");
+        assert!(execute_borrowed_batch(Frame::new(&df, &ws), bound.node(), &mut MemoryBudget::host_default()).is_none());
     }
 
     let mut df = crate::live::LiveFrame::new(frame(Column::f64(vec![1.0, 2.0, 4.0]))).unwrap();
@@ -89,14 +92,16 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
         .unwrap().publish(&mut df).unwrap();
     let node = parse("sum:2@cached").unwrap();
     let bound = crate::bind_frame(&node, &|name| df.frame().has_column(name)).unwrap();
-    assert!(execute_borrowed_batch(Frame::from(df.frame()).with_proof(&df), bound.node(), &mut MemoryBudget::host_default()).is_none());
+    let ws = MemoryBudget::host_default().workspace("test");
+    assert!(execute_borrowed_batch(Frame::new(df.frame(), &ws).with_proof(&df), bound.node(), &mut MemoryBudget::host_default()).is_none());
     assert_eq!(execute(df.frame(), &bound, options).unwrap().get_f64(2), 6.0);
 }
 
 #[test]
 fn sum_plans_sliced_and_owned_derived_inputs() {
     let df = frame(Column::f64(vec![1.0, 2.0, 4.0, 8.0]));
-    let (tail, resident) = df.slice_data_for_execution(1, df.height(), None, 0).unwrap();
+    let ws = volas_core::MemoryBudget::host_default().workspace("frame slice");
+    let (tail, resident) = df.slice_data_for_execution(1, df.height(), &ws, 0).unwrap();
     assert!(resident > 0);
     let options = IndicatorOptions::default();
     for (text, expected) in [("sum:2", 12.0), ("sum:2@(close + 1)", 14.0)] {

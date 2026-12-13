@@ -175,10 +175,10 @@ impl AnchorStore {
 
     #[cfg(test)]
     fn from_points(points: Vec<Checkpoint>, resident: u128) -> Result<Self> {
-        Self::from_points_in(points, resident, &mut MemoryBudget::host_default())
+        Self::from_points_in(points, resident, false, &mut MemoryBudget::host_default())
     }
 
-    fn from_points_in(points: Vec<Checkpoint>, resident: u128, budget: &mut MemoryBudget) -> Result<Self> {
+    fn from_points_in(points: Vec<Checkpoint>, resident: u128, staged: bool, budget: &mut MemoryBudget) -> Result<Self> {
         let grid = dense_grid(&points);
         let len = points.len();
         let counts = bank_sizes(&points);
@@ -188,7 +188,7 @@ impl AnchorStore {
         let bytes = bank_count as u128 * (size_of::<AnchorChunk>() + share_bytes::<CheckpointBank>()) as u128
             + bank_points as u128 * size_of::<Checkpoint>() as u128;
         let resident = resident.saturating_add(points.capacity() as u128 * size_of::<Checkpoint>() as u128)
-            .saturating_add(points_resident(points.iter()));
+            .saturating_add(if staged { 0 } else { points_resident(points.iter()) });
         let workspace = anchor_workspace_in("anchor checkpoint banks", len, resident, bytes, budget)?;
         let mut chunks = workspace.alloc_vec(bank_count, 0)?;
         let mut live = chunks.capacity() as u128 * size_of::<AnchorChunk>() as u128;
@@ -718,22 +718,21 @@ impl Anchors {
     pub fn keep_all(&self, checkpoints: Vec<Checkpoint>) -> Result<()> {
         self.keep_all_in(checkpoints, &mut MemoryBudget::host_default())
     }
-    pub(crate) fn keep_all_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> {
-        self.keep_all_after_in(checkpoints, budget, false, |_| Ok(()))
-    }
+    pub(crate) fn keep_all_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, false, |_| Ok(())) }
+    pub(crate) fn keep_staged_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, true, |_| Ok(())) }
     pub(in crate::live) fn keep_all_after<T>(
         &self, incoming: Vec<Checkpoint>, cap: Option<u64>, commit: impl FnOnce(u128) -> Result<T>,
     ) -> Result<T> {
-        self.keep_all_after_in(incoming, &mut MemoryBudget::with_cap(cap), cap.is_some(), commit)
+        self.keep_all_after_in(incoming, &mut MemoryBudget::with_cap(cap), cap.is_some(), false, commit)
     }
     fn keep_all_after_in<T>(
-        &self, mut incoming: Vec<Checkpoint>, budget: &mut MemoryBudget, track_live: bool,
+        &self, mut incoming: Vec<Checkpoint>, budget: &mut MemoryBudget, track_live: bool, staged: bool,
         commit: impl FnOnce(u128) -> Result<T>,
     ) -> Result<T> {
         if incoming.is_empty() { return commit(0); }
         if !incoming.windows(2).all(|pair| pair[0].at <= pair[1].at) {
-            let resident = incoming.capacity() as u128 * size_of::<Checkpoint>() as u128
-                + points_resident(incoming.iter());
+            let payload = if staged { 0 } else { points_resident(incoming.iter()) };
+            let resident = incoming.capacity() as u128 * size_of::<Checkpoint>() as u128 + payload;
             let count = incoming.len();
             let bytes = count as u128 * size_of::<(usize, Checkpoint)>() as u128;
             let space = anchor_workspace_in("unordered anchor checkpoints", count, resident, bytes, budget)?;
@@ -749,7 +748,7 @@ impl Anchors {
         }
         let mut held = self.memo(budget)?.get().lock().expect("anchors lock");
         let current = held.read();
-        let incoming = AnchorStore::from_points_in(incoming, current.index().retained_bytes(), budget)?;
+        let incoming = AnchorStore::from_points_in(incoming, current.index().retained_bytes(), staged, budget)?;
         if current.len == 0 || current.position(current.len - 1) < incoming.position(0) {
             return held.update(incoming, budget, |incoming| (incoming.chunks.len(), incoming.index().retained_bytes()),
                 |store, incoming, detached, budget| store.extend_after(incoming, budget, track_live, detached, commit));

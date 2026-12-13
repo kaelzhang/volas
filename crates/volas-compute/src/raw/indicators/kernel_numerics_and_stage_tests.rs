@@ -3,16 +3,14 @@
 //! public raw / stage entry admission and boundary consistency.
 
 use crate::indicators as prod;
-use crate::pass::States;
 use crate::raw::codec_test_support::{capture_words, column_values_with, resume_one, workspace as test_ws};
 use crate::raw::indicators as raw;
 use crate::raw::indicators::test_support::{budget, col, obs_options, prop_options, values};
 use crate::window;
 use crate::{IndicatorCodec, IndicatorKernel};
 use volas_core::missing::InputFact;
-use volas_core::{
-    Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, Validity,
-};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, Validity};
+use crate::{Clock, IndicatorOptions};
 
 const NORMAL_MIN: f64 = f64::MIN_POSITIVE; // 2^-1022
 const SUBNORMAL_UNIT: f64 = f64::from_bits(1); // 2^-1074
@@ -21,7 +19,7 @@ fn ttm_squeeze_on_f64(
     h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
 ) -> Vec<f64> {
     let ws = crate::raw::codec_test_support::workspace();
-    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], origin, Some(&ws)).unwrap()
+    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], origin, &ws).unwrap()
 }
 
 fn assert_close(got: f64, want: f64, rel: f64, label: &str) {
@@ -255,10 +253,11 @@ fn recursive_ppo_handles_overshooting_mas_above_f64_max() {
     xs.extend([1.0; 20]);
     let scaled: Vec<f64> = xs.iter().map(|&x| x * 2.0_f64.powi(-10)).collect();
 
+    let ws = test_ws();
     for (matype, rows) in [(3usize, &[37usize, 38][..]), (4, &[36, 37]), (8, &[40, 42])] {
         let ppo = raw::RecursivePpo::new(3, 6, matype).unwrap();
-        let got = ppo.pass(&xs, 0, false, &mut ());
-        let ref_s = ppo.pass(&scaled, 0, false, &mut ());
+        let got = ppo.pass(&xs, 0, false, &ws).unwrap();
+        let ref_s = ppo.pass(&scaled, 0, false, &ws).unwrap();
         let mut st = ppo.state(&xs[..32], 0).unwrap();
         let mut next = vec![0.0; st.len()];
         let mut stepped = vec![f64::NAN; 32];
@@ -419,7 +418,7 @@ fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
     let st = capture_words(wvad_k.clone(), &[&o[..1], &h[..1], &l[..1], &c[..1], &v[..1]], 0).unwrap();
     assert_eq!(resume_one(wvad_k, &[&o, &h, &l, &c, &v], 0, 1, &st).unwrap().0, q, "wvad step");
     assert_eq!(
-        raw::wvad_pass_with(&[0.0, 0.0], &[2.0, 2.0], &[0.0, 0.0], &[1.0, 1.0], &[10.0, 10.0], 2, 0, Some(InputFact::WithinBand), &mut ())[1],
+        raw::wvad_pass_with(&[0.0, 0.0], &[2.0, 2.0], &[0.0, 0.0], &[1.0, 1.0], &[10.0, 10.0], 2, 0, Some(InputFact::WithinBand), &test_ws()).unwrap()[1],
         10.0
     );
 
@@ -583,13 +582,15 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
 fn trima_pass_period_one_state_matches_trima_step() {
     let xs = [1.0, 2.0, 3.0, 4.0];
     let stage = raw::MaStage::new(1, 5).unwrap();
-    let mut states = States::default();
-    let _ = raw::trima_pass(&xs[..3], 1, 0, &mut states);
-    let st = states.after.unwrap();
-    let expected = stage.state(3, 0, |j| xs[j]).unwrap();
-    assert_eq!(st.len(), expected.len());
-    let mut next = vec![0.0; st.len()];
-    assert_eq!(stage.step(3, |j| xs[j], &st, &mut next), Some(4.0));
+    let ws = test_ws();
+    let k = IndicatorKernel::MovingAverage(stage);
+    let codec = IndicatorCodec::new(k.clone(), prop_options()).unwrap();
+    let xc = col(&xs);
+    let pass = codec.capture_pass(&[&xc], 0, 0..3, &[], &ws).unwrap();
+    let expected = capture_words(k, &[&xs[..3]], 0).unwrap();
+    assert_eq!(pass.after, expected);
+    let mut state = codec.restore(&pass.after, &ws).unwrap();
+    assert_eq!(codec.advance_row(&mut state, 3, &[Some(xs[3])], Clock::Observations, &ws).unwrap(), crate::resume::StepOutcome::Value(Some(4.0)));
 }
 
 #[test]
@@ -611,7 +612,8 @@ fn kama_and_kama_final_state_agree_on_leading_nan() {
 
 #[test]
 fn tsi_and_mass_index_wide_recovery_handles_embedded_nan() {
-    use volas_core::{Column, IndicatorOptions, MemoryBudget, Validity};
+    use volas_core::{Column, MemoryBudget, Validity};
+    use crate::IndicatorOptions;
     let with_gap = |values: &[f64]| {
         let valid = Validity::from_valid_iter(values.len(), values.iter().map(|value| !value.is_nan())).unwrap();
         Column::f64_with(values.to_vec(), valid).unwrap()
@@ -795,7 +797,8 @@ fn ma_stage_read_wide_refuses_malformed_states() {
         // Valid seeded state recovers the exact overshooting Wide value.
         let mut xs = vec![-1.75e308; 20];
         xs.extend([1.75e308; 4]);
-        let st = stage.state(xs.len(), 0, |i| xs[i]).unwrap();
+        let spill = volas_numeric::SpillBudget::new(1 << 20);
+        let st = stage.state(xs.len(), 0, |i| xs[i], &spill).unwrap();
         let scaled: Vec<f64> = xs.iter().map(|&x| x * 0.0625).collect();
         let want = values(prod::generic_ma(&col(&scaled), 2, kind, 0, prop_options(), &mut budget()).unwrap()).last().copied().unwrap();
         let got_wide = stage.read_wide(&st, f64::INFINITY).unwrap();
@@ -806,10 +809,11 @@ fn ma_stage_read_wide_refuses_malformed_states() {
     // Non-overshooting finite and recursive stages also admit state shape.
     let sma = raw::MaStage::new(3, 0).unwrap();
     assert!(sma.read_wide(&[], f64::INFINITY).is_none());
-    let sma_st = sma.state(3, 0, |i| i as f64).unwrap();
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let sma_st = sma.state(3, 0, |i| i as f64, &spill).unwrap();
     assert_eq!(sma.read_wide(&sma_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
     let ema = raw::MaStage::new(2, 1).unwrap();
-    let ema_st = ema.state(3, 0, |i| i as f64).unwrap();
+    let ema_st = ema.state(3, 0, |i| i as f64, &spill).unwrap();
     assert_eq!(ema.read_wide(&ema_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
 }
 

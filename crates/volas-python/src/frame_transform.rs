@@ -48,23 +48,62 @@ pub(crate) fn apply_column_op(
     role: &'static str,
     apply: impl FnMut(usize, &Column) -> PyResult<Column>,
 ) -> PyResult<PyDataFrame> {
-    let cols = df.map_columns(op, role, apply).map_err(pyerr)??;
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let cols = df.map_columns(op, role, &mut budget, apply).map_err(pyerr)??;
     cells(df, cols)
 }
 
 #[pymethods]
 impl PyDataFrame {
 
-    /// Element-wise membership in `values` -> a boolean frame (pandas `isin`).
+    /// Element-wise membership in `values` -> a boolean frame (pandas `isin`),
+    /// following `==` admission per column.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let probe = pyany_to_column(values, None)?;
-        py.detach(|| {
-            let mut budget = volas_core::MemoryBudget::host_default();
-            apply_column_op(df, volas_core::ColumnOp::IsIn, "membership frame bytes", |_, col| {
-                col.isin(&probe, &mut budget).map_err(pyerr)
+        let all_datetime = !df.columns().is_empty()
+            && df.columns().iter().all(|c| c.dtype() == volas_core::DType::Datetime);
+        let probe = match pyany_to_column(values, None) {
+            Ok(col) => col,
+            Err(err)
+                if all_datetime && err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) =>
+            {
+                match crate::series_transform::parse_datetime_sequence_probe(values)? {
+                    Some(parsed) => parsed,
+                    None => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let mut by_dtype = crate::cell_scalar::PerDType::<volas_core::Column>::new();
+        let probes: Vec<volas_core::Column> = df
+            .columns()
+            .iter()
+            .map(|col| {
+                let dt = col.dtype();
+                by_dtype
+                    .get_or_try_init(dt, || {
+                        Ok(match crate::series_transform::admit_isin_probe(dt, &probe)? {
+                            std::borrow::Cow::Borrowed(_) => probe.clone(),
+                            std::borrow::Cow::Owned(parsed) => parsed,
+                        })
+                    })
+                    .cloned()
             })
-        })
+            .collect::<PyResult<_>>()?;
+        let out = py
+            .detach(|| {
+                let mut budget = volas_core::MemoryBudget::host_default();
+                let mut scope = budget.scope();
+                let mut cols = Vec::with_capacity(df.width());
+                for (col, col_probe) in df.columns().iter().zip(&probes) {
+                    cols.push(col.isin(col_probe, &mut scope)?);
+                }
+                let frame = df.same_schema(cols, (**df.index()).clone())?;
+                scope.commit();
+                Ok::<_, volas_core::VolasError>(frame)
+            })
+            .map_err(pyerr)?;
+        PyDataFrame::plain(out)
     }
     /// Replace cells equal to `to_replace` with `value`, per column,
     /// dtype-preserving; a matched column that cannot hold the replacement raises.
@@ -96,21 +135,10 @@ impl PyDataFrame {
     /// Linear interpolation per numeric column. Leading and trailing gaps stay missing.
     pub(crate) fn interpolate(&self, py: Python<'_>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        py.detach(|| {
-            let plan = volas_core::ColumnOpPlan::for_columns(
-                df.columns(), volas_core::ColumnOp::Interpolate, "interpolated frame bytes",
-            );
-            let mut budget = volas_core::MemoryBudget::host_default();
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope).map_err(pyerr)?;
-            let cols = df.columns().iter().enumerate().map(|(pos, col)| {
-                let slot = admitted.slot(pos);
-                col.interpolate_admitted(admitted.plan_mut(), slot).map_err(pyerr)
-            }).collect::<PyResult<Vec<_>>>()?;
-            admitted.finish();
-            scope.commit();
-            cells(df, cols)
-        })
+        let out = py
+            .detach(|| df.interpolate_in_budget(&mut volas_core::MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        PyDataFrame::plain(out)
     }
     /// A fixed-window rolling aggregator over every numeric column (pandas
     /// `df.rolling(window, min_periods, center)`). Compatibility surface —
@@ -213,6 +241,11 @@ impl PyDataFrame {
         let mut budget = volas_core::MemoryBudget::host_default();
         let cols = df.columns().iter().map(|col| {
             if col.nan_count() == 0 {
+                if let Some(fill) = &fill {
+                    if matches!(col.dtype(), volas_core::DType::F32 | volas_core::DType::F64) {
+                        fill.with_replacement(col.dtype(), |_| Ok(()))?;
+                    }
+                }
                 return Ok(col.clone());
             }
             match &fill {

@@ -72,7 +72,7 @@ pub(in crate::exec_resume) fn cache_endpoints(
     before: Option<&Vec<f64>>,
 ) -> Result<[Option<StateBuffer>; 2]> {
     let words = (after.capacity() as u128 + before.map_or(0, Vec::capacity) as u128) * 8;
-    let storage = frame.storage().expect("cache execution is admitted");
+    let storage = frame.storage();
     let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit("cache recurrence endpoints", words, HEADER_BYTES)?)?;
     let mut committed = None;
     StateBuffer::stage_inline(

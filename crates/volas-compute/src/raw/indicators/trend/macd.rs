@@ -24,24 +24,24 @@ fn macd_line_in(
     close: &[f64],
     fast: usize,
     slow: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     // TA-Lib MACD line = fast EMA - slow EMA (SMA-seeded EMAs). Best practice: the
     // line is emitted from its natural start (the slow EMA's first valid row), not
     // delayed to the signal line's start as TA-Lib's aligned 3-output form does.
     // `ema_diff_seeded_in` fuses both EMAs into one interleaved pass (ILP over the two
     // independent recurrences) and emits the difference directly.
-    kernels::ema_diff_seeded_in(close, fast, slow, states)
+    kernels::ema_diff_seeded_in(close, fast, slow, workspace)
 }
 
 pub(crate) fn macd_pass(
     close: &[f64],
     fast: usize,
     slow: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let (fast, slow) = oscillator_periods(fast, slow);
-    macd_line_in(close, fast, slow, states)
+    macd_line_in(close, fast, slow, workspace)
 }
 
 pub(crate) fn macd_signal_pass(
@@ -49,17 +49,14 @@ pub(crate) fn macd_signal_pass(
     fast: usize,
     slow: usize,
     signal: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let (fast, slow) = oscillator_periods(fast, slow);
-    let line = macd_line_in(close, fast, slow, states);
-    if line.len() != close.len() {
-        return Vec::new();
-    }
+    let line = macd_line_in(close, fast, slow, workspace)?;
     if line.iter().any(|x| x.is_infinite()) {
-        return macd_signal_scaled(close, line, fast, slow, signal, false);
+        return macd_signal_scaled(close, line, fast, slow, signal, false, workspace);
     }
-    macd_signal_line(line, signal)
+    Ok(macd_signal_line(line, signal))
 }
 
 pub(crate) fn macd_histogram_pass(
@@ -67,25 +64,17 @@ pub(crate) fn macd_histogram_pass(
     fast: usize,
     slow: usize,
     signal: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let (fast, slow) = oscillator_periods(fast, slow);
-    let mut line = macd_line_in(close, fast, slow, states);
-    if line.len() != close.len() {
-        return Vec::new();
-    }
+    let mut line = macd_line_in(close, fast, slow, workspace)?;
     if line.iter().any(|x| x.is_infinite()) {
-        return macd_signal_scaled(close, line, fast, slow, signal, true);
+        return macd_signal_scaled(close, line, fast, slow, signal, true, workspace);
     }
     let line_bytes = line.capacity() as u128 * size_of::<f64>() as u128;
-    let sig = states.with_resident(line_bytes, |states| {
-        kernels::ema_seeded_in(&line, signal, states)
-    });
-    if sig.len() != line.len() {
-        return Vec::new();
-    }
+    let sig = kernels::ema_seeded_in(&line, signal, &workspace.with_resident(line_bytes))?;
     for (x, s) in line.iter_mut().zip(sig) { *x -= s; }
-    line
+    Ok(line)
 }
 
 /// Consume the owned line into its selected signal output. The seed and each EMA
@@ -173,18 +162,21 @@ fn macd_signal_scaled(
     slow: usize,
     signal: usize,
     histogram: bool,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     if signal == 0 {
         out.fill(f64::NAN);
-        return out;
+        return Ok(out);
     }
+    let out_bytes = out.capacity() as u128 * size_of::<f64>() as u128;
+    let spill = crate::admission::admit_wide_spill(signal, workspace, out_bytes)?;
     let (sf, mut pf) = kernels::sma_seed(close, fast).expect("infinite line implies seeded fast EMA");
     let (ss, mut ps) = kernels::sma_seed(close, slow).expect("infinite line implies seeded slow EMA");
     let (kf, ks, ksig) = (ema_k(fast), ema_k(slow), ema_k(signal));
     for &x in &close[sf + 1..=ss] {
         pf = smoothing::ema(pf, x, kf);
     }
-    let mut sig_sum = volas_numeric::wide::WideSum::default();
+    let mut sig_sum = volas_numeric::wide::WideExpansion::with_budget(Some(&spill));
     let mut sig_cnt = 0usize;
     let mut seed_overflow = false;
     let mut seed_idx = None;
@@ -198,7 +190,11 @@ fn macd_signal_scaled(
             if diff.is_infinite() && pf.is_finite() && ps.is_finite() {
                 seed_overflow = true;
             }
-            sig_sum.add(volas_numeric::wide::Wide::difference(pf, ps));
+            if sig_sum.try_add(volas_numeric::wide::Wide::difference(pf, ps)).is_err() {
+                return Err(volas_core::VolasError::Memory(
+                    "cannot reserve MACD signal recovery".into(),
+                ));
+            }
             sig_cnt += 1;
             if sig_cnt == signal {
                 seed_idx = Some(i);
@@ -208,14 +204,18 @@ fn macd_signal_scaled(
     }
     let Some(si) = seed_idx else {
         out.fill(f64::NAN);
-        return out;
+        return Ok(out);
     };
     let mut st = if !seed_overflow {
         let (_, sig_plain) = kernels::sma_seed(&out[..=si], signal)
             .expect("counted signal non-NaN rows");
         ScaledState::plain([pf, ps, sig_plain])
     } else {
-        let sig_wide = sig_sum.mean(signal);
+        let Ok(sig_wide) = sig_sum.try_mean(signal) else {
+            return Err(volas_core::VolasError::Memory(
+                "cannot reserve MACD signal recovery".into(),
+            ));
+        };
         let sig_val = sig_wide.value();
         if sig_val.is_finite() && pf.is_finite() && ps.is_finite() && (pf - ps).is_finite() {
             ScaledState::plain([pf, ps, sig_val])
@@ -228,6 +228,6 @@ fn macd_signal_scaled(
     for (dst, &x) in out[si + 1..].iter_mut().zip(&close[si + 1..]) {
         *dst = macd_signal_step_row(&mut st, x, kf, ks, ksig, histogram);
     }
-    out
+    Ok(out)
 }
 

@@ -8,7 +8,7 @@ use allocation::{measure, measure_peak};
 use volas_core::{
     ArithOp, BinOp, BoolOp, CastTarget, ClipBound, CmpOp, Column, ColumnOp, ColumnOpPlan,
     ColumnView, DType, DataFrame, MemoryBudget, NanPolicy, Operand, RankMethod, Reduction,
-    ReductionOptions, Scalar, Tz, UnaryOp, VolasError, WindowOutputKind,
+    ReductionOptions, Scalar, Tz, UnaryOp, VolasError,
 };
 
 /// 65536 float64 rows (512 KiB) keep every row-sized buffer — a bool mask
@@ -278,7 +278,8 @@ fn a_frame_refuses_its_combined_outputs_before_producing_a_column() {
     let frame = DataFrame::new(names, vec![shared; width], None).unwrap();
     let mut produced = 0;
     // The kernel only counts its calls: the refusal must come before any.
-    let out = frame.map_columns(ColumnOp::Unary(UnaryOp::Abs), "absolute frame bytes", |_, c| {
+    let mut budget = MemoryBudget::host_default();
+    let out = frame.map_columns(ColumnOp::Unary(UnaryOp::Abs), "absolute frame bytes", &mut budget, |_, c| {
         produced += 1;
         Ok::<_, VolasError>(c.clone())
     });
@@ -367,10 +368,11 @@ fn a_frame_maps_its_columns_inside_one_admission_and_returns_the_kernel_error() 
     )
     .unwrap();
     let op = ColumnOp::Unary(UnaryOp::Abs);
-    let out = frame.map_columns(op, "absolute frame bytes", |_, c| c.abs()).unwrap().unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let out = frame.map_columns(op, "absolute frame bytes", &mut budget, |_, c| c.abs()).unwrap().unwrap();
     assert_eq!(out[0].as_f64().unwrap(), &[1.5, 2.0]);
     assert_eq!(out[1].as_i64().unwrap(), &[3, 4]);
-    let refused = frame.map_columns(op, "absolute frame bytes", |pos, c| {
+    let refused = frame.map_columns(op, "absolute frame bytes", &mut budget, |pos, c| {
         if pos == 1 { Err("second column") } else { Ok(c.clone()) }
     });
     assert_eq!(refused.unwrap().unwrap_err(), "second column");
@@ -384,7 +386,6 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
     let values = Column::f64(vec![0.25, 4.0]);
     let flags = Column::bool_from_options([Some(true), None]);
     let ops = [
-        (&values, ColumnOp::Astype(DType::F32), "cast values"),
         (&values, ColumnOp::Interpolate, "interpolated values"),
         (&values, ColumnOp::IsIn, "membership values"),
         (&values, ColumnOp::Compare, "compared values"),
@@ -402,15 +403,6 @@ fn an_operation_computed_elsewhere_runs_under_its_own_plan() {
             Ok(_) => panic!("{op:?} admitted against an empty budget"),
         }
     }
-    let window = ColumnOp::WindowAgg(WindowOutputKind::F64);
-    assert_eq!(window.role(), "windowed values");
-    let plan = ColumnOpPlan::for_columns(std::slice::from_ref(&values), window, window.role());
-    let mut empty = MemoryBudget::with_cap(Some(0));
-    {
-        let mut scope = empty.scope();
-        assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(message)) if message.contains("windowed values")));
-    }
-    assert_eq!(empty.committed(), 0);
     // A cast and an ingestion name their own storage through the target's action.
     let ingest = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
     assert_eq!(ingest.role(), "datetime values");
@@ -571,18 +563,18 @@ fn a_replacement_counts_its_rows_then_admits_the_rewritten_column() {
         for missing in [false, true] {
             let cell = if missing { Column::na_of(col.dtype(), 1).unwrap() } else { col.take(&[6]).unwrap() };
             let hit = |i: usize| i % 3 == 1;
-            let planned = col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap();
+            let planned = col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap();
             let peak = plan_peak(&col, planned.op());
             check(&format!("{kind} replace (missing {missing})"), peak, |budget| {
-                col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().run_in_budget(budget)
+                col.plan_replace(hit, || Ok::<_, VolasError>(cell.clone())).unwrap().unwrap().run_in_budget(budget)
             });
         }
         // No row matches: the column is shared back and the cell never built.
-        let unmatched = col.plan_replace(|_| false, || Err::<Column, _>("never built")).unwrap();
+        let unmatched = col.plan_replace(|_| false, || Err::<Column, _>("never built")).unwrap().unwrap();
         assert_eq!(unmatched.op(), ColumnOp::Replace { matched: 0, payload: 0, missing: false });
         let (out, _, bytes) = measure(|| unmatched.run());
         assert!(out.unwrap().equals(&col) && bytes < 1024, "{kind}: {bytes}");
-        assert_eq!(col.plan_replace(|_| true, || Err::<Column, _>("value")).err(), Some("value"));
+        assert_eq!(col.plan_replace(|_| true, || Err::<Column, _>("value")).unwrap().err(), Some("value"));
     }
 }
 

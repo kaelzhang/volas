@@ -268,10 +268,9 @@ mod tests {
                 d
             };
             let n = 100usize;
-            let data_bytes = (n * 8) as u128;
-            let host = u128::from(volas_core::host_memory());
+            let data_bytes = (n * 8) as u64;
             // Leave room for label storage (800 B) but not for the temporary HashSet (1152 B).
-            let mut budget_unord = PickleBudget { used: host - data_bytes - 100, ..PickleBudget::new() };
+            let mut budget_unord = PickleBudget::with_cap(data_bytes + 100);
             let unord_vals: Vec<i64> = (0..n as i64).step_by(2).chain((1..n as i64).step_by(2)).collect();
             let err = IndexPlan::admit(make_idx(unord_vals).as_any(), &mut budget_unord)
                 .err()
@@ -279,7 +278,7 @@ mod tests {
             assert!(err.is_instance_of::<PyMemoryError>(py));
 
             // Strictly increasing index needs no HashSet, so the same tight budget admits it.
-            let mut budget_mono = PickleBudget { used: host - data_bytes - 100, ..PickleBudget::new() };
+            let mut budget_mono = PickleBudget::with_cap(data_bytes + 100);
             let mono_vals: Vec<i64> = (0..n as i64).collect();
             assert!(IndexPlan::admit(make_idx(mono_vals).as_any(), &mut budget_mono).is_ok());
         });

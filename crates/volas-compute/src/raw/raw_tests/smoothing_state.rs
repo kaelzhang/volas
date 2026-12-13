@@ -75,20 +75,21 @@ fn bound_checkpoint_refuses_wrong_output_width_without_writing() {
 
 #[test]
 fn zero_period_ema_has_no_values_and_nan_identity_publishes_activity() {
-    use crate::pass::KernelPass;
+    use crate::raw::codec_test_support::{capture_words_with, workspace};
     use crate::raw::indicators::ema_pass;
+    use crate::raw::indicators::test_support::{col, prop_options};
+    use crate::{IndicatorCodec, IndicatorKernel};
 
-    let result = ema_pass(&[1.0, 3.0], 0, &mut ());
+    let ws = workspace();
+    let result = ema_pass(&[1.0, 3.0], 0, &ws).unwrap();
     assert_eq!(result.len(), 2);
     assert!(result.into_iter().all(f64::is_nan));
     let data = [f64::NAN; 2];
-    let pass = KernelPass::run(|states| volas_core::Column::f64(ema_pass(&data, 1, states))).unwrap();
-    let codec = SmoothingCodec::ema(1);
-    let activity = codec.capture(&data).unwrap();
-    assert!(activity.value().is_nan());
-    let mut expected = Vec::new();
-    activity.snapshot_into(&mut expected);
-    assert_eq!(pass.before, expected);
+    let dc = col(&data);
+    let kernel = IndicatorKernel::Smoothing(SmoothingCodec::ema(1));
+    let codec = IndicatorCodec::new(kernel.clone(), prop_options()).unwrap();
+    let pass = codec.capture_pass(&[&dc], 0, 0..data.len(), &[], &ws).unwrap();
+    let expected = capture_words_with(kernel, prop_options(), &[&data], 0).unwrap();
     assert_eq!(pass.after, expected);
     assert!((0..data.len()).all(|row| pass.values.is_valid(row) && pass.values.get_f64(row).is_nan()));
 }
@@ -97,11 +98,12 @@ fn zero_period_ema_has_no_values_and_nan_identity_publishes_activity() {
 fn output_only_ema_propagates_a_nan_inside_the_seed() {
     use crate::raw::indicators::ema_pass;
 
+    let ws = crate::raw::codec_test_support::workspace();
     let mut prices = [3.0, 6.0, 9.0, 12.0, 15.0];
     for row in 0..3 {
         let saved = prices[row];
         prices[row] = f64::NAN;
-        assert!(ema_pass(&prices, 3, &mut ()).into_iter().all(f64::is_nan));
+        assert!(ema_pass(&prices, 3, &ws).unwrap().into_iter().all(f64::is_nan));
         prices[row] = saved;
     }
 }

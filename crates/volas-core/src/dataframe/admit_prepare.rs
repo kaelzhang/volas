@@ -48,6 +48,7 @@ impl FoldTargetPlan {
         }
         let mut slots = Vec::new();
         for (&(dst, _, _), value) in ops.iter().zip(values) {
+            crate::bounds::check_pos(dst, frame.width(), "column position")?;
             if !frame.fold_value_changed(dst, value) {
                 continue;
             }
@@ -76,6 +77,9 @@ impl FoldTargetPlan {
         ops: &'f [(usize, usize, CombineOp)],
         admitted: &mut AdmittedPlan,
     ) -> Result<FoldCleanup<'f>> {
+        for &(dst, _, _, _) in &self.slots {
+            crate::bounds::check_pos(dst, frame.width(), "column position")?;
+        }
         let guard = FoldCleanup { frame, ops, active: !self.slots.is_empty() };
         for &(dst, text_bytes, missing, slot) in &self.slots {
             guard.frame.columns[dst].prepare_growth_with_admitted(0, text_bytes, missing, true, admitted, slot)?;
@@ -137,7 +141,7 @@ impl DataFrame {
                 scope.commit();
                 Ok(PreparedRowAppend { index: PreparedFrameIndex::Unchanged })
             }
-            RowPlan::Append(tail) => self.prepare_plan_append_with_budget(rows, leads, tail.as_plan(), Some(budget)),
+            RowPlan::Append(tail) => self.prepare_plan_append_with_budget(rows, leads, tail.as_plan(), budget),
         }
     }
 
@@ -146,7 +150,7 @@ impl DataFrame {
         rows: &DataFrame,
         leads: bool,
         plan: &AppendPlan<'_>,
-        budget: Option<&mut MemoryBudget>,
+        budget: &mut MemoryBudget,
     ) -> Result<PreparedRowAppend> {
         let added = plan.appended();
         let replaces = plan.replaces();
@@ -156,14 +160,6 @@ impl DataFrame {
         let cols_ready = (added == 0 && !replaces)
             || self.column_growth_is_prepared(rows, leads, added, replaces, None);
         let index_ready = Arc::strong_count(&self.index) == 1 && self.index.is_growth_prepared(plan);
-        let mut default_budget;
-        let budget = match budget {
-            Some(budget) => budget,
-            None => {
-                default_budget = MemoryBudget::host_default();
-                &mut default_budget
-            }
-        };
         let mut scope = budget.scope();
         let index = if cols_ready && index_ready {
             PreparedFrameIndex::InPlace(PreparedIndex::InPlace)

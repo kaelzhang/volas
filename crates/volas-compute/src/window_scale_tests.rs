@@ -108,7 +108,8 @@ fn adaptive_ppo_scale_shifts_stay_bounded_in_work() {
     let mut kama_data = vec![1.0, 2.0, 2.0];
     kama_data.resize(1500, 0.0);
     let kama_ppo = RecursivePpo::new(2, 3, 6).unwrap();
-    let (kama_vals, kama_ops) = run_counted(200, || kama_ppo.pass(&kama_data, 0, false, &mut ()));
+    let ws = crate::raw::codec_test_support::workspace();
+    let (kama_vals, kama_ops) = run_counted(200, || kama_ppo.pass(&kama_data, 0, false, &ws).unwrap());
     assert!((*kama_vals.last().unwrap() - -40.24044773025634).abs() < 1e-11 && kama_ops > 0);
 
     // Wide seed window where endpoint / 1-bar differences overflow on the seed bar.
@@ -119,7 +120,7 @@ fn adaptive_ppo_scale_shifts_stay_bounded_in_work() {
     mama_data.resize(1600, 0.0);
     mama_data.push(1.0);
     let mama_ppo = RecursivePpo::new(1, 5, 7).unwrap();
-    let (mama_vals, mama_ops) = run_counted(4000, || mama_ppo.pass(&mama_data, 0, false, &mut ()));
+    let (mama_vals, mama_ops) = run_counted(4000, || mama_ppo.pass(&mama_data, 0, false, &ws).unwrap());
     assert_eq!(mama_vals[mama_vals.len() - 2], -100.0);
     assert_eq!(mama_vals[mama_vals.len() - 1], 100.0);
     assert!(mama_ops > 0);

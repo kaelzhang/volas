@@ -101,7 +101,8 @@ def test_na_fill_uses_explicit_target_representation(dtype):
     s = DataFrame({'x': [1, None]})['x']
     fill = 0.5
     if dtype == 'U20':
-        np.testing.assert_array_equal(s.to_numpy(dtype=dtype, na_value=fill), np.array(['1', '0.5'], dtype=dtype))
+        with pytest.raises(errors.DTypeError):
+            s.to_numpy(dtype=dtype, na_value=fill)
         fill = '0.5'
     elif dtype == 'bool':
         with pytest.raises(errors.DTypeError) as ei:

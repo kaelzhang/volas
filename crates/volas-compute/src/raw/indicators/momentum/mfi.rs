@@ -3,23 +3,23 @@ use super::*;
 use volas_core::missing::InputFact;
 use volas_numeric::window::SlidingWideSums;
 
-/// MFI batch pass with terminal-state publication.
-pub fn mfi_pass<S: crate::pass::StateSink>(
+/// MFI batch pass admitted under `workspace`.
+pub fn mfi_pass(
     high: &[f64],
     low: &[f64],
     close: &[f64],
     volume: &[f64],
     period: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
-    mfi_pass_with(high, low, close, volume, period, origin, None, states)
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    mfi_pass_with(high, low, close, volume, period, origin, None, workspace)
 }
 
 /// Batch pass using the caller's input fact. Prices and volumes inside
 /// the magnitude band keep every flow, subtotal and percentage numerator in range.
 #[allow(clippy::too_many_arguments)]
-pub fn mfi_pass_with<S: crate::pass::StateSink>(
+pub fn mfi_pass_with(
     high: &[f64],
     low: &[f64],
     close: &[f64],
@@ -27,40 +27,36 @@ pub fn mfi_pass_with<S: crate::pass::StateSink>(
     period: usize,
     origin: usize,
     fact: Option<InputFact>,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     match fact {
         Some(InputFact::WithinBand) => {
-            mfi_pass_rows::<true, S>(high, low, close, volume, period, origin, states)
+            mfi_pass_rows::<true>(high, low, close, volume, period, origin, workspace)
         }
-        _ => mfi_pass_rows::<false, S>(high, low, close, volume, period, origin, states),
+        _ => mfi_pass_rows::<false>(high, low, close, volume, period, origin, workspace),
     }
 }
 
-fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(
+fn mfi_pass_rows<const BANDED: bool>(
     high: &[f64],
     low: &[f64],
     close: &[f64],
     volume: &[f64],
     period: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     // The flow loop reads its inputs unchecked: inputs of unequal length line up no row.
     if !crate::missing::same_len(&[high, low, close, volume]) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n = close.len();
-    if period == 0 || period >= n || origin.checked_add(n - 1).is_none() {
-        return states.output(n, f64::NAN).unwrap_or_default();
+    if period == 0 || period >= n {
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
-    let Some(values) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &values);
-    let Some(mut ring) = crate::pass::scratch::<[f64; 2]>(states, period, live) else {
-        return Vec::new();
-    };
+    let values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = values.capacity() as u128 * 8;
+    let mut ring = workspace.alloc_vec::<[f64; 2]>(period, live)?;
     ring.resize(period, [0.0; 2]);
     // Single-write: NaN warm-up `[0, period)`, valid region written once via
     // `out.set`; `out.finish()` proves every slot was written.
@@ -73,9 +69,6 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(
     );
     let mut prev_tp = (h0 + l0 + c0) / 3.0;
     let mut sums = [Csum::default(); 2];
-    // Observe the flow already computed by the loop. If every flow fits this
-    // limit, both subtotals, their sum and the percentage numerator fit too.
-    // This proves the plain outputs without a separate scan of four columns.
     let flow_limit = volas_numeric::algebra::fit(period) * (f64::MAX / 128.0);
     let flow_span = flow_limit.to_bits() - f64::MIN_POSITIVE.to_bits();
     let mut clean = (BANDED
@@ -85,108 +78,60 @@ fn mfi_pass_rows<const BANDED: bool, S: crate::pass::StateSink>(
         && (l0 >= 0.0)
         && (c0 >= 0.0);
     let bars = [high, low, close, volume];
-    // Warm up in spans ending at requested snapshots, including the first bar,
-    // which has no flow. The value-only path warms the entire first window at once.
-    let mut warm = |rows: std::ops::Range<usize>,
-                    sums: &mut [Csum; 2],
-                    prev_tp: &mut f64,
-                    clean: &mut bool| {
-        for i in rows {
-            // SAFETY: `rows` is bounded by `StateSink::next_end(.., n) <= n`, and all OHLCV
-            // slices have verified length `n`, so `i < n`.
-            let (h, l, c) = (
-                unsafe { *high.get_unchecked(i) },
-                unsafe { *low.get_unchecked(i) },
-                unsafe { *close.get_unchecked(i) },
-            );
-            *clean &= (h >= 0.0) & (l >= 0.0) & (c >= 0.0);
-            let tp = (h + l + c) / 3.0;
-            // SAFETY: same `i < n == volume.len()` bound as above.
-            let volume = unsafe { *volume.get_unchecked(i) };
-            let flow = observed_flow::<BANDED>(h, l, c, tp, volume, flow_span, clean);
-            let signed = signed_flow_at(tp, *prev_tp, flow, &bars, i);
-            ring[i - 1] = signed;
-            for (sum, value) in sums.iter_mut().zip(signed) {
-                sum.add(value);
-            }
-            *prev_tp = tp;
+    for i in 1..period + 1 {
+        // SAFETY: `period + 1 <= n`, and all OHLCV slices have verified length `n`, so `i < n`.
+        let (h, l, c) = (
+            unsafe { *high.get_unchecked(i) },
+            unsafe { *low.get_unchecked(i) },
+            unsafe { *close.get_unchecked(i) },
+        );
+        clean &= (h >= 0.0) & (l >= 0.0) & (c >= 0.0);
+        let tp = (h + l + c) / 3.0;
+        // SAFETY: same `i < n == volume.len()` bound as above.
+        let volume = unsafe { *volume.get_unchecked(i) };
+        let flow = observed_flow::<BANDED>(h, l, c, tp, volume, flow_span, &mut clean);
+        let signed = signed_flow_at(tp, prev_tp, flow, &bars, i);
+        ring[i - 1] = signed;
+        for (sum, value) in sums.iter_mut().zip(signed) {
+            sum.add(value);
         }
-    };
-    let mut from = 1;
-    if S::CAPTURE {
-        let mut end = states.next_end(1, n);
-        while end <= period {
-            warm(from..end, &mut sums, &mut prev_tp, &mut clean);
-            states.record(end - 1, n, |out| {
-                Slide::append_components(out, sums, 0, origin + (end - 1))
-            });
-            from = end;
-            end = states.next_end(from + 1, n);
-        }
+        prev_tp = tp;
     }
-    warm(from..period + 1, &mut sums, &mut prev_tp, &mut clean);
     // Re-anchor from the ring: the window's flows, oldest (slot `oldest`) first.
     if !sums.iter().all(Csum::is_exact) {
         mfi_reanchor(&mut clean, &mut sums, &ring, 0);
     }
     // SAFETY: `period < n`, the buffer's length (the entry guard).
     unsafe { out.set(period, mfi_value::<true>(sums.map(|sum| sum.value()))) };
-    states.record(period, n, |out| {
-        Slide::append_components(out, sums, 0, origin + period)
-    });
-    let mut running = MfiLoop {
-        out,
-        ring,
-        sums,
-        prev_tp,
-        slot: 0,
-        clean,
-    };
-    let mut from = period + 1;
-    while from < n {
-        let end = states.next_end(from + 1, n);
-        running = mfi_span::<BANDED>(running, bars, flow_span, from..end);
-        states.record(end - 1, n, |out| {
-            Slide::append_components(out, running.sums, 0, origin + (end - 1))
-        });
-        from = end;
-    }
+    let running = mfi_span::<BANDED>(
+        MfiLoop { out, ring, sums, prev_tp, slot: 0, clean },
+        bars,
+        flow_span,
+        period + 1..n,
+    );
     if running.clean && running.sums.iter().all(|sum| sum.value().is_finite()) {
-        return running.out.finish();
+        return Ok(running.out.finish());
     }
     drop(running);
-    mfi_nonfinite(high, low, close, volume, period, origin, states)
+    mfi_nonfinite(high, low, close, volume, period, origin, workspace)
 }
 
 #[cold]
 #[inline(never)]
-fn mfi_nonfinite<S: crate::pass::StateSink>(
+fn mfi_nonfinite(
     high: &[f64],
     low: &[f64],
     close: &[f64],
     volume: &[f64],
     period: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    states.restart();
-    // A non-finite flow entered: window-local careful path (see `crate::guard`). Flows
-    // exist for bars `1..n`; flow `j` is bar `j + 1`'s.
     let flow = |j: usize| mfi_flow(high, low, close, volume, j);
-    let Some(mut values) = states.output(n, f64::NAN) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &values);
-    let spill = match crate::admission::require_workspace(states.workspace(), "money flow index recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "money flow index recovery"))
-    {
-        Ok(budget) => budget,
-        Err(error) => {
-            states.allocation_failed(error);
-            return Vec::new();
-        }
-    };
+    let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = values.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let budget = Some(&spill);
     let memory =
         || volas_core::VolasError::Memory("cannot reserve money flow index recovery".into());
@@ -195,7 +140,6 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(
     let mut slide_recovery = None;
     let failure = std::cell::Cell::new(false);
     let terms = |j| all_finite(flow(j));
-    states.record(0, n, |out| slide.append_state(out));
     for j in 0..n - 1 {
         let sums = match slide.row_with_recovery(Order::DropAdd, period, j, terms, |_| {
             crate::guard::try_recover_slide_sums(&mut slide_recovery, period, j, budget, terms)
@@ -209,28 +153,21 @@ fn mfi_nonfinite<S: crate::pass::StateSink>(
             Window::Bad => Some(f64::NAN),
         };
         if failure.get() {
-            states.allocation_failed(memory());
-            return Vec::new();
+            return Err(memory());
         }
         if let Some(value) = sums {
-            match mfi_settled(
+            values[j + 1] = mfi_settled(
                 [high, low, close, volume],
                 period,
                 j,
                 value,
                 &mut wide,
                 budget,
-            ) {
-                Ok(settled) => values[j + 1] = settled,
-                Err(_) => {
-                    states.allocation_failed(memory());
-                    return Vec::new();
-                }
-            }
+            )
+            .map_err(|_| memory())?;
         }
-        states.record(j + 1, n, |out| slide.append_state(out));
     }
-    values
+    Ok(values)
 }
 
 /// Re-anchor the window from its ring in the original subtract-then-add order.
@@ -276,7 +213,7 @@ fn mfi_span<const BANDED: bool>(
     } = running;
     let period = ring.len();
     for i in rows {
-        // SAFETY: `rows` is bounded by `StateSink::next_end(.., n) <= n`, and all OHLCV
+        // SAFETY: `rows` is bounded by `n`, and all OHLCV
         // slices have verified length `n`, so `i < n`.
         let (h, l, c) = (
             unsafe { *high.get_unchecked(i) },
@@ -540,8 +477,8 @@ fn exact_mfi_terms(
 
     let mut terms = std::array::from_fn(|_| Some(WideSum::default()));
     let mut specials = [[false; 2]; 2];
-    if let Some(direction) =
-        volas_numeric::algebra::compare_sum3(current, prior).filter(|_| volume.is_finite())
+    if let Some(direction) = volas_numeric::algebra::compare_sum3(current, prior)
+        .filter(|_| volume.is_finite() && current.iter().all(|x| x.is_finite()))
     {
         if direction != Ordering::Equal {
             let target = terms[usize::from(direction == Ordering::Less)]
@@ -617,9 +554,7 @@ pub(crate) fn mfi_step_at(
     let mut slide = Slide::<2>::from_state_for(Order::DropAdd, period, state)
         .and_then(|slide| slide.counting(Order::DropAdd, period, row - 1, |i| terms(i).1))
         .ok_or_else(|| volas_core::VolasError::Value("invalid indicator state".into()))?;
-    let allowance = workspace
-        .remaining_bytes()
-        .map_or(0, |bytes| u128::from(bytes).saturating_sub(resident));
+    let allowance = workspace.remaining_for(1, resident).unwrap_or(0);
     let scratch = volas_numeric::SpillBudget::new(allowance);
     let memory =
         |_| volas_core::VolasError::Memory("cannot reserve money flow index recovery".into());

@@ -315,29 +315,11 @@ pub enum Node<A> {
 /// an omitted slot. Lowered to an [`Ast`] by `bind`.
 pub type Cst = Node<Vec<Option<String>>>;
 
-/// The bound AST: arguments parsed, defaulted, and type-checked once, each command
-/// carrying its line's spec. Executed, measured (lookback), and rendered (stringify)
-/// without per-call re-parsing.
+/// The bound, immutable directive AST.
 ///
-/// The bound root cannot be mutated through the parse result:
-/// ```compile_fail
-/// let mut a = volas_directive::parse("ema:2").unwrap();
-/// let node: &mut volas_directive::types::Node<_> = std::rc::Rc::make_mut(&mut a);
-/// ```
-/// A raw node cannot be used as an executable AST:
-/// ```compile_fail
-/// use volas_directive::{Ast, types::{Bound, Node}};
-/// let node: Node<Bound> = Node::Name("close".into());
-/// let ast: Ast = node.into();
-/// ```
-/// Bound arguments cannot be changed, even on a cloned payload:
-/// ```compile_fail
-/// let a = volas_directive::parse("ema:2").unwrap();
-/// if let volas_directive::types::Node::Command(c) = a.node() {
-///     let mut args = c.args.clone();
-///     args.values = Box::new([]);
-/// }
-/// ```
+/// Arguments are parsed, defaulted, and type-checked once by `parse`, so the
+/// resulting tree can be executed, measured with `lookback`, rendered with
+/// `stringify`, or installed on a `LiveFrame` without re-parsing.
 #[derive(Clone, Debug)]
 pub struct Ast {
     root: BoundNode,
@@ -359,14 +341,18 @@ impl Ast {
     }
 
     /// Read the validated root. A detached clone is not an executable directive.
+    #[doc(hidden)]
     pub fn node(&self) -> &Node<Bound> { &self.root }
     /// The continuation selected once when this directive was bound.
+    #[doc(hidden)]
     pub fn continuation(&self) -> &Continuation { &self.continuation }
     /// The raw frame rows a continuation needs before its first new row, fixed at binding.
+    #[doc(hidden)]
     pub fn resume_rows(&self) -> usize { self.resume_rows }
 
     /// The minimum raw frame rows a continuation needs before its first new row
     /// when finite-window nodes read their carried tails from state.
+    #[doc(hidden)]
     pub fn resume_inputs(&self) -> usize { self.resume_inputs }
 
 

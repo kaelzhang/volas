@@ -1,10 +1,14 @@
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, SliceMode, VolasError};
+use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_compute::IndicatorOptions;
 
 use crate::exec_resume::history;
-use crate::live::{CachePublication, Checkpoint, History, LiveFrame, StateBuffer};
+use crate::live::{CachePublication, LiveFrame};
 use crate::types::Ast;
 
-use super::{position_error, PreparedCache};
+use super::{
+    can_restart_retained, compute_retained_window_in, error_allows_retained_restart,
+    position_error, PreparedCache,
+};
 
 impl PreparedCache {
     pub fn prepare(
@@ -51,16 +55,28 @@ impl PreparedCache {
                 )?,
             )
         };
+        let ws = budget.workspace("cache install");
         let (values, state, before, anchors) = match crate::exec_resume::execute_for_live_cache_in(
-            crate::operands::Frame::from(input).with_options(options),
+            crate::operands::Frame::live(input, &ws).with_options(options),
             &bound,
             0,
             budget,
         ) {
-            Err(VolasError::Overflow(_) | VolasError::PrecisionLoss(_))
-                if matches!(reach.history, History::Window | History::Accumulating) && retained > 0 =>
+            Err(error)
+                if error_allows_retained_restart(&error)
+                    && can_restart_retained(reach, input.origin(), input.origin(), 0, retained) =>
             {
-                retained_cache_in(input, &bound, retained, options, budget)?
+                let (values, [state, before]) = compute_retained_window_in(
+                    input,
+                    &bound,
+                    0,
+                    retained,
+                    input.origin(),
+                    0,
+                    options,
+                    budget,
+                )?;
+                (values, state, before, Vec::new())
             }
             result => result?,
         };
@@ -127,46 +143,4 @@ impl PreparedCache {
         )?;
         Ok(name)
     }
-}
-
-type CachePass = (
-    Column,
-    Option<StateBuffer>,
-    Option<StateBuffer>,
-    Vec<Checkpoint>,
-);
-
-/// The retained rows of a finite window, computed after its whole input was refused:
-/// the rows a window hides keep no value.
-#[cold]
-#[inline(never)]
-pub(super) fn retained_cache_in(
-    input: &LiveFrame,
-    node: &Ast,
-    retained: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<CachePass> {
-    let df = input.frame();
-    let mut scope = budget.scope();
-    let sliced =
-        df.slice_rows_in_budget(retained, df.height(), SliceMode::ReadOnly, &mut scope)?;
-    let origin = input
-        .origin()
-        .checked_add(retained)
-        .ok_or_else(position_error)?;
-    let (values, state, before, _) = crate::exec_resume::execute_for_live_cache_in(
-        crate::operands::Frame::from(&sliced)
-            .with_origin(origin)
-            .with_proof(input)
-            .with_options(options),
-        node,
-        0,
-        &mut scope,
-    )?;
-    drop((sliced, state, before));
-    let out = values.prepend_missing_in_budget(retained, 0, &mut scope)?;
-    let out_bytes = out.storage_bytes();
-    scope.commit_net(out.len(), out_bytes, "retained cache column")?;
-    Ok((out, None, None, Vec::new()))
 }

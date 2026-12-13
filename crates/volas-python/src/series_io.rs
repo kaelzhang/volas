@@ -25,10 +25,9 @@ impl PySeries {
     pub(crate) fn to_numpy<'py>(
         &self,
         py: Python<'py>,
-        dtype: Option<&str>,
+        dtype: Option<Bound<'py, PyAny>>,
         na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let dtype = dtype.map(|dt| PyString::new(py, dt).into_any());
         column_to_numpy_with(py, self.inner.data(), self.inner.name(), dtype.as_ref(), na_value.as_ref())
     }
 
@@ -67,7 +66,7 @@ impl PySeries {
     }
 
     /// Build a Series from any object implementing the Arrow array protocol
-    /// (`__arrow_c_array__`) — a pyarrow `Array`, a polars `Series`, … — matching buffers borrowed by default. Arrow data is immutable.
+    /// (`__arrow_c_array__`) — such as a pyarrow `Array` — or a `pyarrow.ChunkedArray`; matching buffers borrowed by default. Arrow data is immutable.
     /// `copy=False` borrows matching buffers; `copy=True` takes an owned snapshot; the producer and every alias must never write
     /// borrowed memory again while imported objects or views survive. The result carries a fresh `RangeIndex`; `name` labels it.
     /// An import that would materialize more than `max_bytes` (at most the host's physical memory, the default) raises `ValueError`.
@@ -177,7 +176,7 @@ impl PySeries {
         py: Python<'py>,
         export: &str,
         na_value: Option<Bound<'py, PyAny>>,
-        dtype: Option<&str>,
+        dtype: Option<Bound<'py, PyAny>>,
     ) -> PyResult<u128> {
         use crate::export_plan::{Catalog, SeriesExport};
         let col = self.inner.data();
@@ -188,7 +187,7 @@ impl PySeries {
             SeriesExport::Dict => self.dict_plan(py)?,
             SeriesExport::Numpy => crate::numpy_export::default_plan(py, col, na_value.as_ref())?,
             SeriesExport::NumpyObject | SeriesExport::NumpyDtype => {
-                let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
+                let dtype = dtype.unwrap_or_else(|| PyString::new(py, "object").into_any());
                 let names = crate::numpy_export::ColumnNames::Single(self.inner.name());
                 let explicit = crate::numpy_export::explicit_export(py, std::slice::from_ref(col), names, col.len(), &dtype, na_value.as_ref(), false)?;
                 return explicit.peak(std::slice::from_ref(col), names);

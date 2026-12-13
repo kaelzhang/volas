@@ -43,8 +43,17 @@ def relative_targets(markdown):
 
 
 def test_the_registry_readmes_are_the_published_ones():
-    assert registry_readmes() == ["README.md", "crates/volas-compute/README.md",
-                                  "crates/volas/README.md"]
+    assert registry_readmes() == [
+        "README.md",
+        "crates/volas-arrow/README.md",
+        "crates/volas-compute/README.md",
+        "crates/volas-core/README.md",
+        "crates/volas-directive/README.md",
+        "crates/volas-io/README.md",
+        "crates/volas-numeric/README.md",
+        "crates/volas-time/README.md",
+        "crates/volas/README.md",
+    ]
 
 
 @pytest.mark.parametrize("readme", registry_readmes())

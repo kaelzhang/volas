@@ -142,7 +142,11 @@ rank:<period>@<series>
 
 The percent rank of the **current** bar within its trailing window, in `(0, 1]`.
 The directive uses the highest rank among ties, so a current bar tied for the
-window's highest value has percent rank `1.0`.
+window's highest value has percent rank `1.0`. Follows `nan_policy` and
+`window_basis`: under the default `"propagate"`, a NaN row emits valid `NaN`
+and non-NaN rows are ranked among the window's orderable values; `"omit"`
+treats NaN as a gap (NaN rows emit `NA`); `"raise"` raises `ValueError` on a
+participating NaN.
 
 - **period** `int` (required) Must be `>= 2`.
 - **series?** `str='close'` Which column or directive the calculation is based on.

@@ -3,13 +3,13 @@
 use volas_core::materialization::state::StateReservation;
 use volas_core::{Result, VolasError};
 
-#[cfg(debug_assertions)]
+#[cfg(volas_test_work)]
 thread_local! {
     static STAGED_WORDS: std::cell::Cell<Option<[usize; 2]>> = const { std::cell::Cell::new(None) };
 }
 
 /// Observe the continuation storage reads and writes during staging.
-#[cfg(debug_assertions)]
+#[cfg(volas_test_work)]
 #[doc(hidden)]
 pub fn measure_ring_traffic<T>(step: impl FnOnce() -> T) -> (T, [usize; 2]) {
     struct Restore(Option<[usize; 2]>);
@@ -21,7 +21,7 @@ pub fn measure_ring_traffic<T>(step: impl FnOnce() -> T) -> (T, [usize; 2]) {
     (result, STAGED_WORDS.get().expect("rolling traffic counter"))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(volas_test_work)]
 fn record_traffic(reads: usize, writes: usize) {
     if let Some([read, written]) = STAGED_WORDS.get() {
         STAGED_WORDS.set(Some([read + reads, written + writes]));
@@ -135,7 +135,7 @@ impl<'a> RingTail<'a> {
             TailValidity::Snapshot(words) => (words[index / 32] as u32) & (1 << (index % 32)) != 0,
             TailValidity::Live { words, offset } => bit(words, offset + index),
         };
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(1 + usize::from(valid), 0);
         Some(valid.then(|| self.values[index]))
     }
@@ -153,7 +153,7 @@ fn set_bit(words: &mut [u32], at: usize, present: bool) {
     let mask = 1 << (at % 32);
     let word = &mut words[at / 32];
     *word = (*word & !mask) | if present { mask } else { 0 };
-    #[cfg(debug_assertions)]
+    #[cfg(volas_test_work)]
     record_traffic(1, 1);
 }
 
@@ -243,7 +243,7 @@ impl Journal {
 impl Edits {
     fn contains(self, journal: Journal, indices: &[u32], side: usize, word: usize) -> bool {
         let index = journal.get(indices, word, Journal::TRIAL_INDEX);
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(1 + usize::from(index < self.sparse), 0);
         index < self.sparse && journal.get(indices, index, side) == word
     }
@@ -254,7 +254,7 @@ impl Edits {
             journal.set(indices, word, Journal::TRIAL_INDEX, self.sparse);
             journal.set(indices, self.sparse, side, word);
             self.sparse += 1;
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             record_traffic(0, 2);
         }
     }
@@ -265,11 +265,11 @@ impl Edits {
             let word = journal.get(indices, index, side);
             if word >= self.prefix {
                 words[to + word] = words[from + word];
-                #[cfg(debug_assertions)]
+                #[cfg(volas_test_work)]
                 record_traffic(1, 1);
             }
         }
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(self.prefix + self.sparse, self.prefix);
     }
 }
@@ -323,7 +323,7 @@ impl Node {
                     set_bit(bits, index, value.is_some());
                     set_bit(bits, index + span, value.is_some());
                 }
-                #[cfg(debug_assertions)]
+                #[cfg(volas_test_work)]
                 record_traffic(tail.len(), 2 * tail.len());
             }
         }
@@ -334,7 +334,7 @@ impl Node {
         words[kernel..][..seed.kernel.len()].copy_from_slice(seed.kernel);
         let previous = self.kernel_slot(self.previous.kernel);
         words[previous..][..seed.kernel.len()].copy_from_slice(seed.kernel);
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(seed.positions.len() + 2 * seed.kernel.len(), 2 * seed.positions.len() + 2 * seed.kernel.len());
     }
 
@@ -421,7 +421,7 @@ impl Node {
         let at = self.track(slots) + undo.cell;
         words[at] = undo.position;
         words[at + span] = undo.position;
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(0, 2 * slots + 2);
     }
 }
@@ -618,7 +618,7 @@ impl RingStep<'_> {
             {
                 return Err(VolasError::Value("invalid entering rolling state row".into()));
             }
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             record_traffic(usize::from(last.is_some()), 0);
         }
         let spare = (0..3).find(|&slot| slot != node.last.kernel && slot != node.previous.kernel)
@@ -643,7 +643,7 @@ impl RingStep<'_> {
                 set_bit(bits, prior.next, value.is_some());
                 set_bit(bits, prior.next + span, value.is_some());
             }
-            #[cfg(debug_assertions)]
+            #[cfg(volas_test_work)]
             record_traffic(2 * slots + 1, 2 * slots + 2);
             undo
         });
@@ -677,13 +677,13 @@ impl RingStep<'_> {
         if len > prefix {
             if trial.edits.sparse == 0 {
                 words.copy_within(from + prefix..from + len, to + prefix);
-                #[cfg(debug_assertions)]
+                #[cfg(volas_test_work)]
                 record_traffic(len - prefix, len - prefix);
             } else {
                 for word in prefix..len {
                     if !trial.edits.contains(journal, &self.buffer.journal, node.trial_side, word) {
                         words[to + word] = words[from + word];
-                        #[cfg(debug_assertions)]
+                        #[cfg(volas_test_work)]
                         record_traffic(1, 1);
                     }
                 }
@@ -718,7 +718,7 @@ impl RingStep<'_> {
         } else {
             node.cursor(self.row)
         };
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(1, 0);
         Some(self.buffer.words[node.kernel_slot(cursor.kernel) + word])
     }
@@ -734,7 +734,7 @@ impl RingStep<'_> {
         trial.edits.insert(journal, &mut self.buffer.journal, node.trial_side, word);
         let at = kernel_at + usize::from(trial.cursor.kernel) * node.layout.kernel_words + word;
         self.buffer.words[at] = value;
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(0, 1);
         Ok(())
     }
@@ -757,7 +757,7 @@ impl RingStep<'_> {
         }
         let positions = node.positions(&self.buffer.words, cursor);
         let word = *positions.get(positions.len().checked_sub(back)?.checked_sub(1)?)?;
-        #[cfg(debug_assertions)]
+        #[cfg(volas_test_work)]
         record_traffic(1, 0);
         position(word)
     }

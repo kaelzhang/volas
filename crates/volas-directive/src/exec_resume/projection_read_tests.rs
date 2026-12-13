@@ -112,7 +112,9 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
         .unwrap();
     let (_, reads) = measure_projection_reads(|| {
         for (row, &value) in data.iter().enumerate().skip(CUT) {
-            cached.append_rows(&prices(&[value])).unwrap();
+            cached
+                .append_rows(&prices(&[value]), &mut MemoryBudget::host_default())
+                .unwrap();
             let actual = advance_cached(&mut cached, NAME, &node, (row, 0), None)
                 .unwrap()
                 .unwrap();
@@ -143,7 +145,9 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     );
 
     let replacement = data[ROWS - 1] + 1.0;
-    cached.append_folded(&prices(&[replacement]), true).unwrap();
+    cached
+        .append_folded(&prices(&[replacement]), true, &mut MemoryBudget::host_default())
+        .unwrap();
     let mut replaced = data.clone();
     replaced[ROWS - 1] = replacement;
     let (result, reads) =

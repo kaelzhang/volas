@@ -39,7 +39,7 @@ pub(super) fn read(codec: SmoothingCodec, options: IndicatorOptions, words: Word
     stage[0] = tag as f64;
     write_optional_row(cursor.last_observation, &mut stage[1..4]);
     stage[4..].copy_from_slice(&words.array::<{ Stage::WORDS - 4 }>(HEADER));
-    let stage = Stage::read(codec, &stage, &cursor.range(), false).ok_or_else(invalid_state)?;
+    let stage = Stage::read(codec, &stage, &cursor.range(), false, false).ok_or_else(invalid_state)?;
     Ok((cursor, stage))
 }
 

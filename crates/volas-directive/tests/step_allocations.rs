@@ -58,13 +58,13 @@ fn allocations(d: &str, height: usize) -> usize {
     let mut frame = LiveFrame::new(df.slice_data(0, height - 2).unwrap()).unwrap();
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&frame, &node, d, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
-    frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap()).unwrap();
+    frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(advance_cached(&mut frame, d, &node, (height - 2, 0), None).unwrap().is_some());
     let incoming = df.slice_data(height - 1, height).unwrap();
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     for _ in 0..1000 {
-        frame.append_rows(&incoming).unwrap();
+        frame.append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()).unwrap();
         ENABLED.store(true, Ordering::Relaxed);
         let step = advance_cached(&mut frame, d, &node, (height - 1, 0), None);
         ENABLED.store(false, Ordering::Relaxed);

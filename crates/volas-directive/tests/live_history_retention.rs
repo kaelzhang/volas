@@ -59,7 +59,14 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
     let count = rows / 512 - 1;
     let width = 1200;
     if chunked {
-        let mut arena = StateWordArena::try_with_budget(count, count * width).unwrap();
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let (persistent, transient) = StateWordArena::uniform_bytes(count, width);
+        let mut plan = volas_core::MaterializationPlan::new("test arena", count);
+        let slot = plan.push_workspace(persistent, transient);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        let mut arena = StateWordArena::try_with_uniform_workspace(count, width, workspace).unwrap();
         for _ in 0..count {
             arena
                 .try_write(width, |words| {
@@ -68,12 +75,13 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
                 })
                 .unwrap();
         }
+        let states = arena.finish().unwrap();
+        admitted.finish();
+        scope.commit();
         parent
             .keep_computed_anchors(
                 "ema",
-                arena
-                    .finish()
-                    .unwrap()
+                states
                     .into_iter()
                     .enumerate()
                     .map(|(k, state)| {
@@ -121,7 +129,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         drop(words);
     }
     let end = if middle { rows / 2 + 100 } else { rows };
-    let short = parent.slice_rows(end - 5, end).unwrap();
+    let short = parent.slice_rows(end - 5, end, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(short.computed_checkpoint("ema").is_some());
     drop(parent);
     let bytes = LIVE.load(Ordering::Relaxed) - before;

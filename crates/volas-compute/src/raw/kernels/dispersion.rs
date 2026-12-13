@@ -1,8 +1,9 @@
 //! Rolling dispersion: sliding standard deviation, alone and fused with the mean
 //! (Bollinger bands / bandwidth need both).
 
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::Result as VolasResult;
 use volas_numeric::exact::{shifted_terms, spread, Anchors, Csum};
-use crate::guard::Slide;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::FlatRun;
 
@@ -19,27 +20,17 @@ fn mean_std_as_read(sum: &Csum, mean: f64, c: f64, p: f64, denom: f64) -> (f64, 
 
 /// Apply a dispersion projection while the input window is available for recovery.
 pub(crate) fn rolling_dispersion_projected(
-    data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink,
+    data: &[f64], period: usize, origin: usize, workspace: &AdmittedWorkspace,
     project: impl Fn(f64, f64) -> f64,
     needs_wide: impl Fn(f64, f64) -> bool,
     project_wide: impl Fn(Wide, Wide) -> f64,
-) -> Vec<f64> {
-    let Some(mut out) = states.output(data.len(), project(f64::NAN, f64::NAN)) else {
-        return Vec::new();
-    };
-    let live = crate::pass::output_resident(states, &out);
-    let spill = match crate::admission::require_workspace(states.workspace(), "dispersion recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "dispersion recovery"))
-    {
-        Ok(budget) => budget,
-        Err(error) => {
-            states.allocation_failed(error);
-            return Vec::new();
-        }
-    };
+) -> VolasResult<Vec<f64>> {
+    let mut out = crate::pass::alloc_filled(workspace, data.len(), project(f64::NAN, f64::NAN), 0)?;
+    let live = out.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let mut variance = None;
     let mut failed = false;
-    rolling_mean_std_each::<true>(data, period, 0, origin, states, |i, mean, std, flat| {
+    rolling_mean_std_each::<true>(data, period, 0, origin, workspace, live, |i, mean, std, flat| {
         if failed {
             return;
         }
@@ -51,12 +42,11 @@ pub(crate) fn rolling_dispersion_projected(
         } else {
             project(mean, std)
         };
-    });
+    })?;
     if failed {
-        states.allocation_failed(volas_core::VolasError::Memory("cannot reserve dispersion recovery".into()));
-        return Vec::new();
+        return Err(volas_core::VolasError::Memory("cannot reserve dispersion recovery".into()));
     }
-    out
+    Ok(out)
 }
 
 #[cold]
@@ -78,11 +68,11 @@ pub(crate) fn try_project_dispersion_wide<'a>(
 }
 
 volas_numeric::fma_dispatch! {
-fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, ddof: usize, origin: usize, states: &mut impl crate::pass::StateSink, emit: impl FnMut(usize, f64, f64, bool)) {
+fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, ddof: usize, origin: usize, workspace: &AdmittedWorkspace, live: u128, emit: impl FnMut(usize, f64, f64, bool)) -> VolasResult<()> {
     let mut emit = emit;
     let n = data.len();
     if period == 0 || period > n || period <= ddof || origin.checked_add(n).is_none() {
-        return;
+        return Ok(());
     }
     let p = period as f64;
     let denom = (period - ddof) as f64;
@@ -139,18 +129,13 @@ fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, 
                         emit(i, mean, (c / denom).max(0.0).sqrt(), false);
                     }
                 }
-                states.record_sized(i, n, Slide::<2>::STATE + usize::from(FLAT), |out| {
-                    Slide::append_components(out, sums, 0, origin + i + 1);
-                    if FLAT { out.push(run as f64); }
-                });
             }
         }
         if clean && sums.iter().all(|s| s.value().is_finite()) && (level || volas_numeric::ieee::slice_is_ordinary(src)) {
-            return;
+            return Ok(());
         }
     }
-    states.restart();
-    rolling_mean_std_careful::<FLAT>(data, period, ddof, origin, states, emit);
+    rolling_mean_std_careful::<FLAT>(data, period, ddof, origin, workspace, live, emit)
 }
 }
 
@@ -161,22 +146,14 @@ fn rolling_mean_std_careful<const FLAT: bool>(
     period: usize,
     ddof: usize,
     origin: usize,
-    states: &mut impl crate::pass::StateSink,
+    workspace: &AdmittedWorkspace,
+    live: u128,
     mut emit: impl FnMut(usize, f64, f64, bool),
-) {
+) -> VolasResult<()> {
     let n = data.len();
     let p = period as f64;
     let denom = (period - ddof) as f64;
-    let live = states.resident_bytes();
-    let spill = match crate::admission::require_workspace(states.workspace(), "dispersion recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(period, &ws, live, "dispersion recovery"))
-    {
-        Ok(spill) => spill,
-        Err(err) => {
-            states.allocation_failed(err);
-            return;
-        }
-    };
+    let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let memory = || volas_core::VolasError::Memory("cannot reserve dispersion recovery".into());
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::with_budget(Some(&spill));
     let mut anchors = Anchors::from(origin, period);
@@ -212,20 +189,15 @@ fn rolling_mean_std_careful<const FLAT: bool>(
         };
         let full = i + 1 >= period;
         let start = (i + 1).saturating_sub(period);
-        let cur_sums = match shifted.try_step_add_drop(anchor, full, start..=i, leaving, entering, |j| {
-            let v = data[j];
-            (v.is_finite()).then(|| shifted_terms(v, k))
-        }) {
-            Ok(sums) => sums,
-            Err(_) => {
-                states.allocation_failed(memory());
-                return;
-            }
-        };
+        let cur_sums = shifted
+            .try_step_add_drop(anchor, full, start..=i, leaving, entering, |j| {
+                let v = data[j];
+                (v.is_finite()).then(|| shifted_terms(v, k))
+            })
+            .map_err(|_| memory())?;
         let flat = FLAT && equal == period;
         if full && !bad.has_any() && !flat && amort.try_advance_passthrough(i, period, &row).is_err() {
-            states.allocation_failed(memory());
-            return;
+            return Err(memory());
         }
         let mut recover_err = false;
         let mut recover = || match amort
@@ -257,15 +229,11 @@ fn rolling_mean_std_careful<const FLAT: bool>(
             recover()
         };
         if recover_err {
-            states.allocation_failed(memory());
-            return;
+            return Err(memory());
         }
         emit(i, m, d, flat);
-        states.record_sized(i, n, Slide::<2>::STATE + usize::from(FLAT), |out| {
-            Slide::append_components(out, shifted.state_sums(), bad.total(), origin + i + 1);
-            if FLAT { out.push(equal as f64); }
-        });
     }
+    Ok(())
 }
 
 /// Sum deviations only when the supplied center certifies the rounded quotient.

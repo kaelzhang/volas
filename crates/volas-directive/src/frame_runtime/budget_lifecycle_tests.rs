@@ -1,6 +1,7 @@
 use super::*;
 use crate::live::{CachePublication, LiveFrame};
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_compute::IndicatorOptions;
 
 fn f64_frame(rows: usize, offset: usize) -> DataFrame {
     DataFrame::new(
@@ -38,8 +39,9 @@ fn install_unanchored_ema(data: &mut LiveFrame, name: &str) {
     let options = IndicatorOptions::default();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| data.frame().has_column(c)).unwrap();
     let prepared = PreparedCache::prepare(data, &node, name, 0, options).unwrap();
+    let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
-        crate::operands::Frame::from(&*data).with_proof(data).with_options(options),
+        crate::operands::Frame::live(data, &ws).with_proof(data).with_options(options),
         &node,
         0,
         data.height(),
@@ -72,11 +74,11 @@ fn append_rows_in_does_not_leak_transient_lossless_cast_bytes() {
 
     let mut live_f64 = LiveFrame::new(base.clone()).unwrap();
     let mut budget_f64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
-    live_f64.append_rows_in(&batch_f64, &mut budget_f64).unwrap();
+    live_f64.append_rows(&batch_f64, &mut budget_f64).unwrap();
 
     let mut live_i64 = LiveFrame::new(base).unwrap();
     let mut budget_i64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
-    live_i64.append_rows_in(&batch_i64, &mut budget_i64).unwrap();
+    live_i64.append_rows(&batch_i64, &mut budget_i64).unwrap();
 
     assert_eq!(
         budget_i64.committed(),
@@ -123,13 +125,13 @@ fn append_folded_in_does_not_leak_transient_slices_or_casts() {
     let mut baseline_live = LiveFrame::new(base.clone()).unwrap();
     let mut baseline_budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     baseline_live
-        .append_rows_in(&batch_f64, &mut baseline_budget)
+        .append_rows(&batch_f64, &mut baseline_budget)
         .unwrap();
 
     let mut folded_f64 = LiveFrame::new(base.clone()).unwrap();
     let mut budget_f64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     folded_f64
-        .append_folded_in(&batch_f64, true, &mut budget_f64)
+        .append_folded(&batch_f64, true, &mut budget_f64)
         .unwrap();
     assert_eq!(
         budget_f64.committed(),
@@ -140,7 +142,7 @@ fn append_folded_in_does_not_leak_transient_slices_or_casts() {
     let mut folded_i64 = LiveFrame::new(base).unwrap();
     let mut budget_i64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     folded_i64
-        .append_folded_in(&batch_i64, true, &mut budget_i64)
+        .append_folded(&batch_i64, true, &mut budget_i64)
         .unwrap();
     assert_eq!(
         budget_i64.committed(),
@@ -161,7 +163,7 @@ fn slice_rows_in_budget_does_not_mutate_source_anchors_on_failure() {
         let mid = lo + (hi - lo) / 2;
         let probe = data.clone();
         let mut b = MemoryBudget::with_cap(Some(mid));
-        if probe.slice_rows_in_budget(600, 1200, &mut b).is_ok() {
+        if probe.slice_rows(600, 1200, &mut b).is_ok() {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -169,7 +171,7 @@ fn slice_rows_in_budget_does_not_mutate_source_anchors_on_failure() {
     }
     assert!(lo > 0);
     let mut tight = MemoryBudget::with_cap(Some(lo - 1));
-    let Err(err) = data.slice_rows_in_budget(600, 1200, &mut tight) else {
+    let Err(err) = data.slice_rows(600, 1200, &mut tight) else {
         panic!("tight budget must refuse slice_rows_in_budget");
     };
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
@@ -223,7 +225,9 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
         .publish(&mut full)
         .unwrap();
     // Slice at start=50, then strip checkpoint/anchors by re-installing with origin=50, since=0.
-    let mut sliced = full.slice_rows(50, 200).unwrap();
+    let mut sliced = full
+        .slice_rows(50, 200, &mut MemoryBudget::host_default())
+        .unwrap();
     let mut cont = sliced.continuation().unwrap();
     cont.computed[0].checkpoint = None;
     cont.lead.clear();
@@ -281,10 +285,10 @@ fn append_rows_in_with_compaction_and_state_share_does_not_double_charge() {
     let batch_i64 = indexed_i64_frame(0, 10);
 
     let mut budget_f64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
-    live_f64.append_rows_in(&batch_f64, &mut budget_f64).unwrap();
+    live_f64.append_rows(&batch_f64, &mut budget_f64).unwrap();
 
     let mut budget_i64 = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
-    live_i64.append_rows_in(&batch_i64, &mut budget_i64).unwrap();
+    live_i64.append_rows(&batch_i64, &mut budget_i64).unwrap();
 
     assert_eq!(live_f64.origin(), 32, "expected compact > 0 inside append_rows_in");
     assert_eq!(live_i64.origin(), 32, "expected compact > 0 inside append_rows_in");
@@ -479,7 +483,7 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
             let mid = lo + (hi - lo) / 2;
             let frame = make_frame();
             let mut b = MemoryBudget::with_cap(Some(mid));
-            if frame.slice_rows_in_budget(head, rows, &mut b).is_ok() {
+            if frame.slice_rows(head, rows, &mut b).is_ok() {
                 hi = mid;
             } else {
                 lo = mid + 1;

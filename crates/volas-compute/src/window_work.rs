@@ -4,6 +4,7 @@
 mod tests {
     use crate::indicators as prod;
     use crate::kernels as kprod;
+    use crate::metadata::MaStage;
     use crate::raw::codec_test_support::{capture_words, column_values, resume_one, workspace as test_ws};
     use crate::raw::indicators as ind;
     use crate::raw::indicators::test_support::{budget, col, prop_options, values};
@@ -138,7 +139,7 @@ mod tests {
             assert!(out[N - 1].is_finite(), "trima {label}: used={used}");
 
             let ws = crate::raw::codec_test_support::workspace();
-            let (out, used) = measure_work(BUDGET, || crate::pass::ValueSink::run(Some(ws), |s| Ok(ind::stddev_pass(data, W, 1.0, 0, s))).unwrap());
+            let (out, used) = measure_work(BUDGET, || ind::stddev_pass(data, W, 1.0, 0, &ws).unwrap());
             assert!(out[N - 1].is_finite(), "stddev {label}: used={used}");
 
             let (out, used) = measure_work(BUDGET, || p_var(data, W));
@@ -217,7 +218,7 @@ mod tests {
         let ref_wma = p_wma(&base_x, p);
         let ref_trima = p_trima(&base_x, p);
         let ws = crate::raw::codec_test_support::workspace();
-        let ref_stddev = crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&base_x, p, 1.0, 0, s))).unwrap();
+        let ref_stddev = ind::stddev_pass(&base_x, p, 1.0, 0, &ws).unwrap();
         let ref_var = p_var(&base_x, p);
         let ref_boll = p_boll(&base_x, p);
         let ref_upper = p_bu(&base_x, p, 2.0);
@@ -248,7 +249,7 @@ mod tests {
             check_scaled("ma", &p_ma(&sx, p), &ref_ma, exp, 1);
             check_scaled("wma", &p_wma(&sx, p), &ref_wma, exp, 1);
             check_scaled("trima", &p_trima(&sx, p), &ref_trima, exp, 1);
-            check_scaled("stddev", &crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&sx, p, 1.0, 0, s))).unwrap(), &ref_stddev, exp, 1);
+            check_scaled("stddev", &ind::stddev_pass(&sx, p, 1.0, 0, &ws).unwrap(), &ref_stddev, exp, 1);
             check_scaled("var", &p_var(&sx, p), &ref_var, exp, 2);
             check_scaled("boll", &p_boll(&sx, p), &ref_boll, exp, 1);
             check_scaled("boll_upper", &p_bu(&sx, p, 2.0), &ref_upper, exp, 1);
@@ -274,12 +275,12 @@ mod tests {
         assert_eq!(window_values(&spike, 4, 4, window::WindowMetric::Std(1))[3], shift(1.0, 1016));
         // Population std of [1, 1, big, 1]: sqrt(3/16) * (big - 1) -> sqrt(3)/4 * big.
         let want_pop_std = (3.0_f64.sqrt() * 0.25) * big;
-        assert!((crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&spike, 4, 1.0, 0, s))).unwrap()[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
+        assert!((ind::stddev_pass(&spike, 4, 1.0, 0, &ws).unwrap()[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
         // After spike leaves at row 6? Row 5 window is [big, 1, 1, 1]; row 6 isn't present.
         // Add one more row so spike leaves completely at row 6 -> exact [1, 1, 1, 1]: mean=1, std=0!
         let spike_leave = [1.0, 1.0, big, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(p_ma(&spike_leave, 4)[6], 1.0);
-        assert_eq!(crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::stddev_pass(&spike_leave, 4, 1.0, 0, s))).unwrap()[6], 0.0);
+        assert_eq!(ind::stddev_pass(&spike_leave, 4, 1.0, 0, &ws).unwrap()[6], 0.0);
         assert_eq!(window_values(&spike_leave, 4, 4, window::WindowMetric::Std(1))[6], 0.0);
         assert_eq!(p_wma(&spike_leave, 4)[6], 1.0);
         assert_eq!(p_lr(&spike_leave, 4)[6], 1.0);
@@ -335,7 +336,6 @@ mod tests {
     /// `Correl` Wide↔Scaled transitions.
     #[test]
     fn recovery_edge_cases_and_state_capture() {
-        use crate::pass::KernelPass;
         use crate::raw::kernels;
         use volas_numeric::ieee::shift;
 
@@ -345,27 +345,31 @@ mod tests {
         let y_mix = [1.0, 2.0, 3.0, 4.0, 1e200, 2e200, 3e200, 4.0, 5.0];
         let marks = [1, 2, 4, 6, 8];
         let ws = test_ws();
+        let cap = |k: IndicatorKernel, cols: &[&[f64]], m: &[usize]| {
+            let cs: Vec<Column> = cols.iter().map(|c| col(c)).collect();
+            let refs: Vec<&Column> = cs.iter().collect();
+            IndicatorCodec::new(k, prop_options()).unwrap().capture_pass(&refs, 0, 0..cols[0].len(), m, &ws)
+        };
         let sum_codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Sum }, prop_options()).unwrap();
         assert!(sum_codec.capture_pass(&[&col(&mixed)], 0, 0..mixed.len(), &marks, &ws).is_ok());
-        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(kernels::sma_pass(&mixed, 3, 0, s))).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::wma_pass(&mixed, 3, 0, s))).is_some());
-        assert!(KernelPass::run_marked(&[2], |s| volas_core::Column::f64(ind::wma_pass(&[1e308, f64::INFINITY, 1e308, 1e308], 3, 0, s))).is_some());
+        assert!(cap(IndicatorKernel::MovingAverage(MaStage::new(3, 0).unwrap()), &[&mixed], &marks).is_ok());
+        assert!(cap(IndicatorKernel::MovingAverage(MaStage::new(3, 2).unwrap()), &[&mixed], &marks).is_ok());
+        assert!(cap(IndicatorKernel::MovingAverage(MaStage::new(3, 2).unwrap()), &[&[1e308, f64::INFINITY, 1e308, 1e308]], &[2]).is_ok());
         assert!(p_wma(&[1.0, f64::NAN, 2.0, 3.0], 3)[2].is_nan());
         let var_codec = IndicatorCodec::new(IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Var { ddof: 0 } }, prop_options()).unwrap();
         assert!(var_codec.capture_pass(&[&col(&mixed)], 0, 0..mixed.len(), &marks, &ws).is_ok());
         let corr_codec = IndicatorCodec::new(IndicatorKernel::Correlation { period: 3 }, prop_options()).unwrap();
         assert!(corr_codec.capture_pass(&[&col(&mixed), &col(&y_mix)], 0, 0..mixed.len(), &marks, &ws).is_ok());
-        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::boll_band_pass(&mixed, 3, 2.0, ind::BollLine::Upper, 0, s))).is_some());
-        assert!(KernelPass::run_marked(&marks, |s| volas_core::Column::f64(ind::cci_pass(&mixed, &mixed, &mixed, 3, 0, s))).is_some());
+        assert!(cap(IndicatorKernel::Bollinger { period: 3, times: 2.0, line: ind::BollLine::Upper }, &[&mixed], &marks).is_ok());
+        assert!(cap(IndicatorKernel::CommodityChannel { period: 3 }, &[&mixed, &mixed, &mixed], &marks).is_ok());
         let lr_codec = IndicatorCodec::new(IndicatorKernel::LinearRegression { period: 3, line: ind::LinregLine::Value }, prop_options()).unwrap();
         assert!(lr_codec.capture_pass(&[&col(&mixed)], 0, 0..mixed.len(), &marks, &ws).is_ok());
 
         // 2. Internal sum & dispersion with -inf entering and leaving, plus constant 1e200 window.
         let neg_inf_series = [1.0, f64::NEG_INFINITY, 1e200, 1e200, 1e200, 2.0];
-        let ws = crate::raw::codec_test_support::workspace();
-        let (sum_int, _) = crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(ind::sum_pass_with_finiteness(&neg_inf_series, 2, 0, s))).unwrap();
+        let (sum_int, _) = ind::sum_pass_with_finiteness(&neg_inf_series, 2, 0, &ws).unwrap();
         assert_eq!(sum_int[1], f64::NEG_INFINITY);
-        let sma_int = crate::pass::ValueSink::run(Some(ws.clone()), |s| Ok(kernels::sma_internal_pass(&neg_inf_series, 2, 0, s))).unwrap();
+        let sma_int = kernels::sma_internal_pass(&neg_inf_series, 2, 0, &ws).unwrap();
         assert_eq!(sma_int[1], f64::NEG_INFINITY);
         let boll_neg = p_bu(&neg_inf_series, 2, 1.0);
         assert!(boll_neg[1].is_nan() && boll_neg[3] == 1e200);
@@ -418,7 +422,7 @@ mod tests {
             1.0, 2.0, 2.0, 4.0, 4.0, 8.0];
         let bq_batch = p_beta(&bx_q, &by_q, 6);
         assert_eq!(bq_batch[6].to_bits(), 0.0_f64.to_bits());
-        assert!(KernelPass::run_marked(&[7, 8, 9], |s| volas_core::Column::f64(ind::beta_pass(&bx_q, &by_q, 6, 0, s))).is_some());
+        assert!(cap(IndicatorKernel::Beta { period: 6 }, &[&bx_q, &by_q], &[7, 8, 9]).is_ok());
         let beta6 = IndicatorKernel::Beta { period: 6 };
         let mut st_q = capture_words(beta6.clone(), &[&bx_q[..6], &by_q[..6]], 0).unwrap();
         for (r, &want) in bq_batch.iter().enumerate().skip(6) {
@@ -504,8 +508,9 @@ mod tests {
         let r_hi = shift(1.0, 520) + shift(1.0, 468);
         let three_band = [r_lo, r_mid, r_hi];
         assert!(window_values(&three_band, 3, 3, window::WindowMetric::Std(1))[2].is_finite());
-        assert!(volas_numeric::window::window_shifted_var_stat(three_band.into_iter(), r_lo, 3, None) > 0.0);
-        assert!(volas_numeric::window::window_shifted_mean_std(three_band.into_iter(), r_lo, 3, 0).1 > 0.0);
+        let test_budget = volas_numeric::SpillBudget::new(1 << 20);
+        assert!(volas_numeric::window::try_window_shifted_var_stat_in(three_band.into_iter(), r_lo, 3, None, &test_budget).unwrap() > 0.0);
+        assert!(volas_numeric::window::try_window_shifted_mean_std_in(three_band.into_iter(), r_lo, 3, 0, &test_budget).unwrap().1 > 0.0);
         let correl_window = |xs: &[f64], ys: &[f64], k| {
             volas_numeric::window::SlidingCorrel::with_budget(None)
                 .try_step(xs.len() - 1, xs.len(), xs, ys, k)
@@ -529,11 +534,12 @@ mod tests {
         assert_eq!(p_correl(&ox, &oy, 4)[3], 0.0);
         assert_eq!(correl_window(&ox, &oy, (1e200, 1e200)), 0.0);
 
-        // 9. TRIMA with S::CAPTURE hitting delayed `ahead` inexact re-sum and overflow break.
+        // 9. TRIMA capture pass hitting delayed `ahead` inexact re-sum and overflow break.
         let tr = [1e20, 1.0, 1e-20, 1.0, 1.0, 1.0, 1.0, 1.0];
-        assert!(KernelPass::run_marked(&[4, 7], |s| volas_core::Column::f64(ind::trima_pass(&tr, 4, 0, s))).is_some());
+        let trima4 = IndicatorKernel::MovingAverage(MaStage::new(4, 5).unwrap());
+        assert!(cap(trima4.clone(), &[&tr], &[4, 7]).is_ok());
         let tr_over = [1e308; 8];
-        assert!(KernelPass::run_marked(&[4, 7], |s| volas_core::Column::f64(ind::trima_pass(&tr_over, 4, 0, s))).is_some());
+        assert!(cap(trima4, &[&tr_over], &[4, 7]).is_ok());
 
         // 10. Subtotal overflow on read (sum = MAX, comp = 2^970: both words finite and exact,
         //     yet sum + comp overflows when read by mean) in ma and wma, plus post-drop state
@@ -549,25 +555,23 @@ mod tests {
 
         // 11. Direct unit checks for amortized helpers on all-zero and constant windows (Scaled & Wide).
         assert_eq!(
-            volas_numeric::window::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, None),
+            volas_numeric::window::try_window_shifted_var_stat_in([0.0, 0.0, 0.0].into_iter(), 0.0, 3, None, &test_budget).unwrap(),
             0.0
         );
         assert_eq!(
-            volas_numeric::window::window_shifted_var_stat([0.0, 0.0, 0.0].into_iter(), 0.0, 3, Some(1.0)),
+            volas_numeric::window::try_window_shifted_var_stat_in([0.0, 0.0, 0.0].into_iter(), 0.0, 3, Some(1.0), &test_budget).unwrap(),
             0.0
         );
         assert_eq!(
-            volas_numeric::window::window_shifted_mean_std([0.0, 0.0, 0.0].into_iter(), 0.0, 3, 0),
+            volas_numeric::window::try_window_shifted_mean_std_in([0.0, 0.0, 0.0].into_iter(), 0.0, 3, 0, &test_budget).unwrap(),
             (0.0, 0.0)
         );
         assert_eq!(
-            volas_numeric::window::window_shifted_var_stat([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0)),
-            crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |s| {
-                Ok(ind::stddev_pass(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0, s))
-            }).unwrap()[2]
+            volas_numeric::window::try_window_shifted_var_stat_in([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0), &test_budget).unwrap(),
+            ind::stddev_pass(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0, &ws).unwrap()[2]
         );
         assert_eq!(
-            volas_numeric::window::window_shifted_mean_std([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0).1,
+            volas_numeric::window::try_window_shifted_mean_std_in([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0, &test_budget).unwrap().1,
             p_rstd(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 0)[2]
         );
         assert_eq!(
@@ -749,44 +753,36 @@ mod tests {
 
     #[test]
     fn wide_accumulator_checkpoint_publication_stays_linear_and_matches_step() {
-        use crate::pass::KernelPass;
         use volas_numeric::ieee::shift;
 
         let s = shift(1.0, 600);
         let alt: Vec<f64> = (0..N).map(|i| if i % 2 == 0 { s } else { -s }).collect();
         let alt_y: Vec<f64> = (0..N).map(|i| if (i / 2) % 2 == 0 { s } else { -s }).collect();
-        let all_marks: Vec<usize> = (1..=N).collect();
-        let periodic_marks: Vec<usize> = (512..=N).step_by(512).collect();
+        let alt_col = col(&alt);
+        let alt_y_col = col(&alt_y);
+        let std_codec = IndicatorCodec::new(IndicatorKernel::StandardDeviation { period: W, multiplier: 1.0 }, prop_options()).unwrap();
+        let boll_codec = IndicatorCodec::new(IndicatorKernel::Bollinger { period: W, times: 2.0, line: ind::BollLine::Upper }, prop_options()).unwrap();
+        let correl_codec = IndicatorCodec::new(IndicatorKernel::Correlation { period: W }, prop_options()).unwrap();
 
-        for marks in [&all_marks, &periodic_marks] {
-            let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| {
-                    volas_core::Column::f64(ind::stddev_pass(&alt, W, 1.0, 0, st))
-                }).unwrap()
-            });
-            assert_eq!(pass.values.get_f64(N - 1), s, "stddev marks={} used={used}", marks.len());
+        let (std_out, used) = measure_work(BUDGET, || {
+            std_codec.column(&[&alt_col], 0, &mut budget()).unwrap()
+        });
+        assert_eq!(std_out.get_f64(N - 1), s, "stddev used={used}");
 
-            let (var_out, used) = measure_work(BUDGET, || p_var(&alt, W));
-            assert_eq!(var_out[N - 1], f64::INFINITY, "var marks={} used={used}", marks.len());
+        let (var_out, used) = measure_work(BUDGET, || p_var(&alt, W));
+        assert_eq!(var_out[N - 1], f64::INFINITY, "var used={used}");
 
-            let (pass, used) = measure_work(BUDGET, || {
-                KernelPass::run_marked(marks, |st| {
-                    volas_core::Column::f64({
-                    ind::boll_band_pass(&alt, W, 2.0, ind::BollLine::Upper, 0, st)
-                })
-                })
-                .unwrap()
-            });
-            assert!(pass.values.get_f64(N - 1).is_finite(), "boll marks={} used={used}", marks.len());
+        let (boll_out, used) = measure_work(BUDGET, || {
+            boll_codec.column(&[&alt_col], 0, &mut budget()).unwrap()
+        });
+        assert!(boll_out.get_f64(N - 1).is_finite(), "boll used={used}");
 
-            let (correl_out, used) = measure_work(BUDGET, || {
-                let codec = IndicatorCodec::new(IndicatorKernel::Correlation { period: W }, prop_options()).unwrap();
-                codec.column(&[&col(&alt), &col(&alt_y)], 0, &mut budget()).unwrap()
-            });
-            assert_eq!(correl_out.get_f64(N - 1), 0.0, "correl marks={} used={used}", marks.len());
-        }
+        let (correl_out, used) = measure_work(BUDGET, || {
+            correl_codec.column(&[&alt_col, &alt_y_col], 0, &mut budget()).unwrap()
+        });
+        assert_eq!(correl_out.get_f64(N - 1), 0.0, "correl used={used}");
 
-        // Beta with overflowing shifted return squares and every-row checkpoint marks.
+        // Beta with overflowing shifted return squares.
         let bx: Vec<f64> = (0..N)
             .map(|i| {
                 if i % 2 == 0 { 1e-100 } else { (1.0 + (i % 7) as f64 * 0.25) * 1e100
@@ -794,12 +790,8 @@ mod tests {
             })
             .collect();
         let by = base_series(N, 1);
-        let (pass, used) = measure_work(BUDGET, || {
-            KernelPass::run_marked(&all_marks, |st| {
-                volas_core::Column::f64(ind::beta_pass(&bx, &by, W, 0, st))
-            }).unwrap()
-        });
-        assert!(pass.values.get_f64(N - 1).is_finite(), "beta marks used={used}");
+        let (beta_out, used) = measure_work(BUDGET, || p_beta(&bx, &by, W));
+        assert!(beta_out[N - 1].is_finite(), "beta used={used}");
 
         // Bit-for-bit checkpoint states and resumed values across all three slide orders,
         // covering overflowing squares, 3-word finite sums, and overflow-then-cancel sums.
@@ -859,7 +851,8 @@ mod tests {
     #[test]
     fn linreg_resume_stays_linear_on_extreme_magnitudes() {
         use crate::{IndicatorCodec, IndicatorKernel};
-        use volas_core::{Clock, MaterializationPlan, MemoryBudget};
+        use volas_core::{MaterializationPlan, MemoryBudget};
+        use crate::Clock;
 
         let a = 2.0_f64.powi(1023);
         let b = 2.0_f64.powi(-1020);

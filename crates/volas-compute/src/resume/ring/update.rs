@@ -1,7 +1,7 @@
 //! Window expiry and incremental updates to the mathematical summary.
 
 use super::{Clock, IndicatorCursor, Math, Numerator, Sample, WindowKind, WindowSpec, previous_position};
-use volas_numeric::exact::{Csum, Exact, shifted_terms};
+use volas_numeric::exact::{Csum, ExactExpansion, shifted_terms};
 
 impl WindowSpec {
     fn expire(self, math: Math, absolute: usize, clock: Clock, get: impl Fn(usize) -> Sample) -> usize {
@@ -14,15 +14,16 @@ impl WindowSpec {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(self, math: Math, cursor: IndicatorCursor, newest: Sample, clock: Clock, recursive_clock: Clock,
-        get: impl Fn(usize) -> Sample, push: bool) -> (Math, usize) {
+        get: impl Fn(usize) -> Sample, push: bool, budget: &volas_numeric::SpillBudget,
+    ) -> Result<(Math, usize), volas_numeric::SpillExhausted> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         #[allow(clippy::too_many_arguments)]
         fn advance(this: WindowSpec, math: Math, cursor: IndicatorCursor, newest: Sample, clock: Clock,
-            recursive_clock: Clock, get: impl Fn(usize) -> Sample, push: bool,
-        ) -> (Math, usize) {
+            recursive_clock: Clock, get: impl Fn(usize) -> Sample, push: bool, budget: &volas_numeric::SpillBudget,
+        ) -> Result<(Math, usize), volas_numeric::SpillExhausted> {
             let mut math = math;
-            if !push { return (math, 0); }
+            if !push { return Ok((math, 0)); }
             // A skipped position prevents every window overlapping it from yielding a
             // value. Restart the consecutive suffix in constant time.
             let restart = matches!(this.kind, WindowKind::Average(_) | WindowKind::Extrema | WindowKind::ScalarExtrema) && clock == Clock::Positions
@@ -37,7 +38,7 @@ impl WindowSpec {
                 math.len = remaining + 1;
                 math.seen += 1;
                 math.flat = if is_adjacent { math.len } else { 1 };
-                return (math, expired);
+                return Ok((math, expired));
             }
             let old = math;
             let last_equal = remaining > 0 && is_adjacent && this.same(get(math.len - 1), newest);
@@ -45,7 +46,7 @@ impl WindowSpec {
                 let seen = math.seen;
                 math = Math { seen, ..Math::default() };
             } else {
-                if matches!(this.kind, WindowKind::Average(2) | WindowKind::CenterOfGravity) && expired == 1 {
+                if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) && expired == 1 {
                     let out = get(0).values[0].filter(|value| value.is_finite()).unwrap_or(0.0);
                     let mut removed = math.sums[0];
                     removed.sub(out);
@@ -56,7 +57,7 @@ impl WindowSpec {
                         math.exact[1].sub(total);
                     }
                 }
-                if matches!(this.kind, WindowKind::Average(2) | WindowKind::CenterOfGravity) && expired > 1 {
+                if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) && expired > 1 {
                     math.sums[7] = Csum::from_parts(0.0, 0.0, false);
                     if this.exact_width != 0 {
                         math.exact[1] = Numerator::default();
@@ -71,13 +72,13 @@ impl WindowSpec {
             math.seen += 1;
             math.flat = if last_equal { math.flat.min(remaining) + 1 } else { 1 };
             math.account(newest, this, true);
-            if matches!(this.kind, WindowKind::Average(2) | WindowKind::CenterOfGravity) {
+            if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) {
                 if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
                     math.sums[7].add_prod(value, math.len as f64);
                     if this.exact_width != 0 { this.add_exact(&mut math.exact[1], newest, 1.0, math.len); }
                 }
-            } else if matches!(this.kind, WindowKind::Average(5)) {
-                if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get); }
+            } else if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Trima)) {
+                if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get, budget)?; }
                 this.advance_triangle(&mut math, newest, expired, get);
             } else if matches!(this.kind, WindowKind::LinearRegression(_)) {
                 let entering = newest.values[0].filter(|value| value.is_finite());
@@ -122,10 +123,10 @@ impl WindowSpec {
                         elapsed, |i| get(i).values[0].expect("retained KAMA price"));
                 }
             }
-            (math, expired)
+            Ok((math, expired))
         }
         }
-        advance(self, math, cursor, newest, clock, recursive_clock, get, push)
+        advance(self, math, cursor, newest, clock, recursive_clock, get, push, budget)
     }
 
     pub(super) fn same(self, previous: Sample, current: Sample) -> bool {
@@ -209,12 +210,14 @@ impl WindowSpec {
 
     fn advance_triangle_means(
         self, old: &Math, math: &mut Math, newest: Sample, expired: usize, get: &impl Fn(usize) -> Sample,
-    ) {
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<(), volas_numeric::SpillExhausted> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         fn advance_triangle_means(
             this: WindowSpec, old: &Math, math: &mut Math, newest: Sample, expired: usize, get: &impl Fn(usize) -> Sample,
-        ) {
+            budget: &volas_numeric::SpillBudget,
+        ) -> Result<(), volas_numeric::SpillExhausted> {
             let inner_width = this.period.div_ceil(2);
             let len = math.len;
             let finite = |sample: Sample| sample.values[0].filter(|x| x.is_finite()).unwrap_or_default();
@@ -229,7 +232,7 @@ impl WindowSpec {
                 *inner = repeated(len.min(inner_width));
                 *leading = *inner;
                 *outer = repeated(len.saturating_sub(inner_width - 1));
-                return;
+                return Ok(());
             }
 
             if expired == 1 && len == this.period && this.period > 1 {
@@ -239,25 +242,25 @@ impl WindowSpec {
                 leading.sub(finite(get(0)));
                 let departing = crate::raw::kernels::mean_from_sum(&old.sums[2], inner_width, || {
                     (0..inner_width).map(|i| finite(get(i)))
-                });
-                outer.add(crate::raw::kernels::mean_from_sum(inner, inner_width, || (len - inner_width..len).map(&next)));
+                }, budget)?;
+                outer.add(crate::raw::kernels::mean_from_sum(inner, inner_width, || (len - inner_width..len).map(&next), budget)?);
                 outer.sub(departing);
             } else if expired == 0 {
                 inner.add(next(len - 1));
                 if len > inner_width { inner.sub(next(len - 1 - inner_width)); }
                 if len <= inner_width { leading.add(next(len - 1)); }
                 if len >= inner_width {
-                    outer.add(crate::raw::kernels::mean_from_sum(inner, inner_width, || (len - inner_width..len).map(&next)));
+                    outer.add(crate::raw::kernels::mean_from_sum(inner, inner_width, || (len - inner_width..len).map(&next), budget)?);
                 }
             } else {
                 *inner = Csum::of((len.saturating_sub(inner_width)..len).map(&next));
                 *leading = Csum::of((0..len.min(inner_width)).map(&next));
                 *outer = Csum::default();
-                WindowSpec::visit_triangle_inner_means(inner_width, len, next, |mean| outer.add(mean));
+                WindowSpec::visit_triangle_inner_means(inner_width, len, next, budget, |mean| outer.add(mean))?;
                 *outer = if outer.is_exact() {
                     outer.canonical()
                 } else {
-                    WindowSpec::recover_triangle_sum(inner_width, len, next)
+                    WindowSpec::recover_triangle_sum(inner_width, len, next, budget)?
                 };
             }
             if !inner.is_exact() || !inner.is_finite() {
@@ -266,15 +269,17 @@ impl WindowSpec {
             if !leading.is_exact() || !leading.is_finite() {
                 *leading = Csum::of((0..len.min(inner_width)).map(&next));
             }
+            Ok(())
         }
         }
-        advance_triangle_means(self, old, math, newest, expired, get)
+        advance_triangle_means(self, old, math, newest, expired, get, budget)
     }
 
     #[inline(always)]
     pub(super) fn visit_triangle_inner_means(
-        width: usize, len: usize, get: impl Fn(usize) -> f64, mut visit: impl FnMut(f64),
-    ) {
+        width: usize, len: usize, get: impl Fn(usize) -> f64,
+        budget: &volas_numeric::SpillBudget, mut visit: impl FnMut(f64),
+    ) -> Result<(), volas_numeric::SpillExhausted> {
         let mut sum = Csum::default();
         for index in 0..len.min(width.saturating_sub(1)) {
             sum.add(get(index));
@@ -282,17 +287,29 @@ impl WindowSpec {
         for index in width - 1..len {
             let first = index + 1 - width;
             sum.add(get(index));
-            let mean = crate::raw::kernels::mean_from_sum(&sum, width, || (first..=index).map(&get));
+            let mean = crate::raw::kernels::mean_from_sum(&sum, width, || (first..=index).map(&get), budget)?;
             sum.sub(get(first));
             visit(mean);
         }
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn recover_triangle_sum(width: usize, len: usize, get: impl Fn(usize) -> f64) -> Csum {
-        let mut exact = Exact::default();
-        Self::visit_triangle_inner_means(width, len, get, |mean| exact.add(mean));
-        Csum::from_exact(&exact)
+    fn recover_triangle_sum(
+        width: usize, len: usize, get: impl Fn(usize) -> f64, budget: &volas_numeric::SpillBudget,
+    ) -> Result<Csum, volas_numeric::SpillExhausted> {
+        let mut exact = ExactExpansion::with_budget(Some(budget));
+        let mut exhausted = false;
+        Self::visit_triangle_inner_means(width, len, get, budget, |mean| {
+            if !exhausted && exact.try_add_product(1.0, mean).is_err() {
+                exhausted = true;
+            }
+        })?;
+        if exhausted {
+            return Err(volas_numeric::SpillExhausted);
+        }
+        let (hi, lo, exact_flag) = exact.try_csum_words()?;
+        Ok(Csum::from_parts(hi, lo, exact_flag))
     }
 }

@@ -5,34 +5,35 @@ use volas_numeric::scale::{ScalePower, Magnitude};
 use volas_numeric::wide::Wide;
 use crate::raw::smoothing;
 
-/// Batch KAMA with terminal recurrence states.
-pub fn kama_pass(data: &[f64], period: usize, _origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
+/// Batch KAMA admitted under `workspace`.
+pub fn kama_pass(
+    data: &[f64],
+    period: usize,
+    _origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     if volas_core::missing::input_fact(data).is_bounded() {
-        kama_pass_rows::<true, _>(data, period, states)
+        kama_pass_rows::<true>(data, period, workspace)
     } else {
-        kama_pass_rows::<false, _>(data, period, states)
+        kama_pass_rows::<false>(data, period, workspace)
     }
 }
 
-fn kama_pass_rows<const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], period: usize, states: &mut S) -> Vec<f64> {
+fn kama_pass_rows<const BOUNDED: bool>(
+    data: &[f64],
+    period: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return Vec::new(); };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let start = if BOUNDED { 0 } else { data.iter().position(|x| !x.is_nan()).unwrap_or(n) };
     let tail = &data[start..];
     if period == 0 || period >= tail.len() {
-        return out;
+        return Ok(out);
     }
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
     let mut k = KamaState::seed(tail, period);
-    let mut record = |today, k: KamaState| {
-        states.record_sized(start + today, n, KAMA_STATE, |out| {
-            let at = out.len();
-            out.resize(at + KAMA_STATE, 0.0);
-            k.write_state(&mut out[at..]);
-        });
-    };
     out[start + period] = kama_bar::<BOUNDED>(tail, period, period, &mut k);
-    record(period, k);
     let changes = tail.array_windows().zip(tail[period..].array_windows());
     for (offset, ((&[old_prev, old], &[prev, price]), result)) in
         changes.zip(&mut out[start + period + 1..]).enumerate()
@@ -41,9 +42,8 @@ fn kama_pass_rows<const BOUNDED: bool, S: crate::pass::StateSink>(data: &[f64], 
         *result = kama_update::<BOUNDED>(&mut k, [old, price], Some(slide), || {
             &tail[offset + 1..=offset + period + 1]
         });
-        record(offset + period + 1, k);
     }
-    out
+    Ok(out)
 }
 
 /// KAMA's running state as of a bar: the KAMA value and the sum of the window's 1-bar
@@ -239,12 +239,9 @@ fn kama_sc_ratio(er: f64) -> f64 {
     sc * sc
 }
 
-/// Final KAMA state `[kama, sum_roc1, comp]` as of the last row: the KAMA value at
-/// `n−1` and the exact sum of 1-bar changes for that row's window (`_origin`, the
-/// frame's position, does not enter it). `None` if KAMA
-/// never seeds (`period+1 > n`, or a leading-NaN prefix leaves too few finite values →
-/// all-NaN, keep the fallback).
-pub(crate) fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> Option<Vec<f64>> {
+/// Final KAMA state `[kama, sum_roc1, comp]` as of the last row. `None` if KAMA
+/// never seeds (`period+1 > n`, or a leading-NaN prefix leaves too few finite values).
+pub(crate) fn kama_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
     let n = data.len();
     if period == 0 || period >= n {
         return None;
@@ -252,7 +249,7 @@ pub(crate) fn kama_final_state(data: &[f64], period: usize, _origin: usize) -> O
     // Mirror `kama`'s leading-NaN skip: seed over the first finite values.
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if start > 0 {
-        return kama_final_state(&data[start..], period, 0);
+        return kama_final_state(&data[start..], period);
     }
     let mut k = KamaState::seed(data, period);
     for today in period..n {

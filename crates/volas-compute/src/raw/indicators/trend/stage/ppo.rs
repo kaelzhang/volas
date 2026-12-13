@@ -5,10 +5,11 @@ use super::super::generic::percent_oscillator_rows;
 use super::super::kama::{kama_seed_scaled, kama_step_one_scaled, KAMA_STATE};
 use super::super::{oscillator_order, percent_oscillator};
 use super::{MaKind, MaStage, RecursiveKind, StepRows};
-use crate::pass::StateSink;
 use crate::raw::indicators::hilbert::{
     mama_decay_scale, mama_seed_scaled, mama_step_one_scaled, MAMA_LOOKBACK, MAMA_STATE_LEN,
 };
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::Result as VolasResult;
 use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{ScalePower, ScaledState};
 
@@ -23,7 +24,7 @@ pub struct RecursivePpo {
 impl RecursivePpo {
     /// Finite MA types keep the ordinary oscillator composition.
     pub fn new(fast: usize, slow: usize, matype: usize) -> Option<Self> {
-        if !matches!(matype, 1 | 3 | 4 | 6 | 7 | 8) || fast.min(slow) == 0 || fast.max(slow) == 1 {
+        if !matches!(MaKind::from_matype(matype), Some(MaKind::Recursive(_))) || fast.min(slow) == 0 || fast.max(slow) == 1 {
             return None;
         }
         let ((fp, fm), (sp, sm)) = oscillator_order((fast, matype), (slow, matype));
@@ -42,39 +43,29 @@ impl RecursivePpo {
         self.fast.lookback().max(self.slow.lookback())
     }
 
-    /// Evaluate and publish the same two stages used by continuation.
+    /// Evaluate the two recursive stages admitted under `workspace`.
     pub(crate) fn pass(
         self,
         data: &[f64],
         origin: usize,
         bounded: bool,
-        states: &mut impl StateSink,
-    ) -> Vec<f64> {
-        if origin.checked_add(data.len()).is_none() {
-            return states.output(data.len(), f64::NAN).unwrap_or_default();
+        workspace: &AdmittedWorkspace,
+    ) -> VolasResult<Vec<f64>> {
+        let Some(mut fast) = self.fast.pass(data, origin, workspace)? else {
+            return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
+        };
+        let Some(slow) = self
+            .slow
+            .pass(data, origin, &workspace.with_resident(fast.capacity() as u128 * 8))?
+        else {
+            return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
+        };
+        if self.needs_wide(data, &fast, &slow) {
+            drop((fast, slow));
+            return self.wide_pass(data, origin, workspace);
         }
-        let (mut f, mut s) = (states.child(), states.child());
-        let out = (|| {
-            let mut fast = self.fast.pass(data, origin, &mut f)?;
-            let slow = s.with_resident(fast.capacity() as u128 * 8, |s| {
-                self.slow.pass(data, origin, s)
-            })?;
-            if self.needs_wide(data, &fast, &slow) {
-                drop((fast, slow));
-                return Some(self.wide_pass(data, origin, states));
-            }
-            percent_oscillator_rows(&mut fast, &slow, bounded);
-            drop(slow);
-            let scales = self.scale_words();
-            states.compose(data.len(), &[&f, &s], scales, |_, out| {
-                out.extend(std::iter::repeat_n(0.0, scales))
-            });
-            Some(fast)
-        })();
-        out.unwrap_or_else(|| {
-            states.adopt_errors(&[&f, &s]);
-            Vec::new()
-        })
+        percent_oscillator_rows(&mut fast, &slow, bounded);
+        Ok(fast)
     }
 
     #[doc(hidden)]
@@ -94,24 +85,24 @@ impl RecursivePpo {
 
     #[cold]
     #[inline(never)]
-    fn wide_pass(self, data: &[f64], origin: usize, states: &mut impl StateSink) -> Vec<f64> {
-        let Some(mut out) = states.output(data.len(), f64::NAN) else {
-            return Vec::new();
-        };
+    fn wide_pass(
+        self,
+        data: &[f64],
+        origin: usize,
+        workspace: &AdmittedWorkspace,
+    ) -> VolasResult<Vec<f64>> {
+        let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
         let Some(mut state) = self.initial(data.len(), origin) else {
-            return out;
+            return Ok(out);
         };
         let mut next = state.clone();
         for (row, &x) in data.iter().enumerate() {
             out[row] = self
                 .step(x, origin + row, &state, &mut next)
                 .unwrap_or(f64::NAN);
-            states.record_sized(row, data.len(), next.len(), |out| {
-                out.extend_from_slice(&next)
-            });
             std::mem::swap(&mut state, &mut next);
         }
-        out
+        Ok(out)
     }
 
     /// Capture over all rows already admitted for this stage.
@@ -266,8 +257,9 @@ fn advance(
             |_| input,
             state,
             next,
+            &volas_numeric::SpillBudget::new(0),
             |value| finish(value, scale, after),
-        );
+        ).expect("recursive stage never spills");
     }
     if kind == RecursiveKind::Kama {
         return advance_kama(stage, row, input, state, scale, next, after);
@@ -283,8 +275,9 @@ fn advance(
             |_| input,
             state,
             next,
+            &volas_numeric::SpillBudget::new(0),
             |value| finish(value, scale, after),
-        );
+        ).expect("recursive stage never spills");
     }
     let (own, prior) = state.split_at(1 + kind.kernel_len());
     if count < seed {
@@ -295,8 +288,9 @@ fn advance(
                 |_| input,
                 state,
                 next,
+                &volas_numeric::SpillBudget::new(0),
                 |value| finish(value, scale, after),
-            );
+            ).expect("recursive stage never spills");
         }
         let mut staged = [0.0; 7];
         let staged = &mut staged[..own.len()];
@@ -321,8 +315,9 @@ fn advance(
             |_| input,
             state,
             next,
+            &volas_numeric::SpillBudget::new(0),
             |value| finish(value, scale, after),
-        );
+        ).expect("recursive stage never spills");
     }
     let mut converted = [0.0; 7];
     let converted = &mut converted[..own.len()];
@@ -376,8 +371,9 @@ fn advance_kama(
             |_| input,
             state,
             next,
+            &volas_numeric::SpillBudget::new(0),
             |value| finish(value, scale, after),
-        );
+        ).expect("recursive stage never spills");
     }
     let head_len = 1 + KAMA_STATE;
     let (own, prior) = state.split_at(head_len);
@@ -419,8 +415,9 @@ fn advance_mama(
             |_| input,
             state,
             next,
+            &volas_numeric::SpillBudget::new(0),
             |value| finish(value, scale, after),
-        );
+        ).expect("recursive stage never spills");
     }
     let head_len = 1 + MAMA_STATE_LEN;
     let (own, prior) = state.split_at(head_len);
@@ -530,10 +527,8 @@ mod tests {
         let scratch = plan.push_workspace(0, 12_000);
         let mut scope = budget.scope();
         let (admitted, workspace) = plan.admit_with_conditional_workspace(&mut scope, scratch).unwrap();
-        let mut states = crate::pass::States::try_with_workspace(vec![], 0, Some(workspace)).unwrap();
-        let out = ppo.pass(&data, 0, false, &mut states);
-        assert_eq!(out.capacity(), 0, "OOM error path must not allocate a fallback Vec");
-        assert!(matches!(states.take_error(), Err(VolasError::Memory(_))));
+        let out = ppo.pass(&data, 0, false, &workspace);
+        assert!(matches!(out, Err(VolasError::Memory(_))));
         admitted.finish();
     }
 }

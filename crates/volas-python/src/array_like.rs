@@ -99,14 +99,27 @@ pub(crate) fn is_float_nan(obj: &Bound<'_, PyAny>) -> bool {
         && obj.extract::<f64>().is_ok_and(f64::is_nan)
 }
 
-/// True when `cell` matches an NA sentinel by identity, or by NaN value when
-/// `sentinel_is_nan` is true.
-pub(crate) fn matches_na_sentinel(
-    cell: &Bound<'_, PyAny>,
-    sentinel: Option<&Bound<'_, PyAny>>,
-    sentinel_is_nan: bool,
-) -> bool {
-    sentinel.is_some_and(|na| cell.is(na) || (sentinel_is_nan && is_float_nan(cell)))
+/// An optional Python NA sentinel paired with whether it is a floating-point NaN.
+pub(crate) struct NaSentinel<'py> {
+    object: Option<Bound<'py, PyAny>>,
+    is_nan: bool,
+}
+
+impl<'py> NaSentinel<'py> {
+    pub(crate) fn new(object: Option<Bound<'py, PyAny>>) -> Self {
+        let is_nan = object.as_ref().is_some_and(is_float_nan);
+        Self { object, is_nan }
+    }
+
+    pub(crate) fn from_attr(owner: &Bound<'py, PyAny>, attr: &str) -> PyResult<Self> {
+        Ok(Self::new(owner.getattr_opt(attr)?))
+    }
+
+    pub(crate) fn matches(&self, cell: &Bound<'_, PyAny>) -> bool {
+        self.object
+            .as_ref()
+            .is_some_and(|na| cell.is(na) || (self.is_nan && is_float_nan(cell)))
+    }
 }
 
 /// Compare a Python `int` (exact or subclass) against a finite integral `f64` using

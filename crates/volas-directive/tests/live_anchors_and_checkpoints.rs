@@ -154,21 +154,21 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
         .keep_all(vec![point(1023, 1.0), point(1535, 2.0)])
         .unwrap();
     assert!(df
-        .slice_rows(0, 0)
+        .slice_rows(0, 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .computed_anchors("ema")
         .unwrap()
         .nearest(usize::MAX)
         .is_none());
     assert!(df
-        .slice_rows(0, 1023)
+        .slice_rows(0, 1023, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .computed_anchors("ema")
         .unwrap()
         .nearest(usize::MAX)
         .is_none());
     assert_eq!(
-        df.slice_rows(0, 1535)
+        df.slice_rows(0, 1535, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .computed_anchors("ema")
             .unwrap()
@@ -319,7 +319,7 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
         Some(vec![3.0].try_into().unwrap())
     );
 
-    let sub = df.slice_rows(0, 1000).unwrap();
+    let sub = df.slice_rows(0, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let selected = sub.computed_anchors("ema").unwrap();
     selected
         .keep_all(vec![point(800, 9.0), point(1100, 10.0)])
@@ -401,7 +401,7 @@ fn slice_rows_propagates_memory_error_from_checkpoint_retention() {
     // Tight budget: enough for the 2-row slice (2 * 2 * 8 = 32 B + small metadata),
     // far too small for replaying 598 rows of ema:5 (~598 * 8 = 4784 B+).
     let mut tight = volas_core::MemoryBudget::with_cap(Some(2048));
-    let err = match live.slice_rows_in_budget(rows - 2, rows, &mut tight) {
+    let err = match live.slice_rows(rows - 2, rows, &mut tight) {
         Err(err) => err,
         Ok(sliced) => panic!(
             "tight budget must propagate Memory error from checkpoint retention; got Ok with checkpoint={:?}",

@@ -17,13 +17,85 @@ use crate::read::check_delimiter;
 /// decimal expansion length of the smallest finite `f64`, `2^-1074`).
 pub const MAX_FLOAT_PRECISION: usize = 1074;
 
+/// Validated printf-style float format specification (`%[.N](f|e|g)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatFormat {
+    precision: Option<usize>,
+    kind: char,
+}
+
+impl FloatFormat {
+    /// Validate and construct a `FloatFormat` from `(precision, kind)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Value`] if `kind` is not `'f'`, `'e'`, or `'g'`, or if
+    /// `precision` exceeds `1074`.
+    pub fn new(precision: Option<usize>, kind: char) -> Result<Self> {
+        if !matches!(kind, 'f' | 'e' | 'g') || precision.is_some_and(|p| p > MAX_FLOAT_PRECISION) {
+            return Err(VolasError::Value(format!(
+                "invalid float_format specification: ({precision:?}, {kind:?})"
+            )));
+        }
+        Ok(Self { precision, kind })
+    }
+
+    /// Parse a printf-style float format `%[.prec](f|e|g)` (the common pandas
+    /// `float_format` forms).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Value`] if `fmt` is not a valid `%[.N](f|e|g)` specifier or
+    /// its precision exceeds `1074`.
+    pub fn parse(fmt: &str) -> Result<Self> {
+        let invalid = || {
+            VolasError::Value(format!(
+                "unsupported float_format \"{fmt}\": expected %[.N]f, %[.N]e or %[.N]g with N <= {MAX_FLOAT_PRECISION}"
+            ))
+        };
+        let body = fmt.strip_prefix('%').ok_or_else(invalid)?;
+        let kind = body.chars().last().ok_or_else(invalid)?;
+        if !matches!(kind, 'f' | 'e' | 'g') {
+            return Err(invalid());
+        }
+        let precision = match body.strip_prefix('.') {
+            Some(rest) => {
+                let digits = &rest[..rest.len() - 1];
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                Some(
+                    digits
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|p| *p <= MAX_FLOAT_PRECISION)
+                        .ok_or_else(invalid)?,
+                )
+            }
+            None if body.len() == 1 => None,
+            None => return Err(invalid()),
+        };
+        Ok(Self { precision, kind })
+    }
+
+    /// Apply this float format specification to `x`.
+    pub fn format(self, x: f64) -> String {
+        fmt_f64_with(self.precision, self.kind, x)
+    }
+}
+
 /// Options controlling CSV serialization.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteCsvOptions<'a> {
+    /// Single-byte field delimiter (default `b','`; cannot be `b'"'`, `b'\r'`, or `b'\n'`).
     pub sep: u8,
+    /// Text emitted for missing (`NA`) cells (default `""`).
     pub na_rep: &'a str,
-    pub float_format: Option<(Option<usize>, char)>,
+    /// Optional printf-style format specifier for finite floating-point cells.
+    pub float_format: Option<FloatFormat>,
+    /// Whether to write the column-name header row (default `true`).
     pub header: bool,
+    /// Whether to write the frame index as the leading column (default `true`).
     pub index: bool,
     /// Optional column positions to emit, in order (positions may repeat).
     /// `None` writes every column in frame order.
@@ -44,6 +116,11 @@ impl Default for WriteCsvOptions<'static> {
 }
 
 /// Stream `frame` as RFC-4180 CSV into `writer` without buffering the full output.
+///
+/// # Errors
+///
+/// Returns [`VolasError::Value`] if `opts.sep` is a reserved byte (`"`, `\r`, `\n`) or
+/// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] on write failure.
 pub fn write_csv(
     frame: &DataFrame,
     writer: &mut dyn Write,
@@ -54,6 +131,12 @@ pub fn write_csv(
 }
 
 /// Stream `frame` as RFC-4180 CSV directly to `path` via a buffered file writer.
+///
+/// # Errors
+///
+/// Returns [`VolasError::Value`] if `opts.sep` is a reserved byte (`"`, `\r`, `\n`) or
+/// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] if creating or
+/// writing `path` fails.
 pub fn write_csv_path(frame: &DataFrame, path: &Path, opts: &WriteCsvOptions<'_>) -> Result<()> {
     validate_write_options(frame, opts)?;
     let file = File::create(path).map_err(|error| VolasError::io(&error, path))?;
@@ -123,13 +206,6 @@ fn validate_write_options(frame: &DataFrame, opts: &WriteCsvOptions<'_>) -> Resu
             "to_csv: a record with no field cannot be read back; select a column or write the index"
                 .into(),
         ));
-    }
-    if let Some((prec, kind)) = opts.float_format {
-        if !matches!(kind, 'f' | 'e' | 'g') || prec.is_some_and(|p| p > MAX_FLOAT_PRECISION) {
-            return Err(VolasError::Value(format!(
-                "invalid float_format specification: ({prec:?}, {kind:?})"
-            )));
-        }
     }
     Ok(())
 }
@@ -283,7 +359,7 @@ fn cell_to_csv<'a>(
     col: &'a Column,
     i: usize,
     na_rep: &'a str,
-    ff: Option<(Option<usize>, char)>,
+    ff: Option<FloatFormat>,
     precision: FractionalSeconds,
 ) -> Cow<'a, str> {
     if !col.is_valid(i) {
@@ -292,12 +368,12 @@ fn cell_to_csv<'a>(
     match col.view() {
         ColumnView::F64(v, _) if v[i].is_nan() => Cow::Borrowed("NaN"),
         ColumnView::F64(v, _) => Cow::Owned(match ff {
-            Some((prec, kind)) => fmt_f64_with(prec, kind, v[i]),
+            Some(ff) => ff.format(v[i]),
             None => format!("{:?}", v[i]),
         }),
         ColumnView::F32(v, _) if v[i].is_nan() => Cow::Borrowed("NaN"),
         ColumnView::F32(v, _) => Cow::Owned(match ff {
-            Some((prec, kind)) => fmt_f64_with(prec, kind, v[i] as f64),
+            Some(ff) => ff.format(v[i] as f64),
             None => format!("{:?}", v[i]),
         }),
         ColumnView::Bool(v, _) => Cow::Borrowed(if v[i] { "True" } else { "False" }),
@@ -311,7 +387,7 @@ fn cell_to_csv<'a>(
 }
 
 /// Apply a parsed printf-style float format `(precision, kind)` to `x`.
-pub fn fmt_f64_with(prec: Option<usize>, kind: char, x: f64) -> String {
+fn fmt_f64_with(prec: Option<usize>, kind: char, x: f64) -> String {
     if !x.is_finite() {
         return x.to_string();
     }
@@ -365,26 +441,12 @@ impl Write for BudgetedStringWriter<'_> {
             ));
         };
         let bytes = text.len();
-        if bytes > self.out.capacity() - self.out.len() {
-            let old_cap = self.out.capacity() as u128;
-            let needed = (self.out.len() as u128).saturating_add(bytes as u128);
-            let remaining = self.budget.remaining().min(isize::MAX as u128);
-            let max_grown = remaining.saturating_sub(self.overhead.saturating_add(old_cap));
-            let grown = old_cap.saturating_mul(2).min(max_grown).max(needed);
-            let peak = self.overhead.saturating_add(old_cap).saturating_add(grown);
-            if let Err(err) = self.budget.check_transient(bytes, peak, "CSV bytes") {
-                self.error = Some(err);
-                return Err(io::Error::other("CSV budget exceeded"));
-            }
-            let additional = grown
-                .saturating_sub(self.out.len() as u128)
-                .min(usize::MAX as u128) as usize;
-            if let Err(err) =
-                reserve_row_storage(additional, "CSV bytes", |n| self.out.try_reserve_exact(n))
-            {
-                self.error = Some(err);
-                return Err(io::Error::other("CSV reservation failed"));
-            }
+        if let Err(err) = self
+            .budget
+            .reserve_text(&mut self.out, bytes, self.overhead, "CSV bytes")
+        {
+            self.error = Some(err);
+            return Err(io::Error::other("CSV budget exceeded"));
         }
         self.out.push_str(text);
         Ok(bytes)

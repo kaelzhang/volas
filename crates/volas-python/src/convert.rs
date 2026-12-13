@@ -650,21 +650,18 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
     if raw {
         return Ok(None);
     }
-    let Ok(items) = crate::sequence::sequence_iter(labels) else { return Ok(None);
-    };
     let mut seen: Option<Option<Tz>> = None;
-    for item in items {
-        let item = item?;
-        let scalar = CellScalar::of(&item)?;
+    let mut inspect = |item: &Bound<'_, PyAny>| -> PyResult<()> {
+        let scalar = CellScalar::of(item)?;
         if !scalar.is_instant() {
-            continue;
+            return Ok(());
         }
         // a plain `date` is a day's wall clock: naive, as a naive `datetime` is;
         // raw NumPy datetime64 values carry no zone.
         let zone = match timestamp_zone(scalar.value())? {
             Zone::Aware(tz) => Some(tz),
             Zone::Naive => None,
-            Zone::Unzoned => continue,
+            Zone::Unzoned => return Ok(()),
         };
         match &seen {
             None => seen = Some(zone),
@@ -683,6 +680,20 @@ pub(crate) fn labels_zone(labels: &Bound<'_, PyAny>) -> PyResult<Option<Tz>> {
                 }))
             }
         }
+        Ok(())
+    };
+    if let Some(snap) = crate::sequence::SequenceSnapshot::try_from_container(labels, "list")? {
+        for item in snap.as_slice() {
+            inspect(item)?;
+        }
+        snap.check_source_unchanged()?;
+        return Ok(seen.flatten());
+    }
+    let Ok(items) = crate::sequence::sequence_iter(labels) else {
+        return Ok(None);
+    };
+    for item in items {
+        inspect(&item?)?;
     }
     Ok(seen.flatten())
 }
@@ -694,28 +705,51 @@ pub(crate) fn masked_label_error() -> PyErr {
     )
 }
 
-/// Parse a datetime index label in `tz` without invoking `__index__`: integer
-/// epoch-ns labels match exact Python/NumPy integer values only.
-pub(crate) fn parse_ts_for_label(key: &Bound<'_, PyAny>, tz: &Tz) -> PyResult<i64> {
-    parse_ts_with(key, tz, crate::array_like::label_integer).map_err(|error| error.cause)
+/// Structured error for datetime slice bounds, distinguishing a non-timestamp
+/// type from domain or Python errors without inspecting `PyErr` classes.
+pub(crate) enum LabelBoundTsError {
+    BadType,
+    Other(PyErr),
+}
+
+pub(crate) fn parse_ts_for_slice_bound(
+    key: &Bound<'_, PyAny>,
+    tz: &Tz,
+) -> Result<i64, LabelBoundTsError> {
+    parse_ts_with(key, tz, crate::array_like::label_integer).map_err(|error| {
+        if error.bad_type {
+            LabelBoundTsError::BadType
+        } else {
+            LabelBoundTsError::Other(error.cause)
+        }
+    })
 }
 
 struct TimestampError {
     cause: PyErr,
     invalid_wall: bool,
+    bad_type: bool,
 }
 
 impl TimestampError {
     /// A text or civil clock can name no local instant. Keep that distinct
     /// from errors raised while extracting a key's Python fields.
     fn wall(error: volas_core::VolasError) -> Self {
-        Self { invalid_wall: matches!(error, volas_core::VolasError::Value(_)), cause: pyerr(error) }
+        Self {
+            invalid_wall: matches!(error, volas_core::VolasError::Value(_)),
+            bad_type: false,
+            cause: pyerr(error),
+        }
+    }
+
+    fn bad_type(cause: PyErr) -> Self {
+        Self { invalid_wall: false, bad_type: true, cause }
     }
 }
 
 impl From<PyErr> for TimestampError {
     fn from(cause: PyErr) -> Self {
-        Self { cause, invalid_wall: false }
+        Self { cause, invalid_wall: false, bad_type: false }
     }
 }
 
@@ -740,12 +774,20 @@ fn parse_ts_with(
         };
     }
     if let Ok(s) = key.extract::<String>() {
-        // Text names no instant when it is not a datetime or names a wall clock `tz`
-        // skips (a DST gap) or repeats (a fold): a ValueError saying which, with the
-        // zone (pandas' NonExistentTimeError / AmbiguousTimeError are ValueErrors); an
-        // instant outside the datetime64[ns] range is an OverflowError. A row-label
-        // lookup turns the first into a missing label ([`parse_label_in_tz`]).
-        return datetime::parse_ns_in_tz(&s, tz).map_err(TimestampError::wall);
+        // Text names no instant when it is not a datetime, lies between nanosecond grid
+        // points, or names a wall clock `tz` skips (a DST gap) or repeats (a fold). A
+        // row-label lookup turns these into a missing label ([`parse_label_in_tz`]).
+        return match datetime::locate_ns_in_tz(&s, tz) {
+            Ok(datetime::TextInstant::Exact(ns)) => Ok(ns),
+            Ok(datetime::TextInstant::Between { .. }) => Err(TimestampError {
+                invalid_wall: true,
+                bad_type: false,
+                cause: pyerr(volas_core::VolasError::PrecisionLoss(
+                    "fractional seconds beyond nanosecond precision cannot match an exact datetime64[ns] label".into(),
+                )),
+            }),
+            Err(err) => Err(TimestampError::wall(err)),
+        };
     }
     // A stdlib `datetime.datetime` / `datetime.date` — and their subclasses,
     // notably `pd.Timestamp` and `pd.NaT`: read from its components
@@ -787,7 +829,7 @@ fn parse_ts_with(
         }
         return datetime::datetime64_to_ns(raw, &unit, count).map_err(|err| pyerr(err).into());
     }
-    Err(not_a_timestamp(key)?.into())
+    Err(TimestampError::bad_type(not_a_timestamp(key)?))
 }
 
 /// The error for a value of no timestamp type.
@@ -799,15 +841,15 @@ fn not_a_timestamp(key: &Bound<'_, PyAny>) -> PyResult<PyErr> {
     )))
 }
 
-/// A row label of a datetime index in `tz`: the instant [`parse_ts_for_label`] builds,
+/// A row label of a datetime index in `tz`: the instant [`parse_ts_with`] builds,
 /// except that a key which names no instant — unparseable text, a wall
 /// clock in a DST gap / fold, or a value of no timestamp type — is a missing label: a
 /// KeyError carrying the reason, as pandas' `.loc` raises KeyError for it. `None`, NaT
 /// and an out-of-range instant keep their ValueError / OverflowError.
 pub(crate) fn parse_label_in_tz<'py>(key: &Bound<'py, PyAny>, tz: &Tz) -> Result<i64, LabelError<'py>> {
     parse_ts_with(key, tz, crate::array_like::label_integer).map_err(|error| {
-        let TimestampError { cause, invalid_wall } = error;
-        if invalid_wall || cause.is_instance_of::<PyTypeError>(key.py()) {
+        let TimestampError { cause, invalid_wall, bad_type } = error;
+        if invalid_wall || bad_type || cause.is_instance_of::<PyTypeError>(key.py()) {
             LabelError::Missing(crate::array_like::DeferredError::InvalidDatetimeLabel { key: key.clone(), cause })
         } else {
             LabelError::Conversion(cause)

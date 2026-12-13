@@ -64,10 +64,10 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     assert_eq!(df.computed_checkpoint("close"), None);
     assert_eq!(df.computed_checkpoint("ema"), Some(&point));
     assert_eq!(
-        df.slice_rows(6, 10).unwrap().computed_checkpoint("ema"),
+        df.slice_rows(6, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_checkpoint("ema"),
         Some(&point)
     );
-    let later = df.slice_rows(7, 10).unwrap();
+    let later = df.slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(later.computed_checkpoint("ema"), Some(&point));
     assert_eq!(later.lead_rows(), 1);
     assert_eq!(df.clone().computed_checkpoint("ema"), Some(&point));
@@ -93,7 +93,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     df.set_computed_checkpoint("ema", Err(Some(why.clone())))
         .unwrap();
     assert_eq!(
-        df.slice_rows(6, 10).unwrap().computed_history_lost("ema"),
+        df.slice_rows(6, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_history_lost("ema"),
         Some(&why)
     );
     assert_eq!(df.computed_history_lost("close"), None);
@@ -101,7 +101,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
 
 #[test]
 fn a_replay_continues_the_column() {
-    let mut df = frame(10).slice_rows(4, 10).unwrap();
+    let mut df = frame(10).slice_rows(4, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.invalidate_computed_on_write("close").unwrap();
     let since = df.computed_since("ema").unwrap();
     continue_computed(
@@ -312,18 +312,18 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
 fn an_empty_derived_memo_is_lazy_and_shares_later_publication_with_its_copies() {
     let parent_df = anchor_frame(2000);
     let parent = parent_df.computed_anchors("ema").unwrap();
-    let selected_df = parent_df.slice_rows(0, 2000).unwrap();
+    let selected_df = parent_df.slice_rows(0, 2000, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let selected = selected_df.computed_anchors("ema").unwrap();
     assert!(selected.nearest(1000).is_none());
     let handle = selected.clone();
     selected.keep(checkpoint(511)).unwrap();
     assert_eq!(handle.nearest(1000).unwrap().at, 511);
     assert!(parent.nearest(1000).is_none());
-    let empty_df = selected_df.slice_rows(1000, 1500).unwrap();
+    let empty_df = selected_df.slice_rows(1000, 1500, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let empty = empty_df.computed_anchors("ema").unwrap();
     assert!(empty.nearest(usize::MAX).is_none());
     assert!(empty_df
-        .slice_rows(0, 200)
+        .slice_rows(0, 200, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .computed_anchors("ema")
         .unwrap()
@@ -331,12 +331,12 @@ fn an_empty_derived_memo_is_lazy_and_shares_later_publication_with_its_copies() 
         .is_none());
     let empty_copy = empty.clone();
     let sibling_empty = selected_df
-        .slice_rows(1000, 1500)
+        .slice_rows(1000, 1500, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .computed_anchors("ema")
         .unwrap();
     let other_slice = selected_df
-        .slice_rows(0, 1500)
+        .slice_rows(0, 1500, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .computed_anchors("ema")
         .unwrap();
@@ -358,7 +358,7 @@ fn derived_history_shares_checkpoint_and_word_chunks() {
         .unwrap();
     let original = anchors.nearest(8191).unwrap();
     let selected = df
-        .slice_rows(8000, 9000)
+        .slice_rows(8000, 9000, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .computed_anchors("ema")
         .unwrap();
@@ -385,7 +385,7 @@ fn chunk_selections_merge_later_publications_without_pinning_the_parent() {
         parent
             .keep_all((0..80).map(|i| checkpoint(row(i))).collect())
             .unwrap();
-        let selected_df = parent_df.slice_rows(row(8), row(32)).unwrap();
+        let selected_df = parent_df.slice_rows(row(8), row(32), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let selected = selected_df.computed_anchors("ema").unwrap();
         let original = parent.nearest(row(9)).unwrap();
         assert!(std::ptr::eq(
@@ -402,12 +402,12 @@ fn chunk_selections_merge_later_publications_without_pinning_the_parent() {
             .unwrap();
         selected.keep(checkpoint(row(7) + 1)).unwrap();
         assert_eq!(selected.nearest(row(7) + 1).unwrap().at, row(7) + 1);
-        let nested_df = selected_df.slice_rows(0, row(32) - row(8)).unwrap();
+        let nested_df = selected_df.slice_rows(0, row(32) - row(8), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let nested = nested_df.computed_anchors("ema").unwrap();
         assert_eq!(nested.nearest(row(31) + 1).unwrap().at, row(31) + 1);
         assert_eq!(nested.nearest(row(9) + 1).unwrap().at, row(9) + 1);
         assert!(std::ptr::eq(&*original, &*nested.nearest(row(9)).unwrap()));
-        let clipped_df = parent_df.slice_rows(row(0), row(3)).unwrap();
+        let clipped_df = parent_df.slice_rows(row(0), row(3), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let clipped = clipped_df.computed_anchors("ema").unwrap();
         drop(parent);
         drop(parent_df);
@@ -441,13 +441,13 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
         parent
             .keep_all((0..300).map(|i| checkpoint(row(i))).collect())
             .unwrap();
-        let selected_df = parent_df.slice_rows(row(8), row(180)).unwrap();
+        let selected_df = parent_df.slice_rows(row(8), row(180), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let selected = selected_df.computed_anchors("ema").unwrap();
         selected.keep(checkpoint(row(181))).unwrap();
         selected.keep(checkpoint(row(7) + 1)).unwrap();
         for (first, upto) in [(row(9), row(12)), (row(179), row(180))] {
             let sub = selected_df
-                .slice_rows(first - selected_df.origin(), upto - selected_df.origin())
+                .slice_rows(first - selected_df.origin(), upto - selected_df.origin(), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
             let range = sub.computed_anchors("ema").unwrap();
             assert!(range.nearest(first - 1).is_none());
@@ -461,7 +461,7 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
             );
         }
         let empty = parent_df
-            .slice_rows(0, 1)
+            .slice_rows(0, 1, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .computed_anchors("ema")
             .unwrap();
@@ -492,14 +492,14 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
             let parent_df = anchor_frame(row(310) + 2);
             let parent = parent_df.computed_anchors("ema").unwrap();
             parent.keep_all((0..300).map(point).collect()).unwrap();
-            let clipped_df = parent_df.slice_rows(row(64), row(300)).unwrap();
+            let clipped_df = parent_df.slice_rows(row(64), row(300), &mut volas_core::MemoryBudget::host_default()).unwrap();
             parent.keep(point(300)).unwrap();
             parent.keep_all((301..310).map(point).collect()).unwrap();
             let nested_df = clipped_df
                 .slice_rows(
                     row(96) - clipped_df.origin(),
                     row(290) - clipped_df.origin(),
-                )
+                 &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
             let nested = nested_df.computed_anchors("ema").unwrap();
             for i in 0..310 {
@@ -563,7 +563,7 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
             seeded.unwrap();
         }
         let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
-        df.append_rows(&row).unwrap();
+        df.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let snapshot = df
             .shared_stale_computed_columns(Some("ema"))
             .next()
@@ -605,7 +605,7 @@ fn a_resumed_value_commits_through_its_already_borrowed_cursor() {
     let mut df = frame(5);
     set_computed_states(&mut df, "ema", Some(vec![10.0]), Some(vec![9.0])).unwrap();
     let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
-    df.append_rows(&row).unwrap();
+    df.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let value = resume_computed_value(&mut df, "ema", |_, prev, _, next| {
         next[0] = prev[0] + 1.0;
         Ok(Some(Scalar::F64(next[0])))
@@ -614,7 +614,7 @@ fn a_resumed_value_commits_through_its_already_borrowed_cursor() {
     assert_eq!(value, Some(Scalar::F64(11.0)));
     assert_eq!(df.frame().column("ema").unwrap().as_f64().unwrap()[5], 11.0);
     assert!(!df.has_stale_computed());
-    df.append_rows(&row).unwrap();
+    df.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         resume_computed_value(&mut df, "ema", |_, _, _, _| Ok(None)).unwrap(),
         None
@@ -703,7 +703,7 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
             },
         )
         .unwrap();
-    let mut frame = source.slice_rows(2, 4).unwrap();
+    let mut frame = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame.continuation().unwrap().computed[0].first_present,
         Some(0)
@@ -711,9 +711,9 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
     update_computed_tail(&mut frame, "signal", 0, &nullable_f64([None, Some(7.)])).unwrap();
     let continuation = frame.continuation().unwrap();
     assert_eq!(continuation.computed[0].since, 2);
-    assert_eq!(continuation.computed[0].first_present, Some(0));
+    assert_eq!(continuation.computed[0].first_present, Some(3));
 
-    let fresh_slice = source.slice_rows(2, 4).unwrap();
+    let fresh_slice = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut carried = fresh_slice.continuation().unwrap();
     carried.computed[0].first_present = None;
     let inner = fresh_slice.frame();

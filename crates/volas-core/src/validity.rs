@@ -309,18 +309,11 @@ impl ValidityBuilder {
     }
 }
 
-/// An optional validity mask. `None` (the dense default) means every value is
-/// present with no allocation; `Some` carries a [`Bitmap`] with at least one
-/// missing value, shared by clones until one of them writes (module docs). The invariant "`Some` ⇒ has a missing value" is upheld by the
-/// constructors so equality and `has_nulls` stay cheap and canonical.
-/// External writers use the checked [`set`](Self::set) operation; structural
-/// growth is controlled by the owning column.
+/// An optional validity mask tracking which cells in a column are present (`true`)
+/// or missing (`false`).
 ///
-/// ```compile_fail
-/// use volas_core::Validity;
-/// let mut validity = Validity::from_valid_iter(2, [false, false]).unwrap();
-/// validity.extend_missing(63, 1);
-/// ```
+/// An all-valid mask allocates no bitmap storage; once a mask contains at least one
+/// missing cell, its storage is shared copy-on-write across clones.
 #[derive(Debug, Default)]
 pub struct Validity(ValidityStorage);
 
@@ -340,6 +333,7 @@ impl Validity {
     /// Encode missing cells in an owned export buffer, preserving all valid values.
     ///
     /// Panics if a nullable mask and the output have different lengths.
+    #[doc(hidden)]
     pub fn fill_missing<T: Copy>(&self, values: &mut [T], fill: T) {
         match &self.0 {
             ValidityStorage::Dense => {}
@@ -430,12 +424,14 @@ impl Validity {
         Self::from_bitmap(Bitmap::filled(words, len, valid))
     }
     /// A fully-present (dense) validity — no allocation.
+    #[doc(hidden)]
     pub fn dense() -> Validity {
         Validity(ValidityStorage::Dense)
     }
 
     /// Wrap a bitmap, collapsing an all-present one back to dense so the dense
     /// fast path is always taken when there are no missing values.
+    #[doc(hidden)]
     pub fn from_bitmap(bm: Bitmap) -> Validity {
         if bm.null_count() == 0 {
             Self::dense()
@@ -449,6 +445,11 @@ impl Validity {
     /// flag: a mask without a hole never exists, so a result with no missing value
     /// holds no bitmap at any point. The words are admitted against host physical
     /// memory before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `valid` yields fewer than `len` items, or
+    /// [`VolasError::Memory`] if bitmap storage exceeds the host memory budget.
     pub fn from_valid_iter(len: usize, valid: impl IntoIterator<Item = bool>) -> Result<Validity> {
         let mut valid = valid.into_iter();
         let mut present = 0;
@@ -512,13 +513,12 @@ impl Validity {
     /// marking present; a bitmap is materialized only when a first missing value is
     /// introduced. `len` is the column length, needed to size that fresh bitmap.
     /// Rejects an out-of-bounds index or a bitmap of another length without changing the mask.
+    #[doc(hidden)]
     pub fn set(&mut self, i: usize, len: usize, valid: bool) -> Result<()> {
         if !self.covers(len) {
             return Err(VolasError::Shape(format!("validity mask does not cover {len} values")));
         }
-        if i >= len {
-            return Err(VolasError::Index(format!("validity index {i} out of bounds for length {len}")));
-        }
+        crate::bounds::check_pos(i, len, "validity index")?;
         if self.is_unmasked_storage() {
             return if valid { Ok(()) } else { self.materialize_missing(i, len) };
         }
@@ -798,11 +798,13 @@ impl Validity {
     /// Whether this validity masks exactly `len` values: a dense validity fits every
     /// length; a bitmap must cover `len` bits — a shorter one would read past its
     /// end, a longer one would count missing values the column does not have.
+    #[doc(hidden)]
     pub fn covers(&self, len: usize) -> bool {
         self.covered_len().is_none_or(|extent| extent == len)
     }
 
     /// Whether any value is missing (cheap: dense ⇒ false).
+    #[doc(hidden)]
     pub fn has_nulls(&self) -> bool {
         self.null_count() != 0
     }
@@ -834,6 +836,7 @@ impl Validity {
     }
 
     /// Number of missing values (dense ⇒ 0).
+    #[doc(hidden)]
     pub fn null_count(&self) -> usize {
         match &self.0 {
             ValidityStorage::Dense => 0,
@@ -843,6 +846,7 @@ impl Validity {
     }
 
     /// View the nullable mask without materializing a prefix into packed words.
+    #[doc(hidden)]
     pub fn bitmap(&self) -> Option<BitmapView<'_>> {
         match &self.0 {
             ValidityStorage::Prefix(_) => Some(BitmapView(self)),
@@ -855,6 +859,7 @@ impl Validity {
     /// rows and all unused tail bits clear. A buffer keepalive freezes its words
     /// across later appends and writes. Dense masks, inline missing prefixes and
     /// masks with a separated last word have no contiguous buffer to borrow.
+    #[doc(hidden)]
     pub fn contiguous_words(&self) -> Option<&Buffer<u64>> {
         let bitmap = self.packed()?;
         (bitmap.nulls != 0 && bitmap.full.len() == words_for(bitmap.len)).then_some(&bitmap.full)
@@ -883,6 +888,7 @@ impl Validity {
 
     /// Combined validity of two equal-length columns: present only where **both**
     /// are present — the missing-value rule for a binary op (`x ∘ NA = NA`).
+    #[doc(hidden)]
     pub fn and(&self, other: &Validity) -> Result<Validity> {
         if let (Some(a), Some(b)) = (self.covered_len(), other.covered_len()) {
             if a != b {

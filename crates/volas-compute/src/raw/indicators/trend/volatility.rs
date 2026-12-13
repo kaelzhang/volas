@@ -9,7 +9,7 @@ use volas_numeric::wide::Wide;
 /// Fallible workspace-admitted version of [`tr_with`].
 pub(crate) fn tr_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], complete: bool,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     missing::map_terms_in(

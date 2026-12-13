@@ -3,16 +3,16 @@
 use crate::live::{Checkpoint, StateBuffer};
 use volas_compute::ring::RingLayout;
 use volas_compute::StateWords;
-use volas_core::{Column, DataFrame, IndicatorOptions, Result};
+use volas_core::{Column, DataFrame, Result};
+use volas_compute::IndicatorOptions;
 
-use super::anchor_plan::AnchorPlan;
 use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
 use crate::operands::{Frame, Operands};
 use crate::types::{Ast, Continuation};
 use volas_core::materialization::{MemoryBudget, StateWorkspace};
 
 /// The terminal and penultimate continuation states, when available.
-pub type TerminalStates = (Option<StateWords>, Option<StateWords>);
+pub(crate) type TerminalStates = (Option<StateWords>, Option<StateWords>);
 
 /// A column's values and its carried states `(state, state_before_last)`.
 pub type WithStates = (Column, Option<StateWords>, Option<StateWords>);
@@ -41,11 +41,11 @@ pub(crate) fn publication_endpoints<T>(
 }
 
 pub(super) fn scheduled_plan<'a>(
-    df: &'a DataFrame,
+    df: Frame<'a>,
     node: &'a Ast,
     want_anchors: bool,
 ) -> (DirectiveExecPlan, impl ExactSizeIterator<Item = usize> + 'a) {
-    cache_plan(df.into(), node, want_anchors, 0)
+    cache_plan(df, node, want_anchors, 0)
 }
 
 fn cache_plan<'a>(
@@ -88,7 +88,8 @@ pub fn execute_with_states(
     options: IndicatorOptions,
 ) -> Result<WithStates> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    let frame = Frame::from(df).with_options(options);
+    let ws = MemoryBudget::host_default().workspace("directive states");
+    let frame = Frame::new(df, &ws).with_options(options);
     crate::exec::validate_clocks(frame, node.node())?;
     let (column, state, before, _) = execute_marked(frame, &node, &[])?;
     let frame = frame.with_resident(column.storage_bytes());
@@ -115,10 +116,11 @@ pub fn execute_with_states_and_anchors_in(
 ) -> Result<WithCheckpoints> {
     let node = crate::bind::bind_for_execution(df, node)?;
     let mut scope = budget.scope();
-    let frame = Frame::from(df).with_options(options);
+    let ws = scope.workspace("directive states");
+    let frame = Frame::new(df, &ws).with_options(options);
     crate::exec::validate_clocks(frame, node.node())?;
     let requested = scheduled_marks(frame, &node, true, &mut scope)?;
-    let frame = frame.with_storage(Some(&requested.storage));
+    let frame = frame.with_storage(&requested.storage);
     let (column, state, before, points) = execute_planned(frame, &node, &requested.marks, true)?;
     drop(requested.marks);
     let live = publication_inputs(&column, state.as_ref(), before.as_ref());
@@ -138,7 +140,9 @@ pub fn execute_for_cache(
     options: IndicatorOptions,
 ) -> Result<WithCheckpoints> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    cache_pass(df, &node, options, 0, 0, |frame, after, before| {
+    let mut budget = MemoryBudget::host_default();
+    let ws = budget.workspace("directive cache");
+    cache_pass_in_budget(Frame::new(df, &ws).with_options(options), &node, 0, 0, &mut budget, |frame, after, before| {
         let (after, before) = freeze_endpoints(frame, after, before)?;
         Ok([after, before])
     })
@@ -152,11 +156,13 @@ pub fn execute_for_live_cache(
     options: IndicatorOptions,
     resident: u128,
 ) -> Result<WithCheckpoints<StateBuffer>> {
+    let mut budget = MemoryBudget::host_default();
+    let ws = budget.workspace("directive cache");
     execute_for_live_cache_in(
-        Frame::from(df).with_options(options),
+        Frame::new(df, &ws).with_options(options),
         node,
         resident,
-        &mut MemoryBudget::host_default(),
+        &mut budget,
     )
 }
 
@@ -238,7 +244,7 @@ pub(crate) fn execute_for_live_cache_in(
                     let input = (after_words.capacity() + before.as_ref().map_or(0, Vec::capacity))
                         as u128
                         * 8;
-                    let storage = frame.storage().expect("cache execution is admitted");
+                    let storage = frame.storage();
                     let mut workspace = StateWorkspace::admit_in(&mut storage.state_credit(
                         "cache recurrence endpoints",
                         input,
@@ -267,49 +273,15 @@ pub(crate) fn freeze_endpoints(
         .as_ref()
         .map_or(0, |words| words.capacity() as u128 * 8);
     let after = after
-        .map(|words| super::history::freeze(frame.with_resident(before_bytes), words))
+        .map(|words| super::history::freeze_in(frame.with_resident(before_bytes), words))
         .transpose()?;
     let after_bytes = after.as_deref().map_or(0, |words| {
         size_of_val(words) as u128 + StateWords::OWNED_HEADER_BYTES
     });
     let before = before
-        .map(|words| super::history::freeze(frame.with_resident(after_bytes), words))
+        .map(|words| super::history::freeze_in(frame.with_resident(after_bytes), words))
         .transpose()?;
     Ok((after, before))
-}
-
-fn cache_pass<T>(
-    df: &DataFrame,
-    node: &Ast,
-    options: IndicatorOptions,
-    resident: u128,
-    endpoint_headers: u128,
-    endpoints: impl FnOnce(Frame<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<[Option<T>; 2]>,
-) -> Result<WithCheckpoints<T>> {
-    cache_pass_in(
-        Frame::from(df).with_options(options),
-        node,
-        resident,
-        endpoint_headers,
-        endpoints,
-    )
-}
-
-fn cache_pass_in<T>(
-    frame: Frame<'_>,
-    node: &Ast,
-    resident: u128,
-    endpoint_headers: u128,
-    endpoints: impl FnOnce(Frame<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<[Option<T>; 2]>,
-) -> Result<WithCheckpoints<T>> {
-    cache_pass_in_budget(
-        frame,
-        node,
-        resident,
-        endpoint_headers,
-        &mut MemoryBudget::host_default(),
-        endpoints,
-    )
 }
 
 fn cache_pass_in_budget<T>(
@@ -332,7 +304,7 @@ fn cache_pass_in_budget<T>(
     let mut scope = budget.scope();
     let requested = plan.admit(&mut scope, Some(marks))?;
     let frame = frame
-        .with_storage(Some(&requested.storage))
+        .with_storage(&requested.storage)
         .with_resident(resident);
     let (column, state, before, points) = execute_planned(frame, node, &requested.marks, true)?;
     drop(requested.marks);
@@ -360,23 +332,7 @@ pub(super) fn execute_marked(
     node: &Ast,
     requested: &[usize],
 ) -> Result<WithAnchors> {
-    let capture = AnchorPlan::for_marks(node, requested, df.options());
-    if df.storage().is_some() {
-        return execute_planned(df, node, requested, false);
-    }
-    let plan = DirectiveExecPlan::prepare(
-        Some(df),
-        node,
-        df.height(),
-        ExecMode::WithStates,
-        capture,
-        0,
-    )
-    .admit(
-        &mut MemoryBudget::host_default(),
-        None::<std::iter::Empty<usize>>,
-    )?;
-    execute_planned(df.with_storage(Some(&plan.storage)), node, requested, false)
+    execute_planned(df, node, requested, false)
 }
 
 /// The kernel carries its own history. Any unevaluated operand must be readable

@@ -3,7 +3,8 @@
 use crate::resume::StepOutcome;
 use crate::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, Result, VolasError};
+use crate::IndicatorOptions;
 
 pub(crate) fn workspace() -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("indicator codec test", 1 << 20);

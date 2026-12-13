@@ -145,6 +145,7 @@ impl DataFrame {
 
     /// Admit the cumulative byte footprint of materializing rows `[start, end)`
     /// across all columns and the index before any slice allocates.
+    #[doc(hidden)]
     pub fn admit_slice_bytes(&self, start: usize, end: usize) -> Result<()> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
@@ -157,6 +158,7 @@ impl DataFrame {
 
     /// Contiguous row slice `[start, end)` sharing column and index storage when
     /// covering the full height.
+    #[doc(hidden)]
     pub fn slice_data(&self, start: usize, end: usize) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
@@ -179,23 +181,16 @@ impl DataFrame {
         &self,
         start: usize,
         end: usize,
-        workspace: Option<crate::materialization::AdmittedWorkspace>,
+        workspace: &crate::materialization::AdmittedWorkspace,
         resident: u128,
     ) -> Result<(DataFrame, u128)> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
-        let mut budget = match workspace {
-            Some(workspace) => workspace.memory_budget(end - start, resident)?,
-            None => {
-                let host = MemoryBudget::host_default();
-                host.check_transient(end - start, resident, "frame slice bytes")?;
-                MemoryBudget::with_cap(Some((host.limit() - resident) as u64))
-            }
-        };
-        let (columns, index) =
-            self.slice_columns_in_budget(&self.columns, start, end, &mut budget)?;
+        let mut budget = workspace.sub_budget(end - start, resident)?;
+        let ((columns, index), bytes) = budget
+            .measure_committed(|b| self.slice_columns_in_budget(&self.columns, start, end, b))?;
         let frame = self.same_schema(columns, index)?;
-        Ok((frame, budget.committed()))
+        Ok((frame, bytes))
     }
 
     fn slice_columns_and_index(
@@ -225,6 +220,7 @@ impl DataFrame {
     }
 
     /// Plan an owned slice inside a larger materialization.
+    #[doc(hidden)]
     pub fn plan_owned_slice<'a>(
         &'a self,
         start: usize,
@@ -243,6 +239,7 @@ impl DataFrame {
 
     /// Gather a positional stride. A range index carries its labels without a
     /// gather buffer, even when there are no columns or rows.
+    #[doc(hidden)]
     pub fn take_data_stride(&self, stride: crate::index::RowStride) -> Result<DataFrame> {
         stride.check(self.height)?;
         if let Some(index) = self.index.strided_range(stride)? {
@@ -265,6 +262,7 @@ impl DataFrame {
     }
 
     /// Gather every column's values at `positions`.
+    #[doc(hidden)]
     pub fn take(&self, positions: &[usize]) -> Result<DataFrame> {
         self.index.validate_take(positions)?;
         let (columns, index) = self.gather_columns_and_index(&self.columns, positions)?;
@@ -316,6 +314,7 @@ impl DataFrame {
     /// Build a new frame over this frame's column names and index holding freshly
     /// transformed or cast `columns`. Retires the shared `names` schema identity
     /// because column dtypes may differ from `self`.
+    #[doc(hidden)]
     pub fn derive_new_series_columns(&self, columns: Vec<Column>) -> Result<DataFrame> {
         if columns.len() != self.names.len() {
             return Err(VolasError::Shape(format!(
@@ -347,11 +346,13 @@ impl DataFrame {
     }
 
     /// Select columns `names`, in that order, over all rows.
+    #[doc(hidden)]
     pub fn select(&self, names: &[String]) -> Result<DataFrame> {
         self.project(names, 0, self.height)
     }
 
     /// Project columns `names` over rows `[start, end)`.
+    #[doc(hidden)]
     pub fn project(&self, names: &[String], start: usize, end: usize) -> Result<DataFrame> {
         let start = start.min(self.height);
         let end = end.max(start).min(self.height);
@@ -383,6 +384,7 @@ impl DataFrame {
     }
 
     /// Remove the named columns, ignoring absent names.
+    #[doc(hidden)]
     pub fn drop_columns(&self, names: &[String]) -> Result<DataFrame> {
         let mut dropped = vec![false; self.names.len()];
         for name in names {
@@ -412,6 +414,7 @@ impl DataFrame {
     }
 
     /// Rename columns (pandas `rename(columns=...)`).
+    #[doc(hidden)]
     pub fn rename(&self, mapping: &HashMap<String, String>) -> Result<DataFrame> {
         let mapping = self.renaming(mapping);
         let (names, columns) = self.data_parts();
@@ -423,6 +426,7 @@ impl DataFrame {
     }
 
     /// Cast the named columns to new dtypes (pandas `astype`).
+    #[doc(hidden)]
     pub fn astype(&self, mapping: &HashMap<String, crate::dtype::DType>) -> Result<DataFrame> {
         let mut targets = Vec::with_capacity(mapping.len());
         for (name, dtype) in mapping {
@@ -434,21 +438,22 @@ impl DataFrame {
 
     /// Cast the columns at `targets`' positions, admitting every cast column at
     /// once beside `live_bytes` the caller already holds.
+    #[doc(hidden)]
     pub fn cast_columns(
         &self,
         targets: &[(usize, crate::CastTarget<'_>)],
         live_bytes: u128,
     ) -> Result<DataFrame> {
-        // every column's dtype is checked before any column is admitted or cast
+        // every column position and dtype is checked before any column is admitted or cast
+        crate::bounds::check_distinct_positions(
+            targets.iter().map(|&(pos, _)| pos),
+            self.width(),
+            "column position",
+        )?;
         let mut retained = live_bytes;
         let mut scratch = 0;
         for &(pos, target) in targets {
-            let col = self.columns().get(pos).ok_or_else(|| {
-                VolasError::Index(format!(
-                    "column position {pos} is out of bounds for width {}",
-                    self.width()
-                ))
-            })?;
+            let col = &self.columns()[pos];
             let layout = crate::column::plan::cast_lower_bound(col, target)?;
             retained = retained.saturating_add(layout.persistent_bytes());
             scratch = scratch.max(layout.transient_bytes());
@@ -476,14 +481,15 @@ impl DataFrame {
     }
 
     /// Apply one column operation to every column after admitting `op`'s planned
-    /// output for the whole frame at once against the host.
+    /// output for the whole frame at once against `budget`.
+    #[doc(hidden)]
     pub fn map_columns<E>(
         &self,
         op: crate::ColumnOp,
         role: &'static str,
+        budget: &mut crate::MemoryBudget,
         mut apply: impl FnMut(usize, &Column) -> std::result::Result<Column, E>,
     ) -> Result<std::result::Result<Vec<Column>, E>> {
-        let mut budget = crate::MemoryBudget::host_default();
         let mut retained = 0u128;
         let mut scratch = 0u128;
         for col in self.columns() {
@@ -511,7 +517,41 @@ impl DataFrame {
         Ok(Ok(columns))
     }
 
+    /// Linearly interpolate every numeric column under one `budget`.
+    #[doc(hidden)]
+    pub fn interpolate_in_budget(&self, budget: &mut crate::MemoryBudget) -> Result<DataFrame> {
+        let plan = crate::ColumnOpPlan::for_columns(
+            self.columns(),
+            crate::ColumnOp::Interpolate,
+            "interpolated frame bytes",
+        );
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
+        let mut cols = Vec::with_capacity(self.width());
+        for (pos, col) in self.columns().iter().enumerate() {
+            let slot = admitted.slot(pos);
+            cols.push(col.interpolate_admitted(admitted.plan_mut(), slot)?);
+        }
+        admitted.finish();
+        scope.commit();
+        self.same_schema(cols, (**self.index()).clone())
+    }
+
+    /// Element-wise membership in `values` across every column under one `budget`.
+    #[doc(hidden)]
+    pub fn isin_in_budget(&self, values: &Column, budget: &mut crate::MemoryBudget) -> Result<DataFrame> {
+        let mut scope = budget.scope();
+        let mut cols = Vec::with_capacity(self.width());
+        for col in self.columns() {
+            cols.push(col.isin(values, &mut scope)?);
+        }
+        let frame = self.same_schema(cols, (**self.index()).clone())?;
+        scope.commit();
+        Ok(frame)
+    }
+
     /// Move column `name` into the row index (pandas `set_index`).
+    #[doc(hidden)]
     pub fn set_index(&self, name: &str) -> Result<DataFrame> {
         let labels = self.column(name)?.clone();
         let rest: Vec<String> = self
@@ -526,6 +566,7 @@ impl DataFrame {
 
     /// Re-label the frame by `labels` (one per row; a datetime column's labels in
     /// zone `tz`, the index named `name`).
+    #[doc(hidden)]
     pub fn with_labels(
         &self,
         labels: &Column,
@@ -545,6 +586,7 @@ impl DataFrame {
 
     /// Move the row index into a leading column `label` (pandas `reset_index`) — or
     /// discard it (`None`) — under a fresh `RangeIndex`.
+    #[doc(hidden)]
     pub fn reset_index(&self, label: Option<&str>) -> Result<DataFrame> {
         let (mut names, mut columns) = self.data_parts();
         if let Some(label) = label {
@@ -571,12 +613,14 @@ impl DataFrame {
 
     /// Change the DatetimeIndex's **display / matching** timezone without moving any
     /// instant (pandas `tz_convert`).
+    #[doc(hidden)]
     pub fn tz_convert(&self, tz: crate::tz::Tz) -> Result<DataFrame> {
         self.reindexed(self.index.tz_convert(tz)?)
     }
 
     /// Tag the DatetimeIndex's zone directly, without the naive-axis guard of
     /// [`Self::tz_convert`] — for importers (`from_pandas`).
+    #[doc(hidden)]
     pub fn set_index_tz(&self, tz: crate::tz::Tz) -> Result<DataFrame> {
         match self.index.kind() {
             IndexKind::Datetime(..) => self.reindexed((*self.index).clone().with_tz(tz)),
@@ -588,6 +632,7 @@ impl DataFrame {
 
     /// Reinterpret a naive `DatetimeIndex`'s **wall clock** as `tz` (or strip
     /// the timezone when `tz` is `None`), admitted against `budget`.
+    #[doc(hidden)]
     pub fn tz_localize(
         &self,
         tz: Option<crate::tz::Tz>,

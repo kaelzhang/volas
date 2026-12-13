@@ -2,7 +2,7 @@
 
 use crate::operands::Frame;
 use volas_compute::decode_state_count;
-use volas_core::IndicatorOptions;
+use volas_compute::IndicatorOptions;
 
 pub(crate) mod inline;
 mod points;

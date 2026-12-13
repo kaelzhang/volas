@@ -41,20 +41,17 @@ const SUM_LIMIT: f64 = f64::MAX * volas_numeric::algebra::fit(40);
 const PRICE_FLOOR: f64 = f64::from_bits((1023 - 950) << 52);
 
 pub(super) struct CandleMem<'a> {
-    workspace: Option<&'a AdmittedWorkspace>,
+    workspace: &'a AdmittedWorkspace,
     live: u128,
 }
 
 impl<'a> CandleMem<'a> {
-    fn new(workspace: Option<&'a AdmittedWorkspace>, live: u128) -> Self {
+    fn new(workspace: &'a AdmittedWorkspace, live: u128) -> Self {
         Self { workspace, live }
     }
 
     fn alloc<T>(&mut self, len: usize) -> volas_core::Result<Vec<T>> {
-        let buf = match self.workspace {
-            Some(workspace) => workspace.alloc_vec(len, self.live)?,
-            None => volas_core::reserve_rows(len, "candle indicator scratch")?,
-        };
+        let buf = self.workspace.alloc_vec(len, self.live)?;
         self.live = self.live.saturating_add(buf.capacity() as u128 * size_of::<T>() as u128);
         Ok(buf)
     }
@@ -63,16 +60,13 @@ impl<'a> CandleMem<'a> {
         self.live = self.live.saturating_sub(bytes);
     }
 
-    fn with_resident(&self) -> Option<AdmittedWorkspace> {
-        self.workspace.map(|workspace| workspace.with_resident(self.live))
+    fn with_resident(&self) -> AdmittedWorkspace {
+        self.workspace.with_resident(self.live)
     }
 }
 
-fn reserve_output(n: usize, workspace: Option<&AdmittedWorkspace>, live: u128) -> volas_core::Result<Vec<f64>> {
-    match workspace {
-        Some(workspace) => workspace.alloc_vec(n, live),
-        None => volas_core::reserve_rows(n, "candle indicator output"),
-    }
+fn reserve_output(n: usize, workspace: &AdmittedWorkspace, live: u128) -> volas_core::Result<Vec<f64>> {
+    workspace.alloc_vec(n, live)
 }
 
 #[inline]
@@ -81,7 +75,7 @@ fn detect<const CLEAN: bool>(
     reach: usize,
     origin: usize,
     penetration: f64,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     plain: impl Fn(Bars<'_, f64>, usize, Vec<f64>, &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>>,
     wide: impl Fn(Bars<'_, Wide>, usize, Vec<f64>, &mut CandleMem<'_>) -> volas_core::Result<Vec<f64>>,
 ) -> volas_core::Result<Vec<f64>> {
@@ -104,7 +98,7 @@ fn check_range(
     reach: usize,
     origin: usize,
     band: std::ops::RangeInclusive<f64>,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
     plain: &CandleEval<'_, f64>,
     wide: &CandleEval<'_, Wide>,
 ) -> volas_core::Result<Vec<f64>> {
@@ -172,7 +166,7 @@ macro_rules! candle_entry {
         pub(crate) fn $entry(
             o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize, workspace: &AdmittedWorkspace,
         ) -> volas_core::Result<Vec<f64>> {
-            candle_entry!(@plain false, $kernel, $reach, o, h, l, c, origin, Some(workspace))
+            candle_entry!(@plain false, $kernel, $reach, o, h, l, c, origin, workspace)
         }
     };
     ($entry:ident, $kernel:ident, $reach:literal, $default:literal) => {
@@ -180,7 +174,7 @@ macro_rules! candle_entry {
         pub(crate) fn $entry(
             o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize, workspace: &AdmittedWorkspace,
         ) -> volas_core::Result<Vec<f64>> {
-            candle_entry!(@pen false, $kernel, $reach, o, h, l, c, pen, origin, Some(workspace))
+            candle_entry!(@pen false, $kernel, $reach, o, h, l, c, pen, origin, workspace)
         }
     };
     (@plain $clean:literal, $kernel:ident, $reach:literal, $o:ident, $h:ident, $l:ident, $c:ident, $origin:ident, $workspace:expr) => {
@@ -197,57 +191,6 @@ macro_rules! candle_entry {
             |[o, h, l, c], origin, reserved, mem| $kernel(o, h, l, c, $pen, origin, reserved, mem),
         )
     };
-}
-
-#[allow(unused_macros)]
-macro_rules! candle_resolve {
-    ($fact:ident, $entry:ident, $kernel:ident, $reach:literal) => {{
-        fn plain(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
-            candle_entry!(@plain false, $kernel, $reach, o, h, l, c, origin, None).expect("candle test allocation")
-        }
-        fn finite(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
-            candle_entry!(@plain true, $kernel, $reach, o, h, l, c, origin, None).expect("candle test allocation")
-        }
-        fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize) -> Vec<f64> {
-            if !crate::missing::same_len(&[o, h, l, c]) { return Vec::new(); }
-            if origin.checked_add(c.len()).is_none() { return vec![f64::NAN; c.len()]; }
-            let mut mem = CandleMem::new(None, 0);
-            let reserved = mem.alloc::<f64>(c.len()).expect("candle test allocation");
-            $kernel(o, h, l, c, origin, reserved, &mut mem).expect("candle test allocation")
-        }
-        CandlePattern::Plain(match $fact {
-            Some(InputFact::WithinBand) => bounded,
-            Some(InputFact::Bounded | InputFact::Finite) => finite,
-            _ => plain,
-        })
-    }};
-    ($fact:ident, $entry:ident, $kernel:ident, $reach:literal, $default:literal) => {{
-        fn plain(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
-            candle_entry!(@pen false, $kernel, $reach, o, h, l, c, pen, origin, None).expect("candle test allocation")
-        }
-        fn finite(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
-            candle_entry!(@pen true, $kernel, $reach, o, h, l, c, pen, origin, None).expect("candle test allocation")
-        }
-        fn bounded(o: &[f64], h: &[f64], l: &[f64], c: &[f64], pen: f64, origin: usize) -> Vec<f64> {
-            if !crate::missing::same_len(&[o, h, l, c]) { return Vec::new(); }
-            if origin.checked_add(c.len()).is_none() { return vec![f64::NAN; c.len()]; }
-            if pen == 0.0 || (INPUT_MAGNITUDE_FLOOR..=INPUT_MAGNITUDE_LIMIT).contains(&pen.abs()) {
-                let mut mem = CandleMem::new(None, 0);
-                let reserved = mem.alloc::<f64>(c.len()).expect("candle test allocation");
-                $kernel(o, h, l, c, pen, origin, reserved, &mut mem).expect("candle test allocation")
-            } else {
-                finite(o, h, l, c, pen, origin)
-            }
-        }
-        CandlePattern::Penetration {
-            f: match $fact {
-                Some(InputFact::WithinBand) => bounded,
-                Some(InputFact::Bounded | InputFact::Finite) => finite,
-                _ => plain,
-            },
-            default: $default,
-        }
-    }};
 }
 
 macro_rules! candle_registry {
@@ -551,9 +494,7 @@ fn range_mean_for[const R: u8]::[R](
     mem.release(out_bytes);
     let mut ranges = mem.alloc::<f64>(n)?;
     ranges.extend((0..n).map(r));
-    let sma = crate::pass::ValueSink::run(mem.with_resident(), |sink| {
-        Ok(kernels::sma_internal_pass(&ranges, p, origin, sink))
-    })?;
+    let sma = kernels::sma_internal_pass(&ranges, p, origin, &mem.with_resident())?;
     let ranges_bytes = ranges.capacity() as u128 * size_of::<f64>() as u128;
     drop(ranges);
     mem.release(ranges_bytes);
@@ -801,7 +742,7 @@ mod tests {
                 high[i] = [f64::NAN, f64::INFINITY, -f64::MAX][i % 3];
             }
             let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(Some(&ws), 0);
+            let mut mem = CandleMem::new(&ws, 0);
             let series = candle_average_series(NEAR, &o, &high, &l, &c, 17, &mut mem).unwrap();
             let sparse = (NEAR.avg_period..c.len())
                 .map(|i| candle_average_at(NEAR, &o, &high, &l, &c, i))
@@ -822,7 +763,7 @@ mod tests {
             for s in [BODY_LONG, BODY_DOJI, SHADOW_SHORT, SHADOW_LONG, NEAR] {
                 let r: Vec<f64> = (0..n).map(|i| range_at(s.range, &o, &h, &l, &c, i)).collect();
                 let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(Some(&ws), 0);
+            let mut mem = CandleMem::new(&ws, 0);
                 let series = candle_average_series(s, &o, &h, &l, &c, 0, &mut mem).unwrap();
                 for (i, v) in series.iter().enumerate() {
                     if i < s.avg_period {
@@ -841,7 +782,7 @@ mod tests {
                     for start in [7, 13, 20] {
                         let tail = |x: &[f64]| x[start..].to_vec();
                         let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(Some(&ws), 0);
+            let mut mem = CandleMem::new(&ws, 0);
                         let part = candle_average_series(s, &tail(&o), &tail(&h), &tail(&l), &tail(&c), start, &mut mem).unwrap();
                         let settled = start + 2 * s.avg_period.max(1) + 1;
                         assert_eq!(bits(&part[settled - start..]), bits(&series[settled..]), "start {start}");
@@ -860,7 +801,7 @@ mod tests {
         let [o, h, l, c] = ohlc(80);
         let run = |o: &[f64], h: &[f64], l: &[f64], c: &[f64]| {
             let ws = crate::raw::codec_test_support::workspace();
-            let mut mem = CandleMem::new(Some(&ws), 0);
+            let mut mem = CandleMem::new(&ws, 0);
             [
                 admit_candles(each_bar_avg([BODY_DOJI], 10, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |i, a| realbody(o, c, i) - a[0]).unwrap(), o, h, l, c, 10),
                 admit_candles(each_bar_avg2([BODY_LONG, SHADOW_SHORT], 11, o, h, l, c, 0, Vec::with_capacity(c.len()), &mut mem, |_, a, b| a[0] + b[1]).unwrap(), o, h, l, c, 11),

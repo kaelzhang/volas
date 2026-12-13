@@ -18,9 +18,8 @@ use params::validate_pair;
 pub use params::{
     resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window, WindowError,
 };
-use volas_core::{
-    Clock, Column, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions,
-};
+use volas_core::{Column, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions};
+use crate::Clock;
 
 use std::collections::HashMap;
 use volas_numeric::exact::Center;
@@ -390,6 +389,12 @@ fn nunique_into(
 
 macro_rules! trailing {
     ($name:ident, $metric:expr $(, $arg:ident: $ty:ty)*) => {
+        /// Compute a trailing rolling window reduction over `data` within `budget`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if window or metric parameters are invalid, input conversion or
+        /// NaN policy fails, or `budget` refuses an allocation.
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             data: &Column, window: usize, min_periods: usize, $($arg: $ty,)*
@@ -401,6 +406,12 @@ macro_rules! trailing {
     };
 }
 
+/// Count valid values in each rolling (or centered) window over `data` within `budget`.
+///
+/// # Errors
+///
+/// Returns an error if `window`/`min_periods` are invalid, `data` is non-numeric, or `budget`
+/// refuses an allocation.
 pub fn count(
     data: &Column,
     window: usize,
@@ -437,6 +448,12 @@ trailing!(sem, WindowMetric::Sem(ddof), ddof: usize);
 trailing!(quantile, WindowMetric::Quantile { q, interpolation }, q: f64, interpolation: QuantileInterpolation);
 trailing!(rank, WindowMetric::Rank { method, ascending, pct }, method: RankMethod, ascending: bool, pct: bool);
 
+/// Compute trailing rolling sample covariance between `x` and `y` within `budget`.
+///
+/// # Errors
+///
+/// Returns an error if parameters are invalid, `x` and `y` differ in length or dtype support,
+/// NaN policy rejects input, or `budget` refuses an allocation.
 pub fn cov(
     x: &Column,
     y: &Column,
@@ -456,6 +473,12 @@ pub fn cov(
     .run(x, Some(y), budget)
 }
 
+/// Compute trailing rolling Pearson correlation between `x` and `y` within `budget`.
+///
+/// # Errors
+///
+/// Returns an error if parameters are invalid, `x` and `y` differ in length or dtype support,
+/// NaN policy rejects input, or `budget` refuses an allocation.
 pub fn corr(
     x: &Column,
     y: &Column,
@@ -476,6 +499,12 @@ pub fn corr(
 
 macro_rules! ewm_request {
     ($name:ident, $metric:expr, $data:ident $(, $bias:ident)?) => {
+        /// Compute an exponentially weighted moving window reduction within `budget`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `alpha` is outside `(0, 1]`, input conversion or NaN policy
+        /// fails, or `budget` refuses an allocation.
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             $data: &Column, alpha: f64, adjust: bool, clock: Clock, $($bias: bool,)*
@@ -491,6 +520,12 @@ ewm_request!(ewm_mean, EwmMetric::Mean, data);
 ewm_request!(ewm_var, EwmMetric::Var { bias }, x, bias);
 ewm_request!(ewm_std, EwmMetric::Std { bias }, x, bias);
 
+/// Compute exponentially weighted moving covariance between `x` and `y` within `budget`.
+///
+/// # Errors
+///
+/// Returns an error if `alpha` is outside `(0, 1]`, `x` and `y` differ in length or dtype
+/// support, NaN policy rejects input, or `budget` refuses an allocation.
 #[allow(clippy::too_many_arguments)]
 pub fn ewm_cov(
     x: &Column,
@@ -514,6 +549,12 @@ pub fn ewm_cov(
     .run(x, Some(y), budget)
 }
 
+/// Compute exponentially weighted moving correlation between `x` and `y` within `budget`.
+///
+/// # Errors
+///
+/// Returns an error if `alpha` is outside `(0, 1]`, `x` and `y` differ in length or dtype
+/// support, NaN policy rejects input, or `budget` refuses an allocation.
 #[allow(clippy::too_many_arguments)]
 pub fn ewm_corr(
     x: &Column,
@@ -536,6 +577,12 @@ pub fn ewm_corr(
     .run(x, Some(y), budget)
 }
 
+/// Compute exponentially weighted moving sum over `data` within `budget`.
+///
+/// # Errors
+///
+/// Returns an error if `alpha` is outside `(0, 1]`, input conversion or NaN policy fails, or
+/// `budget` refuses an allocation.
 pub fn ewm_sum(
     data: &Column,
     alpha: f64,

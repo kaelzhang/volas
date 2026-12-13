@@ -8,9 +8,10 @@ use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::new_empty_array;
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, DataType};
-use volas_core::Column;
+use arrow_schema::DataType;
+use volas_core::{Column, Result, VolasError};
 
+use crate::arrow_error;
 use crate::ImportOptions;
 use crate::export::export_stream;
 use crate::import::{import_batch, import_batches, Imported};
@@ -21,13 +22,13 @@ pub fn frame_to_c_stream(
     names: &[String],
     cols: &[Column],
     height: usize,
-) -> Result<FFI_ArrowArrayStream, ArrowError> {
+) -> Result<FFI_ArrowArrayStream> {
     // Checked here, never inside the stream's `extern "C"` callbacks (a panic there
     // aborts the process): one name per column, none holding a NUL byte (the C
     // interface carries names as NUL-terminated strings).
     named_columns(names, cols)?;
     if let Some(bad) = names.iter().find(|n| n.contains('\0')) {
-        return Err(ArrowError::InvalidArgumentError(format!(
+        return Err(VolasError::Value(format!(
             "column name {bad:?} contains a NUL byte, which the Arrow C interface cannot carry"
         )));
     }
@@ -35,9 +36,9 @@ pub fn frame_to_c_stream(
 }
 
 /// A frame's columns as an export (or an export request) reads them: one name each.
-pub(crate) fn named_columns(names: &[String], cols: &[Column]) -> Result<(), ArrowError> {
+pub(crate) fn named_columns(names: &[String], cols: &[Column]) -> Result<()> {
     if names.len() != cols.len() {
-        return Err(ArrowError::InvalidArgumentError(format!("{} names for {} columns", names.len(), cols.len())));
+        return Err(VolasError::Value(format!("{} names for {} columns", names.len(), cols.len())));
     }
     Ok(())
 }
@@ -49,7 +50,7 @@ pub(crate) fn named_columns(names: &[String], cols: &[Column]) -> Result<(), Arr
 /// # Safety
 /// `stream` must be null or point to a live `FFI_ArrowArrayStream` struct whose
 /// access is serialized by the caller (for example, while holding the Python GIL).
-pub unsafe fn take_c_stream(stream: *mut c_void) -> Result<FFI_ArrowArrayStream, ArrowError> {
+pub unsafe fn take_c_stream(stream: *mut c_void) -> Result<FFI_ArrowArrayStream> {
     let stream = stream.cast::<FFI_ArrowArrayStream>();
     aligned_struct(stream, "stream")?;
     // A null stream reads as a released one.
@@ -59,7 +60,7 @@ pub unsafe fn take_c_stream(stream: *mut c_void) -> Result<FFI_ArrowArrayStream,
             std::mem::replace(s, FFI_ArrowArrayStream::empty())
         });
     if taken.get_schema.is_none() || taken.get_next.is_none() || taken.release.is_none() {
-        return Err(ArrowError::CDataInterface(
+        return Err(VolasError::Value(
             "input stream is already released".into(),
         ));
     }
@@ -79,7 +80,7 @@ pub unsafe fn take_c_stream(stream: *mut c_void) -> Result<FFI_ArrowArrayStream,
 pub unsafe fn frame_from_c_stream(
     mut stream: FFI_ArrowArrayStream,
     options: ImportOptions,
-) -> Result<(Vec<String>, Vec<Column>, usize), ArrowError> {
+) -> Result<(Vec<String>, Vec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
     // stream's schema (`check_array`) before arrow-rs reads it, and each of its columns
@@ -88,7 +89,7 @@ pub unsafe fn frame_from_c_stream(
     let (Some(get_schema), Some(get_next), Some(_)) =
         (stream.get_schema, stream.get_next, stream.release)
     else {
-        return Err(ArrowError::CDataInterface("input stream is already released".into()));
+        return Err(VolasError::Value("input stream is already released".into()));
     };
     let mut ffi_schema = FFI_ArrowSchema::empty();
     let rc = get_schema(&mut stream, &mut ffi_schema);
@@ -110,18 +111,18 @@ pub unsafe fn frame_from_c_stream(
             break; // end of stream
         }
         check_array(&array, &ffi_schema)?;
-        let data = from_ffi_and_data_type(array, row_type.clone())?;
+        let data = from_ffi_and_data_type(array, row_type.clone()).map_err(arrow_error)?;
         if data.is_empty() {
             // A zero-row batch contributes nothing and is never read (a zero-length
             // string slice may carry its parent's offset, which arrow-rs's import
             // pairs with an empty value buffer).
             continue;
         }
-        data.validate_nulls()?;
+        data.validate_nulls().map_err(arrow_error)?;
         if data.null_count() > 0 {
             // A stream's batch is a struct of its columns: a null row names no value in
             // any of them, so it is no record batch.
-            return Err(ArrowError::InvalidArgumentError(
+            return Err(VolasError::Value(
                 "a stream batch cannot hold null rows (a top-level struct with nulls is not a record batch)".into(),
             ));
         }
@@ -130,10 +131,10 @@ pub unsafe fn frame_from_c_stream(
         // rather than wraps (on a 32-bit target two batch lengths can pass `usize::MAX`),
         // and a saturated sum is past the capacity.
         height = height.saturating_add(data.len());
-        volas_core::admit_rows(height).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+        volas_core::admit_rows(height)?;
         if !fields.is_empty() {
             let columns = batch_columns(&data)?;
-            batches.try_reserve(1).map_err(|err| ArrowError::MemoryError(err.to_string()))?;
+            batches.try_reserve(1).map_err(|err| VolasError::Memory(err.to_string()))?;
             batches.push(columns);
         }
     }
@@ -153,15 +154,15 @@ pub unsafe fn frame_from_c_stream(
 pub unsafe fn frame_from_c_stream_with(
     stream: *mut c_void,
     options: ImportOptions,
-) -> Result<(Vec<String>, Vec<Column>, usize), ArrowError> {
+) -> Result<(Vec<String>, Vec<Column>, usize)> {
     frame_from_c_stream(take_c_stream(stream)?, options)
 }
 
 /// A stream batch's columns, each the batch's window of its child, admitted as a
 /// column of its own (the batch's top-level null count was already checked).
-fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>, ArrowError> {
+fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>> {
     let mut columns = Vec::new();
-    columns.try_reserve_exact(batch.child_data().len()).map_err(|err| ArrowError::MemoryError(err.to_string()))?;
+    columns.try_reserve_exact(batch.child_data().len()).map_err(|err| VolasError::Memory(err.to_string()))?;
     for column in batch.child_data() {
         // `check_array` admitted the batch's window inside every column
         columns.push(Imported::foreign(column.slice(batch.offset(), batch.len()))?);
@@ -170,13 +171,19 @@ fn batch_columns(batch: &ArrayData) -> Result<Vec<Imported>, ArrowError> {
 }
 
 /// The producer's error for a failed stream call (`get_last_error`, else the code).
-unsafe fn stream_error(stream: &mut FFI_ArrowArrayStream, rc: c_int) -> ArrowError {
+///
+/// # Safety
+/// `stream` must be a live, non-released `FFI_ArrowArrayStream` whose `get_last_error`
+/// callback (when present) conforms to the Arrow C Stream Interface and returns either
+/// null or a valid NUL-terminated C string pointer that stays alive until the next
+/// stream call or release.
+unsafe fn stream_error(stream: &mut FFI_ArrowArrayStream, rc: c_int) -> VolasError {
     let msg = stream
         .get_last_error
         .map(|f| f(stream))
         .filter(|p| !p.is_null())
         .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned());
-    ArrowError::CDataInterface(msg.unwrap_or_else(|| format!("stream error code {rc}")))
+    VolasError::Value(msg.unwrap_or_else(|| format!("stream error code {rc}")))
 }
 
 #[cfg(test)]
@@ -184,7 +191,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions};
-    use arrow_schema::{Field, Schema};
+    use arrow_schema::{ArrowError, Field, Schema};
 
     /// Every batch of a stream is read through its own dictionary: two batches whose
     /// 64-entry dictionaries merge past an `int8` key import, whether borrowing or copying.

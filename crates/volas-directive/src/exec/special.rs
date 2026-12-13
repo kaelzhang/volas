@@ -5,7 +5,8 @@ use super::*;
 use volas_core::{Result, VolasError};
 use crate::types::ArgValue;
 use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Clock, Column, QuantileInterpolation, RankMethod};
+use volas_core::{Column, QuantileInterpolation, RankMethod};
+use volas_compute::Clock;
 
 /// Bind the same metric for both the working plan and the rolling kernel.
 fn window_metric(name: &str, args: &[ArgValue]) -> Option<(WindowMetric, usize)> {
@@ -49,108 +50,8 @@ pub(crate) fn validate_clocks(cmd: &crate::exec_resume::BoundCommand<'_>, option
 pub(super) fn window(ops: &Operands<'_>, request: WindowRequest) -> Result<Column> {
     let close = ops.column(0, "close")?;
     let frame = ops.frame().with_resident(owned_bytes(&close));
-    let options = frame.options();
-    if options.window_clock == Clock::Observations {
-        return observation_window(&close, request, ops.origin(), options, &mut frame.budget());
-    }
-    request.run_from(&close, None, ops.origin(), &mut frame.budget())
-}
-
-fn observation_window(
-    close: &Column,
-    request: WindowRequest,
-    origin: usize,
-    options: IndicatorOptions,
-    budget: &mut volas_core::MemoryBudget,
-) -> Result<Column> {
-    let WindowRequest::Trailing { metric, .. } = request else {
-        return request.run_from(close, None, origin, budget);
-    };
-    let policy = if matches!(metric, WindowMetric::Rank { .. }) {
-        volas_core::NanPolicy::Propagate
-    } else {
-        options.nan_policy
-    };
-    let n = close.len();
-    let is_float = close.dtype().is_float();
-    let omit_nan = policy == volas_core::NanPolicy::Omit && is_float;
-    let has_gaps = close.has_missing()
-        || (omit_nan && (0..n).any(|row| close.is_valid(row) && close.get_f64(row).is_nan()));
-    if !has_gaps {
-        return request.run_from(close, None, origin, budget);
-    }
-    close.require_numeric()?;
-    if let Some(values) = close.as_i64() {
-        for (row, &value) in values.iter().enumerate() {
-            if close.is_valid(row) && !volas_core::numeric::in_f64_domain(value) {
-                return Err(volas_core::numeric::outside_f64_domain(value, "an indicator")
-                    .map_message(|msg| format!("{msg} at row {}", origin + row)));
-            }
-        }
-    } else if policy == volas_core::NanPolicy::Raise && is_float {
-        for row in 0..n {
-            if close.is_valid(row) && close.get_f64(row).is_nan() {
-                return Err(VolasError::Value(format!(
-                    "NaN in an indicator input at row {}",
-                    origin + row
-                )));
-            }
-        }
-    }
-    let is_gap = |row: usize| !close.is_valid(row) || (omit_nan && close.get_f64(row).is_nan());
-    let count = (0..n).filter(|&row| !is_gap(row)).count();
-    let mut scope = budget.scope();
-    if count == 0 {
-        let out = Column::na_of(volas_core::DType::F64, n)?;
-        let out_bytes = out.storage_bytes();
-        scope.commit_net(n, out_bytes, "windowed column bytes")?;
-        return Ok(out);
-    }
-    let compact_bytes = count as u128 * (size_of::<usize>() as u128 + 8);
-    scope.check_transient(count, compact_bytes, "windowed column bytes")?;
-    let mut positions = Vec::new();
-    volas_core::reserve_row_storage(count, "windowed column bytes", |c| positions.try_reserve_exact(c))?;
-    let mut compact_vals = Vec::new();
-    volas_core::reserve_row_storage(count, "windowed column bytes", |c| compact_vals.try_reserve_exact(c))?;
-    for row in 0..n {
-        if !is_gap(row) {
-            positions.push(row);
-            compact_vals.push(close.get_f64(row));
-        }
-    }
-    let compact_col = Column::f64(compact_vals);
-    let compact_out = request.run_from(&compact_col, None, 0, &mut scope)?;
-    drop(compact_col);
-    let out_bytes = n as u128 * 8 + n.div_ceil(64) as u128 * 8;
-    scope.check_transient(
-        n,
-        out_bytes + count as u128 * size_of::<usize>() as u128,
-        "windowed column bytes",
-    )?;
-    let mut values = Vec::new();
-    volas_core::reserve_row_storage(n, "windowed column bytes", |c| values.try_reserve_exact(c))?;
-    values.resize(n, 0.0);
-    let mut obs = 0usize;
-    let validity = volas_core::Validity::from_valid_iter(
-        n,
-        (0..n).map(|row| {
-            if obs < positions.len() && positions[obs] == row {
-                let ok = compact_out.is_valid(obs);
-                if ok {
-                    values[row] = compact_out.get_f64(obs);
-                }
-                obs += 1;
-                ok
-            } else {
-                false
-            }
-        }),
-    )?;
-    drop((compact_out, positions));
-    let out = Column::f64_with(values, validity)?;
-    let bytes = out.storage_bytes();
-    scope.commit_net(n, bytes, "windowed column bytes")?;
-    Ok(out)
+    let mut budget = frame.sub_budget(close.len())?;
+    request.run_with_options(&close, None, ops.origin(), frame.options(), &mut budget)
 }
 
 #[expect(clippy::ptr_arg, reason = "budgeting depends on whether the operand owns its column")]
@@ -165,14 +66,15 @@ pub(super) fn style(ops: &Operands<'_>, bullish: bool) -> Result<Column> {
     let open = ops.column(0, "open")?;
     let close = ops.column_in(1, "close", owned_bytes(&open))?;
     let op = if bullish { crate::types::Op::Gt } else { crate::types::Op::Lt };
-    let frame = ops.frame().with_resident(owned_bytes(&open) + owned_bytes(&close));
-    crate::element::binary_column(op, &close, &open, ops.origin(), frame.storage())
+    let workspace = ops.frame().with_resident(owned_bytes(&open) + owned_bytes(&close)).storage();
+    crate::element::binary_column(op, &close, &open, ops.origin(), &workspace)
 }
 
 pub(super) fn repeat(ops: &Operands<'_>, period: usize) -> Result<Column> {
     let column = ops.column(0, "")?;
     let frame = ops.frame().with_resident(owned_bytes(&column));
-    volas_compute::indicators::repeat(&column, period, &mut frame.budget())
+    let mut budget = frame.sub_budget(column.len())?;
+    volas_compute::indicators::repeat(&column, period, &mut budget)
 }
 
 pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue]) -> Result<Column> {
@@ -189,7 +91,7 @@ pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue]) -> Re
     let close = ops.column_in(3, "close", owned)?;
     owned += owned_bytes(&close);
     let frame = ops.frame().with_resident(owned);
-    let mut budget = frame.budget();
+    let mut budget = frame.sub_budget(open.len())?;
     let origin = ops.origin();
     let options = frame.options();
     match pattern {
@@ -202,7 +104,8 @@ pub(super) fn candle(ops: &Operands<'_>, pattern: &str, args: &[ArgValue]) -> Re
 
 #[cfg(test)]
 mod tests {
-    use volas_core::{Column, DataFrame, IndicatorOptions, NanPolicy, Validity};
+    use volas_core::{Column, DataFrame, NanPolicy, Validity};
+    use volas_compute::IndicatorOptions;
     use crate::{execute, parse};
 
     fn bool_options(col: &Column) -> Vec<Option<bool>> {

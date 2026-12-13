@@ -81,15 +81,53 @@ missing rows.
 
 Origin tracking and cached directives live on `volas::directive::LiveFrame`
 (also re-exported as `volas::LiveFrame`), keeping `DataFrame` a pure columnar
-table. The exclusive end `origin + height` must fit in a `usize`, and for a
-frame with cached directives must also be at most `2^53`. Appending rows via
-`LiveFrame::append_rows` or `LiveFrame::append_folded` rejects a result past
-that limit with `VolasError::Overflow` before publishing any row changes.
-Restoring a non-zero origin or carried history via `LiveFrame::with_continuation`
-must happen on a fresh frame without cached directives, a non-zero origin, or
-retained lead rows (otherwise it returns `VolasError::Value`).
-`LiveFrame::install_computed` and `LiveFrame::set_computed` return
-`VolasError::Overflow` if `origin + height` exceeds `2^53`.
+table. Create an unbounded live frame with `LiveFrame::new`, or a fixed rolling
+window with `LiveFrame::bounded(frame, window, declared, options, budget)`.
+Install additional cached directives with `LiveFrame::install_computed`, stream
+new rows with `LiveFrame::append_rows` or `LiveFrame::append_folded`, and
+advance stale cached columns with `LiveFrame::refresh_cached`. Inspect or fork
+a live frame through `frame`, `into_frame`, `data_frame`, `height`, `width`,
+`origin`, `logical_range`, `is_warmed`, `has_computed`, `is_computed`,
+`has_stale_computed`, `slice_rows`, and `try_clone`.
+
+Live streaming entries (`bounded`, `install_computed`, `append_rows`,
+`append_folded`, `refresh_cached`, `slice_rows`, `try_clone`) take the caller's
+`&mut MemoryBudget`, enforcing any cap across every live step; one-shot
+construction and edits use the host physical memory limit. The exclusive end
+`origin + height` must fit in a `usize`, and for a frame with cached directives
+must also be at most `2^53`. `LiveFrame::append_rows` and
+`LiveFrame::append_folded` reject a result past that limit with
+`VolasError::Overflow` before publishing any row changes, and
+`LiveFrame::install_computed` returns `VolasError::Overflow` if
+`origin + height` exceeds `2^53`.
+
+```rust
+use volas::{Column, DataFrame, IndicatorOptions, LiveFrame, MemoryBudget};
+use volas::directive::parse;
+
+let mut budget = MemoryBudget::host_default();
+let initial = DataFrame::new(
+    vec!["close".into()],
+    vec![Column::f64(vec![1.0, 2.0, 3.0])],
+    None,
+).unwrap();
+let mut live = LiveFrame::new(initial).unwrap();
+let ast = (*parse("ma:2").unwrap()).clone();
+live.install_computed("ma:2", ast, IndicatorOptions::default(), &mut budget).unwrap();
+
+let more = DataFrame::new(
+    vec!["close".into()],
+    vec![Column::f64(vec![4.0, 5.0])],
+    None,
+).unwrap();
+live.append_rows(&more, &mut budget).unwrap();
+assert!(live.has_stale_computed());
+live.refresh_cached(None, &mut budget).unwrap();
+assert!(!live.has_stale_computed());
+
+let ma = live.frame().column("ma:2").unwrap().to_f64_vec().unwrap();
+assert_eq!(ma[4], 4.5); // (4.0 + 5.0) / 2
+```
 
 `DataFrame::series(name)` and `series_at(position)` carry the frame's checked
 shape into a Series. `series_rows(name, start, end)` extracts only the final,
@@ -144,7 +182,7 @@ cannot supply either admission proof. Dense selections reuse finite-input facts;
 sparse selections inspect only their selected values.
 
 Cell folds use `Column::check_fold` with a
-`volas_core::CombineOp` such as the one returned by `volas::time::Agg::as_combine_op`,
+`volas::CombineOp` such as the one returned by `volas::time::Agg::as_combine_op`,
 while grouped reductions go through `RowGroups::reduce`. Raw fold commits are private.
 
 ```rust
@@ -191,7 +229,7 @@ assert_eq!(checked.unwrap(), volume);
 assert!(Column::i64_with(vec![1], Validity::from_valid_iter(3, [true, false, true]).unwrap()).is_err());
 ```
 
-In every build, out-of-range reads panic in `Column::is_valid` and `volas_core::Bitmap::get`. A
+In every build, out-of-range reads panic in `Column::is_valid`. A
 `Validity::is_valid` read checks the backing bitmap's length when it has one. A
 standalone dense mask has no length, so read it through its column to check bounds.
 
@@ -260,12 +298,8 @@ default, e.g. `close`). Multi-output indicators expose each line as `name.subcom
 for all directives are in
 [INDICATORS.md](https://github.com/kaelzhang/volas/blob/main/INDICATORS.md).
 
-Rust callers obtain a validated, opaque `volas::directive::Ast` through
-`volas::directive::parse` or `volas_directive::bind_frame`. Inspect it through `node()` and `continuation()`; command arguments
-expose read-only `values()`, `spec()`, and `bare()` accessors. Execution, lookback,
-and continuation APIs accept `&Ast`. The binder prepares the continuation plan
-once, including any stateful subtrees and their hidden input columns. `stringify`
-accepts `&Ast` or a lenient `&volas_directive::types::Form` using the same canonical renderer.
+`volas::directive::parse` returns a validated, opaque `volas::directive::Ast`.
+`execute`, `lookback`, and `stringify` all accept `&Ast`.
 
 Warm-up length (rows before the first valid value) is available without computing:
 
@@ -276,19 +310,91 @@ let ast = parse("ma:20").unwrap();
 assert_eq!(lookback(&ast), 19); // a 20-period SMA has 19 warm-up rows
 ```
 
-### Column kernels
+### Indicator options
 
-The directive engine and the typed `compute` entry points accept independent
-validity and floating-point values. `IndicatorOptions` controls what each
-indicator does with valid NaN and whether missing rows advance its position
-clock. On the observation clock, gaps leave the recursive state unchanged.
-Positive and negative infinity participate as values.
-[Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs)
+The directive engine accepts independent validity and floating-point values.
+`volas::IndicatorOptions` controls what each indicator does with valid `NaN`
+(`NanPolicy`: `Propagate`, `Omit`, `Raise`) and whether missing rows advance its
+`Clock` (`Observations` or `Positions`). On `Clock::Observations`, gaps leave the
+recursive state unchanged. Positive and negative infinity participate as values.
+See [Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main/docs/indicator-inputs.md#missing-and-non-finite-inputs).
 
-The [compute crate guide](https://github.com/kaelzhang/volas/blob/main/crates/volas-compute/README.md)
-shows typed window requests and how validation errors are returned.
+## Generic rolling and EWM windows
 
-## Reading CSV
+`volas::compute::window` provides position-based rolling, expanding
+(`window = usize::MAX`), and exponentially weighted (EWM) column statistics:
+
+- **Typed requests**: `WindowRequest::Trailing` (with `WindowMetric` and
+  `ReductionOptions`) and `WindowRequest::Ewm` (with `EwmMetric`, `Clock`, and
+  `NanPolicy`). Execute on a column with `WindowRequest::run` (or `run_from`) or
+  across every column of a `DataFrame` with `WindowRequest::run_frame`.
+- **Convenience functions**: `count`, `sum`, `mean`, `min`, `max`, `median`,
+  `mode`, `var`, `std`, `sem`, `dev`, `skew`, `kurt`, `nunique`, `quantile`,
+  `rank`, `cov`, `corr`, `ewm_sum`, `ewm_mean`, `ewm_var`, `ewm_std`, `ewm_cov`,
+  and `ewm_corr`.
+- **Validation**: `validate_window`, `validate_alpha`, `validate_quantile`, and
+  `validate_rank` check parameters independently of data. Invalid parameters
+  (such as `window == 0`, `min_periods > window`, `alpha` outside `(0, 1]`, `q`
+  outside `[0, 1]`, unsupported `RankMethod`, or mismatched pair lengths) are
+  rejected before reading rows and returned as `Err(VolasError::Value(_))`
+  (converted from `WindowError`).
+
+```rust
+use volas::compute::window::{self, WindowMetric, WindowRequest};
+use volas::{Column, MemoryBudget, ReductionOptions, VolasError};
+
+let values = Column::f64(vec![1.0, 2.0, 3.0, 4.0]);
+let mut budget = MemoryBudget::host_default();
+
+// Convenience function: 2-row trailing rolling mean.
+let avg = window::mean(&values, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
+assert!(!avg.is_valid(0));
+assert_eq!(avg.to_f64_vec().unwrap()[3], 3.5);
+
+// Equivalent typed WindowRequest (supports centered windows and run_frame).
+let req = WindowRequest::Trailing {
+    window: 2,
+    min_periods: 2,
+    center: false,
+    metric: WindowMetric::Mean,
+    options: ReductionOptions::default(),
+};
+let via_req = req.run(&values, None, &mut budget).unwrap();
+assert_eq!(via_req.validity_mask(true).unwrap(), avg.validity_mask(true).unwrap());
+assert_eq!(&via_req.to_f64_vec().unwrap()[1..], &avg.to_f64_vec().unwrap()[1..]);
+
+// Invalid parameters fail before reading rows with VolasError::Value.
+let err = window::mean(&values, 0, 1, ReductionOptions::default(), &mut budget).unwrap_err();
+assert!(matches!(err, VolasError::Value(_)));
+```
+
+## Memory budgets
+
+APIs that accept `&mut volas::MemoryBudget` (such as `volas::compute::window`
+functions and `volas::time::FormingBar`) bound allocations against a ceiling and
+return `VolasError::Memory` before exceeding it:
+
+- `MemoryBudget::host_default()` — bounds allocations by the host's physical
+  memory.
+- `MemoryBudget::with_cap(Option<u64>)` — caps allocations at
+  `min(cap, host_memory)` (never exceeding host physical memory).
+- `budget.limit()`, `budget.committed()`, and `budget.remaining()` — inspect the
+  effective ceiling, currently committed bytes, and remaining capacity.
+
+```rust
+use volas::MemoryBudget;
+
+let budget = MemoryBudget::with_cap(Some(64 * 1024 * 1024));
+assert!(budget.limit() <= 64 * 1024 * 1024);
+assert_eq!(budget.committed(), 0);
+assert_eq!(budget.remaining(), budget.limit());
+```
+
+One-shot construction and edits (`DataFrame::append`, `Column::append`,
+`Index::new`, `scatter`, and similar helpers that do not take a `MemoryBudget`)
+allocate against the host physical memory limit.
+
+## Reading and writing CSV
 
 ```rust,no_run
 use volas::{read_csv, ReadCsvOptions};
@@ -301,6 +407,28 @@ println!("{} rows x {} cols", df.height(), df.width());
 `path` is any `AsRef<Path>` (`&str`, `String`, `PathBuf`). Tune parsing via
 `ReadCsvOptions` (`delimiter`, `has_header`, `na_values`, `keep_default_na`, and
 `nan_to_na`). Floating NaN tokens are valid by default.
+
+Stream a `DataFrame` to any `std::io::Write` with `volas::write_csv` or directly
+to a file with `volas::write_csv_path`, configured via `volas::WriteCsvOptions`
+and `volas::FloatFormat`:
+
+```rust
+use volas::{write_csv, Column, DataFrame, FloatFormat, WriteCsvOptions};
+
+let df = DataFrame::new(
+    vec!["close".to_string()],
+    vec![Column::f64(vec![1.25, 2.5])],
+    None,
+).unwrap();
+let opts = WriteCsvOptions {
+    float_format: Some(FloatFormat::parse("%.2f").unwrap()),
+    index: false,
+    ..WriteCsvOptions::default()
+};
+let mut buf = Vec::new();
+write_csv(&df, &mut buf, &opts).unwrap();
+assert_eq!(String::from_utf8(buf).unwrap(), "close\n1.25\n2.50\n");
+```
 
 ## Time-frame cumulation (OHLCV resampling)
 
@@ -360,15 +488,21 @@ assert!(bad.is_err());
 ## Crate layout
 
 - top level — the data model (`DataFrame`, `Series`, `Column`, `Index`,
-  `DType`, `Scalar`, `Tz`, `Result`, `VolasError`), plus `read_csv` and
-  `TimeFrame`;
-- `directive` — `parse` / `execute` / `stringify` / `lookback`, and the `Ast`;
-- `compute` — numeric kernels and technical indicators (pure functions);
-- `time` — time-frame cumulation (OHLCV resampling);
+  `DType`, `Scalar`, `Tz`, `Validity`, `RowGroups`, `CombineOp`, `MemoryBudget`,
+  `IndicatorOptions`, `Clock`, `NanPolicy`, `ReductionOptions`, `LiveFrame`,
+  `Result`, `VolasError`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
+  `write_csv_path`, `WriteCsvOptions`, `FloatFormat`), and `TimeFrame`;
+- `directive` — `parse` / `execute` / `stringify` / `lookback`, `Ast`, and
+  `LiveFrame`;
+- `compute::window` — position-based rolling, expanding, and EWM window
+  statistics (`WindowRequest`, `WindowMetric`, `EwmMetric`, window functions,
+  validators, and `WindowError`);
+- `time` — time-frame cumulation (`cumulate`, `aggregate_period`, `Cumulator`,
+  `FormingBar`, `Agg`, `AggSpec`, `TimeFrame`, `Span`, `FoldOutcome`).
 
-
-This crate exposes a selected, validated interface from the volas workspace behind
-one dependency. Low-level core storage types are not exported by the facade.
+This crate is the sole user-facing entry point for the volas workspace behind
+one dependency. Internal workspace crates and `#[doc(hidden)]` items are not
+part of the documented API.
 
 ## License
 

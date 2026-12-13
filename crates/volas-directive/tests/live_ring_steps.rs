@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use volas_compute::ring::{RingLayout, RingSnapshot, RingStep, RingTail};
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, Scalar, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Scalar, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::{CachePublication, History, LiveFrame, Reach};
 use volas_directive::{parse, Ast};
 
@@ -108,7 +109,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
             })
         })
     };
-    frame.append_rows(&make(20.0)).unwrap();
+    frame.append_rows(&make(20.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         step(&mut frame, 1, 20.0, false).unwrap(),
         Some(Scalar::F64(20.0))
@@ -119,7 +120,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
     ];
     assert_eq!(endpoints(&frame), saved);
     let shared = frame.clone();
-    frame.append_rows(&make(30.0)).unwrap();
+    frame.append_rows(&make(30.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         step(&mut frame, 2, 30.0, true),
         Err(VolasError::Value(_))
@@ -138,7 +139,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
             saved[0].clone()
         ]
     );
-    frame.append_folded(&make(40.0), true).unwrap();
+    frame.append_folded(&make(40.0), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         step(&mut frame, 2, 40.0, false).unwrap(),
         Some(Scalar::F64(40.0))
@@ -219,7 +220,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
         )
         .unwrap();
 
-    frame.append_rows(&make(2.0)).unwrap();
+    frame.append_rows(&make(2.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let published = frame
         .advance_computed("y", |data, session| {
             session
@@ -336,7 +337,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         )
         .unwrap();
 
-    frame.append_rows(&make(vec![-3.0])).unwrap();
+    frame.append_rows(&make(vec![-3.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         advance(
             &mut frame,
@@ -369,7 +370,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         assert_eq!(ring.kernel_word(0, 5), Some(9.0));
         Ok(Some(Scalar::F64(9.0)))
     };
-    frame.append_rows(&make(vec![9.0])).unwrap();
+    frame.append_rows(&make(vec![9.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         advance(
             &mut frame,
@@ -398,7 +399,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         [popped.map(f64::to_bits).to_vec(), original[0].clone()]
     );
 
-    frame.append_folded(&make(vec![-4.0]), true).unwrap();
+    frame.append_folded(&make(vec![-4.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         advance(
             &mut frame,

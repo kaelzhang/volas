@@ -7,6 +7,7 @@ use crate::BufferKind;
 
 impl Column {
     /// Broadcast the first cell, retaining its exact dtype and missingness.
+    #[doc(hidden)]
     pub fn repeat_first(&self, count: usize) -> Result<Column> {
         crate::admit_rows(count)?;
         if self.is_empty() {
@@ -57,21 +58,29 @@ impl Column {
         Column { data: ColumnValues::I64(Buffer::from_vec(v)), validity: Validity::dense() }
     }
 
-    /// Build an `I64` column with an explicit validity (missing-aware). The validity
-    /// must mask exactly `v.len()` values, else a [`VolasError::Shape`] error — the
-    /// published constructor checks the layout invariant every reader relies on.
+    /// Build an `I64` column with an explicit validity (missing-aware).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn i64_with(v: Vec<i64>, validity: Validity) -> Result<Column> {
         Column::i64_masked(v, validity).checked_layout()
     }
 
-    /// Build an `I32` column with an explicit validity, checked like
-    /// [`i64_with`](Self::i64_with).
+    /// Build an `I32` column with an explicit validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn i32_with(v: Vec<i32>, validity: Validity) -> Result<Column> {
         Column::i32_masked(v, validity).checked_layout()
     }
 
-    /// Build a `Bool` column with an explicit validity, checked like
-    /// [`i64_with`](Self::i64_with).
+    /// Build a `Bool` column with an explicit validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn bool_with(v: Vec<bool>, validity: Validity) -> Result<Column> {
         Column::bool_masked(v, validity).checked_layout()
     }
@@ -81,8 +90,11 @@ impl Column {
         Column { data: ColumnValues::Str(StrBuffer::from_vec(v)), validity: Validity::dense() }
     }
 
-    /// Build a `Str` column with an explicit validity, checked like
-    /// [`i64_with`](Self::i64_with).
+    /// Build a `Str` column with an explicit validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `validity` does not match `v.len()`.
     pub fn str_with(v: Vec<String>, validity: Validity) -> Result<Column> {
         Column::str_masked(v, validity).checked_layout()
     }
@@ -135,6 +147,7 @@ impl Column {
     /// missing mask (a NumPy masked array, an interop `(values, mask)` pair). A mask
     /// of another length is a [`VolasError::Shape`] error, never a partial or
     /// out-of-bounds read.
+    #[doc(hidden)]
     pub fn with_missing_mask(&self, missing: &[bool]) -> Result<Column> {
         Self::check_missing_mask(self.len(), missing)?;
         self.missing_unless(|i| !missing[i])
@@ -142,6 +155,7 @@ impl Column {
 
     /// The rule [`Column::with_missing_mask`] holds a mask to — one flag a cell — checked
     /// against the `n` cells a column will have before they are read.
+    #[doc(hidden)]
     pub fn check_missing_mask(n: usize, missing: &[bool]) -> Result<()> {
         if missing.len() != n {
             return Err(VolasError::Shape(format!(
@@ -176,6 +190,7 @@ impl Column {
     /// values (a dense validity always does). A [`VolasError::Shape`] error names
     /// both lengths — a mask of another length would read past its end or count
     /// missing values the column does not have.
+    #[doc(hidden)]
     pub fn check_layout(&self) -> Result<()> {
         let validity = &self.validity;
         if !validity.covers(self.len()) {
@@ -199,6 +214,10 @@ impl Column {
     }
 
     /// Build a `Datetime` column (epoch nanoseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Overflow`] if any timestamp falls outside the supported datetime range.
     pub fn datetime(values: Vec<i64>) -> Result<Self> {
         Self::datetime_with(values, Validity::dense())
     }
@@ -229,6 +248,10 @@ impl Column {
     /// default `other` for `where` / `mask` (so a kept value stays in its dtype
     /// and a replaced one becomes NA, never an f64-funnel NaN). Admitted against
     /// host physical memory before allocating values or validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Memory`] if the column exceeds host physical memory.
     pub fn na_of(dtype: DType, len: usize) -> Result<Self> {
         crate::materialization::with_single_admitted(
             "missing column values",

@@ -218,7 +218,7 @@ def test_a_pandas_frame_column_whose_strings_outgrow_their_cells_is_refused(dtyp
 
 
 @pytest.mark.parametrize('setup', [
-    'col = ["a", None, np.str_("dd"), np.array("e"), pd.NA, pd.NaT]',
+    'col = ["a", None, np.str_("dd"), np.array("e"), pd.NA, volas.NA]',
     'col = ("a", "bb", None, "d", "e", "f")',
     'col = collections.UserList(["a", None, "c", "d", "e", "ff"])',
     'col = np.array(["a", None, pd.NA, "d", "e", "f"], dtype=object)',

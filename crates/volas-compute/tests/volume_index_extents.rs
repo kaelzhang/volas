@@ -1,7 +1,8 @@
 use volas_compute::metadata::CumulativeVolume;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, MemoryBudget};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn cases() -> [([f64; 4], [f64; 4], [f64; 4]); 2] {
     let a = 2.0f64.powi(-600);

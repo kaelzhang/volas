@@ -103,7 +103,14 @@ def test_fraction_refines_explicit_epoch_seconds(string_input, fraction_field):
     assert volas.to_datetime(values, format=f'%s {fmt}')[0].value == -2_000_000_000 + ns
 
 
-@pytest.mark.parametrize('text, fmt', [('12', '%3f'), ('.1234567', '%.6f'), ('1234567890', '%f')])
+@pytest.mark.parametrize('text, fmt', [('12', '%3f'), ('.1234567', '%.6f')])
 def test_invalid_fraction_width_is_rejected_without_seconds(string_input, text, fmt):
     with pytest.raises(ValueError, match='does not match format'):
         volas.to_datetime(string_input([text]), format=fmt)
+
+
+def test_percent_f_sub_nanosecond_trailing_zeros_accepted_nonzero_raises(string_input):
+    expected = volas.Timestamp('1900-01-01 00:00:00.123456789', tz='UTC').value
+    assert volas.to_datetime(string_input(['1234567890']), format='%f')[0].value == expected
+    with pytest.raises(volas.PrecisionLossError):
+        volas.to_datetime(string_input(['1234567891']), format='%f')

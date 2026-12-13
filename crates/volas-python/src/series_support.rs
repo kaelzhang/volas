@@ -229,6 +229,13 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
                 return col_to_series(s, py.detach(|| data.compare_str_scalar(text_ref, op)).map_err(pyerr)?);
             }
         }
+        if data.dtype() == DType::Datetime {
+            if let Some(text) = scalar.text()? {
+                let text = text.to_cow()?;
+                let text_ref: &str = &text;
+                return col_to_series(s, py.detach(|| compare_datetime_text(data, text_ref, op))?);
+            }
+        }
         let cell = scalar.comparison(data.dtype())?;
         py.detach(|| {
             data.compare(
@@ -242,6 +249,46 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
         .map_err(pyerr)?
     };
     col_to_series(s, out)
+}
+
+/// Compare a datetime column against a text scalar using [`volas_core::datetime::locate_ns_in_tz`].
+/// Text beyond nanosecond precision lies strictly between `floor` and `ceil = floor + 1`:
+/// `>=`/`>` compare against `ceil`, `<=`/`<` against `floor`, `==` is all False, `!=` all True,
+/// preserving missing-cell validity.
+pub(crate) fn compare_datetime_text(col: &Column, text: &str, op: CmpOp) -> PyResult<Column> {
+    if volas_core::datetime::is_nat_text(text) {
+        let cell = Column::na_of(DType::Datetime, 1).map_err(pyerr)?;
+        return col
+            .compare(Operand::Cell { cell: &cell, reflected: false }, op)
+            .map_err(pyerr);
+    }
+    match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive).map_err(pyerr)? {
+        volas_core::datetime::TextInstant::Exact(ns) => {
+            let cell = Column::datetime(vec![ns]).map_err(pyerr)?;
+            col.compare(Operand::Cell { cell: &cell, reflected: false }, op)
+                .map_err(pyerr)
+        }
+        volas_core::datetime::TextInstant::Between { floor, ceil } => match op {
+            CmpOp::Ge | CmpOp::Gt => {
+                let cell = Column::datetime(vec![ceil]).map_err(pyerr)?;
+                col.compare(Operand::Cell { cell: &cell, reflected: false }, CmpOp::Ge)
+                    .map_err(pyerr)
+            }
+            CmpOp::Le | CmpOp::Lt => {
+                let cell = Column::datetime(vec![floor]).map_err(pyerr)?;
+                col.compare(Operand::Cell { cell: &cell, reflected: false }, CmpOp::Le)
+                    .map_err(pyerr)
+            }
+            CmpOp::Eq => {
+                let values = volas_core::repeat_rows(false, col.len(), "comparison result").map_err(pyerr)?;
+                Column::bool_with(values, col.validity().clone()).map_err(pyerr)
+            }
+            CmpOp::Ne => {
+                let values = volas_core::repeat_rows(true, col.len(), "comparison result").map_err(pyerr)?;
+                Column::bool_with(values, col.validity().clone()).map_err(pyerr)
+            }
+        },
+    }
 }
 
 /// A one-dimensional boolean selector with its source validity intact.
@@ -382,16 +429,13 @@ enum FillKind<'py> {
     /// A `Timestamp`, `datetime` / `date` or `np.datetime64`, parsed for the datetime
     /// column it fills.
     Instant,
-    /// `NaT` (`pd.NaT` / `np.datetime64('NaT')`), valid only for a datetime column.
+    /// A `NaT` scalar (`pd.NaT`, `np.datetime64('NaT')`): missing for datetime only.
     MissingInstant,
     Bool(bool),
     Int(i64),
     Float(f64),
-    /// The exact float64 encoding of an integer outside int64.
-    WideInt {
-        integer: Bound<'py, PyInt>,
-        exact: f64,
-    },
+    /// An integer outside int64, converted to float only when filling a numeric column.
+    WideInt(Bound<'py, PyInt>),
 }
 
 /// A scalar fill: the shared typed-scalar rule of the Series and the (per-column)
@@ -419,15 +463,15 @@ impl<'a, 'py> FillScalar<'a, 'py> {
 
     fn admit(value: &'a Bound<'py, PyAny>, target: FillTarget) -> PyResult<Option<Self>> {
         let scalar = CellScalar::of(value)?;
-        if scalar.is_missing_symbol() {
-            if scalar.is_missing_instant() {
-                return Ok(Some(FillScalar {
-                    scalar,
-                    kind: FillKind::MissingInstant,
-                    target,
-                }));
-            }
+        if scalar.is_missing_symbol() && !scalar.is_missing_instant() {
             return Ok(None);
+        }
+        if scalar.is_missing_instant() {
+            return Ok(Some(FillScalar {
+                scalar,
+                kind: FillKind::MissingInstant,
+                target,
+            }));
         }
         let value = scalar.value();
         let invalid = || -> PyResult<PyErr> {
@@ -455,8 +499,7 @@ impl<'a, 'py> FillScalar<'a, 'py> {
             if let Some(i) = crate::convert::try_py_int_i64(&integer) {
                 FillKind::Int(i)
             } else {
-                let exact = crate::cell_scalar::wide_integer_as_float(&integer, DType::F64)?;
-                FillKind::WideInt { integer, exact }
+                FillKind::WideInt(integer)
             }
         } else if let Some(x) = crate::cell_scalar::float_operand(value)? {
             FillKind::Float(x)
@@ -490,6 +533,9 @@ impl<'a, 'py> FillScalar<'a, 'py> {
     pub(crate) fn apply_keep(&self, col: &Column, keep: Keep<'_>) -> PyResult<Column> {
         if let Keep::ValidOrBeyondLimit { limit } = keep {
             if limit == Some(0) || !col.has_missing() {
+                if matches!(self.target, FillTarget::Series) {
+                    self.with_replacement(col.dtype(), |_| Ok(()))?;
+                }
                 return Ok(col.clone());
             }
         }
@@ -503,13 +549,9 @@ impl<'a, 'py> FillScalar<'a, 'py> {
         dtype: DType,
         apply: impl FnOnce(Replacement<'_>) -> PyResult<T>,
     ) -> PyResult<T> {
+        self.scalar.require_missing_operand_dtype(dtype)?;
         if matches!(self.kind, FillKind::MissingInstant) {
-            if dtype == DType::Datetime {
-                return apply(Replacement::Missing);
-            }
-            return Err(pyerr(volas_core::VolasError::DType(
-                "a datetime scalar requires a datetime column".into(),
-            )));
+            return apply(Replacement::Missing);
         }
         if dtype == DType::Utf8 {
             let text = self.text()?.ok_or_else(|| {
@@ -529,29 +571,20 @@ impl<'a, 'py> FillScalar<'a, 'py> {
                 }
                 Column::datetime(vec![instant]).map_err(pyerr)?
             }
-            (_, FillKind::Text | FillKind::Instant) => return Err(self.not_numeric_err()),
-            (_, FillKind::MissingInstant) => {
-                return Err(pyerr(volas_core::VolasError::DType(
-                    "a datetime scalar requires a datetime column".into(),
-                )))
+            (_, FillKind::Text | FillKind::Instant | FillKind::MissingInstant) => {
+                return Err(self.not_numeric_err());
             }
-            (DType::Bool, FillKind::Bool(b)) => Column::bool(vec![*b]),
-            (DType::Bool, FillKind::Int(i)) if *i == 0 || *i == 1 => Column::bool(vec![*i == 1]),
-            (DType::Bool, FillKind::Float(x)) if *x == 0.0 || *x == 1.0 => {
-                Column::bool(vec![*x != 0.0])
-            }
-            (DType::Bool, _) => {
-                return Err(pyerr(volas_core::VolasError::DType(
-                    "fill for a bool column must be a bool (or 0/1)".into(),
-                )))
-            }
+            (DType::Bool, _) => self.scalar.bool_cell()?,
             (_, FillKind::Bool(b)) => Column::bool(vec![*b]),
             (_, FillKind::Int(i)) => Column::i64(vec![*i]),
-            (DType::F32, FillKind::WideInt { integer, .. }) => {
+            (DType::F32, FillKind::WideInt(integer)) => {
                 let narrow = crate::cell_scalar::wide_integer_as_float(integer, DType::F32)? as f32;
                 Column::f32(vec![narrow])
             }
-            (_, FillKind::WideInt { exact, .. }) => Column::f64(vec![*exact]),
+            (_, FillKind::WideInt(integer)) => {
+                let exact = crate::cell_scalar::wide_integer_as_float(integer, DType::F64)?;
+                Column::f64(vec![exact])
+            }
             (_, FillKind::Float(x)) => Column::f64(vec![*x]),
         };
         apply(Replacement::Cell(&cell))

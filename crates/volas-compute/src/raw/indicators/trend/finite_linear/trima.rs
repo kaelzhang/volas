@@ -157,12 +157,6 @@ impl TrimaNumerator {
         if value.abs() <= f64::MIN_POSITIVE { value } else { rounded }
     }
 
-    pub(in crate::raw::indicators::trend) fn append_narrow(words: &mut Vec<f64>, end: usize, numerator: Csum) {
-        let start = words.len();
-        words.resize(start + Self::WORDS, 0.0);
-        Self::write_narrow_words(&mut words[start..], end, numerator.state());
-    }
-
     #[inline(always)]
     pub(in crate::raw::indicators::trend) fn write_narrow_words(words: &mut [f64], end: usize, numerator: [f64; 2]) {
         Self::write_compact(words, end, 0, numerator);
@@ -202,11 +196,5 @@ impl TrimaNumerator {
         } else {
             self.0.write(words, Self::ORDER);
         }
-    }
-
-    pub(in crate::raw::indicators::trend) fn append(&self, words: &mut Vec<f64>, recoverable: bool) {
-        let start = words.len();
-        words.resize(start + Self::WORDS, 0.0);
-        self.write(&mut words[start..], recoverable);
     }
 }

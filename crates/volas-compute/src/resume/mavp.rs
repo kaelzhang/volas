@@ -409,27 +409,29 @@ impl Warmup {
         if self.observations.len() + 1 == limit
             || (value.is_infinite() && can_seed_early(specs, options))
         {
-            let (min, max, matype) = parameters(specs);
-            let gaps = if options.window_clock == Clock::Positions {
-                if matches!(matype, 0 | 2 | 5) {
-                    max
-                } else {
-                    usize::from(min == 1)
-                }
+        let (min, max, matype) = parameters(specs);
+        let finite = crate::raw::indicators::MaKind::from_matype(matype)
+            .is_some_and(crate::raw::indicators::MaKind::is_finite);
+        let gaps = if options.window_clock == Clock::Positions {
+            if finite {
+                max
             } else {
-                0
-            };
+                usize::from(min == 1)
+            }
+        } else {
+            0
+        };
             let mut bank = specs.start_bank(usize::MAX, &workspace.with_resident(resident))?;
             let aligned = !(value.is_infinite() && can_seed_early(specs, options));
             let mut prior = IndicatorCursor::new(cursor.history_start);
             for (count, seen) in self.observations.iter().enumerate() {
-                replay_gaps(&mut bank, specs, &mut prior, seen.row, gaps, clock, options)?;
+                replay_gaps(&mut bank, specs, &mut prior, seen.row, gaps, clock, options, workspace)?;
                 warm_bank(
-                    &mut bank, specs, prior, seen.row, count, seen.value, clock, options, aligned,
+                    &mut bank, specs, prior, seen.row, count, seen.value, clock, options, aligned, workspace,
                 )?;
                 prior = prior.candidate(seen.row, true)?;
             }
-            replay_gaps(&mut bank, specs, &mut prior, row, gaps, clock, options)?;
+            replay_gaps(&mut bank, specs, &mut prior, row, gaps, clock, options, workspace)?;
             let output = if self.observations.len()
                 < MaStage::new(max, matype).expect("MAVP stage").lookback()
             {
@@ -443,6 +445,7 @@ impl Warmup {
                     clock,
                     options,
                     aligned,
+                    workspace,
                 )?;
                 None
             } else {
@@ -454,7 +457,7 @@ impl Warmup {
                     clock,
                     options,
                     cursor,
-                    Some(workspace),
+                    workspace,
                 )?
             };
             return Ok((Some(bank), output));
@@ -486,13 +489,14 @@ fn warm_bank(
     clock: Clock,
     options: IndicatorOptions,
     aligned: bool,
+    workspace: &AdmittedWorkspace,
 ) -> Result<()> {
     let Body::Bank { stages, .. } = bank else {
         unreachable!("MAVP warm-up bank");
     };
     for (index, stage) in stages.iter_mut().enumerate() {
         if !aligned || count >= covered::alignment(specs, index) {
-            stage.advance(specs.at(index), cursor, row, Some(price), clock, options)?;
+            stage.advance(specs.at(index), cursor, row, Some(price), clock, options, workspace)?;
         }
     }
     Ok(())
@@ -519,9 +523,12 @@ fn observation(
 
 fn needs_position(specs: StageSpecs) -> bool {
     let (min, _, matype) = parameters(specs);
-    min == 1 || matches!(matype, 0 | 2 | 5 | 6)
+    min == 1
+        || crate::raw::indicators::MaKind::from_matype(matype)
+            .is_some_and(crate::raw::indicators::MaKind::is_windowed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_gaps(
     bank: &mut Body,
     specs: StageSpecs,
@@ -530,6 +537,7 @@ fn replay_gaps(
     gap_limit: usize,
     clock: Clock,
     options: IndicatorOptions,
+    workspace: &AdmittedWorkspace,
 ) -> StepResult<()> {
     for row in prior.next_row.max(until.saturating_sub(gap_limit))..until {
         bank.advance_bank(
@@ -540,7 +548,7 @@ fn replay_gaps(
             clock,
             options,
             *prior,
-            None,
+            workspace,
         )?;
         *prior = prior.candidate(row, false)?;
     }

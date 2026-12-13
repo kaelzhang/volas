@@ -52,7 +52,7 @@ fn same(what: &str, got: &[f64], want: &[f64]) {
 fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Vec<f64> {
     let codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::Bollinger { period, times, line: ind::BollLine::Upper },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     )
     .unwrap();
     let mut plan = volas_core::MaterializationPlan::new("range_scale boll", data.len());
@@ -64,7 +64,7 @@ fn resumed_boll_upper(data: &[f64], period: usize, times: f64, cut: usize) -> Ve
     let col = volas_core::Column::f64(data.to_vec());
     let mut state = codec.capture(&[&col], 0, 0..cut, &ws).unwrap();
     (cut..data.len())
-        .map(|row| match codec.advance_row(&mut state, row, &[Some(data[row])], volas_core::Clock::Observations, &ws).unwrap() {
+        .map(|row| match codec.advance_row(&mut state, row, &[Some(data[row])], crate::Clock::Observations, &ws).unwrap() {
             crate::resume::StepOutcome::Value(Some(v)) => v,
             crate::resume::StepOutcome::Value(None) => f64::NAN,
             crate::resume::StepOutcome::RescaleDeclined => panic!("unexpected rescale decline"),

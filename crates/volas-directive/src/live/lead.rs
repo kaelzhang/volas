@@ -13,7 +13,7 @@ use volas_core::{
 };
 
 use super::window::WindowState;
-use super::{ComputedMeta, History, LiveFrame, STALE_BY_APPEND};
+use super::{ComputedMeta, History, LiveFrame, StaleCause};
 
 pub(super) struct HistoryCompat<'a> {
     dtype: DType,
@@ -64,7 +64,7 @@ fn wanted_of<'a>(metas: impl Iterator<Item = &'a ComputedMeta>, first: usize) ->
             History::Recursive => {
                 let from = m.checkpoint.as_ref().map_or(m.since, |point| {
                     let resume = if point.state.is_some() { m.reach.resume } else { 0 };
-                    (point.position() + 1).saturating_sub(resume.max(m.checkpoint_raw_rows))
+                    (point.position() + 1).saturating_sub(resume.max(m.checkpoint_lead_rows))
                 });
                 first.saturating_sub(from.max(m.since))
             }
@@ -661,6 +661,7 @@ impl LiveFrame {
     #[cold]
     /// Validate an `i64` cell value against retained floating-point lead or raw
     /// checkpoint history for column `name`.
+    #[doc(hidden)]
     pub fn check_history_integer(&self, name: &str, value: i64) -> Result<()> {
         if value.unsigned_abs() <= (1u64 << 53) {
             return Ok(());
@@ -774,12 +775,14 @@ impl LiveFrame {
         }
     }
 
+    #[doc(hidden)]
     pub fn lead_rows(&self) -> usize {
         self.lead.as_ref().map_or(0, Lead::len)
     }
 
+    #[doc(hidden)]
     pub fn led(&self, target: &LiveFrame, rows: usize) -> Result<LiveFrame> {
-        self.materialize_lead(target, rows, None, 0)
+        self.materialize_lead_in(target, rows, &mut MemoryBudget::host_default())
     }
 
     pub(crate) fn led_in(
@@ -791,25 +794,6 @@ impl LiveFrame {
         self.materialize_lead_in(target, rows, budget)
     }
 
-    fn materialize_lead(
-        &self,
-        target: &LiveFrame,
-        rows: usize,
-        workspace: Option<&AdmittedWorkspace>,
-        resident: u128,
-    ) -> Result<LiveFrame> {
-        let Some(lead) = self.lead.as_ref().filter(|_| rows > 0) else {
-            return target.try_clone();
-        };
-        let take = rows.min(lead.len());
-        let out_rows = target.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
-        let mut budget = match workspace {
-            Some(workspace) => workspace.memory_budget(out_rows, resident)?,
-            None => MemoryBudget::host_default(),
-        };
-        self.materialize_lead_in(target, rows, &mut budget)
-    }
-
     fn materialize_lead_in(
         &self,
         target: &LiveFrame,
@@ -817,7 +801,7 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> Result<LiveFrame> {
         let Some(lead) = self.lead.as_ref().filter(|_| rows > 0) else {
-            return target.try_clone_in(budget);
+            return target.try_clone(budget);
         };
         let take = rows.min(lead.len());
         let origin = target.origin.checked_sub(take).ok_or_else(|| {
@@ -875,7 +859,7 @@ impl LiveFrame {
             computed: SeededHashMap::default(),
             first_computed: None,
             origin,
-            stale_by: STALE_BY_APPEND,
+            stale_by: StaleCause::Append,
             lead: None,
             raw_checkpoints: 0,
             source,
@@ -887,7 +871,14 @@ impl LiveFrame {
 pub(crate) fn lead_frame_in(
     frame: &LiveFrame, rows: usize, workspace: &AdmittedWorkspace, resident: u128,
 ) -> Result<LiveFrame> {
-    frame.materialize_lead(frame, rows, Some(workspace), resident)
+    let Some(lead) = frame.lead.as_ref().filter(|_| rows > 0) else {
+        let mut budget = workspace.sub_budget(frame.frame.height(), resident)?;
+        return frame.try_clone(&mut budget);
+    };
+    let take = rows.min(lead.len());
+    let out_rows = frame.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
+    let mut budget = workspace.sub_budget(out_rows, resident)?;
+    frame.materialize_lead_in(frame, rows, &mut budget)
 }
 
 pub(crate) fn lead_frame_metadata_bytes(width: usize) -> u128 {

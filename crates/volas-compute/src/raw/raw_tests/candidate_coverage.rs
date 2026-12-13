@@ -72,7 +72,7 @@ fn stochastic_momentum_rejects_zero_periods_and_keeps_a_wide_short_history_missi
     for (k, d, signal) in [(0, 1, None), (1, 0, None), (1, 1, Some(0))] {
         assert!(crate::IndicatorCodec::new(
             crate::IndicatorKernel::StochasticMomentum { period: k, smoothing: d, signal },
-            volas_core::IndicatorOptions::default(),
+            crate::IndicatorOptions::default(),
         ).is_err());
     }
     for (d, signal) in [(4, None), (1, Some(4))] {
@@ -86,7 +86,7 @@ fn stochastic_momentum_rejects_zero_periods_and_keeps_a_wide_short_history_missi
 fn supertrend_requires_full_destination_words_even_with_valid_source_state() {
     use crate::raw::codec_test_support::{capture_words, workspace};
     use crate::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let high = [2.0, 3.0, 4.0];
     let low = [1.0, 2.0, 3.0];
     let close = [1.5, 2.5, 3.5];

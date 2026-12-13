@@ -242,7 +242,7 @@ impl Wide {
     /// `[-2^40..=-1075]` integer with `|value| ∈ [1, 2)`).
     pub fn admits_words([value, power]: [f64; 2]) -> bool {
         const MAX: f64 = MAX_WORD_POWER as f64;
-        (power == 0.0 && value.is_finite())
+        (power.to_bits() == 0 && value.is_finite())
             || (((1024.0..=MAX).contains(&power) || (-MAX..=-1075.0).contains(&power))
                 && power.fract() == 0.0
                 && (1.0..2.0).contains(&value.abs()))
@@ -251,7 +251,7 @@ impl Wide {
     /// Decode a continuation word pair, returning `None` if its exponent or
     /// significand lies outside the admitted wire representation.
     pub fn from_words([value, power]: [f64; 2]) -> Option<Self> {
-        if power == 0.0 {
+        if power.to_bits() == 0 {
             Some(Self::of(value))
         } else if Self::admits_words([value, power]) {
             Some(Self {
@@ -418,10 +418,6 @@ impl<'a> WideExpansion<'a> {
         self.0.len()
     }
 
-    pub(crate) fn into_partials(self) -> Partials<'a, Wide> {
-        self.0
-    }
-
     pub(crate) fn words_slice(&self) -> &[Wide] {
         &self.0
     }
@@ -513,7 +509,7 @@ impl<'a> WideExpansion<'a> {
     }
 
     #[cold]
-    pub(crate) fn try_mean(&self, count: usize) -> Result<Wide, SpillExhausted> {
+    pub fn try_mean(&self, count: usize) -> Result<Wide, SpillExhausted> {
         self.try_mean_by(count as f64)
     }
 
@@ -712,7 +708,9 @@ impl WideSum {
     pub fn divided_by(self, divisor: Wide) -> f64 {
         ordinary(self.try_divided_by(divisor))
     }
+}
 
+impl WideExpansion<'_> {
     /// Read a mean with the rounding order used by a fresh wide expansion.
     #[cold]
     #[inline(never)]
@@ -721,26 +719,33 @@ impl WideSum {
         let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
         Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
     }
+
+    pub(crate) fn spill_bytes(&self) -> u128 {
+        self.0.spill_bytes()
+    }
 }
 
 /// Exact extended-exponent mean of `terms` divided by `count`, retaining the
-/// full expansion so opposite overflowing terms cancel without truncating small terms.
+/// full expansion under `budget` so opposite overflowing terms cancel without
+/// truncating small terms.
 #[cold]
 #[inline(never)]
-pub fn wide_mean(terms: impl IntoIterator<Item = Wide>, count: usize) -> Wide {
-    let mut partials = Partials::<Wide>::default();
+pub fn try_wide_mean_in(
+    terms: impl IntoIterator<Item = Wide>, count: usize, budget: &SpillBudget,
+) -> Result<Wide, SpillExhausted> {
+    let mut partials = Partials::<Wide>::new(Some(budget));
     let mut special = 0.0;
     for term in terms {
         if !term.significand.is_finite() {
             special += term.significand;
         } else {
-            ordinary(grow_wide(&mut partials, term));
+            grow_wide(&mut partials, term)?;
         }
     }
     if !special.is_finite() {
-        return Wide::of(special);
+        return Ok(Wide::of(special));
     }
-    WideExpansion(partials).ordered_mean(count)
+    Ok(WideExpansion(partials).ordered_mean(count))
 }
 
 impl crate::ieee::BinaryScale {

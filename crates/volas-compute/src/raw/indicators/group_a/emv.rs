@@ -7,76 +7,66 @@ use volas_numeric::algebra::{
 };
 use volas_numeric::wide::Wide;
 
-/// Batch computation with terminal-state publication.
-pub fn emv_pass<S: crate::pass::StateSink>(
+/// Batch computation admitted under `workspace`.
+pub fn emv_pass(
     high: &[f64],
     low: &[f64],
     volume: &[f64],
     n: usize,
     origin: usize,
-    states: &mut S,
-) -> Vec<f64> {
-    emv_pass_with(high, low, volume, n, origin, None, states)
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    emv_pass_with(high, low, volume, n, origin, None, workspace)
 }
 
 /// Batch pass using the caller’s numeric input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn emv_pass_with<S: crate::pass::StateSink>(
+pub fn emv_pass_with(
     high: &[f64],
     low: &[f64],
     volume: &[f64],
     n: usize,
     origin: usize,
     fact: Option<volas_core::missing::InputFact>,
-    states: &mut S,
-) -> Vec<f64> {
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, volume]) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let live = states.resident_bytes();
-    let Some(mut terms) = crate::pass::scratch::<f64>(states, high.len(), live) else {
-        return Vec::new();
-    };
+    let mut terms = workspace.alloc_vec::<f64>(high.len(), 0)?;
     let finite = if fact == Some(InputFact::WithinBand) {
         emv_bounded_terms(high, low, volume, &mut terms)
     } else {
         emv_terms_with_recovery(high, low, volume, &mut terms)
     };
-    let mut out = states.with_resident(terms.capacity() as u128 * 8, |states| {
-        kernels::sma_internal_pass(&terms, n, origin, states)
-    });
+    let mut out = kernels::sma_internal_pass(
+        &terms,
+        n,
+        origin,
+        &workspace.with_resident(terms.capacity() as u128 * 8),
+    )?;
     drop(terms);
     if !finite && n != 0 {
         let out_bytes = out.capacity() as u128 * 8;
-        let spill = crate::admission::require_workspace(states.workspace(), "emv quotient recovery")
-            .and_then(|ws| crate::admission::admit_wide_spill(n, &ws, live + out_bytes, "emv quotient recovery"));
-        match spill {
-            Ok(spill) => {
-                let err = std::cell::RefCell::new(None);
-                volas_numeric::algebra::settle(&mut out, n - 1, |row| {
-                    if err.borrow().is_some() {
-                        return f64::NAN;
-                    }
-                    match emv_window_wide(high, low, volume, row, n, &spill) {
-                        Ok(value) => value,
-                        Err(e) => {
-                            *err.borrow_mut() = Some(e);
-                            f64::NAN
-                        }
-                    }
-                });
-                if let Some(error) = err.into_inner() {
-                    states.allocation_failed(error);
-                    return Vec::new();
+        let spill = crate::admission::admit_wide_spill(n, workspace, out_bytes)?;
+        let err = std::cell::RefCell::new(None);
+        volas_numeric::algebra::settle(&mut out, n - 1, |row| {
+            if err.borrow().is_some() {
+                return f64::NAN;
+            }
+            match emv_window_wide(high, low, volume, row, n, &spill) {
+                Ok(value) => value,
+                Err(e) => {
+                    *err.borrow_mut() = Some(e);
+                    f64::NAN
                 }
             }
-            Err(error) => {
-                states.allocation_failed(error);
-                return Vec::new();
-            }
+        });
+        if let Some(error) = err.into_inner() {
+            return Err(error);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The per-bar ease-of-movement terms and the smoothed output.
@@ -236,19 +226,19 @@ fn emv_window_wide_at(
         let value = distance / box_size;
         let use_rounded_box = rounded_box(scaled_volume, box_size);
         if value.is_finite() && use_rounded_box && resolved {
-            sum.add_wide(Wide::of(value));
+            sum.try_add_wide_in(Wide::of(value), spill).map_err(memory)?;
             continue;
         }
         let distance = wide_distance(distance, resolved, h, l, prior_h, prior_l);
         if use_rounded_box {
-            sum.add_weighted_ratio(distance, Wide::of(box_size), Wide::of(1.0));
+            sum.try_add_weighted_ratio_in(distance, Wide::of(box_size), Wide::of(1.0), spill).map_err(memory)?;
         } else {
             let range = Wide::difference(h, l);
             if scaled_volume.is_normal() {
-                sum.add_weighted_ratio(distance, Wide::of(scaled_volume), range);
+                sum.try_add_weighted_ratio_in(distance, Wide::of(scaled_volume), range, spill).map_err(memory)?;
             } else if vol == 0.0 {
                 let ieee = (distance / (Wide::of(vol) / Wide::of(VOLUME_SCALE) / range)).value();
-                sum.add_wide(Wide::of(ieee));
+                sum.try_add_wide_in(Wide::of(ieee), spill).map_err(memory)?;
             } else {
                 let mut num = WideSum::default();
                 num.add_float_product(distance, range);
@@ -303,6 +293,7 @@ pub(crate) fn emv_step_at(
     workspace: &volas_core::materialization::AdmittedWorkspace,
     resident: u128,
 ) -> volas_core::Result<Option<f64>> {
+    let spill = crate::admission::admit_wide_spill(period, workspace, resident)?;
     let Some(value) = kernels::sma_step(
         period,
         row,
@@ -315,13 +306,13 @@ pub(crate) fn emv_step_at(
         },
         state,
         next,
-    ) else {
+        &spill,
+    ).map_err(|_| volas_core::VolasError::Memory("cannot reserve emv quotient recovery".into()))? else {
         return Ok(None);
     };
     Ok(Some(if value.is_finite() || row + 1 < period {
         value
     } else {
-        let spill = crate::admission::admit_wide_spill(period, workspace, resident, "emv quotient recovery")?;
         emv_window_wide_at(bar, row, period, &spill)
             .map_err(|_| volas_core::VolasError::Memory("cannot reserve emv quotient recovery".into()))?
     }))

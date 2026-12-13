@@ -264,14 +264,14 @@ def tf_frame(rows=4):
 def test_an_open_period_on_a_frame_without_rows_is_refused():
     state = state_of(tf_frame().iloc[0:0])
     state['time_frame']['open'] = state_of(tf_frame())['time_frame']['open']
-    with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+    with pytest.raises(ValueError, match='restored period state does not match its frame: open-period bars'):
         volas_rs._unpickle(state)
 
 
 def test_a_frame_with_rows_and_no_open_period_is_refused():
     state = state_of(tf_frame())
     state['time_frame'] = {**state['time_frame'], 'open': None}
-    with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+    with pytest.raises(ValueError, match='restored period state does not match its frame: open-period bars'):
         volas_rs._unpickle(state)
 
 
@@ -285,14 +285,14 @@ def test_open_bars_of_other_columns_dtypes_or_periods_are_refused():
                  {**open_, 'columns': [('float64', values.astype(np.float64), None)]},
                  {**open_, 'index': later},
                  {**open_, 'index': unlabelled}):
-        with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+        with pytest.raises(ValueError, match='restored period state does not match its frame: open-period bars'):
             volas_rs._unpickle({**state, 'time_frame': {**state['time_frame'], 'open': bars}})
 
 
 def test_a_time_frame_on_a_frame_without_a_datetime_index_is_refused():
     state = state_of(DataFrame({'close': np.arange(4, dtype=np.int64)}))
     state['time_frame'] = state_of(tf_frame())['time_frame']
-    with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: .*DatetimeIndex'):
+    with pytest.raises(ValueError, match='restored period state does not match its frame: .*DatetimeIndex'):
         volas_rs._unpickle(state)
 
 
@@ -440,7 +440,7 @@ def test_open_bars_in_another_zone_than_the_frames_are_refused():
     held = state['time_frame']
     for tz in (None, 'Asia/Shanghai'):
         bars = {**held['open'], 'index': {**held['open']['index'], 'tz': tz}}
-        with pytest.raises(ValueError, match='time_frame state is not the frame\'s own: "open"'):
+        with pytest.raises(ValueError, match='restored period state does not match its frame: open-period bars'):
             volas_rs._unpickle({**state, 'time_frame': {**held, 'open': bars}})
 
 

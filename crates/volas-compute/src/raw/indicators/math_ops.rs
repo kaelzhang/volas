@@ -1,5 +1,6 @@
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::Result as VolasResult;
 use volas_numeric::exact::Csum;
-use crate::pass::StateSink;
 
 // ---------------------------------------------------------------------------
 // Math operators — rolling reductions over a fixed window
@@ -10,7 +11,7 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
     let n = data.len();
     let warm = if period == 0 { n } else { period - 1 };
     let mut out = crate::buf::OutBuf::from_reserved(reserved, n, warm);
-    let exact = period == 0 || period > n || sum_slide(data, period, 0, &mut (), |row, value| {
+    let exact = period == 0 || period > n || sum_slide(data, period, |row, value| {
         // SAFETY: sum_slide visits rows in [period - 1, data.len()).
         unsafe { out.set(row, value) };
     });
@@ -22,13 +23,10 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
 /// on the window-local careful fallback, matching [`try_sum_row_with_terms`] bit for bit.
 pub(crate) fn sum_internal(
     data: &[f64], period: usize, origin: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, live: u128,
-) -> volas_core::Result<Vec<f64>> {
+    workspace: &AdmittedWorkspace, live: u128,
+) -> VolasResult<Vec<f64>> {
     let n = data.len();
-    let reserved = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, live)?,
-        None => volas_core::reserve_rows(n, "rolling sum output")?,
-    };
+    let reserved = workspace.alloc_vec(n, live)?;
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if period == 0 || period > n.saturating_sub(start) {
         return Ok(crate::buf::OutBuf::from_reserved(reserved, n, n).finish());
@@ -57,65 +55,46 @@ pub(crate) fn sum_internal(
         return Ok(out.finish());
     }
     drop(out);
-    crate::pass::ValueSink::run(workspace.map(|w| w.with_resident(live)), |sink| {
-        Ok(sum_nonfinite(data, period, origin, sink))
-    })
-}
-
-fn capture_overflows<S: StateSink>(_: &S, origin: usize, rows: usize) -> bool {
-    S::CAPTURE && origin.checked_add(rows).is_none()
+    crate::raw::kernels::try_window_sum_careful::<false>(data, period, origin, &workspace.with_resident(live))
 }
 
 /// A failed proof of finiteness can also mean finite-input overflow.
-pub(crate) fn sum_pass_with_finiteness(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
-    if capture_overflows(states, origin, data.len()) { return (states.output(data.len(), f64::NAN).unwrap_or_default(), true); }
-    let (out, finite) = sum_with(data, period, origin, states);
+pub(crate) fn sum_pass_with_finiteness(
+    data: &[f64],
+    period: usize,
+    origin: usize,
+    workspace: &AdmittedWorkspace,
+) -> VolasResult<(Vec<f64>, bool)> {
+    let (out, finite) = sum_with(data, period, workspace)?;
     if finite {
-        (out, true)
+        Ok((out, true))
     } else {
         drop(out);
-        (sum_nonfinite(data, period, origin, states), false)
+        Ok((crate::raw::kernels::try_window_sum_careful::<false>(data, period, origin, workspace)?, false))
     }
-}
-
-#[cold]
-#[inline(never)]
-fn sum_nonfinite(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> Vec<f64> {
-    match try_sum_nonfinite(data, period, origin, states) {
-        Ok(values) => values,
-        Err(error) => {
-            states.allocation_failed(error);
-            Vec::new()
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn try_sum_nonfinite(
-    data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink,
-) -> volas_core::Result<Vec<f64>> {
-    crate::raw::kernels::try_window_sum_careful::<false, _>(data, period, origin, states)
 }
 
 /// The sliding sum under a row guard; also returns whether the total stayed finite.
-fn sum_with(data: &[f64], period: usize, origin: usize, states: &mut impl crate::pass::StateSink) -> (Vec<f64>, bool) {
+fn sum_with(
+    data: &[f64],
+    period: usize,
+    workspace: &AdmittedWorkspace,
+) -> VolasResult<(Vec<f64>, bool)> {
     let n = data.len();
-    let Some(mut out) = states.output(n, f64::NAN) else { return (Vec::new(), true); };
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     if period == 0 || period > n {
-        return (out, true);
+        return Ok((out, true));
     }
-    let exact = sum_slide(data, period, origin, states, |row, value| out[row] = value);
-    (out, exact)
+    let exact = sum_slide(data, period, |row, value| out[row] = value);
+    Ok((out, exact))
 }
 
 #[inline]
-fn sum_slide(data: &[f64], period: usize, origin: usize, states: &mut impl StateSink, mut emit: impl FnMut(usize, f64)) -> bool {
+fn sum_slide(data: &[f64], period: usize, mut emit: impl FnMut(usize, f64)) -> bool {
     let n = data.len();
     let mut total = Csum::default();
-    for (i, &x) in data[..period - 1].iter().enumerate() {
+    for &x in &data[..period - 1] {
         total.add(x);
-        states.record_sized(i, n, SUM_STATE, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
     }
     let mut trailing = 0;
     #[allow(clippy::explicit_counter_loop)] // numeric kernel: explicit counter kept for hot-path codegen stability
@@ -128,7 +107,6 @@ fn sum_slide(data: &[f64], period: usize, origin: usize, states: &mut impl State
         }
         emit(i, total.value());
         total.sub(data[trailing]);
-        states.record_sized(i, n, SUM_STATE, |out| crate::guard::Slide::append_components(out, [total], 0, origin + i + 1));
         trailing += 1;
     }
     total.value().is_finite()
@@ -274,7 +252,7 @@ mod tests {
         // the fast loop, plus a non-finite window that falls back to sum_nonfinite.
         let clean = [f64::NAN, 1e35, 1e20, 1.3, -1e35, 2.0];
         let ws = crate::raw::codec_test_support::workspace();
-        let got = sum_internal(&clean, 3, 0, Some(&ws), 0).unwrap();
+        let got = sum_internal(&clean, 3, 0, &ws, 0).unwrap();
         assert!(got[..3].iter().all(|x| x.is_nan()));
         assert_eq!(got[3], 1e35 + 1e20 + 1.3);
         assert_eq!(got[4], 1e20 + 1.3 - 1e35);
@@ -282,15 +260,15 @@ mod tests {
         // Three scales entering and leaving a 2-row window: exact re-sum recovers
         // exactness once the spike leaves without leaving the fast loop.
         let spike = [f64::NAN, 1e35, 1e20, 1.3, 2.5];
-        let got_spike = sum_internal(&spike, 2, 0, Some(&ws), 0).unwrap();
+        let got_spike = sum_internal(&spike, 2, 0, &ws, 0).unwrap();
         assert!(got_spike[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_spike[2], 1e35 + 1e20);
         assert_eq!(got_spike[3], 1e20 + 1.3);
         assert_eq!(got_spike[4], 3.8);
-        assert!(sum_internal(&clean, 0, 0, Some(&ws), 0).unwrap().iter().all(|x| x.is_nan()));
-        assert!(sum_internal(&clean, 6, 0, Some(&ws), 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 0, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 6, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
         let with_inf = [f64::NAN, 1.0, f64::INFINITY, 2.0, 3.0];
-        let got_inf = sum_internal(&with_inf, 2, 0, Some(&ws), 0).unwrap();
+        let got_inf = sum_internal(&with_inf, 2, 0, &ws, 0).unwrap();
         assert!(got_inf[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_inf[2], f64::INFINITY);
         assert_eq!(got_inf[3], f64::INFINITY);

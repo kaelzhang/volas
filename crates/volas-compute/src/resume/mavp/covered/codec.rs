@@ -12,7 +12,7 @@ use super::{
 use crate::resume::mavp::Observation;
 use crate::resume::{
     capacity_error, invalid_state, AdmittedWorkspace, Body, Column, IndicatorCodec,
-    IndicatorCursor, IndicatorState, KernelPass, KernelPoints, MaterializationPlan, MemoryBudget,
+    IndicatorCursor, IndicatorState, KernelPass, KernelPoints, MaterializationPlan,
     Result, StageSpecs, Words,
 };
 
@@ -157,15 +157,13 @@ impl IndicatorCodec {
         let activity = quote.peak_state_bytes + quote.retained_price_bytes;
         workspace.check(rows.len(), output_bytes + points + terminals + activity)?;
         let (plan, slot) = MaterializationPlan::single("MAVP values", rows.len(), column);
-        let mut budget = MemoryBudget::with_cap(Some(output_bytes as u64));
-        let mut scope = budget.scope();
-        let mut storage = plan.admit(&mut scope)?;
+        let mut storage = plan.admit_in_workspace(workspace, points + terminals + activity)?;
         let mut values = storage.alloc_vec(slot, rows.len())?;
         let mut validity = storage.alloc_validity_builder(slot, rows.len())?;
         let mut points = KernelPoints::try_with_reserved_workspace(
             marks.len(),
             quote.point_words,
-            Some(workspace.with_resident(output_bytes + terminals + activity)),
+            workspace.with_resident(output_bytes + terminals + activity),
         )?;
         let row_storage = workspace.with_resident(
             output_bytes
@@ -207,7 +205,6 @@ impl IndicatorCodec {
         state.write(specs, &self.binding, cursor, &mut after);
         let values = Column::f64_with(values, validity.finish())?;
         storage.finish();
-        scope.commit();
         Ok(KernelPass {
             values,
             before,

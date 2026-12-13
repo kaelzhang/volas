@@ -42,6 +42,7 @@ impl DType {
     ];
 
     /// A short, stable name for the dtype.
+    #[doc(hidden)]
     pub fn name(&self) -> &'static str {
         match self {
             DType::F64 => "float64",
@@ -55,6 +56,7 @@ impl DType {
     }
 
     /// Whether this is a floating-point dtype (for promotion).
+    #[doc(hidden)]
     pub fn is_float(&self) -> bool {
         matches!(self, DType::F64 | DType::F32)
     }
@@ -63,6 +65,7 @@ impl DType {
     /// / `I64` / `I32`), but **not** `Bool`. The single predicate the DataFrame
     /// numeric APIs (`round`, `describe`, `corr` / `cov`, `sem` / `skew` / `kurt`)
     /// and assignment coercion share, so narrow dtypes are never silently dropped.
+    #[doc(hidden)]
     pub fn is_numeric(&self) -> bool {
         matches!(self, DType::F64 | DType::F32 | DType::I64 | DType::I32)
     }

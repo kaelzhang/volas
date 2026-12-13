@@ -912,4 +912,89 @@ mod tests {
             assert!(ArgBound::TimeFrame.bind(bad).is_err(), "{bad:?}");
         }
     }
+
+    #[test]
+    fn every_directive_minimum_domain_executes_and_matches_compute() {
+        use volas_core::{Column, DataFrame, NanPolicy};
+        use volas_compute::IndicatorOptions;
+        let n = 80usize;
+        let mk = |f: fn(usize) -> f64| Column::f64((0..n).map(f).collect());
+        let df = DataFrame::new(
+            vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into(), "flag".into()],
+            vec![
+                mk(|i| 100.0 + (i as f64) * 0.3),
+                mk(|i| 102.0 + (i as f64) * 0.35 + ((i % 5) as f64)),
+                mk(|i| 98.0 + (i as f64) * 0.25 - ((i % 3) as f64)),
+                mk(|i| 100.5 + (i as f64) * 0.3 + ((i % 7) as f64) * 0.2),
+                mk(|i| 1000.0 + (i as f64) * 10.0),
+                Column::bool((0..n).map(|i| i % 2 == 0).collect()),
+            ],
+            None,
+        ).unwrap();
+        let min_gt1_allowed: &[(&str, Option<&str>, usize)] = &[
+            ("aroon", Some("up"), 2), ("aroon", Some("down"), 2), ("aroonosc", None, 2),
+            ("bbw", None, 2), ("beta", None, 2), ("boll", Some("upper"), 2), ("boll", Some("lower"), 2),
+            ("cci", None, 2), ("change", None, 2), ("chop", None, 2), ("cog", None, 2),
+            ("correl", None, 2), ("dev", None, 2), ("hv", None, 2), ("kurt", None, 4),
+            ("linearreg", None, 2), ("linearreg_angle", None, 2), ("linearreg_intercept", None, 2),
+            ("linearreg_slope", None, 2),
+            ("median", None, 2), ("mode", None, 2), ("quantile", None, 2), ("rank", None, 2),
+            ("rci", None, 2), ("sem", None, 2), ("skew", None, 3), ("stddev", None, 2),
+            ("tsf", None, 2), ("ttm_squeeze", None, 2), ("ttm_squeeze", Some("on"), 2), ("var", None, 2),
+        ];
+        for (name, sub, spec) in every_line() {
+            if let Some(Arg { bound: ArgBound::IntMin(min), .. }) = spec.args.first() {
+                if *min >= 2 {
+                    assert!(
+                        min_gt1_allowed.contains(&(name.as_str(), sub.as_deref(), *min)),
+                        "unexpected IntMin({min}) on {name}.{sub:?}; verify against compute owner"
+                    );
+                }
+            }
+            let args: Vec<String> = spec.args.iter().map(|a| match a.bound {
+                ArgBound::IntMin(m) | ArgBound::IntRange(m, _) => m.to_string(),
+                ArgBound::I64Min(m) => m.to_string(),
+                ArgBound::OneOfI64(xs) => xs[0].to_string(),
+                ArgBound::Finite => "1.0".into(),
+                ArgBound::FloatMin(lo) | ArgBound::FloatRange(lo, _) => format!("{lo}"),
+                ArgBound::FloatGt(lo) => format!("{}", lo + 0.5),
+                ArgBound::TimeFrame => "1m".into(),
+            }).collect();
+            let head = match &sub {
+                Some(s) => format!("{name}.{s}"),
+                None => name.clone(),
+            };
+            let series = if name == "repeat" {
+                "@flag"
+            } else if spec.series.iter().any(|s| s.is_empty()) {
+                "@close,close"
+            } else {
+                ""
+            };
+            let expr = if args.is_empty() {
+                format!("{head}{series}")
+            } else {
+                format!("{head}:{}{series}", args.join(","))
+            };
+            let ast = crate::parse(&expr).unwrap_or_else(|e| panic!("min domain parse failed for {expr}: {e}"));
+            let out = crate::execute(&df, &ast, IndicatorOptions::default())
+                .unwrap_or_else(|e| panic!("min domain execute failed for {expr}: {e}"));
+            assert_eq!(out.len(), n, "{expr}");
+        }
+        // All 8 statistic window directives follow the caller's nan_policy.
+        let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() };
+        for (name, args, expect) in [
+            ("median", vec![ArgValue::Usize(3)], NanPolicy::Omit),
+            ("quantile", vec![ArgValue::Usize(3), ArgValue::F64(0.5)], NanPolicy::Omit),
+            ("rank", vec![ArgValue::Usize(3)], NanPolicy::Omit),
+            ("skew", vec![ArgValue::Usize(3)], NanPolicy::Omit),
+            ("kurt", vec![ArgValue::Usize(4)], NanPolicy::Omit),
+            ("sem", vec![ArgValue::Usize(3)], NanPolicy::Omit),
+            ("dev", vec![ArgValue::Usize(3)], NanPolicy::Omit),
+            ("mode", vec![ArgValue::Usize(3)], NanPolicy::Omit),
+        ] {
+            let req = crate::exec::special::window_request(name, &args, omit).unwrap();
+            assert_eq!(req.effective_nan_policy(), expect, "{name}");
+        }
+    }
 }

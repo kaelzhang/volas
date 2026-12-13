@@ -1,6 +1,6 @@
 //! Operand reads and fixed mathematical checkpoint bodies.
 
-use super::classic::{pointwise, Force, Macd, Swing, TrueRange};
+use super::classic::{pointwise, Force, Increase, Macd, Swing, TrueRange};
 use super::ema_oscillator::{Trix, Tsi};
 use super::{
     AdmittedWorkspace, IndicatorCursor, IndicatorKernel, IndicatorOptions,
@@ -31,6 +31,7 @@ pub(super) enum Activity {
     Force(Force),
     Tsi(Tsi),
     Trix(Trix),
+    Increase(Increase),
 }
 
 impl Activity {
@@ -48,6 +49,7 @@ impl Activity {
             IndicatorKernel::Macd { .. } => Some(Macd::WORDS),
             IndicatorKernel::Tsi { .. } => Some(Tsi::WORDS),
             IndicatorKernel::Trix { .. } => Some(Trix::WORDS),
+            IndicatorKernel::Increase { .. } => Some(Increase::WORDS),
             IndicatorKernel::AveragePrice
             | IndicatorKernel::MedianPrice
             | IndicatorKernel::TypicalPrice
@@ -83,6 +85,7 @@ impl Activity {
             } => Some(Self::Macd(Macd::new(fast, slow, signal))),
             IndicatorKernel::Tsi { long, short } => Some(Self::Tsi(Tsi::new(long, short))),
             IndicatorKernel::Trix { period } => Some(Self::Trix(Trix::new(period))),
+            IndicatorKernel::Increase { .. } => Some(Self::Increase(Increase::default())),
             IndicatorKernel::AveragePrice
             | IndicatorKernel::MedianPrice
             | IndicatorKernel::TypicalPrice
@@ -169,6 +172,9 @@ impl Activity {
             (Self::TrueRange(state), IndicatorKernel::TrueRange) => {
                 state.advance(cursor, absolute, input, options)
             }
+            (Self::Increase(state), IndicatorKernel::Increase { repeat, direction }) => {
+                state.advance(*repeat, *direction, cursor, absolute, input, options)
+            }
             (Self::Macd(state), IndicatorKernel::Macd { histogram, .. }) => {
                 state.advance(*histogram, absolute, input, options)
             }
@@ -245,6 +251,7 @@ impl Activity {
             Self::Force(state) => state.write(words),
             Self::Tsi(state) => state.write(words),
             Self::Trix(state) => state.write(words),
+            Self::Increase(state) => state.write(words),
             Self::Pointwise => {}
         }
     }
@@ -267,10 +274,11 @@ impl Activity {
                 let mut last = cursor.last_observation;
                 for (i, stage) in stages.iter_mut().enumerate() {
                     let end = last.map_or(cursor.history_start, |row| row + 1);
-                    *stage = Stage::read_extended(
+                    *stage = Stage::read(
                         codec,
                         &words.array::<{ Stage::WORDS }>(i * Stage::WORDS),
                         &(cursor.history_start..end),
+                        true,
                         true,
                     )?;
                     if i == 0 && stage.last_observation() != last {
@@ -290,6 +298,7 @@ impl Activity {
                 HilbertActivity::read(line, words, maximum).map(Self::Hilbert)
             }
             IndicatorKernel::TrueRange => TrueRange::read(words, cursor).map(Self::TrueRange),
+            IndicatorKernel::Increase { .. } => Increase::read(words, cursor).map(Self::Increase),
             IndicatorKernel::Sar {
                 acceleration,
                 maximum,

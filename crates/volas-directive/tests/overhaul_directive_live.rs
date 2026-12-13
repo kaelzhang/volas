@@ -1,7 +1,8 @@
 //! Regression tests for live directive execution, bounded window retention,
 //! directive namespace validation, error formatting, and scalar truth semantics.
 
-use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::live::namespace::{self, ColumnRole};
 use volas_directive::live::{LiveFrame, StateBuffer, WindowState};
 use volas_directive::{execute, parse, refresh_frame};
@@ -26,7 +27,8 @@ fn live_frame_install_and_refresh_without_downcast() {
     assert!(projected.has_column("close"));
     assert!(!projected.has_column("ema:3"));
 
-    let (published, res) = live.refresh_cached(Some("ema:3"), None);
+    let (published, res) =
+        live.refresh_cached_reporting(Some("ema:3"), &mut volas_core::MemoryBudget::host_default());
     res.expect("refresh cached");
     assert!(!published);
 }
@@ -175,7 +177,7 @@ fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
         None,
     )
     .expect("extra");
-    live.append_rows(&extra).expect("append_rows");
+    live.append_rows(&extra, &mut volas_core::MemoryBudget::host_default()).expect("append_rows");
     assert_eq!(live.frame().height(), 8);
     assert!(live.has_stale_computed());
 

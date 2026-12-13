@@ -135,6 +135,7 @@ impl Weighted {
     /// One step `(k·x) + ((1 − k)·prev)`.
     #[inline(always)]
     pub(crate) fn step(self, prev: f64, x: f64) -> f64 {
+        if self.k == 1.0 { return ema_identity(x); }
         let value = self.underflow_checked(prev, x);
         if value.is_finite() { value } else { weighted_special(prev, x, self.k).unwrap_or_else(|| self.wide(prev, x)) }
     }
@@ -142,6 +143,7 @@ impl Weighted {
     /// Use when the caller recovers overflow at the recurrence's carried scale.
     #[inline(always)]
     pub(crate) fn underflow_checked(self, prev: f64, x: f64) -> f64 {
+        if self.k == 1.0 { return ema_identity(x); }
         let value = self.plain(prev, x);
         if value.abs() < volas_numeric::algebra::WEIGHTED_FLOOR { self.small(prev, x, value) }
         else { value }
@@ -159,7 +161,7 @@ impl Weighted {
     /// [`Weighted::step`] in plain arithmetic for a proven operand range.
     #[inline(always)]
     pub(crate) fn plain(self, prev: f64, x: f64) -> f64 {
-        self.k * x + self.rest * prev
+        if self.k == 1.0 { ema_identity(x) } else { self.k * x + self.rest * prev }
     }
 
     /// [`Weighted::step`] whose value is not finite (see the module docs).
@@ -215,7 +217,7 @@ impl Wilder {
 
     /// Extend the exponent of each operation in the source expression.
     pub(crate) fn step_wide(self, prev: volas_numeric::wide::Wide, x: volas_numeric::wide::Wide) -> volas_numeric::wide::Wide {
-        (prev * self.prior + x) / self.period
+        if self.is_identity() { x } else { (prev * self.prior + x) / self.period }
     }
 
     /// [`Wilder::step`] in plain arithmetic (see [`ema_plain`]) — an average of values

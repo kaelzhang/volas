@@ -446,9 +446,14 @@ their width from NumPy's valid-slot conversion, widened to fit the fill.
 The resolved dtype is retained before allocation: generic `datetime64` / `M`
 keeps a datetime source's `ns` unit (whereas exporting a datetime column to
 `timedelta64` / `m`, or a float or bool column to `datetime64` / `timedelta64`,
-raises `DTypeError` before reading any row), and `V` / `V0`
-keep its native itemsize. All-missing columns resolve from an empty array of the
-source dtype without reading missing payloads. Explicit widths such as `'U2'` or `'S2'`
+raises `DTypeError` before reading any row). NumPy void targets — both plain
+void (`'V'`, `'V0'`, fixed-width `np.void`) and structured / record void
+dtypes, including subarray wrappers — are rejected with
+`UnsupportedDTypeError` (a `TypeError`) across all export entries
+(`to_numpy`, `__array__`, `exec`, `fill_into`) before missing-value checks; for
+raw bytes, export first and use `.to_numpy().view(...)`. All-missing columns
+resolve from an empty array of the source dtype without reading missing
+payloads. Explicit widths such as `'U2'` or `'S2'`
 keep the requested width and truncate longer values and `na_value` like NumPy;
 `'S'` targets accept `bytes` or ASCII `str` for `na_value` and raise
 `InvalidCastValueError` (`ValueError`) on non-ASCII text. Integer columns

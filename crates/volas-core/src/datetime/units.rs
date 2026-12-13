@@ -457,9 +457,10 @@ pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
 
 /// Read an epoch written as decimal TEXT (`"1704067200.123456789"`, `"-1.5"`,
 /// `"1.7e9"`) in `unit` — exactly, never through a float: the decimal value × the
-/// unit, rounded to the nearest nanosecond (ties to even, the float-epoch rule's
-/// rounding). Text that is not a finite decimal number (`inf`, `nan`, a date) is a
-/// `Value` error; an instant outside the range an `Overflow` error.
+/// unit must fall on the nanosecond grid (trailing zeros past nanoseconds are exact;
+/// nonzero sub-nanosecond digits raise `PrecisionLoss`). Text that is not a finite
+/// decimal number (`inf`, `nan`, a date) is a `Value` error; an instant outside the
+/// range an `Overflow` error.
 pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
     let scale = epoch_scale(unit)?;
     let t = text.trim();
@@ -472,9 +473,9 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
         Some(b'+') => (false, &t[1..]),
         _ => (false, t),
     };
-    let (mantissa, exp) = match body.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| bad())?),
-        None => (body, 0),
+    let (mantissa, exp_res) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>()),
+        None => (body, Ok(0)),
     };
     let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if int.is_empty() && frac.is_empty() {
@@ -501,6 +502,29 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
             sticky |= digit != 0;
         }
     }
+    let exp = match exp_res {
+        Ok(e) => e,
+        Err(err) => match err.kind() {
+            std::num::IntErrorKind::PosOverflow => {
+                if d == 0 {
+                    return Ok(0);
+                }
+                let (preview, suffix) = text_preview(t);
+                return Err(super::classify_parse_error(
+                    super::ParseFailure::Overflow,
+                    || format!("epoch {preview}{suffix} {unit} is outside the datetime64[ns] range"),
+                    String::new,
+                ));
+            }
+            std::num::IntErrorKind::NegOverflow => {
+                if d == 0 {
+                    return Ok(0);
+                }
+                return Err(super::sub_nanosecond_precision_loss());
+            }
+            _ => return Err(bad()),
+        },
+    };
     let discarded = significant.saturating_sub(KEPT_DIGITS) as i64;
     let pow = i64::from(exp) + (discarded - frac.len() as i64) + i64::from(scale.ilog10());
     let magnitude = if d == 0 {
@@ -508,12 +532,14 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
     } else if pow >= 0 {
         u32::try_from(pow).ok().and_then(|p| 10i128.checked_pow(p)).and_then(|f| d.checked_mul(f))
     } else if pow < -37 {
-        Some(0) // below half a nanosecond (d < 10^36)
+        return Err(super::sub_nanosecond_precision_loss());
     } else {
         let f = 10i128.pow((-pow) as u32);
         let (q, r) = (d / f, d % f);
-        let half = f / 2;
-        Some(if r > half || (r == half && (sticky || q % 2 == 1)) { q + 1 } else { q })
+        if r != 0 || sticky {
+            return Err(super::sub_nanosecond_precision_loss());
+        }
+        Some(q)
     };
     magnitude
         .map(|v| if neg { -v } else { v })

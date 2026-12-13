@@ -150,6 +150,14 @@ fn admit_missing(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidationPhase {
+    /// Values are validated after budget admission (fixed-width descriptors).
+    Deferred,
+    /// Values were already validated before width/unit inference (unsized text / generic time).
+    ValidatedBeforeResolution,
+}
+
 /// How an explicit-dtype export builds its output, decided before its plan.
 enum Explicit<'py> {
     /// An object target: each column's cells boxed ([`object_array`]).
@@ -166,7 +174,7 @@ enum Explicit<'py> {
         routes: Vec<Route>,
         writes: Vec<Option<TextCells>>,
         direct: bool,
-        checked_before_resolution: bool,
+        validation: ValidationPhase,
     },
 }
 
@@ -243,9 +251,12 @@ pub(crate) fn explicit_export<'py>(
     }
     // A value-dependent descriptor must reject incompatible cells before it can read them to infer its layout.
     let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
-    if infer {
+    let validation = if infer {
         ExplicitExport::validate_requested(&requested, na_value.is_some(), cols, names)?;
-    }
+        ValidationPhase::ValidatedBeforeResolution
+    } else {
+        ValidationPhase::Deferred
+    };
     let resolved = flexible::resolve(&requested, target, cols, &routes, na_value, infer)?;
     let has_missing = routes.iter().any(|route| route.masked);
     let fill = na_value
@@ -274,7 +285,7 @@ pub(crate) fn explicit_export<'py>(
             routes,
             writes,
             direct,
-            checked_before_resolution: infer,
+            validation,
         },
         fill,
         plan,
@@ -319,7 +330,7 @@ impl<'py> ExplicitExport<'py> {
             explicit,
             Explicit::Objects
                 | Explicit::Converted {
-                    checked_before_resolution: true,
+                    validation: ValidationPhase::ValidatedBeforeResolution,
                     ..
                 }
         ) {

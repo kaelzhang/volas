@@ -36,37 +36,29 @@ def _fill_oracle(d: str, n: str, p: str):
     Returns ("ok", out_dtype) or ("raise", ExceptionClass).
     """
     want = A._DTYPE_STR[d]
-    # No holes -> lazy no-op: the fill is never applied, so its type is irrelevant
-    # and the dtype is unchanged for dense, empty, and single present values.
-    if n in ("N0", "N3", "N4"):
-        return ("ok", want)
-    # Partially and fully missing inputs need the fill value to fit the dtype.
+    # Filling with NA is always a dtype-preserving no-op.
     if p == "NA":
-        return ("ok", want)  # filling a hole with NA is identity
+        return ("ok", want)
+    # Static dtype validation runs even when no holes exist; a compatible fill on a
+    # holeless receiver leaves the receiver's dtype unchanged (no int -> float promotion).
+    no_holes = n in ("N0", "N3", "N4")
     if d in ("f64", "f32"):
-        # a float column absorbs any number/bool fill, keeping its float dtype.
         return ("ok", want) if p in ("int", "float", "bool") else ("raise", TypeError)
     if d in ("i64", "i32"):
-        if p == "int":
-            return ("ok", want)          # integral fill stays int
+        if p == "int" or p == "bool":
+            return ("ok", want)
         if p == "float":
-            return ("ok", "float64")     # fractional fill promotes to float64
-        if p == "bool":
-            return ("ok", want)          # 0/1 bool stays int
+            return ("ok", want if no_holes else "float64")
         return ("raise", TypeError)      # str / ts into a numeric column
     if d == "bool":
-        if p == "bool" or p == "int":    # bool, or 0/1 (FILL_PARAMS int=0), keeps bool
+        if p == "bool":                  # bool column fill accepts only bool
             return ("ok", "bool")
-        # a non-0/1 number (float 2.5) into a bool column is an
-        # error, not a silent promotion to float — a bool column keeps its dtype.
-        return ("raise", TypeError)      # float / str / ts into a bool column
+        return ("raise", TypeError)      # int / float / str / ts into a bool column
     if d == "str":
         return ("ok", "str") if p == "str" else ("raise", TypeError)
     if d == "datetime":
         if p == "ts":
             return ("ok", "datetime64[ns]")
-        # a string is the right *type* for a datetime fill but an invalid *value*
-        # (ValueError); a number is the wrong type entirely (TypeError).
         return ("raise", ValueError) if p == "str" else ("raise", TypeError)
     raise AssertionError(d)  # pragma: no cover
 

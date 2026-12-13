@@ -551,7 +551,8 @@ def test_materialization_admission_edges_and_mixed_dtypes():
     # DataFrame.fillna typed scalar branches (Bool, I32, Datetime, numeric+bool).
     bool_na = volas.DataFrame({"b": [True, None]})
     assert list(bool_na.fillna(False)["b"]) == [True, False]
-    assert list(bool_na.fillna(0)["b"]) == [True, False]
+    with pytest.raises(volas.DTypeError):
+        bool_na.fillna(0)
     with pytest.raises(TypeError):
         bool_na.fillna(2)
     i32_na = volas.DataFrame({"i": [1, None]}).astype({"i": "int32"})

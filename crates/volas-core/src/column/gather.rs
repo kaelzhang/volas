@@ -5,13 +5,12 @@ use super::*;
 
 impl Column {
     /// A contiguous `[start, end)` slice (a fresh buffer, admitting and reserving fallibly).
+    #[doc(hidden)]
     pub fn slice(&self, start: usize, end: usize) -> Result<Column> {
-        if start > end || end > self.len() {
-            return Err(VolasError::Index("column slice is out of bounds".into()));
-        }
+        let count = crate::bounds::check_range(start, end, self.len(), "column slice")?;
         crate::materialization::with_single_admitted(
             "column slice bytes",
-            end - start,
+            count,
             self.slice_buffer_kind(start, end, 0),
             |admitted, slot| self.slice_admitted(start, end, admitted, slot),
         )
@@ -25,6 +24,7 @@ impl Column {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Column> {
+        crate::bounds::check_range(start, end, self.len(), "column slice")?;
         self.slice_with_spare_admitted(start, end, 0, admitted, slot)
     }
 
@@ -52,10 +52,9 @@ impl Column {
     }
 
     /// Gather the given positions into a new column (fancy indexing).
+    #[doc(hidden)]
     pub fn take(&self, idx: &[usize]) -> Result<Column> {
-        if idx.iter().any(|&row| row >= self.len()) {
-            return Err(VolasError::Index("column gather position is out of bounds".into()));
-        }
+        crate::bounds::check_positions(idx.iter().copied(), self.len(), "column gather position")?;
         if let ColumnValues::Str(v) = &self.data {
             let val = &self.validity;
             if !idx.is_empty() {
@@ -164,6 +163,7 @@ impl Column {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Column> {
+        crate::bounds::check_positions(rows.clone(), self.len(), "column gather position")?;
         let count = rows.len();
         let val = &self.validity;
         macro_rules! gather_fixed {
@@ -210,10 +210,9 @@ impl Column {
     /// Gather optional positions into a new column of the SAME dtype: `Some(i)`
     /// reads row `i`, `None` is a dtype-preserving missing cell. Backs the window
     /// `first` / `last` aggregations.
+    #[doc(hidden)]
     pub fn take_optional(&self, idx: &[Option<usize>]) -> Result<Column> {
-        if idx.iter().flatten().any(|&row| row >= self.len()) {
-            return Err(VolasError::Index("column gather position is out of bounds".into()));
-        }
+        crate::bounds::check_optional_positions(idx.iter().copied(), self.len(), "column gather position")?;
         let len = idx.len();
         let has_missing_pos = idx.iter().any(Option::is_none);
         let has_validity = len > 0 && (has_missing_pos || self.has_missing());

@@ -3,9 +3,8 @@ mod checkpoints;
 
 use std::ops::Range;
 
-use volas_core::{
-    Column, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, Scalar, Validity, VolasError,
-};
+use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Scalar, Validity, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::exec::{capture, checkpoint_key, execute_resume, execute_with_states_and_anchors};
 use volas_directive::PreparedCache;
 use volas_directive::live::{CachePublication, Checkpoint, CheckpointPhase, LiveFrame, ANCHOR_SPACING};
@@ -75,7 +74,8 @@ fn install(frame: &mut LiveFrame, node: &Ast, options: IndicatorOptions) {
 }
 
 fn refresh(frame: &mut LiveFrame) {
-    let (published, result) = frame.refresh_cached(Some(CACHE), None);
+    let (published, result) =
+        frame.refresh_cached_reporting(Some(CACHE), &mut volas_core::MemoryBudget::host_default());
     result.unwrap();
     assert!(published);
 }
@@ -157,7 +157,7 @@ fn mavp_cache_keeps_covered_endpoints_through_the_warmup_boundary() {
     let mut cached = LiveFrame::new(data.slice_data(0, 10).unwrap()).unwrap();
     install(&mut cached, &node, options);
     for end in 11..=data.height() {
-        cached.append_rows(&data.slice_data(end - 1, end).unwrap()).unwrap();
+        cached.append_rows(&data.slice_data(end - 1, end).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         refresh(&mut cached);
         assert_same(cached.frame().column(CACHE).unwrap(), &batch.slice(0, end).unwrap());
         let (_, endpoints) = cached.computed_tail(CACHE, end - 1).unwrap();
@@ -250,7 +250,7 @@ fn replacing_the_last_row_matches_fresh_execution() {
     let node = directive("ema:2");
     let mut cached = LiveFrame::new(frame(&[Some(2.0), Some(4.0), Some(7.0)])).unwrap();
     install(&mut cached, &node, IndicatorOptions::default());
-    cached.append_folded(&frame(&[Some(9.0)]), true).unwrap();
+    cached.append_folded(&frame(&[Some(9.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached);
     assert_eq!(cached.height(), 3);
     assert_same(cached.frame().column(CACHE).unwrap(), &eval(&frame(&[Some(2.0), Some(4.0), Some(9.0)]), "ema:2"));
@@ -267,13 +267,13 @@ fn truncation_and_compaction_keep_absolute_anchors() {
     let (full, _, _, _) = execute_with_states_and_anchors(&raw, &node, opts).unwrap();
     install(&mut cached, &node, opts);
     assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(1023).is_some_and(|a| a.at == 1023));
-    let mut retained = cached.slice_rows(500, 1300).unwrap();
+    let mut retained = cached.slice_rows(500, 1300, &mut volas_core::MemoryBudget::host_default()).unwrap();
     retained.compact_to(500, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(retained.origin(), 900);
     let checkpoint = checkpoint_at(&retained, CACHE, 1023).unwrap().unwrap();
     assert_eq!(checkpoint.at, 1023);
-    let mut check_tail = retained.slice_rows(123, 124).unwrap();
-    check_tail.append_rows(&retained.data_slice(124, 125).unwrap()).unwrap();
+    let mut check_tail = retained.slice_rows(123, 124, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    check_tail.append_rows(&retained.data_slice(124, 125).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut check_tail);
     assert_same(&check_tail.frame().column(CACHE).unwrap().slice(1, 2).unwrap(), &full.slice(924, 925).unwrap());
 }
@@ -393,7 +393,7 @@ fn shadows_and_options_do_not_reuse_an_unrelated_declaration() {
     assert_eq!(before, float_bits(data.frame().column(CACHE).unwrap()));
 
     let prepared = PreparedCache::prepare(&data, &node, "other_average", 0, omit).unwrap();
-    data.append_folded(&frame(&[Some(8.0)]), true).unwrap();
+    data.append_folded(&frame(&[Some(8.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(prepared.publish(&mut data), Err(VolasError::Value(_))));
     assert!(!data.frame().has_column("other_average"));
 }
@@ -405,11 +405,12 @@ fn raise_leaves_cache_values_endpoints_and_anchors_unchanged() {
     let mut cached = LiveFrame::new(frame(&values)).unwrap();
     let opts = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     install(&mut cached, &node, opts);
-    cached.append_rows(&frame(&[Some(10.0), Some(NAN), Some(12.0)])).unwrap();
+    cached.append_rows(&frame(&[Some(10.0), Some(NAN), Some(12.0)]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let values_before = float_bits(cached.frame().column(CACHE).unwrap());
     let states_before = cached.continuation().unwrap().computed;
     let anchor_before = cached.computed_anchors_ref(CACHE).unwrap().nearest(599).unwrap();
-    let (published, result) = cached.refresh_cached(Some(CACHE), None);
+    let (published, result) =
+        cached.refresh_cached_reporting(Some(CACHE), &mut volas_core::MemoryBudget::host_default());
     assert!(!published);
     assert!(matches!(result, Err(VolasError::Value(_))));
     assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), values_before);
@@ -432,13 +433,13 @@ fn forming_nan_revision_does_not_poison_the_last_closed_state() {
     let mut cached = LiveFrame::new(frame(&[Some(2.0), Some(4.0), Some(6.0)])).unwrap();
     install(&mut cached, &node, IndicatorOptions::default());
     let closed = cached.continuation().unwrap().computed.remove(0).state_before_last.unwrap();
-    cached.append_folded(&frame(&[Some(NAN)]), true).unwrap();
+    cached.append_folded(&frame(&[Some(NAN)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached);
     assert!(cached.frame().column(CACHE).unwrap().is_valid(2));
     assert!(cached.frame().column(CACHE).unwrap().get_f64(2).is_nan());
     let after_nan = cached.continuation().unwrap().computed.remove(0).state_before_last.unwrap();
     assert_eq!(words_bits(&closed.words), words_bits(&after_nan.words));
-    cached.append_folded(&frame(&[Some(9.0)]), true).unwrap();
+    cached.append_folded(&frame(&[Some(9.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached);
     assert_same(cached.frame().column(CACHE).unwrap(), &eval(&frame(&[Some(2.0), Some(4.0), Some(9.0)]), "ema:2"));
 }
@@ -462,15 +463,15 @@ fn only_the_same_source_prefix_can_continue_or_publish() {
     assert_same(&value, &eval(&same, "ema:2").slice(3, 4).unwrap());
     assert_eq!(next.binding().covered, 0..4);
     let mut same_live = source.clone();
-    same_live.append_rows(&new).unwrap();
+    same_live.append_rows(&new, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let captured_live = checkpoints::rebind(&source, &node, captured.clone());
     assert!(same_live.proves_checkpoint(captured_live.binding()));
-    other.append_rows(&new).unwrap();
+    other.append_rows(&new, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!other.proves_checkpoint(captured_live.binding()));
 
     let mut revised = source.clone();
-    revised.append_folded(&frame(&[Some(9.0)]), true).unwrap();
-    revised.append_rows(&new).unwrap();
+    revised.append_folded(&frame(&[Some(9.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    revised.append_rows(&new, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!revised.proves_checkpoint(captured_live.binding()));
     let closed = capture(source.frame(), &node, 2, options).unwrap().unwrap();
     let closed_live = checkpoints::rebind(&source, &node, closed.clone());
@@ -522,7 +523,7 @@ fn raw_and_typed_checkpoints_agree_and_reject_wrong_records() {
 
 #[test]
 fn mixed_clock_chain_preserves_nullable_output_across_resume_and_forming_replacement() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
     let options = IndicatorOptions { recursive_clock: Clock::Positions, window_clock: Clock::Observations,
         ..IndicatorOptions::default() };
     let text = "ma:2@(ema:2)";
@@ -542,11 +543,11 @@ fn mixed_clock_chain_preserves_nullable_output_across_resume_and_forming_replace
     install(&mut cached, &node, options);
     assert_eq!(cached.computed_options(CACHE), Some(options));
     for value in &values[10..] {
-        cached.append_rows(&frame(&[*value])).unwrap();
+        cached.append_rows(&frame(&[*value]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         refresh(&mut cached);
     }
     assert_same(cached.frame().column(CACHE).unwrap(), &full);
-    cached.append_folded(&frame(&[Some(15.0)]), true).unwrap();
+    cached.append_folded(&frame(&[Some(15.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached);
     let revised = execute(cached.frame(), &node, options).unwrap();
     assert_same(cached.frame().column(CACHE).unwrap(), &revised);
@@ -554,7 +555,7 @@ fn mixed_clock_chain_preserves_nullable_output_across_resume_and_forming_replace
 
 #[test]
 fn mavp_carries_an_unselected_stage_through_a_head_cut() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
     let options = IndicatorOptions { recursive_clock: Clock::Positions, ..IndicatorOptions::default() };
     let make = |prices: Vec<f64>, periods: Vec<f64>| {
         DataFrame::new(
@@ -567,12 +568,12 @@ fn mavp_carries_an_unselected_stage_through_a_head_cut() {
     );
     let data = checkpoints::with_origin(raw.clone(), 30);
     let node = directive("mavp:2,4,1@close,periods");
-    let mut prefix = data.slice_rows(0, 6).unwrap();
+    let mut prefix = data.slice_rows(0, 6, &mut volas_core::MemoryBudget::host_default()).unwrap();
     install(&mut prefix, &node, options);
-    let mut retained = prefix.slice_rows(6, 6).unwrap();
+    let mut retained = prefix.slice_rows(6, 6, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(retained.origin(), 36);
     retained
-        .append_rows(&raw.slice_data(6, 9).unwrap()).unwrap();
+        .append_rows(&raw.slice_data(6, 9).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut retained);
     let full = execute(&raw, &node, options).unwrap();
     let tail = retained.frame().column(CACHE).unwrap();
@@ -585,7 +586,7 @@ fn mavp_carries_an_unselected_stage_through_a_head_cut() {
 
 #[test]
 fn bitmap_ring_rolls_back_the_entire_chain_on_invalid_candidate() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, window_clock: Clock::Positions,
         ..IndicatorOptions::default() };
     let mut cached = LiveFrame::new(frame(&(0..96).map(|row| {
@@ -593,25 +594,26 @@ fn bitmap_ring_rolls_back_the_entire_chain_on_invalid_candidate() {
             }).collect::<Vec<_>>())).unwrap();
     let node = directive("ema:2@(ma:35)");
     install(&mut cached, &node, options);
-    cached.append_rows(&frame(&[Some(96.0)])).unwrap();
+    cached.append_rows(&frame(&[Some(96.0)]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached);
     let before = cached.computed_state_binding(CACHE, true).unwrap().clone();
-    cached.append_folded(&frame(&[Some(NAN)]), true).unwrap();
+    cached.append_folded(&frame(&[Some(NAN)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let values = float_bits(cached.frame().column(CACHE).unwrap());
     let endpoint = cached.computed_state_binding(CACHE, false).cloned();
-    let (published, error) = cached.refresh_cached(Some(CACHE), None);
+    let (published, error) =
+        cached.refresh_cached_reporting(Some(CACHE), &mut volas_core::MemoryBudget::host_default());
     assert!(!published && matches!(error, Err(VolasError::Value(_))));
     assert_eq!(cached.computed_state_binding(CACHE, false), endpoint.as_ref());
     assert_eq!(float_bits(cached.frame().column(CACHE).unwrap()), values);
     assert!(cached.proves_checkpoint(&before));
-    cached.append_folded(&frame(&[Some(98.0)]), true).unwrap();
+    cached.append_folded(&frame(&[Some(98.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached);
     assert_same(cached.frame().column(CACHE).unwrap(), &execute(cached.frame(), &node, options).unwrap());
 }
 
 #[test]
 fn every_generic_average_uses_the_same_math_for_full_and_resume() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
     let values = (0..128).map(|row| (row != 17 && row != 79).then(|| 12.0 + (f64::from(row) * 0.35).sin())).collect::<Vec<_>>();
     let data = frame(&values);
     for matype in 0..=8 {
@@ -660,13 +662,13 @@ fn multi_ring_chain_publishes_and_restores_both_endpoints() {
     let mut data = checkpoints::with_origin(frame(&(0..40).map(|row| Some(f64::from(row))).collect::<Vec<_>>()), 70);
     let node = install_for_step(&mut data, "ema:2@((ma:3) + (wma:4@(close - close)))", options);
     for value in [Some(41.0), None, Some(43.0)] {
-        data.append_rows(&frame(&[value])).unwrap();
+        data.append_rows(&frame(&[value]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut data, &node).unwrap().is_some());
         assert!(data.computed_resume_state(CACHE).is_none());
         assert_cache_endpoints(&data, &node, options);
     }
 
-    data.append_rows(&frame(&[Some(f64::INFINITY)])).unwrap();
+    data.append_rows(&frame(&[Some(f64::INFINITY)]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let words = data.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
     let before = data.computed_state_binding(CACHE, true).unwrap().clone();
     let outputs = float_bits(data.frame().column(CACHE).unwrap());
@@ -676,7 +678,7 @@ fn multi_ring_chain_publishes_and_restores_both_endpoints() {
     assert_eq!(float_bits(data.frame().column(CACHE).unwrap()), outputs);
 
     for value in [44.0, 45.0] {
-        data.append_folded(&frame(&[Some(value)]), true).unwrap();
+        data.append_folded(&frame(&[Some(value)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut data, &node).unwrap().is_some());
         assert_cache_endpoints(&data, &node, options);
     }
@@ -685,7 +687,7 @@ fn multi_ring_chain_publishes_and_restores_both_endpoints() {
 #[test]
 fn covered_mavp_and_mixed_ppo_advance_with_their_own_storage() {
     use volas_compute::ring::RingLayout;
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let options = IndicatorOptions { recursive_clock: Clock::Positions, ..IndicatorOptions::default() };
     let max = RingLayout::INLINE_NODES + 4;
@@ -697,7 +699,7 @@ fn covered_mavp_and_mixed_ppo_advance_with_their_own_storage() {
     let mut mavp = LiveFrame::new(mavp_frame((0..rows).map(|row| (row % 7) as f64 + 1.0).collect(), vec![1.0; rows])).unwrap();
     let node = install_for_step(&mut mavp, &format!("mavp:1,{max},1@close,periods"), options);
     for (price, period) in [(19.0, f64::INFINITY), (7.0, f64::NEG_INFINITY), (13.0, 4.5)] {
-        mavp.append_rows(&mavp_frame(vec![price], vec![period])).unwrap();
+        mavp.append_rows(&mavp_frame(vec![price], vec![period]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut mavp, &node).unwrap().is_some());
         assert!(mavp.computed_resume_state(CACHE).is_some());
         assert_cache_endpoints(&mavp, &node, options);
@@ -706,7 +708,7 @@ fn covered_mavp_and_mixed_ppo_advance_with_their_own_storage() {
     let mut ppo = LiveFrame::new(frame(&(0..16).map(|row| Some(10.0 + f64::from(row % 7))).collect::<Vec<_>>())).unwrap();
     let node = install_for_step(&mut ppo, "ppo:1,4,3", options);
     for value in [None, Some(23.0), Some(NAN), Some(19.0)] {
-        ppo.append_rows(&frame(&[value])).unwrap();
+        ppo.append_rows(&frame(&[value]), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(advance_one(&mut ppo, &node).unwrap().is_some());
         assert!(ppo.computed_resume_state(CACHE).is_none());
         assert_cache_endpoints(&ppo, &node, options);
@@ -745,7 +747,7 @@ fn increase_uses_exact_integers_and_nullable_kleene_runs() {
         None, None, Some(false), None, Some(false), Some(false), Some(true),
     ]);
     // Positional clock keeps positional pairing and Kleene AND across NA rows.
-    let rows_clock = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..Default::default() };
+    let rows_clock = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..Default::default() };
     assert_eq!(bools(&execute(&data, &parse("increase:1").unwrap(), rows_clock).unwrap()), [
         None, Some(true), Some(false), None, None, Some(true), Some(true),
     ]);
@@ -768,8 +770,8 @@ fn increase_uses_exact_integers_and_nullable_kleene_runs() {
 #[test]
 fn increase_follows_window_basis_rows_vs_observations() {
     let data = frame(&[Some(1.0), Some(2.0), None, Some(3.0), Some(4.0)]);
-    let obs = IndicatorOptions { window_clock: volas_core::Clock::Observations, ..Default::default() };
-    let rows = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..Default::default() };
+    let obs = IndicatorOptions { window_clock: volas_compute::Clock::Observations, ..Default::default() };
+    let rows = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..Default::default() };
     assert_eq!(bools(&execute(&data, &parse("increase:2").unwrap(), obs).unwrap()), [
         None, None, None, Some(true), Some(true),
     ]);
@@ -784,7 +786,7 @@ fn increase_follows_window_basis_rows_vs_observations() {
         let mut live = LiveFrame::new(data.slice_data(0, 3).unwrap()).unwrap();
         install(&mut live, &parse("increase:2").unwrap(), options);
         for row in 3..data.height() {
-            live.append_rows(&data.slice_data(row, row + 1).unwrap()).unwrap();
+            live.append_rows(&data.slice_data(row, row + 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             refresh(&mut live);
         }
         assert_eq!(bools(live.frame().column(CACHE).unwrap()), expected, "{options:?}");
@@ -805,11 +807,11 @@ fn hot_arithmetic_skips_unpaired_integers_and_propagates_core_errors() {
     let node = install_for_step(&mut cached, text, options);
     let good = data.slice_data(0, 3).unwrap();
     assert_eq!(float_bits(&execute(&good, &node, options).unwrap()), [None, Some(3.0f64.to_bits()), None]);
-    cached.append_rows(&data.slice_data(2, 3).unwrap()).unwrap();
+    cached.append_rows(&data.slice_data(2, 3).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(advance_one(&mut cached, &node).unwrap(), Some(Scalar::NA(volas_core::DType::F64))));
     let mut saved = cached.computed_state_binding(CACHE, false).unwrap().clone();
     assert_eq!(saved.phase, CheckpointPhase::Forming);
-    cached.append_rows(&data.slice_data(3, 4).unwrap()).unwrap();
+    cached.append_rows(&data.slice_data(3, 4).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     saved.phase = CheckpointPhase::Closed;
     let err = advance_one(&mut cached, &node).unwrap_err();
     assert!(matches!(err, VolasError::PrecisionLoss(_)));
@@ -819,7 +821,7 @@ fn hot_arithmetic_skips_unpaired_integers_and_propagates_core_errors() {
     let negatives = DataFrame::new(vec!["left".into()], vec![Column::i64(vec![1, 2, i64::MIN])], None).unwrap();
     let mut cached = LiveFrame::new(negatives.slice_data(0, 2).unwrap()).unwrap();
     let node = install_for_step(&mut cached, "ema:2@(-left)", options);
-    cached.append_rows(&negatives.slice_data(2, 3).unwrap()).unwrap();
+    cached.append_rows(&negatives.slice_data(2, 3).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let err = advance_one(&mut cached, &node).unwrap_err();
     assert!(matches!(err, VolasError::Overflow(_)));
     assert_eq!(err, execute(&negatives, &node, options).unwrap_err());
@@ -831,7 +833,7 @@ fn indicator_raise_reports_the_same_absolute_row_after_a_head_cut() {
     let data = checkpoints::with_origin(raw.clone(), 120);
     let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
     let node = directive("macd:2,3");
-    let mut prefix = data.slice_rows(0, 2).unwrap();
+    let mut prefix = data.slice_rows(0, 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     install(&mut prefix, &node, options);
     let retained = checkpoints::retained(&data, 2);
     let full_error = data
@@ -840,10 +842,11 @@ fn indicator_raise_reports_the_same_absolute_row_after_a_head_cut() {
     let slice_error = retained
         .execute_at(retained.frame(), 0, &node, options, 0)
         .unwrap_err();
-    let mut head_cut = prefix.slice_rows(2, 2).unwrap();
+    let mut head_cut = prefix.slice_rows(2, 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(head_cut.origin(), 122);
-    head_cut.append_rows(retained.frame()).unwrap();
-    let (_, range_res) = head_cut.refresh_cached(Some(CACHE), None);
+    head_cut.append_rows(retained.frame(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let range_res =
+        head_cut.refresh_cached(Some(CACHE), &mut volas_core::MemoryBudget::host_default());
     let range_error = range_res.unwrap_err();
     assert!(matches!(&full_error, VolasError::Value(message) if message.ends_with("at row 123")));
     assert_eq!(full_error, slice_error);
@@ -858,16 +861,17 @@ fn overflowing_lag_operand_reports_the_failing_absolute_step() {
     let data = checkpoints::with_origin(raw, 120);
     let options = IndicatorOptions::default();
     let node = directive("mom:2");
-    let mut prefix = data.slice_rows(0, 3).unwrap();
+    let mut prefix = data.slice_rows(0, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
     install(&mut prefix, &node, options);
     let retained = checkpoints::retained(&data, 3);
     let full = data
         .execute_at(data.frame(), 0, &node, options, 0)
         .unwrap_err();
-    let mut head_cut = prefix.slice_rows(3, 3).unwrap();
+    let mut head_cut = prefix.slice_rows(3, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(head_cut.origin(), 123);
-    head_cut.append_rows(retained.frame()).unwrap();
-    let (_, resumed_res) = head_cut.refresh_cached(Some(CACHE), None);
+    head_cut.append_rows(retained.frame(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let resumed_res =
+        head_cut.refresh_cached(Some(CACHE), &mut volas_core::MemoryBudget::host_default());
     let resumed = resumed_res.unwrap_err();
     assert!(matches!(&full, VolasError::PrecisionLoss(message) if message.ends_with("at row 123")));
     assert_eq!(full, resumed);
@@ -877,7 +881,7 @@ fn overflowing_lag_operand_reports_the_failing_absolute_step() {
 fn non_default_cache_endpoint_keeps_its_published_binding() {
     let mut data = checkpoints::with_origin(frame(&[Some(1.0), Some(NAN), Some(3.0), Some(5.0)]), 18);
     let options = IndicatorOptions {
-        nan_policy: NanPolicy::Omit, recursive_clock: volas_core::Clock::Positions,
+        nan_policy: NanPolicy::Omit, recursive_clock: volas_compute::Clock::Positions,
         ..IndicatorOptions::default()
     };
     let node = directive("ema:2");
@@ -908,7 +912,7 @@ fn resume_rejects_ranges_past_the_frame() {
 fn unsupported_recursive_clock_is_a_value_error_on_batch_and_cache_paths() {
     let data = frame(&[Some(1.0), None, Some(2.0), Some(3.0)]);
     let live = LiveFrame::new(data.clone()).unwrap();
-    let options = IndicatorOptions { recursive_clock: volas_core::Clock::Positions, ..IndicatorOptions::default() };
+    let options = IndicatorOptions { recursive_clock: volas_compute::Clock::Positions, ..IndicatorOptions::default() };
     for text in ["trix:2", "ht_dcperiod", "ma:3,7"] {
         let node = directive(text);
         let error = execute(&data, &node, options).unwrap_err();
@@ -923,7 +927,7 @@ fn statistical_windows_follow_window_clock_for_direct_and_derived_inputs() {
     let data = frame(&[Some(1.0), None, Some(5.0), Some(9.0)]);
     let expected_obs = [None, None, Some(3.0f64.to_bits()), Some(7.0f64.to_bits())];
     let expected_pos = [None, None, None, Some(7.0f64.to_bits())];
-    let pos = IndicatorOptions { window_clock: volas_core::Clock::Positions, ..IndicatorOptions::default() };
+    let pos = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..IndicatorOptions::default() };
     for text in ["median:2", "median:2@(close + 0.)"] {
         let node = directive(text);
         let obs_col = eval(&data, text);

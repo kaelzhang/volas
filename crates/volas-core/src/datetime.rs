@@ -115,17 +115,46 @@ pub fn span_ns(mult: i64, unit_ns: i64) -> Result<i64> {
     })
 }
 
+/// Why a datetime text parse or unit conversion failed: a syntactically valid
+/// value exceeding the target's fixed-width range (`Overflow`), sub-nanosecond
+/// precision loss (`PrecisionLoss`), or malformed text / invalid calendar or
+/// argument value (`Invalid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParseFailure {
+    Overflow,
+    PrecisionLoss,
+    Invalid,
+}
+
+pub(super) fn sub_nanosecond_precision_loss() -> VolasError {
+    VolasError::PrecisionLoss(
+        "fractional seconds beyond nanosecond precision (more than 9 nonzero digits) cannot be represented in datetime64[ns]"
+            .into(),
+    )
+}
+
+/// Single owner classifying datetime parse/conversion failures: fixed-range
+/// overflow maps to [`VolasError::Overflow`]; sub-nanosecond nonzero digits
+/// map to [`VolasError::PrecisionLoss`]; malformed text or invalid values
+/// map to [`VolasError::Value`].
+pub(super) fn classify_parse_error(
+    failure: ParseFailure,
+    overflow_msg: impl FnOnce() -> String,
+    invalid_msg: impl FnOnce() -> String,
+) -> VolasError {
+    match failure {
+        ParseFailure::Overflow => VolasError::Overflow(overflow_msg()),
+        ParseFailure::PrecisionLoss => sub_nanosecond_precision_loss(),
+        ParseFailure::Invalid => VolasError::Value(invalid_msg()),
+    }
+}
+
 /// Parse a pandas-style frequency spec (`"15min"`, `"D"`, `"h"`, `"T"`, `"s"`, …)
 /// to a span in nanoseconds.
 pub fn parse_freq_ns(spec: &str) -> Result<i64> {
     let f = spec.trim();
     let split = f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len());
     let (mult_s, unit_s) = f.split_at(split);
-    let mult: i64 = if mult_s.is_empty() {
-        1
-    } else {
-        mult_s.parse().map_err(|_| VolasError::Value(format!("invalid frequency {spec:?}")))?
-    };
     let unit_ns: i64 = match unit_s {
         "D" | "d" => NS_PER_DAY,
         "h" | "H" => 3_600 * NS_PER_SEC,
@@ -135,13 +164,42 @@ pub fn parse_freq_ns(spec: &str) -> Result<i64> {
         "us" => 1_000,
         "ns" => 1,
         _ => {
-            return Err(VolasError::Value(format!(
-                "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
-            )));
+            return Err(classify_parse_error(
+                ParseFailure::Invalid,
+                String::new,
+                || {
+                    format!(
+                        "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
+                    )
+                },
+            ));
         }
     };
+    let mult: i64 = if mult_s.is_empty() {
+        1
+    } else {
+        mult_s.parse().map_err(|err: std::num::ParseIntError| {
+            let failure = if matches!(
+                err.kind(),
+                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+            ) {
+                ParseFailure::Overflow
+            } else {
+                ParseFailure::Invalid
+            };
+            classify_parse_error(
+                failure,
+                || format!("frequency {spec:?} overflows the nanosecond range"),
+                || format!("invalid frequency {spec:?}"),
+            )
+        })?
+    };
     if mult <= 0 {
-        return Err(VolasError::Value(format!("invalid frequency {spec:?}")));
+        return Err(classify_parse_error(
+            ParseFailure::Invalid,
+            String::new,
+            || format!("invalid frequency {spec:?}"),
+        ));
     }
     span_ns(mult, unit_ns)
 }
@@ -221,30 +279,74 @@ pub fn parse_cell_ns_in_tz(text: &str, tz: &Tz) -> Result<i64> {
     if is_nat_text(text) { Ok(NAT) } else { parse_ns_in_tz(text, tz) }
 }
 
-/// Like [`parse_ns`], but a **naive** string is interpreted in `tz` (then stored
-/// as UTC). An **offset-aware** string is already absolute, so `tz` is ignored.
-/// A `Value` error for text that is not a datetime (or a wall clock `tz` skips /
-/// repeats); an `Overflow` error for an instant outside the datetime64[ns] range.
-pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
+/// Where an instant written as text falls on the nanosecond grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInstant {
+    Exact(i64),
+    Between { floor: i64, ceil: i64 },
+}
+
+/// Parse like [`parse_ns_in_tz`], but text beyond nanosecond precision yields
+/// [`TextInstant::Between`] instead of `PrecisionLoss`.
+pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
     let s = s.trim();
-    if let Some((wall, offset)) = parse_offset_aware(s) {
-        return wall.instant(offset);
+    let range_msg = || {
+        let (preview, suffix) = text_preview(s);
+        format!("{preview:?}{suffix} is outside the datetime64[ns] range")
+    };
+    let finish = |floor: i64, sub_ns: bool| -> Result<TextInstant> {
+        if !sub_ns {
+            return Ok(TextInstant::Exact(floor));
+        }
+        let ceil = shift(floor, 1).map_err(|_| {
+            classify_parse_error(ParseFailure::Overflow, range_msg, String::new)
+        })?;
+        Ok(TextInstant::Between { floor, ceil })
+    };
+    match parse_offset_aware(s) {
+        Ok((wall, offset)) => return finish(wall.instant(offset)?, wall.sub_ns),
+        Err(ParseFailure::Overflow) => {
+            return Err(classify_parse_error(ParseFailure::Overflow, range_msg, String::new));
+        }
+        Err(ParseFailure::PrecisionLoss) => return Err(sub_nanosecond_precision_loss()),
+        Err(ParseFailure::Invalid) => {}
     }
-    if let Some(wall) = parse::naive_wall(s) {
-        return tz.localize_with_carry(wall.civil, wall.carry);
+    match parse::naive_wall(s) {
+        Ok(wall) => return finish(tz.localize_with_carry(wall.civil, wall.carry)?, wall.sub_ns),
+        Err(ParseFailure::Overflow) => {
+            return Err(classify_parse_error(ParseFailure::Overflow, range_msg, String::new));
+        }
+        Err(ParseFailure::PrecisionLoss) => return Err(sub_nanosecond_precision_loss()),
+        Err(ParseFailure::Invalid) => {}
     }
     // A bare time-of-day ("09:30" / "09:30:15") means *today* at that wall-clock
     // (pandas `Timestamp('09:00')` parity) — today as seen in `tz`.
-    if let Some((h, mi, sec, nano)) = parse::time_parts(s, false) {
+    if let Ok((h, mi, sec, nano, sub_ns)) = parse::time_parts(s, false) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as i64);
         let today = tz.wall(now);
         let wall = today.with_time(h, mi, sec.min(59), nano).expect("a parsed time is valid");
-        return tz.localize_with_carry(wall, i64::from(sec == 60) * NS_PER_SEC);
+        return finish(tz.localize_with_carry(wall, i64::from(sec == 60) * NS_PER_SEC)?, sub_ns);
     }
     let (preview, suffix) = text_preview(s);
-    Err(VolasError::Value(format!("could not parse datetime {preview:?}{suffix}")))
+    Err(classify_parse_error(
+        ParseFailure::Invalid,
+        String::new,
+        || format!("could not parse datetime {preview:?}{suffix}"),
+    ))
+}
+
+/// Like [`parse_ns`], but a **naive** string is interpreted in `tz` (then stored
+/// as UTC). An **offset-aware** string is already absolute, so `tz` is ignored.
+/// A `Value` error for text that is not a datetime (or a wall clock `tz` skips /
+/// repeats); an `Overflow` error for an instant outside the datetime64[ns] range;
+/// a `PrecisionLoss` error for nonzero fractional digits beyond nanoseconds.
+pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
+    match locate_ns_in_tz(s, tz)? {
+        TextInstant::Exact(ns) => Ok(ns),
+        TextInstant::Between { .. } => Err(sub_nanosecond_precision_loss()),
+    }
 }
 
 fn text_preview(text: &str) -> (&str, &'static str) {
@@ -263,7 +365,7 @@ fn text_preview(text: &str) -> (&str, &'static str) {
 /// or `None` for a naive one — so a constructor can keep the zone the user wrote
 /// (`'... 09:00:00+08:00'` stays a +08:00-zoned instant).
 pub fn offset_suffix_secs(s: &str) -> Option<i32> {
-    parse_offset_aware(s.trim()).map(|(_, offset)| offset)
+    parse_offset_aware(s.trim()).ok().map(|(_, offset)| offset)
 }
 
 /// Parse an **offset-aware** string: a wall clock in one of the naive forms, then
@@ -272,15 +374,16 @@ pub fn offset_suffix_secs(s: &str) -> Option<i32> {
 /// second-precision offset round-trips). The wall clock and the offset in seconds.
 ///
 /// [`format_offset`]: crate::tz::format_offset
-fn parse_offset_aware(s: &str) -> Option<(parse::ParsedWall, i32)> {
-    if let Some(wall) = s.strip_suffix(['Z', 'z']).and_then(|w| parse::naive_wall(w.trim_end())) {
-        return Some((wall, 0));
+fn parse_offset_aware(s: &str) -> std::result::Result<(parse::ParsedWall, i32), ParseFailure> {
+    if let Some(rest) = s.strip_suffix(['Z', 'z']) {
+        return parse::naive_wall(rest.trim_end()).map(|wall| (wall, 0));
     }
     // The last sign splits the text: what precedes it must be a complete wall clock
     // (a date's own dash never leaves one — `2024-01` is no date), what follows an offset.
-    let at = s.rfind(['+', '-'])?;
+    let at = s.rfind(['+', '-']).ok_or(ParseFailure::Invalid)?;
+    let offset = crate::tz::parse_offset_seconds(&s[at..]).ok_or(ParseFailure::Invalid)?;
     let wall = parse::naive_wall(s[..at].trim_end())?;
-    Some((wall, crate::tz::parse_offset_seconds(&s[at..])?))
+    Ok((wall, offset))
 }
 
 mod units;

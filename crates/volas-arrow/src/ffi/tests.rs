@@ -1,5 +1,6 @@
 use super::*;
 use crate::column_to_arrow;
+use arrow_array::ffi::to_ffi;
 use arrow_array::Array;
 use std::ptr::null_mut;
 
@@ -194,7 +195,7 @@ fn an_empty_string_array_without_its_buffers_is_refused() {
 
 /// `a` checked against a schema of its own shape: format `n` (no buffers) or `l`
 /// (two), and as many `n` children — and an `n` dictionary — as it has.
-fn check_shaped(a: &RawArray) -> Result<(), ArrowError> {
+fn check_shaped(a: &RawArray) -> Result<()> {
     let mut leaf = raw(c"n".as_ptr(), std::ptr::null());
     let leaf: *mut RawSchema = &mut leaf;
     let mut children = vec![leaf; a.n_children.max(0) as usize];
@@ -283,7 +284,7 @@ fn primitive_buffer_bound_accounts_for_arrow_rusts_bit_arithmetic() {
 
 /// An empty string array whose offsets buffer starts at `offsets`, imported as a
 /// producer exports it with `offset` and `null_count`.
-fn import_empty_strings(dtype: &DataType, offsets: *const c_void, offset: i64, null_count: i64) -> Result<Column, ArrowError> {
+fn import_empty_strings(dtype: &DataType, offsets: *const c_void, offset: i64, null_count: i64) -> Result<Column> {
     let values = [0u8; 8];
     let mut buffers: [*const c_void; 3] = [std::ptr::null(), offsets, values.as_ptr().cast()];
     let raw = RawArray {

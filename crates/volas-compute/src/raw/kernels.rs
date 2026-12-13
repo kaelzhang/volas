@@ -24,10 +24,10 @@ pub(crate) use extrema::{
     SlidingExtrema,
 };
 pub(crate) use sma::{
-    mean_from_sum, sma_internal_pair, sma_internal_pass, sma_row, sma_slid_pass,
+    mean_from_sum, sma_internal_pair, sma_internal_pass, sma_row,
     sma_step, try_window_sum_careful, SMA_STATE,
 };
-pub use sma::{sma, sma_pass};
+pub use sma::sma_pass;
 pub(crate) use sma::{sma_in_band, sma_value_kernel};
 
 /// Rolling non-finite counters shared by careful sliding sum/mean/dispersion kernels.
@@ -67,11 +67,6 @@ impl NonFiniteCounts {
     #[inline]
     pub(super) fn has_any(&self) -> bool {
         self.total != 0
-    }
-
-    #[inline]
-    pub(super) fn total(&self) -> usize {
-        self.total
     }
 
     #[inline]
@@ -140,22 +135,20 @@ fn sma_seeded_in(
     data: &[f64],
     period: usize,
     step: Seeded,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    let Some(mut out) = states.output(data.len(), f64::NAN) else {
-        return Vec::new();
-    };
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
     if period == 0 {
-        return out;
+        return Ok(out);
     }
     if period == 1 {
         for (dst, &x) in out.iter_mut().zip(data) {
             *dst = smoothing::ema_identity(x);
         }
-        return out;
+        return Ok(out);
     }
     let Some((seed_row, seed)) = sma_seed(data, period) else {
-        return out;
+        return Ok(out);
     };
     out[seed_row] = seed;
     let mut prev = seed;
@@ -170,7 +163,7 @@ fn sma_seeded_in(
     if !prev.is_finite() {
         ema_tested(&data[seed_row + 1..], step, seed, &mut out[seed_row + 1..]);
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -203,18 +196,16 @@ pub(crate) fn ema_diff_seeded_in(
     data: &[f64],
     fast: usize,
     slow: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    let Some(mut out) = states.output(data.len(), f64::NAN) else {
-        return Vec::new();
-    };
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
     ema_diff_into::<false>(data, fast, slow, &mut out);
     // an overflow stays in an EMA for good: the last difference tells it
     if !out.last().is_none_or(|v| v.is_finite()) {
         out.fill(f64::NAN);
         ema_diff_tested_into(data, fast, slow, &mut out);
     }
-    out
+    Ok(out)
 }
 
 #[cold]
@@ -285,9 +276,9 @@ fn ema_diff_into<const TESTED: bool>(data: &[f64], fast: usize, slow: usize, out
 pub(crate) fn ema_seeded_in(
     data: &[f64],
     period: usize,
-    states: &mut impl crate::pass::StateSink,
-) -> Vec<f64> {
-    sma_seeded_in(data, period, ema_step(period), states)
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    sma_seeded_in(data, period, ema_step(period), workspace)
 }
 
 /// Traverse the SMA-seeded stages once, passing each stage's current value to
@@ -516,6 +507,12 @@ pub(crate) fn ewma_with_init_in(
     result.resize(n, f64::NAN);
     if data.is_empty() || period == 0 {
         return Ok(result); // a zero period has no weight
+    }
+    if period == 1 {
+        for (&x, target) in data.iter().zip(&mut result) {
+            *target = x + 0.0;
+        }
+        return Ok(result);
     }
     let weight = smoothing::Weighted::new(1.0 / period as f64);
     if smoothing::weighted_prices_in_range(std::iter::once(init).chain(data.iter().copied())) {
@@ -799,9 +796,9 @@ mod tests {
 
         // rolling_max_min_in: invalid period, then an interior missing value, blanked in
         // the windows holding it only.
-        let (hh, ll) = rolling_max_min_in(&[1.0, 2.0], &[1.0, 2.0], 0, None, 0).unwrap();
+        let (hh, ll) = rolling_max_min_in(&[1.0, 2.0], &[1.0, 2.0], 0, &ws, 0).unwrap();
         assert!(hh.iter().all(|x| x.is_nan()) && ll.iter().all(|x| x.is_nan()));
-        let (hh, ll) = rolling_max_min_in(&[1.0, f64::NAN, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0], 2, None, 0).unwrap();
+        let (hh, ll) = rolling_max_min_in(&[1.0, f64::NAN, 3.0, 4.0], &[1.0, 2.0, 3.0, 4.0], 2, &ws, 0).unwrap();
         assert!(hh[1].is_nan() && hh[2].is_nan());
         assert_eq!(hh[3], 4.0);
         assert_eq!(ll[1..], [1.0, 2.0, 3.0]);

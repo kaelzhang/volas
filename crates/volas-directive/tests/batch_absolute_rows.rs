@@ -1,7 +1,8 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
-use volas_core::{Column, DataFrame, IndicatorOptions, NanPolicy, Validity, VolasError};
+use volas_core::{Column, DataFrame, NanPolicy, Validity, VolasError};
+use volas_compute::IndicatorOptions;
 use volas_directive::{live::LiveFrame, parse};
 
 const ORIGIN: usize = 400;
@@ -32,7 +33,7 @@ fn batch_kernel_errors_report_absolute_rows_after_a_head_cut() {
         nan_policy: NanPolicy::Raise,
         ..Default::default()
     };
-    let retained = data.slice_rows(7, ROWS).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let expected = format!(" at row {}", ORIGIN + BAD);
     let mut failures = Vec::new();
     for expression in [
@@ -270,7 +271,7 @@ fn expression_operand_errors_report_absolute_rows_at_the_read() {
         ("ema:3@(close+1)", &wide, true),
         ("ema:3@(-close)", &min, false),
     ] {
-        let data = data.slice_rows(7, ROWS).unwrap();
+        let data = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let error = data
             .execute_at(
                 data.frame(),
@@ -306,7 +307,7 @@ fn lagged_change_reports_the_absolute_row_of_a_failed_read() {
         Column::f64(values)
     });
     let node = parse("change:3").unwrap();
-    let retained = data.slice_rows(7, ROWS).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for frame in [&data, &retained] {
         let error = frame
             .execute_at(frame.frame(), 0, &node, options, 0)
@@ -326,7 +327,7 @@ fn lagged_change_reports_i64_precision_at_the_failing_absolute_step() {
         Column::i64(values)
     });
     let node = parse("change:3").unwrap();
-    let retained = data.slice_rows(7, ROWS).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for frame in [&data, &retained] {
         let error = frame
             .execute_at(frame.frame(), 0, &node, Default::default(), 0)
@@ -350,11 +351,10 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         ..Default::default()
     };
     let cut = 7;
-    let retained = data.slice_rows(cut, ROWS).unwrap();
+    let retained = data.slice_rows(cut, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for expression in [
         "style.bullish",
         "style.bearish",
-        "rank:8",
         "repeat:2@close",
     ] {
         let node = parse(expression).unwrap();
@@ -371,14 +371,31 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
                 "{expression}"
             );
         }
-        match expression {
-            "rank:8" => assert!(full.is_valid(BAD) && full.get_f64(BAD).is_nan()),
-            _ => assert!(full.is_valid(BAD)),
-        }
+        assert!(full.is_valid(BAD));
     }
+    let rank_node = parse("rank:8").unwrap();
+    for frame_in in [&data, &retained] {
+        let err = frame_in
+            .execute_at(frame_in.frame(), 0, &rank_node, options, 0)
+            .unwrap_err();
+        assert!(
+            matches!(&err, VolasError::Value(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))),
+            "rank:8 under Raise must report absolute row: {err}"
+        );
+    }
+    let propagate = IndicatorOptions {
+        nan_policy: NanPolicy::Propagate,
+        ..Default::default()
+    };
+    let rank_full = data.execute_at(data.frame(), 0, &rank_node, propagate, 0).unwrap();
+    let rank_sliced = retained
+        .execute_at(retained.frame(), 0, &rank_node, propagate, 0)
+        .unwrap();
+    assert!(rank_full.is_valid(BAD) && rank_full.get_f64(BAD).is_nan());
+    assert!(rank_sliced.is_valid(BAD - cut) && rank_sliced.get_f64(BAD - cut).is_nan());
     let increase_node = parse("increase:1").unwrap();
     let expected = format!(" at row {}", ORIGIN + BAD);
-    for clock in [volas_core::Clock::Observations, volas_core::Clock::Positions] {
+    for clock in [volas_compute::Clock::Observations, volas_compute::Clock::Positions] {
         let clock_options = IndicatorOptions { window_clock: clock, ..options };
         for frame in [&data, &retained] {
             let error = frame
@@ -408,7 +425,7 @@ fn mavp_reports_the_absolute_row_of_an_invalid_period_operand() {
         nan_policy: NanPolicy::Raise,
         ..Default::default()
     };
-    let retained = data.slice_rows(7, ROWS).unwrap();
+    let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for matype in [0, 1] {
         let node = parse(&format!("mavp:2,6,{matype}@close,periods")).unwrap();
         for frame in [&data, &retained] {

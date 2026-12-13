@@ -1,3 +1,5 @@
+//! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
+//!
 //! Exact and extended-exponent floating-point arithmetic, decimal rounding,
 //! and runtime FMA dispatch for `volas`.
 //!

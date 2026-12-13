@@ -72,7 +72,7 @@ use crate::partials::{
 };
 use crate::wide::{
     divide_partials, expansion_power, grow_product, grow_wide, try_normalized_wide_words,
-    try_wide_csum_words, Wide, WideSum,
+    try_wide_csum_words, Wide,
 };
 use crate::{SpillBudget, SpillExhausted};
 
@@ -174,6 +174,7 @@ impl Exact {
         ordinary(self.try_divided_by(divisor))
     }
 
+    #[cfg(test)]
     #[cold]
     #[inline(never)]
     pub(crate) fn divided_by_exact(mut self, mut divisor: Self) -> Option<f64> {
@@ -187,32 +188,15 @@ impl Exact {
     pub fn csum_words(&self) -> (f64, f64, bool) {
         ordinary(self.try_csum_words())
     }
-
-    pub(crate) fn from_wide_sum(sum: WideSum) -> Self {
-        ordinary(ExactExpansion::try_from_wide_partials(sum.into_partials()))
-    }
 }
 
 impl<'a> ExactExpansion<'a> {
-    pub(crate) fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
         Self {
             partials: Partials::new(budget),
             special: 0.0,
             wide: None,
         }
-    }
-
-    pub(crate) fn try_from_wide_partials(
-        partials: Partials<'a, Wide>,
-    ) -> Result<Self, SpillExhausted> {
-        let budget = partials.budget_ref();
-        let mut sum = Self {
-            partials: Partials::with_budget_ref(budget.clone()),
-            special: 0.0,
-            wide: None,
-        };
-        sum.wide = Some(RecoveryBox::try_new_ref(partials, budget)?);
-        Ok(sum)
     }
 
     pub(crate) fn try_add(&mut self, x: f64) -> Result<(), SpillExhausted> {
@@ -225,6 +209,11 @@ impl<'a> ExactExpansion<'a> {
         } else {
             self.grow(x)
         }
+    }
+
+    #[cold]
+    pub fn try_add_product(&mut self, a: f64, b: f64) -> Result<(), SpillExhausted> {
+        self.try_add_wide_product(Wide::of(a), Wide::of(b))
     }
 
     #[cold]
@@ -309,7 +298,7 @@ impl<'a> ExactExpansion<'a> {
     /// The canonical words of the sum: `hi` the correctly rounded sum, `lo` the
     /// remainder rounded to nearest (nudged one ulp toward zero when that rounding
     /// would make `hi + lo` round away from `hi`), exact when `hi + lo` is the sum.
-    pub(crate) fn try_csum_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {
+    pub fn try_csum_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {
         if self.special != 0.0 {
             return Ok((self.special, 0.0, false));
         }
@@ -575,6 +564,9 @@ impl Csum {
     /// the two words split it.
     #[inline(always)]
     pub fn words(&self) -> (f64, f64) {
+        if !self.sum.is_finite() || !self.comp.is_finite() {
+            return (self.sum + self.comp, 0.0);
+        }
         two_sum(self.sum, self.comp)
     }
 
@@ -926,10 +918,12 @@ impl Accumulator for Exact {
 
     #[inline]
     fn add_prod(&mut self, a: f64, b: f64) {
+        if !a.is_finite() || !b.is_finite() {
+            self.add(a * b);
+            return;
+        }
         let (product, error) = two_prod(a, b);
-        if product_error_lost(product, a, b)
-            || (product.is_infinite() && a.is_finite() && b.is_finite())
-        {
+        if product_error_lost(product, a, b) || product.is_infinite() {
             self.add_product(a, b);
         } else {
             self.add(product);

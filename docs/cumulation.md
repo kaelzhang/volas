@@ -39,7 +39,7 @@ Datetime row labels must strictly increase and contain no NaT. A plain frame
 cannot hold these duplicate timestamps. Normalize the raw rows before promoting
 `date` to the index; the final retransmission is the value of that fine bar.
 In Python, send live updates through `append`, whose replacement / fold rules
-preserve a legal frame; in Rust, `volas_time::FormingBar` (`fold_bar` /
+preserve a legal frame; in Rust, `volas::time::FormingBar` (`fold_bar` /
 `rollover` / `refold`) encapsulates live forming-bar updates.
 The first aggregate row uses the destination index name. An open aggregate keeps
 its index name when it starts a later period.
@@ -504,7 +504,7 @@ calls report its first-use source and version. The default key is `UTC`. String
 trading day — DST-aware for a named zone — while the raw `.index` numpy export
 stays UTC (matching pandas `.values`).
 
-Rust callers of `volas_time::aggregate_period` must supply a non-empty frame
+Rust callers of `volas::time::aggregate_period` must supply a non-empty frame
 with a checked, strictly increasing, NaT-free DatetimeIndex and every bar in the
 same grid period. Invalid period inputs return `VolasError::Value`; `Agg::reduce`
 yields `NA` (`0` for `Agg::Count`) for an empty row selection and rejects
@@ -522,7 +522,7 @@ index through derivation and pickle round trips. The first append uses this raw
 schema for admission even when an aggregation changes the displayed dtype.
 For example, `count` displays `int64` for a `float32` source column.
 
-In Rust, live forming-bar state is owned by `volas_time::FormingBar` (`fold_bar`,
+In Rust, live forming-bar state is owned by `volas::time::FormingBar` (`fold_bar`,
 `rollover`, `refold`).
 
 The frame keeps the bars of the **open period** in a small DataFrame of their own;

@@ -1,7 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use volas_compute::ring::{RingLayout, RingSnapshot, RingTail};
-use volas_core::{Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, NanPolicy, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Result, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 use volas_directive::exec::{capture, execute_resume, execute_with_states_and_anchors};
 use volas_directive::{advance_cached, PreparedCache};
 use volas_directive::live::{CachePublication, Checkpoint, ComputedContinuation, LiveFrame};
@@ -123,22 +124,24 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
             if replace {
                 if !seed_missing {
                     let before = endpoints(&cached);
-                    cached.append_folded(&input, true).unwrap();
+                    cached.append_folded(&input, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
                     if !cached.has_stale_computed() {
                         assert_endpoints(&endpoints(&cached), &before);
                         assert_fresh(&cached, source.frame(), &node);
                     }
                     input = frame(seed + 1, seed + 2, None);
-                    source.append_folded(&input, true).unwrap();
+                    source.append_folded(&input, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
                 }
-                cached.append_folded(&input, true).unwrap();
+                cached.append_folded(&input, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
             } else {
-                cached.append_rows(&input).unwrap();
+                cached.append_rows(&input, &mut volas_core::MemoryBudget::host_default()).unwrap();
             }
             assert!(cached.has_stale_computed(), "{expr}");
             if expr.starts_with("willr:") {
                 let mut refreshed = cached.clone();
-                refreshed.refresh_cached(Some(CACHE), None).1.unwrap();
+                refreshed
+                    .refresh_cached(Some(CACHE), &mut volas_core::MemoryBudget::host_default())
+                    .unwrap();
                 assert_fresh(&refreshed, source.frame(), &node);
             }
             let before_step = endpoints(&cached);
@@ -156,7 +159,10 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
                     seeded.state_before_last.as_ref().map(|state| words_bits(&state.words)),
                     before_step.state.as_ref().map(|state| words_bits(&state.words)),
                 );
-                let (published, result) = refreshed.refresh_cached(Some(CACHE), None);
+                let (published, result) = refreshed.refresh_cached_reporting(
+                    Some(CACHE),
+                    &mut volas_core::MemoryBudget::host_default(),
+                );
                 result.unwrap();
                 assert!(published);
                 assert_fresh(&refreshed, source.frame(), &node);
@@ -177,7 +183,7 @@ fn stale_frozen_chain(width: usize) -> (LiveFrame, Ast) {
     // The physical window is reproducible from the child's carried output ring.
     PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS)
         .unwrap().publish(&mut cached).unwrap();
-    cached.append_rows(&frame(n, n + 1, None)).unwrap();
+    cached.append_rows(&frame(n, n + 1, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     (cached, node)
 }
 
@@ -223,8 +229,9 @@ fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
         let ring_words: usize = math.iter().chain(std::iter::once(&output)).map(|layout| {
             2 * (layout.reach + 3) * (usize::from(layout.slots) + 1) + 3 * layout.kernel_words
         }).sum();
+        let mut budget = volas_core::MemoryBudget::host_default();
         STATE_ALLOCS.set(Some([(ring_words * size_of::<f64>(), 0), (size_of_val(prior.as_slice()), 0)]));
-        let (published, result) = cached.refresh_cached(Some(CACHE), None);
+        let (published, result) = cached.refresh_cached_reporting(Some(CACHE), &mut budget);
         let [(_, ring_opens), (_, endpoints_allocated)] = STATE_ALLOCS.replace(None).unwrap();
 
         result.unwrap();
@@ -277,7 +284,7 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
     let mut cached = LiveFrame::new(frame(0, 64, None)).unwrap();
     let node = bound(&cached, "ma:20");
     prepare(&mut cached, &node);
-    cached.append_rows(&frame(64, 65, None)).unwrap();
+    cached.append_rows(&frame(64, 65, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let value = values_bits(&cached);
     let error = cached.advance_computed(CACHE, |_, _| Err(VolasError::Value("discard candidate".into())));
@@ -296,7 +303,7 @@ fn declined_prepare_cannot_publish_partially_written_words() {
     let checkpoint = capture(cached.frame(), &node, 128, POSITIONS).unwrap().unwrap().state.unwrap();
     let binding = cached.computed_state_binding(CACHE, false).unwrap().clone();
     cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(binding, checkpoint).unwrap())).unwrap();
-    cached.append_rows(&frame(128, 136, None)).unwrap();
+    cached.append_rows(&frame(128, 136, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, 128);
@@ -338,7 +345,7 @@ fn framed_tail_slots_are_validated_without_renumbering() {
         states: [Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0].try_into().unwrap()), None],
         anchors: Vec::new(),
     }).unwrap();
-    cached.append_rows(&frame(2, 3, None)).unwrap();
+    cached.append_rows(&frame(2, 3, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let attempt = |cached: &mut LiveFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
         cached.advance_computed(CACHE, |data, session| {

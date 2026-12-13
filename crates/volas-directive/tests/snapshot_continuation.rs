@@ -44,7 +44,7 @@ fn continued() -> LiveFrame {
             source_binding: Some(source_binding),
         },
     ).unwrap();
-    df.slice_rows(4, 8).unwrap()
+    df.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn full_source(carried: &mut LiveContinuation) { carried.source_history.spans[0].rows.start = 0; }
@@ -210,7 +210,7 @@ fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
     anchors.keep(point.clone()).unwrap();
     assert_eq!(first_bank.at, 0);
     let rejected = df.set_computed("x", directive(), reach(2));
-    let slice = df.slice_rows(2, 4).unwrap();
+    let slice = df.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     round_trip_role_change(&slice);
     assert_eq!(slice.computed_checkpoint("m"), Some(&point));
     assert!(matches!(rejected, Err(VolasError::Value(_))));
@@ -227,7 +227,7 @@ fn a_role_change_detaches_anchors_from_the_old_schema() {
     publisher.keep(raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))],)).unwrap();
     assert!(!df.proves_checkpoint(st.binding()));
     assert!(df.computed_anchors_ref("m").unwrap().nearest(3).is_none());
-    let slice = df.slice_rows(2, 4).unwrap();
+    let slice = df.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     round_trip_role_change(&slice);
     assert!(slice.computed_checkpoint("m").is_none());
 }
@@ -341,6 +341,7 @@ fn a_lookback_past_every_row_is_never_warm() {
     let df = continued();
     let mut carried = df.continuation().unwrap();
     carried.computed[0].since = 3;
+    carried.computed[0].first_present = Some(3);
     let st = carried.computed[0].state.as_mut().unwrap();
     st.binding.history_start = 3;
     st.binding.covered.start = 3;
@@ -484,7 +485,7 @@ fn zero_data_column_continuation_preserves_lead_row_extent() {
     let mut df = LiveFrame::new(DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 8])], None).unwrap())
     .unwrap();
     df.set_computed("m", directive(), reach(2)).unwrap();
-    let sliced = df.slice_rows(5, 8).unwrap();
+    let sliced = df.slice_rows(5, 8, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((sliced.origin(), sliced.lead_rows()), (5, 3));
     let carried = sliced.continuation().unwrap();
     assert_eq!(carried.lead_rows, 3);

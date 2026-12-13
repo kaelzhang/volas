@@ -256,7 +256,8 @@ fn sliding_owners_bound_work_across_threshold_oscillations() {
         let end = W - 1 + i;
         let anchor = data[shift_row(end, end, W)];
         variance.try_step(end, W, &|j| data[j]).unwrap();
-        let direct = window_shifted_var_stat(data[i..=end].iter().copied(), anchor, W, Some(1.0));
+        let budget = crate::SpillBudget::new(1 << 20);
+        let direct = try_window_shifted_var_stat_in(data[i..=end].iter().copied(), anchor, W, Some(1.0), &budget).unwrap();
         assert_eq!(
             variance.try_read_var_stat(Some(1.0)).unwrap().to_bits(),
             direct.to_bits(),

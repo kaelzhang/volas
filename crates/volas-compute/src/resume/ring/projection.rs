@@ -47,23 +47,26 @@ impl WindowSpec {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn projection(
-        self, math: Math, newest: Sample, clock: Clock, history_start: usize, auxiliary: &[f64], get: impl Fn(usize) -> Sample,
-    ) -> Option<crate::resume::pipeline::Projection> {
+        self, math: Math, newest: Sample, clock: Clock, history_start: usize, auxiliary: &[f64],
+        budget: &volas_numeric::SpillBudget, get: impl Fn(usize) -> Sample,
+    ) -> Result<Option<crate::resume::pipeline::Projection>> {
         use crate::resume::pipeline::Projection;
         if matches!(self.kind, WindowKind::LaggedPair) {
             if math.len == 0 || (clock == Clock::Observations && math.len != self.period) {
-                return None;
+                return Ok(None);
             }
             let prior = get(0);
             if clock == Clock::Positions && newest.row - prior.row != self.period - 1 {
-                return None;
+                return Ok(None);
             }
-            return Some(Projection::lagged(Self::deferred(newest)?, Self::deferred(prior)?));
+            return Ok(Self::deferred(newest).zip(Self::deferred(prior))
+                .map(|(n, p)| Projection::lagged(n, p)));
         }
         if self.kind.has_extrema_pair() {
             let (high, low) = auxiliary.split_at(self.queue_words());
-            return extrema::project_pair(self, math, newest, clock, history_start, get(0).row,
+            return Ok(extrema::project_pair(self, math, newest, clock, history_start, get(0).row,
                 || {
                     if self.kind.indexed_extrema() {
                         let read = |words: &[f64]| {
@@ -74,15 +77,15 @@ impl WindowSpec {
                     } else {
                         (extrema::front(|i| high[i]), extrema::front(|i| low[i]))
                     }
-                });
+                }));
         }
-        self.project(math, newest, clock, auxiliary, get).map(|value| {
+        Ok(self.project(math, newest, clock, auxiliary, budget, get)?.map(|value| {
             if matches!(self.kind, WindowKind::Kama) {
                 if self.signal_terms() { math.kama.project_signal() } else { Projection::wide(value, math.kama.project()) }
             } else {
                 Projection::average(value, self.exact_average(math, newest))
             }
-        })
+        }))
     }
 
     pub(super) fn deferred(sample: Sample) -> Option<crate::resume::activity::Deferred> {
@@ -102,10 +105,11 @@ impl WindowSpec {
         }
         if self.exact_width == 0 { return None; }
         let half = self.period.div_ceil(2);
+        use crate::raw::indicators::FiniteKind;
         match self.kind {
-            WindowKind::Average(0) => Some((math.exact[0], [self.period, 1])),
-            WindowKind::Average(2) => Some((math.exact[1], [half, self.period + usize::from(self.period.is_multiple_of(2))])),
-            WindowKind::Average(5) => Some((math.exact[1], [half, self.period / 2 + 1])),
+            WindowKind::Average(FiniteKind::Sma) => Some((math.exact[0], [self.period, 1])),
+            WindowKind::Average(FiniteKind::Wma) => Some((math.exact[1], [half, self.period + usize::from(self.period.is_multiple_of(2))])),
+            WindowKind::Average(FiniteKind::Trima) => Some((math.exact[1], [half, self.period / 2 + 1])),
             _ => None,
         }
     }
@@ -115,17 +119,20 @@ impl WindowSpec {
             && (clock != Clock::Positions || newest.row - first() == self.period - 1)
     }
 
-    pub(super) fn project(self, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64], get: impl Fn(usize) -> Sample) -> Option<f64> {
+    pub(super) fn project(
+        self, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
+        budget: &volas_numeric::SpillBudget, get: impl Fn(usize) -> Sample,
+    ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
         fn project(this: WindowSpec, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-            get: impl Fn(usize) -> Sample,
-        ) -> Option<f64> {
+            budget: &volas_numeric::SpillBudget, get: impl Fn(usize) -> Sample,
+        ) -> Result<Option<f64>> {
             if this.kind.extreme_minimum().is_some() {
-                return extrema::project(this, math, newest, clock, || get(0).row, |i| auxiliary[i]);
+                return Ok(extrema::project(this, math, newest, clock, || get(0).row, |i| auxiliary[i]));
             }
             if !this.full_window(math, newest, clock, || get(0).row) {
-                return None;
+                return Ok(None);
             }
             if let WindowKind::Reduction(reduction) = this.kind {
                 let minimum = match reduction {
@@ -135,12 +142,12 @@ impl WindowSpec {
                     Reduction::Kurt => 4,
                     _ => 1,
                 };
-                if math.len < minimum { return None; }
+                if math.len < minimum { return Ok(None); }
             }
             if matches!(this.kind, WindowKind::StandardDeviation { ddof, .. } if math.len <= ddof) {
-                return None;
+                return Ok(None);
             }
-            if math.nans != 0 { return Some(f64::NAN); }
+            if math.nans != 0 { return Ok(Some(f64::NAN)); }
             let rows = || (0..math.len).map(|i| get(i).values[0].expect("full window"));
             let count = math.len as f64;
             let nonfinite = math.positive != 0 || math.negative != 0;
@@ -180,15 +187,15 @@ impl WindowSpec {
                     crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len)
                 }
             };
-            Some(match this.kind {
+            Ok(Some(match this.kind {
                 WindowKind::CommodityChannel | WindowKind::RelativeVigor { .. } => unreachable!("price bar window"),
                 WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::LaggedPair => {
                     unreachable!("window projects a pair")
                 }
 
                 WindowKind::ConnorsRank => {
-                    let current = newest.values[0]?;
-                    let previous = get(math.len - 2).values[0]?;
+                    let Some(current) = newest.values[0] else { return Ok(None); };
+                    let Some(previous) = get(math.len - 2).values[0] else { return Ok(None); };
                     let ratio = current / previous;
                     let rank_len = math.len - 2;
                     let below = (0..rank_len).filter(|&i| {
@@ -200,21 +207,21 @@ impl WindowSpec {
                 }
                 WindowKind::ExtremeIndex(_) => unreachable!("extreme indices project through their queue"),
                 WindowKind::StandardDeviation { multiplier, ddof } => {
-                    if nonfinite { return Some(f64::NAN); }
-                    if math.flat == this.period { return Some(0.0); }
+                    if nonfinite { return Ok(Some(f64::NAN)); }
+                    if math.flat == this.period { return Ok(Some(0.0)); }
                     let sums = [math.sums[1], math.sums[5]];
                     let x = math.sums[0];
                     let moment = comoment(count, x.words(), x.words(), &sums);
                     if volas_numeric::ieee::trusted(moment) && sums.iter().all(Csum::is_exact) && x.is_exact() {
                         let deviation = (moment / (count * (math.len - ddof) as f64)).sqrt() * multiplier;
-                        if deviation.is_finite() { return Some(deviation); }
+                        if deviation.is_finite() { return Ok(Some(deviation)); }
                     }
                     let shifted = crate::raw::indicators::exact_window_moment(rows(), math.len).1;
                     let length = Wide::of(count) * (math.len - ddof) as f64;
                     ((shifted / length).sqrt() * multiplier).value()
                 }
                 WindowKind::Correlation => {
-                    if nonfinite { return Some(f64::NAN); }
+                    if nonfinite { return Ok(Some(f64::NAN)); }
                     let moments = pair_moments();
                     if moments[0].is_zero() || moments[1].is_zero() { 0.0 }
                     else { volas_numeric::moments::correlation_wide(moments) }
@@ -225,14 +232,14 @@ impl WindowSpec {
                     if !nonfinite && math.sums[6].value() == 0.0 && term.is_exact() && volume.is_exact() {
                         let denominator = volume.value();
                         let quotient = term.value() / denominator;
-                        if denominator.is_finite() && quotient.is_finite() { return Some(quotient); }
-                        if denominator == 0.0 { return Some(f64::NAN); }
+                        if denominator.is_finite() && quotient.is_finite() { return Ok(Some(quotient)); }
+                        if denominator == 0.0 { return Ok(Some(f64::NAN)); }
                     }
                     let pairs = (0..math.len).map(|i| {
                         let prices = get(i).values;
                         (prices[0].expect("full price window"), prices[1].expect("full volume window"))
                     });
-                    crate::raw::indicators::vwma_recover_window(pairs)
+                    crate::raw::indicators::vwma_recover_window(pairs, budget)?
                 }
                 WindowKind::LinearRegression(_) => {
                     unreachable!("linear regression projects through budgeted recovery")
@@ -248,16 +255,16 @@ impl WindowSpec {
                         reverse.sub_sum(&weighted);
                         if reverse.is_exact() && reverse.is_finite() && total.is_finite() {
                             let denominator = total.value();
-                            return Some(if denominator == 0.0 { f64::NAN } else { -reverse.value() / denominator });
+                            return Ok(Some(if denominator == 0.0 { f64::NAN } else { -reverse.value() / denominator }));
                         }
                     }
                     if nonfinite { f64::NAN } else {
-                        crate::raw::indicators::cog_window((0..math.len).rev().map(|i| get(i).values[0].unwrap()), math.len)
+                        crate::raw::indicators::cog_window((0..math.len).rev().map(|i| get(i).values[0].unwrap()), math.len, budget)?
                     }
                 }
-                WindowKind::Average(0) => mean(),
+                WindowKind::Average(crate::raw::indicators::FiniteKind::Sma) => mean(),
                 WindowKind::Kama => math.kama.project().value(),
-                WindowKind::Average(2) => {
+                WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) => {
                     let half = this.period.div_ceil(2);
                     let factors = [half, this.period + usize::from(this.period.is_multiple_of(2))];
                     if nonfinite {
@@ -274,24 +281,25 @@ impl WindowSpec {
                         )
                     }
                 }
-                WindowKind::Average(5) => {
-                    if nonfinite { return Some(sum()); }
+                WindowKind::Average(crate::raw::indicators::FiniteKind::Trima) => {
+                    if nonfinite { return Ok(Some(sum())); }
                     let inner = this.period.div_ceil(2);
                     let outer = this.period - inner + 1;
-                    if this.signal_terms() { return Some(math.exact[1].mean([inner, outer])); }
+                    if this.signal_terms() { return Ok(Some(math.exact[1].mean([inner, outer]))); }
                     if math.flat == this.period {
-                        return newest.values[0].map(crate::raw::kernels::canonical_zero);
+                        return Ok(newest.values[0].map(crate::raw::kernels::canonical_zero));
                     }
                     let rounded = if math.sums[3].is_exact() && math.sums[3].is_finite() {
                         math.sums[3].mean(outer as f64)
                     } else {
                         let mut sum = Numerator::default();
                         WindowSpec::visit_triangle_inner_means(inner, this.period, |i| get(i).values[0].unwrap(),
-                            |mean| sum.add_product(mean, 1));
+                            budget, |mean| sum.add_product(mean, 1))
+                            .map_err(|_| volas_core::VolasError::Memory("cannot reserve TRIMA recovery".into()))?;
                         sum.mean([outer, 1])
                     };
                     if rounded.abs() > f64::MIN_POSITIVE || this.period == 1 {
-                        return Some(rounded);
+                        return Ok(Some(rounded));
                     }
                     let candidate = if this.exact_width != 0 {
                         math.exact[1].mean([inner, outer])
@@ -314,7 +322,8 @@ impl WindowSpec {
                         if math.sums[..2].iter().all(Csum::is_exact) && volas_numeric::ieee::trusted(centered) {
                             (mean, (centered / count).sqrt())
                         } else {
-                            volas_numeric::window::window_shifted_mean_std(rows(), k, math.len, 0)
+                            volas_numeric::window::try_window_shifted_mean_std_in(rows(), k, math.len, 0, budget)
+                                .map_err(|_| volas_core::VolasError::Memory("cannot reserve Bollinger recovery".into()))?
                         }
                     };
                     crate::raw::indicators::project_bollinger(mean, std, times, line, rows(), this.period, flat)
@@ -323,13 +332,13 @@ impl WindowSpec {
                     Reduction::Sum => sum(),
                     Reduction::Mean => mean(),
                     Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => {
-                        if nonfinite { return Some(f64::NAN); }
+                        if nonfinite { return Ok(Some(f64::NAN)); }
                         let finish = |variance: f64, _: usize| match reduction {
                             Reduction::Var { .. } => variance,
                             Reduction::Sem { .. } => (variance / count).sqrt(),
                             _ => variance.sqrt(),
                         };
-                        if math.flat == this.period { return Some(finish(0.0, math.len)); }
+                        if math.flat == this.period { return Ok(Some(finish(0.0, math.len))); }
                         let x = math.sums[0].words();
                         let squares = [math.sums[1], math.sums[5]];
                         let moment = comoment(count, x, x, &squares);
@@ -342,7 +351,7 @@ impl WindowSpec {
                         }
                     }
                     Reduction::Cov { ddof } => {
-                        if ddof >= math.len { return None; }
+                        if ddof >= math.len { return Ok(None); }
                         if nonfinite { f64::NAN } else {
                             let centered = comoment(
                                 count,
@@ -365,14 +374,14 @@ impl WindowSpec {
                         }
                     }
                     Reduction::Corr => {
-                        if math.len < 2 { return None; }
+                        if math.len < 2 { return Ok(None); }
                         if nonfinite { f64::NAN } else {
                             volas_numeric::moments::correlation_wide(pair_moments())
                         }
                     }
                     Reduction::Skew | Reduction::Kurt => {
                         let kurt = reduction == Reduction::Kurt;
-                        if math.len < if kurt { 4 } else { 3 } { return None; }
+                        if math.len < if kurt { 4 } else { 3 } { return Ok(None); }
                         if nonfinite { f64::NAN } else {
                             let at = |i| auxiliary[i];
                             PowerSums::read(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)
@@ -382,11 +391,10 @@ impl WindowSpec {
                     _ => unreachable!("validated reduction"),
                 },
                 WindowKind::Composition | WindowKind::Rolling(_) => unreachable!("kernel projects its own accumulator"),
-                WindowKind::Average(_) => unreachable!("finite moving average type"),
-            })
+            }))
         }
         }
-        project(self, math, newest, clock, auxiliary, get)
+        project(self, math, newest, clock, auxiliary, budget, get)
     }
 
     #[allow(clippy::too_many_arguments)]

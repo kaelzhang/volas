@@ -4,15 +4,14 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use volas_core::{
-    Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series,
+    Column, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series,
 };
 
 use crate::convert::scalar_to_numpy;
 use crate::errors::pyerr;
-use crate::frame::{reduces, PyDataFrame};
+use crate::frame::PyDataFrame;
 use crate::reduction::{self, Axis, NumpyArgs, Of, Over};
 use crate::series::PySeries;
-use crate::series_support::describe_labels;
 
 fn every_cell(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<Over> {
     reduction::over(Of::DataFrame { every_cell: true }, name, axis, numpy)
@@ -49,17 +48,10 @@ impl PyDataFrame {
 
     fn reduce_columns(&self, py: Python<'_>, operation: Reduction, options: ReductionOptions) -> PyResult<PySeries> {
         let view = self.read()?;
-        py.detach(|| {
-            let mut budget = MemoryBudget::host_default();
-            let mut names = Vec::new();
-            let mut values = Vec::new();
-            for (name, col) in view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col)) {
-                let value = col.reduce(operation, None, options, &mut budget).map_err(pyerr)?;
-                names.push(name.clone());
-                values.push((value.dtype(), value));
-            }
-            named_values(names, Column::from_scalars(&values).map_err(pyerr)?)
-        })
+        let inner = py
+            .detach(|| view.reduce_columns(operation, options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        Ok(PySeries { inner })
     }
 
     fn count_slots(&self, op: &str, axis: &Axis, count: fn(&Column) -> usize) -> PyResult<PySeries> {
@@ -79,27 +71,14 @@ impl PyDataFrame {
         };
         match over {
             Over::EveryCell => {
-                let result = py.detach(|| {
-                    let mut col_results = Vec::new();
-                    for col in view.columns().iter().filter(|col| reduces(col)) {
-                        col_results.push(col.reduce_bool(op, skipna));
-                    }
-                    volas_core::reduce_bool_scalars(&col_results, op, skipna)
-                });
+                let result = py.detach(|| view.reduce_bool_all(op, skipna));
                 scalar_to_numpy(py, result)
             }
             Over::EachColumn => {
-                let series = py.detach(|| {
-                    let mut names = Vec::new();
-                    let mut values = Vec::new();
-                    for (name, col) in view.names().iter().zip(view.columns()).filter(|(_, col)| reduces(col)) {
-                        let s = col.reduce_bool(op, skipna);
-                        names.push(name.clone());
-                        values.push((DType::Bool, s));
-                    }
-                    named_values(names, Column::from_scalars(&values).map_err(pyerr)?)
-                })?;
-                boxed(py, series)
+                let inner = py
+                    .detach(|| view.reduce_bool_columns(op, skipna, &mut MemoryBudget::host_default()))
+                    .map_err(pyerr)?;
+                boxed(py, PySeries { inner })
             }
         }
     }
@@ -402,31 +381,10 @@ impl PyDataFrame {
     ) -> PyResult<PyDataFrame> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
         let view = self.read()?;
-        py.detach(|| {
-            let df = view.as_ref();
-            let mut names = Vec::new();
-            let mut cols = Vec::new();
-            for (position, (name, col)) in df.names().iter().zip(df.columns()).enumerate() {
-                if reduces(col) {
-                    let s = PySeries {
-                        inner: df.series_at(position),
-                    };
-                    names.push(name.clone());
-                    cols.push(s.describe_with(options)?.inner.into_data());
-                }
-            }
-            // No numeric columns (empty / str-only / datetime-only frame) -> a 0x0
-            // frame, consistent with corr / cov — not an 8-row describe index over zero
-            // columns, which the core rejects as a height mismatch. volas describe is
-            // numeric-only (pandas would return object-column stats here instead).
-            let index = if cols.is_empty() {
-                Index::new(None, volas_core::IndexKind::Str(Vec::<String>::new().into())).map_err(pyerr)?
-            } else {
-                Index::new(None, volas_core::IndexKind::Str(describe_labels().into())).map_err(pyerr)?
-            };
-            let inner = DataFrame::new(names, cols, Some(index)).map_err(pyerr)?;
-            PyDataFrame::plain(inner)
-        })
+        let inner = py
+            .detach(|| view.describe(options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        PyDataFrame::plain(inner)
     }
 
 

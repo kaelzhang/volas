@@ -1,7 +1,6 @@
 use crate::column_kernel::gain_loss::GainLossCodec;
 use crate::indicators as prod;
-use crate::pass::States;
-use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};
+use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, workspace};
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
 use crate::raw::indicators::{
     t3_final_state, t3_pass, t3_resume_one, CumulativeVolume, KdjLine,
@@ -36,12 +35,11 @@ fn swma_preserves_a_constant_subnormal_window() {
 
 #[test]
 fn t3_stages_preserve_subnormal_constants_in_batch_and_resume() {
+    let ws = workspace();
     for q in [Q, -Q] {
         let close = [q; 16];
-        let mut states = States::default();
-        let batch = t3_pass(&close, 3, 0.0, &mut states);
+        let batch = t3_pass(&close, 3, 0.0, &ws).unwrap();
         assert_eq!(&batch[12..], &[q; 4]);
-        assert_eq!(states.after.as_deref(), Some([q; 6].as_slice()));
 
         let state = t3_final_state(&close[..13], 3).unwrap();
         assert_eq!(state, [q; 6]);

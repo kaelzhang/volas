@@ -56,10 +56,9 @@ mod states;
 #[cfg(test)]
 mod working_set_tests;
 mod workset;
-pub use history::inputs_present;
 pub(crate) use history::propagate_memory;
 pub use history::{
-    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns, checkpoints,
+    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns,
     replay, replay_live, validate_checkpoint_record,
 };
 #[cfg(test)]
@@ -74,7 +73,7 @@ pub(crate) use states::execute_for_live_cache_in;
 pub use states::execute_with_states;
 pub use states::{
     execute_for_cache, execute_with_states_and_anchors, execute_with_states_and_anchors_in,
-    TerminalStates, WithCheckpoints, WithStates,
+    WithCheckpoints, WithStates,
 };
 pub(crate) use states::{freeze_endpoints, publication_endpoints};
 
@@ -143,7 +142,7 @@ fn holds_operands(
     node: &Ast,
     from: usize,
     since: usize,
-    options: volas_core::IndicatorOptions,
+    options: volas_compute::IndicatorOptions,
 ) -> bool {
     let full_prefix = (origin == since).then_some(from);
     states::can_carry_prefix(node, options, full_prefix)

@@ -48,6 +48,7 @@ impl Clone for DataFrame {
 
 impl DataFrame {
     /// Copy the frame, sharing schema and copy-on-write column/index buffers.
+    #[doc(hidden)]
     pub fn try_clone(&self) -> Result<Self> {
         let columns = crate::reserve_rows(self.columns.len(), "frame columns")?;
         Ok(self.clone_into_vec(columns))
@@ -55,6 +56,7 @@ impl DataFrame {
 
     /// Copy the frame into pre-reserved column storage without allocating when
     /// `columns.capacity() >= self.width()`.
+    #[doc(hidden)]
     pub fn clone_into_vec(&self, mut columns: Vec<Column>) -> Self {
         columns.clear();
         columns.extend_from_slice(&self.columns);
@@ -87,12 +89,23 @@ fn duplicate_name(names: &[String]) -> VolasError {
 
 impl DataFrame {
     /// Construct a frame from parallel `names` / `columns`, validating shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] on mismatched column/index lengths, [`VolasError::Value`]
+    /// on duplicate column names, or [`VolasError::Memory`] if allocation fails.
     pub fn new(names: Vec<String>, columns: Vec<Column>, index: Option<Index>) -> Result<Self> {
         Self::admit(names, columns, index, None)
     }
 
     /// Admit columns with an explicit row count and a checked positional index.
     /// The row count also preserves zero-column Arrow tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] on mismatched column lengths, [`VolasError::Value`] on
+    /// duplicate column names, or [`VolasError::Overflow`] / [`VolasError::Memory`] if the
+    /// positional index cannot be represented or allocated.
     pub fn from_columns(names: Vec<String>, columns: Vec<Column>, height: usize) -> Result<Self> {
         Self::admit(names, columns, None, Some(height))
     }
@@ -299,7 +312,7 @@ impl DataFrame {
 
     /// Prepare column `pos` for an in-place scatter write starting at `row`,
     /// admitting growth bytes against `workspace` (with `resident` bytes
-    /// already live) or host memory, and installing any staged validity bitmap.
+    /// already live), and installing any staged validity bitmap.
     #[doc(hidden)]
     pub fn prepare_column_scatter(
         &mut self,
@@ -307,7 +320,7 @@ impl DataFrame {
         row: usize,
         has_missing: bool,
         resident: u128,
-        workspace: Option<&crate::materialization::AdmittedWorkspace>,
+        workspace: &crate::materialization::AdmittedWorkspace,
         role: &'static str,
     ) -> Result<()> {
         if pos >= self.columns.len() {
@@ -323,6 +336,12 @@ impl DataFrame {
             )));
         }
         let column = &mut self.columns[pos];
+        if matches!(column.dtype(), crate::DType::Datetime | crate::DType::Utf8) {
+            return Err(VolasError::DType(format!(
+                "cannot scatter a scalar into a {} column",
+                column.dtype()
+            )));
+        }
         let bytes = column.scatter_growth_bytes(row, has_missing)?;
         if bytes == 0 {
             return Ok(());
@@ -332,18 +351,9 @@ impl DataFrame {
             1,
             crate::BufferKind::Overhead { bytes },
         );
-        let mut host_budget = MemoryBudget::host_default();
-        let mut host_scope = host_budget.scope();
-        let mut admitted = match workspace {
-            Some(workspace) => plan.admit_in_workspace(workspace.clone(), resident)?,
-            None => {
-                host_scope.charge_persistent(1, resident, role)?;
-                plan.admit(&mut host_scope)?
-            }
-        };
+        let mut admitted = plan.admit_in_workspace(workspace, resident)?;
         let validity = column.stage_scatter_admitted(row, has_missing, &mut admitted, slot)?;
         admitted.finish();
-        host_scope.commit();
         column.install_staged_validity(validity);
         Ok(())
     }
@@ -378,7 +388,7 @@ impl DataFrame {
             )));
         }
         let column = &mut self.columns[pos];
-        column.write_admitted_scalar(row, value);
+        column.write_admitted_scalar(row, value)?;
         column.finish_growth();
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -405,11 +415,13 @@ impl DataFrame {
     }
 
     /// Position of a column by name.
+    #[doc(hidden)]
     pub fn column_pos(&self, name: &str) -> Option<usize> {
         self.name_to_idx.get(name).copied()
     }
 
     /// Position of a column by name, or [`VolasError::ColumnNotFound`].
+    #[doc(hidden)]
     pub fn require_column_pos(&self, name: &str) -> Result<usize> {
         self.column_pos(name)
             .ok_or_else(|| VolasError::ColumnNotFound(name.to_string()))
@@ -421,11 +433,19 @@ impl DataFrame {
     }
 
     /// Borrow a column by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::ColumnNotFound`] if `name` is not in this frame.
     pub fn column(&self, name: &str) -> Result<&Column> {
         self.require_column_pos(name).map(|i| &self.columns[i])
     }
 
     /// Extract a column as a [`Series`] sharing this frame's index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::ColumnNotFound`] if `name` is not in this frame.
     pub fn series(&self, name: impl Into<String>) -> Result<Series> {
         let name = name.into();
         let col = self.column(&name)?.clone();
@@ -448,6 +468,11 @@ impl DataFrame {
     }
 
     /// Extract one column's contiguous rows, clamped to the frame's height.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::ColumnNotFound`] if `name` is not in this frame, or
+    /// [`VolasError::Memory`] if slicing the index fails.
     pub fn series_rows(&self, name: impl Into<String>, start: usize, end: usize) -> Result<Series> {
         let name = name.into();
         let col = self.column(&name)?;
@@ -463,6 +488,11 @@ impl DataFrame {
     /// Add a new column or replace an existing one (must match `height`, unless
     /// the frame has neither columns nor rows: a column-less frame that has rows
     /// keeps them and their labels).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] if `col.len()` does not match the frame height, or
+    /// [`VolasError::Overflow`] / [`VolasError::Memory`] if building the default index fails.
     pub fn set_column(&mut self, name: &str, col: Column) -> Result<()> {
         admit_layout(name, &col)?;
         let first_rows = self.columns.is_empty() && self.height == 0;
@@ -503,6 +533,7 @@ impl DataFrame {
     /// Value equality (pandas `DataFrame.equals`): same column names + order,
     /// same index *labels*, and value-equal columns (`NaN == NaN`). The index
     /// *name* is metadata and is ignored, matching pandas (`.equals` ignores it).
+    #[doc(hidden)]
     pub fn equals(&self, other: &DataFrame) -> bool {
         self.height == other.height
             && self.names == other.names
@@ -517,6 +548,7 @@ impl DataFrame {
     /// Dense boolean mask marking duplicate rows across `subset` (or all columns
     /// when `subset` is `None`), honoring [`DuplicateKeep`]. Missing values match
     /// missing values and valid `NaN` floats match valid `NaN` floats.
+    #[doc(hidden)]
     pub fn row_duplicated(
         &self,
         subset: Option<&[usize]>,
@@ -695,6 +727,7 @@ impl DataFrame {
     /// returning `(data, height, width)`. Missing cells become NaN. A present
     /// int64 or datetime epoch nanosecond count that float64 cannot hold
     /// exactly raises [`VolasError::PrecisionLoss`] naming the column.
+    #[doc(hidden)]
     pub fn to_row_major_f64(&self) -> Result<(Vec<f64>, usize, usize)> {
         let h = self.height;
         let w = self.columns.len();
@@ -870,9 +903,10 @@ mod tests_budget_regressions {
             .unwrap();
         assert_eq!(df.columns()[0].to_f64_vec().unwrap(), vec![1.0, 20.0, 30.0]);
 
-        assert!(df.prepare_column_scatter(1, 0, false, 0, None, "column scatter").is_err());
-        assert!(df.prepare_column_scatter(0, 3, false, 0, None, "column scatter").is_err());
-        df.prepare_column_scatter(0, 2, true, 0, None, "column scatter").unwrap();
+        let ws = MemoryBudget::host_default().workspace("column scatter");
+        assert!(df.prepare_column_scatter(1, 0, false, 0, &ws, "column scatter").is_err());
+        assert!(df.prepare_column_scatter(0, 3, false, 0, &ws, "column scatter").is_err());
+        df.prepare_column_scatter(0, 2, true, 0, &ws, "column scatter").unwrap();
         assert!(df
             .write_admitted_scalar_at(0, 2, crate::Scalar::I64(7))
             .is_err());

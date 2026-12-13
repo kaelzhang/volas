@@ -4,6 +4,7 @@ import warnings
 import numpy as np
 import pytest
 
+import volas
 from volas import DataFrame
 
 
@@ -55,7 +56,7 @@ def test_missing_payload_never_casts(entry, error_mode, values, dtype, fill, exp
     np.ma.array([np.inf, np.nan], dtype='float32', mask=True),
     np.ma.array(['é', 'invalid'], mask=True),
 ])
-@pytest.mark.parametrize('dtype,fill', [('V2', b'ab'), ('S2', b'ab'), ('U2', 'ab'),
+@pytest.mark.parametrize('dtype,fill', [('S2', b'ab'), ('U2', 'ab'),
                                         ('S', b'long fill'), ('U', 'long fill'),
                                         ('float16', .5), ('int64', 2**53 + 1)])
 def test_all_missing_converts_only_fill(entry, values, dtype, fill):
@@ -98,7 +99,8 @@ def test_arbitrary_integer_missing_bits_never_affect_export(entry, dtype):
     with warnings.catch_warnings(), np.errstate(all='raise'):
         warnings.simplefilter('error')
         if dtype in ('S', 'U'):
-            np.testing.assert_array_equal(export(frame, entry, dtype, 0), np.array(np.where(mask, 0, 1), dtype=dtype))
+            with pytest.raises(volas.DTypeError):
+                export(frame, entry, dtype, 0)
         got = export(frame, entry, dtype, fill)
     expected = np.array(np.where(mask, 0, 1), dtype=dtype)
     np.testing.assert_array_equal(got, expected)

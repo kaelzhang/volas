@@ -38,7 +38,11 @@ pub enum DatetimeParseErrors {
 impl DatetimeParseErrors {
     fn cell(self, parsed: Result<i64>) -> Result<Option<i64>> {
         match parsed {
-            Err(VolasError::Value(_) | VolasError::InvalidCastValue(_)) if self == Self::Coerce => Ok(None),
+            Err(VolasError::Value(_) | VolasError::InvalidCastValue(_) | VolasError::PrecisionLoss(_))
+                if self == Self::Coerce =>
+            {
+                Ok(None)
+            }
             result => result.map(Some),
         }
     }
@@ -97,14 +101,14 @@ impl CastTarget<'_> {
     /// a datetime target; any other column is read as epoch numbers.
     pub fn check(self, dtype: DType) -> Result<()> {
         match self {
-            Self::Datetime { unit } | Self::Ingest { unit, .. } => datetime::validate_epoch_unit(unit)?,
-            Self::DType(_) => {}
+            Self::DType(to) => dtype.check_cast(to)?,
+            Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => {}
+            Self::Datetime { .. } => dtype.check_epoch_cast()?,
+            Self::Ingest { .. } => dtype.check_epoch(EpochConversion::Ingest)?,
         }
         match self {
-            Self::DType(to) => dtype.check_cast(to),
-            Self::Datetime { .. } | Self::Ingest { .. } if matches!(dtype, DType::Datetime | DType::Utf8) => Ok(()),
-            Self::Datetime { .. } => dtype.check_epoch_cast(),
-            Self::Ingest { .. } => dtype.check_epoch(EpochConversion::Ingest),
+            Self::Datetime { unit } | Self::Ingest { unit, .. } => datetime::validate_epoch_unit(unit),
+            Self::DType(_) => Ok(()),
         }
     }
 }
@@ -120,6 +124,7 @@ impl DType {
     /// dtypes alone — the one rule the cast applies before reading a value, published
     /// so that a caller planning a cast refuses it before materializing the column.
     /// A value can still refuse an accepted cast (a float past the int32 range).
+    #[doc(hidden)]
     pub fn check_cast(self, to: DType) -> Result<()> {
         match (self, to) {
             (from, to) if from == to => Ok(()),
@@ -156,6 +161,7 @@ impl DType {
     /// Whether [`Column::epoch_to_datetime`] reads a column of this dtype as epoch
     /// numbers (int64), decided by the dtype alone — the rule that cast
     /// applies first, published for a caller planning it.
+    #[doc(hidden)]
     pub fn check_epoch_cast(self) -> Result<()> {
         self.check_epoch(EpochConversion::Cast)
     }
@@ -256,6 +262,7 @@ impl Column {
     /// the admission, and a refused plan allocates nothing. The one entry of every
     /// dtype conversion: it admits the checked action the target derives for this
     /// column ([`CastTarget::action`]).
+    #[doc(hidden)]
     pub fn astype_in_budget(&self, target: CastTarget<'_>, budget: &mut MemoryBudget) -> Result<Column> {
         let dtype = self.dtype();
         target.check(dtype)?;
@@ -267,6 +274,7 @@ impl Column {
     }
 
     /// [`astype_in_budget`](Self::astype_in_budget) against the host's physical memory.
+    #[doc(hidden)]
     pub fn astype(&self, target: CastTarget<'_>) -> Result<Column> {
         self.astype_in_budget(target, &mut crate::MemoryBudget::host_default())
     }
@@ -342,9 +350,7 @@ impl Column {
                     if !self.is_valid_in_bounds(i) {
                         return Ok(false);
                     }
-                    exact_into(ExactValue::Float(self.get_f64(i)), ExactTarget::Bool)
-                        .map(ExactConverted::as_bool)
-                        .map_err(|e| e.map_message(|_| format!("cannot convert NaN at row {i} to bool")))
+                    crate::numeric::float_to_bool_at(i, self.get_f64(i))
                 }))?;
                 Column::bool_with(values, self.validity().clone())
             }
@@ -362,6 +368,32 @@ impl Column {
                 self.cast_utf8_pre_admitted(payload, has_nulls)
             }
             DType::Datetime => self.to_datetime_in(&crate::tz::Tz::Utc),
+        }
+    }
+
+    /// Check that every present float cell in this column converts cleanly to
+    /// `bool`, rejecting `NaN` with the canonical row-indexed `InvalidCastValue`
+    /// error shared with `astype(DType::Bool)`.
+    #[doc(hidden)]
+    pub fn check_float_to_bool(&self) -> Result<()> {
+        match self.view() {
+            ColumnView::F64(values, valid) => {
+                for (row, &value) in values.iter().enumerate() {
+                    if valid.is_valid(row) {
+                        crate::numeric::float_to_bool_at(row, value)?;
+                    }
+                }
+                Ok(())
+            }
+            ColumnView::F32(values, valid) => {
+                for (row, &value) in values.iter().enumerate() {
+                    if valid.is_valid(row) {
+                        crate::numeric::float_to_bool_at(row, f64::from(value))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -428,6 +460,7 @@ impl Column {
     ///
     /// Admits the converted column and any intermediate scratch against `budget`
     /// before allocating.
+    #[doc(hidden)]
     pub fn convert_lossless(&self, to: DType, budget: &mut MemoryBudget) -> Result<Column> {
         if self.dtype() == to { return Ok(self.clone()); }
         let mut mat = crate::MaterializationPlan::new("lossless cast bytes", self.len());
@@ -441,6 +474,7 @@ impl Column {
     }
 
     /// Plan a lossless conversion, including its intermediate integer storage.
+    #[doc(hidden)]
     pub fn plan_lossless_cast<'a>(
         &'a self, to: DType, mat: &mut crate::MaterializationPlan, lifetime: crate::Lifetime, scratch_stage: u8,
     ) -> Result<LosslessCast<'a>> {

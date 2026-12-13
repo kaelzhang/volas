@@ -222,7 +222,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         .lookback(|a| n(a, 0)),
         // increase: run length (>= 1), direction (+1 rising / -1 falling); k steps, each
         // reading a value and its predecessor.
-        ("increase", None) => line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().lookback(|a| n(a, 0)),
+        ("increase", None) => line(const { &[p(1), one_of(1, &[-1, 1])] }, &["close"]).counted().step().lookback(|a| n(a, 0)),
         // Group A non-TA-Lib indicators.
         // psy averages `n` rising flags, each reading a close and the one before it
         ("psy", None) => line(const { &[p(12)] }, &["close"]).lookback(|a| n(a, 0)),
@@ -476,8 +476,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
         ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
         ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("bop", None) => line(&[], &["open", "high", "low", "close"]).step(),
-        // Linear-regression family: window >= 2 (the slope denominator Σ(x - x̄)² is zero
-        // on a single sample — all-NaN by construction).
+        // Linear-regression family: window >= 2 (a regression slope requires at least two points).
         (
             "linearreg" | "linearreg_slope" | "linearreg_intercept" | "linearreg_angle" | "tsf",
             None,

@@ -86,9 +86,8 @@ impl ComputedMeta {
 #[cfg(test)]
 mod tests {
     use volas_compute::StateWords;
-    use volas_core::{
-        Column, DataFrame, IndicatorOptions, MaterializationPlan, MemoryBudget, Scalar, VolasError,
-    };
+    use volas_core::{Column, DataFrame, MaterializationPlan, MemoryBudget, Scalar, VolasError};
+    use volas_compute::IndicatorOptions;
 
     use super::STATE_PROOF_BYTES;
     use super::super::{CachePublication, CacheStates, LiveFrame, StateBuffer};
@@ -133,7 +132,7 @@ mod tests {
             None,
         )
         .unwrap();
-        live.append_rows(&extra).unwrap();
+        live.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let tail = Column::f64(vec![13.5]);
         let stage_without_proof = live.computed["ema"].state_bytes()
             + tail.allocated_bytes()
@@ -189,7 +188,7 @@ mod tests {
         .unwrap();
 
         let mut probe = base.clone();
-        probe.append_rows(&extra).unwrap();
+        probe.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let mut observed_resident = 0u128;
         probe
             .advance_computed("ema", |frame, session| {
@@ -205,7 +204,7 @@ mod tests {
 
         let mut live = base.clone();
         let _fork = live.clone();
-        live.append_rows(&extra).unwrap();
+        live.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(observed_resident as u64));
         let mut plan = MaterializationPlan::new("shared step proof", 1);
         let slot = plan.push_workspace(0, observed_resident);

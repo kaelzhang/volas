@@ -11,28 +11,20 @@ use volas_numeric::exact::{Accumulator, Csum};
 /// Fallible workspace-admitted version of [`rsv`].
 pub(crate) fn rsv_with_workspace(
     high: &[f64], low: &[f64], close: &[f64], period: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let Some(n) = crate::missing::same_len(&[high, low, close]).then_some(close.len()) else {
         return Ok(Vec::new());
     };
     let start = period.saturating_sub(1);
     if start >= n {
-        let mut out = match workspace {
-            Some(workspace) => workspace.alloc_vec(n, 0)?,
-            None => volas_core::reserve_rows(n, "rsv output")?,
-        };
-        out.resize(n, f64::NAN);
-        return Ok(out);
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
     let llv = kernels::rolling_min_in(low, period, workspace)?;
     let llv_live = llv.capacity() as u128 * size_of::<f64>() as u128;
-    let hhv = kernels::rolling_max_in(high, period, workspace.map(|w| w.with_resident(llv_live)).as_ref())?;
+    let hhv = kernels::rolling_max_in(high, period, &workspace.with_resident(llv_live))?;
     let both_live = llv_live + hhv.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, both_live)?,
-        None => volas_core::reserve_rows(n, "rsv output")?,
-    };
+    let mut out = workspace.alloc_vec(n, both_live)?;
     out.resize(start, f64::NAN);
     let mut recover = false;
     for ((&c, &hh), &ll) in close[start..].iter().zip(&hhv[start..n]).zip(&llv[start..n]) {
@@ -113,13 +105,15 @@ fn cog_sums_newest_first(prices: impl Iterator<Item = f64> + Clone) -> [Csum; 2]
 }
 
 #[cold]
-pub(crate) fn cog_window(prices: impl Iterator<Item = f64> + Clone, period: usize) -> f64 {
+pub(crate) fn cog_window(
+    prices: impl Iterator<Item = f64> + Clone, period: usize, budget: &volas_numeric::SpillBudget,
+) -> volas_core::Result<f64> {
     let [num, den] = cog_sums_newest_first(prices.clone());
     let (n, d) = (num.value(), den.value());
     if n.is_finite() && d.is_finite() && (d != 0.0 || den.is_exact()) {
-        cog_value(n, d)
+        Ok(cog_value(n, d))
     } else {
-        cog_recover(prices, period)
+        cog_recover(prices, period, budget)
     }
 }
 
@@ -127,27 +121,30 @@ pub(crate) fn cog_window(prices: impl Iterator<Item = f64> + Clone, period: usiz
 /// round the two sums and divide in the same order as the ordinary path.
 #[cold]
 #[inline(never)]
-fn cog_recover(prices: impl Iterator<Item = f64> + Clone, period: usize) -> f64 {
+fn cog_recover(
+    prices: impl Iterator<Item = f64> + Clone, period: usize, budget: &volas_numeric::SpillBudget,
+) -> volas_core::Result<f64> {
     use volas_numeric::ieee::{shift, unbiased_exponent};
-    use volas_numeric::wide::{wide_mean, Wide};
+    use volas_numeric::wide::{try_wide_mean_in, Wide};
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;
     if prices.clone().all(|p| (p * scale) * inverse == p) {
         let [num, den] = cog_sums_newest_first(prices.map(|p| p * scale));
-        return cog_value(num.value(), den.value());
+        return Ok(cog_value(num.value(), den.value()));
     }
 
+    let memory = |_| volas_core::VolasError::Memory("cannot reserve center of gravity recovery".into());
     // An input lost on lowering can survive cancellation. Lower each product
     // at its own scale and keep both words until the wide sums are rounded.
-    let den = wide_mean(prices.clone().map(Wide::of), 1);
-    if den.is_zero() { return f64::NAN; }
-    let num = wide_mean(prices.enumerate().flat_map(|(age, price)| {
+    let den = try_wide_mean_in(prices.clone().map(Wide::of), 1, budget).map_err(memory)?;
+    if den.is_zero() { return Ok(f64::NAN); }
+    let num = try_wide_mean_in(prices.enumerate().flat_map(|(age, price)| {
         let power = unbiased_exponent(price).unwrap_or(0);
         let (hi, lo) = volas_numeric::ieee::two_prod((age + 1) as f64, shift(price, -power));
         [Wide::new(hi, i64::from(power)), Wide::new(lo, i64::from(power))]
-    }), 1);
-    -(num / den).value()
+    }), 1, budget).map_err(memory)?;
+    Ok(-(num / den).value())
 }
 
 volas_numeric::fma_dispatch! {
@@ -165,14 +162,10 @@ fn cog_seed[A: Accumulator, P: Iterator<Item = f64>]::[A, P](prices: P) -> [A; 2
 /// Fallible workspace-admitted version of [`rci`].
 pub(crate) fn rci_with_workspace(
     close: &[f64], period: usize,
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let n = close.len();
-    let mut out = match workspace {
-        Some(workspace) => workspace.alloc_vec(n, 0)?,
-        None => volas_core::reserve_rows(n, "rci output")?,
-    };
-    out.resize(n, f64::NAN);
+    let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     if period < 2 || period > n {
         return Ok(out);
     }
@@ -182,15 +175,9 @@ pub(crate) fn rci_with_workspace(
     let t_mean = (p + 1.0) / 2.0;
     let t_ss: f64 = (1..=period).map(|t| (t as f64 - t_mean).powi(2)).sum();
     let out_live = out.capacity() as u128 * size_of::<f64>() as u128;
-    let mut idx: Vec<usize> = match workspace {
-        Some(workspace) => workspace.alloc_vec(period, out_live)?,
-        None => volas_core::reserve_rows(period, "rci scratch indices")?,
-    };
+    let mut idx: Vec<usize> = workspace.alloc_vec(period, out_live)?;
     let idx_live = out_live + idx.capacity() as u128 * size_of::<usize>() as u128;
-    let mut prank: Vec<f64> = match workspace {
-        Some(workspace) => workspace.alloc_vec(period, idx_live)?,
-        None => volas_core::reserve_rows(period, "rci scratch ranks")?,
-    };
+    let mut prank: Vec<f64> = workspace.alloc_vec(period, idx_live)?;
     prank.resize(period, 0.0);
     for i in (period - 1)..n {
         let w = &close[i + 1 - period..=i];
@@ -292,7 +279,8 @@ mod tests {
     fn stochrsi_guards_decline() {
         use crate::raw::codec_test_support::{capture_words, capture_words_with, resume_batch, resume_batch_with};
         use crate::IndicatorKernel;
-        use volas_core::{IndicatorOptions, NanPolicy};
+        use volas_core::NanPolicy;
+        use crate::IndicatorOptions;
         let (rp, fk, fd) = (14usize, 14usize, 3usize);
         let _ = fd;
         let k_kernel = IndicatorKernel::Stochastic { period: fk, stages: [None, None], rsi_period: Some(rp) };

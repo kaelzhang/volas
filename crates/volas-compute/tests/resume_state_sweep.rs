@@ -3,7 +3,8 @@
 use volas_compute::metadata::{BollLine, LinregLine, SmoothingCodec, VolatilityCodec};
 use volas_compute::{IndicatorCodec, IndicatorKernel};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Column, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, MemoryBudget};
+use volas_compute::IndicatorOptions;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("resume state sweep", 64);
@@ -92,7 +93,7 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
         CumulativeVolume, DirectionalLine, FiniteComposition, GainLossCodec, HilbertLine, KdjLine,
         MaStage,
     };
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let options = IndicatorOptions::default();
     let ws = workspace(1 << 22);
@@ -174,7 +175,7 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
 fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use volas_compute::metadata::HilbertLine;
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let price = Column::f64((0..240).map(|i| 100.0 + 9.0 * (i as f64 * 0.3).sin() + (i % 5) as f64).collect(),);
     let from = 200usize;
@@ -225,7 +226,7 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
 
 #[test]
 fn cog_declines_impossible_window_state() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let ws = workspace(1 << 20);
     let codec = IndicatorCodec::new(IndicatorKernel::CenterOfGravity { period: 3 }, IndicatorOptions::default())
@@ -248,7 +249,7 @@ fn cog_declines_impossible_window_state() {
 fn early_marks_carry_complete_rings() {
     use volas_compute::metadata::FiniteComposition;
     use volas_compute::resume::StepOutcome;
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let [h, l, c, o] = sweep_bars(60);
     let mark = 2usize;
@@ -281,7 +282,7 @@ fn early_marks_carry_complete_rings() {
 
 #[test]
 fn malformed_state_is_declined_before_a_missing_or_initial_row() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let [h, l, c, v] = sweep_bars(40);
     let ws = workspace(1 << 20);
@@ -319,7 +320,7 @@ fn malformed_state_is_declined_before_a_missing_or_initial_row() {
 #[test]
 fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
     use volas_compute::metadata::CumulativeVolume;
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let [h, l, c, v] = sweep_bars(60);
     let ws = workspace(1 << 20);
@@ -370,7 +371,7 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
 
 #[test]
 fn smi_failure_preserves_an_existing_output_prefix() {
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let [h, l, c, _] = sweep_bars(60);
     let ws = workspace(1 << 20);
@@ -402,7 +403,7 @@ fn smi_failure_preserves_an_existing_output_prefix() {
 #[test]
 fn resume_scale_markers_are_validated_before_reading() {
     use volas_compute::metadata::{CumulativeVolume, DirectionalLine, GainLossCodec};
-    use volas_core::Clock;
+    use volas_compute::Clock;
     use volas_numeric::scale::ScalePower;
 
     let [h, l, c, v] = sweep_bars(60);
@@ -557,7 +558,7 @@ fn honest_empty_tails_preserve_their_state_and_output() {
 #[test]
 fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     use volas_compute::resume::StepOutcome;
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let high = Column::f64(vec![f64::MAX; 4]);
     let low = Column::f64(vec![-f64::MAX; 4]);
@@ -627,7 +628,7 @@ fn raw_batch_resumes_with_invalid_extents_do_not_panic_or_append() {
 #[test]
 fn raw_scalar_resumes_decline_unaligned_inputs_before_writing() {
     use volas_compute::metadata::CumulativeVolume;
-    use volas_core::Clock;
+    use volas_compute::Clock;
 
     let options = IndicatorOptions::default();
     let ws = workspace(1 << 20);

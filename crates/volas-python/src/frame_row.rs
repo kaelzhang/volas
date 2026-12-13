@@ -95,9 +95,8 @@ impl PyRow {
     /// Export one NumPy value per column, preserving the column order.
     #[pyo3(signature = (dtype = None, na_value = None))]
     pub(crate) fn to_numpy<'py>(
-        &self, py: Python<'py>, dtype: Option<&str>, na_value: Option<Bound<'py, PyAny>>,
+        &self, py: Python<'py>, dtype: Option<Bound<'py, PyAny>>, na_value: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let dtype = dtype.map(|value| PyString::new(py, value).into_any());
         self.export_numpy(py, dtype.as_ref(), na_value.as_ref())
     }
 
@@ -130,13 +129,13 @@ impl PyRow {
     /// export's peak.
     #[pyo3(signature = (kind, na_value = None, dtype = None))]
     pub(crate) fn _export_plan<'py>(
-        &self, py: Python<'py>, kind: &str, na_value: Option<Bound<'py, PyAny>>, dtype: Option<&str>,
+        &self, py: Python<'py>, kind: &str, na_value: Option<Bound<'py, PyAny>>, dtype: Option<Bound<'py, PyAny>>,
     ) -> PyResult<u128> {
         let cols = self.inner.columns();
         let peak = match RowExport::requested(kind, na_value.is_some(), dtype.is_some())? {
             RowExport::Numpy => crate::numpy_export::matrix_plan(py, cols, 1, na_value.as_ref())?.peak(),
             RowExport::NumpyObject | RowExport::NumpyDtype => {
-                let dtype = PyString::new(py, dtype.unwrap_or("object")).into_any();
+                let dtype = dtype.unwrap_or_else(|| PyString::new(py, "object").into_any());
                 let names = crate::numpy_export::ColumnNames::Frame(self.inner.names());
                 crate::numpy_export::explicit_export(py, cols, names, 1, &dtype, na_value.as_ref(), true)?.peak(cols, names)?
             }

@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 
-use volas_core::{Clock, Column, DataFrame, IndicatorOptions, MemoryBudget, Result};
+use volas_core::{Column, DataFrame, MemoryBudget, Result};
+use volas_compute::{Clock, IndicatorOptions};
 
-use crate::exec::{execute_with_resident, operand};
+use crate::exec::{execute_with_resident_in, operand};
 use crate::spec::History;
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
@@ -48,16 +49,17 @@ fn exact_from(
     end: usize,
     options: IndicatorOptions,
     resident: u128,
+    budget: &mut MemoryBudget,
 ) -> Result<usize> {
     Ok(match node {
-        Node::Unary { operand, .. } => exact_from(df, operand, end, options, resident)?,
+        Node::Unary { operand, .. } => exact_from(df, operand, end, options, resident, budget)?,
         Node::Binary { left, op, right } => {
-            let left = exact_from(df, left, end, options, resident)?;
-            let right = exact_from(df, right, end, options, resident)?;
+            let left = exact_from(df, left, end, options, resident, budget)?;
+            let right = exact_from(df, right, end, options, resident, budget)?;
             left.max(right).saturating_add(op.lookback())
         }
         _ => match super::as_command(node) {
-            Some(cmd) => command_exact_from(df, &cmd, end, options, resident)?,
+            Some(cmd) => command_exact_from(df, &cmd, end, options, resident, budget)?,
             None => 0,
         },
     })
@@ -69,6 +71,7 @@ fn command_exact_from(
     end: usize,
     options: IndicatorOptions,
     mut resident: u128,
+    budget: &mut MemoryBudget,
 ) -> Result<usize> {
     if cmd.args.spec.history(&cmd.args.values) == History::Recursive {
         return Ok(usize::MAX);
@@ -77,7 +80,7 @@ fn command_exact_from(
     let mut first = 0;
     for slot in slots.clone() {
         if let Some(node) = operand(&cmd.series, slot) {
-            first = first.max(exact_from(df, node, end, options, resident)?);
+            first = first.max(exact_from(df, node, end, options, resident, budget)?);
         }
     }
     let prior = cmd.args.spec.lookback_of(&cmd.args.values);
@@ -97,7 +100,7 @@ fn command_exact_from(
             Some(node) => {
                 let mut ast = crate::bind::seal_bound(node.clone());
                 ast.frame_bound = true;
-                let column = execute_with_resident(df, &ast, options, resident)?;
+                let column = execute_with_resident_in(df, &ast, options, resident, budget)?;
                 resident = resident.saturating_add(column.storage_bytes());
                 Cow::Owned(column)
             }
@@ -119,17 +122,18 @@ fn command_exact_from(
     }
     let refs = &refs[..slice.len()];
     if let Some(kernel) = kernel {
-        let remaining = MemoryBudget::host_default()
-            .remaining()
-            .saturating_sub(resident);
-        let mut budget = MemoryBudget::with_cap(Some(u64::try_from(remaining).unwrap_or(u64::MAX)));
-        return kernel.earliest_exact_row(refs, first..end, prior, options, &mut budget);
+        let mut sub = budget
+            .workspace("window context")
+            .sub_budget(end.saturating_sub(first), resident)?;
+        return kernel.earliest_exact_row(refs, first..end, prior, options, &mut sub);
     }
+    let nan_policy = crate::exec::special::window_request(&cmd.name, &cmd.args.values, options)
+        .map_or(options.nan_policy, volas_compute::window::WindowRequest::effective_nan_policy);
     Ok(first.max(volas_compute::resume::observation_end(
         refs,
         first..end,
         prior,
-        options.nan_policy,
+        nan_policy,
     )))
 }
 
@@ -139,6 +143,7 @@ pub(crate) fn window_context_is_exact(
     from: usize,
     options: IndicatorOptions,
     resident: u128,
+    budget: &mut MemoryBudget,
 ) -> Result<bool> {
-    Ok(exact_from(df, node.node(), from, options, resident)? <= from)
+    Ok(exact_from(df, node.node(), from, options, resident, budget)? <= from)
 }

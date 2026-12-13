@@ -2,7 +2,8 @@
 //! available to a later comparison, average, or penetration calculation.
 use super::*;
 use std::ops::{Add, Div, Mul, Sub};
-use volas_numeric::wide::{wide_mean, Wide};
+use volas_numeric::wide::{try_wide_mean_in, Wide};
+use volas_numeric::SpillBudget;
 
 pub(super) trait Price:
     Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self>
@@ -28,7 +29,11 @@ fn plain_candle_mean(s: Setting, bars: [&[f64]; 4], i: usize) -> f64 {
     let count = s.avg_period as f64;
     if terms.clone().all(f64::is_finite) {
         let sum = Csum::of(terms.clone());
-        volas_numeric::algebra::mean(&sum, count, || terms.map(|x| (1.0, x)))
+        // `s.avg_period <= 10` is a small fixed candle constant; `ExactExpansion`
+        // lifts once into a single `Box<Partials<Wide>>` (~512B), never spilling further.
+        let fixed = SpillBudget::new(2048);
+        volas_numeric::algebra::try_mean_in(&sum, count, || terms.map(|x| (1.0, x)), &fixed)
+            .expect("candle avg_period <= 10 fits fixed O(1) box")
     } else {
         terms.sum::<f64>() / count
     }
@@ -84,11 +89,16 @@ impl Price for Wide {
         }
         let warm = (p - 1).min(c.len());
         mean.resize(warm, Self::NAN);
-        mean.extend((warm..c.len()).map(|i| wide_mean((i + 1 - p..=i).map(r), p)));
+        let inline = SpillBudget::new(0);
+        mean.extend((warm..c.len()).map(|i| {
+            try_wide_mean_in((i + 1 - p..=i).map(r), p, &inline).expect("candle range_mean fits inline")
+        }));
         Ok(mean)
     }
 
     fn candle_mean(s: Setting, [o, h, l, c]: [&[Self]; 4], i: usize) -> Self {
-        wide_mean((i - s.avg_period..i).map(|j| range_at(s.range, o, h, l, c, j)), s.avg_period)
+        let inline = SpillBudget::new(0);
+        try_wide_mean_in((i - s.avg_period..i).map(|j| range_at(s.range, o, h, l, c, j)), s.avg_period, &inline)
+            .expect("candle avg_period <= 10 fits inline")
     }
 }

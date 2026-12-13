@@ -12,9 +12,16 @@ use volas_core::DataFrame;
 ///
 /// Typed kernels retain the same seed and activity used by their column pass.
 #[cfg(test)]
-pub fn initial_state(df: &DataFrame, node: &Ast, end: usize, options: volas_core::IndicatorOptions) -> volas_core::Result<Option<Vec<f64>>> {
+pub fn initial_state(df: &DataFrame, node: &Ast, end: usize, options: volas_compute::IndicatorOptions) -> volas_core::Result<Option<Vec<f64>>> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    initial_state_in(Frame::from(df).with_options(options), &node, end)
+    let storage = super::plan::DirectiveExecPlan::execution(
+        df,
+        &node,
+        end.min(df.height()),
+        options,
+        super::plan::ExecMode::WithStates,
+    )?;
+    initial_state_in(Frame::new(df, &storage).with_options(options), &node, end)
 }
 
 #[cfg(test)]
@@ -44,10 +51,15 @@ pub(crate) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_cor
     crate::exec::validate_clocks(df, node.node())?;
     let end = end.min(df.height());
     if end == 0 || !super::states::can_carry_prefix(node, df.options(), Some(end)) { return Ok(None); }
-    let storage = df.storage().is_none().then(|| {
-        super::plan::DirectiveExecPlan::execution(df, node, end, super::plan::ExecMode::WithStates)
-    }).transpose()?;
-    let df = df.with_fallback_storage(storage.as_ref());
+    let plan = super::plan::DirectiveExecPlan::prepare(
+        Some(df),
+        node,
+        end,
+        super::plan::ExecMode::WithStates,
+        super::anchor_plan::AnchorPlan::default(),
+        0,
+    );
+    df.storage().check(end, plan.peak_bytes())?;
     if super::chain::chained(node) {
         return super::chain::capture(df, node, end);
     }

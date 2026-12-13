@@ -2,7 +2,8 @@ use volas_compute::{
     IndicatorCodec, IndicatorKernel, indicators as prod, metadata::LinregLine,
 };
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
-use volas_core::{Clock, Column, IndicatorOptions, NanPolicy, VolasError};
+use volas_core::{Column, NanPolicy, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 fn col(values: &[f64]) -> Column {
     Column::f64(values.to_vec())

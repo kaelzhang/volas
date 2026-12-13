@@ -14,7 +14,8 @@ fn ma_stage_step_rejects_malformed_state_on_missing_row() {
     let mut accepted = Vec::new();
     for matype in [1usize, 3, 4, 6, 7, 8] {
         let stage = MaStage::new(4, matype).unwrap();
-        let valid = stage.state(data.len(), 0, |i| data[i]).unwrap();
+        let budget = volas_numeric::SpillBudget::new(1 << 20);
+        let valid = stage.state(data.len(), 0, |i| data[i], &budget).unwrap();
         // Corrupt a kernel word (word 1) and a tail word (last word) separately.
         let last = valid.len() - 1;
         for (label, idx, bad) in [
@@ -25,7 +26,7 @@ fn ma_stage_step_rejects_malformed_state_on_missing_row() {
             let mut tampered = valid.clone();
             tampered[idx] = bad;
             let mut next = vec![123.0; tampered.len()];
-            let out = stage.step(data.len(), |_| f64::NAN, &tampered, &mut next);
+            let out = stage.step(data.len(), |_| f64::NAN, &tampered, &mut next, &budget).unwrap();
             if out.is_some() || next != vec![123.0; tampered.len()] {
                 accepted.push(format!("matype={matype} {label}: out={out:?}"));
             }
@@ -129,7 +130,7 @@ fn flat_series_hilbert_states_admit_and_all_missing_index_stays_finite() {
     assert!(out.iter().all(|v| v.is_finite() && *v > 0.0));
 
     // All-missing window in maxindex/minindex produces finite carried state and resumes cleanly.
-    let prop = volas_core::IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..volas_core::IndicatorOptions::default() };
+    let prop = crate::IndicatorOptions { nan_policy: volas_core::NanPolicy::Propagate, ..crate::IndicatorOptions::default() };
     let data = [f64::NAN, f64::NAN, f64::NAN, -5.0, -3.0, -4.0, -2.0];
     for (max, full) in [
         (true, crate::raw::indicators::test_support::values(crate::indicators::maxindex(&crate::raw::indicators::test_support::col(&data), 3, 0, crate::raw::indicators::test_support::prop_options(), &mut crate::raw::indicators::test_support::budget()).unwrap())),
@@ -165,7 +166,7 @@ fn step_over_and_window_count_bounds_reject_malformed_states() {
     let data = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
     use crate::raw::codec_test_support::{capture_words, workspace};
     use crate::{IndicatorCodec, IndicatorKernel as K};
-    use volas_core::{Clock, IndicatorOptions};
+    use crate::{Clock, IndicatorOptions};
     let ws = workspace();
     let lr_k = K::LinearRegression { period: 5, line: ind::LinregLine::Value };
     let lr_codec = IndicatorCodec::new(lr_k.clone(), IndicatorOptions::default()).unwrap();

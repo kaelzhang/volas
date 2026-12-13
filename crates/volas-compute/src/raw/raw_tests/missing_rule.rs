@@ -4,7 +4,8 @@ use crate::kernels as kern;
 use crate::raw::{indicators as raw, kernels as raw_kern};
 use crate::{IndicatorCodec, IndicatorKernel, IndicatorState};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget, Validity};
+use volas_core::{Column, MaterializationPlan, MemoryBudget, Validity};
+use crate::{Clock, IndicatorOptions};
 
 const N: usize = 400;
 const FROM: usize = 300;
@@ -554,11 +555,11 @@ fn the_recursive_kernels_run_on_the_complete_rows() {
     let workspace = workspace();
     let mut before = codec.capture(&[&Column::f64(vec![1.0; 5])], 0, 0..5, &workspace).unwrap();
     let observed = before.cursor().last_observation;
-    assert_eq!(before.advance(5, None, Clock::Observations).unwrap(), None);
+    assert_eq!(codec.advance_row(&mut before, 5, &[None], Clock::Observations, &workspace).unwrap(), crate::resume::StepOutcome::Value(None));
     assert_eq!(before.cursor().last_observation, observed);
     let mut compact = codec.capture(&[&Column::f64(vec![1.0; 5])], 0, 0..5, &workspace).unwrap();
-    assert_eq!(before.advance(6, Some(3.0), Clock::Observations).unwrap(),
-        compact.advance(5, Some(3.0), Clock::Observations).unwrap());
+    assert_eq!(codec.advance_row(&mut before, 6, &[Some(3.0)], Clock::Observations, &workspace).unwrap(),
+        codec.advance_row(&mut compact, 5, &[Some(3.0)], Clock::Observations, &workspace).unwrap());
     let three = std::num::NonZeroUsize::new(3).unwrap();
     let mut e = [1.0, 2.0];
     let mut r = [1.0, 2.0];

@@ -39,36 +39,43 @@ impl Column {
     }
 
     /// Adopt a float64 buffer without copying it.
+    #[doc(hidden)]
     pub fn from_f64_buffer(values: Buffer<f64>, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::F64(values), validity }.checked_layout()
     }
 
     /// Adopt a float32 buffer without copying it.
+    #[doc(hidden)]
     pub fn from_f32_buffer(values: Buffer<f32>, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::F32(values), validity }.checked_layout()
     }
 
     /// Adopt an int64 buffer and validate its missing-value mask.
+    #[doc(hidden)]
     pub fn from_i64_buffer(values: Buffer<i64>, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::I64(values), validity }.checked_layout()
     }
 
     /// Adopt an int32 buffer and validate its missing-value mask.
+    #[doc(hidden)]
     pub fn from_i32_buffer(values: Buffer<i32>, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::I32(values), validity }.checked_layout()
     }
 
     /// Adopt a boolean buffer and validate its missing-value mask.
+    #[doc(hidden)]
     pub fn from_bool_buffer(values: Buffer<bool>, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::Bool(values), validity }.checked_layout()
     }
 
     /// Adopt a UTF-8 buffer and validate its missing-value mask.
+    #[doc(hidden)]
     pub fn from_str_buffer(values: StrBuffer, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::Str(values), validity }.checked_layout()
     }
 
     /// Adopt epoch-nanosecond values without copying them.
+    #[doc(hidden)]
     pub fn from_datetime_buffer(values: Buffer<i64>, validity: Validity) -> Result<Self> {
         Self { data: ColumnValues::Datetime(values), validity }.checked_layout()
     }

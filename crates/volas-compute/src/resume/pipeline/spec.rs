@@ -81,7 +81,7 @@ impl PipelineSpec {
         match self {
             Self::DetrendedPrice { period } => match index {
                 0 => StageSpec::Window(WindowSpec::new(period / 2 + 2, 2, WindowKind::LaggedPair)),
-                _ => StageSpec::Window(WindowSpec::new(period, 1, WindowKind::Average(0)).bank_average()),
+                _ => StageSpec::Window(WindowSpec::new(period, 1, WindowKind::Average(crate::raw::indicators::FiniteKind::Sma)).bank_average()),
             },
             Self::HistoricalVolatility { period, annualization } => match index {
                 0 => StageSpec::Window(WindowSpec::new(2, 2, WindowKind::LaggedPair)),
@@ -116,12 +116,12 @@ impl PipelineSpec {
                     1 => slow,
                     _ => signal.expect("configured signal"),
                 };
-                let (period, kind) = stage.parameters();
+                let (period, _) = stage.parameters();
                 if index == 2 {
-                    if matches!(kind, 0 | 2 | 5) && period > 1 {
-                        return StageSpec::Window(WindowSpec::new(period, 6, WindowKind::Average(kind)).bank_average());
+                    if let Some(finite) = stage.kind().finite().filter(|_| period > 1) {
+                        return StageSpec::Window(WindowSpec::new(period, 6, WindowKind::Average(finite)).bank_average());
                     }
-                    if kind == 6 {
+                    if stage.kind().is_kama() {
                         return StageSpec::Window(WindowSpec::new(period.saturating_add(1), 6, WindowKind::Kama));
                     }
                 }
@@ -376,9 +376,9 @@ impl PipelineSpec {
                 let line = fast.zip(slow).map(|(fast, slow)| difference(fast, slow));
                 let result = if let Some(signal_spec) = signal {
                     let input = scalar(line)?;
-                    let (period, kind) = signal_spec.parameters();
+                    let (period, _) = signal_spec.parameters();
                     let spec = self.at(2);
-                    let signal = if matches!(kind, 0 | 2 | 5 | 6) && period > 1 {
+                    let signal = if signal_spec.kind().is_windowed() && period > 1 {
                         let terms = input.and(line).map_or([None; 6], |line| line.signal_terms().map(Some));
                         step(2, spec, &terms)?
                     } else if matches!(spec, StageSpec::Smooth { .. } | StageSpec::Mama) {
@@ -489,7 +489,7 @@ impl PipelineSpec {
                             .map_err(|error| crate::missing::input_error_at_row(error, origin + current))
                             .map(|_| ())
                     };
-                    if options.window_clock == volas_core::Clock::Positions {
+                    if options.window_clock == crate::Clock::Positions {
                         rows.clone().skip(period).map(|row| (row - period, row)).try_for_each(check)?;
                     } else {
                         let observed = rows.clone().filter(|&row| value(row).is_some());

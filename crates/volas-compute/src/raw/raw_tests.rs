@@ -22,7 +22,7 @@ pub(super) fn ttm_squeeze_on_f64(
 ) -> Vec<f64> {
     let ws = test_ws(1 << 20);
     crate::raw::indicators::ttm_squeeze_on_with_workspace(
-        [h, l, c], n, [bb_mult, kc_mult], origin, Some(&ws),
+        [h, l, c], n, [bb_mult, kc_mult], origin, &ws,
     )
     .unwrap()
 }
@@ -36,7 +36,7 @@ pub(super) fn ttm_squeeze_momentum_f64(
             &volas_core::Column::f64(l.to_vec()),
             &volas_core::Column::f64(c.to_vec()),
             n, origin,
-            volas_core::IndicatorOptions::default(),
+            crate::IndicatorOptions::default(),
             &mut volas_core::MemoryBudget::host_default(),
         )
         .unwrap(),
@@ -50,7 +50,7 @@ pub(super) fn chop_f64(h: &[f64], l: &[f64], c: &[f64], n: usize, origin: usize)
             &volas_core::Column::f64(l.to_vec()),
             &volas_core::Column::f64(c.to_vec()),
             n, origin,
-            volas_core::IndicatorOptions::default(),
+            crate::IndicatorOptions::default(),
             &mut volas_core::MemoryBudget::host_default(),
         )
         .unwrap(),
@@ -64,7 +64,7 @@ pub(super) fn vortex_f64(h: &[f64], l: &[f64], c: &[f64], n: usize, plus: bool, 
             &volas_core::Column::f64(l.to_vec()),
             &volas_core::Column::f64(c.to_vec()),
             n, plus, origin,
-            volas_core::IndicatorOptions::default(),
+            crate::IndicatorOptions::default(),
             &mut volas_core::MemoryBudget::host_default(),
         )
         .unwrap(),

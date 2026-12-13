@@ -88,7 +88,7 @@ pub fn mean_of_words((hi, lo): (f64, f64), divisor: f64) -> f64 {
     // decision is out of line.
     const REMAINDER_FLOOR: f64 = f64::from_bits((1023 - 54) << 52);
     let edge = if r == 0.0 { hi.abs() * REMAINDER_FLOOR } else { correction.abs() };
-    if edge.min(q.abs()) <= f64::MIN_POSITIVE {
+    if edge.min(q.abs()) <= f64::MIN_POSITIVE || !(q + correction).is_finite() {
         mean_of_words_settle(hi, lo, divisor, q, r, correction)
     } else {
         q + correction
@@ -108,8 +108,12 @@ fn mean_of_words_settle(hi: f64, lo: f64, divisor: f64, q: f64, r: f64, correcti
             || hi.abs() < f64::from_bits((1023 - 968) << 52))
     {
         mean_of_words_exact(hi, lo, divisor)
-    } else {
+    } else if !hi.is_finite() {
+        hi / divisor
+    } else if (q + correction).is_finite() {
         q + correction
+    } else {
+        (hi + lo) / divisor
     }
 }
 

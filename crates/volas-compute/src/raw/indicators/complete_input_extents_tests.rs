@@ -2,7 +2,7 @@ use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one, wo
 use crate::raw::indicators::test_support::{budget, col, obs_options, values};
 use crate::raw::indicators::CumulativeVolume;
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::{Clock, IndicatorOptions};
+use crate::{Clock, IndicatorOptions};
 
 const REAL: [f64; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 const VOLUME: [f64; 8] = [10.0; 8];

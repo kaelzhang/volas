@@ -124,6 +124,15 @@ pub fn validate_schema(frame: &LiveFrame) -> Result<()> {
     Ok(())
 }
 
+/// Look up an exact data label, then its directive identity on a plain [`DataFrame`].
+pub fn data_column_name_in(frame: &volas_core::DataFrame, name: &str, is_canonical: bool) -> Option<String> {
+    if frame.has_column(name) {
+        return Some(name.to_string());
+    }
+    let canonical = if is_canonical { Cow::Borrowed(name) } else { data_identity(name) };
+    frame.names().iter().find(|actual| data_identity(actual) == canonical).cloned()
+}
+
 /// Look up an exact data label, then its directive identity.
 pub fn data_column_name(frame: &LiveFrame, name: &str, is_canonical: bool) -> Option<String> {
     if frame.frame().has_column(name) && !frame.is_computed(name) {
@@ -192,7 +201,8 @@ pub fn check_introduced_columns(frame: &LiveFrame, introduced: &[&str]) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use volas_core::{Column, DataFrame, IndicatorOptions, MemoryBudget, ValueConflict, VolasError};
+    use volas_core::{Column, DataFrame, MemoryBudget, ValueConflict, VolasError};
+    use volas_compute::IndicatorOptions;
 
     use super::check_introduced_columns;
     use crate::live::LiveFrame;

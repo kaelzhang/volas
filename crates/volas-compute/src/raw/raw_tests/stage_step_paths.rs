@@ -45,16 +45,17 @@ fn every_stage_steps_to_its_batch_average() {
                 );
                 let term = |i: usize| data[i];
                 let (mut own, mut chained) = (stage.initial(data.len(), 0).unwrap(), stage.chained_initial(data.len(), 0).unwrap());
+                let spill = volas_numeric::SpillBudget::new(1 << 20);
                 for row in 0..data.len() {
                     let mut next = vec![0.0; own.len()];
-                    let got = stage.step(row, term, &own, &mut next);
+                    let got = stage.step(row, term, &own, &mut next, &spill).unwrap();
                     if !got.is_some_and(|v| same(v, want[row])) {
                         faults.push(format!("{name} ma({period}, {matype}).step at {row}: {got:?} != {}", want[row]));
                         break;
                     }
                     own = next;
                     let mut next = vec![0.0; chained.len()];
-                    let got = stage.step_chained(row, data[row], &chained, &mut next);
+                    let got = stage.step_chained(row, data[row], &chained, &mut next, &spill).unwrap();
                     if !got.is_some_and(|v| same(v, want[row])) {
                         faults.push(format!("{name} ma({period}, {matype}).step_chained at {row}: {got:?} != {}", want[row]));
                         break;

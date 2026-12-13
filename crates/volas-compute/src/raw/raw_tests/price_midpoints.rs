@@ -2,7 +2,8 @@
 
 use crate::indicators as prod;
 use crate::raw::indicators as ind;
-use volas_core::{Column, IndicatorOptions, MemoryBudget};
+use volas_core::{Column, MemoryBudget};
+use crate::IndicatorOptions;
 
 #[test]
 fn channel_midpoints_stay_finite_at_both_price_extremes() {
@@ -45,8 +46,9 @@ fn ichimoku_displaces_finite_midpoints_near_max() {
     let hi = f64::MAX;
     let lo = hi * 0.75;
     let mid = hi * 0.5 + lo * 0.5;
+    let ws = crate::raw::codec_test_support::workspace();
     let out = [(Tenkan, 1), (Kijun, 2), (SenkouA, 5), (SenkouB, 6)].map(|(line, start)| {
-        let out = ind::ichimoku_with_workspace(&[hi; 8], &[lo; 8], &[mid; 8], 2, 3, 4, line, false, None).unwrap();
+        let out = ind::ichimoku_with_workspace(&[hi; 8], &[lo; 8], &[mid; 8], 2, 3, 4, line, false, &ws).unwrap();
         assert!(out[..start].iter().all(|x| x.is_nan()));
         out[start..].to_vec()
     });

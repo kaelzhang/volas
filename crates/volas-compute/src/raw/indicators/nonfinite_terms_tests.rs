@@ -80,9 +80,89 @@ fn nonfinite_operands_preserve_their_ieee_values_and_read_footprints() {
                         assert!(nan.to_bits() == value.to_bits() || nan.is_nan() && value.is_nan(),
                             "NaN outside the read range: kernel={kernel}, slot={slot}, lane={lane}, row={row}");
                     }
-                    if matches!(kernel, 3..=6 | 14) && operands.contains(&slot) {
-                        assert_eq!(infinite[lane].to_bits(), bad.to_bits());
-                        assert!(poisoned[lane].is_nan());
+                    if operands.contains(&slot) {
+                        match kernel {
+                            0 => {
+                                let at = lane.max(4);
+                                assert_eq!(infinite[at].to_bits(), bad.to_bits(), "alma inf lane={lane}");
+                                assert!(poisoned[at].is_nan(), "alma nan lane={lane}");
+                            }
+                            1 => {
+                                let at = lane.max(3);
+                                assert_eq!(infinite[at].to_bits(), bad.to_bits(), "swma inf lane={lane}");
+                                assert!(poisoned[at].is_nan(), "swma nan lane={lane}");
+                            }
+                            2..=6 | 14 => {
+                                assert_eq!(infinite[lane].to_bits(), bad.to_bits(), "k={kernel} inf lane={lane}");
+                                assert!(poisoned[lane].is_nan(), "k={kernel} nan lane={lane}");
+                            }
+                            16 | 21 => {
+                                if lane + 1 < infinite.len() {
+                                    assert_eq!(infinite[lane + 1].to_bits(), bad.to_bits(), "k={kernel} inf lane={lane}");
+                                    assert!(poisoned[lane + 1].is_nan(), "k={kernel} nan lane={lane}");
+                                }
+                            }
+                            7 => {
+                                assert!(poisoned[lane].is_nan(), "bop nan slot={slot} lane={lane}");
+                                match slot {
+                                    0 => assert_eq!(infinite[lane].to_bits(), (-bad).to_bits()),
+                                    1 | 2 => assert_eq!(infinite[lane], 0.0),
+                                    3 => assert_eq!(infinite[lane].to_bits(), bad.to_bits()),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            8 => {
+                                if lane >= 1 {
+                                    assert_eq!(infinite[lane].to_bits(), bad.to_bits(), "change inf lane={lane}");
+                                    assert!(poisoned[lane].is_nan(), "change nan lane={lane}");
+                                } else {
+                                    assert!(infinite[1].is_nan(), "change inf lane=0");
+                                    assert!(poisoned[1].is_nan(), "change nan lane=0");
+                                }
+                            }
+                            9 => {
+                                assert!(poisoned[lane].is_nan(), "iii nan slot={slot} lane={lane}");
+                                if slot == 3 {
+                                    assert_eq!(infinite[lane].to_bits(), bad.to_bits());
+                                } else if slot == 4 {
+                                    assert!(infinite[lane].is_nan(), "iii inf volume with midpoint close lane={lane}");
+                                }
+                            }
+                            10 => if slot != 4 || lane >= 1 { assert!(poisoned[lane.max(5)].is_nan(), "emv nan slot={slot} lane={lane}"); },
+                            11 => assert!(poisoned[lane.max(39)].is_nan(), "kst nan lane={lane}"),
+                            12 => assert!(poisoned[lane.max(18)].is_nan(), "coppock nan lane={lane}"),
+                            13 => {
+                                let at = lane.max(4);
+                                assert!(poisoned[at].is_nan(), "wvad nan slot={slot} lane={lane}");
+                                if slot == 3 {
+                                    assert_eq!(infinite[at].to_bits(), bad.to_bits());
+                                }
+                            }
+                            15 => {
+                                if lane >= 2 {
+                                    assert_eq!(poisoned[lane], 0.0, "increase nan lane={lane}");
+                                }
+                            }
+                            17..=20 | 22..=27 => {
+                                if lane + 1 < poisoned.len() {
+                                    assert!(poisoned[lane + 1].is_nan(), "k={kernel} nan slot={slot} lane={lane}");
+                                }
+                            }
+                            28..=33 => {
+                                let current_only = slot == 3 || (kernel == 28 && slot == 1) || (kernel == 31 && slot == 2);
+                                let unused = (kernel == 30 || kernel == 33) && slot == 3;
+                                if !unused {
+                                    if current_only {
+                                        if lane >= 4 {
+                                            assert!(poisoned[lane].is_nan(), "mike k={kernel} nan slot={slot} lane={lane}");
+                                        }
+                                    } else {
+                                        assert!(poisoned[lane.max(4)].is_nan(), "mike k={kernel} nan slot={slot} lane={lane}");
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                 }
             }

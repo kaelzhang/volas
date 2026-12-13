@@ -223,6 +223,21 @@ pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>
     Ok(bound)
 }
 
+/// Bind a directive against a plain [`volas_core::DataFrame`] by data identity:
+/// an exact column name or alias-spelled data column owns every equivalent directive
+/// spelling before bare-name command resolution runs.
+pub fn bind_dataframe(frame: &volas_core::DataFrame, node: &Ast) -> Result<Ast> {
+    let resolve = |name: &str| crate::live::namespace::data_column_name_in(frame, name, true);
+    bind_frame_resolved(node, &resolve)
+}
+
+/// Bind a directive against a [`crate::live::LiveFrame`] by data identity,
+/// ignoring computed columns.
+pub fn bind_live_frame(frame: &crate::live::LiveFrame, node: &Ast) -> Result<Ast> {
+    let resolve = |name: &str| crate::live::namespace::data_column_name(frame, name, true);
+    bind_frame_resolved(node, &resolve)
+}
+
 pub(crate) fn bind_for_execution<'a>(
     frame: &volas_core::DataFrame,
     node: &'a Ast,
@@ -230,8 +245,7 @@ pub(crate) fn bind_for_execution<'a>(
     if node.frame_bound {
         return Ok(std::borrow::Cow::Borrowed(node));
     }
-    let resolve = |name: &str| frame.has_column(name).then(|| name.to_owned());
-    bind_frame_resolved(node, &resolve).map(std::borrow::Cow::Owned)
+    bind_dataframe(frame, node).map(std::borrow::Cow::Owned)
 }
 
 pub(crate) fn bind_for_live<'a>(
@@ -241,10 +255,7 @@ pub(crate) fn bind_for_live<'a>(
     if node.frame_bound {
         return Ok(std::borrow::Cow::Borrowed(node));
     }
-    let resolve = |name: &str| {
-        (frame.frame().has_column(name) && !frame.is_computed(name)).then(|| name.to_owned())
-    };
-    bind_frame_resolved(node, &resolve).map(std::borrow::Cow::Owned)
+    bind_live_frame(frame, node).map(std::borrow::Cow::Owned)
 }
 
 /// Seal a validated tree together with its continuation decision. The last check of a

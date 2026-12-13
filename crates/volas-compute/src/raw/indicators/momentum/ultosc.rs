@@ -7,26 +7,28 @@ use crate::missing;
 use super::try_difference_window;
 
 /// ULTOSC batch computation with a remembered magnitude bound.
-pub fn ultosc_pass_with<S: crate::pass::StateSink>(
-    bars @ [high, low, close]: [&[f64]; 3], periods: [usize; 3], origin: usize, bounded: bool, states: &mut S,
-) -> Vec<f64> {
-    if !crate::missing::same_len(&bars) { return Vec::new(); }
+pub fn ultosc_pass_with(
+    bars @ [high, low, close]: [&[f64]; 3],
+    periods: [usize; 3],
+    origin: usize,
+    bounded: bool,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
+    if !crate::missing::same_len(&bars) { return Ok(Vec::new()); }
     let n = close.len();
     let [p1, p2, p3] = periods;
     let lookback = p1.max(p2).max(p3);
-    if periods.contains(&0) || lookback >= n || origin.checked_add(n - 1).is_none() {
-        return states.output(n, f64::NAN).unwrap_or_default();
+    if periods.contains(&0) || lookback >= n {
+        return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
-    let live = states.resident_bytes();
-    let Some(mut terms) = crate::pass::scratch::<[f64; 2]>(states, n - 1, live) else { return Vec::new(); };
+    let mut terms = workspace.alloc_vec::<[f64; 2]>(n - 1, 0)?;
     ultosc_terms(high, low, close, &mut terms);
-    states.with_resident(terms.capacity() as u128 * size_of::<[f64; 2]>() as u128, |states| {
-        if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
-            ultosc_slide::<true, S>(&terms, bars, periods, lookback, origin, states)
-        } else {
-            ultosc_slide::<false, S>(&terms, bars, periods, lookback, origin, states)
-        }
-    })
+    let slide_ws = workspace.with_resident(terms.capacity() as u128 * size_of::<[f64; 2]>() as u128);
+    if bounded || volas_core::missing::input_fact(terms.as_flattened()).is_bounded() {
+        ultosc_slide::<true>(&terms, bars, periods, lookback, origin, &slide_ws)
+    } else {
+        ultosc_slide::<false>(&terms, bars, periods, lookback, origin, &slide_ws)
+    }
 }
 
 /// The output and the buying-pressure/true-range pair per bar after the first.
@@ -36,42 +38,29 @@ pub fn ultosc_workset(rows: usize, periods: [usize; 3]) -> crate::raw::KernelWor
     crate::raw::KernelWorkset::with_scratch::<[f64; 2]>(rows, terms)
 }
 
-fn ultosc_slide<const BOUNDED: bool, S: crate::pass::StateSink>(
-    terms: &[[f64; 2]], bars: [&[f64]; 3], periods: [usize; 3], lookback: usize, origin: usize, states: &mut S,
-) -> Vec<f64> {
+fn ultosc_slide<const BOUNDED: bool>(
+    terms: &[[f64; 2]],
+    bars: [&[f64]; 3],
+    periods: [usize; 3],
+    lookback: usize,
+    origin: usize,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+) -> volas_core::Result<Vec<f64>> {
     let n = terms.len() + 1;
-    let Some(mut values) = states.output(n, f64::NAN) else { return Vec::new(); };
-    let live = crate::pass::output_resident(states, &values);
-    let spill = match crate::admission::require_workspace(states.workspace(), "ultimate oscillator recovery")
-        .and_then(|ws| crate::admission::admit_wide_spill(lookback, &ws, live, "ultimate oscillator recovery"))
-    {
-        Ok(budget) => budget,
-        Err(error) => {
-            states.allocation_failed(error);
-            return Vec::new();
-        }
-    };
+    let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let live = values.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(lookback, workspace, live)?;
     let mut slides = [Slide::<2>::at(origin); 3];
     let mut wide = [None, None, None];
     let mut slide_recovery = [None, None, None];
     for (row, value) in values.iter_mut().enumerate() {
-        match ultosc_row::<BOUNDED>(
+        *value = ultosc_row::<BOUNDED>(
             |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row,
             &mut slides, &mut wide, &mut slide_recovery, Some(&spill),
-        ) {
-            Ok(computed) => *value = computed,
-            Err(_) => {
-                states.allocation_failed(volas_core::VolasError::Memory(
-                    "cannot reserve ultimate oscillator recovery".into(),
-                ));
-                return Vec::new();
-            }
-        }
-        states.record(row, n, |out| {
-            for slide in &slides { slide.append_state(out); }
-        });
+        )
+        .map_err(|_| volas_core::VolasError::Memory("cannot reserve ultimate oscillator recovery".into()))?;
     }
-    values
+    Ok(values)
 }
 
 // The numerical recurrence needs only the prepared terms. Keep their input
@@ -184,7 +173,7 @@ fn ultosc_wide<'a>(
 
 pub(crate) fn ultosc_step_at(
     periods: [usize; 3], row: usize, bar: impl Fn(usize) -> [f64; 4], state: &[f64], next: &mut [f64],
-    workspace: Option<&volas_core::materialization::AdmittedWorkspace>, resident: u128,
+    workspace: &volas_core::materialization::AdmittedWorkspace, resident: u128,
 ) -> volas_core::Result<Option<f64>> {
     const S: usize = Slide::<2>::STATE;
     let term = |j: usize| ultosc_term_at(bar(j + 1));
@@ -202,10 +191,7 @@ pub(crate) fn ultosc_step_at(
         }
     }
     let lookback = *periods.iter().max().expect("three periods");
-    let ws = workspace.ok_or_else(|| volas_core::VolasError::Memory("cannot reserve ultimate oscillator recovery".into()))?;
-    let spill = crate::admission::admit_wide_spill(
-        lookback, ws, resident, "ultimate oscillator recovery",
-    )?;
+    let spill = crate::admission::admit_wide_spill(lookback, workspace, resident)?;
     let value = ultosc_row::<false>(
         term, &bar, periods, lookback, row, &mut slides,
         &mut [None, None, None], &mut [None, None, None], Some(&spill),
@@ -263,7 +249,8 @@ fn wide_weighted_average_ratio_product(
         .into_iter()
         .filter(|&(_, b, _)| b != 0.0)
         .map(|(a, b, weight)| (Wide::of(a) / Wide::of(b)) * Wide::of(weight));
-    ((volas_numeric::wide::wide_mean(weighted, 1) / Wide::of(divisor)) * Wide::of(factor)).value()
+    let inline = volas_numeric::SpillBudget::new(0);
+    ((volas_numeric::wide::try_wide_mean_in(weighted, 1, &inline).expect("3-term inline wide mean") / Wide::of(divisor)) * Wide::of(factor)).value()
 }
 
 pub fn ultosc_state_admits(periods: [usize; 3], state: &[f64]) -> bool {

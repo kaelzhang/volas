@@ -10,7 +10,8 @@ use volas_compute::resume::{
 use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot, RingTail};
 use volas_compute::{decode_state_count, RetentionPolicy, StateWordArena, StateWords};
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget, StateWorkspace};
-use volas_core::{Column, IndicatorOptions, VolasError};
+use volas_core::{Column, VolasError};
+use volas_compute::IndicatorOptions;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
     let mut plan = MaterializationPlan::new("compute resume test", 1);

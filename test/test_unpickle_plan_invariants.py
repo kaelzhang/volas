@@ -317,7 +317,7 @@ def test_time_frame_toctou_str_column_pass2_mutation_rejected():
     # The open bar has been admitted when the reader inspects window declarations.
     # String column buffers are exact lists and cannot run callbacks as they copy.
     state['window'] = {'window': 2, 'max_lookback': 0, 'declared': _MutatingStrSeq([], 1, mutate_open)}
-    with pytest.raises(ValueError, match='"open" holds other bars than the forming period'):
+    with pytest.raises(ValueError, match='open-period bars do not match the forming period'):
         volas_rs._unpickle(state)
 
 
@@ -357,7 +357,7 @@ def test_time_frame_toctou_window_declared_mutation_rejected(mutate_open):
             'declared': _MutatingStrSeq(['ema:2'], 1, mutate_both),
         },
     }
-    error = '"open" holds other bars than the forming period' if mutate_open else 'not a period start'
+    error = 'open-period bars do not match the forming period' if mutate_open else 'not a period start'
     with pytest.raises(ValueError, match=error):
         volas_rs._unpickle(state)
 
@@ -375,7 +375,7 @@ def test_time_frame_toctou_open_str_column_mutation_rejected():
     opened = state['time_frame']['open']
     columns = opened['columns']
     opened['columns'] = _MutatingColumns(columns, mutate_open)
-    with pytest.raises(ValueError, match='"open" holds other bars than the forming period'):
+    with pytest.raises(ValueError, match='open-period bars do not match the forming period'):
         volas_rs._unpickle(state)
 
     # The current string record rejects callbacks in its payload. The restored

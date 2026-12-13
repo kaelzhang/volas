@@ -1,6 +1,7 @@
 //! Recursive averages with typed input gaps and explicitly initialized activity.
 
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result};
+use volas_core::{Column, MemoryBudget, Result};
+use crate::IndicatorOptions;
 
 use crate::missing::{KernelClock, KernelRow};
 use crate::raw::smoothing::SmoothingCodec;

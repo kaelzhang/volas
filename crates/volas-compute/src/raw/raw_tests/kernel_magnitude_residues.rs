@@ -3,8 +3,8 @@ use crate::raw::indicators::{
     relative_vigor_pass_with, relative_vigor_signal_pass_with, CumulativeVolume, KdjLine,
 };
 use crate::{IndicatorCodec, IndicatorKernel};
-use volas_core::{IndicatorOptions, NanPolicy};
-use crate::pass::States;
+use volas_core::NanPolicy;
+use crate::IndicatorOptions;
 use volas_core::missing::{INPUT_MAGNITUDE_FLOOR, INPUT_MAGNITUDE_LIMIT};
 
 fn bits(values: &[f64]) -> Vec<u64> {
@@ -17,8 +17,8 @@ fn raw_and_in_band_relative_vigor_recover_the_same_weighted_cancellation() {
     let prices = [2.0, 2.0, 2.0, 2.0, 0.0, -big, big, 1.0];
     let zeros = [0.0; 8];
     let ws = crate::raw::codec_test_support::workspace();
-    let raw = crate::pass::ValueSink::run(Some(ws.clone()), |sink| Ok(relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, false, sink))).unwrap();
-    let bounded = crate::pass::ValueSink::run(Some(ws), |sink| Ok(relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, true, sink))).unwrap();
+    let raw = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, false, &ws).unwrap();
+    let bounded = relative_vigor_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, true, &ws).unwrap();
     assert_eq!(bits(&raw[3..]), [1.0_f64.to_bits(); 5], "raw");
     assert_eq!(bits(&bounded[3..]), bits(&raw[3..]), "in band");
 }
@@ -29,13 +29,10 @@ fn in_band_relative_vigor_signal_publishes_the_recovered_value() {
     let prices = [2.0, 2.0, 2.0, 2.0, 0.0, -big, big, 1.0];
     let zeros = [0.0; 8];
     let ws = crate::raw::codec_test_support::workspace();
-    let raw = crate::pass::ValueSink::run(Some(ws.clone()), |sink| Ok(relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, false, sink))).unwrap();
-    let mut states = States::try_with_workspace(vec![], 0, Some(ws)).unwrap();
-    let bounded = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, true, &mut states);
+    let raw = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, false, &ws).unwrap();
+    let bounded = relative_vigor_signal_pass_with(&zeros, &prices, &zeros, &prices, 1, 0, true, &ws).unwrap();
     assert_eq!(bits(&raw[6..]), [1.0_f64.to_bits(); 2], "raw");
     assert_eq!(bits(&bounded[6..]), bits(&raw[6..]), "in band");
-    let state = states.after.unwrap();
-    assert_eq!(bits(&state[state.len() - 3..]), [1.0_f64.to_bits(); 3]);
 }
 
 #[test]
@@ -43,11 +40,11 @@ fn in_band_relative_vigor_preserves_flat_windows_and_infinite_quotients() {
     let zeros = [0.0; 9];
     let close = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let ws = crate::raw::codec_test_support::workspace();
-    let bounded = crate::pass::ValueSink::run(Some(ws.clone()), |sink| Ok(relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 1, 0, true, sink))).unwrap();
+    let bounded = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 1, 0, true, &ws).unwrap();
     assert!(bounded[..3].iter().all(|x| x.is_nan()));
     assert_eq!(bits(&bounded[3..7]), [f64::INFINITY.to_bits(); 4]);
     assert!(bounded[7..].iter().all(|x| x.is_nan()));
-    let no_period = crate::pass::ValueSink::run(Some(ws), |sink| Ok(relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 0, 0, true, sink))).unwrap();
+    let no_period = relative_vigor_pass_with(&zeros, &zeros, &zeros, &close, 0, 0, true, &ws).unwrap();
     assert!(no_period.iter().all(|x| x.is_nan()));
 }
 

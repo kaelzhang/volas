@@ -113,7 +113,7 @@ fn incoming_computed_values_become_complete_admitted_data() {
         .unwrap()
         .into_frame()
         .unwrap();
-    target.append_folded(&folded, true).unwrap();
+    target.append_folded(&folded, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     assert!(source.is_computed("y"));
     assert!(!target.is_computed("y"));
@@ -128,12 +128,12 @@ fn projected_writes_admit_their_own_retained_history() {
     let mut current = before.clone();
 
     let folded = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![7.])], None).unwrap();
-    current.append_folded(&folded, true).unwrap();
+    current.append_folded(&folded, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(current.frame().columns()[0].get_f64(0), 7.);
     assert_eq!(current.lead_rows(), 1);
 
     let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![4.])], None).unwrap();
-    before.append_folded(&rows, false).unwrap();
+    before.append_folded(&rows, false, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(before.height(), 2);
 
     let next = DataFrame::new(
@@ -142,7 +142,7 @@ fn projected_writes_admit_their_own_retained_history() {
         Some(Index::new(None, IndexKind::Range { start: 4, len: 1 }).unwrap()),
     )
     .unwrap();
-    before.append_folded(&next, false).unwrap();
+    before.append_folded(&next, false, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(before.height(), 3);
 }
 
@@ -176,7 +176,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
 
     let rows = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![3.])], None).unwrap();
     left.check_data_rows(&rows).unwrap();
-    assert!(right.append_folded(&rows, true).is_err());
+    assert!(right.append_folded(&rows, true, &mut volas_core::MemoryBudget::host_default()).is_err());
     assert_eq!(right.frame().column("x").unwrap().get_f64(0), 2.);
     assert!(right.is_computed("x"));
 }
@@ -198,7 +198,7 @@ fn append_folded_compacts_dropped_prefix_when_tail_reuses_label() {
         Some(incoming_idx),
     )
     .unwrap();
-    live.append_folded(&incoming, true).unwrap();
+    live.append_folded(&incoming, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     assert_eq!(live.origin(), 1);
     assert_eq!(live.height(), 3);

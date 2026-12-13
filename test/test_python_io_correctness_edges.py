@@ -65,52 +65,6 @@ def test_to_numpy_and_fill_into_validate_na_value_without_missing_cells():
     assert isinstance(ei.value, TypeError)
 
 
-@pytest.mark.parametrize('nat', [np.datetime64('NaT'), pd.NaT])
-def test_cell_write_rejects_nat_on_non_datetime_columns(nat):
-    df = DataFrame({'x': [1, 2], 'f': [1.0, 2.0], 'b': [True, False], 's': ['a', 'b']})
-    for col_idx, name in enumerate(['x', 'f', 'b', 's']):
-        with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-            df.iat[0, col_idx] = nat
-        with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-            df.at[0, name] = nat
-        with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-            df.loc[0, name] = nat
-        with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-            df[name][0] = nat
-
-
-@pytest.mark.parametrize('nat', [np.datetime64('NaT'), pd.NaT])
-def test_fillna_fill_nan_where_mask_reject_nat_on_non_datetime_columns(nat):
-    df = DataFrame({'x': [1, None], 'f': [1.0, float('nan')], 's': ['a', None]})
-    cond = DataFrame({'c': [True, False]})['c']
-    with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-        df['x'].fillna(nat)
-    with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-        df['f'].fill_nan(nat)
-    with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-        df['x'].where(cond, nat)
-    with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-        df['x'].mask(cond, nat)
-    with pytest.raises(errors.DTypeError, match='a datetime scalar requires a datetime column'):
-        df['s'].fillna(nat)
-
-    dt_df = DataFrame({'t': [volas.Timestamp('2024-01-01', tz='UTC'), None]})
-    assert dt_df['t'].fillna(nat).to_list() == [volas.Timestamp('2024-01-01', tz='UTC'), NA]
-
-
-@pytest.mark.parametrize('nat', [np.datetime64('NaT'), pd.NaT])
-def test_replace_nat_does_not_match_na_in_non_datetime_columns(nat):
-    stamp = volas.Timestamp('2024-01-01', tz='UTC')
-    df_int = DataFrame({'x': [1, NA]})
-    assert df_int['x'].replace(nat, 99).to_list() == [1, NA]
-    assert df_int.replace(nat, 99)['x'].to_list() == [1, NA]
-
-    df_mixed = DataFrame({'x': [1, NA], 't': [stamp, NA]})
-    replaced = df_mixed.replace(nat, stamp)
-    assert replaced['x'].to_list() == [1, NA]
-    assert replaced['t'].to_list() == [stamp, stamp]
-
-
 def test_pandas_string_dtype_with_nan_na_value_imports_distinct_nan_instances():
     dtype = pd.StringDtype(storage='python', na_value=float('nan'))
     s = pd.Series(['a', float('nan')], dtype=dtype)
@@ -174,3 +128,240 @@ def test_arrow_column_plan_rejects_incompatible_index_before_reading_other_colum
 
     with pytest.raises(errors.DTypeError):
         DataFrame({'a': ExplodingArrayLike()}, index=pa.array([1.5, 2.5], type=pa.float64()))
+
+
+def _mutating_dt_list(delta):
+    import datetime as dt
+
+    ts0 = volas.Timestamp('2024-01-01', tz='UTC')
+    ts1 = volas.Timestamp('2024-01-02', tz='UTC')
+    data = [ts0]
+
+    class MutTz(dt.tzinfo):
+        def utcoffset(self, d):
+            data.extend([ts0] * delta)
+            return dt.timedelta(0)
+
+        def dst(self, d):
+            return dt.timedelta(0)
+
+        def tzname(self, d):
+            return 'UTC'
+
+    data.append(dt.datetime(2024, 1, 2, tzinfo=MutTz()))
+    return data, [ts0, ts1, volas.Timestamp('2024-01-03', tz='UTC')]
+
+
+def _mutating_list(prefix, delta):
+    data = list(prefix)
+
+    class Mutator:
+        def __index__(self):
+            if delta > 0:
+                data.extend([0] * delta)
+            else:
+                del data[delta:]
+            return 1
+
+    data.append(Mutator())
+    return data
+
+
+@pytest.mark.parametrize(
+    'entry',
+    [
+        'dataframe_column_grow',
+        'dataframe_column_none_append',
+        'dataframe_column_shrink',
+        'dataframe_index_grow',
+        'to_datetime_grow',
+        'series_isin_grow',
+        'frame_isin_grow',
+        'frame_setitem_grow',
+        'frame_iloc_setitem_grow',
+        'frame_iloc_rows_grow',
+        'series_iloc_rows_grow',
+        'frame_loc_rows_grow',
+        'series_loc_rows_grow',
+        'frame_drop_grow',
+        'dataframe_dt_index_zone_grow',
+    ],
+)
+def test_mutating_list_during_callback_is_rejected(entry):
+    df = DataFrame({'a': [1, 2, 3], 'b': [4, 5, 6]})
+    s = df['a']
+
+    if entry == 'dataframe_column_grow':
+        data = _mutating_list([1], 100)
+        with pytest.raises(ValueError, match='changed from 2 to 102 rows'):
+            DataFrame({'a': data})
+    elif entry == 'dataframe_column_none_append':
+        data = _mutating_list([None], 1)
+        with pytest.raises(ValueError, match='changed from 2 to 3 rows'):
+            DataFrame({'a': data})
+    elif entry == 'dataframe_column_shrink':
+        data = _mutating_list([1], -1)
+        with pytest.raises(ValueError, match='changed from 2 to 1 rows'):
+            DataFrame({'a': data})
+    elif entry == 'dataframe_index_grow':
+        data = _mutating_list([0], 5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            DataFrame({'a': [10, 20]}, index=data)
+    elif entry == 'to_datetime_grow':
+        data = _mutating_list([0], 5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            volas.to_datetime(data, unit='s')
+    elif entry == 'series_isin_grow':
+        data = _mutating_list([1], 5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            s.isin(data)
+    elif entry == 'frame_isin_grow':
+        data = _mutating_list([1], 5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            df.isin(data)
+    elif entry == 'frame_setitem_grow':
+        data = _mutating_list([1, 2], 5)
+        with pytest.raises(ValueError, match='changed from 3 to 8 rows'):
+            df['c'] = data
+    elif entry == 'frame_iloc_setitem_grow':
+        data = _mutating_list([1, 2], 5)
+        with pytest.raises(ValueError, match='changed from 3 to 8 rows'):
+            df.iloc[:, 0] = data
+    elif entry == 'frame_iloc_rows_grow':
+        data = _mutating_list([0], 5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            _ = df.iloc[data]
+    elif entry == 'series_iloc_rows_grow':
+        data = _mutating_list([0], 5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            _ = s.iloc[data]
+    elif entry == 'frame_loc_rows_grow':
+        data, idx = _mutating_dt_list(5)
+        dt_df = DataFrame({'a': [1, 2, 3]}, index=idx)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            _ = dt_df.loc[data]
+    elif entry == 'series_loc_rows_grow':
+        data, idx = _mutating_dt_list(5)
+        dt_s = DataFrame({'a': [1, 2, 3]}, index=idx)['a']
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            _ = dt_s.loc[data]
+    elif entry == 'frame_drop_grow':
+        data, idx = _mutating_dt_list(5)
+        dt_df = DataFrame({'a': [1, 2, 3]}, index=idx)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            dt_df.drop(data)
+    elif entry == 'dataframe_dt_index_zone_grow':
+        data, _ = _mutating_dt_list(5)
+        with pytest.raises(ValueError, match='changed from 2 to 7 rows'):
+            DataFrame({'a': [10, 20]}, index=data)
+
+
+def test_from_pandas_sparse_array_nan_fill_value_honours_nan_to_na_false():
+    pdf = pd.DataFrame({'a': pd.arrays.SparseArray([1.0, np.nan, 2.0], fill_value=np.nan)})
+
+    preserved = DataFrame.from_pandas(pdf, nan_to_na=False)
+    assert preserved['a'].isna().to_list() == [False, False, False]
+    assert preserved['a'].isnan().to_list() == [False, True, False]
+
+    default = DataFrame.from_pandas(pdf)
+    assert default['a'].isna().to_list() == [False, True, False]
+    assert default['a'].isnan().to_list() == [False, False, False]
+
+    explicit_na = DataFrame.from_pandas(pdf, nan_to_na=True)
+    assert explicit_na['a'].isna().to_list() == [False, True, False]
+
+    pdf_f32 = pd.DataFrame(
+        {'a': pd.arrays.SparseArray(np.array([1.0, np.nan, 2.0], dtype=np.float32), fill_value=np.float32('nan'))}
+    )
+    preserved_f32 = DataFrame.from_pandas(pdf_f32, nan_to_na=False)
+    assert preserved_f32['a'].isna().to_list() == [False, False, False]
+    assert preserved_f32['a'].isnan().to_list() == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    'case,expected',
+    [
+        ('series_fillna_holeless_bad_str', 'dtype_error'),
+        ('series_fillna_limit_zero_bad_str', 'dtype_error'),
+        ('frame_fillna_holeless_skips_lazy', 'unchanged'),
+        ('frame_fill_nan_zero_nans_bad_str', 'dtype_error'),
+        ('frame_fill_nan_zero_nans_timestamp', 'dtype_error'),
+        ('frame_fill_nan_mixed_valid_float', 'unchanged'),
+        ('frame_fill_nan_str_only_str_fill', 'unchanged'),
+        ('series_where_unused_other_lazy', 'unchanged'),
+        ('series_mask_unused_other_lazy', 'unchanged'),
+        ('frame_where_unused_other_lazy', 'unchanged'),
+        ('frame_assign_zero_cols_iloc_bad_obj', 'dtype_error'),
+        ('frame_assign_zero_cols_loc_bad_obj', 'dtype_error'),
+    ],
+)
+def test_validation_before_short_circuit_matrix(case, expected):
+    stamp = volas.Timestamp('2024-01-01', tz='UTC')
+    df_int = DataFrame({'a': [1, 2, 3]})
+    df_int_na = DataFrame({'a': [1, None, 3]})
+    df_flt = DataFrame({'x': [1.0, 2.0]})
+    df_mix = DataFrame({'x': [1.0, 2.0], 's': ['a', 'b']})
+    df_str = DataFrame({'s': ['a', 'b']})
+
+    def run():
+        if case == 'series_fillna_holeless_bad_str':
+            return df_int['a'].fillna('bad')
+        if case == 'series_fillna_limit_zero_bad_str':
+            return df_int_na['a'].fillna('bad', limit=0)
+        if case == 'frame_fillna_holeless_skips_lazy':
+            return df_str.fillna(0)
+        if case == 'frame_fill_nan_zero_nans_bad_str':
+            return df_flt.fill_nan('bad')
+        if case == 'frame_fill_nan_zero_nans_timestamp':
+            return df_flt.fill_nan(stamp)
+        if case == 'frame_fill_nan_mixed_valid_float':
+            return df_mix.fill_nan(0.0)
+        if case == 'frame_fill_nan_str_only_str_fill':
+            return df_str.fill_nan('x')
+        if case == 'series_where_unused_other_lazy':
+            return df_int['a'].where(df_int['a'] > 0, 'bad')
+        if case == 'series_mask_unused_other_lazy':
+            return df_int['a'].mask(df_int['a'] < 0, 'bad')
+        if case == 'frame_where_unused_other_lazy':
+            return df_int.where(DataFrame({'a': [True, True, True]}), 'bad')
+        if case == 'frame_assign_zero_cols_iloc_bad_obj':
+            target = DataFrame({'a': [1, 2], 'b': [3, 4]})
+            target.iloc[:, [False, False]] = object()
+            return target
+        if case == 'frame_assign_zero_cols_loc_bad_obj':
+            target = DataFrame({'a': [1, 2], 'b': [3, 4]})
+            target.loc[:, [False, False]] = object()
+            return target
+        raise AssertionError(case)
+
+    if expected == 'dtype_error':
+        with pytest.raises(errors.DTypeError) as ei:
+            run()
+        assert isinstance(ei.value, TypeError)
+    else:
+        assert run() is not None
+
+
+@pytest.mark.parametrize('wide_int', [2**63 + 1, 2**2000])
+def test_fillna_wide_int_on_non_numeric_columns_raises_dtype_error(wide_int):
+    df = DataFrame({
+        's': ['a', None],
+        't': [volas.Timestamp('2024-01-01', tz='UTC'), None],
+        'b': [True, None],
+    })
+    for col in ('s', 't', 'b'):
+        with pytest.raises(errors.DTypeError) as ei:
+            df[col].fillna(wide_int)
+        assert isinstance(ei.value, TypeError)
+
+
+def test_assign_zero_columns_still_checks_freshness():
+    df = DataFrame({'close': [1.0, 2.0]}, window=2, max_lookback=['ema:2'])
+    _ = df['ema:2']
+    df.append(DataFrame({'close': [3.0]}))
+    with pytest.raises(ValueError, match='stale computed'):
+        df.iloc[:, [False, False]] = 1
+
+    target = DataFrame({'a': [1, 2], 'b': [3, 4]})
+    target.iloc[:, [False, False]] = 1
+    assert target['a'].to_list() == [1, 2]

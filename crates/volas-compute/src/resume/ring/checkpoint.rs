@@ -196,8 +196,8 @@ impl WindowSpec {
     fn inspect_numerators(self, exact: &mut [Numerator; 4], sample: Sample, index: usize) {
         self.add_exact(&mut exact[0], sample, 1.0, 1);
         match self.kind {
-            WindowKind::Average(2) => self.add_exact(&mut exact[1], sample, 1.0, index + 1),
-            WindowKind::Average(5) => {
+            WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) => self.add_exact(&mut exact[1], sample, 1.0, index + 1),
+            WindowKind::Average(crate::raw::indicators::FiniteKind::Trima) => {
                 let half = self.period.div_ceil(2);
                 self.add_exact(&mut exact[1], sample, 1.0, (index + 1).min(self.period - index));
                 if index < half { self.add_exact(&mut exact[2], sample, 1.0, 1); }

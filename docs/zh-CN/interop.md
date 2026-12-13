@@ -2,7 +2,7 @@
 
 本指南说明 DataFrame / Series 的构造和导出，以及 Row 的边界表示。选择和写入时会校验布尔 Series 键的索引；布尔 `MaskedArray` 的掩蔽槽按 `volas.NA` 处理，读取时仅选择 `True` 行，写入赋值时抛出 `ValueError`。相等检查包含索引，并拒绝混合无时区与有时区的 datetime 索引。返回[中文 README](../../README.zh-CN.md)。
 
-显式指定 NumPy dtype 和 `na_value` 时，仅转换有效槽，`na_value` 在目标数组中填充；缺失载荷不触发转换错误或警告，全缺失列也如此。例如 `DataFrame({'qty': [1, None]})['qty'].to_numpy(dtype='float64', na_value=0.5)` 返回 `[1.0, 0.5]`。原生整数直接转换，`dtype='int64', na_value=0` 保留超过 2⁵³ 的整数精度；NumPy 调用失败会把原异常传播给调用方。Frame、Series 和 `exec` 的未定宽文本 dtype（`U` / `str` / `S`）保留 NumPy 对有效槽解析的宽度，并按填充值需要扩宽；`U2` 等显式宽度保留用户指定宽度，遵循 NumPy 的截断行为。分配前保留转换所得的实际 dtype：通用 `datetime64` / `M` 保留 datetime 源的 `ns` 单位（将 datetime 列导出为 `timedelta64` / `m`，或将浮点或布尔列导出为 `datetime64` / `timedelta64`，则在读取任何行前抛出 `DTypeError`），`V` / `V0` 保留原生 itemsize；全缺失列通过源 dtype 的空数组交给 NumPy 解析，不读取缺失载荷。
+显式指定 NumPy dtype 和 `na_value` 时，仅转换有效槽，`na_value` 在目标数组中填充；缺失载荷不触发转换错误或警告，全缺失列也如此。例如 `DataFrame({'qty': [1, None]})['qty'].to_numpy(dtype='float64', na_value=0.5)` 返回 `[1.0, 0.5]`。原生整数直接转换，`dtype='int64', na_value=0` 保留超过 2⁵³ 的整数精度；NumPy 调用失败会把原异常传播给调用方。Frame、Series 和 `exec` 的未定宽文本 dtype（`U` / `str` / `S`）保留 NumPy 对有效槽解析的宽度，并按填充值需要扩宽；`U2` 等显式宽度保留用户指定宽度，遵循 NumPy 的截断行为。分配前保留转换所得的实际 dtype：通用 `datetime64` / `M` 保留 datetime 源的 `ns` 单位（将 datetime 列导出为 `timedelta64` / `m`，或将浮点或布尔列导出为 `datetime64` / `timedelta64`，则在读取任何行前抛出 `DTypeError`）；NumPy void 目标（包括无字段的普通 void 如 `'V'`、`'V0'`、定宽 `np.void` 以及带字段的结构化 / 记录 void 及其子数组包装）在所有导出入口（`to_numpy`、`__array__`、`exec`、`fill_into`）上均先于缺失值检查抛出 `UnsupportedDTypeError`（`TypeError`），如需原始字节请先导出再调用 `.to_numpy().view(...)`；全缺失列通过源 dtype 的空数组交给 NumPy 解析，不读取缺失载荷。
 
 ### DataFrame.from_pandas(pdf) -> DataFrame
 
@@ -165,7 +165,7 @@ t.dt.floor('15min')        # 对齐到 15 分钟 bar
 
 `Series.from_arrow(data, name=None, *, copy=False, max_bytes=None, nan_to_na=None) -> Series`
 
-**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`，例如 `pyarrow.Array`、polars `Series`，也接受 `pyarrow.ChunkedArray`。多个 chunk 在导入预算内物化为一列。默认 `copy=False` 借用匹配的数值与 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
+**volas 独有的静态方法**——从任何实现 Arrow **C-Data** 数组协议（`__arrow_c_array__`）的对象构造 `Series`，例如 `pyarrow.Array`，也接受 `pyarrow.ChunkedArray`。多个 chunk 在导入预算内物化为一列。默认 `copy=False` 借用匹配的数值与 ns-datetime 缓冲区，结果带一个全新的 `RangeIndex`；`copy=True` 创建 owned 快照。Arrow 数据不可变；在任何导入对象或视图存活期间，生产方及所有别名都不得再写借用内存。需转换的布局仍会复制。格式错误的数组抛出 `ValueError`，与 [`DataFrame.from_arrow`](#dataframefrom_arrow) 相同。
 
 - **data** 实现 `__arrow_c_array__` 的对象或 `pyarrow.ChunkedArray`。输入类型不满足要求时抛出 `TypeError`。
 - **name?** `str | None = None` 结果 `Series` 的名字。

@@ -103,7 +103,7 @@ fn replaced(column: Column) -> LiveFrame {
     )
     .unwrap();
     let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![5.0])], None).unwrap();
-    df.append_folded(&bar, true).unwrap();
+    df.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df
 }
 
@@ -317,7 +317,7 @@ fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
     let append = |df: &mut LiveFrame| {
         df.append_rows(
             &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap(),
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     };
     append(&mut df);
@@ -354,7 +354,7 @@ fn a_panicking_closure_hands_the_session_back_unchanged() {
         let append = |df: &mut LiveFrame| {
             df.append_rows(
                 &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap(),
-            )
+             &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         };
         append(&mut df);
@@ -428,7 +428,7 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
     let add_row = |df: &mut LiveFrame| {
         df.append_rows(
             &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![5.0])], None).unwrap(),
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     };
     for sharing in 0..2 {

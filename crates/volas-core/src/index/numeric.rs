@@ -124,6 +124,7 @@ impl Index {
     /// labels without converting labels to `f64`; unordered indexes require each
     /// present bound to equal an existing label and otherwise return
     /// [`NumericSlice::MissingBound`] so callers format error text outside core.
+    #[doc(hidden)]
     pub fn numeric_label_slice(
         &self,
         lo: Option<IntBound>,

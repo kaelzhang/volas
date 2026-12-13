@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import NA, DataFrame, Timestamp, to_datetime
+from volas import NA, DataFrame, DTypeError, Timestamp, to_datetime
 
 
 @pytest.mark.parametrize("unit,raw", [
@@ -82,7 +82,8 @@ def test_datetime_replace_and_fill_use_datetime_cell_admission():
     with pytest.raises(TypeError, match="fill for a datetime column"):
         series.fillna(0)
     assert series.replace(0, "2024-01-01").equals(series)
-    assert series.isin([0]).to_list() == [False, False]
+    with pytest.raises(DTypeError):
+        series.isin([0])
     filled = series.fillna(np.datetime64("2024-01-01"))
     assert filled.to_list() == [Timestamp(0, tz="UTC"), Timestamp("2024-01-01", tz="UTC")]
 
@@ -560,8 +561,10 @@ def cells(series):
 @pytest.mark.parametrize("original", [Timestamp("2024-01-01"), 1.5, 7, "a", True], ids=["datetime", "float", "int", "str", "bool"])
 @pytest.mark.parametrize("entry", NAT_WRITES + NAT_OPERANDS)
 def test_nat_scalars_are_missing_cells(entry, original, nat):
-    if entry == "construct" and not isinstance(original, Timestamp):
-        pytest.skip("a list infers its dtype from the present values")
+    if not isinstance(original, Timestamp) and entry != "broadcast":
+        with pytest.raises(DTypeError):
+            nat_outcome(entry, original, nat)
+        return
     outcome = nat_outcome(entry, original, nat)
     if entry == "broadcast":
         # a NaT is a missing cell of the datetime kind: the new column is datetime
@@ -607,7 +610,8 @@ def test_nat_infers_a_datetime_column(nat):
         column = DataFrame({"x": cells})["x"]
         assert column.dtype == "datetime64[ns]"
         assert column.isna().to_list() == [not isinstance(cell, Timestamp) for cell in cells]
-    assert DataFrame({"x": [1, nat]})["x"].to_list() == [1, NA]
+    with pytest.raises(DTypeError):
+        DataFrame({"x": [1, nat]})
     assert DataFrame({"x": [NA, NA]}).dtypes["x"] == "float64"
 
 

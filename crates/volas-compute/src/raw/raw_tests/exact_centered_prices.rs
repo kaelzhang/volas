@@ -53,7 +53,8 @@ fn dense_squeeze_momentum_retains_the_periodic_anchor_bits() {
 #[test]
 fn squeeze_momentum_uses_the_same_residual_fit_after_compacting_missing_rows() {
     use crate::indicators::ttm_squeeze_momentum;
-    use volas_core::{Clock, Column, IndicatorOptions, MemoryBudget, Validity};
+    use volas_core::{Column, MemoryBudget, Validity};
+    use crate::{Clock, IndicatorOptions};
 
     let prices: Vec<_> = (0..64).map(|row| 100.0 + (f64::from(row) * 0.3).sin() * 2.0).collect();
     let bar = |offset, start: usize| {
@@ -161,9 +162,7 @@ fn cci_avoids_typical_price_rounding_distortion_on_narrow_and_extreme_ranges() {
     let close = [1.0, 1.0, 1.0, 1.0 + u];
 
     let full = cci_prod(&high, &low, &close, 3, 0);
-    let bounded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
-        Ok(ind::cci_pass_with(&high, &low, &close, 3, 0, true, sink))
-    }).unwrap();
+    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[0].is_nan() && full[1].is_nan());
     assert_eq!(full[2], 100.0);
     assert_eq!(full[3], 100.0);
@@ -207,16 +206,14 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     let volume = [1.0, 1e6, 1.0];
 
     let full = mfi_prod(&high, &low, &close, &volume, 2, 0);
-    let banded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
-        Ok(ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), sink))
-    }).unwrap();
+    let banded = ind::mfi_pass_with(&high, &low, &close, &volume, 2, 0, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[0].is_nan() && full[1].is_nan());
     assert!((full[2] - 99.9999000001).abs() < 1e-10, "mfi={}", full[2]);
     assert_bits_eq("mfi banded vs full", &banded, &full);
 
     let mfi_codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::MoneyFlowIndex { period: 2 },
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     )
     .unwrap();
     let ws = super::test_ws(1 << 16);
@@ -228,7 +225,7 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
     );
     let mut state = mfi_codec.capture(&[&hc, &lc, &cc, &vc], 0, 0..2, &ws).unwrap();
     let step = super::unwrap_step(
-        mfi_codec.advance_row(&mut state, 2, &[Some(high[2]), Some(low[2]), Some(close[2]), Some(volume[2])], volas_core::Clock::Observations, &ws).unwrap(),
+        mfi_codec.advance_row(&mut state, 2, &[Some(high[2]), Some(low[2]), Some(close[2]), Some(volume[2])], crate::Clock::Observations, &ws).unwrap(),
     )
     .unwrap();
     assert_eq!(step.to_bits(), full[2].to_bits());
@@ -265,9 +262,7 @@ fn mfi_preserves_exact_typical_price_direction_on_narrow_and_extreme_ranges() {
 
     // Mixed-sign cancellation bars where naive (H + L + C) loses the middle term.
     let mix = mfi_prod(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0);
-    let mix_banded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
-        Ok(ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), sink))
-    }).unwrap();
+    let mix_banded = ind::mfi_pass_with(&[1e17; 4], &[3.0, 6.0, 9.0, 12.0], &[-1e17; 4], &[10.0; 4], 2, 0, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
     assert_eq!(mix[2], 100.0);
     assert_eq!(mix[3], 100.0);
     assert_bits_eq("mfi mixed-sign banded vs full", &mix_banded, &mix);
@@ -285,7 +280,7 @@ fn emv_avoids_midpoint_rounding_before_bar_to_bar_difference() {
     let want2 = 1e8 * u * u;
 
     let full = emv_prod(&high, &low, &volume, 1, 0);
-    let banded = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(InputFact::WithinBand), &mut ());
+    let banded = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[0].is_nan());
     assert!((full[1] - want1).abs() <= want1 * 1e-14, "bar1 got={} want={want1}", full[1]);
     assert!((full[2] - want2).abs() <= want2 * 1e-14, "bar2 got={} want={want2}", full[2]);
@@ -375,14 +370,14 @@ fn dpo_preserves_sma_rounding_residual_in_displaced_difference() {
 
         let dpo_codec = crate::IndicatorCodec::new(
             crate::IndicatorKernel::DetrendedPrice { period: 3 },
-            volas_core::IndicatorOptions::default(),
+            crate::IndicatorOptions::default(),
         )
         .unwrap();
         let ws = super::test_ws(1 << 16);
         let col = volas_core::Column::f64(close.to_vec());
         let mut state = dpo_codec.capture(&[&col], 0, 0..2, &ws).unwrap();
         let step = super::unwrap_step(
-            dpo_codec.advance_row(&mut state, 2, &[Some(close[2])], volas_core::Clock::Observations, &ws).unwrap(),
+            dpo_codec.advance_row(&mut state, 2, &[Some(close[2])], crate::Clock::Observations, &ws).unwrap(),
         )
         .unwrap();
         assert_eq!(step.to_bits(), full[2].to_bits());
@@ -498,9 +493,7 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
         0,
     );
     let full = cci_prod(&high, &low, &close, 3, 0);
-    let bounded = crate::pass::ValueSink::run(Some(crate::raw::codec_test_support::workspace()), |sink| {
-        Ok(ind::cci_pass_with(&high, &low, &close, 3, 0, true, sink))
-    }).unwrap();
+    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[2] < 0.0, "expected negative CCI, got {}", full[2]);
     assert_eq!(full[2].to_bits(), ctrl[2].to_bits());
     assert_bits_eq("cci sign-flip bounded vs full", &bounded, &full);
@@ -652,7 +645,8 @@ fn cci_recovery_is_prefix_invariant_and_matches_incremental_step() {
 #[test]
 fn cci_keeps_infinite_windows_valid_and_recovers_after_eviction() {
     use crate::resume::{IndicatorCodec, IndicatorKernel};
-    use volas_core::{Clock, Column, IndicatorOptions, MaterializationPlan, MemoryBudget};
+    use volas_core::{Column, MaterializationPlan, MemoryBudget};
+    use crate::{Clock, IndicatorOptions};
 
     let mut budget = MemoryBudget::host_default();
     let mut plan = MaterializationPlan::new("CCI checkpoint", 5);

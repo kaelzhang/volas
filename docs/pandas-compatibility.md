@@ -86,8 +86,10 @@ s.ewm(com=|span=|halflife=|alpha=, min_periods=0, adjust=True, ignore_na=False, 
 .mean() .sum() .var(bias=False) .std(bias=False) .corr(other) .cov(other, bias=False)
 ```
 
-With `min_periods=0`, empty rolling / expanding windows return 0 for `sum`
-and `nunique`; statistics without an empty identity remain missing. Rolling,
+With `min_periods=0`, empty rolling / expanding windows return 0 for `nunique`,
+and return 0 for `sum` when `min_count=0` is also requested (with the default
+`min_count=1`, an empty `sum` window remains missing); statistics without an
+empty identity remain missing. Rolling,
 expanding and EWM count valid observations, including infinity. Valid NaN is
 handled by `nan_policy`. The generic windows advance by row position.
 `min_periods` gates availability and `min_count` gates participation in a
@@ -143,7 +145,7 @@ bound as no bound. Bool values compare with bounds as `0` and `1`. A bound other
 than `0` or `1` promotes the bool column to float64 and preserves its validity.
 A float32 column clipped to a bound outside the float32 range gives float64.
 Text `astype('float32')` rounds directly to float32. Numeric text that overflows
-raises `ValueError`, while signed or unsigned `inf` and `infinity` literals are
+raises `OutOfBoundsError` (a subclass of `OverflowError`), while signed or unsigned `inf` and `infinity` literals are
 accepted case-insensitively. `rank` preserves NA and valid NaN. Percentile
 ranks divide by the ordinary value count, or by the largest dense rank for
 `method="dense"`. `sort_values` places NaN and NA independently through
@@ -351,6 +353,11 @@ Either is a contiguous selection, so cached directive columns continue on it (se
 Both period endpoints, including the exclusive end, must fit in `datetime64[ns]`
 in the index's time zone. An out-of-range endpoint raises `OverflowError` for
 `.loc` and `df[lo:hi]`. If assignment raises this error, the source data keeps its values.
+Datetime text with nonzero fractional digits beyond nanoseconds (position 10+) lies
+strictly between consecutive nanosecond grid points `floor` and `ceil = floor + 1 ns`:
+exact label lookup (`df.loc[T]`, `s.loc[T]`, `s.at[T]`) raises `KeyError`, while slicing
+`loc[T:]` starts at the first label `>= T` (`ceil`) and `loc[:T]` ends at the last label
+`<= T` (`floor`). Trailing zeros past 9 fractional digits remain exact.
 
 A **column** selection
 (`df[['close', 'ma:5']]`, `df.loc[:, cols]`) and a value transform (`fillna`, `abs`,
@@ -469,15 +476,34 @@ read as bare numbers.
 A datetime cell accepts a `Timestamp`, Python date or datetime, NumPy datetime64
 scalar, datetime string, or missing value. A NaT scalar (`pd.NaT`,
 `np.datetime64('NaT')`, as `to_pandas()` and `to_numpy()` export a missing
-instant) is a missing value in every cell entry: writes, `append`, fills,
-`where` / `mask`, `replace`, `isin` and list construction. A NaT assigned to a whole column or listed
-without other values gives a datetime column. Series and DataFrame comparisons with
-datetime columns require a datetime scalar or datetime string. This rule also
-applies to datetime replacement values and fills. A bare number still represents
-epoch nanoseconds when passed to `Timestamp` or used as a datetime index label.
+instant) is a datetime-typed missing value: it is missing on datetime columns,
+while on any non-datetime column (`float64`, `float32`, `int64`, `int32`, `bool`,
+`str`) it raises `DTypeError` in cell writes (`loc` / `iloc` / `at` / `iat` /
+`__setitem__`), `append`, lists mixing NaT with non-datetime values, `fillna`,
+`where` / `mask`, `replace` (both `to_replace` and replacement), `isin`,
+arithmetic, bitwise operations, and comparisons. Assigning NaT to a whole column
+or listing only NaT (with optional `None` / `NA`) still infers a new datetime
+column. Datetime cells accept `NaT` text case-insensitively.
 
-Datetime cells accept `NaT` text case-insensitively. NaT scalars in arithmetic
-or bitwise operations with a non-datetime column raise `TypeError`.
+Series and DataFrame comparisons with datetime columns require a datetime scalar
+or datetime string. This rule also applies to datetime replacement values and
+fills. A bare number still represents epoch nanoseconds when passed to
+`Timestamp` or used as a datetime index label.
+
+`isin` follows `==` admission (`isin([a, b])` means `== a or == b`) on both
+`Series` and `DataFrame`: on a datetime column, datetime text is parsed with the
+same time-zone rules as `==` (unparseable text raises `ValueError`, sub-nanosecond
+text never matches), while integer values raise `DTypeError`; text values against
+numeric/bool columns and numeric values against `str` columns raise `DTypeError`.
+Numeric int/float equality and `bool` 0/1 promotion against numbers are preserved.
+
+Datetime text with nonzero digits beyond nanosecond precision (fractional position
+10+) raises `PrecisionLossError` on value creation and writes (`to_datetime`,
+`astype`, CSV parse, cell write, `Timestamp`, and decimal epoch text; trailing
+zeros remain exact). Comparing a datetime column against such text (`>=`, `>`,
+`<=`, `<`, `==`, `!=`) evaluates exactly against `floor` and `ceil = floor + 1 ns`:
+`>=` and `>` test `>= ceil`, `<=` and `<` test `<= floor`, `==` is all `False`,
+and `!=` is all `True`, while missing cells keep the standard NA comparison result.
 
 Writing a fractional value into an integer column **raises** — the int dtype is
 kept, and a lossy write errors rather than silently widening to float (see

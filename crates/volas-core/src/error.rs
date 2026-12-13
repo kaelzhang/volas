@@ -144,6 +144,7 @@ fn write_quoted_list(f: &mut fmt::Formatter<'_>, names: &[String]) -> fmt::Resul
 impl ValueConflict {
     /// Core English sentence shared by `Display` and language-binding hints,
     /// without trailing punctuation or binding-specific suffixes.
+    #[doc(hidden)]
     pub fn write_lead(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CachedDirectiveUsesBuiltinCommand { column, command, cached } => {
@@ -185,6 +186,7 @@ impl ValueConflict {
     }
 
     /// Return [`Self::write_lead`] as an owned string.
+    #[doc(hidden)]
     pub fn lead(&self) -> String {
         struct Lead<'a>(&'a ValueConflict);
         impl fmt::Display for Lead<'_> {
@@ -242,6 +244,7 @@ macro_rules! impl_volas_error_tables {
 
         impl VolasError {
             /// Transform the error's detail message while keeping its domain variant.
+            #[doc(hidden)]
             pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
                 match self {
                     $(Self::$variant(m) => Self::$variant(f(m)),)*
@@ -254,6 +257,7 @@ macro_rules! impl_volas_error_tables {
             ///
             /// Use this when embedding a [`VolasError`] detail inside another error
             /// message across crate boundaries instead of `Display` / `to_string()`.
+            #[doc(hidden)]
             pub fn detail(&self) -> Cow<'_, str> {
                 match self {
                     $(Self::$variant(m) => Cow::Borrowed(m.as_str()),)*
@@ -266,6 +270,7 @@ macro_rules! impl_volas_error_tables {
             ///
             /// Returns `None` for [`VolasError::Io`], which is not a cacheable computation
             /// error and must not silently round-trip as another exception class.
+            #[doc(hidden)]
             pub fn state_parts(&self) -> Option<(&'static str, String)> {
                 Some(match self {
                     $(Self::$variant(m) => ($tag, m.clone()),)*
@@ -294,11 +299,13 @@ for_message_variants!(impl_volas_error_tables);
 
 impl VolasError {
     /// Wrap a structured [`ValueConflict`] in a [`VolasError`].
+    #[doc(hidden)]
     pub fn value_conflict(conflict: ValueConflict) -> Self {
         Self::ValueConflict(Box::new(conflict))
     }
 
     /// The failure `error` of a file operation on `path`.
+    #[doc(hidden)]
     pub fn io(error: &std::io::Error, path: &std::path::Path) -> VolasError {
         // the OS text without Rust's " (os error N)" suffix: the number is carried apart
         let message = match error.raw_os_error() {
@@ -309,16 +316,19 @@ impl VolasError {
     }
 
     /// Replace the error's detail message while keeping its domain variant.
+    #[doc(hidden)]
     pub fn with_message(self, message: String) -> Self {
         self.map_message(|_| message)
     }
 
     /// Prefix the error's detail message with `column "<name>": ` while keeping its domain variant.
+    #[doc(hidden)]
     pub fn with_column(self, name: &str) -> Self {
         self.map_message(|m| format!("column {name:?}: {m}"))
     }
 
     /// Prefix the error's detail message with `column "<name>": ` when a column name is present.
+    #[doc(hidden)]
     pub fn with_optional_column(self, name: Option<&str>) -> Self {
         match name {
             Some(name) => self.with_column(name),

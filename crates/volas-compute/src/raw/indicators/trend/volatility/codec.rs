@@ -286,6 +286,10 @@ impl VolatilityCodec {
         matches!(self.projection, Projection::Band(..) | Projection::Width(_))
     }
 
+    pub(crate) fn is_memoryless_tr(self) -> bool {
+        self.atr_period == 1 && matches!(self.projection, Projection::Atr | Projection::Natr)
+    }
+
     fn valid(self) -> bool {
         self.atr_period > 0 && (!self.channel() || self.ema_period > 0)
     }

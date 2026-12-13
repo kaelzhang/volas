@@ -1,6 +1,7 @@
 //! Technical indicators over checked columns.
 
-use volas_core::{Column, IndicatorOptions, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, Result, VolasError};
+use crate::IndicatorOptions;
 
 use crate::column_kernel::{batch, period as validate_period, pointwise, technical};
 use crate::raw::indicators as raw;
@@ -807,7 +808,7 @@ pub fn wad(
 
 pub use batch_entries::*;
 
-mod row_entries;
+pub(crate) mod row_entries;
 pub use row_entries::*;
 
 #[cfg(test)]

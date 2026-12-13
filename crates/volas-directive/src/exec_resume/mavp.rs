@@ -7,8 +7,9 @@ use crate::types::ArgValue;
 use crate::types::{Ast, Continuation as Plan, Node};
 use std::ops::Range;
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, IndicatorState, MavpSource, RetentionPolicy};
-use volas_core::materialization::{AdmittedWorkspace, MemoryBudget};
-use volas_core::{Clock, Column, IndicatorOptions, Result, VolasError};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{Column, Result, VolasError};
+use volas_compute::{Clock, IndicatorOptions};
 
 pub(super) struct Mavp {
     min_period: usize,
@@ -32,15 +33,7 @@ pub(crate) fn values(ops: &Operands<'_>, args: &[ArgValue]) -> Result<Column> {
         };
     let frame = ops.frame().with_resident(resident);
     let (codec, _) = Mavp::new(args).codec(frame.options())?;
-    let workspace = match frame.storage() {
-        Some(workspace) => workspace,
-        None => super::plan::DirectiveExecPlan::covered_workspace(
-            ops.len(),
-            frame.resident(),
-            &mut MemoryBudget::host_default(),
-        )?
-        .with_resident(frame.resident()),
-    };
+    let workspace = frame.storage();
     let start = ops.origin();
     let end = start
         .checked_add(ops.len())
@@ -179,7 +172,6 @@ pub(super) fn seal_record_in(
     record: &[f64],
     end: usize,
     keep_from: usize,
-    budget: Option<&mut MemoryBudget>,
 ) -> Result<Option<Vec<f64>>> {
     let Some(needed) = required_raw_from(node, frame.options(), record)? else {
         return Ok(None);
@@ -199,24 +191,6 @@ pub(super) fn seal_record_in(
     let structural =
         size_of_val(record) as u128 + crate::live::Checkpoint::binding_storage_for_batch(1);
     let frame = frame.with_resident(structural);
-    let storage = frame
-        .storage()
-        .is_none()
-        .then(|| {
-            super::plan::DirectiveExecPlan::covered_workspace(
-                end,
-                frame.resident(),
-                budget.expect("checkpoint seal requires workspace or budget"),
-            )
-        })
-        .transpose()?;
-    let frame = if let Some(storage) = &storage {
-        frame
-            .with_storage(Some(storage))
-            .with_resident(frame.resident())
-    } else {
-        frame
-    };
     let ops = Operands::rows(
         frame,
         cmd.series,
@@ -252,8 +226,7 @@ pub(super) fn seal_endpoints(
     if !matches!(node.continuation(), Plan::Own(_)) || !super::uses_covered_prefix(node) {
         return Ok((after, before));
     }
-    let mut budget = MemoryBudget::host_default();
-    let mut seal = |end, words: Option<Vec<f64>>, sibling| -> Result<Option<Vec<f64>>> {
+    let seal = |end, words: Option<Vec<f64>>, sibling| -> Result<Option<Vec<f64>>> {
         let Some(words) = words else {
             return Ok(None);
         };
@@ -263,7 +236,6 @@ pub(super) fn seal_endpoints(
             &words,
             end,
             frame.origin() + end,
-            Some(&mut budget),
         )?;
         Ok(Some(sealed.unwrap_or(words)))
     };
@@ -302,10 +274,7 @@ impl<'a, 'input> Continuation<'a, 'input> {
         if source.coverage.start > retained {
             return Ok(None);
         }
-        let workspace = frame
-            .with_resident(inputs.bytes)
-            .storage()
-            .expect("admitted MAVP continuation");
+        let workspace = frame.with_resident(inputs.bytes).storage();
         let state = codec.restore(words, &workspace)?;
         let quote = codec.quote_mavp_retention(
             &state,
@@ -409,7 +378,7 @@ pub(super) fn resume_cache(
         budget,
     )?;
     let frame = frame
-        .with_storage(Some(&storage))
+        .with_storage(&storage)
         .with_resident(frame.resident());
     let origin = frame.origin();
     let ops = Operands::rows(frame, cmd.series, start, rows.end);
@@ -422,6 +391,7 @@ pub(super) fn resume_cache(
         work,
         storage,
         activity_bytes,
+        volas_core::DType::F64,
         rows,
         mark,
         resident,
@@ -455,7 +425,15 @@ mod tests {
         .unwrap();
         let node = crate::parse("mavp:2,3000,1@close,p").unwrap();
         let node = crate::bind::bind_for_execution(&df, &node).unwrap();
-        let frame = Frame::from(&df).with_origin(100);
+        let ws = super::super::plan::DirectiveExecPlan::execution(
+            &df,
+            &node,
+            df.height(),
+            volas_compute::IndicatorOptions::default(),
+            super::super::plan::ExecMode::WithStates,
+        )
+        .unwrap();
+        let frame = Frame::new(&df, &ws).with_origin(100);
         let (_, after, before, points) =
             super::super::states::execute_marked(frame, &node, &[3100]).unwrap();
         let after = after.unwrap();
@@ -468,15 +446,14 @@ mod tests {
             required_raw_from(&node, frame.options(), words).unwrap(),
             Some(100)
         );
-        let mut budget = MemoryBudget::host_default();
-        let sealed = seal_record_in(frame, &node, words, mark, 2990, Some(&mut budget))
+        let sealed = seal_record_in(frame, &node, words, mark, 2990)
             .unwrap()
             .unwrap();
         assert_eq!(
             required_raw_from(&node, frame.options(), &sealed).unwrap(),
             Some(2990)
         );
-        assert!(seal_record_in(frame, &node, &sealed, mark, 2990, Some(&mut budget))
+        assert!(seal_record_in(frame, &node, &sealed, mark, 2990)
             .unwrap()
             .is_none());
     }

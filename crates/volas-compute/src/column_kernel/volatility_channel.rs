@@ -1,4 +1,5 @@
-use volas_core::{Clock, IndicatorOptions, Result};
+use volas_core::Result;
+use crate::{Clock, IndicatorOptions};
 use volas_numeric::ieee::near_decay;
 
 use crate::column_kernel::row_input::{IndicatorCursor, RowInput};
@@ -150,6 +151,7 @@ impl ChannelActivity {
             codec.ema(),
             &words.array::<{ Stage::WORDS }>(0),
             &range,
+            false,
             false,
         )?;
         let close = read_optional_row(&words.array::<3>(CLOSE))?;

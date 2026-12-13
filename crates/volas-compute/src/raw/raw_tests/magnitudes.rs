@@ -20,7 +20,7 @@ fn swma_averages_four_finite_prices_even_when_doubling_overflows() {
         assert_eq!(out[3], x);
         assert_eq!(out[5], 0.0);
         assert_eq!(out[7], -x);
-        assert!(out[8..12].iter().all(|x| x.is_nan()));
+        assert!(out[8..12].iter().all(|x| *x == f64::INFINITY));
         assert_eq!(out[12], x);
     }
 }
@@ -92,7 +92,8 @@ fn wvad_keeps_the_smallest_close_open_difference() {
     let want = 0.25;
     let batch = values(prod::wvad(&col(&open), &col(&high), &col(&low), &col(&close), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(batch, [want]);
-    let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, 0, Some(InputFact::Bounded), &mut ());
+    let ws = crate::raw::codec_test_support::workspace();
+    let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, 0, Some(InputFact::Bounded), &ws).unwrap();
     assert_eq!(admitted, [want]);
     let wvad_k = crate::IndicatorKernel::WilliamsVariableAccumulationDistribution { period: 1 };
     let state = capture_words_with(wvad_k.clone(), opt, &[&[], &[], &[], &[], &[]], 0).unwrap();
@@ -108,13 +109,13 @@ fn price_volume_trend_recovers_a_finite_flow_from_a_tiny_previous_close() {
     assert_eq!(values(prod::pvt(&cc, &vc, prop_options(), &mut budget()).unwrap()), [0.0, expected]);
     let codec = crate::IndicatorCodec::new(
         crate::IndicatorKernel::CumulativeVolume(ind::CumulativeVolume::Pvt),
-        volas_core::IndicatorOptions::default(),
+        crate::IndicatorOptions::default(),
     )
     .unwrap();
     let ws = super::test_ws(1 << 14);
     let mut state = codec.capture(&[&cc, &vc], 0, 0..1, &ws).unwrap();
     assert_eq!(
-        codec.advance_row(&mut state, 1, &[Some(close[1]), Some(volume[1])], volas_core::Clock::Observations, &ws).unwrap(),
+        codec.advance_row(&mut state, 1, &[Some(close[1]), Some(volume[1])], crate::Clock::Observations, &ws).unwrap(),
         crate::resume::StepOutcome::Value(Some(expected)),
     );
 }
@@ -123,7 +124,7 @@ fn price_volume_trend_recovers_a_finite_flow_from_a_tiny_previous_close() {
 fn volume_indices_recover_a_finite_value_even_when_the_growth_factor_overflows() {
     let close = volas_core::Column::f64(vec![1.0, 2f64.powi(-52), 2f64.powi(1000)]);
     let expected = [1000.0, 1000.0 * 2f64.powi(-52), 1000.0 * 2f64.powi(1000)];
-    let opts = volas_core::IndicatorOptions::default();
+    let opts = crate::IndicatorOptions::default();
     let mut b = volas_core::MemoryBudget::host_default();
     assert_eq!(super::col_to_f64(crate::indicators::nvi(&close, &volas_core::Column::f64(vec![3.0, 2.0, 1.0]), opts, &mut b).unwrap()), expected);
     assert_eq!(super::col_to_f64(crate::indicators::pvi(&close, &volas_core::Column::f64(vec![1.0, 2.0, 3.0]), opts, &mut b).unwrap()), expected);
@@ -133,7 +134,7 @@ fn volume_indices_recover_a_finite_value_even_when_the_growth_factor_overflows()
 fn volume_indices_keep_empty_series_and_recover_opposite_extreme_closes() {
     let close = volas_core::Column::f64(vec![f64::MAX, -f64::MAX]);
     let empty = volas_core::Column::f64(vec![]);
-    let opts = volas_core::IndicatorOptions::default();
+    let opts = crate::IndicatorOptions::default();
     let mut b = volas_core::MemoryBudget::host_default();
     assert!(crate::indicators::nvi(&empty, &empty, opts, &mut b).unwrap().is_empty());
     assert!(crate::indicators::pvi(&empty, &empty, opts, &mut b).unwrap().is_empty());
@@ -175,8 +176,9 @@ fn ease_of_movement_keeps_the_subnormal_flow_of_a_tiny_nonflat_bar() {
     let volume = [1.0, 1e10];
     let out = values(prod::emv(&col(&high), &col(&low), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(out[1], -f64::MIN_POSITIVE / 100.0);
+    let ws = crate::raw::codec_test_support::workspace();
     for fact in [InputFact::Bounded, InputFact::Finite] {
-        let batch = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(fact), &mut ());
+        let batch = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(fact), &ws).unwrap();
         assert_eq!(batch[1].to_bits(), out[1].to_bits());
     }
     let emv_k = crate::IndicatorKernel::EaseOfMovement { period: 1 };
@@ -388,12 +390,13 @@ fn a_trima_state_is_three_slides_whatever_the_period() {
     data[150] = f64::NAN; // and a missing row
     data[151] = f64::INFINITY;
     let dc = col(&data);
-    let len2 = ind::MaStage::new(2, 5).unwrap().state(10, 0, |j| data[j]).unwrap().len();
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let len2 = ind::MaStage::new(2, 5).unwrap().state(10, 0, |j| data[j], &spill).unwrap().len();
     for period in [1, 2, 7, 30, 101] {
         let full = values(prod::trima(&dc, period, 0, opt, &mut budget()).unwrap());
         let stage = ind::MaStage::new(period, 5).unwrap();
         if period > 1 {
-            assert_eq!(stage.state(10, 0, |j| data[j]).unwrap().len(), len2, "period {period}");
+            assert_eq!(stage.state(10, 0, |j| data[j], &spill).unwrap().len(), len2, "period {period}");
         }
         let k = crate::IndicatorKernel::MovingAverage(stage);
         let mut prev = capture_words_with(k.clone(), opt, &[&data[..10]], 0).unwrap();

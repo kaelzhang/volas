@@ -41,6 +41,7 @@ impl CombineOp {
     /// `last` (`Keep` / `Replace`) take any dtype; `max` / `min` the four numeric
     /// dtypes and datetime; `sum` the four numeric dtypes only (a sum of instants is
     /// not an instant). Count accepts every dtype and returns I64.
+    #[doc(hidden)]
     pub fn supports(self, dtype: DType) -> bool {
         match self {
             CombineOp::Keep | CombineOp::Replace | CombineOp::Count => true,
@@ -50,6 +51,7 @@ impl CombineOp {
     }
 
     /// The aggregator's name.
+    #[doc(hidden)]
     pub fn name(self) -> &'static str {
         match self {
             CombineOp::Keep => "first",
@@ -62,6 +64,7 @@ impl CombineOp {
     }
 
     /// The output dtype for a supported source dtype.
+    #[doc(hidden)]
     pub fn result_dtype(self, source_dtype: DType) -> DType {
         if self == Self::Count { DType::I64 } else { source_dtype }
     }
@@ -76,6 +79,7 @@ impl CombineOp {
     }
 
     /// The error of an aggregation the support table rejects.
+    #[doc(hidden)]
     pub fn unsupported(self, dtype: DType) -> VolasError {
         VolasError::DType(format!("cannot {} a {dtype} column", self.name()))
     }
@@ -89,6 +93,7 @@ impl Column {
     }
 
     /// Reduce an immutable selection to one cell, including an empty selection.
+    #[doc(hidden)]
     pub fn reduce_selection(
         &self,
         op: CombineOp,
@@ -135,6 +140,7 @@ impl Column {
     }
 
     /// UTF-8 capacity for the value selected from an admitted row range.
+    #[doc(hidden)]
     pub fn selected_string_bytes(
         &self,
         op: CombineOp,
@@ -144,9 +150,7 @@ impl Column {
         if self.dtype() != DType::Utf8 || op.result_dtype(self.dtype()) != DType::Utf8 || !op.supports(self.dtype()) {
             return Err(op.unsupported(self.dtype()));
         }
-        if rows.end > self.len() {
-            return Err(row_error());
-        }
+        crate::bounds::check_range(rows.start, rows.end, self.len(), "selected string rows")?;
         Ok(self.string_endpoint_bytes(op, rows, options).unwrap_or(0))
     }
 
@@ -238,6 +242,12 @@ impl Column {
     }
 
     /// Validate positions, conversions and arithmetic before an in-place fold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Shape`] on out-of-bounds indices, [`VolasError::DType`] /
+    /// [`VolasError::PrecisionLoss`] if `src` cannot be folded into `self` under `op`, or
+    /// [`VolasError::Overflow`] on integer overflow.
     #[inline(never)]
     pub fn check_fold<'c>(
         &'c self,
