@@ -259,7 +259,7 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
 fn a_frame_with_only_data_columns_is_its_own_refresh_frame() {
     let df = LiveFrame::new(closes(5)).unwrap();
     assert!(matches!(refresh_frame(&df), Cow::Borrowed(_)));
-    let mut named = df.clone();
+    let mut named = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     named.set_data_column("change", Column::f64(vec![0.0; 5]), 0).unwrap(); // a bare command's name
     assert_eq!(refresh_frame(&named).names(), &["close".to_string()]);
 }
@@ -456,7 +456,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                     assert_eq!(format!("{state:?}"), format!("{:?}", state_words(&df, &node, n)), "{text}");
                     assert_eq!(format!("{before:?}"), format!("{:?}", state_words(&df, &node, n - 1)), "{text}");
                 }
-                let mut live = base.clone();
+                let mut live = base.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
                 PreparedCache::prepare(&live, &node, text, 0, Default::default()).unwrap().publish(&mut live).unwrap();
                 let col = live.frame().column(text).unwrap();
                 assert!(
@@ -624,7 +624,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                 ("crsi:1000,2,100", 512),
             ] {
                 let node = parse(text).unwrap();
-                let mut cached = source.clone();
+                let mut cached = source.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
                 PreparedCache::prepare(&cached, &node, text, 0, Default::default()).unwrap().publish(&mut cached)
                     .unwrap();
                 let anchors = stored_anchors(cached.computed_anchors_ref(text).unwrap(), origin + n);
@@ -956,7 +956,7 @@ fn recomputing_from_row_zero_retires_the_previous_historys_checkpoint() {
     assert!(frame.computed_checkpoint(text).is_some());
     let tail = Column::f64(vec![f64::NAN; frame.height()]);
     let source_binding = Some(checkpoints::binding(&frame, &node, frame.origin(), frame.origin() + frame.height(),));
-    frame.publish_computed(
+    frame.publish_computed_in(
             text,
             CachePublication::Rows {
                 source_binding,
@@ -967,7 +967,7 @@ fn recomputing_from_row_zero_retires_the_previous_historys_checkpoint() {
                 anchors: Vec::new(),
                 pending: None,
             },
-        ).unwrap();
+         &mut volas_core::MemoryBudget::host_default()).unwrap();
     let continuation = frame.continuation().unwrap();
     assert_eq!(continuation.computed[0].since, frame.origin());
     assert!(continuation.computed[0].checkpoint.is_none());

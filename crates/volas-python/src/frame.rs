@@ -226,12 +226,11 @@ pub struct PyDataFrame {
 }
 
 impl PyDataFrame {
-    /// Wrap a core frame as a plain (non-cumulating) DataFrame — the one validated
-    /// construction owner for plain frames, enforcing directive-identity uniqueness
-    /// so no entry point can return a frame with conflicting column identities.
+    /// Wrap a core frame as a plain (non-cumulating) DataFrame — `LiveFrame::new`
+    /// enforces directive-identity uniqueness so no entry point can return a frame
+    /// with conflicting column identities.
     pub(crate) fn plain(inner: DataFrame) -> PyResult<Self> {
         let live = LiveFrame::new(inner).map_err(pyerr)?;
-        volas_directive::live::namespace::validate_schema(&live).map_err(pyerr)?;
         Ok(Self::from_parts(live, None))
     }
 

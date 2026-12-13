@@ -40,7 +40,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
             .checkpoint_binding(key.clone(), Default::default(), 550, 1130)
             .unwrap();
         frame
-            .publish_computed(
+            .publish_computed_in(
                 name,
                 CachePublication::Install {
                     values: Column::f64(vec![0.0; 580]),
@@ -52,7 +52,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
                     binding_key: key,
                     source_binding: Some(source_binding),
                 },
-            )
+             &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     let mut carried = frame.continuation().unwrap();
@@ -134,7 +134,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
         .checkpoint_binding(key.clone(), Default::default(), 550, 1130)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "full",
             CachePublication::Install {
                 values: Column::f64(vec![0.0; 580]),
@@ -146,7 +146,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
                 binding_key: key,
                 source_binding: Some(source_binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut carried = frame.continuation().unwrap();
     carried.source_history.spans[0].rows.start = 0;
@@ -233,7 +233,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
         .checkpoint_binding(key.clone(), Default::default(), 550, 1130)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "const_chain",
             CachePublication::Install {
                 values: Column::f64(vec![0.0; 580]),
@@ -245,7 +245,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
                 binding_key: key,
                 source_binding: Some(source_binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut carried = frame.continuation().unwrap();
     carried.source_history.spans[0].rows.start = 0;
@@ -299,7 +299,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
     let source_binding = seed
         .checkpoint_binding(key.clone(), Default::default(), 0, 3)
         .unwrap();
-    seed.publish_computed(
+    seed.publish_computed_in(
         "ema",
         CachePublication::Install {
             values: Column::f64(vec![f64::NAN; 3]),
@@ -311,7 +311,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
             binding_key: key,
             source_binding: Some(source_binding),
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let mut carried = seed.continuation().unwrap();
     carried.computed[0].checkpoint = Some(
@@ -339,7 +339,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         .unwrap();
     assert_eq!((frame.origin(), frame.lead_rows()), (0, 0));
 
-    let mut f_cell = frame.clone();
+    let mut f_cell = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         f_cell.apply_cell_writes(
             vec![CellWrite {
@@ -351,14 +351,14 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         ),
         Err(VolasError::PrecisionLoss(_)),
     ));
-    let mut f_append = frame.clone();
+    let mut f_append = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let incoming =
         DataFrame::new(vec!["x".into()], vec![Column::i64(vec![inexact])], None).unwrap();
     assert!(matches!(
         f_append.append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
-    let mut f_replace = frame.clone();
+    let mut f_replace = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         f_replace.append_folded(&incoming, true, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
@@ -369,12 +369,12 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
     ));
 
     // Switching to state checkpoint lifts the raw-checkpoint guard; switching back enables it.
-    let mut f_switch = frame.clone();
+    let mut f_switch = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_switch
         .set_computed_checkpoint("ema", Ok(state_at(&f_switch, "ema", 1, vec![1.0])))
         .unwrap();
     assert!(f_switch.append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()).is_ok());
-    let mut f_raw_again = frame.clone();
+    let mut f_raw_again = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_raw_again
         .set_computed_checkpoint(
             "ema",
@@ -400,7 +400,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         .checkpoint_binding(key.clone(), Default::default(), 2, 5)
         .unwrap();
     shifted_seed
-        .publish_computed(
+        .publish_computed_in(
             "ema",
             CachePublication::Install {
                 values: Column::f64(vec![f64::NAN; 3]),
@@ -412,7 +412,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
                 binding_key: key,
                 source_binding: Some(source_binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut sc = shifted_seed.continuation().unwrap();
     sc.source_history.spans[0].rows.start = 0;
@@ -468,7 +468,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     let state_cp = |frame: &LiveFrame, name: &str| state_at(frame, name, 1, vec![1.0]);
     let guarded = |frame: &LiveFrame| {
         matches!(
-            frame.clone().append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()),
+            frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap().append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()),
             Err(VolasError::PrecisionLoss(_))
         )
     };
@@ -511,12 +511,12 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         .unwrap();
     assert!(guarded(&df));
     // Clearing the last raw checkpoint via Err(None) or Err(Some) lifts the guard (1 -> 0).
-    let mut cleared_none = df.clone();
+    let mut cleared_none = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     cleared_none
         .set_computed_checkpoint("b", Err(None))
         .unwrap();
     assert!(!guarded(&cleared_none));
-    let mut cleared_err = df.clone();
+    let mut cleared_err = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     cleared_err
         .set_computed_checkpoint("b", Err(Some(VolasError::Value("lost".into()))))
         .unwrap();
@@ -555,13 +555,13 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     assert!(!guarded(&drop_b));
 
     let tail = df.slice_rows(2, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut f_inv = tail.clone();
+    let mut f_inv = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_inv.invalidate_computed_on_write("a").unwrap();
     assert!(guarded(&f_inv));
     f_inv.invalidate_computed_on_write("b").unwrap();
     assert!(!guarded(&f_inv));
 
-    let mut f_col = tail.clone();
+    let mut f_col = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_col
         .set_data_column("a", Column::f64(vec![1.0]), 0)
         .unwrap();
@@ -571,7 +571,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         .unwrap();
     assert!(!guarded(&f_col));
 
-    let mut f_cell = tail.clone();
+    let mut f_cell = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_cell
         .apply_cell_writes(
             vec![CellWrite {
@@ -595,7 +595,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         .unwrap();
     assert!(!guarded(&f_cell));
 
-    let mut f_rec = tail.clone();
+    let mut f_rec = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_rec.set_computed("a", ast_x.clone(), reach).unwrap();
     assert!(guarded(&f_rec));
     f_rec.set_computed("b", ast_x.clone(), reach).unwrap();
@@ -677,7 +677,7 @@ fn replay_memory_error_propagates_out_of_derived_frame_and_compaction() {
         .expect("tight budget must fail derived slice");
     assert!(matches!(err, VolasError::Memory(_)), "{err}");
 
-    let mut compacting = frame.clone();
+    let mut compacting = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut tight = MemoryBudget::with_cap(Some(1));
     let err = compacting
         .compact_to(4, &mut tight)

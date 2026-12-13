@@ -166,9 +166,10 @@ fn count_plans_its_own_type_for_batch_and_live() {
     let first = make(0, true);
     let second = make(1, true);
     let third = make(5, false);
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::from_frame(&first, FRAME, spec.clone()).unwrap();
-    live.append(&second).unwrap();
-    live.append(&third).unwrap();
+    live.append(&second, &mut budget).unwrap();
+    live.append(&third, &mut budget).unwrap();
 
     let mut raw = first;
     raw.append(&second).unwrap();
@@ -176,7 +177,7 @@ fn count_plans_its_own_type_for_batch_and_live() {
     let expected = bars(&[0, 5], ["text", "price", "condition"].into_iter()
         .map(|name| (name, Column::i64(vec![2, 0]))).collect());
     assert_same_values(&cumulate(&raw, FRAME, &spec).unwrap(), &expected);
-    assert_same_values(&live.into_frame().unwrap(), &expected);
+    assert_same_values(&live.into_frame(&mut budget).unwrap(), &expected);
 }
 
 #[test]
@@ -185,8 +186,9 @@ fn into_parts_preserves_empty_raw_schema() {
         &[],
         vec![("price", Column::f32(vec![])), ("lots", Column::i32(vec![]))],
     );
+    let mut budget = MemoryBudget::host_default();
     let cumulator = Cumulator::from_frame(&raw, FRAME, AggSpec::new(Agg::Count, [])).unwrap();
-    let (output, forming) = cumulator.into_parts().unwrap();
+    let (output, forming) = cumulator.into_parts(&mut budget).unwrap();
 
     let forming = forming.expect("empty input should retain its FormingBar seed");
     assert!(forming.bars().is_none());
@@ -202,8 +204,9 @@ fn threshold_survives_seed_correction_and_rollover() {
     let options = ReductionOptions { min_count: 2, nan_policy: NanPolicy::Omit, ..ReductionOptions::default() };
     let spec = AggSpec::ohlcv().with_reduction_options(options);
     let mut raw = volume(&[0, 1], vec![10., f64::NAN], &[true, false]);
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::from_frame(&raw, FRAME, spec.clone()).unwrap();
-    assert!(!live.last().unwrap().unwrap().columns()[0].is_valid(0));
+    assert!(!live.last(&mut budget).unwrap().unwrap().columns()[0].is_valid(0));
     for (bar, valid, value) in [
         (volume(&[1], vec![5.], &[true]), true, 15.),
         (volume(&[2], vec![f64::NAN], &[true]), true, 15.),
@@ -211,20 +214,18 @@ fn threshold_survives_seed_correction_and_rollover() {
         (volume(&[5], vec![20.], &[true]), false, 0.),
         (volume(&[6], vec![30.], &[true]), true, 50.),
     ] {
-        live.append(&bar).unwrap();
+        live.append(&bar, &mut budget).unwrap();
         raw.append(&bar).unwrap();
-        let last = live.last().unwrap().unwrap();
+        let last = live.last(&mut budget).unwrap().unwrap();
         assert_eq!(last.columns()[0].is_valid(0), valid);
         if valid { assert_eq!(last.columns()[0].get_f64(0), value); }
-        assert_same_values(&live.frame().unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
+        assert_same_values(&live.frame(&mut budget).unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
         let bars = live.forming_bar().unwrap().bars().unwrap().clone();
-        let mut budget = MemoryBudget::host_default();
         let mut rebuilt = FormingBar::from_bars(bars, FRAME, spec.clone(), &mut budget).unwrap();
         assert_same_values(&rebuilt.refold(&mut budget).unwrap(), &last);
     }
-    let last = live.last().unwrap().unwrap();
+    let last = live.last(&mut budget).unwrap().unwrap();
     let seeded = live.forming_bar().unwrap().bars().unwrap().clone();
-    let mut budget = MemoryBudget::host_default();
     let mut restart = FormingBar::from_bars(seeded, FRAME, spec.clone(), &mut budget).unwrap();
     assert_same_values(&restart.refold(&mut budget).unwrap(), &last);
     let next = volume(&[10], vec![40.], &[true]);
@@ -239,20 +240,21 @@ fn invalid_live_and_bulk_input_leave_every_snapshot_unchanged() {
     let options = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     let spec = AggSpec::ohlcv().with_reduction_options(options);
     let raw = volume(&[0, 5, 6], vec![10., 20., 30.], &[true; 3]);
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::from_frame(&raw, FRAME, spec).unwrap();
-    let before = live.frame().unwrap();
+    let before = live.frame(&mut budget).unwrap();
     let before_raw = live.forming_bar().unwrap().bars().unwrap().clone();
     for invalid in [
         volume(&[6], vec![f64::NAN], &[true]),
         volume(&[7, 10, 11], vec![40., 50., f64::NAN], &[true; 3]),
     ] {
-        assert!(matches!(live.append(&invalid), Err(VolasError::Value(_))));
-        assert_same_values(&live.frame().unwrap(), &before);
+        assert!(matches!(live.append(&invalid, &mut budget), Err(VolasError::Value(_))));
+        assert_same_values(&live.frame(&mut budget).unwrap(), &before);
         assert_same_values(live.forming_bar().unwrap().bars().unwrap(), &before_raw);
     }
     // Verify the before-last checkpoint (20.0) survived the rejected appends via a valid re-send.
-    live.append(&volume(&[6], vec![100.], &[true])).unwrap();
-    assert_eq!(live.last().unwrap().unwrap().columns()[0].get_f64(0), 120.);
+    live.append(&volume(&[6], vec![100.], &[true]), &mut budget).unwrap();
+    assert_eq!(live.last(&mut budget).unwrap().unwrap().columns()[0].get_f64(0), 120.);
 }
 
 #[test]
@@ -338,8 +340,8 @@ fn forming_fold_continues_below_threshold_with_the_raw_participation() {
         assert_same_values(&target, &cumulate(&raw, FRAME, &spec).unwrap());
 
         let mut live = Cumulator::from_frame(&first, FRAME, spec).unwrap();
-        live.append(&raw.slice_data(1, 2).unwrap()).unwrap();
-        assert_same_values(&live.frame().unwrap(), &target);
+        live.append(&raw.slice_data(1, 2).unwrap(), &mut budget).unwrap();
+        assert_same_values(&live.frame(&mut budget).unwrap(), &target);
     }
 }
 
@@ -442,13 +444,14 @@ fn valid_nan_payloads_match_before_and_after_resend() {
     };
     let start = same_columns(&[0, 1], &[f64::INFINITY, f64::NEG_INFINITY]);
     let mut raw = start.clone();
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::from_frame(&start, FRAME, spec.clone()).unwrap();
-    assert!(live.last().unwrap().unwrap().columns().iter().all(|col| col.is_valid(0)));
+    assert!(live.last(&mut budget).unwrap().unwrap().columns().iter().all(|col| col.is_valid(0)));
     let nan = f64::from_bits(0x7ff8_0000_0000_0042);
     for revised in [same_columns(&[2], &[nan]), same_columns(&[2], &[7.]), same_columns(&[5], &[2.])] {
-        live.append(&revised).unwrap();
+        live.append(&revised, &mut budget).unwrap();
         raw.append(&revised).unwrap();
-        assert_same_values(&live.frame().unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
+        assert_same_values(&live.frame(&mut budget).unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
     }
 }
 
@@ -512,19 +515,20 @@ fn thresholded_float_prefix_keeps_unrounded_contributions() {
     let options = ReductionOptions { min_count: 3, ..ReductionOptions::default() };
     let spec = AggSpec::ohlcv().with_reduction_options(options);
     let mut raw = volume(&[0, 1], vec![1e20, 1.], &[true; 2]);
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::from_frame(&raw, FRAME, spec.clone()).unwrap();
-    assert!(!live.last().unwrap().unwrap().columns()[0].is_valid(0));
+    assert!(!live.last(&mut budget).unwrap().unwrap().columns()[0].is_valid(0));
 
     for incoming in [volume(&[2], vec![-1e20], &[true]), volume(&[2], vec![0.], &[true]),
         volume(&[2], vec![-1e20], &[true])]
     {
-        live.append(&incoming).unwrap();
+        live.append(&incoming, &mut budget).unwrap();
         raw.append(&incoming).unwrap();
-        assert_same_values(&live.frame().unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
+        assert_same_values(&live.frame(&mut budget).unwrap(), &cumulate(&raw, FRAME, &spec).unwrap());
         let prefix_bars = live.forming_bar().unwrap().bars().unwrap().slice_data(0, 2).unwrap();
         assert!(!aggregate_period(&prefix_bars, &spec, FRAME, &raw.index().tz()).unwrap().columns()[0].is_valid(0));
     }
-    assert_eq!(live.last().unwrap().unwrap().columns()[0].as_f64(), Some(&[1.][..]));
+    assert_eq!(live.last(&mut budget).unwrap().unwrap().columns()[0].as_f64(), Some(&[1.][..]));
 }
 
 #[test]

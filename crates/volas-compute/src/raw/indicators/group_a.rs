@@ -50,7 +50,7 @@ pub fn cmf_pass(
     let term_scratch = std::cell::OnceCell::new();
     let term_budget = || crate::admission::lazy_sum_recovery(&term_scratch, rows, workspace, flow_bytes);
     for row in 0..rows {
-        flow.push(mfv_in(bars.map(|column| column[row]), term_budget)?);
+        flow.push(mfv_in(bars.map(|column| column[row]), workspace, term_budget)?);
     }
     let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, origin, &workspace.with_resident(flow_bytes))?;
     let volume_bytes = sum_vol.capacity() as u128 * 8;
@@ -106,11 +106,11 @@ fn cmf_wide_at(
     wide: &mut Option<(crate::admission::QuotientRecovery<false>, SlidingWideSum)>,
     workspace: &volas_core::materialization::AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
-    use crate::admission::{admit_wide_rings, recovery_capacity, QuotientRecovery};
+    use crate::admission::{admit_wide_rings, QuotientRecovery};
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
-    let failure = || volas_core::VolasError::Memory("cannot reserve money flow recovery".into());
+    let failure = |err| crate::admission::spill_error(workspace, "money flow recovery", err);
     let ring_bytes = if let Some((_, total_volume)) = wide.as_ref() {
         total_volume.storage_bytes() as u128
     } else {
@@ -118,9 +118,9 @@ fn cmf_wide_at(
         *wide = Some((QuotientRecovery::new(n), ring));
         bytes
     };
-    let limit = recovery_capacity(workspace, live.saturating_add(ring_bytes), n)?;
+    let limit = workspace.remaining_for(n, live.saturating_add(ring_bytes))?;
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
-    flow.budget.set_limit(limit).map_err(|_| failure())?;
+    flow.budget.set_limit(limit).map_err(failure)?;
     flow.sum.try_step_in(i, &flow.budget, |j| {
         let [h, l, c, v] = bar(j);
         if missing::any_of(&[h, l, c, v]) {
@@ -133,11 +133,12 @@ fn cmf_wide_at(
             super::volume::add_money_flow_quotient_in(&mut term, location, h, l, v, &flow.budget)?;
         }
         Ok(Some(term))
-    }).map_err(|_| failure())?;
-    total_volume.try_step(i, |j| Wide::of(bar(j)[3])).map_err(|_| failure())?;
+    }).map_err(failure)?;
+    total_volume.try_step(i, |j| Wide::of(bar(j)[3]))
+        .map_err(|err| crate::admission::wide_window_error(workspace, "money flow recovery", err))?;
     if !total_volume.total().is_finite() { return Ok(value); }
     let divisor = total_volume.finite_expansion().expect("compact input domain");
-    Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(|_| failure())?.unwrap_or(value))
+    Ok(flow.sum.try_divided_by_in(divisor, &flow.budget).map_err(failure)?.unwrap_or(value))
 }
 
 /// Batch computation admitted under `workspace`.
@@ -257,11 +258,13 @@ pub(crate) use tsi::*;
 /// One bar's money-flow volume, as [`cmf`] sums it: AD's own term.
 #[inline]
 fn mfv_in<'a>(
-    bar: [f64; 4], budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
+    bar: [f64; 4],
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
 ) -> volas_core::Result<f64> {
     #[cfg(all(test, volas_test_work))]
     volas_numeric::exact::work::count_statistic_work(1);
-    super::volume::money_flow_volume_in(bar, budget)
+    super::volume::money_flow_volume_in(bar, workspace, budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,14 +285,8 @@ pub(crate) fn cmf_step_at(
     let full = (row + 1 >= n).then_some(row + 1);
     let quote_fifo = || -> volas_core::Result<()> {
         let ring = SlidingWideSum::compact_storage(n)
-            .ok_or_else(|| {
-            volas_core::VolasError::Memory("cannot reserve money flow recovery".into())
-        })?;
-        crate::admission::recovery_capacity(
-            workspace,
-            resident.saturating_add(ring as u128),
-            n,
-        )?;
+            .ok_or_else(|| workspace.over_budget_for_spill("money flow recovery", resident.max(1)))?;
+        workspace.remaining_for(n, resident.saturating_add(ring as u128))?;
         Ok(())
     };
     if full.is_some() && horizon != 0 { quote_fifo()?; }
@@ -300,7 +297,7 @@ pub(crate) fn cmf_step_at(
     };
     let volume_scratch = std::cell::OnceCell::new();
     let Some(vol) = super::math_ops::try_sum_row_with_terms(
-        n, row, |j| Ok(volume(j)), &state[S..2 * S], n_vol, || {
+        n, row, |j| Ok(volume(j)), &state[S..2 * S], n_vol, workspace, || {
             // The staged sum may need an exact re-sum before it can report
             // overflow. If the FIFO cannot fit, decide that prerequisite with
             // a fixed-size sum of the same finite terms.
@@ -320,7 +317,7 @@ pub(crate) fn cmf_step_at(
     let scratch = std::cell::OnceCell::new();
     let budget = || crate::admission::lazy_sum_recovery(&scratch, n, workspace, resident);
     let Some(flow) = super::math_ops::try_sum_row_with_terms(
-        n, row, |j| mfv_in(bar(j), budget), &state[..S], n_mfv, budget,
+        n, row, |j| mfv_in(bar(j), workspace, budget), &state[..S], n_mfv, workspace, budget,
     )? else { return Ok(None); };
     let value = flow / vol;
     staged[2 * S] = horizon as f64;
@@ -357,7 +354,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
         };
         let budget = get_spill()?;
         let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range], budget)
-            .map_err(|_| volas_core::VolasError::Memory("KST recovery exceeds request capacity".into()))?
+            .map_err(|err| crate::admission::spill_error(workspace, "KST recovery", err))?
         else {
             return Ok(None);
         };
@@ -368,9 +365,8 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
         value
     } else {
         let budget = get_spill()?;
-        kst_value_wide(close, row, legs, budget).map_err(|_| {
-            volas_core::VolasError::Memory("KST recovery exceeds request capacity".into())
-        })?
+        kst_value_wide(close, row, legs, budget)
+            .map_err(|err| crate::admission::spill_error(workspace, "KST recovery", err))?
     };
     next.copy_from_slice(&staged);
     Ok(Some(value))

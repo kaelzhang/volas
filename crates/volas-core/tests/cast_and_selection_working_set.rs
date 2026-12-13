@@ -95,14 +95,15 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     let targets = [(0, target), (1, target)];
     let layout = ColumnOpPlan::for_astype(frame.columns(), &targets, 0, "cast frame bytes");
     assert_eq!(layout.peak_bytes(), 0);
-    let host = u128::from(volas_core::host_memory());
     let before = frame.columns().iter().map(Column::storage_identity).collect::<Vec<_>>();
-    let width = (frame.height() * frame.width() * size_of::<i64>()) as u128;
+    let width = (frame.height() * frame.width() * size_of::<i64>()) as u64;
+    let mut zero = MemoryBudget::with_cap(Some(0));
     assert!(matches!(
-        frame.cast_columns(&targets, host),
+        frame.cast_columns(&targets, &mut zero),
         Err(VolasError::Memory(message)) if message.contains("cast frame bytes")
     ));
-    let out = frame.cast_columns(&targets, host - width).unwrap();
+    let mut exact = MemoryBudget::with_cap(Some(width));
+    let out = frame.cast_columns(&targets, &mut exact).unwrap();
     assert!(frame.columns().iter().map(Column::storage_identity).eq(before.iter().copied()));
     assert_eq!(out.columns()[0].as_i64().unwrap(), &[1, 2]);
     assert_eq!(out.columns()[1].as_i64().unwrap()[0], 3);
@@ -115,12 +116,14 @@ fn cast_refusal_precedes_conversion_and_keeps_prior_commitments() {
     ).unwrap();
     let target = CastTarget::Datetime { unit: "s" };
     let targets = [(0, target), (1, target)];
-    let peak = ColumnOpPlan::for_astype(epochs.columns(), &targets, 0, "cast frame bytes").peak_bytes();
+    let peak = ColumnOpPlan::for_astype(epochs.columns(), &targets, 0, "cast frame bytes").peak_bytes() as u64;
+    let mut tight = MemoryBudget::with_cap(Some(peak - 1));
     assert!(matches!(
-        epochs.cast_columns(&targets, host - peak + 1),
+        epochs.cast_columns(&targets, &mut tight),
         Err(VolasError::Memory(message)) if message.contains("cast frame bytes")
     ));
-    assert!(matches!(epochs.cast_columns(&targets, host - peak), Err(VolasError::Overflow(_))));
+    let mut exact_peak = MemoryBudget::with_cap(Some(peak));
+    assert!(matches!(epochs.cast_columns(&targets, &mut exact_peak), Err(VolasError::Overflow(_))));
     assert_eq!(epochs.columns()[0].dtype(), DType::I64);
     assert_eq!(epochs.columns()[0].validity_mask(true).unwrap(), [true, false]);
     assert_eq!(epochs.columns()[1].as_i64().unwrap(), &[2, i64::MAX]);

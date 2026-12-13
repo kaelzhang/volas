@@ -34,8 +34,7 @@ fn running_aggregate_prefix_and_publish_bar_guards() {
     let spec = AggSpec::ohlcv();
     let mut budget = MemoryBudget::host_default();
     let mut agg = RunningAggregate::new_in_budget(&open, &spec, TimeFrame::Min5, &Tz::Utc, &mut budget).unwrap();
-    assert!(agg.prefix(false).is_some());
-    assert!(agg.prefix(true).is_none());
+    assert!(!agg.has_previous());
 
     let layout = FoldLayout::new(&open, |_| CombineOp::Sum, ReductionOptions::default()).unwrap();
     let rows = vol_bar(MIN, 2.);
@@ -50,7 +49,7 @@ fn running_aggregate_prefix_and_publish_bar_guards() {
     let timed = TimedBar::new(&proof, TimeFrame::Min5, &Tz::Utc).unwrap();
     let append = proof.prepare_append(&mut open).unwrap();
     agg.publish_bar(append, &timed, 0, &mut budget).unwrap();
-    assert!(agg.prefix(true).is_some());
+    assert!(agg.has_previous());
     assert_eq!(agg.current().columns()[0].get_f64(0), 3.);
 }
 
@@ -67,11 +66,10 @@ fn prepare_checkpoint_rejects_mismatched_previous_or_ops() {
     let mut checkpoint = layout.seed_checkpoint(&before, &[0], &mut budget).unwrap();
     let input = layout.admit(&before, &src).unwrap();
     let bar = input.bar().unwrap();
-    for mut previous in [make("y", vec![1]), make("x", vec![1, 2])] {
-        assert!(bar.prepare_checkpoint(&mut target, &mut previous, &ops, &mut checkpoint, false).is_err());
-        assert!(target.equals(&before));
+    for mut bad_target in [make("y", vec![1]), make("x", vec![1, 2])] {
+        assert!(bar.prepare_checkpoint(&mut bad_target, &ops, &mut checkpoint, false).is_err());
     }
-    assert!(bar.prepare_checkpoint(&mut target, &mut before.clone(), &[], &mut checkpoint, false).is_err());
+    assert!(bar.prepare_checkpoint(&mut target, &[], &mut checkpoint, false).is_err());
     assert!(target.equals(&before));
 }
 
@@ -203,7 +201,6 @@ fn fold_batch_respects_passed_budget_for_out_rows_and_combine_append() {
 fn check_mapped_fold_checkpoint(replace: bool) {
     let one = |v| DataFrame::new(vec!["x".into()], vec![Column::i64(vec![v])], None).unwrap();
     let mut current = one(10);
-    let mut before = one(3);
     let source = DataFrame::new(
         vec!["unused".into(), "x".into()],
         vec![Column::i64(vec![100]), Column::i64(vec![5])],
@@ -221,7 +218,6 @@ fn check_mapped_fold_checkpoint(replace: bool) {
     let plan = bar
         .prepare_checkpoint(
             &mut current,
-            &mut before,
             &[(0, 0, CombineOp::Sum)],
             &mut checkpoint,
             replace,
@@ -232,10 +228,6 @@ fn check_mapped_fold_checkpoint(replace: bool) {
     assert_eq!(
         current.column("x").unwrap().as_i64().unwrap(),
         &[if replace { 8 } else { 15 }],
-    );
-    assert_eq!(
-        before.column("x").unwrap().as_i64().unwrap(),
-        &[if replace { 3 } else { 10 }],
     );
 }
 
@@ -252,7 +244,7 @@ fn fold_with_checkpoint_mapped_replacement() {
 #[test]
 fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let big = "A".repeat(65_536);
-    let mut before = DataFrame::new(vec!["s".into()], vec![Column::str(vec![big])], None).unwrap();
+    let before = DataFrame::new(vec!["s".into()], vec![Column::str(vec![big])], None).unwrap();
     let mut current =
         DataFrame::new(vec!["s".into()], vec![Column::str(vec!["x".into()])], None).unwrap();
     let src_short =
@@ -285,7 +277,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
-        .prepare_checkpoint(&mut current, &mut before, &ops, &mut checkpoint, true)
+        .prepare_checkpoint(&mut current, &ops, &mut checkpoint, true)
         .unwrap();
     plan.land(&mut tight, |_| Ok(())).unwrap();
     assert!(
@@ -300,7 +292,7 @@ fn refold_replace_string_avoids_before_copy_and_dead_na_payload() {
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
-        .prepare_checkpoint(&mut current, &mut before, &ops, &mut checkpoint, true)
+        .prepare_checkpoint(&mut current, &ops, &mut checkpoint, true)
         .unwrap();
     plan.land(&mut tight, |_| Ok(())).unwrap();
     assert!(
@@ -323,12 +315,6 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
         None,
     )
     .unwrap();
-    let mut before = DataFrame::new(
-        vec!["s".into()],
-        vec![Column::str(vec!["init".into()])],
-        None,
-    )
-    .unwrap();
     let incoming = DataFrame::new(
         vec!["s".into()],
         vec![Column::str(vec!["B".repeat(70_000)])],
@@ -346,7 +332,7 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
     let bar = admitted.bar().unwrap();
     let mut tight = MemoryBudget::with_cap(Some(4096));
     let plan = bar
-        .prepare_checkpoint(&mut current, &mut before, &ops, &mut checkpoint, false)
+        .prepare_checkpoint(&mut current, &ops, &mut checkpoint, false)
         .unwrap();
     plan.land(&mut tight, |_| Ok(())).unwrap();
     assert!(
@@ -359,7 +345,6 @@ fn refold_keep_new_bar_does_not_overreserve_incoming_string() {
 
 #[test]
 fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload() {
-    let big = "A".repeat(70_000);
     let idx = Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap();
     let target = DataFrame::new(
         vec!["s".into()],
@@ -368,12 +353,6 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
     )
     .unwrap();
     let mut current = target.clone();
-    let mut before = DataFrame::new(
-        vec!["s".into()],
-        vec![Column::str(vec![big])],
-        Some(idx.clone()),
-    )
-    .unwrap();
     let incoming = DataFrame::new(
         vec!["s".into()],
         vec![Column::str_from_options([None])],
@@ -390,7 +369,6 @@ fn checkpoint_refold_publishes_target_without_second_admission_or_dead_payload()
     let plan = bar
         .prepare_checkpoint(
             &mut current,
-            &mut before,
             &[(0, 0, CombineOp::Replace)],
             &mut checkpoint,
             true,
@@ -890,12 +868,13 @@ fn from_bars_releases_row_positions_and_rolls_back_on_failure() {
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory, got {err}");
     assert_eq!(tight.committed(), 0, "failed from_bars must roll back row_positions");
 
-    // Success non-leak: persistent committed bytes for Sum(f64) must not include 8 * rows positions.
+    // Success non-leak: committed bytes equal retained_bytes (excluding transient 8 * rows positions).
     let mut b10 = MemoryBudget::host_default();
-    let _ = FormingBar::from_bars(make_bars(10), TimeFrame::Min1, spec.clone(), &mut b10).unwrap();
+    let fb10 = FormingBar::from_bars(make_bars(10), TimeFrame::Min1, spec.clone(), &mut b10).unwrap();
     let mut b1000 = MemoryBudget::host_default();
-    let _ = FormingBar::from_bars(make_bars(1000), TimeFrame::Min1, spec, &mut b1000).unwrap();
-    assert_eq!(b1000.committed(), b10.committed(), "transient row_positions must not remain in committed()");
+    let fb1000 = FormingBar::from_bars(make_bars(1000), TimeFrame::Min1, spec, &mut b1000).unwrap();
+    assert_eq!(b10.committed(), fb10.retained_bytes(), "committed() must equal retained_bytes()");
+    assert_eq!(b1000.committed(), fb1000.retained_bytes(), "transient row_positions must not remain in committed()");
 }
 
 #[test]

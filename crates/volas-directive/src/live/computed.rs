@@ -31,6 +31,13 @@ impl ComputedMeta {
         StateBuffer::resident_bytes([self.state.as_ref(), self.state_before_last.as_ref()])
     }
 
+    pub(super) fn retained_bytes(&self) -> u128 {
+        self.state_bytes()
+            .saturating_add(self.checkpoint.as_ref().map_or(0, |cp| cp.allocated_bytes()))
+            .saturating_add(self.pending.as_ref().map_or(0, |cp| cp.allocated_bytes()))
+            .saturating_add(self.anchors.retained_bytes())
+    }
+
     /// Invariant: `self.first_present` is always `None` or `Some(at)` with `at >= self.since`.
     pub(super) fn first_present_before(&self, end: usize) -> Option<usize> {
         self.first_present.filter(|&at| at >= self.since && at < end)
@@ -659,7 +666,7 @@ mod tests {
         let pos = live.frame().column_pos("close").unwrap();
         let replacement = Column::f64(vec![99.0; 16]);
         for cap in [128_u64, 256, 512, 1024, 2048] {
-            let mut probe = live.clone();
+            let mut probe = live.try_clone(&mut MemoryBudget::host_default()).unwrap();
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let res = probe.replace_column_role(pos, "close", Some(replacement.clone()), None, 0, &mut budget);
             if res.is_err() {

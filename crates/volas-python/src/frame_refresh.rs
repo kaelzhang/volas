@@ -111,7 +111,7 @@ mod replay_publication_tests {
             )
             .unwrap(),
         );
-        live.publish_computed(
+        live.publish_computed_in(
             NAME,
             CachePublication::Install {
                 values: Column::f64(vec![-10.0; 8]),
@@ -123,6 +123,7 @@ mod replay_publication_tests {
                 binding_key,
                 source_binding,
             },
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
         live.set_computed_checkpoint(NAME, Ok(point)).unwrap();

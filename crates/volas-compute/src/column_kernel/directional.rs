@@ -181,7 +181,7 @@ impl DirectionalStage {
                 .any(|row| !cursor.range().contains(&row))
             || adx_seen > seen
             || previous_dx.is_some() && adx_seen == 0
-            || (extremes.is_none() && !words.sub(Self::EXTREMES + 3, 5).is_zero())
+            || (extremes.is_none() && !words.sub(Self::EXTREMES + 3, Self::POISONED - (Self::EXTREMES + 3)).is_zero())
             || close.is_some() != (extremes.is_some() && !line.movement())
             || matches!(close, Some(Deferred::OutsideFloatDomain(_)))
         {

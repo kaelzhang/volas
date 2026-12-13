@@ -149,12 +149,14 @@ def test_multibar_fold_checks_each_intermediate_value_against_raw_history():
         {**cache, 'checkpoint': checkpoint, 'state': None, 'state_before_last': None},
     ]})
     before = pickle.dumps(live)
-    bars = DataFrame({'close': [0, 1, -2], 'volume': [0, 0, 0]},
-                     index=pd.date_range(stamp + pd.Timedelta(minutes=1), periods=3, freq='min'))
+    bad_bars = DataFrame({'close': [0, 1], 'volume': [0, 0]},
+                         index=pd.date_range(stamp + pd.Timedelta(minutes=1), periods=2, freq='min'))
     with pytest.raises(ValueError, match='9007199254740993 is not exactly representable as float64'):
-        live.append(bars)
+        live.append(bad_bars)
     assert pickle.dumps(live) == before
-    live.append(incoming(stamp + pd.Timedelta(minutes=2), -1))
+    canceling = DataFrame({'close': [0, 1, -2], 'volume': [0, 0, 0]},
+                          index=pd.date_range(stamp + pd.Timedelta(minutes=1), periods=3, freq='min'))
+    live.append(canceling)
     assert live['close'].to_list() == [2**53 - 1]
 
 

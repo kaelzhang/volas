@@ -181,7 +181,7 @@ fn dataframe_row_duplicated_honors_keep_and_subset() {
 
     assert!(matches!(
         df.row_duplicated(Some(&[9]), DuplicateKeep::First, &mut budget),
-        Err(VolasError::Shape(_))
+        Err(VolasError::Index(_))
     ));
 }
 

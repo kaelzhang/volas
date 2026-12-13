@@ -218,7 +218,7 @@ fn single_output_kernels_allocate_one_column() {
     let mut budget = MemoryBudget::host_default();
     for (name, kernel) in [
         ("wma", ind::wma as fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>),
-        ("boll", ind::boll),
+        ("boll", volas_compute::kernels::sma),
         ("bbw", ind::bbw),
         ("linearreg", ind::linearreg),
         ("slope", ind::linearreg_slope),

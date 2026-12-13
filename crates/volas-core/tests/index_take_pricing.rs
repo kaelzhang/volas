@@ -45,7 +45,7 @@ fn series_drop_and_index_take_share_label_layout() {
         ));
         assert!(matches!(
             index.take(&[3]),
-            Err(VolasError::Shape(message)) if message.contains("out of bounds")
+            Err(VolasError::Index(message)) if message.contains("out of bounds")
         ));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(

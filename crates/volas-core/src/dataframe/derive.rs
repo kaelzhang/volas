@@ -433,16 +433,16 @@ impl DataFrame {
             let pos = self.require_column_pos(name)?;
             targets.push((pos, crate::CastTarget::DType(*dtype)));
         }
-        self.cast_columns(&targets, 0)
+        self.cast_columns(&targets, &mut crate::MemoryBudget::host_default())
     }
 
     /// Cast the columns at `targets`' positions, admitting every cast column at
-    /// once beside `live_bytes` the caller already holds.
+    /// once against `budget`.
     #[doc(hidden)]
     pub fn cast_columns(
         &self,
         targets: &[(usize, crate::CastTarget<'_>)],
-        live_bytes: u128,
+        budget: &mut crate::MemoryBudget,
     ) -> Result<DataFrame> {
         // every column position and dtype is checked before any column is admitted or cast
         crate::bounds::check_distinct_positions(
@@ -450,7 +450,7 @@ impl DataFrame {
             self.width(),
             "column position",
         )?;
-        let mut retained = live_bytes;
+        let mut retained = 0u128;
         let mut scratch = 0;
         for &(pos, target) in targets {
             let col = &self.columns()[pos];
@@ -459,9 +459,8 @@ impl DataFrame {
             scratch = scratch.max(layout.transient_bytes());
         }
         let role = "cast frame bytes";
-        let mut budget = crate::MemoryBudget::host_default();
         budget.check_transient(self.height(), retained.saturating_add(scratch), role)?;
-        let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, live_bytes, role);
+        let plan = crate::ColumnOpPlan::for_astype(self.columns(), targets, 0, role);
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
         if targets.is_empty() {
@@ -535,19 +534,6 @@ impl DataFrame {
         admitted.finish();
         scope.commit();
         self.same_schema(cols, (**self.index()).clone())
-    }
-
-    /// Element-wise membership in `values` across every column under one `budget`.
-    #[doc(hidden)]
-    pub fn isin_in_budget(&self, values: &Column, budget: &mut crate::MemoryBudget) -> Result<DataFrame> {
-        let mut scope = budget.scope();
-        let mut cols = Vec::with_capacity(self.width());
-        for col in self.columns() {
-            cols.push(col.isin(values, &mut scope)?);
-        }
-        let frame = self.same_schema(cols, (**self.index()).clone())?;
-        scope.commit();
-        Ok(frame)
     }
 
     /// Move column `name` into the row index (pandas `set_index`).

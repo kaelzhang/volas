@@ -369,7 +369,7 @@ impl PipelineSpec {
                 let source = input.read([0], options.nan_policy)?.map(|[value]| value);
                 let fast = step(0, self.at(0), &[source])?;
                 let slow = step(1, self.at(1), &[source])?;
-                let kama_signal = signal.is_some_and(|stage| stage.parameters().1 == 6);
+                let kama_signal = signal.is_some_and(|stage| stage.kind().is_kama());
                 let difference = |left: Projection, right: Projection| {
                     if kama_signal { left.rounded_difference(right) } else { left.difference(right) }
                 };

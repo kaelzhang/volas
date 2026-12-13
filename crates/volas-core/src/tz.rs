@@ -250,22 +250,25 @@ impl Tz {
     /// periods: a year (`2024`), a month (`2024-01`), a day (`2024-01-02`), an hour
     /// (`2024-01-02 10`), a minute (`2024-01-02 10:30`) or a second
     /// (`2024-01-02 10:30:15`), with `T` or a space between the date and the time — as
-    /// `[start, end)` instants and how many fields the text gives (1 for a year … 6 for a
-    /// second). A day or longer starts like a calendar period ([`Tz::day_start`]); an
+    /// `[start, end)` instants. A day or longer starts like a calendar period ([`Tz::day_start`]); an
     /// hour, a minute or a second names a wall clock, which must be one real instant —
     /// a DST gap or fold is a `Value` error. `Ok(None)` covers other text and text
-    /// with more than `max_fields` fields. A period endpoint outside the
+    /// finer than `granularity`. A period endpoint outside the
     /// datetime64[ns] range returns an `Overflow` error.
     #[doc(hidden)]
-    pub fn period_of_text(&self, text: &str, max_fields: usize) -> Result<Option<(i64, i64, usize)>> {
-        let Some((start, end, given)) = civil_period_of_text(text, max_fields) else {
+    pub fn period_of_text(
+        &self,
+        text: &str,
+        granularity: crate::PeriodGranularity,
+    ) -> Result<Option<(i64, i64)>> {
+        let Some((start, end, given)) = civil_period_of_text(text, granularity.max_fields()) else {
             return Ok(None);
         };
         let first = match given {
             1..=3 => self.localize_earliest(start)?,
             _ => self.localize(start)?,
         };
-        Ok(Some((first, self.localize_earliest(end)?, given)))
+        Ok(Some((first, self.localize_earliest(end)?)))
     }
 
     /// The first real instant of the local civil day `year-month-day` in this

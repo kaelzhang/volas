@@ -394,7 +394,7 @@ impl IndicatorCodec {
                     .expect("core ring admits matching position and operand tracks");
                 let spill = volas_numeric::SpillBudget::new(recovery);
                 let (mut math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true, &spill)
-                    .map_err(|_| volas_core::VolasError::Memory("cannot reserve window recovery".into()))?;
+                    .map_err(|err| crate::admission::spill_error(workspace, "window recovery", err))?;
                 if let Some(offset) = deque {
                     let first = if old.len == expired { newest.row } else { get(expired).row };
                     math.write(spec, candidate);
@@ -458,18 +458,18 @@ impl IndicatorCodec {
                     rolling.step(spec, old, math, newest, window_clock, cursor.history_start, get,
                         &current[SUMMARY..], &mut candidate[SUMMARY..], workspace, resident)?.map(Projection::value)
                 } else if spec.kind.bar_window() {
-                    spec.project_bars(math, newest, window_clock, recovery, |i| {
+                    spec.project_bars(math, newest, window_clock, recovery, workspace, |i| {
                         if i == math.len - 1 { newest } else { get(expired + i) }
                     })?.map(Projection::value)
                 } else if let WindowKind::LinearRegression(line) = spec.kind {
                     let len = math.len;
-                    project_linreg_borrowed(spec, line, &mut math, newest, window_clock, recovery, |i| {
+                    project_linreg_borrowed(spec, line, &mut math, newest, window_clock, recovery, workspace, |i| {
                         if i == len - 1 { newest } else { get(expired + i) }
                     })?.map(Projection::value)
                 } else {
                     let auxiliary = &mut candidate[spec.auxiliary_offset()..spec.math_width(None)];
                     spec.advance_auxiliary(auxiliary, old, expired, newest, get)?;
-                    spec.projection(math, newest, window_clock, cursor.history_start, auxiliary, &spill, |i| {
+                    spec.projection(math, newest, window_clock, cursor.history_start, auxiliary, &spill, workspace, |i| {
                         if i == math.len - 1 { newest } else { get(expired + i) }
                     })?
                 };
@@ -482,6 +482,7 @@ impl IndicatorCodec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_linreg_borrowed(
     spec: WindowSpec,
     line: crate::raw::indicators::LinregLine,
@@ -489,6 +490,7 @@ fn project_linreg_borrowed(
     newest: Sample,
     clock: Clock,
     recovery: u128,
+    workspace: &AdmittedWorkspace,
     get: impl Fn(usize) -> Sample,
 ) -> Result<Option<f64>> {
     let mut slot = None;
@@ -514,6 +516,7 @@ fn project_linreg_borrowed(
         None,
         sum_y,
         sum_xy,
+        workspace,
         || Ok(recovery),
         |j| get(j).values[0].unwrap_or(f64::NAN),
     )

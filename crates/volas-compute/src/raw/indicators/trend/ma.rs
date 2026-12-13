@@ -13,7 +13,6 @@ use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 mod alma;
-mod hma;
 pub(crate) use alma::alma_with_workspace;
 /// Simple moving average; row 0 is at absolute position `origin` (see
 /// [`volas_numeric::exact`]).
@@ -110,8 +109,8 @@ fn wma_nonfinite(data: &[f64], period: usize, workspace: &AdmittedWorkspace, sta
         let value = match wma_row_in(period, row, &|j| data[j], &prev, &mut next, Some(&spill)) {
             Ok(Some(value)) => value,
             Ok(None) => return Ok(Vec::new()),
-            Err(_) => {
-                return Err(volas_core::VolasError::Memory("cannot reserve wma recovery".into()));
+            Err(err) => {
+                return Err(crate::admission::spill_error(workspace, "weighted moving average recovery", err));
             }
         };
         std::mem::swap(&mut prev, &mut next);
@@ -144,7 +143,7 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedW
     let pf = period as f64;
     let mut guard = G::default();
     let mut finite = true;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve wma recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "weighted moving average recovery", err);
     // Re-sum at an anchor or when a sum went inexact. The fast pass stops once a
     // non-finite row has poisoned it (the careful pass recomputes every row); the
     // careful pass, whose sums hold finite rows only, always re-sums.
@@ -313,14 +312,16 @@ fn wma_slide(sum: &mut Csum, wsum: &mut Csum, pf: f64, entering: Option<f64>, le
 }
 
 pub(crate) fn vwma_recover_window(
-    rows: impl Iterator<Item = (f64, f64)> + Clone, budget: &SpillBudget,
+    rows: impl Iterator<Item = (f64, f64)> + Clone,
+    budget: &SpillBudget,
+    workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     use volas_numeric::wide::{try_wide_mean_in, Wide};
 
     if rows.clone().any(|(price, volume)| crate::missing::any_of(&[price, volume])) {
         return Ok(f64::NAN);
     }
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve VWMA recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "VWMA recovery", err);
     let pv = try_wide_mean_in(rows.clone().map(|(price, volume)| Wide::of(price) * Wide::of(volume)), 1, budget).map_err(memory)?;
     let vv = try_wide_mean_in(rows.map(|(_, volume)| Wide::of(volume)), 1, budget).map_err(memory)?;
     Ok(if vv.is_zero() { f64::NAN } else { (pv / vv).value() })

@@ -51,7 +51,7 @@ fn periodic_ema_and_wilder_seed_with_the_period_mean_and_continue_after_a_gap() 
     ] {
         let options = IndicatorOptions { recursive_clock: clock, ..IndicatorOptions::default() };
         let mut budget = MemoryBudget::host_default();
-        let actual = indicators::ema(&data, 3, options, &mut budget).unwrap();
+        let actual = kernels::ema_seeded(&data, 3, options, &mut budget).unwrap();
         assert_f64(&actual, &[None, None, Some(3.0), None, Some(ema)]);
         let actual = kernels::wilder(&data, 3, options, &mut budget).unwrap();
         assert_f64(&actual, &[None, None, Some(3.0), None, Some(wilder)]);
@@ -63,16 +63,16 @@ fn recursive_nan_policy_keeps_poison_separate_from_gap_and_seed() {
     let data = Column::f64(vec![1.0, f64::NAN, 3.0, 4.0]);
     let mut budget = MemoryBudget::host_default();
     let options = IndicatorOptions::default();
-    let actual = indicators::ema(&data, 2, options, &mut budget).unwrap();
+    let actual = kernels::ema_seeded(&data, 2, options, &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(f64::NAN), Some(f64::NAN), Some(f64::NAN)]);
     let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..options };
-    let actual = indicators::ema(&data, 2, omit, &mut budget).unwrap();
+    let actual = kernels::ema_seeded(&data, 2, omit, &mut budget).unwrap();
     assert_f64(&actual, &[None, None, Some(2.0), Some(10.0 / 3.0)]);
     let actual = window::ewm_mean(&data, 0.5, false, Clock::Observations, 1, NanPolicy::Propagate, &mut budget).unwrap();
     assert_f64(&actual, &[Some(1.0), Some(f64::NAN), Some(f64::NAN), Some(f64::NAN)]);
     let committed = budget.committed();
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..options };
-    assert!(matches!(indicators::ema(&data, 2, raise, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(kernels::ema_seeded(&data, 2, raise, &mut budget), Err(VolasError::Value(_))));
     assert_eq!(budget.committed(), committed);
 }
 
@@ -87,8 +87,8 @@ fn rolling_and_technical_windows_use_their_respective_clock_and_bollinger_shares
     let rolling = window::mean(&data, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
     assert_f64(&rolling, &expected_positions);
     for (opts, expected) in [(options, expected_observations), (positions, expected_positions)] {
-        assert_f64(&indicators::ma(&data, 2, 0, opts, &mut budget).unwrap(), &expected);
-        assert_f64(&indicators::boll(&data, 2, 0, opts, &mut budget).unwrap(), &expected);
+        assert_f64(&kernels::sma(&data, 2, 0, opts, &mut budget).unwrap(), &expected);
+        assert_f64(&kernels::sma(&data, 2, 0, opts, &mut budget).unwrap(), &expected);
         let observation = opts.window_clock == Clock::Observations;
         let upper = indicators::boll_upper(&data, 2, 2.0, 0, opts, &mut budget).unwrap();
         let lower = indicators::boll_lower(&data, 2, 2.0, 0, opts, &mut budget).unwrap();
@@ -141,13 +141,13 @@ fn finite_windows_recover_as_nan_and_infinities_leave() {
     let data = Column::f64(vec![1.0, 2.0, f64::NAN, 4.0, 5.0]);
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::host_default();
-    let actual = indicators::ma(&data, 2, 0, options, &mut budget).unwrap();
+    let actual = kernels::sma(&data, 2, 0, options, &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(1.5), Some(f64::NAN), Some(f64::NAN), Some(4.5)]);
     let omit = IndicatorOptions { nan_policy: NanPolicy::Omit, ..options };
-    let actual = indicators::ma(&data, 2, 0, omit, &mut budget).unwrap();
+    let actual = kernels::sma(&data, 2, 0, omit, &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(1.5), None, Some(3.0), Some(4.5)]);
     let raise = IndicatorOptions { nan_policy: NanPolicy::Raise, ..options };
-    assert!(matches!(indicators::ma(&data, 2, 0, raise, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(kernels::sma(&data, 2, 0, raise, &mut budget), Err(VolasError::Value(_))));
     let committed = budget.committed();
     let raise = ReductionOptions { nan_policy: NanPolicy::Raise, ..ReductionOptions::default() };
     assert!(matches!(window::mean(&data, 2, 2, raise, &mut budget), Err(VolasError::Value(_))));
@@ -158,7 +158,7 @@ fn finite_windows_recover_as_nan_and_infinities_leave() {
         (f64::INFINITY, f64::NEG_INFINITY, f64::NAN),
     ] {
         let data = Column::f64(vec![first, second, 3.0, 4.0]);
-        let actual = indicators::ma(&data, 2, 0, options, &mut budget).unwrap();
+        let actual = kernels::sma(&data, 2, 0, options, &mut budget).unwrap();
         assert_f64(&actual, &[None, Some(middle), Some(second), Some(3.5)]);
     }
 }
@@ -169,7 +169,7 @@ fn exact_finite_overflow_is_a_valid_projection_and_does_not_poison_the_next_wind
     let mut budget = MemoryBudget::host_default();
     let actual = window::sum(&data, 2, 2, ReductionOptions::default(), &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(f64::INFINITY), Some(0.0), Some(-f64::MAX)]);
-    let actual = indicators::ma(&data, 2, 0, IndicatorOptions::default(), &mut budget).unwrap();
+    let actual = kernels::sma(&data, 2, 0, IndicatorOptions::default(), &mut budget).unwrap();
     assert_f64(&actual, &[None, Some(f64::MAX), Some(0.0), Some(-f64::MAX / 2.0)]);
 }
 
@@ -178,8 +178,8 @@ fn invalid_period_and_operand_errors_precede_budget_and_pair_masks_hide_unused_v
     let unreadable = Column::str(vec!["x".into()]);
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::with_cap(Some(0));
-    assert!(matches!(indicators::ema(&unreadable, 0, options, &mut budget), Err(VolasError::Value(_))));
-    assert!(matches!(indicators::ema(&unreadable, 2, options, &mut budget), Err(VolasError::DType(_))));
+    assert!(matches!(kernels::ema_seeded(&unreadable, 0, options, &mut budget), Err(VolasError::Value(_))));
+    assert!(matches!(kernels::ema_seeded(&unreadable, 2, options, &mut budget), Err(VolasError::DType(_))));
     assert_eq!(budget.committed(), 0);
 
     let x = Column::f64(vec![1.0, f64::NAN, 4.0]);
@@ -323,7 +323,7 @@ fn mavp_restores_phases_that_the_selector_has_never_used() {
     for matype in [0, 1, 2, 3, 5, 8] {
         for clock in [Clock::Observations, Clock::Positions] {
             let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, ..IndicatorOptions::default() };
-            let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype }, options).unwrap();
+            let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: volas_compute::resume::MaKind::from_matype(matype).unwrap() }, options).unwrap();
             let origin = 710;
             let full = codec.capture_pass(&[&prices, &periods], origin, 0..values.len(), &[], &workspace).unwrap();
             for split in 0..=values.len() {
@@ -359,7 +359,7 @@ fn short_mavp_records_share_only_jointly_observed_prices() {
 
     let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..Default::default() };
     let codec = IndicatorCodec::new(
-        IndicatorKernel::Mavp { min_period: 2, max_period: 100_000, matype: 3 }, options,
+        IndicatorKernel::Mavp { min_period: 2, max_period: 100_000, matype: volas_compute::resume::MaKind::from_matype(3).unwrap() }, options,
     ).unwrap();
     let workspace = admitted_math(codec.peak_state_bytes_for_prefix(10).unwrap() + 4096);
     let prices = Column::f64(vec![5.0; 10]);
@@ -450,8 +450,8 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
     use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
     use volas_core::materialization::StateWorkspace;
 
-    fn encode(snapshot: RingSnapshot<'_>, output: &mut [f64]) {
-        write_ring_state(snapshot, 0..1, output).unwrap();
+    fn encode(snapshot: RingSnapshot<'_>, output: &mut [f64]) -> volas_core::Result<()> {
+        write_ring_state(snapshot, 0..1, output)
     }
 
     let workspace = admitted_math(1 << 21);
@@ -473,7 +473,7 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
 
     let snapshot_words = |ring: &RingBuffer| {
         let mut words = vec![0.0; ring.snapshot_len(RingRow::Last)];
-        ring.write_snapshot(RingRow::Last, &mut words);
+        ring.write_snapshot(RingRow::Last, &mut words).unwrap();
         words
     };
     let step = |ring: &mut RingBuffer, row, input: Option<f64>, reject| -> volas_core::Result<Option<f64>> {
@@ -686,7 +686,7 @@ fn ema_and_ewm_keep_an_infinity_until_the_opposite_sign_participates() {
         for clock in [Clock::Observations, Clock::Positions] {
             let options = IndicatorOptions { recursive_clock: clock, nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
             let mut budget = MemoryBudget::host_default();
-            let seeded = indicators::ema(&source, 3, options, &mut budget).unwrap();
+            let seeded = kernels::ema_seeded(&source, 3, options, &mut budget).unwrap();
             assert_f64(&seeded, &[None, None, Some(1.0), Some(infinity), Some(infinity), None,
                 Some(f64::NAN), Some(f64::NAN)]);
             let wilder = kernels::wilder(&source, 3, options, &mut budget).unwrap();
@@ -807,7 +807,7 @@ fn owned_stage_banks_keep_all_checkpoint_words_on_a_derived_nan_raise() {
     let workspace = admitted_math(1 << 24);
     for (kernel, paired) in [
         (IndicatorKernel::RecursivePpo(RecursivePpo::new(1, 2, 3).unwrap()), false),
-        (IndicatorKernel::Mavp { min_period: 1, max_period: 2, matype: 3 }, true),
+        (IndicatorKernel::Mavp { min_period: 1, max_period: 2, matype: volas_compute::resume::MaKind::from_matype(3).unwrap() }, true),
     ] {
         let codec = IndicatorCodec::new(kernel, options).unwrap();
         let mut state = codec.start(20, &workspace).unwrap();

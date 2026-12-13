@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PySlice;
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
 use volas_compute::IndicatorOptions;
-use volas_directive::live::{CachedColumn, LiveFrame, ResolvedColumn, TfDerivation};
+use volas_directive::live::{CachedColumn, LiveFrame, TfDerivation};
 
 use crate::cell_scalar::CellScalar;
 use crate::convert::borrowed;
@@ -327,14 +327,10 @@ impl PyDataFrame {
     }
 
     fn materialize_refresh(&mut self, name: &str) -> PyResult<CachedColumn> {
-        let resolved = self.inner.resolve_name(name).map_err(pyerr)?;
-        if let ResolvedColumn::New { ref text, ref directive, .. } = resolved {
-            self.admit_bound(directive, text)?;
-        }
         let (cached, mutated) = self
             .inner
-            .finish_materialize_refresh(resolved)
-            .map_err(pyerr)?;
+            .materialize_refresh(name)
+            .map_err(crate::frame_bounded::format_service_error)?;
         if mutated {
             self.record_write();
         }
@@ -390,16 +386,10 @@ impl PyDataFrame {
         list: &[String],
         options: Option<IndicatorOptions>,
     ) -> PyResult<DataFrame> {
-        let resolved = self.inner.resolve_names(list).map_err(pyerr)?;
-        for entry in &resolved {
-            if let ResolvedColumn::New { text, directive, .. } = entry {
-                self.admit_bound(directive, text)?;
-            }
-        }
         let (projected, mutated) = self
             .inner
-            .project_resolved(&resolved, options)
-            .map_err(pyerr)?;
+            .project_columns(list, options)
+            .map_err(crate::frame_bounded::format_service_error)?;
         if mutated {
             self.record_write();
         }
@@ -474,7 +464,10 @@ mod tests {
                     (0..FINE_ROWS as i64).map(|i| (900 + i) * SECOND).collect(),
                 ))
                 .unwrap();
-            let inner = source.inner.clone();
+            let inner = source
+                .inner
+                .try_clone(&mut MemoryBudget::host_default())
+                .unwrap();
             let before = inner.continuation().unwrap();
             assert_eq!(
                 before

@@ -85,7 +85,7 @@ fn all_indicator_kernels() -> Vec<(IndicatorKernel, bool)> {
         (IndicatorKernel::WindowReduction { period: 3, reduction: Reduction::Max }, true),
         (IndicatorKernel::FiniteComposition(FiniteComposition::hma(4).unwrap()), false),
         (IndicatorKernel::RecursivePpo(RecursivePpo::new(2, 3, 1).unwrap()), false),
-        (IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: 0 }, true),
+        (IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: volas_compute::resume::MaKind::from_matype(0).unwrap() }, true),
         (IndicatorKernel::GainLoss(GainLossCodec::rsi(3)), false),
         (IndicatorKernel::GainLoss(GainLossCodec::cmo(1)), false),
         (IndicatorKernel::Directional { line: DirectionalLine::PlusMovement, period: 3 }, false),
@@ -389,7 +389,7 @@ fn malformed_ring_snapshots_and_carried_states_return_err_without_panicking() {
         let bytes = RingBuffer::required_bytes(&layouts).unwrap();
         let mut sws = StateWorkspace::admit("ring bad", 1, bytes, &mut budget).unwrap();
         let mut res = sws.claim(1, bytes).unwrap();
-        fn noop(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) {}
+        fn noop(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) -> volas_core::Result<()> { Ok(()) }
         let ring = RingBuffer::open(&layouts, &seeds, 64, noop, &mut res).unwrap().unwrap();
         let mut out = vec![0.0; 64];
         assert!(

@@ -342,14 +342,17 @@ impl Pipeline {
     ) -> Result<Self> {
         workspace.check(rows, spec.sizes(rows)?.1)?;
         let mut stages = workspace.alloc_vec(spec.len(), 0)?;
+        let mut resident = stages.capacity() as u128 * size_of::<PipelineStage>() as u128;
         for i in 0..spec.len() {
             let stage = spec.at(i).for_prefix(rows);
+            let stage_ws = workspace.with_resident(resident);
             let state = match stage {
                 StageSpec::Window(window) if packed => {
-                    StageState::Window(super::Window::scalar_capture(window, workspace)?)
+                    StageState::Window(super::Window::scalar_capture(window, &stage_ws)?)
                 }
-                _ => stage.start(workspace)?,
+                _ => stage.start(&stage_ws)?,
             };
+            resident = resident.saturating_add(stage_allocated_bytes(&state));
             stages.push(PipelineStage { state, last: None });
         }
         Ok(Self { stages })
@@ -398,13 +401,7 @@ impl Pipeline {
             + self
                 .stages
                 .iter()
-                .map(|stage| {
-                    if let StageState::Window(window) = &stage.state {
-                        window.allocated_bytes()
-                    } else {
-                        0
-                    }
-                })
+                .map(|stage| stage_allocated_bytes(&stage.state))
                 .sum::<u128>()
     }
 
@@ -610,6 +607,7 @@ impl Pipeline {
                 options.window_clock,
                 options.recursive_clock,
                 &spill,
+                workspace,
             )?
             else {
                 return Ok(None);
@@ -620,6 +618,7 @@ impl Pipeline {
                 options.window_clock,
                 cursor.history_start,
                 &spill,
+                workspace,
             )?;
             if window.needs_extent(needed) {
                 let storage = workspace.with_resident(resident - window.allocated_bytes());
@@ -658,8 +657,11 @@ impl Pipeline {
         let rows = cursor.range().len();
         workspace.check(rows, spec.sizes(rows)?.1)?;
         let mut stages = workspace.alloc_vec(spec.len(), 0)?;
+        let mut resident = stages.capacity() as u128 * size_of::<PipelineStage>() as u128;
         spec.walk(words, cursor, |math, stage_words, local| {
-            let state = math.decode(stage_words, local, workspace)?;
+            let stage_ws = workspace.with_resident(resident);
+            let state = math.decode(stage_words, local, &stage_ws)?;
+            resident = resident.saturating_add(stage_allocated_bytes(&state));
             stages.push(PipelineStage {
                 state,
                 last: local.last_observation,
@@ -667,6 +669,14 @@ impl Pipeline {
             Ok(())
         })?;
         Ok(Self { stages })
+    }
+}
+
+fn stage_allocated_bytes(state: &StageState) -> u128 {
+    if let StageState::Window(window) = state {
+        window.allocated_bytes()
+    } else {
+        0
     }
 }
 
@@ -691,6 +701,7 @@ pub(super) fn preview(
             options.window_clock,
             options.recursive_clock,
             &spill,
+            workspace,
         )?
         else {
             return Ok((Update::Hold, None));
@@ -701,6 +712,7 @@ pub(super) fn preview(
             options.window_clock,
             cursor.history_start,
             &spill,
+            workspace,
         )?;
         return Ok((Update::Window(spec, update), output));
     }

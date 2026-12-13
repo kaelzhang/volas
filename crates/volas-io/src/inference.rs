@@ -5,8 +5,8 @@ use std::io::Write;
 
 use volas_core::numeric::i64_to_f64_exact;
 use volas_core::{
-    Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity, BUFFER_OWNER_BYTES,
-    VALIDITY_OWNER_BYTES,
+    explicit_infinity, Column, FloatNaNMode, Result, StrBuffer, StrBufferBuilder, Validity,
+    BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
 };
 
 use crate::records::{vec_bytes, Live};
@@ -163,7 +163,9 @@ fn parse_integer(token: &str) -> Option<i64> {
 }
 
 /// Integer literals must agree with the float's exact decimal expansion.
-/// Decimal and exponent literals use float precision, and only NA tokens are missing.
+/// Decimal and exponent literals use float precision, and finite decimal
+/// tokens that overflow `f64` fall back to text instead of becoming `±inf`.
+/// Only NA tokens are missing.
 pub(super) fn parse_float(t: &str) -> Option<f64> {
     #[cfg(test)]
     tests::record(tests::Numeric::Float, t);
@@ -173,6 +175,9 @@ pub(super) fn parse_float(t: &str) -> Option<f64> {
         _ => {}
     }
     let x = t.parse::<f64>().ok()?;
+    if x.is_infinite() && !explicit_infinity(t) {
+        return None;
+    }
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Some(x);

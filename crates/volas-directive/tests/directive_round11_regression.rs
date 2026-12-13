@@ -52,7 +52,7 @@ fn restart_history_clears_stale_first_present_before_origin() {
     let sb = live
         .checkpoint_binding(key.into(), options, 10, 20)
         .unwrap();
-    live.publish_computed(
+    live.publish_computed_in(
         "ema:5",
         CachePublication::Rows {
             from: 0,
@@ -63,6 +63,7 @@ fn restart_history_clears_stale_first_present_before_origin() {
             pending: None,
             anchors: Vec::new(),
         },
+        &mut budget,
     )
     .unwrap();
 
@@ -89,9 +90,10 @@ fn compact_to_smaller_than_resume_reach_preserves_replay_after_write() {
         .unwrap()
         .publish(&mut live)
         .unwrap();
-    live.install_window(WindowState::new(10, 10).unwrap()).unwrap();
-
     let mut budget = MemoryBudget::host_default();
+    live.install_window(WindowState::new(10, 10).unwrap(), &mut budget)
+        .unwrap();
+
     live.compact_to(10, &mut budget).unwrap();
     assert_eq!(live.origin(), 10);
     assert!(live.computed_checkpoint(expr).is_some());
@@ -208,7 +210,7 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
     let mut hi = 512 * 1024_u64;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let mut probe = base.clone();
+        let mut probe = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
         let mut b = MemoryBudget::with_cap(Some(mid));
         if probe.compact_to(keep, &mut b).is_ok() {
             hi = mid;
@@ -219,7 +221,7 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
     let min_cap = lo;
 
     // Failure at min_cap - 1 must leave budget.committed() completely unchanged.
-    let mut fail_probe = base.clone();
+    let mut fail_probe = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut fail_budget = MemoryBudget::with_cap(Some(min_cap - 1));
     assert!(fail_probe.compact_to(keep, &mut fail_budget).is_err());
     assert_eq!(
@@ -229,7 +231,7 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
     );
 
     // Measure final committed bytes at min_cap.
-    let mut ok_probe = base.clone();
+    let mut ok_probe = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut ok_budget = MemoryBudget::with_cap(Some(min_cap));
     ok_probe.compact_to(keep, &mut ok_budget).unwrap();
     let committed = ok_budget.committed();

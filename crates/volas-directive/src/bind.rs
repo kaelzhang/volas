@@ -177,37 +177,6 @@ pub(crate) fn bind_unowned(name: &str) -> Result<Command<Bound>> {
     bind_command_node(name, None, &[], &[])
 }
 
-/// Whether `name` written bare (no colon, no arguments) is a built-in command it can
-/// run as: every argument has a default and every input a default column (`repeat`,
-/// whose input is a required `@` operand, cannot run bare).
-pub fn is_bare_command(name: &str) -> bool {
-    command_spec(&normalize(name), None).is_some_and(|spec| spec.usable_bare())
-}
-
-/// Canonical directive spelling of a physical data-column label. Invalid directive
-/// labels retain their ordinary exact-name semantics at the caller's lookup boundary.
-/// Unchanged identifiers borrow the schema label; only a changed spelling or an
-/// expression's rendered identity needs owned storage.
-#[inline]
-pub fn canonical_data_name(text: &str) -> Result<Cow<'_, str>> {
-    // Ordinary schema labels need neither a parsed tree nor its continuation facts.
-    // Keep the renderer's bare-name rule: only commands usable bare normalize.
-    let mut bytes = text.bytes();
-    if bytes.next().is_some_and(crate::parser::is_ident_start)
-        && bytes.all(crate::parser::is_ident_char)
-    {
-        // Lowercase identifiers already render identically, whether or not they
-        // are commands. Consult the spec only if normalization changes a label.
-        let normalized = normalize(text);
-        return Ok(if normalized != text && is_bare_command(&normalized) {
-            normalized
-        } else {
-            Cow::Borrowed(text)
-        });
-    }
-    crate::parse(text).map(|node| Cow::Owned(crate::stringify::stringify_node(node.node())))
-}
-
 /// Bind to data columns named by `is_column`. A data column owns every canonical
 /// spelling of its directive, including references nested inside expressions.
 pub fn bind_frame(node: &Ast, is_column: &impl Fn(&str) -> bool) -> Result<Ast> {
@@ -275,9 +244,141 @@ pub(crate) fn finish(node: BoundNode) -> Result<Ast> {
 }
 
 pub(crate) fn seal_bound(root: BoundNode) -> Ast {
-    let continuation = crate::exec_resume::continuation_for(&root);
+    let continuation = continuation_for(&root);
     let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
     Ast::new(root, continuation, resume_rows, resume_inputs)
+}
+
+fn continuation_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
+    match node {
+        Node::Command(cmd) if cmd.args.slot.is_none() => Some(Cow::Borrowed(cmd)),
+        Node::Name(name) if !name.is_empty() => Some(Cow::Owned(bind_bare(name).ok()?)),
+        _ => None,
+    }
+}
+
+fn keeps_continuation_state(node: &BoundNode) -> bool {
+    if !matches!(node, Node::Command(_) | Node::Name(_)) {
+        return false;
+    }
+    continuation_command(node)
+        .is_some_and(|c| c.args.spec.resume(&c.args) != crate::spec::Resume::Recompute)
+}
+
+fn stateful_nodes<'a>(node: &'a BoundNode, out: &mut Vec<&'a BoundNode>) {
+    match node {
+        Node::Command(c) => c.series.iter().for_each(|s| stateful_nodes(s, out)),
+        Node::Unary { operand, .. } => stateful_nodes(operand, out),
+        Node::Binary { left, right, .. } => {
+            stateful_nodes(left, out);
+            stateful_nodes(right, out);
+        }
+        Node::Data(_) | Node::Name(_) | Node::Scalar(_) => {}
+    }
+    if keeps_continuation_state(node) {
+        out.push(node);
+    }
+}
+
+fn integer_chain_result(node: &BoundNode) -> bool {
+    use crate::types::UnaryOp;
+    let Node::Unary { op: UnaryOp::Neg, operand } = node else {
+        return false;
+    };
+    let mut operand = operand.as_ref();
+    while let Node::Unary { op: UnaryOp::Neg, operand: inner } = operand {
+        operand = inner;
+    }
+    match operand {
+        Node::Unary { op: UnaryOp::Not, .. } => true,
+        Node::Binary { op, .. } => !op.is_arithmetic(),
+        _ => false,
+    }
+}
+
+fn substitute_slots(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
+    if let Some(k) = done.iter().position(|d| std::ptr::eq(*d, node)) {
+        let command = match node {
+            Node::Command(command) => Cow::Borrowed(command),
+            _ => continuation_command(node).expect("a stateful command"),
+        };
+        let mut args = command.args.clone();
+        args.slot = Some(k);
+        return Node::Command(Command {
+            name: command.name.clone(),
+            sub: command.sub.clone(),
+            args,
+            series: Vec::new(),
+        });
+    }
+    match node {
+        Node::Command(c) => Node::Command(Command {
+            name: c.name.clone(),
+            sub: c.sub.clone(),
+            args: c.args.clone(),
+            series: c.series.iter().map(|s| substitute_slots(s, done)).collect(),
+        }),
+        Node::Unary { op, operand } => Node::Unary {
+            op: *op,
+            operand: Box::new(substitute_slots(operand, done)),
+        },
+        Node::Binary { left, op, right } => Node::Binary {
+            left: Box::new(substitute_slots(left, done)),
+            op: *op,
+            right: Box::new(substitute_slots(right, done)),
+        },
+        Node::Data(_) | Node::Name(_) | Node::Scalar(_) => node.clone(),
+    }
+}
+
+fn own_stage_node(nodes: &[&BoundNode], k: usize) -> BoundNode {
+    match nodes[k] {
+        Node::Command(c) => Node::Command(Command {
+            name: c.name.clone(),
+            sub: c.sub.clone(),
+            args: c.args.clone(),
+            series: c.series.iter().map(|s| substitute_slots(s, &nodes[..k])).collect(),
+        }),
+        other => Node::Command(continuation_command(other).expect("a stateful command").into_owned()),
+    }
+}
+
+/// Pure AST continuation classifier owned by `bind`: partitions a bound tree into
+/// `None`, `Own`, or a post-order `Chain` without depending on `exec_resume`.
+pub(crate) fn continuation_for(node: &BoundNode) -> crate::types::Continuation {
+    use crate::types::{ChainPlan, Continuation};
+    let mut nodes = Vec::new();
+    stateful_nodes(node, &mut nodes);
+    let own_only = nodes.len() == 1 && std::ptr::eq(nodes[0], node);
+    if !nodes.is_empty() && !own_only {
+        let top = substitute_slots(node, &nodes);
+        let top_lookback = crate::lookback::lookback_node(&top);
+        let mut frame_span = top_lookback;
+        let mut input_span = top_lookback;
+        let prepared = (0..nodes.len())
+            .map(|k| {
+                let own = seal_bound(own_stage_node(&nodes, k));
+                frame_span = frame_span.max(own.resume_rows());
+                input_span = input_span.max(own.resume_inputs());
+                own
+            })
+            .collect();
+        return Continuation::Chain(ChainPlan {
+            nodes: prepared,
+            top: Box::new(top),
+            span: crate::lookback::warm_span(crate::lookback::lookback_node(node)),
+            integer_result: integer_chain_result(node),
+            frame_span,
+            input_span,
+        });
+    }
+    if let Some(c) = continuation_command(node)
+        .filter(|c| c.args.spec.resume(&c.args) != crate::spec::Resume::Recompute)
+    {
+        Continuation::Own(Box::new(c.into_owned()))
+    } else {
+        Continuation::None
+    }
 }
 
 fn bind_frame_node(

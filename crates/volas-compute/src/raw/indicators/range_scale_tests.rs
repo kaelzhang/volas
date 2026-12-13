@@ -89,16 +89,16 @@ const P: usize = 5;
 #[test]
 fn a_moving_average_is_the_mean_of_rows_whose_sum_overflows() {
     let opt = prop_options();
-    same("ma", &values(prod::ma(&col(&[1e308, 1e308, 1.5e308, -1e308]), 2, 0, opt, &mut budget()).unwrap()), &[f64::NAN, 1e308, 1.25e308, 2.5e307]);
+    same("ma", &values(crate::kernels::sma(&col(&[1e308, 1e308, 1.5e308, -1e308]), 2, 0, opt, &mut budget()).unwrap()), &[f64::NAN, 1e308, 1.25e308, 2.5e307]);
     let base = walk(60, 1);
     let base_c = col(&base);
-    let base_ma = values(prod::ma(&base_c, P, 0, opt, &mut budget()).unwrap());
+    let base_ma = values(crate::kernels::sma(&base_c, P, 0, opt, &mut budget()).unwrap());
     let base_wma = values(prod::wma(&base_c, P, 0, opt, &mut budget()).unwrap());
     let base_trima = values(prod::trima(&base_c, P, 0, opt, &mut budget()).unwrap());
     for e in EXPONENTS {
         let data = scaled(&base, e);
         let data_c = col(&data);
-        follows("ma", &values(prod::ma(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_ma, e, 1);
+        follows("ma", &values(crate::kernels::sma(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_ma, e, 1);
         follows("wma", &values(prod::wma(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_wma, e, 1);
         follows("trima", &values(prod::trima(&data_c, P, 0, opt, &mut budget()).unwrap()), &base_trima, e, 1);
         for matype in [0, 2, 5] {
@@ -141,7 +141,7 @@ fn a_deviation_follows_its_inputs_scale() {
     let base_c = col(&base);
     let base_std = values(prod::stddev(&base_c, P, 2.0, 0, opt, &mut budget()).unwrap());
     let base_var = values(prod::var(&base_c, P, 0, opt, &mut budget()).unwrap());
-    let base_boll = values(prod::boll(&base_c, 20, 0, opt, &mut budget()).unwrap());
+    let base_boll = values(crate::kernels::sma(&base_c, 20, 0, opt, &mut budget()).unwrap());
     let base_bu = values(prod::boll_upper(&base_c, 20, 2.0, 0, opt, &mut budget()).unwrap());
     let base_bl = values(prod::boll_lower(&base_c, 20, 2.0, 0, opt, &mut budget()).unwrap());
     let base_bbw = values(prod::bbw(&base_c, 20, 0, opt, &mut budget()).unwrap());
@@ -153,7 +153,7 @@ fn a_deviation_follows_its_inputs_scale() {
         let bu_d = values(prod::boll_upper(&data_c, 20, 2.0, 0, opt, &mut budget()).unwrap());
         follows("stddev", &std_d, &base_std, e, 1);
         follows("var", &var_d, &base_var, e, 2);
-        follows("boll", &values(prod::boll(&data_c, 20, 0, opt, &mut budget()).unwrap()), &base_boll, e, 1);
+        follows("boll", &values(crate::kernels::sma(&data_c, 20, 0, opt, &mut budget()).unwrap()), &base_boll, e, 1);
         follows("boll_upper", &bu_d, &base_bu, e, 1);
         follows("boll_lower", &values(prod::boll_lower(&data_c, 20, 2.0, 0, opt, &mut budget()).unwrap()), &base_bl, e, 1);
         follows("bbw", &values(prod::bbw(&data_c, 20, 0, opt, &mut budget()).unwrap()), &base_bbw, e, 0);
@@ -227,7 +227,7 @@ fn every_window_of_mixed_magnitudes_reads_its_own_rows() {
     let p = 4;
     let std = values(prod::stddev(&data_c, p, 1.0, 0, opt, &mut budget()).unwrap());
     let var = values(prod::var(&data_c, p, 0, opt, &mut budget()).unwrap());
-    let mean = values(prod::boll(&data_c, p, 0, opt, &mut budget()).unwrap());
+    let mean = values(crate::kernels::sma(&data_c, p, 0, opt, &mut budget()).unwrap());
     let upper = values(prod::boll_upper(&data_c, p, 1.0, 0, opt, &mut budget()).unwrap());
     for i in p - 1..n {
         let (m, d) = spread_of(&data[i + 1 - p..=i]);

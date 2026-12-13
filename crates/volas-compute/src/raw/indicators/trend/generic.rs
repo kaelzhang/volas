@@ -15,19 +15,19 @@ pub fn generic_ma_type(period: usize, matype: usize) -> usize {
 /// Validated MA kinds share the generic rule between full evaluation and stages.
 /// Only this boundary translates TA-Lib's integer selector into the domain type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MaKind {
+pub enum MaKind {
     Finite(FiniteKind),
     Recursive(RecursiveKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FiniteKind { Sma, Wma, Trima }
+pub enum FiniteKind { Sma, Wma, Trima }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecursiveKind { Ema, Dema, Tema, Kama, Mama, T3 }
+pub enum RecursiveKind { Ema, Dema, Tema, Kama, Mama, T3 }
 
 impl MaKind {
-    pub(crate) fn from_matype(matype: usize) -> Option<Self> {
+    pub fn from_matype(matype: usize) -> Option<Self> {
         Some(match matype {
             0 => Self::Finite(FiniteKind::Sma),
             1 => Self::Recursive(RecursiveKind::Ema),
@@ -42,11 +42,32 @@ impl MaKind {
         })
     }
 
+    pub fn to_matype(self) -> usize {
+        match self {
+            Self::Finite(FiniteKind::Sma) => 0,
+            Self::Recursive(RecursiveKind::Ema) => 1,
+            Self::Finite(FiniteKind::Wma) => 2,
+            Self::Recursive(RecursiveKind::Dema) => 3,
+            Self::Recursive(RecursiveKind::Tema) => 4,
+            Self::Finite(FiniteKind::Trima) => 5,
+            Self::Recursive(RecursiveKind::Kama) => 6,
+            Self::Recursive(RecursiveKind::Mama) => 7,
+            Self::Recursive(RecursiveKind::T3) => 8,
+        }
+    }
+
     pub(crate) fn new(period: usize, matype: usize) -> Option<Self> {
         if period == 0 {
             return None;
         }
         Self::from_matype(generic_ma_type(period, matype))
+    }
+
+    pub(crate) fn is_cascade(self) -> bool {
+        matches!(
+            self,
+            Self::Recursive(RecursiveKind::Dema | RecursiveKind::Tema | RecursiveKind::T3)
+        )
     }
 
     pub(crate) fn is_finite(self) -> bool {
@@ -131,14 +152,13 @@ impl RecursiveKind {
         self,
         data: &[f64],
         period: usize,
-        origin: usize,
         workspace: &volas_core::materialization::AdmittedWorkspace,
     ) -> volas_core::Result<Vec<f64>> {
         match self {
             Self::Ema => super::ema_pass(data, period, workspace),
             Self::Dema => super::dema_pass(data, period, workspace),
             Self::Tema => super::tema_pass(data, period, workspace),
-            Self::Kama => super::kama_pass(data, period, origin, workspace),
+            Self::Kama => super::kama_pass(data, period, workspace),
             Self::Mama => crate::raw::indicators::mama_pass(data, 0.5, 0.05, false, workspace),
             Self::T3 => super::t3_pass(data, period, 0.7, workspace),
         }

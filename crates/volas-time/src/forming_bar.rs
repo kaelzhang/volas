@@ -1,17 +1,16 @@
 //! Single aggregate root for a forming (still-open) OHLCV period: owns the
-//! open period's fine bars, running aggregate + before-last checkpoint, cached
-//! fold layout, open period key, and two-phase serialization admission.
+//! open period's fine bars, running aggregate checkpoint, cached fold layout,
+//! open period key, and two-phase serialization admission.
 
 use std::collections::HashMap;
 
 use volas_core::{
-    datetime, Column, DType, DataFrame, Index, IndexKind, MaterializationPlan, MemoryBudget,
+    datetime, Column, DType, DataFrame, Index, IndexKind, MemoryBudget,
     Result, SliceMode, Tz, ValueConflict, VolasError,
 };
 
 use crate::agg::AggSpec;
 use crate::fold_input::{single_row_slice, AdmittedBar, FoldLayout};
-use crate::fold_plan::{GridLabels, ROLE};
 use crate::time_frame::{period_key, TimeFrame};
 
 /// Outcome of folding a single fine bar into a [`FormingBar`].
@@ -57,7 +56,7 @@ mod tests;
 #[cfg(test)]
 mod tests_budget;
 
-pub(crate) use aggregate::{RunningAggregate, RunningAggregatePlan, TimedBar};
+pub(crate) use aggregate::{materialize_new_period, RunningAggregate, RunningAggregatePlan, TimedBar};
 use validate::{
     validate_empty_raw_seed_input, validate_open_bars_input, validate_seeded_grid_input,
 };
@@ -89,6 +88,7 @@ pub struct FormingBar {
 
 impl FormingBar {
     /// Build a forming bar from the fine bars of one open period within `budget`.
+    /// Commits the forming bar's retained resident bytes to `budget`.
     ///
     /// # Errors
     /// Returns an error on invalid input/spec, non-datetime index, overflow, or budget refusal.
@@ -100,8 +100,10 @@ impl FormingBar {
     ) -> Result<Self> {
         let tz = validate_open_bars_input(&bars, &spec)?;
         let key = period_key(&bars, tf, &tz)?;
-        let aggregate = RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, budget)?;
-        Ok(Self {
+        let rows = bars.height();
+        let mut scope = budget.scope();
+        let aggregate = RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, &mut scope)?;
+        let fb = Self {
             time_frame: tf,
             spec,
             state: FormingState::Open {
@@ -110,7 +112,9 @@ impl FormingBar {
                 aggregate: Some(aggregate),
                 layout: None,
             },
-        })
+        };
+        scope.commit_resident_change(rows, 0, fb.retained_bytes(), "forming bar")?;
+        Ok(fb)
     }
 
     /// Build a forming bar from already-cumulated parts (either open fine bars
@@ -357,7 +361,9 @@ impl FormingBar {
     }
 
     /// Fold fine bar `bar[row]` into this forming period (updating in place or
-    /// rolling over to a later period). On any error, `self` is unchanged.
+    /// rolling over to a later period). Commits the signed net change in retained
+    /// bytes to `budget` (refunding released bytes on rollover). On any error,
+    /// `self` and `budget` are unchanged.
     ///
     /// # Errors
     /// Returns an error on out-of-bounds row, schema/order mismatch, overflow, or budget refusal.
@@ -377,7 +383,7 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
     ) -> Result<FoldOutcome> {
-        self.fold_bar_inner(bar, row, budget, &mut |_, _| Ok(()), on_rollover)
+        self.fold_bar_inner(bar, row, budget, false, &mut |_, _| Ok(()), on_rollover)
     }
 
     pub(crate) fn fold_bar_checked(
@@ -387,7 +393,7 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<FoldOutcome> {
-        self.fold_bar_inner(bar, row, budget, check_i64, |_, _| Ok(()))
+        self.fold_bar_inner(bar, row, budget, true, check_i64, |_, _| Ok(()))
     }
 
     fn fold_bar_inner(
@@ -395,6 +401,7 @@ impl FormingBar {
         bar: &DataFrame,
         row: usize,
         budget: &mut MemoryBudget,
+        settle_net: bool,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
         on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
     ) -> Result<FoldOutcome> {
@@ -402,6 +409,7 @@ impl FormingBar {
             bar,
             row,
             budget,
+            settle_net,
             check_i64,
             |new_row| FoldOutcome::Updated {
                 row: new_row,
@@ -499,6 +507,7 @@ impl FormingBar {
     }
 
     /// Roll over to a later period starting with `bar[row]`, returning the new coarse row.
+    /// Commits the signed net change in retained bytes to `budget` (refunding released bytes).
     ///
     /// # Errors
     /// Returns an error if `bar[row]` does not open a later period, schema mismatches, or `budget` refuses.
@@ -512,6 +521,7 @@ impl FormingBar {
             bar,
             row,
             budget,
+            true,
             &mut |_, _| Ok(()),
             |new_row| new_row,
             |this, open_key, _tz, last_ts, proof, timed, scope, check_i64| {
@@ -531,6 +541,7 @@ impl FormingBar {
         bar: &DataFrame,
         row: usize,
         budget: &mut MemoryBudget,
+        settle_net: bool,
         check_i64: &mut C,
         on_first: impl FnOnce(DataFrame) -> R,
         on_open: impl FnOnce(
@@ -544,6 +555,7 @@ impl FormingBar {
             &mut C,
         ) -> Result<R>,
     ) -> Result<R> {
+        let before = self.retained_bytes();
         let mut scope = budget.scope();
         if row >= bar.height() {
             self.validate_fine_bar(bar, &mut scope)?;
@@ -554,7 +566,12 @@ impl FormingBar {
             scope.mark_transient();
             let new_row = self.start_first_bar(&single, &mut scope, check_i64)?;
             drop(single);
-            scope.commit();
+            if settle_net {
+                let rows = self.bars().map_or(0, DataFrame::height);
+                scope.commit_resident_change(rows, before, self.retained_bytes(), "forming bar")?;
+            } else {
+                scope.commit();
+            }
             return Ok(on_first(new_row));
         }
         let FormingState::Open {
@@ -596,7 +613,12 @@ impl FormingBar {
         let out = res?;
         self.set_layout(layout);
         drop(single);
-        scope.commit();
+        if settle_net {
+            let rows = self.bars().map_or(0, DataFrame::height);
+            scope.commit_resident_change(rows, before, self.retained_bytes(), "forming bar")?;
+        } else {
+            scope.commit();
+        }
         Ok(out)
     }
 
@@ -605,10 +627,11 @@ impl FormingBar {
     #[doc(hidden)] pub fn retained_bytes(&self) -> u128 {
         match &self.state {
             FormingState::Unseeded => 0,
-            FormingState::EmptySeed(seed) => frame_storage_bytes(seed),
+            FormingState::EmptySeed(seed) => seed.storage_bytes(),
             FormingState::Open {
                 bars, aggregate, ..
-            } => frame_storage_bytes(bars)
+            } => bars
+                .storage_bytes()
                 .saturating_add(aggregate.as_ref().map_or(0, RunningAggregate::retained_bytes)),
         }
     }
@@ -654,10 +677,12 @@ impl FormingBar {
     }
 
     /// Re-aggregate the open period's fine bars from scratch within `budget`.
+    /// Commits the signed net change in retained bytes to `budget`.
     ///
     /// # Errors
     /// Returns an error if no period is open, aggregation fails, or `budget` refuses allocation.
     pub fn refold(&mut self, budget: &mut MemoryBudget) -> Result<DataFrame> {
+        let before = self.retained_bytes();
         let FormingState::Open {
             bars: open_bars,
             key,
@@ -669,9 +694,11 @@ impl FormingBar {
         };
         let tz = validate_open_bars_input(open_bars, &self.spec)?;
         let next_key = period_key(open_bars, self.time_frame, &tz)?;
-        let next_agg =
-            RunningAggregate::new_in_budget(open_bars, &self.spec, self.time_frame, &tz, budget)?;
+        let mut scope = budget.scope();
+        let next_agg = RunningAggregate::new_in_budget(open_bars, &self.spec, self.time_frame, &tz, &mut scope)?;
         let row = next_agg.current().try_clone()?;
+        let after = open_bars.storage_bytes().saturating_add(next_agg.retained_bytes());
+        scope.commit_resident_change(open_bars.height(), before, after, "forming bar")?;
         *key = next_key;
         *aggregate = Some(next_agg);
         Ok(row)
@@ -888,44 +915,6 @@ impl FormingBar {
 
 pub(super) fn row_out_of_bounds() -> VolasError {
     VolasError::Shape("forming bar row index is out of bounds".into())
-}
-
-fn materialize_new_period(
-    proof: &AdmittedBar<'_, '_>,
-    timed: &TimedBar<'_, '_, '_, '_>,
-    index_name: Option<&str>,
-    budget: &mut MemoryBudget,
-) -> Result<(DataFrame, DataFrame, RunningAggregate)> {
-    let bars = proof.rows();
-    let tz = timed.zone();
-    let key = [timed.key()];
-    let mut mat = MaterializationPlan::new(ROLE, 2);
-    let open_plan = bars.plan_owned_slice(0, 1, &mut mat);
-    let labels = GridLabels::new(&mut mat, &key, 1);
-    let row_plan = proof.plan_reduction(&mut mat)?;
-    let mut scope = budget.scope();
-    let mut admitted = mat.admit(&mut scope)?;
-    let name = index_name.map(str::to_owned);
-    let next_open = open_plan.execute(&mut admitted, name.clone(), tz.clone())?;
-    let current = row_plan
-        .execute(
-            labels.execute(name.as_deref(), tz, &mut admitted)?,
-            &mut admitted,
-        )?
-        .into_frame();
-    let new_row = current.try_clone()?;
-    let next_agg = RunningAggregate::from_current(current, timed, &mut scope)?;
-    admitted.finish();
-    scope.commit();
-    Ok((next_open, new_row, next_agg))
-}
-
-pub(super) fn frame_storage_bytes(df: &DataFrame) -> u128 {
-    df.columns()
-        .iter()
-        .map(volas_core::Column::storage_bytes)
-        .sum::<u128>()
-        .saturating_add(volas_core::index_storage_bytes(df.index()))
 }
 
 fn restore_mismatch(why: &str) -> VolasError {

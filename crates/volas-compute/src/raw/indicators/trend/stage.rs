@@ -28,22 +28,20 @@ impl MaStage {
         Some(Self { period, kind })
     }
 
+    /// The stage of a validated [`MaKind`] over `period`, applying the period-1 identity rule.
+    pub fn from_kind(period: usize, kind: MaKind) -> Option<Self> {
+        if period == 0 {
+            return None;
+        }
+        let kind = if period == 1 { MaKind::Finite(FiniteKind::Sma) } else { kind };
+        Some(Self { period, kind })
+    }
+
     /// An EMA stage with the shared complete-input rule.
     pub fn ema(period: usize) -> Self { Self { period, kind: MaKind::Recursive(RecursiveKind::Ema) } }
 
     pub(crate) fn parameters(self) -> (usize, usize) {
-        let kind = match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => 0,
-            MaKind::Finite(FiniteKind::Wma) => 2,
-            MaKind::Finite(FiniteKind::Trima) => 5,
-            MaKind::Recursive(RecursiveKind::Ema) => 1,
-            MaKind::Recursive(RecursiveKind::Dema) => 3,
-            MaKind::Recursive(RecursiveKind::Tema) => 4,
-            MaKind::Recursive(RecursiveKind::Kama) => 6,
-            MaKind::Recursive(RecursiveKind::Mama) => 7,
-            MaKind::Recursive(RecursiveKind::T3) => 8,
-        };
-        (self.period, kind)
+        (self.period, self.kind.to_matype())
     }
 
     pub(crate) fn kind(self) -> MaKind {
@@ -228,7 +226,7 @@ impl MaStage {
             return None;
         }
         let seen = kind.seen(self.period, own[0])?;
-        kind.advance(self.period, seen, own, StepRows::Contiguous(tail), next)
+        kind.advance(self.period, seen, own, tail, next)
     }
 
     /// Its state before its first row, at absolute position `origin`.
@@ -468,27 +466,6 @@ impl MaStage {
 }
 
 /// A shared contiguous tail, or a stage's retained rows followed by its new input.
-enum StepRows<'a> {
-    Contiguous(&'a [f64]),
-    Append(&'a [f64], f64),
-}
-
-impl StepRows<'_> {
-    fn newest(&self) -> f64 {
-        match self {
-            Self::Contiguous(data) => data[data.len() - 1],
-            Self::Append(_, newest) => *newest,
-        }
-    }
-
-    fn seed(&self) -> std::borrow::Cow<'_, [f64]> {
-        match self {
-            Self::Contiguous(data) => std::borrow::Cow::Borrowed(&data[1..]),
-            Self::Append(prior, newest) => std::borrow::Cow::Owned(prior[1..].iter().copied().chain(std::iter::once(*newest)).collect()),
-        }
-    }
-}
-
 impl RecursiveKind {
     fn is_ema_identity(self, period: usize) -> bool {
         self == Self::Ema && period == 1
@@ -569,12 +546,37 @@ impl RecursiveKind {
         }
         let mut words = [0.0; 1 + crate::raw::indicators::MAMA_STATE_LEN];
         let staged = &mut words[..head_len];
-        let value = self.advance(p, seen, own, StepRows::Append(&prior[1..], x), staged)?;
-        let result = then(value)?;
+        let seed = self.seed_len(p);
+        let needs_tail = !(seen + 1 < seed
+            || self.is_ema_identity(p)
+            || (seen >= seed && !matches!(self, Self::Kama | Self::Mama)));
+        if !needs_tail {
+            let value = self.advance(p, seen, own, &[x], staged)?;
+            let result = then(value)?;
+            let (head, tail) = next.split_at_mut(head_len);
+            head.copy_from_slice(staged);
+            tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
+            tail[prior.len() - 1] = x;
+            return Some(result);
+        }
+        if prior.len() <= 64 {
+            let mut scratch = [0.0; 64];
+            let scratch = &mut scratch[..prior.len()];
+            scratch[..prior.len() - 1].copy_from_slice(&prior[1..]);
+            scratch[prior.len() - 1] = x;
+            let value = self.advance(p, seen, own, scratch, staged)?;
+            let result = then(value)?;
+            let (head, tail) = next.split_at_mut(head_len);
+            head.copy_from_slice(staged);
+            tail.copy_from_slice(scratch);
+            return Some(result);
+        }
         let (head, tail) = next.split_at_mut(head_len);
-        head.copy_from_slice(staged);
         tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
         tail[prior.len() - 1] = x;
+        let value = self.advance(p, seen, own, tail, staged)?;
+        let result = then(value)?;
+        head.copy_from_slice(staged);
         Some(result)
     }
 
@@ -586,10 +588,10 @@ impl RecursiveKind {
         crate::guard::decode_state_count(count).filter(|&seen| seen <= self.seed_len(period))
     }
 
-    fn advance(self, p: usize, seen: usize, own: &[f64], rows: StepRows<'_>, next: &mut [f64]) -> Option<f64> {
+    fn advance(self, p: usize, seen: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
         let seed = self.seed_len(p);
         let kernel = &mut next[1..];
-        let newest = rows.newest();
+        let newest = tail[tail.len() - 1];
         let value = if seen + 1 < seed {
             kernel.copy_from_slice(&own[1..]);
             f64::NAN
@@ -597,7 +599,7 @@ impl RecursiveKind {
             Smoothed::plain(newest).write_snapshot(kernel);
             newest
         } else if seen < seed {
-            self.seed(p, &rows.seed(), kernel)?
+            self.seed(p, &tail[1..], kernel)?
         } else {
             let prev = &own[1..];
             match self {
@@ -605,26 +607,9 @@ impl RecursiveKind {
                 Self::Dema => super::dema_resume_one(&[newest], p, 0, prev, kernel),
                 Self::Tema => super::tema_resume_one(&[newest], p, 0, prev, kernel),
                 Self::T3 => super::t3_resume_one(&[newest], p, 0.7, 0, prev, kernel),
-                Self::Kama => match rows {
-                    StepRows::Contiguous(tail) => {
-                        super::kama_resume_one(tail, p, seed, prev, kernel)
-                    }
-                    StepRows::Append(prior, newest) => {
-                        super::kama::kama_append(prior, newest, prev, kernel)
-                    }
-                },
+                Self::Kama => super::kama_resume_one(tail, p, seed, prev, kernel),
                 Self::Mama => {
-                    use crate::raw::indicators::hilbert::{mama_resume_one, MAMA_LOOKBACK};
-                    let mut prices = [0.0; MAMA_LOOKBACK + 2];
-                    let tail = match rows {
-                        StepRows::Contiguous(tail) => tail,
-                        StepRows::Append(prior, newest) => {
-                            prices[..seed].copy_from_slice(prior);
-                            prices[seed] = newest;
-                            &prices
-                        }
-                    };
-                    mama_resume_one(tail, 0.5, 0.05, false, seed, prev, kernel)
+                    crate::raw::indicators::hilbert::mama_resume_one(tail, 0.5, 0.05, false, seed, prev, kernel)
                 }
             }?
         };
@@ -698,7 +683,7 @@ impl RecursiveKind {
         // allocation for a kernel that skips such a prefix itself.
         if let NaNRows::After(start) = &rows {
             if self.skips_leading_nan() && data[..*start].iter().all(|v| v.is_nan()) {
-                return self.compute_in(data, p, 0, workspace);
+                return self.compute_in(data, p, workspace);
             }
         }
         let gathered = rows.try_gather(data, workspace)?;
@@ -709,7 +694,6 @@ impl RecursiveKind {
         let values = self.compute_in(
             &gathered,
             p,
-            0,
             &workspace.with_resident(rows.allocated_bytes() + gathered_bytes),
         )?;
         drop(gathered);
@@ -842,7 +826,7 @@ mod leading_missing_tests {
 
 #[cfg(test)]
 mod boundary_tests {
-    use super::{RecursiveKind, StepRows};
+    use super::RecursiveKind;
 
     #[test]
     fn a_recursive_seed_without_enough_values_leaves_the_kernel_untouched() {
@@ -854,8 +838,7 @@ mod boundary_tests {
     #[test]
     fn advancing_a_stage_without_its_seeded_kernel_writes_no_words() {
         let mut next = [7.0, 8.0];
-        let rows = StepRows::Contiguous(&[1.0, 2.0, 3.0]);
-        assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], rows, &mut next), None);
+        assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], &[1.0, 2.0, 3.0], &mut next), None);
         assert_eq!(next, [7.0, 8.0]);
     }
 

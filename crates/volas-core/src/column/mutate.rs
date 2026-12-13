@@ -6,9 +6,8 @@ use super::*;
 impl Column {
     /// Append another column (grows in place past every other view of the buffer
     /// while it has room). A column of the same dtype appends as-is (the live fast
-    /// path); another dtype converts to this one through the lossless owner
-    /// ([`convert_lossless`](Self::convert_lossless)) — `2.0` into an
-    /// int column appends `2`, `2.5` raises — so a frame append agrees with a dict /
+    /// path); another dtype converts to this one through lossless conversion —
+    /// `2.0` into an int column appends `2`, `2.5` raises — so a frame append agrees with a dict /
     /// row append. A failed conversion leaves `self` unchanged.
     ///
     /// # Errors
@@ -204,7 +203,7 @@ impl Column {
     #[doc(hidden)]
     pub fn write_rows(&mut self, from: usize, src: &Column) -> Result<()> {
         let n = self.len();
-        if from > n { return Err(VolasError::Shape("column write start out of bounds".into())); }
+        crate::bounds::check_start(from, n, "column write start")?;
         if self.dtype() != src.dtype() {
             return Err(VolasError::DType(format!(
                 "cannot write {} rows into a {} column",
@@ -291,7 +290,7 @@ impl Column {
     /// setitem, and boolean-mask assignment; a scalar write passes a length-1
     /// `values`, which broadcasts). It **keeps `self`'s dtype** and updates its
     /// validity: each written position takes the source's presence, every other
-    /// position keeps its own. The dtype rules are [`assignable`](Self::assignable)'s:
+    /// position keeps its own. The dtype rules are:
     /// - a float target absorbs any numeric source (missing cells stay `NA` in the
     ///   validity bitmap; present `NaN` stays a present float value);
     /// - an int target stays int — a present integral value is stored, a missing
@@ -310,13 +309,11 @@ impl Column {
     ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Shape`] if `positions.len() != values.len()` or any position is
-    /// out of bounds, or an error if `values` cannot be converted to `self`'s dtype or
-    /// allocation fails.
+    /// Returns [`VolasError::Index`] if any position is out of bounds, [`VolasError::Shape`]
+    /// if `values.len() != 1 && values.len() != positions.len()`, or an error if `values`
+    /// cannot be converted to `self`'s dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
-        if positions.iter().any(|&position| position >= self.len()) {
-            return Err(VolasError::Shape("Series assignment position out of bounds".into()));
-        }
+        crate::bounds::check_positions(positions.iter().copied(), self.len(), "Series assignment position")?;
         if values.len() != 1 && values.len() != positions.len() {
             return Err(VolasError::Shape("Series assignment values length != selected rows".into()));
         }

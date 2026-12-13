@@ -1,14 +1,17 @@
 //! Execute a directive AST against a [`DataFrame`], producing a [`Column`].
 
 use crate::exec_resume::{bound, typed_values};
-use crate::operands::{Frame, Operands};
+use crate::operands::Frame;
+pub(crate) use crate::operands::{operand, require_numeric};
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node, Number};
 use volas_core::Column;
-use volas_core::ColumnView;
 use volas_core::DataFrame;
 use volas_core::{MemoryBudget, Result, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_time::Span;
+
+pub(crate) mod operands;
+use operands::Operands;
 
 pub use crate::exec_resume::plan::DirectiveExecPlan;
 #[doc(hidden)]
@@ -96,7 +99,7 @@ fn execute_borrowed_batch(
     frame: Frame<'_>, node: &BoundNode, budget: &mut MemoryBudget,
 ) -> Option<Result<Column>> {
     use volas_compute::{
-        indicators,
+        kernels,
         metadata::SmoothingCodec,
         resume::{IndicatorCodec, IndicatorKernel},
     };
@@ -127,7 +130,7 @@ fn execute_borrowed_batch(
     let options = frame.options();
     let origin = frame.origin();
     Some(match cmd.name.as_str() {
-        "ma" => indicators::ma(data, period, origin, options, budget),
+        "ma" => kernels::sma(data, period, origin, options, budget),
         "ema" => IndicatorCodec::new(IndicatorKernel::Smoothing(SmoothingCodec::ema(period)), options)
             .and_then(|codec| codec.column(&[data], origin, budget)),
         "sum" => IndicatorCodec::rolling_sum_column(data, period, origin, options, budget),
@@ -214,25 +217,6 @@ pub(crate) fn arg_f64(args: &[ArgValue], i: usize) -> f64 {
 }
 
 // --- series resolution ------------------------------------------------------
-
-/// The `@` operand filling series slot `i`, if any: an absent slot or an empty name
-/// leaves it to the command's default series.
-pub(crate) fn operand(series: &[BoundNode], i: usize) -> Option<&BoundNode> {
-    series
-        .get(i)
-        .filter(|n| !matches!(n, Node::Name(s) if s.is_empty()))
-}
-
-/// Validate the native numeric or Boolean dtype before handing a column to a kernel.
-pub(crate) fn require_numeric(col: &Column) -> Result<()> {
-    match col.view() {
-        ColumnView::Str(..) | ColumnView::Datetime(..) => Err(VolasError::DType(format!(
-            "directive operand must be a numeric column, got {}",
-            col.dtype()
-        ))),
-        _ => Ok(()),
-    }
-}
 
 /// Execute a generic moving average with admitted typed inputs.
 pub(crate) fn ma_complete(frame: Frame<'_>, data: &Column, period: usize, matype: usize, origin: usize) -> Result<Column> {

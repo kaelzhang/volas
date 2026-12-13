@@ -62,7 +62,7 @@ impl Column {
             reduce(Reduction::Max)?,
         ];
         let parts = values.map(|value| (DType::F64, value));
-        let out = Column::from_scalars(&parts)?;
+        let out = Column::from_scalars_in_budget(&parts, &mut scope)?;
         scope.commit();
         Ok(out)
     }
@@ -91,7 +91,7 @@ impl DataFrame {
             names.push(name.clone());
             values.push((value.dtype(), value));
         }
-        let data = Column::from_scalars(&values)?;
+        let data = Column::from_scalars_in_budget(&values, &mut scope)?;
         let index = str_index_in_budget(&names, &mut scope)?;
         let series = Series::new(None, data, Arc::new(index))?;
         scope.commit();
@@ -120,7 +120,7 @@ impl DataFrame {
             names.push(name.clone());
             values.push((DType::Bool, value));
         }
-        let data = Column::from_scalars(&values)?;
+        let data = Column::from_scalars_in_budget(&values, &mut scope)?;
         let index = str_index_in_budget(&names, &mut scope)?;
         let series = Series::new(None, data, Arc::new(index))?;
         scope.commit();

@@ -200,7 +200,7 @@ mod view;
 pub use view::ColumnView;
 mod build;
 mod cast;
-pub use cast::{CastTarget, DatetimeParseErrors, LosslessCast};
+pub use cast::{explicit_infinity, CastTarget, DatetimeParseErrors, LosslessCast};
 mod text_price;
 pub use text_price::{text_cast_price, TextCastCell, TextCastPrice};
 #[doc(hidden)]
@@ -881,7 +881,7 @@ mod tests_overflow;
 pub(crate) mod calendar;
 pub use calendar::{DatetimeField, DatetimeName, DatetimePredicate};
 pub(crate) mod capacity;
-pub use capacity::{admit_column_bytes, na_storage_bytes, sum_column_bytes, ColumnIdentity};
+pub use capacity::{admit_column_bytes, distinct_column_bytes, na_storage_bytes, sum_column_bytes, ColumnIdentity};
 
 pub mod plan;
 pub use plan::{

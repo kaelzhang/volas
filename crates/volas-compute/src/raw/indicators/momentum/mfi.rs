@@ -110,7 +110,8 @@ fn mfi_pass_rows<const BANDED: bool>(
         period + 1..n,
     );
     if running.clean && running.sums.iter().all(|sum| sum.value().is_finite()) {
-        return Ok(running.out.finish());
+        // SAFETY: `mfi_span` wrote every slot in `period..n`.
+        return Ok(unsafe { running.out.finish() });
     }
     drop(running);
     mfi_nonfinite(high, low, close, volume, period, origin, workspace)
@@ -133,8 +134,13 @@ fn mfi_nonfinite(
     let live = values.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let budget = Some(&spill);
-    let memory =
-        || volas_core::VolasError::Memory("cannot reserve money flow index recovery".into());
+    let memory = || {
+        crate::admission::spill_error(
+            workspace,
+            "money flow index recovery",
+            volas_numeric::SpillExhausted,
+        )
+    };
     let mut slide = Slide::<2>::at(origin);
     let mut wide = None;
     let mut slide_recovery = None;
@@ -556,8 +562,7 @@ pub(crate) fn mfi_step_at(
         .ok_or_else(|| volas_core::VolasError::Value("invalid indicator state".into()))?;
     let allowance = workspace.remaining_for(1, resident).unwrap_or(0);
     let scratch = volas_numeric::SpillBudget::new(allowance);
-    let memory =
-        |_| volas_core::VolasError::Memory("cannot reserve money flow index recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "money flow index recovery", err);
     let failure = std::cell::Cell::new(false);
     let window = slide.row_with_recovery(Order::DropAdd, period, row - 1, terms, |rows| {
         Csum::try_of_rows(

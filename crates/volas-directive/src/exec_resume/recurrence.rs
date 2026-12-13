@@ -4,7 +4,8 @@ use std::borrow::Cow;
 
 use crate::exec::{arg_f64, arg_usize};
 use crate::live::StateBuffer;
-use crate::operands::{Frame, Operands};
+use crate::exec::operands::Operands;
+use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
 use volas_compute::metadata::{SmoothingCodec, VolatilityCodec};
 use volas_compute::resume::{IndicatorKernel, StepOutcome};
@@ -29,7 +30,14 @@ pub(super) fn cache_endpoints(
 #[doc(hidden)]
 pub fn uses_resume_cache(node: &Ast, options: IndicatorOptions) -> bool {
     let Continuation::Own(cmd) = node.continuation() else { return false; };
-    typed_codec(&super::bound(cmd), options).is_ok_and(|codec| codec.is_some())
+    let bound = super::bound(cmd);
+    super::state::obs_window::is_obs_window(&bound)
+        || typed_codec(&bound, options).is_ok_and(|codec| codec.is_some())
+}
+
+pub(crate) fn uses_obs_window_cache(node: &Ast) -> bool {
+    let Continuation::Own(cmd) = node.continuation() else { return false; };
+    super::state::obs_window::is_obs_window(&super::bound(cmd))
 }
 
 pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
@@ -268,7 +276,7 @@ pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKe
         ("sum", _) => sum_kernel(p(0)),
         ("hhv", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Max },
         ("var", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Var { ddof: 0 } },
-        ("mavp", _) => super::mavp::Mavp::new(cmd.args).kernel(),
+        ("mavp", _) => super::mavp::Mavp::new(cmd.args).kernel()?,
         _ => return Ok(None),
     };
     Ok(Some(kernel))

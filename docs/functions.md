@@ -50,10 +50,12 @@ dtypes — a fast, pandas-subset CSV reader.
   - an exact-case canonical IANA timezone key, e.g. `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'` (case aliases such as `'america/new_york'` raise `ValueError` on every platform)
   - a `zoneinfo.ZoneInfo` or any other `tzinfo`
 - **date_unit?** `str | None = None` read `index_col` as an epoch number in this unit,
-  exactly from its text (absolute UTC, a fractional epoch kept to the nearest
-  nanosecond; `tz` then only sets the display zone). One of `'s'` (seconds), `'ms'`
-  (milliseconds), `'us'` (microseconds) and `'ns'` (nanoseconds). An invalid
-  unit raises `ValueError` even if the index column has no timestamps.
+  exactly from its text (absolute UTC; decimal fractional epochs must be exact to
+  the nanosecond — trailing zeros are accepted, while nonzero digits beyond
+  nanosecond precision raise `PrecisionLossError`; `tz` then only sets the display
+  zone). One of `'s'` (seconds), `'ms'` (milliseconds), `'us'` (microseconds) and
+  `'ns'` (nanoseconds). An invalid unit raises `ValueError` even if the index
+  column has no timestamps.
 
 A file the operating system refuses raises the matching `OSError` subclass, as
 `open` does — `FileNotFoundError` for a missing file, `PermissionError`,
@@ -95,17 +97,22 @@ remains NA. Use `to_datetime` to parse floating epochs. A native floating
   `%z%Y-%m-%d`. Omitted calendar fields default to those of `1900-01-01`,
   omitted time fields default to zero, and `%I` without `%p` uses AM.
   Two-digit years follow the `strptime` split at 69. `%s` reads signed epoch
-  seconds. `%f` reads a fraction of a second of one to nine digits (`.5` is half a
-  second, as in Python and pandas); the fraction is preserved when the whole second
-  defaults to zero. Formatting with `%f` writes six digits and truncates
-  sub-microsecond precision. To preserve nanoseconds, use `%9f` or `%.f` with the full
-  date, time and any required offset. `%Z` (a zone *name*) raises `ValueError`. Use a
-  numeric offset.
+  seconds. `%f` (and auto-inferred or `%.f` / `%+` fractional seconds) reads a
+  fraction of a second (`.5` is half a second, as in Python and pandas): up to nine
+  digits plus any trailing zeros are exact, while nonzero digits beyond the ninth
+  decimal place raise `PrecisionLossError` (a `ValueError`; coerced to NA under
+  `errors='coerce'`); the fraction is preserved when the whole second defaults to
+  zero. Formatting with `%f` writes six digits and truncates sub-microsecond
+  precision. To preserve nanoseconds, use `%9f` or `%.f` with the full date, time
+  and any required offset. `%Z` (a zone *name*) raises `ValueError`. Use a numeric
+  offset.
 
 - **errors?** `'raise'` raises `InvalidCastValueError` (a `ValueError`) on valid
-  NaN and `ValueError` on a failed parse; `'coerce'` marks only those two cases NA.
-  Out-of-range epochs (including `±inf`) raise `OutOfBoundsError` (an `OverflowError`)
-  under both modes. Option validation precedes cell parsing.
+  NaN, `PrecisionLossError` (a `ValueError`) on fractional seconds with nonzero
+  digits beyond nanosecond precision, and `ValueError` on a failed parse;
+  `'coerce'` marks only those three cases NA. Out-of-range epochs (including
+  `±inf`) raise `OutOfBoundsError` (an `OverflowError`) under both modes. Option
+  validation precedes cell parsing.
 - **nan_to_na?** With `True`, valid input NaN becomes NA before parsing.
 
 Case-insensitive `NaT` text gives a missing cell. Datetime index labels

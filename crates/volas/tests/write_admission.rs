@@ -42,15 +42,11 @@ fn open_period_rejects_unadmitted_schema_atomically() {
 }
 
 fn invalid_column_write(action: usize) {
-    let op = Agg::Sum.as_combine_op();
     let mut col = Column::i64(vec![1, 2]);
     let src = Column::i64(vec![9]);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
         0 => col.set_last_from(&src, 1),
-        1 => col.write_rows(3, &src),
-        2 => col.check_fold(0, op, true, [(&src, 1)]),
-        3 => col.check_fold(2, op, false, [(&src, 0)]),
-        _ => col.check_fold(0, op, false, [(&src, 1)]),
+        _ => col.write_rows(3, &src),
     }));
     assert!(result.is_ok(), "action {action} panicked");
     assert!(result.unwrap().is_err());
@@ -59,18 +55,15 @@ fn invalid_column_write(action: usize) {
 
 #[test] fn last_write_rejects_invalid_source() { invalid_column_write(0); }
 #[test] fn range_write_rejects_invalid_start() { invalid_column_write(1); }
-#[test] fn init_rejects_invalid_source() { invalid_column_write(2); }
-#[test] fn combine_rejects_invalid_target() { invalid_column_write(3); }
-#[test] fn reduced_combine_rejects_invalid_source() { invalid_column_write(4); }
 
 #[test]
 fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
     let make = |name: &str, value, time| DataFrame::new(vec![name.into()], vec![Column::i64(vec![value])],
         Some(Index::new(None, IndexKind::Datetime(vec![time].into(), Tz::Utc)).unwrap())).unwrap();
     let seed = make("close", 1, 1);
-    let (_, forming) = Cumulator::from_frame(&seed, volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
-    let mut forming = forming.unwrap();
     let mut budget = MemoryBudget::host_default();
+    let (_, forming) = Cumulator::from_frame(&seed, volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
+    let mut forming = forming.unwrap();
     let before = forming.refold(&mut budget).unwrap();
     assert!(forming.fold_bar(&make("other", 9, 2), 0, &mut budget).is_err());
     assert!(forming.refold(&mut budget).unwrap().equals(&before));
@@ -80,9 +73,9 @@ fn aggregate_push_does_not_treat_another_schema_as_admitted_bars() {
 fn aggregate_restart_cannot_publish_an_unchecked_shape() {
     let index = || Some(Index::new(None, IndexKind::Datetime(vec![1].into(), Tz::Utc)).unwrap());
     let seed = DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1])], index()).unwrap();
-    let (_, forming) = Cumulator::from_frame(&seed, volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
-    let mut forming = forming.unwrap();
     let mut budget = MemoryBudget::host_default();
+    let (_, forming) = Cumulator::from_frame(&seed, volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
+    let mut forming = forming.unwrap();
     let before = forming.refold(&mut budget).unwrap();
     let bad = DataFrame::new(vec!["other".into()], vec![Column::i64(vec![9])], index()).unwrap();
     assert!(forming.rollover(&bad, 0, &mut budget).is_err());
@@ -100,9 +93,9 @@ fn make_close_bar(time: i64, value: i64) -> DataFrame {
 
 #[test]
 fn aggregate_push_rejects_a_different_period() {
-    let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
-    let mut forming = forming.unwrap();
     let mut budget = MemoryBudget::host_default();
+    let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
+    let mut forming = forming.unwrap();
     // Same-period bar is rejected by rollover; next-period bar produces RolledOver, not Updated.
     assert!(forming.rollover(&make_close_bar(2, 9), 0, &mut budget).is_err());
     assert!(matches!(
@@ -113,9 +106,9 @@ fn aggregate_push_rejects_a_different_period() {
 
 #[test]
 fn aggregate_push_rejects_a_false_resend() {
-    let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
-    let mut forming = forming.unwrap();
     let mut budget = MemoryBudget::host_default();
+    let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
+    let mut forming = forming.unwrap();
     let FoldOutcome::Updated { replaced_last_fine, .. } = forming.fold_bar(&make_close_bar(2, 9), 0, &mut budget).unwrap() else {
         panic!("expected same-period update");
     };
@@ -124,9 +117,9 @@ fn aggregate_push_rejects_a_false_resend() {
 
 #[test]
 fn aggregate_push_rejects_an_older_bar() {
-    let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts().unwrap();
-    let mut forming = forming.unwrap();
     let mut budget = MemoryBudget::host_default();
+    let (_, forming) = Cumulator::from_frame(&make_close_bar(1, 1), volas::TimeFrame::Min1, AggSpec::ohlcv()).unwrap().into_parts(&mut budget).unwrap();
+    let mut forming = forming.unwrap();
     let before = forming.refold(&mut budget).unwrap();
     assert!(forming.fold_bar(&make_close_bar(0, 9), 0, &mut budget).is_err());
     assert!(forming.refold(&mut budget).unwrap().equals(&before));
@@ -147,9 +140,9 @@ fn aggregate_admissions_preserve_schema_grid_and_latest_bar() {
     let make = |time, values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values.clone())],
         Some(Index::new(None, IndexKind::Datetime((0..values.len()).map(|i| time + i as i64).collect(), Tz::Utc)).unwrap())).unwrap();
     let spec = AggSpec::ohlcv();
-    let (_, forming) = Cumulator::from_frame(&make(1, vec![1]), volas::TimeFrame::Min1, spec.clone()).unwrap().into_parts().unwrap();
-    let mut forming = forming.unwrap();
     let mut budget = MemoryBudget::host_default();
+    let (_, forming) = Cumulator::from_frame(&make(1, vec![1]), volas::TimeFrame::Min1, spec.clone()).unwrap().into_parts(&mut budget).unwrap();
+    let mut forming = forming.unwrap();
     assert!(forming.fold_bar(&make(2, vec![]), 0, &mut budget).is_err());
     assert!(forming.fold_bar(&make(2, vec![2, 3]), 2, &mut budget).is_err());
     assert!(forming.rollover(&make(2, vec![3]), 0, &mut budget).is_err());

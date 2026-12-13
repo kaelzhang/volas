@@ -43,6 +43,7 @@ mod frame_row;
 mod frame_tf;
 mod frame_transform;
 mod frame_window;
+mod isin;
 mod masked_array;
 mod numpy_array;
 mod numpy_export;

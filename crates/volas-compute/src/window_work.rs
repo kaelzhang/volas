@@ -15,11 +15,11 @@ mod tests {
     use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions, Validity};
 
     fn p_sum(d: &[f64], w: usize) -> Vec<f64> { values(prod::sum(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
-    fn p_ma(d: &[f64], w: usize) -> Vec<f64> { values(prod::ma(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
+    fn p_ma(d: &[f64], w: usize) -> Vec<f64> { values(crate::kernels::sma(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
     fn p_wma(d: &[f64], w: usize) -> Vec<f64> { values(prod::wma(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
     fn p_trima(d: &[f64], w: usize) -> Vec<f64> { values(prod::trima(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
     fn p_var(d: &[f64], w: usize) -> Vec<f64> { values(prod::var(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
-    fn p_boll(d: &[f64], w: usize) -> Vec<f64> { values(prod::boll(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
+    fn p_boll(d: &[f64], w: usize) -> Vec<f64> { values(crate::kernels::sma(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }
     fn p_bu(d: &[f64], w: usize, m: f64) -> Vec<f64> { values(prod::boll_upper(&col(d), w, m, 0, prop_options(), &mut budget()).unwrap()) }
     fn p_bl(d: &[f64], w: usize, m: f64) -> Vec<f64> { values(prod::boll_lower(&col(d), w, m, 0, prop_options(), &mut budget()).unwrap()) }
     fn p_bbw(d: &[f64], w: usize) -> Vec<f64> { values(prod::bbw(&col(d), w, 0, prop_options(), &mut budget()).unwrap()) }

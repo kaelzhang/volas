@@ -17,19 +17,20 @@ pub mod spec;
 pub mod stringify;
 pub mod types;
 
-pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_resolved, bind_live_frame, canonical_data_name, check_bare, is_bare_command, uses_command_shadow};
+pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_resolved, bind_live_frame, check_bare, uses_command_shadow};
 pub use exec::execute;
 pub use frame_runtime::PreparedCache;
 #[doc(hidden)]
-pub use frame_runtime::{advance_cached, CacheWindow};
+pub use frame_runtime::advance_cached;
 pub use live::{namespace, ComputedMeta, LiveFrame};
 #[doc(hidden)]
 pub use live::{BoundedLookback, BoundedOptions, WindowState};
-pub use parser::{parse, parse_cst};
+pub use parser::{canonical_data_name, parse, parse_cst};
 pub use replay::{checkpoint_at, refresh_frame};
 #[doc(hidden)]
 pub use replay::{stage_checkpoint_at, states_at};
-pub use stringify::stringify;
+pub use spec::is_bare_command;
+pub use stringify::{stringify, Render};
 pub use types::{Ast, Continuation, Op};
 
 #[cfg(test)]

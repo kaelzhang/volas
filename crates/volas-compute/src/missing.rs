@@ -110,6 +110,8 @@ pub(crate) fn validate_inputs(
     validate_inputs_at(inputs, rows, 0, clock, policy)
 }
 
+pub(crate) const ROLLING_WINDOW_ERR: &str = "rolling window must be >= 1";
+
 pub(crate) fn validate_inputs_at(
     inputs: &[&Column],
     rows: &Range<usize>,
@@ -118,7 +120,7 @@ pub(crate) fn validate_inputs_at(
     policy: NanPolicy,
 ) -> Result<()> {
     if matches!(clock, KernelClock::Window { span: 0 }) {
-        return Err(VolasError::Value("rolling window must be >= 1".into()));
+        return Err(VolasError::Value(ROLLING_WINDOW_ERR.into()));
     }
     if rows.start > rows.end || inputs.iter().any(|input| {
         input.len() != inputs[0].len() || rows.end > input.len()
@@ -178,7 +180,7 @@ fn is_row_input_error(error: &VolasError) -> bool {
 }
 
 const ROW_SUFFIX: &str = " at row ";
-const NAN_INPUT_MESSAGE: &str = "NaN in an indicator input";
+pub(crate) const NAN_INPUT_MESSAGE: &str = "NaN in an indicator input";
 
 /// Attach the row where a numeric input or derived value was first read.
 #[doc(hidden)]
@@ -186,7 +188,17 @@ pub fn input_error_at_row(error: VolasError, row: usize) -> VolasError {
     if !is_row_input_error(&error) {
         return error;
     }
-    error.map_message(|message| format!("{message}{ROW_SUFFIX}{row}"))
+    error.map_message(|message| {
+        if message.contains(ROW_SUFFIX) {
+            message
+        } else {
+            format!("{message}{ROW_SUFFIX}{row}")
+        }
+    })
+}
+
+pub(crate) fn nan_input_error_at_row(row: usize) -> VolasError {
+    input_error_at_row(VolasError::Value(NAN_INPUT_MESSAGE.into()), row)
 }
 
 /// Borrow an uninterrupted finite float64 input without inspecting each row.

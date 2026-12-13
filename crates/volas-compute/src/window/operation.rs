@@ -10,7 +10,7 @@ use volas_core::{hashmap_table_bytes, AdmittedPlan, BufferKind, DType, Lifetime,
 use volas_core::{Column, DataFrame, NanPolicy, QuantileInterpolation, RankMethod, Reduction, ReductionOptions, Result, Scalar, Validity, ValiditySpec};
 use crate::Clock;
 use volas_numeric::window::PairStatistic;
-use volas_numeric::{SpillBudget, SpillExhausted};
+use volas_numeric::SpillBudget;
 
 use super::scratch::KernelLayout;
 use super::sliding_reduction::{project, SlidingObservation, SlidingReduction};
@@ -89,6 +89,7 @@ impl WindowRequest {
     /// # Errors
     ///
     /// Returns an error if window parameters, operand shapes, dtypes, or values are invalid.
+    #[doc(hidden)]
     pub fn peak_bytes(self, source: &Column, other: Option<&Column>) -> Result<u128> {
         self.validate_parameters()?;
         self.validate_operand_shapes(source, other)?;
@@ -104,6 +105,7 @@ impl WindowRequest {
     /// # Errors
     ///
     /// Returns an error if window parameters or dtypes are unsupported or padding overflows.
+    #[doc(hidden)]
     pub fn peak_bytes_for_extent(self, rows: usize, dtype: DType, other: Option<DType>) -> Result<u128> {
         self.validate_parameters()?;
         let (output, workspace) = match self {
@@ -120,7 +122,7 @@ impl WindowRequest {
                 require_numeric_dtype(dtype)?;
                 let operands = extent_operands(metric.paired(), other)?;
                 let forward = forward_padding(rows, window, center);
-                let input_len = rows.checked_add(forward).ok_or_else(|| window_error(WindowError::Padding))?;
+                let input_len = rows.checked_add(forward).ok_or_else(|| VolasError::from(WindowError::Padding))?;
                 let kernel = KernelLayout::new(metric, input_len, window).bytes();
                 let copies = operands + usize::from(forward != 0);
                 let staged = copies as u128 * bytes::<f64>(input_len);
@@ -254,7 +256,18 @@ impl WindowRequest {
         Ok(output)
     }
 
-    fn validate_operands(self, source: &Column, other: Option<&Column>, origin: usize) -> Result<()> {
+    pub(super) fn preserves_i64(self, dtype: DType) -> bool {
+        dtype == DType::I64
+            && matches!(
+                self,
+                Self::Trailing {
+                    metric: WindowMetric::Sum | WindowMetric::Min | WindowMetric::Max,
+                    ..
+                }
+            )
+    }
+
+    pub(super) fn validate_operands(self, source: &Column, other: Option<&Column>, origin: usize) -> Result<()> {
         let (paired, clock, policy) = match self {
             Self::Trailing { metric: WindowMetric::Count,.. } => return source.require_numeric(),
             Self::Trailing { metric: WindowMetric::Rank { .. }, window,.. } => (false, KernelClock::Window { span: window }, self.effective_nan_policy()),
@@ -265,7 +278,7 @@ impl WindowRequest {
                 { return Err(VolasError::Value("NaN in a window input".into())); }
                 return Ok(());
             }
-            Self::Trailing { metric: WindowMetric::Sum | WindowMetric::Min | WindowMetric::Max,.. } if source.dtype() == DType::I64 => {
+            Self::Trailing { .. } if self.preserves_i64(source.dtype()) => {
                 // These accumulators keep the original integer. The value
                 // projected onto the float output is checked at publication.
                 return Ok(());
@@ -482,6 +495,7 @@ impl WindowRequest {
         let capacity = budget.remaining();
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
+        let workspace = scope.workspace(role);
         let out = admitted.alloc_vec(slot, n)?;
         admitted.claim_external(scratch_slot, scratch);
         let spill = SpillBudget::new(
@@ -492,8 +506,8 @@ impl WindowRequest {
         let values = if matches!(metric, WindowMetric::Skew | WindowMetric::Kurt) {
             let (_, normalized) = layout.kernel.moment_buffers();
             let normalized = volas_core::reserve_rows(normalized, role)?;
-            metric.moment_values::<true>(data, window, minimum, out, Vec::new(), normalized, Some(&spill))?
-        } else { metric.variance_values((n, |row| data[row]), window, minimum, out, Some(&spill))? };
+            metric.moment_values::<true>(data, window, minimum, out, Vec::new(), normalized, Some(&spill), &workspace)?
+        } else { metric.variance_values((n, |row| data[row]), window, minimum, out, Some(&spill), &workspace)? };
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
         let output = Column::from_admitted_f64_with_missing_prefix(&mut admitted, slot, values, missing)?;
         admitted.finish();
@@ -513,6 +527,9 @@ fn converted_pair_types(metric: WindowMetric, source: &Column, other: Option<&Co
 
 fn dense_reduction_operands<'a>(metric: WindowMetric, source: &'a Column, other: Option<&'a Column>) -> Option<(&'a Column, &'a Column)> {
     use crate::missing::is_dense_float;
+    if source.dtype() == DType::F32 && matches!(metric, WindowMetric::Sum) {
+        return None;
+    }
     let right = if metric.paired() { other? } else { source };
     (is_dense_float(source) && (std::ptr::eq(source, right) || is_dense_float(right))).then_some((source, right))
 }
@@ -540,7 +557,6 @@ fn dense_reduction(
     let out = admitted.alloc_vec(slot, padded)?;
     let mut out = metric.execute(&x, right_values, n, window, minimum, out, workspace, live, kernel, forward == 0)?;
     drop((x, y));
-    if source.dtype() == DType::F32 && matches!(metric, WindowMetric::Sum) { for value in &mut out { *value = f64::from(*value as f32); } }
     let validity = if forward == 0 {
         let missing = if minimum > window { n } else { minimum.saturating_sub(1) };
         if matches!(
@@ -682,10 +698,6 @@ fn numeric_output(rows: usize, dtype: DType) -> BufferKind {
     BufferKind::FixedColumn { dtype, rows, spare: 0, validity: ValiditySpec::Bitmap { rows } }
 }
 
-pub(super) fn spill_error(_: SpillExhausted) -> VolasError { VolasError::Memory("cannot reserve window expansion scratch".into()) }
-
-pub(super) fn window_error(error: WindowError) -> VolasError { VolasError::Value(error.to_string()) }
-
 pub(super) fn bytes<T>(len: usize) -> u128 { len as u128 * size_of::<T>() as u128 }
 
 fn forward_padding(rows: usize, window: usize, center: bool) -> usize { if center { (window - window / 2 - 1).min(rows) } else { 0 } }
@@ -749,7 +761,7 @@ impl WindowMetric {
     pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
         super::validate_window(window, min_periods)?;
         match self {
-            Self::Quantile { q, interpolation } => super::validate_quantile(q, interpolation),
+            Self::Quantile { q, .. } => super::validate_quantile(q),
             Self::Rank { method, .. } => super::validate_rank(method),
             _ => Ok(()),
         }
@@ -798,9 +810,11 @@ impl WindowMetric {
         let budget = SpillBudget::new(workspace.remaining_for(rows, fixed)?);
         let spill = Some(&budget);
         Ok(match self {
-            Self::Sum => super::sum_into(x, window, minimum, out, spill).map_err(spill_error)?,
-            Self::Mean => super::mean_into(x, window, minimum, out, spill).map_err(spill_error)?,
-            Self::Var(_) | Self::Std(_) | Self::Sem(_) => { self.variance_values((rows, |row| x[row]), window, minimum, out, spill)? }
+            Self::Sum => super::sum_into(x, window, minimum, out, spill)
+                .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?,
+            Self::Mean => super::mean_into(x, window, minimum, out, spill)
+                .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?,
+            Self::Var(_) | Self::Std(_) | Self::Sem(_) => { self.variance_values((rows, |row| x[row]), window, minimum, out, spill, workspace)? }
             Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
                 let storage = order::Order::admitted(rows, window, matches!(self, Self::Mode), workspace, live)?;
                 match self {
@@ -835,11 +849,11 @@ impl WindowMetric {
                 let (present, normalized) = layout.moment_buffers();
                 if finite {
                     let normalized = workspace.alloc_vec(normalized, live)?;
-                    self.moment_values::<true>(x, window, minimum, out, Vec::new(), normalized, spill)?
+                    self.moment_values::<true>(x, window, minimum, out, Vec::new(), normalized, spill, workspace)?
                 } else {
                     let present = workspace.alloc_vec::<f64>(present, live)?;
                     let normalized = workspace.alloc_vec(normalized, live + bytes::<f64>(present.capacity()))?;
-                    self.moment_values::<false>(x, window, minimum, out, present, normalized, spill)?
+                    self.moment_values::<false>(x, window, minimum, out, present, normalized, spill, workspace)?
                 }
             }
             Self::Cov(_) | Self::Corr => {
@@ -850,11 +864,11 @@ impl WindowMetric {
                 } else {
                     let present = workspace.alloc_vec(capacity, live)?;
                     pair::slide_into::<false>(x, y, window, minimum, statistic, out, present, spill)
-                }.map_err(spill_error)?
+                }.map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?
             }
             Self::Dev => {
                 let storage = order::DevStorage::admitted(rows, window, workspace, live, &budget)?;
-                order::dev_into(x, window, minimum, out, storage)?
+                order::dev_into(x, window, minimum, out, storage, workspace)?
             }
             Self::Count | Self::Nunique | Self::First | Self::Last => { unreachable!("column-native window metric") }
         })
@@ -867,13 +881,14 @@ impl WindowMetric {
         minimum: usize,
         out: Vec<f64>,
         spill: Option<&SpillBudget>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Vec<f64>> {
         match self {
             Self::Var(ddof) => { super::present_var(x, window, minimum, ddof, 2, |v, _| v, out, spill) }
             Self::Std(ddof) => { super::present_var(x, window, minimum, ddof, 1, |v, _| v.sqrt(), out, spill) }
             Self::Sem(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, n| (v / n as f64).sqrt(), out, spill),
             _ => unreachable!("variance metric"),
-        }.map_err(spill_error)
+        }.map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -886,11 +901,12 @@ impl WindowMetric {
         present: Vec<f64>,
         normalized: Vec<f64>,
         spill: Option<&SpillBudget>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Vec<f64>> {
         match self {
             Self::Skew => moments::slide_into::<false, FINITE>(x, window, minimum, out, present, normalized, spill),
             Self::Kurt => moments::slide_into::<true, FINITE>(x, window, minimum, out, present, normalized, spill),
             _ => unreachable!("moment metric"),
-        }.map_err(spill_error)
+        }.map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
     }
 }

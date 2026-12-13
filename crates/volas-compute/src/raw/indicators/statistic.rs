@@ -86,10 +86,17 @@ pub(crate) fn linreg_step_and_project(
     leaving: Option<f64>,
     sum_y: &mut Csum,
     sum_xy: &mut Csum,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     mut limit: impl FnMut() -> volas_core::Result<u128>,
     window: impl Fn(usize) -> f64,
 ) -> volas_core::Result<Option<f64>> {
-    let memory = || volas_core::VolasError::Memory("cannot reserve linear regression recovery".into());
+    let memory = || {
+        crate::admission::spill_error(
+            workspace,
+            "linear regression recovery",
+            volas_numeric::SpillExhausted,
+        )
+    };
     let mut stepped = false;
     let mut step_amort = |slot: &mut Option<LinregRecovery>| -> volas_core::Result<()> {
         let cap = limit()?;
@@ -166,7 +173,7 @@ fn linreg_nonfinite<const SELECTED: bool>(
     let n = data.len();
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = out.capacity() as u128 * 8;
-    let spill_limit = crate::admission::recovery_capacity(workspace, live, period)?;
+    let spill_limit = workspace.remaining_for(period, live)?;
     let mut k = data[0];
     let mut prev_pos = None;
     let mut bad = 0usize;
@@ -206,7 +213,7 @@ fn linreg_nonfinite<const SELECTED: bool>(
         let flat = (flat_run == period).then_some(entering);
         let projected = linreg_step_and_project(
             &mut recovery, period, line, i, k, full, full, bad != 0, flat, entering, leaving,
-            &mut sum_d, &mut sum_ad, || Ok(spill_limit), |j| rows[j],
+            &mut sum_d, &mut sum_ad, workspace, || Ok(spill_limit), |j| rows[j],
         )?;
         if let Some(value) = projected {
             out[i] = value;
@@ -492,7 +499,9 @@ fn var_nonfinite_with(
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = out.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || volas_core::VolasError::Memory("cannot reserve variance recovery".into());
+    let memory = || {
+        crate::admission::spill_error(workspace, "variance recovery", volas_numeric::SpillExhausted)
+    };
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::with_budget(Some(&spill));
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];

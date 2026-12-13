@@ -16,7 +16,7 @@ fn recursive_position_clock_capability_matches_codec_configuration() {
         IndicatorKernel::Mavp {
             min_period: 1,
             max_period: 1,
-            matype: 7,
+            matype: raw::MaKind::from_matype(7).unwrap(),
         },
     ];
     for kernel in supported {
@@ -58,7 +58,7 @@ fn recursive_position_clock_capability_matches_codec_configuration() {
         IndicatorKernel::Mavp {
             min_period: 2,
             max_period: 4,
-            matype: 7,
+            matype: raw::MaKind::from_matype(7).unwrap(),
         },
         IndicatorKernel::Stochastic {
             period: 4,
@@ -216,7 +216,7 @@ fn kernel_earliest_exact_row_owns_observation_clock_hv_omit_and_stoch_stages() {
     let mavp = IndicatorKernel::Mavp {
         min_period: 2,
         max_period: 4,
-        matype: 0,
+        matype: raw::MaKind::from_matype(0).unwrap(),
     };
     assert!(mavp.uses_observation_clock(positioned));
 

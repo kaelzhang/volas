@@ -1,11 +1,11 @@
 //! Parameter domains owned by the published window helpers.
 use std::fmt;
 
-use volas_core::{QuantileInterpolation, RankMethod, Result, VolasError};
+use volas_core::{RankMethod, Result, VolasError};
 
 /// Invalid window-helper input, rejected before the kernel reads any rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WindowError {
+pub(crate) enum WindowError {
     /// Rolling `window` was `0`.
     Window,
     /// `min_periods` exceeded `window`.
@@ -27,7 +27,7 @@ pub enum WindowError {
 impl fmt::Display for WindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Window => f.write_str("rolling window must be >= 1"),
+            Self::Window => f.write_str(crate::missing::ROLLING_WINDOW_ERR),
             Self::MinPeriods => f.write_str("min_periods must be <= window"),
             Self::Alpha => f.write_str("ewm alpha must satisfy 0 < alpha <= 1"),
             Self::DecaySpec(message) => f.write_str(message),
@@ -136,10 +136,7 @@ pub(super) fn validate_pair(x: &[f64], y: &[f64]) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`VolasError::Value`] if `q` is outside `[0, 1]` or `NaN`.
-pub fn validate_quantile(
-    q: f64,
-    _interpolation: QuantileInterpolation,
-) -> Result<()> {
+pub fn validate_quantile(q: f64) -> Result<()> {
     volas_core::validate_quantile(q).map_err(|_| WindowError::Quantile.into())
 }
 

@@ -57,6 +57,16 @@ pub(super) struct Lead {
     to: usize,
 }
 
+impl Lead {
+    pub(super) fn metadata_bytes(&self) -> u128 {
+        lead_frame_metadata_bytes(self.columns.len())
+    }
+
+    pub(super) fn columns(&self) -> impl Iterator<Item = &Column> {
+        self.columns.iter().flatten()
+    }
+}
+
 fn wanted_of<'a>(metas: impl Iterator<Item = &'a ComputedMeta>, first: usize) -> usize {
     metas
         .filter(|m| m.since < first)

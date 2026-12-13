@@ -657,7 +657,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
         .unwrap();
     sub.set_data_column("new_f64", Column::f64(vec![1.0; 8]), 0)
         .unwrap();
-    let mut sub_older = sub.clone();
+    let mut sub_older = sub.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     sub_older
         .compact_to(6, &mut MemoryBudget::host_default())
         .unwrap();

@@ -75,7 +75,8 @@ pub fn mama_pass(
     let values = workspace.alloc_vec(n, 0)?;
     let mut out = crate::buf::OutBuf::from_reserved(values, n, LB_PERIOD);
     if n <= PERIOD_START {
-        return Ok(out.finish());
+        // SAFETY: `n <= LB_PERIOD`, so `warm == n` and all slots are initialized.
+        return Ok(unsafe { out.finish() });
     }
     let mut average = MamaState::default();
     let mut core = HtCoreState::seed(price, PERIOD_START);
@@ -86,7 +87,8 @@ pub fn mama_pass(
             unsafe { out.set(i, average.value(want_fama)) };
         }
     });
-    Ok(out.finish())
+    // SAFETY: the loop wrote every slot in `LB_PERIOD..n`.
+    Ok(unsafe { out.finish() })
 }
 
 // --- state-carry: resume the Hilbert core (additive; fallback stays correct) ----

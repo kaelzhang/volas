@@ -36,7 +36,8 @@ pub(super) fn advance_stage(spec: StageSpec, cursor: IndicatorCursor, absolute: 
             let mut stages = [Stage::periodic(super::mass_cascade()); 2];
             for (i, stage) in stages.iter_mut().enumerate() {
                 let start = i * Stage::WORDS;
-                *stage = Stage::read(super::mass_cascade(), &current[start..start + Stage::WORDS], &cursor.range(), false, true)
+                *stage = StageSpec::MassCascade
+                    .read_smooth(&current[start..start + Stage::WORDS], &cursor.range())
                     .ok_or_else(super::invalid_state)?;
             }
             let value = super::pipeline::mass_ratio(&mut stages, absolute, smooth_input(value, values), clock, policy)?;
@@ -99,21 +100,21 @@ pub(super) struct CascadeValues {
 }
 
 pub(super) fn advance_cascade(
-    stages: &mut [Stage], absolute: usize, input: Wide, clock: Clock, policy: NanPolicy, extended: bool,
+    stages: &mut [Stage], absolute: usize, input: Wide, clock: Clock, policy: NanPolicy, wide_cascade: bool,
 ) -> Result<Option<CascadeValues>> {
     let mut outputs = [0.0; 6];
     let mut scaled = [None; 6];
     let mut value = input.value();
-    let mut incoming = (extended && input.is_finite() && input != Wide::of(value)).then_some(input);
+    let mut incoming = (wide_cascade && input.is_finite() && input != Wide::of(value)).then_some(input);
     for (i, stage) in stages.iter_mut().enumerate() {
         if i != 0 && value.is_nan() && !classify(&[Some(value)], policy)? { return Ok(None); }
-        let next = if extended { stage.advance_cascade_input(absolute, value, clock, incoming) }
+        let next = if wide_cascade { stage.advance_cascade_input(absolute, value, clock, incoming) }
             else { stage.advance_rounded_ema(absolute, value, clock) };
         let Some(next) = next else { return Ok(None); };
         value = next;
         outputs[i] = next;
         incoming = None;
-        if extended {
+        if wide_cascade {
             let live = stage.seeded().expect("the stage projected").scaled();
             if !live.scale().is_plain() {
                 let wide = live.wide_values()[0];
@@ -128,9 +129,9 @@ pub(super) fn advance_cascade(
 pub(super) fn advance_smooth(stages: &mut [Stage; 6], spec: StageSpec,
     absolute: usize, value: Wide, clock: Clock, policy: NanPolicy,
 ) -> Result<Option<Projection>> {
-    let StageSpec::Smooth { codec, kind, stages: count, extended } = spec else { unreachable!() };
+    let StageSpec::Smooth { codec, kind, stages: count, rounded, .. } = spec else { unreachable!() };
     let period = codec.parameters().1;
-    Ok(advance_cascade(&mut stages[..count], absolute, value, clock, policy, extended)?.map(|output| {
+    Ok(advance_cascade(&mut stages[..count], absolute, value, clock, policy, !rounded)?.map(|output| {
         let CascadeValues { rounded: value, scaled: wide } = output;
         let rounded = MaStage::project_cascade(period, kind, value);
         let needs_wide = wide.iter().any(Option::is_some)

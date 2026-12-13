@@ -105,7 +105,8 @@ fn check_range(
     let n = bars[3].len();
     if origin.checked_add(n).is_none() {
         let reserved = reserve_output(n, workspace, 0)?;
-        return Ok(crate::buf::OutBuf::from_reserved(reserved, n, n).finish());
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     let mut risks = (0..n).filter(|&i| bars.iter().any(|x| {
         let price = x[i].abs();
@@ -628,7 +629,8 @@ fn each_bar<P: Price>(
     for (offset, slot) in out.writable(warm..n).iter_mut().enumerate() {
         slot.write(f(warm + offset));
     }
-    out.finish()
+    // SAFETY: every slot in `warm..n` was written above.
+    unsafe { out.finish() }
 }
 
 /// Apply the input rule around a numerical candle kernel. Clean frame inputs

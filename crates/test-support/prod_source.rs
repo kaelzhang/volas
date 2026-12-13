@@ -355,6 +355,12 @@ pub fn is_test_file(path: &Path) -> bool {
     name == "tests.rs" || name.ends_with("_tests.rs") || name.starts_with("tests_") || in_test_dir
 }
 
+/// Heuristic single-line source gate catching literal copies of the canonical
+/// `NanPolicy` / `Clock` wire-code and string-mapping tables in production code
+/// (excluding `options.rs`, which owns the `Clock` code table).
+///
+/// Scope: line-oriented pattern check over `prod_source`-stripped text; it is
+/// not a full semantic AST check and is paired with the token-based gates below.
 pub fn check_duplicate_policy_or_clock_tables(rel: &str, source: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let stripped = prod_source(source);
@@ -499,6 +505,116 @@ pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String>
                     "{rel}:{line}: snapshotting .committed() into a local variable; use BudgetScope::mark_transient / commit / commit_net"
                 ));
             }
+        }
+    }
+    violations.extend(check_forged_with_cap(rel, source));
+    violations
+}
+
+/// Detect non-root `MemoryBudget::with_cap(...)` constructed from local
+/// remaining-byte / headroom arithmetic instead of threading `&mut MemoryBudget`
+/// or deriving via `AdmittedWorkspace::sub_budget`.
+pub fn check_forged_with_cap(rel: &str, source: &str) -> Vec<String> {
+    let norm = rel.replace('\\', "/");
+    if norm.contains("volas-core/src/materialization/") || norm.starts_with("materialization/") {
+        return Vec::new();
+    }
+    let stripped = prod_source(source);
+    let tokens = tokenize_rust(&stripped);
+    let mut violations = Vec::new();
+    let n = tokens.len();
+
+    let is_local_headroom_token = |tok: Token<'_>| {
+        matches!(
+            tok,
+            Token::Punct(b'-' | b'+' | b'*' | b'/')
+                | Token::Ident(
+                    "saturating_sub"
+                        | "checked_sub"
+                        | "wrapping_sub"
+                        | "saturating_add"
+                        | "checked_add"
+                        | "wrapping_add"
+                        | "remaining"
+                        | "remaining_for"
+                        | "committed"
+                        | "limit"
+                        | "host_memory"
+                )
+        )
+    };
+
+    for i in 0..n {
+        if tokens[i].1 != Token::Ident("MemoryBudget") {
+            continue;
+        }
+        if tokens.get(i + 1).map(|(_, t)| *t) != Some(Token::Punct(b':'))
+            || tokens.get(i + 2).map(|(_, t)| *t) != Some(Token::Punct(b':'))
+            || tokens.get(i + 3).map(|(_, t)| *t) != Some(Token::Ident("with_cap"))
+            || tokens.get(i + 4).map(|(_, t)| *t) != Some(Token::Punct(b'('))
+        {
+            continue;
+        }
+        let line = tokens[i].0;
+        let mut depth = 0usize;
+        let mut end = i + 4;
+        while end < n {
+            match tokens[end].1 {
+                Token::Punct(b'(') => depth += 1,
+                Token::Punct(b')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let arg_slice = &tokens[i + 5..end.min(n)];
+        let direct_forged = arg_slice.iter().any(|&(_, tok)| is_local_headroom_token(tok));
+        let mut binding_forged = false;
+        if !direct_forged {
+            // Also catch `let rem = budget.remaining()...; MemoryBudget::with_cap(Some(rem))`
+            let local_ident = match arg_slice {
+                [(_, Token::Ident(name))] => Some(*name),
+                [(_, Token::Ident("Some")), (_, Token::Punct(b'(')), (_, Token::Ident(name)), (_, Token::Punct(b')'))] => {
+                    Some(*name)
+                }
+                _ => None,
+            };
+            if let Some(name) = local_ident {
+                let window_start = i.saturating_sub(64);
+                let mut k = window_start;
+                while k + 3 < i {
+                    if tokens[k].1 == Token::Ident("let") {
+                        let name_pos = if tokens[k + 1].1 == Token::Ident("mut") {
+                            k + 2
+                        } else {
+                            k + 1
+                        };
+                        if name_pos < i && tokens[name_pos].1 == Token::Ident(name) {
+                            let mut rhs = name_pos + 1;
+                            while rhs < i && tokens[rhs].1 != Token::Punct(b';') {
+                                if is_local_headroom_token(tokens[rhs].1) {
+                                    binding_forged = true;
+                                    break;
+                                }
+                                rhs += 1;
+                            }
+                        }
+                    }
+                    if binding_forged {
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if direct_forged || binding_forged {
+            violations.push(format!(
+                "{rel}:{line}: forged MemoryBudget::with_cap from local headroom/arithmetic; thread &mut MemoryBudget or derive via AdmittedWorkspace::sub_budget"
+            ));
         }
     }
     violations

@@ -341,7 +341,8 @@ impl PyDataFrame {
         }
         let (frame, tf) = py.detach(|| {
             let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
-            let (frame, forming) = cum.into_parts().map_err(pyerr)?;
+            let mut budget = MemoryBudget::host_default();
+            let (frame, forming) = cum.into_parts(&mut budget).map_err(pyerr)?;
             // The result is a fresh frame (no cached directive columns -> cursor 0)
             // that carries the open period's fine bars so further appends fold in.
             let tf = match forming {
@@ -425,7 +426,8 @@ impl PyDataFrame {
             record_unique_column_key(&mut seen, pos, name, actual, "astype")?;
             targets.push((pos, parse_cast_target(&dt)?));
         }
-        let inner = base.cast_columns(&targets, 0).map_err(pyerr)?;
+        let mut budget = MemoryBudget::host_default();
+        let inner = base.cast_columns(&targets, &mut budget).map_err(pyerr)?;
         self.derive_new_series(inner, TfDerivation::Relabel)
     }
 }

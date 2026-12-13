@@ -778,9 +778,9 @@ mod tests {
         assert_eq!(s[4], 4.5);
 
         // wilder / ema: empty, zero period, and fewer than `period` finite values (no seed found).
-        assert_eq!(values(prod::smma(&col(&[]), 3, opt, &mut budget()).unwrap()).len(), 0);
-        assert!(prod::ema(&col(&[1.0, 2.0]), 0, opt, &mut budget()).is_err());
-        assert!(values(prod::smma(&col(&[f64::NAN, 1.0]), 3, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
+        assert_eq!(values(kprod::wilder(&col(&[]), 3, opt, &mut budget()).unwrap()).len(), 0);
+        assert!(kprod::ema_seeded(&col(&[1.0, 2.0]), 0, opt, &mut budget()).is_err());
+        assert!(values(kprod::wilder(&col(&[f64::NAN, 1.0]), 3, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
 
         // macd: zero period, and data too short for the slow seed.
         assert!(prod::macd(&col(&[1.0, 2.0]), 0, 2, opt, &mut budget()).is_err());
@@ -813,7 +813,7 @@ mod tests {
         assert!((std[2] - 1.0).abs() < 1e-12);
 
         // boll / stddev: interior-NaN slow path.
-        let m = values(prod::boll(&col(&[1.0, 2.0, f64::NAN, 4.0, 5.0]), 2, 0, opt, &mut budget()).unwrap());
+        let m = values(kprod::sma(&col(&[1.0, 2.0, f64::NAN, 4.0, 5.0]), 2, 0, opt, &mut budget()).unwrap());
         let sd = values(prod::stddev(&col(&[1.0, 2.0, f64::NAN, 4.0, 5.0]), 2, 1.0, 0, opt, &mut budget()).unwrap());
         assert_eq!(m[1], 1.5);
         assert!(m[2].is_nan() && sd[2].is_nan());

@@ -7,9 +7,10 @@
 mod chinese_readme {}
 
 pub use volas_core::{
-    Buffer, Column, ColumnView, CombineOp, DType, DataFrame, FloatNaNMode, Index, IndexKind,
-    MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Result,
-    RowGroups, Scalar, Series, StrBuffer, Tz, Validity, ValueConflict, VolasError,
+    Buffer, Column, ColumnView, CombineOp, DType, DataFrame, Element, FloatNaNMode, Index,
+    IndexKind, IoFailure, MemoryBudget, NanPolicy, QuantileInterpolation, RangeLabels, RankMethod,
+    ReductionOptions, Result, RowGroups, Scalar, Series, StrBuffer, Tz, Validity, ValueConflict,
+    VolasError, ZoneRules,
 };
 #[doc(hidden)]
 pub use volas_core::{
@@ -44,7 +45,7 @@ pub use volas_time::TimeFrame;
 /// against a [`DataFrame`] to get a [`Column`].
 pub mod directive {
     pub use volas_directive::{
-        execute, lookback::lookback, parse, stringify, Ast, LiveFrame,
+        execute, lookback::lookback, parse, stringify, Ast, LiveFrame, Render,
     };
     #[doc(hidden)]
     pub use volas_directive::{
@@ -54,7 +55,7 @@ pub mod directive {
     };
 }
 
-/// Technical indicators and numeric windows over checked columns.
+/// Checked rolling and EWM window statistics over columns.
 /// Options control valid NaN handling and the clock used across missing rows.
 pub mod compute {
     /// Technical indicators governed by [`crate::IndicatorOptions`].
@@ -62,8 +63,8 @@ pub mod compute {
     pub mod indicators {
         pub use volas_compute::indicators::{
             BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
-            accbands_lower, accbands_middle, accbands_upper, ad, adosc, adx, adxr, alma,
-            aroon_down, aroon_up, aroonosc, asi, atr, avgprice, bbi, bbw, beta, boll, boll_lower,
+            accbands_lower, accbands_upper, ad, adosc, adx, adxr, alma,
+            aroon_down, aroon_up, aroonosc, asi, atr, avgprice, bbi, bbw, beta, boll_lower,
             boll_upper, bop, brar_ar, brar_br, cci, cdl_2crows, cdl_3blackcrows, cdl_3inside,
             cdl_3linestrike, cdl_3outside, cdl_3starsinsouth, cdl_3whitesoldiers,
             cdl_abandonedbaby, cdl_advanceblock, cdl_belthold, cdl_breakaway, cdl_closingmarubozu,
@@ -78,14 +79,14 @@ pub mod compute {
             cdl_shortline, cdl_spinningtop, cdl_stalledpattern, cdl_sticksandwich, cdl_takuri,
             cdl_tasukigap, cdl_thrusting, cdl_tristar, cdl_unique3river, cdl_upsidegap2crows,
             cdl_xsidegap3methods, cdp, change, chop, cmf, cmo, cog, coppock, correl, crsi, dema,
-            dkx, dkx_ma, donchian, dpo, dx, efi, ema, emv, generic_ma, hhv, hma,
+            dkx, dkx_ma, donchian, dpo, dx, efi, emv, generic_ma, hhv, hma,
             ht_dcperiod, ht_dcphase, ht_phasor, ht_phasor_line, ht_sine, ht_trendline,
             ht_trendmode, hv, ichimoku, iii, imi, kama, kcw, kdj_d, kdj_j, kdj_k, keltner_band,
-            kst, linearreg, linearreg_angle, linearreg_intercept, linearreg_slope, llv, ma, macd,
+            kst, linearreg, linearreg_angle, linearreg_intercept, linearreg_slope, llv, macd,
             macd_histogram, macd_signal, mama, mama_line, mass_index, maxindex, medprice, mfi,
             midpoint, midprice, mike, minindex, minus_di, minus_dm, mom, natr, nvi, obv, pivot,
             pivot_points, plus_di, plus_dm, psy, pvi, pvt, rci, relative_vigor,
-            relative_vigor_signal, roc, rocp, rocr, rocr100, rsi, rsv, sar, sarext, smma, stddev,
+            relative_vigor_signal, roc, rocp, rocr, rocr100, rsi, rsv, sar, sarext, stddev,
             stoch_fastk, stoch_momentum, stoch_momentum_signal, stochrsi_d_default_from_rsi,
             stochrsi_d_default_sma, stochrsi_d_sma, stochrsi_fastk, stochrsi_from_rsi, sum,
             supertrend, swma, t3, tema, tr, trima, trix, tsf, tsi, ttm_squeeze_momentum,
@@ -106,7 +107,7 @@ pub mod compute {
     /// Row-position windows with checked reduction and EWM options.
     pub mod window {
         pub use volas_compute::window::{
-            EwmMetric, WindowError, WindowMetric, WindowRequest, corr, count, cov, dev,
+            EwmMetric, WindowMetric, WindowRequest, corr, count, cov, dev,
             ewm_corr, ewm_cov, ewm_mean, ewm_std, ewm_sum, ewm_var, kurt, max,
             mean, median, min, mode, nunique, quantile, rank, sem, skew, std, sum, validate_alpha,
             validate_quantile, validate_rank, validate_window, var,
@@ -163,16 +164,6 @@ mod invariant_examples {}
 /// let _ = (commit, &mut dst, &src);
 /// ```
 mod write_admission_examples {}
-
-/// Raw cell-fold commits cannot bypass their checked target-bound admission.
-///
-/// ```compile_fail
-/// use volas::Column;
-/// let mut dst = Column::i64(vec![1]);
-/// let src = Column::i64(vec![2]);
-/// dst.combine_at(0, volas::time::Agg::Sum.as_combine_op(), &src, 0).unwrap();
-/// ```
-mod cell_admission_examples {}
 
 /// Forming-bar state is private, so callers must use its checked fold and rollover methods.
 ///

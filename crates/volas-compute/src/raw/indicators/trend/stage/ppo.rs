@@ -4,7 +4,7 @@
 use super::super::generic::percent_oscillator_rows;
 use super::super::kama::{kama_seed_scaled, kama_step_one_scaled, KAMA_STATE};
 use super::super::{oscillator_order, percent_oscillator};
-use super::{MaKind, MaStage, RecursiveKind, StepRows};
+use super::{MaKind, MaStage, RecursiveKind};
 use crate::raw::indicators::hilbert::{
     mama_decay_scale, mama_seed_scaled, mama_step_one_scaled, MAMA_LOOKBACK, MAMA_STATE_LEN,
 };
@@ -329,13 +329,7 @@ fn advance(
     }
     let mut staged = [0.0; 7];
     let staged = &mut staged[..own.len()];
-    let value = kind.advance(
-        stage.period,
-        count,
-        converted,
-        StepRows::Append(&prior[1..], desired.input(input)),
-        staged,
-    )?;
+    let value = kind.advance(stage.period, count, converted, &[desired.input(input)], staged)?;
     let result = finish(value, desired, after)?;
     write_stage(next, staged, prior, input);
     Some(result)

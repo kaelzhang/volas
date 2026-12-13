@@ -135,7 +135,7 @@ fn selection_routes() {
         assert_eq!(frame_taken.columns()[0].as_i64().unwrap(), &[11, 37]);
         assert_eq!(series_taken.data().as_i64().unwrap(), &[11, 37]);
         assert!(matches!(index.take(&[1, 1]), Err(VolasError::Value(message)) if message.contains("duplicate labels")));
-        assert!(matches!(frame.take(&[3]), Err(VolasError::Shape(message)) if message.contains("out of bounds")));
+        assert!(matches!(frame.take(&[3]), Err(VolasError::Index(message)) if message.contains("out of bounds")));
         if matches!(index.kind(), IndexKind::Datetime(..)) {
             assert!(matches!(index.take(&[2, 0]), Err(VolasError::Value(message)) if message.contains("strictly increasing")));
         } else {

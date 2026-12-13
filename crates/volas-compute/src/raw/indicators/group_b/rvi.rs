@@ -30,14 +30,13 @@ pub fn relative_vigor_pass_with(
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize,
+    _origin: usize,
     bounded: bool,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_batch(
         [open, high, low, close],
         n,
-        origin,
         Some(bounded),
         false,
         workspace,
@@ -48,7 +47,6 @@ pub fn relative_vigor_pass_with(
 pub fn relative_vigor_batch(
     prices @ [open, high, low, close]: [&[f64]; 4],
     n: usize,
-    _origin: usize,
     band: Option<bool>,
     signal: bool,
     workspace: &AdmittedWorkspace,
@@ -101,7 +99,7 @@ pub(super) fn rvi_ratio(
     }
     rvi_project_ratio([num, den], || {
         let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
-        let memory = |_| volas_core::VolasError::Memory("cannot reserve rvi quotient recovery".into());
+        let memory = |err| crate::admission::spill_error(workspace, "rvi quotient recovery", err);
         let Some((w_num, w_den)) = rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row, &spill).map_err(memory)? else {
             return Ok(None);
         };
@@ -163,7 +161,7 @@ pub(super) fn rvi_signal_wide(
         return Ok(resume::swma4_wide(rows));
     }
     let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
-    rvi_signal_wide_with(rows, n, row, |i| prices.map(|values| values[i]), &spill)
+    rvi_signal_wide_with(rows, n, row, |i| prices.map(|values| values[i]), &spill, workspace)
 }
 
 #[cold]
@@ -173,11 +171,12 @@ fn rvi_signal_wide_with(
     row: usize,
     bar: impl Fn(usize) -> [f64; 4],
     spill: &SpillBudget,
+    workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
     }
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve rvi quotient recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "rvi quotient recovery", err);
     let mut sum = QuotientSum::default();
     for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
         let weight = Wide::of(weight);
@@ -201,10 +200,11 @@ pub(crate) fn rvi_borrowed(
     signal: bool,
     bar: impl Fn(usize) -> [f64; 4],
     budget: &SpillBudget,
+    workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     use volas_numeric::exact::Csum;
 
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve rvi quotient recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "rvi quotient recovery", err);
     let line = |row| -> volas_core::Result<f64> {
         let differences = |index| {
             let [open, high, low, close] = bar(index);
@@ -236,7 +236,7 @@ pub(crate) fn rvi_borrowed(
         *slot = line(row - lag)?;
     }
     let value = resume::swma4_at(|i| rows[row - i], row);
-    if value.is_finite() { Ok(value) } else { rvi_signal_wide_with(rows, n, row, bar, budget) }
+    if value.is_finite() { Ok(value) } else { rvi_signal_wide_with(rows, n, row, bar, budget, workspace) }
 }
 }
 
@@ -261,14 +261,13 @@ pub fn relative_vigor_signal_pass_with(
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize,
+    _origin: usize,
     bounded: bool,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     relative_vigor_batch(
         [open, high, low, close],
         n,
-        origin,
         Some(bounded),
         true,
         workspace,

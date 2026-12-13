@@ -58,7 +58,7 @@ fn ultosc_slide<const BOUNDED: bool>(
             |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row,
             &mut slides, &mut wide, &mut slide_recovery, Some(&spill),
         )
-        .map_err(|_| volas_core::VolasError::Memory("cannot reserve ultimate oscillator recovery".into()))?;
+        .map_err(|err| crate::admission::spill_error(workspace, "ultimate oscillator recovery", err))?;
     }
     Ok(values)
 }
@@ -149,7 +149,7 @@ fn ultosc_row<'a, const BOUNDED: bool>(
         if failure.get() {
             return Err(volas_numeric::SpillExhausted);
         }
-        if !BOUNDED && row >= lookback && (!w[0].is_finite() | !w[1].is_finite()) {
+        if row >= lookback && (!w[0].is_finite() | !w[1].is_finite()) {
             w = ultosc_wide(&bar, p, row, &mut wide[k], budget)?;
         }
         sums[2 * k..2 * k + 2].copy_from_slice(&w);
@@ -196,7 +196,7 @@ pub(crate) fn ultosc_step_at(
         term, &bar, periods, lookback, row, &mut slides,
         &mut [None, None, None], &mut [None, None, None], Some(&spill),
     )
-    .map_err(|_| volas_core::VolasError::Memory("cannot reserve ultimate oscillator recovery".into()))?;
+    .map_err(|err| crate::admission::spill_error(workspace, "ultimate oscillator recovery", err))?;
     for (k, slide) in slides.iter().enumerate() {
         slide.write_state(&mut next[k * S..(k + 1) * S]);
     }
@@ -222,7 +222,7 @@ fn weighted_average_ratio_product(
     let mut sum = 0.0;
     let mut tiny = false;
     for (a, b, weight) in terms {
-        if b != 0.0 {
+        if b != 0.0 || !a.is_finite() {
             let ratio = a / b;
             let term = weight * ratio;
             tiny |= volas_numeric::algebra::ratio_needs_recovery(ratio, a, b)
@@ -247,7 +247,7 @@ fn wide_weighted_average_ratio_product(
     use volas_numeric::wide::Wide;
     let weighted = terms
         .into_iter()
-        .filter(|&(_, b, _)| b != 0.0)
+        .filter(|&(a, b, _)| b != 0.0 || !a.is_finite())
         .map(|(a, b, weight)| (Wide::of(a) / Wide::of(b)) * Wide::of(weight));
     let inline = volas_numeric::SpillBudget::new(0);
     ((volas_numeric::wide::try_wide_mean_in(weighted, 1, &inline).expect("3-term inline wide mean") / Wide::of(divisor)) * Wide::of(factor)).value()

@@ -293,7 +293,7 @@ fn a_full_computation_is_the_raw_one_over_the_complete_rows() {
             ind::efi(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         });
     series("ema", &[&d.close[..]], &|x| {
-            ind::ema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
+            crate::kernels::ema_seeded(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         });
     series("ht_dcperiod", &[&d.close[..]], &|x| {
             ind::ht_dcperiod(&x[0], options(), &mut MemoryBudget::host_default()).unwrap().flat()
@@ -384,7 +384,7 @@ fn a_full_computation_is_the_raw_one_over_the_complete_rows() {
         0.02, 0.02, 0.2, 0.02, 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         });
     series("smma", &[&d.close[..]], &|x| {
-            ind::smma(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
+            crate::kernels::wilder(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap().flat()
         });
     series("stoch_momentum", &[&d.high[..], &d.low[..], &d.close[..]], &|x| {
             ind::stoch_momentum(&x[0], &x[1], &x[2], 5, 3, options(), &mut MemoryBudget::host_default()).unwrap().flat()
@@ -467,7 +467,7 @@ fn a_resume_continues_over_the_complete_rows() {
     resume("cmo_resume", &[&d.close[..]], &|x| one(ind::cmo(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("dema_resume", &[&d.close[..]], &|x| one(ind::dema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("efi_resume", &[&d.close[..], &d.volume[..]], &|x| one(ind::efi(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
-    resume("ema_resume", &[&d.close[..]], &|x| one(ind::ema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("ema_resume", &[&d.close[..]], &|x| one(crate::kernels::ema_seeded(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("ht_dcperiod_resume", &[&d.close[..]], &|x| one(ind::ht_dcperiod(&x[0], options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("ht_dcphase_resume", &[&d.close[..]], &|x| one(ind::ht_dcphase(&x[0], options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("ht_phasor_resume", &[&d.close[..]], &|x| one(ind::ht_phasor_line(&x[0], true, options(), &mut MemoryBudget::host_default()).unwrap()));
@@ -486,7 +486,7 @@ fn a_resume_continues_over_the_complete_rows() {
     resume("rsi_resume", &[&d.close[..]], &|x| one(ind::rsi(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("sar_resume", &[&d.high[..], &d.low[..]], &|x| one(ind::sar(&x[0], &x[1], 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("sarext_resume", &[&d.high[..], &d.low[..]], &|x| one(ind::sarext(&x[0], &x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
-    resume("smma_resume", &[&d.close[..]], &|x| one(ind::smma(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    resume("smma_resume", &[&d.close[..]], &|x| one(crate::kernels::wilder(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("stochrsi_resume", &[&d.close[..]], &|x| one(ind::stochrsi_d_sma(&x[0], 5, 3, 3, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("supertrend_resume", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::supertrend(&x[0], &x[1], &x[2], 5, 2.0, false, options(), &mut MemoryBudget::host_default()).unwrap()));
     resume("t3_resume", &[&d.close[..]], &|x| one(ind::t3(&x[0], 5, 0.7, options(), &mut MemoryBudget::host_default()).unwrap()));
@@ -504,7 +504,7 @@ fn a_single_row_resume_skips_a_missing_row() {
     step("cmo_resume_one", &[&d.close[..]], &|x| one(ind::cmo(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("dema_resume_one", &[&d.close[..]], &|x| one(ind::dema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("efi_resume_one", &[&d.close[..], &d.volume[..]], &|x| one(ind::efi(&x[0], &x[1], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
-    step("ema_resume_one", &[&d.close[..]], &|x| one(ind::ema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("ema_resume_one", &[&d.close[..]], &|x| one(crate::kernels::ema_seeded(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("kama_resume_one", &[&d.close[..]], &|x| one(ind::kama(&x[0], 5, 0, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("keltner_band_resume_one", &[&d.close[..], &d.high[..], &d.low[..]], &|x| one(ind::keltner_band(&x[0], &x[1], &x[2], 5, 5, 2.0, true, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("macd_resume_one", &[&d.close[..]], &|x| one(ind::macd(&x[0], 3, 6, options(), &mut MemoryBudget::host_default()).unwrap()));
@@ -514,7 +514,7 @@ fn a_single_row_resume_skips_a_missing_row() {
     step("rsi_resume_one", &[&d.close[..]], &|x| one(ind::rsi(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("sar_resume_one", &[&d.high[..], &d.low[..]], &|x| one(ind::sar(&x[0], &x[1], 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("sarext_resume_one", &[&d.high[..], &d.low[..]], &|x| one(ind::sarext(&x[0], &x[1], 0.0, 0.0, 0.02, 0.02, 0.2, 0.02, 0.02, 0.2, options(), &mut MemoryBudget::host_default()).unwrap()));
-    step("smma_resume_one", &[&d.close[..]], &|x| one(ind::smma(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
+    step("smma_resume_one", &[&d.close[..]], &|x| one(crate::kernels::wilder(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("supertrend_resume_one", &[&d.high[..], &d.low[..], &d.close[..]], &|x| one(ind::supertrend(&x[0], &x[1], &x[2], 5, 2.0, false, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("t3_resume_one", &[&d.close[..]], &|x| one(ind::t3(&x[0], 5, 0.7, options(), &mut MemoryBudget::host_default()).unwrap()));
     step("tema_resume_one", &[&d.close[..]], &|x| one(ind::tema(&x[0], 5, options(), &mut MemoryBudget::host_default()).unwrap()));

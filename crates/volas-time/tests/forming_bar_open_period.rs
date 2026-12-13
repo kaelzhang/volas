@@ -168,13 +168,14 @@ fn the_open_period_keeps_no_superseded_bar() {
         &[10.0, 7.0],
     );
 
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
-    cum.append(&first_two).unwrap();
-    cum.append(&supersede).unwrap();
-    let snapshot = cum.frame().unwrap();
+    cum.append(&first_two, &mut budget).unwrap();
+    cum.append(&supersede, &mut budget).unwrap();
+    let snapshot = cum.frame(&mut budget).unwrap();
     let batch = Cumulator::from_frame(&last_wins, TimeFrame::Min5, AggSpec::ohlcv())
         .unwrap()
-        .into_frame()
+        .into_frame(&mut budget)
         .unwrap();
     assert!(snapshot.equals(&batch));
 
@@ -187,12 +188,12 @@ fn the_open_period_keeps_no_superseded_bar() {
         &[12.9],
         &[8.0],
     );
-    cum.append(&resend).unwrap();
-    let out = cum.frame().unwrap();
+    cum.append(&resend, &mut budget).unwrap();
+    let out = cum.frame(&mut budget).unwrap();
     assert_eq!(out.column("high").unwrap().as_f64().unwrap(), &[13.5][..]);
     assert_eq!(out.column("volume").unwrap().as_f64().unwrap(), &[18.0][..]);
 
-    let (_, forming) = cum.into_parts().unwrap();
+    let (_, forming) = cum.into_parts(&mut budget).unwrap();
     let open = forming.unwrap();
     assert_eq!(open.bars().unwrap().height(), 2);
     assert_eq!(

@@ -15,7 +15,8 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
         // SAFETY: sum_slide visits rows in [period - 1, data.len()).
         unsafe { out.set(row, value) };
     });
-    exact.then(|| out.finish())
+    // SAFETY: when `exact`, every slot in `warm..n` was written above.
+    exact.then(|| unsafe { out.finish() })
 }
 
 /// Rolling sum of internal arithmetic terms that may carry leading warm-up NaNs:
@@ -29,7 +30,8 @@ pub(crate) fn sum_internal(
     let reserved = workspace.alloc_vec(n, live)?;
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if period == 0 || period > n.saturating_sub(start) {
-        return Ok(crate::buf::OutBuf::from_reserved(reserved, n, n).finish());
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     let first = start + period - 1;
     let mut out = crate::buf::OutBuf::from_reserved(reserved, n, first);
@@ -52,7 +54,8 @@ pub(crate) fn sum_internal(
         total.sub(data[i + 1 - period]);
     }
     if finite && total.value().is_finite() {
-        return Ok(out.finish());
+        // SAFETY: every slot in `first..n` was written above.
+        return Ok(unsafe { out.finish() });
     }
     drop(out);
     crate::raw::kernels::try_window_sum_careful::<false>(data, period, origin, &workspace.with_resident(live))
@@ -120,6 +123,7 @@ pub(crate) const SUM_STATE: usize = crate::guard::Slide::<1>::STATE;
 pub(super) fn try_sum_row_with_terms<'a>(
     period: usize, row: usize, term: impl Fn(usize) -> volas_core::Result<f64>,
     state: &[f64], next: &mut [f64],
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     budget: impl Fn() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
 ) -> volas_core::Result<Option<f64>> {
     use crate::guard::{Order, Slide, Window};
@@ -150,7 +154,7 @@ pub(super) fn try_sum_row_with_terms<'a>(
         ([x], present(x))
     }, |rows| {
         let result = budget().and_then(|budget| {
-            let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
+            let memory = |err| crate::admission::spill_error(workspace, "indicator sum recovery", err);
             let first = *rows.start();
             let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), Some(budget)).map_err(memory)?;
             if !sum.is_exact() {

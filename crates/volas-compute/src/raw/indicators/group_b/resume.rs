@@ -108,7 +108,7 @@ pub(super) fn wvad_wide(
         return Ok(0.0);
     }
     let spill = crate::admission::admit_wide_spill(1, workspace, live)?;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve wvad quotient recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "wvad quotient recovery", err);
     let mut term = volas_numeric::quotient::QuotientSum::default();
     let mut location = volas_numeric::wide::WideSum::of(c);
     let mut range = volas_numeric::wide::WideSum::of(h);
@@ -244,11 +244,8 @@ fn coppock_step_from(
     };
     let mut staged = [0.0; WMA_STATE];
     let budget = volas_numeric::SpillBudget::new(workspace.remaining_for(1, live)?);
-    let value = wma_row_in(w, row, &sum, state, &mut staged, Some(&budget)).map_err(|_| {
-        volas_core::VolasError::Memory(
-            "weighted moving average recovery exceeds request capacity".into(),
-        )
-    })?;
+    let value = wma_row_in(w, row, &sum, state, &mut staged, Some(&budget))
+        .map_err(|err| crate::admission::spill_error(workspace, "weighted moving average recovery", err))?;
     let Some(value) = value else {
         return Ok(None);
     };
@@ -286,7 +283,7 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let (n_num, rest) = staged.split_at_mut(S);
     let n_den = rest;
     let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve rvi recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "rvi recovery", err);
     let Some(num) = kernels::sma_step(n, row, |j| swma4_at(co, j), &state[..S], n_num, &spill).map_err(memory)? else { return Ok(None); };
     let Some(den) = kernels::sma_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den, &spill).map_err(memory)? else { return Ok(None); };
     next[..2 * S].copy_from_slice(&staged);
@@ -320,7 +317,7 @@ pub(crate) fn wvad_step_at(
     let scratch = std::cell::OnceCell::new();
     let budget = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident);
     super::super::math_ops::try_sum_row_with_terms(
-        period, row, |j| wvad_term_at(bar(j), workspace, resident), state, next, budget,
+        period, row, |j| wvad_term_at(bar(j), workspace, resident), state, next, workspace, budget,
     )
 }
 
@@ -385,13 +382,13 @@ pub(crate) fn vr_step_at(
     if num.is_finite() && den.is_finite() && !super::ratio_operands_need_tail_recovery(num, den) {
         return Ok(Some(volas_numeric::algebra::ratio_product(num, den, 100.0)));
     }
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
+    let memory = |err| crate::admission::wide_window_error(workspace, "volume ratio recovery", err);
     let (mut rings, _) = admit_wide_rings::<2>(n, workspace, resident, "volume ratio recovery")?;
     let value = super::read_ratio(&mut rings, row, 100.0, |i| {
         let [up, down, flat] = bar(i);
         let half = Wide::new(flat, -1);
         [Wide::of(up) + half, Wide::of(down) + half]
-    }).map_err(|_| memory(()))?;
+    }).map_err(memory)?;
     Ok(Some(value))
 }
 }

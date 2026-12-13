@@ -213,23 +213,23 @@ impl<'py> MaskedArrayPlan<'py> {
 
     /// Build the column at the planned extent: checked before NumPy expands the mask,
     /// and again on the values the column is read from; a string column within the
-    /// bytes it was priced at, or else the `max_bytes` the frame's budget leaves it.
+    /// bytes it was priced at, or else the `budget` the frame leaves it.
     pub(crate) fn build(
         self,
         depth: CoerceDepth,
-        max_bytes: u64,
+        budget: MemoryBudget,
         column_name: Option<&str>,
     ) -> PyResult<Column> {
         self.admit_single()?;
         self.check_source()?;
-        let budget = self.budget();
-        MemoryBudget::with_cap(Some(max_bytes))
-            .check_transient(budget.rows, budget.peak, NUMPY_MASKED)
+        let plan = self.budget();
+        budget
+            .check_transient(plan.rows, plan.peak, NUMPY_MASKED)
             .map_err(pyerr)?;
         match self.layout {
             MaskedLayout::Cells => {
                 depth.descend()?;
-                self.build_cells(max_bytes, column_name)
+                self.build_cells(budget, column_name)
             }
             MaskedLayout::Direct(_) => {
                 let mask = self
@@ -238,16 +238,19 @@ impl<'py> MaskedArrayPlan<'py> {
                     .cast_into::<PyUntypedArray>()
                     .map_err(|_| pyerr(volas_core::VolasError::DType(MASK_NOT_BOOL.into())))?;
                 let data = base_ndarray(self.v.as_any())?.cast_into::<PyUntypedArray>()?;
-                let available = max_bytes.saturating_sub(self.contract.rows() as u64);
+                let rows = self.contract.rows();
+                let sub = budget
+                    .workspace(NUMPY_MASKED)
+                    .sub_budget(rows, rows as u128)
+                    .map_err(pyerr)?;
                 MaskedPair::admit(NUMPY_MASKED, data, mask, &self.contract)?
-                    .read(self.contract.mode(), available)
+                    .read(self.contract.mode(), &sub)
             }
         }
     }
 
-    fn build_cells(self, max_bytes: u64, column_name: Option<&str>) -> PyResult<Column> {
+    fn build_cells(self, budget: MemoryBudget, column_name: Option<&str>) -> PyResult<Column> {
         let rows = self.contract.rows();
-        let budget = MemoryBudget::with_cap(Some(max_bytes));
         let mask = self.ma.call_method1("getmaskarray", (&self.v,))?;
         let missing = numpy_bools(&mask)?
             .ok_or_else(|| pyerr(volas_core::VolasError::DType(MASK_NOT_BOOL.into())))?;
@@ -287,9 +290,13 @@ impl<'py> MaskedArrayPlan<'py> {
             })?;
             cells.push(cell);
         }
+        let sub = budget
+            .workspace(NUMPY_MASKED)
+            .sub_budget(rows, held)
+            .map_err(pyerr)?;
         let planned = self
             .contract
-            .within(budget.limit().saturating_sub(held) as u64)
+            .within(sub)
             .with_column_name(column_name);
         match planned.budget().dtype() {
             Some(dtype) => crate::sequence::declared_column(&cells, dtype, Some(&planned)),
@@ -375,7 +382,7 @@ impl<'py> MaskedPair<'py> {
     /// array's shape, dtype and buffer are mutable (`resize`, `dtype` assignment): the
     /// pair is checked again against what was admitted, after the last Python call and
     /// right before its buffers are read.
-    pub(crate) fn read(&self, mode: FloatNaNMode, max_bytes: u64) -> PyResult<Column> {
+    pub(crate) fn read(&self, mode: FloatNaNMode, budget: &MemoryBudget) -> PyResult<Column> {
         let unit = match self.layout {
             DirectLayout::Datetime => Some(numpy_time_dtype(&self.data.dtype().into_any())?),
             _ => None,
@@ -389,7 +396,7 @@ impl<'py> MaskedPair<'py> {
             unit,
             self.dtype,
             mode,
-            max_bytes,
+            budget,
         )
     }
 
@@ -551,7 +558,7 @@ fn read_direct(
     unit: Option<(String, i64)>,
     dtype: DType,
     mode: FloatNaNMode,
-    max_bytes: u64,
+    budget: &MemoryBudget,
 ) -> PyResult<Column> {
     let d_reader = DirectReader::open(data, layout, source)?;
     let m_reader = NumpyInput::<u8>::from_untyped(mask, source)?;
@@ -563,7 +570,6 @@ fn read_direct(
         )));
     }
     let is_masked = |i: usize| -> bool { m_reader.get(i) != 0 };
-    let budget = MemoryBudget::with_cap(Some(max_bytes));
     let bytes = |nullable| fixed_bytes(dtype, len, nullable);
     budget
         .check_transient(len, bytes(false), "column values")

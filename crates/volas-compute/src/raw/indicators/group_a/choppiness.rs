@@ -60,7 +60,9 @@ fn chop_finish_wide(
     [high, low, close]: [&[f64]; 3], tr: &[f64], [hh, ll]: [&[f64]; 2], n: usize, denom: f64,
     ratios: &mut [f64], workspace: &AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<()> {
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve choppiness recovery".into());
+    let memory = |_| {
+        crate::admission::spill_error(workspace, "choppiness recovery", volas_numeric::SpillExhausted)
+    };
     let width = n.max(1);
     let mut ranges: Option<SlidingWideSum> = None;
     let mut fitted: Option<SlidingWideSum> = None;

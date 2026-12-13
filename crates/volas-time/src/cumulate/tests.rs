@@ -20,7 +20,7 @@ fn materializing_checks_coexisting_outputs_before_pricing_text() {
     let columns = (2 * std::mem::size_of::<Column>()) as u128;
     let closing = columns + 4 * 8 + 4 * 8 + 8;
     let raw_open = columns + 2 * 8 + 3 * 8 + 2;
-    let endpoints = 2 * (columns + 2 * 8 + 1)
+    let endpoints = (columns + 2 * 8 + 1)
         + 8
         + (2 * std::mem::size_of::<(usize, usize, volas_core::CombineOp)>()) as u128;
     let floor = closing + raw_open + endpoints;
@@ -89,7 +89,7 @@ fn closing_and_both_open_checkpoints_share_one_budget() {
     values(&closed.unwrap(), &["closed"]);
     values(&open, &["previous", "open"]);
     values(aggregate.current(), &["open"]);
-    values(aggregate.prefix(true).unwrap(), &["previous"]);
+    assert!(aggregate.has_previous());
     assert_eq!(exact.remaining(), 0);
 }
 
@@ -114,7 +114,8 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
         IndexKind::Datetime(v, _) => v.as_ptr(),
         _ => unreachable!(),
     };
-    let (out, forming) = cum.into_parts().unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let (out, forming) = cum.into_parts(&mut budget).unwrap();
     assert_eq!(values, out.columns()[0].as_f64().unwrap().as_ptr());
     match out.index().kind() {
         IndexKind::Datetime(v, _) => assert_eq!(labels, v.as_ptr()),
@@ -126,8 +127,8 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
     assert!(forming.empty_raw_seed().is_none());
 
     let viewed = Cumulator::from_frame(&fine, TimeFrame::Min1, AggSpec::ohlcv()).unwrap();
-    let earlier = viewed.frame().unwrap();
-    assert!(viewed.into_frame().unwrap().equals(&earlier) && earlier.equals(&fine));
+    let earlier = viewed.frame(&mut budget).unwrap();
+    assert!(viewed.into_frame(&mut budget).unwrap().equals(&earlier) && earlier.equals(&fine));
     let snapshot = out.clone();
     let mut changed = out;
     let next = DataFrame::new(
@@ -141,7 +142,7 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
     assert_eq!(changed.height(), 4);
 
     let (empty, forming) = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv())
-        .into_parts()
+        .into_parts(&mut budget)
         .unwrap();
     assert_eq!(empty.height(), 0);
     assert!(forming.is_none());
@@ -149,7 +150,7 @@ fn consumption_keeps_closed_buffers_and_snapshot_isolation() {
         closed: Some(fine.clone()),
         ..Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv())
     };
-    assert!(closed_only.into_frame().unwrap().equals(&fine));
+    assert!(closed_only.into_frame(&mut budget).unwrap().equals(&fine));
 }
 
 #[test]
@@ -164,12 +165,13 @@ fn empty_batch_keeps_its_schema_and_grid_without_an_open_period() {
         ),
     )
     .unwrap();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
-    assert!(cum.frame().unwrap().equals(&empty));
-    assert!(cum.last().unwrap().is_none());
+    assert!(cum.frame(&mut budget).unwrap().equals(&empty));
+    assert!(cum.last(&mut budget).unwrap().is_none());
     assert!(cum.forming_bar().unwrap().bars().is_none());
     assert!(cum.forming_bar().unwrap().empty_raw_seed().is_some());
-    assert!(cum.append(&empty).is_err());
+    assert!(cum.append(&empty, &mut budget).is_err());
     let next = DataFrame::new(
         vec!["volume".into()],
         vec![Column::i64(vec![2])],
@@ -180,8 +182,8 @@ fn empty_batch_keeps_its_schema_and_grid_without_an_open_period() {
         ),
     )
     .unwrap();
-    cum.append(&next).unwrap();
-    assert!(cum.last().unwrap().unwrap().equals(&next));
+    cum.append(&next, &mut budget).unwrap();
+    assert!(cum.last(&mut budget).unwrap().unwrap().equals(&next));
     let revised = DataFrame::new(
         vec!["volume".into()],
         vec![Column::i64(vec![3])],
@@ -192,9 +194,9 @@ fn empty_batch_keeps_its_schema_and_grid_without_an_open_period() {
         ),
     )
     .unwrap();
-    cum.append(&revised).unwrap();
-    assert!(cum.last().unwrap().unwrap().equals(&revised));
-    assert!(cum.into_frame().unwrap().equals(&revised));
+    cum.append(&revised, &mut budget).unwrap();
+    assert!(cum.last(&mut budget).unwrap().unwrap().equals(&revised));
+    assert!(cum.into_frame(&mut budget).unwrap().equals(&revised));
     assert!(cumulate(&empty, TimeFrame::Min5, &AggSpec::ohlcv())
         .unwrap()
         .equals(&empty));
@@ -217,6 +219,7 @@ fn an_empty_cumulator_uses_its_seed_timezone_for_the_first_bucket() {
         Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame(&empty, TimeFrame::Hour1, AggSpec::ohlcv()).unwrap();
     let next = DataFrame::new(
         vec!["volume".into()],
@@ -230,8 +233,8 @@ fn an_empty_cumulator_uses_its_seed_timezone_for_the_first_bucket() {
         ),
     )
     .unwrap();
-    cum.append(&next).unwrap();
-    let out = cum.into_frame().unwrap();
+    cum.append(&next, &mut budget).unwrap();
+    let out = cum.into_frame(&mut budget).unwrap();
     match out.index().kind() {
         IndexKind::Datetime(stamps, tz) => {
             assert_eq!(stamps.as_slice(), &[0]);
@@ -325,36 +328,42 @@ fn incremental_matches_one_shot() {
     let df = sample();
     let one_shot = cumulate(&df, TimeFrame::Min5, &AggSpec::ohlcv()).unwrap();
 
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     for i in 0..df.height() {
-        cum.append(&df.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap())
+        cum.append(&df.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap(), &mut budget)
             .unwrap();
     }
-    assert!(cum.frame().unwrap().equals(&one_shot));
+    assert!(cum.frame(&mut budget).unwrap().equals(&one_shot));
 }
 
 #[test]
 fn cumulator_empty_then_open_only() {
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
-    assert_eq!(cum.frame().unwrap().height(), 0);
-    assert!(cum.last().unwrap().is_none());
-    cum.append(&sample().slice_rows(0, 2, SliceMode::ReadOnly).unwrap())
+    assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
+    assert!(cum.last(&mut budget).unwrap().is_none());
+    cum.append(&sample().slice_rows(0, 2, SliceMode::ReadOnly).unwrap(), &mut budget)
         .unwrap();
-    assert!(cum.last().unwrap().is_some());
-    assert_eq!(cum.frame().unwrap().height(), 1);
+    assert!(cum.last(&mut budget).unwrap().is_some());
+    assert_eq!(cum.frame(&mut budget).unwrap().height(), 1);
 }
 
 #[test]
 fn resend_replaces_last_bar_without_double_counting() {
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
-    cum.append(&frame(
-        &["2020-01-01 00:00:00", "2020-01-01 00:01:00"],
-        &[10.0, 11.0],
-        &[12.0, 30.0],
-        &[9.0, 9.5],
-        &[11.0, 12.0],
-        &[10.0, 5.0],
-    ))
+    cum.append(
+        &frame(
+            &["2020-01-01 00:00:00", "2020-01-01 00:01:00"],
+            &[10.0, 11.0],
+            &[12.0, 30.0],
+            &[9.0, 9.5],
+            &[11.0, 12.0],
+            &[10.0, 5.0],
+        ),
+        &mut budget,
+    )
     .unwrap();
     let resend = frame(
         &["2020-01-01 00:01:00"],
@@ -364,11 +373,11 @@ fn resend_replaces_last_bar_without_double_counting() {
         &[12.9],
         &[8.0],
     );
-    cum.append(&resend).unwrap();
+    cum.append(&resend, &mut budget).unwrap();
     let bars = cum.forming_bar().unwrap().bars().unwrap();
     assert_eq!(bars.height(), 2);
     assert_eq!(bars.column("high").unwrap().as_f64().unwrap(), &[12.0, 13.5][..]);
-    let out = cum.frame().unwrap();
+    let out = cum.frame(&mut budget).unwrap();
     assert_eq!(out.column("high").unwrap().as_f64().unwrap(), &[13.5][..]);
     assert_eq!(out.column("volume").unwrap().as_f64().unwrap(), &[18.0][..]);
 }
@@ -376,13 +385,14 @@ fn resend_replaces_last_bar_without_double_counting() {
 #[test]
 fn closed_periods_accumulate_across_calls() {
     let df = sample();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min1, AggSpec::ohlcv());
-    cum.append(&df.slice_rows(0, 3, SliceMode::ReadOnly).unwrap())
+    cum.append(&df.slice_rows(0, 3, SliceMode::ReadOnly).unwrap(), &mut budget)
         .unwrap();
-    cum.append(&df.slice_rows(3, 6, SliceMode::ReadOnly).unwrap())
+    cum.append(&df.slice_rows(3, 6, SliceMode::ReadOnly).unwrap(), &mut budget)
         .unwrap();
     assert!(cum
-        .frame()
+        .frame(&mut budget)
         .unwrap()
         .equals(&cumulate(&df, TimeFrame::Min1, &AggSpec::ohlcv()).unwrap()));
 }
@@ -398,21 +408,23 @@ fn a_rejected_append_changes_nothing() {
         )
         .unwrap()
     };
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
-    cum.append(&vol(&[at("2020-01-01 00:00:00")], &[i64::MAX]))
+    cum.append(&vol(&[at("2020-01-01 00:00:00")], &[i64::MAX]), &mut budget)
         .unwrap();
-    let before = cum.frame().unwrap();
+    let before = cum.frame(&mut budget).unwrap();
     let overflow = vol(&[at("2020-01-01 00:01:00"), at("2020-01-01 00:05:00")], &[1, 1]);
-    assert!(matches!(cum.append(&overflow).unwrap_err(), VolasError::Overflow(_)));
+    assert!(matches!(cum.append(&overflow, &mut budget).unwrap_err(), VolasError::Overflow(_)));
     assert!(Index::new(None, IndexKind::Datetime(vec![i64::MIN].into(), Tz::Utc)).is_err());
-    assert!(cum.frame().unwrap().equals(&before));
-    cum.append(&vol(&[at("2020-01-01 00:06:00")], &[2])).unwrap();
-    let out = cum.frame().unwrap();
+    assert!(cum.frame(&mut budget).unwrap().equals(&before));
+    cum.append(&vol(&[at("2020-01-01 00:06:00")], &[2]), &mut budget).unwrap();
+    let out = cum.frame(&mut budget).unwrap();
     assert_eq!(out.column("volume").unwrap().as_i64().unwrap(), &[i64::MAX, 2][..]);
 }
 
 #[test]
 fn empty_append_errors() {
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
     let empty = DataFrame::new(
         vec!["open".into()],
@@ -420,7 +432,7 @@ fn empty_append_errors() {
         Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    assert!(cum.append(&empty).is_err());
+    assert!(cum.append(&empty, &mut budget).is_err());
 }
 
 #[test]
@@ -561,11 +573,12 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
         Some(Index::new(None, IndexKind::Datetime(vec![0, SEC].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Sec1, spec);
-    cum.append(&initial).unwrap();
+    cum.append(&initial, &mut budget).unwrap();
     assert!(cum.closed.is_some());
 
-    let before_frame = cum.frame().unwrap();
+    let before_frame = cum.frame(&mut budget).unwrap();
     let before_open_key = cum.forming_bar().unwrap().open_key();
     let next = make_bar(2 * SEC, "c".into());
 
@@ -581,7 +594,7 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
     let err = cum.append_one(&next, &mut tight).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "{err}");
     assert!(
-        cum.frame().unwrap().equals(&before_frame),
+        cum.frame(&mut budget).unwrap().equals(&before_frame),
         "failed rollover must not drop the previous open period"
     );
     assert_eq!(cum.forming_bar().unwrap().open_key(), before_open_key);

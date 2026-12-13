@@ -80,7 +80,8 @@ fn admit_restored_agrees_with_kept_margin_for_accumulating_columns() {
     )
     .unwrap();
     let ws = WindowState::new(3, 7).unwrap();
-    live.install_window(ws.clone()).unwrap();
+    live.install_window(ws.clone(), &mut MemoryBudget::host_default())
+        .unwrap();
     ws.admit_restored(live.frame().height(), [("ma:8", &node)], |n| live.is_computed(n))
         .unwrap();
 }
@@ -126,7 +127,7 @@ fn history_restart_keeps_newly_published_periodic_anchors() {
         live.checkpoint_binding(binding_key.into(), options, 50, 600)
             .unwrap(),
     );
-    live.publish_computed(
+    live.publish_computed_in(
         "ema:2",
         CachePublication::Rows {
             from: 0,
@@ -137,6 +138,7 @@ fn history_restart_keeps_newly_published_periodic_anchors() {
             pending: None,
             source_binding,
         },
+        &mut MemoryBudget::host_default(),
     )
     .unwrap();
     assert_eq!(live.computed_since("ema:2"), Some(50));
@@ -159,7 +161,8 @@ fn publish_valid_prefix_preserves_history_start_on_truncated_cold_column() {
     let node = bind(&live, "ema:5");
     live.install_computed("ema:5", node, IndicatorOptions::default(), &mut MemoryBudget::host_default())
         .unwrap();
-    live.install_window(WindowState::new(4, 4).unwrap()).unwrap();
+    live.install_window(WindowState::new(4, 4).unwrap(), &mut MemoryBudget::host_default())
+        .unwrap();
     live.compact_to(0, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(live.origin(), 10);
     assert_eq!(live.computed_since("ema:5"), Some(0));
@@ -171,8 +174,8 @@ fn publish_valid_prefix_preserves_history_start_on_truncated_cold_column() {
         None,
     )
     .unwrap();
+    // Bounded append_rows automatically observes warmup for cold columns.
     live.append_rows(&more, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert!(live.observe_warmup(&mut MemoryBudget::host_default()));
     assert_eq!(
         live.computed_since("ema:5"),
         Some(0),
@@ -267,9 +270,10 @@ fn nan_policy_raise_allows_cold_retained_restart_and_accumulating_prepare_matche
         .unwrap();
     live.set_data_column("close", Column::i64(vec![bad, 20]), 0).unwrap();
     live.append_rows(&i64_frame(&[30, 40, 50, 60, 70]), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    live.install_window(WindowState::new(4, 2).unwrap()).unwrap();
-    let w = live.cache_window().unwrap();
-    assert_eq!((w.retained_start, w.visible_start, w.capacity), (1, 3, 6));
+    live.install_window(WindowState::new(4, 2).unwrap(), &mut MemoryBudget::host_default())
+        .unwrap();
+    let w = live.window().unwrap();
+    assert_eq!((live.retained_start(), live.logical_range().0, w.capacity()), (1, 3, 6));
     let (published, res) = live.refresh_cached_reporting(None, &mut MemoryBudget::host_default());
     res.expect("NanPolicy::Raise must not block retained restart on PrecisionLoss");
     assert!(published);
@@ -303,9 +307,13 @@ fn install_window_and_column_replacement_are_atomic_on_failure() {
     live_w
         .install_computed("ema:5", ema, IndicatorOptions::default(), &mut MemoryBudget::host_default())
         .unwrap();
-    assert!(live_w.install_window(WindowState::new(2, 1).unwrap()).is_err());
+    assert!(live_w
+        .install_window(WindowState::new(2, 1).unwrap(), &mut MemoryBudget::host_default())
+        .is_err());
     assert!(live_w.window().is_none());
-    live_w.install_window(WindowState::new(2, 4).unwrap()).unwrap();
+    live_w
+        .install_window(WindowState::new(2, 4).unwrap(), &mut MemoryBudget::host_default())
+        .unwrap();
     assert!(live_w.window().is_some());
 }
 

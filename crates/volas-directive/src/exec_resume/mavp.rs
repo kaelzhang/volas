@@ -2,7 +2,8 @@
 
 use super::recurrence::{CacheResume, TypedInputs};
 use crate::exec::arg_usize;
-use crate::operands::{Frame, Operands};
+use crate::exec::operands::Operands;
+use crate::operands::Frame;
 use crate::types::ArgValue;
 use crate::types::{Ast, Continuation as Plan, Node};
 use std::ops::Range;
@@ -58,16 +59,18 @@ impl Mavp {
         }
     }
 
-    pub(super) fn kernel(&self) -> IndicatorKernel {
-        IndicatorKernel::Mavp {
+    pub(super) fn kernel(&self) -> Result<IndicatorKernel> {
+        let matype = volas_compute::metadata::MaKind::from_matype(self.matype)
+            .ok_or_else(|| VolasError::Value(format!("invalid MAVP matype {}", self.matype)))?;
+        Ok(IndicatorKernel::Mavp {
             min_period: self.min_period,
             max_period: self.max_period,
-            matype: self.matype,
-        }
+            matype,
+        })
     }
 
     pub(super) fn codec(&self, options: IndicatorOptions) -> Result<(IndicatorCodec, Clock)> {
-        let codec = IndicatorCodec::new(self.kernel(), options)?;
+        let codec = IndicatorCodec::new(self.kernel()?, options)?;
         let clock = codec.clock();
         Ok((codec, clock))
     }

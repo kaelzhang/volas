@@ -12,12 +12,13 @@ fn assert_same_words(left: &[f64], right: &[f64]) {
     }
 }
 
-fn encode_twice(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+fn encode_twice(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> volas_core::Result<()> {
     let end = snapshot.len();
     let mut repeated = vec![0.0; words.len()];
-    write_ring_state(snapshot, 0..end, words).unwrap();
-    write_ring_state(snapshot, 0..end, &mut repeated).unwrap();
+    write_ring_state(snapshot, 0..end, words)?;
+    write_ring_state(snapshot, 0..end, &mut repeated)?;
     assert_same_words(words, &repeated);
+    Ok(())
 }
 
 #[test]
@@ -88,8 +89,8 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
     let expected6 = codec.capture_pass(&[&prices6], 0, 0..6, &[], &workspace).unwrap();
     let mut got_after = vec![0.0; ring.snapshot_len(RingRow::Last)];
     let mut got_before = vec![0.0; ring.snapshot_len(RingRow::Previous)];
-    ring.write_snapshot(RingRow::Last, &mut got_after);
-    ring.write_snapshot(RingRow::Previous, &mut got_before);
+    ring.write_snapshot(RingRow::Last, &mut got_after).unwrap();
+    ring.write_snapshot(RingRow::Previous, &mut got_before).unwrap();
     assert_same_words(&got_after, &expected6.after);
     assert_same_words(&got_before, &expected6.before);
 }
@@ -178,8 +179,8 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
                 assert!(r.commit_staged());
                 current_after = vec![0.0; r.snapshot_len(RingRow::Last)];
                 current_before = vec![0.0; r.snapshot_len(RingRow::Previous)];
-                r.write_snapshot(RingRow::Last, &mut current_after);
-                r.write_snapshot(RingRow::Previous, &mut current_before);
+                r.write_snapshot(RingRow::Last, &mut current_after).unwrap();
+                r.write_snapshot(RingRow::Previous, &mut current_before).unwrap();
                 assert_ne!(row, 11, "row 11 should have outgrown the prefix-11 ring layout");
             } else {
                 // Prefix grew beyond the active ring layout (row == 11): fall back to owned restore/advance.

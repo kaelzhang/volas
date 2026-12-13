@@ -22,7 +22,6 @@ pub(crate) mod statistic;
 mod stochastic;
 mod transform;
 pub(crate) mod trend;
-pub(crate) use trend::{FiniteKind, MaKind, RecursiveKind};
 pub(crate) mod volume;
 
 pub use bands::*;
@@ -133,7 +132,7 @@ mod tests {
 
     #[test]
     fn ma_basic() {
-        let r = values(prod::ma(&col(&[1.0, 2.0, 3.0, 4.0, 5.0]), 3, 0, prop_options(), &mut budget()).unwrap());
+        let r = values(crate::kernels::sma(&col(&[1.0, 2.0, 3.0, 4.0, 5.0]), 3, 0, prop_options(), &mut budget()).unwrap());
         assert!(r[0].is_nan() && r[1].is_nan());
         assert!((r[2] - 2.0).abs() < 1e-10);
         assert!((r[4] - 4.0).abs() < 1e-10);

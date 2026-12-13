@@ -399,6 +399,16 @@ impl Column {
     /// integer past the float's exact range raises. A typed NA becomes a missing result cell.
     #[doc(hidden)]
     pub fn from_scalars(parts: &[(DType, Scalar)]) -> Result<Column> {
+        Self::from_scalars_in_budget(parts, &mut MemoryBudget::host_default())
+    }
+
+    /// Budgeted variant of [`Self::from_scalars`], admitting the output column and
+    /// optional validity bitmap against `budget` before allocating.
+    #[doc(hidden)]
+    pub fn from_scalars_in_budget(
+        parts: &[(DType, Scalar)],
+        budget: &mut MemoryBudget,
+    ) -> Result<Column> {
         let target = if !parts.is_empty() && parts.iter().all(|p| p.0 == DType::Bool) {
             DType::Bool // bool min / max stay bool (pandas)
         } else {
@@ -406,8 +416,38 @@ impl Column {
         };
         let n = parts.len();
         let has_na = parts.iter().any(|&(_, s)| matches!(s, Scalar::NA(_)));
+        let validity_spec = if has_na {
+            crate::ValiditySpec::Bitmap { rows: n }
+        } else {
+            crate::ValiditySpec::None
+        };
+        let kind = if target == DType::Utf8 {
+            crate::BufferKind::StrColumn {
+                rows: n,
+                spare_rows: 0,
+                payload_bytes: 0,
+                spare_bytes: 0,
+                validity: validity_spec,
+            }
+        } else {
+            crate::BufferKind::FixedColumn {
+                dtype: target,
+                rows: n,
+                spare: 0,
+                validity: validity_spec,
+            }
+        };
+        let (plan, slot) = crate::MaterializationPlan::single("scalar reduction column", n, kind);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope)?;
         let validity = if has_na {
-            Validity::from_valid_iter(n, parts.iter().map(|&(_, s)| !matches!(s, Scalar::NA(_))))?
+            let mut val = admitted.alloc_validity_all_missing(slot, n)?;
+            for (i, &(_, s)) in parts.iter().enumerate() {
+                if !matches!(s, Scalar::NA(_)) {
+                    val.set_in_bounds(i, n, true);
+                }
+            }
+            val
         } else {
             Validity::dense()
         };
@@ -421,50 +461,70 @@ impl Column {
                 Scalar::NA(_) => unreachable!("NA handled before conversion"),
             }
         };
-        match target {
+        let col = match target {
             DType::F64 => {
-                let values = stats::try_collect(n, parts.iter().map(|&(_, s)| match s {
-                    Scalar::NA(_) => Ok(0.0),
-                    Scalar::F64(x) => Ok(x),
-                    Scalar::F32(x) => Ok(f64::from(x)),
-                    other => exact_into(scalar_to_exact(other), ExactTarget::F64).map(ExactConverted::as_f64),
-                }))?;
-                Column::f64_with(values, validity)
+                let mut values = admitted.alloc_vec::<f64>(slot, n)?;
+                for &(_, s) in parts {
+                    let v = match s {
+                        Scalar::NA(_) => 0.0,
+                        Scalar::F64(x) => x,
+                        Scalar::F32(x) => f64::from(x),
+                        other => exact_into(scalar_to_exact(other), ExactTarget::F64)?.as_f64(),
+                    };
+                    values.push(v);
+                }
+                Column::f64_with(values, validity)?
             }
             DType::F32 => {
-                let values = stats::try_collect(n, parts.iter().map(|&(_, s)| match s {
-                    Scalar::NA(_) => Ok(0.0),
-                    Scalar::F32(x) => Ok(x),
-                    other => exact_into(scalar_to_exact(other), ExactTarget::F32).map(ExactConverted::as_f32),
-                }))?;
-                Column::f32_with(values, validity)
+                let mut values = admitted.alloc_vec::<f32>(slot, n)?;
+                for &(_, s) in parts {
+                    let v = match s {
+                        Scalar::NA(_) => 0.0,
+                        Scalar::F32(x) => x,
+                        other => exact_into(scalar_to_exact(other), ExactTarget::F32)?.as_f32(),
+                    };
+                    values.push(v);
+                }
+                Column::f32_with(values, validity)?
             }
             DType::I64 => {
-                let values = stats::try_collect(n, parts.iter().map(|&(_, s)| match s {
-                    Scalar::NA(_) => Ok(0),
-                    Scalar::I64(x) => Ok(x),
-                    Scalar::I32(x) => Ok(i64::from(x)),
-                    Scalar::Bool(b) => Ok(i64::from(b)),
-                    other => exact_into(scalar_to_exact(other), ExactTarget::I64).map(ExactConverted::as_i64),
-                }))?;
-                Column::i64_with(values, validity)
+                let mut values = admitted.alloc_vec::<i64>(slot, n)?;
+                for &(_, s) in parts {
+                    let v = match s {
+                        Scalar::NA(_) => 0,
+                        Scalar::I64(x) => x,
+                        Scalar::I32(x) => i64::from(x),
+                        Scalar::Bool(b) => i64::from(b),
+                        other => exact_into(scalar_to_exact(other), ExactTarget::I64)?.as_i64(),
+                    };
+                    values.push(v);
+                }
+                Column::i64_with(values, validity)?
             }
             DType::I32 => {
-                let values = stats::try_collect(n, parts.iter().map(|&(_, s)| match s {
-                    Scalar::NA(_) => Ok(0),
-                    Scalar::I32(x) => Ok(x),
-                    Scalar::Bool(b) => Ok(i32::from(b)),
-                    other => exact_into(scalar_to_exact(other), ExactTarget::I32).map(ExactConverted::as_i32),
-                }))?;
-                Column::i32_with(values, validity)
+                let mut values = admitted.alloc_vec::<i32>(slot, n)?;
+                for &(_, s) in parts {
+                    let v = match s {
+                        Scalar::NA(_) => 0,
+                        Scalar::I32(x) => x,
+                        Scalar::Bool(b) => i32::from(b),
+                        other => exact_into(scalar_to_exact(other), ExactTarget::I32)?.as_i32(),
+                    };
+                    values.push(v);
+                }
+                Column::i32_with(values, validity)?
             }
             DType::Bool => {
-                let values = stats::try_collect(n, parts.iter().map(|&(_, s)| match s {
-                    Scalar::NA(_) => Ok(false),
-                    Scalar::Bool(b) => Ok(b),
-                    other => Err(VolasError::DType(format!("cannot store {} values in a bool column", other.dtype()))),
-                }))?;
-                Column::bool_with(values, validity)
+                let mut values = admitted.alloc_vec::<bool>(slot, n)?;
+                for &(_, s) in parts {
+                    let v = match s {
+                        Scalar::NA(_) => false,
+                        Scalar::Bool(b) => b,
+                        other => return Err(VolasError::DType(format!("cannot store {} values in a bool column", other.dtype()))),
+                    };
+                    values.push(v);
+                }
+                Column::bool_with(values, validity)?
             }
             DType::Utf8 | DType::Datetime => {
                 for &(_, s) in parts {
@@ -475,9 +535,21 @@ impl Column {
                         )));
                     }
                 }
-                Column::na_of(target, n)
+                if target == DType::Utf8 {
+                    let mut builder = admitted.alloc_str_builder(slot, n, 0, 0, 0)?;
+                    for _ in 0..n {
+                        builder.push("");
+                    }
+                    Column { data: ColumnValues::Str(builder.finish()), validity }
+                } else {
+                    let values = admitted.alloc_repeat(slot, 0i64, n)?;
+                    Column::datetime_with(values, validity)?
+                }
             }
-        }
+        };
+        admitted.finish();
+        scope.commit();
+        Ok(col)
     }
 
     /// The cells of `parts`, one after another, as one column (a DataFrame reduction

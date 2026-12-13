@@ -2,14 +2,21 @@
 //! Raw zero-period resume & stage guard tests moved to inner unit tests in
 //! `src/raw/indicators/parameter_guards_tests.rs`.
 
-use volas_compute::window::{self as w, WindowError as E, WindowMetric, WindowRequest};
+use volas_compute::window::{self as w, WindowMetric, WindowRequest};
 use volas_core::{Column, DType, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, VolasError};
 use volas_compute::Clock;
 
-fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: E) {
+const WINDOW_ERR: &str = "rolling window must be >= 1";
+const MIN_PERIODS_ERR: &str = "min_periods must be <= window";
+const ALPHA_ERR: &str = "ewm alpha must satisfy 0 < alpha <= 1";
+const QUANTILE_ERR: &str = "quantile q must be in [0, 1]";
+const SHAPE_ERR: &str = "window inputs must have equal lengths";
+const PADDING_ERR: &str = "rank data_len must describe the data before trailing padding";
+
+fn assert_error<T: std::fmt::Debug>(result: Result<T, VolasError>, expected: &str) {
     let error = result.unwrap_err();
     assert!(
-        matches!(error, VolasError::Value(ref message) if *message == expected.to_string()),
+        matches!(error, VolasError::Value(ref message) if message == expected),
         "{error}"
     );
 }
@@ -29,7 +36,7 @@ fn ewm_rejects_alpha_outside_its_domain() {
                     NanPolicy::Propagate,
                     &mut budget,
                 ),
-                E::Alpha,
+                ALPHA_ERR,
             );
             assert_error(
                 w::ewm_sum(
@@ -40,7 +47,7 @@ fn ewm_rejects_alpha_outside_its_domain() {
                     NanPolicy::Propagate,
                     &mut budget,
                 ),
-                E::Alpha,
+                ALPHA_ERR,
             );
             assert_error(
                 w::ewm_var(
@@ -53,7 +60,7 @@ fn ewm_rejects_alpha_outside_its_domain() {
                     NanPolicy::Propagate,
                     &mut budget,
                 ),
-                E::Alpha,
+                ALPHA_ERR,
             );
             assert_error(
                 w::ewm_cov(
@@ -67,7 +74,7 @@ fn ewm_rejects_alpha_outside_its_domain() {
                     NanPolicy::Propagate,
                     &mut budget,
                 ),
-                E::Alpha,
+                ALPHA_ERR,
             );
             assert_error(
                 w::ewm_corr(
@@ -80,7 +87,7 @@ fn ewm_rejects_alpha_outside_its_domain() {
                     NanPolicy::Propagate,
                     &mut budget,
                 ),
-                E::Alpha,
+                ALPHA_ERR,
             );
         }
     }
@@ -113,7 +120,7 @@ fn quantile_rejects_infinite_q_without_panicking() {
                     ReductionOptions::default(),
                     &mut budget,
                 ),
-                E::Quantile,
+                QUANTILE_ERR,
             );
         }
     }
@@ -124,8 +131,8 @@ fn quantile_rejects_unknown_interpolation() {
     let mut budget = MemoryBudget::host_default();
     let options = ReductionOptions::default();
     assert_error(
-        w::validate_quantile(2.0, QuantileInterpolation::Linear),
-        E::Quantile,
+        w::validate_quantile(2.0),
+        QUANTILE_ERR,
     );
     for mode in [
         QuantileInterpolation::Linear,
@@ -149,7 +156,7 @@ fn quantile_rejects_unknown_interpolation() {
 fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
     let options = ReductionOptions::default();
     let mut budget = MemoryBudget::host_default();
-    for (p, min, err) in [(0, 0, E::Window), (1, 2, E::MinPeriods)] {
+    for (p, min, err) in [(0, 0, WINDOW_ERR), (1, 2, MIN_PERIODS_ERR)] {
         for data in [Column::f64(vec![]), Column::f64(vec![1., 3.])] {
             for result in [
                 w::count(&data, p, min, true, &mut budget),
@@ -208,7 +215,7 @@ fn every_rolling_entry_rejects_zero_and_impossible_min_periods() {
                 }
                 .run(&data, None, &mut budget),
             ] {
-                assert_error(result, err.clone());
+                assert_error(result, err);
             }
         }
     }
@@ -221,8 +228,8 @@ fn pairwise_entries_reject_unequal_lengths() {
     let full = Column::f64(vec![1.]);
     let empty = Column::f64(vec![]);
     for (x, y) in [(&full, &empty), (&empty, &full)] {
-        assert_error(w::cov(x, y, 2, 1, 1, options, &mut budget), E::Shape);
-        assert_error(w::corr(x, y, 2, 1, options, &mut budget), E::Shape);
+        assert_error(w::cov(x, y, 2, 1, 1, options, &mut budget), SHAPE_ERR);
+        assert_error(w::corr(x, y, 2, 1, options, &mut budget), SHAPE_ERR);
         assert_error(
             w::ewm_cov(
                 x,
@@ -235,7 +242,7 @@ fn pairwise_entries_reject_unequal_lengths() {
                 NanPolicy::Propagate,
                 &mut budget,
             ),
-            E::Shape,
+            SHAPE_ERR,
         );
         assert_error(
             w::ewm_corr(
@@ -248,7 +255,7 @@ fn pairwise_entries_reject_unequal_lengths() {
                 NanPolicy::Propagate,
                 &mut budget,
             ),
-            E::Shape,
+            SHAPE_ERR,
         );
     }
 }
@@ -260,11 +267,11 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
     let empty = Column::f64(vec![]);
     assert_error(
         w::validate_rank(RankMethod::First),
-        E::Rank("first".into()),
+        "rank method must be 'average', 'min' or 'max', got \"first\"",
     );
     assert_error(
         w::validate_rank(RankMethod::Dense),
-        E::Rank("dense".into()),
+        "rank method must be 'average', 'min' or 'max', got \"dense\"",
     );
     for method in [RankMethod::Min, RankMethod::Max] {
         let request = WindowRequest::Trailing {
@@ -280,7 +287,7 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
         };
         assert_error(
             request.peak_bytes_for_extent(usize::MAX, DType::F64, None),
-            E::Padding,
+            PADDING_ERR,
         );
     }
     let request = WindowRequest::Trailing {
@@ -299,16 +306,29 @@ fn rank_rejects_unknown_methods_and_overflowing_centered_padding() {
 
 #[test]
 fn errors_are_typed_and_display_the_public_contract() {
+    let mut budget = MemoryBudget::host_default();
+    let full = Column::f64(vec![1.]);
+    let empty = Column::f64(vec![]);
+    let padding_request = WindowRequest::Trailing {
+        window: 3,
+        min_periods: 1,
+        center: true,
+        metric: WindowMetric::Sum,
+        options: ReductionOptions::default(),
+    };
     for err in [
-        E::Window,
-        E::MinPeriods,
-        E::Alpha,
-        E::DecaySpec("x"),
-        E::Quantile,
-        E::Rank("x".into()),
-        E::Shape,
-        E::Padding,
+        w::validate_window(0, 0).unwrap_err(),
+        w::validate_window(1, 2).unwrap_err(),
+        w::validate_alpha(0.0).unwrap_err(),
+        w::resolve_alpha(None, None, None, None).unwrap_err(),
+        w::validate_quantile(2.0).unwrap_err(),
+        w::validate_rank(RankMethod::First).unwrap_err(),
+        w::cov(&full, &empty, 2, 1, 1, ReductionOptions::default(), &mut budget).unwrap_err(),
+        padding_request
+            .peak_bytes_for_extent(usize::MAX, DType::F64, None)
+            .unwrap_err(),
     ] {
+        assert!(matches!(err, VolasError::Value(_)), "{err:?}");
         let typed: &dyn std::error::Error = &err;
         assert!(!typed.to_string().is_empty());
     }

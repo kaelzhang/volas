@@ -34,12 +34,15 @@ pub use self::history::{
 };
 pub(crate) use self::lead::{lead_frame_in, lead_frame_metadata_bytes};
 pub use self::publish::{CachePublication, CacheStates, RawCheckpointRebind};
-pub use self::service::{CachedColumn, ResolvedColumn};
+pub use self::service::{CachedColumn, ResolvedColumn, ServiceError};
 pub use self::snapshot::{BoundStateWords, Carried, ComputedContinuation, LiveContinuation};
 pub use self::state_buffer::{StateBuffer, StateSnapshot};
 pub use self::window::BoundRejection;
 #[doc(hidden)]
-pub use self::window::{BoundedLookback, BoundedOptions, WindowState};
+pub use self::window::{
+    BoundRejectionKind, BoundedError, BoundedLookback, BoundedOptions, DeclarableConflict,
+    WindowState,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StaleCause {
@@ -94,13 +97,6 @@ pub struct LiveFrame {
     pub(super) window: Option<WindowState>,
 }
 
-impl Clone for LiveFrame {
-    fn clone(&self) -> Self {
-        self.try_clone(&mut MemoryBudget::host_default())
-            .expect("LiveFrame::clone failed to fork continuation state")
-    }
-}
-
 type ContinuedColumns = (
     SeededHashMap<Arc<str>, ComputedMeta>,
     Vec<(Arc<str>, Vec<Checkpoint>)>,
@@ -111,10 +107,11 @@ impl LiveFrame {
     ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Memory`] if initial source tracking storage cannot be allocated.
+    /// Returns [`VolasError::Value`] if `frame` contains conflicting column directive identities,
+    /// or [`VolasError::Memory`] if initial source tracking storage cannot be allocated.
     pub fn new(frame: DataFrame) -> Result<Self> {
         let source = generation::SourceDirectory::new(0..frame.height())?;
-        Ok(Self {
+        let live = Self {
             frame,
             computed: SeededHashMap::default(),
             first_computed: None,
@@ -124,7 +121,9 @@ impl LiveFrame {
             raw_checkpoints: 0,
             source,
             window: None,
-        })
+        };
+        namespace::validate_schema(&live)?;
+        Ok(live)
     }
 
     /// Wrap a pure tabular [`DataFrame`] with a bounded [`WindowState`].
@@ -147,6 +146,28 @@ impl LiveFrame {
         self.frame.width()
     }
 
+    /// Measured resident storage bytes currently held by this live frame
+    /// (distinct underlying and retained lead columns, index, source directory,
+    /// and per-column continuation state, checkpoints, and anchors).
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> u128 {
+        let lead_cols = self.lead.iter().flat_map(lead::Lead::columns);
+        let col_bytes = volas_core::distinct_column_bytes(
+            self.frame.columns().iter().chain(lead_cols),
+            Column::storage_bytes,
+        );
+        let mut total = col_bytes
+            .saturating_add(volas_core::index_storage_bytes(self.frame.index()))
+            .saturating_add(self.source.allocated_bytes());
+        if let Some(lead) = &self.lead {
+            total = total.saturating_add(lead.metadata_bytes());
+        }
+        for meta in self.computed.values() {
+            total = total.saturating_add(meta.retained_bytes());
+        }
+        total
+    }
+
     /// Fallible clone sharing copy-on-write column buffers and forking continuation state
     /// within `budget`.
     ///
@@ -154,11 +175,12 @@ impl LiveFrame {
     ///
     /// Returns [`VolasError::Memory`] if cloning frame metadata or continuation state exceeds `budget`.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut scope = budget.scope();
         let mut computed = SeededHashMap::default();
         for (k, v) in &self.computed {
-            computed.insert(Arc::clone(k), v.forked_in(self.origin, budget)?);
+            computed.insert(Arc::clone(k), v.forked_in(self.origin, &mut scope)?);
         }
-        Ok(Self {
+        let cloned = Self {
             frame: self.frame.try_clone()?,
             computed,
             first_computed: self.first_computed,
@@ -168,7 +190,9 @@ impl LiveFrame {
             raw_checkpoints: self.raw_checkpoints,
             source: self.source.fork(),
             window: self.window.clone(),
-        })
+        };
+        scope.commit();
+        Ok(cloned)
     }
 
     /// Install a bounded [`WindowState`] on this live frame, recording any
@@ -321,10 +345,13 @@ impl LiveFrame {
 
     /// Derive a contiguous slice `[start, end)` continuing this frame's series within `budget`.
     ///
+    /// Bounds are clamped to frame height (`start = start.min(height)`, `end = end.clamp(start, height)`),
+    /// matching frame-level slice semantics.
+    ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Shape`] if `start > end` or `end > self.height()`, or
-    /// [`VolasError::Memory`] if slicing or retaining lead history exceeds `budget`.
+    /// Returns [`VolasError::Memory`] if slicing or retaining lead history exceeds `budget`, or
+    /// any checkpoint retention error when sealing recursive history at the slice boundary.
     pub fn slice_rows(
         &self,
         start: usize,
@@ -441,7 +468,8 @@ impl LiveFrame {
                 }
             } else if start > 0
                 && new_height > 0
-                && meta.reach.history.recursive()
+                && (meta.reach.history.recursive()
+                    || crate::exec_resume::uses_obs_window_cache(&meta.directive))
                 && meta.since < new_origin
             {
                 let own = record
@@ -449,12 +477,15 @@ impl LiveFrame {
                     .as_ref()
                     .filter(|cp| cp.position() < new_origin)
                     .cloned();
-                if let Some((point, lead_rows)) =
+                let reusable = if meta.reach.history.recursive() {
                     self.reusable_retention_checkpoint(meta, own, anchor, held, earliest)
-                {
+                } else {
+                    None
+                };
+                if let Some((point, lead_rows)) = reusable {
                     record.checkpoint_lead_rows = lead_rows;
                     record.checkpoint = Some(point);
-                } else if meta.since < earliest {
+                } else if meta.since < earliest || !meta.reach.history.recursive() {
                     match crate::replay::stage_checkpoint_for_retention_in(
                         self,
                         name,
@@ -628,7 +659,6 @@ impl LiveFrame {
             for (name, anchors) in staged_anchors {
                 self.keep_staged_anchors_in(&name, anchors, &mut scope)?;
             }
-            scope.commit();
             let mut live = Self {
                 frame: sliced,
                 computed: SeededHashMap::default(),
@@ -641,6 +671,7 @@ impl LiveFrame {
                 window: None,
             };
             live.replace_computed(next_computed);
+            scope.commit_resident_change(live.height(), 0, live.retained_bytes(), "live frame")?;
             return Ok(live);
         }
 
@@ -671,9 +702,8 @@ impl LiveFrame {
             &mut scope,
         )?;
         for (name, anchors) in staged_anchors {
-            self.keep_computed_anchors_in(&name, anchors, &mut scope)?;
+            self.keep_staged_anchors_in(&name, anchors, &mut scope)?;
         }
-        scope.commit();
 
         let mut live = Self {
             frame: sliced,
@@ -688,20 +718,8 @@ impl LiveFrame {
         };
         live.replace_computed(next_computed);
         live.refresh_first_computed();
+        scope.commit_resident_change(live.height(), 0, live.retained_bytes(), "live frame")?;
         Ok(live)
-    }
-
-    /// Compact the head of a windowed frame once physical height reaches `drop_bound()`.
-    #[doc(hidden)]
-    pub fn compact_tail(&mut self, budget: &mut MemoryBudget) -> Result<()> {
-        let Some(window) = self.window.as_ref() else {
-            return Ok(());
-        };
-        if self.frame.height() < window.drop_bound() {
-            return Ok(());
-        }
-        let capacity = window.capacity();
-        self.compact_to(capacity, budget)
     }
 
     /// Recompute the stale tail of cached directive columns on this live frame.
@@ -709,8 +727,8 @@ impl LiveFrame {
     /// When `only` is `Some(name)`, only that cached column is refreshed; when `None`,
     /// every stale cached column is refreshed. Each column refresh is a single
     /// transaction: either its updated values and continuation state are published
-    /// together, or the column is left unchanged. Any memory allocation required for
-    /// recomputation or publication is charged to `budget`.
+    /// together, or the column is left unchanged. Commits the signed net change in
+    /// resident bytes to `budget`.
     ///
     /// # Errors
     ///
@@ -752,6 +770,7 @@ impl LiveFrame {
     }
 
     /// Evaluate and install a directive as a cached computed column on this live frame.
+    /// Commits the signed net change in resident bytes to `budget`.
     ///
     /// # Errors
     ///

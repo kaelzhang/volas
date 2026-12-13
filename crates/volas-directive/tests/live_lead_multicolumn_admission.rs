@@ -40,7 +40,7 @@ fn install_window(frame: &mut LiveFrame, name: &str, values: Column, lead_rows: 
             .unwrap()
     });
     frame
-        .publish_computed(
+        .publish_computed_in(
             name,
             CachePublication::Install {
                 values,
@@ -52,7 +52,7 @@ fn install_window(frame: &mut LiveFrame, name: &str, values: Column, lead_rows: 
                 binding_key: Arc::from(name),
                 source_binding,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 }
 
@@ -93,7 +93,7 @@ fn lead_before_and_combined_slice_plus_lead_admit_total_bytes() {
         df.slice_rows(nrows - 1, nrows, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
-    let mut compact_df = df.clone();
+    let mut compact_df = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         compact_df.compact_to(1, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
@@ -110,7 +110,7 @@ fn lead_before_and_combined_slice_plus_lead_admit_total_bytes() {
         lead_rows,
     );
     assert!(matches!(combo.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
-    let mut combo_compact = combo.clone();
+    let mut combo_compact = combo.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         combo_compact.compact_to(4, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))

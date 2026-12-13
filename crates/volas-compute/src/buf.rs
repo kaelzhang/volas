@@ -111,8 +111,12 @@ impl OutBuf {
     }
 
     /// Yield the finished column, asserting (debug) that every valid slot was written.
+    ///
+    /// # Safety
+    ///
+    /// Every slot in `self.warm..self.n` must have been initialized before calling `finish`.
     #[inline]
-    pub(crate) fn finish(mut self) -> Vec<f64> {
+    pub(crate) unsafe fn finish(mut self) -> Vec<f64> {
         #[cfg(debug_assertions)]
         {
             let p = self.v.as_ptr();
@@ -187,7 +191,8 @@ mod tests {
             // SAFETY: `i < 5`, the buffer's length.
             unsafe { out.set(i, i as f64 * 10.0) };
         }
-        let v = out.finish();
+        // SAFETY: all slots in warm..n were written above.
+        let v = unsafe { out.finish() };
         assert!(v[0].is_nan() && v[1].is_nan());
         assert_eq!(&v[2..], &[20.0, 30.0, 40.0]);
     }
@@ -202,7 +207,8 @@ mod tests {
                 *p.add(i) = i as f64;
             }
         }
-        let v = out.finish();
+        // SAFETY: all slots in warm..n were written above.
+        let v = unsafe { out.finish() };
         assert!(v[0].is_nan());
         assert_eq!(&v[1..], &[1.0, 2.0, 3.0]);
     }
@@ -217,7 +223,8 @@ mod tests {
             out.set(0, 1.0);
             out.set(2, 3.0); // skip slot 1
         }
-        let _ = out.finish();
+        // SAFETY: test exercises the debug poison assertion; all slots initialized in release.
+        let _ = unsafe { out.finish() };
     }
 
     #[test]

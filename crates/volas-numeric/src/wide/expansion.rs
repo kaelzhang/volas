@@ -178,12 +178,7 @@ pub(crate) fn try_normalized_wide_words(
     Ok((hi, lo, exact && below.is_empty()))
 }
 
-pub(super) fn normalized_words(terms: impl Iterator<Item = f64>) -> (f64, f64) {
-    let (hi, lo, _) = ordinary(try_normalized_words_exact(terms, None));
-    (hi, lo)
-}
-
-fn try_normalized_words_exact(
+pub(super) fn try_normalized_words_exact(
     terms: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
 ) -> Result<(f64, f64, bool), SpillExhausted> {
     let mut partials = Partials::new(budget);

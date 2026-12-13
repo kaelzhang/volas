@@ -37,10 +37,12 @@ mod validity;
 
 pub use buffer::{Buffer, Element, Float, NanFact};
 pub use strbuf::{StrBuffer, StrBufferBuilder};
+#[doc(hidden)]
+pub use column::explicit_infinity;
 pub use column::{
     admit_column_bytes, plan_astype_unbuilt, text_cast_price,
     CastTarget, CellReplacement, ClipBound, DatetimeField, DatetimeName, DatetimeParseErrors,
-    DatetimePredicate, na_storage_bytes, plan_column_op, sum_column_bytes,
+    DatetimePredicate, distinct_column_bytes, na_storage_bytes, plan_column_op, sum_column_bytes,
     TextCastCell, TextCastPrice,
     AdmittedColumnOps, ArithOp, BinOp, BoolOp, CmpOp, Column,
     ColumnExport, ColumnIdentity, ColumnOp, ColumnOpAction, ColumnOpPlan,
@@ -57,12 +59,14 @@ pub use missing::{FloatFacts, FloatNaNMode, NanPolicy};
 pub use stats::RankMethod;
 pub use numeric::{binary_supertype, f16_bits_to_f64, fits, Numeric};
 pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
+#[doc(hidden)]
+pub use datetime::{TextInstant, TextInstantCmp};
 pub use dataframe::{CellWrite, CellWrites, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode};
 pub use dtype::DType;
 pub use error::{ErrorKind, IoFailure, Result, ValueConflict, VolasError};
 pub use index::{
     admit_rows, Index, IndexKind, IntBound, Label, NumericSlice, PeriodGranularity, PeriodRows,
-    SliceBound, MAX_ROWS,
+    RangeLabels, SliceBound, MAX_ROWS,
 };
 pub use series::Series;
-pub use tz::Tz;
+pub use tz::{Tz, ZoneRules};

@@ -122,7 +122,6 @@ pub fn span_ns(mult: i64, unit_ns: i64) -> Result<i64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParseFailure {
     Overflow,
-    PrecisionLoss,
     Invalid,
 }
 
@@ -144,7 +143,6 @@ pub(super) fn classify_parse_error(
 ) -> VolasError {
     match failure {
         ParseFailure::Overflow => VolasError::Overflow(overflow_msg()),
-        ParseFailure::PrecisionLoss => sub_nanosecond_precision_loss(),
         ParseFailure::Invalid => VolasError::Value(invalid_msg()),
     }
 }
@@ -164,15 +162,9 @@ pub fn parse_freq_ns(spec: &str) -> Result<i64> {
         "us" => 1_000,
         "ns" => 1,
         _ => {
-            return Err(classify_parse_error(
-                ParseFailure::Invalid,
-                String::new,
-                || {
-                    format!(
-                        "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
-                    )
-                },
-            ));
+            return Err(VolasError::Value(format!(
+                "invalid frequency {spec:?} (use D/h/min/s/ms/us/ns with an optional multiple)"
+            )));
         }
     };
     let mult: i64 = if mult_s.is_empty() {
@@ -195,11 +187,7 @@ pub fn parse_freq_ns(spec: &str) -> Result<i64> {
         })?
     };
     if mult <= 0 {
-        return Err(classify_parse_error(
-            ParseFailure::Invalid,
-            String::new,
-            || format!("invalid frequency {spec:?}"),
-        ));
+        return Err(VolasError::Value(format!("invalid frequency {spec:?}")));
     }
     span_ns(mult, unit_ns)
 }
@@ -286,6 +274,58 @@ pub enum TextInstant {
     Between { floor: i64, ceil: i64 },
 }
 
+/// Reduced comparison against a nanosecond datetime column for a [`TextInstant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInstantCmp {
+    /// Compare column instants against `ns` using the reduced [`crate::CmpOp`].
+    Exact(crate::CmpOp, i64),
+    /// Constant boolean outcome for every present cell (`==` is `false`, `!=` is `true` for sub-ns instants).
+    Const(bool),
+}
+
+impl TextInstant {
+    /// Return the exact nanosecond instant, or `None` if the text lies strictly between two nanoseconds.
+    #[inline]
+    pub fn exact(self) -> Option<i64> {
+        match self {
+            Self::Exact(ns) => Some(ns),
+            Self::Between { .. } => None,
+        }
+    }
+
+    /// Inclusive slice start bound: first nanosecond `>= T`.
+    #[inline]
+    pub fn slice_start_ns(self) -> i64 {
+        match self {
+            Self::Exact(ns) => ns,
+            Self::Between { ceil, .. } => ceil,
+        }
+    }
+
+    /// Inclusive slice end bound: last nanosecond `<= T`.
+    #[inline]
+    pub fn slice_end_ns(self) -> i64 {
+        match self {
+            Self::Exact(ns) => ns,
+            Self::Between { floor, .. } => floor,
+        }
+    }
+
+    /// Reduce a comparison `col <op> self` against a nanosecond grid.
+    #[inline]
+    pub fn cmp_target(self, op: crate::CmpOp) -> TextInstantCmp {
+        match self {
+            Self::Exact(ns) => TextInstantCmp::Exact(op, ns),
+            Self::Between { floor, ceil } => match op {
+                crate::CmpOp::Ge | crate::CmpOp::Gt => TextInstantCmp::Exact(crate::CmpOp::Ge, ceil),
+                crate::CmpOp::Le | crate::CmpOp::Lt => TextInstantCmp::Exact(crate::CmpOp::Le, floor),
+                crate::CmpOp::Eq => TextInstantCmp::Const(false),
+                crate::CmpOp::Ne => TextInstantCmp::Const(true),
+            },
+        }
+    }
+}
+
 /// Parse like [`parse_ns_in_tz`], but text beyond nanosecond precision yields
 /// [`TextInstant::Between`] instead of `PrecisionLoss`.
 pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
@@ -298,25 +338,17 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
         if !sub_ns {
             return Ok(TextInstant::Exact(floor));
         }
-        let ceil = shift(floor, 1).map_err(|_| {
-            classify_parse_error(ParseFailure::Overflow, range_msg, String::new)
-        })?;
+        let ceil = shift(floor, 1).map_err(|_| VolasError::Overflow(range_msg()))?;
         Ok(TextInstant::Between { floor, ceil })
     };
     match parse_offset_aware(s) {
         Ok((wall, offset)) => return finish(wall.instant(offset)?, wall.sub_ns),
-        Err(ParseFailure::Overflow) => {
-            return Err(classify_parse_error(ParseFailure::Overflow, range_msg, String::new));
-        }
-        Err(ParseFailure::PrecisionLoss) => return Err(sub_nanosecond_precision_loss()),
+        Err(ParseFailure::Overflow) => return Err(VolasError::Overflow(range_msg())),
         Err(ParseFailure::Invalid) => {}
     }
     match parse::naive_wall(s) {
         Ok(wall) => return finish(tz.localize_with_carry(wall.civil, wall.carry)?, wall.sub_ns),
-        Err(ParseFailure::Overflow) => {
-            return Err(classify_parse_error(ParseFailure::Overflow, range_msg, String::new));
-        }
-        Err(ParseFailure::PrecisionLoss) => return Err(sub_nanosecond_precision_loss()),
+        Err(ParseFailure::Overflow) => return Err(VolasError::Overflow(range_msg())),
         Err(ParseFailure::Invalid) => {}
     }
     // A bare time-of-day ("09:30" / "09:30:15") means *today* at that wall-clock
@@ -330,11 +362,7 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
         return finish(tz.localize_with_carry(wall, i64::from(sec == 60) * NS_PER_SEC)?, sub_ns);
     }
     let (preview, suffix) = text_preview(s);
-    Err(classify_parse_error(
-        ParseFailure::Invalid,
-        String::new,
-        || format!("could not parse datetime {preview:?}{suffix}"),
-    ))
+    Err(VolasError::Value(format!("could not parse datetime {preview:?}{suffix}")))
 }
 
 /// Like [`parse_ns`], but a **naive** string is interpreted in `tz` (then stored

@@ -280,6 +280,7 @@ impl LiveFrame {
             };
             held[position] = Some(column);
         }
+        let mut budget = MemoryBudget::host_default();
         if lead_rows > 0 {
             let unheld = LiveContinuation::unheld_lead_bytes(
                 lead_rows,
@@ -295,7 +296,7 @@ impl LiveFrame {
                     .filter(|&(_, name)| !data.contains(name))
                     .map(|(i, _)| cols[i].dtype()),
             );
-            volas_core::admit_bytes(lead_rows, unheld, "lead rows")?;
+            budget.check_transient(lead_rows, unheld, "lead rows")?;
             volas_core::admit_rows(lead_rows)?;
         }
         let mut bound = Vec::with_capacity(computed.len());
@@ -409,7 +410,7 @@ impl LiveFrame {
                     if point.state.is_none() && point.raw.is_empty() {
                         unbacked_raw_bytes = unbacked_raw_bytes
                             .saturating_add(Checkpoint::unbacked_raw_bytes(point.raw_rows));
-                        volas_core::admit_bytes(
+                        budget.check_transient(
                             point.raw_rows,
                             unbacked_raw_bytes,
                             "checkpoint raw rows",
@@ -445,11 +446,10 @@ impl LiveFrame {
                     record.words
                 })
             });
-            let [state, state_before_last] = StateBuffer::word_pair([state, before], 0)?;
-            let state_bindings = super::state_binding::own_state_proofs_in(
-                state_bindings,
-                &volas_core::MemoryBudget::host_default(),
-            )?;
+            let [state, state_before_last] =
+                StateBuffer::word_pair_in_budget([state, before], 0, &mut budget)?;
+            let state_bindings =
+                super::state_binding::own_state_proofs_in(state_bindings, &budget)?;
             let checkpoint_lead_rows = checkpoint
                 .as_ref()
                 .map(|point| point.lead_rows_required(&directive))
@@ -458,9 +458,9 @@ impl LiveFrame {
             let checkpoint = checkpoint
                 .map(|mut point| {
                     if point.binding().covered.end < held_end {
-                        point.set_phase(CheckpointPhase::Closed)?;
+                        point.set_phase_in(CheckpointPhase::Closed, &mut budget)?;
                     }
-                    CheckpointRef::try_from(point)
+                    CheckpointRef::admit_owned(point, 0, &mut budget)
                 })
                 .transpose()?;
             restored.insert(

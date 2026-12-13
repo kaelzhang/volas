@@ -1,7 +1,5 @@
 //! Budgeted branches of an open-period reduction.
 
-use std::sync::OnceLock;
-
 use super::*;
 use volas_core::{
     column::fold::{ColumnFold, FoldCellValue, FoldValue},
@@ -10,7 +8,7 @@ use volas_core::{
         reservation_error,
         state::{share_bytes, StateShare},
     },
-    DType, Scalar,
+    Scalar,
 };
 
 #[derive(Clone)]
@@ -166,23 +164,17 @@ impl CheckpointFold {
     fn prepare<'f, 'r>(
         &'f mut self,
         current: &'f mut DataFrame,
-        before: &'f mut DataFrame,
         raw: &'r DataFrame,
         ops: &'r [(usize, usize, CombineOp)],
         replace: bool,
     ) -> Result<PreparedCheckpoint<'f, 'r>> {
         let width = self.source.len();
-        if current.height() != 1 || before.height() != 1 || raw.height() != 1 {
+        if current.height() != 1 || raw.height() != 1 {
             return Err(VolasError::Shape(
                 "fold requires the last target row and an in-bounds source row".into(),
             ));
         }
-        if ops.len() != width
-            || raw.width() != width
-            || current.width() != width
-            || before.width() != width
-            || current.names() != before.names()
-        {
+        if ops.len() != width || raw.width() != width || current.width() != width {
             return Err(schema_error());
         }
         for (i, (&(dst, from, op), source)) in ops.iter().zip(self.source.iter()).enumerate() {
@@ -197,7 +189,6 @@ impl CheckpointFold {
             let output = op.result_dtype(source.dtype);
             if raw.columns()[i].dtype() != source.dtype
                 || current.columns()[i].dtype() != output
-                || before.columns()[i].dtype() != output
             {
                 return Err(VolasError::DType(format!(
                     "fold checkpoint dtypes differ for {:?}",
@@ -208,7 +199,6 @@ impl CheckpointFold {
         Ok(PreparedCheckpoint {
             checkpoint: self,
             current,
-            before,
             raw,
             ops,
             replace,
@@ -226,7 +216,6 @@ impl CheckpointFold {
         ops: &[(usize, usize, CombineOp)],
         replace: bool,
         budget: &mut MemoryBudget,
-        mut previous: Option<&mut Vec<FoldCellValue<FoldText>>>,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<(FoldBranch, Vec<FoldCellValue<FoldText>>)> {
         let base = if replace {
@@ -261,9 +250,6 @@ impl CheckpointFold {
             {
                 check_i64(&dst_names[dst], v)?;
             }
-            if let Some(prev) = previous.as_deref_mut() {
-                prev.push(self.current.get()[i].state.finish_in_budget(&scope)?);
-            }
             values.push(value);
             candidate.push(BranchEntry { state, text });
         }
@@ -279,25 +265,23 @@ impl<'a, 'p> AdmittedBar<'a, 'p> {
         self.layout.seed_checkpoint(&self.rows, &[0], budget)
     }
 
-    /// Bind the input and both visible snapshots to the typed checkpoint.
+    /// Bind the input and current visible snapshot to the typed checkpoint.
     pub(crate) fn prepare_checkpoint<'f, 'r>(
         &'r self,
         current: &'f mut DataFrame,
-        before: &'f mut DataFrame,
         ops: &'r [(usize, usize, CombineOp)],
         checkpoint: &'f mut CheckpointFold,
         replace: bool,
     ) -> Result<PreparedCheckpoint<'f, 'r>> {
         checkpoint.check_bar(self)?;
-        checkpoint.prepare(current, before, &self.rows, ops, replace)
+        checkpoint.prepare(current, &self.rows, ops, replace)
     }
 }
 
-/// A proposed push tied to the input, checkpoint and aggregate snapshots.
+/// A proposed push tied to the input, checkpoint and aggregate snapshot.
 pub(crate) struct PreparedCheckpoint<'f, 'r> {
     checkpoint: &'f mut CheckpointFold,
     current: &'f mut DataFrame,
-    before: &'f mut DataFrame,
     raw: &'r DataFrame,
     ops: &'r [(usize, usize, CombineOp)],
     replace: bool,
@@ -322,15 +306,11 @@ impl PreparedCheckpoint<'_, '_> {
         let Self {
             checkpoint,
             current,
-            before,
             raw,
             ops,
             replace,
         } = self;
         let mut budget = budget.scope();
-        let mut previous = (!replace)
-            .then(|| reserve_values(ops.len(), &budget))
-            .transpose()?;
         let (candidate, values) = checkpoint.candidate(
             raw,
             0,
@@ -338,28 +318,15 @@ impl PreparedCheckpoint<'_, '_> {
             ops,
             replace,
             &mut budget,
-            previous.as_mut(),
             check_i64,
         )?;
-        let previous_output = || previous.iter().flatten().map(FoldCellValue::as_fold_value);
         let mut mat = MaterializationPlan::new("column write bytes", current.height());
         let output = || values.iter().map(FoldCellValue::as_fold_value);
 
         let current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
-        let before_plan = previous
-            .is_some()
-            .then(|| FoldTargetPlan::new(before, ops, previous_output(), &mut mat))
-            .transpose()?;
         let mut admitted = mat.admit(&mut budget)?;
         let current = current_plan.reserve(current, ops, &mut admitted)?;
-        let before = before_plan
-            .as_ref()
-            .map(|plan| plan.reserve(before, ops, &mut admitted))
-            .transpose()?;
         let raw = reserve_raw(&mut budget)?;
-        if let Some(before) = before {
-            before.land(previous_output());
-        }
         current.land(output());
         let old = std::mem::replace(&mut checkpoint.current, candidate);
         if !replace {
@@ -392,20 +359,6 @@ fn reserve_values(width: usize, budget: &MemoryBudget) -> Result<Vec<FoldCellVal
     reserve_rows(width, "fold candidate values")
 }
 
-fn float_sum_accumulator_bytes() -> u128 {
-    static BYTES: OnceLock<u128> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let mut probe = MemoryBudget::host_default();
-        let _ = ColumnFold::<()>::new(
-            DType::F64,
-            CombineOp::Sum,
-            ReductionOptions::default(),
-            &mut probe,
-        );
-        probe.committed()
-    })
-}
-
 fn branch_bytes(
     source: &[SourceColumn],
     branch: &FoldBranch,
@@ -416,11 +369,8 @@ fn branch_bytes(
     let mut total = (entries.capacity() as u128)
         .saturating_mul(std::mem::size_of::<BranchEntry>() as u128)
         .saturating_add(share_bytes::<Vec<BranchEntry>>() as u128);
-    let sum_bytes = float_sum_accumulator_bytes();
     for (i, (col, entry)) in source.iter().zip(entries.iter()).enumerate() {
-        if col.dtype.is_float() && col.op == CombineOp::Sum {
-            total = total.saturating_add(sum_bytes);
-        }
+        total = total.saturating_add(ColumnFold::<()>::heap_bytes(col.dtype, col.op));
         if let Some(text) = &entry.text {
             let shared = other
                 .and_then(|o| o.get(i))

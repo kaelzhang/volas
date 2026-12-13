@@ -79,7 +79,7 @@ fn install_ema(frame: &mut LiveFrame, values: Column, states: [Option<StateBuffe
         .checkpoint_binding("ema".into(), Default::default(), 0, values.len())
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "ema",
             CachePublication::Install {
                 values,
@@ -96,13 +96,14 @@ fn install_ema(frame: &mut LiveFrame, values: Column, states: [Option<StateBuffe
                 binding_key: Arc::from("ema"),
                 source_binding: Some(binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 }
 
-fn encode_counting(snapshot: RingSnapshot<'_>, output: &mut [f64]) {
+fn encode_counting(snapshot: RingSnapshot<'_>, output: &mut [f64]) -> volas_core::Result<()> {
     ENCODES.set(ENCODES.get() + 1);
     output.copy_from_slice(snapshot.node(0).unwrap().kernel);
+    Ok(())
 }
 
 fn make_ring_buffer(count: usize, value: f64) -> StateBuffer {
@@ -286,7 +287,7 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
     };
     let tail = Column::f64(vec![9.0]);
     let publish = |frame: &mut LiveFrame, anchors, source_binding| {
-        frame.publish_computed(
+        frame.publish_computed_in(
             "ema",
             CachePublication::Rows {
                 from: 3,
@@ -297,7 +298,7 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
                 pending: None,
                 source_binding,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
     };
     let mut measured = make_frame();
     let points = new_anchors(&measured);
@@ -375,7 +376,7 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
     frame
         .set_computed_pending("ema", Some(point.clone()))
         .unwrap();
-    let alias = frame.clone();
+    let alias = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
 
     // Capacity ledgers, then slots, then the raw name. None may consume the saved point.
     for fail_at in 1..=4 {
@@ -406,7 +407,7 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
     let tail = Column::f64(vec![2.0]);
     let proof = binding(&frame, "ema", 0, 1);
     frame
-        .publish_computed(
+        .publish_computed_in(
             "ema",
             CachePublication::Rows {
                 from: 1,
@@ -420,7 +421,7 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
                 pending: None,
                 source_binding: Some(proof),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         frame.copy_computed_checkpoint_words("ema").unwrap(),
@@ -467,7 +468,7 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
 
     // A name that is not a cached column carries no state to export.
     let tail = Column::f64(Vec::new());
-    let refused = frame.publish_computed(
+    let refused = frame.publish_computed_in(
         "unknown",
         CachePublication::Rows {
             from: 0,
@@ -478,7 +479,7 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
             pending: None,
             source_binding: None,
         },
-    );
+     &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))));
     frame.set_computed_pending("unknown", None).unwrap();
     ALLOCATIONS.set(Allocations {

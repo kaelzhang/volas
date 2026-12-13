@@ -277,10 +277,11 @@ def _run_child(body: str, rss_limit: int = RSS_LIMIT_BYTES) -> tuple[int, str, s
             big = "A" * CELL_LEN
             aliased = [big] * ROWS
             df = volas.DataFrame({"a": [1.0]})
+            df_s = volas.DataFrame({"s": ["x"]})
             for call in (
                 lambda: df.__setitem__("s", aliased),
                 lambda: volas.DataFrame({"a": [1.0]}, index=aliased),
-                lambda: df["a"].isin(aliased),
+                lambda: df_s["s"].isin(aliased),
                 lambda: volas.to_datetime(aliased),
             ):
                 try:

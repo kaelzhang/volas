@@ -166,7 +166,9 @@ fn beta_careful_with(
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = out.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || volas_core::VolasError::Memory("cannot reserve beta recovery".into());
+    let memory = || {
+        crate::admission::spill_error(workspace, "beta recovery", volas_numeric::SpillExhausted)
+    };
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<4>::with_budget(Some(&spill));
     let mut y_peak = 0.0_f64;
     let mut bad = 0usize;
@@ -414,7 +416,7 @@ fn beta_recover_at(
         }),
         Some(&spill),
     )
-    .map_err(|_| volas_core::VolasError::Memory("cannot reserve beta quotient recovery".into()))
+    .map_err(|err| crate::admission::spill_error(workspace, "beta quotient recovery", err))
 }
 
 volas_numeric::fma_dispatch! {

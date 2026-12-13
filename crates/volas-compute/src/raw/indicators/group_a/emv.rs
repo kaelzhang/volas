@@ -1,6 +1,7 @@
 //! Ease of Movement, from each bar's movement through its sliding mean.
 use crate::guard::Slide;
 use crate::raw::kernels;
+use volas_core::materialization::AdmittedWorkspace;
 use volas_core::missing::InputFact;
 use volas_numeric::algebra::{
     midpoint_diff_for_ratio, midpoint_diff_from_pairs, midpoint_diff_wide,
@@ -54,7 +55,7 @@ pub fn emv_pass_with(
             if err.borrow().is_some() {
                 return f64::NAN;
             }
-            match emv_window_wide(high, low, volume, row, n, &spill) {
+            match emv_window_wide(high, low, volume, row, n, &spill, workspace) {
                 Ok(value) => value,
                 Err(e) => {
                     *err.borrow_mut() = Some(e);
@@ -194,12 +195,14 @@ fn emv_window_wide(
     row: usize,
     n: usize,
     spill: &volas_numeric::SpillBudget,
+    workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     emv_window_wide_at(
         |i| [high[i], low[i], high[i - 1], low[i - 1], volume[i]],
         row,
         n,
         spill,
+        workspace,
     )
 }
 
@@ -208,10 +211,11 @@ fn emv_window_wide_at(
     row: usize,
     n: usize,
     spill: &volas_numeric::SpillBudget,
+    workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve emv quotient recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "emv quotient recovery", err);
     let mut sum = QuotientSum::default();
     for i in row + 1 - n..=row {
         if i == 0 {
@@ -307,14 +311,13 @@ pub(crate) fn emv_step_at(
         state,
         next,
         &spill,
-    ).map_err(|_| volas_core::VolasError::Memory("cannot reserve emv quotient recovery".into()))? else {
+    ).map_err(|err| crate::admission::spill_error(workspace, "emv quotient recovery", err))? else {
         return Ok(None);
     };
     Ok(Some(if value.is_finite() || row + 1 < period {
         value
     } else {
-        emv_window_wide_at(bar, row, period, &spill)
-            .map_err(|_| volas_core::VolasError::Memory("cannot reserve emv quotient recovery".into()))?
+        emv_window_wide_at(bar, row, period, &spill, workspace)?
     }))
 }
 

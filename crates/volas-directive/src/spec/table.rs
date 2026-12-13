@@ -473,7 +473,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .reads_past_lookback()
             .step()
             .lookback(|a| m1(n(a, 0))),
-        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
         ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("bop", None) => line(&[], &["open", "high", "low", "close"]).step(),
         // Linear-regression family: window >= 2 (a regression slope requires at least two points).
@@ -497,25 +497,29 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .lookback(|a| m1(n(a, 0))),
         // Rolling statistics promoted to directives (single kernel source with the
         // rolling API; observation clock by default, positional when window_basis="rows").
-        ("median" | "rank" | "sem", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("median" | "rank" | "sem", None) => line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
         // quantile: window, then the quantile level in [0, 1].
-        ("quantile", None) => line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("quantile", None) => line(const { &[p2_req(), frange(0.5, 0.0, 1.0)] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
         // skew / kurt are undefined below 3 / 4 samples (no all-NA columns).
         ("skew", None) => line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(3) }] },
             &["close"],
         )
+        .rows()
+        .resume_rows(0)
         .lookback(|a| m1(n(a, 0))),
         ("kurt", None) => line(
             const { &[Arg { default: ArgDefault::Required, bound: ArgBound::IntMin(4) }] },
             &["close"],
         )
+        .rows()
+        .resume_rows(0)
         .lookback(|a| m1(n(a, 0))),
         // TradingView oscillators / dispersion. cog / rci / dev / mode follow the
         // windowed-stat family (period required, >= 2). iii is pointwise (no arg).
         ("cog", None) => line(const { &[p2_req()] }, &["close"]).accumulating().step().lookback(|a| m1(n(a, 0))),
-        ("rci", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
-        ("dev" | "mode", None) => line(const { &[p2_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("rci", None) => line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
+        ("dev" | "mode", None) => line(const { &[p2_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
         ("iii", None) => line(&[], &["high", "low", "close", "volume"]),
         // kcw = 2·mult·ATR/EMA, mirroring the keltner band parameters: the EMA warms up at
         // ema_period−1, the ATR at atr_period; it continues their pair of states.

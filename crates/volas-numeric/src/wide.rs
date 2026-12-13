@@ -6,7 +6,7 @@ pub(crate) use expansion::{
     divide_partials, expansion_power, grow_product, grow_wide, normalized_wide_words,
     try_normalized_wide_words, try_rounded_wide_words, try_wide_csum_words,
 };
-use expansion::{grow_wide_prefix, normalized_words, product_words};
+use expansion::{grow_wide_prefix, product_words, try_normalized_words_exact};
 #[cfg(test)]
 pub(crate) use expansion::{quotient_at_midpoint, quotient_estimate};
 #[cfg(test)]
@@ -654,14 +654,6 @@ impl WideSum {
         out
     }
 
-    /// Accumulate `|other|` without rounding its expansion.
-    pub fn add_abs(&mut self, other: &Self) {
-        let neg = other.is_negative();
-        for &word in &*other.0 {
-            self.add(if neg { -word } else { word });
-        }
-    }
-
     #[inline]
     pub fn add(&mut self, value: Wide) {
         ordinary(self.try_add(value))
@@ -675,11 +667,6 @@ impl WideSum {
     #[cold]
     pub fn add_float_product(&mut self, a: Wide, b: Wide) {
         ordinary(self.try_add_float_product(a, b))
-    }
-
-    #[cold]
-    pub fn add_scaled(&mut self, other: &Self, factor: f64) {
-        ordinary(self.try_add_scaled(other, factor))
     }
 
     #[cold]
@@ -697,12 +684,6 @@ impl WideSum {
         ordinary(self.try_mean(count))
     }
 
-    /// Exact 53-bit mean with an extended exponent.
-    #[cold]
-    pub fn mean_by(&self, denom: f64) -> Wide {
-        ordinary(self.try_mean_by(denom))
-    }
-
     /// Round the quotient after all signed terms have cancelled.
     #[cold]
     pub fn divided_by(self, divisor: Wide) -> f64 {
@@ -714,10 +695,17 @@ impl WideExpansion<'_> {
     /// Read a mean with the rounding order used by a fresh wide expansion.
     #[cold]
     #[inline(never)]
-    pub(crate) fn ordered_mean(&self, count: usize) -> Wide {
+    pub(crate) fn ordered_mean(
+        &self,
+        count: usize,
+        budget: Option<&SpillBudget>,
+    ) -> Result<Wide, SpillExhausted> {
         let power = expansion_power(&self.0);
-        let (hi, lo) = normalized_words(self.0.iter().map(|word| word.at(power)));
-        Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power)
+        let (hi, lo, _) = try_normalized_words_exact(
+            self.0.iter().map(|word| word.at(power)),
+            budget.or_else(|| self.budget()),
+        )?;
+        Ok(Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power))
     }
 
     pub(crate) fn spill_bytes(&self) -> u128 {
@@ -745,7 +733,7 @@ pub fn try_wide_mean_in(
     if !special.is_finite() {
         return Ok(Wide::of(special));
     }
-    Ok(WideExpansion(partials).ordered_mean(count))
+    WideExpansion(partials).ordered_mean(count, Some(budget))
 }
 
 impl crate::ieee::BinaryScale {

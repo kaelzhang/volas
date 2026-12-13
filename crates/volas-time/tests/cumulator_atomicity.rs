@@ -3,7 +3,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
 
-use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, Tz, VolasError};
+use volas_core::{Column, ColumnView, DataFrame, Index, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_time::{Agg, AggSpec, Cumulator, TimeFrame};
 
 thread_local! {
@@ -62,21 +62,22 @@ fn checkpoint_allocation_failure_is_returned_by_append() {
         Some(Index::new(None, IndexKind::Datetime(vec![0, 1].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::new(TimeFrame::Sec1, AggSpec::new(Agg::Last, []));
     FAIL_SIZE.with(|n| n.set(Some(65_536)));
     FAIL_LARGE.with(|n| n.set(1));
-    let result = cum.append(&fine);
+    let result = cum.append(&fine, &mut budget);
     let remaining = FAIL_LARGE.with(|n| n.replace(0));
     FAIL_SIZE.with(|n| n.set(None));
     assert_eq!(remaining, 0, "the checkpoint reservation must hit the allocator");
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
     assert!(cum.forming_bar().is_none());
-    assert!(cum.last().unwrap().is_none());
-    assert_eq!(cum.frame().unwrap().height(), 0);
+    assert!(cum.last(&mut budget).unwrap().is_none());
+    assert_eq!(cum.frame(&mut budget).unwrap().height(), 0);
 
-    cum.append(&fine).unwrap();
+    cum.append(&fine, &mut budget).unwrap();
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 2);
-    let last = cum.last().unwrap().unwrap();
+    let last = cum.last(&mut budget).unwrap().unwrap();
     let ColumnView::Str(values, _) = last.column("label").unwrap().view() else {
         panic!("expected string label");
     };
@@ -93,9 +94,10 @@ fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_cou
         Some(Index::new(None, IndexKind::Datetime(stamps.into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame(&initial, TimeFrame::Day1, AggSpec::ohlcv()).unwrap();
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8192);
-    assert_eq!(cum.last().unwrap().unwrap().column("volume").unwrap().get_f64(0), 8192.0);
+    assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0), 8192.0);
     let last_ts_before = cum.forming_bar().unwrap().last_ts().unwrap();
 
     let next = DataFrame::new(
@@ -107,7 +109,7 @@ fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_cou
 
     // Open-period volume column growth succeeds first; open-period datetime index growth fails second.
     FAIL_LARGE.with(|n| n.set(2));
-    let error = cum.append(&next).unwrap_err();
+    let error = cum.append(&next, &mut budget).unwrap_err();
     let remaining = FAIL_LARGE.with(|n| n.replace(0));
     assert_eq!(remaining, 0, "open-period datetime index reservation must use the allocator");
     assert!(
@@ -117,13 +119,13 @@ fn open_period_index_reservation_failure_does_not_mutate_aggregate_or_double_cou
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8192);
     assert_eq!(cum.forming_bar().unwrap().last_ts().unwrap(), last_ts_before);
     assert_eq!(
-        cum.last().unwrap().unwrap().column("volume").unwrap().get_f64(0),
+        cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0),
         8192.0,
         "failed index reservation must not update the running aggregate"
     );
 
     // Retrying the same bar adds its volume exactly once without double-counting.
-    cum.append(&next).unwrap();
+    cum.append(&next, &mut budget).unwrap();
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 8193);
-    assert_eq!(cum.last().unwrap().unwrap().column("volume").unwrap().get_f64(0), 8202.0);
+    assert_eq!(cum.last(&mut budget).unwrap().unwrap().column("volume").unwrap().get_f64(0), 8202.0);
 }

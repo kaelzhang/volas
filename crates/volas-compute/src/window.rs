@@ -15,8 +15,9 @@ mod sliding_reduction;
 pub use ewm::EwmMetric;
 pub use operation::{WindowMetric, WindowRequest};
 use params::validate_pair;
+pub(crate) use params::WindowError;
 pub use params::{
-    resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window, WindowError,
+    resolve_alpha, validate_alpha, validate_quantile, validate_rank, validate_window,
 };
 use volas_core::{Column, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions};
 use crate::Clock;

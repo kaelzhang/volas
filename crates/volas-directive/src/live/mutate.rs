@@ -136,6 +136,8 @@ impl LiveFrame {
 
     /// Append `rows` to this live frame within `budget`, respecting bounded-window label
     /// retention, advancing source generations, and marking cached directive columns stale.
+    /// Commits the signed net change in resident bytes to `budget` (compaction that drops
+    /// rows refunds them).
     ///
     /// # Errors
     ///
@@ -157,9 +159,13 @@ impl LiveFrame {
         let (from, shown) = (self.retained_start(), self.logical_range().0);
         if rows.height() == 0 {
             // Still validate schema/index compatibility on empty appends.
-            self.frame.append_in_window(rows, from, shown, budget)?;
+            let before = self.retained_bytes();
+            let mut scope = budget.scope();
+            self.frame.append_in_window(rows, from, shown, &mut scope)?;
+            scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
             return Ok(());
         }
+        let before = self.retained_bytes();
         let mut scope = budget.scope();
         let prev_height = self.frame.height();
         let (admitted_rows, leads, plan) =
@@ -212,7 +218,10 @@ impl LiveFrame {
             commit_into(self, &mut scope, prev_height)?;
         }
         drop(admitted_rows);
-        scope.commit();
+        scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
+        self.observe_warmup(budget);
+        self.maybe_compact_in(budget)?;
+        self.observe_warmup(budget);
         Ok(())
     }
 
@@ -242,6 +251,7 @@ impl LiveFrame {
     /// Publish folded coarse rows from a forming bar onto this live frame within `budget`:
     /// when `replaces_forming` is true, `rows[0]` replaces this frame's last row (data
     /// columns only) and `rows[1..]` are appended; otherwise all `rows` are appended.
+    /// Commits the signed net change in resident bytes to `budget`.
     ///
     /// # Errors
     ///
@@ -270,6 +280,7 @@ impl LiveFrame {
         }
 
         let last = prev_height - 1;
+        let before = self.retained_bytes();
         let mut scope = budget.scope();
         let first_row = if rows.height() == 1 {
             Cow::Borrowed(rows)
@@ -420,7 +431,10 @@ impl LiveFrame {
             commit_folded(self, &mut scope, last)?;
         }
         drop((tail_slice, first_converted));
-        scope.commit();
+        scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
+        self.observe_warmup(budget);
+        self.maybe_compact_in(budget)?;
+        self.observe_warmup(budget);
         Ok(())
     }
 

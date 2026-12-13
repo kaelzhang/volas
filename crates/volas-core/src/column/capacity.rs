@@ -88,6 +88,43 @@ pub fn sum_column_bytes<'a>(
     total
 }
 
+/// Sum distinct resident bytes across columns, counting each shared backing
+/// [`ColumnIdentity`] at most once (zero heap allocation for ≤ 32 distinct columns).
+#[doc(hidden)]
+pub fn distinct_column_bytes<'a>(
+    cols: impl IntoIterator<Item = &'a Column>,
+    mut bytes_of: impl FnMut(&Column) -> u128,
+) -> u128 {
+    let mut inline: [Option<ColumnIdentity>; 32] = [None; 32];
+    let mut inline_len = 0usize;
+    let mut overflow: Option<crate::SeededHashSet<ColumnIdentity>> = None;
+    let mut total = 0u128;
+    for col in cols {
+        let id = col.storage_identity();
+        let is_new = if let Some(set) = overflow.as_mut() {
+            set.insert(id)
+        } else if inline[..inline_len].contains(&Some(id)) {
+            false
+        } else if inline_len < inline.len() {
+            inline[inline_len] = Some(id);
+            inline_len += 1;
+            true
+        } else {
+            let mut set = crate::SeededHashSet::default();
+            for slot in inline.into_iter().flatten() {
+                set.insert(slot);
+            }
+            let inserted = set.insert(id);
+            overflow = Some(set);
+            inserted
+        };
+        if is_new {
+            total = total.saturating_add(bytes_of(col));
+        }
+    }
+    total
+}
+
 /// Admit cumulative materialized bytes across a multi-column frame operation
 /// before any column allocates, deduplicating repeated `Arc`-shared columns
 /// with a tiny stack cache.

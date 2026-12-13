@@ -272,25 +272,28 @@ impl QuotientSum {
     #[cold]
     #[inline(never)]
     pub(crate) fn divided_by_sum(
-        self, divisor: WideSum, budget: Option<&SpillBudget>,
+        self, mut divisor: WideSum, budget: Option<&SpillBudget>,
     ) -> Result<f64, SpillExhausted> {
         if self.special != 0.0 {
             return Ok(self.special / divisor.sign_f64());
         }
         let unlimited = SpillBudget::new(u128::MAX);
         let budget = budget.unwrap_or(&unlimited);
+        let _terms = budget.hold(self.term_storage())?;
         if divisor.is_empty() || !divisor.is_finite() {
             return Ok(self.try_exact_sign(budget)? / divisor.sign_f64());
         }
         let neg_div = divisor.is_negative();
-        let pos_div = if neg_div { divisor.negated() } else { divisor };
+        if neg_div {
+            divisor.negate_in_place();
+        }
         let mut ratios = limbs::Buffer::new(budget, self.terms.len())?;
         for term in &self.terms {
             ratios.push(term.try_limb_ratio(budget)?);
         }
         let total = sum_limb_ratios(&ratios, budget)?;
         drop(ratios);
-        let q = total.try_divided_by_sum(&pos_div, budget)?;
+        let q = total.try_divided_by_sum(&divisor, budget)?;
         Ok(if neg_div { -q } else { q })
     }
 

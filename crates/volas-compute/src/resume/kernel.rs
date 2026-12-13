@@ -252,7 +252,7 @@ impl IndicatorKernel {
 
     pub(super) fn stage_specs(&self) -> Option<StageSpecs> {
         match *self {
-            Self::Smoothing(codec) => Some(StageSpecs::One(StageSpec::Smooth { codec, kind: crate::raw::indicators::RecursiveKind::Ema, stages: 1, extended: true })),
+            Self::Smoothing(codec) => Some(StageSpecs::One(StageSpec::smooth(codec, false))),
             Self::MovingAverage(stage) => Some(StageSpecs::One(StageSpec::ma(stage))),
             Self::RecursivePpo(ppo) => Some(StageSpecs::Ppo(ppo.stages().0)),
             Self::Mavp { min_period, max_period, matype } => Some(StageSpecs::Mavp { min_period, max_period, matype }),
@@ -260,20 +260,70 @@ impl IndicatorKernel {
         }
     }
 
-    pub(super) fn clock(&self, options: IndicatorOptions) -> Clock {
-        if matches!(self, Self::Increase { .. }) {
-            return options.window_clock;
-        }
-        self.window().map_or_else(|| {
-            if let Self::Mavp { min_period, matype, .. } = *self {
-                if crate::raw::indicators::MaKind::from_matype(matype).is_some_and(crate::raw::indicators::MaKind::is_finite)
-                    || (min_period == 1 && matches!(self, Self::Mavp { max_period: 1, .. }))
-                {
-                    return options.window_clock;
-                }
+    /// Single source of truth for the smoothing stage specification (including
+    /// seed exponent range `extended`) of kernels that embed `Stage` outside
+    /// `StageSpecs`.
+    pub(super) fn activity_smooth_spec(&self, index: usize) -> Option<StageSpec> {
+        match *self {
+            Self::Volatility(codec) if codec.channel() => {
+                Some(StageSpec::smooth(codec.ema(), false))
             }
-            options.recursive_clock
-        }, |spec| if matches!(spec.kind, WindowKind::Kama) { options.recursive_clock } else { options.window_clock })
+            Self::Tillson { period, .. } => Some(StageSpec::Smooth {
+                codec: SmoothingCodec::ema(period),
+                kind: crate::raw::indicators::RecursiveKind::T3,
+                stages: 6,
+                rounded: false,
+                extended: true,
+            }),
+            Self::Macd { fast, slow, signal, .. } => match index {
+                0 => Some(StageSpec::smooth(SmoothingCodec::ema(fast), false)),
+                1 => Some(StageSpec::smooth(SmoothingCodec::ema(slow), false)),
+                2 => signal.map(|period| StageSpec::smooth(SmoothingCodec::ema(period), true)),
+                _ => None,
+            },
+            Self::ElderForce { period } => {
+                Some(StageSpec::smooth(SmoothingCodec::ema(period), true))
+            }
+            Self::Tsi { long, short } => match index {
+                0 => Some(StageSpec::smooth(SmoothingCodec::ema(long), true)),
+                1 => Some(StageSpec::smooth(SmoothingCodec::ema(short), true)),
+                _ => None,
+            },
+            Self::Trix { period } => Some(StageSpec::smooth(SmoothingCodec::ema(period), true)),
+            Self::StochasticMomentum { smoothing, .. } => {
+                Some(StageSpec::smooth(SmoothingCodec::ema(smoothing), true))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn uses_window_clock(&self) -> bool {
+        if matches!(self, Self::Increase { .. }) {
+            return true;
+        }
+        self.window().map_or_else(
+            || {
+                if let Self::Mavp { min_period, max_period, matype } = *self {
+                    matype.is_finite() || (min_period == 1 && max_period == 1)
+                } else {
+                    false
+                }
+            },
+            |spec| !matches!(spec.kind, WindowKind::Kama),
+        )
+    }
+
+    pub(super) fn clock(&self, options: IndicatorOptions) -> Clock {
+        if self.uses_window_clock() { options.window_clock } else { options.recursive_clock }
+    }
+
+    pub(super) fn with_clock(&self, mut options: IndicatorOptions, clock: Clock) -> IndicatorOptions {
+        if self.uses_window_clock() {
+            options.window_clock = clock;
+        } else {
+            options.recursive_clock = clock;
+        }
+        options
     }
 
     pub(super) fn smoothing(&self) -> Option<SmoothingCodec> {
@@ -462,10 +512,10 @@ impl IndicatorKernel {
                 (7.0, 0.0)
             }
             Self::Mavp { min_period, max_period, matype } => {
-                if min_period == 0 || max_period < min_period || matype > 8 {
+                if min_period == 0 || max_period < min_period {
                     return Err(VolasError::Value("invalid MAVP period bounds or moving average type".into()));
                 }
-                args[..3].copy_from_slice(&[min_period, max_period, matype]);
+                args[..3].copy_from_slice(&[min_period, max_period, matype.to_matype()]);
                 (8.0, 1.0)
             }
             Self::GainLoss(codec) => {

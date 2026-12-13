@@ -192,8 +192,9 @@ fn cumulator_into_parts_hands_off_forming_bar() {
         &[11.0, 12.0, 21.0],
         &[100.0, 50.0, 10.0],
     );
+    let mut budget = MemoryBudget::host_default();
     let cum = Cumulator::from_frame(&fine, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
-    let (frame, forming) = cum.into_parts().unwrap();
+    let (frame, forming) = cum.into_parts(&mut budget).unwrap();
     assert_eq!(frame.height(), 2);
     let forming = forming.unwrap();
     assert_eq!(forming.open_key(), Some(datetime::parse_ns("2024-01-01 00:05:00").unwrap()));

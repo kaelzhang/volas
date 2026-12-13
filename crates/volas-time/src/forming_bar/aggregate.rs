@@ -12,34 +12,31 @@ use crate::time_frame::{period_key, TimeFrame};
 
 use super::{check_tz_awareness, last_timestamp};
 
-/// The running aggregate and before-last checkpoint for an open period.
+/// The running aggregate and checkpoint for an open period.
 #[derive(Clone)]
 pub(crate) struct RunningAggregate {
     current: DataFrame,
-    before_last: DataFrame,
     ops: Vec<(usize, usize, CombineOp)>,
     checkpoint: CheckpointFold,
     tf: TimeFrame,
     last_ts: i64,
 }
 
-/// All buffers for the current aggregate and the before-last checkpoint.
+/// All buffers for the current aggregate.
 pub(crate) struct RunningAggregatePlan<'g, 's> {
     bars: &'s DataFrame,
     positions: &'g [usize],
     current: FrameFold<'g, 's>,
-    before: Option<FrameFold<'g, 's>>,
     index: GridLabels<'g>,
     ops: PlanSlot,
 }
 
 impl<'g, 's> RunningAggregatePlan<'g, 's> {
-    pub(crate) fn output_floor(bars: &DataFrame, rows: usize, spec: &AggSpec) -> u128 {
-        let frames = 1 + u128::from(rows > 1);
+    pub(crate) fn output_floor(bars: &DataFrame, spec: &AggSpec) -> u128 {
         let frame = frame_output_floor(bars, 1, |name, dtype| {
             spec.op_for(name).result_dtype(dtype)
         });
-        frame * frames
+        frame
             + std::mem::size_of::<i64>() as u128
             + bars.width() as u128 * std::mem::size_of::<(usize, usize, CombineOp)>() as u128
     }
@@ -53,18 +50,10 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
     ) -> Result<Self> {
         let groups = RowGroups::single(positions, bars.height()).map_err(|(_, e)| e)?;
         let current = FrameFold::new(mat, bars, groups, spec, None)?;
-        let before = if positions.len() > 1 {
-            let groups =
-                RowGroups::single(&positions[..positions.len() - 1], bars.height()).map_err(|(_, e)| e)?;
-            Some(FrameFold::new(mat, bars, groups, spec, None)?)
-        } else {
-            None
-        };
         Ok(Self {
             bars,
             positions,
             current,
-            before,
             index: GridLabels::new(mat, key, 1),
             ops: words::<(usize, usize, CombineOp)>(mat, bars.width()),
         })
@@ -82,10 +71,6 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         let width = self.bars.width();
         let index = self.index.execute(self.bars.index().name(), tz, admitted)?;
         let current = self.current.execute(index, admitted)?;
-        let before_last = match self.before {
-            Some(plan) => plan.execute((**current.index()).clone(), admitted)?,
-            None => current.try_clone()?,
-        };
         let mut ops = admitted.alloc_vec(self.ops, width)?;
         ops.extend(
             self.bars
@@ -102,7 +87,6 @@ impl<'g, 's> RunningAggregatePlan<'g, 's> {
         let checkpoint = layout.seed_checkpoint(self.bars, self.positions, budget)?;
         Ok(RunningAggregate {
             current,
-            before_last,
             ops,
             checkpoint,
             tf,
@@ -171,7 +155,7 @@ impl RunningAggregate {
         let mut scope = budget.scope();
         let positions = row_positions(bars.height(), &mut scope)?;
         scope.mark_transient();
-        let mut mat = MaterializationPlan::new(ROLE, 1 + usize::from(bars.height() > 1));
+        let mut mat = MaterializationPlan::new(ROLE, 1);
         let plan = RunningAggregatePlan::new(&mut mat, bars, &positions, &key, spec)?;
         let mut admitted = mat.admit(&mut scope)?;
         let aggregate = plan.execute(&mut admitted, spec, tf, tz, last_ts, &mut scope)?;
@@ -190,7 +174,6 @@ impl RunningAggregate {
         let width = bar.rows().width();
         let mut scope = budget.scope();
         let checkpoint = bar.seed_checkpoint(&mut scope)?;
-        let before_last = current.try_clone()?;
         let (plan, slot) = MaterializationPlan::single(
             "period fold operations",
             width,
@@ -213,7 +196,6 @@ impl RunningAggregate {
         scope.commit();
         Ok(Self {
             current,
-            before_last,
             ops,
             checkpoint,
             tf: timed.time_frame(),
@@ -226,20 +208,7 @@ impl RunningAggregate {
     }
 
     pub(crate) fn retained_bytes(&self) -> u128 {
-        let mut total = super::frame_storage_bytes(&self.current);
-        if !std::sync::Arc::ptr_eq(self.before_last.index(), self.current.index()) {
-            total = total.saturating_add(volas_core::index_storage_bytes(self.before_last.index()));
-        }
-        for (before_col, current_col) in self
-            .before_last
-            .columns()
-            .iter()
-            .zip(self.current.columns())
-        {
-            if before_col.storage_identity() != current_col.storage_identity() {
-                total = total.saturating_add(before_col.storage_bytes());
-            }
-        }
+        let mut total = self.current.storage_bytes();
         total = total.saturating_add(
             (self.ops.capacity() as u128)
                 .saturating_mul(std::mem::size_of::<(usize, usize, CombineOp)>() as u128),
@@ -248,14 +217,8 @@ impl RunningAggregate {
     }
 
     #[cfg(test)]
-    pub(crate) fn prefix(&self, resent: bool) -> Option<&DataFrame> {
-        if !resent {
-            Some(&self.current)
-        } else if self.checkpoint.has_previous() {
-            Some(&self.before_last)
-        } else {
-            None
-        }
+    pub(crate) fn has_previous(&self) -> bool {
+        self.checkpoint.has_previous()
     }
 
     #[cfg(test)]
@@ -293,7 +256,6 @@ impl RunningAggregate {
         let row_buf = volas_core::reserve_rows(self.current.width(), "frame columns")?;
         let plan = timed.bar.prepare_checkpoint(
             &mut self.current,
-            &mut self.before_last,
             &self.ops,
             &mut self.checkpoint,
             replaces,
@@ -310,4 +272,34 @@ impl RunningAggregate {
             _ => unreachable!("a period aggregate has a datetime grid"), // LCOV_EXCL_LINE
         }
     }
+}
+
+pub(crate) fn materialize_new_period(
+    proof: &AdmittedBar<'_, '_>,
+    timed: &TimedBar<'_, '_, '_, '_>,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+) -> Result<(DataFrame, DataFrame, RunningAggregate)> {
+    let bars = proof.rows();
+    let tz = timed.zone();
+    let key = [timed.key()];
+    let mut mat = MaterializationPlan::new(ROLE, 2);
+    let open_plan = bars.plan_owned_slice(0, 1, &mut mat);
+    let labels = GridLabels::new(&mut mat, &key, 1);
+    let row_plan = proof.plan_reduction(&mut mat)?;
+    let mut scope = budget.scope();
+    let mut admitted = mat.admit(&mut scope)?;
+    let name = index_name.map(str::to_owned);
+    let next_open = open_plan.execute(&mut admitted, name.clone(), tz.clone())?;
+    let current = row_plan
+        .execute(
+            labels.execute(name.as_deref(), tz, &mut admitted)?,
+            &mut admitted,
+        )?
+        .into_frame();
+    let new_row = current.try_clone()?;
+    let next_agg = RunningAggregate::from_current(current, timed, &mut scope)?;
+    admitted.finish();
+    scope.commit();
+    Ok((next_open, new_row, next_agg))
 }

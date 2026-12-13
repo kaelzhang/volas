@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from volas import NA, DataFrame, DTypeError, Timestamp, to_datetime
+from volas import NA, DataFrame, DTypeError, PrecisionLossError, Timestamp, to_datetime
 
 
 def test_datetime_isin_parses_text_like_eq():
@@ -97,3 +97,86 @@ def test_isin_preserves_numeric_and_bool_equality_and_empty_and_missing():
     assert s_dt.isin([]).to_list() == [False, False]
     assert s_str.isin([NA]).to_list() == [False, True]
     assert s_dt.isin([None]).to_list() == [False, True]
+
+
+def test_isin_beyond_int64_follows_eq():
+    int_col = DataFrame({"x": np.array([0, 1, (1 << 63) - 1], dtype=np.int64)})["x"]
+    # int column vs 2**63 and 2**70: exact float64, never equals any i64; == and isin agree
+    for big in (2**63, 2**70):
+        assert int_col.isin([big]).to_list() == (int_col == big).to_list()
+        assert int_col.isin([big]).to_list() == [False, False, False]
+    # Mixed in-range i64 and beyond-i64 exact float64 keeps exact i64::MAX distinct from 2**63
+    assert int_col.isin([(1 << 63) - 1, 2**63]).to_list() == [False, False, True]
+    assert int_col.isin([1, 2**70]).to_list() == [False, True, False]
+
+    # float column with 2.0**63 vs 2**63 -> True (matches ==)
+    flt_col = DataFrame({"x": np.array([1.0, float(2**63), float(2**70)], dtype=np.float64)})["x"]
+    assert flt_col.isin([2**63]).to_list() == (flt_col == 2**63).to_list() == [False, True, False]
+    assert flt_col.isin([2**63, 2**70]).to_list() == [False, True, True]
+
+    # Inexact integer beyond int64 (2**63 + 1) raises PrecisionLossError in both == and isin
+    for s in (int_col, flt_col):
+        with pytest.raises(PrecisionLossError):
+            _ = s == (2**63 + 1)
+        with pytest.raises(PrecisionLossError):
+            s.isin([2**63 + 1])
+
+    # DataFrame.isin follows the same rules across int64 and float64 columns
+    df = DataFrame({
+        "i": np.array([1, (1 << 63) - 1], dtype=np.int64),
+        "f": np.array([1.0, float(2**63)], dtype=np.float64),
+    })
+    res = df.isin([2**63])
+    assert res["i"].to_list() == [False, False]
+    assert res["f"].to_list() == [False, True]
+    with pytest.raises(PrecisionLossError):
+        df.isin([2**63 + 1])
+
+    # NumPy uint64 array: exact float64 values match by value, inexact raise PrecisionLossError
+    u64_exact = np.array([1, 2**63], dtype=np.uint64)
+    assert int_col.isin(u64_exact).to_list() == [False, True, False]
+    assert flt_col.isin(u64_exact).to_list() == [True, True, False]
+    df_u64 = df.isin(u64_exact)
+    assert df_u64["i"].to_list() == [True, False]
+    assert df_u64["f"].to_list() == [True, True]
+
+    u64_inexact = np.array([2**63 + 1], dtype=np.uint64)
+    with pytest.raises(PrecisionLossError):
+        int_col.isin(u64_inexact)
+    with pytest.raises(PrecisionLossError):
+        flt_col.isin(u64_inexact)
+    with pytest.raises(PrecisionLossError):
+        df.isin(u64_inexact)
+
+    # Mixed list with incompatible type raises what == raises per element (DTypeError)
+    with pytest.raises(DTypeError):
+        int_col.isin([1, "a"])
+    with pytest.raises(DTypeError):
+        DataFrame({"s": ["a", "b"]})["s"].isin(["a", 1])
+    with pytest.raises(DTypeError):
+        DataFrame({"s": ["a", "b"]})["s"].isin(u64_exact)
+
+
+def test_isin_uint64_swapped_and_strided_layouts():
+    swapped_u8 = np.dtype("uint64").newbyteorder("S")
+    int_col = DataFrame({"x": np.array([0, 1, (1 << 63) - 1], dtype=np.int64)})["x"]
+    flt_col = DataFrame({"x": np.array([1.0, float(2**63), float(2**64 - 2048)], dtype=np.float64)})["x"]
+
+    # Mixed <= i64::MAX and exact > i64::MAX across swapped, reversed, and strided views
+    mixed_swapped = np.array([1, 2**63], dtype=swapped_u8)
+    for arr in (mixed_swapped, mixed_swapped[::-1]):
+        assert int_col.isin(arr).to_list() == [False, True, False]
+        assert flt_col.isin(arr).to_list() == [True, True, False]
+
+    # All > i64::MAX exact (f64_count == len, i64_count == 0) in swapped + zero-stride
+    big_swapped = np.broadcast_to(np.array([2**63], dtype=swapped_u8), (4,))
+    assert int_col.isin(big_swapped).to_list() == [False, False, False]
+    assert flt_col.isin(big_swapped).to_list() == [False, True, False]
+
+    # Inexact > i64::MAX in swapped layout raises PrecisionLossError
+    inexact_swapped = np.array([2**63 + 1], dtype=swapped_u8)
+    with pytest.raises(PrecisionLossError):
+        int_col.isin(inexact_swapped)
+    with pytest.raises(PrecisionLossError):
+        flt_col.isin(inexact_swapped)
+

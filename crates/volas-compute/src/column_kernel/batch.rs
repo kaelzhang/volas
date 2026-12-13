@@ -9,7 +9,7 @@ use crate::{Clock, IndicatorOptions};
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
 
-use super::{admit, contiguous_inputs_bytes, output, stage_contiguous_inputs};
+use super::{contiguous_inputs_bytes, output, stage_contiguous_inputs};
 use crate::missing::is_dense_float;
 
 pub(crate) enum Layout<'a> {
@@ -69,13 +69,14 @@ pub(crate) fn evaluate_with_layout<const N: usize>(
     if inputs.iter().all(|input| is_dense_float(input)) {
         validate_inputs_at(&inputs, &(0..len), origin, clock, volas_core::NanPolicy::Propagate)?;
         let staging = contiguous_inputs_bytes(&inputs);
-        let output_bytes = len as u128 * size_of::<f64>() as u128;
-        return admit(len, 1, staging + output_bytes, budget, |workspace, admitted, first| {
+        let payload = volas_core::BufferKind::f64_with_missing_prefix(len).bytes();
+        return super::dense_output(len, lookback, staging + payload, budget, |workspace| {
             let (operands, live) = stage_contiguous_inputs(inputs, workspace)?;
-            let values = kernel(std::array::from_fn(|i| operands[i].as_ref()), workspace.with_resident(live), &Layout::Positions(0..len))?;
-            output(admitted, first, len, (0..len).map(|row| {
-                if row < lookback { None } else { values.get(row).copied() }
-            }))
+            kernel(
+                std::array::from_fn(|i| operands[i].as_ref()),
+                workspace.with_resident(live),
+                &Layout::Positions(0..len),
+            )
         });
     }
     let positional_support = support.is_some() && options.window_clock == Clock::Positions;

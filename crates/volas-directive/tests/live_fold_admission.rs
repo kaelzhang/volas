@@ -111,7 +111,7 @@ fn incoming_computed_values_become_complete_admitted_data() {
 
     let folded = Cumulator::from_frame(source.frame(), TimeFrame::Min5, AggSpec::new(Agg::Sum, []))
         .unwrap()
-        .into_frame()
+        .into_frame(&mut MemoryBudget::host_default())
         .unwrap();
     target.append_folded(&folded, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
@@ -125,7 +125,7 @@ fn incoming_computed_values_become_complete_admitted_data() {
 fn projected_writes_admit_their_own_retained_history() {
     let mut before = projected_frame_with_lead();
     assert!(before.lead_rows() > 0);
-    let mut current = before.clone();
+    let mut current = before.try_clone(&mut MemoryBudget::host_default()).unwrap();
 
     let folded = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![7.])], None).unwrap();
     current.append_folded(&folded, true, &mut volas_core::MemoryBudget::host_default()).unwrap();

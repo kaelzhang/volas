@@ -104,7 +104,6 @@ impl PyDataFrame {
                 "NewSeries derivation must start from origin 0 without continuation",
             );
         }
-        volas_directive::live::namespace::validate_schema(&inner).map_err(pyerr)?;
         let mut budget = MemoryBudget::host_default();
         let tf = tf_rule
             .apply(self.tf.as_deref(), &inner, &mut budget)

@@ -228,8 +228,9 @@ impl PyDataFrame {
     /// Args:
     ///     directive (str): the directive, e.g. ``'macd'``, ``'boll.upper:20'``,
     ///         ``'close > open'``.
-    ///     dtype (str, optional): the NumPy dtype to export as (``'float64'`` maps a
-    ///         missing cell to ``NaN``, ``'object'`` to ``volas.NA``).
+    ///     dtype (str | numpy.dtype | type, optional): the NumPy dtype to export as
+    ///         (any NumPy dtype-like; ``'float64'`` maps a missing cell to ``NaN``,
+    ///         ``'object'`` to ``volas.NA``).
     ///     na_value (optional): the value of each missing cell.
     ///
     /// Usage::

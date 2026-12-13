@@ -6,7 +6,6 @@ use pyo3::prelude::*;
 use volas_core::{Column, ColumnIdentity, DType, UnaryOp};
 
 use crate::cell_scalar::CellScalar;
-use crate::coerce::pyany_to_column;
 use crate::convert::DecimalPlaces;
 use crate::errors::pyerr;
 use crate::frame::{cells, PyDataFrame};
@@ -60,33 +59,15 @@ impl PyDataFrame {
     /// following `==` admission per column.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let all_datetime = !df.columns().is_empty()
-            && df.columns().iter().all(|c| c.dtype() == volas_core::DType::Datetime);
-        let probe = match pyany_to_column(values, None) {
-            Ok(col) => col,
-            Err(err)
-                if all_datetime && err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) =>
-            {
-                match crate::series_transform::parse_datetime_sequence_probe(values)? {
-                    Some(parsed) => parsed,
-                    None => return Err(err),
-                }
-            }
-            Err(err) => return Err(err),
-        };
-        let mut by_dtype = crate::cell_scalar::PerDType::<volas_core::Column>::new();
-        let probes: Vec<volas_core::Column> = df
+        let source = crate::isin::prepare_isin_source(values)?;
+        let mut by_dtype = crate::cell_scalar::PerDType::<Vec<volas_core::Column>>::new();
+        let probes: Vec<Vec<volas_core::Column>> = df
             .columns()
             .iter()
             .map(|col| {
                 let dt = col.dtype();
                 by_dtype
-                    .get_or_try_init(dt, || {
-                        Ok(match crate::series_transform::admit_isin_probe(dt, &probe)? {
-                            std::borrow::Cow::Borrowed(_) => probe.clone(),
-                            std::borrow::Cow::Owned(parsed) => parsed,
-                        })
-                    })
+                    .get_or_try_init(dt, || crate::isin::admit_isin_source(dt, &source))
                     .cloned()
             })
             .collect::<PyResult<_>>()?;
@@ -95,8 +76,8 @@ impl PyDataFrame {
                 let mut budget = volas_core::MemoryBudget::host_default();
                 let mut scope = budget.scope();
                 let mut cols = Vec::with_capacity(df.width());
-                for (col, col_probe) in df.columns().iter().zip(&probes) {
-                    cols.push(col.isin(col_probe, &mut scope)?);
+                for (col, col_probes) in df.columns().iter().zip(&probes) {
+                    cols.push(col.isin_many(col_probes, &mut scope)?);
                 }
                 let frame = df.same_schema(cols, (**df.index()).clone())?;
                 scope.commit();
@@ -295,10 +276,13 @@ impl PyDataFrame {
             }
             select_output_bytes(c, keep, Some(&fill))
         })?;
-        volas_core::admit_bytes(view.height(), total_bytes, "filled frame bytes").map_err(pyerr)?;
+        let mut budget = volas_core::MemoryBudget::host_default();
+        budget
+            .check_transient(view.height(), total_bytes, "filled frame bytes")
+            .map_err(pyerr)?;
         let cols = view.columns().iter().map(|c| {
             if c.has_missing() {
-                fill.apply_keep(c, keep)
+                crate::series_support::select_with_budget(c, keep, Some(&fill), &mut budget)
             } else {
                 Ok(c.clone())
             }

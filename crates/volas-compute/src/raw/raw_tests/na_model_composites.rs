@@ -144,7 +144,7 @@ fn percentage_checkpoint_preflight_and_borrowed_step_share_the_full_projection()
         &layouts,
         &seeds,
         pass.after.len(),
-        |snapshot, out| write_ring_state(snapshot, 0..1, out).unwrap(),
+        |snapshot, out| write_ring_state(snapshot, 0..1, out),
         &mut reservation,
     )
     .unwrap()
@@ -251,7 +251,7 @@ fn adaptive_averages_match_finite_arithmetic_and_hold_on_a_gap() {
     let mut budget = MemoryBudget::host_default();
     let ws = crate::raw::codec_test_support::workspace();
     let kama = indicators::kama(&source, 4, 0, options, &mut budget).unwrap();
-    for (row, wanted) in raw::kama_pass(&data, 4, 0, &ws).unwrap().into_iter().enumerate() {
+    for (row, wanted) in raw::kama_pass(&data, 4, &ws).unwrap().into_iter().enumerate() {
         exact(&kama, row, (row >= 4).then_some(wanted));
     }
     let mut with_gap = data.clone();
@@ -561,14 +561,14 @@ fn borrowed_mixed_signal_rolls_back_all_stages_on_internal_raise() {
         &layouts,
         &seeds,
         pass.after.len(),
-        |snapshot, out| write_ring_state(snapshot, 0..3, out).unwrap(),
+        |snapshot, out| write_ring_state(snapshot, 0..3, out),
         &mut reservation,
     )
     .unwrap()
     .unwrap();
     let snapshot_words = |r: &RingBuffer| {
         let mut out = vec![0.0; r.snapshot_len(RingRow::Last)];
-        r.write_snapshot(RingRow::Last, &mut out);
+        r.write_snapshot(RingRow::Last, &mut out).unwrap();
         out
     };
     let before = snapshot_words(&ring);

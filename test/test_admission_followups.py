@@ -347,7 +347,7 @@ run(lambda: df.cumulate("1d", cumulators={f"c{i}": "last" for i in range(w)}))
 def test_cumulate_single_period_propagates_period_aggregate_memory_error():
     body = """
 c80 = "a" * (80 << 20)
-w = int(H * 0.60) // (80 << 20)
+w = int(H * 1.10) // (80 << 20)
 ts2 = [
     pd.Timestamp("2025-01-01 00:00", tz="UTC"),
     pd.Timestamp("2025-01-01 00:01", tz="UTC"),

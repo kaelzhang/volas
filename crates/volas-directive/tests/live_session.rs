@@ -39,7 +39,7 @@ fn set_computed_states(
     let source_binding = df
         .checkpoint_binding(key, options, since, df.origin() + end)
         .ok();
-    df.publish_computed(
+    df.publish_computed_in(
         name,
         CachePublication::Rows {
             from,
@@ -50,7 +50,7 @@ fn set_computed_states(
             pending: None,
             source_binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
 }
 
@@ -88,7 +88,7 @@ fn replaced(column: Column) -> LiveFrame {
         .checkpoint_binding("c".into(), Default::default(), 0, 3)
         .unwrap();
     let values = df.frame().column("c").unwrap().clone();
-    df.publish_computed(
+    df.publish_computed_in(
         "c",
         CachePublication::Install {
             values,
@@ -100,7 +100,7 @@ fn replaced(column: Column) -> LiveFrame {
             binding_key: "c".into(),
             source_binding: Some(source_binding),
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let bar = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![5.0])], None).unwrap();
     df.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -245,7 +245,7 @@ fn every_refusal_restores_the_column_and_both_endpoints() {
                     &[layout],
                     1,
                     |_, _| None,
-                    |_, _| {},
+                    |_, _| Ok(()),
                     |_, _| { unreachable!("unopened ring must not step") }
                 )?,
                 None
@@ -402,7 +402,7 @@ fn a_panicking_closure_hands_the_session_back_unchanged() {
 #[test]
 fn a_shared_session_is_copied_and_the_other_frame_keeps_its_own() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
-    let sibling = df.clone();
+    let sibling = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = carried(&sibling);
     assert_eq!(
         resume_computed_value(&mut df, "c", add).unwrap(),

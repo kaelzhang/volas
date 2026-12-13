@@ -382,7 +382,9 @@ impl<'py> RawPlan<'py> {
             planned.push((name, ColumnPlan::inspect(&col_obj, budget)?));
         }
         for (name, plan) in &planned {
-            if plan.len() != raw_rows || plan.dtype() != history_dtypes[name.as_str()] {
+            if plan.len() != raw_rows
+                || Column::history_join_dtype(plan.dtype(), history_dtypes[name.as_str()]).is_err()
+            {
                 return Err(refuse());
             }
         }
@@ -520,6 +522,7 @@ impl<'py> ComputedPlan<'py> {
         name: String,
         node: &volas_directive::Ast,
         key: &str,
+        stale_by_write: bool,
         options: IndicatorOptions,
         height: usize,
         origin: usize,
@@ -538,16 +541,24 @@ impl<'py> ComputedPlan<'py> {
         }
         let saved_key = entry(state, "binding_key")?;
         let saved_key = saved_key.cast_exact::<PyString>()?;
-        if crate::sequence::Utf8Counter::default().count(saved_key)? != key.len()
-            || saved_key.to_str()? != key
-        {
+        let saved_len = crate::sequence::Utf8Counter::default().count(saved_key)?;
+        if !stale_by_write {
+            if saved_len != key.len() || saved_key.to_str()? != key {
+                return Err(field("binding_key"));
+            }
+        } else if saved_len == 0 {
             return Err(field("binding_key"));
         }
         budget.charge(
             1,
-            size_of::<Arc<str>>() as u128 + key.len() as u128,
+            size_of::<Arc<str>>() as u128 + saved_len as u128,
             "computed binding key",
         )?;
+        let effective_key = if stale_by_write {
+            saved_key.to_str()?
+        } else {
+            key
+        };
         let valid_rows = read_count(state, "valid_rows")?;
         let since = read_count(state, "since")?;
         let first_present = read_optional_count(state, "first_present")?;
@@ -570,7 +581,7 @@ impl<'py> ComputedPlan<'py> {
                 } else {
                     CheckpointPhase::Closed
                 };
-                if binding.key.as_ref() != key
+                if binding.key.as_ref() != effective_key
                     || binding.options != options
                     || binding.history_start != since
                     || binding.covered.start != since
@@ -601,7 +612,7 @@ impl<'py> ComputedPlan<'py> {
                     entry(record, "words")?,
                     binding,
                     node,
-                    (key, options, since),
+                    (effective_key, options, since),
                     (&name, field_name),
                     StateBuffer::FROZEN_HEADER_BYTES as u128,
                     budget,
@@ -631,7 +642,7 @@ impl<'py> ComputedPlan<'py> {
                             entry(point, "state")?,
                             binding,
                             node,
-                            (key, options, since),
+                            (effective_key, options, since),
                             (&name, "checkpoint.state"),
                             StateWords::OWNED_HEADER_BYTES,
                             budget,
@@ -657,7 +668,7 @@ impl<'py> ComputedPlan<'py> {
 
         Ok(ComputedPlan {
             name,
-            binding_key: Arc::from(key),
+            binding_key: Arc::from(effective_key),
             options,
             valid_rows,
             since,

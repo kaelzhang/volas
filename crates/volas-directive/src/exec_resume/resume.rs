@@ -108,6 +108,9 @@ pub(super) fn resume_carried(
         crate::types::Continuation::Own(command) => {
             let command = bound(command);
             crate::exec::special::validate_clocks(&command, df.options())?;
+            if super::state::obs_window::is_obs_window(&command) {
+                return super::state::obs_window::resume(df, &command, prev_state, rows, since);
+            }
             super::recurrence::resume_typed(df, node, &command, prev_state, rows, since)
         }
         crate::types::Continuation::None => Ok(None),

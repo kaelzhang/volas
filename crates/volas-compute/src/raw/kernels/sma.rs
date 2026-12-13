@@ -127,7 +127,8 @@ unsafe fn finish_sma<const INTERNAL: bool>(
         } else {
             valid_plain_means(src, values, first)
         };
-    valid.then(|| out.finish())
+    // SAFETY: when `valid`, every slot in `first..n` was written.
+    valid.then(|| unsafe { out.finish() })
 }
 
 /// With terms at least 2^-760, the sum lies on the 2^-812 lattice.
@@ -238,14 +239,14 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     let mut bad = super::NonFiniteCounts::default();
     let scratch = std::cell::OnceCell::<volas_numeric::SpillBudget>::new();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve indicator sum recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "indicator sum recovery", err);
     let recovery = |live| {
         if scratch.get().is_none() {
             let grant = crate::admission::sum_recovery_budget(data, period, workspace, live)?;
             let _ = scratch.set(grant);
         }
         let budget = scratch.get().expect("admitted sum recovery");
-        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace, live)?;
+        let limit = workspace.remaining_for(n.min(period), live)?;
         budget.set_limit(limit).map_err(memory)?;
         Ok::<_, volas_core::VolasError>(Some(budget))
     };
@@ -433,7 +434,7 @@ impl Slide<1> {
         };
         let scratch = std::cell::OnceCell::new();
         let budget = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident);
-        let memory = |_| volas_core::VolasError::Memory("cannot reserve SMA recovery".into());
+        let memory = |err| crate::admission::spill_error(workspace, "SMA recovery", err);
         let mut failure = None;
         let window = slide.row_with_recovery(
             Order::AddDrop,

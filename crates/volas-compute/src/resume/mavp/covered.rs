@@ -391,7 +391,7 @@ impl Covered {
         let mut offset = RECORD + kept * OBSERVATION_WORDS;
         let mut previous = None;
         let (_, max, kind) = parameters(specs);
-        let max_lookback = MaStage::new(max, kind).ok_or_else(invalid_state)?.lookback();
+        let max_lookback = MaStage::from_kind(max, kind).ok_or_else(invalid_state)?.lookback();
         if offset < words.len && count <= max_lookback {
             return Err(invalid_state());
         }
@@ -476,13 +476,11 @@ impl Covered {
 
 pub(in crate::resume) fn alignment(specs: StageSpecs, index: usize) -> usize {
     let (min, max, kind) = parameters(specs);
-    if crate::raw::indicators::MaKind::from_matype(kind)
-        .is_some_and(crate::raw::indicators::MaKind::is_finite)
-    {
+    if kind.is_finite() {
         return 0;
     }
     let lookback = |period| {
-        MaStage::new(period, kind)
+        MaStage::from_kind(period, kind)
             .expect("validated MAVP period")
             .lookback()
     };
@@ -491,13 +489,10 @@ pub(in crate::resume) fn alignment(specs: StageSpecs, index: usize) -> usize {
 
 fn ready(specs: StageSpecs, options: IndicatorOptions, count: usize, run: usize) -> bool {
     let (_, max, kind) = parameters(specs);
-    let lookback = MaStage::new(max, kind)
+    let lookback = MaStage::from_kind(max, kind)
         .expect("validated MAVP period")
         .lookback();
-    let rows = if crate::raw::indicators::MaKind::from_matype(kind)
-        .is_some_and(crate::raw::indicators::MaKind::is_finite)
-        && options.window_clock == Clock::Positions
-    {
+    let rows = if kind.is_finite() && options.window_clock == Clock::Positions {
         run
     } else {
         count
@@ -615,7 +610,7 @@ fn retained_price_bytes(rows: usize) -> u128 {
 
 fn quote_scratch_words(specs: StageSpecs, rows: usize) -> usize {
     let (_, max, kind) = parameters(specs);
-    let warm = MaStage::new(max, kind)
+    let warm = MaStage::from_kind(max, kind)
         .expect("validated MAVP period")
         .lookback();
     rows.saturating_sub(warm).min(specs.len())
@@ -641,7 +636,7 @@ mod tests {
             IndicatorKernel::Mavp {
                 min_period: 2,
                 max_period,
-                matype,
+                matype: crate::raw::indicators::MaKind::from_matype(matype).unwrap(),
             },
             options,
         )
@@ -707,7 +702,11 @@ mod tests {
             };
             for matype in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
                 if clock == Clock::Positions && matype == 7 {
-                    let k = IndicatorKernel::Mavp { min_period: 2, max_period: 8, matype };
+                    let k = IndicatorKernel::Mavp {
+                        min_period: 2,
+                        max_period: 8,
+                        matype: crate::raw::indicators::MaKind::from_matype(matype).unwrap(),
+                    };
                     assert!(matches!(IndicatorCodec::new(k, options), Err(volas_core::VolasError::Value(_))));
                     continue;
                 }

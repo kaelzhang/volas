@@ -29,22 +29,22 @@ pub(crate) fn rolling_dispersion_projected(
     let live = out.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let mut variance = None;
-    let mut failed = false;
+    let mut failed = None;
     rolling_mean_std_each::<true>(data, period, 0, origin, workspace, live, |i, mean, std, flat| {
-        if failed {
+        if failed.is_some() {
             return;
         }
         out[i] = if !flat && needs_wide(mean, std) {
             match try_project_dispersion_wide(data, period, i, &mut variance, Some(&spill), &project_wide) {
                 Ok(v) => v,
-                Err(_) => { failed = true; f64::NAN }
+                Err(err) => { failed = Some(err); f64::NAN }
             }
         } else {
             project(mean, std)
         };
     })?;
-    if failed {
-        return Err(volas_core::VolasError::Memory("cannot reserve dispersion recovery".into()));
+    if let Some(err) = failed {
+        return Err(crate::admission::spill_error(workspace, "dispersion recovery", err));
     }
     Ok(out)
 }
@@ -154,7 +154,7 @@ fn rolling_mean_std_careful<const FLAT: bool>(
     let p = period as f64;
     let denom = (period - ddof) as f64;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || volas_core::VolasError::Memory("cannot reserve dispersion recovery".into());
+    let memory = || crate::admission::spill_error(workspace, "dispersion recovery", volas_numeric::SpillExhausted);
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::with_budget(Some(&spill));
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];

@@ -50,13 +50,14 @@ impl Index {
         granularity: PeriodGranularity,
         rows: Range<usize>,
     ) -> Result<Option<PeriodRows>> {
+        crate::bounds::check_range(rows.start, rows.end, self.len(), "period_rows range")?;
         let IndexKind::Datetime(labels, tz) = self.kind() else {
             return Ok(None);
         };
-        let Some((lo, hi, _)) = tz.period_of_text(text, granularity.max_fields())? else {
+        let Some((lo, hi)) = tz.period_of_text(text, granularity)? else {
             return Ok(None);
         };
-        let slice = &labels.as_slice()[rows.start.min(labels.len())..rows.end.min(labels.len())];
+        let slice = &labels.as_slice()[rows.start..rows.end];
         if self.order.increasing {
             let start = slice.partition_point(|&ns| ns < lo);
             let end = slice.partition_point(|&ns| ns < hi);

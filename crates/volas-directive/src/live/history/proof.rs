@@ -21,14 +21,6 @@ impl ProofBatch {
         (self.count as u128).saturating_mul(Proof::BYTES)
     }
 
-    pub(super) fn publish<T>(
-        self,
-        next: impl FnMut() -> Result<(CheckpointBinding, T)>,
-        push: impl FnMut(Proof, T),
-    ) -> Result<()> {
-        self.publish_in(next, push, &mut MemoryBudget::host_default())
-    }
-
     pub(super) fn publish_in<T>(
         self,
         mut next: impl FnMut() -> Result<(CheckpointBinding, T)>,
@@ -54,10 +46,6 @@ pub(super) struct Proof(StateShare<CheckpointBinding>);
 
 impl Proof {
     const BYTES: u128 = share_bytes::<CheckpointBinding>() as u128;
-
-    pub(super) fn new(binding: CheckpointBinding) -> Result<Self> {
-        Self::new_in(binding, &mut MemoryBudget::host_default())
-    }
 
     pub(super) fn new_in(binding: CheckpointBinding, budget: &mut MemoryBudget) -> Result<Self> {
         budget.check_transient(1, Self::BYTES, "checkpoint binding")?;

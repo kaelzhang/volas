@@ -172,15 +172,13 @@ pub fn accbands_band_pass(
     if !finite {
         let live = out.capacity() as u128 * 8;
         let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-        if volas_numeric::window::try_repair_wide_means(
+        if let Err(err) = volas_numeric::window::try_repair_wide_means(
             &mut out,
             period,
             &spill,
             |i| accband_wide(high[i], low[i], upper),
-        ).is_err() {
-            return Err(volas_core::VolasError::Memory(
-                "cannot reserve accbands recovery".into(),
-            ));
+        ) {
+            return Err(crate::admission::spill_error(workspace, "accbands recovery", err));
         }
     }
     Ok(out)
@@ -216,11 +214,12 @@ fn log_return_wide(now: f64, prior: f64) -> f64 {
     now.ln() - prior.ln()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn accbands_step_at(
     period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
-    budget: &volas_numeric::SpillBudget,
+    budget: &volas_numeric::SpillBudget, workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Option<f64>> {
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve acceleration band recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "acceleration band recovery", err);
     let Some(value) = kernels::sma_step(period, row, |j| {
         let [high, low] = get(j);
         accband_edge::<false>(high, low, upper)

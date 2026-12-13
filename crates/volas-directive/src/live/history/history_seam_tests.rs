@@ -214,7 +214,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
             .unwrap();
         take_checks();
         shifted
-            .publish_computed(
+            .publish_computed_in(
                 &raw_name,
                 crate::live::CachePublication::Rows {
                     from: 0,
@@ -225,6 +225,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
                     pending: None,
                     anchors: Vec::new(),
                 },
+                &mut MemoryBudget::host_default(),
             )
             .unwrap();
         let restart_checks = take_checks();
@@ -257,8 +258,8 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut df_inv = df_inv
             .slice_rows(2, 3, &mut MemoryBudget::host_default())
             .unwrap();
-        let mut df_col = df_inv.clone();
-        let mut df_rec = df_inv.clone();
+        let mut df_col = df_inv.try_clone(&mut MemoryBudget::host_default()).unwrap();
+        let mut df_rec = df_inv.try_clone(&mut MemoryBudget::host_default()).unwrap();
 
         take_checks();
         df_inv.invalidate_computed_on_write(&raw_name).unwrap();

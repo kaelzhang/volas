@@ -27,7 +27,7 @@ pub(super) struct Warmup {
     observations: Vec<Observation>,
 }
 
-fn parameters(specs: StageSpecs) -> (usize, usize, usize) {
+fn parameters(specs: StageSpecs) -> (usize, usize, crate::raw::indicators::MaKind) {
     let StageSpecs::Mavp {
         min_period,
         max_period,
@@ -42,7 +42,7 @@ fn parameters(specs: StageSpecs) -> (usize, usize, usize) {
 // Install the bank at the endpoint whose next row can produce its first value.
 pub(super) fn warmup_rows(specs: StageSpecs) -> usize {
     let (_, max, matype) = parameters(specs);
-    MaStage::new(max, matype)
+    MaStage::from_kind(max, matype)
         .expect("validated MAVP bank")
         .lookback()
         .max(1)
@@ -50,11 +50,11 @@ pub(super) fn warmup_rows(specs: StageSpecs) -> usize {
 
 pub(super) fn can_seed_early(specs: StageSpecs, options: IndicatorOptions) -> bool {
     // An infinity can generate a derived NaN in a smaller cascade during the warm-up.
-    options.nan_policy == NanPolicy::Raise && matches!(parameters(specs).2, 3 | 4 | 8)
+    options.nan_policy == NanPolicy::Raise && parameters(specs).2.is_cascade()
 }
 
-fn schema(matype: usize, options: IndicatorOptions, sparse: bool) -> u32 {
-    SCHEMA + (matype as u32 * 12 + wire::options_code(options)) * 2 + u32::from(sparse)
+fn schema(matype: crate::raw::indicators::MaKind, options: IndicatorOptions, sparse: bool) -> u32 {
+    SCHEMA + (matype.to_matype() as u32 * 12 + wire::options_code(options)) * 2 + u32::from(sparse)
 }
 
 fn write_header(
@@ -101,7 +101,7 @@ impl<'a> DenseEma<'a> {
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<Self>> {
         let (min, max, kind) = parameters(specs);
-        if kind != 1
+        if !kind.is_ema()
             || min < 2
             || max < 3
             || rows.len() < max
@@ -410,8 +410,7 @@ impl Warmup {
             || (value.is_infinite() && can_seed_early(specs, options))
         {
         let (min, max, matype) = parameters(specs);
-        let finite = crate::raw::indicators::MaKind::from_matype(matype)
-            .is_some_and(crate::raw::indicators::MaKind::is_finite);
+        let finite = matype.is_finite();
         let gaps = if options.window_clock == Clock::Positions {
             if finite {
                 max
@@ -433,7 +432,7 @@ impl Warmup {
             }
             replay_gaps(&mut bank, specs, &mut prior, row, gaps, clock, options, workspace)?;
             let output = if self.observations.len()
-                < MaStage::new(max, matype).expect("MAVP stage").lookback()
+                < MaStage::from_kind(max, matype).expect("MAVP stage").lookback()
             {
                 warm_bank(
                     &mut bank,
@@ -523,9 +522,7 @@ fn observation(
 
 fn needs_position(specs: StageSpecs) -> bool {
     let (min, _, matype) = parameters(specs);
-    min == 1
-        || crate::raw::indicators::MaKind::from_matype(matype)
-            .is_some_and(crate::raw::indicators::MaKind::is_windowed)
+    min == 1 || matype.is_windowed()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,7 +565,7 @@ mod tests {
             IndicatorKernel::Mavp {
                 min_period: 2,
                 max_period: 5,
-                matype: 1,
+                matype: crate::raw::indicators::MaKind::Recursive(crate::raw::indicators::RecursiveKind::Ema),
             },
             options,
         )
@@ -652,7 +649,7 @@ mod tests {
             IndicatorKernel::Mavp {
                 min_period: 2,
                 max_period: 5,
-                matype: 1,
+                matype: crate::raw::indicators::MaKind::Recursive(crate::raw::indicators::RecursiveKind::Ema),
             },
             options,
         )

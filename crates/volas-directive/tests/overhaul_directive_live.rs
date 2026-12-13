@@ -57,7 +57,7 @@ fn window_state_logical_range_admit_origin_and_compaction() {
     let df = sample_df((0..12).map(f64::from).collect());
     let mut live = LiveFrame::with_window(df, ws).expect("windowed live frame");
     let mut budget = MemoryBudget::host_default();
-    live.compact_tail(&mut budget).expect("compact tail");
+    assert!(live.maybe_compact_in(&mut budget).expect("maybe_compact_in"));
     assert_eq!(live.frame().height(), 5);
     assert_eq!(live.origin(), 7);
 }
@@ -160,29 +160,24 @@ fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
     )
     .expect("base frame");
     let mut live = LiveFrame::new(base).expect("live frame");
-    live.set_window(WindowState::new(2, 2).expect("window"));
 
     let ast = (*parse("ema:3").expect("parse")).clone();
     let mut budget = MemoryBudget::host_default();
     live.install_computed("ema:3", ast, IndicatorOptions::default(), &mut budget)
         .expect("install");
-    live.declare_window_column("ema:3".into());
+    live.set_window(WindowState::new(2, 2).expect("window"));
     assert!(live.is_computed("ema:3"));
     assert_eq!(live.data_frame().expect("data").width(), 2);
 
-    // Appending rows marks computed columns stale and preserves data-only slices.
+    // Appending rows past drop_bound marks computed columns stale and auto-compacts down to capacity.
     let extra = DataFrame::new(
         vec!["close".into(), "volume".into()],
         vec![Column::f64(vec![7.0, 8.0]), Column::f64(vec![70.0, 80.0])],
         None,
     )
     .expect("extra");
-    live.append_rows(&extra, &mut volas_core::MemoryBudget::host_default()).expect("append_rows");
-    assert_eq!(live.frame().height(), 8);
+    live.append_rows(&extra, &mut budget).expect("append_rows");
     assert!(live.has_stale_computed());
-
-    // Compaction drops the head down to capacity while advancing origin.
-    live.compact_tail(&mut budget).expect("compact_tail");
     assert_eq!(live.frame().height(), 4);
     assert_eq!(live.origin(), 4);
 

@@ -340,7 +340,7 @@ for bar in feed:
 
 求值给定的 directive，并返回其值的 NumPy ndarray。这是一次纯粹的**无状态**求值——绝不修改 frame（不创建列，也不读写任何缓存）。
 
-结果的导出规则与 `series.to_numpy` 完全相同：**dtype** `str | None = None` 是导出的 NumPy dtype，**na_value** 是每个缺失单元格的取值。含缺失真值的布尔结果（例如 `'close > ma:20'` 的预热行）会抛错，除非用其中之一说明缺失单元格是什么。仅限关键字的 **nan_policy**（默认 `"propagate"`，可选 `"omit"` / `"raise"`）、**ignore_na**（默认 `True`，控制递推节点）和 **window_basis**（默认 `"observations"`，可选 `"rows"`，控制有限窗节点）设置本次求值的输入策略。
+结果的导出规则与 `series.to_numpy` 完全相同：**dtype** `DTypeLike | None = None` 是导出的 NumPy dtype（支持任意 NumPy dtype 说明符或对象），**na_value** 是每个缺失单元格的取值。含缺失真值的布尔结果（例如 `'close > ma:20'` 的预热行）会抛错，除非用其中之一说明缺失单元格是什么。仅限关键字的 **nan_policy**（默认 `"propagate"`，可选 `"omit"` / `"raise"`）、**ignore_na**（默认 `True`，控制递推节点）和 **window_basis**（默认 `"observations"`，可选 `"rows"`，控制有限窗节点）设置本次求值的输入策略。
 
 ```py
 # 只计算，不触碰 frame
@@ -517,7 +517,7 @@ volas 无法得知你的各行数据是怎样产生的，因此依赖下面两�
 - **tz?** `str | tzinfo | None = None` `index_col` datetime 的时区（时区名、`zoneinfo.ZoneInfo` 或任意 `tzinfo`）：一个*naive*日期字符串按 `tz` 读入（存为 UTC，索引被标记为 `tz`，`'UTC'` 也不例外，因此索引是 tz-aware 的）。该列也可以同时列在 `parse_dates` 里。参见[时区](#时区)。接受以下之一：
   - 一个固定 UTC 偏移，例如 `'+08:00'` / `'-05:00'`
   - 一个精确大小写的规范 IANA 时区键，例如 `'America/New_York'` / `'Asia/Shanghai'` / `'UTC'`（不接受 `'america/new_york'` 等大小写别名）
-- **date_unit?** `str | None = None` 把 `index_col` 当作此单位下的 epoch 数值、按其文本精确读取（绝对 UTC，带小数的 epoch 保留到最近的纳秒；此时 `tz` 只设置显示时区）。为以下之一：
+- **date_unit?** `str | None = None` 把 `index_col` 当作此单位下的 epoch 数值、按其文本精确读取（绝对 UTC；带小数的十进制 epoch 文本须精确到纳秒，尾随零可接受，超出纳秒精度的非零小数抛 `PrecisionLossError`；此时 `tz` 只设置显示时区）。为以下之一：
   - `'s'`——秒
   - `'ms'`——毫秒
   - `'us'`——微秒
@@ -911,7 +911,7 @@ naive.tz_convert('+08:00')                   # TypeError ——先用 tz_localiz
 aware.tz_localize('UTC')                     # TypeError ——已锚定；请用 tz_convert
 ```
 
-`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。无时区的 `Timestamp` 与 NumPy datetime64 标量和数组按精确瞬时比较，包含超出纳秒存储范围的日期。Datetime 单元格的比较和写入只接受瞬时或日期时间文本，写入时也接受缺失值。NaT 标量（`pd.NaT`、`np.datetime64('NaT')`）在所有单元格入口都是缺失值，与它进行合法比较会产生 Bool NA。单元格操作会在数值转换前拒绝 `Decimal`、复数和时长。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。 `Timestamp` 按自己的时区舍入，目标挂钟时间落在 DST 跳空或重复区间时抛出 `ValueError`。日期时间列按 UTC 舍入。参见[日期时间舍入](docs/pandas-compatibility.md#datetime-rounding)。
+`cumulate` 到日线（或更粗）时，会把桶对齐到 frame 的本地交易日；如果使用具名时区，这个对齐具备 DST 意识。裸 `.index` 的 NumPy 导出仍保持 UTC（与 pandas `.values` 一致，NumPy 没有时区槽位）；行的 `.name` 与单元格是 aware `Timestamp`。读回的标签（如 `df.index[-1]`）可以原样用于 `append`：`np.datetime64` / 整数 ns 按帧自身的时区读作 epoch 瞬时。用 `index=df.index` 构造的帧是 naive 的（UTC 瞬时），不会与 aware 帧对齐，需要先恢复时区：`mask.tz_localize('UTC').tz_convert(zone)`。无时区的 `Timestamp` 与 NumPy datetime64 标量和数组按精确瞬时比较，包含超出纳秒存储范围的日期。Datetime 单元格的比较和写入只接受瞬时或日期时间文本，写入时也接受缺失值。NaT 标量（`pd.NaT`、`np.datetime64('NaT')`）是带日期类型的缺失值：在 datetime 列中表示缺失（整列赋 NaT 或仅含 NaT 的列表推断为 datetime 列），而在非 datetime 列上的单元格写入、`append`、混合列表、`fillna`、`where`/`mask`、`replace`、`isin`、算术、位运算与比较中均抛 `DTypeError`（`TypeError`）。单元格操作会在数值转换前拒绝 `Decimal`、复数和时长。带时区且精确到整微秒的 `Timestamp` 按对应的 UTC `datetime` 与 Python `datetime` 判等并计算哈希。夏令时回拨期间的歧义本地 `datetime` 在 `fold=0` 和 `fold=1` 时都判为不等。 `Timestamp` 按自己的时区舍入，目标挂钟时间落在 DST 跳空或重复区间时抛出 `ValueError`。日期时间列按 UTC 舍入。参见[日期时间舍入](docs/pandas-compatibility.md#datetime-rounding)。
 
 ## 缺失值（`volas.NA`）
 
@@ -933,7 +933,7 @@ assert s.sum(nan_policy='omit') == 1.5
 
 **比较与逻辑**。比较中任一操作数是 NA 时，结果为布尔 NA。有效 NaN 按 IEEE 754 比较，只有 `!=` 返回真。`&` / `|` / `^` 的布尔结果遵循 Kleene 三值逻辑，`~NA` 仍为 NA。指令逻辑运算遵循 [Kleene 三值逻辑](#运算符)。布尔掩码只保留条件为真的行，`where` 和 `mask` 在条件未知处输出 NA。`bool(series)` 和 `bool(frame)` 都会抛出 `ValueError`。
 
-整数位运算和一元 `~` 传播缺失值。对位运算，浮点、文本和 datetime 列及这些类型的非缺失标量抛出 `TypeError`，布尔与整数混用也会抛出 `TypeError`。NaT 标量与非 datetime 列做算术或位运算时抛出 `TypeError`。详见 [Series 位运算](docs/series-api.md#bitwise-operators)。
+整数位运算和一元 `~` 传播缺失值。对位运算，浮点、文本和 datetime 列及这些类型的非缺失标量抛出 `TypeError`，布尔与整数混用也会抛出 `TypeError`。NaT 标量在非 datetime 列上的写入、填充、匹配、算术、位运算与比较均抛出 `DTypeError`（`TypeError`）。详见 [Series 位运算](docs/series-api.md#bitwise-operators)。
 
 NumPy 导出中的目标 dtype 与缺失值填充规则见 [DataFrame.to_numpy](docs/zh-CN/interop.md#dfto_numpydtypenone-na_value---npndarray) 和 [Series.to_numpy](docs/zh-CN/interop.md#seriesto_numpydtypenone-na_value---npndarray)。其他格式见 [导入与导出时的 NA 和 NaN](docs/zh-CN/interop.md#导入与导出时的-na-和-nan)。
 

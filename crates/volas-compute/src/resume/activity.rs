@@ -102,7 +102,38 @@ impl Activity {
         absolute: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
+    ) -> Result<(bool, Option<f64>)> {
+        if let (Self::Cumulative(state), IndicatorKernel::CumulativeVolume(kind)) = (&mut *self, kernel) {
+            return state.advance(*kind, cursor, absolute, input, options, workspace);
+        }
+        self.advance_stage(kernel, cursor, absolute, input, options)
+    }
+
+    pub(super) fn validate_row(
+        &mut self,
+        kernel: &IndicatorKernel,
+        cursor: IndicatorCursor,
+        absolute: usize,
+        input: RowInput<'_>,
+        options: IndicatorOptions,
+    ) -> Result<bool> {
+        if matches!(self, Self::Cumulative(_)) {
+            let slots = kernel.inputs();
+            let values = input.joint(slots, options.nan_policy)?;
+            return Ok(values[..slots].iter().all(Option::is_some));
+        }
+        self.advance_stage(kernel, cursor, absolute, input, options)
+            .map(|(observed, _)| observed)
+    }
+
+    fn advance_stage(
+        &mut self,
+        kernel: &IndicatorKernel,
+        cursor: IndicatorCursor,
+        absolute: usize,
+        input: RowInput<'_>,
+        options: IndicatorOptions,
     ) -> Result<(bool, Option<f64>)> {
         match (self, kernel) {
             (Self::Tsi(state), IndicatorKernel::Tsi { .. }) => {
@@ -146,9 +177,6 @@ impl Activity {
                     true,
                     state.advance(value).map(|pair| pair[usize::from(*second)]),
                 ))
-            }
-            (Self::Cumulative(state), IndicatorKernel::CumulativeVolume(kind)) => {
-                state.advance(*kind, cursor, absolute, input, options, workspace)
             }
             (Self::Tillson(stages), IndicatorKernel::Tillson { period, vfactor }) => {
                 let Some([value]) = input.read([0], options.nan_policy)? else {
@@ -263,7 +291,10 @@ impl Activity {
     ) -> Option<Self> {
         match *kernel {
             IndicatorKernel::Volatility(codec) if codec.channel() => {
-                ChannelActivity::read(codec, words, cursor).map(Self::Channel)
+                let midline = kernel
+                    .activity_smooth_spec(0)?
+                    .read_smooth(&words.array::<{ Stage::WORDS }>(0), &cursor.range())?;
+                ChannelActivity::read(codec, midline, words, cursor).map(Self::Channel)
             }
             IndicatorKernel::GainLoss(codec) => {
                 GainLossActivity::read(codec, words, cursor).map(Self::GainLoss)
@@ -272,14 +303,12 @@ impl Activity {
                 let codec = SmoothingCodec::ema(period);
                 let mut stages = [Stage::cascade(codec, true); 6];
                 let mut last = cursor.last_observation;
+                let spec = kernel.activity_smooth_spec(0)?;
                 for (i, stage) in stages.iter_mut().enumerate() {
                     let end = last.map_or(cursor.history_start, |row| row + 1);
-                    *stage = Stage::read(
-                        codec,
+                    *stage = spec.read_smooth(
                         &words.array::<{ Stage::WORDS }>(i * Stage::WORDS),
                         &(cursor.history_start..end),
-                        true,
-                        true,
                     )?;
                     if i == 0 && stage.last_observation() != last {
                         return None;
@@ -330,16 +359,24 @@ impl Activity {
             IndicatorKernel::AccumulativeSwing { .. } => {
                 Swing::read(words, cursor).map(Self::Swing)
             }
-            IndicatorKernel::ElderForce { period } => {
-                Force::read(period, words, cursor).map(Self::Force)
+            IndicatorKernel::ElderForce { .. } => {
+                Force::read(kernel.activity_smooth_spec(0)?, words, cursor).map(Self::Force)
             }
-            IndicatorKernel::Tsi { long, short } => {
-                Tsi::read(long, short, words, cursor).map(Self::Tsi)
+            IndicatorKernel::Tsi { .. } => {
+                let specs = [kernel.activity_smooth_spec(0)?, kernel.activity_smooth_spec(1)?];
+                Tsi::read(specs, words, cursor).map(Self::Tsi)
             }
-            IndicatorKernel::Trix { period } => Trix::read(period, words, cursor).map(Self::Trix),
-            IndicatorKernel::Macd {
-                fast, slow, signal, ..
-            } => Macd::read(fast, slow, signal, words, cursor).map(Self::Macd),
+            IndicatorKernel::Trix { .. } => {
+                Trix::read(kernel.activity_smooth_spec(0)?, words, cursor).map(Self::Trix)
+            }
+            IndicatorKernel::Macd { .. } => Macd::read(
+                kernel.activity_smooth_spec(0)?,
+                kernel.activity_smooth_spec(1)?,
+                kernel.activity_smooth_spec(2),
+                words,
+                cursor,
+            )
+            .map(Self::Macd),
             IndicatorKernel::AveragePrice
             | IndicatorKernel::MedianPrice
             | IndicatorKernel::TypicalPrice

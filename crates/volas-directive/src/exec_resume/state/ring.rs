@@ -264,10 +264,12 @@ fn observations(
     }))
 }
 
-fn encode_own(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+fn encode_own(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
+    if words.is_empty() {
+        return Err(bad_ring());
+    }
     words[0] = TYPED_NODE;
     write_ring_state(snapshot, 0..snapshot.len(), &mut words[1..])
-        .expect("committed directive math ring");
 }
 
 fn word_seed(kernel: &[f64]) -> RingSeed<'_> {
@@ -278,9 +280,17 @@ fn word_seed(kernel: &[f64]) -> RingSeed<'_> {
     }
 }
 
-pub(in crate::exec_resume) fn encode_recurrence(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+pub(in crate::exec_resume) fn encode_recurrence(
+    snapshot: RingSnapshot<'_>,
+    words: &mut [f64],
+) -> Result<()> {
+    let kernel = snapshot.node(0).ok_or_else(bad_ring)?.kernel;
+    if words.len() != 1 + kernel.len() {
+        return Err(bad_ring());
+    }
     words[0] = TYPED_NODE;
-    words[1..].copy_from_slice(snapshot.node(0).expect("committed recurrence").kernel);
+    words[1..].copy_from_slice(kernel);
+    Ok(())
 }
 
 fn advance_words(
@@ -526,12 +536,15 @@ fn decode_chain<'a>(
     (at == words.len() && index == seeds.len()).then_some(())
 }
 
-fn encode_chain(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+fn encode_chain(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
     let mut index = 0;
     let mut write = 1;
     while index < snapshot.len() {
-        let node = snapshot.node(index).expect("committed chain output ring");
+        let node = snapshot.node(index).ok_or_else(bad_ring)?;
         let span = node.layout.reach;
+        if words.is_empty() || node.kernel.len() < 2 || write + 2 > words.len() {
+            return Err(bad_ring());
+        }
         words[0] = span as f64;
         words[write..write + 2].copy_from_slice(node.kernel);
         let width = node.kernel[0] as usize;
@@ -539,36 +552,51 @@ fn encode_chain(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
         let math_start = index + 1;
         let math_end = math_start + rings.max(1);
         write += 2;
+        if width == 0 || write + width > words.len() {
+            return Err(bad_ring());
+        }
         words[write] = TYPED_NODE;
         if rings == 0 {
-            words[write + 1..write + width].copy_from_slice(
-                snapshot
-                    .node(math_start)
-                    .expect("committed word stage")
-                    .kernel,
-            );
+            let kernel = snapshot.node(math_start).ok_or_else(bad_ring)?.kernel;
+            if kernel.len() != width - 1 {
+                return Err(bad_ring());
+            }
+            words[write + 1..write + width].copy_from_slice(kernel);
         } else {
             write_ring_state(
                 snapshot,
                 math_start..math_start + rings,
                 &mut words[write + 1..write + width],
-            )
-            .expect("committed chain math rings");
+            )?;
         }
         write += width;
+        if node.count < span {
+            return Err(bad_ring());
+        }
         let first = node.count - span;
-        let tail = node.tails[0].expect("committed chain output");
+        let tail = node.tails[0].ok_or_else(bad_ring)?;
         let output_width = 2 * span + span.div_ceil(32);
+        if write + output_width > words.len() {
+            return Err(bad_ring());
+        }
+        for i in 0..span {
+            if tail.get(first + i).is_none() {
+                return Err(bad_ring());
+            }
+        }
         super::write_chain_output(
             &mut words[write..write + output_width],
             span,
             |i| node.positions[first + i],
-            |i| tail.get(first + i).expect("retained chain output"),
+            |i| tail.get(first + i).unwrap(),
         );
         write += output_width;
         index = math_end;
     }
-    debug_assert_eq!(write, words.len());
+    if write != words.len() {
+        return Err(bad_ring());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -614,7 +642,7 @@ mod tests {
             &mut budget,
         )
         .unwrap();
-        data.publish_computed(
+        data.publish_computed_in(
             "chain",
             CachePublication::Install {
                 values: Column::f64(vec![10.0, 20.0]),
@@ -631,6 +659,7 @@ mod tests {
                 binding_key,
                 source_binding: Some(binding),
             },
+            &mut budget,
         )
         .unwrap();
         data.append_rows(

@@ -8,7 +8,7 @@ use crate::column_kernel::row_input::{IndicatorCursor, RowInput};
 use crate::raw::indicators::group_a::{index_advance, pvt_add};
 use crate::raw::indicators::group_b::wad_add;
 use crate::raw::indicators::volume::{
-    adosc_weights, money_flow_checked, money_flow_volume_in, obv_move, Adosc, CumulativeVolume,
+    adosc_weights, money_flow_volume_in, obv_move, Adosc, CumulativeVolume,
 };
 use crate::raw::kernels::clock;
 use crate::raw::smoothing;
@@ -131,7 +131,7 @@ impl CumulativeActivity {
         row: usize,
         input: RowInput<'_>,
         options: IndicatorOptions,
-        workspace: Option<&AdmittedWorkspace>,
+        workspace: &AdmittedWorkspace,
     ) -> Result<(bool, Option<f64>)> {
         use CumulativeVolume::*;
         let policy = options.nan_policy;
@@ -275,7 +275,7 @@ impl CumulativeActivity {
 fn flow(
     input: RowInput<'_>,
     policy: NanPolicy,
-    workspace: Option<&AdmittedWorkspace>,
+    workspace: &AdmittedWorkspace,
 ) -> Result<Option<f64>> {
     let Some(values @ [high, low, close, volume]) = input.read([0, 1, 2, 3], policy)? else {
         return Ok(None);
@@ -290,12 +290,6 @@ fn flow(
     if values.iter().any(|value| value.is_infinite()) {
         return Ok(Some(ieee()));
     }
-    let Some(workspace) = workspace else {
-        // Finite recovery is charged in the evaluation pass. Its preflight
-        // counterpart only needs to classify the operands of this bar.
-        let (value, recovery) = money_flow_checked(high, low, close, volume);
-        return Ok(Some(if recovery { 0.0 } else { value }));
-    };
     let spill = SpillBudget::new(workspace.remaining_for(1, 0).unwrap_or(0));
-    money_flow_volume_in(values, || Ok(&spill)).map(Some)
+    money_flow_volume_in(values, workspace, || Ok(&spill)).map(Some)
 }

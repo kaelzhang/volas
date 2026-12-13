@@ -35,13 +35,12 @@ fn bounded_window_keeps_visible_rows_and_exact_refreshed_ma_values() {
     assert!(!live.has_stale_computed());
 
     // Append rows well beyond the drop bound (capacity = 4 + 2 = 6, drop_bound = 12).
+    // Bounded append_rows automatically observes warmup and compacts once past drop bound.
     let extra = close_frame(&[
         50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0,
     ]);
     live.append_rows(&extra, &mut budget).unwrap();
     assert!(live.has_stale_computed());
-
-    live.compact_tail(&mut budget).unwrap();
     assert!(
         live.origin() > 0,
         "head compaction must advance origin once physical height reaches drop bound"
@@ -96,7 +95,7 @@ fn bounded_compacts_initial_frame_past_drop_bound() {
 }
 
 #[test]
-fn bounded_rejects_directive_matching_data_column_with_python_message() {
+fn bounded_rejects_directive_matching_data_column_with_language_neutral_message() {
     let df = DataFrame::new(
         vec!["close".into(), "1".into()],
         vec![
@@ -117,7 +116,7 @@ fn bounded_rejects_directive_matching_data_column_with_python_message() {
     .err()
     .expect("declaring directive whose canonical name equals a data column must error");
     assert!(
-        matches!(err, VolasError::Value(ref msg) if msg == "cannot declare '1.0': its column name '1' is a data column of this DataFrame. Rename the data column — df.rename(columns={'1': '1_data'}) — or declare another directive."),
+        matches!(err, VolasError::Value(ref msg) if msg == "cannot declare '1.0': its column name '1' is a data column of this frame. Rename the data column or declare another directive."),
         "unexpected error: {err:?}"
     );
 }
@@ -144,7 +143,7 @@ fn bounded_rejects_directive_sharing_identity_with_data_column() {
     .err()
     .expect("declaring directive sharing identity with a data column must error");
     assert!(
-        matches!(err, VolasError::Value(ref msg) if msg == "cannot declare '1': its column name '1' shares directive identity with data column '1.0' of this DataFrame. Rename the data column — df.rename(columns={'1.0': '1.0_data'}) — or declare another directive."),
+        matches!(err, VolasError::Value(ref msg) if msg == "cannot declare '1': its column name '1' shares directive identity with data column '1.0' of this frame. Rename the data column or declare another directive."),
         "unexpected error: {err:?}"
     );
 }
@@ -179,7 +178,7 @@ fn bounded_rejects_window_zero_and_empty_declarations() {
         matches!(
             empty_err,
             VolasError::Value(ref msg)
-                if msg == "max_lookback=[] declares no directive — pass the directives the frame computes, or an int (max_lookback=0 for none)"
+                if msg == "window lookback directives must not be empty"
         ),
         "unexpected error: {empty_err:?}"
     );

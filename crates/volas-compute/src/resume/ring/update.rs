@@ -1,7 +1,7 @@
 //! Window expiry and incremental updates to the mathematical summary.
 
-use super::{Clock, IndicatorCursor, Math, Numerator, Sample, WindowKind, WindowSpec, previous_position};
-use volas_numeric::exact::{Csum, ExactExpansion, shifted_terms};
+use super::{Clock, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
+use volas_numeric::exact::{Csum, ExactExpansion, shifted_terms, square_terms};
 
 impl WindowSpec {
     fn expire(self, math: Math, absolute: usize, clock: Clock, get: impl Fn(usize) -> Sample) -> usize {
@@ -72,10 +72,33 @@ impl WindowSpec {
             math.seen += 1;
             math.flat = if last_equal { math.flat.min(remaining) + 1 } else { 1 };
             math.account(newest, this, true);
+            let block_anchor = cursor
+                .last_observation
+                .is_none_or(|prev| prev / this.period != newest.row / this.period);
             if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) {
                 if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
                     math.sums[7].add_prod(value, math.len as f64);
                     if this.exact_width != 0 { this.add_exact(&mut math.exact[1], newest, 1.0, math.len); }
+                }
+                if matches!(this.kind, WindowKind::CenterOfGravity)
+                    && expired > 0
+                    && block_anchor
+                    && (!math.sums[0].is_exact() || !math.sums[7].is_exact())
+                {
+                    let rows = (expired..old.len)
+                        .map(&get)
+                        .chain(std::iter::once(newest))
+                        .enumerate()
+                        .filter_map(|(i, row)| {
+                            let x = row.values[0].filter(|v| v.is_finite())?;
+                            let w = (i + 1) as f64;
+                            let p = x * w;
+                            Some([x, p, x.mul_add(w, -p)])
+                        });
+                    let [total, mut weighted, weighted_err] = Csum::try_of_rows(rows, Some(budget))?;
+                    weighted.add_sum(&weighted_err);
+                    math.sums[0] = total;
+                    math.sums[7] = weighted;
                 }
             } else if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Trima)) {
                 if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get, budget)?; }
@@ -107,9 +130,73 @@ impl WindowSpec {
                 if k.is_finite() && (reanchor || !math.sums[1].is_exact() || !math.sums[0].is_exact()) {
                     let values = (expired..old.len).map(&get).chain(std::iter::once(newest))
                         .filter_map(|row| row.values[0]).filter(|x| x.is_finite());
-                    let [sum, squares] = Csum::of_rows(values.map(|x| shifted_terms(x, k)));
+                    let [sum, squares] = Csum::try_of_rows(values.map(|x| shifted_terms(x, k)), Some(budget))?;
                     math.sums[0] = sum;
                     math.sums[1] = squares;
+                }
+            } else if matches!(
+                this.kind,
+                WindowKind::StandardDeviation { .. }
+                    | WindowKind::Reduction(Reduction::Var { .. } | Reduction::Std { .. } | Reduction::Sem { .. })
+            ) {
+                if expired > 0
+                    && block_anchor
+                    && (!math.sums[0].is_exact() || !math.sums[1].is_exact() || !math.sums[5].is_exact())
+                {
+                    let values = (expired..old.len)
+                        .map(&get)
+                        .chain(std::iter::once(newest))
+                        .filter_map(|row| row.values[0].filter(|x| x.is_finite()))
+                        .map(square_terms);
+                    let [x, square, residual] = Csum::try_of_rows(values, Some(budget))?;
+                    math.sums[0] = x;
+                    math.sums[1] = square;
+                    math.sums[5] = residual;
+                }
+            } else if matches!(
+                this.kind,
+                WindowKind::Correlation | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
+            ) {
+                if expired > 0
+                    && block_anchor
+                    && !math.sums.iter().all(Csum::is_exact)
+                {
+                    let pairs = (expired..old.len)
+                        .map(&get)
+                        .chain(std::iter::once(newest))
+                        .filter_map(|row| {
+                            let x = row.values[0].filter(|v| v.is_finite())?;
+                            let y = row.values[1].filter(|v| v.is_finite())?;
+                            let [_, sx, rx] = square_terms(x);
+                            let [_, sy, ry] = square_terms(y);
+                            let p = x * y;
+                            let rp = x.mul_add(y, -p);
+                            Some([x, sx, y, sy, p, rx, ry, rp])
+                        });
+                    math.sums = Csum::try_of_rows(pairs, Some(budget))?;
+                }
+            } else if matches!(this.kind, WindowKind::VolumeWeightedAverage) {
+                if expired > 0
+                    && block_anchor
+                    && (!math.sums[2].is_exact() || !math.sums[4].is_exact() || !math.sums[6].is_exact())
+                {
+                    let rows = (expired..old.len)
+                        .map(&get)
+                        .chain(std::iter::once(newest))
+                        .filter_map(|row| {
+                            let price = row.values[0].filter(|v| v.is_finite())?;
+                            let volume = row.values[1].filter(|v| v.is_finite())?;
+                            let product = volas_numeric::algebra::checked_product(price, volume);
+                            if product.is_finite() {
+                                Some([volume, product, 0.0])
+                            } else {
+                                Some([volume, 0.0, 1.0])
+                            }
+                        });
+                    let [volume, term, overflow] = Csum::try_of_rows(rows, Some(budget))?;
+                    math.sums[2] = volume;
+                    math.sums[4] = term;
+                    math.sums[6] = overflow;
                 }
             } else if matches!(this.kind, WindowKind::Kama) {
                 let previous = (recursive_clock == Clock::Positions && remaining != 0)

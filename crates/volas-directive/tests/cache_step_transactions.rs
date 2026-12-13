@@ -138,7 +138,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
             }
             assert!(cached.has_stale_computed(), "{expr}");
             if expr.starts_with("willr:") {
-                let mut refreshed = cached.clone();
+                let mut refreshed = cached.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
                 refreshed
                     .refresh_cached(Some(CACHE), &mut volas_core::MemoryBudget::host_default())
                     .unwrap();
@@ -146,7 +146,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
             }
             let before_step = endpoints(&cached);
             let before_values = values_bits(&cached);
-            let refresh = (expr == "ema:5" && replace).then(|| cached.clone());
+            let refresh = (expr == "ema:5" && replace).then(|| cached.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
             let stepped = advance_cached(&mut cached, CACHE, &node, (seed, 0), None).unwrap();
             if let Some(mut refreshed) = refresh {
                 // The fifth complete input seeds the existing live session.
@@ -176,7 +176,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
 
 fn stale_frozen_chain(width: usize) -> (LiveFrame, Ast) {
     // The child can advance, but the top-level window has no scalar row evaluator.
-    let expression = format!("minmax.max:2@(ma:{width})");
+    let expression = format!("midpoint:2@(ma:{width})");
     let n = 3 * width;
     let mut cached = LiveFrame::new(frame(0, n, None)).unwrap();
     let node = bound(&cached, &expression);
@@ -325,7 +325,7 @@ fn declined_prepare_cannot_publish_partially_written_words() {
 #[test]
 fn framed_tail_slots_are_validated_without_renumbering() {
     const LAYOUT: RingLayout = RingLayout { reach: 2, slots: 3, kernel_words: 0 };
-    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> volas_core::Result<()> {
         let node = snapshot.node(0).unwrap();
         for (slot, output) in words.chunks_exact_mut(2).enumerate() {
             let tail = node.tails[slot].unwrap();
@@ -333,18 +333,19 @@ fn framed_tail_slots_are_validated_without_renumbering() {
                 *value = tail.get(i).flatten().unwrap();
             }
         }
+        Ok(())
     }
     let mut cached = LiveFrame::new(frame(0, 2, None)).unwrap();
     let node = bound(&cached, "cci:2");
     let binding_key = volas_directive::exec::checkpoint_key(&node, |name| cached.frame().column(name).ok().map(Column::dtype)).unwrap();
     let source_binding = Some(cached.checkpoint_binding(binding_key.clone(), Default::default(), 0, 2).unwrap());
-    cached.publish_computed(CACHE, CachePublication::Install {
+    cached.publish_computed_in(CACHE, CachePublication::Install {
         options: Default::default(), binding_key, source_binding,
         values: Column::f64(vec![-0.0, 0.0]), directive: node.clone(),
         reach: volas_directive::lookback::reach(&node),
         states: [Some(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0].try_into().unwrap()), None],
         anchors: Vec::new(),
-    }).unwrap();
+    }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     cached.append_rows(&frame(2, 3, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let attempt = |cached: &mut LiveFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {

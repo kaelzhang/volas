@@ -88,8 +88,7 @@ impl CombineOp {
 impl Column {
     #[inline]
     pub(crate) fn check_row(&self, row: usize) -> Result<()> {
-        if row >= self.len() { return Err(row_error()); }
-        Ok(())
+        crate::bounds::check_pos(row, self.len(), "column row position")
     }
 
     /// Reduce an immutable selection to one cell, including an empty selection.
@@ -104,9 +103,7 @@ impl Column {
         if !op.supports(dtype) {
             return Err(op.unsupported(dtype));
         }
-        if kept.iter().any(|&row| row >= self.len()) {
-            return Err(VolasError::Value("aggregation row is outside the column".into()));
-        }
+        crate::bounds::check_positions(kept.iter().copied(), self.len(), "aggregation row")?;
         let mut budget = MemoryBudget::host_default();
         let value = self.reduce_rows(op, kept, options, &mut budget)?;
         value.materialize(op.result_dtype(dtype), &mut budget)
@@ -211,128 +208,6 @@ impl Column {
         output.write(op.result_dtype(dtype), values)
     }
 
-    /// Initialize a cell from one observation using the default participation rules.
-    #[cfg(test)]
-    pub(crate) fn init_at(&mut self, row: usize, op: CombineOp, src: &Column, src_row: usize) -> Result<()> {
-        self.reduce_into(row, op, src, [src_row])
-    }
-
-    /// Fold an observation into the destination cell using the default participation rules.
-    #[inline(never)]
-    #[cfg(test)]
-    pub(crate) fn combine_at(
-        &mut self,
-        row: usize,
-        op: CombineOp,
-        src: &Column,
-        src_row: usize,
-    ) -> Result<()> {
-        let value = self.fold_cell(row, op, false, [(src, src_row)])?;
-        let value = match value {
-            FoldValue::Text(text) if self.str_at(row) == Some(text) => return Ok(()),
-            FoldValue::Text(_) => src.fold_value_at(src_row),
-            FoldValue::Number(value) => FoldValue::Number(value),
-            FoldValue::Datetime(value) => FoldValue::Datetime(value),
-            FoldValue::Missing => FoldValue::Missing,
-        };
-        if !same_fold_value(self.fold_value_at(row), value) {
-            self.write_fold_value(row, value)?;
-        }
-        Ok(())
-    }
-
-    /// Validate positions, conversions and arithmetic before an in-place fold.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VolasError::Shape`] on out-of-bounds indices, [`VolasError::DType`] /
-    /// [`VolasError::PrecisionLoss`] if `src` cannot be folded into `self` under `op`, or
-    /// [`VolasError::Overflow`] on integer overflow.
-    #[inline(never)]
-    pub fn check_fold<'c>(
-        &'c self,
-        row: usize,
-        op: CombineOp,
-        restart: bool,
-        cells: impl IntoIterator<Item = (&'c Column, usize)>,
-    ) -> Result<()> {
-        self.fold_cell(row, op, restart, cells)
-            .map(|_| ())
-    }
-
-    fn check_fold_target(&self, row: usize, op: CombineOp) -> Result<()> {
-        self.check_row(row)?;
-        let dtype = self.dtype();
-        if op == CombineOp::Count && dtype != DType::I64 {
-            return Err(VolasError::DType("count requires an int64 destination".into()));
-        }
-        if !op.supports(dtype) {
-            return Err(op.unsupported(dtype));
-        }
-        if dtype == DType::Utf8 && row + 1 != self.len() {
-            return Err(VolasError::Shape(format!("a str cell folds in place only at the last row ({row} of {})", self.len())));
-        }
-        Ok(())
-    }
-
-    // Admitted cell arithmetic treats the destination as an operand. Period
-    // continuations use ColumnFold state, including observations hidden by the threshold.
-    fn fold_cell<'a>(
-        &'a self,
-        row: usize,
-        op: CombineOp,
-        restart: bool,
-        cells: impl IntoIterator<Item = (&'a Column, usize)>,
-    ) -> Result<FoldValue<'a>> {
-        self.check_fold_target(row, op)?;
-        let budget = &mut MemoryBudget::host_default();
-        let cells = cells.into_iter();
-        if op == CombineOp::Count {
-            let prefix = if restart || !self.is_valid_in_bounds(row) { 0 } else { self.get_i64(row) };
-            let count = count_cells(cells)?;
-            return prefix.checked_add(count)
-                .map(|value| FoldValue::Number(Scalar::I64(value)))
-                .ok_or_else(|| crate::numeric::overflow(DType::I64, "a time-frame count"));
-        }
-        let mut prefix = (!restart).then(|| Ok(self.fold_value_at(row)));
-        let mut cells = cells;
-        let dtype = self.dtype();
-        reduce_cells(
-            dtype, op, ReductionOptions::default(),
-            |b| prefix.take().or_else(|| cells.next().map(|(src, row)| input_for(dtype, src, row, b))),
-            budget,
-        )
-    }
-
-    /// Reduce raw source rows once with the default participation rules.
-    #[cfg(test)]
-    pub(crate) fn reduce_into(
-        &mut self,
-        row: usize,
-        op: CombineOp,
-        src: &Column,
-        rows: impl IntoIterator<Item = usize>,
-    ) -> Result<()> {
-        self.check_fold_target(row, op)?;
-        let dtype = self.dtype();
-        let mut rows = rows.into_iter().peekable();
-        if rows.peek().is_none() {
-            return Ok(());
-        }
-        let value = if op == CombineOp::Count {
-            FoldValue::Number(Scalar::I64(count_cells(rows.map(|row| (src, row)))?))
-        } else {
-            reduce_cells(
-                dtype,
-                op,
-                ReductionOptions::default(),
-                |b| rows.next().map(|row| input_for(dtype, src, row, b)),
-                &mut MemoryBudget::host_default(),
-            )?
-        };
-        self.write_fold_value(row, value)
-    }
-
     pub(crate) fn write_fold_value(&mut self, row: usize, value: FoldValue<'_>) -> Result<()> {
         let len = self.len();
         if let FoldValue::Missing = value {
@@ -355,25 +230,6 @@ impl Column {
         self.validity.set_in_bounds(row, len, true);
         Ok(())
     }
-}
-
-fn input_for<'a>(
-    dtype: DType,
-    source: &'a Column,
-    row: usize,
-    budget: &mut MemoryBudget,
-) -> Result<FoldValue<'a>> {
-    source.check_row(row)?;
-    if source.dtype() == dtype {
-        return Ok(source.fold_value_at(row));
-    }
-    let mut scope = budget.scope();
-    let converted = source.slice(row, row + 1)?.convert_lossless(dtype, &mut scope)?;
-    Ok(match converted.fold_value_at(0) {
-        FoldValue::Number(value) => FoldValue::Number(value),
-        FoldValue::Missing => FoldValue::Missing,
-        _ => unreachable!("lossless conversion only changes into a numeric dtype"),
-    })
 }
 
 #[doc(hidden)]
@@ -448,18 +304,6 @@ impl FoldValue<'_> {
     }
 }
 
-fn count_cells<'a>(cells: impl IntoIterator<Item = (&'a Column, usize)>) -> Result<i64> {
-    let mut count = 0_i64;
-    for (source, row) in cells {
-        source.check_row(row)?;
-        if source.is_valid_in_bounds(row) {
-            count = count.checked_add(1)
-                .ok_or_else(|| crate::numeric::overflow(DType::I64, "a time-frame count"))?;
-        }
-    }
-    Ok(count)
-}
-
 fn reduce_cells<'a>(
     dtype: DType,
     op: CombineOp,
@@ -525,6 +369,15 @@ pub struct Selection<T> {
 }
 
 impl<T> ColumnFold<T> {
+    /// Heap bytes committed when constructing a `ColumnFold` for `(dtype, op)`.
+    #[doc(hidden)]
+    pub fn heap_bytes(dtype: DType, op: CombineOp) -> u128 {
+        match op.numeric_reduction().filter(|_| dtype.is_numeric()) {
+            Some(operation) => super::reduce::sum_workspace(dtype, operation),
+            None => 0,
+        }
+    }
+
     #[doc(hidden)]
     pub fn new(dtype: DType, op: CombineOp, options: ReductionOptions, budget: &mut MemoryBudget) -> Result<Self> {
         Ok(if op == CombineOp::Count {
@@ -750,7 +603,3 @@ pub(super) fn reserved_capacity<T>(len: usize, spare: usize) -> usize {
     let capacity = len.saturating_add(spare);
     if spare == 0 { capacity } else { capacity.max(if std::mem::size_of::<T>() == 1 { 8 } else { 4 }) }
 }
-
-#[cold]
-#[inline(never)]
-fn row_error() -> VolasError { VolasError::Shape("column row position out of bounds".into()) }

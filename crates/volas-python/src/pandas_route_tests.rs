@@ -38,9 +38,9 @@ def make(dtype, rows, missing):
                 let inspect = || PandasColumnPlan::inspect(&ctx, &array, false, None).unwrap();
                 let validity_bound = rows.div_ceil(64) * 8;
                 let cap = rows * width + if missing { validity_bound } else { 0 };
-                let col = inspect().materialize(cap, None).unwrap();
+                let col = inspect().materialize(volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap();
                 if cap > 0 {
-                    let error = inspect().materialize(cap - 1, None).unwrap_err();
+                    let error = inspect().materialize(volas_core::MemoryBudget::with_cap(Some(cap - 1)), None).unwrap_err();
                     assert!(error.is_instance_of::<PyMemoryError>(py), "{name}: {error}");
                 }
                 let budget = inspect().budget();
@@ -94,7 +94,7 @@ arr.tolist = public_values
 
         let peak = (3 * crate::sequence::LIST_SLOT + 3 * (8 + 4) + 2 * 8) as u64;
         for (plan, cap) in [(short, peak - 1), (enough, peak)] {
-            let error = plan.build(cap, None).unwrap_err();
+            let error = plan.build(volas_core::MemoryBudget::with_cap(Some(cap)), None).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), "pandas masked array is missing its _mask buffer");
             assert_eq!(calls.len().unwrap(), 0);
@@ -120,12 +120,12 @@ source = pd.arrays.FloatingArray(np.array([np.nan, np.inf], dtype=np.float32),
         let array = module.getattr("source").unwrap();
         let inspect = |mode| PandasColumnPlan::inspect(&ctx, &array, false, mode).unwrap();
 
-        let dense = inspect(None).materialize(8, None).unwrap();
+        let dense = inspect(None).materialize(volas_core::MemoryBudget::with_cap(Some(8)), None).unwrap();
         assert_eq!(dense.na_count(), 0);
         assert_eq!(dense.nan_count(), 1);
-        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(15, None).unwrap_err();
+        let error = inspect(Some(FloatNaNMode::AsNA)).materialize(volas_core::MemoryBudget::with_cap(Some(15)), None).unwrap_err();
         assert!(error.is_instance_of::<PyMemoryError>(py));
-        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(16, None).unwrap();
+        let masked = inspect(Some(FloatNaNMode::AsNA)).materialize(volas_core::MemoryBudget::with_cap(Some(16)), None).unwrap();
         assert_eq!(masked.na_count(), 1);
         assert_eq!(masked.nan_count(), 0);
         assert_eq!(masked.get_f64(1), f64::INFINITY);

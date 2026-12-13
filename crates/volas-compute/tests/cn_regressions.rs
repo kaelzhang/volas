@@ -30,7 +30,7 @@ fn write_ring_state_rejects_short_scalar_window_kernel_without_panicking() {
     let bytes = RingBuffer::required_bytes(&layouts).unwrap();
     let mut ws = StateWorkspace::admit("ring test", 1, bytes, &mut budget).unwrap();
     let mut res = ws.claim(1, bytes).unwrap();
-    fn noop(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) {}
+    fn noop(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) -> volas_core::Result<()> { Ok(()) }
     let ring = RingBuffer::open(&layouts, &seeds, 64, noop, &mut res).unwrap().unwrap();
     let mut out = vec![0.0; 64];
     let result = write_ring_state(ring.snapshot(RingRow::Last), 0..2, &mut out);

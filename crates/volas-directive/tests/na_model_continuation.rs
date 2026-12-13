@@ -261,7 +261,7 @@ fn truncation_and_compaction_keep_absolute_anchors() {
     let values: Vec<_> = (1..=1600).map(|row| Some(f64::from(row))).collect();
     let raw = frame(&values);
     let data = checkpoints::with_origin(raw.clone(), 100);
-    let mut cached = data.clone();
+    let mut cached = data.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let node = directive("ema:2");
     let opts = IndicatorOptions::default();
     let (full, _, _, _) = execute_with_states_and_anchors(&raw, &node, opts).unwrap();
@@ -323,10 +323,10 @@ fn stale_recompute_restarts_at_the_retained_origin_only_when_rewriting_from_zero
     let values = execute(original.frame(), &node, options).unwrap().slice(1, original.height())
         .unwrap();
     // Install the preserved range without keeping a lead so the stale column uses recompute_stale.
-    retained.publish_computed(CACHE, CachePublication::Install {
+    retained.publish_computed_in(CACHE, CachePublication::Install {
         values, directive: node, reach, states: [None, None], anchors: Vec::new(),
         options, binding_key, source_binding: Some(source_binding),
-    }).unwrap();
+    }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(retained.origin(), 91);
     assert_eq!(retained.lead_rows(), 0);
     assert_eq!(retained.computed_since(CACHE), Some(90));
@@ -462,14 +462,14 @@ fn only_the_same_source_prefix_can_continue_or_publish() {
     let (value, next) = resume(&same, &node, &captured, 3..4, 0);
     assert_same(&value, &eval(&same, "ema:2").slice(3, 4).unwrap());
     assert_eq!(next.binding().covered, 0..4);
-    let mut same_live = source.clone();
+    let mut same_live = source.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     same_live.append_rows(&new, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let captured_live = checkpoints::rebind(&source, &node, captured.clone());
     assert!(same_live.proves_checkpoint(captured_live.binding()));
     other.append_rows(&new, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!other.proves_checkpoint(captured_live.binding()));
 
-    let mut revised = source.clone();
+    let mut revised = source.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     revised.append_folded(&frame(&[Some(9.0)]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     revised.append_rows(&new, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!revised.proves_checkpoint(captured_live.binding()));
@@ -579,8 +579,13 @@ fn mavp_carries_an_unselected_stage_through_a_head_cut() {
     let tail = retained.frame().column(CACHE).unwrap();
     assert_same(tail, &full.slice(6, 9).unwrap());
     assert!(tail.is_valid(2) && tail.get_f64(2).is_nan());
-    let point = volas_directive::exec::checkpoint_cached(&retained, CACHE)
-        .unwrap().unwrap();
+    let point = volas_directive::exec::checkpoint_cached(
+        &retained,
+        CACHE,
+        &mut volas_core::MemoryBudget::host_default(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(point.at, 38);
 }
 
@@ -886,7 +891,13 @@ fn non_default_cache_endpoint_keeps_its_published_binding() {
     };
     let node = directive("ema:2");
     install(&mut data, &node, options);
-    let point = volas_directive::exec::checkpoint_cached(&data, CACHE).unwrap().unwrap();
+    let point = volas_directive::exec::checkpoint_cached(
+        &data,
+        CACHE,
+        &mut volas_core::MemoryBudget::host_default(),
+    )
+    .unwrap()
+    .unwrap();
     let binding = data.computed_state_binding(CACHE, false).unwrap();
     assert_eq!(point.binding(), binding);
     assert_eq!(point.binding().options, options);

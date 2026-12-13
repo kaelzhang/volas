@@ -11,7 +11,7 @@ pub use indexed::SlidingWideSums;
 use std::mem::size_of;
 
 use crate::wide::{Wide, WideSum};
-use crate::SpillExhausted;
+use crate::{SpillBudget, SpillExhausted};
 
 use super::{charge, shifted::NonFinite};
 #[cfg(any(test, volas_test_work))]
@@ -285,19 +285,29 @@ impl SlidingWideSum {
 
     /// Read the mean using the current window length and IEEE special values.
     pub fn mean(&self) -> Wide {
-        self.read(self.len(), false)
+        self.read(self.len())
     }
 
     /// Read the finite sum rounded once to an extended value.
     pub fn total(&self) -> Wide {
-        self.read(1, false)
+        self.read(1)
     }
 
-    pub(super) fn ordered_mean(&self) -> Wide {
-        self.read(self.len(), true)
+    pub(super) fn ordered_mean(&self, budget: Option<&SpillBudget>) -> Result<Wide, SpillExhausted> {
+        if self.cursor.counts.special.any() {
+            Ok(Wide::of(self.cursor.counts.special.special()))
+        } else if self.is_empty() {
+            Ok(Wide::of(0.0))
+        } else if self.cursor.counts.negative_zero == self.len() {
+            Ok(Wide::of(-0.0))
+        } else if self.sparse.is_active() {
+            Ok(self.sparse.mean(self.len()))
+        } else {
+            self.sum.ordered_mean(self.len(), budget)
+        }
     }
 
-    fn read(&self, count: usize, ordered: bool) -> Wide {
+    fn read(&self, count: usize) -> Wide {
         if self.cursor.counts.special.any() {
             Wide::of(self.cursor.counts.special.special())
         } else if self.is_empty() {
@@ -306,8 +316,6 @@ impl SlidingWideSum {
             Wide::of(-0.0)
         } else if self.sparse.is_active() {
             self.sparse.mean(count)
-        } else if ordered {
-            self.sum.ordered_mean(count)
         } else {
             self.sum.compact_mean::<{ COMPACT_TERMS + 4 }>(count)
         }

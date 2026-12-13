@@ -40,7 +40,7 @@ fn decode<'a>(words: &'a [f64], seeds: &mut [RingSeed<'a>]) -> Option<()> {
     Some(())
 }
 
-fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
     let node = snapshot.node(0).unwrap();
     assert_eq!(node.count, REACH);
     let tail = node.tails[0].unwrap();
@@ -55,13 +55,14 @@ fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
     }
     words[REACH..2 * REACH].copy_from_slice(node.positions);
     words[WIDTH - 1] = node.kernel[0];
+    Ok(())
 }
 
 fn open_ring(
     words: &[f64],
     layouts: &[RingLayout],
     decode_fn: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
-    encode_fn: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
+    encode_fn: volas_compute::ring::RingEncode,
 ) -> Result<Option<RingBuffer>> {
     let mut seeds = vec![RingSeed::default(); layouts.len()];
     if decode_fn(words, &mut seeds).is_none() {
@@ -75,7 +76,7 @@ fn open_ring(
 
 fn snapshot_bits(ring: &RingBuffer, row: RingRow) -> Vec<u64> {
     let mut out = vec![0.0; ring.snapshot_len(row)];
-    ring.write_snapshot(row, &mut out);
+    ring.write_snapshot(row, &mut out).unwrap();
     out.iter().map(|word| word.to_bits()).collect()
 }
 
@@ -170,7 +171,7 @@ fn staging_kernel_words_has_constant_traffic_for_a_fixed_edit() {
                 seeds[0].tails[0] = Some(RingTail::from_snapshot(&[], &[]).ok()?);
                 Some(())
             },
-            |_, _| {},
+            |_, _| Ok(()),
         )
         .unwrap()
         .unwrap();
@@ -263,8 +264,9 @@ fn a_prevalidated_kernel_pair_opens_in_one_charged_owner() {
     let current = [5.0; WORDS];
     let mut prior = [3.0; WORDS];
     prior[WORDS - 1] = -0.0;
-    let encode_k = |snapshot: RingSnapshot<'_>, out: &mut [f64]| {
+    let encode_k = |snapshot: RingSnapshot<'_>, out: &mut [f64]| -> Result<()> {
         out.copy_from_slice(snapshot.node(0).unwrap().kernel);
+        Ok(())
     };
     let bytes = RingLayout::HEADER_BYTES + layout.live_bytes().unwrap();
     assert_eq!(bytes, RingBuffer::required_bytes(&[layout]).unwrap());

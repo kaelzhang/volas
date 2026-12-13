@@ -117,7 +117,7 @@ fn cached_after_append(name: &str) -> LiveFrame {
         volas_directive::exec::execute_for_live_cache(df.frame(), &node, Default::default(), 0)
             .unwrap();
     let proof = checkpoints::binding(&df, &node, 0, df.height());
-    df.publish_computed(
+    df.publish_computed_in(
         name,
         CachePublication::Install {
             values,
@@ -129,7 +129,7 @@ fn cached_after_append(name: &str) -> LiveFrame {
             binding_key: proof.key.clone(),
             source_binding: Some(proof),
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     df.append_rows(&frame(vec![8.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     df

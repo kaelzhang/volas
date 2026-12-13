@@ -224,7 +224,7 @@ fn mavp_dense_wma_and_sma_recovery_respect_request_budget() {
 
     for matype in [2, 0] {
         let codec = IndicatorCodec::new(
-            IndicatorKernel::Mavp { min_period: period - 1, max_period: period, matype },
+            IndicatorKernel::Mavp { min_period: period - 1, max_period: period, matype: crate::raw::indicators::MaKind::from_matype(matype).unwrap() },
             IndicatorOptions::default(),
         )
         .unwrap();
@@ -583,12 +583,13 @@ fn group_wide_ring_recoveries_respect_request_budget() {
     assert_eq!(tight.committed(), 0);
     assert!(indicators::chop(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
 
-    // TTM Squeeze momentum & on
-    let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_momentum(&ord_h, &ord_l, &ord_c, period, 0, opts, b));
+    // TTM Squeeze momentum & on (use period = 12 so lookback 2*12-2 = 22 < n = 32)
+    let sq_period = 12;
+    let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_momentum(&ord_h, &ord_l, &ord_c, sq_period, 0, opts, b));
     let mut tight = MemoryBudget::with_cap(Some(cap));
-    assert!(matches!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    assert!(matches!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, sq_period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
     assert_eq!(tight.committed(), 0);
-    assert!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
+    assert!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, sq_period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
 
     let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_on(&ord_h, &ord_l, &ord_c, period, 2.0, 1.5, 0, opts, b));
     let mut tight = MemoryBudget::with_cap(Some(cap));
@@ -839,30 +840,31 @@ fn ichimoku_senkou_admits_suffix_buffer_against_budget() {
     let opts = IndicatorOptions::default();
 
     // Measure exact budget consumed by SenkouB with small senkou_b (suffix = 32 B)
-    // vs large senkou_b = n (suffix = n * 16 = 1024 B).
+    // vs large senkou_b = w (suffix = w * 16 = 512 B) while keeping lookback < n.
+    let w = 32;
     let mut probe = MemoryBudget::with_cap(Some(1 << 20));
-    let _ = crate::indicators::ichimoku(&high, &low, &close, 9, 26, n, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut probe).unwrap();
+    let _ = crate::indicators::ichimoku(&high, &low, &close, 8, 16, w, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut probe).unwrap();
     let base_output = probe.limit() - probe.remaining();
 
-    // Budget that covers output + 2 * n * 8 + overhead, but NOT the n * 16 van Herk suffix buffer.
-    // Specifically: output + 2 * n * 8 + 512 < output + 2 * n * 8 + 1024.
+    // Budget that covers output + 1 * n * 8 + overhead (single-allocation `dense_output`),
+    // but NOT the w * 16 = 512 B van Herk suffix buffer.
     let line = (n * size_of::<f64>()) as u64;
-    let tight_b = base_output as u64 + 2 * line + 512;
+    let tight_b = base_output as u64 + line + 256;
     let mut budget_b = MemoryBudget::with_cap(Some(tight_b));
     assert!(
         matches!(
-            crate::indicators::ichimoku(&high, &low, &close, 9, 26, n, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut budget_b),
+            crate::indicators::ichimoku(&high, &low, &close, 8, 16, w, crate::indicators::IchimokuLine::SenkouB, 0, opts, &mut budget_b),
             Err(VolasError::Memory(_))
         ),
         "ichimoku SenkouB must admit van Herk suffix buffer against budget"
     );
 
-    // Same for SenkouA with kijun = n (4 lines + n * 16 suffix).
-    let tight_a = base_output as u64 + 4 * line + 512;
+    // Same for SenkouA with kijun = w (3 scratch lines + output + w * 16 suffix).
+    let tight_a = base_output as u64 + 3 * line + 256;
     let mut budget_a = MemoryBudget::with_cap(Some(tight_a));
     assert!(
         matches!(
-            crate::indicators::ichimoku(&high, &low, &close, 8, n, n, crate::indicators::IchimokuLine::SenkouA, 0, opts, &mut budget_a),
+            crate::indicators::ichimoku(&high, &low, &close, 8, w, w, crate::indicators::IchimokuLine::SenkouA, 0, opts, &mut budget_a),
             Err(VolasError::Memory(_))
         ),
         "ichimoku SenkouA must admit van Herk suffix buffer against budget"

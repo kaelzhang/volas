@@ -57,8 +57,8 @@ impl Default for ReadCsvOptions {
 ///
 /// # Errors
 ///
-/// Returns [`VolasError::Value`] if `opts.delimiter` is a reserved byte (`"`, `\r`, `\n`),
-/// [`VolasError::Io`] on file read failure, [`VolasError::Parse`] on malformed CSV, or
+/// Returns [`VolasError::Value`] if `opts.delimiter` is a reserved byte (`"`, `\r`, `\n`) or
+/// the CSV is malformed, [`VolasError::Io`] on file read failure, or
 /// [`VolasError::Memory`] if the file exceeds the host memory budget.
 pub fn read_csv(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<DataFrame> {
     read_csv_table(path, opts)?.into_frame(&[], None)

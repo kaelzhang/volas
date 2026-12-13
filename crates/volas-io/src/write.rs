@@ -119,7 +119,8 @@ impl Default for WriteCsvOptions<'static> {
 ///
 /// # Errors
 ///
-/// Returns [`VolasError::Value`] if `opts.sep` is a reserved byte (`"`, `\r`, `\n`) or
+/// Returns [`VolasError::Value`] if `opts.sep` is a reserved byte (`"`, `\r`, `\n`) or no
+/// fields are selected (`!opts.index` with zero columns), [`VolasError::Index`] if
 /// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] on write failure.
 pub fn write_csv(
     frame: &DataFrame,
@@ -134,7 +135,8 @@ pub fn write_csv(
 ///
 /// # Errors
 ///
-/// Returns [`VolasError::Value`] if `opts.sep` is a reserved byte (`"`, `\r`, `\n`) or
+/// Returns [`VolasError::Value`] if `opts.sep` is a reserved byte (`"`, `\r`, `\n`) or no
+/// fields are selected (`!opts.index` with zero columns), [`VolasError::Index`] if
 /// `opts.columns` contains an out-of-bounds position, or [`VolasError::Io`] if creating or
 /// writing `path` fails.
 pub fn write_csv_path(frame: &DataFrame, path: &Path, opts: &WriteCsvOptions<'_>) -> Result<()> {

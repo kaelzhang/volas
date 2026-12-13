@@ -33,7 +33,7 @@ impl WindowState {
         }
         let too_large = || {
             VolasError::Value(format!(
-                "window={window} with max_lookback={lookback} is too large: the frame could not \
+                "window={window} with lookback={lookback} is too large: the frame could not \
                  count the rows it retains"
             ))
         };
@@ -61,9 +61,7 @@ impl WindowState {
         window: usize,
         directives: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self> {
-        if window == 0 {
-            return Err(VolasError::Value("window must be a positive integer".into()));
-        }
+        let _ = Self::new(window, 0)?;
         let mut max = 0usize;
         let mut any = false;
         for d in directives {
@@ -79,14 +77,20 @@ impl WindowState {
         Self::new(window, max)
     }
 
-    /// Lookback margin declared by `node` when constructing a bounded frame
-    /// (covers both lookback and replacement-row resume reach).
+    /// Lookback margin derived from a declared directive at bounded-frame construction
+    /// (`lookback.max(resume)`). Intentionally includes `resume` for every history class
+    /// so the frame's hidden margin covers both evaluation lookback and forming-row
+    /// replacement reach; see [`Self::kept_margin`] for post-construction admission.
     fn declared_margin(node: &Ast) -> usize {
         let reach = crate::lookback::reach(node);
         reach.lookback.max(reach.resume)
     }
 
-    /// Lookback margin required to keep `node` on a bounded frame.
+    /// Lookback margin required to keep `node` on an already-configured bounded frame.
+    /// Intentionally differs from [`Self::declared_margin`]: recursive directives require
+    /// `lookback.max(resume)` so compaction checkpoints survive forming-row replacement,
+    /// whereas non-recursive directives (`Window`/`Accumulating`/`Counted`) can restart
+    /// from the retained window and only require `reach.lookback`.
     pub fn kept_margin(node: &Ast) -> usize {
         let reach = crate::lookback::reach(node);
         if reach.history.recursive() {
@@ -100,11 +104,7 @@ impl WindowState {
     pub fn check_kept(&self, node: &Ast, text: &str) -> Result<()> {
         let lookback = Self::kept_margin(node);
         if lookback > self.lookback {
-            return Err(VolasError::Value(format!(
-                "cannot keep '{text}' on a windowed frame with max_lookback={}: it reads {lookback} \
-                 rows before each row. Declare it in max_lookback, or drop the column first.",
-                self.lookback
-            )));
+            return Err(kept_margin_error(text, self.lookback, lookback));
         }
         Ok(())
     }
@@ -190,7 +190,7 @@ impl WindowState {
             let lookback = Self::kept_margin(node);
             if lookback > self.lookback {
                 return Err(refuse(format!(
-                    "it keeps {} rows before each row (max_lookback), and the cached column '{name}' reads {lookback}",
+                    "it keeps {} rows before each row, and the cached column '{name}' reads {lookback}",
                     self.lookback
                 )));
             }
@@ -225,10 +225,17 @@ fn carried_origin_overflow(origin: usize, height: usize) -> VolasError {
 
 #[cold]
 #[inline(never)]
+fn kept_margin_error(text: &str, kept: usize, required: usize) -> VolasError {
+    VolasError::Value(format!(
+        "cannot keep '{text}' on a windowed frame with lookback={kept}: it reads {required} \
+         rows before each row. Declare it in the window lookback, or drop the column first."
+    ))
+}
+
+#[cold]
+#[inline(never)]
 fn missing_directive_declaration() -> VolasError {
-    VolasError::Value(
-        "non-default indicator options require a directive in columns or max_lookback".into(),
-    )
+    VolasError::Value("non-default indicator options require a declared directive".into())
 }
 
 /// Lookback configuration for a bounded [`LiveFrame`]: either an explicit
@@ -272,19 +279,9 @@ impl BoundedOptions {
         lookback: BoundedLookback,
         options: IndicatorOptions,
     ) -> Result<Self> {
-        if window == 0 {
-            return Err(VolasError::Value("window must be a positive integer".into()));
-        }
         let (state, declared) = match lookback {
             BoundedLookback::Count(count) => (WindowState::new(window, count)?, Vec::new()),
             BoundedLookback::Directives(inds) => {
-                if inds.is_empty() {
-                    return Err(VolasError::Value(
-                        "max_lookback=[] declares no directive — pass the directives the frame \
-                         computes, or an int (max_lookback=0 for none)"
-                            .into(),
-                    ));
-                }
                 let state =
                     WindowState::from_directives(window, inds.iter().map(String::as_str))?;
                 (state, inds)
@@ -312,35 +309,39 @@ impl BoundedOptions {
         )
     }
 
-    /// Require that at least one declared entry binds to a computed directive
-    /// (not only plain data columns). Used when non-default [`IndicatorOptions`]
-    /// are supplied.
-    pub fn require_directive(&mut self) -> Result<()> {
-        if self.declared.is_empty() {
-            return Err(missing_directive_declaration());
-        }
-        self.require_directive = true;
-        Ok(())
-    }
-
-    /// Enforce [`Self::require_directive`] on an optional [`BoundedOptions`],
-    /// rejecting `None` or an empty declaration list with the standard error.
+    /// Enforce that at least one declared entry binds to a computed directive
+    /// on an optional [`BoundedOptions`], rejecting `None` or an empty declaration
+    /// list with [`BoundedError::MissingDirectiveDeclaration`].
     #[doc(hidden)]
-    pub fn require_directive_in(bounds: &mut Option<Self>) -> Result<()> {
+    pub fn require_directive_in(
+        bounds: &mut Option<Self>,
+    ) -> std::result::Result<(), BoundedError> {
         let bounds = bounds
             .as_mut()
             .filter(|bounds| !bounds.declared.is_empty())
-            .ok_or_else(missing_directive_declaration)?;
+            .ok_or(BoundedError::MissingDirectiveDeclaration)?;
         bounds.require_directive = true;
         Ok(())
     }
 }
 
+/// Structured cause of a [`BoundRejection`].
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundRejectionKind {
+    WindowLookback { required: usize, kept: usize },
+    Accumulating,
+    Counted,
+    Recursive { capacity: usize },
+}
+
 /// Structured reason why a directive cannot be computed on-demand on a bounded [`LiveFrame`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundRejection {
-    /// Language-neutral explanation of why the directive exceeds the bounded frame's policy.
-    pub reason: String,
+    /// Original directive text as requested by the caller.
+    pub text: String,
+    /// Structured reason the directive exceeds the bounded frame's policy.
+    pub kind: BoundRejectionKind,
     /// Canonical directive spelling.
     pub canonical: String,
     /// Whether the directive is already materialized as a computed column on the frame.
@@ -349,28 +350,114 @@ pub struct BoundRejection {
     pub window: usize,
 }
 
-impl BoundRejection {
-    /// Language-neutral [`VolasError`] describing the rejection.
-    pub fn into_error(self, text: &str) -> VolasError {
-        if self.is_declared {
+impl From<BoundRejection> for VolasError {
+    fn from(rejection: BoundRejection) -> Self {
+        let reason = match rejection.kind {
+            BoundRejectionKind::WindowLookback { required, kept } => format!(
+                "it reads {required} rows before each row, more than the {kept} rows kept"
+            ),
+            BoundRejectionKind::Accumulating => {
+                "it carries a running accumulator (a class-2 directive)".to_string()
+            }
+            BoundRejectionKind::Counted => {
+                "it counts a run of rows (a class-3 directive)".to_string()
+            }
+            BoundRejectionKind::Recursive { capacity } => format!(
+                "each of its values depends on every row before it, and the frame keeps only its \
+                 last {capacity} rows"
+            ),
+        };
+        if rejection.is_declared {
             VolasError::Value(format!(
-                "cannot compute '{text}' from this windowed frame's rows: {}. It is declared — \
+                "cannot compute '{}' from this windowed frame's rows: {reason}. It is declared — \
                  read its column '{}'.",
-                self.reason, self.canonical
+                rejection.text, rejection.canonical
             ))
         } else {
             VolasError::Value(format!(
-                "cannot compute '{text}' on this windowed frame: {}. Declare it when constructing \
+                "cannot compute '{}' on this windowed frame: {reason}. Declare it when constructing \
                  the frame, or compute it on an unbounded frame.",
-                self.reason
+                rejection.text
             ))
+        }
+    }
+}
+
+/// Structured conflict when a declared directive's canonical column name collides with
+/// a physical data column (either by exact name or shared directive identity).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclarableConflict {
+    pub text: String,
+    pub canonical: String,
+    pub data_column: String,
+}
+
+impl From<DeclarableConflict> for VolasError {
+    fn from(conflict: DeclarableConflict) -> Self {
+        if conflict.data_column == conflict.canonical {
+            VolasError::Value(format!(
+                "cannot declare '{}': its column name '{}' is a data column of this frame. \
+                 Rename the data column or declare another directive.",
+                conflict.text, conflict.canonical
+            ))
+        } else {
+            VolasError::Value(format!(
+                "cannot declare '{}': its column name '{}' shares directive identity with data \
+                 column '{}' of this frame. Rename the data column or declare another directive.",
+                conflict.text, conflict.canonical, conflict.data_column
+            ))
+        }
+    }
+}
+
+/// Structured domain error returned by bounded-frame construction (`into_bounded` / `bounded_with`),
+/// allowing language bindings to format binding-specific hints while keeping `volas-directive`
+/// language-neutral.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum BoundedError {
+    DeclarableConflict(DeclarableConflict),
+    KeptMarginExceeded {
+        text: String,
+        kept: usize,
+        required: usize,
+    },
+    MissingDirectiveDeclaration,
+    Core(VolasError),
+}
+
+impl From<VolasError> for BoundedError {
+    fn from(err: VolasError) -> Self {
+        Self::Core(err)
+    }
+}
+
+impl From<DeclarableConflict> for BoundedError {
+    fn from(conflict: DeclarableConflict) -> Self {
+        Self::DeclarableConflict(conflict)
+    }
+}
+
+impl From<BoundedError> for VolasError {
+    fn from(err: BoundedError) -> Self {
+        match err {
+            BoundedError::DeclarableConflict(conflict) => conflict.into(),
+            BoundedError::KeptMarginExceeded {
+                text,
+                kept,
+                required,
+            } => kept_margin_error(&text, kept, required),
+            BoundedError::MissingDirectiveDeclaration => missing_directive_declaration(),
+            BoundedError::Core(err) => err,
         }
     }
 }
 
 impl LiveFrame {
     /// Construct a bounded [`LiveFrame`] that keeps the last `window` logical rows
-    /// plus the hidden lookback margin derived from `declared`.
+    /// plus the hidden lookback margin derived from `declared`. Commits the resulting
+    /// frame's resident bytes to `budget`.
     ///
     /// A bounded frame exposes at most `window` logical rows via
     /// [`LiveFrame::logical_range`], while retaining an additional hidden margin
@@ -402,7 +489,7 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let spec = BoundedOptions::from_directives(window, declared, options)?;
-        Self::bounded_with(frame, spec, budget)
+        Self::bounded_with(frame, spec, budget).map_err(VolasError::from)
     }
 
     /// Construct a bounded [`LiveFrame`] from pre-validated [`BoundedOptions`]
@@ -413,13 +500,17 @@ impl LiveFrame {
         frame: DataFrame,
         options: BoundedOptions,
         budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        Self::new(frame)?.into_bounded(options, budget)
+    ) -> std::result::Result<Self, BoundedError> {
+        let mut scope = budget.scope();
+        let live = Self::new(frame)?.into_bounded(options, &mut scope)?;
+        let after = live.retained_bytes();
+        scope.commit_resident_change(live.height(), 0, after, "live frame")?;
+        Ok(live)
     }
 
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
-    /// validating schema identities, installing the window, materializing
-    /// declared directives, and running initial compaction if past the drop bound.
+    /// installing the window, materializing declared directives, and running
+    /// initial compaction if past the drop bound.
     #[doc(hidden)]
     pub fn into_bounded(
         mut self,
@@ -430,9 +521,8 @@ impl LiveFrame {
             require_directive,
         }: BoundedOptions,
         budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        super::namespace::validate_schema(&self)?;
-        self.install_window(state)?;
+    ) -> std::result::Result<Self, BoundedError> {
+        self.install_window_structured(state, budget)?;
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
             let parsed = crate::parse(text)?;
@@ -440,13 +530,22 @@ impl LiveFrame {
             if matches!(node.node(), crate::types::Node::Data(_)) {
                 continue;
             }
-            self.check_kept(&node, text)?;
+            if let Some(w) = self.window.as_ref() {
+                let required = WindowState::kept_margin(&node);
+                if required > w.lookback() {
+                    return Err(BoundedError::KeptMarginExceeded {
+                        text: text.clone(),
+                        kept: w.lookback(),
+                        required,
+                    });
+                }
+            }
             let storage = crate::stringify(&node);
             self.check_declarable(&storage, text)?;
             nodes.push((storage, node));
         }
         if require_directive && nodes.is_empty() {
-            return Err(missing_directive_declaration());
+            return Err(BoundedError::MissingDirectiveDeclaration);
         }
         for (canonical, node) in &nodes {
             if self.is_computed(canonical) {
@@ -460,37 +559,50 @@ impl LiveFrame {
         Ok(self)
     }
 
-    fn check_declarable(&self, canonical: &str, text: &str) -> Result<()> {
+    fn check_declarable(
+        &self,
+        canonical: &str,
+        text: &str,
+    ) -> std::result::Result<(), DeclarableConflict> {
         let Some(actual) = super::namespace::data_column_name(self, canonical, true) else {
             return Ok(());
         };
-        if actual == canonical {
-            return Err(VolasError::Value(format!(
-                "cannot declare '{text}': its column name '{canonical}' is a data column of this \
-                 DataFrame. Rename the data column — df.rename(columns={{'{canonical}': \
-                 '{canonical}_data'}}) — or declare another directive."
-            )));
+        Err(DeclarableConflict {
+            text: text.to_owned(),
+            canonical: canonical.to_owned(),
+            data_column: actual,
+        })
+    }
+
+    fn install_window_structured(
+        &mut self,
+        state: WindowState,
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<(), BoundedError> {
+        for name in self.frame.names() {
+            if let Some(directive) = self.computed_directive(name) {
+                let required = WindowState::kept_margin(directive);
+                if required > state.lookback() {
+                    return Err(BoundedError::KeptMarginExceeded {
+                        text: name.clone(),
+                        kept: state.lookback(),
+                        required,
+                    });
+                }
+            }
         }
-        Err(VolasError::Value(format!(
-            "cannot declare '{text}': its column name '{canonical}' shares directive identity \
-             with data column '{actual}' of this DataFrame. Rename the data column — \
-             df.rename(columns={{'{actual}': '{actual}_data'}}) — or declare another directive."
-        )))
+        let staged = self.stage_carried_checkpoints(budget)?;
+        self.commit_carried_checkpoints(staged)?;
+        self.set_window(state);
+        Ok(())
     }
 
     /// Install a bounded [`WindowState`], verify every already-cached computed column fits
-    /// within its lookback margin, and seed checkpoints for carried states.
+    /// within its lookback margin, and seed checkpoints for carried states within `budget`.
     #[doc(hidden)]
-    pub fn install_window(&mut self, state: WindowState) -> Result<()> {
-        for name in self.frame.names() {
-            if let Some(directive) = self.computed_directive(name) {
-                state.check_kept(directive, name)?;
-            }
-        }
-        let staged = self.stage_carried_checkpoints()?;
-        self.set_window(state);
-        self.commit_carried_checkpoints(staged);
-        Ok(())
+    pub fn install_window(&mut self, state: WindowState, budget: &mut MemoryBudget) -> Result<()> {
+        self.install_window_structured(state, budget)
+            .map_err(VolasError::from)
     }
 
     /// Verify that `node` fits within this frame's bounded lookback margin (no-op when unbounded).
@@ -505,44 +617,36 @@ impl LiveFrame {
     /// Check whether a directive requested after construction can be computed on-demand
     /// on this frame, returning a structured [`BoundRejection`] if refused.
     #[doc(hidden)]
-    pub fn check_bound_admission(&self, bound: &Ast) -> std::result::Result<(), BoundRejection> {
+    pub fn check_bound_admission(
+        &self,
+        bound: &Ast,
+        text: &str,
+    ) -> std::result::Result<(), BoundRejection> {
         let Some(w) = self.window.as_ref() else {
             return Ok(());
         };
         let reach = crate::lookback::reach(bound);
-        let reason = match reach.history {
+        let kind = match reach.history {
             History::Window if reach.lookback <= w.lookback() => return Ok(()),
-            History::Window => format!(
-                "it reads {} rows before each row, more than the {} it keeps (max_lookback)",
-                reach.lookback,
-                w.lookback()
-            ),
-            History::Accumulating => {
-                "it carries a running accumulator (a class-2 directive)".to_string()
-            }
-            History::Counted => "it counts a run of rows (a class-3 directive)".to_string(),
-            History::Recursive => format!(
-                "each of its values depends on every row before it, and the frame keeps only its \
-                 last {} rows",
-                w.capacity()
-            ),
+            History::Window => BoundRejectionKind::WindowLookback {
+                required: reach.lookback,
+                kept: w.lookback(),
+            },
+            History::Accumulating => BoundRejectionKind::Accumulating,
+            History::Counted => BoundRejectionKind::Counted,
+            History::Recursive => BoundRejectionKind::Recursive {
+                capacity: w.capacity(),
+            },
         };
         let canonical = crate::stringify(bound);
         let is_declared = self.is_computed(&canonical);
         Err(BoundRejection {
-            reason,
+            text: text.to_owned(),
+            kind,
             canonical,
             is_declared,
             window: w.window(),
         })
-    }
-
-    /// Validate whether a directive requested after construction can be computed on-demand
-    /// on this frame, returning a language-neutral [`VolasError`] on refusal.
-    #[doc(hidden)]
-    pub fn admit_bound(&self, bound: &Ast, text: &str) -> Result<()> {
-        self.check_bound_admission(bound)
-            .map_err(|rejection| rejection.into_error(text))
     }
 
     /// Prepare a whole-column assignment over visible rows, returning the physical column
@@ -583,7 +687,7 @@ impl LiveFrame {
         let hidden_msg = || {
             format!(
                 "cannot assign {dtype} values to column '{name}' of a windowed frame: its \
-                 hidden rows (the max_lookback margin) hold values {dtype} cannot hold exactly"
+                 hidden lookback margin holds values {dtype} cannot hold exactly"
             )
         };
         let (mut col, protected_rows) = match self.frame.column(name) {
@@ -663,49 +767,59 @@ mod tests {
         live.set_window(WindowState::new(4, 5).unwrap());
 
         let within = bind_ast(&live, "mom:5");
-        assert!(live.admit_bound(&within, "mom:5").is_ok());
+        assert!(live.check_bound_admission(&within, "mom:5").is_ok());
 
         let past = bind_ast(&live, "mom:6");
-        let rej = live.check_bound_admission(&past).unwrap_err();
+        let rej = live.check_bound_admission(&past, "mom:6").unwrap_err();
         assert!(!rej.is_declared);
         assert_eq!(rej.window, 4);
-        assert!(rej.reason.contains("reads 6 rows before each row, more than the 5"));
+        assert_eq!(rej.kind, BoundRejectionKind::WindowLookback { required: 6, kept: 5 });
 
         let acc = bind_ast(&live, "ma:4");
-        let rej = live.check_bound_admission(&acc).unwrap_err();
-        assert!(rej.reason.contains("class-2 directive"));
+        let rej = live.check_bound_admission(&acc, "ma:4").unwrap_err();
+        assert_eq!(rej.kind, BoundRejectionKind::Accumulating);
 
         let counted = bind_ast(&live, "increase:3");
-        let rej = live.check_bound_admission(&counted).unwrap_err();
-        assert!(rej.reason.contains("class-3 directive"));
+        let rej = live.check_bound_admission(&counted, "increase:3").unwrap_err();
+        assert_eq!(rej.kind, BoundRejectionKind::Counted);
 
         let carried = bind_ast(&live, "ema:5");
-        let rej = live.check_bound_admission(&carried).unwrap_err();
-        assert!(rej.reason.contains("depends on every row before it"));
-        let err = live.admit_bound(&carried, "ema:5").unwrap_err();
-        assert!(matches!(err, VolasError::Value(ref m) if !m.contains("DataFrame(") && !m.contains("df[")));
+        let rej = live.check_bound_admission(&carried, "ema:5").unwrap_err();
+        assert_eq!(rej.kind, BoundRejectionKind::Recursive { capacity: 9 });
+        let err = VolasError::from(rej);
+        assert!(matches!(
+            err,
+            VolasError::Value(ref m)
+                if !m.contains("DataFrame(") && !m.contains("df[") && !m.contains("max_lookback")
+        ));
     }
 
     #[test]
     fn install_window_rejects_existing_cached_column_exceeding_margin() {
         let mut live = sample_live(10);
         let ast = bind_ast(&live, "ma:8");
+        let mut budget = volas_core::MemoryBudget::host_default();
         live.install_computed(
             "ma:8",
             ast,
             IndicatorOptions::default(),
-            &mut volas_core::MemoryBudget::host_default(),
+            &mut budget,
         )
         .unwrap();
 
-        let err = live.install_window(WindowState::new(3, 5).unwrap()).unwrap_err();
+        let err = live
+            .install_window(WindowState::new(3, 5).unwrap(), &mut budget)
+            .unwrap_err();
         assert!(matches!(
             err,
-            VolasError::Value(ref m) if m.contains("cannot keep 'ma:8' on a windowed frame with max_lookback=5")
+            VolasError::Value(ref m)
+                if m.contains("cannot keep 'ma:8' on a windowed frame with lookback=5")
+                    && !m.contains("max_lookback")
         ));
         assert!(live.window().is_none());
 
-        live.install_window(WindowState::new(3, 7).unwrap()).unwrap();
+        live.install_window(WindowState::new(3, 7).unwrap(), &mut budget)
+            .unwrap();
         assert_eq!(live.window().unwrap().lookback(), 7);
     }
 

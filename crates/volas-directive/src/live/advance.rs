@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use volas_compute::ring::{RingLayout, RingSeed, RingSnapshot, RingStep};
+use volas_compute::ring::{RingLayout, RingSeed, RingStep};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{DType, MemoryBudget, Result, Scalar, VolasError};
 
@@ -171,7 +171,7 @@ impl CacheSession<'_> {
         layouts: &[RingLayout],
         next_snapshot_words: usize,
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
-        encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
+        encode: volas_compute::ring::RingEncode,
         step: impl FnOnce(&LiveFrame, &mut RingStep<'_>) -> Result<Option<Scalar>>,
     ) -> Result<Option<Scalar>> {
         self.step_ring_words_in(
@@ -191,7 +191,7 @@ impl CacheSession<'_> {
         layouts: &[RingLayout],
         next_snapshot_words: usize,
         decode: impl for<'a> FnOnce(&'a [f64], &mut [RingSeed<'a>]) -> Option<()>,
-        encode: for<'a> fn(RingSnapshot<'a>, &mut [f64]),
+        encode: volas_compute::ring::RingEncode,
         step: impl FnOnce(
             &LiveFrame,
             &mut RingStep<'_>,
@@ -291,7 +291,7 @@ impl LiveFrame {
     ///
     /// ```
     /// # use std::sync::Arc;
-    /// # use volas_core::{Column, DataFrame, Result};
+    /// # use volas_core::{Column, DataFrame, MemoryBudget, Result};
     /// # use volas_directive::live::{CachePublication, History, LiveFrame, Reach};
     /// # fn main() -> Result<()> {
     /// let x = |values: Vec<f64>| DataFrame::new(vec!["x".into()], vec![Column::f64(values)], None);
@@ -301,11 +301,11 @@ impl LiveFrame {
     /// let options = volas_compute::IndicatorOptions::default();
     /// let binding_key = Arc::from("sum:x");
     /// let source_binding = Some(df.checkpoint_binding(Arc::clone(&binding_key), options, 0, 2)?);
-    /// df.publish_computed("sum", CachePublication::Install {
+    /// df.publish_computed_in("sum", CachePublication::Install {
     ///     values: Column::f64(vec![1.0, 3.0]), directive: (*ast).clone(), reach,
     ///     states: [Some(vec![3.0].try_into()?), None], anchors: Vec::new(),
     ///     options, binding_key, source_binding,
-    /// })?;
+    /// }, &mut MemoryBudget::host_default())?;
     /// let _ = df.frame();
     /// # Ok(()) }
     /// ```

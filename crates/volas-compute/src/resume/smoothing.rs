@@ -1,7 +1,7 @@
 //! A single smoothing stage shares its last observation with the outer cursor.
 
 use super::{
-    IndicatorCursor, IndicatorOptions, Result, SCHEMA, SmoothingCodec, Stage,
+    IndicatorCursor, IndicatorOptions, Result, SCHEMA, SmoothingCodec, Stage, StageSpec,
     Words, invalid_state, read_u32, wire, write_optional_row,
 };
 
@@ -17,7 +17,7 @@ fn binding(codec: SmoothingCodec, options: IndicatorOptions) -> (u32, u64) {
     (period as u32, ((config << 32) | (period >> 32)) << 2)
 }
 
-pub(super) fn read(codec: SmoothingCodec, options: IndicatorOptions, words: Words<'_>)
+pub(super) fn read(spec: StageSpec, codec: SmoothingCodec, options: IndicatorOptions, words: Words<'_>)
     -> Result<(IndicatorCursor, Stage)>
 {
     let (period_low, bound) = binding(codec, options);
@@ -39,7 +39,9 @@ pub(super) fn read(codec: SmoothingCodec, options: IndicatorOptions, words: Word
     stage[0] = tag as f64;
     write_optional_row(cursor.last_observation, &mut stage[1..4]);
     stage[4..].copy_from_slice(&words.array::<{ Stage::WORDS - 4 }>(HEADER));
-    let stage = Stage::read(codec, &stage, &cursor.range(), false, false).ok_or_else(invalid_state)?;
+    let stage = spec
+        .read_smooth(&stage, &cursor.range())
+        .ok_or_else(invalid_state)?;
     Ok((cursor, stage))
 }
 

@@ -121,17 +121,22 @@ pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usiz
 }
 
 /// Seal the current computed endpoint with the binding admitted at publication.
-pub fn checkpoint_cached(df: &crate::live::LiveFrame, name: &str) -> Result<Option<Checkpoint>> {
+pub fn checkpoint_cached(
+    df: &crate::live::LiveFrame,
+    name: &str,
+    budget: &mut MemoryBudget,
+) -> Result<Option<Checkpoint>> {
     let Some(node) = df.computed_directive(name) else {
         return Ok(None);
     };
     let Some(binding) = df.computed_state_binding(name, false) else { return Ok(None); };
-    let Some(words) = df.copy_computed_checkpoint_words(name)? else { return Ok(None); };
+    let Some(words) = df.copy_computed_checkpoint_words_in(name, budget)? else { return Ok(None); };
     super::state::validate_state_record_by(node, &binding.key, binding.options, binding.history_start,
         binding, words.len(), |i| words[i])?;
-    let ws = MemoryBudget::host_default().workspace("directive checkpoint");
+    let ws = budget.workspace("directive checkpoint");
     let frame = Frame::live(df, &ws).with_resident(Checkpoint::binding_storage_for_batch(1));
-    Checkpoint::with_state(binding.clone(), freeze_in(frame, words)?).map(Some)
+    let state = freeze_in(frame, words)?;
+    Checkpoint::with_state_in(binding.clone(), state, budget).map(Some)
 }
 
 pub(crate) fn checkpoint_in(df: Frame<'_>, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool) -> Result<Option<Checkpoint>> {

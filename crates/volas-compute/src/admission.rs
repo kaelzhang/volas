@@ -1,7 +1,34 @@
 //! Unified memory admission and spill-budget helpers for compute kernels.
 
 use volas_core::{Result, VolasError, materialization::AdmittedWorkspace};
-use volas_numeric::{SpillBudget, window::{SlidingQuotientSum, SlidingWideSum}};
+use volas_numeric::{SpillBudget, SpillExhausted, window::{SlidingQuotientSum, SlidingWideSum, WideWindowError}};
+
+/// Map a [`SpillExhausted`] failure to a [`VolasError::Memory`] reporting the
+/// workspace's real parent budget cap and cap source.
+#[cold]
+#[inline(never)]
+pub(crate) fn spill_error(
+    workspace: &AdmittedWorkspace,
+    role: &str,
+    _err: SpillExhausted,
+) -> VolasError {
+    workspace.over_budget_for_spill(role, 1)
+}
+
+/// Map a [`WideWindowError`] failure to a [`VolasError`], reporting the
+/// workspace's real parent budget cap and cap source on spill exhaustion.
+#[cold]
+#[inline(never)]
+pub(crate) fn wide_window_error(
+    workspace: &AdmittedWorkspace,
+    role: &str,
+    err: WideWindowError,
+) -> VolasError {
+    match err {
+        WideWindowError::Memory => workspace.over_budget_for_spill(role, 1),
+        WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
+    }
+}
 
 /// Reserve the spill of an indicator's exact linear window before recovery begins.
 pub(crate) fn sum_recovery_budget(
@@ -10,19 +37,10 @@ pub(crate) fn sum_recovery_budget(
     workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<SpillBudget> {
-    Ok(SpillBudget::new(sum_recovery_limit(
+    Ok(SpillBudget::new(workspace.remaining_for(
         input.len().min(period),
-        workspace,
         resident,
     )?))
-}
-
-pub(crate) fn sum_recovery_limit(
-    rows: usize,
-    workspace: &AdmittedWorkspace,
-    resident: u128,
-) -> Result<u128> {
-    recovery_capacity(workspace, resident, rows)
 }
 
 pub(crate) fn lazy_sum_recovery<'a>(
@@ -31,35 +49,30 @@ pub(crate) fn lazy_sum_recovery<'a>(
     workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<&'a SpillBudget> {
-    slot.get_or_init(|| sum_recovery_limit(rows, workspace, resident).map(SpillBudget::new))
+    slot.get_or_init(|| workspace.remaining_for(rows, resident).map(SpillBudget::new))
         .as_ref()
         .map_err(Clone::clone)
 }
 
-pub(crate) fn recovery_capacity(
-    workspace: &AdmittedWorkspace,
-    resident: u128,
-    rows: usize,
-) -> Result<u128> {
-    workspace.remaining_for(rows, resident)
-}
-
 /// Admit and construct `N` compact `SlidingWideSum` rings under `workspace`,
-/// charging `live + N * compact_storage(period)` against `recovery_capacity`.
+/// charging `live + N * compact_storage(period)` against `workspace.remaining_for`.
 pub(crate) fn admit_wide_rings<const N: usize>(
     period: usize,
     workspace: &AdmittedWorkspace,
     live: u128,
     role: &'static str,
 ) -> Result<([SlidingWideSum; N], u128)> {
-    let memory = || VolasError::Memory(format!("cannot reserve {role}"));
-    let per_ring = SlidingWideSum::compact_storage(period).ok_or_else(memory)?;
-    let total = (N as u128).checked_mul(per_ring as u128).ok_or_else(memory)?;
-    let needed = live.checked_add(total).ok_or_else(memory)?;
-    recovery_capacity(workspace, needed, period)?;
+    let over = || workspace.over_budget_for_spill(role, live.max(1));
+    let per_ring = SlidingWideSum::compact_storage(period).ok_or_else(over)?;
+    let total = (N as u128).checked_mul(per_ring as u128).ok_or_else(over)?;
+    let needed = live.checked_add(total).ok_or_else(over)?;
+    workspace.remaining_for(period, needed)?;
     let mut rings = Vec::with_capacity(N);
     for _ in 0..N {
-        rings.push(SlidingWideSum::try_new(period, per_ring).map_err(|_| memory())?);
+        rings.push(
+            SlidingWideSum::try_new(period, per_ring)
+                .map_err(|err| wide_window_error(workspace, role, err))?,
+        );
     }
     let array = rings.try_into().ok().expect("exact ring count");
     Ok((array, total))
@@ -71,7 +84,7 @@ pub(crate) fn admit_wide_spill(
     workspace: &AdmittedWorkspace,
     live: u128,
 ) -> Result<SpillBudget> {
-    Ok(SpillBudget::new(recovery_capacity(workspace, live, rows)?))
+    Ok(SpillBudget::new(workspace.remaining_for(rows, live)?))
 }
 
 pub(crate) struct QuotientRecovery<const WEIGHTED: bool> {

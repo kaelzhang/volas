@@ -8,14 +8,36 @@ use std::borrow::Cow;
 use crate::spec::{CommandSpec, History};
 use crate::types::{ArgValue, Ast, BoundNode, Node};
 
+/// The rows a cached directive column reads around its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    pub lookback: usize,
+    pub resume: usize,
+    pub continuation: usize,
+    pub history: History,
+}
+
+impl Reach {
+    pub fn lead(&self) -> usize {
+        self.continuation.max(self.resume).max(self.lookback + 1)
+    }
+}
+
 /// The spec and bound arguments of a command node, or of a bare name binding to a
 /// command (`None` for anything else: a column, a scalar, an operation).
 fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgValue]>)> {
     match node {
         Node::Command(c) if c.args.slot.is_none() => Some((Cow::Borrowed(&c.args.spec), Cow::Borrowed(&c.args.values[..]))),
-        Node::Name(name) => crate::bind::bind_command_node(name, None, &[], &[])
-            .ok()
-            .map(|c| (Cow::Owned(c.args.spec), Cow::Owned(c.args.values.into_vec()))),
+        Node::Name(name) => {
+            let canonical = crate::spec::normalize(name);
+            let sub = crate::spec::canon_sub(&canonical, None);
+            let spec = crate::spec::command_spec(&canonical, sub.as_deref())?;
+            if !spec.usable_bare() {
+                return None;
+            }
+            let args = spec.args.iter().map(|a| a.default.value()).collect::<Option<Vec<_>>>()?;
+            Some((Cow::Owned(spec), Cow::Owned(args)))
+        }
         _ => None,
     }
 }
@@ -79,10 +101,10 @@ pub(crate) fn evaluates_on_a_window_node(node: &BoundNode) -> bool {
     }
 }
 
-/// The rows a cached directive column reads around its own ([`crate::live::Reach`]),
+/// The rows a cached directive column reads around its own ([`Reach`]),
 /// fixed per directive: computed once when the column is cached, never per refresh.
-pub fn reach(node: &Ast) -> crate::live::Reach {
-    crate::live::Reach {
+pub fn reach(node: &Ast) -> Reach {
+    Reach {
         lookback: lookback_node(node.node()),
         resume: node.resume_rows(),
         continuation: continuation_reach(node.node()),

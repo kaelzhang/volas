@@ -21,7 +21,7 @@ use pyo3::types::{PyDict, PyInt, PyList, PyString};
 use volas_core::{
     Column, ColumnView, DataFrame, Index, IndexKind, Series, SliceMode, Tz, VolasError,
 };
-use volas_directive::live::namespace::{validate_column_names, validate_schema, ColumnRole};
+use volas_directive::live::namespace::{validate_column_names, ColumnRole};
 use volas_directive::live::{LiveContinuation, LiveFrame, Reach, WindowState};
 use volas_time::FormingBar;
 
@@ -359,11 +359,15 @@ impl PyDataFrame {
                     && column.state.is_none()
                     && column.state_before_last.is_none()
                     && column.checkpoint.is_none();
-                let (_, _, key) =
-                    rebind(&empty, name, (!stale_cold).then_some(held), column.options)?;
+                let (_, _, key) = rebind(
+                    &empty,
+                    name,
+                    (!continuation.stale_by_write).then_some(held),
+                    column.options,
+                )?;
                 if stale_cold {
                     column.binding_key = key;
-                } else if key != column.binding_key {
+                } else if !continuation.stale_by_write && key != column.binding_key {
                     return Err(malformed(&format!(
                         "the cached column {name:?} has a mismatched binding key"
                     )));
@@ -544,7 +548,7 @@ impl PyDataFrame {
                 && entry(&dict, "state")?.is_none()
                 && entry(&dict, "state_before_last")?.is_none()
                 && entry(&dict, "checkpoint")?.is_none();
-            let held = (!stale_cold)
+            let held = (!stale_by_write)
                 .then(|| frame_plan.dtype_of(&name))
                 .flatten();
             let (directive, reach, key) = rebind(&empty, &name, held, options)?;
@@ -553,6 +557,7 @@ impl PyDataFrame {
                 name.clone(),
                 &directive,
                 &key,
+                stale_by_write && !stale_cold,
                 options,
                 height,
                 origin,
@@ -721,7 +726,6 @@ impl PyDataFrame {
                 admits_carried,
             )
             .map_err(pyerr)?;
-        validate_schema(&inner).map_err(pyerr)?;
         let tf = match tf_materialized {
             None => None,
             Some((tf_frame, cumulators, open, raw_seed)) => {

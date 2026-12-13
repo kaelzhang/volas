@@ -91,20 +91,20 @@ fn advance(frame: &mut LiveFrame, name: &str, node: &Ast) -> Option<f64> {
 
 fn advance_words(frame: &mut LiveFrame, name: &str, node: &Ast) -> Option<f64> {
     let row = frame.height() - 1;
-    let prior = checkpoint_cached(frame, name).unwrap()?;
+    let prior = checkpoint_cached(frame, name, &mut volas_core::MemoryBudget::host_default()).unwrap()?;
     let data = frame.data_frame().unwrap();
     let standalone = checkpoints::standalone_state(&data, node, 0, row, prior.state.as_deref().unwrap());
     let (tail, next) = execute_resume(&data, node, &standalone, row..row + 1, 0,
         Default::default(), &mut MemoryBudget::host_default()).unwrap()?;
     let value = tail.get_f64(0);
     let source_binding = checkpoints::binding(frame, node, 0, row + 1);
-    frame.publish_computed(name, CachePublication::Rows {
+    frame.publish_computed_in(name, CachePublication::Rows {
         from: row, tail: &tail, continues: true, anchors: Vec::new(), pending: None,
         states: CacheStates::Words([
             next.state.as_deref().map(<[f64]>::to_vec), prior.state.as_deref().map(<[f64]>::to_vec),
         ]),
         source_binding: Some(source_binding),
-    }).unwrap();
+    }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     Some(value)
 }
 
@@ -119,14 +119,14 @@ fn word_sessions_keep_two_committed_rows() {
     let names: Vec<_> = (0..8).map(|i| format!("average_{i}")).collect();
     for name in &names {
         let proof = checkpoints::binding(&words, &node, 0, words.height());
-        words.publish_computed(name, CachePublication::Install {
+        words.publish_computed_in(name, CachePublication::Install {
             options: Default::default(), binding_key: proof.key.clone(), source_binding: Some(proof),
             values: Column::f64(vec![1.0, 2.0]),
             directive: node.clone(),
             reach: volas_directive::lookback::reach(&node),
             states: [Some(checkpoint.clone().try_into().unwrap()), Some(checkpoint.clone().try_into().unwrap())],
             anchors: Vec::new(),
-        }).unwrap();
+        }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     }
     let step = |df: &mut LiveFrame, name: &str| {
         df.advance_computed(name, |frame, session| {
@@ -318,7 +318,7 @@ fn steady_updates_do_not_copy_window_width() {
             assert!(validate_state_record_by(&node, &recorded.binding.key, Default::default(),
                 recorded.binding.history_start, &recorded.binding, recorded.words.len(), |i| recorded.words[i]).is_ok());
             if case == 0 {
-                let mut replayed_frame = frame.clone();
+                let mut replayed_frame = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
                 let last_row = replayed_frame.height() - 1;
                 replayed_frame.set_computed_checkpoint(&expression, Ok(point)).unwrap();
                 replayed_frame.replay_cached(&expression, &node, (last_row, replayed_frame.height(), 0), None, &mut MemoryBudget::host_default()).unwrap();
@@ -352,11 +352,12 @@ fn steady_updates_do_not_copy_window_width() {
 fn transactional_ring_preserves_its_endpoints() {
     const LAYOUT: RingLayout = RingLayout { reach: 2, slots: 1, kernel_words: 0 };
 
-    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
         let tail = snapshot.node(0).unwrap().tails[0].unwrap();
         for (i, word) in words.iter_mut().enumerate() {
             *word = tail.get(i).flatten().unwrap();
         }
+        Ok(())
     }
 
     fn update(
@@ -389,14 +390,14 @@ fn transactional_ring_preserves_its_endpoints() {
     let node = parse("ma:2").unwrap().as_ref().clone();
     let mut frame = LiveFrame::new(input(vec![2.0, 3.0])).unwrap();
     let proof = checkpoints::binding(&frame, &node, 0, frame.height());
-    frame.publish_computed("probe", CachePublication::Install {
+    frame.publish_computed_in("probe", CachePublication::Install {
         options: Default::default(), binding_key: proof.key.clone(), source_binding: Some(proof),
         values: Column::f64(vec![f64::NAN, 2.5]),
         directive: node.clone(),
         reach: volas_directive::lookback::reach(&node),
         states: [Some(vec![2.0, 3.0].try_into().unwrap()), None],
         anchors: Vec::new(),
-    }).unwrap();
+    }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let frozen = endpoints(&frame);
     let malformed = frame.advance_computed("probe", |frame, session| {
@@ -427,7 +428,7 @@ fn transactional_ring_preserves_its_endpoints() {
     })).is_err());
     assert_eq!(endpoints(&frame), before);
     // Opening a shared live ring also avoids decoding its canonical words.
-    let held = frame.clone();
+    let held = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(update(&mut frame, false, |ring, row| enter(ring, row, 7.0), false).unwrap(), Some(volas_core::Scalar::F64(12.0)));
     assert_eq!(endpoints(&held), before);
 

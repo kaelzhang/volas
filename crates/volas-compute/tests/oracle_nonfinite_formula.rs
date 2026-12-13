@@ -363,22 +363,286 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
         }
     }
 
-    // Sanity-check representative remaining IndicatorKernel families on finite + nonfinite
-    let _extra_smoke = [
-        (K::Volatility(VolatilityCodec::atr(3)), 3usize),
-        (K::GainLoss(GainLossCodec::rsi(3)), 1),
-        (K::Directional { line: DirectionalLine::Adx, period: 3 }, 3),
-        (K::Kdj { period_rsv: 3, period_k: 2, period_d: 2, init: 50.0, line: KdjLine::K }, 3),
-    ];
-    for (kernel, n_inputs) in _extra_smoke {
-        let codec = IndicatorCodec::new(kernel, opt).unwrap();
-        let inputs = match n_inputs {
-            1 => vec![base_c.clone()],
-            2 => vec![base_h.clone(), base_l.clone()],
-            _ => vec![base_h.clone(), base_l.clone(), base_c.clone()],
-        };
-        let cols: Vec<Column> = inputs.iter().map(|v| Column::f64(v.clone())).collect();
-        let refs: Vec<&Column> = cols.iter().collect();
-        let _ = codec.capture_pass(&refs, 0, 0..n, &[], &ws).unwrap();
+    // Window-sum-ratio and additional kernel families with independent IEEE ±inf / NaN oracles
+    let wsr_o = vec![10.0, 12.0, 11.0, 14.0, 13.0, 15.0, 14.0, 16.0, 15.0, 17.0];
+    let wsr_h = vec![12.0, 14.0, 13.0, 16.0, 15.0, 17.0, 16.0, 18.0, 17.0, 19.0];
+    let wsr_l = vec![9.0, 10.0, 10.0, 12.0, 11.0, 13.0, 12.0, 14.0, 13.0, 15.0];
+    let wsr_c = vec![11.0, 13.0, 10.5, 15.0, 12.0, 16.0, 13.0, 17.0, 14.0, 18.0];
+    let wsr_v = vec![100.0, 120.0, 110.0, 130.0, 125.0, 140.0, 135.0, 150.0, 145.0, 160.0];
+
+    let ultosc_oracle = |h: &[f64], l: &[f64], c: &[f64], periods: [usize; 3]| -> Vec<Option<f64>> {
+        let len = c.len();
+        let lookback = periods[0].max(periods[1]).max(periods[2]);
+        let mut bp = vec![f64::NAN; len];
+        let mut tr = vec![f64::NAN; len];
+        for i in 1..len {
+            if h[i].is_nan() || l[i].is_nan() || c[i].is_nan() || c[i - 1].is_nan() {
+                bp[i] = f64::NAN;
+                tr[i] = f64::NAN;
+            } else {
+                let lo = l[i].min(c[i - 1]);
+                bp[i] = c[i] - lo;
+                let mut r = h[i] - l[i];
+                let hg = (c[i - 1] - h[i]).abs();
+                if hg > r { r = hg; }
+                let lg = (c[i - 1] - l[i]).abs();
+                if lg > r { r = lg; }
+                tr[i] = r;
+            }
+        }
+        (0..len)
+            .map(|i| {
+                if i < lookback {
+                    return None;
+                }
+                let ratio = |p: usize| {
+                    let s_bp: f64 = bp[i + 1 - p..=i].iter().sum();
+                    let s_tr: f64 = tr[i + 1 - p..=i].iter().sum();
+                    if s_tr == 0.0 && s_bp.is_finite() { 0.0 } else { s_bp / s_tr }
+                };
+                Some(100.0 * (4.0 * ratio(periods[0]) + 2.0 * ratio(periods[1]) + ratio(periods[2])) / 7.0)
+            })
+            .collect()
+    };
+
+    let imi_oracle = |o: &[f64], c: &[f64], p: usize| -> Vec<Option<f64>> {
+        let len = c.len();
+        let mut up = vec![0.0; len];
+        let mut down = vec![0.0; len];
+        for i in 0..len {
+            if o[i].is_nan() || c[i].is_nan() {
+                up[i] = f64::NAN;
+                down[i] = f64::NAN;
+            } else if c[i] > o[i] {
+                up[i] = c[i] - o[i];
+            } else {
+                down[i] = o[i] - c[i];
+            }
+        }
+        (0..len)
+            .map(|i| {
+                if i + 1 < p {
+                    None
+                } else {
+                    let su: f64 = up[i + 1 - p..=i].iter().sum();
+                    let sd: f64 = down[i + 1 - p..=i].iter().sum();
+                    Some(100.0 * (su / (su + sd)))
+                }
+            })
+            .collect()
+    };
+
+    let mfi_oracle = |h: &[f64], l: &[f64], c: &[f64], v: &[f64], p: usize| -> Vec<Option<f64>> {
+        let len = c.len();
+        let tp: Vec<f64> = (0..len).map(|i| (h[i] + l[i] + c[i]) / 3.0).collect();
+        let mut pos_f = vec![0.0; len];
+        let mut neg_f = vec![0.0; len];
+        for i in 1..len {
+            if tp[i].is_nan() || tp[i - 1].is_nan() || v[i].is_nan() {
+                pos_f[i] = f64::NAN;
+                neg_f[i] = f64::NAN;
+            } else if tp[i] > tp[i - 1] {
+                pos_f[i] = tp[i] * v[i];
+            } else if tp[i] < tp[i - 1] {
+                neg_f[i] = tp[i] * v[i];
+            }
+        }
+        (0..len)
+            .map(|i| {
+                if i < p {
+                    None
+                } else {
+                    let sp: f64 = pos_f[i + 1 - p..=i].iter().sum();
+                    let sn: f64 = neg_f[i + 1 - p..=i].iter().sum();
+                    let tot = sp + sn;
+                    Some(if tot == 0.0 { 0.0 } else { 100.0 * (sp / tot) })
+                }
+            })
+            .collect()
+    };
+
+    let vr_oracle = |c: &[f64], v: &[f64], p: usize| -> Vec<Option<f64>> {
+        let len = c.len();
+        let mut up = vec![0.0; len];
+        let mut down = vec![0.0; len];
+        let mut flat = vec![0.0; len];
+        for i in 1..len {
+            if c[i].is_nan() || c[i - 1].is_nan() || v[i].is_nan() {
+                up[i] = f64::NAN;
+                down[i] = f64::NAN;
+                flat[i] = f64::NAN;
+            } else if c[i] > c[i - 1] {
+                up[i] = v[i];
+            } else if c[i] < c[i - 1] {
+                down[i] = v[i];
+            } else {
+                flat[i] = v[i];
+            }
+        }
+        (0..len)
+            .map(|i| {
+                if i < p {
+                    None
+                } else {
+                    let su: f64 = up[i + 1 - p..=i].iter().sum();
+                    let sd: f64 = down[i + 1 - p..=i].iter().sum();
+                    let sf: f64 = flat[i + 1 - p..=i].iter().sum();
+                    Some(100.0 * ((su + 0.5 * sf) / (sd + 0.5 * sf)))
+                }
+            })
+            .collect()
+    };
+
+    for pos in [2, 4, 9] {
+        for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // ULTOSC with high[pos] = special (TR = +inf, BP finite -> ratio 0.0)
+            let mut h_mod = wsr_h.clone();
+            h_mod[pos] = special;
+            check_oracle(
+                &format!("ultosc_h@pos={pos},val={special}"),
+                K::UltimateOscillator { periods: [2, 3, 4] },
+                &[h_mod.clone(), wsr_l.clone(), wsr_c.clone()],
+                &ultosc_oracle(&h_mod, &wsr_l, &wsr_c, [2, 3, 4]),
+            );
+
+            // ULTOSC with close[pos] = special (BP = ±inf on pos == 9 -> ±inf)
+            let mut c_mod = wsr_c.clone();
+            c_mod[pos] = special;
+            check_oracle(
+                &format!("ultosc_c@pos={pos},val={special}"),
+                K::UltimateOscillator { periods: [2, 3, 4] },
+                &[wsr_h.clone(), wsr_l.clone(), c_mod.clone()],
+                &ultosc_oracle(&wsr_h, &wsr_l, &c_mod, [2, 3, 4]),
+            );
+
+            // IMI with open[pos] = special and close[pos] = special
+            let mut o_mod = wsr_o.clone();
+            o_mod[pos] = special;
+            check_oracle(
+                &format!("imi_o@pos={pos},val={special}"),
+                K::IntradayMomentum { period: 3 },
+                &[o_mod.clone(), wsr_c.clone()],
+                &imi_oracle(&o_mod, &wsr_c, 3),
+            );
+            check_oracle(
+                &format!("imi_c@pos={pos},val={special}"),
+                K::IntradayMomentum { period: 3 },
+                &[wsr_o.clone(), c_mod.clone()],
+                &imi_oracle(&wsr_o, &c_mod, 3),
+            );
+
+            // MFI with volume[pos] = special (down bar pos=2/4 -> 0.0 on +inf; up bar pos=9 -> NaN)
+            let mut v_mod = wsr_v.clone();
+            v_mod[pos] = special;
+            check_oracle(
+                &format!("mfi_v@pos={pos},val={special}"),
+                K::MoneyFlowIndex { period: 3 },
+                &[wsr_h.clone(), wsr_l.clone(), wsr_c.clone(), v_mod.clone()],
+                &mfi_oracle(&wsr_h, &wsr_l, &wsr_c, &v_mod, 3),
+            );
+
+            // VR with volume[pos] = special
+            check_oracle(
+                &format!("vr_v@pos={pos},val={special}"),
+                K::VolumeRatio { period: 3 },
+                &[wsr_c.clone(), v_mod.clone()],
+                &vr_oracle(&wsr_c, &v_mod, 3),
+            );
+
+            // CCI, Correlation, StandardDeviation: any non-finite in window yields NaN
+            let cci_expected: Vec<Option<f64>> = (0..n)
+                .map(|i| {
+                    if i + 1 < 3 {
+                        None
+                    } else if (i - 2..=i).any(|j| !h_mod[j].is_finite() || !wsr_l[j].is_finite() || !wsr_c[j].is_finite()) {
+                        Some(f64::NAN)
+                    } else {
+                        let tps: Vec<f64> = (i - 2..=i).map(|j| (h_mod[j] + wsr_l[j] + wsr_c[j]) / 3.0).collect();
+                        let mean = tps.iter().sum::<f64>() / 3.0;
+                        let md = tps.iter().map(|x| (x - mean).abs()).sum::<f64>() / 3.0;
+                        Some(if md == 0.0 { 0.0 } else { (tps[2] - mean) / (0.015 * md) })
+                    }
+                })
+                .collect();
+            check_oracle(
+                &format!("cci@pos={pos},val={special}"),
+                K::CommodityChannel { period: 3 },
+                &[h_mod.clone(), wsr_l.clone(), wsr_c.clone()],
+                &cci_expected,
+            );
+
+            let corr_expected: Vec<Option<f64>> = (0..n)
+                .map(|i| {
+                    if i + 1 < 3 {
+                        None
+                    } else if (i - 2..=i).any(|j| !c_mod[j].is_finite() || !wsr_o[j].is_finite()) {
+                        Some(f64::NAN)
+                    } else {
+                        let xs = &c_mod[i - 2..=i];
+                        let ys = &wsr_o[i - 2..=i];
+                        let mx = xs.iter().sum::<f64>() / 3.0;
+                        let my = ys.iter().sum::<f64>() / 3.0;
+                        let sxx: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
+                        let syy: f64 = ys.iter().map(|y| (y - my).powi(2)).sum();
+                        let sxy: f64 = xs.iter().zip(ys).map(|(x, y)| (x - mx) * (y - my)).sum();
+                        Some(if sxx == 0.0 || syy == 0.0 { 0.0 } else { sxy / (sxx * syy).sqrt() })
+                    }
+                })
+                .collect();
+            check_oracle(
+                &format!("correl@pos={pos},val={special}"),
+                K::Correlation { period: 3 },
+                &[c_mod.clone(), wsr_o.clone()],
+                &corr_expected,
+            );
+        }
+    }
+
+    // Recursive & multi-stage families (ATR, RSI, ADX, KDJ, SAR): verify batch == resume
+    // bit-exactness under NaN / +inf / -inf and exact IEEE propagation semantics.
+    for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut h_bad = wsr_h.clone();
+        h_bad[3] = special;
+        let mut c_bad = wsr_c.clone();
+        c_bad[3] = special;
+
+        let families: [(&str, K, Vec<Vec<f64>>); 5] = [
+            ("atr(3)", K::Volatility(VolatilityCodec::atr(3)), vec![h_bad.clone(), wsr_l.clone(), wsr_c.clone()]),
+            ("rsi(3)", K::GainLoss(GainLossCodec::rsi(3)), vec![c_bad.clone()]),
+            ("adx(3)", K::Directional { line: DirectionalLine::Adx, period: 3 }, vec![h_bad.clone(), wsr_l.clone(), wsr_c.clone()]),
+            ("kdj_k", K::Kdj { period_rsv: 3, period_k: 2, period_d: 2, init: 50.0, line: KdjLine::K }, vec![h_bad.clone(), wsr_l.clone(), wsr_c.clone()]),
+            ("sar", K::Sar { acceleration: 0.02, maximum: 0.2 }, vec![h_bad.clone(), wsr_l.clone()]),
+        ];
+        for (name, kernel, inputs) in families {
+            let cols: Vec<Column> = inputs.iter().map(|v| Column::f64(v.clone())).collect();
+            let refs: Vec<&Column> = cols.iter().collect();
+            let codec = IndicatorCodec::new(kernel, opt).unwrap();
+            let pass = codec.capture_pass(&refs, 0, 0..n, &[], &ws).unwrap();
+            let batch: Vec<Option<f64>> = (0..n)
+                .map(|row| pass.values.is_valid(row).then(|| pass.values.get_f64(row)))
+                .collect();
+            // Verify non-finite input actually propagates (not silently dropped as finite)
+            if special.is_nan() {
+                assert!(
+                    batch.iter().skip(3).flatten().all(|v| v.is_nan()),
+                    "{name} with NaN at row 3 must propagate NaN, got {batch:?}"
+                );
+            }
+            // Verify resume from split=2 matches batch bit-for-bit across the non-finite bar
+            let before = codec.capture(&refs, 0, 0..2, &ws).unwrap();
+            let mut words = vec![0.0; before.word_len()];
+            codec.write_words(&before, &mut words).unwrap();
+            let mut state = codec.restore(&words, &ws).unwrap();
+            for row in 2..n {
+                let row_in: Vec<Option<f64>> = inputs.iter().map(|v| Some(v[row])).collect();
+                let StepOutcome::Value(got) = codec
+                    .advance_row(&mut state, row, &row_in, Clock::Observations, &ws)
+                    .unwrap()
+                else {
+                    panic!("{name} unexpected resume outcome at row {row}");
+                };
+                assert_row_eq(&format!("{name}@{special}"), "resume@2", row, got, batch[row]);
+            }
+        }
     }
 }

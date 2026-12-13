@@ -340,9 +340,12 @@ reject bare numbers for datetime cells. Cell operands reject `Decimal`, complex
 values and durations before numeric conversion. [Numeric precision](https://github.com/kaelzhang/volas/blob/main/docs/pandas-numeric-precision.md#conversions-are-lossless-or-raise)
 A naive `Timestamp` compares with NumPy datetime64 scalars and arrays by exact
 instant, even beyond the datetime64[ns] storage range. A NaT scalar (`pd.NaT`,
-`np.datetime64('NaT')`) is a missing cell value.
-Datetime cell text accepts `NaT` without regard to case. A NaT scalar raises
-`TypeError` in arithmetic or bitwise operations with non-datetime columns.
+`np.datetime64('NaT')`) is a datetime-typed missing value: it is missing on
+datetime columns (and assigning NaT to a whole column or listing only NaT
+infers a datetime column), while on non-datetime columns it raises `DTypeError`
+(a `TypeError`) across cell writes, `append`, mixed lists, `fillna`, `where` /
+`mask`, `replace`, `isin`, arithmetic, bitwise operations, and comparisons.
+Datetime cell text accepts `NaT` without regard to case.
 See [Series bitwise operators](https://github.com/kaelzhang/volas/blob/main/docs/series-api.md#bitwise-operators).
 `isin` uses distinct keys for NA and valid NaN and treats bool as `0` or `1`.
 [Missing values](https://github.com/kaelzhang/volas/blob/main/docs/pandas-compatibility.md#missing-values-volasna)

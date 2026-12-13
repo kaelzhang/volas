@@ -305,7 +305,7 @@ pub fn try_repair_wide_means(
     for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
         if !value.is_finite() {
             sum.try_step(i, &term).map_err(|_| SpillExhausted)?;
-            *value = sum.ordered_mean().value();
+            *value = sum.ordered_mean(Some(budget))?.value();
         }
     }
     Ok(())

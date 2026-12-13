@@ -8,6 +8,7 @@ use crate::column_kernel::gain_loss::{GainLossActivity, GainLossCodec};
 use crate::column_kernel::hilbert::HilbertActivity;
 pub use crate::missing::{input_error_at_row, observation_end};
 pub use crate::pass::{KernelPass, KernelPoints};
+pub use crate::raw::indicators::{FiniteKind, MaKind, RecursiveKind};
 use crate::raw::indicators::{BollLine, CumulativeVolume, DirectionalLine, FiniteComposition, HilbertLine, KdjLine, MaStage,
     RecursivePpo, VolatilityCodec,
 };
@@ -20,6 +21,7 @@ pub(crate) mod activity;
 mod batch;
 mod borrowed;
 mod classic;
+pub(crate) use classic::step_kleene;
 mod direction;
 mod ema_oscillator;
 mod kernel;
@@ -120,7 +122,7 @@ pub enum IndicatorKernel {
     WindowReduction { period: usize, reduction: Reduction },
     FiniteComposition(FiniteComposition),
     RecursivePpo(RecursivePpo),
-    Mavp { min_period: usize, max_period: usize, matype: usize },
+    Mavp { min_period: usize, max_period: usize, matype: MaKind },
     GainLoss(GainLossCodec),
     Directional { line: DirectionalLine, period: usize },
     Hilbert { line: HilbertLine, second: bool },
@@ -209,7 +211,7 @@ const HEADER: usize = BINDING + 7;
 
 #[derive(Clone, Copy)]
 enum StageSpec {
-    Smooth { codec: SmoothingCodec, kind: crate::raw::indicators::RecursiveKind, stages: usize, extended: bool },
+    Smooth { codec: SmoothingCodec, kind: crate::raw::indicators::RecursiveKind, stages: usize, rounded: bool, extended: bool },
     Mama,
     MassCascade,
     Initialized { period: usize, init: f64 },
@@ -325,7 +327,8 @@ impl IndicatorCodec {
         let at = |i| words[i];
         let reader = Words { at: &at, start: 0, len: words.len() };
         if let Some(codec) = self.kernel.smoothing() {
-            let (cursor, stage) = smoothing::read(codec, self.options, reader)?;
+            let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
+            let (cursor, stage) = smoothing::read(spec, codec, self.options, reader)?;
             return Ok(self.assemble(cursor, Body::Stage(StageState::Smooth([stage; 6]))));
         }
         let peak_bytes = self.decode_peak_bytes(reader)?;
@@ -362,7 +365,8 @@ impl IndicatorCodec {
         let at = |i| words[i];
         let reader = Words { at: &at, start: 0, len: words.len() };
         if let Some(codec) = self.kernel.smoothing() {
-            let (cursor, stage) = smoothing::read(codec, self.options, reader)?;
+            let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
+            let (cursor, stage) = smoothing::read(spec, codec, self.options, reader)?;
             return Ok(self.assemble(cursor, Body::Stage(StageState::Smooth([stage; 6]))));
         }
         if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
@@ -406,7 +410,8 @@ impl IndicatorCodec {
     pub fn inspect_words(&self, len: usize, word_at: impl Fn(usize) -> f64) -> Result<IndicatorCursor> {
         let words = Words { at: &word_at, start: 0, len };
         if let Some(codec) = self.kernel.smoothing() {
-            return smoothing::read(codec, self.options, words).map(|(cursor, _)| cursor);
+            let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
+            return smoothing::read(spec, codec, self.options, words).map(|(cursor, _)| cursor);
         }
         self.inspect(words).map(|(cursor, _)| cursor)
     }
@@ -564,11 +569,11 @@ impl IndicatorCodec {
         let at = |i| current[i];
         let words = Words { at: &at, start: 0, len: current.len() };
         if let Some(codec) = self.kernel.smoothing() {
-            let (cursor, stage) = smoothing::read(codec, self.options, words)?;
+            let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
+            let (cursor, stage) = smoothing::read(spec, codec, self.options, words)?;
             let values = input.joint(1, self.options.nan_policy)?;
             let next = cursor.candidate(absolute, values[0].is_some())?;
             workspace.check(1, 0)?;
-            let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
             let mut state = StageState::Smooth([stage; 6]);
             let options = IndicatorOptions { recursive_clock: clock, ..self.options };
             let result = state.advance(spec, cursor, absolute, values[0], clock, options, workspace)?;
@@ -579,9 +584,8 @@ impl IndicatorCodec {
         let (cursor, indexed_body) = self.inspect(words)?;
         if let Some(mut activity) = Activity::read(&self.kernel, indexed_body, cursor) {
             cursor.candidate(absolute, false)?;
-            let mut options = self.options;
-            options.recursive_clock = clock;
-            let (observed, result) = activity.advance(&self.kernel, cursor, absolute, input, options, Some(workspace))?;
+            let options = self.kernel.with_clock(self.options, clock);
+            let (observed, result) = activity.advance(&self.kernel, cursor, absolute, input, options, workspace)?;
             let next = cursor.candidate(absolute, observed)?;
             workspace.check(1, 0)?;
             activity.write(&mut candidate[HEADER..], next);

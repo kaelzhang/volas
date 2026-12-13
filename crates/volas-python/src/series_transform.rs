@@ -9,7 +9,7 @@ use volas_core::materialization::MemoryBudget;
 use volas_core::{BoolOp, CellKey, CmpOp, Column, DType, RankMethod, Series};
 
 use crate::cell_scalar::CellScalar;
-use crate::coerce::{parse_cast_target, pyany_to_column};
+use crate::coerce::parse_cast_target;
 use crate::convert::DecimalPlaces;
 use crate::errors::pyerr;
 use crate::series::PySeries;
@@ -39,150 +39,17 @@ impl PySeries {
     /// Element-wise membership in `values` -> bool Series (pandas `isin`).
     /// Follows `==` admission (`isin([a, b])` means `== a or == b`): missing cells
     /// match missing values; bool compares as numeric 0 / 1; incompatible dtypes
-    /// raise `DTypeError`; datetime text is parsed via `locate_ns_in_tz`.
+    /// raise `DTypeError`; integers beyond int64 follow `==` (`f64`-exact by value,
+    /// else `PrecisionLossError`); datetime text is parsed via `locate_ns_in_tz`.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let dtype = self.inner.data().dtype();
-        let probe = match pyany_to_column(values, None) {
-            Ok(col) => match admit_isin_probe(dtype, &col)? {
-                std::borrow::Cow::Borrowed(_) => col,
-                std::borrow::Cow::Owned(parsed) => parsed,
-            },
-            Err(err)
-                if dtype == DType::Datetime
-                    && err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) =>
-            {
-                match parse_datetime_sequence_probe(values)? {
-                    Some(parsed) => parsed,
-                    None => return Err(err),
-                }
-            }
-            Err(err) => return Err(err),
-        };
+        let source = crate::isin::prepare_isin_source(values)?;
+        let probes = crate::isin::admit_isin_source(dtype, &source)?;
         let out = py
-            .detach(|| self.inner.data().isin(&probe, &mut MemoryBudget::host_default()))
+            .detach(|| self.inner.data().isin_many(&probes, &mut MemoryBudget::host_default()))
             .map_err(pyerr)?;
         col_to_series(&self.inner, out)
     }
-}
-
-/// Admit a probe column for `isin` on a column of `target` dtype, following `==`
-/// admission so `isin([a, b])` never diverges from `== a or == b`.
-pub(crate) fn admit_isin_probe<'a>(
-    target: DType,
-    probe: &'a Column,
-) -> PyResult<std::borrow::Cow<'a, Column>> {
-    if probe.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(probe));
-    }
-    if probe.dtype() == DType::F64 && probe.na_count() == probe.len() {
-        return Ok(std::borrow::Cow::Borrowed(probe));
-    }
-    match (target, probe.dtype()) {
-        (DType::Datetime, DType::Datetime) => Ok(std::borrow::Cow::Borrowed(probe)),
-        (DType::Datetime, DType::Utf8) => parse_datetime_text_probe(probe).map(std::borrow::Cow::Owned),
-        (DType::Datetime, _) => Err(pyerr(volas_core::VolasError::DType(
-            "cannot compare a datetime column with a non-datetime scalar".into(),
-        ))),
-        (DType::Utf8, DType::Utf8) => Ok(std::borrow::Cow::Borrowed(probe)),
-        (DType::Utf8, DType::Datetime) => Err(pyerr(volas_core::VolasError::DType(
-            "a datetime scalar requires a datetime column".into(),
-        ))),
-        (DType::Utf8, _) => Err(pyerr(volas_core::VolasError::DType(
-            "cannot compare a str column with a non-string scalar".into(),
-        ))),
-        (_, DType::Datetime) => Err(pyerr(volas_core::VolasError::DType(
-            "a datetime scalar requires a datetime column".into(),
-        ))),
-        (_, DType::Utf8) => Err(pyerr(volas_core::VolasError::DType(
-            "unsupported operand for a comparison".into(),
-        ))),
-        _ => Ok(std::borrow::Cow::Borrowed(probe)),
-    }
-}
-
-fn build_datetime_probe(mut instants: Vec<i64>, has_na: bool) -> PyResult<Column> {
-    if !has_na {
-        return Column::datetime(instants).map_err(pyerr);
-    }
-    let valid_count = instants.len();
-    instants.push(0);
-    let validity = volas_core::Validity::from_valid_iter(
-        valid_count + 1,
-        (0..valid_count + 1).map(|i| i < valid_count),
-    )
-    .map_err(pyerr)?;
-    Column::from_datetime_buffer(volas_core::Buffer::from_vec(instants), validity).map_err(pyerr)
-}
-
-fn parse_datetime_text_probe(probe: &Column) -> PyResult<Column> {
-    let volas_core::ColumnView::Str(strings, validity) = probe.view() else {
-        unreachable!("only Utf8 probes reach parse_datetime_text_probe");
-    };
-    let mut instants = volas_core::reserve_rows::<i64>(probe.len(), "datetime isin probe").map_err(pyerr)?;
-    let mut has_na = false;
-    for row in 0..probe.len() {
-        if !validity.is_valid(row) {
-            has_na = true;
-            continue;
-        }
-        let text = strings.get(row);
-        if volas_core::datetime::is_nat_text(text) {
-            has_na = true;
-            continue;
-        }
-        match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive).map_err(pyerr)? {
-            volas_core::datetime::TextInstant::Exact(ns) => instants.push(ns),
-            volas_core::datetime::TextInstant::Between { .. } => {}
-        }
-    }
-    build_datetime_probe(instants, has_na)
-}
-
-/// Parse a Python list/tuple mixing datetime text and datetime scalars/NaT for a
-/// datetime column's `isin`, applying the same per-element admission as `==`.
-pub(crate) fn parse_datetime_sequence_probe(values: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-    if !(values.is_instance_of::<pyo3::types::PyList>()
-        || values.is_instance_of::<pyo3::types::PyTuple>())
-    {
-        return Ok(None);
-    }
-    let len = values.len()?;
-    let mut instants = volas_core::reserve_rows::<i64>(len, "datetime isin probe").map_err(pyerr)?;
-    let mut has_na = false;
-    for item in values.try_iter()? {
-        let item = item?;
-        let scalar = CellScalar::of(&item)?;
-        if scalar.is_missing_symbol() {
-            has_na = true;
-            continue;
-        }
-        if let Some(text) = scalar.text()? {
-            let s = text.to_cow()?;
-            if volas_core::datetime::is_nat_text(&s) {
-                has_na = true;
-            } else {
-                match volas_core::datetime::locate_ns_in_tz(&s, &volas_core::tz::Tz::Naive).map_err(pyerr)? {
-                    volas_core::datetime::TextInstant::Exact(ns) => instants.push(ns),
-                    volas_core::datetime::TextInstant::Between { .. } => {}
-                }
-            }
-            continue;
-        }
-        if scalar.is_instant() {
-            let ns = crate::scalar::parse_ts(scalar.value())?;
-            if ns == volas_core::datetime::NAT {
-                has_na = true;
-            } else {
-                instants.push(ns);
-            }
-            continue;
-        }
-        return Err(pyerr(volas_core::VolasError::DType(format!(
-            "cannot convert {} to a datetime cell: expected a Timestamp, a datetime or a datetime string",
-            scalar.value().get_type().name()?
-        ))));
-    }
-    build_datetime_probe(instants, has_na).map(Some)
 }
 
 /// A scalar `replace`'s two cells per column dtype — the cell `operand` matches
@@ -236,9 +103,12 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
             if volas_core::datetime::is_nat_text(&s) {
                 return Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr);
             }
-            return match volas_core::datetime::locate_ns_in_tz(&s, &volas_core::tz::Tz::Naive) {
-                Ok(volas_core::datetime::TextInstant::Exact(ns)) => CellScalar::datetime_cell(ns).map(Some),
-                Ok(volas_core::datetime::TextInstant::Between { .. }) | Err(_) => Ok(None),
+            return match volas_core::datetime::locate_ns_in_tz(&s, &volas_core::tz::Tz::Naive)
+                .ok()
+                .and_then(volas_core::datetime::TextInstant::exact)
+            {
+                Some(ns) => CellScalar::datetime_cell(ns).map(Some),
+                None => Ok(None),
             };
         }
         return match operand.datetime_candidate() {

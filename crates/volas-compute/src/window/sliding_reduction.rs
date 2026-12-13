@@ -79,6 +79,7 @@ impl<'a> VarianceRecovery<'a> {
         active: usize,
         end: usize,
         window: usize,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Wide> {
         let first = end - active;
         if self.end != end || self.first != first {
@@ -115,13 +116,13 @@ impl<'a> VarianceRecovery<'a> {
                         }
                     }
                 })
-                .map_err(super::operation::spill_error)?;
+                .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?;
             self.first = first;
             self.end = end;
         }
         self.moment
             .try_moment()
-            .map_err(super::operation::spill_error)
+            .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
     }
 }
 
@@ -159,6 +160,7 @@ pub(super) struct SlidingReduction<'a> {
     nans: usize,
     positive: usize,
     negative: usize,
+    workspace: &'a AdmittedWorkspace,
     spill: &'a volas_numeric::SpillBudget,
     accumulator: Accumulator<'a>,
 }
@@ -236,7 +238,7 @@ impl<'a> SlidingReduction<'a> {
         dtype: DType,
         other: Option<DType>,
         window: usize,
-        workspace: &AdmittedWorkspace,
+        workspace: &'a AdmittedWorkspace,
         spill: &'a volas_numeric::SpillBudget,
         source: Option<&'a Column>,
     ) -> Result<Self> {
@@ -327,6 +329,7 @@ impl<'a> SlidingReduction<'a> {
             nans: 0,
             positive: 0,
             negative: 0,
+            workspace,
             spill,
             accumulator,
         })
@@ -499,14 +502,14 @@ impl<'a> SlidingReduction<'a> {
                 }
                 Accumulator::Pair(sums, _) => sums
                     .try_update((entry.x, entry.y), entering, this.reduction == Reduction::Corr)
-                    .map_err(super::operation::spill_error)?,
+                    .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?,
                 Accumulator::Power(sums, _) => {
                     let result = if this.reduction == Reduction::Kurt {
                         sums.try_update::<true>(entry.x, entering)
                     } else {
                         sums.try_update::<false>(entry.x, entering)
                     };
-                    result.map_err(super::operation::spill_error)?;
+                    result.map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?;
                 }
             }
             Ok(())
@@ -570,9 +573,10 @@ impl<'a> SlidingReduction<'a> {
                         values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
                             .map(|entry| (entry.x, entry.y)));
                         super::pair::direct_present(values, minimum, statistic, Some(this.spill))
-                            .map_err(super::operation::spill_error)?
+                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
                     } else {
-                        sums.try_read(statistic).map_err(super::operation::spill_error)?
+                        sums.try_read(statistic)
+                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
                     };
                     Scalar::F64(value)
                 }
@@ -587,11 +591,13 @@ impl<'a> SlidingReduction<'a> {
                             super::moments::direct_present::<true>(values, normalized, minimum, Some(this.spill))
                         } else {
                             super::moments::direct_present::<false>(values, normalized, minimum, Some(this.spill))
-                        }.map_err(super::operation::spill_error)?
+                        }.map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
                     } else if kurtosis {
-                        sums.try_read::<true>().map_err(super::operation::spill_error)?
+                        sums.try_read::<true>()
+                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
                     } else {
-                        sums.try_read::<false>().map_err(super::operation::spill_error)?
+                        sums.try_read::<false>()
+                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
                     };
                     Scalar::F64(value)
                 }
@@ -630,6 +636,7 @@ impl<'a> SlidingReduction<'a> {
                 this.active,
                 this.inserted,
                 this.window,
+                this.workspace,
             )?;
             let (normalize, root) = match this.reduction {
                 Reduction::Var { .. } => (2, false),

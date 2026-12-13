@@ -313,7 +313,9 @@ pub(crate) fn expect_list<'a, 'py>(raw: &'a Bound<'py, PyAny>, source: &str) -> 
 pub(crate) fn masked_array_column(v: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
 
     match crate::masked_array::MaskedArrayPlan::inspect(v, FloatNaNMode::Preserve)? {
-        Some(plan) => plan.build(CoerceDepth::ROOT, volas_core::host_memory(), None).map(Some),
+        Some(plan) => plan
+            .build(CoerceDepth::ROOT, volas_core::MemoryBudget::host_default(), None)
+            .map(Some),
         None => Ok(None),
     }
 }

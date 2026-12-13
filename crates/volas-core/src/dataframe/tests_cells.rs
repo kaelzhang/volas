@@ -53,12 +53,15 @@ fn a_refused_batch_leaves_the_frame_unchanged() {
     assert!(matches!(r, Err(VolasError::PrecisionLoss(_))));
     assert!(df.equals(&snapshot));
     // each check, in order: the column, the value count, the rows, the dtype
-    let mut shape = |writes, says: &str| {
+    let check_index = |df: &mut DataFrame, writes, says: &str| {
+        matches!(df.check_writes(writes, &mut crate::MemoryBudget::host_default()), Err(VolasError::Index(m)) if m.contains(says))
+    };
+    let check_shape = |df: &mut DataFrame, writes, says: &str| {
         matches!(df.check_writes(writes, &mut crate::MemoryBudget::host_default()), Err(VolasError::Shape(m)) if m.contains(says))
     };
-    assert!(shape(vec![w(7, &[0], Column::f64(vec![1.0]))], "column position 7"));
-    assert!(shape(vec![w(0, &[0, 1], Column::f64(vec![1.0, 2.0, 3.0]))], "3 values to 2"));
-    assert!(shape(vec![w(0, &[4], Column::f64(vec![1.0]))], "row position 4"));
+    assert!(check_index(&mut df, vec![w(7, &[0], Column::f64(vec![1.0]))], "column position 7"));
+    assert!(check_shape(&mut df, vec![w(0, &[0, 1], Column::f64(vec![1.0, 2.0, 3.0]))], "3 values to 2"));
+    assert!(check_index(&mut df, vec![w(0, &[4], Column::f64(vec![1.0]))], "row position 4"));
     let mut dt = DataFrame::new(vec!["t".into()], vec![Column::datetime(vec![1, 2]).unwrap()], None).unwrap();
     let r = dt.write_one(0, &[0], &Column::f64(vec![1.0]));
     assert!(matches!(r, Err(VolasError::DType(m)) if m.starts_with("cannot select a ") && m.ends_with(" column as datetime")));

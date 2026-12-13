@@ -155,7 +155,8 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     )
     .unwrap();
     let more_range = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![2.0])], None).unwrap();
-    neg_range.append_new(&more_range).unwrap();
+    let mut budget = volas_core::MemoryBudget::host_default();
+    neg_range.append_new_with_budget(&more_range, &mut budget).unwrap();
     assert_eq!(neg_range.height(), 2);
 
     let mut int_df = DataFrame::new(

@@ -107,7 +107,7 @@ fn snapshot_kernel_bits() {
             for origin in [0, 3, 511] {
                 for (name, kernel) in [
                     ("wma", prod::wma as fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>),
-                    ("boll", prod::boll),
+                    ("boll", crate::kernels::sma),
                     ("bbw", prod::bbw),
                     ("linearreg", prod::linearreg),
                     ("slope", prod::linearreg_slope),

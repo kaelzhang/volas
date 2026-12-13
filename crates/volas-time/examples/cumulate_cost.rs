@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
-use volas_core::{Column, DataFrame, Index, Tz};
+use volas_core::{Column, DataFrame, Index, MemoryBudget, Tz};
 use volas_time::{cumulate, AggSpec, Cumulator, TimeFrame};
 
 struct Alloc;
@@ -72,8 +72,8 @@ fn main() {
         let fine = bars(n, 1_000_000_000);
         let bar = fine.slice_data(n - 1, n).unwrap();
         let mut live = Cumulator::new(TimeFrame::Day1, AggSpec::ohlcv());
-        live.append(&fine).unwrap();
-        measure("resend", n, 100, || live.append(&bar).unwrap());
-        measure("last", n, 100, || live.last().unwrap());
+        live.append(&fine, &mut MemoryBudget::host_default()).unwrap();
+        measure("resend", n, 100, || live.append(&bar, &mut MemoryBudget::host_default()).unwrap());
+        measure("last", n, 100, || live.last(&mut MemoryBudget::host_default()).unwrap());
     }
 }

@@ -60,7 +60,7 @@ fn continued() -> LiveFrame {
     let source_binding = df
         .checkpoint_binding(key.clone(), Default::default(), 0, 8)
         .unwrap();
-    df.publish_computed(
+    df.publish_computed_in(
         "m",
         CachePublication::Install {
             values: Column::f64(vec![f64::NAN; 8]),
@@ -72,7 +72,7 @@ fn continued() -> LiveFrame {
             binding_key: key,
             source_binding: Some(source_binding),
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     df.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
@@ -160,7 +160,7 @@ fn set_computed_states(
         .checkpoint_binding(key, options, since, frame.origin() + end)
         .ok();
     frame
-        .publish_computed(
+        .publish_computed_in(
             name,
             CachePublication::Rows {
                 from,
@@ -171,7 +171,7 @@ fn set_computed_states(
                 pending: None,
                 source_binding,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 }
 
@@ -201,7 +201,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
         .checkpoint_binding(key.clone(), options, 0, 4)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "m",
             CachePublication::Install {
                 values: Column::f64(vec![1., 2., 3., 4.]),
@@ -213,7 +213,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
                 binding_key: key.clone(),
                 source_binding: Some(install_binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     set_computed_states(&mut frame, "m", Some(vec![4.]), Some(vec![3.]));
     let prefix = frame
@@ -252,7 +252,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
         source_binding,
     };
     for invalid in [&obsolete, &wrong] {
-        assert!(frame.publish_computed("m", rebind(invalid)).is_err());
+        assert!(frame.publish_computed_in("m", rebind(invalid), &mut volas_core::MemoryBudget::host_default()).is_err());
         assert_eq!(frame.computed_binding_key("m"), Some(key.as_ref()));
         assert_eq!(
             frame.frame().column("m").unwrap().as_f64().unwrap(),
@@ -264,7 +264,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
             .nearest(1)
             .is_some());
     }
-    frame.publish_computed("m", rebind(&current)).unwrap();
+    frame.publish_computed_in("m", rebind(&current), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(frame.computed_binding_key("m"), Some(narrow_key.as_ref()));
     assert_eq!(frame.computed_state_binding("m", false), Some(&current));
     assert_eq!(
@@ -382,7 +382,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
                    boundary,
                    source: &CheckpointBinding,
                    budget: &mut MemoryBudget| {
-        df.publish_computed(
+        df.publish_computed_in(
             "m",
             CachePublication::RebindRaw(RawCheckpointRebind {
                 previous_boundary: old,
@@ -392,8 +392,8 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
                 states: states.each_ref().map(Some),
                 pending: Some(&pending),
                 anchors: vec![anchor.clone()],
-                budget,
             }),
+            budget,
         )
     };
     for (old, boundary, source, limit) in [

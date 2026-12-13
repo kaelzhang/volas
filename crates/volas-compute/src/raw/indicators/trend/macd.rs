@@ -190,9 +190,11 @@ fn macd_signal_scaled(
             if diff.is_infinite() && pf.is_finite() && ps.is_finite() {
                 seed_overflow = true;
             }
-            if sig_sum.try_add(volas_numeric::wide::Wide::difference(pf, ps)).is_err() {
-                return Err(volas_core::VolasError::Memory(
-                    "cannot reserve MACD signal recovery".into(),
+            if let Err(err) = sig_sum.try_add(volas_numeric::wide::Wide::difference(pf, ps)) {
+                return Err(crate::admission::spill_error(
+                    workspace,
+                    "MACD signal recovery",
+                    err,
                 ));
             }
             sig_cnt += 1;
@@ -211,10 +213,15 @@ fn macd_signal_scaled(
             .expect("counted signal non-NaN rows");
         ScaledState::plain([pf, ps, sig_plain])
     } else {
-        let Ok(sig_wide) = sig_sum.try_mean(signal) else {
-            return Err(volas_core::VolasError::Memory(
-                "cannot reserve MACD signal recovery".into(),
-            ));
+        let sig_wide = match sig_sum.try_mean(signal) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(crate::admission::spill_error(
+                    workspace,
+                    "MACD signal recovery",
+                    err,
+                ));
+            }
         };
         let sig_val = sig_wide.value();
         if sig_val.is_finite() && pf.is_finite() && ps.is_finite() && (pf - ps).is_finite() {

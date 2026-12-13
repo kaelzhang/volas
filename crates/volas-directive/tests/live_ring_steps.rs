@@ -18,7 +18,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
         kernel_words: 0,
     };
 
-    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> volas_core::Result<()> {
         let node = snapshot.node(0).unwrap();
         assert_eq!(words.len(), 2 * node.count + 1);
         let (values, rest) = words.split_at_mut(node.count);
@@ -32,6 +32,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
         }
         positions.copy_from_slice(node.positions);
         bitmap[0] = f64::from(validity);
+        Ok(())
     }
 
     let make =
@@ -43,7 +44,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
         .checkpoint_binding(key.clone(), options, 0, 1)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             &key,
             CachePublication::Install {
                 values: Column::f64(vec![10.0]),
@@ -60,7 +61,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
                 binding_key: key.clone(),
                 source_binding: Some(binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let step = |frame: &mut LiveFrame, row: usize, value: f64, reject| {
@@ -119,7 +120,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
         Some(vec![10.0, 0.0, 1.0]),
     ];
     assert_eq!(endpoints(&frame), saved);
-    let shared = frame.clone();
+    let shared = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&make(30.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         step(&mut frame, 2, 30.0, true),
@@ -177,7 +178,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
         words[5] = node.kernel[0];
     }
 
-    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> volas_core::Result<()> {
         write_snapshot(snapshot, words);
         let mut second = [f64::INFINITY; WIDTH];
         write_snapshot(snapshot, &mut second);
@@ -185,6 +186,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
             .iter()
             .zip(second)
             .all(|(first, second)| first.to_bits() == second.to_bits()));
+        Ok(())
     }
 
     let make =
@@ -197,7 +199,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
         .checkpoint_binding(key.clone(), options, 0, 1)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "y",
             CachePublication::Install {
                 values: Column::f64(vec![1.0]),
@@ -217,7 +219,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
                 binding_key: key,
                 source_binding: Some(binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     frame.append_rows(&make(2.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -263,8 +265,9 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         kernel_words: WIDTH,
     };
 
-    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> volas_core::Result<()> {
         words.copy_from_slice(snapshot.node(0).unwrap().kernel);
+        Ok(())
     }
 
     fn advance(
@@ -317,7 +320,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
     // A full deque wrapped at slot three, with head, length and four (row, value) pairs.
     let seed: [f64; WIDTH] = [3.0, 4.0, 1.0, -0.0, 2.0, -1.0, 3.0, -2.0, 0.0, 3.0];
     frame
-        .publish_computed(
+        .publish_computed_in(
             "queue",
             CachePublication::Install {
                 values: Column::f64(vec![3.0; 4]),
@@ -334,7 +337,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
                 binding_key: key,
                 source_binding: Some(binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     frame.append_rows(&make(vec![-3.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();

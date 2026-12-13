@@ -1,7 +1,7 @@
 //! Window admission from operand metadata and the selected execution geometry.
 
 use super::{
-    bytes, converted_pair_types, forward_padding, input_bytes, numeric_output, window_error,
+    bytes, converted_pair_types, forward_padding, input_bytes, numeric_output,
     BufferKind, Column, DType, EwmMetric, KernelLayout, ObservationPlan, Result, SizeLayout,
     SlidingReduction, ValiditySpec, VolasError, WindowError, WindowMetric, WindowRequest,
 };
@@ -101,7 +101,9 @@ impl WindowRequest {
                 ..
             }
         );
-        let source_dense = !native && dense(source);
+        let f32_sum = matches!(self, Self::Trailing { metric: WindowMetric::Sum, .. })
+            && source.dtype() == DType::F32;
+        let source_dense = !native && !f32_sum && dense(source);
         let output = self.output_floor(source, source_dense);
         if let Self::Trailing {
             window,
@@ -119,7 +121,7 @@ impl WindowRequest {
                 let forward = forward_padding(n, window, center);
                 let input_len = n
                     .checked_add(forward)
-                    .ok_or_else(|| window_error(WindowError::Padding))?;
+                    .ok_or_else(|| VolasError::from(WindowError::Padding))?;
                 if !complete {
                     let workspace =
                         SlidingReduction::workspace_bytes_for(reduction, source, window.min(n));
@@ -202,7 +204,7 @@ impl WindowRequest {
         };
         let input_len = n
             .checked_add(forward)
-            .ok_or_else(|| window_error(WindowError::Padding))?;
+            .ok_or_else(|| VolasError::from(WindowError::Padding))?;
         let mut staged = 0;
         if numeric {
             let complete = source_dense && (!paired || other.is_some_and(dense));
@@ -236,7 +238,7 @@ impl WindowRequest {
         other: Option<&Column>,
     ) -> Result<()> {
         if other.is_some_and(|right| right.len() != source.len()) {
-            return Err(window_error(WindowError::Shape));
+            return Err(WindowError::Shape.into());
         }
         let paired = match self {
             Self::Trailing {

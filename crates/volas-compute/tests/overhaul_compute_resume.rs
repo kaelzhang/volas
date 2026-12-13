@@ -124,9 +124,10 @@ fn decode_state_rejects_malformed_words_without_panicking() {
     }
 }
 
-fn encode_copy_kernel(snapshot: RingSnapshot<'_>, out: &mut [f64]) {
+fn encode_copy_kernel(snapshot: RingSnapshot<'_>, out: &mut [f64]) -> volas_core::Result<()> {
     let node = snapshot.node(0).expect("single ring node");
     out.copy_from_slice(node.kernel);
+    Ok(())
 }
 
 #[test]
@@ -172,7 +173,7 @@ fn ring_step_drop_without_prepare_rolls_back_and_commit_publishes() {
     }
 
     let mut snap = [0.0; 2];
-    ring.write_snapshot(RingRow::Last, &mut snap);
+    ring.write_snapshot(RingRow::Last, &mut snap).unwrap();
     assert_eq!(snap, [1.5, 2.5]);
     assert_eq!(ring.snapshot(RingRow::Last).node(0).unwrap().count, 2);
     assert!(!ring.commit_staged());
@@ -189,9 +190,9 @@ fn ring_step_drop_without_prepare_rolls_back_and_commit_publishes() {
     assert!(ring.commit_staged());
     assert!(ring.has_previous());
 
-    ring.write_snapshot(RingRow::Last, &mut snap);
+    ring.write_snapshot(RingRow::Last, &mut snap).unwrap();
     assert_eq!(snap, [3.5, 2.5]);
-    ring.write_snapshot(RingRow::Previous, &mut snap);
+    ring.write_snapshot(RingRow::Previous, &mut snap).unwrap();
     assert_eq!(snap, [1.5, 2.5]);
 }
 
@@ -267,7 +268,7 @@ fn state_words_arena_and_row_offset_helpers_expose_locked_contracts() {
     assert_eq!(ema.retained_prefix_end(0, |_| 0.0).unwrap(), None);
 
     let mavp = IndicatorCodec::new(
-        IndicatorKernel::Mavp { min_period: 2, max_period: 5, matype: 0 },
+        IndicatorKernel::Mavp { min_period: 2, max_period: 5, matype: volas_compute::resume::MaKind::from_matype(0).unwrap() },
         IndicatorOptions::default(),
     )
     .unwrap();

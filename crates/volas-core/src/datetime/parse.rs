@@ -3,7 +3,6 @@
 
 use super::{
     civil::{self, CivilError},
-    classify_parse_error,
     format::{self, Spec, Token, MONTHS, WEEKDAYS},
     Civil, ParseFailure,
 };
@@ -138,14 +137,6 @@ fn fraction_locate(text: &str) -> std::result::Result<(u32, bool), ParseFailure>
     Ok((n * 10u32.pow(9 - text.len().min(9) as u32), sub_ns))
 }
 
-fn fraction(text: &str) -> std::result::Result<u32, ParseFailure> {
-    let (nano, sub_ns) = fraction_locate(text)?;
-    if sub_ns {
-        return Err(ParseFailure::PrecisionLoss);
-    }
-    Ok(nano)
-}
-
 #[derive(Clone, Default, Hash, PartialEq, Eq)]
 struct Fields {
     year: Option<ParsedInt>,
@@ -167,6 +158,7 @@ struct Fields {
     minute: Option<i64>,
     second: Option<i64>,
     nano: Option<i64>,
+    sub_ns: bool,
     timestamp: Option<ParsedInt>,
     offset: Option<i64>,
 }
@@ -254,13 +246,7 @@ impl Fields {
 
     fn wall(&self) -> Option<Result<ParsedWall>> {
         let nano = self.nano.unwrap_or(0) as u32;
-        let overflow = || {
-            classify_parse_error(
-                ParseFailure::Overflow,
-                || "timestamp is outside the datetime64[ns] range".into(),
-                String::new,
-            )
-        };
+        let overflow = || VolasError::Overflow("timestamp is outside the datetime64[ns] range".into());
         let from_days = |days: i64| -> std::result::Result<Civil, CivilError> {
             let (y, m, d) = civil::civil_from_days(days);
             Civil::try_new(y, m, d, 0, 0, 0, 0)
@@ -471,8 +457,9 @@ fn read_rfc3339_wall(text: &mut &str, p: &mut Fields) -> std::result::Result<(),
     }
     if let Some(rest) = text.strip_prefix('.') {
         let count = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let nano = fraction(&rest[..count])?;
+        let (nano, sub_ns) = fraction_locate(&rest[..count])?;
         put(&mut p.nano, nano as i64).ok_or(ParseFailure::Invalid)?;
+        p.sub_ns |= sub_ns;
         *text = &rest[count..];
     }
     *text = text.trim_start();
@@ -507,9 +494,11 @@ fn read_field(text: &mut &str, p: &mut Fields, spec: Spec) -> std::result::Resul
             if count == 0 || (spec.digits > 0 && count != max) {
                 return Err(ParseFailure::Invalid);
             }
-            let nano = fraction(&text[..count])?;
+            let (nano, sub_ns) = fraction_locate(&text[..count])?;
             *text = &text[count..];
-            put(&mut p.nano, nano as i64).ok_or(ParseFailure::Invalid)
+            put(&mut p.nano, nano as i64).ok_or(ParseFailure::Invalid)?;
+            p.sub_ns |= sub_ns;
+            Ok(())
         }
         _ => {
             let width = match code {
@@ -543,13 +532,7 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                     Token::Space(_) => text = text.trim_start(),
                     Token::Field(spec) if matches!(spec.code, 'z' | '+') => {
                         if spec.code == '+' {
-                            match read_rfc3339_wall(&mut text, &mut fields) {
-                                Ok(()) => {}
-                                Err(ParseFailure::PrecisionLoss) => {
-                                    return Some(Err(super::sub_nanosecond_precision_loss()));
-                                }
-                                Err(_) => return None,
-                            }
+                            read_rfc3339_wall(&mut text, &mut fields).ok()?;
                             if text.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("UTC")) {
                                 text = &text[3..];
                                 put(&mut fields.offset, 0)?;
@@ -581,13 +564,9 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                         text = rest;
                         fields.offset = Some(offset);
                     }
-                    Token::Field(spec) => match read_field(&mut text, &mut fields, *spec) {
-                        Ok(()) => {}
-                        Err(ParseFailure::PrecisionLoss) => {
-                            return Some(Err(super::sub_nanosecond_precision_loss()));
-                        }
-                        Err(_) => return None,
-                    },
+                    Token::Field(spec) => {
+                        read_field(&mut text, &mut fields, *spec).ok()?;
+                    }
                 }
             }
             if !text.is_empty() {
@@ -598,9 +577,13 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                 Ok(wall) => wall,
                 Err(err) => return Some(Err(err)),
             };
-            Some(match (fields.offset, fields.timestamp) {
+            let ns = match (fields.offset, fields.timestamp) {
                 (None, None) => tz.localize_with_carry(wall.civil, wall.carry),
                 (offset, _) => wall.instant(offset.unwrap_or(0) as i32),
+            };
+            Some(match ns {
+                Ok(_) if fields.sub_ns => Err(super::sub_nanosecond_precision_loss()),
+                other => other,
             })
         })();
         match parsed {
@@ -635,34 +618,18 @@ impl<'a> Strptime<'a> {
     /// error.
     pub fn parse(&self, s: &str, tz: &Tz) -> Result<i64> {
         let fmt = self.fmt;
-        let mismatch = || {
-            classify_parse_error(
-                ParseFailure::Invalid,
-                String::new,
-                || format!("\"{s}\" does not match format \"{fmt}\""),
-            )
-        };
+        let mismatch = || VolasError::Value(format!("\"{s}\" does not match format \"{fmt}\""));
         let tokens = self.tokens.as_ref().ok_or_else(mismatch)?;
         if self.zone_name {
-            return Err(classify_parse_error(
-                ParseFailure::Invalid,
-                String::new,
-                || {
-                    format!(
-                        "format \"{fmt}\": %Z (a time-zone name) is not supported — use a numeric \
-                         offset (%z / %:z), or parse without format= and localize"
-                    )
-                },
-            ));
+            return Err(VolasError::Value(format!(
+                "format \"{fmt}\": %Z (a time-zone name) is not supported — use a numeric \
+                 offset (%z / %:z), or parse without format= and localize"
+            )));
         }
         read_tokens(s, tokens, tz)
             .map_err(|error| match error {
                 VolasError::Value(_) | VolasError::PrecisionLoss(_) => error,
-                _ => classify_parse_error(
-                    ParseFailure::Overflow,
-                    || format!("\"{s}\" is outside the datetime64[ns] range"),
-                    String::new,
-                ),
+                _ => VolasError::Overflow(format!("\"{s}\" is outside the datetime64[ns] range")),
             })?
             .ok_or_else(mismatch)
     }

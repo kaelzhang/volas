@@ -4,11 +4,12 @@
 //! (`< <= == != >= > // \\ ><`) < additive (`+ -`) < multiplicative (`* /`) <
 //! unary (`~ -`) < primary (command, scalar, parenthesised expression).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::bind::bind_node;
-use super::types::{Ast, Command, Cst, LiteralError, Node, Number, Op, UnaryOp};
+use super::types::{is_ident_char, is_ident_start, Ast, Command, Cst, LiteralError, Node, Number, Op, UnaryOp};
 use volas_core::{Result, SeededHashMap, VolasError};
 
 /// The deepest a directive may nest. Every parenthesised group, `@(...)` series
@@ -151,6 +152,28 @@ pub fn parse(input: &str) -> Result<Rc<Ast>> {
 
 pub fn parse_cst(input: &str) -> Result<Cst> {
     parse_tree(input).map(|(cst, _)| cst)
+}
+
+/// Canonical directive spelling of a physical data-column label. Invalid directive
+/// labels retain their ordinary exact-name semantics at the caller's lookup boundary.
+/// Unchanged identifiers borrow the schema label; only a changed spelling or an
+/// expression's rendered identity needs owned storage.
+#[inline]
+pub fn canonical_data_name(text: &str) -> Result<Cow<'_, str>> {
+    // Ordinary schema labels need neither a parsed tree nor its continuation facts.
+    // Keep the renderer's bare-name rule: only commands usable bare normalize.
+    let mut bytes = text.bytes();
+    if bytes.next().is_some_and(is_ident_start) && bytes.all(is_ident_char) {
+        // Lowercase identifiers already render identically, whether or not they
+        // are commands. Consult the spec only if normalization changes a label.
+        let normalized = crate::spec::normalize(text);
+        return Ok(if normalized != text && crate::spec::is_bare_command(&normalized) {
+            normalized
+        } else {
+            Cow::Borrowed(text)
+        });
+    }
+    parse(text).map(|node| Cow::Owned(crate::stringify::stringify_node(node.node())))
 }
 
 /// Parse a directive into its tree and the number of nodes it holds.
@@ -606,12 +629,6 @@ fn is_operator_char(c: u8) -> bool {
     )
 }
 
-pub(crate) fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_'
-}
-pub(crate) fn is_ident_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
 fn is_number_start(c: u8, next: Option<u8>) -> bool {
     c.is_ascii_digit()
         || (c == b'-' && matches!(next, Some(n) if n.is_ascii_digit() || n == b'.'))

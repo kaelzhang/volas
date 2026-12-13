@@ -1,4 +1,3 @@
-mod rsi_pair;
 use crate::missing;
 use crate::raw::kernels::{self};
 use volas_numeric::algebra::fit;
@@ -106,14 +105,17 @@ fn cog_sums_newest_first(prices: impl Iterator<Item = f64> + Clone) -> [Csum; 2]
 
 #[cold]
 pub(crate) fn cog_window(
-    prices: impl Iterator<Item = f64> + Clone, period: usize, budget: &volas_numeric::SpillBudget,
+    prices: impl Iterator<Item = f64> + Clone,
+    period: usize,
+    budget: &volas_numeric::SpillBudget,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     let [num, den] = cog_sums_newest_first(prices.clone());
     let (n, d) = (num.value(), den.value());
     if n.is_finite() && d.is_finite() && (d != 0.0 || den.is_exact()) {
         Ok(cog_value(n, d))
     } else {
-        cog_recover(prices, period, budget)
+        cog_recover(prices, period, budget, workspace)
     }
 }
 
@@ -122,7 +124,10 @@ pub(crate) fn cog_window(
 #[cold]
 #[inline(never)]
 fn cog_recover(
-    prices: impl Iterator<Item = f64> + Clone, period: usize, budget: &volas_numeric::SpillBudget,
+    prices: impl Iterator<Item = f64> + Clone,
+    period: usize,
+    budget: &volas_numeric::SpillBudget,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
     use volas_numeric::ieee::{shift, unbiased_exponent};
     use volas_numeric::wide::{try_wide_mean_in, Wide};
@@ -134,7 +139,7 @@ fn cog_recover(
         return Ok(cog_value(num.value(), den.value()));
     }
 
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve center of gravity recovery".into());
+    let memory = |err| crate::admission::spill_error(workspace, "center of gravity recovery", err);
     // An input lost on lowering can survive cancellation. Lower each product
     // at its own scale and keep both words until the wide sums are rounded.
     let den = try_wide_mean_in(prices.clone().map(Wide::of), 1, budget).map_err(memory)?;

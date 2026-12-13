@@ -154,7 +154,7 @@ def test_nullable_string_index_subclass_uses_public_mask_and_values():
     assert calls == ["isna", "tolist"]
 
 
-def test_native_string_array_with_missing_backing_is_refused(monkeypatch):
+def test_native_string_array_with_missing_backing_falls_back(monkeypatch):
     array = pd.array(["private first", "private last"], dtype="string[python]")
     array_type = type(array)
     getattribute = array_type.__getattribute__
@@ -171,9 +171,9 @@ def test_native_string_array_with_missing_backing_is_refused(monkeypatch):
 
     monkeypatch.setattr(array, "tolist", public_values)
     monkeypatch.setattr(array_type, "__getattribute__", without_backing)
-    with pytest.raises(ValueError, match="pandas StringArray is missing its _ndarray buffer"):
-        volas.DataFrame({"v": array})
-    assert calls == []
+    df = volas.DataFrame({"v": array})
+    assert df["v"].to_list() == ["public first", "public last"]
+    assert calls == ["tolist"]
 
 
 def test_string_series_subclass_observes_public_callbacks(monkeypatch):

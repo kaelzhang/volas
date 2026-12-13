@@ -338,9 +338,13 @@ fn an_extra_column_is_rejected() {
 fn a_new_row_never_replaces_or_precedes_the_last() {
     let mut df = labelled(Index::new(None, crate::IndexKind::Datetime(vec![10, 20].into(), Tz::Utc)).unwrap(), 1.0);
     let before = snapshot(&df);
+    let mut budget = crate::MemoryBudget::host_default();
     for label in [20, 15] {
         let err = df
-            .append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![label].into(), Tz::Utc)).unwrap(), 9.0))
+            .append_new_with_budget(
+                &labelled(Index::new(None, crate::IndexKind::Datetime(vec![label].into(), Tz::Utc)).unwrap(), 9.0),
+                &mut budget,
+            )
             .unwrap_err();
         assert!(
             err.to_string().contains("does not follow the last row"),
@@ -349,12 +353,18 @@ fn a_new_row_never_replaces_or_precedes_the_last() {
         assert_eq!(snapshot(&df), before);
     }
     assert!(Index::new(None, crate::IndexKind::Datetime(vec![30, 30].into(), Tz::Utc)).is_err());
-    df.append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![30, 40].into(), Tz::Utc)).unwrap(), 9.0))
-        .unwrap();
+    df.append_new_with_budget(
+        &labelled(Index::new(None, crate::IndexKind::Datetime(vec![30, 40].into(), Tz::Utc)).unwrap(), 9.0),
+        &mut budget,
+    )
+    .unwrap();
     assert_eq!(df.height(), 4);
     let mut empty = labelled(Index::new(None, crate::IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap(), 0.0);
     empty
-        .append_new(&labelled(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap(), 1.0))
+        .append_new_with_budget(
+            &labelled(Index::new(None, crate::IndexKind::Datetime(vec![5].into(), Tz::Utc)).unwrap(), 1.0),
+            &mut budget,
+        )
         .unwrap();
     assert_eq!(empty.height(), 1);
 }
@@ -416,8 +426,8 @@ fn cross_dtype_append_releases_transient_conversion_from_budget() {
         Some(Index::new(None, crate::IndexKind::Int64((1000..1500).collect::<Vec<i64>>().into())).unwrap()),
     ).unwrap();
     let mut new_budget = crate::MemoryBudget::with_cap(Some(56_000));
-    df_new.append_new_with_budget(&new1, Some(&mut new_budget)).unwrap();
+    df_new.append_new_with_budget(&new1, &mut new_budget).unwrap();
     assert_eq!(new_budget.committed(), 16_000);
-    df_new.append_new_with_budget(&new2, Some(&mut new_budget)).unwrap();
+    df_new.append_new_with_budget(&new2, &mut new_budget).unwrap();
     assert_eq!(df_new.height(), 1500);
 }

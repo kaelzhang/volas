@@ -5,14 +5,36 @@ use super::{
     MemoryBudget, NanPolicy, Result, VolasError, WindowMetric, WindowRequest,
 };
 use crate::missing::{
-    classify_row, gather_f64_into, scatter_f64_column, validate_inputs_at, KernelClock, KernelRow,
-    ObservationRows,
+    classify_row, gather_f64_into, scatter_f64_column, KernelRow, ObservationRows,
 };
 use volas_core::BUFFER_OWNER_BYTES;
 use crate::{Clock, IndicatorOptions};
 
+struct ObservationLayout {
+    count: usize,
+    compact_dtype: DType,
+    pos_bytes: u128,
+    vals_bytes: u128,
+}
+
+fn observation_peak(
+    rows: usize,
+    count: usize,
+    pos_bytes: u128,
+    vals_bytes: u128,
+    compact_peak: u128,
+) -> u128 {
+    let compact_out_bytes = numeric_output(count, DType::F64).bytes();
+    let out = numeric_output(rows, DType::F64);
+    let out_peak = out.bytes() + column_owners(out);
+    let stage_run = pos_bytes.saturating_add(vals_bytes).saturating_add(compact_peak);
+    let stage_scatter = pos_bytes.saturating_add(compact_out_bytes).saturating_add(out_peak);
+    stage_run.max(stage_scatter)
+}
+
 impl WindowRequest {
     /// Effective NaN policy for this window request.
+    #[doc(hidden)]
     pub fn effective_nan_policy(self) -> NanPolicy {
         match self {
             Self::Trailing { options, .. } => options.nan_policy,
@@ -39,17 +61,26 @@ impl WindowRequest {
         }
     }
 
-    fn supports_observation_trailing(self, other: Option<&Column>) -> bool {
+    fn supports_observation_trailing(self, has_other: bool) -> bool {
         matches!(
             self,
             Self::Trailing { center: false, metric, .. }
-                if other.is_none()
+                if !has_other
                     && !metric.paired()
                     && !matches!(
                         metric,
                         WindowMetric::First | WindowMetric::Last | WindowMetric::Count | WindowMetric::Nunique
                     )
         )
+    }
+
+    fn require_observation_trailing(self, has_other: bool) -> Result<()> {
+        if !self.supports_observation_trailing(has_other) {
+            return Err(VolasError::Value(
+                "observation clock is only supported for single-column non-centered numeric statistic windows".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn has_observation_gaps(self, source: &Column) -> bool {
@@ -62,6 +93,42 @@ impl WindowRequest {
             && (0..source.len()).any(|row| source.is_valid(row) && source.get_f64(row).is_nan())
     }
 
+    fn prepare_observation_trailing(
+        self,
+        source: &Column,
+        other: Option<&Column>,
+        origin: usize,
+    ) -> Result<Option<ObservationLayout>> {
+        self.validate_parameters()?;
+        self.validate_operand_shapes(source, other)?;
+        self.require_observation_trailing(other.is_some())?;
+        if !self.has_observation_gaps(source) {
+            return Ok(None);
+        }
+        self.validate_operands(source, other, origin)?;
+        let policy = self.effective_nan_policy();
+        let count = (0..source.len())
+            .filter(|&row| classify_row(&[source], row, policy) != KernelRow::Gap)
+            .count();
+        let compact_dtype = if self.preserves_i64(source.dtype()) {
+            DType::I64
+        } else {
+            DType::F64
+        };
+        let pos_bytes = bytes::<usize>(count);
+        let vals_bytes = if compact_dtype == DType::I64 {
+            bytes::<i64>(count)
+        } else {
+            bytes::<f64>(count)
+        } + BUFFER_OWNER_BYTES;
+        Ok(Some(ObservationLayout {
+            count,
+            compact_dtype,
+            pos_bytes,
+            vals_bytes,
+        }))
+    }
+
     /// Execute this window request under `options` (`window_clock` and `nan_policy`),
     /// reporting input errors at `origin + row` and admitting all temporary and
     /// output buffers against `budget` before allocation.
@@ -70,6 +137,7 @@ impl WindowRequest {
     ///
     /// Returns an error if parameters, options, operand shapes/dtypes, or NaN policies fail,
     /// or if `budget` refuses an allocation.
+    #[doc(hidden)]
     pub fn run_with_options(
         self,
         source: &Column,
@@ -91,6 +159,7 @@ impl WindowRequest {
     /// # Errors
     ///
     /// Returns an error if parameters, options, operand shapes/dtypes, or values are invalid.
+    #[doc(hidden)]
     pub fn peak_bytes_with_options(
         self,
         source: &Column,
@@ -101,37 +170,16 @@ impl WindowRequest {
         if options.window_clock == Clock::Positions || matches!(request, Self::Ewm { .. }) {
             return request.peak_bytes(source, other);
         }
-        request.validate_parameters()?;
-        request.validate_operand_shapes(source, other)?;
-        if !request.supports_observation_trailing(other) {
-            return Err(VolasError::Value(
-                "observation clock is only supported for single-column non-centered numeric statistic windows".into(),
-            ));
-        }
-        if !request.has_observation_gaps(source) {
+        let Some(layout) = request.prepare_observation_trailing(source, other, 0)? else {
             return request.peak_bytes(source, other);
-        }
-        let Self::Trailing { window, .. } = request else { unreachable!() };
-        let policy = request.effective_nan_policy();
+        };
         let n = source.len();
-        validate_inputs_at(&[source], &(0..n), 0, KernelClock::Window { span: window }, policy)?;
-        let omit_nan = policy == NanPolicy::Omit && source.dtype().is_float();
-        let count = (0..n)
-            .filter(|&row| source.is_valid(row) && !(omit_nan && source.get_f64(row).is_nan()))
-            .count();
-        if count == 0 {
+        if layout.count == 0 {
             let out = Column::na_buffer_kind(DType::F64, n);
             return Ok(out.bytes() + column_owners(out) + workspace_owner_bytes(out));
         }
-        let pos_bytes = bytes::<usize>(count);
-        let vals_bytes = bytes::<f64>(count) + BUFFER_OWNER_BYTES;
-        let compact_peak = request.peak_bytes_for_extent(count, DType::F64, None)?;
-        let compact_out_bytes = numeric_output(count, DType::F64).bytes();
-        let out = numeric_output(n, DType::F64);
-        let out_peak = out.bytes() + column_owners(out);
-        let stage_run = pos_bytes.saturating_add(vals_bytes).saturating_add(compact_peak);
-        let stage_scatter = pos_bytes.saturating_add(compact_out_bytes).saturating_add(out_peak);
-        Ok(stage_run.max(stage_scatter))
+        let compact_peak = request.peak_bytes_for_extent(layout.count, layout.compact_dtype, None)?;
+        Ok(observation_peak(n, layout.count, layout.pos_bytes, layout.vals_bytes, compact_peak))
     }
 
     /// Bound the structural peak for fixed-width inputs under `options` before
@@ -140,6 +188,7 @@ impl WindowRequest {
     /// # Errors
     ///
     /// Returns an error if parameters, options, or dtypes are unsupported or padding overflows.
+    #[doc(hidden)]
     pub fn peak_bytes_for_extent_with_options(
         self,
         rows: usize,
@@ -152,15 +201,10 @@ impl WindowRequest {
         if options.window_clock == Clock::Positions || matches!(request, Self::Ewm { .. }) {
             return Ok(base);
         }
+        request.require_observation_trailing(other.is_some())?;
         let pos_bytes = bytes::<usize>(rows);
         let vals_bytes = bytes::<f64>(rows) + BUFFER_OWNER_BYTES;
-        let out = numeric_output(rows, DType::F64);
-        let stage_run = pos_bytes.saturating_add(vals_bytes).saturating_add(base);
-        let stage_scatter = pos_bytes
-            .saturating_add(out.bytes())
-            .saturating_add(out.bytes())
-            .saturating_add(column_owners(out));
-        Ok(stage_run.max(stage_scatter))
+        Ok(observation_peak(rows, rows, pos_bytes, vals_bytes, base))
     }
 
     fn run_observation_trailing(
@@ -170,22 +214,11 @@ impl WindowRequest {
         origin: usize,
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        self.validate_parameters()?;
-        self.validate_operand_shapes(source, other)?;
-        if !self.supports_observation_trailing(other) {
-            return Err(VolasError::Value(
-                "observation clock is only supported for single-column non-centered numeric statistic windows".into(),
-            ));
-        }
-        if !self.has_observation_gaps(source) {
+        let Some(layout) = self.prepare_observation_trailing(source, other, origin)? else {
             return self.run_from(source, other, origin, budget);
-        }
-        let Self::Trailing { window, .. } = self else { unreachable!() };
-        let policy = self.effective_nan_policy();
+        };
         let n = source.len();
-        validate_inputs_at(&[source], &(0..n), origin, KernelClock::Window { span: window }, policy)?;
-        let is_gap = |row: usize| classify_row(&[source], row, policy) == KernelRow::Gap;
-        let count = (0..n).filter(|&row| !is_gap(row)).count();
+        let count = layout.count;
         let role = "windowed column bytes";
         if count == 0 {
             let (plan, slot) = MaterializationPlan::single(role, n, Column::na_buffer_kind(DType::F64, n));
@@ -196,21 +229,29 @@ impl WindowRequest {
             scope.commit();
             return Ok(out);
         }
-        let pos_bytes = bytes::<usize>(count);
-        let vals_bytes = bytes::<f64>(count) + BUFFER_OWNER_BYTES;
+        let policy = self.effective_nan_policy();
+        let is_gap = |row: usize| classify_row(&[source], row, policy) == KernelRow::Gap;
         let mut scope = budget.scope();
-        scope.check_transient(count, pos_bytes + vals_bytes + bytes::<f64>(count), role)?;
-        scope.charge_persistent(count, pos_bytes, role)?;
+        scope.check_transient(count, layout.pos_bytes + layout.vals_bytes + bytes::<f64>(count), role)?;
+        scope.charge_persistent(count, layout.pos_bytes, role)?;
         let mut positions = Vec::new();
         volas_core::reserve_row_storage(count, role, |c| positions.try_reserve_exact(c))?;
         positions.extend((0..n).filter(|&row| !is_gap(row)));
         let compact_out = {
             let mut run_scope = scope.scope();
-            run_scope.charge_persistent(count, vals_bytes, role)?;
-            let mut compact_vals = Vec::new();
-            volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
-            gather_f64_into(source, ObservationRows::Selected(&positions), &mut compact_vals);
-            let compact_col = Column::f64(compact_vals);
+            run_scope.charge_persistent(count, layout.vals_bytes, role)?;
+            let compact_col = if layout.compact_dtype == DType::I64 {
+                let values = source.as_i64().expect("I64 column");
+                let mut compact_vals = Vec::new();
+                volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
+                compact_vals.extend(positions.iter().map(|&row| values[row]));
+                Column::i64(compact_vals)
+            } else {
+                let mut compact_vals = Vec::new();
+                volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
+                gather_f64_into(source, ObservationRows::Selected(&positions), &mut compact_vals);
+                Column::f64(compact_vals)
+            };
             run_scope.mark_transient();
             let compact_out = self.run_from(&compact_col, None, 0, &mut run_scope)?;
             drop(compact_col);

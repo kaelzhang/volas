@@ -9,7 +9,6 @@ use crate::raw::smoothing;
 pub fn kama_pass(
     data: &[f64],
     period: usize,
-    _origin: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if volas_core::missing::input_fact(data).is_bounded() {
@@ -292,14 +291,6 @@ fn kama_window_step(prior: &[f64], newest: f64, state: &[f64]) -> Option<(KamaSt
         kama_sc_wide_by(window.len() + 1, |i| window.get(i).copied().unwrap_or(newest))
     });
     Some((k, sc))
-}
-
-/// Continue the same window with a newest row still held separately by its stage.
-pub(super) fn kama_append(prior: &[f64], newest: f64, state: &[f64], next: &mut [f64]) -> Option<f64> {
-    let (mut k, sc) = kama_window_step(prior, newest, state)?;
-    k.kama = smoothing::ema_blend(k.kama, newest, sc);
-    k.write_state(next);
-    Some(k.kama)
 }
 
 /// Seed KAMA with its volatility window in raw price units and `kama` under `ScalePower`.

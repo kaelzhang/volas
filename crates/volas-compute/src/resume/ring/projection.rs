@@ -1,6 +1,6 @@
 //! Indicator values projected from the window summary and retained samples.
 
-use super::{Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
+use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
 use volas_numeric::exact::{Csum, comoment, spread};
 
@@ -24,7 +24,10 @@ impl WindowSpec {
         })
     }
 
-    pub(super) fn project_bars(self, math: Math, newest: Sample, clock: Clock, recovery: u128, get: impl Fn(usize) -> Sample) -> Result<Option<f64>> {
+    pub(super) fn project_bars(
+        self, math: Math, newest: Sample, clock: Clock, recovery: u128,
+        workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
+    ) -> Result<Option<f64>> {
         if !self.full_window(math, newest, clock, || get(0).row) { return Ok(None); }
         if math.nans != 0 { return Ok(Some(f64::NAN)); }
         match self.kind {
@@ -34,14 +37,14 @@ impl WindowSpec {
                 crate::raw::indicators::cci_borrowed(self.period, |i| {
                     let row = get(i);
                     std::array::from_fn(|slot| row.values[slot].expect("complete CCI bar"))
-                }, &budget).map(Some)
+                }, &budget, workspace).map(Some)
             }
             WindowKind::RelativeVigor { period, signal } => {
                 let budget = volas_numeric::SpillBudget::new(recovery);
                 crate::raw::indicators::rvi_borrowed(period, signal, |i| {
                     let row = get(i);
                     std::array::from_fn(|slot| row.values[slot].expect("complete relative vigor bar"))
-                }, &budget).map(Some)
+                }, &budget, workspace).map(Some)
             }
             _ => unreachable!("price bar window"),
         }
@@ -50,7 +53,7 @@ impl WindowSpec {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn projection(
         self, math: Math, newest: Sample, clock: Clock, history_start: usize, auxiliary: &[f64],
-        budget: &volas_numeric::SpillBudget, get: impl Fn(usize) -> Sample,
+        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<crate::resume::pipeline::Projection>> {
         use crate::resume::pipeline::Projection;
         if matches!(self.kind, WindowKind::LaggedPair) {
@@ -79,7 +82,7 @@ impl WindowSpec {
                     }
                 }));
         }
-        Ok(self.project(math, newest, clock, auxiliary, budget, get)?.map(|value| {
+        Ok(self.project(math, newest, clock, auxiliary, budget, workspace, get)?.map(|value| {
             if matches!(self.kind, WindowKind::Kama) {
                 if self.signal_terms() { math.kama.project_signal() } else { Projection::wide(value, math.kama.project()) }
             } else {
@@ -119,14 +122,16 @@ impl WindowSpec {
             && (clock != Clock::Positions || newest.row - first() == self.period - 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
         self, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-        budget: &volas_numeric::SpillBudget, get: impl Fn(usize) -> Sample,
+        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<f64>> {
         volas_numeric::fma_dispatch! {
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
+        #[allow(clippy::too_many_arguments)]
         fn project(this: WindowSpec, math: Math, newest: Sample, clock: Clock, auxiliary: &[f64],
-            budget: &volas_numeric::SpillBudget, get: impl Fn(usize) -> Sample,
+            budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
         ) -> Result<Option<f64>> {
             if this.kind.extreme_minimum().is_some() {
                 return Ok(extrema::project(this, math, newest, clock, || get(0).row, |i| auxiliary[i]));
@@ -239,7 +244,7 @@ impl WindowSpec {
                         let prices = get(i).values;
                         (prices[0].expect("full price window"), prices[1].expect("full volume window"))
                     });
-                    crate::raw::indicators::vwma_recover_window(pairs, budget)?
+                    crate::raw::indicators::vwma_recover_window(pairs, budget, workspace)?
                 }
                 WindowKind::LinearRegression(_) => {
                     unreachable!("linear regression projects through budgeted recovery")
@@ -259,7 +264,7 @@ impl WindowSpec {
                         }
                     }
                     if nonfinite { f64::NAN } else {
-                        crate::raw::indicators::cog_window((0..math.len).rev().map(|i| get(i).values[0].unwrap()), math.len, budget)?
+                        crate::raw::indicators::cog_window((0..math.len).rev().map(|i| get(i).values[0].unwrap()), math.len, budget, workspace)?
                     }
                 }
                 WindowKind::Average(crate::raw::indicators::FiniteKind::Sma) => mean(),
@@ -295,7 +300,7 @@ impl WindowSpec {
                         let mut sum = Numerator::default();
                         WindowSpec::visit_triangle_inner_means(inner, this.period, |i| get(i).values[0].unwrap(),
                             budget, |mean| sum.add_product(mean, 1))
-                            .map_err(|_| volas_core::VolasError::Memory("cannot reserve TRIMA recovery".into()))?;
+                            .map_err(|err| crate::admission::spill_error(workspace, "TRIMA recovery", err))?;
                         sum.mean([outer, 1])
                     };
                     if rounded.abs() > f64::MIN_POSITIVE || this.period == 1 {
@@ -323,7 +328,7 @@ impl WindowSpec {
                             (mean, (centered / count).sqrt())
                         } else {
                             volas_numeric::window::try_window_shifted_mean_std_in(rows(), k, math.len, 0, budget)
-                                .map_err(|_| volas_core::VolasError::Memory("cannot reserve Bollinger recovery".into()))?
+                                .map_err(|err| crate::admission::spill_error(workspace, "Bollinger recovery", err))?
                         }
                     };
                     crate::raw::indicators::project_bollinger(mean, std, times, line, rows(), this.period, flat)
@@ -394,7 +399,7 @@ impl WindowSpec {
             }))
         }
         }
-        project(self, math, newest, clock, auxiliary, budget, get)
+        project(self, math, newest, clock, auxiliary, budget, workspace, get)
     }
 
     #[allow(clippy::too_many_arguments)]

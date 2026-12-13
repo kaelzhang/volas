@@ -215,9 +215,8 @@ fn imi_slide<const BOUNDED: bool>(
         let value = if BOUNDED {
             imi_value(up, down)
         } else {
-            imi_read(open, close, period, today, [up, down], &mut wide, budget).map_err(|_| {
-                volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into())
-            })?
+            imi_read(open, close, period, today, [up, down], &mut wide, budget)
+                .map_err(|err| crate::admission::spill_error(workspace, "intraday momentum recovery", err))?
         };
         // SAFETY: `today < n`, the buffer's length.
         unsafe { out.set(today, value) };
@@ -226,7 +225,8 @@ fn imi_slide<const BOUNDED: bool>(
         down_sum.sub(ld);
     }
     if up_sum.value().is_finite() && down_sum.value().is_finite() {
-        return Ok(out.finish());
+        // SAFETY: every slot in `lookback..n` was written in the loop above.
+        return Ok(unsafe { out.finish() });
     }
     drop(wide);
     drop(out);
@@ -247,8 +247,13 @@ fn imi_nonfinite(
     let live = values.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let budget = Some(&spill);
-    let memory =
-        || volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into());
+    let memory = || {
+        crate::admission::spill_error(
+            workspace,
+            "intraday momentum recovery",
+            volas_numeric::SpillExhausted,
+        )
+    };
     let mut slide = Slide::at(origin);
     let mut wide = None;
     let term = |i| all_finite(imi_term(open[i], close[i]));
@@ -299,8 +304,6 @@ mod cci;
 use cci::typical_checked;
 pub use cci::*;
 
-mod trix;
-
 mod ultosc;
 pub use ultosc::*;
 
@@ -315,7 +318,7 @@ pub(crate) fn imi_step_at(
 ) -> volas_core::Result<Option<f64>> {
     let term = |j| {
         let [open, close] = get(j);
-        all_finite(imi_updown(open, close))
+        all_finite(imi_term(open, close))
     };
     let Some(mut slide) = Slide::<2>::from_state(state)
         .and_then(|slide| slide.counting(Order::AddReadDrop, period, row, |j| term(j).1))
@@ -337,15 +340,16 @@ pub(crate) fn imi_step_at(
         Window::Bad => [f64::INFINITY; 2],
     };
     if failure.get() {
-        return Err(volas_core::VolasError::Memory(
-            "cannot reserve intraday momentum recovery".into(),
+        return Err(crate::admission::spill_error(
+            workspace,
+            "intraday momentum recovery",
+            volas_numeric::SpillExhausted,
         ));
     }
     let [up, down] = sums;
     let value = if (up + down).is_infinite() {
-        imi_wide_at(get, period, row, &mut None, Some(&spill)).map_err(|_| {
-            volas_core::VolasError::Memory("cannot reserve intraday momentum recovery".into())
-        })?
+        imi_wide_at(get, period, row, &mut None, Some(&spill))
+            .map_err(|err| crate::admission::spill_error(workspace, "intraday momentum recovery", err))?
     } else {
         imi_value(up, down)
     };

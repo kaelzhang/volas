@@ -19,22 +19,8 @@ mod proof;
 mod role;
 
 pub use anchors::{Anchors, ANCHOR_CHUNK_POINTS, ANCHOR_SPACING};
+pub use crate::lookback::Reach;
 pub use crate::spec::History;
-
-/// The rows a cached directive column reads around its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reach {
-    pub lookback: usize,
-    pub resume: usize,
-    pub continuation: usize,
-    pub history: History,
-}
-
-impl Reach {
-    pub fn lead(&self) -> usize {
-        self.continuation.max(self.resume).max(self.lookback + 1)
-    }
-}
 
 /// Checkpoint update carried into head compaction.
 #[derive(Clone, Debug)]
@@ -112,22 +98,31 @@ impl Checkpoint {
     }
 
     pub(crate) fn with_state_batch(
+        points: Vec<Self>,
+        count: usize,
+        records: impl IntoIterator<Item = Result<(CheckpointBinding, StateWords)>>,
+    ) -> Result<Vec<Self>> {
+        Self::with_state_batch_in(points, count, records, &mut MemoryBudget::host_default())
+    }
+
+    pub(crate) fn with_state_batch_in(
         mut points: Vec<Self>,
         count: usize,
         records: impl IntoIterator<Item = Result<(CheckpointBinding, StateWords)>>,
+        budget: &mut MemoryBudget,
     ) -> Result<Vec<Self>> {
         if !points.is_empty() || points.capacity() < count {
             return Err(VolasError::Value("checkpoint batch output must be empty and preallocated".into()));
         }
         let mut records = records.into_iter();
-        proof::ProofBatch::new(count).publish(|| {
+        proof::ProofBatch::new(count).publish_in(|| {
             let (binding, state) = records.next()
                 .ok_or_else(|| {
                     VolasError::Value("checkpoint batch count does not match its records".into())
                 })??;
             Self::check_state_extent(&binding)?;
             Ok((binding, state))
-        }, |binding, state| points.push(Self::state_record(binding, state)))?;
+        }, |binding, state| points.push(Self::state_record(binding, state)), budget)?;
         if records.next().is_some() {
             return Err(VolasError::Value("checkpoint batch count does not match its records".into()));
         }
@@ -135,8 +130,16 @@ impl Checkpoint {
     }
 
     pub fn with_state(binding: CheckpointBinding, state: StateWords) -> Result<Self> {
+        Self::with_state_in(binding, state, &mut MemoryBudget::host_default())
+    }
+
+    pub(crate) fn with_state_in(
+        binding: CheckpointBinding,
+        state: StateWords,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
         Self::check_state_extent(&binding)?;
-        Ok(Self::state_record(proof::Proof::new(binding)?, state))
+        Ok(Self::state_record(proof::Proof::new_in(binding, budget)?, state))
     }
 
     fn check_state_extent(binding: &CheckpointBinding) -> Result<()> {
@@ -160,6 +163,14 @@ impl Checkpoint {
     }
 
     pub fn with_raw(binding: CheckpointBinding, raw: Vec<(String, Column)>) -> Result<Self> {
+        Self::with_raw_in(binding, raw, &mut MemoryBudget::host_default())
+    }
+
+    pub(crate) fn with_raw_in(
+        binding: CheckpointBinding,
+        raw: Vec<(String, Column)>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
         let raw_rows = binding.covered.len();
         if !binding.valid_extent() || raw.iter().any(|(_, column)| column.len() != raw_rows) {
             return Err(VolasError::Value("raw checkpoint rows do not match its extent".into()));
@@ -170,7 +181,13 @@ impl Checkpoint {
             }
             column.check_layout()?;
         }
-        Ok(Self { at: binding.covered.end - 1, binding: proof::Proof::new(binding)?, state: None, raw_rows, raw })
+        Ok(Self {
+            at: binding.covered.end - 1,
+            binding: proof::Proof::new_in(binding, budget)?,
+            state: None,
+            raw_rows,
+            raw,
+        })
     }
 
     pub fn binding(&self) -> &CheckpointBinding { &self.binding }
@@ -277,6 +294,28 @@ impl Checkpoint {
             raw.push((String::from_utf8(name).expect("copied a UTF-8 name"), column.clone()));
         }
         Ok(Self { at: self.at, binding: self.binding.clone(), state: self.state.clone(), raw_rows: self.raw_rows, raw })
+    }
+}
+
+impl Anchors {
+    pub(crate) fn retained_bytes(&self) -> u128 {
+        if let Some(frozen) = &self.frozen {
+            return match frozen {
+                anchors::AnchorSnapshot::Dense(range) | anchors::AnchorSnapshot::Sparse(range) => {
+                    volas_core::materialization::state::share_bytes::<CheckpointBank>() as u128
+                        + anchors::points_resident(range.points().iter())
+                }
+                anchors::AnchorSnapshot::Many(store) => {
+                    volas_core::materialization::state::share_bytes::<anchors::AnchorStore>() as u128
+                        + store.get().index().retained_bytes()
+                }
+            };
+        }
+        if let Some(held) = self.held.get() {
+            let guard = held.get().lock().unwrap_or_else(|e| e.into_inner());
+            return guard.read().index().retained_bytes();
+        }
+        0
     }
 }
 
@@ -401,18 +440,17 @@ impl PartialEq for CheckpointRef {
 
 impl ComputedMeta {
     pub(super) fn record_checkpoint(
-        &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>, _lead_start: Option<usize>,
-    ) -> bool {
+        &mut self, checkpoint: std::result::Result<CheckpointRef, Option<VolasError>>,
+    ) -> Result<bool> {
         let was_raw = self.has_raw_checkpoint();
-        self.checkpoint_lead_rows = checkpoint
-            .as_ref()
-            .ok()
-            .and_then(|point| point.lead_rows_required(&self.directive).ok())
-            .unwrap_or(0);
+        self.checkpoint_lead_rows = match &checkpoint {
+            Ok(point) => point.lead_rows_required(&self.directive)?,
+            Err(_) => 0,
+        };
         (self.checkpoint, self.lost) = match checkpoint {
             Ok(cp) => (Some(cp), None), Err(why) => (None, why),
         };
-        was_raw
+        Ok(was_raw)
     }
 
     fn with_anchors(&self, anchors: Anchors) -> Self {
@@ -523,11 +561,10 @@ impl LiveFrame {
     #[doc(hidden)] pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>) -> Result<()> {
         if let Some(meta) = self.computed.get(name) {
             if let Ok(point) = &checkpoint { self.validate_checkpoint(meta, point)?; }
-            let lead_start = self.lead.as_ref().map(|lead| self.origin - lead.len());
             let meta = self.computed.get_mut(name).expect("tracked column");
             let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
             let checkpoint = match checkpoint { Ok(point) => Ok(point.try_into()?), Err(error) => Err(error) };
-            let was_raw = meta.record_checkpoint(checkpoint, lead_start);
+            let was_raw = meta.record_checkpoint(checkpoint)?;
             self.adjust_raw_checkpoints(was_raw, is_raw);
         }
         Ok(())
@@ -553,18 +590,30 @@ impl LiveFrame {
     }
 
     pub(super) fn update_computed_anchors_with<T>(
-        &mut self, name: &str, anchors: Vec<Checkpoint>, cap: Option<u64>, restarts: bool,
-        commit: impl FnOnce(&mut Self, u128) -> Result<T>,
+        &mut self,
+        name: &str,
+        anchors: Vec<Checkpoint>,
+        resident: u128,
+        restarts: bool,
+        budget: &mut MemoryBudget,
+        commit: impl FnOnce(&mut Self, u128, &mut MemoryBudget) -> Result<T>,
     ) -> Result<T> {
-        if anchors.is_empty() { return commit(self, 0); }
+        if anchors.is_empty() { return commit(self, 0, budget); }
+        let mut anchor_budget = budget
+            .workspace("anchor checkpoints")
+            .sub_budget(anchors.len(), resident)?;
         if restarts {
             let fresh = Anchors::default();
-            let out = fresh.keep_all_after(anchors, cap, |anchor_bytes| commit(self, anchor_bytes))?;
+            let out = fresh.keep_all_after(anchors, &mut anchor_budget, true, |anchor_bytes| {
+                commit(self, anchor_bytes, budget)
+            })?;
             self.install_computed_anchors(name, fresh);
             return Ok(out);
         }
-        let owner = self.require_computed(name)?.anchors.try_share_in(cap)?;
-        owner.keep_all_after(anchors, cap, |anchor_bytes| commit(self, anchor_bytes))
+        let owner = self.require_computed(name)?.anchors.try_share_in(&mut anchor_budget)?;
+        owner.keep_all_after(anchors, &mut anchor_budget, true, |anchor_bytes| {
+            commit(self, anchor_bytes, budget)
+        })
     }
 
     #[doc(hidden)] pub fn take_computed_pending(&mut self, name: &str, at: usize) -> Result<Option<Checkpoint>> {
@@ -585,11 +634,6 @@ impl LiveFrame {
                 Err(error)
             }
         }
-    }
-
-    #[doc(hidden)] pub fn carried_histories(&self) -> Vec<(String, usize, usize)> {
-        self.computed.iter().filter(|(_, m)| m.reach.history.recursive())
-            .map(|(name, m)| (name.as_ref().to_owned(), m.reach.resume, m.since)).collect()
     }
 
     #[doc(hidden)] pub fn has_computed_pending(&self, name: &str, at: usize) -> bool {

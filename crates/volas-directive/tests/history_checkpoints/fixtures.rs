@@ -142,7 +142,7 @@ pub(crate) fn update_computed_tail(
     tail: &Column,
 ) -> Result<()> {
     let source_binding = row_binding(df, name, from, tail, false);
-    df.publish_computed(
+    df.publish_computed_in(
         name,
         CachePublication::Rows {
             from,
@@ -153,7 +153,7 @@ pub(crate) fn update_computed_tail(
             pending: None,
             source_binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
 }
 
 pub(crate) fn update_computed_value(
@@ -181,7 +181,7 @@ pub(crate) fn continue_computed(
     before: Option<Vec<f64>>,
 ) -> Result<()> {
     let source_binding = row_binding(df, name, from, tail, true);
-    df.publish_computed(
+    df.publish_computed_in(
         name,
         CachePublication::Rows {
             from,
@@ -192,7 +192,7 @@ pub(crate) fn continue_computed(
             pending: None,
             source_binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
 }
 
 pub(crate) fn set_computed_states(
@@ -205,7 +205,7 @@ pub(crate) fn set_computed_states(
     let from = end.saturating_sub(1);
     let tail = df.frame().column(name)?.slice(from, end)?;
     let source_binding = row_binding(df, name, from, &tail, false);
-    df.publish_computed(
+    df.publish_computed_in(
         name,
         CachePublication::Rows {
             from,
@@ -216,7 +216,7 @@ pub(crate) fn set_computed_states(
             pending: None,
             source_binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
 }
 
 pub(crate) fn resume_computed_value(

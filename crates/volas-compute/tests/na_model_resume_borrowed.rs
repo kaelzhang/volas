@@ -148,9 +148,9 @@ fn borrowed_volatility_skips_incomplete_bars_and_admits_seed_scratch_before_writ
     }
 }
 
-fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) {
+fn encode(snapshot: RingSnapshot<'_>, words: &mut [f64]) -> Result<()> {
     let count = snapshot.len();
-    write_ring_state(snapshot, 0..count, words).unwrap();
+    write_ring_state(snapshot, 0..count, words)
 }
 
 struct RingHarness {
@@ -173,7 +173,7 @@ impl RingHarness {
     fn words(&self) -> Vec<f64> {
         if let Some(ring) = &self.ring {
             let mut out = vec![0.0; ring.snapshot_len(RingRow::Last)];
-            ring.write_snapshot(RingRow::Last, &mut out);
+            ring.write_snapshot(RingRow::Last, &mut out).unwrap();
             out
         } else {
             self.after.clone()
@@ -183,10 +183,10 @@ impl RingHarness {
     fn endpoints(&self) -> [Vec<f64>; 2] {
         if let Some(ring) = &self.ring {
             let mut last = vec![0.0; ring.snapshot_len(RingRow::Last)];
-            ring.write_snapshot(RingRow::Last, &mut last);
+            ring.write_snapshot(RingRow::Last, &mut last).unwrap();
             let prev = if ring.has_previous() {
                 let mut prev = vec![0.0; ring.snapshot_len(RingRow::Previous)];
-                ring.write_snapshot(RingRow::Previous, &mut prev);
+                ring.write_snapshot(RingRow::Previous, &mut prev).unwrap();
                 prev
             } else {
                 self.before.clone().unwrap_or_default()
@@ -340,8 +340,8 @@ fn mixed_banks_roll_back_all_nodes_and_restore_an_unselected_stage() {
     for clock in [Clock::Observations, Clock::Positions] {
         let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, ..IndicatorOptions::default() };
         let kernels = [
-            (IndicatorKernel::Mavp { min_period: 1, max_period: 4, matype: 1 }, 4, true),
-            (IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: 1 }, 3, true),
+            (IndicatorKernel::Mavp { min_period: 1, max_period: 4, matype: volas_compute::resume::MaKind::from_matype(1).unwrap() }, 4, true),
+            (IndicatorKernel::Mavp { min_period: 2, max_period: 4, matype: volas_compute::resume::MaKind::from_matype(1).unwrap() }, 3, true),
             (IndicatorKernel::RecursivePpo(RecursivePpo::new(1, 4, 3).unwrap()), 2, false),
         ];
         for (kernel, count, mavp) in kernels {
@@ -481,7 +481,7 @@ fn position_jump_and_exact_weighted_recovery_touch_a_bounded_number_of_ring_word
     let options = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
     let period = 2048;
     for matype in [0, 2, 5] {
-        let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: period, max_period: period, matype }, options).unwrap();
+        let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: period, max_period: period, matype: volas_compute::resume::MaKind::from_matype(matype).unwrap() }, options).unwrap();
         let price = Column::f64(vec![f64::MAX; period]);
         let periods = Column::f64(vec![period as f64; period]);
         let pass = codec.capture_pass(&[&price, &periods], 0, 0..period, &[], &storage).unwrap();
@@ -611,7 +611,7 @@ fn restored_weighted_bank_recovers_after_extremes_and_nan_leave() {
     let clock = Clock::Observations;
     let options = IndicatorOptions::default();
     for matype in [0, 2, 5] {
-        let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype }, options).unwrap();
+        let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: 2, max_period: 3, matype: volas_compute::resume::MaKind::from_matype(matype).unwrap() }, options).unwrap();
         let reference = IndicatorCodec::new(IndicatorKernel::MovingAverage(MaStage::new(3, matype).unwrap()), options).unwrap();
         let price = Column::f64(values.to_vec());
         let expected = reference.capture_pass(&[&price], 0, 0..values.len(), &[], &storage).unwrap().values;
@@ -640,7 +640,7 @@ fn borrowed_kama_bank_recovers_overflowing_price_changes_without_scanning_its_ta
     let clock = Clock::Positions;
     let options = IndicatorOptions { recursive_clock: clock, window_clock: clock, ..IndicatorOptions::default() };
     let period = 2048;
-    let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: period, max_period: period, matype: 6 }, options).unwrap();
+    let codec = IndicatorCodec::new(IndicatorKernel::Mavp { min_period: period, max_period: period, matype: volas_compute::resume::MaKind::from_matype(6).unwrap() }, options).unwrap();
     let prices: Vec<_> = (0..period + 4).map(|i| match i % 4 {
         0 => f64::MAX,
         1 => -f64::MAX,

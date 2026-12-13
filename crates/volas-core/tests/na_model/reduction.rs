@@ -232,10 +232,10 @@ fn scalar_reductions_classify_na_and_nan_before_precision_checks() {
         Scalar::NA(DType::I64)
     );
     let minimum = ReductionOptions { min_count: 3, ..defaults };
-    assert_eq!(
-        reduce_scalars(&[large, Scalar::F32(2.0)], Reduction::Sum, minimum, &mut budget).unwrap(),
-        Scalar::NA(DType::F64)
-    );
+    assert!(matches!(
+        reduce_scalars(&[large, Scalar::F32(2.0)], Reduction::Sum, minimum, &mut budget),
+        Err(VolasError::PrecisionLoss(_))
+    ));
     assert!(matches!(
         reduce_scalars(&[large, Scalar::F64(f64::INFINITY)], Reduction::Var { ddof: 1 }, defaults, &mut budget).unwrap(),
         Scalar::F64(x) if x.is_nan()

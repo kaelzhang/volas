@@ -539,8 +539,8 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     let (ema_tail, _) = crate::raw::codec_test_support::resume_batch_with(ema_k, omit, &[&seed], 0, 1, &ema_snapshot).unwrap();
     assert_eq!(wilder_tail.len(), 1);
     assert_eq!(ema_tail.len(), 1);
-    assert!(values(prod::smma(&col(&seed[..1]), 1, opt, &mut budget()).unwrap())[0].is_nan());
-    assert!(values(prod::ema(&col(&seed[..1]), 1, opt, &mut budget()).unwrap())[0].is_nan());
+    assert!(values(crate::kernels::wilder(&col(&seed[..1]), 1, opt, &mut budget()).unwrap())[0].is_nan());
+    assert!(values(crate::kernels::ema_seeded(&col(&seed[..1]), 1, opt, &mut budget()).unwrap())[0].is_nan());
     assert_eq!(wilder_tail[0].to_bits(), 5.0_f64.to_bits());
     assert_eq!(ema_tail[0].to_bits(), 5.0_f64.to_bits());
     let neg_zero_st = capture_words(smma_k.clone(), &[&[-0.0]], 0).unwrap();

@@ -253,11 +253,24 @@ fn kleene_and_selection_observe_only_selected_cells() {
     assert_eq!(condition.true_positions(&mut budget).unwrap(), [2]);
 
     let source = Column::bool(vec![false, false, true]);
-    let replacement = Column::i32(vec![1, 2, 2]);
     let keep = Keep::Condition { values: &condition, keep_on_true: true };
-    let out = Selection::new(&source, keep, Replacement::Aligned(&replacement)).unwrap().execute(&mut budget).unwrap();
+    // Bool column rejects aligned numeric replacements (including 0/1) with DTypeError.
+    assert!(matches!(
+        Selection::new(&source, keep, Replacement::Aligned(&Column::i32(vec![1, 2, 2]))),
+        Err(VolasError::DType(_))
+    ));
+    assert!(matches!(
+        Selection::new(&source, keep, Replacement::Aligned(&Column::i32(vec![1, 0, 1]))),
+        Err(VolasError::DType(_))
+    ));
+    let bool_replacement = Column::bool(vec![true, false, false]);
+    let out = Selection::new(&source, keep, Replacement::Aligned(&bool_replacement)).unwrap().execute(&mut budget).unwrap();
     assert_eq!(scalars(&out), [Scalar::Bool(true), Scalar::NA(DType::Bool), Scalar::Bool(true)]);
-    assert!(Selection::new(&source, keep, Replacement::Aligned(&Column::i32(vec![2, 1, 1]))).is_err());
+    // Selection still observes only replaced cells when converting numeric values.
+    let int_source = Column::i32(vec![0, 0, 1]);
+    let float_replacement = Column::f64(vec![1.0, 2.5, 2.5]);
+    let out = Selection::new(&int_source, keep, Replacement::Aligned(&float_replacement)).unwrap().execute(&mut budget).unwrap();
+    assert_eq!(scalars(&out), [Scalar::F64(1.0), Scalar::NA(DType::F64), Scalar::F64(1.0)]);
 }
 
 #[test]

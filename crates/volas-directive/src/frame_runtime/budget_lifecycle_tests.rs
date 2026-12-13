@@ -50,7 +50,7 @@ fn install_unanchored_ema(data: &mut LiveFrame, name: &str) {
     let reach = crate::lookback::reach(&node);
     let col = crate::exec::execute(data.frame(), &node, options).unwrap();
     let binding_key = std::sync::Arc::clone(&prepared.binding_key);
-    data.publish_computed(
+    data.publish_computed_in(
         name,
         CachePublication::Install {
             values: col,
@@ -62,6 +62,7 @@ fn install_unanchored_ema(data: &mut LiveFrame, name: &str) {
             binding_key,
             source_binding: Some(binding),
         },
+        &mut MemoryBudget::host_default(),
     )
     .unwrap();
 }
@@ -161,7 +162,7 @@ fn slice_rows_in_budget_does_not_mutate_source_anchors_on_failure() {
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let probe = data.clone();
+        let probe = data.try_clone(&mut MemoryBudget::host_default()).unwrap();
         let mut b = MemoryBudget::with_cap(Some(mid));
         if probe.slice_rows(600, 1200, &mut b).is_ok() {
             hi = mid;
@@ -192,7 +193,7 @@ fn compact_to_is_atomic_when_retention_replay_produces_anchors() {
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let mut probe = data.clone();
+        let mut probe = data.try_clone(&mut MemoryBudget::host_default()).unwrap();
         let mut b = MemoryBudget::with_cap(Some(mid));
         if probe.compact_to(600, &mut b).is_ok() {
             hi = mid;
@@ -201,7 +202,7 @@ fn compact_to_is_atomic_when_retention_replay_produces_anchors() {
         }
     }
     assert!(lo > 0);
-    let _pin = data.clone();
+    let _pin = data.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut tight = MemoryBudget::with_cap(Some(lo - 1));
     let err = data
         .compact_to(600, &mut tight)
@@ -240,15 +241,15 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
         .unwrap();
 
     // Baseline: same frame but with history_lost already recorded, so compact_to skips execute_in.
-    let mut with_lost = sliced.clone();
+    let mut with_lost = sliced.try_clone(&mut MemoryBudget::host_default()).unwrap();
     with_lost
         .set_computed_checkpoint("ema5", Err(Some(VolasError::Overflow("lost".into()))))
         .unwrap();
-    let _pin_lost = with_lost.clone();
+    let _pin_lost = with_lost.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut lost_budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     with_lost.compact_to(100, &mut lost_budget).unwrap();
 
-    let _pin = sliced.clone();
+    let _pin = sliced.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     sliced.compact_to(100, &mut budget).unwrap();
 
@@ -390,7 +391,7 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
         let mut hi = 4 * 1024 * 1024_u64;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let mut probe = frame.clone();
+            let mut probe = frame.try_clone(&mut MemoryBudget::host_default()).unwrap();
             let mut b = MemoryBudget::with_cap(Some(mid));
             if probe.compact_to(keep, &mut b).is_ok() {
                 hi = mid;
@@ -552,7 +553,7 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
         + crate::exec_resume::history::checkpoint_bytes(&cp2);
     assert!(staged_two > 0);
 
-    let mut pre_checkpointed = unanchored.clone();
+    let mut pre_checkpointed = unanchored.try_clone(&mut MemoryBudget::host_default()).unwrap();
     pre_checkpointed.set_computed_checkpoint("ema5", Ok(cp1)).unwrap();
     pre_checkpointed.set_computed_checkpoint("ema5_b", Ok(cp2)).unwrap();
 
@@ -561,7 +562,7 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
         let mut hi = 4 * 1024 * 1024_u64;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let mut probe = frame.clone();
+            let mut probe = frame.try_clone(&mut MemoryBudget::host_default()).unwrap();
             let mut b = MemoryBudget::with_cap(Some(mid));
             if probe.compact_to(keep, &mut b).is_ok() {
                 hi = mid;

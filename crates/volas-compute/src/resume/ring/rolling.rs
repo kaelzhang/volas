@@ -211,7 +211,7 @@ impl Rolling {
                 raw::accbands_step_at(period, upper, row, |j| {
                     let [high, low, ..] = bar(j);
                     [high, low]
-                }, current, candidate, &spill)?
+                }, current, candidate, &spill, workspace)?
             }
             Rolling::IntradayMomentum(period) => raw::imi_step_at(period, row, |j| {
                 let [open, close, ..] = bar(j);

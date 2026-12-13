@@ -10,7 +10,36 @@ use volas_time::FormingBar;
 use crate::frame_runtime::{CacheWindow, PreparedCache};
 use crate::types::Ast;
 
-use super::{namespace, LiveFrame};
+use super::{namespace, BoundRejection, LiveFrame};
+
+/// Structured error returned by [`LiveFrame::materialize_refresh`] and [`LiveFrame::project_columns`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ServiceError {
+    Bound(BoundRejection),
+    Core(VolasError),
+}
+
+impl From<BoundRejection> for ServiceError {
+    fn from(rejection: BoundRejection) -> Self {
+        Self::Bound(rejection)
+    }
+}
+
+impl From<VolasError> for ServiceError {
+    fn from(err: VolasError) -> Self {
+        Self::Core(err)
+    }
+}
+
+impl From<ServiceError> for VolasError {
+    fn from(err: ServiceError) -> Self {
+        match err {
+            ServiceError::Bound(rejection) => rejection.into(),
+            ServiceError::Core(err) => err,
+        }
+    }
+}
 
 /// A requested column or directive label resolved against a [`LiveFrame`].
 pub enum ResolvedColumn {
@@ -34,8 +63,7 @@ pub enum CachedColumn {
 
 impl LiveFrame {
     /// Window parameters for cache refresh when this frame is bounded.
-    #[doc(hidden)]
-    pub fn cache_window(&self) -> Option<CacheWindow> {
+    pub(crate) fn cache_window(&self) -> Option<CacheWindow> {
         self.window().map(|w| CacheWindow {
             retained_start: self.retained_start(),
             visible_start: self.logical_range().0,
@@ -146,24 +174,14 @@ impl LiveFrame {
         self.cache_prepared_in(prepared, budget)
     }
 
-    /// Materialize a new directive or refresh a cached column, using default Rust error formatting.
+    /// Materialize a new directive or refresh a cached column, enforcing bounded-window
+    /// admission inside [`LiveFrame`].
     #[doc(hidden)]
-    pub fn materialize_refresh(&mut self, name: &str) -> Result<(CachedColumn, bool)> {
-        let resolved = self.resolve_name(name)?;
-        if let ResolvedColumn::New { ref text, ref directive, .. } = resolved {
-            self.check_bound_admission(directive)
-                .map_err(|rej| rej.into_error(text))?;
-        }
-        self.finish_materialize_refresh(resolved)
-    }
-
-    /// Complete a [`ResolvedColumn`] materialization or refresh after any caller-specific
-    /// bound admission check has succeeded.
-    #[doc(hidden)]
-    pub fn finish_materialize_refresh(
+    pub fn materialize_refresh(
         &mut self,
-        resolved: ResolvedColumn,
-    ) -> Result<(CachedColumn, bool)> {
+        name: &str,
+    ) -> std::result::Result<(CachedColumn, bool), ServiceError> {
+        let resolved = self.resolve_name(name)?;
         match resolved {
             ResolvedColumn::Column(name) => {
                 let mut budget = MemoryBudget::host_default();
@@ -172,10 +190,13 @@ impl LiveFrame {
                 Ok((CachedColumn::Frame(name), published))
             }
             ResolvedColumn::New {
+                text,
                 directive,
                 storage,
-                ..
-            } => self.cache_new(&storage, &directive, IndicatorOptions::default()),
+            } => {
+                self.check_bound_admission(&directive, &text)?;
+                Ok(self.cache_new(&storage, &directive, IndicatorOptions::default())?)
+            }
         }
     }
 
@@ -185,34 +206,26 @@ impl LiveFrame {
         list.iter().map(|n| self.resolve_name(n)).collect()
     }
 
-    /// Resolve, validate, compute, cache, refresh, and project a list of column/directive names
-    /// over this frame's logical row range. Returns `(projected_frame, mutated)`.
+    /// Resolve, validate (including bounded-window admission), compute, cache, refresh,
+    /// and project a list of column/directive names over this frame's logical row range.
+    /// Returns `(projected_frame, mutated)`.
     #[doc(hidden)]
     pub fn project_columns(
         &mut self,
         list: &[String],
         options: Option<IndicatorOptions>,
-    ) -> Result<(DataFrame, bool)> {
+    ) -> std::result::Result<(DataFrame, bool), ServiceError> {
         let resolved = self.resolve_names(list)?;
         for entry in &resolved {
-            if let ResolvedColumn::New { text, directive, .. } = entry {
-                self.check_bound_admission(directive)
-                    .map_err(|rej| rej.into_error(text))?;
+            if let ResolvedColumn::New {
+                text, directive, ..
+            } = entry
+            {
+                self.check_bound_admission(directive, text)?;
             }
         }
-        self.project_resolved(&resolved, options)
-    }
-
-    /// Validate, compute, cache, refresh, and project pre-resolved labels over this frame's
-    /// logical row range after any caller-specific bound admission check has succeeded.
-    #[doc(hidden)]
-    pub fn project_resolved(
-        &mut self,
-        resolved: &[ResolvedColumn],
-        options: Option<IndicatorOptions>,
-    ) -> Result<(DataFrame, bool)> {
         if let Some(options) = options {
-            for entry in resolved {
+            for entry in &resolved {
                 if let ResolvedColumn::Column(name) = entry {
                     self.require_cached_options(name, options)?;
                 }
@@ -229,8 +242,9 @@ impl LiveFrame {
             .collect();
         namespace::validate_data_names(names.iter().map(String::as_str))?;
         let retained = self.retained_start();
+        let mut budget = MemoryBudget::host_default();
         let mut computed: Vec<PreparedCache> = Vec::new();
-        for r in resolved {
+        for r in &resolved {
             if let ResolvedColumn::New {
                 directive,
                 storage,
@@ -238,18 +252,22 @@ impl LiveFrame {
             } = r
             {
                 if !computed.iter().any(|c| c.name() == storage) {
-                    computed.push(PreparedCache::prepare(
-                        self, directive, storage, retained, options,
+                    computed.push(PreparedCache::prepare_in(
+                        self,
+                        directive,
+                        storage,
+                        retained,
+                        options,
+                        &mut budget,
                     )?);
                 }
             }
         }
         let mut mutated = false;
         for c in computed {
-            let (_, changed) = self.cache_prepared(c)?;
+            let (_, changed) = self.cache_prepared_in(c, &mut budget)?;
             mutated |= changed;
         }
-        let mut budget = MemoryBudget::host_default();
         for name in &names {
             let (published, result) = self.refresh_cached_reporting(Some(name), &mut budget);
             mutated |= published;
@@ -343,8 +361,9 @@ impl LiveFrame {
         )
     }
 
-    /// Append (or fold, when `tf` is `Some`) `rows` onto this frame, observe warmup for
-    /// cold cached columns, and compact if bounded. Returns whether the frame was mutated.
+    /// Append (or fold, when `tf` is `Some`) `rows` onto this frame. Warm-up observation
+    /// and drop-bound compaction are owned by [`LiveFrame::append_rows`] / [`LiveFrame::append_folded`].
+    /// Returns whether the frame was mutated.
     #[doc(hidden)]
     pub fn append_rows_with_tf(
         &mut self,
@@ -357,12 +376,7 @@ impl LiveFrame {
         } else {
             self.append_rows(rows, budget)?;
         }
-        let mut mutated = rows.height() != 0;
-        if mutated {
-            mutated |= self.observe_warmup(budget);
-        }
-        mutated |= self.maybe_compact_in(budget)?;
-        Ok(mutated)
+        Ok(rows.height() != 0)
     }
 
     /// Validate whether a column assignment introducing `introduced` column names (and

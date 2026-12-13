@@ -13,12 +13,13 @@ fn cast_columns_rejects_duplicate_positions_without_panic() {
         (0, CastTarget::DType(DType::F64)),
         (0, CastTarget::DType(DType::I64)),
     ];
-    assert!(matches!(df.cast_columns(&targets, 0), Err(VolasError::Value(_))));
+    let mut budget = MemoryBudget::host_default();
+    assert!(matches!(df.cast_columns(&targets, &mut budget), Err(VolasError::Value(_))));
     let targets_str = [
         (0, CastTarget::DType(DType::Utf8)),
         (0, CastTarget::DType(DType::F64)),
     ];
-    assert!(matches!(df.cast_columns(&targets_str, 0), Err(VolasError::Value(_))));
+    assert!(matches!(df.cast_columns(&targets_str, &mut budget), Err(VolasError::Value(_))));
 }
 
 #[test]
@@ -326,10 +327,6 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         cases.push(("Column::reduce_selection", Box::new(move || {
             c.reduce_selection(CombineOp::Sum, &[pos], ReductionOptions::default()).is_err()
         })));
-        let c = col.clone();
-        cases.push(("Column::check_fold", Box::new(move || {
-            c.check_fold(pos, CombineOp::Sum, false, std::iter::empty()).is_err()
-        })));
         let mut c = col.clone();
         let src = col.clone();
         cases.push(("Column::set_last_from", Box::new(move || c.set_last_from(&src, pos).is_err())));
@@ -390,15 +387,17 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         })));
         let d = df.clone();
         cases.push(("DataFrame::cast_columns(oob)", Box::new(move || {
-            d.cast_columns(&[(pos, CastTarget::DType(DType::F64))], 0).is_err()
+            let mut budget = MemoryBudget::host_default();
+            d.cast_columns(&[(pos, CastTarget::DType(DType::F64))], &mut budget).is_err()
         })));
     }
 
     // Duplicate-position contract checks.
     let d = df.clone();
     cases.push(("DataFrame::cast_columns(dup)", Box::new(move || {
+        let mut budget = MemoryBudget::host_default();
         matches!(
-            d.cast_columns(&[(0, CastTarget::DType(DType::F64)), (0, CastTarget::DType(DType::I64))], 0),
+            d.cast_columns(&[(0, CastTarget::DType(DType::F64)), (0, CastTarget::DType(DType::I64))], &mut budget),
             Err(VolasError::Value(_))
         )
     })));

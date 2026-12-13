@@ -34,17 +34,26 @@ pub(crate) fn contiguous_inputs_bytes(inputs: &[&Column]) -> u128 {
     inputs.iter().map(|input| contiguous_input_bytes(input)).sum()
 }
 
+fn stage_into<'a>(
+    inputs: &[&'a Column],
+    staged: &mut [std::borrow::Cow<'a, [f64]>],
+    workspace: &AdmittedWorkspace,
+) -> Result<u128> {
+    let mut live = 0u128;
+    for (destination, input) in staged.iter_mut().zip(inputs) {
+        *destination = contiguous_input(input, workspace, live)?;
+        live += contiguous_input_bytes(input);
+    }
+    Ok(live)
+}
+
 pub(crate) fn stage_contiguous_inputs<'a, const N: usize>(
     inputs: [&'a Column; N],
     workspace: &AdmittedWorkspace,
 ) -> Result<([std::borrow::Cow<'a, [f64]>; N], u128)> {
     let mut staged: [std::borrow::Cow<'a, [f64]>; N] =
         std::array::from_fn(|_| std::borrow::Cow::Borrowed(&[] as &[f64]));
-    let mut live = 0u128;
-    for (destination, input) in staged.iter_mut().zip(inputs) {
-        *destination = contiguous_input(input, workspace, live)?;
-        live += contiguous_input_bytes(input);
-    }
+    let live = stage_into(&inputs, &mut staged, workspace)?;
     Ok((staged, live))
 }
 
@@ -54,11 +63,7 @@ pub(crate) fn stage_contiguous_slice<'a>(
 ) -> Result<([std::borrow::Cow<'a, [f64]>; 8], u128)> {
     let mut staged: [std::borrow::Cow<'a, [f64]>; 8] =
         std::array::from_fn(|_| std::borrow::Cow::Borrowed(&[] as &[f64]));
-    let mut live = 0u128;
-    for (destination, input) in staged.iter_mut().zip(inputs) {
-        *destination = contiguous_input(input, workspace, live)?;
-        live += contiguous_input_bytes(input);
-    }
+    let live = stage_into(inputs, &mut staged, workspace)?;
     Ok((staged, live))
 }
 
@@ -147,7 +152,7 @@ pub(crate) fn dense_output(
 
 pub(crate) fn period(value: usize) -> Result<()> {
     if value == 0 {
-        return Err(VolasError::Value("rolling window must be >= 1".into()));
+        return Err(VolasError::Value(crate::missing::ROLLING_WINDOW_ERR.into()));
     }
     Ok(())
 }
@@ -199,11 +204,22 @@ pub(crate) fn admit<T>(
     budget: &mut MemoryBudget,
     calculate: impl FnOnce(&AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
 ) -> Result<T> {
+    admit_dtype(len, DType::F64, output_count, scratch_bytes, budget, calculate)
+}
+
+pub(crate) fn admit_dtype<T>(
+    len: usize,
+    dtype: DType,
+    output_count: usize,
+    scratch_bytes: u128,
+    budget: &mut MemoryBudget,
+    calculate: impl FnOnce(&AdmittedWorkspace, &mut AdmittedPlan, PlanSlot) -> Result<T>,
+) -> Result<T> {
     let role = "indicator column bytes";
     let bookkeeping =
         32 * size_of::<usize>() as u128 + output_count as u128 * (BUFFER_OWNER_BYTES + VALIDITY_OWNER_BYTES);
     let output = BufferKind::FixedColumn {
-        dtype: DType::F64,
+        dtype,
         rows: len,
         spare: 0,
         validity: ValiditySpec::Bitmap { rows: len },

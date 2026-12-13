@@ -212,23 +212,32 @@ impl Column {
     /// only when `values` contains `NA`, and valid `NaN` matches valid `NaN`.
     #[doc(hidden)]
     pub fn isin(&self, values: &Column, budget: &mut MemoryBudget) -> Result<Column> {
+        self.isin_many(std::slice::from_ref(values), budget)
+    }
+
+    /// Element-wise membership across one or more probe columns, sharing one
+    /// deduplicated [`CellKey`] lookup set.
+    #[doc(hidden)]
+    pub fn isin_many(&self, values: &[Column], budget: &mut MemoryBudget) -> Result<Column> {
         let mut seen = crate::SeededHashSet::<CellKey<'_>>::default();
         let mut has_na = false;
-        let probe_len = values.len();
-        for row in 0..probe_len {
-            match values.membership_key(row) {
-                None => has_na = true,
-                Some(key) => {
-                    if !seen.contains(&key) {
-                        if seen.len() == seen.capacity() {
-                            crate::grow_hashset_in_budget(
-                                budget,
-                                &mut seen,
-                                probe_len,
-                                "isin membership set",
-                            )?;
+        let probe_len: usize = values.iter().map(Column::len).sum();
+        for probe in values {
+            for row in 0..probe.len() {
+                match probe.membership_key(row) {
+                    None => has_na = true,
+                    Some(key) => {
+                        if !seen.contains(&key) {
+                            if seen.len() == seen.capacity() {
+                                crate::grow_hashset_in_budget(
+                                    budget,
+                                    &mut seen,
+                                    probe_len,
+                                    "isin membership set",
+                                )?;
+                            }
+                            seen.insert(key);
                         }
-                        seen.insert(key);
                     }
                 }
             }

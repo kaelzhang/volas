@@ -105,7 +105,7 @@ pub fn install_words(
     let anchors = anchors.into_iter().map(|cp| {
         if frame.proves_checkpoint(cp.binding()) { cp } else { rebind(frame, node, cp) }
     }).collect();
-    frame.publish_computed(name, CachePublication::Install {
+    frame.publish_computed_in(name, CachePublication::Install {
         values,
         directive: node.clone(),
         reach: volas_directive::lookback::reach(node),
@@ -114,5 +114,5 @@ pub fn install_words(
         options: Default::default(),
         binding_key,
         source_binding: proof,
-    }).unwrap();
+    }, &mut volas_core::MemoryBudget::host_default()).unwrap();
 }

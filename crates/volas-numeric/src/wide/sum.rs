@@ -49,15 +49,6 @@ impl WideSum {
         ordinary(self.try_add_bounded(value))
     }
 
-    #[cold]
-    pub fn add_float_product_bounded(&mut self, a: Wide, b: Wide) {
-        ordinary(self.try_add_float_product_bounded(a, b))
-    }
-
-    pub fn add_signed_sum(&mut self, other: &WideExpansion<'_>, sign: f64) {
-        ordinary(self.try_add_signed_sum(other, sign))
-    }
-
     pub fn rounded_wide(&self) -> Wide {
         ordinary(self.try_rounded_wide())
     }
@@ -73,11 +64,6 @@ impl WideSum {
     #[cold]
     pub fn divided_by_wide(&self, divisor: Wide) -> f64 {
         ordinary(self.try_divided_by_wide(divisor))
-    }
-
-    #[cold]
-    pub fn comoment_wide_bounded(&self, a: &Self, b: &Self, count: f64) -> Wide {
-        ordinary(self.try_comoment_wide_bounded(a, b, count))
     }
 }
 
@@ -134,7 +120,7 @@ impl WideExpansion<'_> {
 
     /// Correctly rounded float64 value.
     pub fn try_rounded_value(&self) -> Result<f64, SpillExhausted> {
-        Ok(self.try_rounded_wide()?.value())
+        Ok(self.try_csum_words()?.0)
     }
 
     pub fn try_csum_words(&self) -> Result<(f64, f64, bool), SpillExhausted> {

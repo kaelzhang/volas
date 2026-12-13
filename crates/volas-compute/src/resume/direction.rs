@@ -102,7 +102,9 @@ impl Direction {
             return Err(invalid_state());
         }
         let lag_view = words.sub(DirectionalStage::WORDS, words.len - DirectionalStage::WORDS);
-        if lag_words(count).ok() != Some(lag_view.len)
+        let used = lag_words(count)?;
+        if lag_view.len < used
+            || !Self::admits_width(period, words.len)
             || read_integer(&lag_view.array::<COUNT>(0)) != Some(count)
         {
             return Err(invalid_state());
@@ -113,6 +115,9 @@ impl Direction {
         if !(0..count.div_ceil(32)).all(|i| {
             lag_view.get(COUNT + 2 * count + i).to_bits() == full_bitmap(count - i * 32).to_bits()
         }) {
+            return Err(invalid_state());
+        }
+        if !lag_view.sub(used, lag_view.len - used).is_zero() {
             return Err(invalid_state());
         }
         Ok(ParsedDirection { core, capacity, lag: Some((lag_view, count)) })
@@ -280,10 +285,14 @@ impl Direction {
     pub(super) fn seed_rating<'a>(words: &'a [f64], out: &mut [RingSeed<'a>]) -> Result<()> {
         let (kernel, lag) = words.split_at(HEADER + DirectionalStage::WORDS);
         let count = read_integer(&lag[..COUNT]).ok_or_else(invalid_state)?;
+        let used = lag_words(count)?;
+        if lag.len() < used {
+            return Err(invalid_state());
+        }
         let mut tails = [None; 8];
         tails[0] = Some(RingTail::from_snapshot(
             &lag[COUNT + count..COUNT + 2 * count],
-            &lag[COUNT + 2 * count..],
+            &lag[COUNT + 2 * count..used],
         )?);
         out[0] = RingSeed {
             kernel,
@@ -310,14 +319,17 @@ impl Direction {
             || lag.layout.reach > lag_layout.reach
             || core.kernel.len() != core_layout.kernel_words
             || core.count != 0
-            || words.len()
-                != core
-                    .kernel
-                    .len()
-                    .checked_add(lag_words(lag.count)?)
-                    .ok_or_else(capacity_error)?
             || lag.positions.len() != lag.count
             || lag.count > lag.layout.reach
+        {
+            return Err(invalid_state());
+        }
+        let Some(payload_len) = words.len().checked_sub(core.kernel.len()) else {
+            return Err(invalid_state());
+        };
+        let min_payload = lag_words(lag.count)?;
+        if payload_len < min_payload
+            || !Self::admits_width(period, DirectionalStage::WORDS + payload_len)
         {
             return Err(invalid_state());
         }
@@ -417,7 +429,11 @@ fn write_lag(words: &mut [f64], count: usize, mut get: impl FnMut(usize) -> (usi
         words[COUNT + i] = row as f64;
         words[COUNT + count + i] = value;
     }
-    for (i, word) in words[COUNT + 2 * count..].iter_mut().enumerate() {
+    let bitmap_words = count.div_ceil(32);
+    for (i, word) in words[COUNT + 2 * count..COUNT + 2 * count + bitmap_words]
+        .iter_mut()
+        .enumerate()
+    {
         *word = full_bitmap(count.saturating_sub(i * 32));
     }
 }

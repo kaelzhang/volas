@@ -1,6 +1,7 @@
 //! Capture the compute-owned state at the end of a directive prefix.
 
-use crate::operands::{Frame, Operands};
+use crate::exec::operands::Operands;
+use crate::operands::Frame;
 use crate::types::Ast;
 #[cfg(test)]
 use volas_core::DataFrame;
@@ -65,5 +66,9 @@ pub(crate) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_cor
     }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let cmd = super::bound(cmd);
-    super::recurrence::typed_capture(&Operands::rows(df, cmd.series, 0, end), &cmd)
+    let ops = Operands::rows(df, cmd.series, 0, end);
+    if super::state::obs_window::is_obs_window(&cmd) {
+        return super::state::obs_window::capture_endpoint(&ops, &cmd);
+    }
+    super::recurrence::typed_capture(&ops, &cmd)
 }

@@ -201,7 +201,7 @@ pub(crate) fn materialize_input_named(input: Inspected<'_>, column_name: Option<
         }
     };
     plan.admit_single()?;
-    plan.build(volas_core::host_memory(), column_name)
+    plan.build(volas_core::MemoryBudget::host_default(), column_name)
 }
 
 /// The refusals what the inputs declare decides, before any value or extent of any input
@@ -250,16 +250,19 @@ struct FrameBuild<'a> {
 }
 
 impl FrameBuild<'_> {
-    /// Admit building the column of budget `b` next, and the bytes the frame leaves it:
-    /// the host's memory less what the columns built use, what the columns after it are
-    /// priced at, and what they and the index hold or retain.
-    fn column(&mut self, b: ColumnBudget) -> PyResult<u64> {
+    /// Admit building the column of budget `b` next, and the derived budget the frame
+    /// leaves it: the host's memory less what the columns built use, what the columns
+    /// after it are priced at, and what they and the index hold or retain.
+    fn column(&mut self, b: ColumnBudget) -> PyResult<volas_core::MemoryBudget> {
         self.remaining = self.remaining.saturating_sub(b.retained);
         self.held_later = self.held_later.saturating_sub(b.held);
         self.budget
             .check_transient(b.rows, b.peak.saturating_add(self.held_later), STORAGE)
             .map_err(pyerr)?;
-        Ok(self.budget.remaining().saturating_sub(self.pending()) as u64)
+        self.budget
+            .workspace(STORAGE)
+            .sub_budget(b.rows, self.pending())
+            .map_err(pyerr)
     }
 
     /// Count the column `col` of budget `b` built, refusing the frame once what it uses
@@ -284,13 +287,16 @@ impl FrameBuild<'_> {
             .saturating_add(self.frame.index.map_or(0, ColumnBudget::index_retained))
     }
 
-    /// Admit building the index of budget `eb` (after every column), and the bytes the
-    /// frame leaves it: the host's memory less what the columns built use.
-    fn index(&self, eb: ColumnBudget) -> PyResult<u64> {
+    /// Admit building the index of budget `eb` (after every column), and the derived
+    /// budget the frame leaves it: the host's memory less what the columns built use.
+    fn index(&self, eb: ColumnBudget) -> PyResult<volas_core::MemoryBudget> {
         self.budget
             .check_transient(eb.rows, eb.index_peak(), STORAGE)
             .map_err(pyerr)?;
-        Ok(self.budget.remaining() as u64)
+        self.budget
+            .workspace(STORAGE)
+            .sub_budget(eb.rows, 0)
+            .map_err(pyerr)
     }
 
     /// Count the index labels `col` of budget `eb` built: `int32` labels are kept widened.
@@ -328,7 +334,7 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     index: Option<E>,
     cast: Option<CastTarget<'_>>,
     names: &[String],
-) -> PyResult<(Vec<Column>, Option<Column>, u128)> {
+) -> PyResult<(Vec<Column>, Option<Column>, volas_core::MemoryBudget)> {
     // Refusals the dtypes alone decide come before any admission or value: an input
     // with no volas dtype, an index dtype that labels no row, a column dtype the cast
     // does not take — the cast's own rule, for a `dtype=` cast and an ingestion alike.
@@ -355,7 +361,7 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
         }
         None => None,
     };
-    Ok((cols, labels, build.budget.committed()))
+    Ok((cols, labels, build.budget))
 }
 
 #[cfg(test)]

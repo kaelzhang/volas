@@ -18,15 +18,18 @@ mod tests {
         }
     }
 
-    fn frame_with_computed(names: &[&str], computed: &str) -> LiveFrame {
+    fn raw_df(names: &[&str]) -> DataFrame {
         let cols: Vec<Column> = names.iter().map(|_| Column::f64(vec![1.0, 2.0])).collect();
-        let df = DataFrame::new(
+        DataFrame::new(
             names.iter().map(|s| (*s).to_string()).collect(),
             cols,
             None,
         )
-        .unwrap();
-        let mut live = LiveFrame::new(df).unwrap();
+        .unwrap()
+    }
+
+    fn frame_with_computed(names: &[&str], computed: &str) -> LiveFrame {
+        let mut live = LiveFrame::new(raw_df(names)).unwrap();
         let ast = volas_directive::parse(computed).unwrap();
         live.set_computed(computed, (*ast).clone(), scalar_reach())
             .unwrap();
@@ -37,21 +40,19 @@ mod tests {
     fn validate_schema_checks_computed_and_data_columns_together() {
         crate::entry_budget::initialize();
         Python::attach(|_py| {
-            // Both orderings (computed before data, data before computed) collide.
-            let computed_first = frame_with_computed(&["close", "ma:2", "MA:02"], "ma:2");
-            let err = namespace::validate_schema(&computed_first).unwrap_err();
+            // LiveFrame::new enforces schema identity uniqueness in both orderings.
+            let err = LiveFrame::new(raw_df(&["close", "ma:2", "MA:02"])).err().unwrap();
             assert!(err.to_string().contains("both own directive identity 'ma:2'"));
 
-            let data_first = frame_with_computed(&["MA:02", "close", "ma:2"], "ma:2");
-            let err = namespace::validate_schema(&data_first).unwrap_err();
+            let err = LiveFrame::new(raw_df(&["MA:02", "close", "ma:2"])).err().unwrap();
             assert!(err.to_string().contains("both own directive identity 'ma:2'"));
 
-            // Spill path (> 8 columns) also catches computed/data identity collisions.
-            let wide = frame_with_computed(
-                &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "1", "1.0"],
-                "1",
-            );
-            let err = namespace::validate_schema(&wide).unwrap_err();
+            // Spill path (> 8 columns) also catches identity collisions at LiveFrame::new.
+            let err = LiveFrame::new(raw_df(&[
+                "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "1", "1.0",
+            ]))
+            .err()
+            .unwrap();
             assert!(err.to_string().contains("both own directive identity '1'"));
 
             // Distinct identities across data (including an alias-spelled data column) and computed pass.

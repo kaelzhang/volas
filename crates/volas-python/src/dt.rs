@@ -252,23 +252,20 @@ pub(crate) fn convert_to_datetime(
         errors,
         nan_to_na: mode.unwrap_or(FloatNaNMode::Preserve),
     };
-    let mut budget = MemoryBudget::host_default();
-    let (input, name, index) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
+    let (input, name, index, mut budget) = if let Some(source) = crate::convert::borrowed::<PySeries>(obj)? {
         (
             source.inner.data().clone(),
             source.inner.name().map(str::to_owned),
             Arc::clone(source.inner.index()),
+            MemoryBudget::host_default(),
         )
     } else {
         let (plans, labels) = FrameBudget::plan(std::slice::from_ref(obj), None, Some(target), &[], mode)?;
-        let (mut columns, _, resident) = materialize_plans(plans, labels, Some(target), &[])?;
+        let (mut columns, _, budget) = materialize_plans(plans, labels, Some(target), &[])?;
         let input = columns.pop().expect("one datetime input");
         let rows = input.len();
-        let mut scope = budget.scope();
-        scope.charge_persistent(rows, resident, "datetime input values").map_err(pyerr)?;
         let index = Index::new(None, IndexKind::Range { start: 0, len: rows }).map_err(pyerr)?;
-        scope.commit();
-        (input, None, Arc::new(index))
+        (input, None, Arc::new(index), budget)
     };
     let output = obj.py().detach(|| input.astype_in_budget(target, &mut budget)).map_err(pyerr)?;
     Ok(PySeries { inner: Series::new(name, output, index).map_err(pyerr)? })

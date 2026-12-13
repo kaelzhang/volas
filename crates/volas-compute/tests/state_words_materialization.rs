@@ -62,8 +62,9 @@ fn workspace(bytes: u64) -> AdmittedWorkspace {
     workspace
 }
 
-fn encode_kernel(snapshot: RingSnapshot<'_>, output: &mut [f64]) {
+fn encode_kernel(snapshot: RingSnapshot<'_>, output: &mut [f64]) -> volas_core::Result<()> {
     output.copy_from_slice(snapshot.node(0).unwrap().kernel);
+    Ok(())
 }
 
 fn open_ring_in(
@@ -141,7 +142,7 @@ fn exclusive_slot_obeys_the_current_workspace_limit() {
     let result = open_ring_in(1, 3.0, &mut zero_ws);
     assert!(matches!(result, Err(VolasError::Memory(_))));
     let mut out = vec![0.0; ring.snapshot_len(RingRow::Last)];
-    ring.write_snapshot(RingRow::Last, &mut out);
+    ring.write_snapshot(RingRow::Last, &mut out).unwrap();
     assert_eq!(out, &[2.0]);
 }
 
@@ -202,10 +203,10 @@ fn a_failed_queue_reservation_preserves_the_old_slot_and_restores_the_allowance(
                 .unwrap()
                 .unwrap();
             let mut out = vec![0.0; ring.snapshot_len(RingRow::Last)];
-            ring.write_snapshot(RingRow::Last, &mut out);
+            ring.write_snapshot(RingRow::Last, &mut out).unwrap();
             assert_eq!(out, vec![3.0; 500]);
             let mut old_out = vec![0.0; old.snapshot_len(RingRow::Last)];
-            old.write_snapshot(RingRow::Last, &mut old_out);
+            old.write_snapshot(RingRow::Last, &mut old_out).unwrap();
             assert_eq!(old_out, vec![2.0]);
         }
         assert_eq!(budget.committed(), 0);

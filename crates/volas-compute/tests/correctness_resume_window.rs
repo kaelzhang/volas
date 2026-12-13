@@ -63,7 +63,7 @@ fn smi_checkpoint_roundtrips_after_scale_switch() {
 fn mavp_covered_decode_state_admits_retained_prefix_memory() {
     let mut b = budget();
     let codec = IndicatorCodec::new(
-        IndicatorKernel::Mavp { min_period: 2, max_period: 2, matype: 1 },
+        IndicatorKernel::Mavp { min_period: 2, max_period: 2, matype: volas_compute::resume::MaKind::from_matype(1).unwrap() },
         IndicatorOptions::default(),
     )
     .unwrap();
@@ -218,7 +218,7 @@ fn write_ring_state_rejects_malformed_scalar_window_with_zero_slots() {
     let required = RingBuffer::required_bytes(&layouts).unwrap();
     let mut state_ws = StateWorkspace::admit_host("ring test", 0, required * 2).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
-    fn noop_encode(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) {}
+    fn noop_encode(_: volas_compute::ring::RingSnapshot<'_>, _: &mut [f64]) -> volas_core::Result<()> { Ok(()) }
     let ring = RingBuffer::open(&layouts, &seeds, header_len, noop_encode, &mut reservation)
         .unwrap()
         .unwrap();

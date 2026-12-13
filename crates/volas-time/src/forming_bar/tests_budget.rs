@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use volas_core::{
     column::fold::ColumnFold,
     materialization::state::share_bytes,
@@ -7,7 +5,7 @@ use volas_core::{
     VolasError,
 };
 
-use super::{frame_storage_bytes, FormingBar, FormingState};
+use super::{FormingBar, FormingState};
 use crate::{Agg, AggSpec, TimeFrame};
 
 const HOUR_NS: i64 = 3_600_000_000_000;
@@ -244,19 +242,9 @@ fn retained_bytes_matches_direct_measurement_after_rollover_and_update() {
         panic!("expected Open state with RunningAggregate");
     };
 
-    let bars_bytes = frame_storage_bytes(bars);
-    let current_bytes = frame_storage_bytes(agg.current());
-    let before = agg.prefix(true).expect("update in new period creates before_last");
-    let mut before_bytes = if !Arc::ptr_eq(before.index(), agg.current().index()) {
-        volas_core::index_storage_bytes(before.index())
-    } else {
-        0
-    };
-    for (bcol, ccol) in before.columns().iter().zip(agg.current().columns()) {
-        if bcol.storage_identity() != ccol.storage_identity() {
-            before_bytes += bcol.storage_bytes();
-        }
-    }
+    let bars_bytes = bars.storage_bytes();
+    let current_bytes = agg.current().storage_bytes();
+    assert!(agg.has_previous(), "update in new period creates previous checkpoint branch");
     let ops_bytes = (bars.width() as u128) * (std::mem::size_of::<(usize, usize, CombineOp)>() as u128);
     // Checkpoint has 2 branches (current + previous), each with 1 float Sum accumulator (Box<SliceSum>),
     // plus 3 distinct FoldText strings:
@@ -267,17 +255,50 @@ fn retained_bytes_matches_direct_measurement_after_rollover_and_update() {
         + 2 * sum_acc_bytes
         + (2048 + 3072 + 1024)
         + 3 * (share_bytes::<String>() as u128);
-    let expected_total =
-        bars_bytes + current_bytes + before_bytes + ops_bytes + expected_checkpoint;
+    let expected_total = bars_bytes + current_bytes + ops_bytes + expected_checkpoint;
 
     assert_eq!(
         fb.retained_bytes(),
         expected_total,
-        "retained_bytes must equal direct measurement: bars ({bars_bytes}) + current ({current_bytes}) + before_last ({before_bytes}) + ops ({ops_bytes}) + checkpoint ({expected_checkpoint})",
+        "retained_bytes must equal direct measurement: bars ({bars_bytes}) + current ({current_bytes}) + ops ({ops_bytes}) + checkpoint ({expected_checkpoint})",
     );
     assert_eq!(
         budget.committed(),
         fb.retained_bytes(),
         "rollover + update must commit exact retained_bytes"
+    );
+}
+
+#[test]
+fn forming_bar_ten_thousand_updates_on_capped_budget_track_retained_bytes() {
+    let spec = make_spec();
+    let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
+    let mut fb = FormingBar::from_bars(
+        make_bar(0, 1.0, "init", "first"),
+        TimeFrame::Hour1,
+        spec,
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(budget.committed(), fb.retained_bytes());
+
+    let mut max_committed = budget.committed();
+    for step in 1_i64..=10_000 {
+        // 10 updates per hour across 1,000 periods (exercising both fold_bar updates and rollovers).
+        let period = step / 10;
+        let offset = (step % 10) * MIN_NS;
+        let bar = make_bar(period * HOUR_NS + offset, step as f64, "tag_val", "first_val");
+        fb.fold_bar(&bar, 0, &mut budget)
+            .unwrap_or_else(|e| panic!("step {step} failed under 1 MiB budget (committed={}): {e:?}", budget.committed()));
+        assert_eq!(
+            budget.committed(),
+            fb.retained_bytes(),
+            "step {step}: committed() must equal retained_bytes()"
+        );
+        max_committed = max_committed.max(budget.committed());
+    }
+    assert!(
+        max_committed <= 64 * 1024,
+        "10_000 updates across 10-bar periods should stay well under 64 KiB, peaked at {max_committed}"
     );
 }

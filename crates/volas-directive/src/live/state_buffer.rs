@@ -289,22 +289,24 @@ impl StateBuffer {
         let mut reservation = workspace.claim(len, len as u128 * 8)?;
         let mut words = reservation.alloc_vec(len)?;
         words.resize(len, 0.0);
-        self.write_snapshot(&mut words);
+        self.write_snapshot(&mut words)?;
         Ok(StateSnapshot(SnapshotWords::Owned {
             words,
             _charge: reservation.charge(),
         }))
     }
 
-    fn write_snapshot(&self, words: &mut [f64]) {
+    fn write_snapshot(&self, words: &mut [f64]) -> Result<()> {
         match self.0.get() {
             StateStorage::Words(_) | StateStorage::WordSession(_) => {
-                words.copy_from_slice(self.words().unwrap())
+                words.copy_from_slice(self.words().unwrap());
+                Ok(())
             }
             StateStorage::Ring { buffer, .. } => buffer.write_snapshot(self.1, words),
             StateStorage::Inline(buffer) => {
                 let state = buffer.at(self.1).expect("projected inline state");
                 words.copy_from_slice(state.current());
+                Ok(())
             }
         }
     }
@@ -444,7 +446,7 @@ impl StateBuffer {
         let mut reservation = workspace.claim(width, bytes)?;
         let mut words = reservation.alloc_vec(count)?;
         words.resize(count, 0.0);
-        self.write_snapshot(&mut words[..width]);
+        self.write_snapshot(&mut words[..width])?;
         let session = WordSession {
             words,
             last: RingRow::Last,
@@ -756,6 +758,23 @@ impl StateBuffer {
         reservation
             .share(StateStorage::Ring { buffer, bytes })
             .map(|state| Self(state, RingRow::Last))
+    }
+
+    /// Freeze `words` into an admitted [`StateBuffer`] charged to `budget`.
+    #[doc(hidden)]
+    pub fn try_from_in(words: &[f64], budget: &mut MemoryBudget) -> Result<Self> {
+        let payload = (words.len() as u128).saturating_mul(std::mem::size_of::<f64>() as u128);
+        let mut workspace = StateWorkspace::admit(
+            "frozen continuation state",
+            0,
+            Self::FROZEN_HEADER_BYTES as u128 + payload,
+            budget,
+        )?;
+        let [Some(state), None] = Self::copy_word_pair_in([Some(words), None], &mut workspace)?
+        else {
+            unreachable!("single word slice always yields one state buffer")
+        };
+        Ok(state)
     }
 
     #[cfg(all(test, volas_test_work))]

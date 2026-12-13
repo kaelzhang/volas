@@ -102,7 +102,8 @@ pub(super) fn cdl_3outside_raw<P: Price>(o: &[P], _h: &[P], _l: &[P], c: &[P], _
             unsafe { out.set(row + 3, signal) };
         }
     }
-    Ok(out.finish())
+    // SAFETY: every slot in `warm..n` was written in the loop above.
+    Ok(unsafe { out.finish() })
 }
 
 /// Three White Soldiers (TA-Lib CDL3WHITESOLDIERS): three rising white candles, each
@@ -457,7 +458,8 @@ pub(super) fn cdl_tristar_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], orig
             unsafe { out.set(lb + i, signal) };
         }
     }
-    Ok(out.finish())
+    // SAFETY: every slot in `warm..n` was written in the loop above.
+    Ok(unsafe { out.finish() })
 }
 
 /// Unique Three River Bottom (TA-Lib CDLUNIQUE3RIVER): a long black, a black harami with

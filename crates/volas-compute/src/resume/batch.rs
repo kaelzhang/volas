@@ -234,10 +234,12 @@ impl IndicatorCodec {
     pub fn column(&self, inputs: &[&Column], origin: usize, budget: &mut MemoryBudget) -> Result<Column> {
         let len = inputs.first().map_or(0, |input| input.len());
         self.validate_inputs(inputs, origin, &(0..len))?;
-        if let IndicatorKernel::Increase { repeat, direction } = self.kernel {
-            return crate::indicators::increase_from(inputs[0], repeat, direction, origin, self.options, budget);
+        if len == 0 {
+            return Ok(match self.kernel.output_dtype() {
+                volas_core::DType::Bool => Column::bool(vec![]),
+                _ => Column::f64(vec![]),
+            });
         }
-        if len == 0 { return Ok(Column::f64(vec![])); }
         if let Some(codec) = self.kernel.dense_smoothing() {
             let column = inputs[0];
             if let Some(data) = column.as_f64() {
@@ -262,17 +264,31 @@ impl IndicatorCodec {
 
     fn staged_column(&self, inputs: &[&Column], origin: usize, len: usize, budget: &mut MemoryBudget) -> Result<Column> {
         let mut admitted_output = false;
-        let result = crate::column_kernel::admit(len, 1, self.peak_state_bytes_for_prefix(len)?, budget, |workspace, admitted, slot| {
+        let out_dtype = self.kernel.output_dtype();
+        let result = crate::column_kernel::admit_dtype(len, out_dtype, 1, self.peak_state_bytes_for_prefix(len)?, budget, |workspace, admitted, slot| {
             admitted_output = true;
             let mut state = self.start_prefix(origin, len, workspace)?;
-            let mut values = admitted.alloc_vec(slot, len)?;
             let mut validity = admitted.alloc_validity_builder(slot, len)?;
-            for row in 0..len {
-                let value = state.step_columns(inputs, origin, row, workspace)?;
-                values.push(value.unwrap_or_default());
-                validity.extend([value.is_some()]);
+            match out_dtype {
+                volas_core::DType::Bool => {
+                    let mut values = admitted.alloc_vec(slot, len)?;
+                    for row in 0..len {
+                        let value = state.step_columns(inputs, origin, row, workspace)?;
+                        values.push(value.is_some_and(|v| v != 0.0));
+                        validity.extend([value.is_some()]);
+                    }
+                    Column::bool_with(values, validity.finish())
+                }
+                _ => {
+                    let mut values = admitted.alloc_vec(slot, len)?;
+                    for row in 0..len {
+                        let value = state.step_columns(inputs, origin, row, workspace)?;
+                        values.push(value.unwrap_or_default());
+                        validity.extend([value.is_some()]);
+                    }
+                    Column::f64_with(values, validity.finish())
+                }
             }
-            Column::f64_with(values, validity.finish())
         });
         if !admitted_output && self.options.nan_policy == NanPolicy::Raise && matches!(&result, Err(VolasError::Memory(_))) {
             // A failed reservation has no value pass. Check stage-local input
@@ -315,8 +331,8 @@ impl IndicatorCodec {
                 let mut cursor = IndicatorCursor::new(origin + rows.start);
                 for row in rows {
                     let absolute = origin + row;
-                    let (observed, _) = activity.advance(&self.kernel, cursor, absolute,
-                        RowInput::Columns { inputs, row }, self.options, None)
+                    let observed = activity.validate_row(&self.kernel, cursor, absolute,
+                        RowInput::Columns { inputs, row }, self.options)
                         .map_err(|error| crate::missing::input_error_at_row(error, absolute))?;
                     cursor = cursor.candidate(absolute, observed)?;
                 }
@@ -469,7 +485,7 @@ impl IndicatorCodec {
             IndicatorKernel::Mavp { min_period, max_period, matype } => {
                 if !is_dense_float(inputs[1]) { return Ok(None); }
                 let stages = (*min_period..=*max_period).map(|period| {
-                    MaStage::new(period, *matype).expect("validated moving average period bank")
+                    MaStage::from_kind(period, *matype).expect("validated moving average period bank")
                 });
                 let specs = self.kernel.stage_specs().expect("MAVP stages");
                 let lookback = stages.clone().next_back().expect("nonempty MAVP bank").lookback();
@@ -578,14 +594,12 @@ fn admitted_generic_ma(
             let spill = crate::admission::sum_recovery_budget(
                 data, period, workspace, resident + output_bytes,
             )?;
-            raw::wma_finite_in(data, period, &ws, &spill).map_err(|_| {
-                VolasError::Memory("weighted moving average recovery exceeds request capacity".into())
-            })
+            raw::wma_finite_in(data, period, &ws, &spill)
         }
         MaKind::Recursive(RecursiveKind::Dema) => raw::dema_pass(data, period, &ws),
         MaKind::Recursive(RecursiveKind::Tema) => raw::tema_pass(data, period, &ws),
         MaKind::Finite(FiniteKind::Trima) => raw::trima_pass(data, period, origin, &ws),
-        MaKind::Recursive(RecursiveKind::Kama) => raw::kama_pass(data, period, origin, &ws),
+        MaKind::Recursive(RecursiveKind::Kama) => raw::kama_pass(data, period, &ws),
         MaKind::Recursive(RecursiveKind::Mama) => raw::mama_pass(data, 0.5, 0.05, false, &ws),
         MaKind::Recursive(RecursiveKind::T3) => raw::t3_pass(data, period, 0.7, &ws),
     }

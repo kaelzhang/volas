@@ -720,9 +720,13 @@ impl Column {
     }
 }
 
+/// Return `true` iff `text` is an explicit ASCII infinity spelling
+/// (`inf` / `infinity`, case-insensitive, with optional leading `+` / `-` and surrounding whitespace).
+#[doc(hidden)]
 #[cold]
 #[inline(never)]
-fn explicit_infinity(text: &str) -> bool {
-    let literal = text.strip_prefix(['+', '-']).unwrap_or(text);
+pub fn explicit_infinity(text: &str) -> bool {
+    let trimmed = text.trim();
+    let literal = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     literal.eq_ignore_ascii_case("inf") || literal.eq_ignore_ascii_case("infinity")
 }

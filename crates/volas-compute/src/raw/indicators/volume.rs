@@ -117,6 +117,7 @@ pub(super) fn money_flow_needs_recovery([high, low, close, volume]: [f64; 4]) ->
 #[inline]
 pub(crate) fn money_flow_volume_in<'a>(
     [high, low, close, volume]: [f64; 4],
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     budget: impl FnOnce() -> volas_core::Result<&'a volas_numeric::SpillBudget>,
 ) -> volas_core::Result<f64> {
     let (value, doubtful) = money_flow_checked(high, low, close, volume);
@@ -138,7 +139,7 @@ pub(crate) fn money_flow_volume_in<'a>(
     let mut term = volas_numeric::quotient::QuotientSum::default();
     add_money_flow_quotient_in(&mut term, location, high, low, volume, budget)
         .and_then(|()| term.try_total_in(budget))
-        .map_err(|_| volas_core::VolasError::Memory("cannot reserve money flow recovery".into()))
+        .map_err(|err| crate::admission::spill_error(workspace, "money flow recovery", err))
 }
 
 pub(super) fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::WideSum {
@@ -214,7 +215,7 @@ pub(crate) fn iii_with_workspace(
     let cell = std::cell::OnceCell::new();
     let budget = || crate::admission::lazy_sum_recovery(&cell, 1, workspace, live);
     for i in 0..close.len() {
-        out.push(money_flow_volume_in([high[i], low[i], close[i], volume[i]], budget)?);
+        out.push(money_flow_volume_in([high[i], low[i], close[i], volume[i]], workspace, budget)?);
     }
     Ok(out)
 }

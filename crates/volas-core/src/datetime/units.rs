@@ -243,7 +243,7 @@ pub fn rescale_exact(
         (TimeUnit::Calendar(su), TimeUnit::Fixed(du)) => {
             let total_months = count
                 .checked_mul(su as i128)
-                .and_then(|m| m.checked_mul(src_step as i128))
+                .and_then(|m| i128::try_from(src_step).ok().and_then(|s| m.checked_mul(s)))
                 .ok_or_else(|| VolasError::Overflow(message()))?;
             let year = 1970_i128
                 .checked_add(total_months.div_euclid(12))
@@ -481,8 +481,9 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
     if int.is_empty() && frac.is_empty() {
         return Err(bad());
     }
-    // Keep enough leading digits for the integer and round digit. The rest
-    // affect rounding only when a discarded digit is nonzero.
+    // Keep enough leading digits for exact nanosecond scaling. Any nonzero
+    // digit beyond KEPT_DIGITS sets `sticky` so sub-nanosecond digits raise
+    // PrecisionLoss instead of silently truncating or rounding.
     const KEPT_DIGITS: usize = 36;
     let mut d = 0i128;
     let mut significant = 0;
@@ -510,11 +511,9 @@ pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
                     return Ok(0);
                 }
                 let (preview, suffix) = text_preview(t);
-                return Err(super::classify_parse_error(
-                    super::ParseFailure::Overflow,
-                    || format!("epoch {preview}{suffix} {unit} is outside the datetime64[ns] range"),
-                    String::new,
-                ));
+                return Err(VolasError::Overflow(format!(
+                    "epoch {preview}{suffix} {unit} is outside the datetime64[ns] range"
+                )));
             }
             std::num::IntErrorKind::NegOverflow => {
                 if d == 0 {

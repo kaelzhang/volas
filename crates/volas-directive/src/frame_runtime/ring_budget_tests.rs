@@ -602,7 +602,7 @@ fn compact_to_rolls_back_continued_column_budget_on_failure() {
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let mut probe = data.clone();
+        let mut probe = data.try_clone(&mut MemoryBudget::host_default()).unwrap();
         let mut b = MemoryBudget::with_cap(Some(mid));
         if probe.compact_to(400, &mut b).is_ok() {
             hi = mid;
@@ -612,7 +612,7 @@ fn compact_to_rolls_back_continued_column_budget_on_failure() {
     }
     assert!(lo > 0);
     // Keep a clone alive so column sharing matches the binary-search probe.
-    let _pin = data.clone();
+    let _pin = data.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut tight = MemoryBudget::with_cap(Some(lo - 1));
     let err = data.compact_to(400, &mut tight)
         .expect_err("tight budget must refuse compact_to");
@@ -680,7 +680,7 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
     let reach = crate::lookback::reach(&node);
     let col = crate::exec::execute(data.frame(), &node, options).unwrap();
     let binding_key = std::sync::Arc::clone(&prepared.binding_key);
-    data.publish_computed(CACHE, crate::live::CachePublication::Install {
+    data.publish_computed_in(CACHE, crate::live::CachePublication::Install {
         values: col,
         directive: node.clone(),
         reach,
@@ -689,7 +689,7 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
         options,
         binding_key,
         source_binding: Some(binding),
-    }).unwrap();
+    }, &mut MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
     let cp = crate::replay::checkpoint_for_retention_in(&data, CACHE, 1100, 1101, &mut budget).unwrap();
     assert!(cp.is_some());
@@ -739,7 +739,7 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
     let big_state = vec![1.0_f64; 512];
     let binding_key: Arc<str> = Arc::from("wide");
     let source_binding = Some(wide.checkpoint_binding(Arc::clone(&binding_key), options, 0, wide.height()).unwrap());
-    wide.publish_computed("wide", crate::live::CachePublication::Install {
+    wide.publish_computed_in("wide", crate::live::CachePublication::Install {
         values: Column::f64(vec![1.0; wide.height()]),
         directive: wide_node,
         reach: crate::live::Reach { lookback: 0, resume: 0, continuation: 0, history: crate::live::History::Recursive },
@@ -748,7 +748,7 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
         options,
         binding_key,
         source_binding,
-    }).unwrap();
+    }, &mut MemoryBudget::host_default()).unwrap();
     wide.append_rows(&frame(&[Some(150.0)]), &mut MemoryBudget::host_default())
         .unwrap();
 
@@ -765,7 +765,7 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
     let mut hi = 65536_u64;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let mut probe = small.clone();
+        let mut probe = small.try_clone(&mut MemoryBudget::host_default()).unwrap();
         let mut b = MemoryBudget::with_cap(Some(mid));
         if refresh_cached(&mut probe, Some("ema:5"), None, &mut b).1.is_ok() {
             hi = mid;

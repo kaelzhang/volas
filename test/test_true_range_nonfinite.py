@@ -301,6 +301,40 @@ def _ultosc_oracle(high, low, close, periods):
     return want
 
 
+def _ultosc_ieee_oracle(high, low, close, periods):
+    n, width = len(close), max(periods)
+    bp = np.full(n, np.nan)
+    tr = np.full(n, np.nan)
+    with np.errstate(all='ignore'):
+        for i in range(1, n):
+            h, l, c, prev = high[i], low[i], close[i], close[i - 1]
+            if np.isnan(c) or np.isnan(l) or np.isnan(prev):
+                bp[i] = np.nan
+            else:
+                bp[i] = c - min(l, prev)
+            if np.isnan(h) or np.isnan(l) or np.isnan(prev):
+                tr[i] = np.nan
+            else:
+                r = h - l
+                hg = abs(prev - h)
+                if hg > r:
+                    r = hg
+                lg = abs(prev - l)
+                if lg > r:
+                    r = lg
+                tr[i] = r
+        want = np.full(n, np.nan)
+        for row in range(width, n):
+            total = 0.0
+            for p, weight in zip(periods, (4.0, 2.0, 1.0)):
+                a = float(np.sum(bp[row - p + 1:row + 1]))
+                b = float(np.sum(tr[row - p + 1:row + 1]))
+                if b != 0.0 or not np.isfinite(a):
+                    total += weight * (a / b)
+            want[row] = 100.0 * total / 7.0
+    return want
+
+
 @pytest.mark.parametrize('periods', [(1, 1, 1), (2, 3, 7)])
 @pytest.mark.parametrize('columns', _COLUMNS)
 @pytest.mark.parametrize('value', [np.inf, -np.inf, np.nan])
@@ -318,8 +352,13 @@ def test_ultosc_uses_talib_terms_with_window_local_sums(periods, columns, value)
         cells = frame.exec(directive, dtype='object', **options)
         assert [cell is volas.NA for cell in cells] == want_na
         _live_paths(missing, directive, got, want_na, **options)
+    want_ieee = _ultosc_ieee_oracle(d['high'], d['low'], d['close'], periods)
+    ieee_f64 = _frame(d).exec(directive, dtype='float64')
+    np.testing.assert_allclose(ieee_f64, want_ieee, rtol=1e-12, atol=1e-12, equal_nan=True)
     ieee = _frame(d).exec(directive, dtype='object')
-    _live_paths(d, directive, ieee, [cell is volas.NA for cell in ieee])
+    want_ieee_na = [i < max(periods) for i in range(len(want_ieee))]
+    assert [cell is volas.NA for cell in ieee] == want_ieee_na
+    _live_paths(d, directive, ieee, want_ieee_na)
 
 
 @pytest.mark.parametrize('directive', ['chop:7', 'vortex.plus:7', 'vortex.minus:7',

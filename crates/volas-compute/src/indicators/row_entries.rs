@@ -289,60 +289,6 @@ fn kdj(
     IndicatorCodec::new(kernel, options)?.column(&inputs, 0, budget)
 }
 
-enum KleeneStep {
-    Truth(bool),
-    Unknown,
-    Gap,
-}
-
-/// Apply O(1) trailing Kleene AND over the last `period` three-valued truths,
-/// admitting the output boolean column and validity bitmap through `budget`.
-/// `KleeneStep::Gap` emits NA without advancing the observation clock.
-fn kleene_all_column(
-    role: &'static str,
-    rows: usize,
-    period: usize,
-    budget: &mut MemoryBudget,
-    mut step_at: impl FnMut(usize) -> KleeneStep,
-) -> Result<Column> {
-    use volas_core::{BufferKind, DType, Lifetime, MaterializationPlan, SharingMode, ValiditySpec};
-
-    let mut plan = MaterializationPlan::new(role, rows);
-    let slot = plan.next_slot();
-    plan.push(BufferKind::FixedColumn {
-        dtype: DType::Bool, rows, spare: 0, validity: ValiditySpec::Bitmap { rows },
-    }, SharingMode::Owned, Lifetime::Persistent);
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope)?;
-    let mut values = admitted.alloc_vec(slot, rows)?;
-    let mut validity = admitted.alloc_validity_builder(slot, rows)?;
-
-    let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
-    for row in 0..rows {
-        match step_at(row) {
-            KleeneStep::Gap => {
-                values.push(false);
-                validity.extend([false]);
-                continue;
-            }
-            KleeneStep::Truth(true) => {}
-            KleeneStep::Truth(false) => last_false = Some(observed),
-            KleeneStep::Unknown => last_unknown = Some(observed),
-        }
-        let left = (observed + 1).saturating_sub(period);
-        let has_false = last_false.is_some_and(|at| at >= left);
-        let known = period != 0 && (has_false
-            || (observed + 1 >= period && last_unknown.is_none_or(|at| at < left)));
-        observed += 1;
-        values.push(known && !has_false);
-        validity.extend([known]);
-    }
-    let result = Column::bool_with(values, validity.finish())?;
-    admitted.finish();
-    scope.commit();
-    Ok(result)
-}
-
 /// Compare consecutive observations (or positions under `Clock::Positions`) and apply
 /// Kleene AND to the last `repeat` comparisons.
 pub fn increase(
@@ -356,59 +302,44 @@ pub fn increase_from(
     data: &Column, repeat: usize, direction: i32, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    use std::cmp::Ordering;
-
-    data.require_numeric()?;
-    let len = data.len();
-    if origin.checked_add(len).is_none() {
-        return Err(VolasError::Value("indicator range overflows".into()));
-    }
-    let integers = data.as_i64();
-    let classify = |row| classify_row(&[data], row, options.nan_policy);
-    if options.nan_policy == NanPolicy::Raise && repeat > 0 && integers.is_none() {
-        validate_lagged_pairs([data], 1, true, true, origin, options, classify)?;
-    }
-    let desired = match direction.signum() {
-        1 => Some(Ordering::Greater),
-        -1 => Some(Ordering::Less),
-        _ => None,
-    };
-    let compare = |row: usize, previous: usize| {
-        let order = match integers {
-            Some(values) => Some(values[row].cmp(&values[previous])),
-            None => data.get_f64(row).partial_cmp(&data.get_f64(previous)),
-        };
-        desired.is_some_and(|want| order == Some(want))
-    };
-    let mut prev_row: Option<usize> = None;
-    kleene_all_column("increase output", len, repeat, budget, |row| {
-        if options.window_clock == Clock::Positions {
-            match row.checked_sub(1).filter(|&p| classify(p) != KernelRow::Gap && classify(row) != KernelRow::Gap) {
-                Some(previous) => KleeneStep::Truth(compare(row, previous)),
-                None => KleeneStep::Unknown,
-            }
-        } else if classify(row) == KernelRow::Gap {
-            KleeneStep::Gap
-        } else {
-            match prev_row.replace(row) {
-                Some(previous) => KleeneStep::Truth(compare(row, previous)),
-                None => KleeneStep::Unknown,
-            }
-        }
-    })
+    let kernel = IndicatorKernel::Increase { repeat, direction };
+    IndicatorCodec::new(kernel, options)?.column(&[data], origin, budget)
 }
 
 /// Apply Kleene AND to the last `period` truth values of a numeric or boolean column.
 pub fn repeat(
     data: &Column, period: usize, budget: &mut MemoryBudget,
 ) -> Result<Column> {
+    use volas_core::{BufferKind, DType, Lifetime, MaterializationPlan, SharingMode, ValiditySpec};
+
     data.require_numeric()?;
-    kleene_all_column("repeat output", data.len(), period, budget, |row| {
-        match data.truth_at(row) {
-            Some(b) => KleeneStep::Truth(b),
-            None => KleeneStep::Unknown,
-        }
-    })
+    let rows = data.len();
+    let mut plan = MaterializationPlan::new("repeat output", rows);
+    let slot = plan.next_slot();
+    plan.push(BufferKind::FixedColumn {
+        dtype: DType::Bool, rows, spare: 0, validity: ValiditySpec::Bitmap { rows },
+    }, SharingMode::Owned, Lifetime::Persistent);
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope)?;
+    let mut values = admitted.alloc_vec(slot, rows)?;
+    let mut validity = admitted.alloc_validity_builder(slot, rows)?;
+
+    let (mut observed, mut last_false, mut last_unknown) = (0usize, None, None);
+    for row in 0..rows {
+        let out = crate::resume::step_kleene(
+            &mut observed,
+            &mut last_false,
+            &mut last_unknown,
+            period,
+            data.truth_at(row),
+        );
+        values.push(out.unwrap_or(false));
+        validity.extend([out.is_some()]);
+    }
+    let result = Column::bool_with(values, validity.finish())?;
+    admitted.finish();
+    scope.commit();
+    Ok(result)
 }
 
 #[cfg(test)]

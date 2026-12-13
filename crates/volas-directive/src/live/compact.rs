@@ -6,35 +6,30 @@ use volas_core::{MemoryBudget, Result, VolasError};
 use super::{CheckpointRef, CompactionCheckpoint, ComputedMeta, LiveFrame};
 
 impl LiveFrame {
-    /// Seal any recursive cached column whose history started before this frame's
-    /// retained rows and that carries a terminal state without an explicit checkpoint.
-    #[doc(hidden)]
-    pub fn checkpoint_carried_states(&mut self) -> Result<()> {
-        let staged = self.stage_carried_checkpoints()?;
-        self.commit_carried_checkpoints(staged);
-        Ok(())
-    }
-
     #[allow(clippy::type_complexity)]
     pub(super) fn stage_carried_checkpoints(
         &self,
+        budget: &mut MemoryBudget,
     ) -> Result<Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, bool)>> {
         let origin = self.origin;
         let held = origin.saturating_sub(self.lead_rows());
         let mut staged = Vec::new();
         for (name, meta) in &self.computed {
-            if !(meta.reach.history.recursive()
+            let carries = meta.reach.history.recursive()
+                || crate::exec_resume::uses_obs_window_cache(&meta.directive);
+            if !(carries
                 && meta.since < held
                 && self.computed_checkpoint(name.as_ref()).is_none())
             {
                 continue;
             }
-            let cp = crate::exec_resume::history::checkpoint_cached(self, name.as_ref())?;
+            let cp = crate::exec_resume::history::checkpoint_cached(self, name.as_ref(), budget)?;
             let is_raw = cp.as_ref().is_some_and(super::Checkpoint::has_raw_rows);
             let record = match cp {
                 Some(point) => {
                     self.validate_checkpoint(meta, &point)?;
-                    Ok(point.try_into()?)
+                    let _ = point.lead_rows_required(&meta.directive)?;
+                    Ok(CheckpointRef::admit_owned(point, 0, budget)?)
                 }
                 None => Err(None),
             };
@@ -47,14 +42,14 @@ impl LiveFrame {
     pub(super) fn commit_carried_checkpoints(
         &mut self,
         staged: Vec<(String, std::result::Result<CheckpointRef, Option<VolasError>>, bool)>,
-    ) {
-        let lead_start = self.lead.as_ref().map(|lead| self.origin - lead.len());
+    ) -> Result<()> {
         for (name, checkpoint, is_raw) in staged {
             if let Some(meta) = self.computed.get_mut(name.as_str()) {
-                let was_raw = meta.record_checkpoint(checkpoint, lead_start);
+                let was_raw = meta.record_checkpoint(checkpoint)?;
                 self.adjust_raw_checkpoints(was_raw, is_raw);
             }
         }
+        Ok(())
     }
 
     /// Compact the head of this frame down to the last `keep` rows, moving every
@@ -81,23 +76,27 @@ impl LiveFrame {
             && self.lead.is_none()
             && self.frame.can_compact_in_place(start, height, kept)
         {
+            let before = self.retained_bytes();
             let mut scope = budget.scope();
             let source = self.source_for_selection(&self.computed, head, kept, 0, &mut scope)?;
             self.frame.compact_in_place_fast(start, height)?;
             self.origin = head;
             self.source = source.with_live_tail();
-            scope.commit();
+            scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
             return Ok(());
         }
 
         let last_row = origin + height - 1;
         let held = origin.saturating_sub(self.lead_rows());
         let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
+        let before = self.retained_bytes();
         let mut scope = budget.scope();
         let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
         let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
         for (name_arc, meta) in &self.computed {
-                if !meta.reach.history.recursive() || meta.since >= head {
+                let carries = meta.reach.history.recursive()
+                    || crate::exec_resume::uses_obs_window_cache(&meta.directive);
+                if !carries || meta.since >= head {
                     continue;
                 }
                 let name = name_arc.as_ref();
@@ -133,15 +132,16 @@ impl LiveFrame {
                         }
                     }
                 }
-                if self
-                    .reusable_retention_checkpoint(
-                        meta,
-                        None,
-                        head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
-                        held,
-                        earliest,
-                    )
-                    .is_some()
+                if meta.reach.history.recursive()
+                    && self
+                        .reusable_retention_checkpoint(
+                            meta,
+                            None,
+                            head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
+                            held,
+                            earliest,
+                        )
+                        .is_some()
                 {
                     continue;
                 }
@@ -271,7 +271,7 @@ impl LiveFrame {
         self.lead = lead;
         self.origin = head;
         self.source = source;
-        scope.commit();
+        scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
         Ok(())
     }
 
@@ -298,7 +298,7 @@ impl LiveFrame {
                 {
                     let end = at + 1;
                     if raw_start.is_none_or(|s| (held.max(meta.since)..=end).contains(&s)) {
-                        let lead_rows = raw_start.map_or(0, |s| end.saturating_sub(s));
+                        let lead_rows = point.lead_rows_required(&meta.directive).ok()?;
                         return Some((point, lead_rows));
                     }
                 }
@@ -314,13 +314,8 @@ impl LiveFrame {
     /// Returns `true` if any column was published.
     #[doc(hidden)]
     pub fn observe_warmup(&mut self, budget: &mut MemoryBudget) -> bool {
-        let Some(w) = self.window.as_ref() else {
+        let Some(window) = self.cache_window() else {
             return false;
-        };
-        let window = crate::frame_runtime::CacheWindow {
-            retained_start: self.retained_start(),
-            visible_start: self.logical_range().0,
-            capacity: w.capacity(),
         };
         crate::frame_runtime::observe_cold(self, Some(window), budget)
     }

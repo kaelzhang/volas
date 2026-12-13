@@ -24,7 +24,7 @@ fn install(last: StateBuffer, before: StateBuffer) -> LiveFrame {
         .checkpoint_binding("total".into(), Default::default(), 0, 2)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "total",
             CachePublication::Install {
                 values: Column::f64(vec![1.0, 3.0]),
@@ -41,7 +41,7 @@ fn install(last: StateBuffer, before: StateBuffer) -> LiveFrame {
                 binding_key: "total".into(),
                 source_binding: Some(binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame
 }
@@ -83,7 +83,7 @@ fn repeated_same_label_append_republishes_one_row_with_both_source_proofs() {
         .checkpoint_binding(key.clone(), options, 0, 2)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "total",
             CachePublication::Install {
                 values: Column::f64(vec![1.0, 3.0]),
@@ -100,7 +100,7 @@ fn repeated_same_label_append_republishes_one_row_with_both_source_proofs() {
                 binding_key: key.clone(),
                 source_binding: Some(binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame.append_rows(&labeled(vec![30], vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(advance(&mut frame).unwrap(), Some(Scalar::F64(7.0)));
@@ -138,8 +138,9 @@ fn total_step(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
         slots: 0,
         kernel_words: 1,
     };
-    fn encode(snapshot: RingSnapshot<'_>, out: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, out: &mut [f64]) -> Result<()> {
         out[0] = snapshot.node(0).unwrap().kernel[0];
+        Ok(())
     }
     frame.advance_computed("total", |frame, session| {
         session
@@ -189,7 +190,7 @@ fn publication_requires_a_decided_source() {
 
     frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(total_step(&mut frame).unwrap(), Some(Scalar::F64(12.0))); // exclusive staged activity
-    let shared = frame.clone();
+    let shared = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&input(vec![6.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(advance(&mut frame).unwrap(), Some(Scalar::F64(18.0))); // staged in a word copy
     assert_eq!(
@@ -294,7 +295,7 @@ fn publication_requires_a_decided_source() {
         .checkpoint_binding("total".into(), Default::default(), 0, 6)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "total",
             CachePublication::Rows {
                 from: 5,
@@ -303,12 +304,12 @@ fn publication_requires_a_decided_source() {
                 states: CacheStates::Replay {
                     states: [Some(&state), Some(&prior)],
                     pending: None,
-                    budget: &mut budget,
                 },
                 anchors: Vec::new(),
                 pending: None,
                 source_binding: Some(binding),
             },
+            &mut budget,
         )
         .unwrap();
     let replayed = endpoints(&frame);
@@ -330,8 +331,9 @@ fn publication_requires_a_decided_source() {
 }
 
 fn staged_tape(frame: &mut LiveFrame, width: usize, decline: bool) -> Result<Option<Scalar>> {
-    fn encode(snapshot: RingSnapshot<'_>, out: &mut [f64]) {
+    fn encode(snapshot: RingSnapshot<'_>, out: &mut [f64]) -> Result<()> {
         out.copy_from_slice(snapshot.node(0).unwrap().kernel);
+        Ok(())
     }
     let layout = RingLayout {
         reach: 0,
@@ -386,7 +388,7 @@ fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
         let binding = frame
             .checkpoint_binding("total".into(), Default::default(), 0, 3)
             .unwrap();
-        frame.publish_computed(
+        frame.publish_computed_in(
             "total",
             CachePublication::Rows {
                 from: 2,
@@ -395,17 +397,17 @@ fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
                 states: CacheStates::Replay {
                     states: [Some(&state), Some(&prior)],
                     pending: None,
-                    budget,
                 },
                 anchors,
                 pending: None,
                 source_binding: Some(binding),
             },
+            budget,
         )
     };
     let mut short = MemoryBudget::with_cap(Some(2048));
     publish(
-        &mut frame.clone(),
+        &mut frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap(),
         Vec::new(),
         &mut MemoryBudget::with_cap(Some(2048)),
     )
@@ -486,7 +488,7 @@ fn frozen_state_seeds_every_storage_word() {
     );
     assert_eq!(bits(&endpoints(&frame).state.unwrap().words), bits(&values));
 
-    let held = frame.clone();
+    let held = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&input(vec![10.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(staged_tape(&mut frame, 4, false).unwrap(), None);
     assert!(matches!(

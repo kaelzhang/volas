@@ -206,7 +206,7 @@ pub fn coppock(
     crate::column_kernel::batch::evaluate_with_support([close], lookback, [lags.as_slice()], origin, options, budget,
         |[close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 4).peak_bytes)?;
-            raw::coppock_pass(close, w, roc_long, roc_short, origin, &workspace)
+            raw::coppock_pass(close, w, roc_long, roc_short, &workspace)
         })
 }
 pub fn correl(

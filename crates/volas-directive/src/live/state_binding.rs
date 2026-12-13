@@ -149,7 +149,7 @@ mod tests {
             .unwrap();
         let mut tight = MemoryBudget::with_cap(Some(stage_without_proof as u64));
         let err = live
-            .publish_computed(
+            .publish_computed_in(
                 "ema",
                 CachePublication::Rows {
                     from: 4,
@@ -158,12 +158,12 @@ mod tests {
                     states: CacheStates::Replay {
                         states: [Some(&words), None],
                         pending: None,
-                        budget: &mut tight,
                     },
                     anchors: Vec::new(),
                     pending: None,
                     source_binding: Some(source_binding),
                 },
+                &mut tight,
             )
             .unwrap_err();
         assert!(
@@ -187,7 +187,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut probe = base.clone();
+        let mut probe = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
         probe.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let mut observed_resident = 0u128;
         probe
@@ -202,8 +202,8 @@ mod tests {
             .unwrap();
         assert!(observed_resident > 0);
 
-        let mut live = base.clone();
-        let _fork = live.clone();
+        let mut live = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
+        let _fork = live.try_clone(&mut MemoryBudget::host_default()).unwrap();
         live.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let mut budget = MemoryBudget::with_cap(Some(observed_resident as u64));
         let mut plan = MaterializationPlan::new("shared step proof", 1);

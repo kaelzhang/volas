@@ -21,7 +21,6 @@ pub(crate) fn alloc_filled(
 pub struct KernelPoints {
     rows: Vec<(usize, std::ops::Range<usize>)>,
     words: Vec<f64>,
-    error: Option<volas_core::VolasError>,
     max_rows: usize,
     max_words: usize,
     uniform_width: Option<usize>,
@@ -59,7 +58,6 @@ impl KernelPoints {
         let mut points = Self {
             rows: Vec::new(),
             words: Vec::new(),
-            error: None,
             max_rows: count,
             max_words: words,
             uniform_width: None,
@@ -97,7 +95,6 @@ impl KernelPoints {
         let mut points = Self {
             rows: Vec::new(),
             words: Vec::new(),
-            error: None,
             max_rows: count,
             max_words: words,
             uniform_width: None,
@@ -129,14 +126,6 @@ impl KernelPoints {
     /// Bytes currently held by the row table and word buffer capacities.
     pub fn allocated_bytes(&self) -> u128 {
         Self::storage_bytes(self.rows.capacity(), self.words.capacity())
-    }
-
-    /// Any deferred host-memory or allocation error recorded during capture.
-    pub fn error(&self) -> Option<&volas_core::VolasError> { self.error.as_ref() }
-
-    /// Propagate any deferred capture error, clearing it from the arena.
-    pub fn take_error(&mut self) -> volas_core::Result<()> {
-        if let Some(err) = self.error.take() { Err(err) } else { Ok(()) }
     }
 
     /// Admit and reserve exact storage for `rows` additional rows and `words` words.
@@ -242,7 +231,6 @@ impl KernelPoints {
         planned_words: usize,
         mut write: impl FnMut(usize, &[f64], &mut Vec<f64>) -> bool,
     ) -> volas_core::Result<()> {
-        self.take_error()?;
         let count = self.rows.len();
         let total_bytes = self
             .allocated_bytes()

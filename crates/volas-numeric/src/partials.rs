@@ -139,6 +139,13 @@ impl<'a, T: Copy> Partials<'a, T> {
             return Ok(());
         }
         let capacity = len.checked_next_power_of_two().ok_or(SpillExhausted)?.max(INLINE * 2);
+        self.try_reserve(capacity)
+    }
+
+    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), SpillExhausted> {
+        if capacity <= self.capacity() {
+            return Ok(());
+        }
         if self.budget.is_none() {
             if let Some(words) = &mut self.spill {
                 return words.try_reserve_exact(capacity - words.len()).map_err(|_| SpillExhausted);
@@ -202,19 +209,6 @@ impl<T: Copy> Partials<'static, T> {
     pub(crate) fn push(&mut self, x: T) {
         ordinary(self.try_grow_to(self.len + 1));
         self.push_reserved(x);
-    }
-
-    pub(crate) fn try_reserve(&mut self, capacity: usize) -> Result<(), SpillExhausted> {
-        if capacity > self.capacity() {
-            if let Some(words) = &mut self.spill {
-                return words.try_reserve_exact(capacity - words.len()).map_err(|_| SpillExhausted);
-            }
-            let mut words = Vec::new();
-            words.try_reserve_exact(capacity).map_err(|_| SpillExhausted)?;
-            words.extend_from_slice(self);
-            self.spill = Some(words);
-        }
-        Ok(())
     }
 }
 
@@ -397,5 +391,32 @@ mod tests {
         words.try_reserve(INLINE * 3).unwrap();
         assert!(words.spill.as_ref().unwrap().capacity() >= INLINE * 3);
         assert_eq!(words[0].to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn try_reserve_with_shared_budget_charges_and_releases_on_drop() {
+        let tight = std::sync::Arc::new(SpillBudget::new((INLINE * size_of::<f64>()) as u128));
+        let mut refused: Partials<'static, f64> =
+            Partials::with_budget_ref(Some(BudgetRef::Shared(std::sync::Arc::clone(&tight))));
+        refused.push(1.0);
+        assert_eq!(refused.try_reserve(INLINE + 1), Err(SpillExhausted));
+        assert_eq!(tight.live_bytes(), 0);
+        drop(refused);
+        assert_eq!(tight.live_bytes(), 0);
+
+        let budget = std::sync::Arc::new(SpillBudget::new(1024 * 1024));
+        {
+            let mut words: Partials<'static, f64> =
+                Partials::with_budget_ref(Some(BudgetRef::Shared(std::sync::Arc::clone(&budget))));
+            words.push(-0.0_f64);
+            words.try_reserve(INLINE + 1).unwrap();
+            let first_live = budget.live_bytes();
+            assert!(first_live >= ((INLINE + 1) * size_of::<f64>()) as u128);
+            words.try_reserve(INLINE * 3).unwrap();
+            let second_live = budget.live_bytes();
+            assert!(second_live >= (INLINE * 3 * size_of::<f64>()) as u128);
+            assert_eq!(words[0].to_bits(), (-0.0_f64).to_bits());
+        }
+        assert_eq!(budget.live_bytes(), 0);
     }
 }

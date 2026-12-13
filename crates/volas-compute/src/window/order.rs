@@ -4,7 +4,6 @@
 //! at a time. Empty leaves cannot win a selection or a mode.
 
 use super::{abs_dev, win_start};
-use super::operation::spill_error;
 use volas_core::Result;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::exact::{Csum, RecoveryBox};
@@ -32,7 +31,7 @@ struct Total<'a> {
 
 impl<'a> Total<'a> {
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    fn repeated(value: f64, count: usize, budget: Option<&'a SpillBudget>) -> Result<Self> {
+    fn repeated(value: f64, count: usize, budget: Option<&'a SpillBudget>) -> std::result::Result<Self, SpillExhausted> {
         let mut compact = Csum::default();
         compact.add_prod(value, count as f64);
         if compact.is_exact() && compact.value().is_finite() {
@@ -42,11 +41,11 @@ impl<'a> Total<'a> {
             });
         }
         let mut sum = WideExpansion::with_budget(budget);
-        sum.try_add_float_product(Wide::of(value), Wide::of(count as f64)).map_err(spill_error)?;
+        sum.try_add_float_product(Wide::of(value), Wide::of(count as f64))?;
         Self::extended(sum, budget)
     }
 
-    fn join(left: &Self, right: &Self, budget: Option<&'a SpillBudget>) -> Result<Self> {
+    fn join(left: &Self, right: &Self, budget: Option<&'a SpillBudget>) -> std::result::Result<Self, SpillExhausted> {
         let mut compact = left.compact;
         compact.add_sum(&right.compact);
         if left.extended.is_none()
@@ -60,13 +59,13 @@ impl<'a> Total<'a> {
             });
         }
         let mut sum = WideExpansion::with_budget(budget);
-        left.add_to(&mut sum, 1.0).map_err(spill_error)?;
-        right.add_to(&mut sum, 1.0).map_err(spill_error)?;
+        left.add_to(&mut sum, 1.0)?;
+        right.add_to(&mut sum, 1.0)?;
         Self::extended(sum, budget)
     }
 
-    fn extended(sum: WideExpansion<'a>, budget: Option<&'a SpillBudget>) -> Result<Self> {
-        let storage = RecoveryBox::try_new(sum, budget).map_err(spill_error)?;
+    fn extended(sum: WideExpansion<'a>, budget: Option<&'a SpillBudget>) -> std::result::Result<Self, SpillExhausted> {
+        let storage = RecoveryBox::try_new(sum, budget)?;
         Ok(Self { compact: Csum::default(), extended: Some(storage) })
     }
 
@@ -140,7 +139,7 @@ impl Order<'_> {
     }
 
     #[inline(always)]
-    fn update(&mut self, mode: OrderMode, x: f64, enter: bool) -> Result<()> {
+    fn update(&mut self, mode: OrderMode, x: f64, enter: bool) -> std::result::Result<(), SpillExhausted> {
         let key = if mode == OrderMode::Mode { x + 0.0 } else { x };
         let i = self
             .values
@@ -375,10 +374,10 @@ fn try_slide_into(
     data: &[f64],
     window: usize,
     minimum: usize,
-    mut read: impl FnMut(&Order<'_>, usize) -> Result<f64>,
+    mut read: impl FnMut(&Order<'_>, usize) -> std::result::Result<f64, SpillExhausted>,
     mut out: Vec<f64>,
     mut order: Order<'_>,
-) -> Result<Vec<f64>> {
+) -> std::result::Result<Vec<f64>, SpillExhausted> {
     let minimum = minimum.max(1);
     // Reuse the coordinate and tree buffers across blocks, including overlap.
     let block_size = block_size(data.len(), window);
@@ -409,10 +408,17 @@ fn try_slide_into(
 }
 
 volas_numeric::fma_dispatch! {
-pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64>, storage: DevStorage<'_>) -> Result<Vec<f64>> {
+pub(super) fn dev_into(
+    data: &[f64],
+    window: usize,
+    minimum: usize,
+    out: Vec<f64>,
+    storage: DevStorage<'_>,
+    workspace: &AdmittedWorkspace,
+) -> Result<Vec<f64>> {
     let DevStorage { mut present, order } = storage;
     let budget = order.budget;
-    let mut direct_at = |i| {
+    let mut direct_at = |i| -> std::result::Result<f64, SpillExhausted> {
         let rows = &data[win_start(i, window)..=i];
         #[cfg(all(test, volas_test_work))]
         super::tests::count_statistic_work(rows.len());
@@ -421,12 +427,15 @@ pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64
         if present.len() < minimum.max(1) || present.iter().any(|x| x.is_infinite()) {
             return Ok(f64::NAN);
         }
-        abs_dev(&present, budget).map_err(spill_error)
+        abs_dev(&present, budget)
     };
     if window.min(data.len()) <= super::moments::DIRECT_ROWS {
         let mut out = out;
         for i in 0..data.len() {
-            out.push(direct_at(i)?);
+            out.push(
+                direct_at(i)
+                    .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?,
+            );
         }
         return Ok(out);
     }
@@ -434,8 +443,9 @@ pub(super) fn dev_into(data: &[f64], window: usize, minimum: usize, out: Vec<f64
         if i - win_start(i, window) < super::moments::DIRECT_ROWS {
             direct_at(i)
         } else {
-            order.dev().map_err(spill_error)
+            order.dev()
         }
     }, out, order)
+    .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
 }
 }

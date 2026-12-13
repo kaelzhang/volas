@@ -7,7 +7,8 @@ use volas_core::{Column, DataFrame, Result};
 use volas_compute::IndicatorOptions;
 
 use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
-use crate::operands::{Frame, Operands};
+use crate::exec::operands::Operands;
+use crate::operands::Frame;
 use crate::types::{Ast, Continuation};
 use volas_core::materialization::{MemoryBudget, StateWorkspace};
 
@@ -350,9 +351,11 @@ pub(super) fn can_carry_prefix(
         |node: &crate::types::BoundNode| super::needs_observation_prefix(node, options);
     match node.continuation() {
         Continuation::Own(cmd) => {
+            let bound = super::bound(cmd);
             !cmd.series.iter().any(needs_prefix)
-                && super::recurrence::typed_codec(&super::bound(cmd), options)
-                    .is_ok_and(|codec| codec.is_some())
+                && (super::state::obs_window::is_obs_window(&bound)
+                    || super::recurrence::typed_codec(&bound, options)
+                        .is_ok_and(|codec| codec.is_some()))
         }
         Continuation::Chain(plan) => {
             // An observation window can evaluate from a complete output prefix.
@@ -380,6 +383,9 @@ pub(super) fn execute_planned(
         let cmd = super::bound(cmd);
         crate::exec::special::validate_clocks(&cmd, df.options())?;
         let ops = Operands::new(df, cmd.series);
+        if super::state::obs_window::is_obs_window(&cmd) {
+            return super::state::obs_window::capture_pass(&ops, &cmd, requested);
+        }
         if let Some(pass) = super::recurrence::typed_pass(&ops, &cmd, requested, periodic)? {
             return Ok(pass);
         }

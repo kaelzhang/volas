@@ -122,8 +122,13 @@ fn squeeze_momentum_wide(
     use std::collections::VecDeque;
     use volas_numeric::wide::WideExpansion;
 
-    let memory =
-        || volas_core::VolasError::Memory("cannot reserve ttm squeeze momentum recovery".into());
+    let memory = || {
+        crate::admission::spill_error(
+            workspace,
+            "ttm squeeze momentum recovery",
+            volas_numeric::SpillExhausted,
+        )
+    };
     let out_bytes = (close.len() as u128).saturating_mul(8);
     let deque_bytes =
         (n as u128).saturating_mul(std::mem::size_of::<Option<WideExpansion<'_>>>() as u128);
@@ -279,8 +284,13 @@ fn try_squeeze_wide_delta(
 ) -> volas_core::Result<f64> {
     use crate::admission::admit_wide_spill;
 
-    let memory =
-        || volas_core::VolasError::Memory("cannot reserve ttm squeeze delta recovery".into());
+    let memory = || {
+        crate::admission::spill_error(
+            workspace,
+            "ttm squeeze delta recovery",
+            volas_numeric::SpillExhausted,
+        )
+    };
     if sums.is_none() {
         let ([ring], _) = admit_wide_rings::<1>(n, workspace, live, "ttm squeeze delta recovery")?;
         *sums = Some(ring);
@@ -325,7 +335,7 @@ fn squeeze_delta_checked(
     let mut delta = workspace.alloc_vec(len, base_live)?;
     let live = base_live.saturating_add(delta.capacity() as u128 * 8);
     let spill = admit_wide_spill(n, workspace, live)?;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve squeeze shifted sums".into());
+    let memory = |err| crate::admission::spill_error(workspace, "squeeze shifted sums", err);
     let mut slide = SlidingShiftedSums::<1>::with_budget(Some(&spill));
     let mut guard = NonFiniteRows::default();
     let mut wide = None;
@@ -512,8 +522,13 @@ impl SqueezeWidths<'_> {
         [bb_mult, kc_mult]: [f64; 2],
         recover_sd: bool,
     ) -> volas_core::Result<f64> {
-        let memory =
-            || volas_core::VolasError::Memory("cannot reserve ttm squeeze channel recovery".into());
+        let memory = || {
+            crate::admission::spill_error(
+                self.workspace,
+                "ttm squeeze channel recovery",
+                volas_numeric::SpillExhausted,
+            )
+        };
         let sd = if recover_sd {
             self.deviation
                 .try_advance(i, n, self.len, &|j| close[j])

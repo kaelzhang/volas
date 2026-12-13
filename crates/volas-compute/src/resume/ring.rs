@@ -724,32 +724,33 @@ impl Window {
     pub(super) fn preview(
         &self, spec: WindowSpec, cursor: IndicatorCursor, absolute: usize, values: &[Option<f64>],
         clock: Clock, recursive_clock: Clock, budget: &volas_numeric::SpillBudget,
+        workspace: &AdmittedWorkspace,
     ) -> Result<Option<WindowUpdate>> {
         let clock = spec.clock(clock);
         if clock == Clock::Observations && values.iter().any(Option::is_none) { return Ok(None); }
         if read_position(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
         let newest = Sample::new(absolute, values);
         let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true, budget)
-            .map_err(|_| volas_core::VolasError::Memory("cannot reserve window recovery".into()))?;
+            .map_err(|err| crate::admission::spill_error(workspace, "window recovery", err))?;
         Ok(Some(WindowUpdate { math, expired, newest }))
     }
 
     pub(super) fn project_update(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-        budget: &volas_numeric::SpillBudget,
+        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace,
     ) -> Result<Option<super::pipeline::Projection>> {
         let WindowUpdate { math, expired, newest } = *update;
-        spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), budget, |i| {
+        spec.projection(math, newest, spec.clock(clock), history_start, self.auxiliary.fixed(), budget, workspace, |i| {
             if i == math.len - 1 { newest } else { self.rows.sample(expired + i) }
         })
     }
 
     pub(super) fn project_pending(
         &self, spec: WindowSpec, update: &WindowUpdate, clock: Clock, history_start: usize,
-        budget: &volas_numeric::SpillBudget,
+        budget: &volas_numeric::SpillBudget, workspace: &AdmittedWorkspace,
     ) -> Result<Option<super::pipeline::Projection>> {
         if !spec.kind.has_extrema_pair() {
-            return self.project_update(spec, update, clock, history_start, budget);
+            return self.project_update(spec, update, clock, history_start, budget, workspace);
         }
         let WindowUpdate { math, expired, newest } = *update;
         let first = self.rows.positions.get(expired).copied().unwrap_or(newest.row);
@@ -837,7 +838,8 @@ impl Window {
             leaving,
             sum_y,
             sum_xy,
-            || crate::admission::recovery_capacity(workspace, base_bytes, spec.period),
+            workspace,
+            || workspace.remaining_for(spec.period, base_bytes),
             |j| if j + 1 == len { entering } else { rows.sample(expired + j).values[0].unwrap_or(f64::NAN) },
         )
     }
@@ -848,7 +850,7 @@ impl Window {
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
         let spill = crate::admission::admit_wide_spill(spec.period, workspace, self.allocated_bytes())?;
-        let Some(mut update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, &spill)? else { return Ok(None); };
+        let Some(mut update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, &spill, workspace)? else { return Ok(None); };
         self.reserve_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace)?;
         workspace.check(1, self.allocated_bytes())?;
         let storage = spec.for_prefix(self.extent);
@@ -864,7 +866,7 @@ impl Window {
             value
         } else if spec.kind.bar_window() {
             let recovery = workspace.remaining_for(1, self.allocated_bytes()).unwrap_or(0);
-            spec.project_bars(update.math, update.newest, clock, recovery, |i| {
+            spec.project_bars(update.math, update.newest, clock, recovery, workspace, |i| {
                 if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
             })?
         } else if let WindowKind::LinearRegression(line) = spec.kind {
@@ -872,7 +874,7 @@ impl Window {
         } else {
             let spill = crate::admission::admit_wide_spill(spec.period, workspace, self.allocated_bytes())?;
             storage.advance_auxiliary(self.auxiliary.fixed_mut(), self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
-            self.project_update(storage, &update, clock, cursor.history_start, &spill)?.map(|output| output.value)
+            self.project_update(storage, &update, clock, cursor.history_start, &spill, workspace)?.map(|output| output.value)
         };
         self.commit(update);
         std::mem::swap(&mut self.composition, &mut self.candidate);

@@ -57,7 +57,7 @@ fn publish_all(df: &mut LiveFrame, name: &str) {
     let sb = df
         .checkpoint_binding(key.into(), opts, since, df.origin() + df.height())
         .unwrap();
-    df.publish_computed(
+    df.publish_computed_in(
         name,
         CachePublication::Rows {
             from: 0,
@@ -68,7 +68,7 @@ fn publish_all(df: &mut LiveFrame, name: &str) {
             pending: None,
             source_binding: Some(sb),
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
 }
 

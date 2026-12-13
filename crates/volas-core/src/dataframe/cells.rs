@@ -145,12 +145,8 @@ impl DataFrame {
             if rows.is_empty() {
                 continue;
             }
-            let Some(column) = self.columns.get(col) else {
-                return Err(VolasError::Shape(format!(
-                    "column position {col} is out of range (width {})",
-                    self.columns.len()
-                )));
-            };
+            crate::bounds::check_pos(col, self.columns.len(), "column position")?;
+            let column = &self.columns[col];
             let n = rows.len();
             if values.len() != 1 && values.len() != n {
                 return Err(VolasError::Shape(format!(
@@ -158,12 +154,7 @@ impl DataFrame {
                     values.len()
                 )));
             }
-            if let Some(&p) = rows.iter().find(|&&p| p >= self.height) {
-                return Err(VolasError::Shape(format!(
-                    "row position {p} is out of range (height {})",
-                    self.height
-                )));
-            }
+            crate::bounds::check_positions(rows.iter().copied(), self.height, "row position")?;
             let values = column.assignable(&values, &mut scope)?;
             validated.push((col, rows, values));
         }

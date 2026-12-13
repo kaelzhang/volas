@@ -797,9 +797,7 @@ impl Index {
 
     /// Validate positions for [`Index::take`] without reading the index labels.
     pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<()> {
-        if idx.iter().any(|&i| i >= self.len()) {
-            return Err(VolasError::Shape("index selection position out of bounds".into()));
-        }
+        crate::bounds::check_positions(idx.iter().copied(), self.len(), "index selection position")?;
         // Every index already owns unique labels (and strictly increasing ones for
         // Datetime), so duplicate or misordered positions are rejected on the integer
         // positions alone before materializing any label bytes.

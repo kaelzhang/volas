@@ -181,9 +181,8 @@ the admitted source height via `groups.reduce(&column, op)` or
 cannot supply either admission proof. Dense selections reuse finite-input facts;
 sparse selections inspect only their selected values.
 
-Cell folds use `Column::check_fold` with a
-`volas::CombineOp` such as the one returned by `volas::time::Agg::as_combine_op`,
-while grouped reductions go through `RowGroups::reduce`. Raw fold commits are private.
+Grouped reductions go through `RowGroups::reduce` with a `volas::CombineOp` such
+as the one returned by `volas::time::Agg::as_combine_op`. Raw fold commits are private.
 
 ```rust
 use volas::{Column, RowGroups};
@@ -336,8 +335,7 @@ See [Missing and non-finite inputs](https://github.com/kaelzhang/volas/blob/main
   `validate_rank` check parameters independently of data. Invalid parameters
   (such as `window == 0`, `min_periods > window`, `alpha` outside `(0, 1]`, `q`
   outside `[0, 1]`, unsupported `RankMethod`, or mismatched pair lengths) are
-  rejected before reading rows and returned as `Err(VolasError::Value(_))`
-  (converted from `WindowError`).
+  rejected before reading rows and returned as `Err(VolasError::Value(_))`.
 
 ```rust
 use volas::compute::window::{self, WindowMetric, WindowRequest};
@@ -371,8 +369,9 @@ assert!(matches!(err, VolasError::Value(_)));
 ## Memory budgets
 
 APIs that accept `&mut volas::MemoryBudget` (such as `volas::compute::window`
-functions and `volas::time::FormingBar`) bound allocations against a ceiling and
-return `VolasError::Memory` before exceeding it:
+functions, `volas::LiveFrame`, `volas::time::FormingBar`, and
+`volas::time::Cumulator` streaming methods) bound allocations against a ceiling
+and return `VolasError::Memory` before exceeding it:
 
 - `MemoryBudget::host_default()` — bounds allocations by the host's physical
   memory.
@@ -380,6 +379,12 @@ return `VolasError::Memory` before exceeding it:
   `min(cap, host_memory)` (never exceeding host physical memory).
 - `budget.limit()`, `budget.committed()`, and `budget.remaining()` — inspect the
   effective ceiling, currently committed bytes, and remaining capacity.
+
+In streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), `committed()`
+equals the bytes the live objects charged to this budget currently hold: each
+streaming entry commits the signed net change in resident bytes, so head
+compaction or period rollover that drops rows refunds those bytes back into
+`remaining()`, and a failed operation leaves `committed()` unchanged.
 
 ```rust
 use volas::MemoryBudget;
@@ -451,17 +456,20 @@ let _ = five_min;
 `TimeFrame` is an enum (`Min1`, `Min5`, `Hour1`, `Day1`, …) and also parses a label via
 `TimeFrame::from_label("5m")`.
 
-For incremental Rust input, `volas::time::Cumulator::append` retains the open
-period's fine bars inside a `volas::time::FormingBar`. `frame(&self)` returns an
-independent snapshot while the cumulator remains usable. When finished,
-`into_frame(self)` consumes the cumulator and transfers its output buffers;
-`FormingBar` exposes `fold_bar`, `rollover`, and `refold` for live forming-bar
-updates.
+For incremental Rust input, `volas::time::Cumulator::append(&mut self, fine, &mut budget)`
+retains the open period's fine bars inside a `volas::time::FormingBar`. Its streaming
+materialization siblings — `frame(&self, &mut budget)`, `last(&self, &mut budget)`,
+`into_parts(self, &mut budget)`, and `into_frame(self, &mut budget)` — also take the
+caller's `&mut MemoryBudget`: `frame` returns an independent snapshot while the
+cumulator remains usable, and `into_frame` consumes the cumulator and transfers its
+output buffers. `FormingBar` exposes `fold_bar`, `rollover`, and `refold` for live
+forming-bar updates.
 
-`Cumulator::from_frame(&fine, tf, spec)` constructs and ingests an initial batch
-with output capacity for consuming materialization and the first live append.
-It validates like `new` followed by `append`, including deferred open-period errors.
-Ordinary `new` / `append` builders retain their existing snapshot capacity budget.
+One-shot entries (`Cumulator::from_frame(&fine, tf, spec)`, `cumulate`, and
+`aggregate_period`) use the host physical memory limit. `Cumulator::from_frame`
+constructs and ingests an initial batch with output capacity for consuming
+materialization and the first live append; it validates like `new` followed by
+`append`, including deferred open-period errors.
 
 `time::Agg::reduce` yields `NA` (`0` for `Agg::Count`) for an empty selection and rejects out-of-range positions.
 `time::aggregate_period` requires non-empty, strictly increasing, NaT-free datetime
@@ -471,8 +479,9 @@ enforce unique labels.
 
 ## Error handling
 
-Fallible functions return `Result<_, VolasError>` (a single error enum) — no panics on
-bad input. An unknown or malformed directive is reported at `parse`:
+Fallible functions return `Result<_, VolasError>` (a single error enum; `RowGroups`
+operations return `Result<_, (usize, VolasError)>` with the failing group index) — no
+panics on bad input. An unknown or malformed directive is reported at `parse`:
 
 ```rust
 use volas::VolasError;
@@ -488,15 +497,16 @@ assert!(bad.is_err());
 ## Crate layout
 
 - top level — the data model (`DataFrame`, `Series`, `Column`, `Index`,
-  `DType`, `Scalar`, `Tz`, `Validity`, `RowGroups`, `CombineOp`, `MemoryBudget`,
-  `IndicatorOptions`, `Clock`, `NanPolicy`, `ReductionOptions`, `LiveFrame`,
-  `Result`, `VolasError`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
+  `RangeLabels`, `DType`, `Element`, `Scalar`, `Tz`, `ZoneRules`, `Validity`,
+  `RowGroups`, `CombineOp`, `MemoryBudget`, `IndicatorOptions`, `Clock`,
+  `NanPolicy`, `ReductionOptions`, `LiveFrame`, `Result`, `VolasError`,
+  `IoFailure`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
   `write_csv_path`, `WriteCsvOptions`, `FloatFormat`), and `TimeFrame`;
-- `directive` — `parse` / `execute` / `stringify` / `lookback`, `Ast`, and
-  `LiveFrame`;
+- `directive` — `parse` / `execute` / `stringify` / `lookback`, `Ast`,
+  `Render`, and `LiveFrame`;
 - `compute::window` — position-based rolling, expanding, and EWM window
   statistics (`WindowRequest`, `WindowMetric`, `EwmMetric`, window functions,
-  validators, and `WindowError`);
+  and validators);
 - `time` — time-frame cumulation (`cumulate`, `aggregate_period`, `Cumulator`,
   `FormingBar`, `Agg`, `AggSpec`, `TimeFrame`, `Span`, `FoldOutcome`).
 

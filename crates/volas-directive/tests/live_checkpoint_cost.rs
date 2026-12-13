@@ -54,7 +54,7 @@ fn set_states(live: &mut LiveFrame, name: &str, state: Option<Vec<f64>>, prev: O
             live.origin() + height,
         )
         .unwrap();
-    live.publish_computed(
+    live.publish_computed_in(
         name,
         CachePublication::Rows {
             from: height - 1,
@@ -65,7 +65,7 @@ fn set_states(live: &mut LiveFrame, name: &str, state: Option<Vec<f64>>, prev: O
             pending: None,
             source_binding: Some(binding),
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
 }
 
@@ -487,7 +487,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         frame
             .set_computed_checkpoint("ema", Ok(state_at(&frame, "ema", 15, vec![1.0])))
             .unwrap();
-        let mut kept = frame.clone();
+        let mut kept = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut budget = MemoryBudget::host_default();
         let (_, retain_calls, retain_bytes) = measure(|| kept.compact_to(16, &mut budget).unwrap());
         let borrowed = ["close", "ema"]
@@ -645,7 +645,7 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
             if borrowed {
                 frame = frame.slice_rows(0, size, &mut volas_core::MemoryBudget::host_default()).unwrap();
             }
-            let parent = shared.then(|| frame.clone());
+            let parent = shared.then(|| frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
             let (_, _, bytes) = measure(|| frame.compact_to(16, &mut budget).unwrap());
             assert!(
                 bytes < 4096,
@@ -677,7 +677,7 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
         DataFrame::new(vec!["x".into()], vec![Column::i64((0..32).collect())], None).unwrap(),
     )
     .unwrap();
-    let mut retained = ints.clone();
+    let mut retained = ints.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     retained.compact_to(16, &mut budget).unwrap();
     assert_eq!((retained.origin(), retained.height()), (16, 16));
     assert_eq!(

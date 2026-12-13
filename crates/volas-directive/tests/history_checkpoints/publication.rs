@@ -70,7 +70,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     let later = df.slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(later.computed_checkpoint("ema"), Some(&point));
     assert_eq!(later.lead_rows(), 1);
-    assert_eq!(df.clone().computed_checkpoint("ema"), Some(&point));
+    assert_eq!(df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap().computed_checkpoint("ema"), Some(&point));
     df.apply_cell_writes(
         vec![CellWrite {
             col: 0,
@@ -248,7 +248,7 @@ fn computed_boolean_scalars_preserve_nulls_and_copy_on_write() {
     )
     .unwrap();
     df.invalidate_computed_on_write("close").unwrap();
-    let old = df.clone();
+    let old = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     for (row, value) in [0.0, 1.0, f64::NAN].into_iter().enumerate() {
         update_computed_value(&mut df, "signal", row, value).unwrap();
         assert_eq!(valid_rows(&df, "signal"), row + 1);
@@ -684,7 +684,7 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
         .checkpoint_binding(key.clone(), Default::default(), 0, 4)
         .unwrap();
     source
-        .publish_computed(
+        .publish_computed_in(
             "signal",
             CachePublication::Install {
                 values: Column::f64(vec![2.; 4]),
@@ -701,7 +701,7 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
                 binding_key: key,
                 source_binding: Some(source_binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut frame = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(

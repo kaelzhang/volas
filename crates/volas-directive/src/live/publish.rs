@@ -20,7 +20,6 @@ pub enum CacheStates<'a> {
     Replay {
         states: [Option<&'a StateWords>; 2],
         pending: Option<&'a Checkpoint>,
-        budget: &'a mut MemoryBudget,
     },
 }
 
@@ -62,20 +61,11 @@ pub struct RawCheckpointRebind<'a> {
     pub states: [Option<&'a StateWords>; 2],
     pub pending: Option<&'a Checkpoint>,
     pub anchors: Vec<Checkpoint>,
-    pub budget: &'a mut MemoryBudget,
 }
 
 impl LiveFrame {
     #[doc(hidden)]
-    pub fn publish_computed(
-        &mut self,
-        name: &str,
-        publication: CachePublication<'_>,
-    ) -> Result<()> {
-        self.publish_computed_in(name, publication, &mut MemoryBudget::host_default())
-    }
-
-    pub(crate) fn publish_computed_in(
+    pub fn publish_computed_in(
         &mut self,
         name: &str,
         publication: CachePublication<'_>,
@@ -238,21 +228,14 @@ impl LiveFrame {
                     }
                     return Ok(());
                 }
-                let anchor_cap = match &states {
-                    CacheStates::Replay { budget, .. } => {
-                        u64::try_from(budget.remaining().saturating_sub(tail.allocated_bytes()))
-                            .ok()
-                    }
-                    _ => u64::try_from(budget.remaining().saturating_sub(tail.allocated_bytes()))
-                        .ok(),
-                };
                 let restarts_history = restarts && self.require_computed(name)?.since != self.origin;
                 self.update_computed_anchors_with(
                     name,
                     anchors,
-                    anchor_cap,
+                    tail.allocated_bytes(),
                     restarts_history,
-                    |frame, anchor_bytes| {
+                    budget,
+                    |frame, anchor_bytes, budget| {
                         frame.publish_rows(
                             name,
                             (from, tail, continues, restarts),
@@ -270,7 +253,7 @@ impl LiveFrame {
                 states,
                 source_binding,
             } => self.publish_window_rebind(name, (from, tail), states, source_binding, budget),
-            CachePublication::RebindRaw(rebind) => self.publish_raw_rebind(name, rebind),
+            CachePublication::RebindRaw(rebind) => self.publish_raw_rebind(name, rebind, budget),
         }
     }
 
@@ -337,7 +320,12 @@ impl LiveFrame {
         Ok(())
     }
 
-    fn publish_raw_rebind(&mut self, name: &str, rebind: RawCheckpointRebind<'_>) -> Result<()> {
+    fn publish_raw_rebind(
+        &mut self,
+        name: &str,
+        rebind: RawCheckpointRebind<'_>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
         let RawCheckpointRebind {
             previous_boundary,
             boundary,
@@ -346,7 +334,6 @@ impl LiveFrame {
             states,
             pending,
             anchors,
-            budget,
         } = rebind;
         let pos = self.require_column_pos(name)?;
         let meta = self.require_computed(name)?;
@@ -398,10 +385,16 @@ impl LiveFrame {
             resident + boundary.allocated_bytes() + pending.map_or(0, Checkpoint::allocated_bytes);
         let mut budget = budget.scope();
         let checkpoint = CheckpointRef::admit_owned(boundary, resident, &mut budget)?;
-        let cap = budget.remaining().saturating_sub(staged_resident) as u64;
+        let mut anchor_budget = if anchors.is_empty() {
+            budget.workspace("raw checkpoint rebind").sub_budget(0, 0)?
+        } else {
+            budget
+                .workspace("anchor checkpoints")
+                .sub_budget(anchors.len(), staged_resident)?
+        };
         let history = Anchors::default();
         let (states, pending, bindings) =
-            history.keep_all_after(anchors, Some(cap), |anchor_bytes| {
+            history.keep_all_after(anchors, &mut anchor_budget, true, |anchor_bytes| {
                 let proof_bytes = if states[0].is_some() {
                     super::state_binding::STATE_PROOF_BYTES
                 } else {
@@ -551,10 +544,6 @@ impl LiveFrame {
         let mut owned = point.into_owned_in(budget)?;
         owned.set_phase_in(phase, budget)?;
         Ok(Some(CheckpointRef::admit_owned(owned, 0, budget)?))
-    }
-
-    pub(crate) fn stage_prefix(&self, name: &str, end: usize) -> Result<LiveFrame> {
-        self.stage_prefix_in(name, end, &mut MemoryBudget::host_default())
     }
 
     pub(crate) fn stage_prefix_in(
@@ -769,7 +758,6 @@ impl LiveFrame {
             CacheStates::Replay {
                 states,
                 pending,
-                budget,
             } => {
                 Self::check_endpoint_slots(&states, valid)?;
                 let proof_bytes = if states.iter().any(Option::is_some) {

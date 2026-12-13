@@ -538,8 +538,8 @@ impl<'py> PandasColumnPlan<'py> {
                         None if !public_mask && out == DType::Utf8 => {
                             let arr = backing_array(ctx, obj)?;
                             let array_type = arr.get_type();
-                            array_type
-                                .is(&ctx.pd.getattr("arrays")?.getattr("StringArray")?)
+                            (array_type.is(&ctx.pd.getattr("arrays")?.getattr("StringArray")?)
+                                && arr.hasattr("_ndarray")?)
                                 .then_some(PandasRead::DirectText { array_type })
                         }
                         _ => None,
@@ -687,14 +687,14 @@ impl ColumnPlan for PandasColumnPlan<'_> {
         self.contract.check_rows(declared_cells(&self.obj)?.unwrap_or(0))
     }
 
-    fn materialize(self, max_bytes: u64, column_name: Option<&str>) -> PyResult<Column> {
-        let mut budget = MemoryBudget::with_cap(Some(max_bytes));
+    fn materialize(self, mut budget: MemoryBudget, column_name: Option<&str>) -> PyResult<Column> {
         if !matches!(self.read, PandasRead::DirectMasked { .. }) {
             self.admit_single()?;
             let plan = self.contract.budget();
             budget.check_transient(plan.rows, plan.peak, self.contract.source()).map_err(pyerr)?;
         }
-        let contract = self.contract.within(max_bytes).with_column_name(column_name);
+        let sub_budget = budget.workspace(self.contract.source()).sub_budget(self.contract.rows(), 0).map_err(pyerr)?;
+        let contract = self.contract.within(sub_budget).with_column_name(column_name);
         let planned = Some(&contract);
         match self.read {
             PandasRead::Arrow { values } => {
@@ -716,6 +716,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                         )));
                     }
                 }
+                let max_bytes = u64::try_from(budget.remaining()).unwrap_or(u64::MAX);
                 crate::arrow::column_from_arrow_obj(
                     &current, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes), nan_to_na: contract.mode() },
                 )
@@ -726,7 +727,8 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 contract.check_rows(codes.len())?;
                 let positions = category_positions(codes.as_any(), categories.budget().rows)?;
                 let bytes = gather_slots(positions.len());
-                let categories = (*categories).build(budget.limit().saturating_sub(bytes) as u64, column_name)?;
+                let cat_budget = budget.workspace(contract.source()).sub_budget(categories.budget().rows, bytes).map_err(pyerr)?;
+                let categories = (*categories).build(cat_budget, column_name)?;
                 gather(categories, &positions, bytes, &mut budget)
             }
             PandasRead::SparseMissing { values, count, materializes, fill_nan } => {
@@ -767,8 +769,9 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 } else {
                     0
                 };
+                let sub = budget.workspace("sparse values").sub_budget(count, bytes.saturating_add(scratch)).map_err(pyerr)?;
                 let source = PlannedSource::of_array("sparse values", &values, values_budget)
-                    .with_mode(contract.mode()).within(budget.limit().saturating_sub(bytes + scratch) as u64);
+                    .with_mode(contract.mode()).within(sub);
                 let values = plain_ndarray_to_column(&values, CoerceDepth::ROOT.descend()?, Some(&source))?;
                 let col = gather(values, &positions, bytes, &mut budget)?;
                 drop(positions);
@@ -781,7 +784,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
             PandasRead::Datetime => crate::coerce::datetime_array_like_column(&self.obj, planned),
             PandasRead::DirectMasked { array_type, dtype, layout } => {
                 let array = checked_pandas_array(&self.obj, &array_type)?;
-                read_masked(&array, &self.obj, &contract, dtype, layout, max_bytes)
+                read_masked(&array, &self.obj, &contract, dtype, layout, &budget)
             }
             PandasRead::DirectText { array_type } => {
                 let array = checked_pandas_array(&self.obj, &array_type)?;
@@ -811,7 +814,8 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 contract.check_rows(list.len())?;
                 // pandas spells a missing cell of an `object` column as a float `NaN` too
                 let scratch = (list.len() as u128).saturating_mul(2 * LIST_SLOT as u128);
-                let contract = contract.within(u128::from(max_bytes).saturating_sub(scratch) as u64);
+                let sub = budget.workspace(contract.source()).sub_budget(list.len(), scratch).map_err(pyerr)?;
+                let contract = contract.within(sub);
                 let snap = SequenceSnapshot::from_list(list, contract.source())?;
                 CellLayout::read_snapshot(&snap, contract.mode())?.build_snapshot(&snap, Some(&contract))
             }
@@ -824,7 +828,8 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 let values = self.obj.call_method("to_numpy", (), Some(&kwargs))?;
                 let array = contract.check_values("to_numpy()", &values)?;
                 let scratch = contract.budget().peak.saturating_sub(contract.budget().retained);
-                let contract = contract.within(u128::from(max_bytes).saturating_sub(scratch) as u64);
+                let sub = budget.workspace(contract.source()).sub_budget(contract.rows(), scratch).map_err(pyerr)?;
+                let contract = contract.within(sub);
                 plain_ndarray_to_column(array, CoerceDepth::ROOT.descend()?, Some(&contract))
             }
         }
@@ -889,7 +894,8 @@ fn public_nullable_column(
     let peak = contract.budget().retained.saturating_add(scratch);
     budget.check_transient(rows, peak, "column values").map_err(pyerr)?;
     // The scalar list and flags remain live during admission of the typed output.
-    let contract = contract.within((budget.limit() - public_list_slots(rows, public_mask)) as u64);
+    let sub = budget.workspace("column values").sub_budget(rows, public_list_slots(rows, public_mask)).map_err(pyerr)?;
+    let contract = contract.within(sub);
     let mask = if public_mask { Some(read_public_mask(obj, &contract)?) } else { None };
     nullable_from_list(obj, dtype, &contract, mask.as_deref())
 }
@@ -920,7 +926,7 @@ fn nullable_from_list(
     if read_as == dtype {
         Ok(col)
     } else {
-        let mut budget = contract.remaining_budget(col.storage_bytes());
+        let mut budget = contract.remaining_budget(col.storage_bytes())?;
         col.convert_lossless(dtype, &mut budget).map_err(pyerr)
     }
 }
@@ -958,7 +964,7 @@ fn backing_array<'py>(ctx: &PandasInspectCtx<'py>, obj: &Bound<'py, PyAny>) -> P
 
 fn read_masked(
     arr: &Bound<'_, PyAny>, obj: &Bound<'_, PyAny>, contract: &PlannedSource<'_>,
-    dtype: DType, layout: (NumpyKind, usize), max_bytes: u64,
+    dtype: DType, layout: (NumpyKind, usize), budget: &MemoryBudget,
 ) -> PyResult<Column> {
     let backing = |name: &str| -> PyResult<Bound<'_, PyUntypedArray>> {
         let missing = || crate::errors::val_err(format!("{PANDAS_MASKED} is missing its {name} buffer"));
@@ -973,7 +979,7 @@ fn read_masked(
     let rows = contract.rows();
     contract.check_rows(declared_cells(obj)?.unwrap_or(0))?;
     pair.check_declared_rows(rows)?;
-    pair.read(contract.mode(), max_bytes)
+    pair.read(contract.mode(), budget)
 }
 
 fn string_cells<'py>(arr: &Bound<'py, PyAny>, rows: usize) -> PyResult<Bound<'py, PyUntypedArray>> {

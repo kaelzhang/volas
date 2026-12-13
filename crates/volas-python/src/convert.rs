@@ -778,8 +778,7 @@ fn parse_ts_with(
         // points, or names a wall clock `tz` skips (a DST gap) or repeats (a fold). A
         // row-label lookup turns these into a missing label ([`parse_label_in_tz`]).
         return match datetime::locate_ns_in_tz(&s, tz) {
-            Ok(datetime::TextInstant::Exact(ns)) => Ok(ns),
-            Ok(datetime::TextInstant::Between { .. }) => Err(TimestampError {
+            Ok(instant) => instant.exact().ok_or_else(|| TimestampError {
                 invalid_wall: true,
                 bad_type: false,
                 cause: pyerr(volas_core::VolasError::PrecisionLoss(

@@ -1,6 +1,6 @@
 use volas_core::ColumnView;
 use crate::{aggregate_period, cumulate, Agg, AggSpec, Cumulator, TimeFrame};
-use volas_core::{Column, DataFrame, Index, SliceMode, Tz, Validity, VolasError};
+use volas_core::{Column, DataFrame, Index, MemoryBudget, SliceMode, Tz, Validity, VolasError};
 
 const MINUTE: i64 = 60_000_000_000;
 
@@ -78,10 +78,11 @@ fn column_builders_match_the_period_fold_for_every_dtype_and_aggregator() {
                 .unwrap();
             }
             same_bits(&cumulate(&df, TimeFrame::Min5, &spec).unwrap(), &want);
+            let mut budget = MemoryBudget::host_default();
             let mut live = Cumulator::new(TimeFrame::Min5, spec.clone());
-            live.append(&df).unwrap();
-            let snapshot = live.frame().unwrap();
-            let (owned, forming) = live.into_parts().unwrap();
+            live.append(&df, &mut budget).unwrap();
+            let snapshot = live.frame(&mut budget).unwrap();
+            let (owned, forming) = live.into_parts(&mut budget).unwrap();
             same_bits(&owned, &snapshot);
             assert!(forming.is_some_and(|f| f.bars().is_some()));
         }
@@ -117,26 +118,27 @@ fn live_checkpoints_match_refolding_after_first_last_and_middle_corrections() {
             if !agg.as_combine_op().supports(col.dtype()) { continue; }
             let values = frame(&(0..8).map(|i| i * MINUTE).collect::<Vec<_>>(), vec![col]);
             let spec = spec(agg, 1);
+            let mut budget = MemoryBudget::host_default();
             let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
             let mut raw = values.slice_rows(0, 1, SliceMode::ReadOnly).unwrap();
-            live.append(&raw).unwrap();
+            live.append(&raw, &mut budget).unwrap();
             for i in 0..8 {
                 let bar = values.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap();
                 raw.append(&bar).unwrap();
-                live.append(&bar).unwrap();
+                live.append(&bar, &mut budget).unwrap();
                 // Revise first, middle, and last bars while each is latest, then
                 // restore it: a missing/NaN/extreme last value must be removable.
                 for j in [7, 2, i] {
                     let correction = frame(&[i as i64 * MINUTE], vec![values.columns()[0].slice(j, j + 1).unwrap()]);
                     raw.append(&correction).unwrap();
-                    live.append(&correction).unwrap();
-                    same_bits(&live.last().unwrap().unwrap(), &aggregate_period(&raw, &spec, TimeFrame::Day1, &Tz::Utc).unwrap());
+                    live.append(&correction, &mut budget).unwrap();
+                    same_bits(&live.last(&mut budget).unwrap().unwrap(), &aggregate_period(&raw, &spec, TimeFrame::Day1, &Tz::Utc).unwrap());
                 }
             }
-            let before = live.frame().unwrap();
+            let before = live.frame(&mut budget).unwrap();
             for i in [0, 3] {
-                assert!(live.append(&values.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap()).is_err());
-                same_bits(&live.frame().unwrap(), &before);
+                assert!(live.append(&values.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap(), &mut budget).is_err());
+                same_bits(&live.frame(&mut budget).unwrap(), &before);
             }
         }
     }
@@ -151,23 +153,24 @@ fn overflow_priority_is_period_then_column_and_open_errors_stay_deferred() {
     let spec = spec(Agg::Sum, 2);
     let err = cumulate(&df, TimeFrame::Min5, &spec).unwrap_err();
     assert!(err.to_string().contains("int32"), "{err}");
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::new(TimeFrame::Min5, spec.clone());
-    live.append(&df.slice_rows(0, 1, SliceMode::ReadOnly).unwrap()).unwrap();
-    live.append(&df.slice_rows(1, 2, SliceMode::ReadOnly).unwrap()).unwrap(); // only the open aggregate overflows
-    assert!(matches!(live.last(), Err(VolasError::Overflow(_))));
+    live.append(&df.slice_rows(0, 1, SliceMode::ReadOnly).unwrap(), &mut budget).unwrap();
+    live.append(&df.slice_rows(1, 2, SliceMode::ReadOnly).unwrap(), &mut budget).unwrap(); // only the open aggregate overflows
+    assert!(matches!(live.last(&mut budget), Err(VolasError::Overflow(_))));
     let mut failing = Cumulator::new(TimeFrame::Min5, spec.clone());
-    failing.append(&df.slice_rows(0, 2, SliceMode::ReadOnly).unwrap()).unwrap();
-    assert!(matches!(failing.into_parts(), Err(VolasError::Overflow(_))));
+    failing.append(&df.slice_rows(0, 2, SliceMode::ReadOnly).unwrap(), &mut budget).unwrap();
+    assert!(matches!(failing.into_parts(&mut budget), Err(VolasError::Overflow(_))));
     let batch = Cumulator::from_frame(&df.slice_rows(0, 2, SliceMode::ReadOnly).unwrap(), TimeFrame::Min5, spec.clone()).unwrap();
-    assert!(matches!(batch.into_parts(), Err(VolasError::Overflow(_))));
+    assert!(matches!(batch.into_parts(&mut budget), Err(VolasError::Overflow(_))));
     let held = live.forming_bar().unwrap().bars().unwrap().clone();
-    assert!(live.append(&df.slice_rows(2, 3, SliceMode::ReadOnly).unwrap()).is_err()); // cannot close it
+    assert!(live.append(&df.slice_rows(2, 3, SliceMode::ReadOnly).unwrap(), &mut budget).is_err()); // cannot close it
     assert!(live.forming_bar().unwrap().bars().unwrap().equals(&held));
     let fix = frame(&[MINUTE], vec![Column::i64(vec![1]), Column::i32(vec![-1])]);
-    live.append(&fix).unwrap();
-    assert!(live.last().is_ok());
-    live.append(&df.slice_rows(2, 3, SliceMode::ReadOnly).unwrap()).unwrap();
-    assert_eq!(live.frame().unwrap().height(), 2);
+    live.append(&fix, &mut budget).unwrap();
+    assert!(live.last(&mut budget).is_ok());
+    live.append(&df.slice_rows(2, 3, SliceMode::ReadOnly).unwrap(), &mut budget).unwrap();
+    assert_eq!(live.frame(&mut budget).unwrap().height(), 2);
 }
 
 #[test]
@@ -177,10 +180,11 @@ fn float_fold_order_nan_payloads_and_signed_zeros_are_unchanged() {
         for values in [vec![-0., 0., -0.], vec![1e20, 1., -1e20], vec![f64::INFINITY, f64::NEG_INFINITY, nan], vec![nan, 2., 3.]] {
             let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![Column::f32(values.iter().map(|&x| x as f32).collect()), Column::f64(values)]);
             let spec = spec(agg, 2);
+            let mut budget = MemoryBudget::host_default();
             let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
             for i in 0..3 {
-                live.append(&raw.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap()).unwrap();
-                same_bits(&live.last().unwrap().unwrap(), &aggregate_period(&raw.slice_rows(0, i + 1, SliceMode::ReadOnly).unwrap(), &spec, TimeFrame::Day1, &Tz::Utc).unwrap());
+                live.append(&raw.slice_rows(i, i + 1, SliceMode::ReadOnly).unwrap(), &mut budget).unwrap();
+                same_bits(&live.last(&mut budget).unwrap().unwrap(), &aggregate_period(&raw.slice_rows(0, i + 1, SliceMode::ReadOnly).unwrap(), &spec, TimeFrame::Day1, &Tz::Utc).unwrap());
             }
         }
     }
@@ -190,14 +194,15 @@ fn float_fold_order_nan_payloads_and_signed_zeros_are_unchanged() {
 fn rollover_keeps_the_original_grid_when_incoming_bars_use_another_zone() {
     let spec = spec(Agg::Sum, 1);
     let seed = frame(&[0], vec![Column::f64(vec![1.])]);
+    let mut budget = MemoryBudget::host_default();
     let mut live = Cumulator::new(TimeFrame::Day1, spec.clone());
-    live.append(&seed).unwrap();
+    live.append(&seed, &mut budget).unwrap();
     let mut raw = seed;
     for stamp in [1_440 * MINUTE, 2_500 * MINUTE, 2_880 * MINUTE] {
         let bar = frame(&[stamp], vec![Column::f64(vec![2.])]).set_index_tz(Tz::parse("+08:00").unwrap()).unwrap();
         raw.append(&bar).unwrap();
-        live.append(&bar).unwrap();
-        same_bits(&live.frame().unwrap(), &cumulate(&raw, TimeFrame::Day1, &spec).unwrap());
+        live.append(&bar, &mut budget).unwrap();
+        same_bits(&live.frame(&mut budget).unwrap(), &cumulate(&raw, TimeFrame::Day1, &spec).unwrap());
     }
 }
 
@@ -208,19 +213,16 @@ fn ieee_inputs_participate_in_initial_fold_and_resend_checkpoints() {
     for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
         for col in [Column::f64(vec![bad, 2., 3.]), Column::f32(vec![bad as f32, 2., 3.])] {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
-                let op = agg.as_combine_op();
                 let spec = spec(agg, 1);
                 let mut budget = MemoryBudget::host_default();
                 let seed_two = frame(&[0], vec![col.take(&[1]).unwrap()]);
                 let bar_bad_same = frame(&[MINUTE], vec![col.take(&[0]).unwrap()]);
                 let bar_bad_next = frame(&[5 * MINUTE], vec![col.take(&[0]).unwrap()]);
 
-                col.take(&[1]).unwrap().check_fold(0, op, true, [(&col, 0)]).unwrap();
                 let mut initial = FormingBar::from_bars(seed_two.clone(), TimeFrame::Min5, spec.clone(), &mut budget).unwrap();
                 let rolled = initial.rollover(&bar_bad_next, 0, &mut budget).unwrap();
                 assert_ieee(&rolled.columns()[0], bad, "initial", agg);
 
-                col.take(&[1]).unwrap().check_fold(0, op, false, [(&col, 0)]).unwrap();
                 let mut fold = FormingBar::from_bars(seed_two.clone(), TimeFrame::Min5, spec.clone(), &mut budget).unwrap();
                 let FoldOutcome::Updated { row, .. } = fold.fold_bar(&bar_bad_same, 0, &mut budget).unwrap() else {
                     panic!("expected same-period update");
@@ -239,13 +241,13 @@ fn ieee_inputs_participate_in_initial_fold_and_resend_checkpoints() {
 
                 let raw = frame(&[0, MINUTE, 2 * MINUTE], vec![col.clone()]);
                 let mut live = Cumulator::from_frame(&raw, TimeFrame::Min5, spec.clone()).unwrap();
-                live.append(&frame(&[2 * MINUTE], vec![col.slice(1, 2).unwrap()])).unwrap();
+                live.append(&frame(&[2 * MINUTE], vec![col.slice(1, 2).unwrap()]), &mut budget).unwrap();
                 let expected = match (agg, bad) {
                     (_, bad) if bad.is_nan() => bad,
                     (Agg::Last, _) | (Agg::Min, f64::INFINITY) | (Agg::Max, f64::NEG_INFINITY) => 2.,
                     _ => bad,
                 };
-                assert_ieee(&live.last().unwrap().unwrap().columns()[0], expected, "resend", agg);
+                assert_ieee(&live.last(&mut budget).unwrap().unwrap().columns()[0], expected, "resend", agg);
             }
         }
     }
@@ -316,14 +318,13 @@ mod fold_layout_admission {
         assert!(plan.admit(&target, &two).unwrap().bar().is_err());
         let bar = batch.bar().unwrap();
         let mut current = f64_frame(vec![2.]);
-        let mut before = current.clone();
         let mut fold = seed(&plan, &current, &[0]);
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut fold, false)
+        bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(current.column("x").unwrap().as_f64().unwrap(), &[5.]);
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut fold, false)
+        bar.prepare_checkpoint(&mut current, &SUM, &mut fold, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
@@ -332,7 +333,7 @@ mod fold_layout_admission {
         assert_eq!(reduced.rows().column("x").unwrap().as_f64().unwrap(), &[3.]);
         let raw = f64_frame(vec![f64::NAN, 3.]);
         let mut fold = seed(&plan, &raw, &[0, 1]);
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut fold, true)
+        bar.prepare_checkpoint(&mut current, &SUM, &mut fold, true)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
@@ -352,14 +353,13 @@ mod fold_layout_admission {
         let bar = batch.bar().unwrap();
         let mut foreign = f64_frame(vec![9.]);
         let mut current = target.clone();
-        let mut before = target.clone();
         let mut fold = seed(&plan, &target, &[0]);
         assert!(bar
-            .prepare_checkpoint(&mut current, &mut before, &[], &mut fold, false)
+            .prepare_checkpoint(&mut current, &[], &mut fold, false)
             .is_err());
         let mut empty = f64_frame(vec![]);
         assert!(bar
-            .prepare_checkpoint(&mut empty, &mut before, &SUM, &mut fold, false)
+            .prepare_checkpoint(&mut empty, &SUM, &mut fold, false)
             .is_err());
         foreign
             .set_column("x", Column::str(vec!["bad".into()]))
@@ -375,19 +375,17 @@ mod fold_layout_admission {
         let target =
             DataFrame::new(vec!["x".into()], vec![Column::i64(vec![i64::MAX])], None).unwrap();
         let mut current = target.clone();
-        let mut before = target.clone();
         let plan = FoldLayout::new(&target, |_| CombineOp::Sum, Default::default()).unwrap();
         let rows = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
         let batch = plan.admit(&target, &rows).unwrap();
         let bar = batch.bar().unwrap();
         let mut fold = seed(&plan, &target, &[0]);
         assert!(bar
-            .prepare_checkpoint(&mut current, &mut before, &SUM, &mut fold, false)
+            .prepare_checkpoint(&mut current, &SUM, &mut fold, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .is_err());
         assert_eq!(current.column("x").unwrap().as_i64().unwrap(), &[i64::MAX]);
-        assert_eq!(before.column("x").unwrap().as_i64().unwrap(), &[i64::MAX]);
     }
 
     #[test]
@@ -399,10 +397,9 @@ mod fold_layout_admission {
         let batch = plan.admit(&target, &rows).unwrap();
         let bar = batch.bar().unwrap();
         let mut current = target.clone();
-        let mut before = current.clone();
         let ops = [SUM[0], (1, 1, CombineOp::Sum)];
         let mut fold = seed(&plan, &target, &[0]);
-        bar.prepare_checkpoint(&mut current, &mut before, &ops, &mut fold, false)
+        bar.prepare_checkpoint(&mut current, &ops, &mut fold, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
@@ -418,15 +415,13 @@ mod fold_layout_admission {
         let batch = plan.admit(&target, &rows).unwrap();
         let bar = batch.bar().unwrap();
         let mut current = target.clone();
-        let mut before = target.clone();
         let mut fold = seed(&plan, &target, &[0]);
         assert!(bar
-            .prepare_checkpoint(&mut current, &mut before, &ops, &mut fold, false)
+            .prepare_checkpoint(&mut current, &ops, &mut fold, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .is_err());
         assert!(current.equals(&snapshot));
-        assert!(before.equals(&snapshot));
         let reduced = bar.reduced(current.index().as_ref().clone()).unwrap();
         assert_eq!(reduced.rows().columns()[0].get_f64(0), 4.);
         assert_eq!(reduced.rows().columns()[1].as_i64().unwrap(), &[1]);
@@ -462,18 +457,16 @@ mod fold_layout_admission {
         .unwrap();
         let bar = bars.bar().unwrap();
         let mut current = f64_frame(vec![2.]);
-        let mut before = current.clone();
         let mut checkpoint = seed(
             &FoldLayout::new(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
             &current,
             &[0],
         );
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut checkpoint, false)
+        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
         assert_eq!(current.column("x").unwrap().get_f64(0), 5.);
-        assert_eq!(before.column("x").unwrap().get_f64(0), 2.);
         target.set_column("x", Column::i64(vec![7])).unwrap();
         // A changed schema is rebound at the single outer admission, not reused.
         let bars = FoldLayout::admit_cached(
@@ -504,24 +497,20 @@ mod fold_layout_admission {
         .unwrap();
         let bar = bars.bar().unwrap();
         let mut current = target.clone();
-        let mut before = target.clone();
         let mut checkpoint = seed(
             &FoldLayout::new(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
             &current,
             &[0],
         );
         assert!(bar
-            .prepare_checkpoint(&mut current, &mut before, &[], &mut checkpoint, false)
+            .prepare_checkpoint(&mut current, &[], &mut checkpoint, false)
             .is_err());
         let mut empty = f64_frame(vec![]);
         assert!(bar
-            .prepare_checkpoint(&mut empty, &mut before, &SUM, &mut checkpoint, false)
+            .prepare_checkpoint(&mut empty, &SUM, &mut checkpoint, false)
             .is_err());
-        assert!(bar
-            .prepare_checkpoint(&mut current, &mut empty, &SUM, &mut checkpoint, false)
-            .is_err());
-        assert!(current.equals(&target) && before.equals(&target));
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut checkpoint, false)
+        assert!(current.equals(&target));
+        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
@@ -535,7 +524,6 @@ mod fold_layout_admission {
         let bars = layout.admit(&target, &source).unwrap();
         let bar = bars.bar().unwrap();
         let mut current = target.clone();
-        let mut before = current.clone();
         let snapshot = current.clone();
         let mut checkpoint = seed(
             &FoldLayout::new(&current, |_| CombineOp::Sum, Default::default()).unwrap(),
@@ -543,11 +531,11 @@ mod fold_layout_admission {
             &[0],
         );
         assert!(bar
-            .prepare_checkpoint(&mut current, &mut before, &SUM, &mut checkpoint, false)
+            .prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .is_err());
-        assert!(current.equals(&snapshot) && before.equals(&snapshot));
+        assert!(current.equals(&snapshot));
     }
 
     #[test]
@@ -581,11 +569,10 @@ mod fold_layout_admission {
         let bars = layout.admit(&target, &rows).unwrap();
         let bar = bars.bar().unwrap();
         let mut current = target.clone();
-        let mut before = target.clone();
         let mut checkpoint = seed(&layout, &current, &[0]);
         let checks = Cell::new(0);
         let rejected = bar
-            .prepare_checkpoint(&mut current, &mut before, &SUM, &mut checkpoint, false)
+            .prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| {
                 checks.set(checks.get() + 1);
@@ -593,14 +580,14 @@ mod fold_layout_admission {
             });
         assert!(rejected.is_err());
         assert!(!checkpoint.has_previous());
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut checkpoint, false)
+        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| {
                 checks.set(checks.get() + 1);
                 Ok(())
             })
             .unwrap();
-        bar.prepare_checkpoint(&mut current, &mut before, &SUM, &mut checkpoint, false)
+        bar.prepare_checkpoint(&mut current, &SUM, &mut checkpoint, false)
             .unwrap()
             .land(&mut MemoryBudget::host_default(), |_| Ok(()))
             .unwrap();
@@ -617,7 +604,6 @@ mod fold_layout_admission {
         )
         .unwrap();
         let mut current = target.clone();
-        let mut before = target.clone();
         let incoming = DataFrame::new(
             vec!["s".into()],
             vec![Column::str_from_options([None::<String>])],
@@ -639,7 +625,6 @@ mod fold_layout_admission {
             .unwrap()
             .prepare_checkpoint(
                 &mut current,
-                &mut before,
                 &[(0, 0, CombineOp::Replace)],
                 &mut checkpoint,
                 false,

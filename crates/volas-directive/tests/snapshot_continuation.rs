@@ -31,7 +31,7 @@ fn continued() -> LiveFrame {
     df.set_computed("m", directive(), reach(2)).unwrap();
     let key: Arc<str> = Arc::from("m");
     let source_binding = df.checkpoint_binding(key.clone(), Default::default(), 0, 8).unwrap();
-    df.publish_computed(
+    df.publish_computed_in(
         "m",
         CachePublication::Install {
             values: Column::f64(vec![f64::NAN; 8]),
@@ -43,7 +43,7 @@ fn continued() -> LiveFrame {
             binding_key: key,
             source_binding: Some(source_binding),
         },
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
@@ -100,7 +100,7 @@ fn mark_role_change(df: &mut LiveFrame, install: bool) -> Result<()> {
         let key: Arc<str> = Arc::from("x");
         let source_binding = df
             .checkpoint_binding(key.clone(), Default::default(), df.origin(), df.origin() + df.height()).ok();
-        df.publish_computed(
+        df.publish_computed_in(
             "x",
             CachePublication::Install {
                 values: Column::f64(vec![10.0, 11.0, 12.0, 13.0]),
@@ -112,7 +112,7 @@ fn mark_role_change(df: &mut LiveFrame, install: bool) -> Result<()> {
                 binding_key: key,
                 source_binding,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
     } else { df.set_computed("x", directive(), reach(2)) }
 }
 
@@ -160,7 +160,7 @@ fn refuses_a_retained_raw_operand_atomically(install: bool) {
     carried.lead.clear();
     let source = rebuilt(&continued()).with_continuation(carried.clone(), |_| Ok((directive(), reach(2))), admit)
         .unwrap();
-    let mut df = source.clone();
+    let mut df = source.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let names = Arc::clone(df.frame().names_arc());
     let rejected = mark_role_change(&mut df, install);
     let saved = round_trip_role_change(&df);
@@ -331,7 +331,7 @@ fn a_continuation_of_another_frame_is_refused() {
         c.computed[0].state_before_last = None;
     });
     refused(&|c| c.computed[0].first_present = Some(8));
-    assert!(df.clone().with_continuation(good.clone(), bind, admit).is_err());
+    assert!(df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap().with_continuation(good.clone(), bind, admit).is_err());
     let unbound = rebuilt(&df).with_continuation(good.clone(), |name| Err(VolasError::Value(name.into())), admit);
     assert_eq!(err_of(unbound), VolasError::Value("m".into()));
 }

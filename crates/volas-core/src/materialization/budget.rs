@@ -16,7 +16,11 @@
 //! - [`BudgetScope::mark_transient`] + [`BudgetScope::commit`] when transient preparation
 //!   coexists with persistent allocation at peak and is dropped before committing;
 //! - [`BudgetScope::commit_net`] when a scope retains a single object whose measured size
-//!   (e.g. `out.allocated_bytes()` or `out.storage_bytes()`) replaces its peak intermediates.
+//!   (e.g. `out.allocated_bytes()` or `out.storage_bytes()`) replaces its peak intermediates;
+//! - [`BudgetScope::commit_resident_change`] when a streaming operation mutates a live
+//!   object whose measured resident bytes change from `before` to `after` (charging net
+//!   growth or refunding net shrinkage so [`MemoryBudget::committed`] equals the bytes the
+//!   live objects charged to this budget currently hold).
 
 use std::ops::{Deref, DerefMut};
 
@@ -30,8 +34,14 @@ pub(super) enum CapSource {
     ExplicitCap { cap: u64, host: u64 },
 }
 
-/// Cumulative memory budget ledger bounding both transient peak and committed
-/// persistent bytes against the host's physical memory (or a lower explicit cap).
+/// Memory budget ledger bounding both transient peak and live resident bytes
+/// against the host's physical memory (or a lower explicit cap).
+///
+/// For streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), `committed()`
+/// equals the bytes the live objects charged to this budget currently hold:
+/// each streaming entry commits the signed net change in resident bytes, so
+/// compaction or period rollover that releases rows refunds those bytes back
+/// into `remaining()`, and a failed operation leaves `committed()` unchanged.
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: u128,
@@ -58,6 +68,7 @@ pub struct MemoryBudget {
 pub struct BudgetScope<'a> {
     budget: &'a mut MemoryBudget,
     entry_plan: u128,
+    entry_committed: u128,
     transient_end: u128,
     committed: bool,
 }
@@ -137,8 +148,10 @@ impl MemoryBudget {
         Ok((value, self.committed().saturating_sub(before)))
     }
 
-    /// Persistent bytes currently committed in this budget (unified total of
-    /// active plan/scope charges and live RAII `StateShare` allocations).
+    /// Bytes currently held by the live objects charged to this budget
+    /// (unified total of active plan/scope charges and live RAII `StateShare`
+    /// allocations). Streaming entries settle the signed net change of resident
+    /// bytes so compaction and rollover refund released storage.
     #[inline]
     pub fn committed(&self) -> u128 {
         self.state_capacity
@@ -201,9 +214,11 @@ impl MemoryBudget {
     #[inline]
     pub fn scope(&mut self) -> BudgetScope<'_> {
         let entry_plan = self.plan_committed();
+        let entry_committed = self.committed();
         BudgetScope {
             budget: self,
             entry_plan,
+            entry_committed,
             transient_end: entry_plan,
             committed: false,
         }
@@ -318,7 +333,7 @@ impl MemoryBudget {
 
     #[cold]
     #[inline(never)]
-    fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
+    pub(super) fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
         match self.cap_source {
             CapSource::HostPhysical(host) => VolasError::Memory(format!(
                 "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
@@ -409,6 +424,44 @@ impl BudgetScope<'_> {
             self.budget.refund_plan(scope_charged - persistent);
         } else {
             let extra = persistent - scope_charged;
+            self.budget.admit_peak_and_commit(count, extra, extra, role)?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    /// Settle this scope so the budget's total [`MemoryBudget::committed`]
+    /// changes by the signed net delta `after - before` of a live object's
+    /// measured resident bytes, accounting for any live RAII `StateShare`
+    /// allocations created or dropped during the scope.
+    ///
+    /// - When `after < before` (for example after head compaction or period
+    ///   rollover), released bytes are refunded from `plan_committed`
+    ///   (saturating at 0 if the object was not previously charged to this budget).
+    /// - When `after > before` and the required `plan_committed` exceeds what
+    ///   was already admitted in this scope, the difference is checked and
+    ///   charged atomically; on error the scope drops and rolls back completely.
+    #[inline]
+    pub fn commit_resident_change(
+        mut self,
+        count: usize,
+        before: u128,
+        after: u128,
+        role: &'static str,
+    ) -> Result<()> {
+        let target_committed = if after >= before {
+            self.entry_committed.saturating_add(after - before)
+        } else {
+            self.entry_committed.saturating_sub(before - after)
+        };
+        let current_committed = self.budget.committed();
+        let current_plan = self.budget.plan_committed();
+        let state_bytes = current_committed.saturating_sub(current_plan);
+        let target_plan = target_committed.saturating_sub(state_bytes);
+        if target_plan <= current_plan {
+            self.budget.refund_plan(current_plan - target_plan);
+        } else {
+            let extra = target_plan - current_plan;
             self.budget.admit_peak_and_commit(count, extra, extra, role)?;
         }
         self.committed = true;
@@ -594,6 +647,60 @@ mod tests {
             scope.commit_net(1, 48, "net").unwrap();
         }
         assert_eq!(budget.committed(), 48);
+    }
+
+    #[test]
+    fn commit_resident_change_handles_growth_shrinkage_state_shares_and_rollback() {
+        let mut budget = MemoryBudget::with_cap(Some(1024));
+        // Initial object of 200 bytes.
+        {
+            let mut scope = budget.scope();
+            scope.charge_persistent(1, 300, "peak").unwrap();
+            scope.commit_resident_change(1, 0, 200, "live").unwrap();
+        }
+        assert_eq!(budget.committed(), 200);
+
+        // Shrinkage (compaction/rollover) from 200 -> 120 refunds 80 bytes.
+        {
+            let mut scope = budget.scope();
+            scope.charge_persistent(1, 150, "compact peak").unwrap();
+            scope.commit_resident_change(1, 200, 120, "live").unwrap();
+        }
+        assert_eq!(budget.committed(), 120);
+
+        // Coexistence with RAII StateShare: total resident grows 120 -> 120 + share_cost + 30.
+        let share_cost = share_bytes::<u64>() as u128;
+        let held = {
+            let mut scope = budget.scope();
+            let mut ws = StateWorkspace::admit("state", 0, share_cost, &mut scope).unwrap();
+            let mut claim = ws.claim(1, share_cost).unwrap();
+            let held = claim.share(99u64).unwrap();
+            scope.charge_persistent(1, 100, "transient").unwrap();
+            scope
+                .commit_resident_change(1, 120, 120 + share_cost + 30, "live")
+                .unwrap();
+            held
+        };
+        assert_eq!(budget.committed(), 120 + share_cost + 30);
+
+        // Dropping StateShare inside a scope that shrinks resident back to 120 settles cleanly.
+        {
+            let scope = budget.scope();
+            drop(held);
+            scope
+                .commit_resident_change(1, 120 + share_cost + 30, 120, "live")
+                .unwrap();
+        }
+        assert_eq!(budget.committed(), 120);
+
+        // Over-limit growth fails and rolls back to 120.
+        let err = {
+            let mut scope = budget.scope();
+            scope.charge_persistent(1, 50, "prep").unwrap();
+            scope.commit_resident_change(1, 120, 2000, "live")
+        };
+        assert!(matches!(err, Err(VolasError::Memory(_))));
+        assert_eq!(budget.committed(), 120);
     }
 
     #[test]

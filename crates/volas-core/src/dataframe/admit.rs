@@ -285,30 +285,13 @@ impl DataFrame {
         }
     }
 
-    /// Append rows that each start a new row — a time-frame rollover's period row: every
-    /// label must follow the one before it (the last row's first), so it can never fall
-    /// into a same-label replacement and merge into a closed row. Admitted like any row
-    /// set; on an error the frame is unchanged.
-    #[doc(hidden)]
-    pub fn append_new(&mut self, other: &DataFrame) -> Result<()> {
-        self.append_new_with_budget(other, None)
-    }
-
     /// Append strictly later rows and charge allocation to the enclosing operation.
     #[doc(hidden)]
     pub fn append_new_with_budget(
         &mut self,
         other: &DataFrame,
-        budget: Option<&mut crate::MemoryBudget>,
+        budget: &mut crate::MemoryBudget,
     ) -> Result<()> {
-        let mut default_budget;
-        let budget = match budget {
-            Some(b) => b,
-            None => {
-                default_budget = MemoryBudget::host_default();
-                &mut default_budget
-            }
-        };
         let mut scope = budget.scope();
         let Admitted { rows, leads, index } = self.admit_rows(other, &mut scope)?;
         scope.mark_transient();
@@ -414,12 +397,7 @@ impl DataFrame {
         if self.height == 0 {
             return Err(VolasError::Shape("no last row to replace".into()));
         }
-        if src_row >= src.height {
-            return Err(VolasError::Shape(format!(
-                "row position {src_row} is out of range (height {})",
-                src.height
-            )));
-        }
+        crate::bounds::check_pos(src_row, src.height, "row position")?;
         let leads = self.leads_with(src);
         let mut budget = MemoryBudget::host_default();
         let mut converted: Option<HashMap<usize, Column>> = None;

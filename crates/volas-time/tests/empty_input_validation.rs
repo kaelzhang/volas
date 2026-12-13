@@ -138,8 +138,8 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         let mut c2 = Cumulator::new(TF, spec.clone());
         assert_same_error(
             &format!("Cumulator::append({label})"),
-            c1.append(empty_df),
-            c2.append(non_empty_df),
+            c1.append(empty_df, &mut MemoryBudget::host_default()),
+            c2.append(non_empty_df, &mut MemoryBudget::host_default()),
         );
     }
     for (label, empty_df, non_empty_df) in [
@@ -151,8 +151,8 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         let mut c2 = Cumulator::from_frame(&seed, TF, spec.clone()).unwrap();
         assert_same_error(
             &format!("Cumulator::append({label})"),
-            c1.append(empty_df),
-            c2.append(non_empty_df),
+            c1.append(empty_df, &mut MemoryBudget::host_default()),
+            c2.append(non_empty_df, &mut MemoryBudget::host_default()),
         );
     }
 

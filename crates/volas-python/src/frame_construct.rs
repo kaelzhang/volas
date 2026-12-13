@@ -367,10 +367,10 @@ impl PyDataFrame {
         let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
         let (col_plans, index_plan) =
             crate::frame_budget::FrameBudget::plan(&raw_values, spec.index, cast_target, &names, spec.float_mode)?;
-        let (vcols, labels, used) =
+        let (vcols, labels, budget) =
             crate::frame_budget::materialize_plans(col_plans, index_plan, cast_target, &names)?;
         let df = LiveFrame::new(DataFrame::new(names, vcols, None).map_err(pyerr)?).map_err(pyerr)?;
-        Self::assemble_planned(df, None, labels, cast_target, used, spec)
+        Self::assemble_planned(df, None, labels, cast_target, budget, spec)
     }
 
     fn from_frame_projection(
@@ -402,7 +402,6 @@ impl PyDataFrame {
         }
         let (projected_inner, projected_tf) = if spec.time_frame.is_some() || spec.index.is_some() || spec.dtype.is_some() {
             let live = LiveFrame::new(inner).map_err(pyerr)?;
-            volas_directive::live::namespace::validate_schema(&live).map_err(pyerr)?;
             let tf = if spec.time_frame.is_some() { None } else { staged.tf.clone() };
             (live, tf)
         } else {
@@ -496,13 +495,13 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], spec.index, None, &[], None)?;
         let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
-        let (_, labels, used) = crate::frame_budget::materialize_plans(
+        let (_, labels, budget) = crate::frame_budget::materialize_plans(
             Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),
             index_plan,
             None,
             &[],
         )?;
-        Self::assemble_planned(df, tf, labels, cast_target, used, spec)
+        Self::assemble_planned(df, tf, labels, cast_target, budget, spec)
     }
 
     fn assemble_planned(
@@ -510,7 +509,7 @@ impl PyDataFrame {
         tf: Option<Box<FormingBar>>,
         labels: Option<volas_core::Column>,
         cast_target: Option<volas_core::CastTarget<'static>>,
-        used_bytes: u128,
+        mut budget: volas_core::MemoryBudget,
         spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
         let index = spec.index.zip(labels);
@@ -539,7 +538,7 @@ impl PyDataFrame {
                 let base = df.data_slice(0, df.frame().height()).map_err(pyerr)?;
                 let targets: Vec<(usize, volas_core::CastTarget)> =
                     (0..base.width()).map(|pos| (pos, target)).collect();
-                let cast = base.cast_columns(&targets, used_bytes).map_err(pyerr)?;
+                let cast = base.cast_columns(&targets, &mut budget).map_err(pyerr)?;
                 LiveFrame::new(cast).map_err(pyerr)?
             }
         };

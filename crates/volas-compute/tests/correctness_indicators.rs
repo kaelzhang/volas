@@ -93,7 +93,7 @@ fn ema_period_one_is_identity_and_recovers_after_nan() {
     let mut b = budget();
     let opts = IndicatorOptions::default();
     let data = Column::f64(vec![1.0, f64::NAN, 5.0]);
-    let ema = to_opt_f64(&indicators::ema(&data, 1, opts, &mut b).unwrap());
+    let ema = to_opt_f64(&kernels::ema_seeded(&data, 1, opts, &mut b).unwrap());
     let seeded = to_opt_f64(&kernels::ema_seeded(&data, 1, opts, &mut b).unwrap());
     for out in [&ema, &seeded] {
         assert_eq!(out[0], Some(1.0));

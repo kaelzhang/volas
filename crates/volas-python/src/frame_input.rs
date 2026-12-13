@@ -649,22 +649,23 @@ impl ColumnPlan for PyColumnPlan<'_> {
         }
     }
 
-    fn materialize(self, max_bytes: u64, column_name: Option<&str>) -> PyResult<Column> {
+    fn materialize(
+        self,
+        mut budget: volas_core::MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
         match self {
             Self::Borrowed(col) => Ok(col),
             Self::RemaskSeries(col) => col
-                .fill_nan_in_budget(
-                    volas_core::Replacement::Missing,
-                    &mut volas_core::MemoryBudget::with_cap(Some(max_bytes)),
-                )
+                .fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget)
                 .map_err(pyerr),
             Self::Masked(plan) => {
-                plan.build(crate::coerce::CoerceDepth::ROOT, max_bytes, column_name)
+                plan.build(crate::coerce::CoerceDepth::ROOT, budget, column_name)
             }
-            Self::Pandas(plan) => (*plan).materialize(max_bytes, column_name),
+            Self::Pandas(plan) => (*plan).materialize(budget, column_name),
             Self::Arrow { input, options, .. } => input
                 .into_column(volas_arrow::ImportOptions {
-                    max_bytes: Some(max_bytes),
+                    max_bytes: Some(u64::try_from(budget.remaining()).unwrap_or(u64::MAX)),
                     ..options
                 })
                 .map_err(pyerr),
@@ -674,7 +675,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 &value,
                 volas_arrow::ImportOptions {
                     copy: true,
-                    max_bytes: Some(max_bytes),
+                    max_bytes: Some(u64::try_from(budget.remaining()).unwrap_or(u64::MAX)),
                     nan_to_na: contract.mode(),
                 },
             ),
@@ -688,21 +689,25 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 } else {
                     0
                 };
-                let contract = contract
-                    .within(u128::from(max_bytes).saturating_sub(slots) as u64)
-                    .with_column_name(column_name);
+                let sub = budget
+                    .workspace(contract.source())
+                    .sub_budget(array.len(), slots)
+                    .map_err(pyerr)?;
+                let contract = contract.within(sub).with_column_name(column_name);
                 plain_ndarray_to_column(&array, CoerceDepth::ROOT.descend()?, Some(&contract))
             }
             Self::ArrayLike { v, route, contract } => {
                 let route = route.ok_or_else(column_value_error)?;
-                let budget = contract.budget();
-                let available = u128::from(max_bytes)
-                    .saturating_sub(budget.peak.saturating_sub(budget.retained))
-                    as u64;
+                let col_budget = contract.budget();
+                let scratch = col_budget.peak.saturating_sub(col_budget.retained);
+                let sub = budget
+                    .workspace(contract.source())
+                    .sub_budget(col_budget.rows, scratch)
+                    .map_err(pyerr)?;
                 route.read(
                     &v,
                     CoerceDepth::ROOT,
-                    Some(&contract.within(available).with_column_name(column_name)),
+                    Some(&contract.within(sub).with_column_name(column_name)),
                 )
             }
             Self::Sequence {
@@ -711,7 +716,7 @@ impl ColumnPlan for PyColumnPlan<'_> {
                 contract,
             } => cells.build(
                 &layout,
-                Some(&contract.within(max_bytes).with_column_name(column_name)),
+                Some(&contract.within(budget).with_column_name(column_name)),
             ),
             Self::Range { v, .. } => range_column(&v),
         }

@@ -74,7 +74,8 @@ pub(super) fn prepare_resume(
     work(rows.len());
     let ws = budget.workspace("cache resume");
     let frame = Frame::live(input, &ws).with_options(options);
-    let live = crate::exec::uses_resume_cache(node, options);
+    let obs = crate::exec_resume::uses_obs_window_cache(node);
+    let live = crate::exec::uses_resume_cache(node, options) && !obs;
     if live && !replay_only {
         let Some(done) = resume_cache_in(input, node, prior, rows, since, mark, options, resident.saturating_sub(prior.allocated_bytes()), budget)? else {
             return Ok(None);
@@ -94,7 +95,7 @@ pub(super) fn prepare_resume(
         }));
     }
 
-    if !live && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
+    if !live && !obs && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
         return Ok(None);
     }
     let mut budget = budget.scope();
@@ -120,7 +121,15 @@ pub(super) fn prepare_resume(
         budget.commit();
         return Ok(Some(PreparedResume { output, states: [after, Some(prior.clone())], pending: None }));
     }
-    let storage = DirectiveExecPlan::resume_chain_in(frame.with_resident(resident), node, &snapshot, rows.clone(), &mut budget)?;
+    let storage = match node.continuation() {
+        crate::types::Continuation::Own(_) => {
+            DirectiveExecPlan::resume_own_in(frame.with_resident(resident), node, &snapshot, rows.clone(), &mut budget)?
+        }
+        crate::types::Continuation::Chain(_) => {
+            DirectiveExecPlan::resume_chain_in(frame.with_resident(resident), node, &snapshot, rows.clone(), &mut budget)?
+        }
+        crate::types::Continuation::None => return Ok(None),
+    };
     let frame = frame.with_storage(&storage).with_resident(resident);
     let mut state: Option<Vec<f64>> = None;
     let mut before: Option<Vec<f64>> = None;

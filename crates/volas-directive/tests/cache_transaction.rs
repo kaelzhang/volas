@@ -24,11 +24,11 @@ fn cache(df: &mut LiveFrame, name: &str) {
     let node = parse(name).unwrap();
     let (values, state, before, _) = execute_for_live_cache(df.frame(), &node, Default::default(), 0).unwrap();
     let proof = checkpoints::binding(df, &node, df.origin(), df.origin() + df.height());
-    df.publish_computed(name, CachePublication::Install {
+    df.publish_computed_in(name, CachePublication::Install {
         values, directive: (*node).clone(), reach: volas_directive::lookback::reach(&node),
         states: [state, before], anchors: Vec::new(), options: Default::default(),
         binding_key: proof.key.clone(), source_binding: Some(proof),
-    }).unwrap();
+    }, &mut volas_core::MemoryBudget::host_default()).unwrap();
 }
 
 /// Debug text compares NaN state words by their spelling.
@@ -144,7 +144,7 @@ fn a_refused_copy_of_a_shared_session_keeps_both_frames() {
     let node = parse(name).unwrap();
     let mut df = LiveFrame::new(bars(vec![2.0, 4.0, 8.0, 16.0])).unwrap();
     cache(&mut df, name);
-    let sibling = df.clone();
+    let sibling = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let sibling_state = carried(&sibling);
     df.append_folded(&bars(vec![12.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = carried(&df);

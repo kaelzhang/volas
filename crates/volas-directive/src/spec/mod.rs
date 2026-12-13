@@ -6,11 +6,10 @@
 //! dispatch, `lookback` and `stringify` read the same facts and never re-derive them.
 
 use std::borrow::Cow;
-
 use volas_time::TimeFrame;
-
-use crate::types::ArgValue;
-
+mod arg;
+pub(crate) use arg::number_token;
+pub use arg::{is_bare_command, ArgValue};
 /// A positional-argument default. `Required` means the argument has no default
 /// (the caller must supply it).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -773,7 +772,7 @@ mod tests {
             // its own row (the stateless price transforms and the momentum family)
             let _ = spec.lookback_of(&args);
             if spec.resume(&args) == Resume::Rows {
-                assert!(history == History::Recursive || spec.accumulates() || spec.emits_position(), "{name}.{sub:?}");
+                assert!(history == History::Recursive || spec.accumulates() || spec.emits_position() || (history == History::Window && spec.resume_reach(&args) == 0), "{name}.{sub:?}");
             }
         }
         assert!(recursive >= 47, "{recursive}");

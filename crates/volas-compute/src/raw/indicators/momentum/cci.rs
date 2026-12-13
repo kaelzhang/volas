@@ -103,14 +103,15 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
     let mut bad = 0usize;
     let scratch = std::cell::OnceCell::new();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
+    let memory = |err| crate::admission::spill_error(workspace, "deviation recovery", err);
     let recovery = |live| {
         if scratch.get().is_none() {
             let grant = crate::admission::sum_recovery_budget(tp, period, workspace, live)?;
             let _ = scratch.set(grant);
         }
         let budget = scratch.get().expect("admitted deviation recovery");
-        let limit = crate::admission::sum_recovery_limit(n.min(period), workspace, live)?;
-        budget.set_limit(limit).map_err(recovery_memory)?;
+        let limit = workspace.remaining_for(n.min(period), live)?;
+        budget.set_limit(limit).map_err(memory)?;
         Ok::<_, VolasError>(Some(budget))
     };
     let row = |j: usize| tp[j];
@@ -128,15 +129,15 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
         let full = i + 1 >= period;
         if let Some(a) = &mut amort {
             recovery(live)?;
-            a.try_step(i, period, n, &row).map_err(recovery_memory)?;
+            a.try_step(i, period, n, &row).map_err(memory)?;
         } else if full && !sum.is_exact() {
             let budget = recovery(live)?;
             sum = Csum::try_of(
                 tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), budget,
-            ).map_err(recovery_memory)?;
+            ).map_err(memory)?;
             if !sum.is_exact() {
                 let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
-                a.try_step(i, period, n, &row).map_err(recovery_memory)?;
+                a.try_step(i, period, n, &row).map_err(memory)?;
                 amort = Some(a);
             }
         }
@@ -144,16 +145,16 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
         if full {
             if bad == 0 {
                 let prices = tp[i + 1 - period..=i].iter().copied();
-                let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(recovery_memory)?;
+                let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(memory)?;
                 out[i] = cci_value_with(prices, period, &cur_sum, |unit| {
                     if amort.is_none() {
                         let mut fresh = volas_numeric::window::SlidingSumState::with_budget(recovery(live)?);
-                        fresh.try_step(i, period, n, &row).map_err(recovery_memory)?;
+                        fresh.try_step(i, period, n, &row).map_err(memory)?;
                         amort = Some(fresh);
                     }
-                    amort.as_ref().expect("recovery was initialized").try_scaled_center_at(unit, pf).map_err(recovery_memory)
+                    amort.as_ref().expect("recovery was initialized").try_scaled_center_at(unit, pf).map_err(memory)
                 }, || {
-                    cci_exact_window(bars, i + 1 - period..=i, || recovery(live))
+                    cci_exact_window(bars, i + 1 - period..=i, workspace, || recovery(live))
                 })?;
             }
             if leaving.is_finite() {
@@ -167,10 +168,6 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
     }
     Ok(out)
 }
-}
-
-fn recovery_memory(_: SpillExhausted) -> VolasError {
-    VolasError::Memory("cannot reserve deviation recovery".into())
 }
 
 /// [`typical`] in plain arithmetic.
@@ -292,7 +289,10 @@ volas_numeric::fma_dispatch! {
 /// Read a complete CCI operand window in chronological order.
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
 pub(crate) fn cci_borrowed(
-    period: usize, bar: impl Fn(usize) -> [f64; 3], budget: &SpillBudget,
+    period: usize,
+    bar: impl Fn(usize) -> [f64; 3],
+    budget: &SpillBudget,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> Result<f64> {
     let rows = 0..=period - 1;
     let tp = |i| typical_checked(bar(i));
@@ -300,12 +300,13 @@ pub(crate) fn cci_borrowed(
     if prices.clone().any(|price| !price.is_finite()) {
         return Ok(f64::NAN);
     }
-    let sum = Csum::try_of(prices.clone(), Some(budget)).map_err(recovery_memory)?;
+    let memory = |err| crate::admission::spill_error(workspace, "deviation recovery", err);
+    let sum = Csum::try_of(prices.clone(), Some(budget)).map_err(memory)?;
     cci_value_with(prices, period, &sum, |unit| {
         let mut slider = volas_numeric::window::SlidingSumState::with_budget(Some(budget));
-        slider.try_step(period - 1, period, period, &tp).map_err(recovery_memory)?;
-        slider.try_scaled_center_at(unit, period as f64).map_err(recovery_memory)
-    }, || cci_exact_window_with(&bar, rows, || Ok(Some(budget))))
+        slider.try_step(period - 1, period, period, &tp).map_err(memory)?;
+        slider.try_scaled_center_at(unit, period as f64).map_err(memory)
+    }, || cci_exact_window_with(&bar, rows, workspace, || Ok(Some(budget))))
 }
 }
 
@@ -317,14 +318,16 @@ pub(crate) fn cci_borrowed(
 fn cci_exact_window<'a>(
     [high, low, close]: [&[f64]; 3],
     rows: std::ops::RangeInclusive<usize>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     budget: impl FnOnce() -> Result<Option<&'a SpillBudget>>,
 ) -> Result<f64> {
-    cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, budget)
+    cci_exact_window_with(|j| [high[j], low[j], close[j]], rows, workspace, budget)
 }
 
 fn cci_exact_window_with<'a>(
     bar: impl Fn(usize) -> [f64; 3],
     rows: std::ops::RangeInclusive<usize>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
     budget: impl FnOnce() -> Result<Option<&'a SpillBudget>>,
 ) -> Result<f64> {
     if rows
@@ -337,7 +340,8 @@ fn cci_exact_window_with<'a>(
     if rows.clone().all(|j| bar(j) == last) {
         return Ok(0.0);
     }
-    cci_exact_deviation(bar, rows, budget()?).map_err(recovery_memory)
+    cci_exact_deviation(bar, rows, budget()?)
+        .map_err(|err| crate::admission::spill_error(workspace, "deviation recovery", err))
 }
 
 fn cci_exact_deviation(

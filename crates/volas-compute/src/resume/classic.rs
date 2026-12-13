@@ -156,24 +156,23 @@ impl Macd {
     }
 
     pub(super) fn read(
-        fast: usize,
-        slow: usize,
-        signal: Option<usize>,
+        fast_spec: super::StageSpec,
+        slow_spec: super::StageSpec,
+        signal_spec: Option<super::StageSpec>,
         words: Words<'_>,
         cursor: IndicatorCursor,
     ) -> Option<Self> {
         let width = Stage::WORDS;
-        let stage = |period, index| {
-            Stage::read(
-                SmoothingCodec::ema(period),
+        let fast = fast_spec.smooth_codec().parameters().1;
+        let slow = slow_spec.smooth_codec().parameters().1;
+        let stage = |spec: super::StageSpec, index| {
+            spec.read_smooth(
                 &words.array::<{ Stage::WORDS }>(index * width),
                 &cursor.range(),
-                false,
-                false,
             )
         };
-        let slow_stage = stage(slow, 1)?;
-        let fast_stage = stage(fast, 0)?;
+        let slow_stage = stage(slow_spec, 1)?;
+        let fast_stage = stage(fast_spec, 0)?;
         let remaining = slow_stage.seed_remaining();
         let observed = slow - remaining;
         if slow_stage.last_observation() != cursor.last_observation
@@ -182,13 +181,10 @@ impl Macd {
         {
             return None;
         }
-        let signal = if let Some(period) = signal {
-            let stage = Stage::read(
-                SmoothingCodec::ema(period),
+        let signal = if let Some(signal_spec) = signal_spec {
+            let stage = signal_spec.read_smooth(
                 &words.array::<{ Stage::WORDS }>(2 * width),
                 &cursor.range(),
-                false,
-                true,
             )?;
             if stage.last_observation() > cursor.last_observation
                 || (remaining != 0 && stage.last_observation().is_some())
@@ -403,13 +399,10 @@ impl Force {
         self.average.write(&mut words[2..]);
     }
 
-    pub(super) fn read(period: usize, words: Words<'_>, cursor: IndicatorCursor) -> Option<Self> {
-        let average = Stage::read(
-            SmoothingCodec::ema(period),
+    pub(super) fn read(spec: super::StageSpec, words: Words<'_>, cursor: IndicatorCursor) -> Option<Self> {
+        let average = spec.read_smooth(
             &words.array::<{ Stage::WORDS }>(2),
             &cursor.range(),
-            false,
-            true,
         )?;
         let close = if cursor.last_observation.is_some() {
             Some(Deferred::restore(words.array(0))?)
@@ -482,6 +475,28 @@ impl IncreasePrev {
     }
 }
 
+/// Advance an O(1) trailing Kleene AND state machine by one three-valued step.
+pub(crate) fn step_kleene(
+    observed: &mut usize,
+    last_false: &mut Option<usize>,
+    last_unknown: &mut Option<usize>,
+    period: usize,
+    truth: Option<bool>,
+) -> Option<bool> {
+    match truth {
+        Some(true) => {}
+        Some(false) => *last_false = Some(*observed),
+        None => *last_unknown = Some(*observed),
+    }
+    let left = (*observed + 1).saturating_sub(period);
+    let has_false = last_false.is_some_and(|at| at >= left);
+    let known = period != 0
+        && (has_false
+            || (*observed + 1 >= period && last_unknown.is_none_or(|at| at < left)));
+    *observed += 1;
+    known.then_some(!has_false)
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Increase {
     prev: Option<IncreasePrev>,
@@ -514,15 +529,10 @@ impl Increase {
             let truth = if let Some(p) = prior {
                 if options.nan_policy == NanPolicy::Raise && repeat > 0 {
                     if p.is_nan() {
-                        return Err(volas_core::VolasError::Value(format!(
-                            "NaN in an indicator input at row {}",
-                            absolute - 1
-                        )));
+                        return Err(crate::missing::nan_input_error_at_row(absolute - 1));
                     }
                     if c.is_nan() {
-                        return Err(volas_core::VolasError::Value(format!(
-                            "NaN in an indicator input at row {absolute}"
-                        )));
+                        return Err(crate::missing::nan_input_error_at_row(absolute));
                     }
                 }
                 Some(c.matches_direction(p, direction))
@@ -539,14 +549,10 @@ impl Increase {
                 if options.nan_policy == NanPolicy::Raise && repeat > 0 {
                     if p.is_nan() {
                         let err_row = cursor.last_observation.unwrap_or(absolute);
-                        return Err(volas_core::VolasError::Value(format!(
-                            "NaN in an indicator input at row {err_row}"
-                        )));
+                        return Err(crate::missing::nan_input_error_at_row(err_row));
                     }
                     if c.is_nan() {
-                        return Err(volas_core::VolasError::Value(format!(
-                            "NaN in an indicator input at row {absolute}"
-                        )));
+                        return Err(crate::missing::nan_input_error_at_row(absolute));
                     }
                 }
                 Some(c.matches_direction(p, direction))
@@ -560,17 +566,14 @@ impl Increase {
     }
 
     fn step_kleene(&mut self, repeat: usize, truth: Option<bool>) -> Option<f64> {
-        match truth {
-            Some(true) => {}
-            Some(false) => self.last_false = Some(self.observed),
-            None => self.last_unknown = Some(self.observed),
-        }
-        let left = (self.observed + 1).saturating_sub(repeat);
-        let has_false = self.last_false.is_some_and(|at| at >= left);
-        let known = repeat != 0
-            && (has_false || (self.observed + 1 >= repeat && self.last_unknown.is_none_or(|at| at < left)));
-        self.observed += 1;
-        known.then_some(if has_false { 0.0 } else { 1.0 })
+        step_kleene(
+            &mut self.observed,
+            &mut self.last_false,
+            &mut self.last_unknown,
+            repeat,
+            truth,
+        )
+        .map(|v| if v { 1.0 } else { 0.0 })
     }
 
     pub(super) fn write(&self, words: &mut [f64]) {

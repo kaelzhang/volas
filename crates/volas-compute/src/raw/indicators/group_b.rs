@@ -8,7 +8,7 @@ use crate::{guard::Slide, missing};
 use volas_numeric::ieee::ratio_operands_need_tail_recovery;
 use volas_numeric::wide::Wide;
 use volas_numeric::window::SlidingWideSum;
-use crate::admission::{QuotientRecovery, admit_wide_rings, recovery_capacity};
+use crate::admission::{QuotientRecovery, admit_wide_rings};
 use volas_core::materialization::AdmittedWorkspace;
 use volas_numeric::scale::Total;
 use crate::raw::kernels;
@@ -94,7 +94,7 @@ fn try_ratio_of_terms(
         *sums = Some(rings);
     }
     read_ratio(sums.as_mut().expect("admitted ratio rings"), row, scale, terms)
-        .map_err(|_| volas_core::VolasError::Memory(format!("cannot reserve {role}")))
+        .map_err(|_| crate::admission::spill_error(workspace, role, volas_numeric::SpillExhausted))
 }
 
 fn read_ratio(
@@ -208,7 +208,9 @@ fn try_vortex_wide(
         *recovery_bytes += bytes;
         *sums = Some(rings);
     }
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve vortex recovery".into());
+    let memory = |_| {
+        crate::admission::spill_error(workspace, "vortex recovery", volas_numeric::SpillExhausted)
+    };
     let [vm, tr] = sums.as_mut().expect("admitted vortex rings");
     vm.try_step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale))).map_err(memory)?;
     tr.try_step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale))).map_err(memory)?;
@@ -314,18 +316,14 @@ pub fn vr_pass_with(close: &[f64], volume: &[f64], n: usize, origin: usize, comp
     let mut previous = [0.0; VR_STATE_WORDS];
     for stage in previous.chunks_exact_mut(kernels::SMA_STATE) { slide.write_state(stage); }
     let mut wide = None;
-    crate::raw::working_set::try_row_pass_with_recovery(
+    crate::raw::working_set::try_row_pass(
         rows, workspace, &mut previous, &mut [0.0; VR_STATE_WORDS], 0,
-        |row, prev, next, live, recovery_bytes| {
-            let result = if complete {
+        |row, prev, next, live| {
+            if complete {
                 resume::vr_row::<true>(close, volume, n, row, prev, next, &mut wide, workspace, live)
             } else {
                 resume::vr_row::<false>(close, volume, n, row, prev, next, &mut wide, workspace, live)
-            }?;
-            if let Some(rings) = &wide {
-                *recovery_bytes = rings.iter().map(|ring| ring.storage_bytes() as u128).sum();
             }
-            Ok(result)
         },
     )
 }
@@ -375,7 +373,13 @@ fn vr_wide(
     close: &[f64], volume: &[f64], n: usize, row: usize, sums: &mut Option<[SlidingWideSum; 2]>,
     workspace: &AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<f64> {
-    let memory = || volas_core::VolasError::Memory("cannot reserve volume ratio recovery".into());
+    let memory = || {
+        crate::admission::spill_error(
+            workspace,
+            "volume ratio recovery",
+            volas_numeric::SpillExhausted,
+        )
+    };
     if sums.is_none() {
         // A sum of two binary64 volumes, one halved, remains in the compact domain.
         *sums = Some(admit_wide_rings::<2>(n, workspace, live, "volume ratio recovery")?.0);
@@ -388,26 +392,24 @@ fn vr_wide(
 }
 
 /// Batch computation with admitted workspace.
-pub fn coppock_pass(close: &[f64], w: usize, roc_long: usize, roc_short: usize, origin: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
-    coppock_pass_with(close, w, roc_long, roc_short, origin, false, workspace)
+pub fn coppock_pass(close: &[f64], w: usize, roc_long: usize, roc_short: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    coppock_pass_with(close, w, roc_long, roc_short, false, workspace)
 }
 
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
-pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: usize, _origin: usize, complete: bool, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+pub fn coppock_pass_with(close: &[f64], w: usize, roc_long: usize, roc_short: usize, complete: bool, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
     let rows = close.len();
     if w == 0 { return crate::pass::alloc_filled(workspace, rows, f64::NAN, 0); }
     let mut recovery = None;
-    crate::raw::working_set::try_row_pass_with_recovery(
+    crate::raw::working_set::try_row_pass(
         rows, workspace, &mut [0.0; COPPOCK_STATE_WORDS], &mut [0.0; COPPOCK_STATE_WORDS], 0,
-        |row, prev, next, resident, recovery_bytes| {
-            let result = if complete {
+        |row, prev, next, resident| {
+            if complete {
                 resume::coppock_row::<true>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, workspace, resident)
             } else {
                 resume::coppock_row::<false>(close, w, [roc_long, roc_short], row, prev, next, &mut recovery, workspace, resident)
-            }?;
-            *recovery_bytes = recovery.as_ref().map_or(0, |value| value.sum.resident_bytes());
-            Ok(result)
+            }
         },
     )
 }
@@ -421,8 +423,8 @@ fn coppock_recover(
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
-    let limit = recovery_capacity(workspace, live, w)?;
-    let memory = |_| volas_core::VolasError::Memory("cannot reserve weighted change recovery".into());
+    let limit = workspace.remaining_for(w, live)?;
+    let memory = |err| crate::admission::spill_error(workspace, "weighted change recovery", err);
     let recovery = recovery.get_or_insert_with(|| QuotientRecovery::new(w));
     recovery.budget.set_limit(limit).map_err(memory)?;
     recovery.sum.try_step_in(row, &recovery.budget, |bar| {

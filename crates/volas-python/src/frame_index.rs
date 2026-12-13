@@ -710,15 +710,17 @@ fn label_bounds<'py>(
             Some(tz) if text => {
                 let raw = obj.extract::<String>()?;
                 let parsed = tz
-                    .period_of_text(&raw, volas_core::PeriodGranularity::Second.max_fields())
+                    .period_of_text(&raw, volas_core::PeriodGranularity::Second)
                     .and_then(|period| match period {
-                        Some((start, end, _)) => Ok(if stop { end - 1 } else { start }),
-                        None => match volas_core::datetime::locate_ns_in_tz(&raw, tz)? {
-                            volas_core::datetime::TextInstant::Exact(ns) => Ok(ns),
-                            volas_core::datetime::TextInstant::Between { floor, ceil } => {
-                                Ok(if stop { floor } else { ceil })
-                            }
-                        },
+                        Some((start, end)) => Ok(if stop { end - 1 } else { start }),
+                        None => {
+                            let instant = volas_core::datetime::locate_ns_in_tz(&raw, tz)?;
+                            Ok(if stop {
+                                instant.slice_end_ns()
+                            } else {
+                                instant.slice_start_ns()
+                            })
+                        }
                     });
                 let ns = match parsed {
                     Ok(ns) => ns,

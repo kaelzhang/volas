@@ -22,23 +22,54 @@ fn frame(values: Vec<f64>) -> DataFrame {
 
 #[test]
 fn independent_prefix_admission_retains_its_full_checks() {
+    use volas_core::column::fold::ColumnFold;
+
     let target = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![i64::MAX])], None).unwrap();
     let source = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1])], None).unwrap();
-    assert!(target.columns()[0]
-        .check_fold(0, CombineOp::Sum, false, [(&source.columns()[0], 0)])
-        .is_err());
-    target.columns()[0]
-        .check_fold(0, CombineOp::Sum, true, [(&source.columns()[0], 0)])
+    let mut budget = MemoryBudget::host_default();
+    let mut overflow = ColumnFold::<String>::new(
+        DType::I64,
+        CombineOp::Sum,
+        ReductionOptions::default(),
+        &mut budget,
+    )
+    .unwrap();
+    overflow
+        .push(target.columns()[0].fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))
         .unwrap();
+    overflow
+        .push(source.columns()[0].fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))
+        .unwrap();
+    assert!(matches!(overflow.finish_in_budget(&budget), Err(VolasError::Overflow(_))));
+
+    let mut restarted = ColumnFold::<String>::new(
+        DType::I64,
+        CombineOp::Sum,
+        ReductionOptions::default(),
+        &mut budget,
+    )
+    .unwrap();
+    restarted
+        .push(source.columns()[0].fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))
+        .unwrap();
+    restarted.finish_in_budget(&budget).unwrap();
+
     let floats = frame(vec![1.]);
-    floats.columns()[0]
-        .check_fold(
-            0,
-            CombineOp::Sum,
-            false,
-            [(&frame(vec![2.]).columns()[0], 0)],
-        )
+    let floats_next = frame(vec![2.]);
+    let mut ffold = ColumnFold::<String>::new(
+        DType::F64,
+        CombineOp::Sum,
+        ReductionOptions::default(),
+        &mut budget,
+    )
+    .unwrap();
+    ffold
+        .push(floats.columns()[0].fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))
         .unwrap();
+    ffold
+        .push(floats_next.columns()[0].fold_value_at(0), &mut budget, |s, _| Ok(s.to_string()))
+        .unwrap();
+    ffold.finish_in_budget(&budget).unwrap();
 }
 
 #[test]
@@ -185,7 +216,7 @@ fn single_selection_keeps_its_empty_and_out_of_bounds_errors() {
     assert_eq!(empty, Column::i64_from_options([None]));
     assert!(matches!(
         column.reduce_selection(CombineOp::Keep, &[1], Default::default()),
-        Err(VolasError::Value(error)) if error == "aggregation row is outside the column"
+        Err(VolasError::Index(error)) if error.contains("out of bounds")
     ));
 }
 
@@ -342,7 +373,7 @@ fn a_shared_timed_append_admits_index_and_values_against_one_budget() {
     let incoming = make(20, 5.0);
     // Each shared buffer copies to a capacity of four eight-byte words.
     let mut tight = MemoryBudget::with_cap(Some(63));
-    let rejected = target.append_new_with_budget(&incoming, Some(&mut tight));
+    let rejected = target.append_new_with_budget(&incoming, &mut tight);
     assert_eq!(
         rejected.unwrap_err(),
         VolasError::Memory(
@@ -354,7 +385,7 @@ fn a_shared_timed_append_admits_index_and_values_against_one_budget() {
 
     let mut exact = MemoryBudget::with_cap(Some(64));
     target
-        .append_new_with_budget(&incoming, Some(&mut exact))
+        .append_new_with_budget(&incoming, &mut exact)
         .unwrap();
     assert_eq!(exact.committed(), 64);
     assert_eq!(target.column("x").unwrap().as_f64().unwrap(), &[3.0, 5.0]);
@@ -375,7 +406,7 @@ fn timed_append_releases_its_budget_when_column_growth_is_refused() {
     let mut budget = MemoryBudget::with_cap(Some(64));
     // The first four-word reservation belongs to the shared value column.
     let (result, fired) = allocation::refuse_next_layout(32, 8, || {
-        target.append_new_with_budget(&incoming, Some(&mut budget))
+        target.append_new_with_budget(&incoming, &mut budget)
     });
     assert!(fired);
     assert!(

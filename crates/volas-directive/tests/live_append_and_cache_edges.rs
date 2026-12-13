@@ -77,7 +77,7 @@ fn publish_rows(
     states: CacheStates<'_>,
 ) -> Result<()> {
     let binding = source_binding_for(live, name, from, tail.len(), continues);
-    live.publish_computed(
+    live.publish_computed_in(
         name,
         CachePublication::Rows {
             from,
@@ -88,7 +88,7 @@ fn publish_rows(
             pending: None,
             source_binding: binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
 }
 
 fn set_states(live: &mut LiveFrame, name: &str, state: Option<Vec<f64>>, prev: Option<Vec<f64>>) {
@@ -123,13 +123,14 @@ fn retained_margin_errors_and_conversion_errors_keep_their_priority() {
         assert!(target.frame().equals(&before));
         assert!(checked_frame(&[4, 1, 4], strings).is_err());
 
-        // height=3, window=2, lookback=0 => from=1, shown=1 (row 0 is dropped prefix)
+        // height=3, window=2, lookback=0 => from=1, shown=1 (row 0 is dropped prefix);
+        // bounded append_rows auto-compacts to keep=2.
         let mut target =
             LiveFrame::with_window(frame(&[1, 2, 3], strings), WindowState::new(2, 0).unwrap())
                 .unwrap();
         target.append_rows(&frame(&[1, 4], strings), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        assert_eq!(target.height(), 4);
-        assert_eq!(target.origin(), 1);
+        assert_eq!(target.height(), 2);
+        assert_eq!(target.origin(), 3);
     }
 
     let mut target = LiveFrame::new(frame(&[0, 1], false)).unwrap();
@@ -162,7 +163,8 @@ fn incoming_resends_still_count_when_no_old_labels_are_retained() {
 #[test]
 fn dropped_prefix_reuse_compacts_only_when_needed() {
     for strings in [false, true] {
-        // height=3, window=2, lookback=0 => from=1, shown=1
+        // height=3, window=2, lookback=0 => from=1, shown=1;
+        // bounded append_rows auto-compacts to keep=2.
         let mut target =
             LiveFrame::with_window(frame(&[1, 2, 3], strings), WindowState::new(2, 0).unwrap())
                 .unwrap();
@@ -170,11 +172,11 @@ fn dropped_prefix_reuse_compacts_only_when_needed() {
         assert!(target
             .frame()
             .index()
-            .label_eq(frame(&[2, 3, 1, 4], strings).index()));
-        assert_eq!((target.origin(), target.height()), (1, 4));
+            .label_eq(frame(&[1, 4], strings).index()));
+        assert_eq!((target.origin(), target.height()), (3, 2));
         assert_eq!(
             target.frame().columns()[0].as_f64().unwrap(),
-            &[1., 0., 1., 2.]
+            &[1., 2.]
         );
     }
 }
@@ -193,7 +195,7 @@ fn dropped_integer_continuation_keeps_the_original_next_label() {
 #[test]
 fn retention_bounds_are_checked_before_writing() {
     let mut target = frame(&[1, 2], false);
-    let before = target.clone();
+    let before = target.try_clone().unwrap();
     for (from, shown) in [(2, 1), (0, 3)] {
         assert!(target
             .append_in_window(&frame(&[3], false), from, shown, &mut volas_core::MemoryBudget::host_default())

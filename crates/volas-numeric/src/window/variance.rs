@@ -84,7 +84,8 @@ fn var_stat_from_moment(moment: Wide, period: usize, stddev: Option<f64>) -> f64
 fn scaled_shifted_window(
     rows: impl Iterator<Item = f64> + Clone,
     k: f64,
-) -> Option<(i32, [Csum; 2])> {
+    budget: &SpillBudget,
+) -> Result<Option<(i32, [Csum; 2])>, SpillExhausted> {
     let mut lo = i32::MAX;
     let mut hi = i32::MIN;
     let mut count = 0usize;
@@ -97,14 +98,14 @@ fn scaled_shifted_window(
     }
     charge(count);
     if lo > hi {
-        return Some((0, [Csum::default(); 2]));
+        return Ok(Some((0, [Csum::default(); 2])));
     }
     if hi - lo <= SHIFTED_WIN_SPAN {
         let ks = shift(k, -hi);
-        let sums = Csum::of_rows(rows.map(|x| shifted_terms(shift(x, -hi), ks)));
-        return Some((hi, sums));
+        let sums = Csum::try_of_rows(rows.map(|x| shifted_terms(shift(x, -hi), ks)), Some(budget))?;
+        return Ok(Some((hi, sums)));
     }
-    None
+    Ok(None)
 }
 
 fn try_wide_window_sums_in<'a>(
@@ -138,7 +139,7 @@ pub fn try_window_shifted_var_stat_in(
     stddev: Option<f64>,
     budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k) {
+    if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k, budget)? {
         return Ok(read_scaled_var_stat(&sums, shift(k, -exp), exp, period, stddev));
     }
     let (sum, sq) = try_wide_window_sums_in(rows, Some(budget))?;
@@ -158,7 +159,7 @@ pub fn try_window_shifted_mean_std_in(
     ddof: usize,
     budget: &SpillBudget,
 ) -> Result<(f64, f64), SpillExhausted> {
-    if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k) {
+    if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k, budget)? {
         return Ok(read_scaled_mean_std(&sums, shift(k, -exp), exp, period, ddof));
     }
     let (sum, sq) = try_wide_window_sums_in(rows, Some(budget))?;

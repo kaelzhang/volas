@@ -47,14 +47,14 @@ def test_frame_fillna_bool_only_accepts_bool():
         DataFrame({"b": [True, None, False]}).fillna(0.0)
 
 
-def test_series_where_checks_only_selected_bool_replacements():
+def test_series_where_rejects_numeric_series_into_bool():
     series = DataFrame({"b": [False, False]})["b"]
-    other = DataFrame({"b": [2, 1]})["b"]
+    other = DataFrame({"b": [0, 1]})["b"]
     keep = DataFrame({"b": [True, False]})["b"]
-    result = series.where(keep, other)
-    assert result.dtype == "bool" and result.to_list() == [False, True]
-    with pytest.raises(volas.errors.InvalidCastValueError):
-        series.where(~keep, other)
+    with pytest.raises(volas.DTypeError):
+        series.where(keep, other)
+    with pytest.raises(volas.DTypeError):
+        series.where(~keep, DataFrame({"b": [2, 1]})["b"])
     assert series.dtype == "bool" and series.to_list() == [False, False]
 
 

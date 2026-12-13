@@ -22,7 +22,7 @@ impl ColumnSegment<'_> {
     #[doc(hidden)]
     pub fn len(&self) -> usize {
         match self {
-            ColumnSegment::Slice(_, r) => r.end - r.start,
+            ColumnSegment::Slice(_, r) => r.end.saturating_sub(r.start),
             ColumnSegment::Missing(n) => *n,
         }
     }
@@ -84,13 +84,20 @@ impl Column {
         let mut common: Option<DType> = None;
         let mut total_len = 0usize;
         for seg in segments {
-            total_len = total_len.saturating_add(seg.len());
-            if let ColumnSegment::Slice(col, _) = seg {
-                common = Some(match common {
-                    None => col.dtype(),
-                    Some(prev) => Column::history_join_dtype(prev, col.dtype())?,
-                });
-            }
+            let seg_len = match seg {
+                ColumnSegment::Slice(col, r) => {
+                    let len = crate::bounds::check_range(r.start, r.end, col.len(), "join segment range")?;
+                    common = Some(match common {
+                        None => col.dtype(),
+                        Some(prev) => Column::history_join_dtype(prev, col.dtype())?,
+                    });
+                    len
+                }
+                ColumnSegment::Missing(n) => *n,
+            };
+            total_len = total_len
+                .checked_add(seg_len)
+                .ok_or_else(|| VolasError::Overflow("joined column length overflow".into()))?;
         }
         let dtype = common.unwrap_or(fallback_dtype);
         if dtype == DType::F64 {

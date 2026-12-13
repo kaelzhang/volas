@@ -114,7 +114,7 @@ impl Column {
         }
         let op = if want_max { Reduction::Max } else { Reduction::Min };
         let value = self.reduce(op, None, options, budget)?;
-        Column::from_scalars(&[(value.dtype(), value)])
+        Column::from_scalars_in_budget(&[(value.dtype(), value)], budget)
     }
 
     #[doc(hidden)]
@@ -586,7 +586,10 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
     let source = source.or(empty_source).unwrap_or(DType::F64);
     let dtype = result_dtype(source, reduction);
     if let Some(result) = participation.special(dtype, reduction, options) {
-        if matches!(result, Scalar::NA(_)) && result_dtype(DType::I64, reduction) == DType::F64 {
+        if matches!(result, Scalar::NA(_))
+            && dtype == DType::F64
+            && !matches!(reduction, Reduction::Min | Reduction::Max)
+        {
             for value in values.iter().copied().filter(|value| matches!(value, Scalar::I64(_))) {
                 as_f64(value)?;
             }

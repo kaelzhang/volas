@@ -86,6 +86,20 @@ impl AdmittedWorkspace {
         Ok(self.capacity() - live_bytes)
     }
 
+    /// Build a [`crate::VolasError::Memory`] reporting this workspace's true budget
+    /// limit and cap source when a spill allocation of `requested_bytes` cannot fit.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn over_budget_for_spill(&self, role: &str, requested_bytes: u128) -> crate::VolasError {
+        let used = self.parent_limit.saturating_sub(self.capacity());
+        let total = used
+            .saturating_add(requested_bytes)
+            .max(self.parent_limit.saturating_add(1));
+        super::MemoryBudget::from_derived(self.parent_limit, self.capacity(), self.cap_source)
+            .over_limit(1, role, total)
+    }
+
     pub(super) fn state_capacity(
         &self,
         role: &'static str,

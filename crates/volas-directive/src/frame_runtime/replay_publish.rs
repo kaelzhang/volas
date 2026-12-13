@@ -35,13 +35,21 @@ pub(super) fn replay_column_in(
 ) -> Result<()> {
     budget.transient(|budget| {
         let lost = || {
-            VolasError::Shape(format!(
-                "cannot recompute '{name}' exactly: each of its values depends on every row \
-                 before it, and this frame no longer holds the rows its history started on (a \
-                 slice continues a recursive column only from its carried state, which a write \
-                 discards; a windowed frame keeps the history of the directives declared in \
-                 max_lookback). Recompute it on the frame that holds its whole history."
-            ))
+            if crate::lookback::reach(node).history.recursive() {
+                VolasError::Shape(format!(
+                    "cannot recompute '{name}' exactly: each of its values depends on every row \
+                     before it, and this frame no longer holds the rows its history started on (a \
+                     slice continues a recursive column only from its carried state, which a write \
+                     discards; a bounded frame keeps the history of its declared directives). \
+                     Recompute it on the frame that holds its whole history."
+                ))
+            } else {
+                VolasError::Shape(format!(
+                    "cannot recompute '{name}' exactly: this frame no longer holds enough prior \
+                     observations to reconstruct its window without carried state (which a write \
+                     discards). Recompute it on a frame that holds the required history."
+                ))
+            }
         };
         // over the frame's lead too, when it keeps one: an operand of the recursion reads
         // the rows before row 0 (a checkpoint at a selection's boundary replays from row 0)
@@ -149,11 +157,11 @@ fn publish_raw_replay_in(
             point.raw.iter().map(|(_, col)| col.storage_bytes()).sum()
         });
         publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
-        inner.publish_computed(name, CachePublication::Rows {
+        inner.publish_computed_in(name, CachePublication::Rows {
             from, tail: &tail, continues: true,
-            states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref(), budget: publication },
+            states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref() },
             anchors, pending: None, source_binding,
-        })
+        }, publication)
     })
 }
 
@@ -176,11 +184,11 @@ fn publish_stateful_replay_in(
     let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
     let states = publication_endpoints(states, height);
     budget.transient(|publication| {
-        inner.publish_computed(name, CachePublication::Rows {
+        inner.publish_computed_in(name, CachePublication::Rows {
             from, tail: &tail, continues: true,
-            states: CacheStates::Replay { states, pending: sealed.as_ref().or(kept), budget: publication },
+            states: CacheStates::Replay { states, pending: sealed.as_ref().or(kept) },
             anchors, pending: None, source_binding,
-        })
+        }, publication)
     })
 }
 
@@ -200,7 +208,7 @@ fn publish_raw_rebind_in(
         kept,
         anchors,
     } = prepared;
-    inner.publish_computed(
+    inner.publish_computed_in(
         name,
         CachePublication::RebindRaw(RawCheckpointRebind {
             previous_boundary: &previous_boundary,
@@ -210,7 +218,7 @@ fn publish_raw_rebind_in(
             states: [after.as_ref(), before.as_ref()],
             pending: kept.as_ref(),
             anchors,
-            budget,
         }),
+        budget,
     )
 }

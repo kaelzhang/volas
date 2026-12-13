@@ -488,7 +488,10 @@ pub(crate) fn render_frame_in(
     let widths: Vec<usize> = headers
         .iter()
         .zip(&vws)
-        .map(|(h, &vw)| if opts.header { vw.max(h.chars().count()) } else { vw })
+        .map(|(h, &vw)| {
+            let w = if opts.header { vw.max(h.chars().count()) } else { vw };
+            if rows.truncated { w.max(2) } else { w }
+        })
         .collect();
     let iname = df.index().name().unwrap_or("");
     let iname_chars = iname.chars().count();

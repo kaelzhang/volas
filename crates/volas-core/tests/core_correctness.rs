@@ -65,8 +65,8 @@ fn selection_bool_runtime_value_failure_reports_invalid_cast_value() {
         .and_then(|sel| sel.execute(&mut budget))
         .unwrap_err();
         assert!(
-            matches!(err, VolasError::InvalidCastValue(_)),
-            "expected InvalidCastValue, got {err:?}"
+            matches!(err, VolasError::DType(_)),
+            "expected DType, got {err:?}"
         );
     }
 }
@@ -94,8 +94,9 @@ fn cell_writes_data_row_after_rejects_out_of_bounds_and_usize_max() {
 #[test]
 fn cast_columns_rejects_out_of_bounds_position() {
     let df = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![1, 2])], None).unwrap();
+    let mut budget = volas_core::MemoryBudget::host_default();
     let err = df
-        .cast_columns(&[(5, CastTarget::DType(DType::F64))], 0)
+        .cast_columns(&[(5, CastTarget::DType(DType::F64))], &mut budget)
         .unwrap_err();
     assert!(matches!(err, VolasError::Index(_)), "got {err:?}");
 }

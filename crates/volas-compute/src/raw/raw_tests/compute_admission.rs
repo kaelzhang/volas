@@ -22,8 +22,8 @@ fn bits(values: &[f64]) -> Vec<u64> {
 #[test]
 fn cascade_seeds_at_its_first_complete_row() {
     let data = [10.0, f64::NAN, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0];
-    let first = values(prod::ema(&col(&[10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0]), 3, obs_options(), &mut budget()).unwrap());
-    let second = values(prod::ema(&col(&first), 3, obs_options(), &mut budget()).unwrap());
+    let first = values(crate::kernels::ema_seeded(&col(&[10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0]), 3, obs_options(), &mut budget()).unwrap());
+    let second = values(crate::kernels::ema_seeded(&col(&first), 3, obs_options(), &mut budget()).unwrap());
     let mut expected = vec![f64::NAN];
     expected.extend(second);
     let ws = crate::raw::codec_test_support::workspace();

@@ -47,7 +47,7 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("rolling_max_min_in", 2, |input, _state| kernels::rolling_max_min_in(input[0], input[1], 3, &ws, 0).unwrap());
     probe!("beta_pass", 2, |input, _state| ind::beta_pass(input[0], input[1], 3, 0, &ws));
     // the entries that take their aligned columns as one array
-    probe!("relative_vigor_batch", 4, |input, _state| ind::relative_vigor_batch([input[0], input[1], input[2], input[3]], 3, 0, None, true, &ws));
+    probe!("relative_vigor_batch", 4, |input, _state| ind::relative_vigor_batch([input[0], input[1], input[2], input[3]], 3, None, true, &ws));
     probe!("ultosc_pass_with", 3, |input, _state| ind::ultosc_pass_with([input[0], input[1], input[2]], [3, 3, 3], 0, false, &ws));
     // Production IndicatorCodec capture/resume reject unaligned inputs without panicking.
     use crate::raw::codec_test_support::{capture_words, resume_batch, resume_one};

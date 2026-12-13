@@ -39,7 +39,7 @@ pub enum RingRow {
     Previous,
 }
 
-pub type RingEncode = for<'a> fn(RingSnapshot<'a>, &mut [f64]);
+pub type RingEncode = for<'a> fn(RingSnapshot<'a>, &mut [f64]) -> Result<()>;
 
 /// Storage for a node with equally sized tails in its first `slots` operands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -528,8 +528,8 @@ impl RingBuffer {
         self.snapshot_words[if row == RingRow::Last { 0 } else { 1 }]
     }
 
-    pub fn write_snapshot(&self, row: RingRow, output: &mut [f64]) {
-        (self.encode)(RingSnapshot { buffer: self, row }, output);
+    pub fn write_snapshot(&self, row: RingRow, output: &mut [f64]) -> Result<()> {
+        (self.encode)(RingSnapshot { buffer: self, row }, output)
     }
 
     pub fn snapshot(&self, row: RingRow) -> RingSnapshot<'_> {

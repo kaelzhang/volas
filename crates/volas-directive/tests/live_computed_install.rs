@@ -32,7 +32,7 @@ fn install_col(frame: &mut LiveFrame, name: &str, values: Column) -> volas_core:
             )
         })
         .transpose()?;
-    frame.publish_computed(
+    frame.publish_computed_in(
         name,
         CachePublication::Install {
             values,
@@ -44,7 +44,7 @@ fn install_col(frame: &mut LiveFrame, name: &str, values: Column) -> volas_core:
             binding_key: Arc::from(name),
             source_binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn computed_installation_publishes_one_schema_change() {
     install_col(&mut frame, "signal", Column::f64(vec![3.])).unwrap();
     assert!(Arc::ptr_eq(&installed_names, frame.frame().names_arc()));
 
-    let before = frame.clone();
+    let before = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(install_col(&mut frame, "bad", Column::f64(vec![1., 2.])).is_err());
     assert!(frame.frame().equals(before.frame()));
     assert!(!frame.is_computed("bad"));
@@ -151,7 +151,7 @@ fn a_cached_frame_keeps_its_origin() {
     )
     .unwrap();
     install_col(&mut frame, "signal", Column::f64(vec![2.])).unwrap();
-    assert_eq!(frame.clone().origin(), 0);
+    assert_eq!(frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap().origin(), 0);
     let mut snapshot = frame.continuation().unwrap();
     snapshot.origin = 1;
     snapshot.source_history.spans[0].rows = 1..2;

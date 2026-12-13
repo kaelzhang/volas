@@ -1,6 +1,6 @@
 //! Resend (last-wins) and admission (NaT, disorder, malformed schema) tests for Cumulator.
 
-use volas_core::{datetime, Column, DataFrame, Index, IndexKind, Result, Tz, VolasError};
+use volas_core::{datetime, Column, DataFrame, Index, IndexKind, MemoryBudget, Result, Tz, VolasError};
 use volas_time::{AggSpec, Cumulator, TimeFrame};
 
 fn ohlcv_frame(
@@ -57,9 +57,10 @@ fn dedup_keeps_last_same_timestamp() {
         &[99.0, 13.0],
         &[7.0, 100.0],
     );
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame(&first, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
-    cum.append(&follow).unwrap();
-    let out = cum.into_frame().unwrap();
+    cum.append(&follow, &mut budget).unwrap();
+    let out = cum.into_frame(&mut budget).unwrap();
     assert_eq!(out.height(), 1);
     // volume = 7 (dup kept) + 100 = 107, not 100 + 7 + 100
     assert_eq!(out.column("volume").unwrap().as_f64().unwrap()[0], 107.0);
@@ -71,23 +72,24 @@ fn dedup_keeps_last_same_timestamp() {
 fn raw_resends_are_last_wins_before_frame_construction() {
     let first = volume_frame(vec![0], vec![100]).unwrap();
     let next = volume_frame(vec![0, 60_000_000_000], vec![7, 2]).unwrap();
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame(&first, TimeFrame::Min5, AggSpec::ohlcv()).unwrap();
-    cum.append(&next).unwrap();
+    cum.append(&next, &mut budget).unwrap();
     assert_eq!(
-        cum.last().unwrap().unwrap().columns()[0].as_i64().unwrap(),
+        cum.last(&mut budget).unwrap().unwrap().columns()[0].as_i64().unwrap(),
         &[9]
     );
     assert_eq!(cum.forming_bar().unwrap().bars().unwrap().height(), 2);
 
-    cum.append(&volume_frame(vec![60_000_000_000], vec![5]).unwrap())
+    cum.append(&volume_frame(vec![60_000_000_000], vec![5]).unwrap(), &mut budget)
         .unwrap();
-    cum.append(&volume_frame(vec![60_000_000_000], vec![8]).unwrap())
+    cum.append(&volume_frame(vec![60_000_000_000], vec![8]).unwrap(), &mut budget)
         .unwrap();
     assert_eq!(
-        cum.last().unwrap().unwrap().columns()[0].as_i64().unwrap(),
+        cum.last(&mut budget).unwrap().unwrap().columns()[0].as_i64().unwrap(),
         &[15]
     );
-    assert_eq!(cum.frame().unwrap().index().name(), Some("time"));
+    assert_eq!(cum.frame(&mut budget).unwrap().index().name(), Some("time"));
 }
 
 #[test]
@@ -115,6 +117,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     );
 
     // Out-of-order append through Cumulator is also rejected as non-monotonic / out-of-order.
+    let mut budget = MemoryBudget::host_default();
     let mut cum = Cumulator::from_frame(
         &volume_frame(vec![2], vec![1]).unwrap(),
         TimeFrame::Min5,
@@ -122,7 +125,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     )
     .unwrap();
     let append_order_err = cum
-        .append(&volume_frame(vec![1], vec![2]).unwrap())
+        .append(&volume_frame(vec![1], vec![2]).unwrap(), &mut budget)
         .unwrap_err();
     assert!(
         matches!(append_order_err, VolasError::Value(_)),
@@ -159,7 +162,7 @@ fn raw_admission_rejects_nat_disorder_and_malformed_schema() {
     assert_eq!(
         Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::ohlcv())
             .unwrap()
-            .into_frame()
+            .into_frame(&mut budget)
             .unwrap()
             .height(),
         0

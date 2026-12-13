@@ -144,9 +144,8 @@ impl StageSpecs {
             let count = self.len() as u128;
             // Each bank has either uniform stage widths or widths linear in
             // period, plus the finite window's packed validity track.
-            let ma_kind = MaKind::from_matype(matype).expect("validated MAVP matype");
-            let (words, bytes) = if ma_kind.is_windowed() {
-                ring::bank_sizes(min_period, max_period, ma_kind)?
+            let (words, bytes) = if matype.is_windowed() {
+                ring::bank_sizes(min_period, max_period, matype)?
             } else {
                 let identity = usize::from(min_period == 1);
                 let (first_words, first_bytes) = if identity == 1 {
@@ -209,7 +208,7 @@ impl StageSpecs {
                 min_period,
                 max_period,
                 matype,
-            } => !(MaKind::from_matype(matype).is_some_and(MaKind::is_mama) && min_period <= max_period && max_period > 1),
+            } => !(matype.is_mama() && min_period <= max_period && max_period > 1),
         }
     }
 
@@ -228,7 +227,7 @@ impl StageSpecs {
             Self::Mavp {
                 min_period, matype, ..
             } => StageSpec::ma(
-                MaStage::new(min_period + index, matype).expect("validated MAVP selector"),
+                MaStage::from_kind(min_period + index, matype).expect("validated MAVP selector"),
             )
             .bank(),
         }
@@ -256,7 +255,8 @@ impl StageSpec {
                     codec: SmoothingCodec::ema(period),
                     kind,
                     stages,
-                    extended: extended || !matches!(kind, RecursiveKind::Dema | RecursiveKind::Tema),
+                    rounded: !extended && matches!(kind, RecursiveKind::Dema | RecursiveKind::Tema),
+                    extended: extended || kind.is_t3(),
                 },
                 None if kind == RecursiveKind::Kama => Self::Window(WindowSpec::new(
                     period.saturating_add(1),
@@ -355,22 +355,12 @@ impl StageSpec {
                 Ok(StageState::Smooth(stages))
             }
             Self::MassCascade => {
-                let first = Stage::read(
-                    mass_cascade(),
-                    &words.array::<{ Stage::WORDS }>(0),
-                    &cursor.range(),
-                    false,
-                    true,
-                )
-                .ok_or_else(super::invalid_state)?;
-                let second = Stage::read(
-                    mass_cascade(),
-                    &words.array::<{ Stage::WORDS }>(Stage::WORDS),
-                    &cursor.range(),
-                    false,
-                    true,
-                )
-                .ok_or_else(super::invalid_state)?;
+                let first = self
+                    .read_smooth(&words.array::<{ Stage::WORDS }>(0), &cursor.range())
+                    .ok_or_else(super::invalid_state)?;
+                let second = self
+                    .read_smooth(&words.array::<{ Stage::WORDS }>(Stage::WORDS), &cursor.range())
+                    .ok_or_else(super::invalid_state)?;
                 if first.last_observation() != cursor.last_observation
                     || second.last_observation() > first.last_observation()
                     || (second.last_observation().is_some() && first.seed_remaining() != 0)
@@ -441,17 +431,34 @@ impl StageSpec {
         }
     }
 
-    pub(super) fn read_smooth(self, words: &[f64], range: &Range<usize>) -> Option<Stage> {
-        let Self::Smooth {
+    pub(super) fn smooth(codec: SmoothingCodec, extended: bool) -> Self {
+        Self::Smooth {
             codec,
-            kind,
+            kind: RecursiveKind::Ema,
+            stages: 1,
+            rounded: false,
             extended,
-            ..
-        } = self
-        else {
-            unreachable!("smoothing specification");
-        };
-        Stage::read(codec, words, range, kind.is_t3(), extended)
+        }
+    }
+
+    pub(super) fn smooth_codec(self) -> SmoothingCodec {
+        match self {
+            Self::Smooth { codec, .. } => codec,
+            _ => unreachable!("smoothing specification"),
+        }
+    }
+
+    pub(super) fn read_smooth(self, words: &[f64], range: &Range<usize>) -> Option<Stage> {
+        match self {
+            Self::Smooth {
+                codec,
+                kind,
+                extended,
+                ..
+            } => Stage::read(codec, words, range, kind.is_t3(), extended),
+            Self::MassCascade => Stage::read(mass_cascade(), words, range, false, true),
+            _ => unreachable!("smoothing specification"),
+        }
     }
 }
 

@@ -68,6 +68,13 @@ impl DataFrame {
             height: self.height,
         }
     }
+
+    /// Exact byte footprint of the distinct columns and index currently held by this frame.
+    #[doc(hidden)]
+    pub fn storage_bytes(&self) -> u128 {
+        crate::column::capacity::distinct_column_bytes(self.columns.iter(), Column::storage_bytes)
+            .saturating_add(crate::materialization::index_storage_bytes(&self.index))
+    }
 }
 
 /// The layout every column a frame admits must hold (its validity covers its values,
@@ -270,12 +277,7 @@ impl DataFrame {
     /// identity when the column's dtype changes.
     #[doc(hidden)]
     pub fn replace_column_at(&mut self, pos: usize, col: Column) -> Result<()> {
-        if pos >= self.columns.len() {
-            return Err(VolasError::Shape(format!(
-                "column position {pos} is out of range (width {})",
-                self.columns.len()
-            )));
-        }
+        crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
         admit_layout(&self.names[pos], &col)?;
         if col.len() != self.height {
             return Err(VolasError::Shape(format!(
@@ -298,12 +300,7 @@ impl DataFrame {
     /// preserving frame height and layout invariants.
     #[doc(hidden)]
     pub fn write_column_rows(&mut self, pos: usize, from: usize, tail: &Column) -> Result<()> {
-        if pos >= self.columns.len() {
-            return Err(VolasError::Shape(format!(
-                "column position {pos} is out of range (width {})",
-                self.columns.len()
-            )));
-        }
+        crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
         self.columns[pos].write_rows(from, tail)?;
         #[cfg(debug_assertions)]
         self.debug_check();
@@ -323,18 +320,8 @@ impl DataFrame {
         workspace: &crate::materialization::AdmittedWorkspace,
         role: &'static str,
     ) -> Result<()> {
-        if pos >= self.columns.len() {
-            return Err(VolasError::Shape(format!(
-                "column position {pos} is out of range (width {})",
-                self.columns.len()
-            )));
-        }
-        if row >= self.height {
-            return Err(VolasError::Shape(format!(
-                "row {row} is out of range (height {})",
-                self.height
-            )));
-        }
+        crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
+        crate::bounds::check_pos(row, self.height, "row position")?;
         let column = &mut self.columns[pos];
         if matches!(column.dtype(), crate::DType::Datetime | crate::DType::Utf8) {
             return Err(VolasError::DType(format!(
@@ -368,18 +355,8 @@ impl DataFrame {
         row: usize,
         value: crate::Scalar,
     ) -> Result<()> {
-        if pos >= self.columns.len() {
-            return Err(VolasError::Shape(format!(
-                "column position {pos} is out of range (width {})",
-                self.columns.len()
-            )));
-        }
-        if row >= self.height {
-            return Err(VolasError::Shape(format!(
-                "row {row} is out of range (height {})",
-                self.height
-            )));
-        }
+        crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
+        crate::bounds::check_pos(row, self.height, "row position")?;
         let actual = value.dtype();
         let expected = self.columns[pos].dtype();
         if actual != expected {
@@ -556,14 +533,7 @@ impl DataFrame {
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
         if let Some(cols) = subset {
-            for &pos in cols {
-                if pos >= self.columns.len() {
-                    return Err(VolasError::Shape(format!(
-                        "column position {pos} is out of range (width {})",
-                        self.columns.len()
-                    )));
-                }
-            }
+            crate::bounds::check_positions(cols.iter().copied(), self.columns.len(), "column position")?;
         }
         let n = self.height;
         if n == 0 {

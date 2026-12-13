@@ -95,12 +95,13 @@ fn rollover_rejects_schema_changes_before_touching_either_frame() {
 #[test]
 fn admitted_cumulator_rejects_late_bars_before_rollover_or_fold() {
     for timestamp in [-MIN, MIN] {
+        let mut budget = MemoryBudget::host_default();
         let mut cumulator = volas_time::Cumulator::new(TimeFrame::Min5, AggSpec::ohlcv());
-        cumulator.append(&bar(0, 1.)).unwrap();
-        cumulator.append(&bar(2 * MIN, 2.)).unwrap();
-        let before = cumulator.frame().unwrap();
-        assert!(cumulator.append(&bar(timestamp, 9.)).is_err());
-        assert!(before.equals(&cumulator.frame().unwrap()));
+        cumulator.append(&bar(0, 1.), &mut budget).unwrap();
+        cumulator.append(&bar(2 * MIN, 2.), &mut budget).unwrap();
+        let before = cumulator.frame(&mut budget).unwrap();
+        assert!(cumulator.append(&bar(timestamp, 9.), &mut budget).is_err());
+        assert!(before.equals(&cumulator.frame(&mut budget).unwrap()));
     }
 }
 

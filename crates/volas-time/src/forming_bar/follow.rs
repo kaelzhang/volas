@@ -1,15 +1,19 @@
+use std::borrow::Cow;
+
 use volas_core::{
     grow_vec_with_base, reserve_row_storage, BufferKind, Column, DType, DataFrame,
-    Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode, Tz,
-    VolasError,
+    Lifetime, LosslessCast, MaterializationPlan, MemoryBudget, PlanSlot, Result, SharingMode,
+    SliceMode, Tz, VolasError,
 };
 
 use crate::fold_input::{single_row_slice, FoldLayout};
+use crate::fold_plan::ROLE;
 use crate::time_frame::period_key;
 
 use super::{
-    defer_non_memory, materialize_new_period, row_out_of_bounds, validate_open_bars_input,
-    FoldOutcome, FormingBar, FormingState, RunningAggregate, TimedBar,
+    check_row_i64, check_tz_awareness, defer_non_memory, last_timestamp, materialize_new_period,
+    row_out_of_bounds, validate_open_bars_input, FoldOutcome, FormingBar, FormingState,
+    RunningAggregate, TimedBar,
 };
 
 enum FollowColumn<'a> {
@@ -155,6 +159,7 @@ impl FormingBar {
             };
             changes.push(action);
         }
+        let before = self.retained_bytes();
         let mut scope = budget.scope();
         let mut admitted = mat.admit(&mut scope)?;
         if let Some(slot) = changes_slot {
@@ -207,7 +212,8 @@ impl FormingBar {
         admitted.finish();
         let names = after.names().to_vec();
         let bars = DataFrame::new(names, columns, Some((**held.index()).clone()))?;
-        scope.commit();
+        let after = bars.storage_bytes();
+        scope.commit_resident_change(bars.height(), before, after, "forming bar")?;
         self.state = FormingState::Open {
             bars,
             key: open_key,
@@ -265,7 +271,7 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         mut check_i64: impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<(DataFrame, bool)> {
-        let (fine_ts, _fine_tz) = self.validate_fine_batch(fine, target_tz, budget)?;
+        let (fine_ts, fine_tz) = self.validate_fine_batch(fine, target_tz, budget)?;
         if let (Some(&first), Some(prev)) = (fine_ts.first(), self.last_ts()) {
             if first < prev {
                 return Err(VolasError::Value(
@@ -306,57 +312,251 @@ impl FormingBar {
         let mut replaces_forming = false;
         let mut scope = budget.scope();
         let mut out_rows: Vec<DataFrame> = Vec::new();
-        for i in 0..fine.height() {
-            match self.fold_bar_on_grid(
-                fine,
-                i,
-                target_tz,
-                target_index_name,
-                &mut scope,
-                &mut check_i64,
-            )? {
-                FoldOutcome::Updated { row, .. } => {
-                    if i == 0 && had_open {
-                        replaces_forming = true;
-                    }
-                    if let Some(last) = out_rows.last_mut() {
-                        *last = row;
-                    } else {
-                        if out_rows.len() == out_rows.capacity() {
-                            grow_vec_with_base(
-                                &scope,
-                                0,
-                                &mut out_rows,
-                                fine.height(),
-                                "folded period rows",
-                            )?;
-                        }
-                        out_rows.push(row);
-                    }
+        let mut start = 0;
+        while start < fine.height() {
+            let grid_tz = self.grid_tz(target_tz);
+            let run_end = self.same_period_run_end(fine_ts, start, &grid_tz);
+            if run_end - start > 1 {
+                let (row, updated_open) = self.fold_same_period_run(
+                    fine,
+                    fine_ts,
+                    fine_tz,
+                    start,
+                    run_end,
+                    target_tz,
+                    target_index_name,
+                    &mut scope,
+                    &mut check_i64,
+                )?;
+                if start == 0 && had_open && updated_open {
+                    replaces_forming = true;
                 }
-                FoldOutcome::RolledOver { new_row, .. } => {
-                    if out_rows.len() == out_rows.capacity() {
-                        grow_vec_with_base(
-                            &scope,
-                            0,
-                            &mut out_rows,
-                            fine.height(),
-                            "folded period rows",
-                        )?;
+                push_out_row(&mut out_rows, row, fine.height(), &scope)?;
+            } else {
+                match self.fold_bar_on_grid(
+                    fine,
+                    start,
+                    target_tz,
+                    target_index_name,
+                    &mut scope,
+                    &mut check_i64,
+                )? {
+                    FoldOutcome::Updated { row, .. } => {
+                        if start == 0 && had_open {
+                            replaces_forming = true;
+                        }
+                        if let Some(last) = out_rows.last_mut() {
+                            *last = row;
+                        } else {
+                            push_out_row(&mut out_rows, row, fine.height(), &scope)?;
+                        }
                     }
-                    out_rows.push(new_row);
+                    FoldOutcome::RolledOver { new_row, .. } => {
+                        push_out_row(&mut out_rows, new_row, fine.height(), &scope)?;
+                    }
                 }
             }
+            start = run_end;
         }
         let mut rows = out_rows.into_iter();
         let mut combined = rows
             .next()
             .expect("non-empty batch produces at least one row");
         for row in rows {
-            combined.append_new_with_budget(&row, Some(&mut scope))?;
+            combined.append_new_with_budget(&row, &mut scope)?;
         }
         scope.commit();
         Ok((combined, replaces_forming))
+    }
+
+    fn grid_tz(&self, target_tz: &Tz) -> Tz {
+        match &self.state {
+            FormingState::Open { bars, .. } => bars.index().tz(),
+            FormingState::EmptySeed(seed) => seed.index().tz(),
+            FormingState::Unseeded => target_tz.clone(),
+        }
+    }
+
+    fn same_period_run_end(&self, fine_ts: &[i64], start: usize, grid_tz: &Tz) -> usize {
+        let mut cursor = self.time_frame.period_cursor(grid_tz);
+        let Ok(run_key) = cursor.period_start(fine_ts[start]) else {
+            return start + 1;
+        };
+        let mut end = start + 1;
+        while end < fine_ts.len() {
+            let next_ts = fine_ts[end];
+            if next_ts < fine_ts[end - 1] {
+                break;
+            }
+            let Ok(next_key) = cursor.period_start(next_ts) else {
+                break;
+            };
+            if next_key != run_key {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_same_period_run(
+        &mut self,
+        fine: &DataFrame,
+        fine_ts: &[i64],
+        fine_tz: &Tz,
+        start: usize,
+        end: usize,
+        target_tz: &Tz,
+        target_index_name: Option<&str>,
+        budget: &mut MemoryBudget,
+        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
+    ) -> Result<(DataFrame, bool)> {
+        let mut scope = budget.scope();
+        let run_slice = if start == 0 && end == fine.height() {
+            Cow::Borrowed(fine)
+        } else {
+            Cow::Owned(fine.slice_rows_in_budget(start, end, SliceMode::ReadOnly, &mut scope)?)
+        };
+        let run_ts = &fine_ts[start..end];
+
+        let (grid_tz, grid_name, open_key, prev_last_ts) = match &self.state {
+            FormingState::Open { bars, key, .. } => (
+                bars.index().tz(),
+                bars.index().name().map(str::to_owned),
+                Some(*key),
+                Some(last_timestamp(bars)?),
+            ),
+            FormingState::EmptySeed(seed) => (
+                seed.index().tz(),
+                seed.index()
+                    .name()
+                    .or(target_index_name)
+                    .map(str::to_owned),
+                None,
+                None,
+            ),
+            FormingState::Unseeded => (
+                target_tz.clone(),
+                target_index_name
+                    .or_else(|| fine.index().name())
+                    .map(str::to_owned),
+                None,
+                None,
+            ),
+        };
+        check_tz_awareness(fine_tz, &grid_tz)?;
+        let run_key = self.time_frame.period_start(run_ts[0], &grid_tz)?;
+
+        if open_key == Some(run_key) {
+            let FormingState::Open { bars, .. } = &mut self.state else {
+                unreachable!("open_key is Some only in Open state");
+            };
+            let admitted = bars.admit_data_rows_in_budget(&run_slice, &mut scope)?;
+            scope.mark_transient();
+            for r in 0..admitted.height() {
+                let mut row_scope = scope.scope();
+                let single = single_row_slice(&admitted, r, row_out_of_bounds, &mut row_scope)?;
+                row_scope.mark_transient();
+                let plan = bars.index().admit_input(single.index())?.row_plan(0, 0)?;
+                let prepared = bars.prepare_row_append(&single, true, &plan, &mut row_scope)?;
+                bars.commit_prepared_rows(&single, true, plan, prepared);
+                drop(single);
+                row_scope.commit();
+            }
+            drop(admitted);
+            drop(run_slice);
+            let agg = RunningAggregate::new_in_budget(
+                bars,
+                &self.spec,
+                self.time_frame,
+                &grid_tz,
+                &mut scope,
+            )?;
+            let row = agg.current().try_clone()?;
+            check_row_i64(&row, check_i64)?;
+            if let FormingState::Open {
+                aggregate, layout, ..
+            } = &mut self.state
+            {
+                *aggregate = Some(agg);
+                *layout = None;
+            }
+            scope.commit();
+            return Ok((row, true));
+        }
+
+        if let (Some(open_key), Some(prev_last_ts)) = (open_key, prev_last_ts) {
+            if run_key <= open_key || run_ts[0] <= prev_last_ts {
+                return Err(VolasError::Value(
+                    "period aggregate push requires an increasing bar in the same period, or a re-send of its latest timestamp"
+                        .into(),
+                ));
+            }
+        }
+
+        let admitted: Cow<'_, DataFrame> = match &self.state {
+            FormingState::Open { bars, .. } => {
+                bars.admit_data_rows_in_budget(&run_slice, &mut scope)?
+            }
+            FormingState::EmptySeed(seed) => {
+                seed.admit_data_rows_in_budget(&run_slice, &mut scope)?
+            }
+            FormingState::Unseeded => {
+                validate_open_bars_input(&run_slice, &self.spec)?;
+                Cow::Borrowed(run_slice.as_ref())
+            }
+        };
+        scope.mark_transient();
+        let strictly_increasing = run_ts.windows(2).all(|w| w[1] > w[0]);
+        let mut next_open = {
+            let init_len = if strictly_increasing {
+                admitted.height()
+            } else {
+                1
+            };
+            let mut mat = MaterializationPlan::new(ROLE, init_len);
+            let open_plan = admitted.plan_owned_slice(0, init_len, &mut mat);
+            let mut mat_admitted = mat.admit(&mut scope)?;
+            let df = open_plan.execute(&mut mat_admitted, grid_name, grid_tz.clone())?;
+            mat_admitted.finish();
+            df
+        };
+        if !strictly_increasing {
+            for r in 1..admitted.height() {
+                let mut row_scope = scope.scope();
+                let single = single_row_slice(&admitted, r, row_out_of_bounds, &mut row_scope)?;
+                row_scope.mark_transient();
+                let plan = next_open
+                    .index()
+                    .admit_input(single.index())?
+                    .row_plan(0, 0)?;
+                let prepared =
+                    next_open.prepare_row_append(&single, true, &plan, &mut row_scope)?;
+                next_open.commit_prepared_rows(&single, true, plan, prepared);
+                drop(single);
+                row_scope.commit();
+            }
+        }
+        drop(admitted);
+        drop(run_slice);
+        let agg = RunningAggregate::new_in_budget(
+            &next_open,
+            &self.spec,
+            self.time_frame,
+            &grid_tz,
+            &mut scope,
+        )?;
+        let row = agg.current().try_clone()?;
+        check_row_i64(&row, check_i64)?;
+        self.state = FormingState::Open {
+            bars: next_open,
+            key: run_key,
+            aggregate: Some(agg),
+            layout: None,
+        };
+        scope.commit();
+        Ok((row, false))
     }
 
     /// Like [`fold_batch_checked`](Self::fold_batch_checked), passing the folded
@@ -550,6 +750,19 @@ impl FormingBar {
             _ => None,
         }
     }
+}
+
+fn push_out_row(
+    out_rows: &mut Vec<DataFrame>,
+    row: DataFrame,
+    max_rows: usize,
+    budget: &MemoryBudget,
+) -> Result<()> {
+    if out_rows.len() == out_rows.capacity() {
+        grow_vec_with_base(budget, 0, out_rows, max_rows, "folded period rows")?;
+    }
+    out_rows.push(row);
+    Ok(())
 }
 
 fn forming_row_overwrite_error(name: &str, n: usize) -> VolasError {

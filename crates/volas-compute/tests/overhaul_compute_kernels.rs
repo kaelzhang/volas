@@ -2,8 +2,8 @@
 
 use volas_compute::indicators;
 use volas_compute::kernels;
-use volas_compute::window::{self, WindowError, WindowMetric, WindowRequest};
-use volas_core::{Column, MemoryBudget, NanPolicy, QuantileInterpolation, RankMethod, ReductionOptions, Validity, VolasError};
+use volas_compute::window::{self, WindowMetric, WindowRequest};
+use volas_core::{Column, MemoryBudget, NanPolicy, RankMethod, ReductionOptions, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 
 #[test]
@@ -137,32 +137,36 @@ fn resolve_alpha_validates_all_decay_spellings() {
     ));
     assert_eq!(
         window::resolve_alpha(None, None, None, Some(0.0)),
-        Err(WindowError::Alpha.into()),
+        Err(VolasError::Value("ewm alpha must satisfy 0 < alpha <= 1".into())),
     );
 }
 
 #[test]
-fn validate_rank_rejects_first_and_dense_and_quantile_uses_typed_interpolation() {
+fn validate_rank_rejects_first_and_dense_and_quantile_validates_unit_interval() {
     assert!(window::validate_rank(RankMethod::Average).is_ok());
     assert!(window::validate_rank(RankMethod::Min).is_ok());
     assert!(window::validate_rank(RankMethod::Max).is_ok());
     assert_eq!(
         window::validate_rank(RankMethod::First),
-        Err(WindowError::Rank("first".into()).into()),
+        Err(VolasError::Value(
+            "rank method must be 'average', 'min' or 'max', got \"first\"".into(),
+        )),
     );
     assert_eq!(
         window::validate_rank(RankMethod::Dense),
-        Err(WindowError::Rank("dense".into()).into()),
+        Err(VolasError::Value(
+            "rank method must be 'average', 'min' or 'max', got \"dense\"".into(),
+        )),
     );
 
-    assert!(window::validate_quantile(0.5, QuantileInterpolation::Linear).is_ok());
+    assert!(window::validate_quantile(0.5).is_ok());
     assert_eq!(
-        window::validate_quantile(-0.1, QuantileInterpolation::Midpoint),
-        Err(WindowError::Quantile.into()),
+        window::validate_quantile(-0.1),
+        Err(VolasError::Value("quantile q must be in [0, 1]".into())),
     );
     assert_eq!(
-        window::validate_quantile(f64::NAN, QuantileInterpolation::Nearest),
-        Err(WindowError::Quantile.into()),
+        window::validate_quantile(f64::NAN),
+        Err(VolasError::Value("quantile q must be in [0, 1]".into())),
     );
 
     let col = Column::f64(vec![3.0, 1.0, 2.0, 2.0]);

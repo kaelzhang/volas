@@ -135,9 +135,35 @@ pub(crate) fn statistic(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    let [result] = trailing([data], span, span, [(0, kind)], origin, options, budget, |values| {
-        values
-    })?;
+    validate_origin(origin, data.len())?;
+    let request = WindowRequest::Trailing {
+        window: span,
+        min_periods: span,
+        center: false,
+        metric: kind,
+        options: ReductionOptions {
+            skipna: false,
+            min_count: 0,
+            nan_policy: options.nan_policy,
+        },
+    };
+    let mut scope = budget.scope();
+    let result = request.run_with_options(data, None, origin, options, &mut scope)?;
+    if matches!(kind, WindowMetric::Min | WindowMetric::Max)
+        && result.as_f64().is_some_and(|values| {
+            values
+                .iter()
+                .enumerate()
+                .any(|(row, &v)| result.is_valid(row) && v.to_bits() == (-0.0f64).to_bits())
+        })
+    {
+        scope.mark_transient();
+        let canonical = result.math_transform(crate::raw::kernels::canonical_zero, &mut scope)?;
+        drop(result);
+        scope.commit();
+        return Ok(canonical);
+    }
+    scope.commit();
     Ok(result)
 }
 

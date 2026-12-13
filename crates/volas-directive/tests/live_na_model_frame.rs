@@ -50,7 +50,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
             .unwrap(),
     );
     frame
-        .publish_computed(
+        .publish_computed_in(
             "y",
             CachePublication::Install {
                 values: Column::f64(vec![1.0]),
@@ -67,7 +67,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
                 binding_key: key,
                 source_binding,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame.append_rows(&source(vec![2.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let wrong = frame.advance_computed("y", |frame, session| {
@@ -162,13 +162,13 @@ fn publication_and_forming_rewind_keep_the_closed_proof() {
     let foreign_point = foreign
         .checkpoint_binding(key.clone(), options, 0, 3)
         .unwrap();
-    assert!(frame.publish_computed("y", install(foreign_point)).is_err());
+    assert!(frame.publish_computed_in("y", install(foreign_point), &mut volas_core::MemoryBudget::host_default()).is_err());
     assert!(!frame.frame().has_column("y"));
     let forming = frame
         .checkpoint_binding(key.clone(), options, 0, 3)
         .unwrap();
     frame
-        .publish_computed("y", install(forming.clone()))
+        .publish_computed_in("y", install(forming.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(frame.computed_options("y"), Some(options));
     let closed = frame.computed_state_binding("y", true).cloned().unwrap();
@@ -256,7 +256,7 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
     assert_eq!(raw.raw_span(), Some((0, 2)));
     assert!(Checkpoint::with_raw(boundary, vec![("x".into(), Column::f64(vec![1.0]))]).is_err());
     frame
-        .publish_computed(
+        .publish_computed_in(
             "y",
             CachePublication::Install {
                 values: Column::f64(vec![0.0; 4]),
@@ -271,7 +271,7 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
                 binding_key: key.clone(),
                 source_binding: Some(proof.clone()),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame.set_computed_checkpoint("y", Ok(raw.clone())).unwrap();
     let left = frame.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -334,7 +334,7 @@ fn row_publication_requires_the_candidate_range_and_options_before_writing() {
             .unwrap(),
     );
     frame
-        .publish_computed(
+        .publish_computed_in(
             "y",
             CachePublication::Install {
                 values: Column::f64(vec![10.0, 20.0]),
@@ -346,7 +346,7 @@ fn row_publication_requires_the_candidate_range_and_options_before_writing() {
                 binding_key: key.clone(),
                 source_binding,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let tail = Column::f64(vec![21.0]);
     let rows = |proof| CachePublication::Rows {
@@ -369,7 +369,7 @@ fn row_publication_requires_the_candidate_range_and_options_before_writing() {
         .checkpoint_binding(key.clone(), wrong_options, 0, 2)
         .unwrap();
     for proof in [None, Some(wrong_end), Some(wrong_options)] {
-        assert!(frame.publish_computed("y", rows(proof)).is_err());
+        assert!(frame.publish_computed_in("y", rows(proof), &mut volas_core::MemoryBudget::host_default()).is_err());
         assert_eq!(
             scalars(frame.frame().column("y").unwrap()),
             [Scalar::F64(10.0), Scalar::F64(20.0)]
@@ -378,7 +378,7 @@ fn row_publication_requires_the_candidate_range_and_options_before_writing() {
     }
     let expected = frame.checkpoint_binding(key, options, 0, 2).unwrap();
     frame
-        .publish_computed("y", rows(Some(expected.clone())))
+        .publish_computed_in("y", rows(Some(expected.clone())), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(frame.computed_state_binding("y", false), Some(&expected));
     assert_eq!(
@@ -400,7 +400,7 @@ fn positional_append_keeps_proof_until_a_covered_cell_changes() {
         .checkpoint_binding(key.clone(), options, 0, 2)
         .unwrap();
     frame
-        .publish_computed(
+        .publish_computed_in(
             "y",
             CachePublication::Install {
                 values: Column::f64(vec![10.0, 20.0]),
@@ -417,7 +417,7 @@ fn positional_append_keeps_proof_until_a_covered_cell_changes() {
                 binding_key: key.clone(),
                 source_binding: Some(forming.clone()),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     frame.append_rows(&make(vec![3.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();

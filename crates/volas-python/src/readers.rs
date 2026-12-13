@@ -54,9 +54,9 @@ pub(crate) fn csv_delimiter(sep: &str) -> PyResult<u8> {
 ///         The column may also be listed in ``parse_dates``.
 ///     date_unit (str, optional): read ``index_col`` as an epoch number in this
 ///         unit, exactly from its text (``'s'`` / ``'ms'`` / ``'us'`` / ``'ns'``,
-///         absolute UTC; a
-///         fractional epoch is kept to the nearest nanosecond); ``tz`` then only
-///         sets the display zone.
+///         absolute UTC; non-zero fractional digits beyond nanosecond precision
+///         raise ``PrecisionLossError``, while trailing zeros are accepted); ``tz``
+///         then only sets the display zone.
 ///
 ///     nan_to_na (bool, optional): convert parsed floating-point NaNs to NA.
 ///         The default preserves NaN.

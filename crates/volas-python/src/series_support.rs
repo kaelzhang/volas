@@ -251,10 +251,8 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
     col_to_series(s, out)
 }
 
-/// Compare a datetime column against a text scalar using [`volas_core::datetime::locate_ns_in_tz`].
-/// Text beyond nanosecond precision lies strictly between `floor` and `ceil = floor + 1`:
-/// `>=`/`>` compare against `ceil`, `<=`/`<` against `floor`, `==` is all False, `!=` all True,
-/// preserving missing-cell validity.
+/// Compare a datetime column against a text scalar using [`volas_core::datetime::locate_ns_in_tz`]
+/// and [`volas_core::datetime::TextInstant::cmp_target`].
 pub(crate) fn compare_datetime_text(col: &Column, text: &str, op: CmpOp) -> PyResult<Column> {
     if volas_core::datetime::is_nat_text(text) {
         let cell = Column::na_of(DType::Datetime, 1).map_err(pyerr)?;
@@ -262,32 +260,19 @@ pub(crate) fn compare_datetime_text(col: &Column, text: &str, op: CmpOp) -> PyRe
             .compare(Operand::Cell { cell: &cell, reflected: false }, op)
             .map_err(pyerr);
     }
-    match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive).map_err(pyerr)? {
-        volas_core::datetime::TextInstant::Exact(ns) => {
+    match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive)
+        .map_err(pyerr)?
+        .cmp_target(op)
+    {
+        volas_core::datetime::TextInstantCmp::Exact(cmp_op, ns) => {
             let cell = Column::datetime(vec![ns]).map_err(pyerr)?;
-            col.compare(Operand::Cell { cell: &cell, reflected: false }, op)
+            col.compare(Operand::Cell { cell: &cell, reflected: false }, cmp_op)
                 .map_err(pyerr)
         }
-        volas_core::datetime::TextInstant::Between { floor, ceil } => match op {
-            CmpOp::Ge | CmpOp::Gt => {
-                let cell = Column::datetime(vec![ceil]).map_err(pyerr)?;
-                col.compare(Operand::Cell { cell: &cell, reflected: false }, CmpOp::Ge)
-                    .map_err(pyerr)
-            }
-            CmpOp::Le | CmpOp::Lt => {
-                let cell = Column::datetime(vec![floor]).map_err(pyerr)?;
-                col.compare(Operand::Cell { cell: &cell, reflected: false }, CmpOp::Le)
-                    .map_err(pyerr)
-            }
-            CmpOp::Eq => {
-                let values = volas_core::repeat_rows(false, col.len(), "comparison result").map_err(pyerr)?;
-                Column::bool_with(values, col.validity().clone()).map_err(pyerr)
-            }
-            CmpOp::Ne => {
-                let values = volas_core::repeat_rows(true, col.len(), "comparison result").map_err(pyerr)?;
-                Column::bool_with(values, col.validity().clone()).map_err(pyerr)
-            }
-        },
+        volas_core::datetime::TextInstantCmp::Const(value) => {
+            let values = volas_core::repeat_rows(value, col.len(), "comparison result").map_err(pyerr)?;
+            Column::bool_with(values, col.validity().clone()).map_err(pyerr)
+        }
     }
 }
 

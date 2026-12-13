@@ -19,7 +19,9 @@ pub(super) fn wma_careful(
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = out.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || volas_core::VolasError::Memory("cannot reserve wma recovery".into());
+    let memory = || {
+        crate::admission::spill_error(workspace, "weighted moving average recovery", volas_numeric::SpillExhausted)
+    };
     let denom = wma_weight_sum(period);
     let pf = period as f64;
     let mut bad = 0usize;
@@ -133,5 +135,6 @@ pub(super) fn wma_finite_wide(data: &[f64], period: usize, reserved: Vec<f64>) -
             unsafe { out.set(row, weighted.divide(divisor)) };
         }
     }
-    out.finish()
+    // SAFETY: every slot in `(period - 1)..data.len()` was written above.
+    unsafe { out.finish() }
 }

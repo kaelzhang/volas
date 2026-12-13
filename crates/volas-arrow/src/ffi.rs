@@ -483,7 +483,7 @@ fn string_views_valid(data: &ArrayData) -> Result<()> {
         if data.is_null(i) {
             continue;
         }
-        let bytes = view.to_le_bytes();
+        let bytes = view.to_ne_bytes();
         let decoded = View::decode(bytes);
         let len = decoded.len as usize;
         let payload = if decoded.is_inline() {

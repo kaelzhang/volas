@@ -79,8 +79,10 @@ fn float_select_converts_only_the_picked_cells() {
     assert!(select_aligned(&s, &[true, false], &Column::f64(vec![0.5, 0.5])).is_err());
     let r = select_aligned(&Column::f32(vec![1.5]), &[false], &Column::i64(vec![3])).unwrap();
     assert!(r.equals(&Column::f64(vec![3.0])));
-    let b = select_aligned(&Column::bool(vec![true]), &[true], &Column::f64(vec![0.5])).unwrap();
-    assert!(b.equals(&Column::bool(vec![true])));
+    assert!(matches!(
+        select_aligned(&Column::bool(vec![true]), &[true], &Column::f64(vec![0.5])),
+        Err(VolasError::DType(_))
+    ));
     let st = Column::str(vec!["a".into()]);
     assert!(matches!(select_aligned(&st, &[true], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));
     assert!(matches!(select_aligned(&st, &[false], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));

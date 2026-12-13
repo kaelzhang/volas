@@ -395,8 +395,8 @@ fresh even while the frame is stale (see
 frame returns its visible rows.
 
 The result is exported exactly like [`series.to_numpy`](series-api.md): **dtype**
-`str | None = None` is the NumPy dtype to export as, and **na_value** the value of each
-missing cell. A boolean result holding a missing truth (the warm-up rows of
+`DTypeLike | None = None` is any NumPy dtype specifier or object to export as, and
+**na_value** the value of each missing cell. A boolean result holding a missing truth (the warm-up rows of
 `'close > ma:20'`) raises unless one of them says what a missing cell is. The
 keyword-only options **nan_policy** (`"propagate"`, `"omit"`, or `"raise"`),
 **ignore_na** (recursive nodes; default `True`), and **window_basis**

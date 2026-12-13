@@ -7,8 +7,8 @@
 //! keeps, never from a re-read of its name, so a name a data column could also hold
 //! needs no mark of its own.
 
-use crate::bind::is_bare_command;
-use crate::parser::{is_ident_char, is_ident_start};
+use crate::spec::is_bare_command;
+use crate::types::{is_ident_char, is_ident_start};
 use crate::spec::normalize;
 use crate::types::{Command, Node, Payload, UnaryOp};
 

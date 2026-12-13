@@ -3,6 +3,7 @@ use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::super::charge;
+use super::super::shifted::NonFinite;
 
 /// Removable exact expansions for a fixed number of channels. Re-read only the
 /// entering and leaving rows, and keep a separate missing count per channel.
@@ -12,6 +13,7 @@ pub struct SlidingWideSums<'a, const K: usize> {
     budget: Option<&'a SpillBudget>,
     sums: [WideExpansion<'a>; K],
     missing: [usize; K],
+    nonfinite: [NonFinite; K],
 }
 
 impl<'a, const K: usize> SlidingWideSums<'a, K> {
@@ -24,6 +26,7 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
             budget,
             sums: std::array::from_fn(|_| WideExpansion::with_budget(budget)),
             missing: [0; K],
+            nonfinite: [NonFinite::default(); K],
         }
     }
 
@@ -45,6 +48,7 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
                 let budget = self.budget;
                 self.sums = std::array::from_fn(|_| WideExpansion::with_budget(budget));
                 self.missing = [0; K];
+                self.nonfinite = [NonFinite::default(); K];
                 self.next = None;
                 for i in start..=row {
                     apply(self, i, true)?;
@@ -77,7 +81,8 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
         self.try_advance(row, |this, i, entering| this.try_update(at(i), entering))
     }
 
-    /// Advance through float64 terms under the spill budget, with non-finite values marked missing.
+    /// Advance through float64 terms under the spill budget, tracking `±inf`
+    /// via IEEE arithmetic and `NaN` as missing.
     pub fn try_step_values(
         &mut self,
         row: usize,
@@ -106,26 +111,32 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
             if value.is_finite() {
                 self.sums[k].try_add_bounded(Wide::of(if entering { value } else { -value }))?;
             } else if entering {
-                self.missing[k] += 1;
+                self.nonfinite[k].add(value);
             } else {
-                self.missing[k] -= 1;
+                self.nonfinite[k].sub(value);
             }
         }
         Ok(())
     }
 
-    /// The exact sum of one channel, absent while it holds missing rows.
+    /// The exact finite sum of one channel, absent while it holds missing or non-finite rows.
     pub fn sum(&self, channel: usize) -> Option<&WideExpansion<'a>> {
-        (self.missing[channel] == 0).then_some(&self.sums[channel])
+        (self.missing[channel] == 0 && !self.nonfinite[channel].any())
+            .then_some(&self.sums[channel])
     }
 
     /// Round each complete channel once to float64 under the spill budget.
     pub fn try_values(&self) -> Result<[f64; K], SpillExhausted> {
         let mut out = [f64::NAN; K];
         for (k, slot) in out.iter_mut().enumerate() {
-            if let Some(sum) = self.sum(k) {
-                *slot = sum.try_rounded_value()?;
+            if self.missing[k] != 0 {
+                continue;
             }
+            *slot = if self.nonfinite[k].any() {
+                self.nonfinite[k].special()
+            } else {
+                self.sums[k].try_rounded_value()?
+            };
         }
         Ok(out)
     }
@@ -134,8 +145,12 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
     pub fn try_csum_states(&self) -> Result<[Csum; K], SpillExhausted> {
         let mut out = [Csum::default(); K];
         for (k, slot) in out.iter_mut().enumerate() {
-            let (hi, lo, exact) = self.sums[k].try_csum_words()?;
-            *slot = Csum::from_parts(hi, lo, exact);
+            if self.nonfinite[k].any() {
+                *slot = Csum::from_parts(self.nonfinite[k].special(), 0.0, false);
+            } else {
+                let (hi, lo, exact) = self.sums[k].try_csum_words()?;
+                *slot = Csum::from_parts(hi, lo, exact);
+            }
         }
         Ok(out)
     }
@@ -152,7 +167,10 @@ impl<'a> SlidingWideSums<'a, 1> {
     #[cold]
     #[inline(never)]
     pub fn write_finite_checkpoint(&mut self, words: &mut [f64]) -> Result<(), super::WideWindowError> {
-        if words.len() != Self::FINITE_CHECKPOINT_WORDS || self.missing[0] != 0 {
+        if words.len() != Self::FINITE_CHECKPOINT_WORDS
+            || self.missing[0] != 0
+            || self.nonfinite[0].any()
+        {
             return Err(super::WideWindowError::Invalid);
         }
         let sum = &mut self.sums[0];

@@ -369,6 +369,11 @@ messages carry (see the memory budget above).
 `np.asarray(df)` and `np.array(df)` use the same 2-D export as `df.to_numpy()`.
 They accept NumPy dtypes and allocate a new array. With `copy=False`, both
 raise `ValueError` as they do for Series. Use Arrow for borrowed frame columns.
+Note that NumPy's `np.asarray(obj, dtype=...)` strips unsized flexible dtypes
+with `itemsize == 0` (`'V'`, `'U'`, `'S'`) before calling `__array__` (passing
+`dtype=None` and then casting the default export on NumPy's side), which
+bypasses volas's explicit export checks; use `to_numpy(dtype=...)` when
+targeting unsized flexible dtypes.
 
 Homogeneous numeric and bool frames keep their dtype. Float32 and float64 each
 keep their width. A datetime-only frame uses `datetime64[ns]`. A supported mixed
@@ -454,9 +459,12 @@ dtypes, including subarray wrappers — are rejected with
 raw bytes, export first and use `.to_numpy().view(...)`. All-missing columns
 resolve from an empty array of the source dtype without reading missing
 payloads. Explicit widths such as `'U2'` or `'S2'`
-keep the requested width and truncate longer values and `na_value` like NumPy;
-`'S'` targets accept `bytes` or ASCII `str` for `na_value` and raise
-`InvalidCastValueError` (`ValueError`) on non-ASCII text. Integer columns
+keep the requested width and truncate longer values and `na_value` like NumPy.
+Text targets check `na_value` types statically: `'U'` targets accept only
+`str`, `'S'` targets accept only `bytes` or ASCII `str` (raising
+`InvalidCastValueError` on non-ASCII text), and NumPy `StringDType` targets
+accept only `str` or that dtype's configured `na_object` sentinel; any other
+`na_value` type raises `DTypeError` (`TypeError`). Integer columns
 exported to `bool` (`'?'`) follow NumPy truthiness (`0` → `False`, nonzero →
 `True`), a valid floating-point `NaN` raises `InvalidCastValueError`
 (`ValueError`) on both `astype('bool')` and `to_numpy(dtype='bool')`, and a

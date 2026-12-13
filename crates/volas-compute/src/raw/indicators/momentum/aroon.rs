@@ -59,7 +59,8 @@ fn aroon_line<const UP: bool>(
     let n = series.len();
     let reserved = reserve_output(n, workspace)?;
     if period == 0 || period >= n {
-        return Ok(crate::buf::OutBuf::from_reserved(reserved, n, n).finish());
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     if period >= NARROW
         && (n > SHORT_SERIES || period > SHORT_PERIOD)
@@ -145,7 +146,8 @@ fn aroon_tracker<const UP: bool>(series: &[f64], period: usize, reserved: Vec<f6
         }
         slot.write(factor * (at - trailing) as f64);
     }
-    out.finish()
+    // SAFETY: every slot in `period..series.len()` was written above.
+    unsafe { out.finish() }
 }
 
 /// The latest position of the extreme in `window`, and its value: the scan
@@ -180,7 +182,8 @@ fn aroonosc_core(
     let n = high.len();
     let reserved = reserve_output(n, workspace)?;
     if period == 0 || period >= n {
-        return Ok(crate::buf::OutBuf::from_reserved(reserved, n, n).finish());
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     // The loop invariants mirror `willr`: `today < n`, `trailing <= today`, and
     // rescans stay inside `[trailing, today]`, so the hot tracker can use
@@ -208,7 +211,8 @@ fn aroonosc_core(
         trailing += 1;
         today += 1;
     }
-    let mut out = out.finish();
+    // SAFETY: every slot in `period..n` was written above.
+    let mut out = unsafe { out.finish() };
     if !complete {
         missing::blank_windows(&mut out, high, period + 1);
         missing::blank_windows(&mut out, low, period + 1);

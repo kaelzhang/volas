@@ -1,5 +1,5 @@
 use super::*;
-use crate::{parse, parse_cst};
+use crate::{canonical_data_name, parse, parse_cst};
 
 /// `bind` (via `parse`) is the single validation boundary; an out-of-domain
 /// configuration is rejected, with the diagnostic naming the offending command.
@@ -199,7 +199,7 @@ fn directive_named_data_shadows_commands_in_every_operand() {
         .unwrap()
         .to_f64_vec()
         .unwrap();
-    let expected = volas_compute::indicators::ema(
+    let expected = volas_compute::kernels::ema_seeded(
         &Column::f64(data.clone()),
         2,
         volas_compute::IndicatorOptions::default(),

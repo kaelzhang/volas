@@ -14,54 +14,6 @@ pub use raw::{
     BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
 };
 
-pub fn ema(
-    close: &Column,
-    period: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Column> {
-    crate::kernels::ema_seeded(close, period, options, budget)
-}
-
-pub fn ma(
-    close: &Column,
-    period: usize,
-    origin: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Column> {
-    crate::kernels::sma(close, period, origin, options, budget)
-}
-
-pub fn smma(
-    close: &Column,
-    period: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Column> {
-    crate::kernels::wilder(close, period, options, budget)
-}
-
-pub fn accbands_middle(
-    close: &Column,
-    period: usize,
-    origin: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Column> {
-    crate::kernels::sma(close, period, origin, options, budget)
-}
-
-pub fn boll(
-    close: &Column,
-    period: usize,
-    origin: usize,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Column> {
-    crate::kernels::sma(close, period, origin, options, budget)
-}
-
 pub fn boll_upper(
     close: &Column,
     period: usize,
@@ -821,13 +773,13 @@ mod budget_admission_tests {
         let close = Column::f64((0..n).map(|i| 100.0 + (i as f64) * 0.25).collect());
         let opts = IndicatorOptions::default();
         // Old estimate was 1 line (8*n = 8192); real peak holds `up` + `out` (16*n = 16384)
-        // plus ~8608 bytes of output column + bookkeeping.
-        let mut under = MemoryBudget::with_cap(Some(20_000));
+        // plus bitmap/owner bookkeeping (single-allocation `dense_output`).
+        let mut under = MemoryBudget::with_cap(Some(14_000));
         assert!(
             matches!(psy(&close, 12, 0, opts, &mut under), Err(VolasError::Memory(_))),
             "psy must refuse a budget between 1-line estimate and 2-line real peak"
         );
-        let mut exact = MemoryBudget::with_cap(Some(26_000));
+        let mut exact = MemoryBudget::with_cap(Some(18_000));
         assert!(psy(&close, 12, 0, opts, &mut exact).is_ok());
     }
 

@@ -130,7 +130,6 @@ impl Momentum {
 
     pub(super) fn read(period: usize, words: Words<'_>, cursor: IndicatorCursor) -> Option<Self> {
         let mut activity = Self::new(period);
-        let codec = SmoothingCodec::ema(period);
         let scale = ScalePower::decode(&words.array::<{ ScalePower::WORDS }>(4 * Stage::WORDS))?;
         if scale != ScalePower::LOWERED && !scale.is_decay() {
             return None;
@@ -140,13 +139,16 @@ impl Momentum {
             .last_observation
             .map_or(cursor.history_start, |row| row + 1);
         let range = cursor.history_start..end;
+        let spec = super::IndicatorKernel::StochasticMomentum {
+            period: 1,
+            smoothing: period,
+            signal: None,
+        }
+        .activity_smooth_spec(0)?;
         for (i, stage) in activity.stages.iter_mut().enumerate() {
-            *stage = Stage::read(
-                codec,
+            *stage = spec.read_smooth(
                 &words.array::<{ Stage::WORDS }>(i * Stage::WORDS),
                 &range,
-                false,
-                true,
             )?;
         }
         for pair in activity.stages.chunks_exact(2) {

@@ -517,10 +517,11 @@ mod tests {
         for col in &cols {
             for agg in [Agg::First, Agg::Last, Agg::Max, Agg::Min, Agg::Sum] {
                 let batch = agg.reduce(col, &[0, 1, 2, 3], ReductionOptions::default());
+                let mut budget = volas_core::MemoryBudget::host_default();
                 let folded = (0..4).try_fold(
                     Cumulator::new(TimeFrame::Sec1, AggSpec::new(agg, [])),
                     |mut cum, r| {
-                        cum.append(&one_row(col, r))?;
+                        cum.append(&one_row(col, r), &mut budget)?;
                         Ok::<_, VolasError>(cum)
                     },
                 );
@@ -528,7 +529,7 @@ mod tests {
                     Ok(b) => {
                         let fold = folded
                             .expect("fold should succeed")
-                            .last()
+                            .last(&mut budget)
                             .unwrap()
                             .unwrap()
                             .columns()[0]

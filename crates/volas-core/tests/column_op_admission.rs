@@ -601,14 +601,16 @@ fn a_frame_replaces_and_casts_inside_one_admission() {
         col.plan_replace(|_| true, || if pos == 1 { Err("second column") } else { Ok(cells[0].clone()) })
     });
     assert_eq!(failed.unwrap().err(), Some("second column"));
-    // A frame cast admits beside the caller's live bytes; past the host it refuses.
+    // A frame cast admits against the caller's budget; past the cap it refuses.
     let targets = [(0, CastTarget::DType(DType::I64)), (1, CastTarget::DType(DType::Utf8))];
-    let cast = frame.cast_columns(&targets, 0).unwrap();
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let cast = frame.cast_columns(&targets, &mut budget).unwrap();
     assert!(cast.columns()[0].equals(&frame.columns()[0].astype(CastTarget::DType(DType::I64)).unwrap()));
     assert_eq!(cast.columns()[0].as_i64().unwrap(), &[1, 2, 1]);
-    assert!(frame.cast_columns(&[], 0).unwrap().columns()[1].equals(&frame.columns()[1]));
-    let past = frame.cast_columns(&targets, u128::from(volas_core::host_memory()));
-    assert!(matches!(past, Err(VolasError::Memory(ref m)) if m.contains("physical memory")), "{past:?}");
+    assert!(frame.cast_columns(&[], &mut budget).unwrap().columns()[1].equals(&frame.columns()[1]));
+    let mut zero = volas_core::MemoryBudget::with_cap(Some(0));
+    let past = frame.cast_columns(&targets, &mut zero);
+    assert!(matches!(past, Err(VolasError::Memory(ref m)) if m.contains("memory budget")), "{past:?}");
 }
 
 #[test]

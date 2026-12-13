@@ -41,17 +41,12 @@ impl IndicatorState {
         input.check_width(slots)?;
         if matches!(self.body, Body::MavpCovered(_)) { return Err(invalid_state().into()); }
         if matches!(self.body, Body::Activity(_) | Body::Pipeline(_) | Body::Direction(_)) {
-            let mut options = self.options;
-            if matches!(self.kernel, IndicatorKernel::Increase { .. }) {
-                options.window_clock = clock;
-            } else {
-                options.recursive_clock = clock;
-            }
+            let options = self.kernel.with_clock(self.options, clock);
             return self.step_activity(absolute, input, options, workspace);
         }
         if let (IndicatorKernel::UltimateOscillator { .. }, Body::Window(window)) = (&self.kernel, &mut self.body) {
             let spec = self.kernel.window().expect("ultimate oscillator window");
-            let options = IndicatorOptions { window_clock: clock, ..self.options };
+            let options = self.kernel.with_clock(self.options, clock);
             let (cursor, result) = window.advance_ultimate(spec, self.cursor, absolute, input, options, workspace)?;
             self.cursor = cursor;
             return Ok(result);
@@ -81,7 +76,7 @@ impl IndicatorState {
     fn step_activity(&mut self, absolute: usize, row: RowInput<'_>, options: IndicatorOptions, workspace: &AdmittedWorkspace) -> StepResult<Option<f64>> {
         self.cursor.candidate(absolute, false)?;
         let (observed, result) = match &mut self.body {
-            Body::Activity(activity) => activity.advance(&self.kernel, self.cursor, absolute, row, options, Some(workspace))?,
+            Body::Activity(activity) => activity.advance(&self.kernel, self.cursor, absolute, row, options, workspace)?,
             Body::Direction(direction) => direction.advance(absolute, row, options, workspace)?,
             Body::Pipeline(pipeline) => {
                 let spec = PipelineSpec::of(&self.kernel).expect("pipeline specification");
@@ -116,7 +111,7 @@ impl IndicatorState {
 pub(super) enum StageSpecs {
     One(StageSpec),
     Ppo([MaStage; 2]),
-    Mavp { min_period: usize, max_period: usize, matype: usize },
+    Mavp { min_period: usize, max_period: usize, matype: crate::raw::indicators::MaKind },
 }
 
 impl Body {

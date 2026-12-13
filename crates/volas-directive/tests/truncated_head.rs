@@ -96,7 +96,7 @@ fn truncated_with_checkpoint(
         )
         .unwrap();
     short
-        .publish_computed(
+        .publish_computed_in(
             text,
             volas_directive::live::CachePublication::Install {
                 values,
@@ -108,7 +108,7 @@ fn truncated_with_checkpoint(
                 binding_key: key,
                 source_binding: Some(source_binding),
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut carried = short.continuation().unwrap();
     carried.computed[0].since = 0;

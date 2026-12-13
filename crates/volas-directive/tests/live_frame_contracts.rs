@@ -54,7 +54,7 @@ fn set_states(
     let col = live.frame().column(name)?.clone();
     let end = live.origin() + live.height();
     let source_binding = binding_for(live, name, end);
-    live.publish_computed(
+    live.publish_computed_in(
         name,
         CachePublication::Rows {
             from: 0,
@@ -65,7 +65,7 @@ fn set_states(
             pending: None,
             source_binding,
         },
-    )
+     &mut volas_core::MemoryBudget::host_default())
 }
 
 fn meta_of(live: &LiveFrame, name: &str) -> ComputedMeta {
@@ -183,7 +183,7 @@ fn a_state_of_another_row_is_never_resumed() {
     // Write row 9 without advancing state (continues = false): state is dropped because
     // the last valid row advanced to 9 without matching endpoints.
     let sb = binding_for(&df, "close", df.origin() + 10);
-    df.publish_computed(
+    df.publish_computed_in(
         "close",
         CachePublication::Rows {
             from: 9,
@@ -194,7 +194,7 @@ fn a_state_of_another_row_is_never_resumed() {
             pending: None,
             source_binding: sb,
         },
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(df.computed_resume_state("close"), None);
     let mut got = None;
     df.advance_computed("close", |frame, session| {
@@ -204,7 +204,7 @@ fn a_state_of_another_row_is_never_resumed() {
     assert_eq!(got, None);
     // Endpoints attached with a later write describe the last valid row again.
     let sb2 = binding_for(&df, "close", df.origin() + 11);
-    df.publish_computed(
+    df.publish_computed_in(
         "close",
         CachePublication::Rows {
             from: 10,
@@ -215,7 +215,7 @@ fn a_state_of_another_row_is_never_resumed() {
             pending: None,
             source_binding: sb2,
         },
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(df.computed_resume_state("close"), Some((&[10.0][..], 0)));
 }
 
@@ -274,7 +274,7 @@ fn a_step_advances_the_two_states() {
 
     // Untracked column: publication is refused.
     assert!(matches!(
-        df3.publish_computed(
+        df3.publish_computed_in(
             "missing",
             CachePublication::Rows {
                 from: 0,
@@ -285,7 +285,7 @@ fn a_step_advances_the_two_states() {
                 pending: None,
                 source_binding: None,
             },
-        ),
+         &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::ColumnNotFound(_))
     ));
 
@@ -293,7 +293,7 @@ fn a_step_advances_the_two_states() {
     df3.invalidate_computed_on_write("x").unwrap();
     let empty_tail = Column::f64(vec![]);
     assert!(matches!(
-        df3.publish_computed(
+        df3.publish_computed_in(
             "close",
             CachePublication::Rows {
                 from: 0,
@@ -304,7 +304,7 @@ fn a_step_advances_the_two_states() {
                 pending: None,
                 source_binding: None,
             },
-        ),
+         &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Value(_))
     ));
     assert_eq!(
@@ -330,7 +330,7 @@ fn computed_tail_update_and_dtype_guard() {
     assert_eq!(df.computed_columns().len(), 1);
     // Overwrite the tail of the F64 column "a" with an F64 tail.
     let sb = binding_for(&df, "a", df.origin() + 3);
-    df.publish_computed(
+    df.publish_computed_in(
         "a",
         CachePublication::Rows {
             from: 1,
@@ -341,10 +341,10 @@ fn computed_tail_update_and_dtype_guard() {
             pending: None,
             source_binding: sb,
         },
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(df.frame().column("a").unwrap().as_f64().unwrap(), &[1.0, 8.0, 9.0]);
     // A non-computed column "b" errors.
-    assert!(df.publish_computed(
+    assert!(df.publish_computed_in(
             "b",
             CachePublication::Rows {
                 from: 0,
@@ -355,9 +355,9 @@ fn computed_tail_update_and_dtype_guard() {
                 pending: None,
                 source_binding: None,
             },
-        ).is_err());
+         &mut volas_core::MemoryBudget::host_default()).is_err());
     // An unknown column errors.
-    assert!(df.publish_computed(
+    assert!(df.publish_computed_in(
             "nope",
             CachePublication::Rows {
                 from: 0,
@@ -368,7 +368,7 @@ fn computed_tail_update_and_dtype_guard() {
                 pending: None,
                 source_binding: None,
             },
-        ).is_err());
+         &mut volas_core::MemoryBudget::host_default()).is_err());
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn computed_writes_are_contiguous_and_inside_the_frame() {
     let publish = |df: &mut LiveFrame, name: &str, from: usize, vals: Vec<f64>| {
         let end = df.origin().saturating_add(from).saturating_add(vals.len());
         let sb = binding_for(df, name, end);
-        df.publish_computed(
+        df.publish_computed_in(
             name,
             CachePublication::Rows {
                 from,
@@ -389,7 +389,7 @@ fn computed_writes_are_contiguous_and_inside_the_frame() {
                 pending: None,
                 source_binding: sb,
             },
-        )
+         &mut volas_core::MemoryBudget::host_default())
     };
     assert!(publish(&mut df, "close", 9, vec![1.0, 2.0]).is_err());
     assert!(publish(&mut df, "close", 10, vec![1.0]).is_err());
@@ -735,7 +735,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
 fn update_computed_tail_writing_a_nan() {
     let mut df = known_clean_live();
     let sb = binding_for(&df, "c", df.origin() + 3);
-    df.publish_computed(
+    df.publish_computed_in(
         "c",
         CachePublication::Rows {
             from: 1,
@@ -746,7 +746,7 @@ fn update_computed_tail_writing_a_nan() {
             pending: None,
             source_binding: sb,
         },
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(df.frame().column("c").unwrap().has_nan());
 }
 

@@ -101,8 +101,9 @@ impl Series {
     ///
     /// # Errors
     ///
-    /// Returns [`VolasError::Shape`] on out-of-bounds positions or mismatched value length,
-    /// or an error if `values` cannot be converted to this series's dtype or allocation fails.
+    /// Returns [`VolasError::Index`] on out-of-bounds positions, [`VolasError::Shape`] on
+    /// mismatched value length, or an error if `values` cannot be converted to this series's
+    /// dtype or allocation fails.
     pub fn scatter(&mut self, positions: &[usize], values: &Column) -> Result<()> {
         self.data.scatter(positions, values)
     }

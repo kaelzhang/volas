@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 
 use crate::bind::bind_bare;
-use crate::spec::{CommandSpec, Resume};
+use crate::spec::CommandSpec;
 use crate::types::{ArgValue, Ast, Bound, BoundNode, Command, Node};
 use states::can_carry;
 
@@ -40,7 +40,6 @@ macro_rules! continued {
 pub(crate) mod anchor_plan;
 mod chain;
 pub(crate) mod plan;
-pub(crate) use chain::plan as continuation_for;
 pub(crate) mod history;
 pub(crate) mod initial_state;
 mod mavp;
@@ -63,7 +62,7 @@ pub use history::{
 };
 #[cfg(test)]
 pub use initial_state::initial_state;
-pub(crate) use recurrence::typed_values;
+pub(crate) use recurrence::{typed_values, uses_obs_window_cache};
 pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
 pub use resume::execute_resume;
 pub use state::validate_state_record_by;
@@ -107,11 +106,6 @@ pub(crate) fn bound(cmd: &Command<Bound>) -> BoundCommand<'_> {
         series: &cmd.series,
         spec: &cmd.args.spec,
     }
-}
-
-/// The resume `cmd` has under its arguments.
-fn resume_of(cmd: &Command<Bound>) -> Resume {
-    cmd.args.spec.resume(&cmd.args)
 }
 
 /// The first frame row read by a continuation: a bounded operand window. Binding

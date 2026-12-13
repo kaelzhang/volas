@@ -235,7 +235,8 @@ pub(super) fn cdl_hikkake_raw<P: Price>(_o: &[P], h: &[P], l: &[P], c: &[P], _or
     let n = c.len();
     let mut out = crate::buf::OutBuf::from_reserved(reserved, n, 5);
     if n <= 5 {
-        return Ok(out.finish());
+        // SAFETY: `n <= 5`, so every slot is initialized by warm-up.
+        return Ok(unsafe { out.finish() });
     }
     let (mut prev_high, mut prev_low) = (h[1], l[1]);
     let mut inside = prev_high < h[0] && prev_low > l[0];
@@ -262,7 +263,8 @@ pub(super) fn cdl_hikkake_raw<P: Price>(_o: &[P], h: &[P], l: &[P], c: &[P], _or
             unsafe { out.set(i, signal) };
         }
     }
-    Ok(out.finish())
+    // SAFETY: every slot in `5..n` was written in the loop above.
+    Ok(unsafe { out.finish() })
 }
 
 /// Modified Hikkake (TA-Lib CDLHIKKAKEMOD): a stricter hikkake — two nested inside bars
@@ -272,7 +274,8 @@ pub(super) fn cdl_hikkakemod_raw<P: Price>(o: &[P], h: &[P], l: &[P], c: &[P], o
     let n = c.len();
     let start = NEAR.avg_period.max(1) + 5;
     if n <= start {
-        return Ok(crate::buf::OutBuf::from_reserved(reserved, n, n).finish());
+        // SAFETY: `warm == n`, so every slot is initialized.
+        return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     let near = candle_average_series(NEAR, o, h, l, c, origin, mem)?; // read at i-2
     let setup = |i: usize| -> Option<f64> {

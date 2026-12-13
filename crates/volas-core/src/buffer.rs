@@ -120,7 +120,7 @@ impl NanFact for AtomicU64 {
     }
 }
 
-/// A buffer element — plain data — with where its NaN fact lives (see [`NanFact`]).
+/// A buffer element — plain data — with where its NaN fact lives.
 pub trait Element: private::Sealed + Copy + 'static {
     #[doc(hidden)]
     type Nan: NanFact;

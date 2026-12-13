@@ -152,13 +152,22 @@ pub(crate) fn owned_column_budget(
 
     let chunks = obj.getattr("num_chunks")?.extract::<usize>()?;
     let mut inputs = Vec::new();
+    let mut chunk_rows = 0usize;
     for i in 0..chunks {
         let chunk = obj.call_method1("chunk", (i,))?;
         let input = arrow_input(&chunk.getattr("__arrow_c_array__")?)?;
+        chunk_rows = chunk_rows
+            .checked_add(input.rows())
+            .ok_or_else(|| crate::errors::val_err("Arrow chunked array chunk row count overflow"))?;
         inputs
             .try_reserve(1)
             .map_err(|_| crate::errors::memory_err("out of memory while budgeting Arrow chunks"))?;
         inputs.push(input);
+    }
+    if chunk_rows != rows {
+        return Err(crate::errors::val_err(format!(
+            "Arrow chunked array declared {rows} rows, but its chunks hold {chunk_rows}"
+        )));
     }
     let materializes = match inputs.first() {
         Some(first) => Materializes::To(first.dtype()),

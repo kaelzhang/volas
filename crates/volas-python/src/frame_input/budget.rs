@@ -244,14 +244,13 @@ impl Layout {
 /// mutable in it. The build therefore checks its source against the whole contract
 /// after the last Python call and right before volas allocates from it: any divergence
 /// is a `ValueError` naming the source, never a column nobody admitted.
-#[derive(Clone)]
 pub(crate) struct PlannedSource<'py> {
     source: &'static str,
     ty: Option<Bound<'py, PyType>>,
     layout: Layout,
     text: Option<u128>,
     budget: ColumnBudget,
-    available: u128,
+    frame_budget: volas_core::MemoryBudget,
     mode: FloatNaNMode,
     column_name: Option<String>,
 }
@@ -266,7 +265,7 @@ impl<'py> PlannedSource<'py> {
             layout,
             text: None,
             budget,
-            available: 0,
+            frame_budget: volas_core::MemoryBudget::host_default(),
             mode: FloatNaNMode::Preserve,
             column_name: None,
         }
@@ -293,15 +292,18 @@ impl<'py> PlannedSource<'py> {
     pub(crate) fn admit_cells(&self, rows: usize, bytes: u128, held: u128) -> PyResult<()> {
         self.admit_text(rows, bytes)?;
         let total = bytes.saturating_add(held.max(self.budget.held));
-        volas_core::MemoryBudget::with_cap(Some(self.available as u64))
+        self.frame_budget
             .check_transient(rows, total, self.source)
             .map_err(pyerr)
     }
 
-    /// Remaining memory budget for a follow-up conversion while `held` bytes remain live.
-    pub(crate) fn remaining_budget(&self, held: u128) -> volas_core::MemoryBudget {
-        let cap = self.available.saturating_sub(held).min(u64::MAX as u128) as u64;
-        volas_core::MemoryBudget::with_cap(Some(cap))
+    /// Remaining memory budget for a follow-up conversion while `held` bytes remain live,
+    /// preserving the enclosing frame budget's effective limit and cap source.
+    pub(crate) fn remaining_budget(&self, held: u128) -> PyResult<volas_core::MemoryBudget> {
+        self.frame_budget
+            .workspace(self.source)
+            .sub_budget(self.budget.rows, held)
+            .map_err(pyerr)
     }
 
     /// This contract, its source `v` read in place: of the type `v` is now.
@@ -335,12 +337,11 @@ impl<'py> PlannedSource<'py> {
         self.text = Some(bytes);
     }
 
-    /// This contract once the frame was admitted: the frame's budget leaves the column
-    /// `max_bytes` — the host's physical memory less what the frame's other inputs hold
-    /// or were admitted at ([`ColumnPlan::materialize`]'s `max_bytes`).
-    pub(crate) fn within(self, max_bytes: u64) -> Self {
+    /// This contract once the frame was admitted: carries the derived [`MemoryBudget`]
+    /// left to this column by the enclosing [`FrameBudget`].
+    pub(crate) fn within(self, frame_budget: volas_core::MemoryBudget) -> Self {
         Self {
-            available: u128::from(max_bytes),
+            frame_budget,
             ..self
         }
     }
@@ -475,9 +476,9 @@ impl<'py> PlannedSource<'py> {
                 "{} values changed from {priced} to {bytes} bytes after admission",
                 self.source
             ))),
-            None if bytes > self.available => Err(crate::errors::memory_err(format!(
+            None if bytes > self.frame_budget.remaining() => Err(crate::errors::memory_err(format!(
                 "cannot reserve {rows} str values: {bytes} bytes exceed the {} bytes the frame's other inputs leave of the host's physical memory",
-                self.available
+                self.frame_budget.remaining()
             ))),
             _ => Ok(()),
         }
@@ -508,13 +509,21 @@ pub(crate) trait ColumnPlan: Sized {
 
     /// Materialize the column following the exact plan inspected at construction; only
     /// reached through [`ColumnPlan::build`], once the source was checked.
-    fn materialize(self, max_bytes: u64, column_name: Option<&str>) -> PyResult<Column>;
+    fn materialize(
+        self,
+        budget: volas_core::MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column>;
 
     /// Build the column: every allocation from a planned source first checks that the
     /// source still has the extent it was admitted at.
-    fn build(self, max_bytes: u64, column_name: Option<&str>) -> PyResult<Column> {
+    fn build(
+        self,
+        budget: volas_core::MemoryBudget,
+        column_name: Option<&str>,
+    ) -> PyResult<Column> {
         self.check_source()?;
-        self.materialize(max_bytes, column_name)
+        self.materialize(budget, column_name)
     }
 }
 

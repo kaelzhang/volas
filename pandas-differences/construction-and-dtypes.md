@@ -51,13 +51,16 @@ hidden value cannot produce a match in `isin`; every other sequence of cells (a
 `tuple`, a `collections.deque`, a `range`, …) is read as that list, under the same
 rules. Arithmetic with a masked scalar gives the same all-missing result as
 arithmetic with `volas.NA`. A NaT scalar (`pd.NaT`, `np.datetime64('NaT')`) is
-a missing cell too, of the datetime kind when a list or a whole-column assignment
-infers its dtype. An admitted comparison with a missing scalar gives Bool NA. A masked position
+a datetime-typed missing value: it is missing on datetime columns (and infers a
+datetime column when assigned to a whole column or listed alone with optional
+`None` / `NA`), while on non-datetime columns it raises `DTypeError` (a
+`TypeError`) across cell writes, `append`, mixed lists, `fillna`, `where` /
+`mask`, `replace`, `isin`, arithmetic, bitwise operations, and comparisons. An
+admitted comparison with a missing scalar gives Bool NA. A masked position
 or positional slice bound raises `TypeError`, and a masked integer or datetime
 label or instant raises `ValueError`.
 
-NaT scalars raise `TypeError` in arithmetic and bitwise operations with
-non-datetime columns. See [Series bitwise operators](../docs/series-api.md#bitwise-operators).
+See [Series bitwise operators](../docs/series-api.md#bitwise-operators).
 Floating NaN follows the source's import policy. For membership, NA and valid
 NaN are separate keys. `isin` matches bool with numeric `0` or `1`, and scalar
 `replace` keeps bool and numbers distinct.

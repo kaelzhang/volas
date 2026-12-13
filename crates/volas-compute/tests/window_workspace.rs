@@ -237,7 +237,7 @@ extern "C" fn check_spill_refusal_in_child() {
         "the allocator did not see the spill"
     );
     assert!(matches!(failure, Err(VolasError::Memory(message))
-        if message == "cannot reserve window expansion scratch"));
+        if message.contains("window expansion scratch") && message.contains("exceed")));
     assert_eq!(cap.committed(), 8);
     check_values(&frame.columns()[0], &values);
 }

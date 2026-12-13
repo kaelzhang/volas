@@ -121,21 +121,22 @@ fn rust_cumulator_propagates_same_period_checkpoint_reservation_failure() {
     let mut spec = AggSpec::ohlcv();
     spec.set("tag", Agg::Last);
     let mut cum = Cumulator::new(frame, spec);
-    cum.append(&seed).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    cum.append(&seed, &mut budget).unwrap();
 
     let (result, fired) = crate::entry_budget::refuse_next_layout(
         next_tag.len(),
         align_of::<u8>(),
-        || cum.append(&incoming),
+        || cum.append(&incoming, &mut budget),
     );
     assert!(fired, "checkpoint allocation was not attempted: {result:?}");
     assert!(
         matches!(&result, Err(volas_core::VolasError::Memory(message)) if message.contains("fold checkpoint text")),
         "{result:?}"
     );
-    assert!(cum.last().unwrap().unwrap().equals(&seed));
-    cum.append(&incoming).unwrap();
-    let (output, forming) = cum.into_parts().unwrap();
+    assert!(cum.last(&mut budget).unwrap().unwrap().equals(&seed));
+    cum.append(&incoming, &mut budget).unwrap();
+    let (output, forming) = cum.into_parts(&mut budget).unwrap();
     assert_eq!(output.column("volume").unwrap().get_f64(0), 12.);
     assert!(output
         .column("tag")
@@ -323,7 +324,10 @@ fn fold_append_in_budget_enforces_budget_during_live_append() {
 
         // On success, the transient folded batch DataFrame must not remain double-charged.
         let mut ok_budget = MemoryBudget::host_default();
-        let mut frame_for_live = frame.inner.clone();
+        let mut frame_for_live = frame
+            .inner
+            .try_clone(&mut MemoryBudget::host_default())
+            .unwrap();
         let mut live_only = MemoryBudget::host_default();
         frame_for_live
             .append_folded(&folded, false, &mut live_only)
@@ -376,7 +380,10 @@ fn fold_append_in_budget_retains_forming_bar_state_for_same_period_bars() {
         assert_eq!(folded.height(), 1);
         assert!(replaces_forming);
 
-        let mut frame_for_live = frame.inner.clone();
+        let mut frame_for_live = frame
+            .inner
+            .try_clone(&mut MemoryBudget::host_default())
+            .unwrap();
         let mut live_only = MemoryBudget::host_default();
         frame_for_live
             .append_folded(&folded, replaces_forming, &mut live_only)

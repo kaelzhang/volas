@@ -20,7 +20,7 @@ const ANCHOR_CHUNK_WORDS: usize = 2 * volas_compute::StateWordArena::WORDS;
 /// with the column.
 #[derive(Debug, Default)]
 pub struct Anchors {
-    held: std::sync::OnceLock<StateShare<Mutex<Publication>>>,
+    pub(super) held: std::sync::OnceLock<StateShare<Mutex<Publication>>>,
     pub(super) frozen: Option<AnchorSnapshot>,
 }
 
@@ -45,7 +45,7 @@ pub(super) struct AnchorStore {
 }
 
 impl AnchorStore {
-    fn index(&self) -> AnchorIndex<'_> { AnchorIndex { grid: self.grid, chunks: &self.chunks, len: self.len, stride: self.stride } }
+    pub(super) fn index(&self) -> AnchorIndex<'_> { AnchorIndex { grid: self.grid, chunks: &self.chunks, len: self.len, stride: self.stride } }
     fn selected(&self, slot: usize) -> CheckpointRef { self.index().selected(slot) }
     fn position(&self, slot: usize) -> usize { self.index().position(slot) }
     fn before(&self, at: usize) -> usize { self.index().before(at) }
@@ -279,7 +279,7 @@ impl AnchorStore {
 /// The mutable publication and its full-frame snapshots can own the same
 /// directory. A writer detaches the directory only while a snapshot holds it.
 #[derive(Debug)]
-enum Publication {
+pub(super) enum Publication {
     Open(AnchorStore),
     Shared(StateShare<AnchorStore>),
 }
@@ -289,7 +289,7 @@ impl Default for Publication {
 }
 
 impl Publication {
-    fn read(&self) -> &AnchorStore {
+    pub(super) fn read(&self) -> &AnchorStore {
         match self {
             Self::Open(store) => store,
             Self::Shared(store) => store.get(),
@@ -358,7 +358,7 @@ fn bank_sizes(mut points: &[Checkpoint]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>) -> u128 {
+pub(super) fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>) -> u128 {
     let mut prior = None;
     let mut proof_page = None;
     points.fold(0u128, |total, point| {
@@ -469,7 +469,7 @@ impl AnchorSnapshot {
 }
 
 #[derive(Clone, Copy)]
-struct AnchorIndex<'a> {
+pub(super) struct AnchorIndex<'a> {
     grid: Option<usize>,
     chunks: &'a [AnchorChunk],
     len: usize,
@@ -480,7 +480,7 @@ struct AnchorIndex<'a> {
 thread_local! { static TAIL_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl AnchorIndex<'_> {
-    fn retained_bytes(&self) -> u128 {
+    pub(super) fn retained_bytes(&self) -> u128 {
         self.chunks.len() as u128 * (size_of::<AnchorChunk>() + share_bytes::<CheckpointBank>()) as u128
             + points_resident(self.chunks.iter().flat_map(|chunk| chunk.points.get().slice().iter()))
     }
@@ -669,12 +669,11 @@ impl Anchors {
     }
 
     pub(super) fn try_share(&self) -> Result<Self> {
-        self.try_share_in(None)
+        self.try_share_in(&mut MemoryBudget::host_default())
     }
 
-    pub(super) fn try_share_in(&self, cap: Option<u64>) -> Result<Self> {
-        let mut budget = MemoryBudget::with_cap(cap);
-        Ok(Self { held: std::sync::OnceLock::from(self.memo(&mut budget)?.clone()), frozen: self.frozen.clone() })
+    pub(super) fn try_share_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        Ok(Self { held: std::sync::OnceLock::from(self.memo(budget)?.clone()), frozen: self.frozen.clone() })
     }
 
     /// The anchor at the latest row at or before absolute row `at`.
@@ -721,9 +720,10 @@ impl Anchors {
     pub(crate) fn keep_all_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, false, |_| Ok(())) }
     pub(crate) fn keep_staged_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, true, |_| Ok(())) }
     pub(in crate::live) fn keep_all_after<T>(
-        &self, incoming: Vec<Checkpoint>, cap: Option<u64>, commit: impl FnOnce(u128) -> Result<T>,
+        &self, incoming: Vec<Checkpoint>, budget: &mut MemoryBudget, track_live: bool,
+        commit: impl FnOnce(u128) -> Result<T>,
     ) -> Result<T> {
-        self.keep_all_after_in(incoming, &mut MemoryBudget::with_cap(cap), cap.is_some(), false, commit)
+        self.keep_all_after_in(incoming, budget, track_live, false, commit)
     }
     fn keep_all_after_in<T>(
         &self, mut incoming: Vec<Checkpoint>, budget: &mut MemoryBudget, track_live: bool, staged: bool,

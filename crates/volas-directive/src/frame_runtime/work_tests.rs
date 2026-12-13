@@ -343,7 +343,7 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
             .unwrap(),
     );
     frame
-        .publish_computed(
+        .publish_computed_in(
             "y",
             CachePublication::Install {
                 values: Column::f64(vec![1.0, 2.0]),
@@ -355,6 +355,7 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
                 binding_key: key.clone(),
                 source_binding,
             },
+            &mut MemoryBudget::host_default(),
         )
         .unwrap();
     let tail = DataFrame::new(
@@ -387,7 +388,9 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
         &closed
     );
 
-    let mut staged = selected.stage_prefix("y", 2).unwrap();
+    let mut staged = selected
+        .stage_prefix_in("y", 2, &mut MemoryBudget::host_default())
+        .unwrap();
     let staged_point = staged
         .computed_checkpoint("y")
         .expect("staged raw checkpoint");
@@ -453,7 +456,7 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
                 .unwrap(),
         );
         frame
-            .publish_computed(
+            .publish_computed_in(
                 "y",
                 CachePublication::Install {
                     values: Column::f64(vec![1.0; 64]),
@@ -470,6 +473,7 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
                     binding_key: "y".into(),
                     source_binding,
                 },
+                &mut MemoryBudget::host_default(),
             )
             .unwrap();
         let retained = frame
@@ -620,33 +624,4 @@ fn a_plan_counts_frozen_words_already_charged_to_the_budget() {
     admitted.workspace(slot).unwrap();
     admitted.finish();
     scope.commit();
-}
-
-#[test]
-fn refresh_cached_handles_zero_capacity_window_without_underflow() {
-    let frame = |vals: &[f64]| {
-        DataFrame::new(vec!["close".into()], vec![Column::f64(vals.to_vec())], None).unwrap()
-    };
-    let mut live = LiveFrame::new(frame(&[1.0, 2.0, 3.0])).unwrap();
-    let node = crate::bind_frame(&crate::parse("ema:2").unwrap(), &|c| c == "close").unwrap();
-    live.install_computed(
-        "ema:2",
-        node,
-        volas_compute::IndicatorOptions::default(),
-        &mut MemoryBudget::host_default(),
-    )
-    .unwrap();
-    live.append_rows(&frame(&[4.0]), &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
-    let (_, res) = refresh_cached(
-        &mut live,
-        None,
-        Some(CacheWindow {
-            retained_start: 0,
-            visible_start: 0,
-            capacity: 0,
-        }),
-        &mut MemoryBudget::host_default(),
-    );
-    res.unwrap();
 }

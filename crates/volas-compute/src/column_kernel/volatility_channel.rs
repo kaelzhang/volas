@@ -143,17 +143,11 @@ impl ChannelActivity {
 
     pub(crate) fn read(
         codec: VolatilityCodec,
+        midline: Stage,
         words: Words<'_>,
         cursor: IndicatorCursor,
     ) -> Option<Self> {
         let range = cursor.range();
-        let midline = Stage::read(
-            codec.ema(),
-            &words.array::<{ Stage::WORDS }>(0),
-            &range,
-            false,
-            false,
-        )?;
         let close = read_optional_row(&words.array::<3>(CLOSE))?;
         let close_value = words.get(CLOSE + 3);
         let prior_range = read_optional_row(&words.array::<3>(RANGE))?;

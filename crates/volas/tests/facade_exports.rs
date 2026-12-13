@@ -51,6 +51,7 @@ fn facade_reexports_all_signature_types() {
         name::<volas::IndicatorOptions>(),
         name::<volas::InputFact>(),
         name::<volas::IntBound>(),
+        name::<volas::IoFailure>(),
         name::<volas::Label>(),
         name::<volas::Lifetime>(),
         name::<volas::LosslessCast<'static>>(),
@@ -62,6 +63,7 @@ fn facade_reexports_all_signature_types() {
         name::<volas::Placement>(),
         name::<volas::PlanSlot>(),
         name::<volas::QuantileInterpolation>(),
+        name::<volas::RangeLabels>(),
         name::<volas::RankMethod>(),
         name::<volas::Reduction>(),
         name::<volas::ReductionOptions>(),
@@ -85,6 +87,13 @@ fn facade_reexports_all_signature_types() {
         name::<volas::Validity>(),
         name::<volas::ValueConflict>(),
         name::<volas::VolasError>(),
+        name::<volas::ZoneRules>(),
+        // Directive types reachable through volas::directive
+        {
+            fn _check<T: volas::directive::Render>() {}
+            let _ = _check::<volas::directive::Ast>;
+            "volas::directive::Render"
+        },
         // Time types reachable through volas::time
         name::<volas::time::Agg>(),
         name::<volas::time::AggSpec>(),
@@ -106,15 +115,17 @@ fn facade_reexports_all_signature_types() {
         name::<volas::compute::indicators::Momentum>(),
         name::<volas::compute::indicators::PivotLine>(),
         name::<volas::compute::window::EwmMetric>(),
-        name::<volas::compute::window::WindowError>(),
         name::<volas::compute::window::WindowMetric>(),
         name::<volas::compute::window::WindowRequest>(),
     ];
     assert!(names.iter().all(|n| !n.is_empty()));
 
-    // Trait bound check for volas::ColumnExport
+    // Trait bound checks for volas::ColumnExport and volas::Element
     fn accepts_column_export<E: volas::ColumnExport>(_col: volas::Column, _export: E) {}
     let _ = accepts_column_export::<DummyExport>;
+    fn accepts_element<E: volas::Element>() {}
+    accepts_element::<f64>();
+    accepts_element::<i64>();
 }
 
 struct DummyExport;

@@ -284,11 +284,16 @@ fn imi_admits_original_prices_and_preserves_generated_down_overflow() {
     let o = [f64::MAX; 3];
     let out = values(prod::imi(&col(&o), &col(&c), 2, 0, opt, &mut budget()).unwrap());
     assert_eq!(out[1].to_bits(), 0.0f64.to_bits());
-    let bad = [f64::INFINITY; 3];
+    // IEEE ±inf: open = +inf, close = -f64::MAX => up = 0, down = +inf => 100 * 0 / (0 + +inf) = 0.0.
+    let inf_open = [f64::INFINITY; 3];
+    let inf_out = values(prod::imi(&col(&inf_open), &col(&c), 2, 0, opt, &mut budget()).unwrap());
+    assert_eq!(inf_out[1].to_bits(), 0.0f64.to_bits());
+    let bad = [f64::NAN; 3];
     assert!(values(prod::imi(&col(&bad), &col(&c), 2, 0, opt, &mut budget()).unwrap()).iter().all(|x| x.is_nan()));
     let imi_k = K::IntradayMomentum { period: 2 };
     let state = capture_words_with(imi_k.clone(), opt, &[&o[..2], &c[..2]], 0).unwrap();
     assert_eq!(resume_one_with(imi_k.clone(), opt, &[&o, &c], 0, 2, &state).unwrap().0, 0.0);
+    assert_eq!(resume_one_with(imi_k.clone(), opt, &[&inf_open, &c], 0, 2, &state).unwrap().0, 0.0);
     assert!(resume_one_with(imi_k, opt, &[&bad, &c], 0, 2, &state).unwrap().0.is_nan());
 }
 

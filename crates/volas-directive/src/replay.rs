@@ -207,7 +207,7 @@ pub(crate) fn stage_checkpoint_at_in(
     if kept.is_none() && history.since < rows.origin() {
         return Ok(None);
     }
-    let ready = Replayed { history, rows: Cow::Borrowed(frame), kept };
+    let ready = Replayed { history, rows: FrameRows::Borrowed(frame), kept };
     ready.stage_at_in_budget(rows, at, budget)
 }
 
@@ -236,9 +236,31 @@ struct History<'a> {
     options: volas_compute::IndicatorOptions,
 }
 
+enum FrameRows<'a> {
+    Borrowed(&'a LiveFrame),
+    Owned(Box<LiveFrame>),
+}
+
+impl FrameRows<'_> {
+    fn as_ref(&self) -> &LiveFrame {
+        match self {
+            Self::Borrowed(frame) => frame,
+            Self::Owned(frame) => frame,
+        }
+    }
+}
+
+impl std::ops::Deref for FrameRows<'_> {
+    type Target = LiveFrame;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
 struct Replayed<'a> {
     history: History<'a>,
-    rows: std::borrow::Cow<'a, LiveFrame>,
+    rows: FrameRows<'a>,
     kept: Option<&'a CheckpointRef>,
 }
 
@@ -251,14 +273,14 @@ impl<'a> History<'a> {
         Some(Self { node, name, frame, since, anchors, options })
     }
 
-    fn rows_with_lead_in(&self, budget: &mut volas_core::MemoryBudget) -> volas_core::Result<Cow<'a, LiveFrame>> {
+    fn rows_with_lead_in(&self, budget: &mut volas_core::MemoryBudget) -> volas_core::Result<FrameRows<'a>> {
         match self.frame.lead_rows() {
-            0 => Ok(Cow::Borrowed(self.frame)),
-            lead => self.frame.led_in(self.frame, lead, budget).map(Cow::Owned),
+            0 => Ok(FrameRows::Borrowed(self.frame)),
+            lead => self.frame.led_in(self.frame, lead, budget).map(|f| FrameRows::Owned(Box::new(f))),
         }
     }
 
-    fn over_rows(self, rows: Cow<'a, LiveFrame>) -> Option<Replayed<'a>> {
+    fn over_rows(self, rows: FrameRows<'a>) -> Option<Replayed<'a>> {
         let kept = self.frame.computed_checkpoint_ref(self.name);
         if kept.is_none() && self.since < rows.origin() {
             return None;
@@ -448,7 +470,13 @@ mod cache_policy_tests {
                 let mut part = cached
                     .slice_rows(600, 1600, &mut volas_core::MemoryBudget::host_default())
                     .unwrap();
-                let carried = crate::exec::checkpoint_cached(&part, text).unwrap().unwrap();
+                let carried = crate::exec::checkpoint_cached(
+                    &part,
+                    text,
+                    &mut volas_core::MemoryBudget::host_default(),
+                )
+                .unwrap()
+                .unwrap();
                 let rows = DataFrame::new(vec!["close".into()], vec![source.frame().column("close").unwrap().slice(1600, 1700).unwrap()], None).unwrap();
                 part.append_rows(&rows, &mut volas_core::MemoryBudget::host_default())
                     .unwrap();
@@ -475,7 +503,9 @@ mod cache_policy_tests {
                 let source = with_origin(raw, origin);
                 for text in ["ema:5@(ma:20)", "ema:5@(close>ma:20)"] {
                     let node = crate::parse(text).unwrap();
-                    let mut live = source.clone();
+                    let mut live = source
+                        .try_clone(&mut volas_core::MemoryBudget::host_default())
+                        .unwrap();
                     crate::frame_runtime::PreparedCache::prepare(&live, &node, text, 0, Default::default())
                         .unwrap().publish(&mut live).unwrap();
                     // The typed pipeline snapshots its cursor even while a stage warms up.
@@ -702,7 +732,9 @@ mod checkpoint_sharing_tests {
         assert!(anchor_pt.state.is_some());
 
         // An invalid raw checkpoint (empty raw columns) declines cleanly.
-        let mut bad = frame.clone();
+        let mut bad = frame
+            .try_clone(&mut volas_core::MemoryBudget::host_default())
+            .unwrap();
         let point_binding = bad.computed_checkpoint(text).unwrap().binding().clone();
         bad.set_computed_checkpoint(text, Ok(Checkpoint::with_raw(point_binding, vec![]).unwrap())).unwrap();
         assert!(checkpoint_at(&bad, text, 603).unwrap().is_none());
@@ -764,7 +796,7 @@ mod checkpoint_sharing_tests {
             .unwrap();
         assert!(checkpoint_at(&dropped, text, 10).unwrap().is_none());
 
-        let dep_text = "mavp:2,3,1@close,p";
+        let dep_text = "obv@close,p";
         let dep_node = crate::parse(dep_text).unwrap();
         let dep_reach = crate::lookback::reach(&dep_node);
         let mut missing_col = LiveFrame::new(DataFrame::new(

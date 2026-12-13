@@ -46,25 +46,11 @@ pub(crate) fn try_row_pass<'a>(
     live: u128,
     mut step: impl FnMut(usize, &[f64], &mut [f64], u128) -> volas_core::Result<Option<f64>>,
 ) -> volas_core::Result<Vec<f64>> {
-    try_row_pass_with_recovery(rows, workspace, previous, next, live, |row, previous, next, resident, _| {
-        step(row, previous, next, resident)
-    })
-}
-
-pub(crate) fn try_row_pass_with_recovery<'a>(
-    rows: usize,
-    workspace: &AdmittedWorkspace,
-    previous: &'a mut [f64],
-    next: &'a mut [f64],
-    live: u128,
-    mut step: impl FnMut(usize, &[f64], &mut [f64], u128, &mut u128) -> volas_core::Result<Option<f64>>,
-) -> volas_core::Result<Vec<f64>> {
     let mut values = crate::pass::alloc_filled(workspace, rows, f64::NAN, live)?;
     let (mut previous, mut next) = (previous, next);
-    let mut recovery_bytes = 0;
     let resident = live + values.capacity() as u128 * 8;
     for (row, value) in values.iter_mut().enumerate() {
-        *value = match step(row, previous, next, resident, &mut recovery_bytes)? {
+        *value = match step(row, previous, next, resident)? {
             Some(computed) => computed,
             None => return Err(volas_core::VolasError::Value("kernel state rejected".into())),
         };
