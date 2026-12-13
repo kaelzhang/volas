@@ -1,5 +1,7 @@
-use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, Validity};
+//! Regression tests for live frame history restarts, compaction, binding, and service operations.
+
 use volas_compute::{Clock, IndicatorOptions};
+use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, Validity};
 use volas_directive::{
     bind_frame, execute, live::CachePublication, parse, LiveFrame, PreparedCache, WindowState,
 };
@@ -235,7 +237,13 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
     let mut ok_budget = MemoryBudget::with_cap(Some(min_cap));
     ok_probe.compact_to(keep, &mut ok_budget).unwrap();
     let committed = ok_budget.committed();
-    let cp_bytes = ok_probe.computed_checkpoint(expr).unwrap().raw.iter().map(|(_, c)| c.allocated_bytes()).sum::<u128>();
+    let cp_bytes = ok_probe
+        .computed_checkpoint(expr)
+        .unwrap()
+        .raw
+        .iter()
+        .map(|(_, c)| c.allocated_bytes())
+        .sum::<u128>();
     // Baseline double-charged peak for ema:2@(ma:200) compact_to(250) was 73584;
     // eliminating the duplicate transient charge on staged checkpoints/anchors drops min_cap
     // by at least the staged checkpoint payload (~1.6 KiB+).
@@ -282,7 +290,6 @@ fn continuation_rejects_first_present_before_since() {
 fn bare_name_binding_resolves_alias_spelled_data_columns_by_identity() {
     let options = IndicatorOptions::default();
 
-    // Table of (data column name, query expressions, expected values)
     let df_obv = DataFrame::new(
         vec!["OBV".into(), "close".into(), "volume".into()],
         vec![
@@ -378,26 +385,26 @@ fn explicit_budget_errors_report_caller_cap_not_zero_bytes() {
 fn live_frame_service_resolves_caches_projects_and_mutates() {
     let df = close_df(&[10.0, 20.0, 30.0, 40.0, 50.0]);
     let mut live = LiveFrame::new(df).unwrap();
+    let mut budget = MemoryBudget::host_default();
 
     // materialize_refresh installs and caches a new directive
-    let (cached, mutated) = live.materialize_refresh("ma:3").unwrap();
+    let (cached, mutated) = live.materialize_refresh("ma:3", &mut budget).unwrap();
     assert!(mutated);
     assert!(matches!(cached, volas_directive::live::CachedColumn::Frame(ref n) if n == "ma:3"));
     assert!(live.is_computed("ma:3"));
 
     // project_columns refreshes and projects multiple columns/directives
     let (proj, _) = live
-        .project_columns(&["close".into(), "ma:3".into(), "ema:3".into()], None)
+        .project_columns(&["close".into(), "ma:3".into(), "ema:3".into()], None, &mut budget)
         .unwrap();
     assert_eq!(proj.names(), &["close", "ma:3", "ema:3"]);
     assert_eq!(proj.height(), 5);
 
     // append_rows_with_tf appends and marks cached columns stale; materialize_refresh refreshes
-    let mut budget = MemoryBudget::host_default();
     let changed = live.append_rows_with_tf(&close_df(&[60.0]), None, &mut budget).unwrap();
     assert!(changed);
     assert!(live.has_stale_computed());
-    let (_, refreshed) = live.materialize_refresh("ma:3").unwrap();
+    let (_, refreshed) = live.materialize_refresh("ma:3", &mut budget).unwrap();
     assert!(refreshed);
     assert_eq!(live.frame().column("ma:3").unwrap().get_f64(5), 50.0);
 

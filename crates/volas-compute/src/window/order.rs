@@ -434,7 +434,7 @@ pub(super) fn dev_into(
         for i in 0..data.len() {
             out.push(
                 direct_at(i)
-                    .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?,
+                    .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
             );
         }
         return Ok(out);
@@ -446,6 +446,6 @@ pub(super) fn dev_into(
             order.dev()
         }
     }, out, order)
-    .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
+    .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
 }
 }

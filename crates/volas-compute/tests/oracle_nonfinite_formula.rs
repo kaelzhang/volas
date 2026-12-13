@@ -598,51 +598,306 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
         }
     }
 
-    // Recursive & multi-stage families (ATR, RSI, ADX, KDJ, SAR): verify batch == resume
-    // bit-exactness under NaN / +inf / -inf and exact IEEE propagation semantics.
+    // Independent IEEE 754 row-by-row formula oracles for ATR, RSI, ADX, KDJ, SAR,
+    // Vortex, CHOP, CMF, Stochastic, and Beta under NaN / +inf / -inf.
+    let tr_row = |h: f64, l: f64, pc: f64| -> f64 {
+        let a = h - l;
+        let b = (h - pc).abs();
+        let c = (l - pc).abs();
+        if a.is_nan() || b.is_nan() || c.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b).max(c)
+        }
+    };
+    let wilder_step = |prev: f64, x: f64, p: f64| -> f64 {
+        if prev.is_nan() || x.is_nan() {
+            f64::NAN
+        } else if prev.is_infinite() {
+            if x.is_infinite() && prev != x { f64::NAN } else { prev }
+        } else if x.is_infinite() {
+            x
+        } else {
+            (prev * (p - 1.0) + x) / p
+        }
+    };
+
     for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut h_bad = wsr_h.clone();
         h_bad[3] = special;
         let mut c_bad = wsr_c.clone();
         c_bad[3] = special;
 
-        let families: [(&str, K, Vec<Vec<f64>>); 5] = [
-            ("atr(3)", K::Volatility(VolatilityCodec::atr(3)), vec![h_bad.clone(), wsr_l.clone(), wsr_c.clone()]),
-            ("rsi(3)", K::GainLoss(GainLossCodec::rsi(3)), vec![c_bad.clone()]),
-            ("adx(3)", K::Directional { line: DirectionalLine::Adx, period: 3 }, vec![h_bad.clone(), wsr_l.clone(), wsr_c.clone()]),
-            ("kdj_k", K::Kdj { period_rsv: 3, period_k: 2, period_d: 2, init: 50.0, line: KdjLine::K }, vec![h_bad.clone(), wsr_l.clone(), wsr_c.clone()]),
-            ("sar", K::Sar { acceleration: 0.02, maximum: 0.2 }, vec![h_bad.clone(), wsr_l.clone()]),
-        ];
-        for (name, kernel, inputs) in families {
-            let cols: Vec<Column> = inputs.iter().map(|v| Column::f64(v.clone())).collect();
-            let refs: Vec<&Column> = cols.iter().collect();
-            let codec = IndicatorCodec::new(kernel, opt).unwrap();
-            let pass = codec.capture_pass(&refs, 0, 0..n, &[], &ws).unwrap();
-            let batch: Vec<Option<f64>> = (0..n)
-                .map(|row| pass.values.is_valid(row).then(|| pass.values.get_f64(row)))
-                .collect();
-            // Verify non-finite input actually propagates (not silently dropped as finite)
-            if special.is_nan() {
-                assert!(
-                    batch.iter().skip(3).flatten().all(|v| v.is_nan()),
-                    "{name} with NaN at row 3 must propagate NaN, got {batch:?}"
-                );
+        // 1. ATR(3): Wilder smoothing of True Range
+        {
+            let mut expected = vec![None; n];
+            let trs: Vec<f64> = (1..n).map(|i| tr_row(h_bad[i], wsr_l[i], wsr_c[i - 1])).collect();
+            let mut atr = (trs[0] + trs[1] + trs[2]) / 3.0;
+            expected[3] = Some(atr);
+            for i in 4..n {
+                atr = wilder_step(atr, trs[i - 1], 3.0);
+                expected[i] = Some(atr);
             }
-            // Verify resume from split=2 matches batch bit-for-bit across the non-finite bar
-            let before = codec.capture(&refs, 0, 0..2, &ws).unwrap();
-            let mut words = vec![0.0; before.word_len()];
-            codec.write_words(&before, &mut words).unwrap();
-            let mut state = codec.restore(&words, &ws).unwrap();
-            for row in 2..n {
-                let row_in: Vec<Option<f64>> = inputs.iter().map(|v| Some(v[row])).collect();
-                let StepOutcome::Value(got) = codec
-                    .advance_row(&mut state, row, &row_in, Clock::Observations, &ws)
-                    .unwrap()
-                else {
-                    panic!("{name} unexpected resume outcome at row {row}");
+            check_oracle(
+                &format!("atr(3)@val={special}"),
+                K::Volatility(VolatilityCodec::atr(3)),
+                &[h_bad.clone(), wsr_l.clone(), wsr_c.clone()],
+                &expected,
+            );
+        }
+
+        // 2. RSI(3): 100 * avg_gain / (avg_gain + avg_loss)
+        {
+            let mut expected = vec![None; n];
+            let mut gains = vec![0.0; n];
+            let mut losses = vec![0.0; n];
+            for i in 1..n {
+                let d = c_bad[i] - c_bad[i - 1];
+                if d.is_nan() {
+                    gains[i] = f64::NAN;
+                    losses[i] = f64::NAN;
+                } else if d > 0.0 {
+                    gains[i] = d;
+                } else if d < 0.0 {
+                    losses[i] = -d;
+                }
+            }
+            let mut avg_g = (gains[1] + gains[2] + gains[3]) / 3.0;
+            let mut avg_l = (losses[1] + losses[2] + losses[3]) / 3.0;
+            let rsi_val = |g: f64, l: f64| {
+                let total = g + l;
+                if total == 0.0 { 0.0 } else { 100.0 * g / total }
+            };
+            expected[3] = Some(rsi_val(avg_g, avg_l));
+            for i in 4..n {
+                avg_g = wilder_step(avg_g, gains[i], 3.0);
+                avg_l = wilder_step(avg_l, losses[i], 3.0);
+                expected[i] = Some(rsi_val(avg_g, avg_l));
+            }
+            check_oracle(
+                &format!("rsi(3)@val={special}"),
+                K::GainLoss(GainLossCodec::rsi(3)),
+                &[c_bad.clone()],
+                &expected,
+            );
+        }
+
+        // 3. ADX(3): Wilder DM/TR -> DX -> Wilder ADX (place special at row 6 so row 5 is finite)
+        {
+            let mut h_adx = wsr_h.clone();
+            h_adx[6] = special;
+            let mut expected = vec![None; n];
+            let mut pdm = vec![0.0; n];
+            let mut mdm = vec![0.0; n];
+            let mut tr = vec![0.0; n];
+            for i in 1..n {
+                let up = h_adx[i] - h_adx[i - 1];
+                let dn = wsr_l[i - 1] - wsr_l[i];
+                if up.is_nan() || dn.is_nan() {
+                    pdm[i] = f64::NAN;
+                    mdm[i] = f64::NAN;
+                } else {
+                    if up > dn && up > 0.0 { pdm[i] = up; }
+                    if dn > up && dn > 0.0 { mdm[i] = dn; }
+                }
+                tr[i] = tr_row(h_adx[i], wsr_l[i], wsr_c[i - 1]);
+            }
+            let mut s_tr = tr[1] + tr[2];
+            let mut s_p = pdm[1] + pdm[2];
+            let mut s_m = mdm[1] + mdm[2];
+            let dx_of = |st: f64, sp: f64, sm: f64| -> Option<f64> {
+                let pdi = 100.0 * sp / st;
+                let mdi = 100.0 * sm / st;
+                let sum = pdi + mdi;
+                if sum == 0.0 { None } else { Some(100.0 * (pdi - mdi).abs() / sum) }
+            };
+            let mut dxs = vec![None; n];
+            for i in 3..n {
+                s_tr = s_tr - s_tr / 3.0 + tr[i];
+                s_p = s_p - s_p / 3.0 + pdm[i];
+                s_m = s_m - s_m / 3.0 + mdm[i];
+                dxs[i] = dx_of(s_tr, s_p, s_m);
+            }
+            let mut adx = (dxs[3].unwrap() + dxs[4].unwrap() + dxs[5].unwrap()) / 3.0;
+            expected[5] = Some(adx);
+            for i in 6..n {
+                if let Some(dx) = dxs[i] {
+                    adx = wilder_step(adx, dx, 3.0);
+                }
+                expected[i] = Some(adx);
+            }
+            check_oracle(
+                &format!("adx(3)@val={special}"),
+                K::Directional { line: DirectionalLine::Adx, period: 3 },
+                &[h_adx, wsr_l.clone(), wsr_c.clone()],
+                &expected,
+            );
+        }
+
+        // 4. KDJ K(3, 2, 2, init=50.0): RSV with IEEE min/max + recursive K smoothing
+        {
+            let mut expected = vec![None; n];
+            let mut k_val = 50.0;
+            for i in 0..n {
+                let hs = &h_bad[i.saturating_sub(2)..=i];
+                let ls = &wsr_l[i.saturating_sub(2)..=i];
+                let rsv = if hs.iter().any(|v| v.is_nan()) || ls.iter().any(|v| v.is_nan()) || wsr_c[i].is_nan() {
+                    f64::NAN
+                } else {
+                    let hh = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let ll = ls.iter().copied().fold(f64::INFINITY, f64::min);
+                    if hh == ll { 50.0 } else { 100.0 * (wsr_c[i] - ll) / (hh - ll) }
                 };
-                assert_row_eq(&format!("{name}@{special}"), "resume@2", row, got, batch[row]);
+                k_val = wilder_step(k_val, rsv, 2.0);
+                expected[i] = Some(k_val);
+            }
+            check_oracle(
+                &format!("kdj_k@val={special}"),
+                K::Kdj { period_rsv: 3, period_k: 2, period_d: 2, init: 50.0, line: KdjLine::K },
+                &[h_bad.clone(), wsr_l.clone(), wsr_c.clone()],
+                &expected,
+            );
+        }
+
+        // 5. Stochastic fast %K(3): 100 * (c - ll) / (hh - ll)
+        {
+            let mut expected = vec![None; n];
+            for i in 2..n {
+                let hs = &h_bad[i - 2..=i];
+                let ls = &wsr_l[i - 2..=i];
+                let k = if hs.iter().any(|v| v.is_nan()) || ls.iter().any(|v| v.is_nan()) || wsr_c[i].is_nan() {
+                    f64::NAN
+                } else {
+                    let hh = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let ll = ls.iter().copied().fold(f64::INFINITY, f64::min);
+                    let span = hh - ll;
+                    if span == 0.0 { 0.0 } else { 100.0 * (wsr_c[i] - ll) / span }
+                };
+                expected[i] = Some(k);
+            }
+            check_oracle(
+                &format!("stoch_fastk(3)@val={special}"),
+                K::Stochastic { period: 3, stages: [None, None], rsi_period: None },
+                &[h_bad.clone(), wsr_l.clone(), wsr_c.clone()],
+                &expected,
+            );
+        }
+
+        // 6. CMF(3): sum(mfm * v) / sum(v)
+        {
+            let mut expected = vec![None; n];
+            let mfv: Vec<f64> = (0..n)
+                .map(|i| {
+                    let span = h_bad[i] - wsr_l[i];
+                    let mfm = if h_bad[i] <= wsr_l[i] || span == 0.0 {
+                        0.0
+                    } else {
+                        ((wsr_c[i] - wsr_l[i]) - (h_bad[i] - wsr_c[i])) / span
+                    };
+                    mfm * wsr_v[i]
+                })
+                .collect();
+            for i in 2..n {
+                let num: f64 = mfv[i - 2..=i].iter().sum();
+                let den: f64 = wsr_v[i - 2..=i].iter().sum();
+                expected[i] = Some(num / den);
+            }
+            check_oracle(
+                &format!("cmf(3)@val={special}"),
+                K::ChaikinMoneyFlow { period: 3 },
+                &[h_bad.clone(), wsr_l.clone(), wsr_c.clone(), wsr_v.clone()],
+                &expected,
+            );
+        }
+
+        // 7. Beta(3): cov(rx, ry) / var(rx) over 1-bar returns
+        {
+            let mut expected = vec![None; n];
+            let rx: Vec<f64> = (1..n).map(|i| (c_bad[i] - c_bad[i - 1]) / c_bad[i - 1]).collect();
+            let ry: Vec<f64> = (1..n).map(|i| (wsr_o[i] - wsr_o[i - 1]) / wsr_o[i - 1]).collect();
+            for i in 3..n {
+                let xs = &rx[i - 3..i];
+                let ys = &ry[i - 3..i];
+                if xs.iter().chain(ys.iter()).any(|v| !v.is_finite()) {
+                    expected[i] = Some(f64::NAN);
+                } else {
+                    let mx = xs.iter().sum::<f64>() / 3.0;
+                    let my = ys.iter().sum::<f64>() / 3.0;
+                    let sxx: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
+                    let sxy: f64 = xs.iter().zip(ys).map(|(x, y)| (x - mx) * (y - my)).sum();
+                    expected[i] = Some(if sxx == 0.0 { 0.0 } else { sxy / sxx });
+                }
+            }
+            check_oracle(
+                &format!("beta(3)@val={special}"),
+                K::Beta { period: 3 },
+                &[c_bad.clone(), wsr_o.clone()],
+                &expected,
+            );
+        }
+
+        // 8 & 9. Vortex(3) (+VI and -VI) and CHOP(3) via batch indicator entries
+        {
+            let mut budget = MemoryBudget::host_default();
+            let ch = Column::f64(h_bad.clone());
+            let cl = Column::f64(wsr_l.clone());
+            let cc = Column::f64(wsr_c.clone());
+            let vi_pos = volas_compute::indicators::vortex(&ch, &cl, &cc, 3, true, 0, opt, &mut budget).unwrap();
+            let vi_neg = volas_compute::indicators::vortex(&ch, &cl, &cc, 3, false, 0, opt, &mut budget).unwrap();
+            let chop = volas_compute::indicators::chop(&ch, &cl, &cc, 3, 0, opt, &mut budget).unwrap();
+
+            for i in 0..n {
+                if i < 3 {
+                    assert!(!vi_pos.is_valid(i), "vortex+ warmup row {i}");
+                    assert!(!vi_neg.is_valid(i), "vortex- warmup row {i}");
+                    assert!(!chop.is_valid(i), "chop warmup row {i}");
+                    continue;
+                }
+                let sum_tr: f64 = (i - 2..=i).map(|j| tr_row(h_bad[j], wsr_l[j], wsr_c[j - 1])).sum();
+                let sum_vmp: f64 = (i - 2..=i).map(|j| (h_bad[j] - wsr_l[j - 1]).abs()).sum();
+                let sum_vmm: f64 = (i - 2..=i).map(|j| (wsr_l[j] - h_bad[j - 1]).abs()).sum();
+                assert_row_eq(&format!("vortex+(3)@val={special}"), "batch", i, Some(vi_pos.get_f64(i)), Some(sum_vmp / sum_tr));
+                assert_row_eq(&format!("vortex-(3)@val={special}"), "batch", i, Some(vi_neg.get_f64(i)), Some(sum_vmm / sum_tr));
+
+                let hs = &h_bad[i - 2..=i];
+                let ls = &wsr_l[i - 2..=i];
+                let chop_want = if hs.iter().any(|v| v.is_nan()) || ls.iter().any(|v| v.is_nan()) || sum_tr.is_nan() {
+                    f64::NAN
+                } else {
+                    let hh = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let ll = ls.iter().copied().fold(f64::INFINITY, f64::min);
+                    100.0 * (sum_tr / (hh - ll)).log10() / (3.0_f64).log10()
+                };
+                assert_row_eq(&format!("chop(3)@val={special}"), "batch", i, Some(chop.get_f64(i)), Some(chop_want));
             }
         }
+    }
+
+    // 10. SAR(0.02, 0.2): independent textbook parabolic SAR oracle on an uptrend with +inf high
+    {
+        let h_sar = vec![10.0, 11.0, 12.0, 13.0, 14.0, f64::INFINITY, 16.0, 17.0, 18.0];
+        let l_sar = vec![9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0];
+        let m = h_sar.len();
+        let mut expected = vec![None; m];
+        let mut sar = l_sar[0];
+        let mut ep = h_sar[1];
+        let mut af = 0.02_f64;
+        for i in 1..m {
+            expected[i] = Some(sar);
+            if h_sar[i] > ep {
+                ep = h_sar[i];
+                af = (af + 0.02).min(0.2);
+            }
+            let mut next = sar + af * (ep - sar);
+            if i >= 2 && next > l_sar[i - 1] { next = l_sar[i - 1]; }
+            if next > l_sar[i] { next = l_sar[i]; }
+            sar = next;
+        }
+        check_oracle(
+            "sar(0.02,0.2)@pos_inf_uptrend",
+            K::Sar { acceleration: 0.02, maximum: 0.2 },
+            &[h_sar, l_sar],
+            &expected,
+        );
     }
 }

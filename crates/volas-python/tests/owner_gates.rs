@@ -313,16 +313,17 @@ fn static_gate_float_to_bool_uses_exact_into() {
     let export_rs = prod_source(
         &fs::read_to_string(python_src_dir().join("export_target.rs")).expect("read"),
     );
-    let bool_start = export_rs
-        .find("NumpyKind::Bool")
-        .expect("NumpyKind::Bool arm missing");
-    let signed_rel = export_rs[bool_start..]
-        .find("NumpyKind::Signed")
-        .expect("NumpyKind::Signed arm missing");
-    let bool_arm = &export_rs[bool_start..bool_start + signed_rel];
     assert!(
-        !bool_arm.contains(".is_nan()"),
-        "export_target.rs NumpyKind::Bool must delegate to exact_into"
+        export_rs.contains("check_float_to_bool("),
+        "export_target.rs must delegate column float->bool admission to Column::check_float_to_bool"
+    );
+    assert!(
+        export_rs.contains("ExactTarget::Bool"),
+        "export_target.rs must delegate scalar float->bool admission to exact_into(..., ExactTarget::Bool)"
+    );
+    assert!(
+        !export_rs.contains(".is_nan()"),
+        "export_target.rs must not hand-roll .is_nan() checks instead of exact_into / check_float_to_bool"
     );
 }
 
@@ -883,7 +884,90 @@ fn static_gate_no_manual_budget_committed_arithmetic_in_python() {
     }
     assert!(
         violations.is_empty(),
-        "manual .committed() arithmetic or drop(scope)+charge_persistent in volas-python:\n{}",
+        "manual .committed() arithmetic or forged with_cap in volas-python:\n{}",
         violations.join("\n"),
+    );
+}
+
+#[test]
+fn static_gate_isin_routes_comparison_errors_through_cell_scalar() {
+    let isin_rs = prod_source(
+        &fs::read_to_string(python_src_dir().join("isin.rs")).expect("read"),
+    );
+    assert!(
+        isin_rs.contains("admit_comparison_dtypes("),
+        "isin.rs must route dtype-pair admission through cell_scalar::admit_comparison_dtypes"
+    );
+    let forbidden = [
+        "cannot compare a datetime column with a non-datetime scalar",
+        "a datetime scalar requires a datetime column",
+        "cannot compare a str column with a non-string scalar",
+        "unsupported operand for a comparison",
+    ];
+    let mut offenders = Vec::new();
+    for needle in forbidden {
+        if isin_rs.contains(needle) {
+            offenders.push(format!("isin.rs duplicates comparison error string: {needle:?}"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "isin.rs comparison owner-gate violations:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn static_gate_no_forged_arrow_max_bytes_from_remaining() {
+    let mut offenders = Vec::new();
+    for path in prod_python_files() {
+        let rel = path.strip_prefix(python_src_dir()).unwrap_or(&path).display().to_string();
+        let text = prod_source(&fs::read_to_string(&path).expect("read"));
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find("ImportOptions") {
+            let window = &rest[pos..rest.len().min(pos + 240)];
+            if window.contains("max_bytes: Some(") && window.contains("remaining") {
+                offenders.push(format!(
+                    "{rel}: ImportOptions passes local remaining() as max_bytes"
+                ));
+            }
+            rest = &rest[pos + "ImportOptions".len()..];
+        }
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains("max_bytes") && line.contains(".remaining()") {
+                offenders.push(format!(
+                    "{rel}:{}: derives max_bytes from local .remaining(): {}",
+                    idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "forged Arrow max_bytes from local remaining():\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn static_gate_numpy_output_uses_check_stride_range() {
+    let output_rs = prod_source(
+        &fs::read_to_string(python_src_dir().join("numpy_output.rs")).expect("read"),
+    );
+    assert!(
+        output_rs.contains("check_stride_range("),
+        "numpy_output.rs must validate 2-D strides through numpy_input::check_stride_range"
+    );
+}
+
+#[test]
+fn static_gate_series_describe_delegates_to_core() {
+    let reduce_rs = prod_source(
+        &fs::read_to_string(python_src_dir().join("series_reduce.rs")).expect("read"),
+    );
+    assert!(
+        reduce_rs.contains(".describe(") && reduce_rs.contains("DESCRIBE_LABELS"),
+        "series_reduce.rs must delegate describe to volas_core::Column::describe and DESCRIBE_LABELS"
     );
 }

@@ -7,8 +7,8 @@ fn exact_slice_mean_divides_before_narrowing() {
     sum.add(f64::MAX);
     sum.add(f64::MAX);
     assert_eq!(sum.clone().total(), f64::INFINITY);
-    assert_eq!(sum.mean(2), f64::MAX);
-    assert!(Exact::default().mean(0).is_nan());
+    assert_eq!(sum.divided_by(crate::wide::Wide::of(2.0)), f64::MAX);
+    assert!(Exact::default().divided_by(crate::wide::Wide::of(0.0)).is_nan());
 }
 
 #[test]

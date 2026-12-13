@@ -10,15 +10,17 @@ use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
 
 /// Bytes held in a budget or in one admitted portion of a plan.
 ///
-/// Tracks one unified ledger for `used` (`plan_committed + live StateShare bytes`)
-/// alongside the `plan_committed` sub-counter owned by [`super::BudgetScope`] and
-/// [`super::AdmittedPlan`]. `StateShare` allocations update `used` via RAII
-/// `Credit::drop`, while plan/scope charges update both `used` and `plan_committed`.
+/// Tracks one unified ledger for `used` (`plan_committed + reservation_committed +
+/// live StateShare bytes`) alongside sub-counters for `plan_committed`
+/// ([`super::BudgetScope`] / [`super::AdmittedPlan`]) and `reservation_committed`
+/// ([`super::MemoryReservation`]). `StateShare` allocations update `used` via RAII
+/// `Credit::drop`.
 #[derive(Debug)]
 pub(super) struct Capacity {
     limit: u64,
     used: AtomicU64,
     plan_committed: AtomicU64,
+    reservation_committed: AtomicU64,
 }
 
 impl Capacity {
@@ -27,6 +29,7 @@ impl Capacity {
             limit,
             used: AtomicU64::new(plan_committed),
             plan_committed: AtomicU64::new(plan_committed),
+            reservation_committed: AtomicU64::new(0),
         }
     }
 
@@ -36,6 +39,13 @@ impl Capacity {
 
     pub(super) fn plan_committed(&self) -> u64 {
         self.plan_committed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn state_committed(&self) -> u64 {
+        self.used
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.plan_committed.load(Ordering::Relaxed))
+            .saturating_sub(self.reservation_committed.load(Ordering::Relaxed))
     }
 
     pub(super) fn reserve(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
@@ -51,6 +61,21 @@ impl Capacity {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
+    pub(super) fn reserve_reservation(&self, bytes: u64) -> std::result::Result<(), u64> {
+        self.reserve(bytes, bytes)?;
+        if bytes > 0 {
+            self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refund_reservation(&self, bytes: u64) {
+        if bytes > 0 {
+            self.reservation_committed.fetch_sub(bytes, Ordering::Relaxed);
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn reserve_plan(&self, peak: u64, retained: u64) -> std::result::Result<(), u64> {
         self.reserve(peak, retained)?;
         if retained > 0 {
@@ -63,6 +88,13 @@ impl Capacity {
         if bytes > 0 {
             self.plan_committed.fetch_sub(bytes, Ordering::Relaxed);
             self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn restore_plan(&self, bytes: u64) {
+        if bytes > 0 {
+            self.plan_committed.fetch_add(bytes, Ordering::Relaxed);
+            self.used.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 }

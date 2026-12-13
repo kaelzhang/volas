@@ -51,6 +51,7 @@ pub enum CachePublication<'a> {
         source_binding: &'a CheckpointBinding,
     },
     RebindRaw(RawCheckpointRebind<'a>),
+    RebindState(RawCheckpointRebind<'a>),
 }
 
 pub struct RawCheckpointRebind<'a> {
@@ -111,16 +112,23 @@ impl LiveFrame {
                 )?;
                 let history = Anchors::default();
                 history.keep_all_in(anchors, &mut scope)?;
-                if self.frame.column_pos(name).is_some_and(|pos| {
-                    self.column_replacement_start(
-                        pos,
-                        name,
-                        Some(&values),
-                        Some((&binding_key, options)),
-                        0,
-                    )
-                    .is_some()
-                }) {
+                let rebinding_existing = self.computed.get(name).is_some_and(|meta| {
+                    meta.directive.as_ref() == &directive
+                        && meta.options == options
+                        && meta.since >= self.origin
+                });
+                if !rebinding_existing
+                    && self.frame.column_pos(name).is_some_and(|pos| {
+                        self.column_replacement_start(
+                            pos,
+                            name,
+                            Some(&values),
+                            Some((&binding_key, options)),
+                            0,
+                        )
+                        .is_some()
+                    })
+                {
                     return Err(VolasError::Value(
                         "cache installation would change its source".into(),
                     ));
@@ -253,7 +261,8 @@ impl LiveFrame {
                 states,
                 source_binding,
             } => self.publish_window_rebind(name, (from, tail), states, source_binding, budget),
-            CachePublication::RebindRaw(rebind) => self.publish_raw_rebind(name, rebind, budget),
+            CachePublication::RebindRaw(rebind) => self.publish_checkpoint_rebind(name, rebind, false, budget),
+            CachePublication::RebindState(rebind) => self.publish_checkpoint_rebind(name, rebind, true, budget),
         }
     }
 
@@ -320,10 +329,11 @@ impl LiveFrame {
         Ok(())
     }
 
-    fn publish_raw_rebind(
+    fn publish_checkpoint_rebind(
         &mut self,
         name: &str,
         rebind: RawCheckpointRebind<'_>,
+        is_state: bool,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let RawCheckpointRebind {
@@ -353,7 +363,12 @@ impl LiveFrame {
             return Err(invalid_boundary());
         }
         self.check_publication_point(&boundary, &key, options, since, vouched)?;
-        if !self.normalized_raw_boundary(old, &boundary) {
+        let boundary_ok = if is_state {
+            Self::same_state_boundary(old, &boundary)
+        } else {
+            self.normalized_raw_boundary(old, &boundary)
+        };
+        if !boundary_ok {
             return Err(invalid_boundary());
         }
         let expected_key = crate::exec_resume::history::key_for(self, &meta.directive)?;
@@ -416,6 +431,7 @@ impl LiveFrame {
             .computed
             .get_mut(name)
             .expect("validated cached column");
+        let was_raw = meta.has_raw_checkpoint();
         meta.binding_key = key;
         meta.checkpoint = Some(checkpoint);
         meta.checkpoint_lead_rows = 0;
@@ -425,8 +441,20 @@ impl LiveFrame {
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, 0, height);
+        let has_raw = meta.has_raw_checkpoint();
+        self.adjust_raw_checkpoints(was_raw, has_raw);
         budget.commit();
         Ok(())
+    }
+
+    fn same_state_boundary(old: &Checkpoint, new: &Checkpoint) -> bool {
+        let (Some(before), Some(after)) = (old.state.as_deref(), new.state.as_deref()) else {
+            return false;
+        };
+        old.raw.is_empty()
+            && new.raw.is_empty()
+            && before.len() == after.len()
+            && before.iter().zip(after).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     fn normalized_raw_boundary(&self, old: &Checkpoint, new: &Checkpoint) -> bool {
@@ -599,6 +627,8 @@ impl LiveFrame {
             raw_checkpoints: 0,
             source,
             window: None,
+            reservation: volas_core::materialization::MemoryReservation::untracked(),
+            last_owned_state_bytes: 0,
         };
         staged.replace_computed(computed);
         staged.refresh_first_computed();
@@ -611,9 +641,9 @@ impl LiveFrame {
         name: &str,
         from: usize,
     ) -> Result<(Column, [Option<StateBuffer>; 2])> {
+        let pos = self.require_column_pos(name)?;
         let meta = self.require_computed(name)?;
-        let tail =
-            crate::operands::input_column(&self.frame, name)?.slice(from, meta.valid_rows)?;
+        let tail = self.frame.columns()[pos].slice(from, meta.valid_rows)?;
         Ok((tail, [meta.state.clone(), meta.state_before_last.clone()]))
     }
 
@@ -694,6 +724,9 @@ impl LiveFrame {
             meta.note_written(&self.frame.columns()[pos], origin, from, end);
         }
         meta.valid_rows = valid;
+        if !meta.reach.history.recursive() && valid == height {
+            meta.lost = None;
+        }
         if let Some((states, staged_pending, bindings)) = staged {
             meta.attach_endpoints(states, bindings);
             if let Some(point) = staged_pending {

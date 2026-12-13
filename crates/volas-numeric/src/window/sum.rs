@@ -262,6 +262,9 @@ impl SlidingSumState<'_> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
         fn scaled_center_at(this: &SlidingSumState<'_>, unit: i32, period: f64) -> Result<Center, SpillExhausted> {
+            if let Some(special) = SlidingSumState::inf_special(this.pos_inf, this.neg_inf) {
+                return Ok(Center::exact(special / period));
+            }
             let words = match &this.mode {
                 SumMode::Scaled { exp, sum } => {
                     let (h, l) = sum.words();
@@ -305,7 +308,7 @@ pub fn try_repair_wide_means(
     for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
         if !value.is_finite() {
             sum.try_step(i, &term).map_err(|_| SpillExhausted)?;
-            *value = sum.ordered_mean(Some(budget))?.value();
+            *value = sum.ordered_mean_f64(Some(budget))?;
         }
     }
     Ok(())

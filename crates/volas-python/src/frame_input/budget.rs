@@ -476,10 +476,15 @@ impl<'py> PlannedSource<'py> {
                 "{} values changed from {priced} to {bytes} bytes after admission",
                 self.source
             ))),
-            None if bytes > self.frame_budget.remaining() => Err(crate::errors::memory_err(format!(
-                "cannot reserve {rows} str values: {bytes} bytes exceed the {} bytes the frame's other inputs leave of the host's physical memory",
-                self.frame_budget.remaining()
-            ))),
+            None => self
+                .frame_budget
+                .check_transient(rows, bytes, "str values")
+                .map_err(|_| {
+                    crate::errors::memory_err(format!(
+                        "cannot reserve {rows} str values: {bytes} bytes exceed the {} bytes the frame's other inputs leave of the host's physical memory",
+                        self.frame_budget.remaining()
+                    ))
+                }),
             _ => Ok(()),
         }
     }

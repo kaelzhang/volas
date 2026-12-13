@@ -664,20 +664,18 @@ impl ColumnPlan for PyColumnPlan<'_> {
             }
             Self::Pandas(plan) => (*plan).materialize(budget, column_name),
             Self::Arrow { input, options, .. } => input
-                .into_column(volas_arrow::ImportOptions {
-                    max_bytes: Some(u64::try_from(budget.remaining()).unwrap_or(u64::MAX)),
-                    ..options
-                })
+                .into_column_in_budget(options, &mut budget)
                 .map_err(pyerr),
             Self::ChunkedArrow {
                 value, contract, ..
-            } => crate::arrow::column_from_arrow_obj(
+            } => column_from_arrow_obj_in_budget(
                 &value,
                 volas_arrow::ImportOptions {
                     copy: true,
-                    max_bytes: Some(u64::try_from(budget.remaining()).unwrap_or(u64::MAX)),
+                    max_bytes: None,
                     nan_to_na: contract.mode(),
                 },
+                &mut budget,
             ),
             Self::PlainNdarray {
                 array,
@@ -721,4 +719,80 @@ impl ColumnPlan for PyColumnPlan<'_> {
             Self::Range { v, .. } => range_column(&v),
         }
     }
+}
+
+fn arrow_capsule_pointer(
+    cap: &Bound<'_, pyo3::types::PyCapsule>,
+    expected: &std::ffi::CStr,
+) -> PyResult<*mut std::ffi::c_void> {
+    use pyo3::types::PyCapsuleMethods;
+    let error = match cap.pointer_checked(Some(expected)) {
+        Ok(ptr) => return Ok(ptr.as_ptr()),
+        Err(error) => error,
+    };
+    // SAFETY: the capsule lives throughout this check and string formatting. No
+    // Python code runs while the name is borrowed, and this module requires the GIL.
+    let actual = cap.name()?.map(|name| unsafe { name.as_cstr() });
+    if actual == Some(expected) {
+        return Err(error);
+    }
+    let expected = expected.to_string_lossy();
+    Err(pyerr(volas_core::VolasError::Value(format!(
+        "expected an Arrow '{expected}' capsule, got {actual:?}"
+    ))))
+}
+
+/// Import an Arrow array or `pyarrow.ChunkedArray` against the caller's `MemoryBudget`,
+/// preserving its true parent cap and source rather than passing `remaining()` via `max_bytes`.
+pub(crate) fn column_from_arrow_obj_in_budget(
+    obj: &Bound<'_, PyAny>,
+    options: volas_arrow::ImportOptions,
+    budget: &mut volas_core::MemoryBudget,
+) -> PyResult<Column> {
+    use pyo3::types::{PyCapsule, PyDict};
+
+    const ARRAY_NAME: &std::ffi::CStr = c"arrow_array";
+    const SCHEMA_NAME: &std::ffi::CStr = c"arrow_schema";
+    const STREAM_NAME: &std::ffi::CStr = c"arrow_array_stream";
+
+    if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
+        let pair = method.call0()?;
+        let (schema_cap, array_cap) =
+            pair.extract::<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)>()?;
+        let schema_ptr = arrow_capsule_pointer(&schema_cap, SCHEMA_NAME)?;
+        let array_ptr = arrow_capsule_pointer(&array_cap, ARRAY_NAME)?;
+        // SAFETY: `schema_cap` and `array_cap` are valid named C-Data capsules alive
+        // across this call while the GIL serializes capsule access; the importer moves
+        // the array out and marks `array_cap` released before returning.
+        let result = unsafe {
+            volas_arrow::column_from_c_capsules_in_budget(array_ptr, schema_ptr, options, budget)
+        };
+        drop((schema_cap, array_cap));
+        return result.map_err(pyerr);
+    }
+    if let Some(pa) = crate::arrow::chunked_array_module(obj)? {
+        let fields = PyDict::new(obj.py());
+        fields.set_item("values", obj)?;
+        let table = pa.call_method1("table", (fields,))?;
+        let method = table
+            .getattr_opt("__arrow_c_stream__")?
+            .ok_or_else(|| crate::errors::type_err("expected an object with __arrow_c_stream__"))?;
+        let cap = method.call0()?.extract::<Bound<'_, PyCapsule>>()?;
+        let ptr = arrow_capsule_pointer(&cap, STREAM_NAME)?;
+        // SAFETY: a valid, named `arrow_array_stream` capsule alive across this call
+        // while the GIL serializes capsule access; `take_c_stream` moves the struct
+        // out and leaves an empty (released) struct in the capsule.
+        let stream = unsafe { volas_arrow::take_c_stream(ptr) }.map_err(pyerr)?;
+        drop(cap);
+        // SAFETY: `stream` is now exclusively owned and `Send`; `cap` is already empty.
+        return obj
+            .py()
+            .detach(move || unsafe {
+                volas_arrow::column_from_c_stream_in_budget(stream, options, budget)
+            })
+            .map_err(pyerr);
+    }
+    Err(crate::errors::type_err(
+        "expected an object with __arrow_c_array__ or a pyarrow.ChunkedArray",
+    ))
 }

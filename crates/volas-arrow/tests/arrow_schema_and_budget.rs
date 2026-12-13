@@ -3,32 +3,19 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 
 use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, ArrayRef, Date32Array, Date64Array, Decimal128Array, Decimal256Array, DictionaryArray,
-    Float64Array, Int64Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampSecondArray,
+    Float64Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use volas_arrow::{
-    column_from_arrow, column_from_c_capsules_with, owned_column_budget, schema_dtype, ArrowInput,
-    ImportOptions,
+    column_from_c_capsules_in_budget, column_from_c_stream_in_budget, owned_column_budget,
+    schema_dtype, ArrowInput, ImportOptions,
 };
-use volas_core::{DType, FloatNaNMode, VolasError};
-
-#[repr(C)]
-struct RawArray {
-    length: i64,
-    null_count: i64,
-    offset: i64,
-    n_buffers: i64,
-    n_children: i64,
-    buffers: *mut *const c_void,
-    children: *mut *mut RawArray,
-    dictionary: *mut RawArray,
-    release: Option<unsafe extern "C" fn(*mut RawArray)>,
-    private_data: *mut c_void,
-}
+use volas_core::{DType, FloatNaNMode, MemoryBudget, VolasError};
 
 #[repr(C)]
 struct RawSchema {
@@ -43,30 +30,9 @@ struct RawSchema {
     private_data: *mut c_void,
 }
 
-unsafe extern "C" fn release_array(array: *mut RawArray) {
-    // SAFETY: called by the consumer on the live struct being released.
-    unsafe { (*array).release = None };
-}
-
 unsafe extern "C" fn release_schema(schema: *mut RawSchema) {
     // SAFETY: called by the consumer on the live struct being released.
     unsafe { (*schema).release = None };
-}
-
-fn make_inline_view(text: &[u8]) -> [u8; 16] {
-    let mut v = [0u8; 16];
-    v[..4].copy_from_slice(&(text.len() as u32).to_le_bytes());
-    v[4..4 + text.len()].copy_from_slice(text);
-    v
-}
-
-fn make_outline_view(len: u32, prefix: &[u8; 4], buf_index: u32, offset: u32) -> [u8; 16] {
-    let mut v = [0u8; 16];
-    v[..4].copy_from_slice(&len.to_le_bytes());
-    v[4..8].copy_from_slice(prefix);
-    v[8..12].copy_from_slice(&buf_index.to_le_bytes());
-    v[12..16].copy_from_slice(&offset.to_le_bytes());
-    v
 }
 
 fn make_arrow_input(array: &ArrayRef) -> ArrowInput {
@@ -79,72 +45,6 @@ fn make_arrow_input(array: &ArrayRef) -> ArrowInput {
         )
     }
     .unwrap()
-}
-
-/// Producers such as DuckDB may leave arbitrary residual bytes in NULL slots of a
-/// StringView (`vu`) views buffer. The Arrow Columnar Format leaves NULL slot
-/// payloads unspecified, so C-Data validation must skip NULL slots when checking
-/// view buffer indices and ranges.
-#[test]
-fn string_view_null_slot_with_residual_bytes_imports_cleanly() {
-    let data_buf = b"hello_world_long_string";
-    let sizes: [i64; 1] = [data_buf.len() as i64];
-
-    // Row 0: valid outline string ("hello_world_long_string")
-    // Row 1: NULL slot carrying garbage out-of-range buffer index (99) and offset (999999)
-    // Row 2: valid inline string ("ok")
-    let mut views = [0u8; 16 * 3];
-    views[0..16].copy_from_slice(&make_outline_view(
-        data_buf.len() as u32,
-        b"hell",
-        0,
-        0,
-    ));
-    views[16..32].copy_from_slice(&make_outline_view(64, b"XXXX", 99, 999_999));
-    views[32..48].copy_from_slice(&make_inline_view(b"ok"));
-
-    // Validity bitmap: bit 0 = 1 (valid), bit 1 = 0 (null), bit 2 = 1 (valid) -> 0b101
-    let validity: [u8; 1] = [0b0000_0101];
-    let mut buffers: [*const c_void; 4] = [
-        validity.as_ptr().cast(),
-        views.as_ptr().cast(),
-        data_buf.as_ptr().cast(),
-        sizes.as_ptr().cast(),
-    ];
-
-    let raw = RawArray {
-        length: 3,
-        null_count: 1,
-        offset: 0,
-        n_buffers: 4,
-        n_children: 0,
-        buffers: buffers.as_mut_ptr(),
-        children: null_mut(),
-        dictionary: null_mut(),
-        release: Some(release_array),
-        private_data: null_mut(),
-    };
-    // SAFETY: `RawArray` matches `FFI_ArrowArray`'s C ABI layout; all backing buffers
-    // remain alive for the duration of the import call.
-    let mut ffi_array = unsafe { std::mem::transmute::<RawArray, FFI_ArrowArray>(raw) };
-    let ffi_schema = FFI_ArrowSchema::try_from(&DataType::Utf8View).unwrap();
-
-    // SAFETY: live C-Data pair with valid backing buffers.
-    let col = unsafe {
-        column_from_c_capsules_with(
-            (&mut ffi_array as *mut FFI_ArrowArray).cast(),
-            (&ffi_schema as *const FFI_ArrowSchema).cast(),
-            ImportOptions { copy: true, ..ImportOptions::default() },
-        )
-    }
-    .unwrap();
-
-    assert_eq!(col.len(), 3);
-    assert!(col.is_valid(0));
-    assert!(!col.is_valid(1));
-    assert!(col.is_valid(2));
-    assert_eq!(col.str_at(0), Some("hello_world_long_string"));
-    assert_eq!(col.str_at(2), Some("ok"));
 }
 
 #[test]
@@ -270,9 +170,117 @@ fn instant_sources_convert_via_typed_time_unit() {
     let d32: ArrayRef = Arc::new(Date32Array::from(vec![Some(1), None]));
     let d64: ArrayRef = Arc::new(Date64Array::from(vec![Some(5), None]));
 
-    assert_eq!(column_from_arrow(&s).unwrap().as_datetime().unwrap()[0], 2_000_000_000);
-    assert_eq!(column_from_arrow(&ms).unwrap().as_datetime().unwrap()[0], 3_000_000);
-    assert_eq!(column_from_arrow(&us).unwrap().as_datetime().unwrap()[0], 4_000);
-    assert_eq!(column_from_arrow(&d32).unwrap().as_datetime().unwrap()[0], 86_400_000_000_000);
-    assert_eq!(column_from_arrow(&d64).unwrap().as_datetime().unwrap()[0], 5_000_000);
+    let import = |arr: &ArrayRef| {
+        make_arrow_input(arr)
+            .into_column(ImportOptions::default())
+            .unwrap()
+    };
+    assert_eq!(import(&s).as_datetime().unwrap()[0], 2_000_000_000);
+    assert_eq!(import(&ms).as_datetime().unwrap()[0], 3_000_000);
+    assert_eq!(import(&us).as_datetime().unwrap()[0], 4_000);
+    assert_eq!(import(&d32).as_datetime().unwrap()[0], 86_400_000_000_000);
+    assert_eq!(import(&d64).as_datetime().unwrap()[0], 5_000_000);
+}
+
+#[test]
+fn column_from_c_capsules_in_budget_reports_parent_real_cap_not_local_remaining() {
+    let values: Vec<i64> = (0..16).collect();
+    let arr: ArrayRef = Arc::new(Int64Array::from(values.clone()));
+    let options = ImportOptions { copy: true, max_bytes: None, ..ImportOptions::default() };
+
+    // Parent budget has cap = 1024 with 960 bytes already committed (remaining = 64).
+    // Materializing 16 i64s needs 128 bytes > 64 remaining, so it must fail with
+    // VolasError::Memory citing the parent's real cap (1024), never a forged max_bytes=64.
+    let mut budget = MemoryBudget::with_cap(Some(1024));
+    {
+        let mut scope = budget.scope();
+        scope.charge_persistent(120, 960, "prior column").unwrap();
+        scope.commit();
+    }
+    assert_eq!(budget.committed(), 960);
+    assert_eq!(budget.remaining(), 64);
+
+    let (mut ffi_array, ffi_schema) = to_ffi(&arr.to_data()).unwrap();
+    // SAFETY: arrow-rs just exported a live C-Data pair.
+    let err = unsafe {
+        column_from_c_capsules_in_budget(
+            (&mut ffi_array as *mut FFI_ArrowArray).cast(),
+            (&ffi_schema as *const FFI_ArrowSchema).cast(),
+            options,
+            &mut budget,
+        )
+    }
+    .unwrap_err();
+    match &err {
+        VolasError::Memory(msg) => {
+            assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
+            assert!(!msg.contains("max_bytes"), "must not forge max_bytes label: {msg}");
+            assert!(!msg.contains("of 64 bytes"), "must not report local remaining 64 as cap: {msg}");
+        }
+        other => panic!("expected VolasError::Memory, got {other:?}"),
+    }
+    assert_eq!(budget.committed(), 960);
+
+    // Importing within budget charges the 128 materialized bytes directly to the caller budget.
+    let mut ok_budget = MemoryBudget::with_cap(Some(1024));
+    let (mut ffi_array, ffi_schema) = to_ffi(&arr.to_data()).unwrap();
+    // SAFETY: arrow-rs just exported a live C-Data pair.
+    let col = unsafe {
+        column_from_c_capsules_in_budget(
+            (&mut ffi_array as *mut FFI_ArrowArray).cast(),
+            (&ffi_schema as *const FFI_ArrowSchema).cast(),
+            options,
+            &mut ok_budget,
+        )
+    }
+    .unwrap();
+    assert_eq!(col.as_i64().unwrap(), values.as_slice());
+    assert_eq!(ok_budget.committed(), 128);
+}
+
+#[test]
+fn column_from_c_stream_in_budget_reports_parent_real_cap_and_charges_budget() {
+    let make_stream = || {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from((0..8).collect::<Vec<i64>>())) as ArrayRef],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from((8..16).collect::<Vec<i64>>())) as ArrayRef],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(b1), Ok(b2)], schema);
+        FFI_ArrowArrayStream::new(Box::new(reader))
+    };
+    let options = ImportOptions { copy: true, max_bytes: None, ..ImportOptions::default() };
+
+    let mut budget = MemoryBudget::with_cap(Some(1024));
+    {
+        let mut scope = budget.scope();
+        scope.charge_persistent(120, 960, "prior column").unwrap();
+        scope.commit();
+    }
+    // SAFETY: fresh valid stream owned by this test.
+    let err = unsafe { column_from_c_stream_in_budget(make_stream(), options, &mut budget) }
+        .unwrap_err();
+    match &err {
+        VolasError::Memory(msg) => {
+            assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
+            assert!(!msg.contains("max_bytes"), "must not forge max_bytes label: {msg}");
+            assert!(!msg.contains("of 64 bytes"), "must not report local remaining 64 as cap: {msg}");
+        }
+        other => panic!("expected VolasError::Memory, got {other:?}"),
+    }
+    assert_eq!(budget.committed(), 960);
+
+    let mut ok_budget = MemoryBudget::with_cap(Some(1024));
+    // SAFETY: fresh valid stream owned by this test.
+    let col = unsafe { column_from_c_stream_in_budget(make_stream(), options, &mut ok_budget) }
+        .unwrap();
+    let expected: Vec<i64> = (0..16).collect();
+    assert_eq!(col.as_i64().unwrap(), expected.as_slice());
+    assert_eq!(ok_budget.committed(), 128);
 }

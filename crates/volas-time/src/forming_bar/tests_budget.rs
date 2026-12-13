@@ -60,11 +60,11 @@ fn fold_batch_into_tight_budget_failure_leaves_target_bar_and_budget_unchanged()
         .unwrap();
     let fold_only = probe_budget.committed();
 
-    // Pre-seed budget with a non-zero baseline and enough headroom for fold_batch_checked's
-    // transient peak, but strictly less than retained_delta + rows_bytes (so the persistent
-    // charge before publish must fail).
+    // Pre-seed budget with a non-zero baseline and strictly less than the final
+    // forming-bar reservation required after folding `incoming` (emitted rows are
+    // transient peak only; persistent reservation equals final retained bytes).
     let baseline = 128_u128;
-    let cap = (baseline + fold_only + 1024) as u64;
+    let cap = (baseline + fold_only.saturating_sub(1)) as u64;
     let mut tight = MemoryBudget::with_cap(Some(cap));
     {
         let mut s = tight.scope();

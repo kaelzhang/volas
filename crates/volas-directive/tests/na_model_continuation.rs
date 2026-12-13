@@ -646,7 +646,7 @@ fn install_for_step(data: &mut LiveFrame, text: &str, options: IndicatorOptions)
 
 fn advance_one(data: &mut LiveFrame, node: &Ast) -> volas_core::Result<Option<Scalar>> {
     let position = (data.height() - 1, data.origin());
-    volas_directive::advance_cached(data, CACHE, node, position, None)
+    volas_directive::advance_cached_in_budget(data, CACHE, node, position, None, &mut volas_core::MemoryBudget::host_default())
 }
 
 fn assert_cache_endpoints(data: &LiveFrame, node: &Ast, options: IndicatorOptions) {

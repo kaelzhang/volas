@@ -120,14 +120,37 @@ impl<T> NumpyCells<'_, T> {
 pub(crate) fn numpy_output<'py, T: Element>(out: &Bound<'py, PyAny>, what: &str) -> PyResult<Option<NumpyOutput<'py, T>>> {
     let Ok(array) = out.cast::<PyArray2<T>>() else { return Ok(None) };
     let size = std::mem::size_of::<T>() as isize;
-    let whole = array.strides().iter().all(|s| s % size == 0);
+    let strides = array.strides();
+    let shape = array.shape();
+    let whole = strides.iter().all(|s| s % size == 0);
     if !(array.data() as usize).is_multiple_of(std::mem::align_of::<T>()) || !whole {
         return Err(crate::errors::val_err(format!(
             "{what} must be an aligned array whose strides are whole elements; pass a regular array"
         )));
     }
+    let (rows, columns) = (shape[0], shape[1]);
+    let (row_step, column_step) = (strides[0], strides[1]);
+    if row_step == isize::MIN || column_step == isize::MIN {
+        return Err(crate::errors::val_err(format!(
+            "{what} stride exceeds the addressable range"
+        )));
+    }
+    if rows > 0 && columns > 0 {
+        crate::numpy_input::check_stride_range(rows, row_step, what)?;
+        crate::numpy_input::check_stride_range(columns, column_step, what)?;
+        let row_span = (rows - 1) as isize * row_step;
+        let col_span = (columns - 1) as isize * column_step;
+        if row_span.checked_add(col_span).is_none()
+            || row_span.checked_sub(col_span).is_none()
+            || col_span.checked_sub(row_span).is_none()
+        {
+            return Err(crate::errors::val_err(format!(
+                "{what} stride exceeds the addressable range"
+            )));
+        }
+    }
     let writing = array.try_readwrite().map_err(|_| crate::errors::val_err(format!("{what} must be writeable")))?;
-    if aliased(array.shape(), array.strides()) {
+    if aliased(shape, strides) {
         return Err(crate::errors::val_err(format!(
             "{what} reaches one element through two indices (a zero or overlapping stride); pass an array that holds every cell once"
         )));

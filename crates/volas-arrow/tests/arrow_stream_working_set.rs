@@ -1,3 +1,6 @@
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
+use ffi_helpers::{column_from_c_capsules_with, frame_from_c_stream_with};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::c_int;
@@ -13,7 +16,7 @@ use arrow_buffer::{i256, Buffer, MutableBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    column_from_c_capsules_with, frame_from_c_stream_with, ArrowInput, FFI_ArrowArray,
+    ArrowInput, FFI_ArrowArray,
     FFI_ArrowArrayStream, FFI_ArrowSchema, ImportOptions,
 };
 use volas_core::{text_cast_price, Column, ColumnView, DType, Result, TextCastCell, VolasError};

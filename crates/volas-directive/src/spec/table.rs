@@ -11,7 +11,6 @@ use volas_compute::metadata as ind;
 use volas_time::TimeFrame;
 
 use super::*;
-use crate::types::ArgValue;
 
 /// Bound argument `i` as a period / count, in reach arithmetic.
 fn n(a: &[ArgValue], i: usize) -> Rows {
@@ -196,13 +195,13 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .lookback(|a| m1(n(a, 0).max(n(a, 1)).max(n(a, 2)).max(n(a, 3)))),
         ("tr", None) => line(&[], &["high", "low", "close"]).step().fixed_lookback(1),
         ("atr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
-        ("llv", None) => line(const { &[p_req()] }, &["low"]).lookback(|a| m1(n(a, 0))),
+        ("llv", None) => line(const { &[p_req()] }, &["low"]).step().lookback(|a| m1(n(a, 0))),
         ("hhv", None) => line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))),
         // donchian: required period — 20 (Turtle) is common, but so are 10 / 55, so no
         // single dominant default.
         ("donchian", None) => line(const { &[p_req()] }, &["high", "low"]).lookback(|a| m1(n(a, 0))),
-        ("donchian", Some("upper")) => line(const { &[p_req()] }, &["high"]).lookback(|a| m1(n(a, 0))),
-        ("donchian", Some("lower")) => line(const { &[p_req()] }, &["low"]).lookback(|a| m1(n(a, 0))),
+        ("donchian", Some("upper")) => line(const { &[p_req()] }, &["high"]).step().lookback(|a| m1(n(a, 0))),
+        ("donchian", Some("lower")) => line(const { &[p_req()] }, &["low"]).step().lookback(|a| m1(n(a, 0))),
         // hv: window (stddev of log returns — needs >= 2), bar time frame, trading days
         // per year (>= 1: 0/negative puts 0/NaN under sqrt), and minutes of trading per
         // day (1440: a 24 h market). The annualization is `exec::hv_annualization`.
@@ -473,7 +472,7 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .reads_past_lookback()
             .step()
             .lookback(|a| m1(n(a, 0))),
-        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).rows().resume_rows(0).lookback(|a| m1(n(a, 0))),
+        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
         ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("bop", None) => line(&[], &["open", "high", "low", "close"]).step(),
         // Linear-regression family: window >= 2 (a regression slope requires at least two points).

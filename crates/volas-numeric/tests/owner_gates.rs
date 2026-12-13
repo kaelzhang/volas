@@ -94,3 +94,135 @@ fn decay_does_not_define_wide_ema_seed() {
     let numeric = fs::read_to_string(&path).expect("read scale/decay.rs");
     assert!(!numeric.contains("fn wide_ema_seed"), "cascade warm-up belongs to the indicator kernel");
 }
+
+fn has_pub_fn(source: &str, fn_name: &str) -> bool {
+    let stripped = prod_source(source);
+    let tokens = tokenize_rust(&stripped);
+    for (idx, &(_, tok)) in tokens.iter().enumerate() {
+        if tok == Token::Ident("pub")
+            && matches!(tokens.get(idx + 1), Some((_, Token::Ident("fn"))))
+            && matches!(tokens.get(idx + 2), Some((_, Token::Ident(name))) if *name == fn_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_pub_fn_by_value_self(source: &str, fn_name: &str) -> bool {
+    let stripped = prod_source(source);
+    let tokens = tokenize_rust(&stripped);
+    for (idx, &(_, tok)) in tokens.iter().enumerate() {
+        if tok == Token::Ident("pub")
+            && matches!(tokens.get(idx + 1), Some((_, Token::Ident("fn"))))
+            && matches!(tokens.get(idx + 2), Some((_, Token::Ident(name))) if *name == fn_name)
+            && matches!(tokens.get(idx + 3), Some((_, Token::Punct(b'('))))
+            && matches!(tokens.get(idx + 4), Some((_, Token::Ident("self"))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn no_dead_infallible_wrappers_reintroduced() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let forbidden: &[(&str, &[&str])] = &[
+        ("wide.rs", &["negated", "add_product"]),
+        ("exact.rs", &["add_exact"]),
+        ("exact/center.rs", &["of"]),
+        ("algebra.rs", &["try_value_minus_mean"]),
+        ("window/wide_ring.rs", &["push", "step", "has_nonfinite"]),
+        ("window/wide_ring/codec.rs", &["max_words", "encode_into", "decode"]),
+    ];
+    let mut violations = Vec::new();
+    for &(rel, names) in forbidden {
+        let content = fs::read_to_string(src.join(rel)).expect("read numeric source");
+        for &name in names {
+            if has_pub_fn(&content, name) {
+                violations.push(format!("{rel}: dead infallible wrapper `pub fn {name}` reintroduced"));
+            }
+        }
+    }
+    let exact_src = fs::read_to_string(src.join("exact.rs")).expect("read exact.rs");
+    if has_pub_fn_by_value_self(&exact_src, "mean") {
+        violations.push("exact.rs: dead infallible wrapper `Exact::mean(self, ..)` reintroduced".to_string());
+    }
+    assert!(
+        violations.is_empty(),
+        "dead infallible wrappers must not be reintroduced:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Independent exact `Wide` reference for `n * Σx² - (Σx)² = (n - 1) * Σx² - 2 * Σ_{i<j} x_i x_j`.
+fn exact_wide_comoment_reference(window: &[f64]) -> volas_numeric::wide::Wide {
+    use volas_numeric::wide::{Wide, WideSum};
+    let n = window.len();
+    let mut total = WideSum::default();
+    for (i, &xi) in window.iter().enumerate() {
+        let wx = Wide::of(xi);
+        for _ in 1..n {
+            total.try_add_float_product_bounded(wx, wx).unwrap();
+        }
+        let neg_two_x = (-wx).scale_pow2(1);
+        for &xj in &window[i + 1..] {
+            total.try_add_float_product_bounded(neg_two_x, Wide::of(xj)).unwrap();
+        }
+    }
+    total.compress();
+    total.try_rounded_wide().unwrap()
+}
+
+#[test]
+fn unanchored_variance_try_moment_matches_exact_wide_reference_across_mixed_scales() {
+    use volas_numeric::window::UnanchoredVariance;
+    use volas_numeric::SpillBudget;
+
+    let budget = SpillBudget::new(u128::MAX);
+    let mut rng = 0xd1b5_4a32_d192_ed03_u64;
+    let mut next_f64 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mant = ((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        mant * 2.0 - 1.0
+    };
+    let scale_exps = [-120i32, -52, -16, -5, 0, 5, 16, 52, 120];
+
+    for window in [2usize, 3, 5, 7] {
+        let mut series = Vec::with_capacity(32);
+        for k in 0..32 {
+            let exp = scale_exps[(k * 3 + window) % scale_exps.len()];
+            series.push(next_f64() * 2.0_f64.powi(exp));
+        }
+        // Inject a near-constant cluster to test cancellation fallback.
+        series[12] = 12345.6789;
+        series[13] = 12345.6789 + 1e-11;
+        series[14] = 12345.6789 - 1e-11;
+        series[15] = 12345.6789;
+
+        let mut full = UnanchoredVariance::with_budget(Some(&budget));
+        for i in (window - 1)..series.len() {
+            full.try_advance(i, window, series.len(), &|j| series[j]).unwrap();
+            let got_full = full.try_moment().unwrap();
+
+            let slice = &series[i + 1 - window..=i];
+            let mut solo = UnanchoredVariance::with_budget(Some(&budget));
+            solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
+            let got_solo = solo.try_moment().unwrap();
+
+            let expected = exact_wide_comoment_reference(slice);
+            assert_eq!(
+                (got_full.parts().0.to_bits(), got_full.parts().1),
+                (expected.parts().0.to_bits(), expected.parts().1),
+                "full mismatch at window={window}, row={i}"
+            );
+            assert_eq!(
+                (got_solo.parts().0.to_bits(), got_solo.parts().1),
+                (expected.parts().0.to_bits(), expected.parts().1),
+                "solo mismatch at window={window}, row={i}"
+            );
+        }
+    }
+    assert_eq!(budget.live_bytes(), 0);
+}

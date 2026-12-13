@@ -68,7 +68,7 @@ fn raw(carried: &LiveContinuation, at: usize, columns: Vec<(String, Column)>) ->
 }
 
 fn state(carried: &LiveContinuation, at: usize, words: Vec<f64>) -> Checkpoint {
-    Checkpoint::with_state(proof(carried, at), words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state(proof(carried, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 fn admit(_: &Ast, _: Carried<'_>) -> bool { true }
@@ -188,7 +188,7 @@ fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_publish
     let mut df = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
     df.set_computed_pending("m", Some(point.clone())).unwrap();
     let rejected = df.set_computed("x", directive(), reach(2));
-    assert_eq!(df.take_computed_pending("m", 3).unwrap(), Some(point));
+    assert_eq!(df.take_computed_pending_in("m", 3, &mut volas_core::MemoryBudget::host_default()).unwrap(), Some(point));
     assert!(matches!(rejected, Err(VolasError::Value(_))));
     round_trip_role_change(&df);
 }

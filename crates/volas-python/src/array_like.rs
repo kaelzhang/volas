@@ -457,6 +457,35 @@ pub(crate) fn dtype_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
     })
 }
 
+/// Whether `v`'s `dtype` is an unsigned 64-bit integer dtype (NumPy `uint64`, pandas
+/// `UInt64Dtype`, or PyArrow `uint64`).
+pub(crate) fn is_uint64_dtype(v: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Some(dtype) = numpy_dtype(v)? {
+        return Ok(NumpyKind::of_dtype(&dtype) == NumpyKind::Unsigned && dtype.itemsize() == 8);
+    }
+    let Some(dtype) = v.getattr_opt("dtype")? else {
+        return Ok(false);
+    };
+    if dtype_kind(v)? == Some(NumpyKind::Unsigned) {
+        if let Some(itemsize) = dtype.getattr_opt("itemsize")? {
+            if let Ok(int_obj) = itemsize.cast::<PyInt>() {
+                if matches!(py_int_range(int_obj), PyIntRange::Exact(8)) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let Some(pa_dt) = dtype.getattr_opt("pyarrow_dtype")? {
+        if let Some(pa) = loaded_module(v.py(), "pyarrow")? {
+            return pa
+                .getattr("types")?
+                .call_method1("is_uint64", (pa_dt,))?
+                .is_truthy();
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `v` is a NumPy scalar (`numpy.generic`), checked against NumPy's own type —
 /// never through `__class__`.
 pub(crate) fn is_numpy_scalar(v: &Bound<'_, PyAny>) -> bool {

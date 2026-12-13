@@ -381,10 +381,18 @@ and return `VolasError::Memory` before exceeding it:
   effective ceiling, currently committed bytes, and remaining capacity.
 
 In streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), `committed()`
-equals the bytes the live objects charged to this budget currently hold: each
-streaming entry commits the signed net change in resident bytes, so head
-compaction or period rollover that drops rows refunds those bytes back into
-`remaining()`, and a failed operation leaves `committed()` unchanged.
+tracks the bytes held by the live objects attached to this budget: each live
+object (including derived objects from `try_clone`, `slice_rows`, `bounded`,
+and `Cumulator::into_parts`) holds a reservation resized to its retained bytes
+(with copy-on-write shared buffers counted conservatively per holder) and
+refunded automatically when dropped, so head compaction, period rollover, or
+dropping a derived object returns those bytes to `remaining()`. Returned
+detached snapshots (`Cumulator::frame`, `Cumulator::last`, and emitted
+`FormingBar` rows) check transient peak admission without leaving a permanent
+charge. A failed operation leaves `committed()` unchanged, except
+`LiveFrame::refresh_cached(None, budget)`, which commits each refreshed
+computed column as it succeeds and retains the bytes of columns already
+published before a later column fails.
 
 ```rust
 use volas::MemoryBudget;
@@ -500,7 +508,7 @@ assert!(bad.is_err());
   `RangeLabels`, `DType`, `Element`, `Scalar`, `Tz`, `ZoneRules`, `Validity`,
   `RowGroups`, `CombineOp`, `MemoryBudget`, `IndicatorOptions`, `Clock`,
   `NanPolicy`, `ReductionOptions`, `LiveFrame`, `Result`, `VolasError`,
-  `IoFailure`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
+  `IoFailure`, `ValueConflict`), CSV IO (`read_csv`, `ReadCsvOptions`, `write_csv`,
   `write_csv_path`, `WriteCsvOptions`, `FloatFormat`), and `TimeFrame`;
 - `directive` — `parse` / `execute` / `stringify` / `lookback`, `Ast`,
   `Render`, and `LiveFrame`;

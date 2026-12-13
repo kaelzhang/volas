@@ -39,7 +39,7 @@ pub(super) fn checked_len(len: usize, count: usize, sparse: bool) -> Option<usiz
 impl SlidingWideSum {
     /// Maximum frame words. Use compact pricing only for input domains proved
     /// to never promote, including transient update terms.
-    pub fn max_words(window: usize, compact_only: bool) -> Option<usize> {
+    pub(super) fn max_words(window: usize, compact_only: bool) -> Option<usize> {
         Self::compact_storage(window)?;
         let compact = checked_len(window, COMPACT_TERMS, false)?;
         if compact_only {
@@ -61,7 +61,7 @@ impl SlidingWideSum {
 
     /// Write the entire frame in caller-owned storage. A wrong-size buffer
     /// is rejected before any word is written.
-    pub fn encode_into(&self, words: &mut [f64]) -> Result<(), WideWindowError> {
+    pub(super) fn encode_into(&self, words: &mut [f64]) -> Result<(), WideWindowError> {
         let records = self.expansion_count();
         let sparse_mode = self.sparse.is_active();
         if checked_len(self.len(), records, sparse_mode) != Some(words.len()) {
@@ -92,7 +92,7 @@ impl SlidingWideSum {
     /// Restore one exact frame. Validate its arithmetic and classification
     /// against the queue before returning live state. Indexed cursors belong
     /// to callers and are not part of this FIFO frame.
-    pub fn decode(window: usize, words: &[f64], storage: usize) -> Result<Self, WideWindowError> {
+    pub(super) fn decode(window: usize, words: &[f64], storage: usize) -> Result<Self, WideWindowError> {
         Self::max_words(window, false).ok_or(WideWindowError::Invalid)?;
         let header = words.first_chunk::<HEADER>().ok_or(WideWindowError::Invalid)?;
         let &[mode, len, head, nan, positive_inf, negative_inf, negative_zero, lo, hi] = header;

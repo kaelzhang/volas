@@ -31,7 +31,7 @@ fn replay_live_refuses_the_retained_copy_without_consuming_the_checkpoint() {
     let live = LiveFrame::new(df.clone()).unwrap();
     let checkpoint = Checkpoint::with_state(
         binding(&live, &node, 0, 8),
-        state.clone().try_into().unwrap(),
+        volas_compute::StateWords::from_vec_in(state.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap(),
     )
     .unwrap();
     let cap = super::super::plan::test_workspace(size_of_val(state.as_slice()) * 2 - 1);
@@ -64,7 +64,7 @@ fn chain_live_refuses_to_grow_the_copy_beside_retained_words() {
     let live = LiveFrame::new(df.clone()).unwrap();
     let checkpoint = Checkpoint::with_state(
         binding(&live, &node, 0, df.height()),
-        state.clone().try_into().unwrap(),
+        volas_compute::StateWords::from_vec_in(state.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap(),
     )
     .unwrap();
     let words = checkpoint.state.as_deref().unwrap();
@@ -183,7 +183,7 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
     let sealed = capture(&df, &node, 10, Default::default())
         .unwrap()
         .unwrap();
-    assert!(sealed.state.is_some() && replay(&df, &node, &sealed, 20, 0).unwrap().is_some());
+    assert!(sealed.state.is_some() && replay_in_budget(&df, &node, &sealed, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     assert!(live
         .checkpoint_binding(own.binding().key.clone(), Default::default(), 0, usize::MAX)
         .is_err());
@@ -196,12 +196,12 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
     wrong_row_count.at = 2;
     for cp in [raw_off_end, state_off_end, wrong_row_count] {
         assert!(
-            replay(&df, &node, &cp, 20, 0).unwrap().is_none(),
+            replay_in_budget(&df, &node, &cp, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "at {}",
             cp.at
         );
         assert!(
-            replay_live(&df, &node, &cp, 20, 0).unwrap().is_none(),
+            replay_live_in_budget(&df, &node, &cp, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "at {}",
             cp.at
         );
@@ -239,7 +239,7 @@ fn checkpoint_admission_enforces_state_xor_raw_and_exact_column_set() {
     assert!(!admits_checkpoint(&ema, &mixed));
     assert!(!admits_checkpoint(
         &ema,
-        &Checkpoint::with_state(binding(&live, &ema, 0, 4), vec![99.0].try_into().unwrap())
+        &Checkpoint::with_state(binding(&live, &ema, 0, 4), volas_compute::StateWords::from_vec_in(vec![99.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
             .unwrap()
     ));
     assert!(admits_checkpoint(
@@ -330,7 +330,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     .unwrap()
     .is_none());
     let seeded_cp =
-        Checkpoint::with_state(raw_cp.binding().clone(), vec![1.0].try_into().unwrap()).unwrap();
+        Checkpoint::with_state(raw_cp.binding().clone(), volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(replay_raw_in(
         Frame::live(&tail_short, &ws),
         &node,
@@ -516,7 +516,7 @@ fn replay_raw_seals_pending_checkpoint_for_deferred_prefix_directives() {
         assert_eq!(kept.at, pending);
         let (after, _) = replay_in(Frame::live(&tail, &ws), &node, &kept, tail.height(), 0)
             .unwrap()
-            .expect("sealed pending checkpoint must replay newly selected period 8");
+            .expect("sealed pending checkpoint must replay_in_budget newly selected period 8");
         assert_eq!(after.to_f64_vec().unwrap(), expected[pending + 1..]);
     }
 }
@@ -550,7 +550,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
             no_history.raw_rows = 0;
             assert!(!admits_checkpoint(&node, &no_history));
             let mut mixed = cp.clone();
-            mixed.state = Some(vec![1.0].try_into().unwrap());
+            mixed.state = Some(volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap());
             mixed.raw_rows = 1;
             assert!(!admits_checkpoint(&node, &mixed));
 
@@ -667,7 +667,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         assert!(matches!(res, Err(VolasError::Memory(_))), "{res:?}");
     }
 
-    // Deferred prefix directive over physical memory propagates MemoryError through replay_live and replay_raw_anchors.
+    // Deferred prefix directive over physical memory propagates MemoryError through replay_live_in_budget and replay_raw_anchors.
     let mavp = crate::parse("ma:550@(mavp:2,3,1@(1),(2))").unwrap();
     let full =
         LiveFrame::new(DataFrame::from_columns(vec![], vec![], over_raw + 1).unwrap()).unwrap();
@@ -682,7 +682,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         Err(VolasError::Memory(_))
     ));
 
-    // Unbacked zero-column frame over working-set budget refuses direct execution and state replay without allocating.
+    // Unbacked zero-column frame over working-set budget refuses direct execution and state replay_in_budget without allocating.
     let huge = DataFrame::from_columns(vec![], vec![], over_work).unwrap();
     assert!(matches!(
         crate::execute(&huge, &ema, Default::default()),
@@ -708,11 +708,11 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        replay(&huge, &ema, &state_cp, over_work, 0),
+        replay_in_budget(&huge, &ema, &state_cp, over_work, 0, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 
-    // Semantic failures in join_raw / replay still decline cleanly as Ok(None).
+    // Semantic failures in join_raw / replay_in_budget still decline cleanly as Ok(None).
     let df_f64 = LiveFrame::new(
         DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0; 5])], None).unwrap(),
     )
@@ -818,7 +818,6 @@ fn replay_raw_anchors_refuses_huge_zero_column_frames_before_allocating_marks() 
 #[test]
 fn known_checkpoint_batches_allocate_only_their_proof_slots() {
     use std::sync::Arc;
-    use volas_compute::StateWords;
     let frame = LiveFrame::new(
         DataFrame::new(
             vec!["input".into()],
@@ -837,7 +836,7 @@ fn known_checkpoint_batches_allocate_only_their_proof_slots() {
         .unwrap(),
     )
     .unwrap();
-    let words = StateWords::try_from(vec![1.25]).unwrap();
+    let words = volas_compute::StateWords::from_vec_in(vec![1.25], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let key: Arc<str> = Arc::from("ema");
     for count in [0usize, 1, 11, 32, 33, 391] {
         let records = (0..count)
@@ -849,7 +848,7 @@ fn known_checkpoint_batches_allocate_only_their_proof_slots() {
             })
             .collect::<Vec<_>>();
         let output = Vec::with_capacity(count);
-        let points = Checkpoint::with_state_batch(output, count, records).unwrap();
+        let points = Checkpoint::with_state_batch_in(output, count, records, &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(points.len(), count);
         assert_eq!(
             Checkpoint::binding_storage_for_batch(count),
@@ -868,7 +867,7 @@ fn known_checkpoint_batches_allocate_only_their_proof_slots() {
             #[cfg(target_pointer_width = "64")]
             assert_eq!(
                 std::mem::size_of::<Checkpoint>(),
-                9 * std::mem::size_of::<usize>()
+                8 * std::mem::size_of::<usize>()
             );
         }
         for (at, point) in points.iter().enumerate() {
@@ -893,8 +892,7 @@ fn known_checkpoint_batches_allocate_only_their_proof_slots() {
 fn checkpoint_batch_rejects_inconsistent_records() {
     use crate::live::{CheckpointBinding, CheckpointPhase, SourceGeneration};
     use std::sync::Arc;
-    use volas_compute::StateWords;
-    let state = StateWords::try_from(vec![1.0]).unwrap();
+    let state = volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let proof = CheckpointBinding {
         key: Arc::from("ema"),
         options: Default::default(),
@@ -905,15 +903,16 @@ fn checkpoint_batch_rejects_inconsistent_records() {
     };
     let key = proof.key.clone();
     let record = || Ok((proof.clone(), state.clone()));
-    assert!(Checkpoint::with_state_batch(Vec::with_capacity(2), 2, [record()]).is_err());
-    assert!(Checkpoint::with_state_batch(Vec::new(), 0, [record()]).is_err());
-    assert!(Checkpoint::with_state_batch(Vec::new(), 1, [record()]).is_err());
+    assert!(Checkpoint::with_state_batch_in(Vec::with_capacity(2), 2, [record()], &mut volas_core::MemoryBudget::host_default()).is_err());
+    assert!(Checkpoint::with_state_batch_in(Vec::new(), 0, [record()], &mut volas_core::MemoryBudget::host_default()).is_err());
+    assert!(Checkpoint::with_state_batch_in(Vec::new(), 1, [record()], &mut volas_core::MemoryBudget::host_default()).is_err());
     let mut invalid = proof.clone();
     invalid.history_start = 8;
-    assert!(Checkpoint::with_state_batch(
+    assert!(Checkpoint::with_state_batch_in(
         Vec::with_capacity(2),
         2,
-        [record(), Ok((invalid, state))]
+        [record(), Ok((invalid, state))],
+        &mut volas_core::MemoryBudget::host_default(),
     )
     .is_err());
     assert_eq!(

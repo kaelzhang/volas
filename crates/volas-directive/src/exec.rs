@@ -362,7 +362,7 @@ fn execute_inputs(ops: &Operands, cmd: &crate::exec_resume::BoundCommand) -> Res
 pub use crate::exec_resume::{
     capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns,
     execute_for_cache, execute_resume, execute_with_states_and_anchors,
-    execute_with_states_and_anchors_in, replay, replay_live, WithCheckpoints, WithStates,
+    execute_with_states_and_anchors_in, replay_in_budget, replay_live_in_budget, WithCheckpoints, WithStates,
 };
 pub use crate::exec_resume::{validate_checkpoint_record, validate_state_record_by};
 
@@ -913,7 +913,7 @@ mod tests {
             let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
             // At the beginning of history there can be no incoming checkpoint.
             let binding = live.checkpoint_binding(key, options, 0, first.max(1)).unwrap();
-            let point = crate::live::Checkpoint::with_state(binding, words.try_into().unwrap()).unwrap();
+            let point = crate::live::Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
             assert!(execute_resume(&df, &node, &point, first..df.height(), 0, options,
                 &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{text}");
         };
@@ -934,7 +934,7 @@ mod tests {
             let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
             let options = IndicatorOptions::default();
             let binding = live.checkpoint_binding(key, options, 0, 5).unwrap();
-            let malformed = crate::live::Checkpoint::with_state(binding, vec![1.0].try_into().unwrap()).unwrap();
+            let malformed = crate::live::Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
             assert!(execute_resume(&df, &node, &malformed, 5..6, 0, options,
                 &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
         }

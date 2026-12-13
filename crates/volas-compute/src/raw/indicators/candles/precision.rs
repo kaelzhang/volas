@@ -28,10 +28,11 @@ fn plain_candle_mean(s: Setting, bars: [&[f64]; 4], i: usize) -> f64 {
     let terms = (i - s.avg_period..i).map(|row| range_at(s.range, o, h, l, c, row));
     let count = s.avg_period as f64;
     if terms.clone().all(f64::is_finite) {
-        let sum = Csum::of(terms.clone());
         // `s.avg_period <= 10` is a small fixed candle constant; `ExactExpansion`
         // lifts once into a single `Box<Partials<Wide>>` (~512B), never spilling further.
         let fixed = SpillBudget::new(2048);
+        let sum = Csum::try_of(terms.clone(), Some(&fixed))
+            .expect("candle avg_period <= 10 fits fixed O(1) box");
         volas_numeric::algebra::try_mean_in(&sum, count, || terms.map(|x| (1.0, x)), &fixed)
             .expect("candle avg_period <= 10 fits fixed O(1) box")
     } else {

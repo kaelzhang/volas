@@ -147,7 +147,6 @@ fn execute_resume_seven_arg_contract() {
     assert_eq!(next.at, 9);
 }
 
-
 #[test]
 fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
     let base = DataFrame::new(
@@ -169,7 +168,6 @@ fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
     assert!(live.is_computed("ema:3"));
     assert_eq!(live.data_frame().expect("data").width(), 2);
 
-    // Appending rows past drop_bound marks computed columns stale and auto-compacts down to capacity.
     let extra = DataFrame::new(
         vec!["close".into(), "volume".into()],
         vec![Column::f64(vec![7.0, 8.0]), Column::f64(vec![70.0, 80.0])],
@@ -181,7 +179,6 @@ fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
     assert_eq!(live.frame().height(), 4);
     assert_eq!(live.origin(), 4);
 
-    // Dropping an input column automatically drops dependent computed columns.
     let dropped = live.drop_columns(&["close".into()]).expect("drop_columns");
     assert!(!dropped.frame().has_column("close"));
     assert!(!dropped.is_computed("ema:3"));

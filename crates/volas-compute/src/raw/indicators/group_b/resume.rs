@@ -108,7 +108,7 @@ pub(super) fn wvad_wide(
         return Ok(0.0);
     }
     let spill = crate::admission::admit_wide_spill(1, workspace, live)?;
-    let memory = |err| crate::admission::spill_error(workspace, "wvad quotient recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "wvad quotient recovery");
     let mut term = volas_numeric::quotient::QuotientSum::default();
     let mut location = volas_numeric::wide::WideSum::of(c);
     let mut range = volas_numeric::wide::WideSum::of(h);
@@ -245,7 +245,7 @@ fn coppock_step_from(
     let mut staged = [0.0; WMA_STATE];
     let budget = volas_numeric::SpillBudget::new(workspace.remaining_for(1, live)?);
     let value = wma_row_in(w, row, &sum, state, &mut staged, Some(&budget))
-        .map_err(|err| crate::admission::spill_error(workspace, "weighted moving average recovery", err))?;
+        .map_err(|_| crate::admission::spill_error(workspace, "weighted moving average recovery"))?;
     let Some(value) = value else {
         return Ok(None);
     };
@@ -283,7 +283,7 @@ pub(super) fn relative_vigor_row[const BOUNDED: bool]::[BOUNDED](
     let (n_num, rest) = staged.split_at_mut(S);
     let n_den = rest;
     let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
-    let memory = |err| crate::admission::spill_error(workspace, "rvi recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "rvi recovery");
     let Some(num) = kernels::sma_step(n, row, |j| swma4_at(co, j), &state[..S], n_num, &spill).map_err(memory)? else { return Ok(None); };
     let Some(den) = kernels::sma_step(n, row, |j| swma4_at(hl, j), &state[S..2 * S], n_den, &spill).map_err(memory)? else { return Ok(None); };
     next[..2 * S].copy_from_slice(&staged);

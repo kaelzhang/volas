@@ -869,7 +869,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ledger_b6_tests {
+mod syntax_edge_tests {
     use super::*;
 
     #[test]

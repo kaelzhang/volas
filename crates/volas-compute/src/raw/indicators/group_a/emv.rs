@@ -215,7 +215,7 @@ fn emv_window_wide_at(
 ) -> volas_core::Result<f64> {
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
-    let memory = |err| crate::admission::spill_error(workspace, "emv quotient recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "emv quotient recovery");
     let mut sum = QuotientSum::default();
     for i in row + 1 - n..=row {
         if i == 0 {
@@ -311,7 +311,7 @@ pub(crate) fn emv_step_at(
         state,
         next,
         &spill,
-    ).map_err(|err| crate::admission::spill_error(workspace, "emv quotient recovery", err))? else {
+    ).map_err(|_| crate::admission::spill_error(workspace, "emv quotient recovery"))? else {
         return Ok(None);
     };
     Ok(Some(if value.is_finite() || row + 1 < period {

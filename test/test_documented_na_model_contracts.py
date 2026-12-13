@@ -294,17 +294,23 @@ def test_rsv_warmup_parse_dates_arrow_borrow_and_cumulation_grid_docs_match_runt
 
 def test_migration_and_interop_docs_cover_error_classes_and_float_widths():
     migration = (_REPO / "docs" / "migration-3-to-4.md").read_text(encoding="utf-8")
+    migration_flat = " ".join(migration.split())
     for cls_name in volas.errors.__all__:
         assert f"`{cls_name}`" in migration
     for variant in (
         "UnsupportedDType",
+        "Key",
+        "Overflow",
         "PrecisionLoss",
         "InvalidCastValue",
+        "Memory",
         "Directive",
+        "Io",
+        "ValueConflict",
     ):
         assert f"`{variant}" in migration
     assert "SafeRescaleNotApplicable" not in migration
-    assert "`VolasError` adds four variants over 3.0.4:" in migration
+    assert "adds nine variants over 3.0.4:" in migration_flat
 
     interop = " ".join(
         (_REPO / "docs" / "interop.md").read_text(encoding="utf-8").split()

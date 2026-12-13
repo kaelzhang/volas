@@ -136,12 +136,6 @@ impl Exact {
         shift_wide_exp(odd, power) as f32
     }
 
-    /// Divide the exact sum by the sample size, rounding the quotient once.
-    /// A zero count returns NaN.
-    pub fn mean(self, count: usize) -> f64 {
-        self.divided_by(Wide::of(count as f64))
-    }
-
     #[cfg(test)]
     pub(crate) fn partials_spilled(&self) -> bool {
         self.partials_len() > crate::partials::INLINE
@@ -199,7 +193,7 @@ impl<'a> ExactExpansion<'a> {
         }
     }
 
-    pub(crate) fn try_add(&mut self, x: f64) -> Result<(), SpillExhausted> {
+    pub fn try_add(&mut self, x: f64) -> Result<(), SpillExhausted> {
         if !x.is_finite() {
             self.special += x;
             return Ok(());
@@ -208,6 +202,21 @@ impl<'a> ExactExpansion<'a> {
             grow_wide(partials, Wide::of(x))
         } else {
             self.grow(x)
+        }
+    }
+
+    /// Add `a·b` as its rounded value and rounding error under the expansion's budget.
+    #[inline]
+    pub fn try_add_prod(&mut self, a: f64, b: f64) -> Result<(), SpillExhausted> {
+        if !a.is_finite() || !b.is_finite() {
+            return self.try_add(a * b);
+        }
+        let (product, error) = two_prod(a, b);
+        if product_error_lost(product, a, b) || product.is_infinite() {
+            self.try_add_product(a, b)
+        } else {
+            self.try_add(product)?;
+            self.try_add(error)
         }
     }
 
@@ -465,6 +474,30 @@ impl Csum {
         })
     }
 
+    /// Budgeted counterpart of [`settle`](Self::settle): returns `fast` when every
+    /// sum is already exact, otherwise initializes `K` [`ExactExpansion`] accumulators
+    /// under `budget`, populates them via `slow`, and reads canonical [`Csum`] words
+    /// under the same budget.
+    #[inline]
+    pub fn try_settle<'a, const K: usize>(
+        fast: [Csum; K],
+        budget: Option<&'a SpillBudget>,
+        slow: impl FnOnce(&mut [ExactExpansion<'a>; K]) -> Result<(), SpillExhausted>,
+    ) -> Result<[Self; K], SpillExhausted> {
+        if fast.iter().all(Csum::is_exact) {
+            return Ok(fast);
+        }
+        let mut acc = std::array::from_fn(|_| ExactExpansion::with_budget(budget));
+        slow(&mut acc)?;
+        let mut out = fast;
+        for k in 0..K {
+            if !out[k].exact {
+                out[k] = Self::try_from_exact(&acc[k])?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Construct a compensated sum from already-canonical `(sum, comp, exact)` words.
     #[inline(always)]
     pub fn from_parts(sum: f64, comp: f64, exact: bool) -> Self {
@@ -475,6 +508,12 @@ impl Csum {
     pub fn from_exact(expansion: &Exact) -> Self {
         let (sum, comp, exact) = expansion.csum_words();
         Self { sum, comp, exact }
+    }
+
+    /// Read the rounded value and its remainder from a budgeted expansion.
+    pub fn try_from_exact(expansion: &ExactExpansion<'_>) -> Result<Self, SpillExhausted> {
+        let (sum, comp, exact) = expansion.try_csum_words()?;
+        Ok(Self { sum, comp, exact })
     }
 
     /// Add `x`: TwoSum of `sum + x`, its exact error into `comp`, that add checked.
@@ -522,12 +561,6 @@ impl Csum {
     pub fn add_pair(&mut self, (hi, lo): (f64, f64)) {
         self.add(hi);
         self.add(lo);
-    }
-
-    /// Add an exact expansion's canonical words. If two words cannot hold the
-    /// expansion, the result is marked inexact and needs the original terms.
-    pub fn add_exact(&mut self, other: &Exact) {
-        self.add_sum(&Self::from_exact(other));
     }
 
     /// Subtract another compensated sum — both its words. Exact only if `other` is.

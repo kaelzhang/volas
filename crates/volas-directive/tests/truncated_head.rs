@@ -10,7 +10,7 @@ mod matrix;
 
 use volas_core::{Column, DataFrame, MemoryBudget};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_directive::exec::{capture, execute, execute_resume, replay};
+use volas_directive::exec::{capture, execute, execute_resume, replay_in_budget};
 use volas_directive::PreparedCache;
 use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::lookback::{lookback, reach};
@@ -61,7 +61,7 @@ fn operands(text: &str) -> usize {
 const LINES: [&str; 6] = [
     "ema:5 >< ema:10",
     "ema:5 >< close",
-    "llv:5@(ema:3)",
+    "alma:5@(ema:3)",
     "ema:5@(llv:5)",
     "ema:5@(llv:5@(ema:3))",
     "ma:3@(ema:4) // hhv:6@(ema:2)",
@@ -148,7 +148,7 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
         let cp = capture(&df, &node, CUT, options)
             .unwrap()
             .unwrap_or_else(|| panic!("{text}: no checkpoint"));
-        let raw = options.window_clock == Clock::Observations && text.contains("llv:");
+        let raw = options.window_clock == Clock::Observations && text.contains("alma:");
         assert_eq!(cp.state.is_none(), raw, "{text}");
         // A raw observation checkpoint supplies the complete prefix itself.
         for lead in 0..need {
@@ -163,7 +163,7 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
             );
             if raw || lead >= inputs {
                 result.unwrap_or_else(|e| {
-                    panic!("{text}: replay declined with {lead} lead rows: {e}")
+                    panic!("{text}: replay_in_budget declined with {lead} lead rows: {e}")
                 });
                 let got = short
                     .frame()
@@ -174,16 +174,16 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
                 assert_eq!(
                     bits(&got),
                     whole[CUT..],
-                    "{text}: a replay with {lead} of {need} lead rows"
+                    "{text}: a replay_in_budget with {lead} of {need} lead rows"
                 );
             } else {
                 assert!(
                     result.is_err(),
-                    "{text}: a replay with {lead} of {need} lead rows must decline"
+                    "{text}: a replay_in_budget with {lead} of {need} lead rows must decline"
                 );
             }
         }
-        // the rows it reads: exact, and so is the replay continued from its checkpoint
+        // the rows it reads: exact, and so is the replay_in_budget continued from its checkpoint
         let mut held =
             truncated_with_checkpoint(&full, text, &node, options, cp.clone(), CUT, need);
         held.replay_cached(
@@ -202,8 +202,8 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
             .unwrap();
         assert_eq!(bits(&got), whole[CUT..], "{text}");
         let mid = CUT + 17;
-        let (head, cp2) = replay(&df, &node, &cp, mid, 0).unwrap().unwrap();
-        let (tail, _) = replay(&df, &node, &cp2, ROWS, 0).unwrap().unwrap();
+        let (head, cp2) = replay_in_budget(&df, &node, &cp, mid, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
+        let (tail, _) = replay_in_budget(&df, &node, &cp2, ROWS, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         let joined: Vec<_> = bits(&head).into_iter().chain(bits(&tail)).collect();
         assert_eq!(joined, whole[CUT..], "{text}: chained");
     }
@@ -227,7 +227,7 @@ fn a_resume_over_a_frame_missing_the_rows_it_reads_declines() {
         let state = capture(&df, &node, CUT, options)
             .unwrap()
             .unwrap_or_else(|| panic!("{text}: no state"));
-        let raw = options.window_clock == Clock::Observations && text.contains("llv:");
+        let raw = options.window_clock == Clock::Observations && text.contains("alma:");
         assert_eq!(state.state.is_none(), raw, "{text}");
         for lead in 0..=need {
             let mut part =
@@ -308,7 +308,7 @@ fn a_history_starting_at_the_frame_is_continued_from_its_first_rows() {
     }
 }
 
-/// A replay over no rows gives no values — of the directive's own dtype: a truth line's
+/// A replay_in_budget over no rows gives no values — of the directive's own dtype: a truth line's
 /// empty column is boolean, as its values are.
 #[test]
 fn a_replay_over_no_rows_keeps_the_directives_dtype() {
@@ -327,7 +327,7 @@ fn a_replay_over_no_rows_keeps_the_directives_dtype() {
         let cp = capture(&df, &node, CUT, Default::default())
             .unwrap()
             .unwrap();
-        let (none, same) = replay(&df, &node, &cp, CUT, 0).unwrap().unwrap();
+        let (none, same) = replay_in_budget(&df, &node, &cp, CUT, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         assert_eq!(
             (none.len(), none.dtype(), same.at),
             (0, dtype, cp.at),

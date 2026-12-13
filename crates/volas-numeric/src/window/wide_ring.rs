@@ -1,5 +1,6 @@
 //! Exact sums over a retained FIFO, with resumable numeric state.
 
+#[cfg(test)]
 mod codec;
 mod indexed;
 mod sparse;
@@ -10,7 +11,7 @@ pub use indexed::SlidingWideSums;
 
 use std::mem::size_of;
 
-use crate::wide::{Wide, WideSum};
+use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{charge, shifted::NonFinite};
@@ -161,11 +162,6 @@ impl SlidingWideSum {
         self.values.capacity() * size_of::<Wide>() + COMPACT_BYTES + self.sparse.capacity_bytes()
     }
 
-    /// Add one value and discard the oldest when full.
-    pub fn push(&mut self, value: Wide) {
-        self.try_push(value).expect("wide window advance");
-    }
-
     /// Add one value under the storage limit, leaving the active state unchanged on error.
     pub fn try_push(&mut self, value: Wide) -> Result<(), WideWindowError> {
         self.prepare(value)?;
@@ -246,12 +242,6 @@ impl SlidingWideSum {
         }
     }
 
-    /// Bring the window to an indexed row, replaying only new rows or restarting
-    /// at the tail after a gap at least as long as the window.
-    pub fn step(&mut self, row: usize, at: impl FnMut(usize) -> Wide) {
-        self.try_step(row, at).expect("wide window advance");
-    }
-
     /// Advance using the ring's admitted allowance. A refused push leaves the
     /// cursor at that row so the caller can retry without duplicating terms.
     pub fn try_step(
@@ -293,17 +283,31 @@ impl SlidingWideSum {
         self.read(1)
     }
 
-    pub(super) fn ordered_mean(&self, budget: Option<&SpillBudget>) -> Result<Wide, SpillExhausted> {
+    /// Single-rounded `f64` mean of the retained window under `budget`, avoiding
+    /// intermediate 53-bit `Wide` rounding when the quotient falls in the subnormal range.
+    pub(super) fn ordered_mean_f64(&self, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
         if self.cursor.counts.special.any() {
-            Ok(Wide::of(self.cursor.counts.special.special()))
+            Ok(self.cursor.counts.special.special())
         } else if self.is_empty() {
-            Ok(Wide::of(0.0))
+            Ok(0.0)
         } else if self.cursor.counts.negative_zero == self.len() {
-            Ok(Wide::of(-0.0))
+            Ok(-0.0)
         } else if self.sparse.is_active() {
-            Ok(self.sparse.mean(self.len()))
+            let wide = self.sparse.mean(self.len());
+            if (-1076..=-1023).contains(&wide.parts().1) {
+                let mut exact = WideExpansion::with_budget(budget);
+                for &v in &self.values[..self.len()] {
+                    if v.is_finite() && !v.is_zero() {
+                        exact.try_add_bounded(v)?;
+                    }
+                }
+                exact.compress();
+                exact.try_divided_by_wide_in(Wide::of(self.len() as f64), budget)
+            } else {
+                Ok(wide.value())
+            }
         } else {
-            self.sum.ordered_mean(self.len(), budget)
+            self.sum.try_divided_by_wide_in(Wide::of(self.len() as f64), budget)
         }
     }
 
@@ -319,11 +323,6 @@ impl SlidingWideSum {
         } else {
             self.sum.compact_mean::<{ COMPACT_TERMS + 4 }>(count)
         }
-    }
-
-    /// Whether the retained window has any infinite or NaN values.
-    pub fn has_nonfinite(&self) -> bool {
-        self.cursor.counts.special.any()
     }
 
     /// Number of values currently retained.

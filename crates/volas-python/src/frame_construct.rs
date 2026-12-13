@@ -119,10 +119,14 @@ impl PyDataFrame {
         let tzv = tz_from_py(tz)?;
         let mut budget = volas_core::MemoryBudget::host_default();
         let inner = self.read()?.tz_localize(Some(tzv.clone()), &mut budget).map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Rezone(&|bars| {
-            let mut b = volas_core::MemoryBudget::host_default();
-            bars.tz_localize(Some(tzv.clone()), &mut b)
-        }))
+        self.derive_new_series_in(
+            inner,
+            TfDerivation::Rezone(&|bars| {
+                let mut b = volas_core::MemoryBudget::host_default();
+                bars.tz_localize(Some(tzv.clone()), &mut b)
+            }),
+            &mut budget,
+        )
     }
 
     /// Tag the index's zone directly (interop-internal): `from_pandas` imports a
@@ -560,7 +564,7 @@ impl PyDataFrame {
                 drop(data);
                 df
             };
-            return Self::from_parts(df, Some(Box::new(tf))).bounded(bounds);
+            return Self::from_parts(df, Some(Box::new(tf))).bounded(bounds, &mut budget);
         }
         if cumulators.is_some() {
             return Err(crate::errors::val_err("cumulators requires time_frame"));
@@ -573,6 +577,6 @@ impl PyDataFrame {
             }
             tf => tf,
         };
-        Self::from_parts(df, tf).bounded(bounds)
+        Self::from_parts(df, tf).bounded(bounds, &mut budget)
     }
 }

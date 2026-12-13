@@ -172,13 +172,15 @@ pub fn accbands_band_pass(
     if !finite {
         let live = out.capacity() as u128 * 8;
         let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-        if let Err(err) = volas_numeric::window::try_repair_wide_means(
+        if volas_numeric::window::try_repair_wide_means(
             &mut out,
             period,
             &spill,
             |i| accband_wide(high[i], low[i], upper),
-        ) {
-            return Err(crate::admission::spill_error(workspace, "accbands recovery", err));
+        )
+        .is_err()
+        {
+            return Err(crate::admission::spill_error(workspace, "accbands recovery"));
         }
     }
     Ok(out)
@@ -219,7 +221,7 @@ pub(crate) fn accbands_step_at(
     period: usize, upper: bool, row: usize, get: impl Fn(usize) -> [f64; 2], state: &[f64], next: &mut [f64],
     budget: &volas_numeric::SpillBudget, workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Option<f64>> {
-    let memory = |err| crate::admission::spill_error(workspace, "acceleration band recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "acceleration band recovery");
     let Some(value) = kernels::sma_step(period, row, |j| {
         let [high, low] = get(j);
         accband_edge::<false>(high, low, upper)

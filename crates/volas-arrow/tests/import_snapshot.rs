@@ -1,9 +1,12 @@
 //! Every Rust foreign import entry point borrows by default and offers explicit owned snapshots.
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
 use volas_core::ColumnView;
 use std::ffi::c_void;
 use std::sync::Arc;
 use arrow_array::{ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, TimestampNanosecondArray};
 use volas_arrow::*;
+use ffi_helpers::{column_from_arrow, column_from_arrow_with, column_from_c_capsules_with, frame_from_c_stream_with};
 use volas_core::Column;
 
 fn borrowed(c: &Column) -> bool {
@@ -90,5 +93,5 @@ fn negative_foreign_string_offsets_are_rejected_before_any_read() {
         )
     };
     let error = column_from_arrow(&(Arc::new(a) as ArrayRef)).unwrap_err();
-    assert!(error.to_string().contains("outside"));
+    assert!(error.to_string().contains("offset[0] (-1)"), "{error}");
 }

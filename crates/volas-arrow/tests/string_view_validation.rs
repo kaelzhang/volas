@@ -3,7 +3,7 @@ use std::ptr::{null, null_mut};
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_schema::DataType;
-use volas_arrow::{column_from_c_capsules_with, ImportOptions};
+use volas_arrow::{ArrowInput, ImportOptions};
 use volas_core::{DType, VolasError};
 
 #[repr(C)]
@@ -68,34 +68,13 @@ fn import_utf8_view(
     let ffi_schema = FFI_ArrowSchema::try_from(&DataType::Utf8View).unwrap();
 
     // SAFETY: live C-Data pair with valid backing buffers.
-    unsafe {
-        column_from_c_capsules_with(
+    let input = unsafe {
+        ArrowInput::from_c_capsules(
             (&mut ffi_array as *mut FFI_ArrowArray).cast(),
             (&ffi_schema as *const FFI_ArrowSchema).cast(),
-            ImportOptions { copy: true, ..ImportOptions::default() },
         )
-    }
-}
-
-/// `string_views_valid` must decode raw 16-byte view headers via native-endian
-/// `u128::to_ne_bytes()` (never `to_le_bytes()`, which reverses bytes on big-endian hosts).
-#[test]
-fn string_views_valid_uses_native_endian_byte_decoding() {
-    let ffi_src = include_str!("../src/ffi.rs");
-    let (_, after_sig) = ffi_src
-        .split_once("fn string_views_valid(")
-        .expect("string_views_valid function must exist in ffi.rs");
-    let body = after_sig
-        .split_once("\nfn ")
-        .map_or(after_sig, |(head, _)| head);
-    assert!(
-        !body.contains("to_le_bytes()"),
-        "string_views_valid must not call to_le_bytes() on host-endian u128"
-    );
-    assert!(
-        body.contains("to_ne_bytes()"),
-        "string_views_valid must decode u128 views via to_ne_bytes()"
-    );
+    }?;
+    input.into_column(ImportOptions { copy: true, ..ImportOptions::default() })
 }
 
 #[test]
@@ -172,4 +151,44 @@ fn string_views_valid_accepts_valid_views_and_rejects_bad_utf8_or_prefix() {
         matches!(err, VolasError::Value(ref msg) if msg.contains("Mismatch between embedded prefix")),
         "expected prefix mismatch error, got {err:?}"
     );
+}
+
+/// Producers such as DuckDB may leave arbitrary residual bytes in NULL slots of a
+/// StringView (`vu`) views buffer. The Arrow Columnar Format leaves NULL slot
+/// payloads unspecified, so C-Data validation must skip NULL slots when checking
+/// view buffer indices and ranges.
+#[test]
+fn string_view_null_slot_with_residual_bytes_imports_cleanly() {
+    let data_buf = b"hello_world_long_string";
+    let sizes: [i64; 1] = [data_buf.len() as i64];
+
+    // Row 0: valid outline string ("hello_world_long_string")
+    // Row 1: NULL slot carrying garbage out-of-range buffer index (99) and offset (999999)
+    // Row 2: valid inline string ("ok")
+    let mut views = [0u8; 16 * 3];
+    views[0..16].copy_from_slice(&make_outline_view(
+        data_buf.len() as u32,
+        b"hell",
+        0,
+        0,
+    ));
+    views[16..32].copy_from_slice(&make_outline_view(64, b"XXXX", 99, 999_999));
+    views[32..48].copy_from_slice(&make_inline_view(b"ok"));
+
+    // Validity bitmap: bit 0 = 1 (valid), bit 1 = 0 (null), bit 2 = 1 (valid) -> 0b101
+    let validity: [u8; 1] = [0b0000_0101];
+    let mut buffers: [*const c_void; 4] = [
+        validity.as_ptr().cast(),
+        views.as_ptr().cast(),
+        data_buf.as_ptr().cast(),
+        sizes.as_ptr().cast(),
+    ];
+
+    let col = import_utf8_view(3, 1, 0, &mut buffers).unwrap();
+    assert_eq!(col.len(), 3);
+    assert!(col.is_valid(0));
+    assert!(!col.is_valid(1));
+    assert!(col.is_valid(2));
+    assert_eq!(col.str_at(0), Some("hello_world_long_string"));
+    assert_eq!(col.str_at(2), Some("ok"));
 }

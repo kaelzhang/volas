@@ -144,8 +144,9 @@ impl LiveFrame {
             .values()
             .map(ComputedMeta::state_bytes)
             .sum::<u128>();
+        let mut budget = MemoryBudget::host_default();
         let mut workspace =
-            StateWorkspace::admit_host("continuation snapshots", resident, snapshot_bytes)?;
+            StateWorkspace::admit("continuation snapshots", resident, snapshot_bytes, &mut budget)?;
         let computed: Vec<ComputedContinuation> = names
             .iter()
             .filter_map(|name| Some((name, self.computed.get(name.as_str())?)))
@@ -174,7 +175,7 @@ impl LiveFrame {
                         .map(|point| {
                             let mut snapshot = point.copy_in(&mut workspace)?;
                             if snapshot.binding().covered.end < self.origin + height {
-                                snapshot.set_phase(CheckpointPhase::Closed)?;
+                                snapshot.set_phase_in(CheckpointPhase::Closed, &mut budget)?;
                             }
                             Ok::<_, VolasError>(snapshot)
                         })
@@ -190,7 +191,7 @@ impl LiveFrame {
             .map(Checkpoint::source_rows);
         let source_history = self
             .source
-            .select(retained.clone(), hidden, &mut MemoryBudget::host_default())?
+            .select(retained.clone(), hidden, &mut budget)?
             .snapshot()?;
         source_history.validate(retained)?;
         Ok(LiveContinuation {

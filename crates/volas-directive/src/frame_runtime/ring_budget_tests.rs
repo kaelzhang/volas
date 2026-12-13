@@ -71,7 +71,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     data.append_rows(&frame(&[Some(31.0)]), &mut MemoryBudget::host_default())
         .unwrap();
     let row = data.height() - 1;
-    assert!(advance_cached(&mut data, CACHE, &node, (row, 0), None).unwrap().is_some());
+    assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 
     data.append_rows(&frame(&[Some(27.0)]), &mut MemoryBudget::host_default())
         .unwrap();

@@ -304,7 +304,7 @@ fn steady_updates_do_not_copy_window_width() {
             restored.compact_to(width + 12, &mut MemoryBudget::host_default()).unwrap();
             assert_endpoints(&frame, &restored);
             let state = endpoints(&frame).state.unwrap();
-            let point = Checkpoint::with_state(state.binding, state.words.try_into().unwrap()).unwrap();
+            let point = Checkpoint::with_state(state.binding, volas_compute::StateWords::from_vec_in(state.words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
             assert!(validate_checkpoint_record(&node, &point.binding().key,
                 Default::default(), point.binding().history_start, &point).is_ok());
             for target in [&mut frame, &mut restored] {

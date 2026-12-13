@@ -116,13 +116,13 @@ impl<'a> VarianceRecovery<'a> {
                         }
                     }
                 })
-                .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?;
+                .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?;
             self.first = first;
             self.end = end;
         }
         self.moment
             .try_moment()
-            .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
+            .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
     }
 }
 
@@ -415,9 +415,7 @@ impl<'a> SlidingReduction<'a> {
             std::iter::once(WindowClass::scalar(left)).chain(right.map(WindowClass::scalar)),
         );
         if class == WindowClass::Nan && self.options.nan_policy == NanPolicy::Raise {
-            return Err(VolasError::Value(
-                "NaN in a participating window observation".into(),
-            ));
+            return Err(crate::missing::nan_input_error_at_row(row));
         }
         let (x, y) = if matches!(class, WindowClass::Finite)
             && !matches!(
@@ -502,14 +500,14 @@ impl<'a> SlidingReduction<'a> {
                 }
                 Accumulator::Pair(sums, _) => sums
                     .try_update((entry.x, entry.y), entering, this.reduction == Reduction::Corr)
-                    .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?,
+                    .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?,
                 Accumulator::Power(sums, _) => {
                     let result = if this.reduction == Reduction::Kurt {
                         sums.try_update::<true>(entry.x, entering)
                     } else {
                         sums.try_update::<false>(entry.x, entering)
                     };
-                    result.map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?;
+                    result.map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?;
                 }
             }
             Ok(())
@@ -573,10 +571,10 @@ impl<'a> SlidingReduction<'a> {
                         values.extend(this.rows.iter().filter(|entry| entry.class == WindowClass::Finite)
                             .map(|entry| (entry.x, entry.y)));
                         super::pair::direct_present(values, minimum, statistic, Some(this.spill))
-                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
+                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     } else {
                         sums.try_read(statistic)
-                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
+                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     };
                     Scalar::F64(value)
                 }
@@ -591,13 +589,13 @@ impl<'a> SlidingReduction<'a> {
                             super::moments::direct_present::<true>(values, normalized, minimum, Some(this.spill))
                         } else {
                             super::moments::direct_present::<false>(values, normalized, minimum, Some(this.spill))
-                        }.map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
+                        }.map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     } else if kurtosis {
                         sums.try_read::<true>()
-                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
+                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     } else {
                         sums.try_read::<false>()
-                            .map_err(|err| crate::admission::spill_error(this.workspace, "window expansion scratch", err))?
+                            .map_err(|_| crate::admission::spill_error(this.workspace, "window expansion scratch"))?
                     };
                     Scalar::F64(value)
                 }

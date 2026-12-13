@@ -539,7 +539,7 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
 
 ### to_datetime(obj, unit='ns', format=None, *, errors='raise', nan_to_na=None) -> Series
 
-将数字 epoch 或时间文本转换成 datetime Series。NA 保持缺失。有效 NaN 时默认抛出 `InvalidCastValueError`（`ValueError`），单元格解析失败时抛出 `ValueError`，`errors="coerce"` 仅将这两种情况置为 NA；超范围纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。先检查选项，再解析单元格。`nan_to_na=True` 可在解析前将有效 NaN 转为 NA。浮点 epoch 用 `to_datetime` 解析，原生浮点列的 datetime `astype` 会抛出 `TypeError`。
+将数字 epoch 或时间文本转换成 datetime Series。NA 保持缺失。有效 NaN 时默认抛出 `InvalidCastValueError`（`ValueError`），小数秒超过纳秒精度（第 10 位起含非零数字）时抛出 `PrecisionLossError`（`ValueError`），单元格解析失败时抛出 `ValueError`，`errors="coerce"` 仅将这三种情况置为 NA；超范围纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。先检查选项，再解析单元格。`nan_to_na=True` 可在解析前将有效 NaN 转为 NA。浮点 epoch 用 `to_datetime` 解析，原生浮点列的 datetime `astype` 会抛出 `TypeError`。
 
 - **obj** 要转换的值：数值 epoch、datetime 字符串，或已经是 datetime 的 `Series`（原样返回）。
 - **unit?** `str = 'ns'` 用于**数值**输入的 epoch 单位（亚单位的小数部分会被保留，和 `pd.to_datetime` 一样）。为以下之一：
@@ -547,8 +547,8 @@ df = read_csv('data.tsv', sep='\t', header=False,  # 无表头 -> '0'..'n-1'
   - `'ms'`——毫秒
   - `'us'`——微秒
   - `'ns'`——纳秒（默认）
-- **format?** `str | None = None` 为**字符串**输入指定 `strftime` / `strptime` 格式，`None` 时自动推断。偏移量（`%z` / `%:z`）使值成为绝对时刻，可用 `Z` 表示 UTC，也可以直接接下一个格式字段。省略的日期字段取 `1900-01-01` 的对应值，省略的时间字段取零，`%I` 未配 `%p` 时按上午解析。两位年份在 69 处分界。`%s` 读取有符号的 epoch 秒，`%f` 读取一到九位的秒的小数部分（`.5` 为半秒），省略整秒时仍保留小数秒。`%f` 格式化时只输出六位，会截去亚微秒部分。要保留纳秒，请在完整日期、时间及所需的时区偏移格式中使用 `%9f` 或 `%.f`。`%Z`（时区*名字*）抛出 `ValueError`，请改用数字偏移量。
-- **errors?** 仅限关键字 `Literal["raise", "coerce"] = "raise"`：`"raise"` 在遇到有效 NaN 时抛出 `InvalidCastValueError`（`ValueError`）、解析失败时抛出 `ValueError`；`"coerce"` 仅将这两种情况的单元格标记为 NA。超范围纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。选项校验先于单元格解析。
+- **format?** `str | None = None` 为**字符串**输入指定 `strftime` / `strptime` 格式，`None` 时自动推断。偏移量（`%z` / `%:z`）使值成为绝对时刻，可用 `Z` 表示 UTC，也可以直接接下一个格式字段。省略的日期字段取 `1900-01-01` 的对应值，省略的时间字段取零，`%I` 未配 `%p` 时按上午解析。两位年份在 69 处分界。`%s` 读取有符号的 epoch 秒，`%f`（以及自动推断、`%.f` / `%+` 的小数秒）读取秒的小数部分（`.5` 为半秒）：前九位及任意尾随零按精确值接受，第 10 位起含非零数字时抛出 `PrecisionLossError`（`ValueError`，`errors="coerce"` 下置为 NA），省略整秒时仍保留小数秒。`%f` 格式化时只输出六位，会截去亚微秒部分。要保留纳秒，请在完整日期、时间及所需的时区偏移格式中使用 `%9f` 或 `%.f`。`%Z`（时区*名字*）抛出 `ValueError`，请改用数字偏移量。
+- **errors?** 仅限关键字 `Literal["raise", "coerce"] = "raise"`：`"raise"` 在遇到有效 NaN 时抛出 `InvalidCastValueError`（`ValueError`）、小数秒第 10 位起含非零数字时抛出 `PrecisionLossError`（`ValueError`）、解析失败时抛出 `ValueError`；`"coerce"` 仅将这三种情况的单元格标记为 NA。超范围纪元（含 `±inf`）在两种模式下均抛出 `OutOfBoundsError`（`OverflowError`）。选项校验先于单元格解析。
 - **nan_to_na?** 仅限关键字 `bool | None = None`：设为 `True` 时，在解析前将输入中的有效 NaN 转为 NA。
 
 带偏移（`…+08:00`）的字符串和数字 epoch 表示绝对瞬时。偏移可以跟在时间或日期之后（`2024-01-01+08:00`）。设为索引后，先用 `tz_localize('UTC')` 锚定瞬时，再用 `tz_convert` 选择显示时区。无偏移的字符串保留原挂钟字段，需要按当地挂钟时间解读时可直接使用 `tz_localize(zone)`。参见[时区](#时区)。

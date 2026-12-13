@@ -471,12 +471,12 @@ fn adding_an_expansion_reports_a_third_word_that_will_not_fit() {
     exact.add(1.0);
     exact.add(2.0f64.powi(-60));
     let mut sum = Csum::default();
-    sum.add_exact(&exact);
+    sum.add_sum(&Csum::from_exact(&exact));
     assert_eq!(sum.words(), (1.0, 2.0f64.powi(-60)));
     assert!(sum.is_exact());
     exact.add(2.0f64.powi(-120));
     let mut sum = Csum::default();
-    sum.add_exact(&exact);
+    sum.add_sum(&Csum::from_exact(&exact));
     assert!(!sum.is_exact());
 }
 

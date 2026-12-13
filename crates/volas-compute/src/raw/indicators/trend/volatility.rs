@@ -128,7 +128,11 @@ fn atr_decay_span(
 #[cold]
 #[inline(never)]
 fn atr_seed_wide(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Atr {
-    let sum = volas_numeric::exact::Csum::of((1..=period).map(|i| tr_lowered([high[i], low[i], close[i - 1]])));
+    let sum = volas_numeric::exact::Csum::try_of(
+        (1..=period).map(|i| tr_lowered([high[i], low[i], close[i - 1]])),
+        None,
+    )
+    .expect("unbudgeted expansion cannot exhaust spill budget");
     Atr::from_lowered(sum.mean(period as f64))
 }
 

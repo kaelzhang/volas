@@ -2,7 +2,7 @@
 
 use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
-use volas_numeric::exact::{Csum, comoment, spread};
+use volas_numeric::exact::{Csum, comoment};
 
 impl WindowSpec {
     pub(super) fn project_scalar_tail(self, math: Math, newest: Sample, clock: Clock, history_start: usize,
@@ -300,7 +300,7 @@ impl WindowSpec {
                         let mut sum = Numerator::default();
                         WindowSpec::visit_triangle_inner_means(inner, this.period, |i| get(i).values[0].unwrap(),
                             budget, |mean| sum.add_product(mean, 1))
-                            .map_err(|err| crate::admission::spill_error(workspace, "TRIMA recovery", err))?;
+                            .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
                         sum.mean([outer, 1])
                     };
                     if rounded.abs() > f64::MIN_POSITIVE || this.period == 1 {
@@ -323,13 +323,22 @@ impl WindowSpec {
                         (newest.values[0].unwrap(), 0.0)
                     } else {
                         let k = math.sums[4].words().0;
-                        let (mean, centered) = spread(count, &math.sums[0], k, &math.sums[1]);
-                        if math.sums[..2].iter().all(Csum::is_exact) && volas_numeric::ieee::trusted(centered) {
-                            (mean, (centered / count).sqrt())
-                        } else {
-                            volas_numeric::window::try_window_shifted_mean_std_in(rows(), k, math.len, 0, budget)
-                                .map_err(|err| crate::admission::spill_error(workspace, "Bollinger recovery", err))?
-                        }
+                        crate::raw::kernels::read_shifted_mean_std(
+                            &[math.sums[0], math.sums[1]],
+                            k,
+                            math.len,
+                            0,
+                            || {
+                                volas_numeric::window::try_window_shifted_mean_std_in(
+                                    rows(),
+                                    k,
+                                    math.len,
+                                    0,
+                                    budget,
+                                )
+                                .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))
+                            },
+                        )?
                     };
                     crate::raw::indicators::project_bollinger(mean, std, times, line, rows(), this.period, flat)
                 }

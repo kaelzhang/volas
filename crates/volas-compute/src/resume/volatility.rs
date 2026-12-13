@@ -39,16 +39,25 @@ impl VolatilityActivity {
     ) -> Result<Option<f64>> {
         let minimum = codec.seed_rows();
         let seen = self.seen.saturating_add(1).min(minimum);
-        if !codec.is_memoryless_tr() && (self.poisoned || values.iter().any(|value| value.is_nan())) {
+        let immediate_nan = values[0].is_nan()
+            || values[1].is_nan()
+            || (values[2].is_nan() && (!codec.is_atr() || seen < minimum));
+        if !codec.is_memoryless_tr() && (self.poisoned || immediate_nan) {
             self.poisoned = true;
             self.seed = Vec::new();
             self.live = None;
             self.seen = seen;
             return Ok((seen == minimum).then_some(f64::NAN));
         }
+        let defer_poison = !codec.is_memoryless_tr() && codec.is_atr() && values[2].is_nan();
         if let Some(mut live) = self.live {
             let value = codec.advance_typed(&mut live, values, elapsed)?;
-            self.live = Some(live);
+            if defer_poison {
+                self.poisoned = true;
+                self.live = None;
+            } else {
+                self.live = Some(live);
+            }
             return Ok(Some(value));
         }
         if seen < minimum {
@@ -58,13 +67,20 @@ impl VolatilityActivity {
             return Ok(None);
         }
         let resident = self.seed.capacity() as u128 * size_of::<[f64; 3]>() as u128;
-        self.live = Self::seed(codec, values, |slot, scratch| {
+        let seeded = Self::seed(codec, values, |slot, scratch| {
             scratch.extend(self.seed.iter().map(|bar| bar[slot]));
         }, workspace, resident)?;
         self.seed = Vec::new();
         self.seen = seen;
-        self.poisoned = self.live.is_none();
-        Ok(Some(self.live.map_or(f64::NAN, |live| codec.project(live, values[2]))))
+        let out = seeded.map_or(f64::NAN, |live| codec.project(live, values[2]));
+        if defer_poison || seeded.is_none() {
+            self.poisoned = true;
+            self.live = None;
+        } else {
+            self.live = seeded;
+            self.poisoned = false;
+        }
+        Ok(Some(out))
     }
 
     fn seed(
@@ -88,7 +104,10 @@ impl VolatilityActivity {
         let minimum = codec.seed_rows();
         let seen = read_integer(&current[1..3]).ok_or_else(invalid_state)?;
         let next_seen = seen.saturating_add(1).min(minimum);
-        let poisoned = !codec.is_memoryless_tr() && (current[0] == 2.0 || values.iter().any(|value| value.is_nan()));
+        let immediate_nan = values[0].is_nan()
+            || values[1].is_nan()
+            || (values[2].is_nan() && (!codec.is_atr() || next_seen < minimum));
+        let poisoned = !codec.is_memoryless_tr() && (current[0] == 2.0 || immediate_nan);
 
         if poisoned {
             candidate.fill(0.0);
@@ -96,6 +115,7 @@ impl VolatilityActivity {
             write_integer(next_seen, &mut candidate[1..3]);
             return Ok((next_seen == minimum).then_some(f64::NAN));
         }
+        let defer_poison = !codec.is_memoryless_tr() && codec.is_atr() && values[2].is_nan();
         if current[0] == 0.0 && next_seen < minimum {
             candidate.fill(0.0);
             candidate[..3 + seen * 3].copy_from_slice(&current[..3 + seen * 3]);
@@ -115,13 +135,14 @@ impl VolatilityActivity {
             }, workspace, 0)?;
             (live, live.map_or(f64::NAN, |state| codec.project(state, values[2])))
         };
+        let keep_live = if defer_poison { None } else { live };
         // Encode into a fixed local buffer before touching the candidate.
         let mut words = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
-        if let Some(live) = live {
+        if let Some(live) = keep_live {
             codec.write_bound(live, &mut words[..width])?;
         }
         candidate.fill(0.0);
-        candidate[0] = if live.is_some() { 1.0 } else { 2.0 };
+        candidate[0] = if keep_live.is_some() { 1.0 } else { 2.0 };
         write_integer(next_seen, &mut candidate[1..3]);
         candidate[3..3 + width].copy_from_slice(&words[..width]);
         Ok(Some(result))

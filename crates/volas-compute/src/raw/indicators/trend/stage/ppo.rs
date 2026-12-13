@@ -24,19 +24,20 @@ pub struct RecursivePpo {
 impl RecursivePpo {
     /// Finite MA types keep the ordinary oscillator composition.
     pub fn new(fast: usize, slow: usize, matype: usize) -> Option<Self> {
-        if !matches!(MaKind::from_matype(matype), Some(MaKind::Recursive(_))) || fast.min(slow) == 0 || fast.max(slow) == 1 {
+        if fast.min(slow) == 0 || fast.max(slow) == 1 {
             return None;
         }
-        let ((fp, fm), (sp, sm)) = oscillator_order((fast, matype), (slow, matype));
+        let ((fp, _), (sp, sm)) = oscillator_order((fast, matype), (slow, matype));
+        let slow = MaStage::new(sp, sm)?;
+        if !matches!(slow.kind(), MaKind::Recursive(_)) {
+            return None;
+        }
         let fast = if fp == 1 {
             MaStage::ema(1)
         } else {
-            MaStage::new(fp, fm)?
+            MaStage::from_kind(fp, slow.kind())?
         };
-        Some(Self {
-            fast,
-            slow: MaStage::new(sp, sm)?,
-        })
+        Some(Self { fast, slow })
     }
 
     pub(crate) fn lookback(self) -> usize {

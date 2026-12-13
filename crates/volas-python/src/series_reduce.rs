@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use volas_core::{Column, DType, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Scalar, Series};
+use volas_core::{Column, Index, IndexKind, MemoryBudget, Reduction, ReductionOptions, Series};
 
 use crate::convert::{label_to_py, np_scalar_to_py, scalar_to_numpy};
 use crate::errors::pyerr;
 use crate::reduction::{self, Axis, NumpyArgs, Of};
 use crate::series::PySeries;
-use crate::series_support::{describe_labels, require_aligned};
+use crate::series_support::require_aligned;
 
 fn series_args(name: &str, axis: &Axis, numpy: NumpyArgs<'_, '_>) -> PyResult<()> {
     reduction::over(Of::Series, name, axis, numpy).map(|_| ())
@@ -26,24 +26,16 @@ impl PySeries {
         scalar_to_numpy(py, result)
     }
 
-    pub(crate) fn describe_with(&self, options: ReductionOptions) -> PyResult<PySeries> {
+    pub(crate) fn describe_with(&self, py: Python<'_>, options: ReductionOptions) -> PyResult<PySeries> {
         let col = self.inner.data();
-        col.require_numeric().map_err(pyerr)?;
-        let mut budget = MemoryBudget::host_default();
-        let mut reduce = |operation| col.reduce(operation, None, options, &mut budget).map_err(pyerr);
-        let values = [
-            Scalar::F64(col.count() as f64),
-            reduce(Reduction::Mean)?,
-            reduce(Reduction::Std { ddof: 1 })?,
-            reduce(Reduction::Min)?,
-            reduce(reduction::quantile(0.25)?)?,
-            reduce(Reduction::Median)?,
-            reduce(reduction::quantile(0.75)?)?,
-            reduce(Reduction::Max)?,
-        ];
-        let parts = values.map(|value| (DType::F64, value));
-        let data = Column::from_scalars(&parts).map_err(pyerr)?;
-        let index = Index::new(None, IndexKind::Str(describe_labels().into())).map_err(pyerr)?;
+        let data = py
+            .detach(|| col.describe(options, &mut MemoryBudget::host_default()))
+            .map_err(pyerr)?;
+        let labels: Vec<String> = volas_core::dataframe::reduce::DESCRIBE_LABELS
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        let index = Index::new(None, IndexKind::Str(labels.into())).map_err(pyerr)?;
         Ok(PySeries {
             inner: Series::new(self.inner.name().map(str::to_owned), data, Arc::new(index)).map_err(pyerr)?,
         })
@@ -329,12 +321,13 @@ impl PySeries {
     #[pyo3(signature = (*, skipna = true, min_count = crate::convert::PyCount::Valid(1), nan_policy = "propagate"), text_signature = "($self, *, skipna=True, min_count=1, nan_policy='propagate')")]
     pub(crate) fn describe(
         &self,
+        py: Python<'_>,
         skipna: bool,
         #[pyo3(from_py_with = crate::convert::extract_count)] min_count: crate::convert::PyCount,
         nan_policy: &str,
     ) -> PyResult<PySeries> {
         let options = reduction::options(skipna, min_count, nan_policy)?;
-        self.describe_with(options)
+        self.describe_with(py, options)
     }
 
     /// Return whether any participating value is true.

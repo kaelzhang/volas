@@ -586,7 +586,7 @@ mod checkpoint_sharing_tests {
         crate::frame_runtime::PreparedCache::prepare(&bounded, &node, text, 0, options)
             .unwrap().publish(&mut bounded).unwrap();
         let previous = bounded.continuation().unwrap().computed.remove(0).state_before_last.unwrap();
-        let point = Checkpoint::with_state(previous.binding, previous.words.try_into().unwrap()).unwrap();
+        let point = Checkpoint::with_state(previous.binding, volas_compute::StateWords::from_vec_in(previous.words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         bounded.set_computed_checkpoint(text, Ok(point)).unwrap();
         let snapshot = bounded.continuation().unwrap();
         let restored = crate::bind_frame(&crate::parse(text).unwrap(),
@@ -807,7 +807,7 @@ mod checkpoint_sharing_tests {
         missing_col.set_computed(dep_text, (*dep_node).clone(), dep_reach).unwrap();
         assert!(matches!(states_at(&missing_col, dep_text, 2), Err(VolasError::Directive(message)) if message.contains(r#""p""#)));
         let point_binding = missing_col.checkpoint_binding(dep_text.into(), Default::default(), 0, 1).unwrap();
-        missing_col.set_computed_checkpoint(dep_text, Ok(Checkpoint::with_state(point_binding, vec![1.0].try_into().unwrap()).unwrap())).unwrap();
+        missing_col.set_computed_checkpoint(dep_text, Ok(Checkpoint::with_state(point_binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap())).unwrap();
         assert!(matches!(states_at(&missing_col, dep_text, 2), Err(VolasError::Directive(message)) if message.contains(r#""p""#)));
     }
 }

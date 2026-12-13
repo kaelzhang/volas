@@ -646,14 +646,6 @@ impl WideSum {
         Self::from_wide(Wide::of(value))
     }
 
-    pub fn negated(&self) -> Self {
-        let mut out = Self::default();
-        for &word in &*self.0 {
-            out.0.push(-word);
-        }
-        out
-    }
-
     #[inline]
     pub fn add(&mut self, value: Wide) {
         ordinary(self.try_add(value))
@@ -672,11 +664,6 @@ impl WideSum {
     #[cold]
     pub fn scaled(&self, factor: f64) -> Self {
         ordinary(self.try_scaled(factor))
-    }
-
-    #[cold]
-    pub fn add_product(&mut self, a: &Self, b: &Self, sign: f64) {
-        ordinary(self.try_add_product(a, b, sign))
     }
 
     #[cold]
@@ -706,6 +693,21 @@ impl WideExpansion<'_> {
             budget.or_else(|| self.budget()),
         )?;
         Ok(Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power))
+    }
+
+    /// Exact correctly-rounded quotient `self / divisor` using `budget` (falling
+    /// back to `self`'s own budget), single-rounding subnormals directly to `f64`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn try_divided_by_wide_in(
+        &self,
+        divisor: Wide,
+        budget: Option<&SpillBudget>,
+    ) -> Result<f64, SpillExhausted> {
+        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
+            return Ok(f64::NAN);
+        }
+        divide_partials(&self.0, &[divisor], budget.or_else(|| self.budget()))
     }
 
     pub(crate) fn spill_bytes(&self) -> u128 {

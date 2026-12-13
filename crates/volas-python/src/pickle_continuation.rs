@@ -493,7 +493,11 @@ impl CheckpointPlan<'_> {
         match self {
             Self::State(state) => {
                 let BoundStateWords { binding, words } = state.materialize()?;
-                Checkpoint::with_state(binding, StateWords::try_from(words).map_err(pyerr)?)
+                let mut budget = volas_core::MemoryBudget::host_default();
+                Checkpoint::with_state(
+                    binding,
+                    StateWords::from_vec_in(words, &mut budget).map_err(pyerr)?,
+                )
             }
             Self::Raw { binding, columns } => Checkpoint::with_raw(binding, columns.materialize()?),
         }
@@ -528,7 +532,7 @@ impl<'py> ComputedPlan<'py> {
         origin: usize,
         held_end: usize,
         source_history: &SourceHistory,
-        history_dtypes: &mut HashMap<&str, DType>,
+        history_dtypes: &HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let refuse = |why: String| {

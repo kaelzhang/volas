@@ -23,7 +23,7 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
 /// skips the leading NaNs on the fast path while preserving generated infinities
 /// on the window-local careful fallback, matching [`try_sum_row_with_terms`] bit for bit.
 pub(crate) fn sum_internal(
-    data: &[f64], period: usize, origin: usize,
+    data: &[f64], period: usize, _origin: usize,
     workspace: &AdmittedWorkspace, live: u128,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
@@ -34,9 +34,11 @@ pub(crate) fn sum_internal(
         return Ok(unsafe { crate::buf::OutBuf::from_reserved(reserved, n, n).finish() });
     }
     let first = start + period - 1;
+    let out_bytes = reserved.capacity() as u128 * 8;
     let mut out = crate::buf::OutBuf::from_reserved(reserved, n, first);
     let mut total = Csum::default();
     let mut finite = true;
+    let spill = std::cell::OnceCell::new();
     for &x in &data[start..first] {
         total.add(x);
     }
@@ -45,7 +47,9 @@ pub(crate) fn sum_internal(
         if !total.is_exact() {
             finite &= total.value().is_finite();
             if finite {
-                total = Csum::of(data[i + 1 - period..=i].iter().copied());
+                let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, live + out_bytes)?;
+                total = Csum::try_of(data[i + 1 - period..=i].iter().copied(), Some(budget))
+                    .map_err(|_| crate::admission::spill_error(workspace, "indicator sum recovery"))?;
                 finite &= total.is_exact();
             }
         }
@@ -58,14 +62,14 @@ pub(crate) fn sum_internal(
         return Ok(unsafe { out.finish() });
     }
     drop(out);
-    crate::raw::kernels::try_window_sum_careful::<false>(data, period, origin, &workspace.with_resident(live))
+    crate::raw::kernels::try_window_sum_careful::<false>(data, period, &workspace.with_resident(live))
 }
 
 /// A failed proof of finiteness can also mean finite-input overflow.
 pub(crate) fn sum_pass_with_finiteness(
     data: &[f64],
     period: usize,
-    origin: usize,
+    _origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<(Vec<f64>, bool)> {
     let (out, finite) = sum_with(data, period, workspace)?;
@@ -73,7 +77,7 @@ pub(crate) fn sum_pass_with_finiteness(
         Ok((out, true))
     } else {
         drop(out);
-        Ok((crate::raw::kernels::try_window_sum_careful::<false>(data, period, origin, workspace)?, false))
+        Ok((crate::raw::kernels::try_window_sum_careful::<false>(data, period, workspace)?, false))
     }
 }
 
@@ -154,7 +158,7 @@ pub(super) fn try_sum_row_with_terms<'a>(
         ([x], present(x))
     }, |rows| {
         let result = budget().and_then(|budget| {
-            let memory = |err| crate::admission::spill_error(workspace, "indicator sum recovery", err);
+            let memory = |_| crate::admission::spill_error(workspace, "indicator sum recovery");
             let first = *rows.start();
             let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), Some(budget)).map_err(memory)?;
             if !sum.is_exact() {

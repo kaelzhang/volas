@@ -1,11 +1,13 @@
 //! `Series.isin` / `DataFrame.isin` element-wise admission following `==`
-//! ([`CellScalar::comparison`]).
+//! ([`CellScalar::comparison`] and [`crate::cell_scalar::admit_comparison_dtypes`]).
 
 use pyo3::prelude::*;
 use volas_core::materialization::MemoryBudget;
 use volas_core::{Column, DType};
 
-use crate::cell_scalar::CellScalar;
+use crate::cell_scalar::{
+    admit_comparison_dtypes, parse_datetime_text_eq, CellScalar, DatetimeTextEq,
+};
 use crate::coerce::pyany_to_column;
 use crate::errors::pyerr;
 use crate::series::PySeries;
@@ -13,27 +15,24 @@ use crate::series::PySeries;
 /// Prepared `isin` lookup source, evaluated once per `Series.isin` / `DataFrame.isin` call.
 pub(crate) enum IsInSource<'py> {
     Items(Bound<'py, pyo3::types::PyList>),
-    UInt64Array(Bound<'py, PyAny>),
+    WideInts {
+        values: Bound<'py, PyAny>,
+        arrow_scalars: bool,
+    },
     TypedColumn(Column),
 }
 
-/// Classify `values` for `isin`: untyped sequences / 1-D `object` arrays are kept
-/// as element lists so each element goes through [`CellScalar::comparison`] (matching `==`);
-/// 1-D `uint64` NumPy arrays are handled directly with exact-`f64` admission; all other
+/// Classify `values` for `isin`: untyped sequences / 1-D `object` arrays (including
+/// `object` `MaskedArray`) are kept as element lists so each element goes through
+/// [`CellScalar::comparison`] (matching `==`); 1-D `uint64` containers (NumPy, pandas,
+/// PyArrow) and out-of-`i64` `range` objects go through exact-`f64` admission; all other
 /// typed containers materialize once via `pyany_to_column`.
 pub(crate) fn prepare_isin_source<'py>(values: &Bound<'py, PyAny>) -> PyResult<IsInSource<'py>> {
-    use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
-
-    if let Ok(array) = values.cast::<numpy::PyUntypedArray>() {
-        if array.ndim() == 1 {
-            let dtype = array.dtype();
-            if crate::array_like::NumpyKind::of_dtype(&dtype)
-                == crate::array_like::NumpyKind::Unsigned
-                && dtype.itemsize() == 8
-            {
-                return Ok(IsInSource::UInt64Array(values.clone()));
-            }
-        }
+    if let Some(arrow_scalars) = classify_wide_int_source(values)? {
+        return Ok(IsInSource::WideInts {
+            values: values.clone(),
+            arrow_scalars,
+        });
     }
     match isin_untyped_route(values)? {
         Some(crate::coerce::ValuesRoute::Listed) => {
@@ -59,45 +58,134 @@ pub(crate) fn prepare_isin_source<'py>(values: &Bound<'py, PyAny>) -> PyResult<I
     }
 }
 
+/// Return `Some(arrow_scalars)` when `values` is a 1-D `uint64` container (NumPy, pandas,
+/// PyArrow) or an out-of-`i64` `range` that must be admitted element-wise like `==`.
+fn classify_wide_int_source(values: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
+
+    if let Ok(array) = values.cast::<numpy::PyUntypedArray>() {
+        if array.ndim() == 1 {
+            let dtype = array.dtype();
+            if crate::array_like::NumpyKind::of_dtype(&dtype)
+                == crate::array_like::NumpyKind::Unsigned
+                && dtype.itemsize() == 8
+            {
+                return Ok(Some(false));
+            }
+        }
+        return Ok(None);
+    }
+    if let Some(pa) = crate::arrow::chunked_array_module(values)? {
+        if pa
+            .getattr("types")?
+            .call_method1("is_uint64", (values.getattr("type")?,))?
+            .is_truthy()?
+        {
+            return Ok(Some(true));
+        }
+        return Ok(None);
+    }
+    if values.hasattr("__arrow_c_array__")? {
+        if let Some(pa) = crate::array_like::loaded_module(values.py(), "pyarrow")? {
+            if let Some(ty) = values.getattr_opt("type")? {
+                if pa
+                    .getattr("types")?
+                    .call_method1("is_uint64", (ty,))?
+                    .is_truthy()?
+                {
+                    return Ok(Some(true));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    if values.is_instance_of::<pyo3::types::PyRange>() {
+        let len = values.len()?;
+        if len > 0 {
+            let first = values.get_item(0)?.cast_into::<pyo3::types::PyInt>()?;
+            let last = values.get_item(len - 1)?.cast_into::<pyo3::types::PyInt>()?;
+            let first_fits = matches!(
+                crate::array_like::py_int_range(&first),
+                crate::array_like::PyIntRange::Exact(_)
+            );
+            let last_fits = matches!(
+                crate::array_like::py_int_range(&last),
+                crate::array_like::PyIntRange::Exact(_)
+            );
+            if !first_fits || !last_fits {
+                return Ok(Some(false));
+            }
+        }
+        return Ok(None);
+    }
+    if values.is_instance_of::<PySeries>() {
+        return Ok(None);
+    }
+    if crate::array_like::rank(values)?.is_some_and(|r| r != 1) {
+        return Ok(None);
+    }
+    if crate::array_like::is_uint64_dtype(values)? {
+        return Ok(Some(false));
+    }
+    Ok(None)
+}
+
 /// Admit a prepared `isin` lookup source for a column of `target` dtype, using the
 /// exact same per-element admission as `==` ([`CellScalar::comparison`]).
 pub(crate) fn admit_isin_source(target: DType, source: &IsInSource<'_>) -> PyResult<Vec<Column>> {
     match source {
-        IsInSource::TypedColumn(col) => {
-            Ok(vec![admit_isin_probe(target, col, false)?.into_owned()])
-        }
-        IsInSource::UInt64Array(arr) => admit_isin_uint64_array(target, arr),
+        IsInSource::TypedColumn(col) => Ok(vec![admit_isin_probe(target, col)?.into_owned()]),
+        IsInSource::WideInts {
+            values,
+            arrow_scalars,
+        } => admit_isin_wide_ints(target, values, *arrow_scalars),
         IsInSource::Items(items) => build_isin_probes_from_items(target, items),
     }
 }
 
-fn admit_isin_uint64_array(target: DType, arr: &Bound<'_, PyAny>) -> PyResult<Vec<Column>> {
-    match target {
-        DType::Datetime => {
-            return Err(pyerr(volas_core::VolasError::DType(
-                "cannot compare a datetime column with a non-datetime scalar".into(),
-            )));
-        }
-        DType::Utf8 => {
-            return Err(pyerr(volas_core::VolasError::DType(
-                "cannot compare a str column with a non-string scalar".into(),
-            )));
-        }
-        _ => {}
-    }
-    if arr.is_exact_instance_of::<numpy::PyUntypedArray>() {
-        if let Some(input) = crate::numpy_input::numpy_input::<u64>(arr)? {
+fn admit_isin_wide_ints(
+    target: DType,
+    values: &Bound<'_, PyAny>,
+    arrow_scalars: bool,
+) -> PyResult<Vec<Column>> {
+    admit_comparison_dtypes(target, DType::I64)?;
+    if !arrow_scalars && values.is_exact_instance_of::<numpy::PyUntypedArray>() {
+        if let Some(input) = crate::numpy_input::numpy_input::<u64>(values)? {
             return admit_isin_uint64_input(target, &input);
         }
     }
+    let len = crate::sequence::declared_cells(values)?
+        .ok_or_else(|| crate::errors::type_err("isin values must have a length"))?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    MemoryBudget::host_default()
+        .check_transient(
+            len,
+            (len as u128).saturating_mul(std::mem::size_of::<i64>() as u128),
+            "isin probe values",
+        )
+        .map_err(pyerr)?;
     let mut i64s = Vec::new();
     let mut f64s = Vec::new();
     let mut has_na = false;
-    for item in arr.try_iter()? {
+    let mut seen = 0usize;
+    for item in values.try_iter()? {
         let item = item?;
+        let item = if arrow_scalars {
+            item.call_method0("as_py")?
+        } else {
+            item
+        };
+        seen += 1;
+        if seen > len {
+            return Err(crate::errors::val_err(format!(
+                "isin values grew past {len} rows after admission"
+            )));
+        }
         let scalar = CellScalar::of(&item)?;
         let cell = scalar.comparison(target)?;
-        push_numeric_comparison_cell(&cell, &mut i64s, &mut f64s, &mut has_na);
+        push_numeric_comparison_cell(&cell, &mut i64s, &mut f64s, &mut has_na)?;
     }
     build_numeric_isin_probes(target, i64s, f64s, has_na)
 }
@@ -186,19 +274,40 @@ fn push_numeric_comparison_cell(
     i64s: &mut Vec<i64>,
     f64s: &mut Vec<f64>,
     has_na: &mut bool,
-) {
+) -> PyResult<()> {
     if !cell.is_valid(0) {
         *has_na = true;
-        return;
+        return Ok(());
     }
     match cell.view() {
-        volas_core::ColumnView::I64(v, _) => i64s.push(v[0]),
-        volas_core::ColumnView::I32(v, _) => i64s.push(i64::from(v[0])),
-        volas_core::ColumnView::Bool(v, _) => i64s.push(i64::from(v[0])),
-        volas_core::ColumnView::F64(v, _) => f64s.push(v[0]),
-        volas_core::ColumnView::F32(v, _) => f64s.push(f64::from(v[0])),
+        volas_core::ColumnView::I64(v, _) => {
+            i64s.try_reserve(1)
+                .map_err(|_| crate::errors::memory_err("out of memory while building isin probe"))?;
+            i64s.push(v[0]);
+        }
+        volas_core::ColumnView::I32(v, _) => {
+            i64s.try_reserve(1)
+                .map_err(|_| crate::errors::memory_err("out of memory while building isin probe"))?;
+            i64s.push(i64::from(v[0]));
+        }
+        volas_core::ColumnView::Bool(v, _) => {
+            i64s.try_reserve(1)
+                .map_err(|_| crate::errors::memory_err("out of memory while building isin probe"))?;
+            i64s.push(i64::from(v[0]));
+        }
+        volas_core::ColumnView::F64(v, _) => {
+            f64s.try_reserve(1)
+                .map_err(|_| crate::errors::memory_err("out of memory while building isin probe"))?;
+            f64s.push(v[0]);
+        }
+        volas_core::ColumnView::F32(v, _) => {
+            f64s.try_reserve(1)
+                .map_err(|_| crate::errors::memory_err("out of memory while building isin probe"))?;
+            f64s.push(f64::from(v[0]));
+        }
         _ => unreachable!("numeric/bool CellScalar::comparison yields numeric, bool, or NA"),
     }
+    Ok(())
 }
 
 fn build_numeric_isin_probes(
@@ -252,15 +361,10 @@ fn build_isin_probes_from_items(
                     continue;
                 }
                 if let Some(text) = scalar.text()? {
-                    let s = text.to_cow()?;
-                    if volas_core::datetime::is_nat_text(&s) {
-                        has_na = true;
-                    } else if let Some(ns) =
-                        volas_core::datetime::locate_ns_in_tz(&s, &volas_core::tz::Tz::Naive)
-                            .map_err(pyerr)?
-                            .exact()
-                    {
-                        instants.push(ns);
+                    match parse_datetime_text_eq(&text.to_cow()?)? {
+                        DatetimeTextEq::Missing => has_na = true,
+                        DatetimeTextEq::Exact(ns) => instants.push(ns),
+                        DatetimeTextEq::Between => {}
                     }
                     continue;
                 }
@@ -301,11 +405,24 @@ fn build_isin_probes_from_items(
             }
             check_isin_list_len(items, expected)?;
             let mut strings = Vec::new();
+            let mut copied_bytes =
+                (expected as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
             for idx in 0..expected {
+                check_isin_list_len(items, expected)?;
                 let item = items.get_item(idx)?;
                 let scalar = CellScalar::of(&item)?;
                 if let Some(text) = scalar.text()? {
-                    strings.push(text.to_cow()?.into_owned());
+                    let s = text.to_cow()?;
+                    copied_bytes = copied_bytes.saturating_add(s.len() as u128);
+                    if copied_bytes > total_bytes {
+                        return Err(crate::errors::val_err(format!(
+                            "list changed from {total_bytes} to {copied_bytes} bytes after admission"
+                        )));
+                    }
+                    strings.try_reserve(1).map_err(|_| {
+                        crate::errors::memory_err("out of memory while building isin probe")
+                    })?;
+                    strings.push(s.into_owned());
                 }
             }
             let mut probes = Vec::new();
@@ -318,6 +435,13 @@ fn build_isin_probes_from_items(
             Ok(probes)
         }
         DType::I64 | DType::I32 | DType::F64 | DType::F32 | DType::Bool => {
+            MemoryBudget::host_default()
+                .check_transient(
+                    expected,
+                    (expected as u128).saturating_mul(std::mem::size_of::<i64>() as u128),
+                    "isin probe values",
+                )
+                .map_err(pyerr)?;
             let mut i64s = Vec::new();
             let mut f64s = Vec::new();
             let mut has_na = false;
@@ -326,7 +450,7 @@ fn build_isin_probes_from_items(
                 let item = items.get_item(idx)?;
                 let scalar = CellScalar::of(&item)?;
                 let cell = scalar.comparison(target)?;
-                push_numeric_comparison_cell(&cell, &mut i64s, &mut f64s, &mut has_na);
+                push_numeric_comparison_cell(&cell, &mut i64s, &mut f64s, &mut has_na)?;
             }
             check_isin_list_len(items, expected)?;
             build_numeric_isin_probes(target, i64s, f64s, has_na)
@@ -335,9 +459,9 @@ fn build_isin_probes_from_items(
 }
 
 /// Return the untyped sequence/object-array route for `values` if it does not declare
-/// a concrete volas dtype (`list`, `tuple`, `deque`, or 1-D `object` ndarray / array-like).
-/// Typed containers (`Series`, typed `ndarray`, `MaskedArray`, Arrow, `range`, typed pandas)
-/// return `Ok(None)`.
+/// a concrete volas dtype (`list`, `tuple`, `deque`, or 1-D `object` ndarray / MaskedArray).
+/// Typed containers (`Series`, typed `ndarray`, typed `MaskedArray`, Arrow, `range`,
+/// typed pandas) return `Ok(None)`.
 fn isin_untyped_route(
     values: &Bound<'_, PyAny>,
 ) -> PyResult<Option<crate::coerce::ValuesRoute>> {
@@ -352,15 +476,6 @@ fn isin_untyped_route(
     }
     if let Ok(array) = values.cast::<numpy::PyUntypedArray>() {
         if array.ndim() != 1 {
-            return Ok(None);
-        }
-        if !values.is_exact_instance_of::<numpy::PyUntypedArray>()
-            && crate::masked_array::MaskedArrayPlan::inspect(
-                values,
-                volas_core::FloatNaNMode::Preserve,
-            )?
-            .is_some()
-        {
             return Ok(None);
         }
         return Ok(
@@ -379,40 +494,17 @@ fn isin_untyped_route(
     }))
 }
 
-/// Admit a typed probe column for `isin` on a column of `target` dtype, following `==`
-/// admission so `isin([a, b])` never diverges from `== a or == b`.
+/// Admit a typed probe column for `isin` on a column of `target` dtype, delegating
+/// dtype-pair admission to [`admit_comparison_dtypes`] so `isin` never diverges from `==`.
 fn admit_isin_probe<'a>(
     target: DType,
     probe: &'a Column,
-    untyped: bool,
 ) -> PyResult<std::borrow::Cow<'a, Column>> {
-    if untyped && probe.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(probe));
+    admit_comparison_dtypes(target, probe.dtype())?;
+    if target == DType::Datetime && probe.dtype() == DType::Utf8 {
+        return parse_datetime_text_probe(probe).map(std::borrow::Cow::Owned);
     }
-    if untyped && probe.dtype() == DType::F64 && probe.na_count() == probe.len() {
-        return Ok(std::borrow::Cow::Borrowed(probe));
-    }
-    match (target, probe.dtype()) {
-        (DType::Datetime, DType::Datetime) => Ok(std::borrow::Cow::Borrowed(probe)),
-        (DType::Datetime, DType::Utf8) => parse_datetime_text_probe(probe).map(std::borrow::Cow::Owned),
-        (DType::Datetime, _) => Err(pyerr(volas_core::VolasError::DType(
-            "cannot compare a datetime column with a non-datetime scalar".into(),
-        ))),
-        (DType::Utf8, DType::Utf8) => Ok(std::borrow::Cow::Borrowed(probe)),
-        (DType::Utf8, DType::Datetime) => Err(pyerr(volas_core::VolasError::DType(
-            "a datetime scalar requires a datetime column".into(),
-        ))),
-        (DType::Utf8, _) => Err(pyerr(volas_core::VolasError::DType(
-            "cannot compare a str column with a non-string scalar".into(),
-        ))),
-        (_, DType::Datetime) => Err(pyerr(volas_core::VolasError::DType(
-            "a datetime scalar requires a datetime column".into(),
-        ))),
-        (_, DType::Utf8) => Err(pyerr(volas_core::VolasError::DType(
-            "unsupported operand for a comparison".into(),
-        ))),
-        _ => Ok(std::borrow::Cow::Borrowed(probe)),
-    }
+    Ok(std::borrow::Cow::Borrowed(probe))
 }
 
 fn build_datetime_probe(mut instants: Vec<i64>, has_na: bool) -> PyResult<Column> {
@@ -441,16 +533,10 @@ fn parse_datetime_text_probe(probe: &Column) -> PyResult<Column> {
             has_na = true;
             continue;
         }
-        let text = strings.get(row);
-        if volas_core::datetime::is_nat_text(text) {
-            has_na = true;
-            continue;
-        }
-        if let Some(ns) = volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive)
-            .map_err(pyerr)?
-            .exact()
-        {
-            instants.push(ns);
+        match parse_datetime_text_eq(strings.get(row))? {
+            DatetimeTextEq::Missing => has_na = true,
+            DatetimeTextEq::Exact(ns) => instants.push(ns),
+            DatetimeTextEq::Between => {}
         }
     }
     build_datetime_probe(instants, has_na)

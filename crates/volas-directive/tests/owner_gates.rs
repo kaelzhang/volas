@@ -203,7 +203,7 @@ fn budget_accounting_stays_inside_materialization_owner() {
     }
     assert!(
         violations.is_empty(),
-        "manual .committed() arithmetic, commit_excluding(), or drop(scope)+charge_persistent outside materialization/:\n{}",
+        "manual .committed() arithmetic or forged MemoryBudget::with_cap outside materialization/:\n{}",
         violations.join("\n"),
     );
 
@@ -245,4 +245,195 @@ fn budget_accounting_stays_inside_materialization_owner() {
     "#;
     let caught_sig = check_materialization_admission_signatures("volas-core/src/materialization/plan.rs", bad_sig);
     assert_eq!(caught_sig.len(), 2, "expected both bare-MemoryBudget admission signatures caught, got: {caught_sig:?}");
+}
+
+#[test]
+fn no_obs_window_special_cases_or_exact_int_duplicates_in_directive_src() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src, &mut files);
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path.strip_prefix(&src).unwrap_or(&path).display().to_string();
+        let norm = rel.replace('\\', "/");
+        let content = fs::read_to_string(&path).expect("read source");
+        let prod = prod_source(&content);
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for forbidden in [
+                "obs_window",
+                "uses_obs_window_cache",
+                "is_obs_window",
+                "OBS_WINDOW_NODE",
+            ] {
+                if trimmed.contains(forbidden) {
+                    violations.push(format!("{norm}:{}: forbidden {forbidden}: {trimmed}", idx + 1));
+                }
+            }
+            if trimmed.contains("1u64 << 53") {
+                violations.push(format!(
+                    "{norm}:{}: hardcoded 1u64 << 53 duplicate (use volas_core::numeric::F64_EXACT_INT): {trimmed}",
+                    idx + 1
+                ));
+            }
+            if norm != "live/window.rs" && trimmed.contains("F64_EXACT_INT") {
+                violations.push(format!(
+                    "{norm}:{}: duplicate F64_EXACT_INT check outside live/window.rs: {trimmed}",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "observation-tail / exact-int owner violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn can_restart_retained_is_called_only_inside_retained_window_is_exact() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src, &mut files);
+    files.sort();
+    let mut calls = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path.strip_prefix(&src).unwrap_or(&path).display().to_string();
+        let norm = rel.replace('\\', "/");
+        let content = fs::read_to_string(&path).expect("read source");
+        let prod = prod_source(&content);
+        let mut current_fn = String::new();
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(pos) = trimmed.find("fn ") {
+                let rest = &trimmed[pos + 3..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    current_fn = name;
+                }
+            }
+            if trimmed.contains("can_restart_retained(")
+                && !trimmed.contains("fn can_restart_retained(")
+            {
+                calls.push((norm.clone(), idx + 1, current_fn.clone(), trimmed.to_string()));
+            }
+        }
+    }
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected exactly 1 can_restart_retained call in prod src (inside retained_window_is_exact), got: {calls:?}"
+    );
+    assert_eq!(calls[0].0, "frame_runtime.rs", "unexpected file: {:?}", calls[0]);
+    assert_eq!(
+        calls[0].2, "retained_window_is_exact",
+        "can_restart_retained must only be called inside retained_window_is_exact, got: {:?}",
+        calls[0]
+    );
+}
+
+#[test]
+fn exec_resume_history_uses_budgeted_checkpoint_constructors() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("exec_resume")
+        .join("history.rs");
+    let content = fs::read_to_string(&path).expect("read exec_resume/history.rs");
+    let prod = prod_source(&content);
+    let mut violations = Vec::new();
+    for (idx, line) in prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for forbidden in [
+            "Checkpoint::with_raw(",
+            "Checkpoint::with_state(",
+            "Checkpoint::with_state_batch(",
+        ] {
+            if trimmed.contains(forbidden) {
+                violations.push(format!(
+                    "exec_resume/history.rs:{}: unbudgeted {forbidden}: {trimmed}",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "exec_resume/history.rs must use budgeted Checkpoint::with_*_in constructors:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn no_internal_directive_module_cycles() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations = Vec::new();
+
+    // 1. types <-> spec: spec/ must not reference crate::types.
+    let mut spec_files = Vec::new();
+    collect_rs_files(&src.join("spec"), &mut spec_files);
+    for path in spec_files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path.strip_prefix(&src).unwrap_or(&path).display().to_string();
+        let prod = prod_source(&fs::read_to_string(&path).expect("read spec source"));
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("//") && trimmed.contains("crate::types") {
+                violations.push(format!("{rel}:{}: spec -> types back-edge: {trimmed}", idx + 1));
+            }
+        }
+    }
+
+    // 2. bind <-> live: bind.rs must not reference crate::live.
+    let bind_prod = prod_source(&fs::read_to_string(src.join("bind.rs")).expect("read bind.rs"));
+    for (idx, line) in bind_prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("//") && trimmed.contains("crate::live") {
+            violations.push(format!("bind.rs:{}: bind -> live back-edge: {trimmed}", idx + 1));
+        }
+    }
+
+    // 3. operands <-> live: live/ must not reference crate::operands.
+    let mut live_files = Vec::new();
+    collect_rs_files(&src.join("live"), &mut live_files);
+    for path in live_files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path.strip_prefix(&src).unwrap_or(&path).display().to_string();
+        let prod = prod_source(&fs::read_to_string(&path).expect("read live source"));
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("//") && trimmed.contains("crate::operands") {
+                violations.push(format!("{rel}:{}: live -> operands back-edge: {trimmed}", idx + 1));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "internal volas-directive module cycle violations:\n{}",
+        violations.join("\n")
+    );
 }

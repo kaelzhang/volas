@@ -673,7 +673,7 @@ impl LiveFrame {
     /// checkpoint history for column `name`.
     #[doc(hidden)]
     pub fn check_history_integer(&self, name: &str, value: i64) -> Result<()> {
-        if value.unsigned_abs() <= (1u64 << 53) {
+        if volas_core::numeric::in_f64_domain(value) {
             return Ok(());
         }
         if self.lead.as_ref().filter(|lead| lead.len() > 0).and_then(|lead| lead.column(name))
@@ -874,6 +874,8 @@ impl LiveFrame {
             raw_checkpoints: 0,
             source,
             window: None,
+            reservation: volas_core::materialization::MemoryReservation::untracked(),
+            last_owned_state_bytes: 0,
         })
     }
 }

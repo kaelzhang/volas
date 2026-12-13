@@ -97,14 +97,6 @@ impl Checkpoint {
         points.iter().map(|point| point.binding.resident_bytes(&mut page)).sum()
     }
 
-    pub(crate) fn with_state_batch(
-        points: Vec<Self>,
-        count: usize,
-        records: impl IntoIterator<Item = Result<(CheckpointBinding, StateWords)>>,
-    ) -> Result<Vec<Self>> {
-        Self::with_state_batch_in(points, count, records, &mut MemoryBudget::host_default())
-    }
-
     pub(crate) fn with_state_batch_in(
         mut points: Vec<Self>,
         count: usize,
@@ -197,10 +189,6 @@ impl Checkpoint {
             return Ok(self.binding.clone());
         }
         proof::Proof::new_in(CheckpointBinding { phase, ..self.binding().clone() }, budget)
-    }
-
-    pub(super) fn set_phase(&mut self, phase: CheckpointPhase) -> Result<()> {
-        self.set_phase_in(phase, &mut MemoryBudget::host_default())
     }
 
     pub(super) fn set_phase_in(&mut self, phase: CheckpointPhase, budget: &mut MemoryBudget) -> Result<()> {
@@ -473,13 +461,16 @@ impl ComputedMeta {
         }
     }
 
-    pub(super) fn forked(&self, origin: usize) -> Result<Self> {
-        self.forked_in(origin, &mut MemoryBudget::host_default())
-    }
-
     pub(super) fn forked_in(&self, origin: usize, budget: &mut MemoryBudget) -> Result<Self> {
         let upto = origin + self.valid_rows;
         Ok(self.with_anchors(self.anchors.bounded_in(0, upto, budget)?))
+    }
+}
+
+impl CheckpointRef {
+    #[inline]
+    pub(super) fn is_charged_to(&self, budget: &MemoryBudget) -> bool {
+        budget.owns_state(&self.points)
     }
 }
 
@@ -616,15 +607,20 @@ impl LiveFrame {
         })
     }
 
-    #[doc(hidden)] pub fn take_computed_pending(&mut self, name: &str, at: usize) -> Result<Option<Checkpoint>> {
+    #[doc(hidden)] pub fn take_computed_pending_in(
+        &mut self,
+        name: &str,
+        at: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<Option<Checkpoint>> {
         let end = self.origin + self.frame.height();
         if !self.has_computed_pending(name, at) { return Ok(None); }
         let meta = self.computed.get_mut(name).expect("tracked column");
         let Some(point) = meta.pending.as_ref().filter(|point| point.position() == at) else { return Ok(None); };
         let closed = (point.binding().covered.end < end && point.binding().phase != CheckpointPhase::Closed)
-            .then(|| point.rebind_phase_in(CheckpointPhase::Closed, &mut MemoryBudget::host_default())).transpose()?;
+            .then(|| point.rebind_phase_in(CheckpointPhase::Closed, budget)).transpose()?;
         let point = meta.pending.take().expect("validated pending checkpoint");
-        match point.take_owned_in(&mut MemoryBudget::host_default()) {
+        match point.take_owned_in(budget) {
             Ok(mut point) => {
                 if let Some(closed) = closed { point.binding = closed; }
                 Ok(Some(point))

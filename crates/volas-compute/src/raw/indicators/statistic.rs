@@ -94,12 +94,10 @@ pub(crate) fn linreg_step_and_project(
         crate::admission::spill_error(
             workspace,
             "linear regression recovery",
-            volas_numeric::SpillExhausted,
         )
     };
     let mut stepped = false;
-    let mut step_amort = |slot: &mut Option<LinregRecovery>| -> volas_core::Result<()> {
-        let cap = limit()?;
+    let step_amort = |slot: &mut Option<LinregRecovery>, cap: u128| -> volas_core::Result<()> {
         let amort = if let Some(amort) = slot.as_mut() {
             amort.budget.set_limit(cap).map_err(|_| memory())?;
             amort
@@ -116,20 +114,26 @@ pub(crate) fn linreg_step_and_project(
     };
     if window_has_period {
         if slot.is_some() {
-            step_amort(slot)?;
+            let cap = limit()?;
+            step_amort(slot, cap)?;
             stepped = true;
         } else if !(sum_y.is_exact() && sum_xy.is_exact()) {
+            let cap = limit()?;
+            let budget = volas_numeric::SpillBudget::new(cap);
             let (sy, sxy) = linreg_sums_iter(
                 (0..period).map(|j| {
                     let v = window(j);
                     v.is_finite().then_some(v)
                 }),
                 period,
-            );
+                Some(&budget),
+            )
+            .map_err(|_| memory())?;
             *sum_y = sy;
             *sum_xy = sxy;
             if !(sy.is_exact() && sxy.is_exact()) {
-                step_amort(slot)?;
+                let cap = limit()?;
+                step_amort(slot, cap)?;
                 stepped = true;
             }
         }
@@ -153,7 +157,8 @@ pub(crate) fn linreg_step_and_project(
         Ok(value) => Ok(Some(value)),
         Err(fit_finite) => {
             if !stepped {
-                step_amort(slot)?;
+                let cap = limit()?;
+                step_amort(slot, cap)?;
             }
             let amort = slot.as_ref().expect("stepped linreg recovery");
             let value = linreg_recover_project(&amort.state, period, line, k, fit_finite, &amort.budget)
@@ -229,6 +234,8 @@ fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTE
         return Ok((crate::pass::alloc_filled(workspace, n, line.project::<BOUNDED>(period, f64::NAN, f64::NAN), 0)?, true));
     }
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let out_bytes = out.capacity() as u128 * 8;
+    let spill = std::cell::OnceCell::new();
     let mut k = data[0];
     let mut prev_pos = None;
     let mut finite = true;
@@ -247,7 +254,9 @@ fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTE
         if full && !(sum_d.is_exact() && sum_ad.is_exact()) {
             if !BOUNDED { finite &= sum_d.value().is_finite() && sum_ad.value().is_finite(); }
             if finite {
-                (sum_d, sum_ad) = linreg_sums(rows, |_| true);
+                let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, out_bytes)?;
+                (sum_d, sum_ad) = linreg_sums(rows, |_| true, Some(budget))
+                    .map_err(|_| crate::admission::spill_error(workspace, "linear regression recovery"))?;
                 if !BOUNDED { finite &= sum_d.is_exact() && sum_ad.is_exact(); }
             }
         }
@@ -274,19 +283,48 @@ fn linreg_fit_with[const BOUNDED: bool, const SELECTED: bool]::[BOUNDED, SELECTE
 /// the slide's loop).
 #[cold]
 #[inline(never)]
-fn linreg_sums(rows: &[f64], admit: impl Fn(f64) -> bool) -> (Csum, Csum) {
-    linreg_sums_by(rows, |y| admit(y).then_some(y))
+fn linreg_sums(
+    rows: &[f64],
+    admit: impl Fn(f64) -> bool,
+    budget: Option<&volas_numeric::SpillBudget>,
+) -> std::result::Result<(Csum, Csum), volas_numeric::SpillExhausted> {
+    linreg_sums_by(rows, |y| admit(y).then_some(y), budget)
 }
 
-fn linreg_sums_by(rows: &[f64], term: impl Fn(f64) -> Option<f64>) -> (Csum, Csum) {
-    linreg_sums_iter(rows.iter().copied().map(&term), rows.len())
+fn linreg_sums_by(
+    rows: &[f64],
+    term: impl Fn(f64) -> Option<f64>,
+    budget: Option<&volas_numeric::SpillBudget>,
+) -> std::result::Result<(Csum, Csum), volas_numeric::SpillExhausted> {
+    linreg_sums_iter(rows.iter().copied().map(&term), rows.len(), budget)
 }
 
-pub(crate) fn linreg_sums_iter(rows: impl Iterator<Item = Option<f64>> + Clone, period: usize) -> (Csum, Csum) {
-    let [sum_y, sum_xy] = Csum::settle(linreg_sums_in(rows.clone(), period), || {
-        linreg_sums_in(rows, period)
-    });
-    (sum_y, sum_xy)
+pub(crate) fn linreg_sums_iter(
+    rows: impl Iterator<Item = Option<f64>> + Clone,
+    period: usize,
+    budget: Option<&volas_numeric::SpillBudget>,
+) -> std::result::Result<(Csum, Csum), volas_numeric::SpillExhausted> {
+    let fast: [Csum; 2] = linreg_sums_in(rows.clone(), period);
+    if fast.iter().all(Csum::is_exact) {
+        return Ok((fast[0], fast[1]));
+    }
+    let mut sum_y = volas_numeric::exact::ExactExpansion::with_budget(budget);
+    let mut sum_xy = volas_numeric::exact::ExactExpansion::with_budget(budget);
+    for (j, value) in rows.enumerate() {
+        if let Some(v) = value {
+            sum_y.try_add(v)?;
+            sum_xy.try_add_product((period - 1 - j) as f64, v)?;
+        }
+    }
+    let settle = |c: Csum, ex: &volas_numeric::exact::ExactExpansion<'_>| {
+        if c.is_exact() {
+            Ok(c)
+        } else {
+            let (s, comp, exact) = ex.try_csum_words()?;
+            Ok(Csum::from_parts(s, comp, exact))
+        }
+    };
+    Ok((settle(fast[0], &sum_y)?, settle(fast[1], &sum_xy)?))
 }
 
 volas_numeric::fma_dispatch! {
@@ -500,7 +538,7 @@ fn var_nonfinite_with(
     let live = out.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let memory = || {
-        crate::admission::spill_error(workspace, "variance recovery", volas_numeric::SpillExhausted)
+        crate::admission::spill_error(workspace, "variance recovery")
     };
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::with_budget(Some(&spill));
     let mut anchors = Anchors::from(origin, period);
@@ -589,6 +627,8 @@ fn rolling_var_with(data: &[f64], period: usize, origin: usize, workspace: &vola
     let mut finite = true;
     let mut level = true;
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let out_bytes = out.capacity() as u128 * 8;
+    let spill = std::cell::OnceCell::new();
     for i in 0..n {
         let x = data[i];
         let anchor = anchors.step();
@@ -604,7 +644,9 @@ fn rolling_var_with(data: &[f64], period: usize, origin: usize, workspace: &vola
             level &= volas_numeric::ieee::level(k);
             finite &= sums.iter().all(|s| s.value().is_finite());
             if finite {
-                sums = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
+                let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, out_bytes)?;
+                sums = Csum::try_of_rows(rows.iter().map(|&x| shifted_terms(x, k)), Some(budget))
+                    .map_err(|_| crate::admission::spill_error(workspace, "variance recovery"))?;
                 finite &= sums.iter().all(Csum::is_exact);
             }
         }

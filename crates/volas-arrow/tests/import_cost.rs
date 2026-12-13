@@ -1,10 +1,14 @@
 //! Snapshot imports allocate each final value buffer once, including multi-batch input.
 #[path = "support/allocation.rs"]
 mod allocation;
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
 use std::{ffi::c_void, sync::Arc};
+use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{Float64Array, RecordBatch, RecordBatchIterator};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use volas_arrow::{column_from_arrow_with, frame_from_c_stream_with, ImportOptions};
+use volas_arrow::{ArrowInput, ImportOptions};
+use ffi_helpers::frame_from_c_stream_with;
 
 #[test]
 fn one_final_allocation_per_dense_or_nullable_float_column() {
@@ -13,7 +17,23 @@ fn one_final_allocation_per_dense_or_nullable_float_column() {
         let a: arrow_array::ArrayRef = if nullable {
             Arc::new(Float64Array::from((0..N).map(|i| (i != 42).then_some(i as f64)).collect::<Vec<_>>()))
         } else { Arc::new(Float64Array::from(vec![1.; N])) };
-        let (c, _, bytes) = allocation::measure(|| column_from_arrow_with(&a, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy: true, max_bytes: None }).unwrap());
+        let (mut array, schema) = to_ffi(&a.to_data()).unwrap();
+        let input = unsafe {
+            ArrowInput::from_c_capsules(
+                (&mut array as *mut FFI_ArrowArray).cast(),
+                (&schema as *const FFI_ArrowSchema).cast(),
+            )
+            .unwrap()
+        };
+        let (c, _, bytes) = allocation::measure(|| {
+            input
+                .into_column(ImportOptions {
+                    nan_to_na: volas_core::FloatNaNMode::Preserve,
+                    copy: true,
+                    max_bytes: None,
+                })
+                .unwrap()
+        });
         let mask_bytes = if nullable { N.div_ceil(64) * 8 } else { 0 };
         let retained = N * 8 + mask_bytes;
         assert!((retained..retained + 1024).contains(&bytes), "{bytes}");
@@ -46,7 +66,17 @@ fn default_dense_import_allocation_is_independent_of_row_count() {
     for n in [1_999, 1_000_000] {
         let a: arrow_array::ArrayRef = Arc::new(Float64Array::from(vec![1.; n]));
         let ptr = a.as_any().downcast_ref::<Float64Array>().unwrap().values().as_ptr();
-        let (column, _, bytes) = allocation::measure(|| volas_arrow::column_from_arrow(&a).unwrap());
+        let (mut array, schema) = to_ffi(&a.to_data()).unwrap();
+        let input = unsafe {
+            ArrowInput::from_c_capsules(
+                (&mut array as *mut FFI_ArrowArray).cast(),
+                (&schema as *const FFI_ArrowSchema).cast(),
+            )
+            .unwrap()
+        };
+        let (column, _, bytes) = allocation::measure(|| {
+            input.into_column(ImportOptions::default()).unwrap()
+        });
         assert_eq!(column.as_f64().unwrap().as_ptr(), ptr);
         assert!(bytes < 1024, "{n} rows allocated {bytes} bytes");
         let names = vec!["close".into()];
@@ -54,7 +84,7 @@ fn default_dense_import_allocation_is_independent_of_row_count() {
         let ((_, columns, height), _, bytes) = allocation::measure(|| {
             // SAFETY: a fresh stream backed by immutable Arrow storage.
             unsafe {
-                volas_arrow::frame_from_c_stream_with(
+                frame_from_c_stream_with(
                     &mut stream as *mut _ as *mut c_void,
                     ImportOptions::default(),
                 )

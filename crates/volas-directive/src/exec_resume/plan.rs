@@ -448,11 +448,7 @@ impl DirectiveExecPlan {
         let Continuation::Own(cmd) = node.continuation() else { unreachable!("an owned continuation"); };
         let start = super::window_start(cmd, rows.start);
         let bound_cmd = super::bound(cmd);
-        let working = if super::state::obs_window::is_obs_window(&bound_cmd) {
-            (rows.end - start).saturating_add(state.len())
-        } else {
-            rows.end - start
-        };
+        let working = rows.end - start;
         let prefix = resume_prefix(node, df.options(), state, rows.len()).max(working);
         let proof = crate::live::Checkpoint::binding_storage_for_batch(1);
         let owner = AdmittedWorkspace::owner_bytes();
@@ -665,11 +661,9 @@ fn typed_working_bytes(
         Continuation::None => 0,
         Continuation::Own(cmd) => {
             let bound = super::bound(cmd);
-            if super::state::obs_window::is_obs_window(&bound) {
-                return super::state::obs_window::work_bytes(&bound, options, rows);
-            }
             super::recurrence::typed_work_bytes(&bound, options, rows, prefix)
-            .map(|work| work.unwrap_or(0)).unwrap_or(u128::MAX)
+                .map(|work| work.unwrap_or(0))
+                .unwrap_or(u128::MAX)
         }
         Continuation::Chain(chain) => chain.nodes.iter().fold(0u128, |bytes, node| {
             bytes.saturating_add(typed_working_bytes(node.continuation(), options, rows, prefix))

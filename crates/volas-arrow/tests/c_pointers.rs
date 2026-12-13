@@ -3,6 +3,9 @@
 //! admitted — present, aligned, the array and schema disjoint — before volas or
 //! arrow-rs dereferences it, and a validity bitmap is never dropped behind a declared
 //! null count of 0. Every refusal is an error, never a crash.
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
+use ffi_helpers::{column_from_c_capsules_with, frame_from_c_stream_with};
 use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
@@ -14,7 +17,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    column_from_c_capsules_with, frame_from_c_stream_with, FFI_ArrowArray, FFI_ArrowSchema,
+    FFI_ArrowArray, FFI_ArrowSchema,
     ImportOptions,
 };
 use volas_core::Column;

@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::ops::{Deref, Range};
-use std::sync::Arc;
 
 use volas_core::materialization::{
     state::{share_bytes, StateCharge, StateReservation, StateShare}, AdmittedWorkspace, BufferKind,
@@ -10,25 +9,10 @@ use volas_core::materialization::{
 };
 use volas_core::{Result, VolasError};
 
-#[derive(Clone)]
-enum WordBlock {
-    Owned(StateShare<Vec<f64>>),
-    External(Arc<Vec<f64>>),
-}
-
-impl WordBlock {
-    fn words(&self) -> &Vec<f64> {
-        match self {
-            Self::Owned(words) => words.get(),
-            Self::External(words) => words,
-        }
-    }
-}
-
 /// An immutable range of a physically shared state word block.
 #[derive(Clone)]
 pub struct StateWords {
-    block: WordBlock,
+    block: StateShare<Vec<f64>>,
     // Arena fragments fit in an arena page. A block larger than this index
     // width is only shared as a whole, marked by a maximal end.
     range: Range<u32>,
@@ -41,22 +25,15 @@ impl StateWords {
 
     #[doc(hidden)]
     pub fn identity(&self) -> usize {
-        match &self.block {
-            WordBlock::Owned(words) => words.identity(),
-            WordBlock::External(words) => Arc::as_ptr(words).addr(),
-        }
+        self.block.identity()
     }
 
     pub fn allocated_bytes(&self) -> u128 {
-        let header = match self.block {
-            WordBlock::Owned(_) => Self::OWNED_HEADER_BYTES,
-            WordBlock::External(_) => (std::mem::size_of::<Vec<f64>>() + 2 * std::mem::size_of::<usize>()) as u128,
-        };
-        header + self.block.words().capacity() as u128 * 8
+        Self::OWNED_HEADER_BYTES + self.block.get().capacity() as u128 * 8
     }
 
-    fn new(block: WordBlock, range: Range<usize>) -> Self {
-        debug_assert!(range.end < u32::MAX as usize || range == (0..block.words().len()));
+    fn new(block: StateShare<Vec<f64>>, range: Range<usize>) -> Self {
+        debug_assert!(range.end < u32::MAX as usize || range == (0..block.get().len()));
         Self {
             block,
             range: range.start as u32..u32::try_from(range.end).unwrap_or(u32::MAX),
@@ -64,33 +41,34 @@ impl StateWords {
     }
 
     fn word_range(&self) -> Range<usize> {
-        let end = if self.range.end == u32::MAX { self.block.words().len() } else { self.range.end as usize };
+        let end = if self.range.end == u32::MAX { self.block.get().len() } else { self.range.end as usize };
         self.range.start as usize..end
     }
 
-    /// Publish a range of an existing shared allocation. Holding a small range
-    /// of a large external block requires an admitted copy of that range.
-    pub fn from_shared(words: Arc<Vec<f64>>, range: Range<usize>) -> Result<Option<Self>> {
-        if range.start > range.end || range.end > words.len() {
-            return Ok(None);
+    /// Admit an owned word vector under `budget`. Vectors with large excess
+    /// capacity are copied into a right-sized admitted block.
+    pub fn from_vec_in(words: Vec<f64>, budget: &mut MemoryBudget) -> Result<Self> {
+        let len = words.len();
+        if words.capacity() > StateWordArena::WORDS.max(len) {
+            // Move the payload only into an admitted block of its used size.
+            let bytes = len as u128 * 8 + Self::OWNED_HEADER_BYTES;
+            let mut workspace = StateWorkspace::admit(
+                "checkpoint snapshots", words.capacity() as u128 * 8, bytes, budget,
+            )?;
+            let mut reservation = workspace.claim(len, bytes)?;
+            let mut copy = reservation.alloc_vec(len)?;
+            copy.extend_from_slice(&words);
+            return Ok(Self::owned(reservation.share(copy)?, 0..len));
         }
-        if words.capacity() <= StateWordArena::WORDS.max(range.len()) {
-            return Ok(Some(Self::new(WordBlock::External(words), range)));
-        }
-        let count = range.len();
-        let bytes = count as u128 * 8 + Self::OWNED_HEADER_BYTES;
-        let mut workspace = StateWorkspace::admit_host(
-            "checkpoint snapshots", words.capacity() as u128 * 8, bytes,
-        )?;
-        let mut reservation = workspace.claim(count, bytes)?;
-        let mut copy = reservation.alloc_vec(count)?;
-        copy.extend_from_slice(&words[range]);
-        let point = Self::owned(reservation.share(copy)?, 0..count);
-        Ok(Some(point))
+        let bytes = Self::OWNED_HEADER_BYTES + words.capacity() as u128 * 8;
+        let mut workspace = StateWorkspace::admit("checkpoint snapshots", 0, bytes, budget)?;
+        let mut reservation = workspace.claim(len, bytes)?;
+        reservation.adopt_vec(&words)?;
+        Ok(Self::owned(reservation.share(words)?, 0..len))
     }
 
     fn owned(words: StateShare<Vec<f64>>, range: Range<usize>) -> Self {
-        Self::new(WordBlock::Owned(words), range)
+        Self::new(words, range)
     }
 
     /// Copy two checkpoint endpoints for a caller that owns the returned vectors.
@@ -127,38 +105,11 @@ impl StateWords {
     }
 }
 
-impl TryFrom<Vec<f64>> for StateWords {
-    type Error = VolasError;
-
-    fn try_from(words: Vec<f64>) -> Result<Self> {
-        if words.capacity() > StateWordArena::WORDS.max(words.len()) {
-            let len = words.len();
-            // Move the payload only into an admitted block of its used size.
-            let bytes = len as u128 * 8 + Self::OWNED_HEADER_BYTES;
-            let mut workspace = StateWorkspace::admit_host(
-                "checkpoint snapshots", words.capacity() as u128 * 8, bytes,
-            )?;
-            let mut reservation = workspace.claim(len, bytes)?;
-            let mut copy = reservation.alloc_vec(len)?;
-            copy.extend_from_slice(&words);
-            let point = Self::owned(reservation.share(copy)?, 0..len);
-            return Ok(point);
-        }
-        let len = words.len();
-        let bytes = Self::OWNED_HEADER_BYTES + words.capacity() as u128 * 8;
-        let mut workspace = StateWorkspace::admit_host("checkpoint snapshots", 0, bytes)?;
-        let mut reservation = workspace.claim(len, bytes)?;
-        reservation.adopt_vec(&words)?;
-        let point = Self::owned(reservation.share(words)?, 0..len);
-        Ok(point)
-    }
-}
-
 impl Deref for StateWords {
     type Target = [f64];
 
     fn deref(&self) -> &[f64] {
-        &self.block.words()[self.word_range()]
+        &self.block.get()[self.word_range()]
     }
 }
 
@@ -502,26 +453,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_words_preserve_ranges_values_and_lifetime() {
-        let arena = Arc::new(vec![1.0, -0.0, f64::from_bits(0x7ff8000000000123), 4.0]);
-        let selected = StateWords::from_shared(Arc::clone(&arena), 1..3).unwrap().unwrap();
-        assert_eq!(selected.as_ptr(), arena[1..].as_ptr());
-        let clone = selected.clone();
-        drop(arena);
-        drop(selected);
+    fn owned_words_preserve_values_and_respect_budget() {
+        let mut budget = MemoryBudget::host_default();
+        let owned = StateWords::from_vec_in(
+            vec![-0.0, f64::from_bits(0x7ff8000000000123)],
+            &mut budget,
+        ).unwrap();
+        let clone = owned.clone();
+        drop(owned);
         assert_eq!(clone[0].to_bits(), (-0.0f64).to_bits());
         assert_eq!(clone[1].to_bits(), 0x7ff8000000000123);
-        let owned = StateWords::try_from(vec![2.0, 3.0]).unwrap();
-        assert_eq!(format!("{owned:?}"), "[2.0, 3.0]");
-        assert_eq!(owned, StateWords::try_from(vec![2.0, 3.0]).unwrap());
-    }
-
-    #[test]
-    fn safe_shared_words_reject_invalid_ranges_and_allow_empty_ones() {
-        let arena = Arc::new(vec![1.0, 2.0]);
-        assert!(StateWords::from_shared(Arc::clone(&arena), 1..3).unwrap().is_none());
-        assert!(StateWords::from_shared(Arc::clone(&arena), Range { start: 2, end: 1 }).unwrap().is_none());
-        assert!(StateWords::from_shared(arena, 2..2).unwrap().unwrap().is_empty());
+        let pair = StateWords::from_vec_in(vec![2.0, 3.0], &mut budget).unwrap();
+        assert_eq!(format!("{pair:?}"), "[2.0, 3.0]");
+        assert_eq!(pair, StateWords::from_vec_in(vec![2.0, 3.0], &mut budget).unwrap());
+        let mut tiny = MemoryBudget::with_cap(Some(1));
+        assert!(matches!(
+            StateWords::from_vec_in(vec![1.0, 2.0], &mut tiny),
+            Err(VolasError::Memory(_))
+        ));
     }
 }
 
@@ -557,10 +506,9 @@ mod arena_tests {
         assert_eq!(arena.iter().count(), 5);
         assert!(arena.allocated_words() >= 5 * half);
         let states = arena.finish().unwrap();
-        assert!(std::ptr::eq(states[0].block.words(), states[1].block.words()));
-        assert!(!std::ptr::eq(states[1].block.words(), states[2].block.words()));
-        let WordBlock::Owned(words) = &states[0].block else { panic!("arena owns the chunk"); };
-        let unreachable = words.is_released();
+        assert!(std::ptr::eq(states[0].block.get(), states[1].block.get()));
+        assert!(!std::ptr::eq(states[1].block.get(), states[2].block.get()));
+        let unreachable = states[0].block.is_released();
         let kept = states[2].clone();
         let pointer = kept.as_ptr();
         drop(states);
@@ -581,13 +529,13 @@ mod arena_tests {
         assert_eq!(states.len(), 2);
         assert_eq!(states[0].len(), 10_000);
         assert_eq!(states[1][0].to_bits(), (-0.0f64).to_bits());
-        assert!(!std::ptr::eq(states[0].block.words(), states[1].block.words()));
+        assert!(!std::ptr::eq(states[0].block.get(), states[1].block.get()));
         let mut excess = Vec::with_capacity(1_048_576);
         excess.extend([-0.0, f64::from_bits(0x7ff8000000000123)]);
-        let excess = Arc::new(excess);
-        let weak = Arc::downgrade(&excess);
-        let state = StateWords::from_shared(excess, 0..2).unwrap().unwrap();
-        assert!(weak.upgrade().is_none());
+        let original = excess.as_ptr();
+        let mut budget = MemoryBudget::host_default();
+        let state = StateWords::from_vec_in(excess, &mut budget).unwrap();
+        assert_ne!(state.as_ptr(), original);
         assert_eq!(state[0].to_bits(), (-0.0f64).to_bits());
         assert_eq!(state[1].to_bits(), 0x7ff8000000000123);
     }
@@ -705,7 +653,7 @@ mod growing_tests {
         assert!(arena.try_write(1, |words| { words.push(-0.0)?; Ok(true) }).unwrap());
         assert_eq!(arena.allocated_words(), width + 1);
         let states = arena.finish().unwrap();
-        assert!(std::ptr::eq(states[0].block.words(), states[1].block.words()));
+        assert!(std::ptr::eq(states[0].block.get().as_ptr(), states[1].block.get().as_ptr()));
         assert_eq!(states[0].len(), width);
         assert!(states[0].iter().all(|&word| word == 7.0));
         assert_eq!(states[1][0].to_bits(), (-0.0_f64).to_bits());
@@ -724,12 +672,12 @@ mod growing_tests {
         assert!(!arena.try_write(1, |words| { assert!(words.resize(100_000, 0.0).is_err()); Ok(false) }).unwrap());
         let states = arena.finish().unwrap();
         for state in &states {
-            assert!(state.block.words().len() <= StateWordArena::WORDS || state.word_range() == (0..state.block.words().len()));
-            assert!(state.block.words().capacity() <= StateWordArena::WORDS.max(state.len()));
+            assert!(state.block.get().len() <= StateWordArena::WORDS || state.word_range() == (0..state.block.get().len()));
+            assert!(state.block.get().capacity() <= StateWordArena::WORDS.max(state.len()));
             assert!(state.iter().all(|word| word.to_bits() == (-0.0f64).to_bits()));
         }
-        assert!(std::ptr::eq(states[0].block.words(), states[1].block.words()));
-        assert!(!std::ptr::eq(states[1].block.words(), states[2].block.words()));
+        assert!(std::ptr::eq(states[0].block.get().as_ptr(), states[1].block.get().as_ptr()));
+        assert!(!std::ptr::eq(states[1].block.get().as_ptr(), states[2].block.get().as_ptr()));
         assert_eq!(states.iter().map(|s| s.len()).collect::<Vec<_>>(), sizes);
     }
 }

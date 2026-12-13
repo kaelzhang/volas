@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use volas_core::materialization::MemoryReservation;
 use volas_core::{
     DataFrame, IndexKind, MaterializationPlan, MemoryBudget, Result, RowGroups, SliceMode, Tz,
     VolasError,
@@ -24,6 +25,7 @@ pub struct Cumulator {
     closed: Option<DataFrame>,
     /// The still-open (forming) period, or a zero-row raw seed from an empty batch.
     forming: Option<FormingBar>,
+    reservation: MemoryReservation,
 }
 
 impl Cumulator {
@@ -34,6 +36,7 @@ impl Cumulator {
             spec,
             closed: None,
             forming: None,
+            reservation: MemoryReservation::untracked(),
         }
     }
 
@@ -81,22 +84,35 @@ impl Cumulator {
             .saturating_add(self.forming.as_ref().map_or(0, FormingBar::retained_bytes))
     }
 
+    /// Bytes currently reserved by this cumulator on its budget ledger.
+    #[doc(hidden)]
+    pub fn reservation_bytes(&self) -> u128 {
+        self.reservation.bytes()
+    }
+
+    fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
+        let rows = self.closed.as_ref().map_or(0, DataFrame::height);
+        self.reservation
+            .try_resize(budget, rows, self.retained_bytes(), ROLE)
+    }
+
     /// Feed fine bars (must have a `DatetimeIndex`). Periods that close are
     /// finalized; the trailing period stays open for the next call. All or nothing:
     /// the closed rows and the next open period are built aside, and the cumulator
     /// takes them only once every step has succeeded, so on an error it is unchanged.
-    /// Commits the signed net change in retained bytes to `budget`.
+    /// Resizes this cumulator's RAII reservation on `budget` to its retained bytes.
     ///
     /// # Errors
     ///
     /// Returns an error if `fine` is empty, lacks a compatible `DatetimeIndex`, has
     /// out-of-order timestamps or schema mismatches, overflows, or fails to allocate.
     pub fn append(&mut self, fine: &DataFrame, budget: &mut MemoryBudget) -> Result<()> {
-        let before = self.retained_bytes();
-        let mut scope = budget.scope();
-        self.append_inner(fine, false, &mut scope)?;
-        let rows = self.closed.as_ref().map_or(0, DataFrame::height);
-        scope.commit_resident_change(rows, before, self.retained_bytes(), ROLE)
+        if !self.reservation.is_tracked_by(budget) {
+            let rows = self.closed.as_ref().map_or(0, DataFrame::height);
+            budget.check_transient(rows, self.retained_bytes(), ROLE)?;
+        }
+        budget.transient(|scope| self.append_inner(fine, false, scope))?;
+        self.sync_reservation(budget)
     }
 
     fn append_inner(
@@ -214,88 +230,94 @@ impl Cumulator {
     }
 
     /// The current cumulated frame: closed periods plus the open period
-    /// aggregated as the (live) last row. Commits the returned frame's resident
-    /// bytes to `budget`.
+    /// aggregated as the (live) last row. Admitted transiently against `budget`
+    /// (detached snapshots do not hold a persistent reservation).
     ///
     /// # Errors
     ///
     /// Returns an error if aggregating the open period fails or allocating the snapshot fails.
     pub fn frame(&self, budget: &mut MemoryBudget) -> Result<DataFrame> {
-        let mut scope = budget.scope();
-        let open_coarse = self.last(&mut scope)?;
-        let out = match (&self.closed, open_coarse) {
-            (Some(closed), Some(open)) => {
-                scope.mark_transient();
-                let mut out = closed.try_clone()?;
-                out.append_new_with_budget(&open, &mut scope)?;
-                drop(open);
-                out
-            }
-            (Some(closed), None) => {
-                let bytes = (closed.width() as u128)
-                    .saturating_mul(std::mem::size_of::<volas_core::Column>() as u128);
-                scope.charge_persistent(closed.width(), bytes, ROLE)?;
-                closed.try_clone()?
-            }
-            (None, Some(open)) => open,
-            (None, None) => DataFrame::new(Vec::new(), Vec::new(), None)?,
-        };
-        scope.commit_resident_change(out.height(), 0, out.storage_bytes(), ROLE)?;
-        Ok(out)
+        budget.transient(|scope| {
+            let open_coarse = self.last(scope)?;
+            let out = match (&self.closed, open_coarse) {
+                (Some(closed), Some(open)) => {
+                    scope.mark_transient();
+                    let mut out = closed.try_clone()?;
+                    out.append_new_with_budget(&open, scope)?;
+                    drop(open);
+                    out
+                }
+                (Some(closed), None) => {
+                    let bytes = (closed.width() as u128)
+                        .saturating_mul(std::mem::size_of::<volas_core::Column>() as u128);
+                    scope.charge_persistent(closed.width(), bytes, ROLE)?;
+                    closed.try_clone()?
+                }
+                (None, Some(open)) => open,
+                (None, None) => DataFrame::new(Vec::new(), Vec::new(), None)?,
+            };
+            scope.check_transient(out.height(), out.storage_bytes(), ROLE)?;
+            Ok(out)
+        })
     }
 
     /// Consume the output buffers, retaining the [`FormingBar`] for a caller
     /// that will continue the live series. Moves closed buffers without
     /// snapshot COW; `from_frame` reserves room for the forming row and live
-    /// append. Errors from the open period retain `last`'s timing. Commits the
-    /// signed net change in retained bytes to `budget`.
+    /// append. Errors from the open period retain `last`'s timing. Transfers
+    /// persistent reservation to the returned [`FormingBar`] (if any) and
+    /// admits the detached frame transiently.
     ///
     /// # Errors
     ///
     /// Returns an error if materializing or appending the open period fails.
     pub fn into_parts(self, budget: &mut MemoryBudget) -> Result<(DataFrame, Option<FormingBar>)> {
-        let before = self.retained_bytes();
-        let mut scope = budget.scope();
-        let open_coarse = self.last(&mut scope)?;
+        let open_coarse = self.last(budget)?;
         let Self {
-            closed, forming, ..
+            closed,
+            mut forming,
+            reservation,
+            ..
         } = self;
-        let frame = match (closed, open_coarse) {
-            (Some(mut closed), Some(coarse)) => {
-                scope.mark_transient();
-                closed.append_new_with_budget(&coarse, &mut scope)?;
-                drop(coarse);
-                closed
+        let frame = budget.transient(|scope| -> Result<DataFrame> {
+            match (closed, open_coarse) {
+                (Some(mut closed), Some(coarse)) => {
+                    scope.mark_transient();
+                    closed.append_new_with_budget(&coarse, scope)?;
+                    drop(coarse);
+                    Ok(closed)
+                }
+                (Some(closed), None) => Ok(closed),
+                (None, Some(coarse)) => Ok(coarse),
+                (None, None) => DataFrame::new(Vec::new(), Vec::new(), None),
             }
-            (Some(closed), None) => closed,
-            (None, Some(coarse)) => coarse,
-            (None, None) => DataFrame::new(Vec::new(), Vec::new(), None)?,
-        };
-        let after = frame
-            .storage_bytes()
-            .saturating_add(forming.as_ref().map_or(0, FormingBar::retained_bytes));
-        scope.commit_resident_change(frame.height(), before, after, ROLE)?;
+        })?;
+        if let Some(fb) = forming.as_mut() {
+            fb.adopt_reservation(reservation);
+            fb.sync_reservation(budget)?;
+        } else {
+            drop(reservation);
+        }
         Ok((frame, forming))
     }
 
     /// Consume a one-shot cumulator without snapshotting its closed history.
-    /// Commits the signed net change in retained bytes to `budget`.
+    /// Releases this cumulator's reservation on `budget` and admits the returned
+    /// detached frame transiently.
     ///
     /// # Errors
     ///
     /// Returns an error if materializing or appending the open period fails.
     pub fn into_frame(self, budget: &mut MemoryBudget) -> Result<DataFrame> {
-        let before = self.retained_bytes();
-        let mut scope = budget.scope();
-        let (frame, forming) = self.into_parts(&mut scope)?;
+        let (frame, forming) = self.into_parts(budget)?;
         drop(forming);
-        scope.commit_resident_change(frame.height(), before, frame.storage_bytes(), ROLE)?;
         Ok(frame)
     }
 
     /// The current open period aggregated into a single (live) coarse bar, or
-    /// `None` if nothing is open. O(columns) for a valid open aggregate. Commits
-    /// the returned row's resident bytes to `budget`.
+    /// `None` if nothing is open. O(columns) for a valid open aggregate. Admitted
+    /// transiently against `budget` (detached snapshots do not hold a persistent
+    /// reservation).
     ///
     /// # Errors
     ///
@@ -305,26 +327,27 @@ impl Cumulator {
         let Some(forming) = &self.forming else {
             return Ok(None);
         };
-        let mut scope = budget.scope();
-        let out = if let Some(row) = forming.current_row() {
-            let bytes = (row.width() as u128)
-                .saturating_mul(std::mem::size_of::<volas_core::Column>() as u128);
-            scope.charge_persistent(row.width(), bytes, ROLE)?;
-            row.try_clone()?
-        } else if let Some(bars) = forming.bars() {
-            aggregate_period_named(
-                bars,
-                &self.spec,
-                self.tf,
-                &bars.index().tz(),
-                bars.index().name(),
-                &mut scope,
-            )?
-        } else {
-            return Ok(None);
-        };
-        scope.commit_resident_change(out.height(), 0, out.storage_bytes(), ROLE)?;
-        Ok(Some(out))
+        budget.transient(|scope| {
+            let out = if let Some(row) = forming.current_row() {
+                let bytes = (row.width() as u128)
+                    .saturating_mul(std::mem::size_of::<volas_core::Column>() as u128);
+                scope.charge_persistent(row.width(), bytes, ROLE)?;
+                row.try_clone()?
+            } else if let Some(bars) = forming.bars() {
+                aggregate_period_named(
+                    bars,
+                    &self.spec,
+                    self.tf,
+                    &bars.index().tz(),
+                    bars.index().name(),
+                    scope,
+                )?
+            } else {
+                return Ok(None);
+            };
+            scope.check_transient(out.height(), out.storage_bytes(), ROLE)?;
+            Ok(Some(out))
+        })
     }
 
     /// The still-open period's [`FormingBar`] (`None` before any batch or

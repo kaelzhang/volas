@@ -534,3 +534,109 @@ fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn no_unbudgeted_csum_helpers_in_production_compute_source() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = fs::read_to_string(&path).expect("read production source");
+        let stripped = prod_source(&source);
+        for (idx, line) in stripped.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for pat in ["Csum::of(", "Csum::of_rows(", "Csum::settle("] {
+                if trimmed.contains(pat) {
+                    violations.push(format!(
+                        "{rel}:{}: unbudgeted `{pat}` must use budgeted `Csum::try_*`: {trimmed}",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "production volas-compute sources must route exact sums through budgeted Csum::try_*:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn no_duplicate_nan_input_error_literals_in_production_compute_source() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "missing.rs" {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read production source");
+        let stripped = prod_source(&source);
+        for (idx, line) in stripped.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("\"NaN in ") {
+                violations.push(format!(
+                    "{rel}:{}: duplicate NaN-Raise error literal must route through missing::nan_input_error_at_row: {trimmed}",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "production volas-compute sources must route NaN-Raise errors through missing::nan_input_error_at_row:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn state_words_never_calls_admit_host() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/state_words.rs");
+    let source = fs::read_to_string(&path).expect("read state_words.rs");
+    let stripped = prod_source(&source);
+    let violations: Vec<String> = stripped
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                return None;
+            }
+            if trimmed.contains("admit_host") {
+                Some(format!("state_words.rs:{}: {trimmed}", idx + 1))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "state_words.rs production code must never call StateWorkspace::admit_host:\n{}",
+        violations.join("\n")
+    );
+}

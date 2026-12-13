@@ -3,7 +3,7 @@
 //!
 //! A checkpoint captured over the rows before a cut, replayed over a frame that holds
 //! only the rows from the cut on (less the rows its operands read before), must give the
-//! full computation's values bit for bit — in one replay, or chained through a second
+//! full computation's values bit for bit — in one replay_in_budget, or chained through a second
 //! checkpoint — and the classification must agree with what the kernels carry: a
 //! recursion is `Carried` exactly when it has a carried state.
 
@@ -14,7 +14,7 @@ mod matrix;
 use std::collections::BTreeSet;
 
 use volas_core::{Column, DataFrame};
-use volas_directive::exec::{capture, checkpoint, execute, replay};
+use volas_directive::exec::{capture, checkpoint, execute, replay_in_budget};
 use volas_directive::live::{Checkpoint, History, LiveFrame};
 
 thread_local! {
@@ -57,33 +57,33 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         if let Some(state) = cp.state.clone() {
             if let Ok(kept) = Checkpoint::with_state(cp.binding().clone(), state) {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
-                match replay(df, node, &kept, n, 0).unwrap() {
+                match replay_in_budget(df, node, &kept, n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() {
                     Some((got, _)) => {
                         if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
-                            fails.push(format!("replay from a carried state at {cut}: {why}"));
+                            fails.push(format!("replay_in_budget from a carried state at {cut}: {why}"));
                         }
                     }
-                    None => fails.push(format!("replay from a carried state at {cut} declined")),
+                    None => fails.push(format!("replay_in_budget from a carried state at {cut} declined")),
                 }
             }
         }
-        match replay(df, node, &cp, n, 0).unwrap() {
+        match replay_in_budget(df, node, &cp, n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() {
             Some((got, next)) => {
                 if let Some(why) = first_diff(&got.to_f64_vec().unwrap(), &whole[cut..]) {
-                    fails.push(format!("replay from {cut}: {why}"));
+                    fails.push(format!("replay_in_budget from {cut}: {why}"));
                 }
                 assert_eq!(next.at, n - 1);
             }
-            None => fails.push(format!("replay from {cut} declined")),
+            None => fails.push(format!("replay_in_budget from {cut} declined")),
         }
         // chained: up to the middle of the rest, then on from there
         let mid = cut + (n - cut) / 2;
-        let Some((a, cp2)) = replay(df, node, &cp, mid, 0).unwrap() else {
-            fails.push(format!("replay {cut}..{mid} declined"));
+        let Some((a, cp2)) = replay_in_budget(df, node, &cp, mid, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() else {
+            fails.push(format!("replay_in_budget {cut}..{mid} declined"));
             continue;
         };
-        let Some((b, _)) = replay(df, node, &cp2, n, 0).unwrap() else {
-            fails.push(format!("replay {mid}.. declined"));
+        let Some((b, _)) = replay_in_budget(df, node, &cp2, n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() else {
+            fails.push(format!("replay_in_budget {mid}.. declined"));
             continue;
         };
         let mut chained = a.to_f64_vec().unwrap();
@@ -113,7 +113,7 @@ fn a_checkpoint_replays_every_carried_line_bit_exactly() {
             carried += 1;
             for data in &classes {
                 let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&data.frame, &node, operands)))
-                    .unwrap_or_else(|_| panic!("checkpoint replay panicked for {text} [{}]", data.name));
+                    .unwrap_or_else(|_| panic!("checkpoint replay_in_budget panicked for {text} [{}]", data.name));
                 for why in checked {
                     fails.push(format!("{text} [{}]: {why}", data.name));
                 }
@@ -122,7 +122,7 @@ fn a_checkpoint_replays_every_carried_line_bit_exactly() {
     }
     assert!(carried > 40, "only {carried} carried lines — the matrix lost its reach");
     assert!(FROM_STATE.with(|c| c.get()) > 100, "checkpoints from a carried state were not exercised");
-    assert!(fails.is_empty(), "{} checkpoint replay failure(s):\n{}", fails.len(), fails.join("\n"));
+    assert!(fails.is_empty(), "{} checkpoint replay_in_budget failure(s):\n{}", fails.len(), fails.join("\n"));
 }
 
 /// A recursion is kept through a checkpoint exactly when its command carries a state:
@@ -264,19 +264,19 @@ fn a_warm_up_checkpoint_keeps_bounded_seed_state() {
     let cp = capture(&df, &node, 4, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&df, &node, &cp, df.height(), 0).unwrap().unwrap();
+    let (got, next) = replay_in_budget(&df, &node, &cp, df.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     let want = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     assert!(first_diff(&got.to_f64_vec().unwrap(), &want[4..]).is_none());
     assert!(next.state.is_some());
-    // a replay with nothing after the checkpoint keeps it
-    let (none, same_cp) = replay(&df, &node, &cp, 4, 0).unwrap().unwrap();
+    // a replay_in_budget with nothing after the checkpoint keeps it
+    let (none, same_cp) = replay_in_budget(&df, &node, &cp, 4, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(none.len(), 0);
     assert_eq!(same_cp.at, cp.at);
     assert_eq!(same_cp.state.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         cp.state.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 }
 
-/// A replay that cannot run declines: no continuation, a frame not holding the row
+/// A replay_in_budget that cannot run declines: no continuation, a frame not holding the row
 /// after the checkpoint, a malformed state, or an unreadable input.
 #[test]
 fn a_replay_that_cannot_run_declines() {
@@ -284,22 +284,22 @@ fn a_replay_that_cannot_run_declines() {
     let live = LiveFrame::new(df.clone()).unwrap();
     let ema = parse("ema:5").unwrap();
     let cp = capture(&df, &ema, 10, Default::default()).unwrap().unwrap();
-    assert!(capture(&df, &parse("llv:5").unwrap(), 10, Default::default()).unwrap().is_none()); // no continuation
+    assert!(capture(&df, &parse("alma:5").unwrap(), 10, Default::default()).unwrap().is_none()); // no continuation
     assert!(capture(&df, &ema, 0, Default::default()).unwrap().is_none());
     assert!(capture(&df, &ema, 41, Default::default()).unwrap().is_none());
-    assert!(replay(&df, &parse("llv:5").unwrap(), &cp, 40, 0).unwrap().is_none());
+    assert!(replay_in_budget(&df, &parse("alma:5").unwrap(), &cp, 40, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     let past = checkpoints::retained(&live, 11);
     assert!(volas_directive::checkpoint_at(&past, "ema:5", 9).unwrap().is_none()); // starts after the row
-    assert!(replay(&df, &ema, &cp, 41, 0).unwrap().is_none()); // past the frame
-    assert!(replay(&df, &ema, &cp, 5, 0).unwrap().is_none()); // ends before the checkpoint
+    assert!(replay_in_budget(&df, &ema, &cp, 41, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none()); // past the frame
+    assert!(replay_in_budget(&df, &ema, &cp, 5, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none()); // ends before the checkpoint
     let atr = parse("atr:5").unwrap();
-    assert!(matches!(replay(&df, &atr, &cp, 40, 0),
+    assert!(matches!(replay_in_budget(&df, &atr, &cp, 40, 0, &mut volas_core::MemoryBudget::host_default()),
         Err(volas_core::VolasError::Directive(message)) if message == "column \"high\" not found"));
     let mut other = cp.clone();
     let mut malformed = other.state.take().unwrap().to_vec();
     malformed.push(0.0);
-    other.state = Some(malformed.try_into().unwrap());
-    assert!(replay(&df, &ema, &other, 40, 0).unwrap().is_none()); // malformed serialized state
+    other.state = Some(volas_compute::StateWords::from_vec_in(malformed, &mut volas_core::MemoryBudget::host_default()).unwrap());
+    assert!(replay_in_budget(&df, &ema, &other, 40, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none()); // malformed serialized state
     assert!(matches!(capture(&df, &atr, 10, Default::default()),
         Err(volas_core::VolasError::Directive(message)) if message == "column \"high\" not found"));
     // A carried state includes its input tail; without a state, only whole history
@@ -308,15 +308,15 @@ fn a_replay_that_cannot_run_declines() {
     let retained = checkpoints::retained(&live, 9);
     let kept = Checkpoint::with_state(checkpoints::binding(&live, &ema, 0, 10), cp.state.clone().unwrap()).unwrap();
     assert!(retained.proves_checkpoint(kept.binding()));
-    assert!(replay(&df, &ema, &cp, df.height(), 0).unwrap().is_some());
+    assert!(replay_in_budget(&df, &ema, &cp, df.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false, Default::default()).unwrap().is_none());
     assert_eq!(checkpoint(&df, &ema, None, 1, true, Default::default()).unwrap().unwrap().state, None);
     assert!(checkpoint(&df, &ema, state.clone(), 0, true, Default::default()).unwrap().is_none());
     assert!(checkpoint(&df, &ema, state.clone(), 41, true, Default::default()).unwrap().is_none());
-    assert!(checkpoint(&df, &parse("llv:5").unwrap(), state.clone(), 10, true, Default::default()).unwrap().is_none());
+    assert!(checkpoint(&df, &parse("alma:5").unwrap(), state.clone(), 10, true, Default::default()).unwrap().is_none());
     assert!(checkpoint(&df, &atr, state, 10, true, Default::default()).is_err());
     let foreign = frame(df.column("close").unwrap().to_f64_vec().unwrap());
-    assert!(replay(&foreign, &atr, &kept, 40, 0).unwrap().is_none());
+    assert!(replay_in_budget(&foreign, &atr, &kept, 40, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
 }
 
 /// A line without a recursion depends on its lookback's rows alone: computed over just
@@ -398,7 +398,7 @@ fn macdext_wma_tema_checkpoint_replays_the_complete_window() {
     assert!(cp.state.is_some());
     let mut from = 82;
     for end in [83, 90, 160] {
-        let (got, next) = replay(&df, &node, &cp, end, 0).unwrap().unwrap();
+        let (got, next) = replay_in_budget(&df, &node, &cp, end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             full[from..end].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "rows {from}..{end}");
         let fresh = capture(&df, &node, end, Default::default()).unwrap().unwrap();

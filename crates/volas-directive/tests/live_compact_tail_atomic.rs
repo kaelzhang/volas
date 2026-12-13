@@ -7,7 +7,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use checkpoints::with_origin;
-use volas_compute::StateWords;
 use volas_core::{
     host_memory, Buffer, Column, DataFrame, Index, IndexKind, MemoryBudget, StrBuffer, Tz,
     Validity, VolasError,
@@ -120,7 +119,7 @@ fn state_at(frame: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkp
     let binding = frame
         .checkpoint_binding(name.into(), Default::default(), 0, at + 1)
         .unwrap();
-    Checkpoint::with_state(binding, words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 #[test]
@@ -412,7 +411,7 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
         frame.set_computed(name, ast.clone(), reach).unwrap();
     }
     let old_promote = state_at(&frame, "ema_promote", 1, vec![1.0]);
-    let pending_state = StateWords::try_from(vec![30.0]).unwrap();
+    let pending_state = volas_compute::StateWords::from_vec_in(vec![30.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let pending_ptr = pending_state.as_ptr();
     let old_lost = VolasError::Value("lost history".into());
 

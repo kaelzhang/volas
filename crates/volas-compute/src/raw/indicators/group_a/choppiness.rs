@@ -61,7 +61,7 @@ fn chop_finish_wide(
     ratios: &mut [f64], workspace: &AdmittedWorkspace, live: u128,
 ) -> volas_core::Result<()> {
     let memory = |_| {
-        crate::admission::spill_error(workspace, "choppiness recovery", volas_numeric::SpillExhausted)
+        crate::admission::spill_error(workspace, "choppiness recovery")
     };
     let width = n.max(1);
     let mut ranges: Option<SlidingWideSum> = None;

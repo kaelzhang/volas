@@ -251,7 +251,7 @@ fn indicator_scratch_bytes_scales_with_rows_and_kernel_complexity() {
 #[test]
 fn state_words_arena_and_row_offset_helpers_expose_locked_contracts() {
     assert_eq!(StateWordArena::WORDS, 4096);
-    let words = StateWords::try_from(vec![1.0, 2.0]).unwrap();
+    let words = StateWords::from_vec_in(vec![1.0, 2.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(words.allocated_bytes() >= StateWords::OWNED_HEADER_BYTES + 16);
     assert_ne!(words.identity(), 0);
 

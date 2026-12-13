@@ -272,18 +272,38 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// against the borrowed `&str`; every other column reads the one typed cell
     /// in place, so the scalar is never repeated across the rows.
     pub(crate) fn compare_column(&self, col: &Column, op: CmpOp) -> PyResult<Column> {
-        if col.dtype() == DType::Utf8 {
-            if let Some(text) = self.text()? {
-                return col.compare_str_scalar(&text.to_cow()?, op).map_err(pyerr);
-            }
+        match self.prepare_compare(col.dtype())? {
+            PreparedCompare::Str(text) => col.compare_str_scalar(&text, op).map_err(pyerr),
+            PreparedCompare::DatetimeText(text) => crate::series_support::compare_datetime_text(col, &text, op),
+            PreparedCompare::Cell(cell) => col.compare(Operand::Cell { cell: &cell, reflected: false }, op).map_err(pyerr),
         }
-        if col.dtype() == DType::Datetime {
-            if let Some(text) = self.text()? {
-                return crate::series_support::compare_datetime_text(col, &text.to_cow()?, op);
+    }
+
+    /// Like [`CellScalar::compare_column`], releasing the GIL during the column comparison.
+    pub(crate) fn compare_column_detached(&self, py: Python<'_>, col: &Column, op: CmpOp) -> PyResult<Column> {
+        match self.prepare_compare(col.dtype())? {
+            PreparedCompare::Str(text) => {
+                let s: &str = &text;
+                py.detach(|| col.compare_str_scalar(s, op)).map_err(pyerr)
             }
+            PreparedCompare::DatetimeText(text) => {
+                let s: &str = &text;
+                py.detach(|| crate::series_support::compare_datetime_text(col, s, op))
+            }
+            PreparedCompare::Cell(cell) => py
+                .detach(|| col.compare(Operand::Cell { cell: &cell, reflected: false }, op))
+                .map_err(pyerr),
         }
-        let cell = self.comparison(col.dtype())?;
-        col.compare(Operand::Cell { cell: &cell, reflected: false }, op).map_err(pyerr)
+    }
+
+    fn prepare_compare(&self, dtype: DType) -> PyResult<PreparedCompare<'_>> {
+        if dtype == DType::Utf8 {
+            if let Some(text) = self.text()? { return Ok(PreparedCompare::Str(text.to_cow()?)); }
+        }
+        if dtype == DType::Datetime {
+            if let Some(text) = self.text()? { return Ok(PreparedCompare::DatetimeText(text.to_cow()?)); }
+        }
+        Ok(PreparedCompare::Cell(self.comparison(dtype)?))
     }
 
     /// The one-row comparison operand: a number by its own numeric dtype, or a
@@ -408,21 +428,15 @@ impl<'a, 'py> CellScalar<'a, 'py> {
     /// index-zone detection; preserves NumPy scalar width (`int32`, `float32`) and
     /// a masked 0-d `MaskedArray`'s own dtype and mask.
     pub(crate) fn broadcast_cell(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
-        if crate::array_like::is_array(value)? {
-            return Ok(None);
-        }
+        if crate::array_like::is_array(value)? { return Ok(None); }
         // A masked 0-d MaskedArray keeps its own dtype and mask without inspecting
         // the hidden payload (e.g. `np.ma.array(np.int32(99), mask=True)` -> int32 NA).
-        // A kind no volas dtype holds is refused as the cell it is, masked or not,
-        // before that.
+        // A kind no volas dtype holds is refused as the cell it is, masked or not, before that.
         if crate::coerce::is_masked_numpy_scalar(value)? {
             if let Some(no) = crate::array_like::dtype_kind(value)?.and_then(NumpyKind::no_dtype) {
                 return Err(no.error());
             }
-            let ma = value.py().import("numpy.ma")?;
-            let one = ma
-                .getattr("MaskedArray")?
-                .call_method1("reshape", (value, 1))?;
+            let one = value.py().import("numpy.ma")?.getattr("MaskedArray")?.call_method1("reshape", (value, 1))?;
             return crate::coerce::pyany_to_column(&one, None).map(Some);
         }
         let scalar = CellScalar::of(value)?;
@@ -430,37 +444,21 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         match scalar.source {
             Source::Float(x) => Ok(Some(Column::f64(vec![x]))),
             Source::Bool(b) => Ok(Some(Column::bool(vec![b]))),
-            Source::Text => crate::sequence::repeated_str_column(
-                scalar.text()?.expect("a text source has text"),
-                1,
-                None,
-            )
-            .map(Some),
-            Source::Instant => Column::datetime(vec![parse_ts(v)?])
-                .map(Some)
-                .map_err(pyerr),
+            Source::Text => crate::sequence::repeated_str_column(scalar.text()?.expect("a text source has text"), 1, None).map(Some),
+            Source::Instant => Column::datetime(vec![parse_ts(v)?]).map(Some).map_err(pyerr),
             Source::MissingInstant => Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr),
             Source::Missing => Column::na_of(DType::F64, 1).map(Some).map_err(pyerr),
             Source::Other => {
                 if let Ok(integer) = v.cast::<PyInt>() {
-                    let i = crate::convert::try_py_int_i64(integer)
-                        .ok_or_else(crate::coerce::int64_overflow)?;
+                    let i = crate::convert::try_py_int_i64(integer).ok_or_else(crate::coerce::int64_overflow)?;
                     return Ok(Some(Column::i64(vec![i])));
                 }
-                if v.is_instance_of::<PyFloat>() {
-                    return Ok(Some(Column::f64(vec![v.extract::<f64>()?])));
-                }
-                if crate::sequence::is_binary_scalar(v) {
-                    return Err(crate::coerce::binary_column_error());
-                }
+                if v.is_instance_of::<PyFloat>() { return Ok(Some(Column::f64(vec![v.extract::<f64>()?]))); }
+                if crate::sequence::is_binary_scalar(v) { return Err(crate::coerce::binary_column_error()); }
                 if let Some(dtype) = crate::array_like::numpy_dtype(v)? {
-                    return numpy_numeric_column(&scalar, &dtype, false)?
-                        .ok_or_else(crate::coerce::column_value_error)
-                        .map(Some);
+                    return numpy_numeric_column(&scalar, &dtype, false)?.ok_or_else(crate::coerce::column_value_error).map(Some);
                 }
-                if matches!(scalar.value, Cow::Owned(_)) {
-                    return Err(crate::coerce::column_value_error());
-                }
+                if matches!(scalar.value, Cow::Owned(_)) { return Err(crate::coerce::column_value_error()); }
                 Ok(None)
             }
         }
@@ -542,43 +540,23 @@ pub(crate) fn is_pandas_na(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 
 fn source_type(item: &Bound<'_, PyAny>) -> PyResult<Source> {
     let py = item.py();
-    if item.is_none() || item.is(na(py).bind(py)) || is_pandas_na(item)? {
-        return Ok(Source::Missing);
-    }
-    if crate::convert::is_bool_scalar(item) {
-        return Ok(Source::Bool(item.extract::<bool>()?));
-    }
+    if item.is_none() || item.is(na(py).bind(py)) || is_pandas_na(item)? { return Ok(Source::Missing); }
+    if crate::convert::is_bool_scalar(item) { return Ok(Source::Bool(item.extract::<bool>()?)); }
     let kind = crate::array_like::dtype_kind(item)?;
-    if let Some(no) = kind.and_then(NumpyKind::no_dtype) {
-        return Err(no.error());
-    }
-    if item.is_instance_of::<PyComplex>() {
-        return Err(crate::array_like::no_complex_dtype());
-    }
-    if item.is_instance_of::<PyDelta>() {
-        return Err(crate::array_like::no_timedelta_dtype());
-    }
+    if let Some(no) = kind.and_then(NumpyKind::no_dtype) { return Err(no.error()); }
+    if item.is_instance_of::<PyComplex>() { return Err(crate::array_like::no_complex_dtype()); }
+    if item.is_instance_of::<PyDelta>() { return Err(crate::array_like::no_timedelta_dtype()); }
     reject_decimal(item)?;
     // NaT is how pandas and NumPy spell a missing instant: a missing cell, never an instant.
     if kind == Some(NumpyKind::Instant) {
         if let Some(value) = crate::coerce::numpy_time_value(item, "M") {
-            return Ok(if value?.2 == NAT {
-                Source::MissingInstant
-            } else {
-                Source::Instant
-            });
+            return Ok(if value?.2 == NAT { Source::MissingInstant } else { Source::Instant });
         }
     }
     if item.is_instance_of::<PyDate>() {
-        return Ok(if is_pandas_nat(item)? {
-            Source::MissingInstant
-        } else {
-            Source::Instant
-        });
+        return Ok(if is_pandas_nat(item)? { Source::MissingInstant } else { Source::Instant });
     }
-    if item.is_instance_of::<PyTimestamp>() {
-        return Ok(Source::Instant);
-    }
+    if item.is_instance_of::<PyTimestamp>() { return Ok(Source::Instant); }
     Ok(Source::Other)
 }
 
@@ -631,6 +609,54 @@ fn numpy_numeric_column(
         Some(DType::F32) => Ok(Some(Column::f32(vec![item.extract::<f32>()?]))),
         Some(DType::F64) => Ok(Some(Column::f64(vec![item.extract::<f64>()?]))),
         Some(DType::Bool | DType::Utf8 | DType::Datetime) | None => Ok(None),
+    }
+}
+
+enum PreparedCompare<'a> {
+    Str(Cow<'a, str>),
+    DatetimeText(Cow<'a, str>),
+    Cell(Column),
+}
+
+/// Outcome of parsing a datetime text literal as an equality operand (`==`, `isin`, `replace`).
+pub(crate) enum DatetimeTextEq {
+    Missing,
+    Exact(i64),
+    Between,
+}
+
+/// Single owner of comparison dtype-pair admission and error messages for `==` and `isin`.
+pub(crate) fn admit_comparison_dtypes(target: DType, operand: DType) -> PyResult<()> {
+    match (target, operand) {
+        (DType::Datetime, DType::Datetime | DType::Utf8) | (DType::Utf8, DType::Utf8) => Ok(()),
+        (DType::Datetime, _) => Err(pyerr(VolasError::DType(
+            "cannot compare a datetime column with a non-datetime scalar".into(),
+        ))),
+        (_, DType::Datetime) => Err(pyerr(VolasError::DType(
+            "a datetime scalar requires a datetime column".into(),
+        ))),
+        (DType::Utf8, _) => Err(pyerr(VolasError::DType(
+            "cannot compare a str column with a non-string scalar".into(),
+        ))),
+        (_, DType::Utf8) => Err(pyerr(VolasError::DType(
+            "unsupported operand for a comparison".into(),
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Single owner of datetime-text equality parsing (`NaT` -> `Missing`, exact ns -> `Exact`,
+/// sub-nanosecond non-zero tail -> `Between`).
+pub(crate) fn parse_datetime_text_eq(text: &str) -> PyResult<DatetimeTextEq> {
+    if volas_core::datetime::is_nat_text(text) {
+        return Ok(DatetimeTextEq::Missing);
+    }
+    match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive)
+        .map_err(pyerr)?
+        .exact()
+    {
+        Some(ns) => Ok(DatetimeTextEq::Exact(ns)),
+        None => Ok(DatetimeTextEq::Between),
     }
 }
 
@@ -739,24 +765,11 @@ pub(crate) fn try_real_parameter<'a, 'py>(
         // The dtype must be checked before unboxing: datetime64[ns], for example,
         // unboxes to a Python int. Base generic.item bypasses scalar subclass hooks.
         return match NumpyKind::of_dtype(&dtype) {
-            NumpyKind::Bool => crate::array_like::numpy_scalar_item(&value)?
-                .extract()
-                .map(|b| Some(Bool(b))),
-            NumpyKind::Signed | NumpyKind::Unsigned => Ok(Some(Integer(Cow::Owned(
-                crate::array_like::numpy_scalar_item(&value)?,
-            )))),
-            NumpyKind::Float => Ok(Some(Float(Cow::Owned(
-                crate::array_like::numpy_scalar_item(&value)?,
-            )))),
-            NumpyKind::Complex
-            | NumpyKind::Instant
-            | NumpyKind::Duration
-            | NumpyKind::FixedText
-            | NumpyKind::VarText
-            | NumpyKind::Bytes
-            | NumpyKind::Void
-            | NumpyKind::Object
-            | NumpyKind::Other => Ok(None),
+            NumpyKind::Bool => crate::array_like::numpy_scalar_item(&value)?.extract().map(|b| Some(Bool(b))),
+            NumpyKind::Signed | NumpyKind::Unsigned => Ok(Some(Integer(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?)))),
+            NumpyKind::Float => Ok(Some(Float(Cow::Owned(crate::array_like::numpy_scalar_item(&value)?)))),
+            NumpyKind::Complex | NumpyKind::Instant | NumpyKind::Duration | NumpyKind::FixedText
+            | NumpyKind::VarText | NumpyKind::Bytes | NumpyKind::Void | NumpyKind::Object | NumpyKind::Other => Ok(None),
         };
     }
     if value.is_instance_of::<PyComplex>() || value.is_instance_of::<PyTime>() {
@@ -858,36 +871,18 @@ pub(crate) fn exact_cell(item: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
         NormalizedCell::Bool(flag) => Ok(PyBool::new(py, flag).to_owned().into_any()),
         NormalizedCell::Missing => Ok(py.None().into_bound(py)),
         NormalizedCell::Text(s) => {
-            if s.is_exact_instance_of::<PyString>() {
-                return Ok(s.into_any());
-            }
-            // SAFETY: `s` is a live `str` subclass instance; `PyUnicode_FromObject`
-            // returns a new reference to an exact `str` copy of its text, or NULL
-            // with the error set.
+            if s.is_exact_instance_of::<PyString>() { return Ok(s.into_any()); }
+            // SAFETY: `s` is a live `str` subclass instance; `PyUnicode_FromObject` returns
+            // a new reference to an exact `str` copy of its text, or NULL with the error set.
             unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyUnicode_FromObject(s.as_ptr())) }
         }
         // NumPy makes no instance of a subclass of its scalar types: a `datetime64` is one
-        NormalizedCell::MissingInstant(v) => {
-            if is_datetime64(&v)? {
-                Ok(v)
-            } else {
-                numpy_nat(py).cloned()
-            }
-        }
-        NormalizedCell::Instant(v) => {
-            if is_datetime64(&v)? {
-                Ok(v)
-            } else {
-                Ok(Bound::new(
-                    py,
-                    PyTimestamp {
-                        ns: parse_ts(&v)?,
-                        tz: volas_core::Tz::Naive,
-                    },
-                )?
-                .into_any())
-            }
-        }
+        NormalizedCell::MissingInstant(v) => if is_datetime64(&v)? { Ok(v) } else { numpy_nat(py).cloned() },
+        NormalizedCell::Instant(v) => if is_datetime64(&v)? {
+            Ok(v)
+        } else {
+            Ok(Bound::new(py, PyTimestamp { ns: parse_ts(&v)?, tz: volas_core::Tz::Naive })?.into_any())
+        },
         NormalizedCell::Int(integer) => Ok(integer.into_any()),
     }
 }

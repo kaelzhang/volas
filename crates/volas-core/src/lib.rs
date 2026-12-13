@@ -1,10 +1,12 @@
 //! Internal sub-crate of [`volas`](https://crates.io/crates/volas); its API carries no stability promise — depend on `volas` instead.
 //!
-//! The pure-Rust data model behind `volas`: storage primitives only (no pyo3,
-//! no numeric kernels, no directive engine) so it builds and unit-tests with
-//! plain `cargo test`.
+//! The pure-Rust data model behind `volas`: columnar storage, indexing,
+//! datetime/timezone handling, memory admission, and column/frame reductions
+//! (no pyo3, no technical-indicator engine, no directive engine) so it builds
+//! and unit-tests with plain `cargo test`.
 
-pub(crate) mod bounds;
+#[doc(hidden)]
+pub mod bounds;
 mod buffer;
 #[cfg(test)]
 extern crate self as volas_core;

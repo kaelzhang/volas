@@ -100,13 +100,27 @@ impl WindowState {
         }
     }
 
-    /// Verify that `node` fits within this window's lookback margin.
-    pub fn check_kept(&self, node: &Ast, text: &str) -> Result<()> {
-        let lookback = Self::kept_margin(node);
-        if lookback > self.lookback {
-            return Err(kept_margin_error(text, self.lookback, lookback));
+    /// Verify that `node` fits within this window's lookback margin, returning a
+    /// structured [`BoundedError::KeptMarginExceeded`] on failure.
+    pub(super) fn check_kept_structured(
+        &self,
+        node: &Ast,
+        text: &str,
+    ) -> std::result::Result<(), BoundedError> {
+        let required = Self::kept_margin(node);
+        if required > self.lookback {
+            return Err(BoundedError::KeptMarginExceeded {
+                text: text.to_owned(),
+                kept: self.lookback,
+                required,
+            });
         }
         Ok(())
+    }
+
+    /// Verify that `node` fits within this window's lookback margin.
+    pub fn check_kept(&self, node: &Ast, text: &str) -> Result<()> {
+        self.check_kept_structured(node, text).map_err(VolasError::from)
     }
 
     /// The columns the frame keeps by declaration (canonical names).
@@ -187,11 +201,11 @@ impl WindowState {
     ) -> Result<()> {
         let refuse = |why: String| VolasError::Value(format!("the window state is not the frame's own: {why}"));
         for (name, node) in cached {
-            let lookback = Self::kept_margin(node);
-            if lookback > self.lookback {
+            if let Err(BoundedError::KeptMarginExceeded { kept, required, .. }) =
+                self.check_kept_structured(node, name)
+            {
                 return Err(refuse(format!(
-                    "it keeps {} rows before each row, and the cached column '{name}' reads {lookback}",
-                    self.lookback
+                    "it keeps {kept} rows before each row, and the cached column '{name}' reads {required}",
                 )));
             }
         }
@@ -501,11 +515,7 @@ impl LiveFrame {
         options: BoundedOptions,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        let mut scope = budget.scope();
-        let live = Self::new(frame)?.into_bounded(options, &mut scope)?;
-        let after = live.retained_bytes();
-        scope.commit_resident_change(live.height(), 0, after, "live frame")?;
-        Ok(live)
+        Self::new(frame)?.into_bounded(options, budget)
     }
 
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
@@ -526,19 +536,12 @@ impl LiveFrame {
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
             let parsed = crate::parse(text)?;
-            let node = crate::bind::bind_live_frame(&self, &parsed)?;
+            let node = super::bind_live_frame(&self, &parsed)?;
             if matches!(node.node(), crate::types::Node::Data(_)) {
                 continue;
             }
             if let Some(w) = self.window.as_ref() {
-                let required = WindowState::kept_margin(&node);
-                if required > w.lookback() {
-                    return Err(BoundedError::KeptMarginExceeded {
-                        text: text.clone(),
-                        kept: w.lookback(),
-                        required,
-                    });
-                }
+                w.check_kept_structured(&node, text)?;
             }
             let storage = crate::stringify(&node);
             self.check_declarable(&storage, text)?;
@@ -556,6 +559,7 @@ impl LiveFrame {
             self.declare_window_column(canonical.clone());
         }
         self.maybe_compact_in(budget)?;
+        self.sync_reservation(budget)?;
         Ok(self)
     }
 
@@ -581,14 +585,7 @@ impl LiveFrame {
     ) -> std::result::Result<(), BoundedError> {
         for name in self.frame.names() {
             if let Some(directive) = self.computed_directive(name) {
-                let required = WindowState::kept_margin(directive);
-                if required > state.lookback() {
-                    return Err(BoundedError::KeptMarginExceeded {
-                        text: name.clone(),
-                        kept: state.lookback(),
-                        required,
-                    });
-                }
+                state.check_kept_structured(directive, name)?;
             }
         }
         let staged = self.stage_carried_checkpoints(budget)?;

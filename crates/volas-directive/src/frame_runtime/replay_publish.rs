@@ -38,16 +38,15 @@ pub(super) fn replay_column_in(
             if crate::lookback::reach(node).history.recursive() {
                 VolasError::Shape(format!(
                     "cannot recompute '{name}' exactly: each of its values depends on every row \
-                     before it, and this frame no longer holds the rows its history started on (a \
-                     slice continues a recursive column only from its carried state, which a write \
-                     discards; a bounded frame keeps the history of its declared directives). \
+                     before it, and this frame no longer holds the rows its history started on \
+                     (a bounded frame keeps the history of its declared directives). \
                      Recompute it on the frame that holds its whole history."
                 ))
             } else {
                 VolasError::Shape(format!(
                     "cannot recompute '{name}' exactly: this frame no longer holds enough prior \
-                     observations to reconstruct its window without carried state (which a write \
-                     discards). Recompute it on a frame that holds the required history."
+                     observations to reconstruct its window without carried state. \
+                     Recompute it on a frame that holds the required history."
                 ))
             }
         };
@@ -99,6 +98,38 @@ pub(super) fn replay_column_in(
                 )?;
                 drop((led, workspace));
                 return publish_raw_rebind_in(inner, name, prepared, budget);
+            }
+            if let Some(boundary) = history::rebind_state_boundary(input, node, since, old)? {
+                let pending = pending.or_else(|| pending_boundary_in(base, window, crate::lookback::reach(node), 0));
+                let source_binding = publication_binding(frame, node, since, end, off)?
+                    .ok_or_else(fail)?;
+                let (values, points, sealed) = prepare_stateful_replay(
+                    frame.with_resident(checkpoint_bytes(&boundary)),
+                    node,
+                    &boundary,
+                    (df.origin(), off, end, since),
+                    pending,
+                    &fail,
+                )?;
+                let kept = pending.and_then(|p| points.iter().flatten().find(|cp| cp.at == p));
+                let [_, before, last] = &points;
+                let states = [last, before].map(|p| p.as_ref().and_then(|p| p.state.as_ref()));
+                let states = publication_endpoints(states, height);
+                let previous_boundary = old.binding().clone();
+                drop((led, workspace));
+                return inner.publish_computed_in(
+                    name,
+                    CachePublication::RebindState(RawCheckpointRebind {
+                        previous_boundary: &previous_boundary,
+                        boundary,
+                        source_binding: &source_binding,
+                        values,
+                        states,
+                        pending: sealed.as_ref().or(kept),
+                        anchors: Vec::new(),
+                    }),
+                    budget,
+                );
             }
         }
         let (checkpoint, anchors) = match inner

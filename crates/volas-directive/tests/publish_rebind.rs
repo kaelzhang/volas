@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use volas_compute::StateWords;
 use volas_core::{Column, DType, DataFrame, MemoryBudget};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{
@@ -225,7 +224,7 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
     frame
         .keep_computed_anchors(
             "m",
-            vec![Checkpoint::with_state(prefix.clone(), vec![2.].try_into().unwrap()).unwrap()],
+            vec![Checkpoint::with_state(prefix.clone(), volas_compute::StateWords::from_vec_in(vec![2.], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()],
         )
         .unwrap();
     assert!(frame
@@ -316,7 +315,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
     let mut frame = raw_warmup_frame();
     let previous = frame.computed_checkpoint("m").unwrap().binding().clone();
     let old_anchor =
-        Checkpoint::with_state(previous.clone(), vec![3.].try_into().unwrap()).unwrap();
+        Checkpoint::with_state(previous.clone(), volas_compute::StateWords::from_vec_in(vec![3.], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     frame.keep_computed_anchors("m", vec![old_anchor]).unwrap();
     let old_pending_binding = frame
         .checkpoint_binding(previous.key.clone(), previous.options, 0, 3)
@@ -355,8 +354,8 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
         .checkpoint_binding(current.key.clone(), current.options, 0, 4)
         .unwrap();
     let states = [
-        StateWords::try_from(vec![43.]).unwrap(),
-        StateWords::try_from(vec![42.]).unwrap(),
+        volas_compute::StateWords::from_vec_in(vec![43.], &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        volas_compute::StateWords::from_vec_in(vec![42.], &mut volas_core::MemoryBudget::host_default()).unwrap(),
     ];
     let key_at = |end| {
         frame

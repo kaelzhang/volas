@@ -252,7 +252,7 @@ assert!(matches!(err, VolasError::Value(_)));
 - `MemoryBudget::with_cap(Option<u64>)`——将上限设为 `min(cap, host_memory)`（不会超过宿主机物理内存）；
 - `budget.limit()`、`budget.committed()` 与 `budget.remaining()`——查看生效上限、当前已提交字节数与剩余容量。
 
-在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，`committed()` 等于记入该预算的存活对象当前实际持有的字节数：每个流式入口只提交驻留字节的有符号净变化，触发窗口压缩或周期切换释放行时会自动退还字节到 `remaining()`，失败的操作保持 `committed()` 不变。
+在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，`committed()` 追踪挂在该预算上的存活对象当前持有的字节数：每个存活对象（包括 `try_clone`、`slice_rows`、`bounded` 与 `Cumulator::into_parts` 派生的对象）各自持有一份随驻留字节调整的预留额度（写时复制共享缓冲区按各持有者保守计费），并在析构（`Drop`）时自动退还；因此头部压缩、周期切换或释放派生对象都会将字节退回 `remaining()`。返回给调用方的独立快照（`Cumulator::frame`、`Cumulator::last` 与产出的 `FormingBar` 行）仅做瞬时峰值准入，不留持久记账。失败的操作保持 `committed()` 不变；唯一的例外是 `LiveFrame::refresh_cached(None, budget)` 按列逐一提交刷新结果，若后续列失败，先前已发布列的驻留字节会保留在账本中。
 
 ```rust
 use volas::MemoryBudget;
@@ -338,7 +338,7 @@ assert!(bad.is_err());
 
 ## crate 结构
 
-- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`RangeLabels`、`DType`、`Element`、`Scalar`、`Tz`、`ZoneRules`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`、`IoFailure`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
+- 顶层——数据模型（`DataFrame`、`Series`、`Column`、`Index`、`RangeLabels`、`DType`、`Element`、`Scalar`、`Tz`、`ZoneRules`、`Validity`、`RowGroups`、`CombineOp`、`MemoryBudget`、`IndicatorOptions`、`Clock`、`NanPolicy`、`ReductionOptions`、`LiveFrame`、`Result`、`VolasError`、`IoFailure`、`ValueConflict`）、CSV 读写（`read_csv`、`ReadCsvOptions`、`write_csv`、`write_csv_path`、`WriteCsvOptions`、`FloatFormat`）以及 `TimeFrame`；
 - `directive`——`parse` / `execute` / `stringify` / `lookback`、`Ast`、`Render` 与 `LiveFrame`；
 - `compute::window`——基于行位置的滚动、扩展与 EWM 窗口统计（`WindowRequest`、`WindowMetric`、`EwmMetric`、窗口函数与参数校验器）；
 - `time`——时间框架累积（`cumulate`、`aggregate_period`、`Cumulator`、`FormingBar`、`Agg`、`AggSpec`、`TimeFrame`、`Span`、`FoldOutcome`）。

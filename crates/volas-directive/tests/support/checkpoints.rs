@@ -73,7 +73,7 @@ pub fn standalone_binding(frame: &DataFrame, node: &Ast, since: usize, end: usiz
 pub fn standalone_state(
     frame: &DataFrame, node: &Ast, since: usize, end: usize, words: &[f64],
 ) -> Checkpoint {
-    Checkpoint::with_state(standalone_binding(frame, node, since, end), words.to_vec().try_into().unwrap()).unwrap()
+    Checkpoint::with_state(standalone_binding(frame, node, since, end), volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
@@ -89,7 +89,7 @@ pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
 pub fn raw_state(
     frame: &LiveFrame, node: &Ast, since: usize, end: usize, words: &[f64],
 ) -> Checkpoint {
-    Checkpoint::with_state(binding(frame, node, since, end), words.to_vec().try_into().unwrap()).unwrap()
+    Checkpoint::with_state(binding(frame, node, since, end), volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 pub fn install_words(

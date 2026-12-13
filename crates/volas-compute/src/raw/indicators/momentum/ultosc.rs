@@ -58,7 +58,7 @@ fn ultosc_slide<const BOUNDED: bool>(
             |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row,
             &mut slides, &mut wide, &mut slide_recovery, Some(&spill),
         )
-        .map_err(|err| crate::admission::spill_error(workspace, "ultimate oscillator recovery", err))?;
+        .map_err(|_| crate::admission::spill_error(workspace, "ultimate oscillator recovery"))?;
     }
     Ok(values)
 }
@@ -196,7 +196,7 @@ pub(crate) fn ultosc_step_at(
         term, &bar, periods, lookback, row, &mut slides,
         &mut [None, None, None], &mut [None, None, None], Some(&spill),
     )
-    .map_err(|err| crate::admission::spill_error(workspace, "ultimate oscillator recovery", err))?;
+    .map_err(|_| crate::admission::spill_error(workspace, "ultimate oscillator recovery"))?;
     for (k, slide) in slides.iter().enumerate() {
         slide.write_state(&mut next[k * S..(k + 1) * S]);
     }

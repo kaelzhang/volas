@@ -13,7 +13,7 @@ use volas_core::{DataFrame, MemoryBudget};
 use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::types::{Ast, Continuation};
 
-use volas_directive::exec::{execute_resume, capture, replay};
+use volas_directive::exec::{execute_resume, capture, replay_in_budget};
 use volas_directive::parse;
 
 const ROWS: usize = 120;
@@ -84,7 +84,7 @@ fn a_state_out_of_its_frame_is_declined_never_read_past_its_end() {
                     let _ = execute_resume(&frame, &node, &point(&frame, &node, CUT, &words), CUT..ROWS, 0, Default::default(), &mut volas_core::MemoryBudget::host_default());
                     let kept = refuse_without_publication(&frame, &node, &words);
                     let cp = point(&frame, &node, CUT, &words);
-                    let _ = replay(&frame, &node, &cp, ROWS, 0);
+                    let _ = replay_in_budget(&frame, &node, &cp, ROWS, 0, &mut volas_core::MemoryBudget::host_default());
                     kept
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -168,7 +168,7 @@ fn a_kernel_part_of_another_shape_is_never_read_out_of_bounds() {
                             let _ = execute_resume(&data.frame, &node, &point(&data.frame, &node, CUT, &words), CUT..ROWS, 0, Default::default(), &mut volas_core::MemoryBudget::host_default());
                             let kept = refuse_without_publication(&data.frame, &node, &words);
                             let cp = point(&data.frame, &node, CUT, &words);
-                            let _ = replay(&data.frame, &node, &cp, ROWS, 0);
+                            let _ = replay_in_budget(&data.frame, &node, &cp, ROWS, 0, &mut volas_core::MemoryBudget::host_default());
                             kept
                         };
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -234,7 +234,7 @@ fn a_rejected_step_preserves_the_output_words() {
 #[test]
 fn an_early_chain_cursor_cannot_resume_without_the_required_history() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
-    let node = parse("llv:20@(ema:3)").unwrap();
+    let node = parse("alma:20@(ema:3)").unwrap();
     let early = capture(&frame, &node, 5, Default::default()).unwrap().unwrap();
     assert!(valid(&node, &early));
     assert!(execute_resume(&frame, &node, &early, 5..6, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
@@ -244,7 +244,7 @@ fn an_early_chain_cursor_cannot_resume_without_the_required_history() {
 #[test]
 fn a_chain_cursor_must_hold_at_least_one_row() {
     let frame = matrix::classes(ROWS).into_iter().next().unwrap().frame;
-    let node = parse("llv:20@(ema:3)").unwrap();
+    let node = parse("alma:20@(ema:3)").unwrap();
     let raw = capture(&frame, &node, CUT, Default::default()).unwrap().unwrap();
     assert!(raw.state.is_none() && raw.raw_rows == CUT);
     let options = volas_compute::IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..Default::default() };
@@ -254,7 +254,7 @@ fn a_chain_cursor_must_hold_at_least_one_row() {
     let span = state[0] as usize;
     state[0] = 0.0;
     state.truncate(state.len() - span);
-    let malformed = Checkpoint::with_state(checkpoint.binding().clone(), state.try_into().unwrap()).unwrap();
+    let malformed = Checkpoint::with_state(checkpoint.binding().clone(), volas_compute::StateWords::from_vec_in(state, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(!valid(&node, &malformed));
 }
 
@@ -393,10 +393,10 @@ fn raw_checkpoint_replay_requires_the_full_prefix_even_with_an_empty_tail() {
     let node = parse("ema:5").unwrap();
     let raw = frame.column("close").unwrap().clone();
     let valid = Checkpoint::with_raw(checkpoints::standalone_binding(&frame, &node, 0, 20), vec![("close".into(), raw.slice(0, 20).unwrap())]).unwrap();
-    assert!(replay(&frame, &node, &valid, 21, 0).unwrap().is_some());
+    assert!(replay_in_budget(&frame, &node, &valid, 21, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     let short = Checkpoint::with_raw(checkpoints::standalone_binding(&frame, &node, 16, 20), vec![("close".into(), raw.slice(16, 20).unwrap())]).unwrap();
     for end in [20, 21] {
-        assert!(replay(&frame, &node, &short, end, 0).unwrap().is_none(), "{end}");
+        assert!(replay_in_budget(&frame, &node, &short, end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{end}");
     }
 }
 

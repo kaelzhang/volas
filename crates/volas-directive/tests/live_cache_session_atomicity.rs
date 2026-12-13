@@ -2,7 +2,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use volas_compute::ring::{RingLayout, RingSnapshot};
-use volas_compute::StateWords;
 use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Result, Scalar, VolasError};
 use volas_directive::live::{
     CachePublication, CacheStates, Checkpoint, ComputedContinuation, History, LiveFrame, Reach,
@@ -289,8 +288,8 @@ fn publication_requires_a_decided_source() {
         Some(vec![18.0])
     );
     let mut budget = MemoryBudget::host_default();
-    let state = StateWords::try_from(vec![28.0]).unwrap();
-    let prior = StateWords::try_from(vec![18.0]).unwrap();
+    let state = volas_compute::StateWords::from_vec_in(vec![28.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let prior = volas_compute::StateWords::from_vec_in(vec![18.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let binding = frame
         .checkpoint_binding("total".into(), Default::default(), 0, 6)
         .unwrap();
@@ -375,13 +374,13 @@ fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
     frame.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&frame);
     let tail = Column::f64(vec![7.0]);
-    let state = StateWords::try_from(vec![7.0]).unwrap();
-    let prior = StateWords::try_from(vec![3.0]).unwrap();
+    let state = volas_compute::StateWords::from_vec_in(vec![7.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let prior = volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let point = Checkpoint::with_state(
         frame
             .checkpoint_binding("total".into(), Default::default(), 0, 2)
             .unwrap(),
-        StateWords::try_from(vec![3.0; 1024]).unwrap(),
+        volas_compute::StateWords::from_vec_in(vec![3.0; 1024], &mut volas_core::MemoryBudget::host_default()).unwrap(),
     )
     .unwrap();
     let publish = |frame: &mut LiveFrame, anchors, budget: &mut MemoryBudget| {

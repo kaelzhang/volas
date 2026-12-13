@@ -511,9 +511,15 @@ pub fn check_budget_committed_arithmetic(rel: &str, source: &str) -> Vec<String>
     violations
 }
 
-/// Detect non-root `MemoryBudget::with_cap(...)` constructed from local
+/// Detect same-file non-root `MemoryBudget::with_cap(...)` constructed from local
 /// remaining-byte / headroom arithmetic instead of threading `&mut MemoryBudget`
 /// or deriving via `AdmittedWorkspace::sub_budget`.
+///
+/// Scope: token-level single-file guard over `prod_source`-stripped production
+/// code outside `volas-core/src/materialization/`. Legitimate root user-cap
+/// entries (such as explicit `ImportOptions::max_bytes` in `volas-arrow`) pass
+/// an explicit caller cap directly; cross-crate internal headroom channels are
+/// prevented structurally by threading `&mut MemoryBudget` directly.
 pub fn check_forged_with_cap(rel: &str, source: &str) -> Vec<String> {
     let norm = rel.replace('\\', "/");
     if norm.contains("volas-core/src/materialization/") || norm.starts_with("materialization/") {
@@ -693,4 +699,79 @@ pub fn check_materialization_admission_signatures(rel: &str, source: &str) -> Ve
         }
     }
     violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_forged_with_cap;
+
+    #[test]
+    fn check_forged_with_cap_flags_direct_and_bound_local_headroom() {
+        let direct = r#"
+            fn f(budget: &MemoryBudget, ws: &AdmittedWorkspace, limit: u64, used: u64) {
+                let _a = MemoryBudget::with_cap(Some(budget.remaining()));
+                let _b = MemoryBudget::with_cap(Some(ws.remaining_for(slot)));
+                let _c = MemoryBudget::with_cap(Some(limit.saturating_sub(used)));
+                let _d = MemoryBudget::with_cap(Some(limit - used));
+            }
+        "#;
+        let caught = check_forged_with_cap("volas-directive/src/synthetic.rs", direct);
+        assert_eq!(
+            caught.len(),
+            4,
+            "expected all 4 direct forged caps caught, got: {caught:?}"
+        );
+
+        let bound = r#"
+            fn g(budget: &MemoryBudget, total: u64, used: u64) {
+                let rem = budget.remaining();
+                let _a = MemoryBudget::with_cap(Some(rem));
+                let mut headroom = total - used;
+                let _b = MemoryBudget::with_cap(Some(headroom));
+                let opt = Some(budget.remaining());
+                let _c = MemoryBudget::with_cap(opt);
+            }
+        "#;
+        let caught_bound = check_forged_with_cap("volas-python/src/synthetic.rs", bound);
+        assert_eq!(
+            caught_bound.len(),
+            3,
+            "expected all 3 bound forged caps caught, got: {caught_bound:?}"
+        );
+    }
+
+    #[test]
+    fn check_forged_with_cap_allows_explicit_root_caps_and_materialization_owner() {
+        let allowed = r#"
+            fn from_arrow(options: &ImportOptions) {
+                let _a = MemoryBudget::with_cap(options.max_bytes);
+                let _b = MemoryBudget::with_cap(None);
+            }
+
+            fn from_param(max_bytes: Option<u64>) {
+                let _c = MemoryBudget::with_cap(max_bytes);
+            }
+
+            #[cfg(test)]
+            mod tests {
+                fn helper(budget: &MemoryBudget) {
+                    let _ = MemoryBudget::with_cap(Some(budget.remaining()));
+                }
+            }
+        "#;
+        let violations = check_forged_with_cap("volas-arrow/src/import.rs", allowed);
+        assert!(violations.is_empty(), "expected no violations, got: {violations:?}");
+
+        let in_owner = r#"
+            fn derive(budget: &MemoryBudget) {
+                let _ = MemoryBudget::with_cap(Some(budget.remaining()));
+            }
+        "#;
+        let owner_violations =
+            check_forged_with_cap("volas-core/src/materialization/budget.rs", in_owner);
+        assert!(
+            owner_violations.is_empty(),
+            "expected materialization owner to be exempted, got: {owner_violations:?}"
+        );
+    }
 }

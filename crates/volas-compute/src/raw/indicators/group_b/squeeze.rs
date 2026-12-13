@@ -126,7 +126,6 @@ fn squeeze_momentum_wide(
         crate::admission::spill_error(
             workspace,
             "ttm squeeze momentum recovery",
-            volas_numeric::SpillExhausted,
         )
     };
     let out_bytes = (close.len() as u128).saturating_mul(8);
@@ -288,7 +287,6 @@ fn try_squeeze_wide_delta(
         crate::admission::spill_error(
             workspace,
             "ttm squeeze delta recovery",
-            volas_numeric::SpillExhausted,
         )
     };
     if sums.is_none() {
@@ -335,7 +333,7 @@ fn squeeze_delta_checked(
     let mut delta = workspace.alloc_vec(len, base_live)?;
     let live = base_live.saturating_add(delta.capacity() as u128 * 8);
     let spill = admit_wide_spill(n, workspace, live)?;
-    let memory = |err| crate::admission::spill_error(workspace, "squeeze shifted sums", err);
+    let memory = |_| crate::admission::spill_error(workspace, "squeeze shifted sums");
     let mut slide = SlidingShiftedSums::<1>::with_budget(Some(&spill));
     let mut guard = NonFiniteRows::default();
     let mut wide = None;
@@ -526,7 +524,6 @@ impl SqueezeWidths<'_> {
             crate::admission::spill_error(
                 self.workspace,
                 "ttm squeeze channel recovery",
-                volas_numeric::SpillExhausted,
             )
         };
         let sd = if recover_sd {

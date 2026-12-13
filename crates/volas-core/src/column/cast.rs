@@ -479,12 +479,11 @@ impl Column {
         &'a self, to: DType, mat: &mut crate::MaterializationPlan, lifetime: crate::Lifetime, scratch_stage: u8,
     ) -> Result<LosslessCast<'a>> {
         let n = self.len();
-        let slots = if self.dtype() == to {
+        let slots = if !to.accepts_write_from(self.dtype()) {
+            return Err(VolasError::DType(format!("cannot store {} values in a {to} column", self.dtype())));
+        } else if self.dtype() == to {
             None
         } else {
-            if !(self.dtype().is_numeric() || self.dtype() == DType::Bool) || !to.is_numeric() {
-                return Err(VolasError::DType(format!("cannot store {} values in a {to} column", self.dtype())));
-            }
             let validity = if matches!(to, DType::I32 | DType::I64) {
                 crate::ValiditySpec::Bitmap { rows: n }
             } else {
@@ -729,4 +728,15 @@ pub fn explicit_infinity(text: &str) -> bool {
     let trimmed = text.trim();
     let literal = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     literal.eq_ignore_ascii_case("inf") || literal.eq_ignore_ascii_case("infinity")
+}
+
+impl DType {
+    /// Single owner of the column write-domain compatibility matrix:
+    /// - `Bool`, `Utf8`, and `Datetime` columns accept only their own dtype;
+    /// - numeric columns (`F64`, `F32`, `I64`, `I32`) accept numeric dtypes and `Bool`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn accepts_write_from(self, source: DType) -> bool {
+        self == source || (self.is_numeric() && (source.is_numeric() || source == DType::Bool))
+    }
 }

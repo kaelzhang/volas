@@ -327,9 +327,10 @@ impl PyDataFrame {
     }
 
     fn materialize_refresh(&mut self, name: &str) -> PyResult<CachedColumn> {
+        let mut budget = MemoryBudget::host_default();
         let (cached, mutated) = self
             .inner
-            .materialize_refresh(name)
+            .materialize_refresh(name, &mut budget)
             .map_err(crate::frame_bounded::format_service_error)?;
         if mutated {
             self.record_write();
@@ -353,7 +354,11 @@ impl PyDataFrame {
         node: &std::sync::Arc<volas_directive::Ast>,
         options: IndicatorOptions,
     ) -> PyResult<CachedColumn> {
-        let (cached, mutated) = self.inner.cache_new(storage, node, options).map_err(pyerr)?;
+        let mut budget = MemoryBudget::host_default();
+        let (cached, mutated) = self
+            .inner
+            .cache_new(storage, node, options, &mut budget)
+            .map_err(pyerr)?;
         if mutated {
             self.record_write();
         }
@@ -386,34 +391,15 @@ impl PyDataFrame {
         list: &[String],
         options: Option<IndicatorOptions>,
     ) -> PyResult<DataFrame> {
+        let mut budget = MemoryBudget::host_default();
         let (projected, mutated) = self
             .inner
-            .project_columns(list, options)
+            .project_columns(list, options, &mut budget)
             .map_err(crate::frame_bounded::format_service_error)?;
         if mutated {
             self.record_write();
         }
         Ok(projected)
-    }
-
-    pub(crate) fn require_cached_options(
-        &self,
-        name: &str,
-        requested: IndicatorOptions,
-    ) -> PyResult<()> {
-        self.inner
-            .require_cached_options(name, requested)
-            .map_err(pyerr)
-    }
-
-    /// Bind a new directive (`node`) against `frame`: a physical data column owns
-    /// every equivalent directive spelling; otherwise the name binds to its built-in
-    /// command.
-    pub(crate) fn bind(
-        frame: &LiveFrame,
-        node: &volas_directive::Ast,
-    ) -> PyResult<volas_directive::Ast> {
-        volas_directive::bind_live_frame(frame, node).map_err(pyerr)
     }
 
     /// Bind a directive against a pure data-column tabular [`DataFrame`].

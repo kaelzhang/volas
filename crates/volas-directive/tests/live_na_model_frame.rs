@@ -174,13 +174,13 @@ fn publication_and_forming_rewind_keep_the_closed_proof() {
     let closed = frame.computed_state_binding("y", true).cloned().unwrap();
     assert_eq!(closed.phase, CheckpointPhase::Closed);
     for (binding, bytes) in [(closed.clone(), 2.0), (forming.clone(), 3.0)] {
-        let point = Checkpoint::with_state(binding, vec![bytes].try_into().unwrap()).unwrap();
+        let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![bytes], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         frame.set_computed_pending("y", Some(point)).unwrap();
     }
     let wrong = frame
         .checkpoint_binding(Arc::from("wrong"), options, 0, 2)
         .unwrap();
-    let wrong = Checkpoint::with_state(wrong, vec![2.0].try_into().unwrap()).unwrap();
+    let wrong = Checkpoint::with_state(wrong, volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(frame.set_computed_pending("y", Some(wrong)).is_err());
     assert!(frame.has_computed_pending("y", 2));
 

@@ -89,7 +89,7 @@ fn scalar_resume_reads_physical_columns_with_colliding_names() {
         let expected = execute(&frame, &node, Default::default()).unwrap();
         for state in [cached.unwrap(), captured.unwrap()] {
             let prior = capture(&frame, &node, 31, Default::default()).unwrap().unwrap();
-            let point = Checkpoint::with_state(prior.binding().clone(), state.to_vec().try_into().unwrap()).unwrap();
+            let point = Checkpoint::with_state(prior.binding().clone(), volas_compute::StateWords::from_vec_in(state.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
             let (actual, _) = execute_resume(&frame, &node, &point, 31..32, 0, Default::default(),
                 &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
             assert!(actual.is_valid(0));

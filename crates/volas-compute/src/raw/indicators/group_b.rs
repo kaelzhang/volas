@@ -94,7 +94,7 @@ fn try_ratio_of_terms(
         *sums = Some(rings);
     }
     read_ratio(sums.as_mut().expect("admitted ratio rings"), row, scale, terms)
-        .map_err(|_| crate::admission::spill_error(workspace, role, volas_numeric::SpillExhausted))
+        .map_err(|_| crate::admission::spill_error(workspace, role))
 }
 
 fn read_ratio(
@@ -209,7 +209,7 @@ fn try_vortex_wide(
         *sums = Some(rings);
     }
     let memory = |_| {
-        crate::admission::spill_error(workspace, "vortex recovery", volas_numeric::SpillExhausted)
+        crate::admission::spill_error(workspace, "vortex recovery")
     };
     let [vm, tr] = sums.as_mut().expect("admitted vortex rings");
     vm.try_step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale))).map_err(memory)?;
@@ -377,7 +377,6 @@ fn vr_wide(
         crate::admission::spill_error(
             workspace,
             "volume ratio recovery",
-            volas_numeric::SpillExhausted,
         )
     };
     if sums.is_none() {
@@ -424,7 +423,7 @@ fn coppock_recover(
     use volas_numeric::wide::WideSum;
 
     let limit = workspace.remaining_for(w, live)?;
-    let memory = |err| crate::admission::spill_error(workspace, "weighted change recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "weighted change recovery");
     let recovery = recovery.get_or_insert_with(|| QuotientRecovery::new(w));
     recovery.budget.set_limit(limit).map_err(memory)?;
     recovery.sum.try_step_in(row, &recovery.budget, |bar| {

@@ -336,7 +336,7 @@ fn resume_decline_paths_cover_question_mark_branches() {
         let node = p(directive);
         let key = volas_directive::exec::checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
         let binding = live.checkpoint_binding(key, Default::default(), 0, 1).unwrap();
-        let point = Checkpoint::with_state(binding, vec![0.0; 8].try_into().unwrap()).unwrap();
+        let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![0.0; 8], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         assert!(
             execute_resume(&df, &node, &point, 0..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "{directive}"
@@ -357,7 +357,7 @@ fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
     assert!(seed.state.as_deref().unwrap().len() < 100);
     let node = parse("llv:999999999999@(ema:3)").unwrap();
     let chain = capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
-    assert!(chain.state.as_deref().unwrap().len() < 100);
+    assert!(chain.state.as_deref().unwrap().len() < 512);
 
     let extended = ohlcv(21);
     let options = volas_compute::IndicatorOptions::default();

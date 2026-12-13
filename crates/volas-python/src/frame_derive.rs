@@ -44,11 +44,16 @@ impl RowSel {
 impl Fresh<'_> {
     /// The visible rows `[a, b)` as the contiguous selection of the physical live frame
     /// (its hidden margin, if any, serving as the lead — always [`Derivation::Continue`]).
-    pub(crate) fn contiguous(&self, a: usize, b: usize) -> PyResult<LiveFrame> {
+    pub(crate) fn contiguous_in(
+        &self,
+        a: usize,
+        b: usize,
+        budget: &mut MemoryBudget,
+    ) -> PyResult<LiveFrame> {
         let (start, len) = self.range();
         let (a, b) = (a.min(len), b.max(a).min(len));
         self.physical()
-            .slice_rows(start + a, start + b, &mut volas_core::MemoryBudget::host_default())
+            .slice_rows(start + a, start + b, budget)
             .map_err(pyerr)
     }
 
@@ -73,14 +78,26 @@ impl Fresh<'_> {
 }
 
 impl PyDataFrame {
+    /// Finalize a derived `PyDataFrame` from a pure tabular `DataFrame` (new series),
+    /// using the caller's `MemoryBudget`.
+    pub(crate) fn derive_new_series_in(
+        &self,
+        df: DataFrame,
+        tf_rule: TfDerivation<'_>,
+        budget: &mut MemoryBudget,
+    ) -> PyResult<PyDataFrame> {
+        let live = LiveFrame::new(df).map_err(pyerr)?;
+        self.derive_frame_in(live, Derivation::NewSeries, tf_rule, budget)
+    }
+
     /// Finalize a derived `PyDataFrame` from a pure tabular `DataFrame` (new series).
     pub(crate) fn derive_new_series(
         &self,
         df: DataFrame,
         tf_rule: TfDerivation<'_>,
     ) -> PyResult<PyDataFrame> {
-        let live = LiveFrame::new(df).map_err(pyerr)?;
-        self.derive_frame(live, Derivation::NewSeries, tf_rule)
+        let mut budget = MemoryBudget::host_default();
+        self.derive_new_series_in(df, tf_rule, &mut budget)
     }
 
     /// THE single binding owner that finalizes a derived `PyDataFrame`:
@@ -89,11 +106,12 @@ impl PyDataFrame {
     /// `NewSeries` derivation never leaks a non-zero `origin`, cached directives, lead
     /// history, or `stale_by_write`; schema directive-identity uniqueness is enforced
     /// once here and any bounded window wrapper is dropped.
-    pub(crate) fn derive_frame(
+    pub(crate) fn derive_frame_in(
         &self,
         inner: LiveFrame,
         mode: Derivation,
         tf_rule: TfDerivation<'_>,
+        budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {
         if mode == Derivation::NewSeries {
             debug_assert!(
@@ -104,11 +122,20 @@ impl PyDataFrame {
                 "NewSeries derivation must start from origin 0 without continuation",
             );
         }
-        let mut budget = MemoryBudget::host_default();
         let tf = tf_rule
-            .apply(self.tf.as_deref(), &inner, &mut budget)
+            .apply(self.tf.as_deref(), &inner, budget)
             .map_err(pyerr)?;
         Ok(Self::from_parts(inner, tf))
+    }
+
+    pub(crate) fn derive_frame(
+        &self,
+        inner: LiveFrame,
+        mode: Derivation,
+        tf_rule: TfDerivation<'_>,
+    ) -> PyResult<PyDataFrame> {
+        let mut budget = MemoryBudget::host_default();
+        self.derive_frame_in(inner, mode, tf_rule, &mut budget)
     }
 
     /// The visible rows `sel` selects as a derived frame: a contiguous selection
@@ -116,10 +143,11 @@ impl PyDataFrame {
     /// series ([`Derivation::NewSeries`]); a time-frame frame's model is kept where the
     /// result is still one of its bars.
     pub(crate) fn derive_rows(&self, view: &Fresh, sel: &RowSel) -> PyResult<PyDataFrame> {
+        let mut budget = MemoryBudget::host_default();
         let selection = sel.selection();
         let range = selection.contiguous_range();
         let (inner, mode) = match (range, selection) {
-            (Some((a, b)), _) => (view.contiguous(a, b)?, Derivation::Continue),
+            (Some((a, b)), _) => (view.contiguous_in(a, b, &mut budget)?, Derivation::Continue),
             (None, RowSelection::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);
@@ -146,7 +174,7 @@ impl PyDataFrame {
         } else {
             TfDerivation::Relabel
         };
-        self.derive_frame(inner, mode, tf_rule)
+        self.derive_frame_in(inner, mode, tf_rule, &mut budget)
     }
 }
 

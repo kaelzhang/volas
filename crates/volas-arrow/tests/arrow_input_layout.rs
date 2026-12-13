@@ -4,6 +4,9 @@
 //! aligns — string views on 8 bytes, as an IPC reader leaves them — imports wherever
 //! it lies, through C-Data, capsules and streams alike: the live slice Rust cannot
 //! borrow in place is copied once the import, priced with that copy, is admitted.
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
+use ffi_helpers::{column_from_c_capsules_with, frame_from_c_stream_with};
 #[path = "support/allocation.rs"]
 mod allocation;
 
@@ -20,7 +23,7 @@ use arrow_data::ArrayData;
 use arrow_schema::ffi::Flags;
 use arrow_schema::{DataType, Field};
 use volas_arrow::{
-    column_from_c_capsules_with, frame_from_c_stream_with, FFI_ArrowArray, FFI_ArrowSchema,
+    FFI_ArrowArray, FFI_ArrowSchema,
     ImportOptions,
 };
 use volas_core::Column;

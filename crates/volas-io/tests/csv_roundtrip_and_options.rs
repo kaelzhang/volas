@@ -1,9 +1,10 @@
 use std::io::Cursor;
+use std::path::Path;
 
 use volas_core::{Column, DataFrame, Index, MemoryBudget, Tz, Validity, VolasError};
 use volas_io::{
     frame_to_csv_string, read_csv, read_csv_table_from_reader, write_csv, write_csv_path,
-    DateParse, FloatFormat, ReadCsvOptions, WriteCsvOptions,
+    DateParse, EpochUnit, FloatFormat, ReadCsvOptions, WriteCsvOptions,
 };
 
 #[test]
@@ -24,7 +25,10 @@ fn write_csv_streams_to_disk_and_roundtrips_with_read_csv() {
     )
     .unwrap();
 
-    let path = std::env::temp_dir().join("volas_io_overhaul_stream.csv");
+    let path = std::env::temp_dir().join(format!(
+        "volas_io_stream_roundtrip_{}.csv",
+        std::process::id()
+    ));
     let opts = WriteCsvOptions::default();
     write_csv_path(&df, &path, &opts).unwrap();
 
@@ -143,18 +147,23 @@ fn date_parse_text_reads_nat_as_na_even_without_default_na() {
 }
 
 #[test]
-fn static_options_validated_before_shape_and_float_format_enforces_invariants() {
-    let table = read_csv_table_from_reader(
-        Cursor::new("a\n1\n"),
-        &ReadCsvOptions::default(),
-        MemoryBudget::host_default(),
-    )
-    .unwrap();
-    // Invalid epoch unit is rejected before column-not-found shape checks.
-    let err = table
-        .into_frame(&[("missing".into(), DateParse::Epoch("bogus".into()))], None)
-        .unwrap_err();
-    assert!(matches!(err, VolasError::Value(_)), "{err:?}");
+fn epoch_unit_parse_accepts_documented_units_and_rejects_others() {
+    assert_eq!(EpochUnit::parse("s").unwrap(), EpochUnit::Seconds);
+    assert_eq!(EpochUnit::parse("ms").unwrap(), EpochUnit::Milliseconds);
+    assert_eq!(EpochUnit::parse("us").unwrap(), EpochUnit::Microseconds);
+    assert_eq!(EpochUnit::parse("ns").unwrap(), EpochUnit::Nanoseconds);
+    assert_eq!(EpochUnit::Seconds.as_str(), "s");
+    assert_eq!(EpochUnit::Milliseconds.as_str(), "ms");
+    assert_eq!(EpochUnit::Microseconds.as_str(), "us");
+    assert_eq!(EpochUnit::Nanoseconds.as_str(), "ns");
+
+    for bad in ["", "S", "sec", "ms ", "D", "μs", "bogus"] {
+        let err = EpochUnit::parse(bad).unwrap_err();
+        assert!(
+            matches!(err, VolasError::Value(ref msg) if msg.contains("unknown epoch unit")),
+            "expected unknown epoch unit error for {bad:?}, got {err:?}"
+        );
+    }
 
     assert!(FloatFormat::parse("%.2f").is_ok());
     assert!(FloatFormat::parse("%e").is_ok());
@@ -163,4 +172,45 @@ fn static_options_validated_before_shape_and_float_format_enforces_invariants() 
     assert!(FloatFormat::parse("2f").is_err());
     assert!(FloatFormat::new(Some(volas_io::MAX_FLOAT_PRECISION + 1), 'f').is_err());
     assert!(FloatFormat::new(Some(2), 'x').is_err());
+}
+
+#[test]
+fn csv_epoch_date_parse_roundtrips_all_epoch_units() {
+    let csv = concat!(
+        "sec,ms,us,ns\n",
+        "1704067200.5,1704067200500,1704067200500000,1704067200500000000\n",
+        "-2.25,-2250,-2250000,-2250000000\n",
+        ",NA,,\n",
+    );
+    let table = read_csv_table_from_reader(
+        Cursor::new(csv.as_bytes()),
+        &ReadCsvOptions::default(),
+        MemoryBudget::host_default(),
+    )
+    .unwrap();
+    let dates = [
+        ("sec".to_string(), DateParse::Epoch(EpochUnit::parse("s").unwrap())),
+        ("ms".to_string(), DateParse::Epoch(EpochUnit::parse("ms").unwrap())),
+        ("us".to_string(), DateParse::Epoch(EpochUnit::parse("us").unwrap())),
+        ("ns".to_string(), DateParse::Epoch(EpochUnit::parse("ns").unwrap())),
+    ];
+    let frame = table.into_frame(&dates, None).unwrap();
+    for name in ["sec", "ms", "us", "ns"] {
+        let col = frame.column(name).unwrap();
+        assert_eq!(col.len(), 3, "{name}");
+        assert!(col.is_valid(0) && col.is_valid(1) && !col.is_valid(2), "{name}");
+        assert_eq!(col.as_datetime().unwrap()[0], 1_704_067_200_500_000_000, "{name}");
+        assert_eq!(col.as_datetime().unwrap()[1], -2_250_000_000, "{name}");
+    }
+}
+
+#[test]
+fn read_rs_routes_epoch_unit_validation_through_typed_epoch_unit() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let prod = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+    assert!(
+        !prod.contains("validate_epoch_unit"),
+        "volas-io/src/read.rs must not call validate_epoch_unit; DateParse::Epoch(EpochUnit) validates once via EpochUnit::parse"
+    );
 }

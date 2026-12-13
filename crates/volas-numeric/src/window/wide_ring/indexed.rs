@@ -145,7 +145,9 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
     pub fn try_csum_states(&self) -> Result<[Csum; K], SpillExhausted> {
         let mut out = [Csum::default(); K];
         for (k, slot) in out.iter_mut().enumerate() {
-            if self.nonfinite[k].any() {
+            if self.missing[k] != 0 {
+                *slot = Csum::from_parts(f64::NAN, 0.0, false);
+            } else if self.nonfinite[k].any() {
                 *slot = Csum::from_parts(self.nonfinite[k].special(), 0.0, false);
             } else {
                 let (hi, lo, exact) = self.sums[k].try_csum_words()?;

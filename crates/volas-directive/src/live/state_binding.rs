@@ -125,7 +125,7 @@ mod tests {
             .unwrap()
             .publish(&mut live)
             .unwrap();
-        let words: StateWords = vec![1.0, 2.0, 3.0].try_into().unwrap();
+        let words: StateWords = volas_compute::StateWords::from_vec_in(vec![1.0, 2.0, 3.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
         let extra = DataFrame::new(
             vec!["close".to_owned()],
             vec![Column::f64(vec![14.0])],

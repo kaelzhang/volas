@@ -212,6 +212,7 @@ pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &Admitt
         return Ok(out);
     }
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let out_bytes = out.capacity() as u128 * 8;
     let (a, b) = trima_windows(period);
     let af = a as f64;
     let bf = b as f64;
@@ -220,7 +221,9 @@ pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &Admitt
     let mut numerator = Csum::default();
     let mut reproject = false;
     let mut clean = true;
-    let mut ring = workspace.alloc_vec(b, out.capacity() as u128 * 8)?;
+    let mut ring = workspace.alloc_vec(b, out_bytes)?;
+    let live = out_bytes + ring.capacity() as u128 * 8;
+    let spill = std::cell::OnceCell::new();
     ring.resize(b, 0.0);
     let mut slot = 0usize;
     let mut inner_cnt = 0usize;
@@ -242,7 +245,9 @@ pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &Admitt
             }
         }
         if clean && i + 1 >= a && !ahead.is_exact() {
-            ahead = Csum::of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)));
+            let budget = crate::admission::lazy_sum_recovery(&spill, a, workspace, live)?;
+            ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), Some(budget))
+                .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
             clean &= ahead.is_exact();
         }
         sum1.add(data[i]);
@@ -252,7 +257,9 @@ pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &Admitt
         if !sum1.is_exact() && i + 1 >= a {
             clean &= sum1.value().is_finite();
             if clean {
-                sum1 = Csum::of(data[i + 1 - a..=i].iter().copied());
+                let budget = crate::admission::lazy_sum_recovery(&spill, a, workspace, live)?;
+                sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), Some(budget))
+                    .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
                 clean &= sum1.is_exact();
             }
         }
@@ -277,7 +284,9 @@ pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &Admitt
                 if clean {
                     // the window's inner means, oldest first (fewer than `b` at the start)
                     let m = inner_cnt.min(b);
-                    sum2 = Csum::of((0..m).map(|k| ring[(slot + b - m + k) % b]));
+                    let budget = crate::admission::lazy_sum_recovery(&spill, b, workspace, live)?;
+                    sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), Some(budget))
+                        .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
                     clean &= sum2.is_exact();
                 }
             }

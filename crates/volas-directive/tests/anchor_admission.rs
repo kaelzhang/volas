@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::exec::{
     capture, execute, execute_for_cache, execute_with_states_and_anchors,
-    execute_with_states_and_anchors_in, replay,
+    execute_with_states_and_anchors_in, replay_in_budget,
 };
 use volas_directive::live::{CachePublication, Checkpoint, LiveFrame, StateBuffer, ANCHOR_SPACING};
 use volas_directive::{checkpoint_at, parse};
@@ -515,7 +515,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
     let reach = volas_directive::lookback::reach(&node);
 
     // Both an unanchored frame and a frame with a short raw warm-up checkpoint
-    // need to replay from the history's start.
+    // need to replay_in_budget from the history's start.
     let full = LiveFrame::new(zero_col_frame(rows)).unwrap();
     let point_binding = checkpoints::binding(&full, &node, 0, 10);
     let mut frame = checkpoints::retained(&full, case * 10);
@@ -559,7 +559,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
                 checkpoint.state.unwrap(),
             )
             .unwrap();
-            let (actual, _) = replay(full.frame(), &node, &standalone, full.height(), 0)
+            let (actual, _) = replay_in_budget(full.frame(), &node, &standalone, full.height(), 0, &mut volas_core::MemoryBudget::host_default())
                 .unwrap()
                 .unwrap();
             let expected = execute(&zero_col_frame(rows), &node, Default::default())

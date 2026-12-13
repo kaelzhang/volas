@@ -486,7 +486,7 @@ fn moments_into<M: MomentMode>(x: &[f64], y: &[f64], w: Weights, bias: bool, out
 }
 
 /// Exponentially weighted moving (EWM) statistic to compute.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EwmMetric {
     /// Exponentially weighted sum.
     Sum,

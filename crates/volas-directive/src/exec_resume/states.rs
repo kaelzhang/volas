@@ -176,7 +176,7 @@ pub(crate) fn execute_for_live_cache_in(
     let df = frame.data();
     let options = frame.options();
     let node = match frame.proof() {
-        Some(live) => crate::bind::bind_for_live(live, node)?,
+        Some(live) => crate::live::bind_for_live(live, node)?,
         None => crate::bind::bind_for_execution(df, node)?,
     };
     crate::exec::validate_clocks(frame, node.node())?;
@@ -353,9 +353,8 @@ pub(super) fn can_carry_prefix(
         Continuation::Own(cmd) => {
             let bound = super::bound(cmd);
             !cmd.series.iter().any(needs_prefix)
-                && (super::state::obs_window::is_obs_window(&bound)
-                    || super::recurrence::typed_codec(&bound, options)
-                        .is_ok_and(|codec| codec.is_some()))
+                && super::recurrence::typed_codec(&bound, options)
+                    .is_ok_and(|codec| codec.is_some())
         }
         Continuation::Chain(plan) => {
             // An observation window can evaluate from a complete output prefix.
@@ -383,9 +382,6 @@ pub(super) fn execute_planned(
         let cmd = super::bound(cmd);
         crate::exec::special::validate_clocks(&cmd, df.options())?;
         let ops = Operands::new(df, cmd.series);
-        if super::state::obs_window::is_obs_window(&cmd) {
-            return super::state::obs_window::capture_pass(&ops, &cmd, requested);
-        }
         if let Some(pass) = super::recurrence::typed_pass(&ops, &cmd, requested, periodic)? {
             return Ok(pass);
         }

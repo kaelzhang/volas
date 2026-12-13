@@ -98,8 +98,12 @@ fn mfi_pass_rows<const BANDED: bool>(
         prev_tp = tp;
     }
     // Re-anchor from the ring: the window's flows, oldest (slot `oldest`) first.
+    let ring_live = live + ring.capacity() as u128 * size_of::<[f64; 2]>() as u128;
+    let spill = std::cell::OnceCell::new();
     if !sums.iter().all(Csum::is_exact) {
-        mfi_reanchor(&mut clean, &mut sums, &ring, 0);
+        let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, ring_live)?;
+        mfi_reanchor(&mut clean, &mut sums, &ring, 0, budget)
+            .map_err(|_| crate::admission::spill_error(workspace, "money flow index recovery"))?;
     }
     // SAFETY: `period < n`, the buffer's length (the entry guard).
     unsafe { out.set(period, mfi_value::<true>(sums.map(|sum| sum.value()))) };
@@ -108,7 +112,10 @@ fn mfi_pass_rows<const BANDED: bool>(
         bars,
         flow_span,
         period + 1..n,
-    );
+        &spill,
+        workspace,
+        ring_live,
+    )?;
     if running.clean && running.sums.iter().all(|sum| sum.value().is_finite()) {
         // SAFETY: `mfi_span` wrote every slot in `period..n`.
         return Ok(unsafe { running.out.finish() });
@@ -138,7 +145,6 @@ fn mfi_nonfinite(
         crate::admission::spill_error(
             workspace,
             "money flow index recovery",
-            volas_numeric::SpillExhausted,
         )
     };
     let mut slide = Slide::<2>::at(origin);
@@ -179,15 +185,22 @@ fn mfi_nonfinite(
 /// Re-anchor the window from its ring in the original subtract-then-add order.
 #[cold]
 #[inline(never)]
-fn mfi_reanchor(clean: &mut bool, sums: &mut [Csum; 2], ring: &[[f64; 2]], oldest: usize) {
+fn mfi_reanchor(
+    clean: &mut bool,
+    sums: &mut [Csum; 2],
+    ring: &[[f64; 2]],
+    oldest: usize,
+    budget: &volas_numeric::SpillBudget,
+) -> std::result::Result<(), volas_numeric::SpillExhausted> {
     *clean &= sums.iter().all(|sum| sum.value().is_finite());
     if *clean {
         let (before, after) = ring.split_at(oldest);
-        *sums = Csum::of_rows(after.iter().chain(before).copied());
+        *sums = Csum::try_of_rows(after.iter().chain(before).copied(), Some(budget))?;
         // A sum that still needs more than two words belongs to the
         // removable expansion used by the careful pass.
         *clean = sums.iter().all(Csum::is_exact);
     }
+    Ok(())
 }
 
 /// Numerical continuation across publication spans; the output remains write-once.
@@ -208,7 +221,10 @@ fn mfi_span<const BANDED: bool>(
     bars @ [high, low, close, volume]: [&[f64]; 4],
     flow_span: u64,
     rows: std::ops::Range<usize>,
-) -> MfiLoop {
+    spill: &std::cell::OnceCell<volas_core::Result<volas_numeric::SpillBudget>>,
+    workspace: &volas_core::materialization::AdmittedWorkspace,
+    live: u128,
+) -> volas_core::Result<MfiLoop> {
     let MfiLoop {
         mut out,
         mut ring,
@@ -242,19 +258,21 @@ fn mfi_span<const BANDED: bool>(
             slot = 0;
         }
         if !sums.iter().all(Csum::is_exact) {
-            mfi_reanchor(&mut clean, &mut sums, &ring, slot);
+            let budget = crate::admission::lazy_sum_recovery(spill, period, workspace, live)?;
+            mfi_reanchor(&mut clean, &mut sums, &ring, slot, budget)
+                .map_err(|_| crate::admission::spill_error(workspace, "money flow index recovery"))?;
         }
         // SAFETY: every span ends at most at `n` (the sealed schedule), so `i < n`.
         unsafe { out.set(i, mfi_value::<true>(sums.map(|sum| sum.value()))) };
     }
-    MfiLoop {
+    Ok(MfiLoop {
         out,
         ring,
         sums,
         prev_tp,
         slot,
         clean,
-    }
+    })
 }
 
 /// MFI's signed money flow of bar `j + 1` (term `j`): `[positive, negative]`.
@@ -562,7 +580,7 @@ pub(crate) fn mfi_step_at(
         .ok_or_else(|| volas_core::VolasError::Value("invalid indicator state".into()))?;
     let allowance = workspace.remaining_for(1, resident).unwrap_or(0);
     let scratch = volas_numeric::SpillBudget::new(allowance);
-    let memory = |err| crate::admission::spill_error(workspace, "money flow index recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "money flow index recovery");
     let failure = std::cell::Cell::new(false);
     let window = slide.row_with_recovery(Order::DropAdd, period, row - 1, terms, |rows| {
         Csum::try_of_rows(

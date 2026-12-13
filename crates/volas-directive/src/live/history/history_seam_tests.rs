@@ -10,7 +10,7 @@ fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoin
     let binding = df
         .checkpoint_binding(Arc::from(name), Default::default(), 0, at + 1)
         .unwrap();
-    Checkpoint::with_state(binding, words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 fn restored_binding(
@@ -49,7 +49,7 @@ fn testing_a_pending_position_never_reads_its_cold_bank() {
     let binding = frame
         .checkpoint_binding(Arc::from("ema"), Default::default(), 0, 3)
         .unwrap();
-    let point = Checkpoint::with_state(binding, vec![42.0].try_into().unwrap()).unwrap();
+    let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![42.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     frame.set_computed_pending("ema", Some(point)).unwrap();
     BANK_READS.with(|reads| reads.set(0));
     assert!(frame.has_computed_pending("ema", 2));
@@ -179,7 +179,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
             meta.checkpoint = Some(
                 Checkpoint::with_state(
                     restored_binding(&carried.source_history, meta, 1),
-                    vec![1.0].try_into().unwrap(),
+                    volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(),
                 )
                 .unwrap(),
             );

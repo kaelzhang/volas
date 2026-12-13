@@ -99,7 +99,7 @@ pub(super) fn rvi_ratio(
     }
     rvi_project_ratio([num, den], || {
         let spill = crate::admission::admit_wide_spill(n, workspace, live)?;
-        let memory = |err| crate::admission::spill_error(workspace, "rvi quotient recovery", err);
+        let memory = |_| crate::admission::spill_error(workspace, "rvi quotient recovery");
         let Some((w_num, w_den)) = rvi_wide_parts_with(|i| prices.map(|values| values[i]), n, row, &spill).map_err(memory)? else {
             return Ok(None);
         };
@@ -176,7 +176,7 @@ fn rvi_signal_wide_with(
     if rows.iter().all(|v| v.is_finite()) {
         return Ok(resume::swma4_wide(rows));
     }
-    let memory = |err| crate::admission::spill_error(workspace, "rvi quotient recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "rvi quotient recovery");
     let mut sum = QuotientSum::default();
     for (lag, (value, weight)) in rows.into_iter().zip([1.0, 2.0, 2.0, 1.0]).enumerate() {
         let weight = Wide::of(weight);
@@ -204,7 +204,7 @@ pub(crate) fn rvi_borrowed(
 ) -> volas_core::Result<f64> {
     use volas_numeric::exact::Csum;
 
-    let memory = |err| crate::admission::spill_error(workspace, "rvi quotient recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "rvi quotient recovery");
     let line = |row| -> volas_core::Result<f64> {
         let differences = |index| {
             let [open, high, low, close] = bar(index);
@@ -215,7 +215,7 @@ pub(crate) fn rvi_borrowed(
             resume::swma4_at(|j| differences(j)[1], i),
         ];
         let span = row + 1 - n..=row;
-        let sums = Csum::of_rows(span.clone().map(terms));
+        let sums = Csum::try_of_rows(span.clone().map(terms), Some(budget)).map_err(memory)?;
         // Match the rolling SMA legs, including windows whose exact sums
         // need more words than a Csum or whose sums overflow before division.
         let means = [

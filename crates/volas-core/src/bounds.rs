@@ -16,10 +16,11 @@ pub(crate) fn check_range(start: usize, end: usize, len: usize, what: &str) -> R
 }
 
 /// Validate a single position `pos < len`.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn check_pos(pos: usize, len: usize, what: &str) -> Result<()> {
+pub fn check_pos(pos: usize, len: usize, role: &str) -> Result<()> {
     if pos >= len {
-        return Err(VolasError::Index(format!("{what} {pos} out of bounds for length {len}")));
+        return Err(VolasError::Index(format!("{role} {pos} out of bounds for length {len}")));
     }
     Ok(())
 }

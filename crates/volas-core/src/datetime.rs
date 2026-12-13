@@ -116,9 +116,8 @@ pub fn span_ns(mult: i64, unit_ns: i64) -> Result<i64> {
 }
 
 /// Why a datetime text parse or unit conversion failed: a syntactically valid
-/// value exceeding the target's fixed-width range (`Overflow`), sub-nanosecond
-/// precision loss (`PrecisionLoss`), or malformed text / invalid calendar or
-/// argument value (`Invalid`).
+/// value exceeding the target's fixed-width range (`Overflow`), or malformed
+/// text / invalid calendar or argument value (`Invalid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParseFailure {
     Overflow,
@@ -127,24 +126,9 @@ pub(super) enum ParseFailure {
 
 pub(super) fn sub_nanosecond_precision_loss() -> VolasError {
     VolasError::PrecisionLoss(
-        "fractional seconds beyond nanosecond precision (more than 9 nonzero digits) cannot be represented in datetime64[ns]"
+        "fractional seconds beyond nanosecond precision (nonzero digits after the 9th fractional digit) cannot be represented in datetime64[ns]"
             .into(),
     )
-}
-
-/// Single owner classifying datetime parse/conversion failures: fixed-range
-/// overflow maps to [`VolasError::Overflow`]; sub-nanosecond nonzero digits
-/// map to [`VolasError::PrecisionLoss`]; malformed text or invalid values
-/// map to [`VolasError::Value`].
-pub(super) fn classify_parse_error(
-    failure: ParseFailure,
-    overflow_msg: impl FnOnce() -> String,
-    invalid_msg: impl FnOnce() -> String,
-) -> VolasError {
-    match failure {
-        ParseFailure::Overflow => VolasError::Overflow(overflow_msg()),
-        ParseFailure::Invalid => VolasError::Value(invalid_msg()),
-    }
 }
 
 /// Parse a pandas-style frequency spec (`"15min"`, `"D"`, `"h"`, `"T"`, `"s"`, …)
@@ -171,19 +155,14 @@ pub fn parse_freq_ns(spec: &str) -> Result<i64> {
         1
     } else {
         mult_s.parse().map_err(|err: std::num::ParseIntError| {
-            let failure = if matches!(
+            if matches!(
                 err.kind(),
                 std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
             ) {
-                ParseFailure::Overflow
+                VolasError::Overflow(format!("frequency {spec:?} overflows the nanosecond range"))
             } else {
-                ParseFailure::Invalid
-            };
-            classify_parse_error(
-                failure,
-                || format!("frequency {spec:?} overflows the nanosecond range"),
-                || format!("invalid frequency {spec:?}"),
-            )
+                VolasError::Value(format!("invalid frequency {spec:?}"))
+            }
         })?
     };
     if mult <= 0 {

@@ -20,7 +20,7 @@ pub(super) fn wma_careful(
     let live = out.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
     let memory = || {
-        crate::admission::spill_error(workspace, "weighted moving average recovery", volas_numeric::SpillExhausted)
+        crate::admission::spill_error(workspace, "weighted moving average recovery")
     };
     let denom = wma_weight_sum(period);
     let pf = period as f64;

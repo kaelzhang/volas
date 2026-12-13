@@ -138,7 +138,7 @@ impl WideExpansion<'_> {
         let power = expansion_power(&self.0);
         let (hi, lo, _) = try_normalized_wide_words(&self.0, power, self.budget())?;
         let delta = power.saturating_sub(i64::from(shift_exp));
-        let hi_val = shift_wide_exp(hi, delta);
+        let hi_val = shift_rounded(hi, lo, delta);
         if !hi_val.is_finite() {
             return Ok((hi_val, 0.0));
         }
@@ -153,8 +153,12 @@ impl WideExpansion<'_> {
     fn try_shifted_residual_words(&self, hi_val: f64, shift_exp: i32) -> Result<(f64, f64), SpillExhausted> {
         let mut rem = self.try_clone()?;
         rem.try_add_bounded(Wide::new(-hi_val, i64::from(shift_exp)))?;
-        let (rem_hi, rem_power) = rem.try_rounded_wide()?.parts();
-        let mut lo_val = shift_wide_exp(rem_hi, rem_power.saturating_sub(i64::from(shift_exp)));
+        if rem.0.is_empty() {
+            return Ok((hi_val, 0.0));
+        }
+        let rem_power = expansion_power(&rem.0);
+        let (rem_hi, rem_lo, _) = try_normalized_wide_words(&rem.0, rem_power, rem.budget())?;
+        let mut lo_val = shift_rounded(rem_hi, rem_lo, rem_power.saturating_sub(i64::from(shift_exp)));
         if hi_val + lo_val != hi_val {
             lo_val = f64::from_bits(lo_val.to_bits() - 1);
         }
@@ -286,6 +290,20 @@ impl WideExpansion<'_> {
             Wide::new(top.significand.next_up(), top.power)
         }
     }
+}
+
+/// Single-round `(hi + lo) * 2^power` through `try_wide_csum_words` (which owns
+/// subnormal single-rounding via `shift_wide_exp_rounded`), using only 2 inline words.
+#[inline]
+fn shift_rounded(hi: f64, lo: f64, power: i64) -> f64 {
+    if hi == 0.0 || !hi.is_finite() || lo == 0.0 {
+        return shift_wide_exp(hi, power);
+    }
+    ordinary(super::try_wide_csum_words(
+        &[Wide::new(lo, power), Wide::new(hi, power)],
+        None,
+    ))
+    .0
 }
 
 fn grow_compact_product(buffer: &mut [Wide], mut len: usize, a: Wide, b: Wide) -> usize {

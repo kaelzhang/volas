@@ -38,8 +38,8 @@ fn reservation_covers_promotion_and_reset_without_allocating() {
     let capacity = SlidingWideSum::max_storage(2).unwrap();
     let mut ring = SlidingWideSum::try_new(2, capacity).unwrap();
     assert_eq!(ring.storage_bytes(), capacity);
-    ring.push(Wide::of(3.0));
-    ring.push(Wide::of(-0.0));
+    ring.try_push(Wide::of(3.0)).unwrap();
+    ring.try_push(Wide::of(-0.0)).unwrap();
     let high = Wide::new(1.0, 4000);
     let tiny = Wide::new(1.0, -4000);
     let count = allocations(|| {

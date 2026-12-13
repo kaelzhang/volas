@@ -37,16 +37,8 @@ fn chain_words(span: usize) -> u128 {
 pub(super) fn max_seeded_words(node: &Ast) -> u128 {
     match node.continuation() {
         Continuation::None => 0,
-        Continuation::Own(cmd) => {
-            let bound = super::bound(cmd);
-            if super::state::obs_window::is_obs_window(&bound) {
-                super::state::obs_window::state_words(
-                    super::state::obs_window::period(&bound),
-                    Default::default(),
-                ) as u128
-            } else {
-                codec(node, Default::default()).map_or(0, |codec| width(&codec, usize::MAX))
-            }
+        Continuation::Own(_) => {
+            codec(node, Default::default()).map_or(0, |codec| width(&codec, usize::MAX))
         }
         Continuation::Chain(plan) => plan.nodes.iter().fold(1u128, |words, own| {
             words
@@ -63,20 +55,9 @@ pub(super) fn terminal_bytes(
 ) -> u128 {
     match node.continuation() {
         Continuation::None => 0,
-        Continuation::Own(cmd) => {
-            let bound = super::bound(cmd);
-            if super::state::obs_window::is_obs_window(&bound) {
-                (super::state::obs_window::state_words(
-                    super::state::obs_window::period(&bound).min(rows.saturating_add(1)),
-                    options,
-                ) as u128)
-                    .saturating_mul(24)
-            } else {
-                codec(node, options)
-                    .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
-                    .map_or(0, |codec| width(&codec, rows).saturating_mul(24))
-            }
-        }
+        Continuation::Own(_) => codec(node, options)
+            .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
+            .map_or(0, |codec| width(&codec, rows).saturating_mul(24)),
         Continuation::Chain(chain) => chain.nodes.iter().fold(24u128, |bytes, child| {
             bytes
                 .saturating_add(terminal_bytes(child, rows, options))

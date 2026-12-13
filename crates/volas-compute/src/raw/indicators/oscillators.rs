@@ -99,8 +99,29 @@ fn cog_value(num: f64, den: f64) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn cog_sums_newest_first(prices: impl Iterator<Item = f64> + Clone) -> [Csum; 2] {
-    Csum::settle(cog_seed(prices.clone()), || cog_seed(prices))
+fn cog_sums_newest_first(
+    prices: impl Iterator<Item = f64> + Clone,
+    budget: &volas_numeric::SpillBudget,
+) -> std::result::Result<[Csum; 2], volas_numeric::SpillExhausted> {
+    let fast: [Csum; 2] = cog_seed(prices.clone());
+    if fast.iter().all(Csum::is_exact) {
+        return Ok(fast);
+    }
+    let mut num = volas_numeric::exact::ExactExpansion::with_budget(Some(budget));
+    let mut den = volas_numeric::exact::ExactExpansion::with_budget(Some(budget));
+    for (age, price) in prices.enumerate() {
+        num.try_add_product((age + 1) as f64, price)?;
+        den.try_add(price)?;
+    }
+    let settle = |c: Csum, ex: &volas_numeric::exact::ExactExpansion<'_>| {
+        if c.is_exact() {
+            Ok(c)
+        } else {
+            let (s, comp, exact) = ex.try_csum_words()?;
+            Ok(Csum::from_parts(s, comp, exact))
+        }
+    };
+    Ok([settle(fast[0], &num)?, settle(fast[1], &den)?])
 }
 
 #[cold]
@@ -110,7 +131,8 @@ pub(crate) fn cog_window(
     budget: &volas_numeric::SpillBudget,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<f64> {
-    let [num, den] = cog_sums_newest_first(prices.clone());
+    let [num, den] = cog_sums_newest_first(prices.clone(), budget)
+        .map_err(|_| crate::admission::spill_error(workspace, "center of gravity recovery"))?;
     let (n, d) = (num.value(), den.value());
     if n.is_finite() && d.is_finite() && (d != 0.0 || den.is_exact()) {
         Ok(cog_value(n, d))
@@ -134,12 +156,11 @@ fn cog_recover(
 
     let scale = fit(period) * fit(period);
     let inverse = 1.0 / scale;
+    let memory = |_| crate::admission::spill_error(workspace, "center of gravity recovery");
     if prices.clone().all(|p| (p * scale) * inverse == p) {
-        let [num, den] = cog_sums_newest_first(prices.map(|p| p * scale));
+        let [num, den] = cog_sums_newest_first(prices.map(|p| p * scale), budget).map_err(memory)?;
         return Ok(cog_value(num.value(), den.value()));
     }
-
-    let memory = |err| crate::admission::spill_error(workspace, "center of gravity recovery", err);
     // An input lost on lowering can survive cancellation. Lower each product
     // at its own scale and keep both words until the wide sums are rounded.
     let den = try_wide_mean_in(prices.clone().map(Wide::of), 1, budget).map_err(memory)?;

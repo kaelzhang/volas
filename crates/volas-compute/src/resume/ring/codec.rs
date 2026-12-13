@@ -394,7 +394,7 @@ impl IndicatorCodec {
                     .expect("core ring admits matching position and operand tracks");
                 let spill = volas_numeric::SpillBudget::new(recovery);
                 let (mut math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true, &spill)
-                    .map_err(|err| crate::admission::spill_error(workspace, "window recovery", err))?;
+                    .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
                 if let Some(offset) = deque {
                     let first = if old.len == expired { newest.row } else { get(expired).row };
                     math.write(spec, candidate);

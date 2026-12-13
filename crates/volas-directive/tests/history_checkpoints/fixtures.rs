@@ -73,7 +73,7 @@ fn anchor_binding(at: usize) -> CheckpointBinding {
 }
 
 pub(crate) fn checkpoint(at: usize) -> Checkpoint {
-    Checkpoint::with_state(anchor_binding(at), vec![at as f64].try_into().unwrap()).unwrap()
+    Checkpoint::with_state(anchor_binding(at), volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 pub(crate) fn binding(df: &LiveFrame, name: &str, since: usize, at: usize) -> CheckpointBinding {
@@ -84,7 +84,7 @@ pub(crate) fn binding(df: &LiveFrame, name: &str, since: usize, at: usize) -> Ch
 
 pub(crate) fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoint {
     let since = df.computed_since(name).unwrap();
-    Checkpoint::with_state(binding(df, name, since, at), words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state(binding(df, name, since, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 pub(crate) fn restored_binding(

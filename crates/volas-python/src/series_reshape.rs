@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use volas_core::{
-    Column, ColumnView, DType, DuplicateKeep, Index, IndexKind, MemoryBudget, Series, Tz,
+    Column, ColumnView, DType, Index, IndexKind, MemoryBudget, Series, Tz,
 };
 
 use crate::convert::head_tail_window;
@@ -122,7 +122,9 @@ impl PySeries {
             let index = match values.view() {
                 ColumnView::I64(..) | ColumnView::Str(..) => Index::from_column(&values).map_err(pyerr)?,
                 ColumnView::I32(..) | ColumnView::Bool(..) => {
-                    let i64_vals = values.astype(volas_core::CastTarget::DType(DType::I64)).map_err(pyerr)?;
+                    let i64_vals = values
+                        .astype_in_budget(volas_core::CastTarget::DType(DType::I64), &mut budget)
+                        .map_err(pyerr)?;
                     Index::from_column(&i64_vals).map_err(pyerr)?
                 }
                 ColumnView::Datetime(v, _) => {
@@ -141,8 +143,17 @@ impl PySeries {
                 let ColumnView::I64(c, _) = counts.view() else {
                     unreachable!("value_counts returns i64 counts"); // LCOV_EXCL_LINE
                 };
+                let mut scope = budget.scope();
+                scope
+                    .charge_persistent(
+                        c.len(),
+                        (c.len() as u128).saturating_mul(std::mem::size_of::<f64>() as u128),
+                        "normalized value counts",
+                    )
+                    .map_err(pyerr)?;
                 let mut out = volas_core::reserve_rows(c.len(), "normalized value counts").map_err(pyerr)?;
                 out.extend(c.iter().map(|&n| n as f64 / total));
+                scope.commit();
                 Column::f64(out)
             } else {
                 counts
@@ -194,11 +205,7 @@ impl PySeries {
     /// `'last'`; pandas `drop_duplicates`).
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn drop_duplicates(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
-        let dup_keep = if crate::convert::parse_keep_last(keep)? {
-            DuplicateKeep::Last
-        } else {
-            DuplicateKeep::First
-        };
+        let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
             let dup = self
@@ -226,11 +233,7 @@ impl PySeries {
     /// `'last'`; pandas `duplicated`).
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn duplicated(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
-        let dup_keep = if crate::convert::parse_keep_last(keep)? {
-            DuplicateKeep::Last
-        } else {
-            DuplicateKeep::First
-        };
+        let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
             let dup = self

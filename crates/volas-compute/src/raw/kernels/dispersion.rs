@@ -43,8 +43,8 @@ pub(crate) fn rolling_dispersion_projected(
             project(mean, std)
         };
     })?;
-    if let Some(err) = failed {
-        return Err(crate::admission::spill_error(workspace, "dispersion recovery", err));
+    if failed.is_some() {
+        return Err(crate::admission::spill_error(workspace, "dispersion recovery"));
     }
     Ok(out)
 }
@@ -88,6 +88,7 @@ fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, 
         let mut anchors = Anchors::from(origin, period);
         let mut k = src[0];
         let mut clean = true;
+        let spill = std::cell::OnceCell::new();
         // whether every shift so far was at an ordinary level (see `volas_numeric::window`)
         let mut level = true;
         let mut run = 0;
@@ -111,7 +112,9 @@ fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, 
                     clean &= sums.iter().all(|s| s.value().is_finite());
                     if clean {
                         let rows = &src[(i + 1).saturating_sub(period)..=i];
-                        sums = Csum::of_rows(rows.iter().map(|&x| shifted_terms(x, k)));
+                        let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, live)?;
+                        sums = Csum::try_of_rows(rows.iter().map(|&x| shifted_terms(x, k)), Some(budget))
+                            .map_err(|_| crate::admission::spill_error(workspace, "dispersion recovery"))?;
                         clean = sums.iter().all(Csum::is_exact);
                     }
                 }
@@ -139,6 +142,31 @@ fn rolling_mean_std_each[const FLAT: bool]::[FLAT](data: &[f64], period: usize, 
 }
 }
 
+/// Shared per-window mean/std readout for shifted sums, used by both batch
+/// (`rolling_mean_std_careful`) and resume (`resume::ring::projection`).
+pub(crate) fn read_shifted_mean_std(
+    sums: &[Csum; 2],
+    k: f64,
+    period: usize,
+    ddof: usize,
+    recover: impl FnOnce() -> VolasResult<(f64, f64)>,
+) -> VolasResult<(f64, f64)> {
+    volas_numeric::fma_dispatch! {
+    #[inline]
+    fn fast_read(sums: &[Csum; 2], k: f64, period: usize, ddof: usize) -> Option<(f64, f64)> {
+        if !sums.iter().all(Csum::is_exact) {
+            return None;
+        }
+        let (mean, c) = spread(period as f64, &sums[0], k, &sums[1]);
+        volas_numeric::ieee::trusted(c).then(|| (mean, (c / (period - ddof) as f64).sqrt()))
+    }
+    }
+    if let Some(pair) = fast_read(sums, k, period, ddof) {
+        return Ok(pair);
+    }
+    recover()
+}
+
 #[cold]
 #[inline(never)]
 fn rolling_mean_std_careful<const FLAT: bool>(
@@ -154,7 +182,7 @@ fn rolling_mean_std_careful<const FLAT: bool>(
     let p = period as f64;
     let denom = (period - ddof) as f64;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let memory = || crate::admission::spill_error(workspace, "dispersion recovery", volas_numeric::SpillExhausted);
+    let memory = || crate::admission::spill_error(workspace, "dispersion recovery");
     let mut shifted = volas_numeric::window::SlidingShiftedSums::<2>::with_budget(Some(&spill));
     let mut anchors = Anchors::from(origin, period);
     let mut k = data[0];
@@ -199,16 +227,11 @@ fn rolling_mean_std_careful<const FLAT: bool>(
         if full && !bad.has_any() && !flat && amort.try_advance_passthrough(i, period, &row).is_err() {
             return Err(memory());
         }
-        let mut recover_err = false;
-        let mut recover = || match amort
-            .try_step(i, period, &row)
-            .and_then(|()| amort.try_read_mean_std(ddof))
-        {
-            Ok(v) => v,
-            Err(_) => {
-                recover_err = true;
-                (f64::NAN, f64::NAN)
-            }
+        let mut recover = || {
+            amort
+                .try_step(i, period, &row)
+                .and_then(|()| amort.try_read_mean_std(ddof))
+                .map_err(|_| memory())
         };
         let (m, d) = if !full {
             (f64::NAN, f64::NAN)
@@ -217,20 +240,18 @@ fn rolling_mean_std_careful<const FLAT: bool>(
         } else if flat {
             (x, 0.0)
         } else if let Some(sums) = cur_sums {
-            let (mean, c) = spread(p, &sums[0], k, &sums[1]);
-            if volas_numeric::ieee::trusted(c) {
-                (mean, (c / denom).sqrt())
-            } else if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, row)) {
-                mean_std_as_read(&sums[0], mean, c, p, denom)
-            } else {
+            read_shifted_mean_std(&sums, k, period, ddof, || {
+                if sums.iter().all(Csum::is_exact) {
+                    let (mean, c) = spread(p, &sums[0], k, &sums[1]);
+                    if c.is_finite() && volas_numeric::window::constant(k, || run.equal(i, period, k, row)) {
+                        return Ok(mean_std_as_read(&sums[0], mean, c, p, denom));
+                    }
+                }
                 recover()
-            }
+            })?
         } else {
-            recover()
+            recover()?
         };
-        if recover_err {
-            return Err(memory());
-        }
         emit(i, m, d, flat);
     }
     Ok(())

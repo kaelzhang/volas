@@ -4,7 +4,7 @@ use volas_compute::ring::{RingLayout, RingSnapshot, RingTail};
 use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Result, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
 use volas_directive::exec::{capture, execute_resume, execute_with_states_and_anchors};
-use volas_directive::{advance_cached, PreparedCache};
+use volas_directive::{advance_cached_in_budget, PreparedCache};
 use volas_directive::live::{CachePublication, Checkpoint, ComputedContinuation, LiveFrame};
 use volas_directive::{Ast, parse};
 
@@ -147,7 +147,7 @@ fn cache_step_covers_slots_seeding_and_long_chains() {
             let before_step = endpoints(&cached);
             let before_values = values_bits(&cached);
             let refresh = (expr == "ema:5" && replace).then(|| cached.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
-            let stepped = advance_cached(&mut cached, CACHE, &node, (seed, 0), None).unwrap();
+            let stepped = advance_cached_in_budget(&mut cached, CACHE, &node, (seed, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
             if let Some(mut refreshed) = refresh {
                 // The fifth complete input seeds the existing live session.
                 let expected = volas_directive::execute(source.frame(), &node, Default::default()).unwrap();
@@ -194,7 +194,7 @@ fn decline_frozen(width: usize) -> usize {
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, n);
     WIDE_ALLOCS.set(Some((width * size_of::<f64>(), 0)));
-    let value = advance_cached(&mut cached, CACHE, &node, (n, 0), None).unwrap();
+    let value = advance_cached_in_budget(&mut cached, CACHE, &node, (n, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (_, calls) = WIDE_ALLOCS.replace(None).unwrap();
     assert_eq!(value, None);
     assert_endpoints(&endpoints(&cached), &before);
@@ -215,7 +215,7 @@ fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
         let (mut cached, node) = stale_frozen_chain(width);
         let prior = endpoints(&cached).state.unwrap().words;
         // The rolling trial allocates one backing array for the MA node and
-        // its output ring. The replay allocates the new canonical endpoint.
+        // its output ring. The replay_in_budget allocates the new canonical endpoint.
         let output = RingLayout { reach: prior[0] as usize, slots: 1, kernel_words: 2 };
         use volas_compute::metadata::MaStage;
         use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
@@ -272,7 +272,7 @@ fn one_row_resume_propagates_recovery_memory_without_advancing_checkpoint() {
     assert_eq!(short.committed(), 0);
     assert_eq!(words_bits(prior.state.as_deref().unwrap()), original);
 
-    let broken = Checkpoint::with_state(prior.binding().clone(), vec![0.0; PERIOD].try_into().unwrap()).unwrap();
+    let broken = Checkpoint::with_state(prior.binding().clone(), volas_compute::StateWords::from_vec_in(vec![0.0; PERIOD], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     let mut budget = MemoryBudget::host_default();
     assert!(run(&broken, &mut budget).unwrap().is_none());
     assert_eq!(budget.committed(), 0);
@@ -291,7 +291,7 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
     assert!(matches!(error, Err(VolasError::Value(_))));
     assert_endpoints(&endpoints(&cached), &before);
     assert_eq!(values_bits(&cached), value);
-    assert!(advance_cached(&mut cached, CACHE, &node, (64, 0), None).unwrap().is_some());
+    assert!(advance_cached_in_budget(&mut cached, CACHE, &node, (64, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     assert_fresh(&cached, &frame(0, 65, None), &node);
 }
 
@@ -307,13 +307,13 @@ fn declined_prepare_cannot_publish_partially_written_words() {
     let before = endpoints(&cached);
     let values = values_bits(&cached);
     assert_eq!(before.valid_rows, 128);
-    assert_eq!(advance_cached(&mut cached, CACHE, &node, (128, 0), None).unwrap(), None);
+    assert_eq!(advance_cached_in_budget(&mut cached, CACHE, &node, (128, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap(), None);
     let mut cap = MemoryBudget::with_cap(Some(1));
     WIDE_ALLOCS.set(Some((32 * size_of::<f64>(), 0)));
     let result = cached.replay_cached(CACHE, &node, (128, 136, 0), None, &mut cap);
     let (_, allocations) = WIDE_ALLOCS.replace(None).unwrap();
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(allocations, 0, "a replay outside the cap allocated a staged tail");
+    assert_eq!(allocations, 0, "a replay_in_budget outside the cap allocated a staged tail");
     assert_eq!(cap.committed(), 0);
     assert_eq!(cached.height(), 136);
     assert_endpoints(&endpoints(&cached), &before);

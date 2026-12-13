@@ -3,6 +3,8 @@
 //! fallibly, so that refusal is an import error, never an abort. The allocator here
 //! refuses requests of one exact size, as a host refuses the one allocation that
 //! crosses what it holds; the inputs are built before it is armed.
+#[path = "support/ffi_helpers.rs"]
+mod ffi_helpers;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -15,7 +17,8 @@ use arrow_array::{
 };
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_buffer::{Buffer, ScalarBuffer};
-use volas_arrow::{frame_from_c_stream_with, ImportOptions};
+use volas_arrow::ImportOptions;
+use ffi_helpers::frame_from_c_stream_with;
 
 thread_local! {
     static REFUSED: Cell<usize> = const { Cell::new(0) };
@@ -74,7 +77,7 @@ fn present(i: usize) -> bool {
 /// Import `column` while a request of `size` bytes is refused: the import's error.
 fn refused_import(column: ArrayRef, copy: bool, size: usize) -> String {
     REFUSED.with(|refused| refused.set(size));
-    let imported = volas_arrow::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None });
+    let imported = ffi_helpers::column_from_arrow_with(&column, ImportOptions { nan_to_na: volas_core::FloatNaNMode::Preserve, copy, max_bytes: None });
     REFUSED.with(|refused| refused.set(0));
     let error = imported.unwrap_err().to_string();
     assert!(error.contains(&format!("cannot reserve {}", if size == MASK { MASK / 8 } else { LEN })), "{error}");

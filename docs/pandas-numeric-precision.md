@@ -108,7 +108,10 @@ range returns float64. See [numeric conversions](pandas-compatibility.md).
 
 `read_csv` never rounds an integer token either: a column whose integer tokens
 float64 cannot hold exactly (past int64, or past 2⁵³ next to a float token) is read
-as text, losslessly — pandas reads `uint64` / `object` or rounds to float64. A
+as text, losslessly — pandas reads `uint64` / `object` or rounds to float64. Finite
+decimal or exponent tokens that overflow float64 (such as `1e400`) also fall back to
+text rather than becoming `±inf`, whereas explicit infinity literals (`inf`,
+`-Infinity`, etc.) parse as `float64` infinity. A
 `nan` token is parsed as a valid floating-point `NaN` (including with
 `keep_default_na=False`, unless listed in `na_values` or converted via
 `nan_to_na=True`), and an NA token in a `True` / `False` column is a missing bool
@@ -144,5 +147,7 @@ which no value has a digit — and raises `ValueError` beyond it.
 `clip` compares bounds before converting to a column dtype. An integer bound keeps
 its value when clipping an integer column. If clipping requires floating storage,
 an integer bound must fit the output dtype exactly. A typed Series operand in
-`fillna`, `where`, or `mask` uses the numeric supertype for mixed dtypes. With
+`fillna`, `where`, or `mask` uses the numeric supertype for mixed numeric dtypes;
+`bool` columns are strict and accept only `bool` scalars, Series, or arrays
+(passing integer `0`/`1` or other numeric inputs raises `DTypeError`). With
 `limit=0`, `fillna` validates its argument and preserves the dtype and values.

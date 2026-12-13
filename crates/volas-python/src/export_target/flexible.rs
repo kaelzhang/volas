@@ -152,6 +152,19 @@ fn ascii_bytes_fill<'py>(
     Ok(PyBytes::new(py, s.as_bytes()).into_any())
 }
 
+fn admit_fixed_text_fill<'py>(
+    fill: &Bound<'py, PyAny>,
+    dtype: &Bound<'py, PyArrayDescr>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if fill.is_instance_of::<PyString>() {
+        Ok(fill.clone())
+    } else {
+        Err(crate::pyerr(VolasError::DType(format!(
+            "na_value for {dtype} must be a str"
+        ))))
+    }
+}
+
 pub(crate) fn admit_fill<'py>(
     fill: &Bound<'py, PyAny>,
     dtype: &Bound<'py, PyArrayDescr>,
@@ -181,15 +194,7 @@ pub(crate) fn admit_fill<'py>(
             }
             NumpyKind::Signed | NumpyKind::Unsigned => admit_numeric_fill(py, fill, &elem, true)?,
             NumpyKind::Float | NumpyKind::Complex => admit_numeric_fill(py, fill, &elem, false)?,
-            NumpyKind::FixedText => {
-                if fill.is_instance_of::<PyString>() {
-                    fill.clone()
-                } else {
-                    return Err(crate::pyerr(VolasError::DType(format!(
-                        "na_value for {elem} must be a str"
-                    ))));
-                }
-            }
+            NumpyKind::FixedText => admit_fixed_text_fill(fill, &elem)?,
             NumpyKind::Bytes => ascii_bytes_fill(py, fill, &elem)?,
             NumpyKind::VarText => {
                 admit_var_text_fill(fill, &elem)?;
@@ -371,13 +376,10 @@ pub(crate) fn resolve<'py>(
                 NumpyKind::Bytes => {
                     let _ = ascii_bytes_fill(py, nv, &elem)?;
                 }
-                NumpyKind::FixedText if !nv.is_instance_of::<PyString>() => {
-                    return Err(crate::pyerr(VolasError::DType(format!(
-                        "na_value for {elem} must be a str"
-                    ))));
+                NumpyKind::FixedText => {
+                    let _ = admit_fixed_text_fill(nv, &elem)?;
                 }
-                NumpyKind::FixedText
-                | NumpyKind::Bool
+                NumpyKind::Bool
                 | NumpyKind::Signed
                 | NumpyKind::Unsigned
                 | NumpyKind::Float

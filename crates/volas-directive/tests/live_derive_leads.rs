@@ -45,7 +45,7 @@ fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoin
     let binding = df
         .checkpoint_binding(key.into(), opts, since, at + 1)
         .unwrap();
-    Checkpoint::with_state(binding, words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 fn raw_at(df: &LiveFrame, name: &str, at: usize) -> Checkpoint {

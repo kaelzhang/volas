@@ -110,7 +110,7 @@ fn cmf_wide_at(
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::Wide;
 
-    let failure = |err| crate::admission::spill_error(workspace, "money flow recovery", err);
+    let failure = |_| crate::admission::spill_error(workspace, "money flow recovery");
     let ring_bytes = if let Some((_, total_volume)) = wide.as_ref() {
         total_volume.storage_bytes() as u128
     } else {
@@ -354,7 +354,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
         };
         let budget = get_spill()?;
         let Some(leg) = kernels::sma_step(sma, row, term, &state[range.clone()], &mut staged[range], budget)
-            .map_err(|err| crate::admission::spill_error(workspace, "KST recovery", err))?
+            .map_err(|_| crate::admission::spill_error(workspace, "KST recovery"))?
         else {
             return Ok(None);
         };
@@ -366,7 +366,7 @@ pub(crate) fn kst_step_at<const COMPLETE: bool>(
     } else {
         let budget = get_spill()?;
         kst_value_wide(close, row, legs, budget)
-            .map_err(|err| crate::admission::spill_error(workspace, "KST recovery", err))?
+            .map_err(|_| crate::admission::spill_error(workspace, "KST recovery"))?
     };
     next.copy_from_slice(&staged);
     Ok(Some(value))

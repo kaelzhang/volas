@@ -853,7 +853,7 @@ fn test_binding(at: usize) -> super::CheckpointBinding {
 mod chunk_index_tests {
     use super::*;
     fn point(i: usize, width: usize) -> Checkpoint {
-        Checkpoint::with_state(test_binding((i + 1) * ANCHOR_SPACING - 1), vec![i as f64; width].try_into().unwrap()).unwrap()
+        Checkpoint::with_state(test_binding((i + 1) * ANCHOR_SPACING - 1), volas_compute::StateWords::from_vec_in(vec![i as f64; width], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
     }
 
     #[test]
@@ -928,7 +928,7 @@ mod storage_edge_tests {
             } else {
                 (i + 1) * ANCHOR_SPACING - 1
             }),
-            vec![i as f64; width].try_into().unwrap(),
+            volas_compute::StateWords::from_vec_in(vec![i as f64; width], &mut volas_core::MemoryBudget::host_default()).unwrap(),
         )
         .unwrap()
     }

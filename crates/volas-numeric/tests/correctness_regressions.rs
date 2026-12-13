@@ -71,7 +71,6 @@ fn sliding_wide_sums_finite_checkpoint_rejects_nonzero_trailing_words() {
 fn wide_words_and_checkpoints_reject_non_canonical_and_malformed_inputs() {
     use volas_numeric::state_words::decode_unsigned;
     use volas_numeric::wide::Wide;
-    use volas_numeric::window::SlidingWideSum;
 
     // Wide::admits_words / from_words table-driven malformed + non-canonical cases.
     let bad_wide_pairs: &[[f64; 2]] = &[
@@ -106,11 +105,6 @@ fn wide_words_and_checkpoints_reject_non_canonical_and_malformed_inputs() {
     // decode_unsigned rejects non-canonical / non-integer values.
     for &bad in &[-0.0, -1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, ((1u64 << 53) + 2) as f64] {
         assert!(decode_unsigned(bad).is_none(), "decode_unsigned accepted {bad:?}");
-    }
-
-    // SlidingWideSum::decode rejects malformed / truncated / non-canonical headers.
-    for bad_words in [&[][..], &[0.0; 4][..], &[-0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][..]] {
-        assert!(SlidingWideSum::decode(4, bad_words, 4096).is_err());
     }
 }
 
@@ -318,7 +312,7 @@ fn exact_and_wide_subnormal_and_max_boundary_vectors() {
     e.add(f64::MAX);
     e.add(2.0_f64.powi(969));
     e.add(2.0_f64.powi(969));
-    let mean = e.mean(3);
+    let mean = e.divided_by(Wide::of(3.0));
     assert!(mean.is_finite() && mean > 5.99e307 && mean < 6.0e307);
 
     // 3. Csum with -inf and +inf mixed.

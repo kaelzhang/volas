@@ -38,7 +38,7 @@ pub(crate) fn execute_resume_in(
         return Err(volas_core::VolasError::Shape("directive resume range is outside the frame".into()));
     }
     let node = match frame.proof() {
-        Some(live) => crate::bind::bind_for_live(live, node)?,
+        Some(live) => crate::live::bind_for_live(live, node)?,
         None => crate::bind::bind_for_execution(frame.data(), node)?,
     };
     let end = rows.end;
@@ -108,9 +108,6 @@ pub(super) fn resume_carried(
         crate::types::Continuation::Own(command) => {
             let command = bound(command);
             crate::exec::special::validate_clocks(&command, df.options())?;
-            if super::state::obs_window::is_obs_window(&command) {
-                return super::state::obs_window::resume(df, &command, prev_state, rows, since);
-            }
             super::recurrence::resume_typed(df, node, &command, prev_state, rows, since)
         }
         crate::types::Continuation::None => Ok(None),
@@ -185,7 +182,10 @@ mod tests {
             let state = super::super::capture(&source, &node, 30, options).unwrap().unwrap();
             let mut words = state.state.as_deref().unwrap().to_vec();
             words.push(0.0);
-            let invalid = Checkpoint::with_state(state.binding().clone(), words.clone().try_into().unwrap()).unwrap();
+            let invalid = Checkpoint::with_state(
+                state.binding().clone(),
+                volas_compute::StateWords::from_vec_in(words.clone(), &mut MemoryBudget::host_default()).unwrap(),
+            ).unwrap();
             let mut budget = MemoryBudget::host_default();
             assert!(execute_resume(&source, &node, &invalid, 30..source.height(), 0, options, &mut budget).unwrap().is_none());
             assert_eq!(invalid.state.as_deref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

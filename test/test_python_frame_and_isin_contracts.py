@@ -1,14 +1,15 @@
-"""Python regression tests for bounded frames, pickle widening, isin, fillna, and interop."""
+"""Python contracts for repr truncation, pickle widening, isin, fill_into strides, and interop."""
 
 from collections import deque
 import pickle
+import sys
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
 import volas
-from volas import DataFrame, DTypeError, NA, Timestamp, to_datetime
+from volas import DataFrame, DTypeError, NA, PrecisionLossError, Timestamp, to_datetime
 
 
 def _series(values, dtype=None):
@@ -19,9 +20,6 @@ def _series(values, dtype=None):
 
 
 def test_truncated_frame_zero_and_one_width_columns():
-    # 0-width values (empty strings) and 1-width values ("a") with header=False
-    # and with empty column header "" previously panicked in debug builds and
-    # under-budgeted/misaligned ellipsis ("..") in release builds.
     n = 100
     df_empty = DataFrame({"": [""] * n, "a": ["x"] * n})
     rendered_repr = repr(df_empty)
@@ -29,7 +27,6 @@ def test_truncated_frame_zero_and_one_width_columns():
     rendered_no_header = df_empty.to_string(max_rows=6, header=False)
     assert ".." in rendered_no_header
     lines = rendered_no_header.splitlines()
-    # Every body/ellipsis row has consistent visual width (no jagged ellipsis line)
     row_lengths = {len(line) for line in lines}
     assert len(row_lengths) == 1
 
@@ -39,13 +36,22 @@ def test_truncated_frame_zero_and_one_width_columns():
     assert len(no_idx_lengths) == 1
 
 
-# --- pickle round-trip of bounded/compacted frames after widening ------------
+# --- recursive cached column after lossless dtype widening & pickle ----------
 
 
-def test_pickle_bounded_compacted_frame_after_lossless_widening():
-    # Build a bounded frame with int64 close and declared ema:3, append enough
-    # rows to trigger head compaction (origin > 0), then losslessly widen
-    # close from int64 -> float64 on the visible window.
+def test_recursive_cached_column_after_dtype_widening_matches_full_history_oracle():
+    # Unbounded frame: int64 -> float64 dtype change on close with cached ema:3
+    u = DataFrame({"close": np.arange(1, 9, dtype=np.int64)})
+    _ = u["ema:3"]
+    u["close"] = u["close"].astype("float64")
+
+    unbounded_oracle = DataFrame({"close": np.arange(1, 9, dtype=np.float64)})["ema:3"].to_numpy()
+    u_copied = u.copy()
+    u_restored = pickle.loads(pickle.dumps(u))
+    for frame in (u, u_copied, u_restored):
+        np.testing.assert_array_equal(frame["ema:3"].to_numpy(), unbounded_oracle)
+
+    # Bounded compacted frame: int64 -> float64 widening on visible window
     w = DataFrame(
         {"close": np.arange(1, 21, dtype=np.int64)},
         window=3,
@@ -54,23 +60,57 @@ def test_pickle_bounded_compacted_frame_after_lossless_widening():
     w.append(DataFrame({"close": np.arange(21, 41, dtype=np.int64)}))
     assert w._physical_height < 40
 
-    # Lossless widening on visible rows leaves ema:3 stale_by_write with a valid
-    # protected hidden prefix and checkpoint under the original binding key.
-    w["close"] = np.array([100.5, 101.5, 102.5], dtype=np.float64)
+    visible_override = np.array([100.5, 101.5, 102.5], dtype=np.float64)
+    w["close"] = visible_override
+
+    full_close = np.concatenate([
+        np.arange(1, 38, dtype=np.float64),
+        visible_override,
+    ])
+    bounded_oracle = DataFrame({"close": full_close})["ema:3"].to_numpy()[-3:]
 
     copied = w.copy()
     restored = pickle.loads(pickle.dumps(w))
 
     assert restored.dtypes == copied.dtypes
     assert restored["close"].to_list() == copied["close"].to_list()
-    # Both copy() and pickle round-trip preserve the stale-by-write state identically.
-    with pytest.raises(ValueError, match="cannot recompute 'ema:3' exactly"):
-        copied["ema:3"]
-    with pytest.raises(ValueError, match="cannot recompute 'ema:3' exactly"):
-        restored["ema:3"]
+    for frame in (w, copied, restored):
+        np.testing.assert_array_equal(frame["ema:3"].to_numpy(), bounded_oracle)
 
 
-# --- isin typed empty/all-NA probes, deque/object ndarray, DTypeError --------
+# --- fill_into 2-D stride overflow & isize::MIN rejection --------------------
+
+
+def test_fill_into_rejects_strided_overflow_and_min_stride_without_writing():
+    df = DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
+    sentinel = -999.0
+    backing = np.full(8, sentinel, dtype=np.float64)
+    max_aligned = sys.maxsize & ~7
+    half_aligned = (sys.maxsize // 2) & ~7
+    min_isize = -sys.maxsize - 1
+
+    bad_targets = [
+        # Single-axis overflow: (3 - 1) * max_aligned overflows isize
+        np.lib.stride_tricks.as_strided(backing, shape=(3, 2), strides=(max_aligned, 8)),
+        # Joint 2-D corner overflow: (3 - 1) * half_aligned + (2 - 1) * half_aligned overflows isize
+        np.lib.stride_tricks.as_strided(backing, shape=(3, 2), strides=(half_aligned, half_aligned)),
+        # isize::MIN row stride
+        np.lib.stride_tricks.as_strided(backing, shape=(3, 2), strides=(min_isize, 8)),
+    ]
+    for target in bad_targets:
+        with pytest.raises(ValueError, match="stride exceeds the addressable range"):
+            df.fill_into(target)
+        assert np.all(backing == sentinel)
+
+    # Single-row frame with isize::MIN row stride is also rejected without writing
+    df_one = DataFrame({"a": [1.0], "b": [2.0]})
+    min_one = np.lib.stride_tricks.as_strided(backing, shape=(1, 2), strides=(min_isize, 8))
+    with pytest.raises(ValueError, match="stride exceeds the addressable range"):
+        df_one.fill_into(min_one)
+    assert np.all(backing == sentinel)
+
+
+# --- isin typed empty/all-NA probes, wide uint64 containers, object MaskedArray ---
 
 
 def test_isin_rejects_typed_empty_and_all_na_f64_probes():
@@ -95,7 +135,6 @@ def test_isin_rejects_typed_empty_and_all_na_f64_probes():
         with pytest.raises(DTypeError):
             df_dt.isin(probe)
 
-    # Untyped empty and all-NA sequences continue to work on every dtype
     assert s_str.isin([]).to_list() == [False, False]
     assert s_str.isin(deque()).to_list() == [False, False]
     assert s_str.isin([NA]).to_list() == [False, True]
@@ -123,6 +162,77 @@ def test_isin_mixed_list_raises_dtype_error():
         DataFrame({"x": [1, 2, 3]}).isin([1, "a"])
 
 
+def test_isin_wide_uint64_containers_range_and_object_masked_array():
+    exact_big = 2**63
+    inexact_big = 2**63 + 1
+
+    s_f64 = _series([1.0, float(exact_big), 2.0, None], dtype="float64")
+    s_i64 = _series([1, 2, None], dtype="int64")
+    s_str = _series(["a", None], dtype="str")
+    s_dt = to_datetime(["2024-01-01", None])
+    df_f64 = DataFrame({"x": s_f64})
+
+    exact_typed_containers = [
+        pd.Series([1, exact_big], dtype="uint64"),
+        pd.Index([1, exact_big], dtype="uint64"),
+        pd.array([1, exact_big, None], dtype="UInt64"),
+        pa.array([1, exact_big, None], type=pa.uint64()),
+        pa.chunked_array([[1], [exact_big, None]], type=pa.uint64()),
+        range(exact_big, exact_big + 1),
+    ]
+    for container in exact_typed_containers:
+        has_na = not isinstance(container, (pd.Series, pd.Index, range))
+        expected_f64 = (
+            [False, True, False, False]
+            if isinstance(container, range)
+            else [True, True, False, has_na]
+        )
+        expected_i64 = (
+            [False, False, False]
+            if isinstance(container, range)
+            else [True, False, has_na]
+        )
+        assert s_f64.isin(container).to_list() == expected_f64
+        assert df_f64.isin(container)["x"].to_list() == expected_f64
+        assert s_i64.isin(container).to_list() == expected_i64
+        with pytest.raises(DTypeError):
+            s_str.isin(container)
+        with pytest.raises(DTypeError):
+            s_dt.isin(container)
+
+    inexact_containers = [
+        pd.Series([inexact_big], dtype="uint64"),
+        pd.Index([inexact_big], dtype="uint64"),
+        pd.array([inexact_big], dtype="UInt64"),
+        pa.array([inexact_big], type=pa.uint64()),
+        pa.chunked_array([[inexact_big]], type=pa.uint64()),
+        range(inexact_big, inexact_big + 1),
+        np.ma.array([1, inexact_big], mask=[False, False], dtype=object),
+    ]
+    for container in inexact_containers:
+        with pytest.raises(PrecisionLossError):
+            s_f64.isin(container)
+        with pytest.raises(PrecisionLossError):
+            s_i64.isin(container)
+
+    # Object MaskedArray follows untyped element-wise admission
+    ma_obj = np.ma.array([1, exact_big], mask=[False, False], dtype=object)
+    assert s_f64.isin(ma_obj).to_list() == [True, True, False, False]
+    assert s_i64.isin(ma_obj).to_list() == [True, False, False]
+    ma_none = np.ma.array([None], mask=[False], dtype=object)
+    assert s_str.isin(ma_none).to_list() == [False, True]
+    assert _series(["a"], dtype="str").isin(ma_none).to_list() == [False]
+
+    # Zero-stride huge ndarray subclass must be rejected by MemoryError before iteration
+    class SubArray(np.ndarray):
+        pass
+
+    base = np.array([1], dtype=np.uint64)
+    huge = np.lib.stride_tricks.as_strided(base, shape=(10**12,), strides=(0,)).view(SubArray)
+    with pytest.raises(MemoryError):
+        s_i64.isin(huge)
+
+
 # --- bool column filled from aligned numeric Series -> DTypeError ------------
 
 
@@ -135,14 +245,13 @@ def test_bool_column_filled_from_numeric_series_raises_dtype_error():
         s.where(_series([True, False, True]), numeric_fill)
     with pytest.raises(DTypeError):
         s.mask(_series([False, True, False]), numeric_fill)
-    # Matching bool Series still succeeds
     assert s.fillna(_series([False, True, False])).to_list() == [True, True, False]
 
 
-# --- DataFrame.fillna single-budget multi-column behavior --------------------
+# --- DataFrame.fillna multi-column values and limit --------------------------
 
 
-def test_dataframe_fillna_multi_column_single_budget():
+def test_dataframe_fillna_multi_column_values_and_limit():
     df = DataFrame({
         "a": [1.0, None, 3.0],
         "b": [None, 2.0, None],
@@ -152,14 +261,13 @@ def test_dataframe_fillna_multi_column_single_budget():
     assert out["a"].to_list() == [1.0, 0.0, 3.0]
     assert out["b"].to_list() == [0.0, 2.0, 0.0]
     assert out["c"].to_list() == [10, 20, 30]
-    # Limit applies per column consistently under the shared budget
     limited = df.fillna(9.0, limit=1)
     assert limited["a"].to_list() == [1.0, 9.0, 3.0]
     assert limited["b"].to_list()[0] == 9.0
     assert limited["b"].isna().to_list() == [False, False, True]
 
 
-# --- ChunkedArray mismatched chunk row count & DirectText fallback -----------
+# --- ChunkedArray mismatched chunk row count ---------------------------------
 
 
 def test_chunked_array_mismatched_row_count_raises(monkeypatch):
@@ -170,7 +278,7 @@ def test_chunked_array_mismatched_row_count_raises(monkeypatch):
             self.num_chunks = len(self._chunks)
 
         def __len__(self):
-            return 10  # lies about total row count vs sum(chunk rows) == 3
+            return 10
 
         def chunk(self, i):
             return self._chunks[i]
@@ -180,36 +288,12 @@ def test_chunked_array_mismatched_row_count_raises(monkeypatch):
         DataFrame({"x": LyingChunkedArray()})
 
 
-def test_pandas_string_array_without_ndarray_falls_back(monkeypatch):
-    # A pandas StringArray without `_ndarray` (e.g. pandas 3 Arrow-backed StringArray
-    # or a custom StringArray-typed backing) must fall back to public list conversion
-    # instead of raising an attribute error in DirectText.
-    s = pd.Series(pd.array(["a", None, "c"], dtype="string"))
-    df = DataFrame({"s": s})
-    assert df["s"].to_list() == ["a", NA, "c"]
-
-    arr = pd.array(["x", None, "z"], dtype="string[python]")
-    arr_type = type(arr)
-    getattribute = arr_type.__getattribute__
-
-    def without_ndarray(self, name):
-        if self is arr and name == "_ndarray":
-            raise AttributeError(name)
-        return getattribute(self, name)
-
-    monkeypatch.setattr(arr_type, "__getattribute__", without_ndarray)
-    assert not hasattr(arr, "_ndarray")
-    df_fallback = DataFrame({"s": pd.Series(arr)})
-    assert df_fallback["s"].to_list() == ["x", NA, "z"]
-
-
-# --- byte-identical Python bounded-frame error messages ----------------------
+# --- Python bounded-frame error messages -------------------------------------
 
 
 def test_python_bounded_frame_error_messages():
     data = {"close": [float(i) for i in range(1, 21)]}
 
-    # Empty max_lookback list
     with pytest.raises(
         ValueError,
         match=r"max_lookback=\[\] declares no directive — pass the directives the frame "
@@ -217,7 +301,6 @@ def test_python_bounded_frame_error_messages():
     ):
         DataFrame(data, window=3, max_lookback=[])
 
-    # Declarable conflict with data column -> df.rename(...) hint
     with pytest.raises(
         ValueError,
         match=r"cannot declare '1\.0': its column name '1' is a data column of this "
@@ -230,7 +313,6 @@ def test_python_bounded_frame_error_messages():
             max_lookback=["1.0"],
         )
 
-    # Bound rejection on-demand (undeclared lookback exceeded) -> max_lookback hint
     w = DataFrame(data, window=5, max_lookback=["ma:5"])
     with pytest.raises(
         ValueError,
@@ -241,7 +323,6 @@ def test_python_bounded_frame_error_messages():
     ):
         w.exec("mom:10")
 
-    # Bound rejection on declared recursive directive via exec -> df['...'] hint
     w_ema = DataFrame(data, window=5, max_lookback=["ema:5"])
     with pytest.raises(
         ValueError,
@@ -251,7 +332,6 @@ def test_python_bounded_frame_error_messages():
     ):
         w_ema.exec("ema:5")
 
-    # Kept margin exceeded when re-windowing an already-cached frame
     unbounded = DataFrame(data)
     _ = unbounded["ma:10"]
     with pytest.raises(

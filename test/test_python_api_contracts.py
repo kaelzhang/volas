@@ -1,4 +1,4 @@
-"""Regression tests for Python API behavior, GIL release, streaming CSV,
+"""Contracts for Python API behavior, GIL release, streaming CSV,
 exact numeric casts, Kleene reductions, frequency parsing, and boundary errors."""
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ def test_gil_released_during_heavy_rust_reductions_and_windows():
         _ = s.rolling(50).median()
         _ = s.sort_values()
         _ = df.rolling(50).mean()
+        _ = s.describe()
     finally:
         stop.set()
         t.join(timeout=5.0)
@@ -42,7 +43,7 @@ def test_gil_released_during_heavy_rust_reductions_and_windows():
     assert ticks > 0
 
 
-def test_streaming_to_csv_path_matches_in_memory_csv(tmp_path):
+def test_streaming_to_csv_path_matches_literal_and_in_memory_csv(tmp_path):
     df = DataFrame(
         {
             "close": [10.5, float("nan"), None, 12.25],
@@ -50,10 +51,18 @@ def test_streaming_to_csv_path_matches_in_memory_csv(tmp_path):
             "note": ["ok", 'a"b', "c,d", None],
         }
     )
-    expected = df.to_csv()
+    expected_literal = (
+        ",close,vol,note\n"
+        "0,10.5,100,ok\n"
+        '1,NaN,200,"a""b"\n'
+        '2,,,"c,d"\n'
+        "3,12.25,400,\n"
+    )
+    in_memory = df.to_csv()
+    assert in_memory == expected_literal
     out_path = tmp_path / "streamed.csv"
     assert df.to_csv(str(out_path)) is None
-    assert out_path.read_text(encoding="utf-8") == expected
+    assert out_path.read_text(encoding="utf-8") == expected_literal
 
 
 def test_f64_to_i64_fractional_raises_precision_loss_error():
@@ -71,7 +80,7 @@ def test_f64_to_i64_fractional_raises_precision_loss_error():
     assert exact.astype("int64").to_list() == [1, 2, -3]
 
 
-def test_series_setitem_docstring_matches_error_taxonomy():
+def test_series_setitem_runtime_error_taxonomy_and_doc():
     import pathlib
 
     src = (
@@ -86,6 +95,19 @@ def test_series_setitem_docstring_matches_error_taxonomy():
     assert "DTypeError" in doc
     assert "PrecisionLossError" in doc
     assert "InvalidCastValueError" in doc
+
+    s_i64 = DataFrame({"x": [1, 2, 3]}, dtype="int64")["x"]
+    with pytest.raises(errors.DTypeError):
+        s_i64[0] = "not-a-number"
+    with pytest.raises(errors.PrecisionLossError):
+        s_i64[0] = 1.5
+
+    with pytest.raises(errors.InvalidCastValueError):
+        s_i64[0] = float("nan")
+
+    s_dt = volas.to_datetime(["2025-01-01", "2025-01-02"])
+    with pytest.raises(ValueError, match="could not parse datetime"):
+        s_dt[0] = "not-a-timestamp"
 
 
 def test_kleene_any_and_all_on_series_and_frame():
@@ -114,9 +136,24 @@ def test_kleene_any_and_all_on_series_and_frame():
 
 def test_parse_freq_ns_supported_spellings_and_errors():
     ts = Timestamp("2025-01-01T12:34:56.123456789")
-    for freq in ("1D", "D", "1h", "1H", "15min", "15T", "15m", "1s", "1S", "10ms", "10us", "10ns"):
+    expected = {
+        "1D": Timestamp("2025-01-01T00:00:00"),
+        "D": Timestamp("2025-01-01T00:00:00"),
+        "1h": Timestamp("2025-01-01T12:00:00"),
+        "1H": Timestamp("2025-01-01T12:00:00"),
+        "15min": Timestamp("2025-01-01T12:30:00"),
+        "15T": Timestamp("2025-01-01T12:30:00"),
+        "15m": Timestamp("2025-01-01T12:30:00"),
+        "1s": Timestamp("2025-01-01T12:34:56"),
+        "1S": Timestamp("2025-01-01T12:34:56"),
+        "10ms": Timestamp("2025-01-01T12:34:56.120000000"),
+        "10us": Timestamp("2025-01-01T12:34:56.123450000"),
+        "10ns": Timestamp("2025-01-01T12:34:56.123456780"),
+    }
+    for freq, want in expected.items():
         floored = ts.floor(freq)
         assert isinstance(floored, Timestamp)
+        assert floored == want, (freq, floored, want)
 
     with pytest.raises(ValueError):
         ts.floor("0min")

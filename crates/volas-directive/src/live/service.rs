@@ -81,7 +81,7 @@ impl LiveFrame {
             return Ok(ResolvedColumn::Column(actual));
         }
         let parsed = crate::parse(name)?;
-        let bound = crate::bind::bind_live_frame(self, &parsed)?;
+        let bound = super::bind_live_frame(self, &parsed)?;
         let storage = crate::stringify(&bound);
         if self.is_computed(&storage) {
             return Ok(ResolvedColumn::Column(storage));
@@ -130,13 +130,6 @@ impl LiveFrame {
         Ok(())
     }
 
-    /// Publish `prepared` into this frame unless another column already owns its identity.
-    /// Returns the cached handle and whether this frame was mutated.
-    #[doc(hidden)]
-    pub fn cache_prepared(&mut self, prepared: PreparedCache) -> Result<(CachedColumn, bool)> {
-        self.cache_prepared_in(prepared, &mut MemoryBudget::host_default())
-    }
-
     pub(crate) fn cache_prepared_in(
         &mut self,
         prepared: PreparedCache,
@@ -146,11 +139,12 @@ impl LiveFrame {
             let (name, col) = prepared.into_values();
             return Ok((CachedColumn::Detached(name, col), false));
         }
-        let name = prepared.publish_in(self, budget)?;
+        let name = budget.transient(|scope| prepared.publish_in(self, scope))?;
+        self.sync_reservation(budget)?;
         Ok((CachedColumn::Frame(name), true))
     }
 
-    /// Compute and cache a new bound directive on this frame.
+    /// Compute and cache a new bound directive on this frame within `budget`.
     /// Returns the cached handle and whether this frame was mutated.
     #[doc(hidden)]
     pub fn cache_new(
@@ -158,8 +152,9 @@ impl LiveFrame {
         storage: &str,
         node: &Ast,
         options: IndicatorOptions,
+        budget: &mut MemoryBudget,
     ) -> Result<(CachedColumn, bool)> {
-        self.cache_new_in(storage, node, options, &mut MemoryBudget::host_default())
+        self.cache_new_in(storage, node, options, budget)
     }
 
     pub(crate) fn cache_new_in(
@@ -169,23 +164,24 @@ impl LiveFrame {
         options: IndicatorOptions,
         budget: &mut MemoryBudget,
     ) -> Result<(CachedColumn, bool)> {
-        let prepared =
-            PreparedCache::prepare_in(self, node, storage, self.retained_start(), options, budget)?;
+        let prepared = budget.transient(|scope| {
+            PreparedCache::prepare_in(self, node, storage, self.retained_start(), options, scope)
+        })?;
         self.cache_prepared_in(prepared, budget)
     }
 
-    /// Materialize a new directive or refresh a cached column, enforcing bounded-window
-    /// admission inside [`LiveFrame`].
+    /// Materialize a new directive or refresh a cached column within `budget`,
+    /// enforcing bounded-window admission inside [`LiveFrame`].
     #[doc(hidden)]
     pub fn materialize_refresh(
         &mut self,
         name: &str,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<(CachedColumn, bool), ServiceError> {
         let resolved = self.resolve_name(name)?;
         match resolved {
             ResolvedColumn::Column(name) => {
-                let mut budget = MemoryBudget::host_default();
-                let (published, result) = self.refresh_cached_reporting(Some(&name), &mut budget);
+                let (published, result) = self.refresh_cached_reporting(Some(&name), budget);
                 result?;
                 Ok((CachedColumn::Frame(name), published))
             }
@@ -195,9 +191,43 @@ impl LiveFrame {
                 storage,
             } => {
                 self.check_bound_admission(&directive, &text)?;
-                Ok(self.cache_new(&storage, &directive, IndicatorOptions::default())?)
+                Ok(self.cache_new(&storage, &directive, IndicatorOptions::default(), budget)?)
             }
         }
+    }
+
+    /// Evaluate `directive` over this frame's visible rows within `budget` without
+    /// mutating the frame (enforcing bounded-window admission and cached options).
+    #[doc(hidden)]
+    pub fn evaluate_visible_in(
+        &self,
+        directive: &str,
+        options: IndicatorOptions,
+        budget: &mut MemoryBudget,
+    ) -> std::result::Result<Column, ServiceError> {
+        let node = crate::parse(directive)?;
+        let bound = super::bind_live_frame(self, &node)?;
+        let storage = crate::stringify(&bound);
+        if self.is_computed(&storage) {
+            self.require_cached_options(&storage, options)?;
+        }
+        self.check_bound_admission(&bound, directive)?;
+        budget.transient(|scope| {
+            let start = self.retained_start();
+            let col = if start == 0 {
+                crate::frame_runtime::execute_at_in(self, &self.frame, 0, &bound, options, 0, scope)?
+            } else {
+                let ws = scope.workspace("frame slice");
+                let (retained, resident) =
+                    self.frame.slice_data_for_execution(start, self.frame.height(), &ws, 0)?;
+                crate::frame_runtime::execute_at_in(self, &retained, start, &bound, options, resident, scope)?
+            };
+            let (visible_start, len) = self.logical_range();
+            if self.window().is_some() {
+                return Ok(col.slice(visible_start - start, visible_start - start + len)?);
+            }
+            Ok(col)
+        })
     }
 
     /// Resolve every label in `list` without mutating this frame.
@@ -214,6 +244,7 @@ impl LiveFrame {
         &mut self,
         list: &[String],
         options: Option<IndicatorOptions>,
+        budget: &mut MemoryBudget,
     ) -> std::result::Result<(DataFrame, bool), ServiceError> {
         let resolved = self.resolve_names(list)?;
         for entry in &resolved {
@@ -242,34 +273,36 @@ impl LiveFrame {
             .collect();
         namespace::validate_data_names(names.iter().map(String::as_str))?;
         let retained = self.retained_start();
-        let mut budget = MemoryBudget::host_default();
-        let mut computed: Vec<PreparedCache> = Vec::new();
-        for r in &resolved {
-            if let ResolvedColumn::New {
-                directive,
-                storage,
-                ..
-            } = r
-            {
-                if !computed.iter().any(|c| c.name() == storage) {
-                    computed.push(PreparedCache::prepare_in(
-                        self,
-                        directive,
-                        storage,
-                        retained,
-                        options,
-                        &mut budget,
-                    )?);
+        let computed: Vec<PreparedCache> = budget.transient(|scope| -> Result<_> {
+            let mut computed: Vec<PreparedCache> = Vec::new();
+            for r in &resolved {
+                if let ResolvedColumn::New {
+                    directive,
+                    storage,
+                    ..
+                } = r
+                {
+                    if !computed.iter().any(|c| c.name() == storage) {
+                        computed.push(PreparedCache::prepare_in(
+                            self,
+                            directive,
+                            storage,
+                            retained,
+                            options,
+                            scope,
+                        )?);
+                    }
                 }
             }
-        }
+            Ok(computed)
+        })?;
         let mut mutated = false;
         for c in computed {
-            let (_, changed) = self.cache_prepared_in(c, &mut budget)?;
+            let (_, changed) = self.cache_prepared_in(c, budget)?;
             mutated |= changed;
         }
         for name in &names {
-            let (published, result) = self.refresh_cached_reporting(Some(name), &mut budget);
+            let (published, result) = self.refresh_cached_reporting(Some(name), budget);
             mutated |= published;
             result?;
         }
@@ -412,7 +445,8 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let converts_cached_column = self.is_computed(name);
-        let (col, protected_rows) = self.prepare_whole_column_in(name, values, budget)?;
+        let (col, protected_rows) =
+            budget.transient(|scope| self.prepare_whole_column_in(name, values, scope))?;
         let names = [name];
         let introduced = if converts_cached_column || !self.frame.has_column(name) {
             &names[..]
@@ -424,36 +458,55 @@ impl LiveFrame {
         self.admit_assignment(introduced, adds_rows, tf.is_some())?;
         match tf {
             Some(tfs) => {
-                let mut next = self.try_clone(budget)?;
-                next.set_data_column_in(name, col, protected_rows, budget)?;
-                let after = next
-                    .frame
-                    .height()
-                    .checked_sub(1)
-                    .map(|last| next.data_slice(last, last + 1))
-                    .transpose()?;
-                let empty_next = if next.frame.height() == 0 {
-                    Some(next.data_frame()?)
-                } else {
-                    None
-                };
-                let staged_tf = self.stage_tf_follow(
-                    tfs,
-                    after.as_ref(),
-                    empty_next.as_deref(),
-                    budget,
-                )?;
-                *self = next;
+                let (mut next, staged_tf) = budget.transient(|scope| -> Result<_> {
+                    let mut next = self.clone_untracked_in(scope)?;
+                    next.set_data_column_in(name, col, protected_rows, scope)?;
+                    next.reservation.release();
+                    if converts_cached_column {
+                        next.prune_window_declarations();
+                    }
+                    next.observe_warmup(scope);
+                    if adds_rows {
+                        if let Some(w) = next.window() {
+                            if next.frame.height() >= w.drop_bound() {
+                                let keep = w.capacity();
+                                next.compact_to_untracked(keep, scope)?;
+                            }
+                        }
+                    }
+                    let after = next
+                        .frame
+                        .height()
+                        .checked_sub(1)
+                        .map(|last| next.data_slice(last, last + 1))
+                        .transpose()?;
+                    let empty_next = if next.frame.height() == 0 {
+                        Some(next.data_frame()?)
+                    } else {
+                        None
+                    };
+                    let staged_tf = self.stage_tf_follow(
+                        tfs,
+                        after.as_ref(),
+                        empty_next.as_deref(),
+                        scope,
+                    )?;
+                    Ok((next, staged_tf))
+                })?;
+                next.reservation.release();
+                self.commit_staged_candidate(next, budget)?;
                 *tfs = staged_tf;
             }
-            None => self.set_data_column_in(name, col, protected_rows, budget)?,
-        }
-        if converts_cached_column {
-            self.prune_window_declarations();
-        }
-        self.observe_warmup(budget);
-        if adds_rows {
-            self.maybe_compact_in(budget)?;
+            None => {
+                self.set_data_column_in(name, col, protected_rows, budget)?;
+                if converts_cached_column {
+                    self.prune_window_declarations();
+                }
+                self.observe_warmup(budget);
+                if adds_rows {
+                    self.maybe_compact_in(budget)?;
+                }
+            }
         }
         Ok(())
     }

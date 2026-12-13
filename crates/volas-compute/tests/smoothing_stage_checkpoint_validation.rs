@@ -7,7 +7,7 @@ use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, MaterializationPlan, MemoryBudget, Scalar, VolasError};
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
-    let mut plan = MaterializationPlan::new("r12 smooth stage spec test", 16);
+    let mut plan = MaterializationPlan::new("smoothing stage checkpoint validation", 16);
     let slot = plan.push_workspace(0, bytes);
     let mut budget = MemoryBudget::host_default();
     let mut scope = budget.scope();

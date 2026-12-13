@@ -19,10 +19,10 @@ fn exact_frames_preserve_fifo_position_and_ieee_bits() {
 
     let nan = f64::from_bits(0xfff8_0000_0000_0007);
     let tiny = Wide::new(1.5, -1074);
-    ring.push(Wide::of(f64::MAX));
-    ring.push(Wide::of(nan));
-    ring.push(tiny);
-    ring.push(Wide::of(-0.0));
+    ring.try_push(Wide::of(f64::MAX)).unwrap();
+    ring.try_push(Wide::of(nan)).unwrap();
+    ring.try_push(tiny).unwrap();
+    ring.try_push(Wide::of(-0.0)).unwrap();
 
     let frame = snapshot(&ring);
     assert_eq!(frame[2], 1.0);
@@ -32,8 +32,8 @@ fn exact_frames_preserve_fifo_position_and_ieee_bits() {
     assert_eq!(bits(&frame), bits(&snapshot(&opened)));
     assert!(opened.mean().is_nan());
     for value in [Wide::of(-0.0), Wide::of(0.0), Wide::of(f64::INFINITY)] {
-        ring.push(value);
-        opened.push(value);
+        ring.try_push(value).unwrap();
+        opened.try_push(value).unwrap();
         assert_eq!(bits(&snapshot(&ring)), bits(&snapshot(&opened)));
         assert_eq!(ring.mean().value().to_bits(), opened.mean().value().to_bits());
     }
@@ -42,7 +42,7 @@ fn exact_frames_preserve_fifo_position_and_ieee_bits() {
 #[test]
 fn malformed_compact_frames_are_refused_before_advance() {
     let mut ring = SlidingWideSum::new(1);
-    ring.push(Wide::of(2.0));
+    ring.try_push(Wide::of(2.0)).unwrap();
     let frame = snapshot(&ring);
     for (index, forged) in [
         (0, 2.0), (1, 2.0), (2, 1.0), (3, 1.0), (4, 1.0), (5, 1.0), (6, 1.0),
@@ -70,13 +70,13 @@ fn reservation_failure_leaves_the_live_frame_identical() {
     let compact = SlidingWideSum::compact_storage(2).unwrap();
     assert!(matches!(SlidingWideSum::try_new(2, compact - 1), Err(WideWindowError::Memory)));
     let mut ring = SlidingWideSum::try_new(2, compact).unwrap();
-    ring.push(Wide::of(3.0));
+    ring.try_push(Wide::of(3.0)).unwrap();
     let initial = snapshot(&ring);
     assert_eq!(ring.try_push(Wide::new(1.0, 100_000)), Err(WideWindowError::Memory));
     assert_eq!(bits(&snapshot(&ring)), bits(&initial));
     assert_eq!(ring.try_push(Wide::new(1.0, i64::MAX)), Err(WideWindowError::Invalid));
     assert_eq!(bits(&snapshot(&ring)), bits(&initial));
-    ring.push(Wide::of(5.0));
+    ring.try_push(Wide::of(5.0)).unwrap();
     assert_eq!(ring.mean().value(), 4.0);
 }
 
@@ -85,8 +85,8 @@ fn sparse_borrow_cancellation_preserves_exact_magnitude() {
     let mut ring = SlidingWideSum::new(3);
     let big = Wide::new(1.0, i64::MAX - 4096);
     let tiny = Wide::new(1.5, i64::MIN + 4097);
-    ring.push(tiny);
-    ring.push(-big);
+    ring.try_push(tiny).unwrap();
+    ring.try_push(-big).unwrap();
     let first = snapshot(&ring);
     ring.try_push(big).unwrap();
     assert_eq!(ring.total(), tiny);
@@ -102,10 +102,10 @@ fn sparse_rounding_resolves_an_even_midpoint_and_a_bit_below_it() {
     let mut ring = SlidingWideSum::new(3);
     let initial = Wide::new(1.0, 2000);
     let half_ulp = Wide::new(1.0, 1947);
-    ring.push(initial);
-    ring.push(half_ulp);
+    ring.try_push(initial).unwrap();
+    ring.try_push(half_ulp).unwrap();
     assert_eq!(ring.total(), initial);
-    ring.push(Wide::new(1.0, -4000));
+    ring.try_push(Wide::new(1.0, -4000)).unwrap();
     assert_eq!(ring.total(), Wide::new(1.0_f64.next_up(), 2000));
     let frame = snapshot(&ring);
     let restored = SlidingWideSum::decode(3, &frame, usize::MAX).unwrap();
@@ -120,9 +120,9 @@ fn sparse_rounding_resolves_an_even_midpoint_and_a_bit_below_it() {
 #[test]
 fn compact_mean_keeps_a_low_bit_beyond_its_two_readout_words() {
     let mut ring = SlidingWideSum::new(3);
-    ring.push(Wide::of(3.0));
-    ring.push(Wide::of(3.0 * 2.0_f64.powi(-53)));
-    ring.push(Wide::of(2.0_f64.powi(-160)));
+    ring.try_push(Wide::of(3.0)).unwrap();
+    ring.try_push(Wide::of(3.0 * 2.0_f64.powi(-53))).unwrap();
+    ring.try_push(Wide::of(2.0_f64.powi(-160))).unwrap();
     // The third term breaks the midpoint between 1 and its next float.
     assert_eq!(ring.mean(), Wide::of(1.0_f64.next_up()));
 }
@@ -131,13 +131,13 @@ fn compact_mean_keeps_a_low_bit_beyond_its_two_readout_words() {
 fn reset_clears_state_and_reuses_storage() {
     let mut ring = SlidingWideSum::new(2);
     let large = Wide::new(1.0, 4000);
-    ring.push(large);
-    ring.push(-large);
-    ring.push(Wide::of(-0.0));
+    ring.try_push(large).unwrap();
+    ring.try_push(-large).unwrap();
+    ring.try_push(Wide::of(-0.0)).unwrap();
     ring.reset();
     assert!(ring.is_empty());
     assert_eq!(ring.total().value().to_bits(), 0);
-    ring.push(Wide::of(4.0));
+    ring.try_push(Wide::of(4.0)).unwrap();
     assert_eq!(ring.total().value(), 4.0);
 }
 
@@ -145,16 +145,16 @@ fn reset_clears_state_and_reuses_storage() {
 fn compact_and_sparse_means_agree_after_the_wide_term_leaves() {
     let mut compact = SlidingWideSum::new(3);
     let mut sparse = SlidingWideSum::new(3);
-    sparse.push(Wide::new(1.0, 4000));
+    sparse.try_push(Wide::new(1.0, 4000)).unwrap();
     for term in [3.0, 3.0 * 2.0_f64.powi(-53), 2.0_f64.powi(-160)] {
-        compact.push(Wide::of(term));
-        sparse.push(Wide::of(term));
+        compact.try_push(Wide::of(term)).unwrap();
+        sparse.try_push(Wide::of(term)).unwrap();
     }
     assert_eq!(compact.mean(), sparse.mean());
     let saved = snapshot(&sparse);
     let mut restored = SlidingWideSum::decode(3, &saved, usize::MAX).unwrap();
     let (_, work) = crate::exact::work::measure_work(4096, || {
-        restored.push(Wide::new(-1.0, 4000));
+        restored.try_push(Wide::new(-1.0, 4000)).unwrap();
         restored.mean()
     });
     assert!(work > 1);
@@ -166,13 +166,13 @@ fn restored_advance_touches_one_fifo_slot_per_update_at_every_window_width() {
     for window in [1, 16, 125, 500, 2000, 8000] {
         let mut ring = SlidingWideSum::new(window);
         for _ in 0..window {
-            ring.push(Wide::of(1.0));
+            ring.try_push(Wide::of(1.0)).unwrap();
         }
         let mut ring = SlidingWideSum::decode(window, &snapshot(&ring), usize::MAX).unwrap();
         for rows in [20_000, 40_000] {
             let (_, visits) = measure_work(rows, || {
                 for i in 0..rows {
-                    ring.push(Wide::of(if i % 2 == 0 { 3.0 } else { -1.0 }));
+                    ring.try_push(Wide::of(if i % 2 == 0 { 3.0 } else { -1.0 })).unwrap();
                 }
             });
             assert_eq!(visits, rows, "{window}");
@@ -191,7 +191,7 @@ fn sparse_restoration_keeps_node_records_and_advance_work_bounded() {
     for window in [2, 16, 125, 500, 2000, 8000] {
         let mut ring = SlidingWideSum::new(window);
         for i in 0..window {
-            ring.push(if i % 2 == 0 { high } else { -low });
+            ring.try_push(if i % 2 == 0 { high } else { -low }).unwrap();
         }
         let saved = snapshot(&ring);
         assert!(saved.len() <= SlidingWideSum::max_words(window, false).unwrap());
@@ -199,7 +199,7 @@ fn sparse_restoration_keeps_node_records_and_advance_work_bounded() {
         let mut restored = SlidingWideSum::decode(window, &saved, usize::MAX).unwrap();
         let (_, work) = measure_work(128 * 4096, || {
             for i in 0..128 {
-                restored.push(if i % 2 == 0 { -high } else { low });
+                restored.try_push(if i % 2 == 0 { -high } else { low }).unwrap();
                 restored.mean();
             }
         });
@@ -215,7 +215,7 @@ fn compact_frame_keeps_disjoint_binary_terms_at_both_exponent_limits() {
     // Each term has one bit and is 53 places from the next. The last
     // term has its top bit at 1197, still in the compact input domain.
     for power in (-1400..=1200).step_by(53) {
-        ring.push(Wide::new(1.0, power));
+        ring.try_push(Wide::new(1.0, power)).unwrap();
     }
     assert_eq!(ring.finite_expansion().unwrap().word_count(), 50);
     let words = snapshot(&ring);
@@ -228,8 +228,8 @@ fn compact_frame_keeps_disjoint_binary_terms_at_both_exponent_limits() {
 #[test]
 fn compact_admission_rejects_an_out_of_domain_term_and_overlapping_partials() {
     let mut ring = SlidingWideSum::new(2);
-    ring.push(Wide::of(1.0));
-    ring.push(Wide::of(2.0_f64.powi(-53)));
+    ring.try_push(Wide::of(1.0)).unwrap();
+    ring.try_push(Wide::of(2.0_f64.powi(-53))).unwrap();
     let frame = snapshot(&ring);
     let mut wide_queue = frame.clone();
     wide_queue[10] = 4000.0;
@@ -248,16 +248,16 @@ fn a_full_compact_expansion_compacts_before_adding_one_more_term() {
     let window = terms.len() + 1;
     let mut ring = SlidingWideSum::new(window);
     for &term in &terms {
-        ring.push(term);
+        ring.try_push(term).unwrap();
     }
     // This exact disjoint expansion occupies all available records on the wire.
     ring.sum.restore_words(&terms);
     let frame = snapshot(&ring);
     let mut restored = SlidingWideSum::decode(window, &frame, usize::MAX).unwrap();
-    restored.push(Wide::of(0.5));
+    restored.try_push(Wide::of(0.5)).unwrap();
     assert!(restored.finite_expansion().unwrap().word_count() <= COMPACT_TERMS);
     ring.sum.compress();
-    ring.push(Wide::of(0.5));
+    ring.try_push(Wide::of(0.5)).unwrap();
     assert_eq!(restored.total(), ring.total());
 }
 
@@ -265,9 +265,9 @@ fn a_full_compact_expansion_compacts_before_adding_one_more_term() {
 fn a_native_compact_expansion_round_trips_at_an_even_midpoint() {
     let mut ring = SlidingWideSum::new(3);
     // The low bit moves 1 + half an ulp across the rounding boundary.
-    ring.push(Wide::of(1.0));
-    ring.push(Wide::of(2.0_f64.powi(-53)));
-    ring.push(Wide::of(f64::from_bits(1)));
+    ring.try_push(Wide::of(1.0)).unwrap();
+    ring.try_push(Wide::of(2.0_f64.powi(-53))).unwrap();
+    ring.try_push(Wide::of(f64::from_bits(1))).unwrap();
     let frame = snapshot(&ring);
     let opened = SlidingWideSum::decode(3, &frame, usize::MAX).unwrap();
     assert_eq!(bits(&snapshot(&opened)), bits(&frame));
@@ -283,11 +283,11 @@ fn a_sparse_reservation_failure_during_promotion_leaves_compact_state_retryable(
     let capacity = compact + UPDATE_NODES * per_node;
     let mut ring = SlidingWideSum::try_new(2, capacity).unwrap();
     assert_eq!(ring.storage_bytes(), capacity);
-    ring.push(Wide::of(3.0));
+    ring.try_push(Wide::of(3.0)).unwrap();
     let before = bits(&snapshot(&ring));
     assert!(matches!(ring.try_push(Wide::new(1.0, 4000)), Err(WideWindowError::Memory)));
     assert_eq!(bits(&snapshot(&ring)), before);
-    ring.push(Wide::of(5.0));
+    ring.try_push(Wide::of(5.0)).unwrap();
     assert_eq!(ring.total(), Wide::of(8.0));
 }
 
@@ -358,4 +358,30 @@ fn sparse_advance_matches_an_integer_oracle_across_binades_and_carries() {
         max_advance = max_advance.max(advance);
     }
     println!("wide sparse advance visits={max_advance}");
+}
+
+#[test]
+fn sparse_frames_require_canonical_integer_zero() {
+    let mut ring = SlidingWideSum::try_new(1, usize::MAX).unwrap();
+    ring.try_push(Wide::new(1.0, 4096)).unwrap();
+    // Header (9) + 1 queued term (3) + 1 sparse record (6) = 18 words.
+    let mut frame = vec![0.0; 18];
+    ring.encode_into(&mut frame).unwrap();
+    assert_eq!(frame[13].to_bits(), 0);
+    frame[13] = -0.0;
+    assert!(matches!(
+        SlidingWideSum::decode(1, &frame, usize::MAX),
+        Err(WideWindowError::Invalid)
+    ));
+}
+
+#[test]
+fn decode_rejects_malformed_truncated_and_non_canonical_headers() {
+    for bad_words in [
+        &[][..],
+        &[0.0; 4][..],
+        &[-0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][..],
+    ] {
+        assert!(SlidingWideSum::decode(4, bad_words, 4096).is_err());
+    }
 }

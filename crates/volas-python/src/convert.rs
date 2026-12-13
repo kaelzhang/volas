@@ -931,10 +931,10 @@ pub(crate) fn head_tail_window(n: isize, len: usize, is_head: bool) -> (usize, u
 }
 
 /// Parse the `keep` option (`"first"` or `"last"`) shared by `duplicated` and `drop_duplicates`.
-pub(crate) fn parse_keep_last(keep: &str) -> PyResult<bool> {
+pub(crate) fn parse_duplicate_keep(keep: &str) -> PyResult<volas_core::DuplicateKeep> {
     match keep {
-        "first" => Ok(false),
-        "last" => Ok(true),
+        "first" => Ok(volas_core::DuplicateKeep::First),
+        "last" => Ok(volas_core::DuplicateKeep::Last),
         other => Err(crate::errors::val_err(format!("keep must be 'first' or 'last', got {other:?}"))),
     }
 }

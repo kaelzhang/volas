@@ -1,5 +1,5 @@
 //! The directive layer's half of a derived frame: the frame a cached directive is
-//! computed over, and the replay of a recursion's states a middle selection asks for.
+//! computed over, and the replay_in_budget of a recursion's states a middle selection asks for.
 
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
@@ -186,7 +186,7 @@ fn checkpoint_admission_rejects_a_finite_but_invalid_projection_payload() {
     for (slot, malformed) in [(first_position + 1, 3.0), (first_position + 6, 0.5), (words.len() - 1, 1000.0)] {
         let mut invalid = words.clone();
         invalid[slot] = malformed;
-        let bad = Checkpoint::with_state(good.binding().clone(), invalid.try_into().unwrap()).unwrap();
+        let bad = Checkpoint::with_state(good.binding().clone(), volas_compute::StateWords::from_vec_in(invalid, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         assert!(!valid(&bad), "invalid payload word {slot}");
     }
     assert!(valid(&good));
@@ -205,7 +205,7 @@ fn a_single_row_without_continuation_publishes_no_replay_state() {
 
 #[test]
 fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
-    use volas_directive::exec::{capture, replay, replay_live};
+    use volas_directive::exec::{capture, replay_in_budget, replay_live_in_budget};
 
     let mut df = closes(140);
     let periods = (0..df.height()).map(|row| if row < 80 { 2.0 } else { 32.0 });
@@ -223,9 +223,9 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
     }
 
     let warm_end = end + 3;
-    let (warm, advanced) = replay(&df, &node, &checkpoint, warm_end, 0).unwrap().unwrap();
+    let (warm, advanced) = replay_in_budget(&df, &node, &checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(advanced, capture(&df, &node, warm_end, Default::default()).unwrap().unwrap());
-    let (warm_live, live, _) = replay_live(&df, &node, &checkpoint, warm_end, 0).unwrap().unwrap();
+    let (warm_live, live, _) = replay_live_in_budget(&df, &node, &checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(live.as_deref(), state_words(&df, &node, warm_end).as_deref());
     for values in [warm, warm_live] {
         assert_eq!(values.len(), warm_end - end);
@@ -243,11 +243,11 @@ fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
     ).unwrap().unwrap();
     assert_eq!(warm.null_count(), warm_end - end);
     assert_eq!(advanced, capture(&df, &huge, warm_end, Default::default()).unwrap().unwrap());
-    let (warm_live, live, _) = replay_live(&df, &huge, &huge_checkpoint, warm_end, 0).unwrap().unwrap();
+    let (warm_live, live, _) = replay_live_in_budget(&df, &huge, &huge_checkpoint, warm_end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert!(warm_live.equals(&warm));
     assert_eq!(live.as_deref(), advanced.state.as_deref());
 
-    let (tail, seeded) = replay(&df, &node, &checkpoint, df.height(), 0).unwrap().unwrap();
+    let (tail, seeded) = replay_in_budget(&df, &node, &checkpoint, df.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert!(seeded.state.is_some());
     let full = execute(&df, &node, Default::default()).unwrap().to_f64_vec().unwrap();
     assert_eq!(tail.len(), full.len() - end);
@@ -597,7 +597,7 @@ fn persisted_anchor_states_share_one_framed_word_pool() {
         }
         let cp = anchors[0].clone();
         drop(anchors);
-        let (_, replayed) = volas_directive::exec::replay(&df, &node, &cp, 1200, 0).unwrap().unwrap();
+        let (_, replayed) = volas_directive::exec::replay_in_budget(&df, &node, &cp, 1200, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         let expected = state_words(&df, &node, 1200).unwrap();
         assert_eq!(format!("{:?}", replayed.state.unwrap()), format!("{expected:?}"), "{text}");
     }
@@ -866,13 +866,13 @@ fn numeric_widening_requires_a_new_raw_checkpoint_binding() {
     let checkpoint = frame.computed_checkpoint(text).unwrap().clone();
     assert!(!checkpoint.raw.is_empty());
     frame.set_data_column("close", Column::f64(vec![100.5; 30]), 0).unwrap();
-    assert!(volas_directive::exec::replay(frame.frame(), &node, &checkpoint, frame.height(), 0).unwrap().is_none());
+    assert!(volas_directive::exec::replay_in_budget(frame.frame(), &node, &checkpoint, frame.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     let mut widened = (1..=550).map(f64::from).collect::<Vec<_>>();
     widened.extend([100.5; 30]);
     let source = DataFrame::new(vec!["close".into()], vec![Column::f64(widened)], None).unwrap();
     let point = volas_directive::exec::checkpoint(&source, &node, None, 550, true, Default::default()).unwrap()
             .unwrap();
-    let (values, _) = volas_directive::exec::replay(&source, &node, &point, source.height(), 0).unwrap().unwrap();
+    let (values, _) = volas_directive::exec::replay_in_budget(&source, &node, &point, source.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(values.len(), 30);
     assert_eq!(values.null_count(), 30);
 }

@@ -2,10 +2,7 @@
 //! unreachable checkpoint banks AND their shared state publication arena.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::{
-    atomic::{AtomicIsize, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use volas_compute::{StateWordArena, StateWords};
 use volas_core::{Column, DataFrame};
@@ -102,7 +99,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
             )
             .unwrap();
     } else {
-        let words = Arc::new(vec![1.0; count * width]);
+        let mut budget = volas_core::MemoryBudget::host_default();
         parent
             .keep_computed_anchors(
                 "ema",
@@ -117,16 +114,13 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
                                     (k + 1) * 512,
                                 )
                                 .unwrap(),
-                            StateWords::from_shared(Arc::clone(&words), k * width..(k + 1) * width)
-                                .unwrap()
-                                .unwrap(),
+                            StateWords::from_vec_in(vec![1.0; width], &mut budget).unwrap(),
                         )
                         .unwrap()
                     })
                     .collect(),
             )
             .unwrap();
-        drop(words);
     }
     let end = if middle { rows / 2 + 100 } else { rows };
     let short = parent.slice_rows(end - 5, end, &mut volas_core::MemoryBudget::host_default()).unwrap();

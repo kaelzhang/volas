@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::{advance_cached, live::LiveFrame, parse, PreparedCache};
+use volas_directive::{advance_cached_in_budget, live::LiveFrame, parse, PreparedCache};
 
 struct Counter;
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -59,14 +59,14 @@ fn allocations(d: &str, height: usize) -> usize {
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&frame, &node, d, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
     frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert!(advance_cached(&mut frame, d, &node, (height - 2, 0), None).unwrap().is_some());
+    assert!(advance_cached_in_budget(&mut frame, d, &node, (height - 2, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     let incoming = df.slice_data(height - 1, height).unwrap();
     let expected = volas_directive::execute(&df, &node, Default::default()).unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     for _ in 0..1000 {
         frame.append_rows(&incoming, &mut volas_core::MemoryBudget::host_default()).unwrap();
         ENABLED.store(true, Ordering::Relaxed);
-        let step = advance_cached(&mut frame, d, &node, (height - 1, 0), None);
+        let step = advance_cached_in_budget(&mut frame, d, &node, (height - 1, 0), None, &mut volas_core::MemoryBudget::host_default());
         ENABLED.store(false, Ordering::Relaxed);
         assert!(step.unwrap().is_some(), "{d}");
         let value = frame.frame().column(d).unwrap().slice(height - 1, height).unwrap();

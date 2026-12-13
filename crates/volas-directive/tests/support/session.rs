@@ -6,7 +6,7 @@ use volas_directive::{live::LiveFrame, types::Ast};
 pub fn advance_cached_session(
     df: &mut LiveFrame, input: Option<&LiveFrame>, name: &str, node: &Ast, position: (usize, usize),
 ) -> Result<Option<f64>> {
-    volas_directive::advance_cached(df, name, node, position, input).map(|value| value.map(|value| {
+    volas_directive::advance_cached_in_budget(df, name, node, position, input, &mut volas_core::MemoryBudget::host_default()).map(|value| value.map(|value| {
         match value {
             volas_core::Scalar::F64(value) => value,
             volas_core::Scalar::Bool(value) => f64::from(value),

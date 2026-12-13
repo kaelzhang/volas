@@ -70,11 +70,14 @@ impl PyDataFrame {
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn drop_duplicates(&self, py: Python<'_>, keep: &str) -> PyResult<PyDataFrame> {
         let df = self.read()?;
-        let last = crate::convert::parse_keep_last(keep)?;
-        let dup_keep = if last { DuplicateKeep::Last } else { DuplicateKeep::First };
+        let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             if df.width() == 0 {
-                let i = if last { df.height().saturating_sub(1) } else { 0 };
+                let i = match dup_keep {
+                    DuplicateKeep::Last => df.height().saturating_sub(1),
+                    DuplicateKeep::First => 0,
+                    DuplicateKeep::None => unreachable!("parse_duplicate_keep only returns First or Last"),
+                };
                 return self.derive_rows(&df, &RowSel::range(i, (i + 1).min(df.height())));
             }
             let mut budget = MemoryBudget::host_default();
@@ -92,8 +95,7 @@ impl PyDataFrame {
     #[pyo3(signature = (keep = "first"))]
     pub(crate) fn duplicated(&self, py: Python<'_>, keep: &str) -> PyResult<PySeries> {
         let df = self.read()?;
-        let last = crate::convert::parse_keep_last(keep)?;
-        let dup_keep = if last { DuplicateKeep::Last } else { DuplicateKeep::First };
+        let dup_keep = crate::convert::parse_duplicate_keep(keep)?;
         py.detach(|| {
             let mut budget = MemoryBudget::host_default();
             let dup = df.row_duplicated(None, dup_keep, &mut budget).map_err(pyerr)?;

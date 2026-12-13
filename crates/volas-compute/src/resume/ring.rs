@@ -731,7 +731,7 @@ impl Window {
         if read_position(absolute as f64) != Some(absolute) { return Err(invalid_state()); }
         let newest = Sample::new(absolute, values);
         let (math, expired) = spec.advance(self.math, cursor, newest, clock, recursive_clock, |i| self.rows.sample(i), true, budget)
-            .map_err(|err| crate::admission::spill_error(workspace, "window recovery", err))?;
+            .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
         Ok(Some(WindowUpdate { math, expired, newest }))
     }
 

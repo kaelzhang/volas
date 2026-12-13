@@ -62,14 +62,6 @@ fn relative_change_recovers_finite_opposite_sign_prices_and_keeps_ieee_specials(
 }
 
 #[test]
-fn exact_mean_differences_keep_tails_smaller_than_the_unit_in_the_last_place() {
-    let q = f64::from_bits(1);
-    let mut sum = WideSum::of(2.0);
-    sum.add_f64(q + q);
-    assert_eq!(try_value_minus_mean(1.0, &sum, 2).unwrap().to_bits(), (-q).to_bits());
-}
-
-#[test]
 fn compare_sum3_resolves_a_single_subnormal_after_cancellation() {
     let q = f64::from_bits(1);
     assert_eq!(

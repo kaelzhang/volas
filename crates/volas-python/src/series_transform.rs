@@ -100,15 +100,14 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
     if dtype == volas_core::DType::Datetime {
         if let Some(text) = operand.text()? {
             let s = text.to_cow()?;
-            if volas_core::datetime::is_nat_text(&s) {
-                return Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr);
-            }
-            return match volas_core::datetime::locate_ns_in_tz(&s, &volas_core::tz::Tz::Naive)
-                .ok()
-                .and_then(volas_core::datetime::TextInstant::exact)
-            {
-                Some(ns) => CellScalar::datetime_cell(ns).map(Some),
-                None => Ok(None),
+            return match crate::cell_scalar::parse_datetime_text_eq(&s) {
+                Ok(crate::cell_scalar::DatetimeTextEq::Missing) => {
+                    Column::na_of(DType::Datetime, 1).map(Some).map_err(pyerr)
+                }
+                Ok(crate::cell_scalar::DatetimeTextEq::Exact(ns)) => {
+                    CellScalar::datetime_cell(ns).map(Some)
+                }
+                Ok(crate::cell_scalar::DatetimeTextEq::Between) | Err(_) => Ok(None),
             };
         }
         return match operand.datetime_candidate() {

@@ -64,15 +64,49 @@ pub fn read_csv(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<DataFra
     read_csv_table(path, opts)?.into_frame(&[], None)
 }
 
+/// Validated epoch unit for [`DateParse::Epoch`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EpochUnit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+impl EpochUnit {
+    /// Parse one of the four documented epoch unit spellings (`"s"`, `"ms"`, `"us"`, `"ns"`).
+    pub fn parse(unit: &str) -> Result<Self> {
+        match datetime::TimeUnit::parse_epoch(unit) {
+            Some(datetime::TimeUnit::SECOND) => Ok(Self::Seconds),
+            Some(datetime::TimeUnit::MILLISECOND) => Ok(Self::Milliseconds),
+            Some(datetime::TimeUnit::MICROSECOND) => Ok(Self::Microseconds),
+            Some(datetime::TimeUnit::NANOSECOND) => Ok(Self::Nanoseconds),
+            _ => Err(VolasError::Value(format!(
+                "unknown epoch unit {unit:?} (use \"s\" / \"ms\" / \"us\" / \"ns\")"
+            ))),
+        }
+    }
+
+    /// Canonical spelling (`"s"`, `"ms"`, `"us"`, `"ns"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seconds => "s",
+            Self::Milliseconds => "ms",
+            Self::Microseconds => "us",
+            Self::Nanoseconds => "ns",
+        }
+    }
+}
+
 /// How a column declared as dates is read from its text tokens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DateParse {
     /// Datetime text; a naive token is a wall clock in the zone, an offset-aware
     /// token is absolute.
     Text(Tz),
-    /// A decimal epoch number in the unit (`"s"` / `"ms"` / `"us"` / `"ns"`), read
+    /// A decimal epoch number in a validated [`EpochUnit`], read
     /// exactly from the token.
-    Epoch(String),
+    Epoch(EpochUnit),
 }
 
 /// A parsed CSV file before typing: its (deduplicated) header and every column's
@@ -102,11 +136,6 @@ impl CsvTable {
         dates: &[(String, DateParse)],
         index: Option<(&str, Tz)>,
     ) -> Result<DataFrame> {
-        for (_, parse) in dates {
-            if let DateParse::Epoch(unit) = parse {
-                datetime::validate_epoch_unit(unit)?;
-            }
-        }
         let live = &mut self.live;
         for (name, _) in dates {
             if !self.headers.contains(name) {
@@ -204,9 +233,6 @@ fn admit_index(labels: &Column, live: &Live) -> Result<()> {
 
 /// A declared date column from its raw tokens (see [`CsvTable::into_frame`]).
 fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live: &mut Live) -> Result<Column> {
-    if let DateParse::Epoch(unit) = parse {
-        datetime::validate_epoch_unit(unit)?;
-    }
     let mut values = live.vec(cells.len(), "CSV datetime values")?;
     let is_missing = |cell: &str| {
         token_is_missing(cell, na)
@@ -222,7 +248,7 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live:
             let t = cell.trim();
             match parse {
                 DateParse::Text(tz) => datetime::parse_cell_ns_in_tz(t, tz)?,
-                DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, unit)?,
+                DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, unit.as_str())?,
             }
         };
         values.push(ns);
@@ -531,7 +557,7 @@ mod tests {
         assert_eq!(table.names(), &["t", "e", "x"]);
         let dates = [
             ("t".to_string(), DateParse::Text(Tz::Naive)),
-            ("e".to_string(), DateParse::Epoch("ns".into())),
+            ("e".to_string(), DateParse::Epoch(EpochUnit::Nanoseconds)),
         ];
         let df = table.into_frame(&dates, None).unwrap();
         let dates = df.column("t").unwrap();

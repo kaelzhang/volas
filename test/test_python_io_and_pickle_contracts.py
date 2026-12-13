@@ -1,4 +1,4 @@
-"""Regression tests for Python ingest/export, heap pricing, error mapping, and pickle admission."""
+"""Contracts for Python ingest/export, heap pricing, error mapping, and pickle admission."""
 
 import os
 import pickle

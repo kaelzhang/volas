@@ -15,9 +15,7 @@ impl LiveFrame {
         let held = origin.saturating_sub(self.lead_rows());
         let mut staged = Vec::new();
         for (name, meta) in &self.computed {
-            let carries = meta.reach.history.recursive()
-                || crate::exec_resume::uses_obs_window_cache(&meta.directive);
-            if !(carries
+            if !(self.needs_retention_checkpoint(meta)
                 && meta.since < held
                 && self.computed_checkpoint(name.as_ref()).is_none())
             {
@@ -53,11 +51,28 @@ impl LiveFrame {
     }
 
     /// Compact the head of this frame down to the last `keep` rows, moving every
-    /// recursive column's checkpoint to the new head atomically before dropping rows.
+    /// carried-state column's checkpoint to the new head atomically before dropping rows.
     ///
-    /// On any error (including memory admission failure), `self` is completely unchanged.
+    /// On any error (including memory admission failure), `self` and `budget` are unchanged.
     #[doc(hidden)]
     pub fn compact_to(&mut self, keep: usize, budget: &mut MemoryBudget) -> Result<()> {
+        self.compact_to_inner(keep, true, budget)
+    }
+
+    pub(super) fn compact_to_untracked(
+        &mut self,
+        keep: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        self.compact_to_inner(keep, false, budget)
+    }
+
+    fn compact_to_inner(
+        &mut self,
+        keep: usize,
+        settle: bool,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
         let height = self.frame.height();
         if keep >= height {
             return Ok(());
@@ -76,202 +91,239 @@ impl LiveFrame {
             && self.lead.is_none()
             && self.frame.can_compact_in_place(start, height, kept)
         {
-            let before = self.retained_bytes();
-            let mut scope = budget.scope();
-            let source = self.source_for_selection(&self.computed, head, kept, 0, &mut scope)?;
+            if settle && !self.reservation.is_tracked_by(budget) {
+                budget.check_transient(kept, self.retained_bytes(), "live frame")?;
+            }
+            let source = budget.transient(|scope| {
+                self.source_for_selection(&self.computed, head, kept, 0, scope)
+            })?;
             self.frame.compact_in_place_fast(start, height)?;
             self.origin = head;
             self.source = source.with_live_tail();
-            scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
+            if settle {
+                self.sync_reservation(budget)?;
+            }
             return Ok(());
         }
 
         let last_row = origin + height - 1;
         let held = origin.saturating_sub(self.lead_rows());
-        let earliest = held.max(head.saturating_sub(super::ANCHOR_SPACING));
-        let before = self.retained_bytes();
-        let mut scope = budget.scope();
-        let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
-        let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
-        for (name_arc, meta) in &self.computed {
-                let carries = meta.reach.history.recursive()
-                    || crate::exec_resume::uses_obs_window_cache(&meta.directive);
-                if !carries || meta.since >= head {
-                    continue;
-                }
-                let name = name_arc.as_ref();
-                // Compaction invariant: never choose a checkpoint target past `last_row`.
-                // When `keep < meta.reach.resume`, seal at `head - 1` (consistent with
-                // `slice_rows`) so writes at row 0 of the new tail still replay cleanly.
-                let at = compaction_checkpoint_target(head, last_row, meta.reach.resume);
-                if let Some(point) = self.computed_pending_checkpoint(name, at) {
-                    let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
-                    if raw_start.is_none_or(|s| s >= head) {
-                        volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
-                            updates.try_reserve(n)
-                        })?;
-                        updates.push((name.to_owned(), CompactionCheckpoint::PromotePending { at }));
+        let earliest = super::retention_earliest(held, head);
+        let (next_computed, index, replacements, lead, source) =
+            budget.transient(|scope| -> Result<_> {
+                let mut updates: Vec<(String, CompactionCheckpoint)> = Vec::new();
+                let mut staged_anchors: Vec<(String, Vec<super::Checkpoint>)> = Vec::new();
+                for (name_arc, meta) in &self.computed {
+                    if !self.needs_retention_checkpoint(meta)
+                        || meta.since >= head
+                    {
                         continue;
                     }
-                }
-                if let Some(why) = self.computed_history_lost(name) {
-                    volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
-                        updates.try_reserve(n)
-                    })?;
-                    updates.push((
-                        name.to_owned(),
-                        CompactionCheckpoint::Set(Err(Some(why.clone()))),
-                    ));
-                    continue;
-                }
-                if let Some(cp) = self.computed_checkpoint(name) {
-                    if cp.at >= at {
-                        let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, cp)?;
+                    let name = name_arc.as_ref();
+                    // Compaction invariant: never choose a checkpoint target past `last_row`.
+                    // When `keep < meta.reach.resume`, seal at `head - 1` (consistent with
+                    // `slice_rows`) so writes at row 0 of the new tail still replay cleanly.
+                    let at = compaction_checkpoint_target(head, last_row, meta.reach.resume);
+                    if let Some(point) = self.computed_pending_checkpoint(name, at) {
+                        let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, point)?;
                         if raw_start.is_none_or(|s| s >= head) {
+                            volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                                updates.try_reserve(n)
+                            })?;
+                            updates.push((name.to_owned(), CompactionCheckpoint::PromotePending { at }));
                             continue;
                         }
                     }
-                }
-                if meta.reach.history.recursive()
-                    && self
-                        .reusable_retention_checkpoint(
-                            meta,
-                            None,
-                            head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
-                            held,
-                            earliest,
-                        )
-                        .is_some()
-                {
-                    continue;
-                }
-                let covered = crate::exec_resume::uses_covered_prefix(&meta.directive);
-                let checkpoint_at = if at < head && !covered {
-                    at
-                } else {
-                    self.computed_checkpoint(name)
-                        .map_or(at, |cp| cp.at.max(at))
-                };
-                let staged = match crate::replay::stage_checkpoint_for_retention_in(
-                    self,
-                    name,
-                    checkpoint_at,
-                    head,
-                    &mut scope,
-                ) {
-                    Ok(None) if checkpoint_at != at => {
-                        crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, &mut scope)
+                    if let Some(why) = self.computed_history_lost(name) {
+                        volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                            updates.try_reserve(n)
+                        })?;
+                        updates.push((
+                            name.to_owned(),
+                            CompactionCheckpoint::Set(Err(Some(why.clone()))),
+                        ));
+                        continue;
                     }
-                    result => result,
-                };
-                let (checkpoint, anchors) = match staged {
-                    Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
-                        (Err(Some(error)), Vec::new())
-                    }
-                    Err(error) => return Err(error),
-                    Ok(Some((cp, anchors))) => (Ok(cp), anchors),
-                    Ok(None) => match self.computed_history_lost(name) {
-                        Some(why) => (Err(Some(why.clone())), Vec::new()),
-                        None => {
-                            let probe = scope.transient(|probe_scope| {
-                                crate::exec::execute_in(
-                                    &self.frame,
-                                    &meta.directive,
-                                    meta.options,
-                                    probe_scope,
-                                )
-                            });
-                            match probe {
-                                Ok(_) => (Err(None), Vec::new()),
-                                Err(
-                                    error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_)),
-                                ) => (Err(Some(error)), Vec::new()),
-                                Err(error) => return Err(error),
+                    if let Some(cp) = self.computed_checkpoint(name) {
+                        if cp.at >= at {
+                            let raw_start = crate::replay::checkpoint_raw_start(&meta.directive, cp)?;
+                            if raw_start.is_none_or(|s| s >= head) {
+                                continue;
                             }
                         }
-                    },
-                };
-                let kept_anchors: Vec<super::Checkpoint> = anchors
-                    .into_iter()
-                    .filter(|point| point.at >= head && point.at < head + kept)
-                    .collect();
-                let mut staged_bytes = checkpoint
-                    .as_ref()
-                    .ok()
-                    .map_or(0, crate::exec_resume::history::checkpoint_bytes);
-                if !kept_anchors.is_empty() {
-                    staged_bytes = staged_bytes.saturating_add(
-                        kept_anchors
-                            .iter()
-                            .map(crate::exec_resume::history::checkpoint_bytes)
-                            .sum::<u128>(),
-                    );
-                    volas_core::reserve_row_storage(1, "compaction anchors", |n| {
-                        staged_anchors.try_reserve(n)
+                    }
+                    if meta.reach.history.recursive()
+                        && self
+                            .reusable_retention_checkpoint(
+                                meta,
+                                None,
+                                head.checked_sub(1).and_then(|pos| meta.anchors.nearest(pos)),
+                                held,
+                                earliest,
+                            )
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    let covered = crate::exec_resume::uses_covered_prefix(&meta.directive);
+                    let checkpoint_at = if at < head && !covered {
+                        at
+                    } else {
+                        self.computed_checkpoint(name)
+                            .map_or(at, |cp| cp.at.max(at))
+                    };
+                    let staged = match crate::replay::stage_checkpoint_for_retention_in(
+                        self,
+                        name,
+                        checkpoint_at,
+                        head,
+                        scope,
+                    ) {
+                        Ok(None) if checkpoint_at != at => {
+                            crate::replay::stage_checkpoint_for_retention_in(self, name, at, head, scope)
+                        }
+                        result => result,
+                    };
+                    let (checkpoint, anchors) = match staged {
+                        Err(error) if crate::frame_runtime::error_allows_retained_restart(&error) => {
+                            (Err(Some(error)), Vec::new())
+                        }
+                        Err(error) => return Err(error),
+                        Ok(Some((cp, anchors))) => (Ok(cp), anchors),
+                        Ok(None) => match self.computed_history_lost(name) {
+                            Some(why) => (Err(Some(why.clone())), Vec::new()),
+                            None => {
+                                let probe = scope.transient(|probe_scope| {
+                                    crate::exec::execute_in(
+                                        &self.frame,
+                                        &meta.directive,
+                                        meta.options,
+                                        probe_scope,
+                                    )
+                                });
+                                match probe {
+                                    Ok(_) => (Err(None), Vec::new()),
+                                    Err(error)
+                                        if crate::frame_runtime::error_allows_retained_restart(&error) =>
+                                    {
+                                        (Err(Some(error)), Vec::new())
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        },
+                    };
+                    let kept_anchors: Vec<super::Checkpoint> = anchors
+                        .into_iter()
+                        .filter(|point| point.at >= head && point.at < head + kept)
+                        .collect();
+                    super::charge_staged_checkpoint_bytes(
+                        checkpoint.as_ref().ok(),
+                        &kept_anchors,
+                        scope,
+                        "compaction staged checkpoints",
+                    )?;
+                    if !kept_anchors.is_empty() {
+                        volas_core::reserve_row_storage(1, "compaction anchors", |n| {
+                            staged_anchors.try_reserve(n)
+                        })?;
+                        staged_anchors.push((name.to_owned(), kept_anchors));
+                    }
+                    volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
+                        updates.try_reserve(n)
                     })?;
-                    staged_anchors.push((name.to_owned(), kept_anchors));
+                    updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
                 }
-                if staged_bytes > 0 {
-                    scope.charge_persistent(1, staged_bytes, "compaction staged checkpoints")?;
-                }
-                volas_core::reserve_row_storage(1, "compaction checkpoints", |n| {
-                    updates.try_reserve(n)
-                })?;
-                updates.push((name.to_owned(), CompactionCheckpoint::Set(checkpoint)));
-            }
 
-        let (mut next_computed, _) =
-            self.prepare_continued_columns(start, height, updates, &mut scope)?;
-        for (name, anchors) in staged_anchors {
-            if let (Some(meta), Some(record)) =
-                (self.computed.get(name.as_str()), next_computed.get_mut(name.as_str()))
-            {
-                for point in &anchors {
-                    self.validate_checkpoint(meta, point)?;
-                    self.check_anchor_endpoint(point)?;
+                let (mut next_computed, _) =
+                    self.prepare_continued_columns(start, height, updates, scope)?;
+                for (name, anchors) in staged_anchors {
+                    if let (Some(meta), Some(record)) =
+                        (self.computed.get(name.as_str()), next_computed.get_mut(name.as_str()))
+                    {
+                        for point in &anchors {
+                            self.validate_checkpoint(meta, point)?;
+                            self.check_anchor_endpoint(point)?;
+                        }
+                        record.anchors.keep_staged_in(anchors, scope)?;
+                    }
                 }
-                record.anchors.keep_staged_in(anchors, &mut scope)?;
-            }
+                let mut mat = volas_core::MaterializationPlan::new("frame slice bytes", kept);
+                let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
+                let can_reuse = |pos: usize| !lead_plan.shares_column(pos, self, &next_computed);
+                let is_cached_float = |pos: usize| {
+                    next_computed.contains_key(self.frame.names()[pos].as_str())
+                        && matches!(
+                            self.frame.columns()[pos].dtype(),
+                            volas_core::DType::F32 | volas_core::DType::F64
+                        )
+                };
+                let (index_slot, first_col_slot) = self.frame.plan_compact_tail(
+                    start,
+                    height,
+                    kept,
+                    can_reuse,
+                    is_cached_float,
+                    &mut mat,
+                );
+
+                let source = self
+                    .source_for_selection(&next_computed, head, kept, lead_plan.rows(), scope)?
+                    .with_live_tail();
+                let mut admitted = mat.admit(scope)?;
+                let (index, replacements) = self.frame.prepare_compact_tail(
+                    start,
+                    height,
+                    kept,
+                    can_reuse,
+                    is_cached_float,
+                    &mut admitted,
+                    index_slot,
+                    first_col_slot,
+                )?;
+                let lead = self.execute_lead_before(lead_plan, &next_computed, &mut admitted)?;
+                admitted.finish();
+                Ok((next_computed, index, replacements, lead, source))
+            })?;
+
+        if settle {
+            let col_bytes: u128 = self
+                .frame
+                .columns()
+                .iter()
+                .map(|c| c.slice_bytes(start, height))
+                .sum();
+            let lead_col_bytes = volas_core::distinct_column_bytes(
+                lead.iter().flat_map(super::lead::Lead::columns),
+                volas_core::Column::storage_bytes,
+            );
+            let computed_bytes: u128 = next_computed
+                .values()
+                .map(ComputedMeta::retained_bytes)
+                .sum();
+            let estimated_after = col_bytes
+                .saturating_add(lead_col_bytes)
+                .saturating_add(volas_core::index_storage_bytes(&index))
+                .saturating_add(source.allocated_bytes())
+                .saturating_add(lead.as_ref().map_or(0, super::lead::Lead::metadata_bytes))
+                .saturating_add(computed_bytes);
+            self.try_resize_reservation(
+                budget,
+                usize::try_from(estimated_after).unwrap_or(usize::MAX),
+                "live frame",
+            )?;
         }
-        let mut mat = volas_core::MaterializationPlan::new("frame slice bytes", kept);
-        let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
-        let can_reuse = |pos: usize| !lead_plan.shares_column(pos, self, &next_computed);
-        let is_cached_float = |pos: usize| {
-            next_computed.contains_key(self.frame.names()[pos].as_str())
-                && matches!(
-                    self.frame.columns()[pos].dtype(),
-                    volas_core::DType::F32 | volas_core::DType::F64
-                )
-        };
-        let (index_slot, first_col_slot) =
-            self.frame
-                .plan_compact_tail(start, height, kept, can_reuse, is_cached_float, &mut mat);
 
-        let source = self
-            .source_for_selection(&next_computed, head, kept, lead_plan.rows(), &mut scope)?
-            .with_live_tail();
-        let mut admitted = mat.admit(&mut scope)?;
-        let (index, replacements) = self.frame.prepare_compact_tail(
-            start,
-            height,
-            kept,
-            can_reuse,
-            is_cached_float,
-            &mut admitted,
-            index_slot,
-            first_col_slot,
-        )?;
-        let lead = self.execute_lead_before(lead_plan, &next_computed, &mut admitted)?;
-        admitted.finish();
-
-        // Commit phase: every fallible allocation has succeeded; nothing below can fail.
+        // Commit phase: every fallible allocation and reservation has succeeded; nothing below can fail.
         self.frame
             .commit_compact_tail(start, height, index, replacements);
         self.replace_computed(next_computed);
         self.lead = lead;
         self.origin = head;
         self.source = source;
-        scope.commit_resident_change(self.height(), before, self.retained_bytes(), "live frame")?;
+        if settle {
+            self.commit_reservation(budget, usize::try_from(self.retained_bytes()).unwrap_or(usize::MAX));
+        }
         Ok(())
     }
 

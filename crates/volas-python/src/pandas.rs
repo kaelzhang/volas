@@ -716,9 +716,10 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                         )));
                     }
                 }
-                let max_bytes = u64::try_from(budget.remaining()).unwrap_or(u64::MAX);
-                crate::arrow::column_from_arrow_obj(
-                    &current, volas_arrow::ImportOptions { copy: true, max_bytes: Some(max_bytes), nan_to_na: contract.mode() },
+                crate::frame_input::column_from_arrow_obj_in_budget(
+                    &current,
+                    volas_arrow::ImportOptions { copy: true, max_bytes: None, nan_to_na: contract.mode() },
+                    &mut budget,
                 )
             }
             PandasRead::Categorical { categories } => {

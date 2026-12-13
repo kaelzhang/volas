@@ -192,18 +192,36 @@ pub fn bind_frame_resolved(node: &Ast, resolve: &impl Fn(&str) -> Option<String>
     Ok(bound)
 }
 
+/// Look up an exact data label, then its canonical directive identity on a plain
+/// [`volas_core::DataFrame`].
+pub(crate) fn data_column_name_in(
+    frame: &volas_core::DataFrame,
+    name: &str,
+    is_canonical: bool,
+) -> Option<String> {
+    if frame.has_column(name) {
+        return Some(name.to_string());
+    }
+    fn identity(label: &str) -> Cow<'_, str> {
+        crate::canonical_data_name(label).unwrap_or(Cow::Borrowed(label))
+    }
+    let canonical = if is_canonical {
+        Cow::Borrowed(name)
+    } else {
+        identity(name)
+    };
+    frame
+        .names()
+        .iter()
+        .find(|actual| identity(actual) == canonical)
+        .cloned()
+}
+
 /// Bind a directive against a plain [`volas_core::DataFrame`] by data identity:
 /// an exact column name or alias-spelled data column owns every equivalent directive
 /// spelling before bare-name command resolution runs.
 pub fn bind_dataframe(frame: &volas_core::DataFrame, node: &Ast) -> Result<Ast> {
-    let resolve = |name: &str| crate::live::namespace::data_column_name_in(frame, name, true);
-    bind_frame_resolved(node, &resolve)
-}
-
-/// Bind a directive against a [`crate::live::LiveFrame`] by data identity,
-/// ignoring computed columns.
-pub fn bind_live_frame(frame: &crate::live::LiveFrame, node: &Ast) -> Result<Ast> {
-    let resolve = |name: &str| crate::live::namespace::data_column_name(frame, name, true);
+    let resolve = |name: &str| data_column_name_in(frame, name, true);
     bind_frame_resolved(node, &resolve)
 }
 
@@ -215,16 +233,6 @@ pub(crate) fn bind_for_execution<'a>(
         return Ok(std::borrow::Cow::Borrowed(node));
     }
     bind_dataframe(frame, node).map(std::borrow::Cow::Owned)
-}
-
-pub(crate) fn bind_for_live<'a>(
-    frame: &crate::live::LiveFrame,
-    node: &'a Ast,
-) -> Result<std::borrow::Cow<'a, Ast>> {
-    if node.frame_bound {
-        return Ok(std::borrow::Cow::Borrowed(node));
-    }
-    bind_live_frame(frame, node).map(std::borrow::Cow::Owned)
 }
 
 /// Seal a validated tree together with its continuation decision. The last check of a

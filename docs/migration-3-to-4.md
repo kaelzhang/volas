@@ -436,7 +436,7 @@ and missing-input rules.
 
 | Operation | Before | 4.0 and what to do |
 | --- | --- | --- |
-| Plain `%f` in `to_datetime(format=...)` | Digits were an integer nanosecond count, so `.5` meant 5 ns. | Digits are a fraction of a second, so `.5` means 0.5 s. Use nine digits (`.000000005`) for 5 ns. Ten or more digits fail to match. |
+| Plain `%f` in `to_datetime(format=...)` | Digits were an integer nanosecond count, so `.5` meant 5 ns. | Digits are a fraction of a second, so `.5` means 0.5 s. Use nine digits (`.000000005`) for 5 ns. Up to nine digits plus any trailing zeros are exact; nonzero digits beyond the ninth decimal place raise `PrecisionLossError` (coerced to NA under `errors='coerce'`). |
 | Offset directly after a date, such as `2024-01-01+08:00`, `2024-1-1+08:00` or `2024/01/01-05` | The parser could reject the text. A `.loc` bound like `'2024-01-02-03'` could mean the hour starting at 03:00. | Offsets are accepted. `'2024-01-02-03'` denotes the exact instant `2024-01-02T00:00-03:00`, including in label slices. Use `'2024-01-02 03'` for the whole 03:00 hour. |
 | `cumulate` or live folding in `1d`, `3d`, `1w`, `1M` or `1y` across a local midnight fall-back | The bucket could move backwards and raise. | Repeated late-evening wall times after the first midnight stay in the new day and its enclosing period. Recompute affected bars, for example for historical `America/St_Johns`, `America/Goose_Bay` or `America/Moncton` data. |
 | Names of cumulative indexes | A fresh or restarted aggregate could take its index name from the incoming fine bar. | The first aggregate row uses the destination index name. An open aggregate keeps its index name when it starts a later period. |
@@ -783,9 +783,11 @@ and missing-input rules.
   columns or invalid directive binding / arguments). Errors raised while
   computing a bound directive keep their own class rather than being wrapped in
   `DirectiveValueError`.
-- In Rust, `VolasError` adds four variants over 3.0.4:
-  `UnsupportedDType(String)`,
-  `PrecisionLoss(String)`, `InvalidCastValue(String)`, and `Directive(String)`
-  (carrying directive binding / argument errors previously reported under
-  `VolasError::Value`). Update exhaustive `match` arms on `VolasError`
-  accordingly.
+- In Rust, `VolasError` is not `#[non_exhaustive]` and adds nine variants over
+  3.0.4: `UnsupportedDType(String)`, `Key(String)`, `Overflow(String)`,
+  `PrecisionLoss(String)`, `InvalidCastValue(String)`, `Memory(String)`,
+  `Directive(String)` (carrying directive binding / argument errors previously
+  reported under `VolasError::Value`), `Io(Box<IoFailure>)` (see core table and
+  error APIs above), and `ValueConflict(Box<ValueConflict>)` (structured
+  conflict diagnostics for frontends). Update exhaustive `match` arms on
+  `VolasError` accordingly.

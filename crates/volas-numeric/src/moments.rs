@@ -671,9 +671,9 @@ mod tests {
 
     #[test]
     fn constant_samples_are_centered_exactly() {
-        assert!(Center::of(std::iter::empty()).deviation(0.0).is_nan());
-        assert_eq!(Center::of([101.37; 20].into_iter()).deviation(101.37), 0.0);
-        assert_eq!(Center::of([1.0, 2.0].into_iter()).deviation(1.5), 0.0);
+        assert!(Center::try_of(std::iter::empty(), None).unwrap().deviation(0.0).is_nan());
+        assert_eq!(Center::try_of([101.37; 20].into_iter(), None).unwrap().deviation(101.37), 0.0);
+        assert_eq!(Center::try_of([1.0, 2.0].into_iter(), None).unwrap().deviation(1.5), 0.0);
         let flat = [101.37; 20];
         let sem_of = |xs: &[f64]| std_ddof(xs, 1) / (xs.iter().filter(|x| !x.is_nan()).count() as f64).sqrt();
         assert_eq!((var_ddof(&flat, 1), sem_of(&flat), skew(&flat), kurt(&flat)), (0.0, 0.0, 0.0, 0.0));

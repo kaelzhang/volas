@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use volas_core::{Column, DataFrame, VolasError};
-use volas_directive::exec::{capture, replay};
+use volas_directive::exec::{capture, replay_in_budget};
 use volas_directive::{bind_frame, parse};
 
 thread_local! {
@@ -45,7 +45,7 @@ fn replay_preserves_the_error_when_reserving_a_missing_tail() {
     let checkpoint = capture(&frame, &node, 4, Default::default()).unwrap().unwrap();
 
     REJECT_BYTES.set(tail * size_of::<f64>());
-    let result = replay(&frame, &node, &checkpoint, frame.height(), 0);
+    let result = replay_in_budget(&frame, &node, &checkpoint, frame.height(), 0, &mut volas_core::MemoryBudget::host_default());
     assert_eq!(REJECT_BYTES.replace(0), 0, "the reservation must reach the allocator");
     assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
 }

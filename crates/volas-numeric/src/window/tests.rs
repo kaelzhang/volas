@@ -118,7 +118,7 @@ fn wide_ring_retires_extreme_terms_without_growing_the_expansion() {
             1 => -1e308,
             _ => 1e-308,
         };
-        ring.push(Wide::of(value));
+        ring.try_push(Wide::of(value)).unwrap();
         assert!(ring.finite_expansion().expect("compact input domain").word_count() <= 64);
         if i >= 5 {
             assert_eq!(ring.total(), Wide::of(2e-308));
@@ -133,12 +133,12 @@ fn wide_ring_keeps_special_values_only_while_they_are_present() {
     let mut ring = SlidingWideSum::new(2);
     let values = [f64::INFINITY, f64::NEG_INFINITY, 1.0, 3.0];
     for (i, &expected) in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY, 2.0].iter().enumerate() {
-        ring.step(i, |j| crate::wide::Wide::of(values[j]));
+        ring.try_step(i, |j| crate::wide::Wide::of(values[j])).unwrap();
         assert_eq!(ring.mean().value().to_bits(), expected.to_bits());
     }
     ring.reset();
     assert!(ring.is_empty());
-    ring.step(3, |j| crate::wide::Wide::of(values[j]));
+    ring.try_step(3, |j| crate::wide::Wide::of(values[j])).unwrap();
     assert_eq!(ring.mean().value(), 2.0);
 }
 
@@ -175,8 +175,8 @@ fn wide_ring_reads_a_requested_row_only_on_its_first_step() {
     use crate::window::SlidingWideSum;
 
     let mut ring = SlidingWideSum::new(2);
-    ring.step(1, |i| Wide::of(if i == 0 { 1.0 } else { 3.0 }));
-    ring.step(1, |_| panic!("already loaded"));
+    ring.try_step(1, |i| Wide::of(if i == 0 { 1.0 } else { 3.0 })).unwrap();
+    ring.try_step(1, |_| panic!("already loaded")).unwrap();
     assert_eq!(ring.mean().value().to_bits(), 2.0_f64.to_bits());
 }
 
@@ -186,11 +186,11 @@ fn wide_ring_keeps_negative_zero_until_a_positive_zero_enters() {
     use crate::window::SlidingWideSum;
 
     let mut ring = SlidingWideSum::new(2);
-    ring.push(Wide::of(-0.0));
-    ring.push(Wide::of(-0.0));
+    ring.try_push(Wide::of(-0.0)).unwrap();
+    ring.try_push(Wide::of(-0.0)).unwrap();
     assert_eq!(ring.total().value().to_bits(), (-0.0_f64).to_bits());
     assert_eq!(ring.mean().value().to_bits(), (-0.0_f64).to_bits());
-    ring.push(Wide::of(0.0));
+    ring.try_push(Wide::of(0.0)).unwrap();
     assert_eq!(ring.total().value().to_bits(), 0);
     assert_eq!(ring.mean().value().to_bits(), 0);
 }

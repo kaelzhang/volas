@@ -223,11 +223,18 @@ impl<const K: usize> Slide<K> {
 
     /// Recompute the sums from the window's own rows `rows`, oldest first (the
     /// re-anchoring of [`volas_numeric::exact`]); the count of bad rows is unchanged.
-    fn reanchor(rows: std::ops::RangeInclusive<usize>, term: &impl Fn(usize) -> ([f64; K], bool)) -> [Csum; K] {
-        Csum::of_rows(rows.filter_map(|j| {
-            let (t, finite) = term(j);
-            finite.then_some(t)
-        }))
+    fn reanchor(
+        rows: std::ops::RangeInclusive<usize>,
+        term: &impl Fn(usize) -> ([f64; K], bool),
+        budget: Option<&volas_numeric::SpillBudget>,
+    ) -> Result<[Csum; K], volas_numeric::SpillExhausted> {
+        Csum::try_of_rows(
+            rows.filter_map(|j| {
+                let (t, finite) = term(j);
+                finite.then_some(t)
+            }),
+            budget,
+        )
     }
 
     /// Admit a row: its terms join the sums when `finite`, else it is counted.
@@ -267,11 +274,16 @@ impl<const K: usize> Slide<K> {
         &self,
         rows: std::ops::RangeInclusive<usize>,
         term: impl Fn(usize) -> [f64; K],
-    ) -> Option<[Csum; K]> {
+        budget: Option<&volas_numeric::SpillBudget>,
+    ) -> Result<Option<[Csum; K]>, volas_numeric::SpillExhausted> {
         if self.bad != 0 {
-            return None;
+            return Ok(None);
         }
-        Some(if self.exact() { self.sums } else { Csum::of_rows(rows.map(&term)) })
+        Ok(Some(if self.exact() {
+            self.sums
+        } else {
+            Csum::try_of_rows(rows.map(&term), budget)?
+        }))
     }
 
     fn read(&self) -> Window<K> {
@@ -295,8 +307,9 @@ impl<const K: usize> Slide<K> {
         period: usize,
         i: usize,
         term: impl Fn(usize) -> ([f64; K], bool),
-    ) -> Window<K> {
-        self.slide(order, period, i, false, &term, |rows| Self::reanchor(rows, &term))
+        budget: Option<&volas_numeric::SpillBudget>,
+    ) -> Result<Window<K>, volas_numeric::SpillExhausted> {
+        self.try_slide(order, period, i, false, &term, |rows| Self::reanchor(rows, &term, budget))
     }
 
     /// Slide unshifted terms with an external bounded recovery for inexact sums.
@@ -309,19 +322,22 @@ impl<const K: usize> Slide<K> {
         term: impl Fn(usize) -> ([f64; K], bool),
         recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> [Csum; K],
     ) -> Window<K> {
-        self.slide(order, period, i, false, &term, recover)
+        let Ok(window) = self.try_slide(order, period, i, false, &term, |rows| {
+            Ok::<_, std::convert::Infallible>(recover(rows))
+        });
+        window
     }
 
     #[inline(always)]
-    fn slide(
+    fn try_slide<E>(
         &mut self,
         order: Order,
         period: usize,
         i: usize,
         shifted: bool,
         term: &impl Fn(usize) -> ([f64; K], bool),
-        recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> [Csum; K],
-    ) -> Window<K> {
+        recover: impl FnOnce(std::ops::RangeInclusive<usize>) -> Result<[Csum; K], E>,
+    ) -> Result<Window<K>, E> {
         let full = i + 1 >= period;
         let anchor = shifted && anchors_at(self.pos, period);
         self.pos += 1;
@@ -336,21 +352,21 @@ impl<const K: usize> Slide<K> {
                     self.leave(term(i - period));
                 }
                 if anchor || (full && !self.exact()) {
-                    self.sums = recover(rows);
+                    self.sums = recover(rows)?;
                 }
-                if full { self.read() } else { Window::Partial }
+                Ok(if full { self.read() } else { Window::Partial })
             }
             Order::AddReadDrop => {
                 self.enter(term(i));
                 if anchor || (full && !self.exact()) {
-                    self.sums = recover(rows);
+                    self.sums = recover(rows)?;
                 }
                 if !full {
-                    return Window::Partial;
+                    return Ok(Window::Partial);
                 }
                 let w = self.read();
                 self.leave(term(i + 1 - period));
-                w
+                Ok(w)
             }
         }
     }
@@ -474,7 +490,7 @@ mod tests {
         }
         let mut slide = Slide::<K>::at(origin);
         for i in 0..n {
-            match slide.row(order, period, i, |j| all_finite(term(j))) {
+            match slide.row(order, period, i, |j| all_finite(term(j)), None).unwrap() {
                 Window::Partial => {}
                 Window::Sums(s) => emit(i, s.map(|c| c.value())),
                 Window::Bad => emit(i, own_sums(i + 1 - period..=i, &term)),
@@ -617,21 +633,21 @@ mod tests {
         for x in [1.0, 2.0] {
             exact_slide.enter(([x], true));
         }
-        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN]).unwrap()[0].value(), 3.0);
+        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN], None).unwrap().unwrap()[0].value(), 3.0);
 
         // Deserialized inexact sum (comp = NaN) re-sums from the window's rows.
-        let expected = Csum::of(win5);
+        let expected = Csum::try_of(win5, None).unwrap();
         assert!(!expected.is_exact());
         let mut raw = [0.0; Slide::<1>::STATE];
         Slide { sums: [expected], bad: 0, pos: 5 }.write_state(&mut raw);
         assert!(raw[1].is_nan());
         let restored = Slide::<1>::from_state(&raw).unwrap();
-        let [got] = restored.window(0..=4, |k| [win5[k]]).unwrap();
+        let [got] = restored.window(0..=4, |k| [win5[k]], None).unwrap().unwrap();
         assert_eq!(got.mean(5.0).to_bits(), expected.mean(5.0).to_bits());
 
         // Slide holding a non-finite row returns None.
         let mut bad_slide = Slide::<1>::at(0);
         bad_slide.enter(([0.0], false));
-        assert!(bad_slide.window(0..=0, |_| [0.0]).is_none());
+        assert!(bad_slide.window(0..=0, |_| [0.0], None).unwrap().is_none());
     }
 }

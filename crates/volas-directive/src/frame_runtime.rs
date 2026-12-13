@@ -125,10 +125,12 @@ pub(crate) struct CacheWindow {
 /// row is published with it. `None` when the column has no row to advance or the
 /// step declines.
 #[doc(hidden)]
-pub fn advance_cached(
+#[doc(hidden)]
+pub fn advance_cached_in_budget(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
+    budget: &mut MemoryBudget,
 ) -> Result<Option<Scalar>> {
-    let workspace = MemoryBudget::host_default().workspace("cache row advance");
+    let workspace = budget.workspace("cache row advance");
     advance_cached_in(frame, name, node, position, led, &workspace)
 }
 
@@ -229,7 +231,7 @@ pub(super) fn error_allows_retained_restart(error: &VolasError) -> bool {
     matches!(error, VolasError::Overflow(_) | VolasError::PrecisionLoss(_))
 }
 
-pub(super) fn can_restart_retained(
+fn can_restart_retained(
     reach: Reach,
     origin: usize,
     since: usize,
@@ -239,6 +241,49 @@ pub(super) fn can_restart_retained(
     matches!(reach.history, History::Window | History::Accumulating)
         && since < origin.saturating_add(retained)
         && vr < retained.saturating_add(reach.lead())
+}
+
+/// Single owner for retained-window restart eligibility and exactness:
+/// checks structural restart bounds (`can_restart_retained`) and proves
+/// `window_context_is_exact` over `[retained, height)` from `vr.max(visible_start)`
+/// onward so NA gaps in the retained margin cannot silently swallow errors or
+/// produce wrong `NA` values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retained-window exactness check carries cursor, bounds, resident bytes, options, and caller budget"
+)]
+pub(super) fn retained_window_is_exact(
+    input: &LiveFrame,
+    node: &Ast,
+    reach: Reach,
+    (vr, since): (usize, usize),
+    (retained, visible_start): (usize, usize),
+    resident: u128,
+    options: IndicatorOptions,
+    budget: &mut MemoryBudget,
+) -> Result<bool> {
+    if !can_restart_retained(reach, input.origin(), since, vr, retained) {
+        return Ok(false);
+    }
+    let df = input.frame();
+    let height = df.height();
+    if retained >= height {
+        return Ok(false);
+    }
+    let target = vr.max(visible_start).saturating_sub(retained);
+    if retained == 0 {
+        return window_context_is_exact(df, node, target, options, resident, budget);
+    }
+    let ws = budget.workspace("frame slice bytes");
+    let (slice_df, bytes) = df.slice_data_for_execution(retained, height, &ws, resident)?;
+    window_context_is_exact(
+        &slice_df,
+        node,
+        target,
+        options,
+        bytes.saturating_add(resident),
+        budget,
+    )
 }
 
 /// Execute a finite window over the retained rows `[start, height)` and align the
@@ -327,7 +372,6 @@ impl CacheRefresh<'_> {
             let cold = stale.first_present.is_none();
             // A column without a first output yet reads its whole stale range: a
             // restart at the retained rows would skip the output that ends its warm-up.
-            let before = self.inner.retained_bytes();
             let mut scope = self.budget.scope();
             let result = {
                 let mut step = CacheRefresh {
@@ -346,16 +390,14 @@ impl CacheRefresh<'_> {
                     Err(error) => Err(error),
                 }
             };
+            drop(scope);
+            let after = usize::try_from(self.inner.retained_bytes()).unwrap_or(usize::MAX);
             match result {
                 Ok(()) => {
-                    let after = self.inner.retained_bytes();
-                    scope.commit_resident_change(self.inner.height(), before, after, "live frame")?;
+                    self.inner.try_resize_reservation(self.budget, after, "live frame")?;
                 }
                 Err(error) => {
-                    let after = self.inner.retained_bytes();
-                    if after != before {
-                        let _ = scope.commit_resident_change(self.inner.height(), before, after, "live frame");
-                    }
+                    self.inner.commit_reservation(self.budget, after);
                     return Err(error);
                 }
             }
@@ -380,12 +422,8 @@ impl CacheRefresh<'_> {
         let stale = self.inner.shared_stale_computed_columns(Some(name)).next().expect("a failed column stays stale");
         let stale = Stale::of(&stale);
         if !error_allows_retained_restart(&error)
-            || !self.restarts_retained(stale)
+            || !self.retained_window_is_exact(name, node, stale, options)?
         {
-            return Err(error);
-        }
-        let window = self.window.expect("a retained restart has a window");
-        if !self.retained_window_is_exact(name, node, stale.vr, window, options)? {
             return Err(error);
         }
         self.refresh_column(name, node, stale, height, false, options)?;
@@ -453,44 +491,27 @@ impl CacheRefresh<'_> {
         }
     }
 
-    /// Whether a finite window restarts at the retained rows: its stale cursor still
-    /// refers to rows before them, whose outputs no visible or continued row reads.
-    fn restarts_retained(&self, Stale { reach, vr, since, .. }: Stale) -> bool {
-        self.window.is_some_and(|window| {
-            can_restart_retained(reach, self.inner.origin(), since, vr, window.retained_start)
-        })
-    }
-
-    /// Prove that restarting over `[window.retained_start, height)` produces exact
-    /// outputs from `vr.max(window.visible_start)` onward (under observation clock,
-    /// NA rows in the retained margin can invalidate a blind restart).
+    /// Delegate retained-window restart checks to the single owner
+    /// [`retained_window_is_exact`].
     fn retained_window_is_exact(
         &mut self,
         name: &str,
         node: &Ast,
-        vr: usize,
-        window: CacheWindow,
+        Stale { reach, vr, since, .. }: Stale,
         options: IndicatorOptions,
     ) -> Result<bool> {
-        let retained = window.retained_start;
-        let df = self.inner.frame();
-        let height = df.height();
-        if retained >= height {
+        let Some(window) = self.window else {
             return Ok(false);
-        }
-        let target = vr.max(window.visible_start).saturating_sub(retained);
+        };
         let resident = self.inner.computed_state_bytes(name);
-        if retained == 0 {
-            return window_context_is_exact(df, node, target, options, resident, self.budget);
-        }
-        let ws = self.budget.workspace("frame slice bytes");
-        let (slice_df, bytes) = df.slice_data_for_execution(retained, height, &ws, resident)?;
-        window_context_is_exact(
-            &slice_df,
+        retained_window_is_exact(
+            self.inner,
             node,
-            target,
+            reach,
+            (vr, since),
+            (window.retained_start, window.visible_start),
+            resident,
             options,
-            bytes.saturating_add(resident),
             self.budget,
         )
     }
@@ -509,13 +530,35 @@ impl CacheRefresh<'_> {
     ) -> Result<()> {
         let Stale { reach, vr, since, warm, state_ready: mut has_state, .. } = stale;
         let origin = self.inner.origin();
-        if !reach.history.recursive() && (self.inner.is_stale_by_write() || height - vr > 1)
-            && self.inner.computed_binding_key(name) != Some(history::key_for(self.inner, node)?.as_ref())
+        let schema_changed = (self.inner.is_stale_by_write() || height - vr > 1)
+            && self.inner.computed_binding_key(name) != Some(history::key_for(self.inner, node)?.as_ref());
+        if !reach.history.recursive()
+            && (self.inner.is_stale_by_write() || height - vr > 1)
+            && schema_changed
         {
             // The protected prefix survived the schema change. Recompute the stale
             // suffix from exact raw context before publishing any new endpoints.
             stale.rebind_window = true;
             return self.recompute_stale(name, node, stale, height, options);
+        }
+        if reach.history.recursive() && schema_changed {
+            if since < origin {
+                if self.inner.computed_checkpoint(name).is_some() {
+                    let pending = self.pending_boundary(reach, 0);
+                    return replay_column_in(
+                        self.inner,
+                        self.window,
+                        name,
+                        node,
+                        (vr, height, since),
+                        pending,
+                        options,
+                        self.budget,
+                    );
+                }
+            } else {
+                return self.recompute_stale(name, node, stale, height, options);
+            }
         }
         // A protected prefix can leave a valid endpoint under the old schema.
         // Rebind its hidden raw boundary before attempting to lend that endpoint.
@@ -525,17 +568,20 @@ impl CacheRefresh<'_> {
             let pending = self.pending_boundary(reach, 0);
             return replay_column_in(self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget);
         }
-        if !exact && self.restarts_retained(stale) {
+        if !exact && self.retained_window_is_exact(name, node, stale, options)? {
             let window = self.window.expect("a retained restart has a window");
-            if self.retained_window_is_exact(name, node, vr, window, options)? {
-                return self.refresh_retained_window(name, node, vr, window.retained_start, height, options);
-            }
+            return self.refresh_retained_window(name, node, vr, window.retained_start, height, options);
         }
         let carried = crate::exec::uses_resume_cache(node, options)
             || matches!(node.continuation(), crate::types::Continuation::Chain(_));
         let can_resume = (warm || carried) && vr >= node.resume_inputs();
-        let obs_carried = crate::exec_resume::uses_obs_window_cache(node);
-        let recovered = if can_resume && !has_state && vr > 0 && (reach.history.recursive() || obs_carried) {
+        let carries = crate::exec_resume::recurrence::directive_carries_continuation(node);
+        let recovered = if can_resume
+            && !has_state
+            && vr > 0
+            && carries
+            && (reach.history.recursive() || self.window.is_none())
+        {
             crate::replay::stage_states_at_in(self.inner, name, vr, self.budget)?
         } else {
             None
@@ -568,9 +614,7 @@ impl CacheRefresh<'_> {
         {
             return Ok(());
         }
-        if since < origin && led.is_none() && (reach.history.recursive() || obs_carried)
-            && self.inner.computed_checkpoint(name).is_some()
-        {
+        if since < origin && led.is_none() && reach.history.recursive() && self.inner.computed_checkpoint(name).is_some() {
             let pending = self.pending_row(name, reach, 0);
             return replay_column_in(
                 self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget,
@@ -717,7 +761,9 @@ impl CacheRefresh<'_> {
         // the resume takes over at the warm boundary; past it only the stale tail is
         // (the rows before are exact — and a head-dropped slice's carried head is not
         // reproducible from its own rows).
-        let from = if warm || rebind_window { vr } else { 0 };
+        let schema_changed =
+            df.computed_binding_key(name) != Some(history::key_for(df, node)?.as_ref());
+        let from = if (warm || rebind_window) && !schema_changed { vr } else { 0 };
         let publication_since = if from == 0 { df.origin() } else { since };
         let ws = self.budget.workspace("cache recompute");
         let frame = Frame::live(df, &ws).with_options(options);
@@ -775,7 +821,9 @@ impl CacheRefresh<'_> {
         if rebind_window {
             return self.publish_window(name, node, Some((led.frame(), led.origin())), (stale, vr + off), options, bytes);
         }
-        let from = if warm { vr } else { 0 };
+        let schema_changed = self.inner.computed_binding_key(name)
+            != Some(history::key_for(self.inner, node)?.as_ref());
+        let from = if warm && !schema_changed { vr } else { 0 };
         let ws = self.budget.workspace("led cache recompute");
         let frame = Frame::live(&led, &ws).with_proof(self.inner).with_options(options);
         let source_binding = publication_binding(
@@ -816,14 +864,32 @@ impl CacheRefresh<'_> {
     ) -> Result<()> {
         if let Some(binding) = source_binding.as_ref().filter(|binding| {
             self.inner.computed_binding_key(name) != Some(binding.key.as_ref())
-                && !crate::lookback::reach(node).history.recursive()
         }) {
-            let states = match states {
+            let reach = crate::lookback::reach(node);
+            let endpoints = match states {
                 CacheStates::Endpoints(states) => states,
                 _ => [None, None],
             };
-            return self.inner.publish_computed_in(name, CachePublication::RebindWindow {
-                from, tail, states, source_binding: binding,
+            if !reach.history.recursive() {
+                return self.inner.publish_computed_in(name, CachePublication::RebindWindow {
+                    from, tail, states: endpoints, source_binding: binding,
+                }, self.budget);
+            }
+            if from == 0 && tail.len() == self.inner.height() {
+                let options = binding.options;
+                return self.inner.publish_computed_in(name, CachePublication::Install {
+                    values: tail.clone(),
+                    directive: node.clone(),
+                    reach,
+                    states: endpoints,
+                    anchors,
+                    options,
+                    binding_key: Arc::clone(&binding.key),
+                    source_binding,
+                }, self.budget);
+            }
+            return self.inner.publish_computed_in(name, CachePublication::Rows {
+                from, tail, continues, states: CacheStates::Endpoints(endpoints), anchors, pending: None, source_binding,
             }, self.budget);
         }
         self.inner.publish_computed_in(name, CachePublication::Rows {
@@ -881,39 +947,7 @@ pub(crate) fn replay_cached_live(
     replay_column_in(frame, None, name, node, range, pending, options, budget)
 }
 
-/// Evaluate and install a directive as a cached column on a [`LiveFrame`].
-pub(crate) fn install_computed_live(
-    frame: &mut LiveFrame,
-    name: &str,
-    ast: Ast,
-    options: IndicatorOptions,
-    budget: &mut MemoryBudget,
-) -> Result<()> {
-    let bound = crate::bind::bind_for_live(frame, &ast)?.into_owned();
-    frame.check_kept(&bound, name)?;
-    frame.check_bound_admission(&bound, name)?;
-    if !frame.is_computed(name) {
-        if let Some(actual) = crate::live::namespace::data_column_name(frame, name, false) {
-            return Err(VolasError::Value(format!(
-                "cannot install '{name}': directive identity conflicts with data column '{actual}'"
-            )));
-        }
-    }
-    let before = frame.retained_bytes();
-    let mut scope = budget.scope();
-    let prepared = PreparedCache::prepare_in(
-        frame,
-        &bound,
-        name,
-        frame.retained_start(),
-        options,
-        &mut scope,
-    )?;
-    prepared.publish_in(frame, &mut scope)?;
-    let after = frame.retained_bytes();
-    scope.commit_resident_change(frame.height(), before, after, "live frame")?;
-    Ok(())
-}
+pub(crate) use install::{execute_at_in, install_computed_live};
 
 #[cfg(test)]
 mod work_tests;

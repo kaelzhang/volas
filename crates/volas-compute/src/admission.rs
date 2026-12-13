@@ -1,16 +1,15 @@
 //! Unified memory admission and spill-budget helpers for compute kernels.
 
 use volas_core::{Result, VolasError, materialization::AdmittedWorkspace};
-use volas_numeric::{SpillBudget, SpillExhausted, window::{SlidingQuotientSum, SlidingWideSum, WideWindowError}};
+use volas_numeric::{SpillBudget, window::{SlidingQuotientSum, SlidingWideSum, WideWindowError}};
 
-/// Map a [`SpillExhausted`] failure to a [`VolasError::Memory`] reporting the
+/// Map a spill-budget exhaustion failure to a [`VolasError::Memory`] reporting the
 /// workspace's real parent budget cap and cap source.
 #[cold]
 #[inline(never)]
 pub(crate) fn spill_error(
     workspace: &AdmittedWorkspace,
     role: &str,
-    _err: SpillExhausted,
 ) -> VolasError {
     workspace.over_budget_for_spill(role, 1)
 }

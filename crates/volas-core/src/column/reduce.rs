@@ -159,26 +159,23 @@ impl Column {
         for row in 0..self.len() {
             participation.add(classify_row(self, other, row, options.nan_policy)?);
         }
-        if let Some(result) = participation.special(dtype, operation, options) {
-            // A missing statistic still requires its participating integers to
-            // be valid inputs to float64 arithmetic.
-            if matches!(result, Scalar::NA(_)) && dtype == DType::F64 {
-                match other {
-                    None => self.check_f64_domain("reduction")?,
-                    Some(other) if self.dtype() == DType::I64 || other.dtype() == DType::I64 => {
-                        for row in 0..self.len() {
-                            if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
-                                as_f64(self.numeric_scalar_at(row)?)?;
-                                as_f64(other.numeric_scalar_at(row)?)?;
-                            }
+        if let Some(other) = other {
+            if let Some(result) = participation.special(dtype, operation, options) {
+                // A missing statistic still requires its participating integers to
+                // be valid inputs to float64 arithmetic.
+                if matches!(result, Scalar::NA(_))
+                    && dtype == DType::F64
+                    && (self.dtype() == DType::I64 || other.dtype() == DType::I64)
+                {
+                    for row in 0..self.len() {
+                        if matches!(classify_row(self, Some(other), row, options.nan_policy)?, Row::Value | Row::Infinite) {
+                            as_f64(self.numeric_scalar_at(row)?)?;
+                            as_f64(other.numeric_scalar_at(row)?)?;
                         }
                     }
-                    Some(_) => {}
                 }
+                return Ok(result);
             }
-            return Ok(result);
-        }
-        if let Some(other) = other {
             let count = participation.count;
             return budget.transient(|scope| {
                 scope.charge_persistent(count, reduction_values_bytes(count), "paired reduction values")?;
@@ -191,7 +188,7 @@ impl Column {
                     }
                 }
                 let spill = SpillBudget::new(scope.remaining());
-                let spill_err = |_| crate::materialization::reservation_error(count, "paired reduction spill");
+                let spill_err = |_| scope.spill_over_budget(count, "paired reduction spill");
                 let value = match operation {
                     // An infinite observation participates. Centering its coordinate produces
                     // NaN, whether its mean is infinite or already NaN from opposite signs.
@@ -204,15 +201,14 @@ impl Column {
             });
         }
 
-        // Buffered statistics release their input workspace as soon as the scalar is returned.
-        let mut scope = budget.scope();
-        let mut sum = SliceSum::default();
-        scope.check_transient(1, sum_workspace(self.dtype(), operation), "exact reduction accumulator")?;
-        let mut fold = FoldAccumulator::temporary(self.dtype(), operation, options, &mut sum)?;
-        for row in 0..self.len() {
-            fold.push(self.numeric_scalar_at(row)?, &mut scope)?;
-        }
-        fold.finish_in_budget(&scope)
+        finish_unpaired_reduction(
+            self.dtype(),
+            operation,
+            options,
+            participation,
+            (0..self.len()).map(|row| self.numeric_scalar_at(row)),
+            budget,
+        )
     }
 
     /// Position of the first minimum or maximum among participating rows.
@@ -585,32 +581,14 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
     }
     let source = source.or(empty_source).unwrap_or(DType::F64);
     let dtype = result_dtype(source, reduction);
-    if let Some(result) = participation.special(dtype, reduction, options) {
-        if matches!(result, Scalar::NA(_))
-            && dtype == DType::F64
-            && !matches!(reduction, Reduction::Min | Reduction::Max)
-        {
-            for value in values.iter().copied().filter(|value| matches!(value, Scalar::I64(_))) {
-                as_f64(value)?;
-            }
-        }
-        return Ok(result);
-    }
-    if participation.undefined_moment(reduction) {
-        return Ok(if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) });
-    }
-
-    let mut scope = budget.scope();
-    let mut sum = SliceSum::default();
-    scope.check_transient(1, sum_workspace(source, reduction), "exact reduction accumulator")?;
-    let mut fold = FoldAccumulator::temporary(source, reduction, options, &mut sum)?;
-    for &value in values {
-        if matches!(classify(value, options.nan_policy)?, Row::Value | Row::Infinite) {
-            fold.accumulate(value, &mut scope)?;
-        }
-    }
-    fold.participation = participation;
-    let result = fold.finish_in_budget(&scope)?;
+    let result = finish_unpaired_reduction(
+        source,
+        reduction,
+        options,
+        participation,
+        values.iter().copied().map(Ok),
+        budget,
+    )?;
     // Extrema compare values in their original types, then widen the selected value.
     Ok(match (result, dtype) {
         (Scalar::Bool(value), DType::I32) => Scalar::I32(i32::from(value)),
@@ -626,6 +604,49 @@ pub fn reduce_scalars(values: &[Scalar], reduction: Reduction, options: Reductio
         }
         (value, _) => value,
     })
+}
+
+fn finish_unpaired_reduction(
+    source: DType,
+    operation: Reduction,
+    options: ReductionOptions,
+    participation: Participation,
+    values: impl IntoIterator<Item = Result<Scalar>>,
+    budget: &mut MemoryBudget,
+) -> Result<Scalar> {
+    let dtype = result_dtype(source, operation);
+    if let Some(result) = participation.special(dtype, operation, options) {
+        // A missing statistic still requires its participating integers to
+        // be valid inputs to float64 arithmetic.
+        if matches!(result, Scalar::NA(_))
+            && dtype == DType::F64
+            && !matches!(operation, Reduction::Min | Reduction::Max)
+        {
+            for value in values {
+                let value = value?;
+                if matches!(value, Scalar::I64(_)) {
+                    as_f64(value)?;
+                }
+            }
+        }
+        return Ok(result);
+    }
+    if participation.undefined_moment(operation) {
+        return Ok(if dtype == DType::F32 { Scalar::F32(f32::NAN) } else { Scalar::F64(f64::NAN) });
+    }
+    // Buffered statistics release their input workspace as soon as the scalar is returned.
+    let mut scope = budget.scope();
+    let mut sum = SliceSum::default();
+    scope.check_transient(1, sum_workspace(source, operation), "exact reduction accumulator")?;
+    let mut fold = FoldAccumulator::temporary(source, operation, options, &mut sum)?;
+    for value in values {
+        let value = value?;
+        if matches!(classify(value, options.nan_policy)?, Row::Value | Row::Infinite) {
+            fold.accumulate(value, &mut scope)?;
+        }
+    }
+    fold.participation = participation;
+    fold.finish_in_budget(&scope)
 }
 
 fn promote(source: &mut Option<DType>, dtype: DType) {
@@ -855,7 +876,7 @@ impl<S: std::ops::DerefMut<Target = SliceSum>> FoldAccumulator<S> {
         }
         let n = values.len();
         let spill = SpillBudget::new(budget.remaining());
-        let spill_err = |_| crate::materialization::reservation_error(n, "reduction moment spill");
+        let spill_err = |_| budget.spill_over_budget(n, "reduction moment spill");
         let result = match self.operation {
             Reduction::Mean => moments::mean(values),
             Reduction::Var { ddof } => moments::try_var_ddof(values, ddof, Some(&spill)).map_err(spill_err)?,

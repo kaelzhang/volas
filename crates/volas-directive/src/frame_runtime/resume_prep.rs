@@ -74,8 +74,7 @@ pub(super) fn prepare_resume(
     work(rows.len());
     let ws = budget.workspace("cache resume");
     let frame = Frame::live(input, &ws).with_options(options);
-    let obs = crate::exec_resume::uses_obs_window_cache(node);
-    let live = crate::exec::uses_resume_cache(node, options) && !obs;
+    let live = crate::exec::uses_resume_cache(node, options);
     if live && !replay_only {
         let Some(done) = resume_cache_in(input, node, prior, rows, since, mark, options, resident.saturating_sub(prior.allocated_bytes()), budget)? else {
             return Ok(None);
@@ -95,7 +94,7 @@ pub(super) fn prepare_resume(
         }));
     }
 
-    if !live && !obs && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
+    if !live && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
         return Ok(None);
     }
     let mut budget = budget.scope();

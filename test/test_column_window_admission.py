@@ -67,6 +67,35 @@ for name, run in (("where", df.where), ("mask", df.mask)):
         print("ACCEPTED " + name)
 """
 
+_FRAME_FILLNA = """
+import numpy as np
+import pyarrow as pa
+
+# One column fits easily inside `cap`, while two columns together exceed `cap`
+# when filled under a single shared DataFrame.fillna budget.
+n = cap // 12
+values = np.arange(n, dtype=np.float64)
+mask = np.zeros(n, dtype=bool)
+mask[0] = True
+bitmap_bytes = ((n + 63) // 64) * 8
+col_a = pa.array(values, mask=mask)
+col_b = pa.array(values.copy(), mask=mask)
+single = volas.DataFrame.from_arrow(pa.table({"a": col_a}), copy=False, max_bytes=bitmap_bytes)
+assert single.fillna(0.0)["a"].iloc[0] == 0.0
+pair = volas.DataFrame.from_arrow(
+    pa.table({"a": col_a, "b": col_b}),
+    copy=False,
+    max_bytes=2 * bitmap_bytes,
+)
+try:
+    pair.fillna(0.0)
+except MemoryError as exc:
+    assert "physical memory" in str(exc), exc
+    print("REFUSED fillna")
+else:
+    print("ACCEPTED fillna")
+"""
+
 _WINDOWS = """
 import numpy as np
 import pyarrow as pa
@@ -125,6 +154,10 @@ def test_series_selection_refuses_before_allocating_results_or_positions(host_ca
 
 def test_frame_selection_admits_all_default_missing_results_together(host_cap_library):
     _check_capped(_FRAME_SELECTION, ("where", "mask"), host_cap_library)
+
+
+def test_frame_fillna_admits_all_columns_under_one_budget(host_cap_library):
+    _check_capped(_FRAME_FILLNA, ("fillna",), host_cap_library)
 
 
 def test_window_admission_includes_order_tables_and_centered_staging(host_cap_library):

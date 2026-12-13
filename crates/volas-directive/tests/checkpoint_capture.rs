@@ -61,7 +61,7 @@ fn seeded_checkpoints_require_the_current_input_reach() {
             legacy.extend_from_slice(&values[end - reach..end]);
         }
         legacy.resize(legacy.len() + inputs.len() * (reach + 1), 0.0);
-        let legacy = Checkpoint::with_state(point.binding().clone(), legacy.try_into().unwrap()).unwrap();
+        let legacy = Checkpoint::with_state(point.binding().clone(), volas_compute::StateWords::from_vec_in(legacy, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
         assert!(validate_checkpoint_record(&ast, &point.binding().key, Default::default(), 0, &legacy).is_err(), "{expr}");
         assert!(execute_resume(&df, &ast, &legacy, end..rows, 0, Default::default(), &mut MemoryBudget::host_default()).unwrap().is_none(), "{expr}");
     }
@@ -115,7 +115,7 @@ fn finite_difference_rejects_a_checkpoint_with_separate_average_states() {
         let stage_cp = capture(&df, &stage_node, CUT, options).unwrap().unwrap();
         split.extend_from_slice(stage_cp.state.as_deref().unwrap());
     }
-    let invalid = Checkpoint::with_state(current.binding().clone(), split.clone().try_into().unwrap()).unwrap();
+    let invalid = Checkpoint::with_state(current.binding().clone(), volas_compute::StateWords::from_vec_in(split.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(validate_checkpoint_record(&node, key, options, 0, &invalid).is_err());
     assert!(validate_state_record_by(&node, key, options, 0, invalid.binding(), split.len(), |i| split[i]).is_err());
     let mut budget = MemoryBudget::host_default();

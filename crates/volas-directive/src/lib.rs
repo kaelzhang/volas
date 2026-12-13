@@ -17,12 +17,12 @@ pub mod spec;
 pub mod stringify;
 pub mod types;
 
-pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_resolved, bind_live_frame, check_bare, uses_command_shadow};
+pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_resolved, check_bare, uses_command_shadow};
 pub use exec::execute;
 pub use frame_runtime::PreparedCache;
 #[doc(hidden)]
-pub use frame_runtime::advance_cached;
-pub use live::{namespace, ComputedMeta, LiveFrame};
+pub use frame_runtime::advance_cached_in_budget;
+pub use live::{bind_live_frame, namespace, ComputedMeta, LiveFrame};
 #[doc(hidden)]
 pub use live::{BoundedLookback, BoundedOptions, WindowState};
 pub use parser::{canonical_data_name, parse, parse_cst};

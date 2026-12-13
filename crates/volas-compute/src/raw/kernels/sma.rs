@@ -74,17 +74,21 @@ fn sma_pass_with[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND]
         let start = if IN_BAND { 0 } else { src.iter().position(|x| !x.is_nan()).unwrap_or(n) };
         let first = start + period - 1;
         let values = workspace.alloc_vec(n, 0)?;
+        let out_bytes = values.capacity() as u128 * 8;
         let mut out = crate::buf::OutBuf::from_reserved(values, n, first);
         let pf = period as f64;
         let mut sum = Csum::default();
         let mut clean = true;
+        let spill = std::cell::OnceCell::new();
         for i in start..n {
             sum.add(src[i]);
             if i > first { sum.sub(src[i - period]); }
             if !sum.is_exact() && i + 1 >= period {
                 clean = clean && sum.value().is_finite();
                 if clean {
-                    sum = Csum::of(src[(i + 1 - period).max(start)..=i].iter().copied());
+                    let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, out_bytes)?;
+                    sum = Csum::try_of(src[(i + 1 - period).max(start)..=i].iter().copied(), Some(budget))
+                        .map_err(|_| crate::admission::spill_error(workspace, "SMA recovery"))?;
                     clean = sum.is_exact();
                 }
             }
@@ -106,7 +110,7 @@ fn sma_pass_with[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND]
             }
         }
     }
-    try_window_sum_careful::<true>(data, period, origin, workspace)
+    try_window_sum_careful::<true>(data, period, workspace)
 }
 }
 
@@ -226,7 +230,6 @@ fn sma_pair_checked<T>(
 pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     data: &[f64],
     period: usize,
-    _origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
@@ -239,7 +242,7 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     let mut bad = super::NonFiniteCounts::default();
     let scratch = std::cell::OnceCell::<volas_numeric::SpillBudget>::new();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
-    let memory = |err| crate::admission::spill_error(workspace, "indicator sum recovery", err);
+    let memory = |_| crate::admission::spill_error(workspace, "indicator sum recovery");
     let recovery = |live| {
         if scratch.get().is_none() {
             let grant = crate::admission::sum_recovery_budget(data, period, workspace, live)?;
@@ -376,10 +379,16 @@ fn sma_row_with(
     slide: &mut Slide<1>, period: usize, i: usize, term: impl Fn(usize) -> f64,
     budget: &volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
-    match slide.row(Order::AddDrop, period, i, |j| {
-        let x = term(j);
-        ([x], x.is_finite())
-    }) {
+    match slide.row(
+        Order::AddDrop,
+        period,
+        i,
+        |j| {
+            let x = term(j);
+            ([x], x.is_finite())
+        },
+        Some(budget),
+    )? {
         Window::Partial => Ok(f64::NAN),
         Window::Sums([sum]) => mean_from_sum(&sum, period, || (i + 1 - period..=i).map(term), budget),
         Window::Bad => Ok(crate::guard::own_sums(i + 1 - period..=i, |j| [term(j)])[0] / period as f64),
@@ -434,7 +443,7 @@ impl Slide<1> {
         };
         let scratch = std::cell::OnceCell::new();
         let budget = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, resident);
-        let memory = |err| crate::admission::spill_error(workspace, "SMA recovery", err);
+        let memory = |_| crate::admission::spill_error(workspace, "SMA recovery");
         let mut failure = None;
         let window = slide.row_with_recovery(
             Order::AddDrop,

@@ -190,11 +190,10 @@ fn macd_signal_scaled(
             if diff.is_infinite() && pf.is_finite() && ps.is_finite() {
                 seed_overflow = true;
             }
-            if let Err(err) = sig_sum.try_add(volas_numeric::wide::Wide::difference(pf, ps)) {
+            if sig_sum.try_add(volas_numeric::wide::Wide::difference(pf, ps)).is_err() {
                 return Err(crate::admission::spill_error(
                     workspace,
                     "MACD signal recovery",
-                    err,
                 ));
             }
             sig_cnt += 1;
@@ -215,11 +214,10 @@ fn macd_signal_scaled(
     } else {
         let sig_wide = match sig_sum.try_mean(signal) {
             Ok(v) => v,
-            Err(err) => {
+            Err(_) => {
                 return Err(crate::admission::spill_error(
                     workspace,
                     "MACD signal recovery",
-                    err,
                 ));
             }
         };

@@ -25,8 +25,20 @@ INTERNAL_REFERENCE = re.compile(
         | (?i:contract)(?:\s*\#\s*|\s+line\s+)\d+ | (?<=\()\#\d+(?=\))
         | [Dd]ecision\s*(?:\(?\d+[A-Z]?\)?|[①-⑨])
         | (?:findings-ledger|review-\d+|(?:CG|NF)-[A-Z0-9]+|tasks/04/)
+        | L\d+-[a-z][a-z0-9-]*                                                                   # internal lane ids (e.g. L4-core-facade)
     )
     (?!\w)
+    | (?<![A-Za-z0-9])
+      (?:
+          r\d+(?:_|-(?=[a-z]{2,}))                                                               # round/rule-numbered test prefixes (r12_*, test_r40_*)
+          | (?i:overhaul)[_-]                                                                    # overhaul_* process-named test suites
+          | (?i:cn)[_-]regressions(?![A-Za-z0-9])                                                # lane-abbreviated regression suite
+          | (?i:round)[- _]?\d+[a-z]?(?![A-Za-z0-9])                                             # round 14j, Round-12, directive_round11_regression
+          | (?i:test)[_-]review[_-]                                                              # test_review_*
+          | (?i:ledger)[_-][a-z]\d+(?![A-Za-z0-9])                                               # ledger_b6 (allows test/harness/ledger.py)
+          | (?i:ex)[_-]fixes(?![A-Za-z0-9])                                                      # test_ex_fixes
+      )
+    | (?<!\bconst\s)\bfn\s+p\d+_                                                                 # Rust test fn p1_* (allows non-test p1 and const fn p2_req)
     """,
     re.VERBOSE,
 )
@@ -77,7 +89,10 @@ def _wording_findings(root: Path, paths: list[str]) -> tuple[int, list[str]]:
         rule_source = name == "test/test_public_source_wording.py"
         if name == "THIRD-PARTY-LICENSES.txt":
             continue
-        if NUMBERED_BATCH.search(name) or (not captured and INTERNAL_REFERENCE.search(name.replace("_", "-"))):
+        if NUMBERED_BATCH.search(name) or (
+            not captured
+            and (INTERNAL_REFERENCE.search(name) or INTERNAL_REFERENCE.search(name.replace("_", "-")))
+        ):
             findings.append(name)
         if path.suffix not in TEXT_SUFFIXES and path.name != "Makefile":
             continue
@@ -110,6 +125,46 @@ def test_public_source_and_docs_have_no_private_tracking_references():
     print(f"Scanned {scanned} public text files")
     assert scanned > 0
     assert not findings, f"{len(findings)} private references across {scanned} files:\n" + "\n".join(findings)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "crates/volas-core/tests/r12_core_regressions.rs",
+        "test/test_r40_shadow.py",
+        "crates/volas-core/tests/overhaul_core_storage.rs",
+        "test/test_overhaul_py_api.py",
+        "crates/volas-compute/tests/cn_regressions.rs",
+        "crates/volas-directive/tests/directive_round11_regression.rs",
+        "test/test_review_mavp_cost.py",
+        "fn r12_33_bounded_append_rows() {",
+        "fn p1_bounded_live_frame() {",
+        "# --- round 14j: strict admission",
+        "//! Round-12 regression tests (L4-core-facade)",
+        "test/test_ledger_b6.py",
+        "mod ledger_b6_tests {",
+        "test/test_ex_fixes.py",
+    ],
+)
+def test_internal_reference_rejects_private_process_and_round_names(sample):
+    assert INTERNAL_REFERENCE.search(sample) is not None, f"expected INTERNAL_REFERENCE to reject {sample!r}"
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "v1",
+        "let p1 = x + 1.0;",
+        "const fn p2_req() -> Arg {",
+        "stringify_roundtrip.rs",
+        "test/test_directive_roundtrip.py",
+        "test/test_swma_rounding.py",
+        "test/test_round_exact.py",
+        "test/harness/ledger.py",
+    ],
+)
+def test_internal_reference_allows_ordinary_domain_and_math_identifiers(sample):
+    assert INTERNAL_REFERENCE.search(sample) is None, f"unexpected INTERNAL_REFERENCE match on {sample!r}"
 
 
 @pytest.mark.parametrize(("name", "heading"), [("README.md", "License"), ("README.zh-CN.md", "许可证")])

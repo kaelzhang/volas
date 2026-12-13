@@ -494,7 +494,7 @@ impl Index {
         self.slice_buffer_kind(start, end).bytes()
     }
 
-    /// Gather the given positions (preserving name and datetime tz). # Errors: `Shape`/`Value`/`Memory` on out-of-bounds or invalid labels.
+    /// Gather the given positions (preserving name and datetime tz). # Errors: `Index`/`Value`/`Memory` on out-of-bounds or invalid labels.
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
         self.take_validated(idx)
     }

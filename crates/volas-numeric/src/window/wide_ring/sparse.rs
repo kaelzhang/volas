@@ -46,6 +46,7 @@ enum Node {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(super) struct Record {
     pub first: i64,
     pub len: u64,
@@ -351,6 +352,7 @@ impl SparseSum {
 
     /// Visit nonzero records in position order, merging adjacent all-one limbs.
     /// The high sign run of a negative integer reaches the implicit boundary.
+    #[cfg(test)]
     pub(super) fn records(&self, mut emit: impl FnMut(Record)) {
         let mut pending: Option<Record> = None;
         self.walk(self.cursor.root, START, END, &mut |record| {
@@ -371,6 +373,7 @@ impl SparseSum {
         }
     }
 
+    #[cfg(test)]
     fn walk(&self, link: Link, low: i64, high: i64, emit: &mut impl FnMut(Record)) {
         charge(1);
         match link {

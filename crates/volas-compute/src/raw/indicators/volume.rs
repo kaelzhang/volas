@@ -139,7 +139,7 @@ pub(crate) fn money_flow_volume_in<'a>(
     let mut term = volas_numeric::quotient::QuotientSum::default();
     add_money_flow_quotient_in(&mut term, location, high, low, volume, budget)
         .and_then(|()| term.try_total_in(budget))
-        .map_err(|err| crate::admission::spill_error(workspace, "money flow recovery", err))
+        .map_err(|_| crate::admission::spill_error(workspace, "money flow recovery"))
 }
 
 pub(super) fn exact_flow_location(high: f64, low: f64, close: f64) -> volas_numeric::wide::WideSum {

@@ -30,7 +30,7 @@ fn workspace_owner_bytes(output: BufferKind) -> u128 {
 }
 
 /// Statistic computed over each trailing or centered rolling window.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowMetric {
     /// Count of valid (present) values in the window.
     Count,
@@ -75,7 +75,7 @@ pub enum WindowMetric {
 }
 
 /// Specification of a rolling, expanding, or exponentially weighted window computation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowRequest {
     /// Fixed-width (or expanding when `window == usize::MAX`) trailing or centered window.
     Trailing { window: usize, min_periods: usize, center: bool, metric: WindowMetric, options: ReductionOptions },
@@ -256,29 +256,31 @@ impl WindowRequest {
         Ok(output)
     }
 
-    pub(super) fn preserves_i64(self, dtype: DType) -> bool {
-        dtype == DType::I64
-            && matches!(
-                self,
-                Self::Trailing {
-                    metric: WindowMetric::Sum | WindowMetric::Min | WindowMetric::Max,
-                    ..
-                }
-            )
+    /// Single owner of the compacted column dtype for observation-clock trailing windows.
+    /// `Sum` preserves `I64`, `I32`, and `F32`; `Min` and `Max` preserve `I64`.
+    pub(crate) fn compact_dtype(self, dtype: DType) -> DType {
+        match (self, dtype) {
+            (Self::Trailing { metric: WindowMetric::Sum, .. }, DType::I64 | DType::I32 | DType::F32) => dtype,
+            (Self::Trailing { metric: WindowMetric::Min | WindowMetric::Max, .. }, DType::I64) => DType::I64,
+            _ => DType::F64,
+        }
     }
 
-    pub(super) fn validate_operands(self, source: &Column, other: Option<&Column>, origin: usize) -> Result<()> {
+    pub(crate) fn validate_operands(self, source: &Column, other: Option<&Column>, origin: usize) -> Result<()> {
         let (paired, clock, policy) = match self {
             Self::Trailing { metric: WindowMetric::Count,.. } => return source.require_numeric(),
             Self::Trailing { metric: WindowMetric::Rank { .. }, window,.. } => (false, KernelClock::Window { span: window }, self.effective_nan_policy()),
             Self::Trailing { metric: WindowMetric::First | WindowMetric::Last, options,.. } => {
-                if options.nan_policy == NanPolicy::Raise && (0..source.len()).any(|row| {
+                if options.nan_policy == NanPolicy::Raise {
+                    if let Some(row) = (0..source.len()).find(|&row| {
                         classify_row(&[source], row, options.nan_policy) == KernelRow::NaN
-                    })
-                { return Err(VolasError::Value("NaN in a window input".into())); }
+                    }) {
+                        return Err(crate::missing::nan_input_error_at_row(origin.saturating_add(row)));
+                    }
+                }
                 return Ok(());
             }
-            Self::Trailing { .. } if self.preserves_i64(source.dtype()) => {
+            Self::Trailing { .. } if self.compact_dtype(source.dtype()) == DType::I64 => {
                 // These accumulators keep the original integer. The value
                 // projected onto the float output is checked at publication.
                 return Ok(());
@@ -758,7 +760,7 @@ pub(super) fn distinct_bytes(capacity: usize) -> u128 {
 }
 
 impl WindowMetric {
-    pub(super) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
+    pub(crate) fn validate(self, window: usize, min_periods: usize) -> Result<()> {
         super::validate_window(window, min_periods)?;
         match self {
             Self::Quantile { q, .. } => super::validate_quantile(q),
@@ -767,7 +769,7 @@ impl WindowMetric {
         }
     }
 
-    pub(super) fn paired(self) -> bool { matches!(self, Self::Cov(_) | Self::Corr) }
+    pub(crate) fn paired(self) -> bool { matches!(self, Self::Cov(_) | Self::Corr) }
 
     fn reduction(self) -> Option<Reduction> {
         Some(match self {
@@ -811,9 +813,9 @@ impl WindowMetric {
         let spill = Some(&budget);
         Ok(match self {
             Self::Sum => super::sum_into(x, window, minimum, out, spill)
-                .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?,
+                .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
             Self::Mean => super::mean_into(x, window, minimum, out, spill)
-                .map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?,
+                .map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?,
             Self::Var(_) | Self::Std(_) | Self::Sem(_) => { self.variance_values((rows, |row| x[row]), window, minimum, out, spill, workspace)? }
             Self::Median | Self::Quantile { .. } | Self::Rank { .. } | Self::Mode => {
                 let storage = order::Order::admitted(rows, window, matches!(self, Self::Mode), workspace, live)?;
@@ -864,7 +866,7 @@ impl WindowMetric {
                 } else {
                     let present = workspace.alloc_vec(capacity, live)?;
                     pair::slide_into::<false>(x, y, window, minimum, statistic, out, present, spill)
-                }.map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))?
+                }.map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))?
             }
             Self::Dev => {
                 let storage = order::DevStorage::admitted(rows, window, workspace, live, &budget)?;
@@ -888,7 +890,7 @@ impl WindowMetric {
             Self::Std(ddof) => { super::present_var(x, window, minimum, ddof, 1, |v, _| v.sqrt(), out, spill) }
             Self::Sem(ddof) => super::present_var(x, window, minimum, ddof, 1, |v, n| (v / n as f64).sqrt(), out, spill),
             _ => unreachable!("variance metric"),
-        }.map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
+        }.map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -907,6 +909,6 @@ impl WindowMetric {
             Self::Skew => moments::slide_into::<false, FINITE>(x, window, minimum, out, present, normalized, spill),
             Self::Kurt => moments::slide_into::<true, FINITE>(x, window, minimum, out, present, normalized, spill),
             _ => unreachable!("moment metric"),
-        }.map_err(|err| crate::admission::spill_error(workspace, "window expansion scratch", err))
+        }.map_err(|_| crate::admission::spill_error(workspace, "window expansion scratch"))
     }
 }

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 use volas_directive::{exec::{execute, execute_resume, execute_with_states_and_anchors}, live::{Checkpoint, LiveFrame}, parse};
-use volas_directive::exec::{capture, checkpoint_key, replay};
+use volas_directive::exec::{capture, checkpoint_key, replay_in_budget};
 
 fn resume(df: &DataFrame, node: &volas_directive::Ast, point: &Checkpoint, rows: Range<usize>) -> Result<Option<(Column, Checkpoint)>> {
     execute_resume(df, node, point, rows, 0, Default::default(), &mut MemoryBudget::host_default())
@@ -67,7 +67,7 @@ fn a_warmup_checkpoint_keeps_bounded_state_without_raw_columns() {
     let cp = capture(&df, &node, 2, Default::default()).unwrap().unwrap();
     assert!(cp.state.is_some());
     assert!(cp.raw.is_empty());
-    let (got, next) = replay(&df, &node, &cp, df.height(), 0).unwrap().unwrap();
+    let (got, next) = replay_in_budget(&df, &node, &cp, df.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     let full = execute(&df, &node, Default::default()).unwrap();
     assert_eq!(got.to_f64_vec().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         full.to_f64_vec().unwrap()[2..].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
@@ -97,7 +97,7 @@ fn a_chain_declines_an_impossible_retained_span() {
     let state = capture(&df, &node, 30, Default::default()).unwrap().unwrap();
     let mut words = state.state.as_deref().unwrap().to_vec();
     words[0] = f64::INFINITY;
-    let malformed = Checkpoint::with_state(state.binding().clone(), words.try_into().unwrap()).unwrap();
+    let malformed = Checkpoint::with_state(state.binding().clone(), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(resume(&df, &node, &malformed, 30..60).unwrap().is_none());
 }
 
@@ -130,7 +130,7 @@ fn finite_warmup_checkpoints_keep_typed_operand_state_for_replay() {
         let cp = capture(&df, &node, 2, Default::default()).unwrap().unwrap();
         assert!(cp.state.is_some());
         assert!(cp.raw.is_empty());
-        let (got, _) = replay(&df, &node, &cp, df.height(), 0).unwrap().unwrap();
+        let (got, _) = replay_in_budget(&df, &node, &cp, df.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
         let full = execute(&df, &node, Default::default()).unwrap();
         for i in 0..got.len() {
             assert_eq!(got.is_valid(i), full.is_valid(i + 2), "{text} at {i}");
@@ -150,7 +150,7 @@ fn cog_resume_declines_a_foreign_node_header() {
     let live = LiveFrame::new(df.clone()).unwrap();
     let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
     let binding = live.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
-    let point = Checkpoint::with_state(binding, words.to_vec().try_into().unwrap()).unwrap();
+    let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
     assert_eq!(point.state.as_deref().unwrap(), &words);
 }
@@ -163,6 +163,6 @@ fn batch_resume_checks_command_header_even_for_a_shorter_valid_kernel_tail() {
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 0., 10., 20., 0., 0., 0.];
     let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
     let binding = live.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
-    let point = Checkpoint::with_state(binding, words.to_vec().try_into().unwrap()).unwrap();
+    let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
 }

@@ -402,7 +402,7 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
     assert_eq!(staged_point.raw[0].1.as_f64().unwrap(), [1.0, 2.0, 3.0]);
     assert_eq!(
         staged
-            .take_computed_pending("y", 2)
+            .take_computed_pending_in("y", 2, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .unwrap()
             .binding(),

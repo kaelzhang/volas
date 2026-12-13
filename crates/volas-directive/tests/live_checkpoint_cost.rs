@@ -7,7 +7,6 @@ mod allocation;
 use std::sync::Arc;
 
 use allocation::measure;
-use volas_compute::StateWords;
 use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, Scalar, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{
@@ -35,7 +34,7 @@ fn state_at(frame: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkp
     let key: Arc<str> = Arc::from(frame.computed_binding_key(name).unwrap_or(name));
     let options = frame.computed_options(name).unwrap_or_default();
     let binding = frame.checkpoint_binding(key, options, 0, at + 1).unwrap();
-    Checkpoint::with_state(binding, StateWords::try_from(words).unwrap()).unwrap()
+    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 fn set_states(live: &mut LiveFrame, name: &str, state: Option<Vec<f64>>, prev: Option<Vec<f64>>) {
@@ -136,7 +135,9 @@ fn an_interior_copy_and_its_raw_history_share_their_value_owner() {
             },
         )
         .unwrap();
-    let (copy, calls, _) = measure(|| frame.slice_rows(900, 950, &mut volas_core::MemoryBudget::host_default()).unwrap());
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let _ = frame.try_clone(&mut budget).unwrap();
+    let (copy, calls, _) = measure(|| frame.slice_rows(900, 950, &mut budget).unwrap());
     assert_eq!(copy.lead_rows(), 20);
     assert_eq!(copy.height(), 50);
     assert!(
@@ -195,7 +196,7 @@ fn a_live_checkpoint_allocates_one_shared_owner() {
 
 #[test]
 fn a_single_checkpoint_uses_the_admitted_one_point_page() {
-    let seeded = StateWords::try_from(vec![1.25]).unwrap();
+    let seeded = volas_compute::StateWords::from_vec_in(vec![1.25], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let binding = anchor_binding(7);
     let (one, calls, bytes) = measure(|| Checkpoint::with_state(binding.clone(), seeded).unwrap());
     assert_eq!(calls, 1);
@@ -374,7 +375,7 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
     frame
         .set_computed_checkpoint("ema", Err(Some(VolasError::DType("old loss".into()))))
         .unwrap();
-    let state = StateWords::try_from(vec![-0.0, f64::from_bits(0x7ff8000000000123)]).unwrap();
+    let state = volas_compute::StateWords::from_vec_in(vec![-0.0, f64::from_bits(0x7ff8000000000123)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let words = state.as_ptr();
     let binding = frame
         .checkpoint_binding(
@@ -487,8 +488,8 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         frame
             .set_computed_checkpoint("ema", Ok(state_at(&frame, "ema", 15, vec![1.0])))
             .unwrap();
-        let mut kept = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut budget = MemoryBudget::host_default();
+        let mut kept = frame.try_clone(&mut budget).unwrap();
         let (_, retain_calls, retain_bytes) = measure(|| kept.compact_to(16, &mut budget).unwrap());
         let borrowed = ["close", "ema"]
             .iter()
@@ -502,7 +503,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
         let row = DataFrame::new(vec!["close".into()], vec![raw(1, 3.0)], None).unwrap();
         let (_, calls, bytes) = measure(|| {
             for _ in 0..16 {
-                kept.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
+                kept.append_rows(&row, &mut budget).unwrap();
             }
         });
         eprintln!(
@@ -606,6 +607,16 @@ fn live_compaction_reuses_unique_float_column_capacity() {
         )
         .unwrap();
         let mut budget = MemoryBudget::host_default();
+        let empty = DataFrame::new(
+            vec!["close".into(), "open".into()],
+            vec![
+                if narrow { Column::f32(vec![]) } else { Column::f64(vec![]) },
+                if narrow { Column::f32(vec![]) } else { Column::f64(vec![]) },
+            ],
+            None,
+        )
+        .unwrap();
+        frame.append_rows(&empty, &mut budget).unwrap();
         let (_, calls, bytes) = measure(|| frame.compact_to(16, &mut budget).unwrap());
         assert_eq!(frame.height(), 16);
         assert_eq!(

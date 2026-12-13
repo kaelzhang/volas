@@ -24,7 +24,8 @@ use crate::{arrow_buffer_of, arrow_error};
 
 /// Build a volas column as an Arrow array. Numeric, string and datetime data
 /// buffers are shared. Boolean values and nulls are packed into Arrow bitmaps.
-pub fn column_to_arrow(col: &Column) -> Result<ArrayRef> {
+#[cfg(test)]
+pub(crate) fn column_to_arrow(col: &Column) -> Result<ArrayRef> {
     export_column(col, |col, bitmap| bitmap.array(col))
 }
 

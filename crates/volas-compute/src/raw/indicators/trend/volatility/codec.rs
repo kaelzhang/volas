@@ -290,6 +290,10 @@ impl VolatilityCodec {
         self.atr_period == 1 && matches!(self.projection, Projection::Atr | Projection::Natr)
     }
 
+    pub(crate) fn is_atr(self) -> bool {
+        matches!(self.projection, Projection::Atr)
+    }
+
     fn valid(self) -> bool {
         self.atr_period > 0 && (!self.channel() || self.ema_period > 0)
     }

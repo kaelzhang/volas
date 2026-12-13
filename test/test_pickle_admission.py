@@ -479,7 +479,7 @@ def test_raw_checkpoint_rows_of_other_columns_are_refused():
             volas_rs._unpickle(with_column(state, checkpoint=dict(binding=binding, kind='raw', columns=raw)))
 
 
-# --- round 14j: strict producer-matching admission and O(C+D) validation --------
+# --- strict producer-matching admission and O(C+D) validation -----------------
 
 def _grow_kernel(words, extra=1):
     """Extend only the math payload of a typed node."""

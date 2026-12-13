@@ -188,14 +188,18 @@ fn fold_batch_respects_passed_budget_for_out_rows_and_combine_append() {
     assert_eq!(forming.open_key(), before_open_key);
     assert_eq!(tight.committed(), 0);
 
-    // With sufficient budget, `fold_batch` succeeds and charges more than `fold_only_bytes`.
+    // With sufficient budget, `fold_batch` succeeds; emitted `combined` rows are
+    // checked as transient peak only, so committed bytes equal `forming`'s final
+    // retained reservation.
     let mut generous = MemoryBudget::host_default();
     let (combined, replaces) = forming
         .fold_batch(&fine, &Tz::Utc, None, &mut generous)
         .unwrap();
     assert!(!replaces);
     assert_eq!(combined.height(), 4);
-    assert!(generous.committed() as u64 > fold_only_bytes);
+    assert_eq!(generous.committed(), forming.retained_bytes());
+    drop(forming);
+    assert_eq!(generous.committed(), 0);
 }
 
 fn check_mapped_fold_checkpoint(replace: bool) {

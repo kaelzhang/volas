@@ -1,3 +1,6 @@
+//! Lifecycle tests for `FormingBar` and `Cumulator`: folding, resending,
+//! rollover, refold, column projection, two-phase restore admission, and handoff.
+
 use volas_core::{
     datetime, Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Tz, ValueConflict,
     VolasError,
@@ -111,7 +114,6 @@ fn forming_bar_two_phase_restore_admission_and_from_restored() {
     let t5 = datetime::parse_ns("2024-01-01 00:05:00").unwrap();
     let t_bad = datetime::parse_ns("2024-01-01 00:03:00").unwrap();
 
-    // admit_labels accepts exact period starts and rejects off-grid labels with a structured conflict.
     assert_eq!(FormingBar::admit_labels(TimeFrame::Min5, &Tz::Utc, [t0, t5].into_iter()).unwrap(), Some(t5));
     let err = FormingBar::admit_labels(TimeFrame::Min5, &Tz::Utc, [t0, t_bad].into_iter()).unwrap_err();
     assert_eq!(
@@ -137,7 +139,6 @@ fn forming_bar_two_phase_restore_admission_and_from_restored() {
     )
     .unwrap();
 
-    // Phase-1 header validation.
     let forming = FormingBar::admit_restored_header(
         true,
         Some(&Tz::Utc),
@@ -150,13 +151,11 @@ fn forming_bar_two_phase_restore_admission_and_from_restored() {
     .unwrap();
     assert_eq!(forming, Some(t5));
 
-    // Missing open bars when has_rows is true must fail.
     assert!(matches!(
         FormingBar::admit_restored_header(true, Some(&Tz::Utc), Some(t5), &main, TimeFrame::Min5, &spec, false),
         Err(VolasError::Value(_))
     ));
 
-    // Phase-1 open meta validation.
     let meta = RestoredOpenMeta {
         spec: &spec,
         data_names: main.names(),
@@ -170,13 +169,11 @@ fn forming_bar_two_phase_restore_admission_and_from_restored() {
     };
     FormingBar::admit_restored_open_meta(&meta, [t5 + 60_000_000_000].into_iter()).unwrap();
 
-    // Off-period open timestamp must fail.
     assert!(matches!(
         FormingBar::admit_restored_open_meta(&meta, [t0].into_iter()),
         Err(VolasError::Value(_))
     ));
 
-    // Phase-2 full restoration.
     let restored = FormingBar::from_restored(&main, TimeFrame::Min5, spec, Some(open), None).unwrap();
     assert_eq!(restored.open_key(), Some(t5));
     assert_eq!(restored.raw_bars_or_seed().map(DataFrame::height), Some(1));
@@ -201,7 +198,6 @@ fn cumulator_into_parts_hands_off_forming_bar() {
     assert_eq!(forming.bars().unwrap().height(), 1);
 }
 
-
 #[test]
 fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     use std::collections::HashMap;
@@ -217,20 +213,17 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     let mut forming = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &bars).unwrap();
     assert_eq!(forming.last_ts(), Some(datetime::parse_ns("2024-01-01 00:05:00").unwrap()));
 
-    // Rename preserves open bars and remaps spec.
     let mut mapping = HashMap::new();
     mapping.insert("volume".to_string(), "vol".to_string());
     let renamed = forming.renamed(&mapping).unwrap();
     assert!(renamed.bars().unwrap().has_column("vol"));
 
-    // Rezone to UTC keeps grid alignment.
     let rezoned = forming
         .rezoned(&bars, |b| b.tz_convert(Tz::Utc))
         .unwrap()
         .expect("still on grid");
     assert_eq!(rezoned.bars().unwrap().height(), 1);
 
-    // fold_batch handles multi-bar same-period + rollover atomically.
     let fine = bar_frame(
         &["2024-01-01 00:06:00", "2024-01-01 00:10:00"],
         &[21.0, 30.0],
@@ -248,7 +241,6 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     assert_eq!(rows.column("volume").unwrap().get_f64(0), 75.0);
     assert_eq!(rows.column("volume").unwrap().get_f64(1), 40.0);
 
-    // Out-of-order bar is rejected without mutating state.
     let stale = bar_frame(
         &["2024-01-01 00:01:00"],
         &[1.0],

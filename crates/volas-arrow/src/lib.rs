@@ -47,13 +47,25 @@ mod request;
 mod rows;
 mod stream;
 
-pub use export::{ColumnExportPlan, column_to_arrow};
+pub use export::ColumnExportPlan;
+#[cfg(test)]
+pub(crate) use export::column_to_arrow;
 pub use ffi::{
-    ArrowInput, column_from_c_capsules_with, column_to_c_data, column_to_c_schema, schema_dtype,
+    ArrowInput, column_from_c_capsules_in_budget, column_to_c_data, column_to_c_schema,
+    schema_dtype,
 };
-pub use import::{column_from_arrow, column_from_arrow_with, ImportOptions};
+#[cfg(test)]
+pub(crate) use ffi::column_from_c_capsules_with;
+pub use import::ImportOptions;
+#[cfg(test)]
+pub(crate) use import::{column_from_arrow, column_from_arrow_with};
 pub use request::{check_column_request, check_frame_request, owned_column_budget};
-pub use stream::{frame_from_c_stream, frame_from_c_stream_with, frame_to_c_stream, take_c_stream};
+pub use stream::{
+    column_from_c_stream_in_budget, frame_from_c_stream, frame_from_c_stream_in_budget,
+    frame_to_c_stream, take_c_stream,
+};
+#[cfg(test)]
+pub(crate) use stream::frame_from_c_stream_with;
 // Re-exported so the Python layer wraps these in PyCapsules without depending on
 // arrow-rs directly — the bridge keeps arrow-rs entirely within this crate.
 pub use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
@@ -695,5 +707,43 @@ mod tests {
             )
         };
         assert!(err.unwrap_err().to_string().contains("stream error code 22"));
+    }
+
+    #[test]
+    fn view_decode_reads_little_endian_fields_directly_from_bytes() {
+        use crate::align::View;
+
+        // Outline view with distinct byte values per lane so any endianness swap fails.
+        let outline_bytes: [u8; 16] = [
+            0x04, 0x03, 0x02, 0x01, // len = 0x0102_0304 (little-endian)
+            b'A', b'B', b'C', b'D', // 4-byte prefix
+            0x08, 0x07, 0x06, 0x05, // buf_index = 0x0506_0708
+            0x0c, 0x0b, 0x0a, 0x09, // offset = 0x090a_0b0c
+        ];
+        let outline = View::decode(outline_bytes);
+        assert_eq!(outline.len, 0x0102_0304);
+        assert_eq!(outline.prefix, *b"ABCD");
+        assert_eq!(outline.buf_index, 0x0506_0708);
+        assert_eq!(outline.offset, 0x090a_0b0c);
+        assert!(!outline.is_inline());
+
+        // Inline view (len = 5 <= 12) stores its UTF-8 payload in bytes 4..9.
+        let inline_bytes: [u8; 16] = [
+            5, 0, 0, 0,
+            b'h', b'e', b'l', b'l', b'o', 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let inline = View::decode(inline_bytes);
+        assert_eq!(inline.len, 5);
+        assert_eq!(inline.prefix, *b"hell");
+        assert!(inline.is_inline());
+        assert_eq!(&inline_bytes[4..4 + inline.len as usize], b"hello");
+
+        // Boundary: len == 12 is inline; len == 13 is outline.
+        let mut len12 = [0u8; 16];
+        len12[0] = 12;
+        assert!(View::decode(len12).is_inline());
+        let mut len13 = [0u8; 16];
+        len13[0] = 13;
+        assert!(!View::decode(len13).is_inline());
     }
 }

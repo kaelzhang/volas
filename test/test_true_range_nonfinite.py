@@ -114,13 +114,64 @@ def _live_paths(d, directive, want, want_na=None, *, window_basis=None):
         compare(live, row + 1)
 
 
-def _compare_missing_and_ieee(data, directive, oracle):
+def _atr_ieee_oracle(d, period, normalized):
+    """Independent row-by-row IEEE 754 oracle for ATR / NATR (preserving ±inf and NaN)."""
+    h, l, c = d['high'], d['low'], d['close']
+    n = len(c)
+    out = [volas.NA] * n
+    tr = [0.0] * n
+    with np.errstate(all='ignore'):
+        for i in range(1, n):
+            hi, lo, pc = float(h[i]), float(l[i]), float(c[i - 1])
+            if np.isnan(hi) or np.isnan(lo) or np.isnan(pc):
+                tr[i] = float('nan')
+            else:
+                val = hi - lo
+                for gap in (abs(pc - hi), abs(pc - lo)):
+                    if gap > val:
+                        val = gap
+                tr[i] = val
+        if period == 1:
+            for i in range(1, n):
+                out[i] = (tr[i] / float(c[i])) * 100.0 if normalized else tr[i]
+            return out
+        if n <= period:
+            return out
+        prev = sum(tr[1:period + 1]) / float(period)
+        out[period] = (prev / float(c[period])) * 100.0 if normalized else prev
+        for i in range(period + 1, n):
+            prev = (prev * float(period - 1) + tr[i]) / float(period)
+            out[i] = (prev / float(c[i])) * 100.0 if normalized else prev
+    return out
+
+
+def _assert_ieee_oracle(actual, expected):
+    assert len(actual) == len(expected)
+    for row, (got, want) in enumerate(zip(actual, expected)):
+        if want is volas.NA:
+            assert got is volas.NA, f'row {row}: expected NA, got {got!r}'
+            continue
+        assert got is not volas.NA, f'row {row}: expected {want!r}, got NA'
+        g, w = float(got), float(want)
+        if np.isnan(w):
+            assert np.isnan(g), f'row {row}: expected NaN, got {g!r}'
+        elif np.isposinf(w):
+            assert np.isposinf(g), f'row {row}: expected +inf, got {g!r}'
+        elif np.isneginf(w):
+            assert np.isneginf(g), f'row {row}: expected -inf, got {g!r}'
+        else:
+            np.testing.assert_allclose(g, w, rtol=1e-12, atol=1e-12)
+
+
+def _compare_missing_and_ieee(data, directive, oracle, ieee_oracle=None):
     missing = _missing_prices(data)
     expected = oracle(data)
     _bits(_frame(missing).exec(directive, dtype='float64'), expected)
     _live_paths(missing, directive, expected)
     original = _frame(data)
     full = original.exec(directive, dtype='object')
+    if ieee_oracle is not None:
+        _assert_ieee_oracle(full, ieee_oracle(data))
     _live_paths(data, directive, full, [value is volas.NA for value in full])
 
 
@@ -132,7 +183,12 @@ def _compare_missing_and_ieee(data, directive, oracle):
 def test_atr_full_and_live_match_talib(columns, value, row, period, name):
     d = _data(columns, value, row)
     directive = f'{name}:{period}'
-    _compare_missing_and_ieee(d, directive, lambda data: _atr_oracle(data, period, name == 'natr'))
+    _compare_missing_and_ieee(
+        d,
+        directive,
+        lambda data: _atr_oracle(data, period, name == 'natr'),
+        ieee_oracle=lambda data: _atr_ieee_oracle(data, period, name == 'natr'),
+    )
 
 
 @pytest.mark.parametrize('period', [1, 2, 7])
@@ -143,7 +199,12 @@ def test_atr_with_opposite_infinities_in_the_same_bar(name, period):
     d['low'][35:39] = [-np.inf, np.inf, np.inf, -np.inf]
     d['close'][35:39] = [np.inf, -np.inf, -np.inf, np.inf]
     directive = f'{name}:{period}'
-    _compare_missing_and_ieee(d, directive, lambda data: _atr_oracle(data, period, name == 'natr'))
+    _compare_missing_and_ieee(
+        d,
+        directive,
+        lambda data: _atr_oracle(data, period, name == 'natr'),
+        ieee_oracle=lambda data: _atr_ieee_oracle(data, period, name == 'natr'),
+    )
 
 
 @pytest.mark.parametrize('period', [1, 7])

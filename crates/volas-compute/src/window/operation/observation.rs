@@ -17,6 +17,15 @@ struct ObservationLayout {
     vals_bytes: u128,
 }
 
+fn compact_value_bytes(compact_dtype: DType, count: usize) -> u128 {
+    (match compact_dtype {
+        DType::I64 => bytes::<i64>(count),
+        DType::I32 => bytes::<i32>(count),
+        DType::F32 => bytes::<f32>(count),
+        _ => bytes::<f64>(count),
+    }) + BUFFER_OWNER_BYTES
+}
+
 fn observation_peak(
     rows: usize,
     count: usize,
@@ -110,17 +119,9 @@ impl WindowRequest {
         let count = (0..source.len())
             .filter(|&row| classify_row(&[source], row, policy) != KernelRow::Gap)
             .count();
-        let compact_dtype = if self.preserves_i64(source.dtype()) {
-            DType::I64
-        } else {
-            DType::F64
-        };
+        let compact_dtype = self.compact_dtype(source.dtype());
         let pos_bytes = bytes::<usize>(count);
-        let vals_bytes = if compact_dtype == DType::I64 {
-            bytes::<i64>(count)
-        } else {
-            bytes::<f64>(count)
-        } + BUFFER_OWNER_BYTES;
+        let vals_bytes = compact_value_bytes(compact_dtype, count);
         Ok(Some(ObservationLayout {
             count,
             compact_dtype,
@@ -197,14 +198,21 @@ impl WindowRequest {
         options: IndicatorOptions,
     ) -> Result<u128> {
         let request = self.with_indicator_options(options);
-        let base = request.peak_bytes_for_extent(rows, dtype, other)?;
         if options.window_clock == Clock::Positions || matches!(request, Self::Ewm { .. }) {
-            return Ok(base);
+            return request.peak_bytes_for_extent(rows, dtype, other);
         }
+        request.validate_parameters()?;
         request.require_observation_trailing(other.is_some())?;
+        let base = request.peak_bytes_for_extent(rows, dtype, other)?;
+        let compact_dtype = request.compact_dtype(dtype);
+        let compact_peak = if compact_dtype == dtype {
+            base
+        } else {
+            request.peak_bytes_for_extent(rows, compact_dtype, None)?
+        };
         let pos_bytes = bytes::<usize>(rows);
-        let vals_bytes = bytes::<f64>(rows) + BUFFER_OWNER_BYTES;
-        Ok(observation_peak(rows, rows, pos_bytes, vals_bytes, base))
+        let vals_bytes = compact_value_bytes(compact_dtype, rows);
+        Ok(observation_peak(rows, rows, pos_bytes, vals_bytes, compact_peak))
     }
 
     fn run_observation_trailing(
@@ -240,17 +248,32 @@ impl WindowRequest {
         let compact_out = {
             let mut run_scope = scope.scope();
             run_scope.charge_persistent(count, layout.vals_bytes, role)?;
-            let compact_col = if layout.compact_dtype == DType::I64 {
-                let values = source.as_i64().expect("I64 column");
-                let mut compact_vals = Vec::new();
-                volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
-                compact_vals.extend(positions.iter().map(|&row| values[row]));
-                Column::i64(compact_vals)
-            } else {
-                let mut compact_vals = Vec::new();
-                volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
-                gather_f64_into(source, ObservationRows::Selected(&positions), &mut compact_vals);
-                Column::f64(compact_vals)
+            let compact_col = match layout.compact_dtype {
+                DType::I64 => {
+                    let values = source.as_i64().expect("I64 column");
+                    let mut compact_vals = Vec::new();
+                    volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
+                    compact_vals.extend(positions.iter().map(|&row| values[row]));
+                    Column::i64(compact_vals)
+                }
+                DType::I32 => {
+                    let mut compact_vals = Vec::new();
+                    volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
+                    compact_vals.extend(positions.iter().map(|&row| source.get_f64(row) as i32));
+                    Column::i32(compact_vals)
+                }
+                DType::F32 => {
+                    let mut compact_vals = Vec::new();
+                    volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
+                    compact_vals.extend(positions.iter().map(|&row| source.get_f64(row) as f32));
+                    Column::f32(compact_vals)
+                }
+                _ => {
+                    let mut compact_vals = Vec::new();
+                    volas_core::reserve_row_storage(count, role, |c| compact_vals.try_reserve_exact(c))?;
+                    gather_f64_into(source, ObservationRows::Selected(&positions), &mut compact_vals);
+                    Column::f64(compact_vals)
+                }
             };
             run_scope.mark_transient();
             let compact_out = self.run_from(&compact_col, None, 0, &mut run_scope)?;

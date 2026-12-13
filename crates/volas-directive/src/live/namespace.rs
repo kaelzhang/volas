@@ -126,11 +126,7 @@ pub fn validate_schema(frame: &LiveFrame) -> Result<()> {
 
 /// Look up an exact data label, then its directive identity on a plain [`DataFrame`].
 pub fn data_column_name_in(frame: &volas_core::DataFrame, name: &str, is_canonical: bool) -> Option<String> {
-    if frame.has_column(name) {
-        return Some(name.to_string());
-    }
-    let canonical = if is_canonical { Cow::Borrowed(name) } else { data_identity(name) };
-    frame.names().iter().find(|actual| data_identity(actual) == canonical).cloned()
+    crate::bind::data_column_name_in(frame, name, is_canonical)
 }
 
 /// Look up an exact data label, then its directive identity.

@@ -11,7 +11,7 @@ mod plan;
 #[cfg(test)]
 pub(crate) use alloc::fail_next_alloc_vec;
 pub use alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
-pub use budget::{BudgetScope, MemoryBudget};
+pub use budget::{BudgetScope, MemoryBudget, MemoryReservation};
 pub use plan::{
     hashtable_bytes, BufferKind, Lifetime, MaterializationPlan, PlanSlot, ShareKey, SharingMode,
     ValiditySpec,

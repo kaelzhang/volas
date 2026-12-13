@@ -155,6 +155,10 @@ def test_nullable_string_index_subclass_uses_public_mask_and_values():
 
 
 def test_native_string_array_with_missing_backing_falls_back(monkeypatch):
+    # Default pandas string Series (Arrow- or Python-backed) ingests cleanly
+    default_series = pd.Series(pd.array(["a", None, "c"], dtype="string"))
+    assert volas.DataFrame({"s": default_series})["s"].to_list() == ["a", volas.NA, "c"]
+
     array = pd.array(["private first", "private last"], dtype="string[python]")
     array_type = type(array)
     getattribute = array_type.__getattribute__
@@ -171,8 +175,14 @@ def test_native_string_array_with_missing_backing_falls_back(monkeypatch):
 
     monkeypatch.setattr(array, "tolist", public_values)
     monkeypatch.setattr(array_type, "__getattribute__", without_backing)
+    assert not hasattr(array, "_ndarray")
     df = volas.DataFrame({"v": array})
     assert df["v"].to_list() == ["public first", "public last"]
+    assert calls == ["tolist"]
+
+    calls.clear()
+    df_series = volas.DataFrame({"v": pd.Series(array, copy=False)})
+    assert df_series["v"].to_list() == ["public first", "public last"]
     assert calls == ["tolist"]
 
 

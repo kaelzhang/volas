@@ -766,7 +766,8 @@ pub use cells::{CellWrite, CellWrites};
 mod compact;
 mod derive;
 pub use derive::FrameSlicePlan;
-mod reduce;
+#[doc(hidden)]
+pub mod reduce;
 
 #[cfg(test)]
 mod tests;

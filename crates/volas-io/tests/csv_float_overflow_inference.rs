@@ -17,7 +17,7 @@ fn read_str(input: &str) -> DataFrame {
 #[test]
 fn read_csv_overflowing_decimal_falls_back_to_utf8_while_explicit_infinity_infers_f64() {
     let path = std::env::temp_dir().join(format!(
-        "volas_io_r12_51_overflow_vs_inf_{}.csv",
+        "volas_io_decimal_overflow_vs_inf_{}.csv",
         std::process::id()
     ));
     {

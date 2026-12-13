@@ -181,8 +181,8 @@ impl<'a> RowGroups<'a> {
         };
         let slot = mat.push(capacity.buffer_kind(output), SharingMode::Owned, Lifetime::Persistent);
         let workspace = op.numeric_reduction().filter(|_| count != 0 && dtype.is_numeric()).map(|operation| {
-            let bytes = crate::NumericFold::workspace_bytes(dtype, operation) as u64;
-            let slot = mat.push(BufferKind::Overhead { bytes: u128::from(bytes) }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
+            let bytes = crate::NumericFold::workspace_bytes(dtype, operation);
+            let slot = mat.push(BufferKind::Overhead { bytes: bytes as u128 }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
             (slot, bytes)
         });
         Ok(FoldPlan { groups: *self, source, op, options, capacity, slot, workspace })
@@ -243,7 +243,7 @@ pub struct FoldPlan<'g, 'c> {
     options: ReductionOptions,
     capacity: FoldStorage,
     slot: PlanSlot,
-    workspace: Option<(PlanSlot, u64)>,
+    workspace: Option<(PlanSlot, usize)>,
 }
 
 impl FoldPlan<'_, '_> {
@@ -251,12 +251,12 @@ impl FoldPlan<'_, '_> {
     pub fn execute(self, admitted: &mut AdmittedPlan) -> GroupResult<Column> {
         let Self { groups, source, op, options, capacity, slot, workspace } = self;
         // Numeric folds over these operations have fixed-size state. Their
-        // scratch budget is limited to the slot admitted by the caller.
-        let bytes = workspace.map_or(0, |(slot, bytes)| {
-            admitted.claim_external(slot, u128::from(bytes));
+        // scratch budget is derived from the caller's admitted plan.
+        let bytes = workspace.map_or(0usize, |(slot, bytes)| {
+            admitted.claim_external(slot, bytes as u128);
             bytes
         });
-        let mut budget = MemoryBudget::with_cap(Some(bytes));
+        let mut budget = admitted.derive_budget(bytes);
         let output = super::fold::FoldOutput { capacity, admitted, slot };
         source.reduce_groups_admitted(op, options, groups.selections(), output, &mut budget)
     }
@@ -268,7 +268,13 @@ fn bitmap(rows: usize, needed: bool) -> ValiditySpec {
 
 fn validate<'a>(groups: impl Iterator<Item = &'a [usize]>, source_len: usize) -> GroupResult<()> {
     for (i, rows) in groups.enumerate() {
-        if rows.is_empty() || rows.iter().any(|&row| row >= source_len) { return Err(group_error(i)); }
+        if rows.is_empty() {
+            return Err(group_error(i));
+        }
+        for &row in rows {
+            crate::bounds::check_pos(row, source_len, "row index")
+                .map_err(|err| (i, err))?;
+        }
     }
     Ok(())
 }

@@ -92,12 +92,15 @@ impl AdmittedWorkspace {
     #[cold]
     #[inline(never)]
     pub fn over_budget_for_spill(&self, role: &str, requested_bytes: u128) -> crate::VolasError {
+        let budget =
+            super::MemoryBudget::from_derived(self.parent_limit, self.capacity(), self.cap_source);
         let used = self.parent_limit.saturating_sub(self.capacity());
-        let total = used
-            .saturating_add(requested_bytes)
-            .max(self.parent_limit.saturating_add(1));
-        super::MemoryBudget::from_derived(self.parent_limit, self.capacity(), self.cap_source)
-            .over_limit(1, role, total)
+        let total = used.saturating_add(requested_bytes);
+        if total > self.parent_limit {
+            budget.over_limit(1, role, total)
+        } else {
+            budget.spill_over_budget_str(1, role)
+        }
     }
 
     pub(super) fn state_capacity(
@@ -303,6 +306,13 @@ pub struct AdmittedPlan {
 }
 
 impl AdmittedPlan {
+    /// Derive a sub-budget carrying this plan's real limit and cap source with
+    /// `remaining` bytes of headroom.
+    #[inline]
+    pub(crate) fn derive_budget(&self, remaining: usize) -> super::MemoryBudget {
+        super::MemoryBudget::from_derived(self.parent_limit, remaining as u128, self.cap_source)
+    }
+
     /// Redeem a workspace for staged reuse within the admitted working set.
     pub fn workspace(&mut self, slot: WorkspaceSlot) -> Result<AdmittedWorkspace> {
         self.conditional_workspace(slot, 0)

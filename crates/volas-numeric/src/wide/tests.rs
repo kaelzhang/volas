@@ -316,7 +316,7 @@ fn compress_cancellation_threshold_and_fallback_edges() {
         let w = Wide::new(1.0, 600 - k * 200);
         a.add_bounded(w);
     }
-    s.add_product(&a, &a, 1.0);
+    s.try_add_product(&a, &a, 1.0).unwrap();
     a.compress();
     s.compress();
     assert_eq!(s.try_comoment_wide_bounded(&a, &a, 1.0).unwrap().parts(), Wide::of(0.0).parts());
@@ -471,7 +471,7 @@ fn bounded_comoment_resolves_exact_half_ulp_tie_from_omitted_tail() {
     zero_a.add(Wide::new(1.0, 0));
     zero_b.add(Wide::new(1.0, 200));
     zero_b.add(Wide::new(1.0, 100));
-    zero_s.add_product(&zero_a, &zero_b, 1.0);
+    zero_s.try_add_product(&zero_a, &zero_b, 1.0).unwrap();
     zero_s.add(Wide::new(1.0, -100));
     zero_s.compress();
     assert_eq!(zero_s.word_count(), 5);
@@ -482,7 +482,7 @@ fn bounded_comoment_resolves_exact_half_ulp_tie_from_omitted_tail() {
     }
     cancel_a.compress();
     let mut cancel_s = WideSum::default();
-    cancel_s.add_product(&cancel_a, &cancel_a, 1.0);
+    cancel_s.try_add_product(&cancel_a, &cancel_a, 1.0).unwrap();
     cancel_s.add(Wide::new(1.0, 30));
     cancel_s.compress();
     let exact_cancel = cancel_s.try_comoment_numerator(&cancel_a, &cancel_a, 1.0).unwrap();
@@ -542,13 +542,13 @@ fn wide_and_widesum_auxiliary_operations_cover_all_paths() {
     for x in [1.0, 2.0, 6.0] {
         let wx = WideSum::of(x);
         let mut sq = WideSum::default();
-        sq.add_product(&wx, &wx, 1.0);
+        sq.try_add_product(&wx, &wx, 1.0).unwrap();
         s1.try_add_signed_sum(&wx, 1.0).unwrap();
         s2.try_add_scaled(&sq, 1.0).unwrap();
-        s3.add_product(&sq, &wx, 1.0);
+        s3.try_add_product(&sq, &wx, 1.0).unwrap();
     }
     let mut ss = WideSum::default();
-    ss.add_product(&s1, &s1, 1.0);
+    ss.try_add_product(&s1, &s1, 1.0).unwrap();
     let second = s2.scaled(3.0);
     let cube = s3.try_centered_cube(&s1, &second, &ss, 3.0).unwrap();
     assert_eq!(cube.mean(1), Wide::of(162.0));

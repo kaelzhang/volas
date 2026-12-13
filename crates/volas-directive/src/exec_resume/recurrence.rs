@@ -31,13 +31,19 @@ pub(super) fn cache_endpoints(
 pub fn uses_resume_cache(node: &Ast, options: IndicatorOptions) -> bool {
     let Continuation::Own(cmd) = node.continuation() else { return false; };
     let bound = super::bound(cmd);
-    super::state::obs_window::is_obs_window(&bound)
-        || typed_codec(&bound, options).is_ok_and(|codec| codec.is_some())
+    typed_codec(&bound, options).is_ok_and(|codec| codec.is_some())
 }
 
-pub(crate) fn uses_obs_window_cache(node: &Ast) -> bool {
-    let Continuation::Own(cmd) = node.continuation() else { return false; };
-    super::state::obs_window::is_obs_window(&super::bound(cmd))
+/// Single owner: whether a bound directive carries continuation state across
+/// compaction, slicing, and checkpoint replay.
+pub(crate) fn directive_carries_continuation(node: &Ast) -> bool {
+    !matches!(node.continuation(), Continuation::None)
+}
+
+/// Single owner: whether a cached column carries continuation state across
+/// compaction, slicing, and checkpoint replay.
+pub(crate) fn carries_continuation(meta: &crate::live::ComputedMeta) -> bool {
+    meta.reach.history.recursive() || directive_carries_continuation(&meta.directive)
 }
 
 pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
@@ -274,7 +280,12 @@ pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKe
         },
         ("bbw", _) => IndicatorKernel::Bollinger { period: p(0), times: 2.0, line: BollLine::Width },
         ("sum", _) => sum_kernel(p(0)),
-        ("hhv", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Max },
+        ("hhv", _) | ("donchian", Some("upper")) => {
+            IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Max }
+        }
+        ("llv", _) | ("donchian", Some("lower")) => {
+            IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Min }
+        }
         ("var", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Var { ddof: 0 } },
         ("mavp", _) => super::mavp::Mavp::new(cmd.args).kernel()?,
         _ => return Ok(None),

@@ -131,7 +131,7 @@ fn a_chain_declines_what_does_not_fit_it() {
     assert!(matches!(execute_resume(df, &node, &chain, range, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(volas_core::VolasError::Shape(_))));
     let mut words = chain.state.as_deref().unwrap().to_vec();
     words.push(0.0);
-    let longer = Checkpoint::with_state(chain.binding().clone(), words.try_into().unwrap()).unwrap();
+    let longer = Checkpoint::with_state(chain.binding().clone(), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(execute_resume(df, &node, &longer, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     assert!(execute_resume(df, &node, &chain, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 }
@@ -148,14 +148,14 @@ fn a_crsi_operand_carries_its_continuation() {
 
 #[test]
 fn chains_replay_from_a_window_checkpoint() {
-    use volas_directive::exec::{capture, replay};
+    use volas_directive::exec::{capture, replay_in_budget};
     for data in matrix::classes(120) {
         for &text in CHAINED {
             let node = parse(text).unwrap();
             let whole = values(&execute(&data.frame, &node, Default::default()).unwrap());
             for cut in [2, 40, 75, 100] {
                 let cp = capture(&data.frame, &node, cut, Default::default()).unwrap().expect(text);
-                let (got, _) = replay(&data.frame, &node, &cp, data.frame.height(), 0).unwrap().unwrap_or_else(|| panic!("{text} [{}] {cut} replay declined", data.name));
+                let (got, _) = replay_in_budget(&data.frame, &node, &cp, data.frame.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap_or_else(|| panic!("{text} [{}] {cut} replay_in_budget declined", data.name));
                 assert!(values(&got).iter().zip(&whole[cut..]).all(|(a,b)| same(*a,*b)), "{text} [{}] {cut}", data.name);
             }
         }

@@ -483,9 +483,7 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
             let point = |i: usize| {
                 let mut cp = checkpoint(row(i));
                 cp.state = Some(
-                    vec![i as f64; if growing && i >= 128 { 4097 } else { 1 }]
-                        .try_into()
-                        .unwrap(),
+                    volas_compute::StateWords::from_vec_in(vec![i as f64; if growing && i >= 128 { 4097 } else { 1 }], &mut volas_core::MemoryBudget::host_default()).unwrap(),
                 );
                 cp
             };
@@ -543,7 +541,7 @@ fn a_publication_identity_differs_from_an_unopened_independent_owner() {
 fn promoting_a_pending_boundary_preserves_its_checkpoint_owner() {
     let mut df = frame(3);
     let cp =
-        Checkpoint::with_state(binding(&df, "ema", 0, 0), vec![0.0].try_into().unwrap()).unwrap();
+        Checkpoint::with_state(binding(&df, "ema", 0, 0), volas_compute::StateWords::from_vec_in(vec![0.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     df.set_computed_pending("ema", Some(cp)).unwrap();
     assert!(df.has_computed_pending("ema", 0));
     let mut budget = MemoryBudget::host_default();

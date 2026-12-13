@@ -58,11 +58,11 @@ mod workset;
 pub(crate) use history::propagate_memory;
 pub use history::{
     capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns,
-    replay, replay_live, validate_checkpoint_record,
+    replay_in_budget, replay_live_in_budget, validate_checkpoint_record,
 };
 #[cfg(test)]
 pub use initial_state::initial_state;
-pub(crate) use recurrence::{typed_values, uses_obs_window_cache};
+pub(crate) use recurrence::typed_values;
 pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
 pub use resume::execute_resume;
 pub use state::validate_state_record_by;

@@ -72,19 +72,14 @@ impl WindowSpec {
             math.seen += 1;
             math.flat = if last_equal { math.flat.min(remaining) + 1 } else { 1 };
             math.account(newest, this, true);
-            let block_anchor = cursor
-                .last_observation
-                .is_none_or(|prev| prev / this.period != newest.row / this.period);
+            let block_anchor = newest.row.is_multiple_of(this.period);
+            let heal = block_anchor && math.flat < this.period;
             if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) {
                 if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
                     math.sums[7].add_prod(value, math.len as f64);
                     if this.exact_width != 0 { this.add_exact(&mut math.exact[1], newest, 1.0, math.len); }
                 }
-                if matches!(this.kind, WindowKind::CenterOfGravity)
-                    && expired > 0
-                    && block_anchor
-                    && (!math.sums[0].is_exact() || !math.sums[7].is_exact())
-                {
+                if heal && (!math.sums[0].is_exact() || !math.sums[7].is_exact()) {
                     let rows = (expired..old.len)
                         .map(&get)
                         .chain(std::iter::once(newest))
@@ -99,6 +94,18 @@ impl WindowSpec {
                     weighted.add_sum(&weighted_err);
                     math.sums[0] = total;
                     math.sums[7] = weighted;
+                }
+            } else if matches!(
+                this.kind,
+                WindowKind::Average(crate::raw::indicators::FiniteKind::Sma)
+                    | WindowKind::Reduction(Reduction::Sum | Reduction::Mean)
+            ) {
+                if heal && !math.sums[0].is_exact() && math.nans + math.positive + math.negative == 0 {
+                    let values = (expired..old.len)
+                        .map(&get)
+                        .chain(std::iter::once(newest))
+                        .filter_map(|row| row.values[0].filter(|x| x.is_finite()));
+                    math.sums[0] = Csum::try_of(values, Some(budget))?;
                 }
             } else if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Trima)) {
                 if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get, budget)?; }
@@ -139,8 +146,11 @@ impl WindowSpec {
                 WindowKind::StandardDeviation { .. }
                     | WindowKind::Reduction(Reduction::Var { .. } | Reduction::Std { .. } | Reduction::Sem { .. })
             ) {
-                if expired > 0
-                    && block_anchor
+                let newest_abs = newest.values[0].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
+                let old_finite = old.sums[0].is_finite() && old.sums[1].is_finite();
+                if math.flat < this.period
+                    && (newest_abs * newest_abs).is_finite()
+                    && (block_anchor || (expired > 0 && old_finite))
                     && (!math.sums[0].is_exact() || !math.sums[1].is_exact() || !math.sums[5].is_exact())
                 {
                     let values = (expired..old.len)
@@ -157,8 +167,19 @@ impl WindowSpec {
                 this.kind,
                 WindowKind::Correlation | WindowKind::Reduction(Reduction::Corr | Reduction::Cov { .. })
             ) {
-                if expired > 0
-                    && block_anchor
+                let nx = newest.values[0].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
+                let ny = newest.values[1].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
+                let newest_finite = (nx * nx).is_finite() && (ny * ny).is_finite() && (nx * ny).is_finite();
+                let leaving_exceeds = (0..expired).any(|i| {
+                    let row = get(i);
+                    row.values[0].filter(|v| v.is_finite()).is_some_and(|v| v.abs() > nx)
+                        || row.values[1].filter(|v| v.is_finite()).is_some_and(|v| v.abs() > ny)
+                });
+                let old_finite = old.sums[1].is_finite()
+                    && old.sums[3].is_finite()
+                    && old.sums[4].is_finite();
+                if newest_finite
+                    && (block_anchor || (old_finite && leaving_exceeds))
                     && !math.sums.iter().all(Csum::is_exact)
                 {
                     let pairs = (expired..old.len)
@@ -176,8 +197,7 @@ impl WindowSpec {
                     math.sums = Csum::try_of_rows(pairs, Some(budget))?;
                 }
             } else if matches!(this.kind, WindowKind::VolumeWeightedAverage) {
-                if expired > 0
-                    && block_anchor
+                if heal
                     && (!math.sums[2].is_exact() || !math.sums[4].is_exact() || !math.sums[6].is_exact())
                 {
                     let rows = (expired..old.len)
@@ -340,8 +360,8 @@ impl WindowSpec {
                     outer.add(crate::raw::kernels::mean_from_sum(inner, inner_width, || (len - inner_width..len).map(&next), budget)?);
                 }
             } else {
-                *inner = Csum::of((len.saturating_sub(inner_width)..len).map(&next));
-                *leading = Csum::of((0..len.min(inner_width)).map(&next));
+                *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), Some(budget))?;
+                *leading = Csum::try_of((0..len.min(inner_width)).map(&next), Some(budget))?;
                 *outer = Csum::default();
                 WindowSpec::visit_triangle_inner_means(inner_width, len, next, budget, |mean| outer.add(mean))?;
                 *outer = if outer.is_exact() {
@@ -350,11 +370,22 @@ impl WindowSpec {
                     WindowSpec::recover_triangle_sum(inner_width, len, next, budget)?
                 };
             }
-            if !inner.is_exact() || !inner.is_finite() {
-                *inner = Csum::of((len.saturating_sub(inner_width)..len).map(&next));
-            }
-            if !leading.is_exact() || !leading.is_finite() {
-                *leading = Csum::of((0..len.min(inner_width)).map(&next));
+            if newest.row.is_multiple_of(this.period) {
+                if !inner.is_exact() || !inner.is_finite() {
+                    *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), Some(budget))?;
+                }
+                if !leading.is_exact() || !leading.is_finite() {
+                    *leading = Csum::try_of((0..len.min(inner_width)).map(&next), Some(budget))?;
+                }
+                if (!outer.is_exact() || !outer.is_finite()) && len >= inner_width {
+                    let mut rebuilt = Csum::default();
+                    WindowSpec::visit_triangle_inner_means(inner_width, len, next, budget, |mean| rebuilt.add(mean))?;
+                    *outer = if rebuilt.is_exact() {
+                        rebuilt.canonical()
+                    } else {
+                        WindowSpec::recover_triangle_sum(inner_width, len, next, budget)?
+                    };
+                }
             }
             Ok(())
         }

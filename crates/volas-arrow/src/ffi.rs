@@ -9,11 +9,11 @@ use arrow_array::OffsetSizeTrait;
 use arrow_buffer::bit_chunk_iterator::UnalignedBitChunk;
 use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
-use volas_core::{Column, Result, TextCastPrice, VolasError};
+use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 
 use crate::align::{present, View};
 use crate::arrow_error;
-use crate::import::{column_from_imported, Imported};
+use crate::import::{column_from_imported, column_from_imported_in_budget, Imported};
 use crate::ImportOptions;
 
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
@@ -477,13 +477,31 @@ pub(crate) fn validate_imported(data: ArrayData) -> Result<ArrayData> {
 /// inside its inline payload or a declared data buffer; null slots are skipped
 /// because the Arrow columnar format leaves their view bytes unspecified.
 fn string_views_valid(data: &ArrayData) -> Result<()> {
-    let views = &data.buffers()[0].typed_data::<u128>()[data.offset()..data.offset() + data.len()];
+    let raw = data.buffers()[0].as_slice();
+    let start = data
+        .offset()
+        .checked_mul(16)
+        .ok_or_else(|| VolasError::Value("malformed Arrow array: views offset overflows usize".into()))?;
+    let end = data
+        .offset()
+        .checked_add(data.len())
+        .and_then(|n| n.checked_mul(16))
+        .filter(|&e| e <= raw.len())
+        .ok_or_else(|| {
+            VolasError::Value(format!(
+                "malformed Arrow array: views window {}..+{} lies outside {}-byte buffer",
+                data.offset(),
+                data.len(),
+                raw.len()
+            ))
+        })?;
+    let views = raw[start..end].chunks_exact(16);
     let data_buffers = &data.buffers()[1..];
-    for (i, &view) in views.iter().enumerate() {
+    for (i, chunk) in views.enumerate() {
         if data.is_null(i) {
             continue;
         }
-        let bytes = view.to_ne_bytes();
+        let bytes: [u8; 16] = chunk.try_into().expect("16-byte view chunk");
         let decoded = View::decode(bytes);
         let len = decoded.len as usize;
         let payload = if decoded.is_inline() {
@@ -545,12 +563,29 @@ fn string_offsets_in_range<O: OffsetSizeTrait>(data: &ArrayData) -> Result<()> {
 /// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
 /// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
 /// all producer aliases must remain immutable for the borrow lifetime.
-pub unsafe fn column_from_c_capsules_with(
+#[cfg(test)]
+pub(crate) unsafe fn column_from_c_capsules_with(
     array: *mut c_void,
     schema: *const c_void,
     options: ImportOptions,
 ) -> Result<Column> {
     ArrowInput::from_c_capsules(array, schema)?.into_column(options)
+}
+
+/// Consume live capsule payloads into a `Column`, charging directly against
+/// `budget` and reporting its real cap (ignoring `options.max_bytes` when `None`).
+///
+/// # Safety
+/// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
+/// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
+/// all producer aliases must remain immutable for the borrow lifetime.
+pub unsafe fn column_from_c_capsules_in_budget(
+    array: *mut c_void,
+    schema: *const c_void,
+    options: ImportOptions,
+    budget: &mut MemoryBudget,
+) -> Result<Column> {
+    ArrowInput::from_c_capsules(array, schema)?.into_column_in_budget(options, budget)
 }
 
 /// An Arrow array taken out of the two PyCapsule payload pointers of the
@@ -597,7 +632,9 @@ impl ArrowInput {
     /// copies it.
     ///
     /// # Safety
-    /// Payloads must satisfy `column_from_c_capsules_with`'s safety condition.
+    /// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
+    /// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
+    /// all producer aliases must remain immutable for the borrow lifetime.
     pub unsafe fn from_c_capsules(
         array: *mut c_void,
         schema: *const c_void,
@@ -666,6 +703,17 @@ impl ArrowInput {
     /// Import the array, under the crate's ownership contract for `options.copy`.
     pub fn into_column(self, options: ImportOptions) -> Result<Column> {
         column_from_imported(self.imported, options)
+    }
+
+    /// Import the array under the crate's ownership contract for `options.copy`,
+    /// charging directly against `budget` and reporting its real cap (ignoring
+    /// `options.max_bytes` when `None`).
+    pub fn into_column_in_budget(
+        self,
+        options: ImportOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Column> {
+        column_from_imported_in_budget(self.imported, options, budget)
     }
 }
 

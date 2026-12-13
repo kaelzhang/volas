@@ -860,7 +860,10 @@ choose exactly what to write — e.g. the raw columns only. Like every bulk read
 or it raises while a cached column is stale.
 
 Every shape reads back with `read_csv` (`index_col=0` when the index is written, preserving a blank index name):
-every row, column and missing value, with 0, 1 or more data columns. A record of a
+every row, column and missing value, with 0, 1 or more data columns. As in pandas,
+CSV does not distinguish a valid empty string (`""`) or text equal to `na_rep` from
+a missing value: because `read_csv` treats an empty field (and any configured NA
+token) as missing, those string cells read back as `volas.NA`. A record of a
 single empty field — for example, `na_rep=""` in a one-column `index=False`
 export, or the header of an unnamed index with no column — is written `""`, as pandas writes it,
 never as an empty line a reader would skip. With `index=False` and no column

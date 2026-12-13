@@ -180,9 +180,10 @@ pub fn read_csv(
             "tz / date_unit require index_col (the column to use as the datetime index)",
         ));
     }
-    if let Some(unit) = date_unit {
-        volas_core::datetime::validate_epoch_unit(unit).map_err(pyerr)?;
-    }
+    let epoch_unit = date_unit
+        .map(volas_io::EpochUnit::parse)
+        .transpose()
+        .map_err(pyerr)?;
 
     // `header`: omitted / `True` -> the first row is the header; `None` / `False`
     // -> no header (columns named "0".."n-1"). This matches pandas for the
@@ -209,8 +210,8 @@ pub fn read_csv(
         .as_ref()
         .filter(|_| tzv.is_some() || date_unit.is_some())
     {
-        let parse = match date_unit {
-            Some(unit) => DateParse::Epoch(copy_option(unit, "CSV date unit")?),
+        let parse = match epoch_unit {
+            Some(unit) => DateParse::Epoch(unit),
             None => DateParse::Text(tzv.clone().unwrap_or_default()),
         };
         if let Some((_, entry)) = dates.iter_mut().find(|(label, _)| label == name) {

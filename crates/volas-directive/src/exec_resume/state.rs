@@ -5,7 +5,6 @@ use volas_compute::decode_state_count;
 use volas_compute::IndicatorOptions;
 
 pub(crate) mod inline;
-pub(crate) mod obs_window;
 mod points;
 pub(crate) mod ring;
 pub(super) use points::{FramedBatch, FramedPoints};
@@ -75,9 +74,6 @@ pub(super) fn validate_words(
                 return Err(invalid());
             }
             return Ok(());
-        }
-        if obs_window::is_obs_window(&cmd) {
-            return obs_window::validate_words(&cmd, options, since, end, len, word_at);
         }
     }
     if let Continuation::Chain(plan) = node.continuation() {
@@ -209,9 +205,6 @@ pub(super) fn configured(
     match node.continuation() {
         Continuation::Own(cmd) => {
             let bound = super::bound(cmd);
-            if obs_window::is_obs_window(&bound) {
-                return obs_window::configured(&bound, words, options);
-            }
             let Some(math) = typed_words(words) else {
                 return false;
             };

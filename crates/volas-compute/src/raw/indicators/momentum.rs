@@ -216,7 +216,7 @@ fn imi_slide<const BOUNDED: bool>(
             imi_value(up, down)
         } else {
             imi_read(open, close, period, today, [up, down], &mut wide, budget)
-                .map_err(|err| crate::admission::spill_error(workspace, "intraday momentum recovery", err))?
+                .map_err(|_| crate::admission::spill_error(workspace, "intraday momentum recovery"))?
         };
         // SAFETY: `today < n`, the buffer's length.
         unsafe { out.set(today, value) };
@@ -251,7 +251,6 @@ fn imi_nonfinite(
         crate::admission::spill_error(
             workspace,
             "intraday momentum recovery",
-            volas_numeric::SpillExhausted,
         )
     };
     let mut slide = Slide::at(origin);
@@ -343,13 +342,12 @@ pub(crate) fn imi_step_at(
         return Err(crate::admission::spill_error(
             workspace,
             "intraday momentum recovery",
-            volas_numeric::SpillExhausted,
         ));
     }
     let [up, down] = sums;
     let value = if (up + down).is_infinite() {
         imi_wide_at(get, period, row, &mut None, Some(&spill))
-            .map_err(|err| crate::admission::spill_error(workspace, "intraday momentum recovery", err))?
+            .map_err(|_| crate::admission::spill_error(workspace, "intraday momentum recovery"))?
     } else {
         imi_value(up, down)
     };

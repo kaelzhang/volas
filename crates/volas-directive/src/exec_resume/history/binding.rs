@@ -195,6 +195,9 @@ pub fn validate_checkpoint_record(
         }
         return state::validate_state_record_by(node, key, options, since, binding, words.len(), |i| words[i]);
     }
+    if !super::raw_supported(node, options) {
+        return Err(invalid());
+    }
     let mut expected = checkpoint_raw_columns(node).ok_or_else(invalid)?;
     if point.raw_span() != Some((since, binding.covered.end))
         || point.raw.len() != expected.len()
@@ -214,7 +217,10 @@ pub fn validate_checkpoint_record(
 /// The data column names a raw (unseeded) checkpoint of `node` carries, or `None`
 /// when `node` has no continuation and therefore never carries a checkpoint.
 pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
-    if !supported(node) {
+    let allows_raw = supported(node)
+        || (crate::lookback::history(node) == crate::spec::History::Window
+            && crate::lookback::lookback(node) > 0);
+    if !allows_raw {
         return None;
     }
     let mut seen = HashSet::new();

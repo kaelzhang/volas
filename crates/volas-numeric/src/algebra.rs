@@ -5,8 +5,7 @@ use std::cmp::Ordering;
 use crate::exact::{Center, Csum};
 use crate::ieee::{BAND_LIMIT, binade, shift, two_sum};
 use crate::scale::widened;
-use crate::wide::{Wide, WideExpansion, WideSum};
-use crate::SpillExhausted;
+use crate::wide::{Wide, WideSum};
 
 const INFINITE: u64 = f64::INFINITY.to_bits();
 
@@ -153,21 +152,6 @@ fn relative_change_overflow(current: f64, prior: f64, difference: f64) -> f64 {
     } else {
         difference / prior
     }
-}
-
-/// Difference from a mean given the exact sum of `count` finite values,
-/// forwarding `sum.budget()` so expansion spills stay within the caller's allowance.
-#[cold]
-pub fn try_value_minus_mean(
-    value: f64,
-    sum: &WideExpansion<'_>,
-    count: usize,
-) -> Result<f64, SpillExhausted> {
-    let divisor = Wide::of(count as f64);
-    let mut num = WideExpansion::with_budget(sum.budget());
-    num.try_add_float_product(divisor, Wide::of(value))?;
-    num.try_add_signed_sum(sum, -1.0)?;
-    num.try_divided_by(divisor)
 }
 
 /// Exact `value - mean(window)` using the window sum's two-word center, falling

@@ -37,7 +37,7 @@ fn scalar_windows(
         let mut sum = SlidingWideSum::new(period);
         let mut peak = 0;
         for i in 0..n {
-            sum.step(i, |j| Wide::of(data[j]));
+            sum.try_step(i, |j| Wide::of(data[j])).unwrap();
             peak = peak.max(sum.finite_expansion().expect("compact input domain").word_count());
             if read {
                 emit(

@@ -60,7 +60,7 @@ fn binding(frame: &LiveFrame, name: &str, since: usize, at: usize) -> Checkpoint
 }
 
 fn state_at(frame: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoint {
-    Checkpoint::with_state(binding(frame, name, 0, at), words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state(binding(frame, name, 0, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 fn anchor_binding(at: usize) -> CheckpointBinding {
@@ -384,7 +384,7 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
             fail_at,
             ..Allocations::default()
         });
-        let result = frame.take_computed_pending("ema", 0);
+        let result = frame.take_computed_pending_in("ema", 0, &mut volas_core::MemoryBudget::host_default());
         ALLOCATIONS.set(Allocations::default());
         assert!(
             matches!(result, Err(VolasError::Memory(_))),
@@ -392,7 +392,7 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
         );
         assert!(frame.has_computed_pending("ema", 0));
     }
-    assert_eq!(frame.take_computed_pending("ema", 0).unwrap(), Some(point));
+    assert_eq!(frame.take_computed_pending_in("ema", 0, &mut volas_core::MemoryBudget::host_default()).unwrap(), Some(point));
     assert!(!frame.has_computed_pending("ema", 0));
     assert!(alias.has_computed_pending("ema", 0));
 }

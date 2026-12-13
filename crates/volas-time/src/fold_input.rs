@@ -28,12 +28,9 @@ pub(crate) struct FoldLayout {
 pub(crate) fn single_row_slice<'a>(
     frame: &'a DataFrame,
     row: usize,
-    out_of_bounds: impl FnOnce() -> VolasError,
     budget: &mut MemoryBudget,
 ) -> Result<Cow<'a, DataFrame>> {
-    if row >= frame.height() {
-        return Err(out_of_bounds());
-    }
+    volas_core::bounds::check_pos(row, frame.height(), "forming bar row")?;
     if frame.height() == 1 {
         Ok(Cow::Borrowed(frame))
     } else {

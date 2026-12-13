@@ -479,7 +479,9 @@ impl LiveFrame {
     pub(crate) fn cold_stale_computed_names(&self) -> Vec<Arc<str>> {
         let height = self.frame.height();
         let cold = |meta: &ComputedMeta| {
-            meta.first_present.is_none() && meta.valid_rows < height && meta.lost.is_none()
+            meta.first_present.is_none()
+                && meta.valid_rows < height
+                && (meta.lost.is_none() || !meta.reach.history.recursive())
         };
         if !self.computed.values().any(cold) {
             return Vec::new();

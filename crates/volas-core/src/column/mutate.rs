@@ -261,27 +261,19 @@ impl Column {
     #[doc(hidden)]
     pub fn assignable(&self, values: &Column, budget: &mut MemoryBudget) -> Result<Column> {
         let to = self.dtype();
-        if to.is_numeric() && matches!(values.dtype(), DType::Utf8 | DType::Datetime) {
-            return Err(VolasError::DType(format!(
-                "cannot assign {} values into a {} column",
-                values.dtype(),
-                to
-            )));
+        let from = values.dtype();
+        if !to.accepts_write_from(from) {
+            return Err(VolasError::DType(match to {
+                DType::Bool => format!("expected a bool column, got {from}"),
+                DType::Utf8 => format!("cannot select a {from} column as str"),
+                DType::Datetime => format!("cannot select a {from} column as datetime"),
+                _ => format!("cannot assign {from} values into a {to} column"),
+            }));
         }
-        let kind = |want: &str| {
-            Err(VolasError::DType(match want {
-                "bool" => format!("expected a bool column, got {}", values.dtype()),
-                _ => format!("cannot select a {} column as {want}", values.dtype()),
-            }))
-        };
-        match (&self.data, &values.data) {
-            (ColumnValues::Bool(_), ColumnValues::Bool(_))
-            | (ColumnValues::Str(_), ColumnValues::Str(_))
-            | (ColumnValues::Datetime(_), ColumnValues::Datetime(_)) => Ok(values.clone()),
-            (ColumnValues::Bool(_), _) => kind("bool"),
-            (ColumnValues::Str(_), _) => kind("str"),
-            (ColumnValues::Datetime(_), _) => kind("datetime"),
-            _ => values.convert_lossless(to, budget),
+        if to == from {
+            Ok(values.clone())
+        } else {
+            values.convert_lossless(to, budget)
         }
     }
 

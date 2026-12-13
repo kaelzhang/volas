@@ -168,14 +168,6 @@ pub(crate) fn col_to_series(s: &Series, data: Column) -> PyResult<PySeries> {
     })
 }
 
-/// The pandas `describe` row labels (the index of a describe result).
-pub(crate) fn describe_labels() -> Vec<String> {
-    ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
-}
-
 /// A Series `+ - *` op against `other` (scalar / aligned Series), dtype-preserving
 /// via the typed [`Column::binary`]. `swap` puts `other` on the left (the reflected
 /// `__radd__` etc.). True division is separate ([`series_div`], always float).
@@ -222,31 +214,7 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
         py.detach(|| data.compare(&values, op)).map_err(pyerr)?
     } else {
         let scalar = CellScalar::of(other)?;
-        if data.dtype() == DType::Utf8 {
-            if let Some(text) = scalar.text()? {
-                let text = text.to_cow()?;
-                let text_ref: &str = &text;
-                return col_to_series(s, py.detach(|| data.compare_str_scalar(text_ref, op)).map_err(pyerr)?);
-            }
-        }
-        if data.dtype() == DType::Datetime {
-            if let Some(text) = scalar.text()? {
-                let text = text.to_cow()?;
-                let text_ref: &str = &text;
-                return col_to_series(s, py.detach(|| compare_datetime_text(data, text_ref, op))?);
-            }
-        }
-        let cell = scalar.comparison(data.dtype())?;
-        py.detach(|| {
-            data.compare(
-                Operand::Cell {
-                    cell: &cell,
-                    reflected: false,
-                },
-                op,
-            )
-        })
-        .map_err(pyerr)?
+        scalar.compare_column_detached(py, data, op)?
     };
     col_to_series(s, out)
 }

@@ -343,31 +343,19 @@ fn pickle_checkpoint_words(
 impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let frame = self.inner.frame();
-        let mut continuation = self.inner.continuation().map_err(pyerr)?;
-        if !continuation.computed.is_empty() {
+        let continuation = self.inner.continuation().map_err(pyerr)?;
+        if !continuation.computed.is_empty() && !continuation.stale_by_write {
             let empty = self
                 .inner
                 .data_frame()
                 .map_err(pyerr)?
                 .slice_rows(0, 0, SliceMode::ReadOnly)
                 .map_err(pyerr)?;
-            for column in &mut continuation.computed {
+            for column in &continuation.computed {
                 let name = &column.name;
                 let held = frame.column(name).map_err(pyerr)?.dtype();
-                let stale_cold = continuation.stale_by_write
-                    && column.valid_rows == 0
-                    && column.state.is_none()
-                    && column.state_before_last.is_none()
-                    && column.checkpoint.is_none();
-                let (_, _, key) = rebind(
-                    &empty,
-                    name,
-                    (!continuation.stale_by_write).then_some(held),
-                    column.options,
-                )?;
-                if stale_cold {
-                    column.binding_key = key;
-                } else if !continuation.stale_by_write && key != column.binding_key {
+                let (_, _, key) = rebind(&empty, name, Some(held), column.options)?;
+                if key != column.binding_key {
                     return Err(malformed(&format!(
                         "the cached column {name:?} has a mismatched binding key"
                     )));
@@ -531,7 +519,7 @@ impl PyDataFrame {
             .iter()
             .map(|(n, _)| frame_plan.dtype_of(n).expect("computed column exists"))
             .collect();
-        let mut history_dtypes = data_dtypes;
+        let history_dtypes = data_dtypes;
         let lead_plan = LeadPlan::admit(
             &entry(state, "lead")?,
             lead_rows,
@@ -543,11 +531,6 @@ impl PyDataFrame {
         let mut computed_plans = Vec::with_capacity(raw_computed.len());
         for (name, dict) in raw_computed {
             let options = read_options(&entry(&dict, "options")?)?;
-            let stale_cold = stale_by_write
-                && read_count(&dict, "valid_rows")? == 0
-                && entry(&dict, "state")?.is_none()
-                && entry(&dict, "state_before_last")?.is_none()
-                && entry(&dict, "checkpoint")?.is_none();
             let held = (!stale_by_write)
                 .then(|| frame_plan.dtype_of(&name))
                 .flatten();
@@ -557,13 +540,13 @@ impl PyDataFrame {
                 name.clone(),
                 &directive,
                 &key,
-                stale_by_write && !stale_cold,
+                stale_by_write,
                 options,
                 height,
                 origin,
                 held_end,
                 &source_history,
-                &mut history_dtypes,
+                &history_dtypes,
                 budget,
             )?;
             bound.insert(name, (directive, reach));

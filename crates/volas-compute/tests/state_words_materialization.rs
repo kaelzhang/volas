@@ -2,7 +2,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Arc;
 
 use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
 use volas_compute::{StateWordArena, StateWords};
@@ -340,7 +339,8 @@ fn an_owned_checkpoint_does_not_retain_excess_word_capacity() {
     let mut words = Vec::with_capacity(8_192);
     words.extend([-0.0, f64::from_bits(0x7ff8000000000123)]);
     let original = words.as_ptr();
-    let point = StateWords::try_from(words).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let point = StateWords::from_vec_in(words, &mut budget).unwrap();
     assert_ne!(point.as_ptr(), original);
     assert_eq!(point[0].to_bits(), (-0.0f64).to_bits());
     assert_eq!(point[1].to_bits(), 0x7ff8000000000123);
@@ -369,15 +369,17 @@ fn an_arena_can_publish_under_a_later_phase_of_its_plan() {
 }
 
 #[test]
-fn an_external_checkpoint_pair_borrows_one_backing_block_during_the_copy() {
-    let values = Arc::new(vec![1.0, -0.0, 3.0]);
-    let after = StateWords::from_shared(values.clone(), 1..3)
-        .unwrap()
-        .unwrap();
-    let before = StateWords::from_shared(values, 0..1).unwrap().unwrap();
+fn an_arena_checkpoint_pair_borrows_one_backing_block_during_the_copy() {
+    let space = workspace(1024);
+    let mut arena = StateWordArena::try_with_uniform_workspace(2, 3, space.with_resident(0)).unwrap();
+    arena.try_write(1, |words| { words.push(1.0)?; Ok(true) }).unwrap();
+    arena.try_write(2, |words| { words.extend_from_slice(&[-0.0, 3.0])?; Ok(true) }).unwrap();
+    let published = arena.finish_in(&space).unwrap();
+    let (before, after) = (&published[0], &published[1]);
+    assert_eq!(before.identity(), after.identity());
     let mut budget = MemoryBudget::host_default();
     ALLOCATIONS.set(Allocations::default());
-    let (after, before) = StateWords::copy_pair(&after, Some(&before), &mut budget).unwrap();
+    let (after, before) = StateWords::copy_pair(after, Some(before), &mut budget).unwrap();
     let measured = ALLOCATIONS.replace(Allocations::default());
     assert_eq!(after[0].to_bits(), (-0.0f64).to_bits());
     assert_eq!(after[1], 3.0);
@@ -391,27 +393,16 @@ fn checkpoint_word_admission_propagates_a_declined_workspace() {
     for capacity in [1, 8192] {
         let mut words = Vec::with_capacity(capacity);
         words.push(2.0);
+        let mut budget = MemoryBudget::host_default();
         ALLOCATIONS.set(Allocations {
             fail_at: 1,
             ..Allocations::default()
         });
-        let result = StateWords::try_from(words);
+        let result = StateWords::from_vec_in(words, &mut budget);
         ALLOCATIONS.set(Allocations::default());
         assert!(
             matches!(result, Err(VolasError::Memory(_))),
             "capacity {capacity}"
         );
     }
-
-    let mut words = Vec::with_capacity(8192);
-    words.push(2.0);
-    let source = Arc::new(words);
-    ALLOCATIONS.set(Allocations {
-        fail_at: 1,
-        ..Allocations::default()
-    });
-    let result = StateWords::from_shared(source.clone(), 0..1);
-    ALLOCATIONS.set(Allocations::default());
-    assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(source.as_slice(), &[2.0]);
 }

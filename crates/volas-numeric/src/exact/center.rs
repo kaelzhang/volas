@@ -4,7 +4,6 @@ use std::ops::{Add, Mul, Neg, Sub};
 
 use super::ExactExpansion;
 use crate::ieee::{compensated_add, mean_of_words, shift, two_diff, two_prod, two_sum};
-use crate::partials::ordinary;
 use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
@@ -258,13 +257,6 @@ impl Center {
         }
     }
 
-    /// Build the center from a sample in source order. Use the complete
-    /// expansion if the ordinary accumulator cannot hold the sum in two words.
-    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    pub fn of(values: impl Iterator<Item = f64> + Clone) -> Self {
-        ordinary(Self::try_of(values, None))
-    }
-
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of(
         values: impl Iterator<Item = f64> + Clone,
@@ -386,12 +378,12 @@ mod tests {
 
         // Force exact expansion fallback (`sum_words`) when compensated_add loses exactness.
         let wide_gap = [1e40, 1e20, 1.0, -1e40, -1e20, 0.0, 0.0, 0.0];
-        let c = Center::of(wide_gap.iter().copied());
+        let c = Center::try_of(wide_gap.iter().copied(), None).unwrap();
         assert_eq!(c.high(), 0.125);
         assert_eq!(c.low(), 0.0);
-        let (s2, s3, m3) = Center::of([1.0, 2.0, 6.0].into_iter()).third_powers([1.0, 2.0, 6.0].into_iter());
+        let (s2, s3, m3) = Center::try_of([1.0, 2.0, 6.0].into_iter(), None).unwrap().third_powers([1.0, 2.0, 6.0].into_iter());
         assert!((s2 - 14.0).abs() < 1e-12 && (s3 - 18.0).abs() < 1e-12 && m3 >= s3.abs());
-        let (f2, f4) = Center::of([1.0, 2.0, 3.0].into_iter()).fourth_powers([1.0, 2.0, 3.0].into_iter());
+        let (f2, f4) = Center::try_of([1.0, 2.0, 3.0].into_iter(), None).unwrap().fourth_powers([1.0, 2.0, 3.0].into_iter());
         assert!((f2 - 2.0).abs() < 1e-12 && (f4 - 2.0).abs() < 1e-12);
     }
 }

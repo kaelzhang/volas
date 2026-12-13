@@ -219,6 +219,9 @@ impl Column {
     /// deduplicated [`CellKey`] lookup set.
     #[doc(hidden)]
     pub fn isin_many(&self, values: &[Column], budget: &mut MemoryBudget) -> Result<Column> {
+        for probe in values {
+            super::pair::Pair::of(self, Operand::Column(probe)).check_comparable()?;
+        }
         let mut seen = crate::SeededHashSet::<CellKey<'_>>::default();
         let mut has_na = false;
         let probe_len: usize = values.iter().map(Column::len).sum();

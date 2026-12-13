@@ -198,7 +198,8 @@ fn kama_step<const BOUNDED: bool>(
 }
 
 fn volatility(window: &[f64]) -> Csum {
-    Csum::of(window.array_windows().map(|&[prev, price]| price_change(prev, price)))
+    Csum::try_of(window.array_windows().map(|&[prev, price]| price_change(prev, price)), None)
+        .expect("unbudgeted expansion cannot exhaust spill budget")
 }
 
 /// Fit each difference and their sum before reading the scale-free efficiency.
@@ -214,7 +215,8 @@ fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
     let scale = volas_numeric::algebra::fit(2 * (len - 1));
     let price = |i: usize| at(i) * scale;
     let period_roc = price(len - 1) - price(0);
-    let sum = Csum::of((1..len).map(|i| (price(i) - price(i - 1)).abs()));
+    let sum = Csum::try_of((1..len).map(|i| (price(i) - price(i - 1)).abs()), None)
+        .expect("unbudgeted expansion cannot exhaust spill budget");
     kama_sc(period_roc, sum.value())
 }
 
@@ -285,7 +287,11 @@ fn kama_window_step(prior: &[f64], newest: f64, state: &[f64]) -> Option<(KamaSt
     let newest_change = price_change(last, newest);
     k.sum_roc1.slide(price_change(oldest, start), newest_change);
     if !k.sum_roc1.is_exact() {
-        k.sum_roc1 = Csum::of(window.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)));
+        k.sum_roc1 = Csum::try_of(
+            window.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),
+            None,
+        )
+        .expect("unbudgeted expansion cannot exhaust spill budget");
     }
     let sc = kama_sc_for::<false>(newest, start, k.sum_roc1.value(), || {
         kama_sc_wide_by(window.len() + 1, |i| window.get(i).copied().unwrap_or(newest))
@@ -301,9 +307,11 @@ pub(super) fn kama_seed_scaled(
 ) -> Option<(f64, ScalePower)> {
     let (&start, &seed_price) = (seed_prior.first()?, seed_prior.last()?);
     let newest_change = price_change(seed_price, newest);
-    let sum_roc1 = Csum::of(
+    let sum_roc1 = Csum::try_of(
         seed_prior.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),
-    );
+        None,
+    )
+    .expect("unbudgeted expansion cannot exhaust spill budget");
     let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
         kama_sc_wide_by(seed_prior.len() + 1, |i| seed_prior.get(i).copied().unwrap_or(newest))
     });

@@ -567,7 +567,7 @@ fn composite_step_declines_mama_shift_past_admitted_spread() {
     let spread = state.len() - 5 - 4;
     state[spread..spread + 2].copy_from_slice(&volas_numeric::scale::ScalePower::from_exponent(1095).encode());
     state[spread + 2..spread + 4].fill(0.0);
-    let point = Checkpoint::with_state(prior.binding().clone(), state.try_into().unwrap()).unwrap();
+    let point = Checkpoint::with_state(prior.binding().clone(), volas_compute::StateWords::from_vec_in(state, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert!(valid(&node, &point), "crafted spread=-1095 must be admitted");
 
     let mut budget = MemoryBudget::host_default();

@@ -41,7 +41,9 @@ fn str_index_in_budget(names: &[String], scope: &mut BudgetScope<'_>) -> Result<
     Index::new_in_budget(None, IndexKind::Str(builder.finish()), scope)
 }
 
-const DESCRIBE_LABELS: [&str; 8] = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"];
+/// Row labels emitted by [`Column::describe`] and [`DataFrame::describe`].
+#[doc(hidden)]
+pub const DESCRIBE_LABELS: [&str; 8] = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"];
 
 impl Column {
     /// Summarize a numeric (including `bool`) column into the 8-row `describe`

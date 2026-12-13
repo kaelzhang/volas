@@ -19,7 +19,7 @@ fn anchor_binding(at: usize) -> CheckpointBinding {
 }
 
 fn point(at: usize, value: f64) -> Checkpoint {
-    Checkpoint::with_state(anchor_binding(at), vec![value].try_into().unwrap()).unwrap()
+    Checkpoint::with_state(anchor_binding(at), volas_compute::StateWords::from_vec_in(vec![value], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
 }
 
 fn anchor_frame(rows: usize) -> LiveFrame {
@@ -61,27 +61,27 @@ fn a_regular_batch_appends_to_sparse_history_without_replacing_existing_points()
         .unwrap();
     assert_eq!(
         anchors.nearest(10).unwrap().state,
-        Some(vec![1.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(
         anchors.nearest(20).unwrap().state,
-        Some(vec![2.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(
         anchors.nearest(510).unwrap().state,
-        Some(vec![2.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(
         anchors.nearest(511).unwrap().state,
-        Some(vec![3.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(
         anchors.nearest(1023).unwrap().state,
-        Some(vec![4.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![4.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(
         anchors.nearest(usize::MAX).unwrap().state,
-        Some(vec![5.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![5.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
 }
 
@@ -128,7 +128,7 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
     assert_eq!(anchors.nearest(usize::MAX).unwrap().at, 2559);
     assert_eq!(
         anchors.nearest(1535).unwrap().state,
-        Some(vec![2.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     anchors.keep(point(1200, 5.0)).unwrap(); // invalidate the grid; ordered fallback finds it
     assert_eq!(anchors.nearest(1400).unwrap().at, 1200);
@@ -192,7 +192,7 @@ fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() 
     target.keep_all(vec![point(2047, 6.0)]).unwrap();
     assert_eq!(
         target.nearest(1023).unwrap().state,
-        Some(vec![2.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     let retained = target.nearest(2047).unwrap();
     // Overlap preserves the existing point while an off-grid insertion switches
@@ -202,14 +202,14 @@ fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() 
         .unwrap();
     assert_eq!(
         target.nearest(1535).unwrap().state,
-        Some(vec![5.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![5.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(target.nearest(1700).unwrap().at, 1600);
     drop(source);
     drop(target);
     assert_eq!(
         retained.into_owned().unwrap().state,
-        Some(vec![6.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![6.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
 }
 
@@ -225,7 +225,7 @@ fn shared_checkpoint_row_metadata_matches_its_opaque_payload_across_owners() {
         let at = cp.at;
         assert_eq!(
             cp.into_owned().unwrap().state,
-            Some(vec![at as f64].try_into().unwrap())
+            Some(volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap())
         );
     }
     let anchors = Anchors::default();
@@ -245,7 +245,7 @@ fn shared_checkpoint_row_metadata_matches_its_opaque_payload_across_owners() {
             let at = cp.at;
             assert_eq!(
                 cp.into_owned().unwrap().state,
-                Some(vec![at as f64].try_into().unwrap())
+                Some(volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap())
             );
         }
     }
@@ -262,7 +262,7 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
         .unwrap();
     assert_eq!(
         irregular.nearest(35).unwrap().state,
-        Some(vec![3.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(irregular.nearest(29).unwrap().at, 20);
     let grid = Anchors::default();
@@ -272,7 +272,7 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
         .unwrap();
     assert_eq!(
         grid.nearest(1023).unwrap().state,
-        Some(vec![2.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     let gap = Anchors::default();
     gap.keep_all(vec![point(511, 1.0), point(1023, 2.0)])
@@ -282,7 +282,7 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
     assert_eq!(gap.nearest(1535).unwrap().at, 1023);
     assert_eq!(
         gap.nearest(2047).unwrap().state,
-        Some(vec![3.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
 }
 
@@ -298,7 +298,7 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
         .unwrap();
     assert_eq!(
         anchors.nearest(1600).unwrap().state,
-        Some(vec![3.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     // Unordered points are sorted stably; both old and intra-batch duplicates keep
     // the first value exactly as repeated `keep` calls do.
@@ -312,11 +312,11 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
         .unwrap();
     assert_eq!(
         anchors.nearest(700).unwrap().state,
-        Some(vec![6.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![6.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     assert_eq!(
         anchors.nearest(1535).unwrap().state,
-        Some(vec![3.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
 
     let sub = df.slice_rows(0, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -349,7 +349,7 @@ fn batch_checkpoint_references_share_the_pool_and_keep_it_alive() {
     assert!(format!("{clone:?}").contains("511"));
     assert_eq!(
         clone.into_owned().unwrap().state,
-        Some(vec![1.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     let cp = Arc::new(Checkpoint::with_raw(anchor_binding(7), vec![]).unwrap());
     let borrowed = CheckpointRef::try_from(Arc::clone(&cp)).unwrap();
@@ -374,7 +374,7 @@ fn batch_checkpoint_references_share_the_pool_and_keep_it_alive() {
     drop(pool);
     assert_eq!(
         sole_point.into_owned().unwrap().state,
-        Some(vec![4.0].try_into().unwrap())
+        Some(volas_compute::StateWords::from_vec_in(vec![4.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     ); // unique batch owner
 }
 

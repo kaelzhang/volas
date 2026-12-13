@@ -27,6 +27,7 @@ mod ema_oscillator;
 mod kernel;
 mod mavp;
 pub use mavp::{MavpQuote, MavpSource, MavpStepQuote};
+pub mod obs_window;
 mod pipeline;
 mod ring;
 mod smoothing;

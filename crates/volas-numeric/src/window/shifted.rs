@@ -45,6 +45,7 @@ impl NonFinite {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn counts(self) -> [usize; 3] {
         [self.nan, self.pos_inf, self.neg_inf]
     }

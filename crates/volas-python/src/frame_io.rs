@@ -6,7 +6,6 @@ use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
 use pyo3::Borrowed;
 use volas_core::{Column, ColumnView, DataFrame, MemoryBudget, VolasError};
 use volas_compute::IndicatorOptions;
-use volas_directive::parse;
 
 use crate::convert::borrowed;
 use crate::errors::pyerr;
@@ -706,32 +705,10 @@ impl PyDataFrame {
         options: IndicatorOptions,
     ) -> PyResult<Column> {
         py.detach(|| {
-            let node = parse(directive).map_err(pyerr)?;
-            let frame = self.binding_frame()?;
-            let bound = Self::bind(&self.inner, &node)?;
-            if self.inner.has_computed() {
-                self.require_cached_options(&volas_directive::stringify(&bound), options)?;
-            }
-            self.admit_bound(&bound, directive)?;
-            let start = self.retained_start();
-            let col = if start == 0 {
-                self.inner.execute_at(&frame, 0, &bound, options, 0)
-            } else {
-                let ws = volas_core::MemoryBudget::host_default().workspace("frame slice");
-                let (retained, resident) = frame
-                    .slice_data_for_execution(start, frame.height(), &ws, 0)
-                    .map_err(pyerr)?;
-                self.inner
-                    .execute_at(&retained, start, &bound, options, resident)
-            }
-            .map_err(pyerr)?;
-            let (visible_start, len) = self.logical_range();
-            if self.inner.window().is_some() {
-                return col
-                    .slice(visible_start - start, visible_start - start + len)
-                    .map_err(pyerr);
-            }
-            Ok(col)
+            let mut budget = volas_core::MemoryBudget::host_default();
+            self.inner
+                .evaluate_visible_in(directive, options, &mut budget)
+                .map_err(crate::frame_bounded::format_service_error)
         })
     }
 }

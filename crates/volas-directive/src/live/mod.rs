@@ -1,8 +1,10 @@
 //! Live directive execution aggregate root ([`LiveFrame`]), checkpoint history,
 //! bounded window retention, and directive namespace ownership.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use volas_core::materialization::MemoryReservation;
 use volas_core::{Column, DataFrame, MaterializationPlan, MemoryBudget, Result, SeededHashMap, SliceMode, VolasError};
 use volas_compute::IndicatorOptions;
 
@@ -95,6 +97,48 @@ pub struct LiveFrame {
     pub(super) raw_checkpoints: usize,
     source: generation::SourceDirectory,
     pub(super) window: Option<WindowState>,
+    pub(super) reservation: MemoryReservation,
+    pub(super) last_owned_state_bytes: u128,
+}
+
+/// Bind a directive against a [`LiveFrame`] by data identity (data columns only,
+/// excluding cached directive columns).
+pub fn bind_live_frame(frame: &LiveFrame, node: &Ast) -> Result<Ast> {
+    let resolve = |name: &str| namespace::data_column_name(frame, name, true);
+    crate::bind::bind_frame_resolved(node, &resolve)
+}
+
+pub(crate) fn bind_for_live<'a>(frame: &LiveFrame, node: &'a Ast) -> Result<Cow<'a, Ast>> {
+    if node.frame_bound {
+        return Ok(Cow::Borrowed(node));
+    }
+    bind_live_frame(frame, node).map(Cow::Owned)
+}
+
+#[inline]
+pub(super) fn retention_earliest(held: usize, head: usize) -> usize {
+    held.max(head.saturating_sub(ANCHOR_SPACING))
+}
+
+pub(super) fn charge_staged_checkpoint_bytes(
+    checkpoint: Option<&Checkpoint>,
+    anchors: &[Checkpoint],
+    budget: &mut volas_core::BudgetScope<'_>,
+    role: &'static str,
+) -> Result<()> {
+    let mut staged_bytes = checkpoint.map_or(0, crate::exec_resume::history::checkpoint_bytes);
+    if !anchors.is_empty() {
+        staged_bytes = staged_bytes.saturating_add(
+            anchors
+                .iter()
+                .map(crate::exec_resume::history::checkpoint_bytes)
+                .sum::<u128>(),
+        );
+    }
+    if staged_bytes > 0 {
+        budget.charge_persistent(1, staged_bytes, role)?;
+    }
+    Ok(())
 }
 
 type ContinuedColumns = (
@@ -121,6 +165,8 @@ impl LiveFrame {
             raw_checkpoints: 0,
             source,
             window: None,
+            reservation: MemoryReservation::untracked(),
+            last_owned_state_bytes: 0,
         };
         namespace::validate_schema(&live)?;
         Ok(live)
@@ -168,19 +214,73 @@ impl LiveFrame {
         total
     }
 
-    /// Fallible clone sharing copy-on-write column buffers and forking continuation state
-    /// within `budget`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VolasError::Memory`] if cloning frame metadata or continuation state exceeds `budget`.
-    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut scope = budget.scope();
+    /// Bytes currently reserved by this live frame's RAII reservation handle
+    /// (excluding `StateShare` allocations separately tracked by the budget ledger).
+    #[doc(hidden)]
+    pub fn reservation_bytes(&self) -> u128 {
+        self.reservation.bytes()
+    }
+
+    /// Bytes of this frame's continuation state already charged directly to `budget`
+    /// via RAII `StateShare` credits.
+    pub(super) fn budget_owned_state_bytes(&self, budget: &MemoryBudget) -> u128 {
+        let budget_state = budget.state_committed();
+        if budget_state == 0 {
+            return 0;
+        }
+        let mut owned = 0u128;
+        for meta in self.computed.values() {
+            owned = owned.saturating_add(meta.state_bytes());
+            if let Some(cp) = &meta.checkpoint {
+                if cp.is_charged_to(budget) {
+                    owned = owned.saturating_add(cp.allocated_bytes());
+                }
+            }
+            if let Some(cp) = &meta.pending {
+                if cp.is_charged_to(budget) {
+                    owned = owned.saturating_add(cp.allocated_bytes());
+                }
+            }
+            owned = owned.saturating_add(meta.anchors.retained_bytes());
+        }
+        owned.min(budget_state)
+    }
+
+    /// Resize this live frame's RAII reservation on `budget` to `new_retained` bytes
+    /// (accounting for any `StateShare` bytes already charged directly to `budget`).
+    pub(crate) fn try_resize_reservation(
+        &mut self,
+        budget: &mut MemoryBudget,
+        new_retained: usize,
+        role: &'static str,
+    ) -> Result<()> {
+        let owned_state = self.budget_owned_state_bytes(budget);
+        let target = (new_retained as u128).saturating_sub(owned_state);
+        self.reservation.try_resize(budget, self.height(), target, role)?;
+        self.last_owned_state_bytes = owned_state;
+        Ok(())
+    }
+
+    /// Infallibly shrink this live frame's RAII reservation to `bytes` after an
+    /// operation completes or rolls back partially.
+    pub(crate) fn commit_reservation(&mut self, budget: &MemoryBudget, bytes: usize) {
+        let owned = self.budget_owned_state_bytes(budget);
+        self.last_owned_state_bytes = owned;
+        let target = (bytes as u128).saturating_sub(owned);
+        self.reservation.shrink_to(target);
+    }
+
+    pub(super) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
+        let retained = usize::try_from(self.retained_bytes()).unwrap_or(usize::MAX);
+        self.try_resize_reservation(budget, retained, "live frame")
+    }
+
+    pub(super) fn clone_untracked_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let mut computed = SeededHashMap::default();
         for (k, v) in &self.computed {
-            computed.insert(Arc::clone(k), v.forked_in(self.origin, &mut scope)?);
+            computed.insert(Arc::clone(k), v.forked_in(self.origin, budget)?);
         }
-        let cloned = Self {
+        Ok(Self {
             frame: self.frame.try_clone()?,
             computed,
             first_computed: self.first_computed,
@@ -190,8 +290,21 @@ impl LiveFrame {
             raw_checkpoints: self.raw_checkpoints,
             source: self.source.fork(),
             window: self.window.clone(),
-        };
-        scope.commit();
+            reservation: MemoryReservation::untracked(),
+            last_owned_state_bytes: 0,
+        })
+    }
+
+    /// Fallible clone sharing copy-on-write column buffers and forking continuation state
+    /// within `budget`. Reserves the cloned frame's full resident footprint conservatively
+    /// on `budget`; dropping the clone refunds its reservation automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolasError::Memory`] if cloning frame metadata or continuation state exceeds `budget`.
+    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let mut cloned = budget.transient(|scope| self.clone_untracked_in(scope))?;
+        cloned.sync_reservation(budget)?;
         Ok(cloned)
     }
 
@@ -352,6 +465,37 @@ impl LiveFrame {
     ///
     /// Returns [`VolasError::Memory`] if slicing or retaining lead history exceeds `budget`, or
     /// any checkpoint retention error when sealing recursive history at the slice boundary.
+    /// Whether `meta` needs a carried continuation checkpoint across head-dropping
+    /// compaction or slicing. Recursive columns always carry a checkpoint; finite-window
+    /// continuation columns only need one when retained raw lead rows may not hold
+    /// enough valid observations (observation clock with nulls or omitted NaNs).
+    pub(super) fn needs_retention_checkpoint(&self, meta: &ComputedMeta) -> bool {
+        if meta.reach.history.recursive() {
+            return true;
+        }
+        if meta.options.window_clock == volas_compute::Clock::Positions {
+            return false;
+        }
+        if !crate::exec_resume::recurrence::carries_continuation(meta)
+            && (self.window.is_none() || meta.reach.lookback == 0)
+        {
+            return false;
+        }
+        let omit_nan = meta.options.nan_policy == volas_core::NanPolicy::Omit;
+        let col_has_gap = |c: &Column| c.validity().has_nulls() || (omit_nan && c.has_nan());
+        let has_data_gap = self
+            .frame
+            .names()
+            .iter()
+            .zip(self.frame.columns())
+            .any(|(name, c)| !self.computed.contains_key(name.as_str()) && col_has_gap(c));
+        has_data_gap
+            || self
+                .lead
+                .as_ref()
+                .is_some_and(|lead| lead.columns().any(col_has_gap))
+    }
+
     pub fn slice_rows(
         &self,
         start: usize,
@@ -386,7 +530,7 @@ impl LiveFrame {
             };
 
         let held = self.origin.saturating_sub(self.lead_rows());
-        let earliest = held.max(new_origin.saturating_sub(ANCHOR_SPACING));
+        let earliest = retention_earliest(held, new_origin);
         let mut next_computed = SeededHashMap::default();
         let mut staged_anchors: Vec<(Arc<str>, Vec<Checkpoint>)> = Vec::new();
         if !self.computed.is_empty() {
@@ -468,8 +612,7 @@ impl LiveFrame {
                 }
             } else if start > 0
                 && new_height > 0
-                && (meta.reach.history.recursive()
-                    || crate::exec_resume::uses_obs_window_cache(&meta.directive))
+                && self.needs_retention_checkpoint(meta)
                 && meta.since < new_origin
             {
                 let own = record
@@ -495,18 +638,12 @@ impl LiveFrame {
                     ) {
                         Ok(Some((cp, anchors))) => {
                             let lead_rows = cp.lead_rows_required(&meta.directive)?;
-                            let mut staged_bytes = crate::exec_resume::history::checkpoint_bytes(&cp);
-                            if !anchors.is_empty() {
-                                staged_bytes = staged_bytes.saturating_add(
-                                    anchors
-                                        .iter()
-                                        .map(crate::exec_resume::history::checkpoint_bytes)
-                                        .sum::<u128>(),
-                                );
-                            }
-                            if staged_bytes > 0 {
-                                budget.charge_persistent(1, staged_bytes, "staged slice checkpoints")?;
-                            }
+                            charge_staged_checkpoint_bytes(
+                                Some(&cp),
+                                &anchors,
+                                budget,
+                                "staged slice checkpoints",
+                            )?;
                             record.checkpoint_lead_rows = lead_rows;
                             record.checkpoint = Some(CheckpointRef::admit_staged(cp, budget)?);
                             if !anchors.is_empty() {
@@ -517,7 +654,7 @@ impl LiveFrame {
                             }
                         }
                         Ok(None) => {}
-                        Err(error @ (VolasError::Overflow(_) | VolasError::PrecisionLoss(_))) => {
+                        Err(error) if crate::frame_runtime::error_allows_retained_restart(&error) => {
                             record.checkpoint = None;
                             record.checkpoint_lead_rows = 0;
                             record.pending = None;
@@ -554,171 +691,162 @@ impl LiveFrame {
         let new_origin = self.origin + start;
         let new_height = end - start;
 
-        let mut scope = budget.scope();
-        let (next_computed, staged_anchors) =
-            self.prepare_continued_columns(start, end, updates, &mut scope)?;
+        let mut live = budget.transient(|scope| -> Result<Self> {
+            let (next_computed, staged_anchors) =
+                self.prepare_continued_columns(start, end, updates, scope)?;
 
-        let use_float_slab = new_height > 0
-            && self.frame.width() > 1
-            && self
-                .frame
-                .columns()
-                .iter()
-                .all(|c| c.dtype() == volas_core::DType::F64 && !c.has_missing());
-
-        if use_float_slab {
-            let lead_rows = self.copied_slab_lead_rows(start, &next_computed);
-            let raw = self.frame.width() - next_computed.len();
-            let total = new_height
-                .checked_mul(self.frame.width())
-                .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
-                .ok_or_else(|| {
-                    volas_core::materialization::reservation_error(new_height, "float slab values")
-                })?;
-            let mut mat = MaterializationPlan::new("frame slice bytes", new_height);
-            let index_slot = mat.push(
-                self.frame.index().slice_buffer_kind(start, end),
-                volas_core::SharingMode::Owned,
-                volas_core::Lifetime::Persistent,
-            );
-            let slab_slot = mat.push(
-                volas_core::BufferKind::RawWords {
-                    count: total,
-                    elem_bytes: std::mem::size_of::<f64>(),
-                },
-                volas_core::SharingMode::Owned,
-                volas_core::Lifetime::Persistent,
-            );
-            let lead_plan = if lead_rows == 0 {
-                Some(self.plan_lead_before(start, &next_computed, &mut mat)?)
-            } else {
-                None
-            };
-            let planned_lead = lead_plan
-                .as_ref()
-                .map_or(lead_rows, lead::LeadBeforePlan::rows);
-            let source = self.source_for_selection(
-                &next_computed,
-                new_origin,
-                new_height,
-                planned_lead,
-                &mut scope,
-            )?;
-            let mut admitted = mat.admit(&mut scope)?;
-            let (columns, copied_lead) = if lead_rows > 0 && self.first_computed == Some(raw) {
-                let (cols, lead) = self.copy_float_prefix_rows_admitted(
-                    start..end,
-                    raw,
-                    lead_rows,
-                    total,
-                    &mut admitted,
-                    slab_slot,
-                )?;
-                (cols, Some(lead))
-            } else {
-                let mut values = admitted.alloc_vec::<f64>(slab_slot, total)?;
-                for col in self.frame.columns() {
-                    values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
-                }
-                let (owner, lead) =
-                    self.finish_copied_slab_lead(start, &next_computed, lead_rows, values);
-                let cols = self
+            let use_float_slab = new_height > 0
+                && self.frame.width() > 1
+                && self
                     .frame
                     .columns()
                     .iter()
-                    .enumerate()
-                    .map(|(i, col)| {
-                        let range = i * new_height..(i + 1) * new_height;
-                        let buffer = volas_core::Buffer::from_shared_known_range(
-                            Arc::clone(&owner),
-                            range,
-                            col.known_has_nan() == Some(false),
-                            col.known_input_fact(),
-                        )
-                        .expect("copied slab range");
-                        Column::from_f64_buffer(buffer, volas_core::Validity::dense())
-                            .expect("copied slab column")
-                    })
-                    .collect();
-                (cols, lead)
-            };
-            let index =
-                self.frame
-                    .index()
-                    .try_slice_admitted(start, end, &mut admitted, index_slot)?;
-            let lead = match copied_lead {
-                Some(lead) => Some(lead),
-                None => self.execute_lead_before(
-                    lead_plan.expect("lead planned when slab carries no lead"),
+                    .all(|c| c.dtype() == volas_core::DType::F64 && !c.has_missing());
+
+            let (sliced, lead, source, first_computed, refresh_first) = if use_float_slab {
+                let lead_rows = self.copied_slab_lead_rows(start, &next_computed);
+                let raw = self.frame.width() - next_computed.len();
+                let total = new_height
+                    .checked_mul(self.frame.width())
+                    .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
+                    .ok_or_else(|| {
+                        volas_core::materialization::reservation_error(new_height, "float slab values")
+                    })?;
+                let mut mat = MaterializationPlan::new("frame slice bytes", new_height);
+                let index_slot = mat.push(
+                    self.frame.index().slice_buffer_kind(start, end),
+                    volas_core::SharingMode::Owned,
+                    volas_core::Lifetime::Persistent,
+                );
+                let slab_slot = mat.push(
+                    volas_core::BufferKind::RawWords {
+                        count: total,
+                        elem_bytes: std::mem::size_of::<f64>(),
+                    },
+                    volas_core::SharingMode::Owned,
+                    volas_core::Lifetime::Persistent,
+                );
+                let lead_plan = if lead_rows == 0 {
+                    Some(self.plan_lead_before(start, &next_computed, &mut mat)?)
+                } else {
+                    None
+                };
+                let planned_lead = lead_plan
+                    .as_ref()
+                    .map_or(lead_rows, lead::LeadBeforePlan::rows);
+                let source = self.source_for_selection(
                     &next_computed,
-                    &mut admitted,
-                )?,
+                    new_origin,
+                    new_height,
+                    planned_lead,
+                    scope,
+                )?;
+                let mut admitted = mat.admit(scope)?;
+                let (columns, copied_lead) = if lead_rows > 0 && self.first_computed == Some(raw) {
+                    let (cols, lead) = self.copy_float_prefix_rows_admitted(
+                        start..end,
+                        raw,
+                        lead_rows,
+                        total,
+                        &mut admitted,
+                        slab_slot,
+                    )?;
+                    (cols, Some(lead))
+                } else {
+                    let mut values = admitted.alloc_vec::<f64>(slab_slot, total)?;
+                    for col in self.frame.columns() {
+                        values.extend_from_slice(&col.as_f64().expect("checked floats")[start..end]);
+                    }
+                    let (owner, lead) =
+                        self.finish_copied_slab_lead(start, &next_computed, lead_rows, values);
+                    let cols = self
+                        .frame
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            let range = i * new_height..(i + 1) * new_height;
+                            let buffer = volas_core::Buffer::from_shared_known_range(
+                                Arc::clone(&owner),
+                                range,
+                                col.known_has_nan() == Some(false),
+                                col.known_input_fact(),
+                            )
+                            .expect("copied slab range");
+                            Column::from_f64_buffer(buffer, volas_core::Validity::dense())
+                                .expect("copied slab column")
+                        })
+                        .collect();
+                    (cols, lead)
+                };
+                let index =
+                    self.frame
+                        .index()
+                        .try_slice_admitted(start, end, &mut admitted, index_slot)?;
+                let lead = match copied_lead {
+                    Some(lead) => Some(lead),
+                    None => self.execute_lead_before(
+                        lead_plan.expect("lead planned when slab carries no lead"),
+                        &next_computed,
+                        &mut admitted,
+                    )?,
+                };
+                admitted.finish();
+                let sliced = self.frame.same_schema(columns, index)?;
+                (sliced, lead, source, self.first_computed, false)
+            } else {
+                let mut mat = MaterializationPlan::new("live slice lead", new_height);
+                let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
+                let lead_rows = lead_plan.rows();
+
+                // Admit the combined visible slice and lead history footprint before allocating either.
+                let slice_bytes = self.frame.slice_footprint(start, end, 0, false);
+                scope.check_transient(
+                    new_height,
+                    slice_bytes.saturating_add(mat.peak_bytes()),
+                    "frame slice bytes",
+                )?;
+
+                let sliced =
+                    self.frame
+                        .slice_rows_in_budget(start, end, SliceMode::ReadOnly, scope)?;
+                let mut admitted = mat.admit(scope)?;
+                let lead = self.execute_lead_before(lead_plan, &next_computed, &mut admitted)?;
+                admitted.finish();
+
+                let source = self.source_for_selection(
+                    &next_computed,
+                    new_origin,
+                    new_height,
+                    lead_rows,
+                    scope,
+                )?;
+                (sliced, lead, source, None, true)
             };
-            admitted.finish();
-            let sliced = self.frame.same_schema(columns, index)?;
+
             for (name, anchors) in staged_anchors {
-                self.keep_staged_anchors_in(&name, anchors, &mut scope)?;
+                self.keep_staged_anchors_in(&name, anchors, scope)?;
             }
             let mut live = Self {
                 frame: sliced,
                 computed: SeededHashMap::default(),
-                first_computed: self.first_computed,
+                first_computed,
                 origin: new_origin,
                 stale_by: self.stale_by,
                 lead,
                 raw_checkpoints: 0,
                 source,
                 window: None,
+                reservation: MemoryReservation::untracked(),
+                last_owned_state_bytes: 0,
             };
             live.replace_computed(next_computed);
-            scope.commit_resident_change(live.height(), 0, live.retained_bytes(), "live frame")?;
-            return Ok(live);
-        }
-
-        let mut mat = MaterializationPlan::new("live slice lead", new_height);
-        let lead_plan = self.plan_lead_before(start, &next_computed, &mut mat)?;
-        let lead_rows = lead_plan.rows();
-
-        // Admit the combined visible slice and lead history footprint before allocating either.
-        let slice_bytes = self.frame.slice_footprint(start, end, 0, false);
-        scope.check_transient(
-            new_height,
-            slice_bytes.saturating_add(mat.peak_bytes()),
-            "frame slice bytes",
-        )?;
-
-        let sliced =
-            self.frame
-                .slice_rows_in_budget(start, end, SliceMode::ReadOnly, &mut scope)?;
-        let mut admitted = mat.admit(&mut scope)?;
-        let lead = self.execute_lead_before(lead_plan, &next_computed, &mut admitted)?;
-        admitted.finish();
-
-        let source = self.source_for_selection(
-            &next_computed,
-            new_origin,
-            new_height,
-            lead_rows,
-            &mut scope,
-        )?;
-        for (name, anchors) in staged_anchors {
-            self.keep_staged_anchors_in(&name, anchors, &mut scope)?;
-        }
-
-        let mut live = Self {
-            frame: sliced,
-            computed: SeededHashMap::default(),
-            first_computed: None,
-            origin: new_origin,
-            stale_by: self.stale_by,
-            lead,
-            raw_checkpoints: 0,
-            source,
-            window: None,
-        };
-        live.replace_computed(next_computed);
-        live.refresh_first_computed();
-        scope.commit_resident_change(live.height(), 0, live.retained_bytes(), "live frame")?;
+            if refresh_first {
+                live.refresh_first_computed();
+            }
+            Ok(live)
+        })?;
+        live.sync_reservation(budget)?;
         Ok(live)
     }
 
@@ -766,7 +894,10 @@ impl LiveFrame {
         pending: Option<usize>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        crate::frame_runtime::replay_cached_live(self, name, node, range, pending, budget)
+        budget.transient(|scope| {
+            crate::frame_runtime::replay_cached_live(self, name, node, range, pending, scope)
+        })?;
+        self.sync_reservation(budget)
     }
 
     /// Evaluate and install a directive as a cached computed column on this live frame.
@@ -798,17 +929,14 @@ impl LiveFrame {
         options: IndicatorOptions,
         resident: u128,
     ) -> Result<Column> {
-        let bound = crate::bind::bind_for_execution(data, node)?;
-        let mut budget = MemoryBudget::host_default();
-        let ws = budget.workspace("directive execution");
-        crate::exec::execute_frame_in(
-            crate::operands::Frame::new(data, &ws)
-                .with_origin(self.origin + offset)
-                .with_proof(self)
-                .with_options(options),
-            &bound,
+        crate::frame_runtime::execute_at_in(
+            self,
+            data,
+            offset,
+            node,
+            options,
             resident,
-            &mut budget,
+            &mut MemoryBudget::host_default(),
         )
     }
 }

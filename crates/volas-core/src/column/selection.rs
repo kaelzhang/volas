@@ -139,18 +139,7 @@ fn check_domain(source: DType, replacement: &Replacement<'_>) -> Result<()> {
         Replacement::Text(_) => DType::Utf8,
         Replacement::Cell(other) | Replacement::Aligned(other) => other.dtype(),
     };
-    let compatible = match (source, other) {
-        (DType::Utf8, DType::Utf8)
-        | (DType::Datetime, DType::Datetime)
-        | (DType::Bool, DType::Bool) => true,
-        (DType::Utf8, _)
-        | (_, DType::Utf8)
-        | (DType::Datetime, _)
-        | (_, DType::Datetime)
-        | (DType::Bool, _) => false,
-        _ => true,
-    };
-    if !compatible {
+    if !source.accepts_write_from(other) {
         return Err(VolasError::DType(format!(
             "cannot replace a {source} column with {other} values"
         )));

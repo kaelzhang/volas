@@ -1,4 +1,4 @@
-"""Acceptance of the final review's variance-family probe at every price scale."""
+"""Scale invariance of variance-family directives across price exponents."""
 
 import numpy as np
 import pytest
