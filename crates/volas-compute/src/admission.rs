@@ -1,6 +1,6 @@
 //! Unified memory admission and spill-budget helpers for compute kernels.
 
-use volas_core::{Result, VolasError, materialization::AdmittedWorkspace};
+use volas_core::{Result, VolasError, materialization::{AdmittedWorkspace, capacity_overflow, reservation_error}};
 use volas_numeric::{SpillBudget, window::{SlidingQuotientSum, SlidingWideSum, WideWindowError}};
 
 /// Map a spill-budget exhaustion failure to a [`VolasError::Memory`] reporting the
@@ -11,7 +11,7 @@ pub(crate) fn spill_error(
     workspace: &AdmittedWorkspace,
     role: &str,
 ) -> VolasError {
-    workspace.over_budget_for_spill(role, 1)
+    workspace.over_budget_for_spill(role)
 }
 
 /// Map a [`WideWindowError`] failure to a [`VolasError`], reporting the
@@ -26,6 +26,8 @@ pub(crate) fn wide_window_error(
     match err {
         WideWindowError::Memory => spill_error(workspace, role),
         WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
+        WideWindowError::Capacity => capacity_overflow(role),
+        WideWindowError::Allocation(count) => reservation_error(count, role),
     }
 }
 
@@ -48,20 +50,23 @@ pub(crate) fn admit_wide_rings<const N: usize>(
     live: u128,
     role: &'static str,
 ) -> Result<([SlidingWideSum; N], u128)> {
-    let over = || workspace.over_budget_for_spill(role, live.max(1));
-    let per_ring = SlidingWideSum::compact_storage(period).ok_or_else(over)?;
-    let total = (N as u128).checked_mul(per_ring as u128).ok_or_else(over)?;
-    let needed = live.checked_add(total).ok_or_else(over)?;
-    workspace.remaining_for(period, needed)?;
-    let mut rings = Vec::with_capacity(N);
-    for _ in 0..N {
-        rings.push(
-            SlidingWideSum::try_new(period, per_ring)
-                .map_err(|err| wide_window_error(workspace, role, err))?,
-        );
+    if period == 0 || period as u64 > 1_u64 << f64::MANTISSA_DIGITS {
+        return Err(VolasError::Value(format!("invalid {role} window")));
     }
-    let array = rings.try_into().ok().expect("exact ring count");
-    Ok((array, total))
+    let overflow = || capacity_overflow(role);
+    let per_ring = SlidingWideSum::compact_storage(period).ok_or_else(overflow)?;
+    let total = (N as u128).checked_mul(per_ring as u128).ok_or_else(overflow)?;
+    workspace.remaining_for(period, live.checked_add(total).ok_or_else(overflow)?)?;
+    let mut rings = [const { None }; N];
+    let mut allocated = 0;
+    for ring in &mut rings {
+        let next = SlidingWideSum::try_new(period, per_ring)
+            .map_err(|err| wide_window_error(workspace, role, err))?;
+        allocated += next.storage_bytes() as u128;
+        workspace.check(period, live.checked_add(allocated).ok_or_else(overflow)?)?;
+        *ring = Some(next);
+    }
+    Ok((rings.map(|ring| ring.expect("initialized ring")), allocated))
 }
 
 /// Reserve a `SpillBudget` for `SlidingWideSums` / `WideExpansion` recovery under `workspace`.

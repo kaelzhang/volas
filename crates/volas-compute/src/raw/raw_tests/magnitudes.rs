@@ -5,6 +5,7 @@
 //! period. Every result is the unscaled one scaled exactly by the kernel's degree, and
 //! every resume continues it bit for bit.
 
+use crate::raw::raw_tests::kernel_contract_matrix::{capture_average_steps};
 use crate::indicators as prod;
 use crate::raw::codec_test_support::{capture_words_with, resume_one_with};
 use crate::raw::indicators as ind;
@@ -391,12 +392,12 @@ fn a_trima_state_is_three_slides_whatever_the_period() {
     data[151] = f64::INFINITY;
     let dc = col(&data);
     let spill = volas_numeric::SpillBudget::new(1 << 20);
-    let len2 = ind::MaStage::new(2, 5).unwrap().state(10, 0, |j| data[j], &spill).unwrap().len();
+    let len2 = capture_average_steps(&ind::MaStage::new(2, 5).unwrap(), 10, 0, |j| data[j], &spill).unwrap().len();
     for period in [1, 2, 7, 30, 101] {
         let full = values(prod::trima(&dc, period, 0, opt, &mut budget()).unwrap());
         let stage = ind::MaStage::new(period, 5).unwrap();
         if period > 1 {
-            assert_eq!(stage.state(10, 0, |j| data[j], &spill).unwrap().len(), len2, "period {period}");
+            assert_eq!(capture_average_steps(&stage, 10, 0, |j| data[j], &spill).unwrap().len(), len2, "period {period}");
         }
         let k = crate::IndicatorKernel::MovingAverage(stage);
         let mut prev = capture_words_with(k.clone(), opt, &[&data[..10]], 0).unwrap();

@@ -92,7 +92,7 @@ fn csv_text_carries_the_offset_of_an_aware_instant() {
 
 #[test]
 fn epoch_text_is_read_exactly() {
-    let ns = |t: &str, u: &str| epoch_text_to_ns(t, u).unwrap();
+    let ns = |t: &str, u: &str| epoch_text_to_ns(t, EpochUnit::parse(u).unwrap()).unwrap();
     assert_eq!(ns("1704067200.123456789", "s"), 1_704_067_200_123_456_789);
     assert_eq!(ns(" +1704067200000000500.0 ", "ns"), 1_704_067_200_000_000_500);
     assert_eq!(ns("1.7040672005e12", "ms"), 1_704_067_200_500_000_000);
@@ -109,15 +109,15 @@ fn epoch_text_is_read_exactly() {
         "0.0000000005000000000000000000000000000000001",
         "1e-400",
     ] {
-        assert!(matches!(epoch_text_to_ns(t, "s"), Err(VolasError::PrecisionLoss(_))), "{t}");
+        assert!(matches!(epoch_text_to_ns(t, EpochUnit::Seconds), Err(VolasError::PrecisionLoss(_))), "{t}");
     }
     for t in ["inf", "nan", "", "-", "1e", "1.2.3", "2024-01-01", "+-1", "1e5.5"] {
-        assert!(matches!(epoch_text_to_ns(t, "s"), Err(VolasError::Value(_))), "{t}");
+        assert!(matches!(epoch_text_to_ns(t, EpochUnit::Seconds), Err(VolasError::Value(_))), "{t}");
     }
     for t in ["9223372036854775808", "1e400", "-9223372036854775808", "1000000000000000000000000000000000000000"] {
-        assert!(matches!(epoch_text_to_ns(t, "ns"), Err(VolasError::Overflow(_))), "{t}");
+        assert!(matches!(epoch_text_to_ns(t, EpochUnit::Nanoseconds), Err(VolasError::Overflow(_))), "{t}");
     }
-    assert!(matches!(epoch_text_to_ns("1", "D"), Err(VolasError::Value(_))));
+    assert!(matches!(EpochUnit::parse("D"), Err(VolasError::Value(_))));
 }
 
 #[test]
@@ -227,17 +227,17 @@ fn locate_ns_in_tz_places_sub_nanosecond_text_on_the_grid() {
         locate_ns_in_tz("1677-09-21 00:12:43.1452241935", &Tz::Utc).unwrap(),
         TextInstant::Between { floor: i64::MIN + 1, ceil: i64::MIN + 2 },
     );
-    assert!(matches!(
-        locate_ns_in_tz("1677-09-21 00:12:43.1452241925", &Tz::Utc),
-        Err(VolasError::Overflow(_)),
-    ));
+    assert_eq!(
+        locate_ns_in_tz("1677-09-21 00:12:43.1452241925", &Tz::Utc).unwrap(),
+        TextInstant::BeforeFirst,
+    );
     assert_eq!(
         locate_ns_in_tz("2262-04-11 23:47:16.8547758065", &Tz::Utc).unwrap(),
         TextInstant::Between { floor: i64::MAX - 1, ceil: i64::MAX },
     );
-    assert!(matches!(
-        locate_ns_in_tz("2262-04-11 23:47:16.8547758075", &Tz::Utc),
-        Err(VolasError::Overflow(_)),
-    ));
+    assert_eq!(
+        locate_ns_in_tz("2262-04-11 23:47:16.8547758075", &Tz::Utc).unwrap(),
+        TextInstant::AfterLast,
+    );
     assert!(matches!(locate_ns_in_tz("not-a-date", &Tz::Utc), Err(VolasError::Value(_))));
 }

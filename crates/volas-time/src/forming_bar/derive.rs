@@ -37,23 +37,20 @@ impl FormingBar {
     /// Returns an error if `budget` refuses the clone's retained bytes.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let rows = self.state.rows();
-        let reservation =
+        let mut reservation =
             MemoryReservation::try_reserve(budget, rows, self.retained_bytes(), "forming bar")?;
+        let state = budget.transient(|scope| self.state.try_stage(scope))?;
+        reservation.shrink_to(state.retained_bytes());
+        Ok(Self { time_frame: self.time_frame, spec: self.spec.clone(), state, reservation })
+    }
+
+    pub(super) fn stage_shared_state(&self, budget: &mut volas_core::BudgetScope<'_>) -> Result<Self> {
         Ok(Self {
             time_frame: self.time_frame,
             spec: self.spec.clone(),
-            state: self.state.clone(),
-            reservation,
-        })
-    }
-
-    pub(super) fn clone_untracked(&self) -> Self {
-        Self {
-            time_frame: self.time_frame,
-            spec: self.spec.clone(),
-            state: self.state.clone(),
+            state: self.state.try_stage(budget)?,
             reservation: MemoryReservation::untracked(),
-        }
+        })
     }
 
     /// Build a forming bar from the fine bars of one open period within `budget`.
@@ -125,31 +122,6 @@ impl FormingBar {
         })
     }
 
-    /// Attach an existing open period or empty raw schema to this budget.
-    #[doc(hidden)]
-    pub fn from_cumulated(
-        tf: TimeFrame,
-        spec: AggSpec,
-        data: &DataFrame,
-        budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        let (tz, _) = datetime_index_slice(data.index()).ok_or_else(|| {
-            VolasError::Value("cumulation target must have a DatetimeIndex".into())
-        })?;
-        spec.check(data)?;
-        let state = if data.height() == 0 {
-            FormingState::EmptySeed(data.try_clone()?)
-        } else {
-            FormingState::Open {
-                bars: data.try_clone()?,
-                key: period_key(data, tf, tz)?,
-                aggregate: None,
-                layout: None,
-            }
-        };
-        Self::from_state(tf, spec, state, budget)
-    }
-
     /// Validate that every label of a strict `DatetimeIndex` is an exact
     /// period start on `time_frame`'s grid in `tz`, returning the final period
     /// start (or `None` when empty).
@@ -191,13 +163,6 @@ impl FormingBar {
                 "its frame has no DatetimeIndex (without NaT, in time order)",
             ));
         };
-        for name in cumulators.override_names() {
-            if empty_data.column_pos(name).is_none() {
-                return Err(VolasError::Value(format!(
-                    "aggregation spec: column {name:?} does not exist in the frame"
-                )));
-            }
-        }
         cumulators.check(empty_data)?;
         if has_open != has_rows {
             return Err(restore_mismatch(
@@ -264,8 +229,12 @@ impl FormingBar {
         spec: AggSpec,
         bars: DataFrame,
         last_ts: i64,
+        reservation: Option<MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
+        if datetime_index_slice(bars.index()).is_none() {
+            return Err(VolasError::Value("restored period bars need a DatetimeIndex".into()));
+        }
         let state = if bars.height() == 0 {
             validate_empty_raw_seed_input(&bars, &spec)?;
             FormingState::EmptySeed(bars)
@@ -279,7 +248,9 @@ impl FormingBar {
             }
             FormingState::Open { bars, key, aggregate: None, layout: None }
         };
-        Self::from_state(tf, spec, state, budget)
+        let mut reservation = reservation.unwrap_or_else(MemoryReservation::untracked);
+        reservation.try_resize(budget, state.rows(), state.retained_bytes(), "forming bar")?;
+        Ok(Self { time_frame: tf, spec, state, reservation })
     }
 
     /// Seed the open period from the last row of a display frame on the grid.
@@ -341,20 +312,19 @@ impl FormingBar {
     /// Project this forming bar onto `data` (a column projection of its frame's data
     /// columns), bringing the open period's bars in line within `budget`.
     #[doc(hidden)] pub fn projected(&self, data: &DataFrame, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut next = self.clone_untracked();
-        next.spec.retain_columns(data);
-        budget.transient(|scope| -> Result<()> {
-            let row = data
-                .height()
-                .checked_sub(1)
+        let mut spec = self.spec.clone();
+        spec.retain_columns(data);
+        let state = budget.transient(|scope| -> Result<FormingState> {
+            let row = data.height().checked_sub(1)
                 .map(|last| data.slice_rows_in_budget(last, last + 1, SliceMode::ReadOnly, scope))
                 .transpose()?;
-            let empty_next = (data.height() == 0).then_some(data);
-            next.follow(row.as_ref(), row.as_ref(), empty_next, scope)?;
-            drop(row);
-            Ok(())
+            let empty = (data.height() == 0).then_some(data);
+            match self.follow_state(row.as_ref(), row.as_ref(), empty, scope)? {
+                Some(state) => Ok(state),
+                None => self.state.try_stage(scope),
+            }
         })?;
-        Ok(next)
+        Self::from_state(self.time_frame, spec, state, budget)
     }
 
     /// Rename data columns and aggregator overrides by `mapping`.

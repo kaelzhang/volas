@@ -58,10 +58,15 @@ impl<'a> Operands<'a> {
             return Ok(self.df.inherit_storage(budgeted));
         }
         if self.window.get().is_none() {
-            let window = self.df.slice_data(self.start, self.end)?;
+            let (window, _) = self.df.slice_data_for_execution(
+                self.start, self.end, &budgeted.storage(), 0,
+            )?;
             let _ = self.window.set(window);
         }
-        Ok(self.df.sliced(self.window.get().expect("operand range initialized"), self.start).inherit_storage(budgeted))
+        let window = self.window.get().expect("operand range initialized");
+        Ok(self.df.sliced(window, self.start)
+            .inherit_storage(budgeted)
+            .with_resident(window.allocated_bytes()))
     }
 
     pub(crate) fn column(&self, slot: usize, default: &str) -> Result<Cow<'_, Column>> {
@@ -74,9 +79,9 @@ impl<'a> Operands<'a> {
         if start == 0 && end == input.len() {
             return Ok(input);
         }
-        let workspace = self.df.with_resident(resident).storage();
-        workspace.check(self.len(), input.slice_bytes(start, end))?;
-        input.slice(start, end).map(Cow::Owned)
+        let window_bytes = self.window.get().map_or(0, DataFrame::allocated_bytes);
+        let workspace = self.df.with_resident(resident.saturating_add(window_bytes)).storage();
+        crate::exec::slice_operand(&input, start, end, &workspace).map(Cow::Owned)
     }
 
     /// Resolve a typed operand and the first row of its requested range.

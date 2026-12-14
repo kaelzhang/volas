@@ -190,7 +190,8 @@ fn paired_windows(data: &[f64], period: usize, emit: &mut impl FnMut(usize, &str
         }
     }
     work("beta", n, || {
-        let mut beta = SlidingBetaState::default();
+        let spill = crate::SpillBudget::new(1 << 20);
+        let mut beta = SlidingBetaState::with_budget(&spill);
         let plain = |i: usize| (data[i], -data[i], true);
         let wide = |i: usize| (Quotient::of(data[i]), Quotient::of(-data[i]));
         for i in period - 1..n {

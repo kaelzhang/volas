@@ -298,7 +298,7 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
             .unwrap(),
         )
         .unwrap()
-        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
+        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
     };
     let current = left.continuation().unwrap();
     assert_eq!(

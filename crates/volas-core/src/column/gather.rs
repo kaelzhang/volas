@@ -75,7 +75,7 @@ impl Column {
                 budget.check_transient(count, layout(0).bytes(), "column values")?;
                 let size: u128 = idx.iter().map(|&i| if val.is_valid_in_bounds(i) { v.get(i).len() as u128 } else { 0 }).sum();
                 let data_len = usize::try_from(size)
-                    .map_err(|_| crate::materialization::reservation_error(count, "string bytes"))?;
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
                 let (plan, slot) = crate::MaterializationPlan::single("column values", count, layout(size));
                 let mut scope = budget.scope();
                 let mut admitted = plan.admit(&mut scope)?;
@@ -188,9 +188,9 @@ impl Column {
                 let size: u128 = rows.clone().map(|i| if val.is_valid_in_bounds(i) { v.get(i).len() as u128 } else { 0 }).sum();
                 let (row_cap, data_cap) = str_gather_capacities(count, size, spare, bytes)?;
                 let data_len = usize::try_from(size)
-                    .map_err(|_| crate::materialization::reservation_error(count, "string bytes"))?;
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
                 let spare_bytes = usize::try_from(data_cap.saturating_sub(size))
-                    .map_err(|_| crate::materialization::reservation_error(count, "string bytes"))?;
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
                 let mut builder = admitted.alloc_str_builder(
                     slot,
                     count,
@@ -242,6 +242,6 @@ pub(crate) fn str_gather_capacities(
     let row_capacity = rows_len
         .checked_add(spare)
         .and_then(|n| n.checked_add(usize::from(spare != 0)))
-        .ok_or_else(|| crate::materialization::reservation_error(rows_len, "string offsets"))?;
+        .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
     Ok((row_capacity, capacity))
 }

@@ -108,7 +108,7 @@ pub(crate) fn replaced_cell(operand: &CellScalar<'_, '_>, dtype: volas_core::DTy
                 Ok(crate::cell_scalar::DatetimeTextEq::Exact(ns)) => {
                     CellScalar::datetime_cell(ns).map(Some)
                 }
-                Ok(crate::cell_scalar::DatetimeTextEq::Between) | Err(_) => Ok(None),
+                Ok(crate::cell_scalar::DatetimeTextEq::Inexact) | Err(_) => Ok(None),
             };
         }
         return match operand.datetime_candidate() {

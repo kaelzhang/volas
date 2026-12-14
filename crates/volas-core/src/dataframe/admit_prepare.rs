@@ -5,51 +5,15 @@
 
 use std::sync::Arc;
 
-use crate::column::capacity::ResidentAllocation;
 use crate::column::fold::FoldValue;
 use crate::column::CombineOp;
 use crate::error::Result;
 use crate::index::{AppendPlan, Index, PreparedIndex, RowPlan};
 use crate::materialization::{
-    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot, SharingMode,
+    AdmittedPlan, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, MemoryReservation, PlanSlot, SharingMode,
 };
 
 use super::DataFrame;
-
-/// Set of backing allocations held by one frame. Typical widths need no heap
-/// storage for the accounting itself.
-#[derive(Default)]
-pub(super) struct ResidentCapacity {
-    pub(super) total: u128,
-    inline: [Option<ResidentAllocation>; 32],
-    len: usize,
-    overflow: Option<crate::SeededHashSet<ResidentAllocation>>,
-}
-
-impl ResidentCapacity {
-    pub(super) fn add(&mut self, id: ResidentAllocation, bytes: u128) {
-        if bytes == 0 {
-            return;
-        }
-        let new = if let Some(overflow) = &mut self.overflow {
-            overflow.insert(id)
-        } else if self.inline[..self.len].contains(&Some(id)) {
-            false
-        } else if self.len < self.inline.len() {
-            self.inline[self.len] = Some(id);
-            self.len += 1;
-            true
-        } else {
-            let mut overflow: crate::SeededHashSet<_> = self.inline.into_iter().flatten().collect();
-            let new = overflow.insert(id);
-            self.overflow = Some(overflow);
-            new
-        };
-        if new {
-            self.total += bytes;
-        }
-    }
-}
 
 /// Prepared index state for a frame row transaction: either unchanged, an
 /// in-place reservation, or a staged `Arc<Index>` copy swapped only at commit.
@@ -63,6 +27,27 @@ pub(super) enum PreparedFrameIndex {
 #[doc(hidden)]
 pub struct PreparedRowAppend {
     pub(super) index: PreparedFrameIndex,
+    columns: Vec<(usize, crate::Column)>,
+    credit: MemoryReservation,
+}
+
+impl PreparedRowAppend {
+    /// Transfer the prepared allocation charge to a surrounding rollback scope.
+    #[doc(hidden)]
+    pub fn retain_prepared_charge(&mut self) {
+        std::mem::take(&mut self.credit).commit_to_plan();
+    }
+
+    pub(super) fn publish(self, frame: &mut DataFrame, writes_columns: bool) -> PreparedFrameIndex {
+        self.credit.commit_to_plan();
+        frame.install_staged_columns(self.columns);
+        if writes_columns {
+            for column in &mut frame.columns {
+                column.mark_growth_prepared();
+            }
+        }
+        self.index
+    }
 }
 
 /// Growth slots priced from the actual values a fold will publish.
@@ -168,22 +153,9 @@ impl DataFrame {
         match plan {
             RowPlan::Range(_) => {
                 let added = plan.appended();
-                if added == 0 {
-                    return Ok(PreparedRowAppend { index: PreparedFrameIndex::Unchanged });
-                }
-                let mut scope = budget.scope();
-                self.prepare_columns(rows, leads, added, false, None, &mut scope)?;
-                let staged = (Arc::strong_count(&self.index) > 1)
-                    .then(|| Arc::new((*self.index).clone()));
-                scope.commit();
-                Ok(PreparedRowAppend { index: PreparedFrameIndex::Range(staged) })
+                self.prepare_row_storage(rows, leads, added, false, None, added != 0, budget)
             }
-            RowPlan::Replacement(_) => {
-                let mut scope = budget.scope();
-                self.prepare_columns(rows, leads, 0, true, None, &mut scope)?;
-                scope.commit();
-                Ok(PreparedRowAppend { index: PreparedFrameIndex::Unchanged })
-            }
+            RowPlan::Replacement(_) => self.prepare_row_storage(rows, leads, 0, true, None, false, budget),
             RowPlan::Append(tail) => self.prepare_plan_append_with_budget(rows, leads, tail.as_plan(), budget),
         }
     }
@@ -195,209 +167,99 @@ impl DataFrame {
         plan: &AppendPlan<'_>,
         budget: &mut MemoryBudget,
     ) -> Result<PreparedRowAppend> {
-        let added = plan.appended();
-        let replaces = plan.replaces();
-        if !self.index.append_mutates(plan) {
-            return Ok(PreparedRowAppend { index: PreparedFrameIndex::Unchanged });
-        }
-        let cols_ready = (added == 0 && !replaces)
-            || self.column_growth_is_prepared(rows, leads, added, replaces, None);
-        let index_ready = Arc::strong_count(&self.index) == 1 && self.index.is_growth_prepared(plan);
-        let mut scope = budget.scope();
-        let index = if cols_ready && index_ready {
-            PreparedFrameIndex::InPlace(PreparedIndex::InPlace)
-        } else {
-            self.prepare_plan_append_slow(rows, leads, plan, cols_ready, &mut scope)?
-        };
-        scope.commit();
-        Ok(PreparedRowAppend { index })
+        self.prepare_row_storage(rows, leads, plan.appended(), plan.replaces(), Some(plan), false, budget)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn prepare_plan_append_slow(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        plan: &AppendPlan<'_>,
-        cols_ready: bool,
-        budget: &mut MemoryBudget,
-    ) -> Result<PreparedFrameIndex> {
-        let added = plan.appended();
-        let replaces = plan.replaces();
-        // Staging shares the label buffers, which can change the growth action.
-        // Price the same index that will redeem the slot.
-        let stage_index = Arc::strong_count(&self.index) != 1
-            || self.index.growth_needs_staging(plan)?;
-        let staged_index = stage_index.then(|| (*self.index).clone());
-        let index = staged_index.as_ref().unwrap_or(&self.index);
-        let index_bytes = index.growth_bytes(plan)?;
-        let mut col_bytes = 0u128;
-        // A replacement with no tail goes through prepare_columns. The only
-        // zero-row general plans materialize an index and have ready columns.
-        if !cols_ready {
-            for pos in 0..self.columns.len() {
-                let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-                col_bytes = col_bytes.saturating_add(self.columns[pos].staged_growth_bytes(added, source, None, replaces)?);
-            }
-        }
-        let (count, role) = if col_bytes == 0 {
-            (index.growth_count(plan)?, index.growth_role())
-        } else {
-            (self.height.saturating_add(added), "column growth")
-        };
-        let mut mat = MaterializationPlan::new(role, count);
-        let first_col_slot = mat.next_slot();
-        if !cols_ready {
-            for pos in 0..self.columns.len() {
-                let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-                let bytes = self.columns[pos].staged_growth_bytes(added, source, None, replaces)?;
-                mat.push(
-                    BufferKind::Overhead { bytes },
-                    SharingMode::Owned,
-                    Lifetime::Persistent,
-                );
-            }
-        }
-        let index_slot = mat.push(
-            BufferKind::Overhead { bytes: index_bytes },
-            SharingMode::Owned,
-            Lifetime::Persistent,
-        );
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let staged = if cols_ready {
-            Vec::new()
-        } else {
-            self.stage_columns(rows, leads, (added, replaces, None), &mut admitted, first_col_slot)?
-        };
-        let prepared = if let Some(mut candidate) = staged_index {
-            candidate
-                .prepare_append_admitted(plan, &mut admitted, index_slot)
-                .map(|p| PreparedFrameIndex::Staged(Arc::new(candidate), p))
-        } else {
-            Arc::get_mut(&mut self.index)
-                .expect("sole index owner")
-                .prepare_append_admitted(plan, &mut admitted, index_slot)
-                .map(PreparedFrameIndex::InPlace)
-        };
-        match prepared {
-            Ok(prepared) => {
-                self.install_staged_columns(staged);
-                admitted.finish();
-                scope.commit();
-                Ok(prepared)
-            }
-            Err(error) => {
-                for col in &mut self.columns {
-                    col.finish_growth();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Column owns storage bounds, COW, payload and bitmap reservation. Every
-    /// fallible reservation precedes index, replacement values, and height writes.
-    pub(super) fn prepare_columns(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        added: usize,
-        replaces: bool,
-        cell: Option<usize>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        if added == 0 && !replaces {
-            return Ok(());
-        }
-        if self.column_growth_is_prepared(rows, leads, added, replaces, cell) {
-            return Ok(());
-        }
-        self.prepare_columns_slow(rows, leads, added, replaces, cell, budget)
-    }
-
-    fn column_growth_is_prepared(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_row_storage(
         &self,
         rows: &DataFrame,
         leads: bool,
         added: usize,
         replaces: bool,
-        cell: Option<usize>,
-    ) -> bool {
-        self.columns.iter().enumerate().all(|(pos, col)| {
-            col.growth_is_prepared(added, replaces)
-                && Self::source_of(&self.names[pos], pos, rows, leads).is_some_and(|source| {
-                    let source = &rows.columns[source];
-                    cell.map_or_else(|| !source.has_missing(), |row| source.is_valid_in_bounds(row))
-                })
-        })
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn prepare_columns_slow(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        added: usize,
-        replaces: bool,
-        cell: Option<usize>,
+        append: Option<&AppendPlan<'_>>,
+        extends_range: bool,
         budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let mut mat = MaterializationPlan::new("column growth", self.height.saturating_add(added));
-        let first_slot = mat.next_slot();
-        for pos in 0..self.columns.len() {
-            let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-            let bytes = self.columns[pos].staged_growth_bytes(added, source, cell, replaces)?;
-            mat.push(
-                BufferKind::Overhead { bytes },
-                SharingMode::Owned,
-                Lifetime::Persistent,
-            );
+    ) -> Result<PreparedRowAppend> {
+        let writes_columns = added != 0 || replaces;
+        let append = append.filter(|plan| self.index.append_mutates(plan));
+        let stage_index = append.is_some_and(|plan| {
+            !self.index.is_growth_prepared(plan)
+        });
+        let shared_index = Arc::strong_count(&self.index) > 1;
+        let cols_ready = !writes_columns || self.columns.iter().enumerate().all(|(pos, col)| {
+            col.growth_is_prepared(added, replaces)
+                && Self::source_of(&self.names[pos], pos, rows, leads)
+                    .is_some_and(|source| !rows.columns[source].has_missing())
+        });
+        let mut index = match (append, extends_range) {
+            (Some(_), _) => PreparedFrameIndex::InPlace(PreparedIndex::InPlace),
+            (None, true) => PreparedFrameIndex::Range(
+                shared_index.then(|| Arc::new((*self.index).clone())),
+            ),
+            (None, false) => PreparedFrameIndex::Unchanged,
+        };
+        if cols_ready && !stage_index {
+            if shared_index && append.is_some() {
+                index = PreparedFrameIndex::Staged(
+                    Arc::new((*self.index).clone()), PreparedIndex::InPlace,
+                );
+            }
+            return Ok(PreparedRowAppend {
+                index, columns: Vec::new(), credit: MemoryReservation::untracked(),
+            });
         }
-        let mut scope = budget.scope();
-        let mut admitted = mat.admit(&mut scope)?;
-        let staged = self.stage_columns(rows, leads, (added, replaces, cell), &mut admitted, first_slot)?;
-        self.install_staged_columns(staged);
-        admitted.finish();
-        scope.commit();
-        Ok(())
-    }
 
-    fn stage_columns(
-        &mut self,
-        rows: &DataFrame,
-        leads: bool,
-        (added, replaces, cell): (usize, bool, Option<usize>),
-        admitted: &mut AdmittedPlan,
-        first_slot: PlanSlot,
-    ) -> Result<Vec<(usize, crate::Column)>> {
-        let mut staged = Vec::new();
-        for pos in 0..self.columns.len() {
-            let source = Self::source_of(&self.names[pos], pos, rows, leads).map(|j| &rows.columns[j]);
-            let next = self.columns[pos]
-                .stage_frame_growth(added, source, cell, replaces, admitted, first_slot.offset(pos));
-            match next {
-                Ok(Some(column)) => {
-                    if staged.try_reserve(1).is_err() {
-                        for col in &mut self.columns {
-                            col.finish_growth();
-                        }
-                        return Err(crate::materialization::reservation_error(self.height, "staged frame columns"));
-                    }
-                    staged.push((pos, column));
-                }
-                Ok(None) => (),
-                Err(error) => {
-                    for col in &mut self.columns {
-                        col.finish_growth();
-                    }
-                    return Err(error);
+        let candidate = append.filter(|_| stage_index || shared_index).map(|_| (*self.index).clone());
+        let index_bytes = match (&candidate, append) {
+            (Some(candidate), Some(plan)) => candidate.growth_bytes(plan)?,
+            _ => 0,
+        };
+        let role = if index_bytes != 0 && cols_ready { self.index.growth_role() } else { "column growth" };
+        let count = self.height.saturating_add(added);
+        let mut mat = MaterializationPlan::new(role, count);
+        let first_col_slot = mat.next_slot();
+        if !cols_ready {
+            for (pos, column) in self.columns.iter().enumerate() {
+                let source = Self::source_of(&self.names[pos], pos, rows, leads)
+                    .map(|index| &rows.columns[index]);
+                let bytes = column.staged_growth_bytes(added, source, None, replaces)?;
+                mat.push(BufferKind::Overhead { bytes }, SharingMode::Owned, Lifetime::Persistent);
+            }
+        }
+        let index_slot = mat.push(
+            BufferKind::Overhead { bytes: index_bytes }, SharingMode::Owned, Lifetime::Persistent,
+        );
+        budget.check_transient(count, mat.peak_bytes(), role)?;
+        let mut workspace = budget.workspace(role).sub_budget(count, 0)?;
+        let mut local = workspace.scope();
+        let mut admitted = mat.admit(&mut local)?;
+        let bytes = local.added_bytes();
+        let credit = if bytes == 0 {
+            MemoryReservation::untracked()
+        } else {
+            MemoryReservation::try_reserve(budget, count, bytes, role)?
+        };
+        let mut columns = Vec::new();
+        if !cols_ready {
+            for (pos, column) in self.columns.iter().enumerate() {
+                let source = Self::source_of(&self.names[pos], pos, rows, leads)
+                    .map(|index| &rows.columns[index]);
+                let slot = first_col_slot.offset(pos);
+                if let Some(staged) = column.stage_row_growth(added, source, replaces, &mut admitted, slot)? {
+                    columns.try_reserve(1).map_err(|_| {
+                        crate::materialization::reservation_error(count, "staged frame columns")
+                    })?;
+                    columns.push((pos, staged));
                 }
             }
         }
-        Ok(staged)
+        if let (Some(mut candidate), Some(plan)) = (candidate, append) {
+            let prepared = candidate.prepare_append_admitted(plan, &mut admitted, index_slot)?;
+            index = PreparedFrameIndex::Staged(Arc::new(candidate), prepared);
+        }
+        admitted.finish();
+        Ok(PreparedRowAppend { index, columns, credit })
     }
 
     fn install_staged_columns(&mut self, staged: Vec<(usize, crate::Column)>) {

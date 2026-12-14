@@ -3,7 +3,7 @@
 //! buffer Rust cannot read where it lies, copied before the column is read — is counted
 //! and admitted against the import's shared memory budget before any of it is allocated.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, TimestampNanosecondType};
@@ -202,45 +202,20 @@ pub(crate) fn import_bytes(columns: &[Imported], options: ImportOptions) -> Resu
     Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
 }
 
-/// Exact `(peak, retained)` byte budget for materializing a single- or multi-chunk
-/// owned Arrow column, including variable-length text, dictionaries, validity, and
-/// per-chunk alignment scratch.
-pub(crate) fn owned_column_bytes(
+/// Exact `(peak, retained)` byte budget for one owned column, including all
+/// chunks and the largest chunk's alignment scratch.
+pub fn owned_column_budget(
     inputs: &[crate::ArrowInput],
-    options: ImportOptions,
+    mode: FloatNaNMode,
 ) -> Result<(u128, u128)> {
     if inputs.is_empty() {
         return Ok((0, 0));
     }
-    let first_dtype = inputs[0].imported().data_type();
-    for input in &inputs[1..] {
-        if input.imported().data_type() != first_dtype {
-            return Err(VolasError::Value(format!(
-                "Arrow column chunks have mismatched types: {first_dtype:?} vs {:?}",
-                input.imported().data_type()
-            )));
-        }
-    }
-    let height = inputs.iter().fold(0usize, |rows, input| rows.saturating_add(input.rows()));
-    let owned = Owned::plan(
-        first_dtype,
-        height,
-        inputs.iter().map(|input| input.imported()),
-        options.nan_to_na,
-    )?;
-    let mut buffers = MaterializationPlan::new("Arrow import", height);
-    buffers.push(owned.storage(), SharingMode::Owned, Lifetime::Persistent);
-    if let Some(scratch) = inputs
-        .iter()
-        .filter_map(|input| match input.imported() {
-            Imported::Readable(_) => None,
-            Imported::Unaligned { copies, .. } => Some(*copies),
-        })
-        .max()
-    {
-        buffers.push_workspace(0, scratch);
-    }
-    Ok((buffers.peak_bytes(), buffers.persistent_bytes()))
+    let mut batches = reserved(inputs.len())?;
+    batches.extend(inputs.iter().map(|input| [input.imported()]));
+    let options = BudgetImportOptions { copy: true, nan_to_na: mode == FloatNaNMode::AsNA };
+    let planned = plan_import(&batches, 0, options)?;
+    Ok((planned.buffers.peak_bytes(), planned.buffers.persistent_bytes()))
 }
 
 /// Plan at least one batch, then check the standalone limit before admission.
@@ -321,8 +296,12 @@ fn admit_and_materialize(
 }
 
 fn reserved<T>(len: usize) -> Result<Vec<T>> {
+    const ROLE: &str = "Arrow import entries";
+    std::alloc::Layout::array::<T>(len)
+        .map_err(|_| volas_core::materialization::capacity_overflow(ROLE))?;
     let mut values = Vec::new();
-    values.try_reserve_exact(len).map_err(|err| VolasError::Memory(err.to_string()))?;
+    values.try_reserve_exact(len)
+        .map_err(|_| volas_core::materialization::reservation_error(len, ROLE))?;
     Ok(values)
 }
 
@@ -350,7 +329,7 @@ struct Planned {
 }
 
 /// Plan the import of `batches` (at least one, all with the first's columns).
-fn plan_import<B: AsRef<[Imported]>>(
+fn plan_import<I: Borrow<Imported>, B: AsRef<[I]>>(
     batches: &[B],
     rows: usize,
     options: BudgetImportOptions,
@@ -361,6 +340,7 @@ fn plan_import<B: AsRef<[Imported]>>(
     let mut buffers = MaterializationPlan::new("Arrow import", rows);
     let mut columns = reserved(first.len())?;
     for (i, column) in first.iter().enumerate() {
+        let column: &Imported = column.borrow();
         let (storage, kind, sharing) = if let Some((src, layout)) =
             column.array().filter(|_| single && !options.copy).and_then(|src| shared(src).map(|layout| (src, layout)))
         {
@@ -368,7 +348,7 @@ fn plan_import<B: AsRef<[Imported]>>(
             let (kind, sharing) = borrowed_storage(src.len(), mask);
             (Storage::Borrow { src: src.clone(), layout, mask }, kind, sharing)
         } else {
-            let chunks = || batches.iter().map(move |batch| &batch.as_ref()[i]);
+            let chunks = || batches.iter().map(move |batch| -> &Imported { batch.as_ref()[i].borrow() });
             let height = chunks().fold(0usize, |rows, chunk| rows.saturating_add(chunk.len()));
             let owned = Owned::plan(column.data_type(), height, chunks(), mode)?;
             let kind = owned.storage();
@@ -378,7 +358,7 @@ fn plan_import<B: AsRef<[Imported]>>(
         columns.push((storage, slot));
     }
     let copies = batches.iter().filter_map(|batch| {
-        batch.as_ref().iter().filter_map(|column| match column {
+        batch.as_ref().iter().filter_map(|column| match <I as Borrow<Imported>>::borrow(column) {
             Imported::Readable(_) => None,
             Imported::Unaligned { copies, .. } => Some(*copies),
         }).reduce(u128::saturating_add)

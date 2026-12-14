@@ -190,6 +190,7 @@ mod tests {
     use crate::wide::Wide;
 
     fn check_quotient_window<const WEIGHTED: bool>() {
+        let spill = SpillBudget::new(1 << 20);
         // Distinct odd denominators enter, leave, and recur after the
         // missing term. The same row weights can be read independently.
         let rows = [
@@ -227,7 +228,7 @@ mod tests {
                 });
                 assert_eq!(
                     got,
-                    complete.then(|| reference.divided_by(divisor, None).unwrap().to_bits())
+                    complete.then(|| reference.divided_by(divisor, &spill).unwrap().to_bits())
                 );
             }
         }

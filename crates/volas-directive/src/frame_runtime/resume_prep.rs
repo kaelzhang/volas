@@ -1,4 +1,5 @@
 use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::materialization::MemoryReservation;
 use volas_compute::IndicatorOptions;
 
 use crate::exec_resume::history;
@@ -9,10 +10,6 @@ use crate::operands::Frame;
 use crate::types::Ast;
 
 use super::work;
-
-pub(super) fn lead_bytes(frame: &LiveFrame) -> u128 {
-    crate::live::lead_frame_metadata_bytes(frame.width()) + frame.retained_bytes()
-}
 
 pub(super) fn position_error() -> VolasError {
     VolasError::Value("directive range is out of bounds".into())
@@ -82,6 +79,7 @@ pub(super) struct PreparedResume {
     pub(super) output: Column,
     pub(super) states: [Option<StateBuffer>; 2],
     pub(super) pending: Option<Option<CheckpointRef>>,
+    pub(super) reservation: MemoryReservation,
 }
 
 #[cold]
@@ -96,49 +94,52 @@ pub(super) fn prepare_resume(
     let frame = Frame::live(input, &ws).with_options(options);
     let live = crate::exec::uses_resume_cache(node, options);
     if live && !replay_only {
-        let Some(done) = resume_cache_in(input, node, prior, rows, since, mark, options, resident.saturating_sub(prior.allocated_bytes()), budget)? else {
+        let mut temporary = budget.workspace("resume preparation").sub_budget(rows.len(), 0)?;
+        let Some(done) = resume_cache_in(input, node, prior, rows, since, mark, options, resident, &mut temporary)? else {
             return Ok(None);
         };
         let pending = mark.map(|end| {
-            let ws = budget.workspace("resume checkpoint");
+            let credit = |state: &StateBuffer| state.uncredited_bytes(&temporary);
+            let endpoint_bytes = if done.final_state.same_allocation(&done.before_last) {
+                credit(&done.final_state)
+            } else {
+                credit(&done.final_state) + credit(&done.before_last)
+            };
+            let input_bytes = resident + done.output.allocated_bytes() + endpoint_bytes;
+            let ws = temporary.workspace("resume checkpoint").with_resident(input_bytes);
             let cp_frame = Frame::live(input, &ws).with_options(options);
             history::checkpoint_since(cp_frame, node, done.marked, end, false, since, Some(
                 history::retention_boundary(cp_frame.origin(), end, node),
             ))
-            .and_then(|point| point.map(|point| CheckpointRef::admit_owned(point, 0, budget)).transpose())
+            .and_then(|point| point.map(|point| CheckpointRef::admit_owned(point, input_bytes, &mut temporary)).transpose())
         }).transpose()?;
-        return Ok(Some(PreparedResume {
-            output: done.output,
-            states: [Some(done.final_state), Some(done.before_last)],
-            pending,
-        }));
+        return prepared_resume(done.output, [Some(done.final_state), Some(done.before_last)], pending, prior, budget).map(Some);
     }
 
     if !live && !matches!(node.continuation(), crate::types::Continuation::Chain(_)) {
         return Ok(None);
     }
     let mut budget = budget.scope();
-    let snapshot = prior.snapshot(resident.saturating_sub(prior.allocated_bytes()), &mut budget)?;
+    let snapshot = prior.snapshot_for_resume(resident, &mut budget)?;
+    // An owned snapshot is already charged to this scope. A borrowed one is
+    // included in the uncovered physical endpoint bytes in `resident`.
     if replay_only {
         debug_assert_eq!(rows.len(), 1);
         debug_assert!(mark.is_none());
-        let saved = size_of_val(snapshot.as_ref()) as u128;
-        let overlap = if prior.words().is_some() { saved } else { 0 };
-        let replay_resident = resident.saturating_sub(overlap);
-        let planned = frame.with_resident(replay_resident);
+        let planned = frame.with_resident(resident);
         let storage = match node.continuation() {
             crate::types::Continuation::Own(_) => DirectiveExecPlan::resume_own_in(planned, node, &snapshot, rows.clone(), &mut budget)?,
             crate::types::Continuation::Chain(_) => DirectiveExecPlan::resume_chain_in(planned, node, &snapshot, rows.clone(), &mut budget)?,
             crate::types::Continuation::None => return Ok(None),
         };
-        let replay = frame.with_storage(&storage).with_resident(replay_resident);
+        let replay = frame.with_storage(&storage).with_resident(resident);
         let Some((output, after)) = crate::exec_resume::resume::resume_for(
             replay, node, &snapshot, rows, since,
         )? else { return Ok(None); };
         drop(snapshot);
-        let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident + output.allocated_bytes(), &mut budget)?;
-        budget.commit();
-        return Ok(Some(PreparedResume { output, states: [after, Some(prior.clone())], pending: None }));
+        let mut temporary = budget.workspace("resumed endpoint").sub_budget(output.len(), 0)?;
+        let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident + output.allocated_bytes(), &mut temporary)?;
+        return prepared_resume(output, [after, Some(prior.clone())], None, prior, &mut budget).map(Some);
     }
     let storage = match node.continuation() {
         crate::types::Continuation::Own(_) => {
@@ -154,17 +155,23 @@ pub(super) fn prepare_resume(
     let mut before: Option<Vec<f64>> = None;
     let mut output: Option<Column> = None;
     let mut pending = None;
+    let mut pending_bytes = 0;
     let mut from = rows.start;
     for end in [mark.filter(|&end| end < rows.end - 1), Some(rows.end - 1), Some(rows.end)].into_iter().flatten() {
         if end <= from { continue; }
         let live = output.as_ref().map_or(0, Column::allocated_bytes)
-            + before.as_ref().map_or(0, |words: &Vec<f64>| words.capacity() as u128 * 8);
-        let active = frame.with_resident(live);
+            + before.as_ref().map_or(0, |words: &Vec<f64>| words.capacity() as u128 * 8)
+            + pending_bytes;
+        let state_bytes = state.as_ref().map_or(0, |words: &Vec<f64>| words.capacity() as u128 * 8);
+        let active = frame.with_resident(live + state_bytes);
         let current: &[f64] = state.as_deref().unwrap_or(&snapshot);
         let Some((tail, next)) = crate::exec_resume::resume::resume_for(active, node, current, from..end, since)?
         else { return Ok(None); };
         if let Some(output) = &mut output {
-            output.append_in_budget(&tail, &mut budget)?;
+            let ws = budget.workspace("resumed rows")
+                .with_resident(resident + live + state_bytes + tail.allocated_bytes() + next.capacity() as u128 * 8);
+            let mut append = ws.sub_budget(tail.len(), 0)?;
+            output.append_in_budget(&tail, &mut append)?;
         } else {
             output = Some(tail);
         }
@@ -174,22 +181,48 @@ pub(super) fn prepare_resume(
             let current = state.as_ref().expect("state updated after resume step");
             let mut words = active.alloc(current.len(), "checkpoint words", current.capacity() as u128 * 8)?;
             words.extend_from_slice(current);
-            pending = Some(history::checkpoint_since(active, node, Some(words), end, false, since, Some(
+            let checkpoint = history::checkpoint_since(active, node, Some(words), end, false, since, Some(
                 history::retention_boundary(active.origin(), end, node),
-            ))?
-                .map(|point| CheckpointRef::admit_owned(point, 0, &mut budget)).transpose()?);
+            ))?;
+            let live = resident
+                + output.as_ref().map_or(0, Column::allocated_bytes)
+                + before.as_ref().map_or(0, |words| words.capacity() as u128 * 8)
+                + current.capacity() as u128 * 8;
+            let mut temporary = budget.workspace("pending resume checkpoint").sub_budget(1, live)?;
+            pending = Some(checkpoint.map(|point| {
+                pending_bytes = history::checkpoint_bytes(&point) + CheckpointRef::HEADER_BYTES as u128;
+                CheckpointRef::admit_owned(point, 0, &mut temporary)
+            }).transpose()?);
         }
     }
     drop(snapshot);
     let output = output.expect("resume has at least one row");
+    let endpoint_resident = resident + output.allocated_bytes() + pending_bytes;
+    let mut temporary = budget.workspace("resumed endpoints").sub_budget(output.len(), 0)?;
     let states = if before.is_some() {
-        StateBuffer::word_pair_in_budget([state, before], resident + output.allocated_bytes(), &mut budget)?
+        StateBuffer::word_pair_in_budget([state, before], endpoint_resident, &mut temporary)?
     } else {
-        let [after, _] = StateBuffer::word_pair_in_budget([state, None], resident + output.allocated_bytes(), &mut budget)?;
+        let [after, _] = StateBuffer::word_pair_in_budget([state, None], endpoint_resident, &mut temporary)?;
         [after, Some(prior.clone())]
     };
-    budget.commit();
-    Ok(Some(PreparedResume { output, states, pending }))
+    prepared_resume(output, states, pending, prior, &mut budget).map(Some)
+}
+
+fn prepared_resume(
+    output: Column,
+    states: [Option<StateBuffer>; 2],
+    pending: Option<Option<CheckpointRef>>,
+    prior: &StateBuffer,
+    budget: &mut MemoryBudget,
+) -> Result<PreparedResume> {
+    let endpoints = StateBuffer::resident_bytes(states.each_ref().map(|state| {
+        state.as_ref().filter(|state| !state.same_allocation(prior))
+    }));
+    let checkpoint = pending.as_ref().and_then(Option::as_ref)
+        .map_or(0, |point| history::checkpoint_bytes(point) + CheckpointRef::HEADER_BYTES as u128);
+    let bytes = output.allocated_bytes() + endpoints + checkpoint;
+    let reservation = MemoryReservation::try_reserve(budget, output.len(), bytes, "prepared cache resume")?;
+    Ok(PreparedResume { output, states, pending, reservation })
 }
 
 pub(super) struct PreparedRawRebind {

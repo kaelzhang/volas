@@ -79,6 +79,12 @@ impl<'a> RowGroups<'a> {
         }
     }
 
+    /// Whether the only group selects the only source row exactly once.
+    #[doc(hidden)]
+    pub fn covers_singleton(self) -> bool {
+        self.source_len == 1 && self.len() == 1 && self.selections().next() == Some(&[0][..])
+    }
+
     /// Reduce into a fresh column, with first-append headroom for strings.
     ///
     /// # Errors
@@ -171,7 +177,7 @@ impl<'a> RowGroups<'a> {
                 || (options.min_count > 1 && self.selections().any(|rows| rows.len() < options.min_count)));
             let validity = bitmap(count, missing);
             count.checked_add(spare)
-                .ok_or_else(|| (0, crate::materialization::reservation_error(count, "column values")))?;
+                .ok_or_else(|| (0, crate::materialization::capacity_overflow("column values")))?;
             let rows = if output == DType::Bool {
                 super::fold::reserved_capacity::<bool>(count, spare)
             } else {

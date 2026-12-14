@@ -65,7 +65,7 @@ fn cache_plan<'a>(
             anchors: want_anchors,
         },
         capture,
-        extra,
+        extra.saturating_add(node.binding_bytes()),
     );
     (plan, marks)
 }
@@ -111,6 +111,9 @@ pub fn execute_with_states_and_anchors_in(
     let ws = scope.workspace("directive states");
     let frame = Frame::new(df, &ws).with_options(options);
     crate::exec::validate_clocks(frame, node.node())?;
+    if df.width() == 0 {
+        DirectiveExecPlan::check_unbacked_values(frame, &node)?;
+    }
     let requested = scheduled_marks(frame, &node, true, &mut scope)?;
     let frame = frame.with_storage(&requested.storage);
     let (column, state, before, points) = execute_planned(frame, &node, &requested.marks, true)?;
@@ -130,13 +133,21 @@ pub(crate) fn execute_for_live_cache_in(
     resident: u128,
     budget: &mut MemoryBudget,
 ) -> Result<WithCheckpoints<StateBuffer>> {
+    frame.check_computed_positions()?;
     let df = frame.data();
+    if df.width() == 0 {
+        DirectiveExecPlan::check_unbacked_values(frame, node)?;
+    }
     let options = frame.options();
     let node = match frame.proof() {
         Some(live) => crate::live::bind_for_live(live, node)?,
         None => crate::bind::bind_for_execution(df, node)?,
     };
     crate::exec::validate_clocks(frame, node.node())?;
+    if !can_carry(&node, options) {
+        let values = crate::exec::execute_frame_in(frame, &node, resident, budget)?;
+        return Ok((values, None, None, Vec::new()));
+    }
     use super::state::inline::{self, InlineRecurrence};
     let recurrence = match node.continuation() {
         Continuation::Own(command) => {
@@ -175,12 +186,13 @@ pub(crate) fn execute_for_live_cache_in(
     } else {
         super::recurrence::CACHE_ENDPOINT_HEADERS
     };
-    cache_pass_in_budget(
+    let mut workspace = budget.workspace("live cache preparation").sub_budget(df.height(), 0)?;
+    let prepared = cache_pass_in_budget(
         frame,
         &node,
         resident,
         headers,
-        budget,
+        &mut workspace,
         |frame, after, before| {
             if let (true, Some(after)) = (inline, after.as_ref()) {
                 if InlineRecurrence::supports(0, after.len())
@@ -219,7 +231,14 @@ pub(crate) fn execute_for_live_cache_in(
             }
             super::recurrence::cache_endpoints(frame, after, before)
         },
-    )
+    )?;
+    let (values, after, before, anchors) = &prepared;
+    let state = StateBuffer::resident_bytes([after.as_ref(), before.as_ref()]);
+    let bytes = values.allocated_bytes() + state + super::history::anchors_bytes(anchors, anchors.capacity());
+    let mut scope = budget.scope();
+    scope.charge_persistent(values.len(), bytes, "prepared live cache")?;
+    scope.commit();
+    Ok(prepared)
 }
 
 pub(crate) fn freeze_endpoints(

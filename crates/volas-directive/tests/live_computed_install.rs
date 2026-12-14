@@ -137,7 +137,7 @@ fn rebasing_a_cached_frame_cannot_bypass_position_admission() {
     ));
     let rebased = LiveFrame::new(frame.frame().clone())
         .unwrap()
-        .with_continuation(snapshot, |_| Ok((dummy_ast(), reach())), |_, _| true);
+        .with_continuation(snapshot, |_| Ok((dummy_ast(), reach())), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(
         rebased,
         Err(VolasError::Value(ref m)) if m.contains("1 rows at position 9007199254740992")
@@ -155,6 +155,6 @@ fn a_cached_frame_keeps_its_origin() {
     let mut snapshot = frame.continuation().unwrap();
     snapshot.origin = 1;
     snapshot.source_history.spans[0].rows = 1..2;
-    let rebased = frame.with_continuation(snapshot, |_| Ok((dummy_ast(), reach())), |_, _| true);
+    let rebased = frame.with_continuation(snapshot, |_| Ok((dummy_ast(), reach())), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(rebased, Err(VolasError::Value(_))));
 }

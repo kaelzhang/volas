@@ -77,7 +77,7 @@ def _missing_hash(pd_obj, vol_obj):
 
 
 def test_surface_drift_snapshot():
-    """Name-set snapshot (not just count, per review): the SHA of the sorted set
+    """The SHA of the sorted name set
     of pandas members volas lacks. A +1/-1 swap (a method removed AND another
     added) leaves the count unchanged but changes the set -> trips here, forcing
     re-disposition. (pandas 3.0.x pinned; rerun the differential to see the diff.)"""

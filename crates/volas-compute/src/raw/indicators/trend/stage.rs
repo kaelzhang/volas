@@ -3,7 +3,7 @@
 //! seeding, the existing kernel resumes over a fixed complete tail.
 use super::generic::{FiniteKind, MaKind, RecursiveKind};
 use super::ma::{wma_initial, wma_row_in, Smoothed, SmoothingCodec, WMA_STATE};
-use crate::guard::{state_after, Order, Slide};
+use crate::guard::{Order, Slide};
 use crate::raw::kernels;
 
 mod ppo;
@@ -197,8 +197,7 @@ impl MaStage {
         }
     }
 
-    /// One complete row of a recursive stage whose inputs its owner holds: `own` is the
-    /// Its state before its first row, at absolute position `origin`.
+    /// State before the first row, at absolute position `origin`.
     /// The available `rows` must be enough to hold any recursive seed.
     pub fn initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
         if !self.can_capture(rows) { return None; }
@@ -356,16 +355,7 @@ impl MaStage {
         }
     }
 
-    /// The state after the rows `0..n` of `term`, row 0 at absolute position `origin`.
-    /// A period-sized seed is allocated only when those rows can hold it.
-    pub fn state(
-        &self, n: usize, origin: usize, term: impl Fn(usize) -> f64,
-        budget: &volas_numeric::SpillBudget,
-    ) -> Option<Vec<f64>> {
-        state_after(self.initial(n, origin)?, n, |row, prev, next| {
-            self.step(row, &term, prev, next, budget).ok().flatten()
-        })
-    }
+
 }
 
 /// A shared contiguous tail, or a stage's retained rows followed by its new input.
@@ -486,14 +476,11 @@ impl RecursiveKind {
         Ok(Some(result))
     }
 
-    /// One complete row from the stage's own words `own` (`[complete count, kernel…]`)
-    /// into `next`, reading the series' last `seed + 1` complete values `tail`, this
-    /// row's last. The tail is only read: an owner of several stages over one series
-    /// holds it once and advances each stage in the time of its kernel, not of its seed.
     fn seen(self, period: usize, count: f64) -> Option<usize> {
         crate::guard::decode_state_count(count).filter(|&seen| seen <= self.seed_len(period))
     }
 
+    /// Advance the kernel using its carried words and the tail ending at the new row.
     fn advance(
         self, p: usize, seen: usize, own: &[f64], tail: &[f64], next: &mut [f64],
         budget: &volas_numeric::SpillBudget,
@@ -669,39 +656,6 @@ mod nonfinite_tests {
 mod leading_missing_tests {
     use super::*;
 
-    /// A recursive stage advanced over inputs its owner holds reads the bits its own
-    /// step does, from its own words alone; a finite stage, or words of another length,
-    /// are declined.
-    #[test]
-    fn a_stage_advanced_over_shared_inputs_is_its_own_step() {
-        let data: Vec<f64> = (0..90).map(|i| 50.0 + 7.0 * (i as f64 * 0.61).sin() + (i % 5) as f64).collect();
-        for matype in [1, 3, 4, 6, 7, 8] {
-            let stage = MaStage::new(4, matype).unwrap();
-            let held = stage.carried_inputs();
-            let own = stage.state_len() - held;
-            let mut state = stage.initial(data.len(), 0).unwrap();
-            let mut next = state.clone();
-            let (mut words, mut after) = (vec![0.0; own], vec![0.0; own]);
-            let mut inputs = vec![0.0; held];
-            let budget = volas_numeric::SpillBudget::new(1 << 20);
-            for (row, &x) in data.iter().enumerate() {
-                let want = stage.step(row, |i| data[i], &state, &mut next, &budget).unwrap().unwrap();
-                std::mem::swap(&mut state, &mut next);
-                inputs.rotate_left(1);
-                inputs[held - 1] = x;
-                let got = stage.step_over(&words, &inputs, &mut after).unwrap();
-                std::mem::swap(&mut words, &mut after);
-                assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "matype {matype} row {row}: {got} != {want}");
-                assert_eq!(words, state[..own], "matype {matype} row {row}");
-            }
-            assert!(stage.step_over(&words[1..], &inputs, &mut after).is_none());
-            assert!(stage.step_over(&words, &inputs[1..], &mut after).is_none());
-        }
-        assert!(MaStage::new(4, 0).unwrap().step_over(&[], &[], &mut []).is_none());
-    }
-
-    /// A stage over a series that starts with missing rows publishes the same values by
-    /// every path: the value-only pass, the codec capture pass, and the step.
     #[test]
     fn a_leading_missing_prefix_is_skipped_by_every_path_of_every_type() {
         use crate::raw::codec_test_support::workspace;
@@ -735,92 +689,6 @@ mod leading_missing_tests {
                     assert_eq!(bits(&captured), bits(&stepped), "matype {matype} period {period} prefix {prefix}: capturing pass");
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod test_methods {
-    use super::*;
-    use crate::guard::ring_push;
-
-    impl MaStage {
-        /// How many words its state ends with that are the series' own values: a recursive
-        /// stage keeps the last present inputs of its warm-up (oldest first, zero before the
-        /// first) after its kernel words; a finite one keeps none. Stages over one series
-        /// keep the same rows, so their owner may hold them once.
-        pub(crate) fn carried_inputs(&self) -> usize {
-            match self.kind {
-                MaKind::Finite(_) => 0,
-                MaKind::Recursive(kind) => kind.seed_len(self.period).saturating_add(1),
-            }
-        }
-
-        /// Validate a recursive stage's own words (`[seen, kernel...]`) without its shared tail.
-        pub(crate) fn admits_own(&self, own: &[f64]) -> bool {
-            let MaKind::Recursive(kind) = self.kind else { return false;
-            };
-            kind.admit_own(self.period, own).is_some()
-        }
-
-        pub(crate) fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
-            let MaKind::Recursive(kind) = self.kind else {
-                return None;
-            };
-            let len = kind.kernel_len() + 1;
-            if self.period == 0
-                || own.len() != len
-                || next.len() != len
-                || tail.len() != self.carried_inputs()
-            {
-                return None;
-            }
-            if !self.admits_own(own) || !tail.iter().all(|w| w.is_finite()) {
-                return None;
-            }
-            let seen = kind.seen(self.period, own[0])?;
-            let budget = volas_numeric::SpillBudget::new(0);
-            kind.advance(self.period, seen, own, tail, next, &budget).ok().flatten()
-        }
-
-        pub(crate) fn chained_initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
-            if self.reach() > rows {
-                return None;
-            }
-            let mut v = self.initial(rows, origin)?;
-            v.resize(self.chained_len(), 0.0);
-            Some(v)
-        }
-
-        pub(crate) fn step_chained(
-            &self,
-            row: usize,
-            newest: f64,
-            state: &[f64],
-            next: &mut [f64],
-            budget: &volas_numeric::SpillBudget,
-        ) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
-            let (len, reach) = (self.state_len(), self.reach());
-            let Some(total) = len.checked_add(reach) else {
-                return Ok(None);
-            };
-            if state.len() != total || next.len() != state.len() {
-                return Ok(None);
-            }
-            let (own, ring) = state.split_at(len);
-            let (n_own, n_ring) = next.split_at_mut(len);
-            let at = |j: usize| {
-                if j == row {
-                    newest
-                } else {
-                    ring[reach - (row - j)]
-                }
-            };
-            let Some(value) = self.step(row, at, own, n_own, budget)? else {
-                return Ok(None);
-            };
-            ring_push(ring, newest, n_ring);
-            Ok(Some(value))
         }
     }
 }

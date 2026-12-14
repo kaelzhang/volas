@@ -3,7 +3,7 @@
 use super::*;
 use crate::column::capacity::{
     buffer_growth_layout, resident_buffer, string_growth_layout, visit_string_allocations,
-    ResidentAllocation,
+    AllocationGrowth, ResidentAllocation,
 };
 use crate::datetime::NAT;
 use crate::materialization::{capacity_overflow, growth_capacity};
@@ -43,7 +43,7 @@ impl Index {
 
     pub(in crate::index) fn string_growth_needs_staging(&self, added: usize, bytes: usize) -> Result<bool> {
         match &self.kind {
-            IndexKind::Str(labels) if added != 0 => Ok(labels.growth_bytes(added, bytes, false)? != 0),
+            IndexKind::Str(labels) if added != 0 => Ok(!labels.is_growth_prepared(added, bytes, false)),
             _ => Ok(false),
         }
     }
@@ -55,34 +55,13 @@ impl Index {
         Ok(growth_capacity(held, needed))
     }
 
-    /// Capacity after appending `added` labels and `str_bytes` of UTF-8 payload.
-    /// A last-row replacement keeps its index label. A positional range stays
-    /// implicit when extended by unlabelled rows.
-    #[doc(hidden)]
-    pub fn allocated_bytes_after_growth(
-        &self,
-        added: usize,
-        str_bytes: usize,
-        replaces: bool,
-    ) -> Result<u128> {
-        if replaces && added == 0 {
-            return Ok(self.allocated_bytes());
-        }
-        let mut total = 0;
-        let staged = self.string_growth_needs_staging(added, str_bytes)?;
-        self.visit_growth_layout(added, str_bytes, false, staged, |_, current, grown| {
-            total += if grown == 0 { current } else { grown };
-        })?;
-        Ok(total)
-    }
-
     pub(crate) fn visit_frame_growth(
         &self,
         incoming: &Index,
         added: usize,
         replaces: bool,
         shared_index: bool,
-        visit: impl FnMut(ResidentAllocation, u128, u128),
+        visit: impl FnMut(AllocationGrowth),
     ) -> Result<()> {
         let explicit_integer = match &incoming.kind {
             IndexKind::Int64(_) | IndexKind::IntRange(_) => true,
@@ -99,31 +78,25 @@ impl Index {
         };
         let bytes = usize::try_from(bytes)
             .map_err(|_| crate::materialization::capacity_overflow("index growth"))?;
-        let staged = shared_index || self.string_growth_needs_staging(added, bytes)?;
-        self.visit_growth_layout(added, bytes, materializes_range, staged, visit)
+        let staged = shared_index || match &self.kind {
+            IndexKind::Int64(buf) | IndexKind::Datetime(buf, _) => {
+                added != 0 && !buf.is_reserved_from(buf.len(), added)
+            }
+            _ => self.string_growth_needs_staging(added, bytes)?,
+        };
+        self.visit_growth_allocations(added, bytes, materializes_range, staged, visit)
     }
 
-    /// Peak backing capacity while growing the existing index kind.
-    #[doc(hidden)]
-    pub fn growth_peak_bytes(&self, added: usize, str_bytes: usize) -> Result<u128> {
-        let mut total = 0;
-        let staged = self.string_growth_needs_staging(added, str_bytes)?;
-        self.visit_growth_layout(added, str_bytes, false, staged, |_, current, grown| {
-            total += current + grown;
-        })?;
-        Ok(total)
-    }
-
-    pub(crate) fn visit_growth_layout(
+    pub(crate) fn visit_growth_allocations(
         &self,
         added: usize,
         str_bytes: usize,
         materializes_range: bool,
         cloned: bool,
-        mut visit: impl FnMut(ResidentAllocation, u128, u128),
+        mut visit: impl FnMut(AllocationGrowth),
     ) -> Result<()> {
         if added == 0 && !materializes_range {
-            self.visit_resident_allocations(|id, bytes| visit(id, bytes, 0));
+            self.visit_resident_allocations(|id, bytes| visit(AllocationGrowth::new(id, bytes, None)));
             return Ok(());
         }
         match &self.kind {
@@ -131,16 +104,15 @@ impl Index {
             IndexKind::Range { .. } | IndexKind::IntRange(_) => {
                 let bytes = self.materialized_range_capacity(added)? as u128 * size_of::<i64>() as u128;
                 let empty = ResidentAllocation::Values(crate::buffer::BufferAllocation::RustVec(0));
-                visit(empty, 0, bytes);
+                visit(AllocationGrowth::new(empty, 0, Some(bytes)));
             }
             IndexKind::Int64(buffer) | IndexKind::Datetime(buffer, _) => {
-                let (id, current, grown) = buffer_growth_layout(buffer, buffer.len(), added, cloned)?;
-                visit(id, current, grown);
+                visit(buffer_growth_layout(buffer, buffer.len(), added, cloned)?);
             }
             IndexKind::Str(buffer) => {
                 // The label at a replaced row is retained, so only the tail is written.
-                for (id, current, grown) in string_growth_layout(buffer, added, str_bytes, false, cloned)? {
-                    visit(id, current, grown);
+                for part in string_growth_layout(buffer, added, str_bytes, false, cloned)? {
+                    visit(part);
                 }
             }
         }

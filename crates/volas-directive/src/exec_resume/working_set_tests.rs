@@ -1,6 +1,6 @@
 use crate::exec::DirectiveExecPlan;
 use crate::session_fixtures::capture;
-use crate::frame_runtime::{advance_cached_in, PreparedCache};
+use crate::frame_runtime::{advance_cached_in_budget, PreparedCache};
 use crate::live::LiveFrame;
 use crate::operands::Frame;
 use crate::{parse, Ast};
@@ -37,34 +37,35 @@ fn bits(words: &[f64]) -> Vec<u64> {
 #[test]
 fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
     const NAME: &str = "average";
+    let mut budget = MemoryBudget::with_cap(Some(1 << 20));
     let mut data = LiveFrame::new(frame(256, |_| false)).unwrap();
     let node: Ast = crate::bind_frame(&parse("ma:20").unwrap(), &|name| name == "close").unwrap();
-    PreparedCache::prepare_in(&data, &node, NAME, 0, Default::default(), &mut volas_core::MemoryBudget::host_default())
+    PreparedCache::prepare_in(&data, &node, NAME, 0, Default::default(), &mut budget)
         .unwrap()
-        .publish_in(&mut data, &mut volas_core::MemoryBudget::host_default())
+        .publish_in(&mut data, &mut budget)
         .unwrap();
-    data.append_rows(&frame(1, |_| false), &mut MemoryBudget::host_default())
+    data.append_rows(&frame(1, |_| false), &mut budget)
         .unwrap();
-    let (old_tail, old_state) = data.computed_tail(NAME, 255).unwrap();
+    let (old_tail, old_state) = data.computed_tail_in(NAME, 255, &mut MemoryBudget::host_default()).unwrap();
     let old_values = value_bits(&old_tail);
     let old_state = old_state.map(|state| {
         state.map(|state| {
             bits(state.snapshot(0, &mut MemoryBudget::host_default()).unwrap().as_ref())
         })
     });
-    let mut plan = volas_core::MaterializationPlan::new("cache row", 1);
-    let slot = plan.push_workspace(0, 1);
-    let mut budget = MemoryBudget::with_cap(Some(1));
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    scope.commit();
-    assert!(matches!(
-        advance_cached_in(&mut data, NAME, &node, (256, 0), None, &workspace),
-        Err(VolasError::Memory(_))
-    ));
-    let (tail, state) = data.computed_tail(NAME, 255).unwrap();
+    assert!(old_state.iter().all(Option::is_some));
+    let prior = data.computed_resume_buffer(NAME).unwrap();
+    assert_eq!(data.resume_state_resident(NAME, prior, &budget), 0);
+    assert!(data.reservation_bytes() > 0);
+    assert!(budget.committed() >= data.reservation_bytes());
+    let ballast = budget.remaining() - 1;
+    let hold = volas_core::materialization::MemoryReservation::try_reserve(&mut budget, 1, ballast, "fixture headroom").unwrap();
+    assert_eq!(budget.remaining(), 1);
+    let before = budget.committed();
+    let error = advance_cached_in_budget(&mut data, NAME, &node, (256, 0), None, &mut budget).unwrap_err();
+    assert!(matches!(&error, VolasError::Memory(message) if message.contains("rolling continuation state")), "{error}");
+    assert_eq!(budget.committed(), before);
+    let (tail, state) = data.computed_tail_in(NAME, 255, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(value_bits(&tail), old_values);
     assert_eq!(
         state.map(|state| {
@@ -75,6 +76,9 @@ fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
         old_state
     );
     assert!(data.has_stale_computed());
+
+    drop(hold);
+    assert!(advance_cached_in_budget(&mut data, NAME, &node, (256, 0), None, &mut budget).unwrap().is_some());
 }
 
 #[test]
@@ -85,7 +89,7 @@ fn continuation_peak_matches_refusal_boundary() {
     let bound = crate::bind::bind_for_execution(&raw, &node).unwrap();
     let ws = MemoryBudget::host_default().workspace("test");
     let cap = u64::try_from(DirectiveExecPlan::continuation_peak(
-        Frame::new(&raw, &ws),
+        Frame::new(&raw, &ws).with_resident(super::history::checkpoint_bytes(&seed)),
         &bound,
         seed.state.as_deref().unwrap(),
         64..raw.height(),

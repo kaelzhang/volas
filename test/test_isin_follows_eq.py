@@ -257,6 +257,14 @@ def test_isin_rejects_scalar_multidimensional_and_unsupported_index_probes(probe
             target.isin(probe)
 
 
+class _ArrowCapsules:
+    def __init__(self, array):
+        self._array = array
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return self._array.__arrow_c_array__(requested_schema)
+
+
 def test_arrow_null_probes_match_only_missing_rows_and_empty_probes_match_none():
     pa = pytest.importorskip("pyarrow")
     df = DataFrame({
@@ -268,7 +276,17 @@ def test_arrow_null_probes_match_only_missing_rows_and_empty_probes_match_none()
     })
     for rows, expected in [(2, [False, True, False]), (0, [False, False, False])]:
         array = pa.nulls(rows)
-        for probe in (array, pa.chunked_array([array], type=pa.null())):
+        dictionary = pa.DictionaryArray.from_arrays(
+            pa.array([0] * rows, type=pa.int8()), pa.nulls(1),
+        )
+        probes = [
+            array, _ArrowCapsules(array), pa.chunked_array([array], type=pa.null()),
+            dictionary, _ArrowCapsules(dictionary), pa.chunked_array([dictionary]),
+            pd.array([None] * rows, dtype=pd.ArrowDtype(pa.null())),
+        ]
+        if rows == 0:
+            probes.append(pa.chunked_array([], type=pa.null()))
+        for probe in probes:
             frame_result = df.isin(probe)
             for name in ("s", "t", "i", "f", "b"):
                 assert df[name].isin(probe).to_list() == expected
@@ -363,3 +381,110 @@ def test_fulfill_clears_the_write_staleness_cause_before_the_next_append():
     result = frame[directive].to_numpy()
     assert np.isnan(result[:2]).all()
     np.testing.assert_array_equal(result[2:], _ema_three([1, 2, 30, 4, 5, 6, 7, 8, 10])[2:])
+
+
+
+def test_arrow_uint64_probes_use_exact_values_and_dictionary_validity():
+    pa = pytest.importorskip("pyarrow")
+    boundary = 2**63
+    frame = DataFrame({"i": [boundary - 1, 1, None], "f": [float(boundary), 1.0, None]})
+
+    def assert_matches(probe):
+        expected = {"i": [True, False, True], "f": [True, False, True]}
+        result = frame.isin(probe)
+        for column, booleans in expected.items():
+            assert result[column].to_list() == booleans
+            assert frame[column].isin(probe).to_list() == booleans
+
+    valid = pa.array([boundary - 1, boundary, boundary + 1], mask=[False, False, True],
+                     type=pa.uint64())
+    dictionary = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 2, None], type=pa.int8()), valid,
+    )
+    for array in (valid, dictionary):
+        for probe in (array, _ArrowCapsules(array), pa.chunked_array([array[:1], array[1:]])):
+            assert_matches(probe)
+    assert_matches(pd.array([boundary - 1, boundary, None], dtype=pd.ArrowDtype(pa.uint64())))
+
+    inexact = pa.array([boundary + 1], type=pa.uint64())
+    for array in (inexact, pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int8()), inexact)):
+        for probe in (array, _ArrowCapsules(array), pa.chunked_array([array])):
+            with pytest.raises(PrecisionLossError):
+                frame.isin(probe)
+            with pytest.raises(PrecisionLossError):
+                frame["f"].isin(probe)
+
+
+def test_declared_arrow_nullability_preserves_dtype_and_nat_scope():
+    pa = pytest.importorskip("pyarrow")
+    text = DataFrame({"x": ["NaT", None]})
+    dates = DataFrame({"x": to_datetime(["2024-01-01", None])})
+    for frame, expected in [(text, [True, False]), (dates, [False, True])]:
+        assert frame.isin(["NaT"])["x"].to_list() == expected
+        assert frame["x"].isin(["NaT"]).to_list() == expected
+    for array in (pa.array([None], type=pa.int64()), pa.array([], type=pa.int64())):
+        for probe in (array, _ArrowCapsules(array), pa.chunked_array([array])):
+            with pytest.raises(DTypeError):
+                text.isin(probe)
+            with pytest.raises(DTypeError):
+                dates["x"].isin(probe)
+
+
+def test_isin_refuses_utf8_capacity_before_encoding_or_parsing(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import sys
+        from volas import DataFrame, to_datetime
+        assert cap == 98_304
+        text_frame = DataFrame({"x": ["other", None]})
+        date_frame = DataFrame({"x": to_datetime(["2024-01-01", None])})
+        for target in (text_frame, text_frame["x"], date_frame, date_frame["x"]):
+            valid_utf8 = "é" * 100_000
+            # The Latin-1 Python object has no UTF-8 cache yet. An attempted
+            # UTF-8 view would add 200,001 bytes to it before a refusal.
+            before = sys.getsizeof(valid_utf8)
+            assert before < 200_001
+            for value in (valid_utf8, valid_utf8 + chr(0xD800)):
+                size = sys.getsizeof(value)
+                try:
+                    target.isin([value])
+                except MemoryError as error:
+                    assert "isin values" in str(error)
+                else:
+                    raise AssertionError("probe exceeded the cap")
+                assert sys.getsizeof(value) == size
+            assert sys.getsizeof(valid_utf8) == before
+        try:
+            date_frame.isin(["not an instant"])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid datetime text was accepted")
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+
+def test_isin_uses_its_admission_role_for_numpy_and_arrow_inputs(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        import pyarrow as pa
+        from volas import DataFrame
+        data = np.arange(12_289, dtype=np.int64)
+        assert data.nbytes == 98_312 and cap == 98_304
+        frame = DataFrame({"x": [0, 1]})
+        for probe in (data, pa.array(data)):
+            for target in (frame, frame["x"]):
+                try:
+                    target.isin(probe)
+                except MemoryError as error:
+                    assert "isin values" in str(error) and str(cap) in str(error), error
+                else:
+                    raise AssertionError("probe layout exceeded the host ceiling")
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

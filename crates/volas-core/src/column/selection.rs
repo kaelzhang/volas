@@ -336,7 +336,7 @@ fn build<'a, I: Iterator<Item = Cell<'a>>>(
         DType::Utf8 => {
             let BufferKind::StrColumn { payload_bytes, .. } = kind else { unreachable!() };
             let payload = usize::try_from(payload_bytes)
-                .map_err(|_| crate::materialization::reservation_error(rows, "selected string bytes"))?;
+                .map_err(|_| crate::materialization::capacity_overflow("selected string bytes"))?;
             let mut output = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
             for cell in cells() {
                 output.push(match cell.cast(target)? {

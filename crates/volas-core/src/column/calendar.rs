@@ -5,7 +5,7 @@ use crate::datetime::{self, Civil, Rounding};
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
 use crate::materialization::{
-    reservation_error, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode,
+    BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode,
     ValiditySpec,
 };
 use crate::tz::Tz;
@@ -171,7 +171,7 @@ impl Column {
         let mut scope = budget.scope();
         let (plan, slot) = MaterializationPlan::single("datetime name bytes", n, kind);
         let mut admitted = plan.admit(&mut scope)?;
-        let data_len = usize::try_from(total_bytes).map_err(|_| reservation_error(n, "datetime name bytes"))?;
+        let data_len = usize::try_from(total_bytes).map_err(|_| crate::materialization::capacity_overflow("datetime name bytes"))?;
         let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
         for (row, &instant) in ns.iter().enumerate() {
             if source_validity.is_valid(row) {
@@ -249,7 +249,7 @@ impl Column {
         let mut scope = budget.scope();
         let (plan, slot) = MaterializationPlan::single("string bytes", n, kind);
         let mut admitted = plan.admit(&mut scope)?;
-        let data_len = usize::try_from(total_bytes).map_err(|_| reservation_error(n, "string bytes"))?;
+        let data_len = usize::try_from(total_bytes).map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
         let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
         let mut scratch = String::new();
         for (row, &instant) in ns.iter().enumerate() {

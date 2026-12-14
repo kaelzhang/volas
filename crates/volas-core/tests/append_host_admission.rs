@@ -188,3 +188,23 @@ fn empty_append_multi_write_scatter_and_keep_fold_edge_cases() {
     strs.extend(&empty_strs).unwrap();
     assert_eq!(strs.len(), 1);
 }
+
+#[test]
+fn omitted_integer_and_boolean_cells_are_padded_with_na() {
+    let mut frame = DataFrame::new(
+        vec!["value".into(), "count".into(), "flag".into()],
+        vec![Column::f64(vec![1.0]), Column::i64(vec![7]), Column::bool(vec![true])],
+        None,
+    ).unwrap();
+    let narrow = DataFrame::new(vec!["value".into()], vec![Column::f64(vec![2.0])], None).unwrap();
+    frame.append(&narrow).unwrap();
+    assert_eq!(frame.columns()[1].dtype(), volas_core::DType::I64);
+    assert_eq!(frame.columns()[2].dtype(), volas_core::DType::Bool);
+    for column in [&frame.columns()[1], &frame.columns()[2]] {
+        assert!(column.is_valid(0));
+        assert!(!column.is_valid(1));
+        assert_eq!(column.null_count(), 1);
+    }
+    let extra = DataFrame::new(vec!["extra".into()], vec![Column::bool(vec![false])], None).unwrap();
+    assert!(matches!(frame.append(&extra), Err(VolasError::Value(message)) if message.contains("NA-padded")));
+}

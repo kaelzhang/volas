@@ -656,13 +656,10 @@ pub(crate) fn t3_resume_one(
 
 /// TRIMA's two SMA windows `(a, b)` for `period` (see [`trima`]).
 pub(super) fn trima_windows(period: usize) -> (usize, usize) {
-    if period % 2 == 1 {
-        let m = period.div_ceil(2);
-        (m, m)
-    } else {
-        let m = period / 2;
-        (m, m + 1)
-    }
+    let [inner, outer] = crate::raw::exact_average::average_factors(
+        crate::raw::indicators::FiniteKind::Trima, period,
+    );
+    (inner, outer)
 }
 
 /// How many input rows before the current one a [`trima`] step reads: the row leaving

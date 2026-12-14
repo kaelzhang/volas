@@ -81,8 +81,15 @@ fn dense_fills_reuse_storage_and_leave_nan_fact_to_the_explicit_query() {
         for forward in [None, Some(true), Some(false)] {
             let c = Column::f64(vec![1.; 30_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
             assert_eq!(c.known_has_nan(), None);
+            let fill = Column::f64(vec![2.0]);
             let (out, calls, _) = measure(|| match forward {
-                None => c.fillna(2.).unwrap(),
+                None => {
+                    use volas_core::column::selection::{Keep, Replacement, Selection};
+                    Selection::new(&c, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&fill))
+                        .unwrap()
+                        .execute(&mut volas_core::MemoryBudget::host_default())
+                        .unwrap()
+                },
                 Some(dir) => c.fill_dir(dir).unwrap(),
             });
             assert_eq!(c.known_has_nan(), None);

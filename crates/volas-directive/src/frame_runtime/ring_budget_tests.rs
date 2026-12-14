@@ -1,4 +1,5 @@
 use super::*;
+use volas_core::materialization::MemoryReservation;
 
 fn frame(values: &[Option<f64>]) -> DataFrame {
     let valid = volas_core::Validity::from_valid_iter(values.len(), values.iter().map(Option::is_some)).unwrap();
@@ -7,18 +8,6 @@ fn frame(values: &[Option<f64>]) -> DataFrame {
 }
 
 const CACHE: &str = "adaptive";
-
-fn step_workspace(bytes: u128) -> volas_core::materialization::AdmittedWorkspace {
-    let mut plan = volas_core::MaterializationPlan::new("cache step", 1);
-    let slot = plan.push_workspace(0, bytes);
-    let mut budget = MemoryBudget::host_default();
-    let mut scope = budget.scope();
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let workspace = admitted.workspace(slot).unwrap();
-    admitted.finish();
-    scope.commit();
-    workspace
-}
 
 #[test]
 fn wide_acceleration_bands_refresh_from_short_rings() {
@@ -35,7 +24,8 @@ fn wide_acceleration_bands_refresh_from_short_rings() {
         PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
         data.append_rows(&bars(1), &mut MemoryBudget::host_default())
             .unwrap();
-        assert!(advance_cached_in(&mut data, CACHE, &node, (10, 0), None, &step_workspace(16_384))
+        let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes() + 16_384) as u64));
+        assert!(advance_cached_in_budget(&mut data, CACHE, &node, (10, 0), None, &mut tight)
             .unwrap().is_some(), "{text}");
 
         // The next row needs a larger physical ring. The ordinary refresh
@@ -80,7 +70,8 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     // Leave room for the candidate and borrowed scratch, below the owned restore peak.
     let bytes = state.allocated_bytes() + codec.state_words_for_prefix(usize::MAX).unwrap() as u128 * 8
         + codec.peak_state_bytes().unwrap() - period as u128 * 8;
-    assert!(advance_cached_in(&mut data, CACHE, &node, (row, 0), None, &step_workspace(bytes))
+    let mut tight = MemoryBudget::with_cap(Some((data.retained_bytes() + bytes) as u64));
+    assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut tight)
         .unwrap().is_some());
     let (values, after, before) = crate::exec_resume::execute_with_states(data.frame(), &node, options).unwrap();
     assert!(data.frame().column(CACHE).unwrap().equals(&values));
@@ -92,25 +83,75 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
 }
 
 #[test]
-fn mavp_advance_cached_in_enforces_workspace_budget() {
-    let bars = |rows, offset| DataFrame::new(
-        vec!["close".into(), "p".into()],
-        vec![
-            Column::f64((offset..offset + rows).map(|r| 100.0 + r as f64).collect()),
-            Column::f64(vec![3.0; rows]),
-        ],
-        None,
-    ).unwrap();
+fn mavp_step_refuses_when_the_caller_cannot_fund_publication() {
+    let bars = |rows: usize, offset| {
+        let prices = Column::f64_with(
+            (offset..offset + rows).map(|row| 100.0 + row as f64).collect(),
+            volas_core::Validity::from_valid_iter(rows, (0..rows).map(|row| row >= rows.saturating_sub(10))).unwrap(),
+        ).unwrap();
+        DataFrame::new(
+            vec!["close".into(), "p".into()], vec![prices, Column::f64(vec![3.0; rows])], None,
+        ).unwrap()
+    };
     let options = IndicatorOptions::default();
     let text = "mavp:2,8,1@close,p";
-    let mut data = LiveFrame::new(bars(10, 0)).unwrap();
-    let parsed = crate::parse(text).unwrap();
-    let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    data.append_rows(&bars(1, 10), &mut MemoryBudget::host_default())
-        .unwrap();
-    let err = advance_cached_in(&mut data, CACHE, &node, (10, 0), None, &step_workspace(1)).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
+    let endpoints = |data: &LiveFrame| {
+        let carried = data.continuation().unwrap();
+        let cache = &carried.computed[0];
+        [&cache.state, &cache.state_before_last].map(|state| {
+            state.as_ref().map(|state| state.words.iter().map(|word| word.to_bits()).collect::<Vec<_>>())
+        })
+    };
+    for row in [10, 4096] {
+        let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+        let mut data = LiveFrame::new(bars(row, 0)).unwrap();
+        let parsed = crate::parse(text).unwrap();
+        let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
+        PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut budget)
+            .unwrap().publish_in(&mut data, &mut budget).unwrap();
+        data.append_rows(&bars(1, row), &mut budget).unwrap();
+
+        let old_values = data.frame().column(CACHE).unwrap().clone();
+        let before = endpoints(&data);
+        assert!(before.iter().all(Option::is_some));
+        assert!(data.has_stale_computed());
+        let baseline = budget.committed();
+        assert!(data.reservation_bytes() > 0 && baseline >= data.reservation_bytes());
+        // The long shared output can fund its copy, but has no headroom for
+        // publishing endpoint proofs. The short fixture gives preparation one byte.
+        let headroom = if row == 10 { 1 } else { old_values.scatter_growth_bytes(row, false).unwrap() };
+        let ballast = budget.remaining() - headroom;
+        let charge = MemoryReservation::try_reserve(&mut budget, 1, ballast, "fixture headroom").unwrap();
+        assert_eq!(budget.remaining(), headroom);
+        let committed = budget.committed();
+        let prior = data.computed_resume_buffer(CACHE).unwrap();
+        let resident = data.resume_state_resident(CACHE, prior, &budget);
+        assert_eq!(resident, 0, "the caller already funds the endpoints");
+        let span = ResumeSpan { rows: row..row + 1, since: 0, mark: None, resident, replay_only: false };
+        let prepared = prepare_resume(&data, &node, prior, span, options, &mut budget);
+        if row == 10 {
+            assert!(matches!(&prepared, Err(VolasError::Memory(message)) if message.contains("directive continuation") || message.contains("state")), "{:?}", prepared.err());
+        } else {
+            let prepared = prepared.unwrap_or_else(|error| panic!("could not prepare with {headroom} bytes: {error}")).unwrap();
+            assert_eq!(prepared.output.len(), 1);
+            assert!(!prepared.output.has_missing());
+            assert!(prepared.states.iter().all(Option::is_some));
+        }
+        assert_eq!(budget.committed(), committed);
+        let error = advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut budget).unwrap_err();
+        if row == 10 {
+            assert!(matches!(&error, VolasError::Memory(_)), "{error}");
+        } else {
+            assert!(matches!(&error, VolasError::Memory(message) if message.contains("computed endpoint proofs")), "{error}");
+        }
+        assert_eq!(budget.committed(), committed);
+        assert_eq!(endpoints(&data), before);
+        assert_eq!(data.frame().column(CACHE).unwrap(), &old_values);
+        assert!(data.has_stale_computed());
+        drop(charge);
+        assert_eq!(budget.committed(), baseline);
+        assert!(advance_cached_in_budget(&mut data, CACHE, &node, (row, 0), None, &mut budget).unwrap().is_some());
+    }
 }
 
 #[test]
@@ -229,31 +270,39 @@ fn retained_cache_in_enforces_prepend_missing_budget() {
 }
 
 #[test]
-fn install_computed_live_enforces_publish_anchors_budget() {
+fn computed_publication_admits_anchors_before_installing_the_column() {
     let options = IndicatorOptions::default();
-    let text = "ema:5";
     let rows = 4096;
     let values: Vec<Option<f64>> = (0..rows).map(|i| Some(10.0 + (i % 19) as f64)).collect();
-    let mut data = LiveFrame::new(frame(&values)).unwrap();
-    let parsed = crate::parse(text).unwrap();
-    let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    // Find the smallest budget where PreparedCache::prepare_in succeeds, then verify
-    // install_computed_live refuses when the remaining headroom cannot cover anchor publication.
+    let source = frame(&values);
+    let parsed = crate::parse("ema:5").unwrap();
+    let node = crate::bind_frame(&parsed, &|name| source.has_column(name)).unwrap();
+    let prepare = |data: &LiveFrame| {
+        PreparedCache::prepare_in(data, &node, CACHE, 0, options, &mut MemoryBudget::host_default()).unwrap()
+    };
+    // Price publication independently of execution. Execution's own peak can
+    // exceed the directory peak and mask a missing check at publication.
     let mut lo = 0_u64;
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {
+        let mut data = LiveFrame::new(source.clone()).unwrap();
+        let mut prepared = prepare(&data);
+        assert!(!prepared.anchors.is_empty());
+        prepared.anchors.clear();
         let mid = lo + (hi - lo) / 2;
-        let mut b = MemoryBudget::with_cap(Some(mid));
-        if PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut b).is_ok() {
+        if prepared.publish_in(&mut data, &mut MemoryBudget::with_cap(Some(mid))).is_ok() {
             hi = mid;
         } else {
             lo = mid + 1;
         }
     }
+    let mut data = LiveFrame::new(source).unwrap();
     let mut exact = MemoryBudget::with_cap(Some(lo));
-    let err = install_computed_live(&mut data, CACHE, node, options, &mut exact)
-        .expect_err("anchor publication in install_computed_live must obey caller budget");
+    let err = prepare(&data).publish_in(&mut data, &mut exact)
+        .expect_err("publishing anchor storage must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
+    assert!(!data.is_computed(CACHE));
+    assert_eq!(exact.committed(), 0);
 }
 
 #[test]
@@ -270,10 +319,10 @@ fn prepare_resume_enforces_caller_budget_on_marked_checkpoint() {
     .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
     let mut without_mark = MemoryBudget::with_cap(Some(1024 * 1024));
-    let span_none = ResumeSpan { rows: 5..8, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
+    let span_none = ResumeSpan { rows: 5..8, since: 0, mark: None, resident: prior.allocated_bytes(),  replay_only: false };
     prepare_resume(&data, &node, &prior, span_none, options, &mut without_mark).unwrap().unwrap();
     let mut with_mark = MemoryBudget::with_cap(Some(1024 * 1024));
-    let span_mark = ResumeSpan { rows: 5..8, since: 0, mark: Some(6), resident: prior.allocated_bytes(), replay_only: false };
+    let span_mark = ResumeSpan { rows: 5..8, since: 0, mark: Some(6), resident: prior.allocated_bytes(),  replay_only: false };
     let prepared = prepare_resume(&data, &node, &prior, span_mark, options, &mut with_mark).unwrap().unwrap();
     assert!(prepared.pending.as_ref().and_then(Option::as_ref).is_some());
     assert!(
@@ -307,10 +356,10 @@ fn prepare_resume_chain_enforces_caller_budget_on_marked_checkpoint() {
     .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
     let mut without_mark = MemoryBudget::with_cap(Some(1024 * 1024));
-    let span_none = ResumeSpan { rows: 12..15, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
+    let span_none = ResumeSpan { rows: 12..15, since: 0, mark: None, resident: prior.allocated_bytes(),  replay_only: false };
     prepare_resume(&data, &node, &prior, span_none, options, &mut without_mark).unwrap().unwrap();
     let mut with_mark = MemoryBudget::with_cap(Some(1024 * 1024));
-    let span_mark = ResumeSpan { rows: 12..15, since: 0, mark: Some(13), resident: prior.allocated_bytes(), replay_only: false };
+    let span_mark = ResumeSpan { rows: 12..15, since: 0, mark: Some(13), resident: prior.allocated_bytes(),  replay_only: false };
     let prepared = prepare_resume(&data, &node, &prior, span_mark, options, &mut with_mark).unwrap().unwrap();
     assert!(prepared.pending.as_ref().and_then(Option::as_ref).is_some());
     assert!(
@@ -321,7 +370,7 @@ fn prepare_resume_chain_enforces_caller_budget_on_marked_checkpoint() {
     );
     // Also verify single-row chain resume (borrowing &snapshot without into_owned copy) produces matching output and before-last state.
     let mut single_budget = MemoryBudget::with_cap(Some(1024 * 1024));
-    let span_one = ResumeSpan { rows: 12..13, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
+    let span_one = ResumeSpan { rows: 12..13, since: 0, mark: None, resident: prior.allocated_bytes(),  replay_only: false };
     let single = prepare_resume(&data, &node, &prior, span_one, options, &mut single_budget).unwrap().unwrap();
     assert_eq!(single.output.len(), 1);
     assert!(single.states[0].is_some() && single.states[1].is_some());
@@ -351,7 +400,7 @@ fn mavp_publish_endpoints_enforces_caller_budget() {
         &node, 0, 11,
     ).unwrap();
     let resident = prior.allocated_bytes() + data.computed_resume_resident(CACHE);
-    let span = ResumeSpan { rows: 10..11, since: 0, mark: None, resident, replay_only: false };
+    let span = ResumeSpan { rows: 10..11, since: 0, mark: None, resident,  replay_only: false };
     let mut prep_budget = MemoryBudget::host_default();
     let prepared = prepare_resume(&data, &node, &prior, span, options, &mut prep_budget).unwrap().unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(1));
@@ -456,11 +505,13 @@ fn prepare_resume_chain_enforces_caller_budget_on_output_append() {
     )
     .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
-    let span = || ResumeSpan { rows: 12..1036, since: 0, mark: None, resident: prior.allocated_bytes(), replay_only: false };
+    let span = || ResumeSpan { rows: 12..1036, since: 0, mark: None, resident: prior.allocated_bytes(),  replay_only: false };
     let mut measure = MemoryBudget::host_default();
-    prepare_resume(&data, &node, &prior, span(), options, &mut measure).unwrap().unwrap();
-    // Without charging output.append(&tail), committed() only reflects resume_chain_in + word_pair;
-    // with charging, committed() must include the 16368-byte output growth too.
+    let prepared = prepare_resume(&data, &node, &prior, span(), options, &mut measure).unwrap().unwrap();
+    // The held output grew from 1023 to 2046 doubles during the final append.
+    assert_eq!(prepared.output.len(), 1024);
+    assert_eq!(prepared.output.get_f64(1023), 1_043.0);
+    // Its capacity remains charged while the prepared transaction is live.
     assert!(
         measure.committed() >= 16_368,
         "chain prepare_resume must charge output growth (>= 16368B) to caller budget, got {}",
@@ -472,6 +523,8 @@ fn prepare_resume_chain_enforces_caller_budget_on_output_append() {
     };
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
     assert_eq!(tight.committed(), 0, "refused prepare_resume must not leak budget");
+    drop(prepared);
+    assert_eq!(measure.committed(), 0);
 }
 
 #[test]
@@ -804,4 +857,44 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
 
     assert!(published, "thread B must publish without interference from thread A's heap scratch");
     res.expect("thread B must succeed at its exact cap while thread A holds a large WordScratch");
+}
+
+#[test]
+fn a_chain_reuses_its_funded_endpoints_when_refreshing_a_tail() {
+    use volas_core::materialization::MemoryReservation;
+
+    let mut budget = MemoryBudget::with_cap(Some(128 * 1024));
+    let rows = |from, to| frame(&(from..to).map(|row| Some(f64::from(row) + 10.0)).collect::<Vec<_>>());
+    // The append must fit both physical row buffers before the tail allowance
+    // is tightened. Three rows cross each buffer's growth boundary.
+    let end = 2_400;
+    let mut live = LiveFrame::new(rows(0, end)).unwrap();
+    let node = crate::live::bind_live_frame(&live, &crate::parse("ema:3@(ema:3)").unwrap()).unwrap();
+    live.install_computed(CACHE, node, Default::default(), &mut budget).unwrap();
+    live.append_rows(&rows(end, end + 3), &mut budget).unwrap();
+    let committed = budget.committed();
+    assert!(committed >= (2 * 4_096 * size_of::<f64>()) as u128);
+    let allowance = 4_096;
+    let ballast = MemoryReservation::try_reserve(
+        &mut budget, 1, 128 * 1024 - committed - allowance, "test ballast",
+    ).unwrap();
+    assert_eq!(budget.remaining(), allowance);
+    let prior = live.computed_resume_buffer(CACHE).unwrap();
+    let resident = live.resume_state_resident(CACHE, prior, &budget);
+    assert_eq!(resident, 0, "the current budget owns both held endpoints");
+    let node = live.computed_directive(CACHE).unwrap();
+    let span = ResumeSpan { rows: end as usize..end as usize + 3, since: 0, mark: None, resident, replay_only: false };
+    let prepared = prepare_resume(&live, node, prior, span, Default::default(), &mut budget).unwrap().unwrap();
+    // Each EMA(3) lags a unit-step arithmetic progression by one.
+    assert_eq!(prepared.output.null_count(), 0);
+    assert_eq!(prepared.output.as_f64().unwrap(), &[2_408.0, 2_409.0, 2_410.0]);
+    drop(prepared);
+    assert_eq!(budget.committed(), committed + ballast.bytes());
+    drop(ballast);
+
+    live.refresh_cached(Some(CACHE), &mut budget).unwrap();
+    let out = live.frame().column(CACHE).unwrap();
+    assert_eq!(out.null_count(), 4);
+    assert_eq!(&out.as_f64().unwrap()[end as usize..], &[2_408.0, 2_409.0, 2_410.0]);
+    assert_eq!(budget.committed(), live.retained_bytes());
 }

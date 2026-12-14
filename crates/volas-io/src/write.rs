@@ -90,6 +90,8 @@ pub struct WriteCsvOptions<'a> {
     /// Single-byte field delimiter (default `b','`; cannot be `b'"'`, `b'\r'`, or `b'\n'`).
     pub sep: u8,
     /// Text emitted for missing (`NA`) cells (default `""`).
+    /// To read missing cells back, use an empty field, an enabled default NA
+    /// token, or a token listed in `na_values` on [`crate::ReadCsvOptions`].
     pub na_rep: &'a str,
     /// Optional printf-style format specifier for finite floating-point cells.
     pub float_format: Option<FloatFormat>,
@@ -220,7 +222,6 @@ fn write_csv_rows(
 ) -> Result<()> {
     let selected_count = opts.columns.map_or(frame.width(), |cols| cols.len());
     let pos_at = |k: usize| opts.columns.map_or(k, |cols| cols[k]);
-    let field_count = selected_count + usize::from(opts.index);
     let mut precisions =
         reserve_rows::<FractionalSeconds>(selected_count, "CSV column precisions")?;
     for k in 0..selected_count {
@@ -237,86 +238,77 @@ fn write_csv_rows(
     }
 
     let map_io = |err: io::Error| VolasError::io(&err, path);
+    let field_count = selected_count + usize::from(opts.index);
     if opts.header {
-        if opts.index {
-            let name = frame.index().name().unwrap_or("");
-            if field_count == 1 && name.is_empty() {
-                writer.write_all(b"\"\"\n").map_err(map_io)?;
-            } else {
-                write_escaped_field(writer, name, opts.sep).map_err(map_io)?;
-                for k in 0..selected_count {
-                    writer.write_all(&[opts.sep]).map_err(map_io)?;
-                    write_escaped_field(writer, &frame.names()[pos_at(k)], opts.sep)
-                        .map_err(map_io)?;
-                }
-                writer.write_all(b"\n").map_err(map_io)?;
-            }
-        } else if field_count == 1 && frame.names()[pos_at(0)].is_empty() {
-            writer.write_all(b"\"\"\n").map_err(map_io)?;
-        } else {
-            for k in 0..selected_count {
-                if k > 0 {
-                    writer.write_all(&[opts.sep]).map_err(map_io)?;
-                }
-                write_escaped_field(writer, &frame.names()[pos_at(k)], opts.sep).map_err(map_io)?;
-            }
-            writer.write_all(b"\n").map_err(map_io)?;
-        }
+        let index_name = opts.index.then(|| frame.index().name().unwrap_or(""));
+        let names = (0..selected_count).map(|k| frame.names()[pos_at(k)].as_str());
+        write_csv_row(
+            writer,
+            index_name.into_iter().chain(names),
+            opts.sep,
+            field_count,
+            true,
+        )
+        .map_err(map_io)?;
     }
 
     let columns = frame.columns();
-    let index = frame.index();
     for row in 0..frame.height() {
-        if field_count == 1 {
-            let field = if opts.index {
-                index_label_csv(index, row)
-            } else {
-                cell_to_csv(
-                    &columns[pos_at(0)],
-                    row,
-                    opts.na_rep,
-                    opts.float_format,
-                    precisions[0],
-                )
-            };
-            if field.is_empty() {
-                writer.write_all(b"\"\"\n").map_err(map_io)?;
-            } else {
-                write_escaped_field(writer, &field, opts.sep).map_err(map_io)?;
-                writer.write_all(b"\n").map_err(map_io)?;
-            }
-            continue;
-        }
-        let mut first = true;
-        if opts.index {
-            let label = index_label_csv(index, row);
-            write_escaped_field(writer, &label, opts.sep).map_err(map_io)?;
-            first = false;
-        }
-        for (k, &precision) in precisions.iter().enumerate() {
-            if !first {
-                writer.write_all(&[opts.sep]).map_err(map_io)?;
-            }
-            first = false;
-            let cell = cell_to_csv(
+        let label = opts.index.then(|| index_label_csv(frame.index(), row));
+        let cells = precisions.iter().enumerate().map(|(k, &precision)| {
+            cell_to_csv(
                 &columns[pos_at(k)],
                 row,
                 opts.na_rep,
                 opts.float_format,
                 precision,
-            );
-            write_escaped_field(writer, &cell, opts.sep).map_err(map_io)?;
-        }
-        writer.write_all(b"\n").map_err(map_io)?;
+            )
+        });
+        write_csv_row(
+            writer,
+            label.into_iter().chain(cells),
+            opts.sep,
+            field_count,
+            row == 0 && !opts.header,
+        )
+        .map_err(map_io)?;
     }
     Ok(())
 }
 
-fn write_escaped_field(writer: &mut dyn Write, field: &str, sep: u8) -> io::Result<()> {
+fn write_csv_row(
+    writer: &mut dyn Write,
+    fields: impl Iterator<Item = impl AsRef<str>>,
+    sep: u8,
+    field_count: usize,
+    first_row: bool,
+) -> io::Result<()> {
+    for (position, field) in fields.enumerate() {
+        if position != 0 {
+            writer.write_all(&[sep])?;
+        }
+        let field = field.as_ref();
+        // A singleton empty field would look like a blank line, and U+FEFF at
+        // byte zero would look like a stream BOM.
+        let force_quotes =
+            (field_count == 1 && field.is_empty())
+                || (first_row && position == 0 && field.starts_with('\u{feff}'));
+        write_escaped_field(writer, field, sep, force_quotes)?;
+    }
+    writer.write_all(b"\n")
+}
+
+fn write_escaped_field(
+    writer: &mut dyn Write,
+    field: &str,
+    sep: u8,
+    force_quotes: bool,
+) -> io::Result<()> {
     let bytes = field.as_bytes();
-    let needs_quotes = bytes
-        .iter()
-        .any(|&b| b == sep || b == b'"' || b == b'\n' || b == b'\r');
+    let needs_quotes = force_quotes
+        || bytes
+            .iter()
+            .any(|&b| b == sep || b == b'"' || b == b'\n' || b == b'\r');
     if !needs_quotes {
         return writer.write_all(bytes);
     }

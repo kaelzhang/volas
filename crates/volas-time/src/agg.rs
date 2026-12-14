@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use volas_core::{
-    Column, CombineOp, DType, DataFrame, Index, IndexKind, ReductionOptions, Result, Tz, VolasError,
+    Column, CombineOp, DType, DataFrame, ReductionOptions, Result, VolasError,
 };
 
 /// A column aggregator over a period's rows.
@@ -82,8 +82,6 @@ impl Agg {
 pub struct AggSpec {
     default: Agg,
     ohlcv_defaults: bool,
-    // Effective assignments keep folding to a single map lookup. The OHLCV
-    // baseline is independent of the column identities in this map.
     by_name: HashMap<String, Agg>,
     options: ReductionOptions,
 }
@@ -107,14 +105,10 @@ impl AggSpec {
     /// The OHLCV defaults: open=first, high=max, low=min, close=last, volume=sum;
     /// every other column falls back to `last`.
     pub fn ohlcv() -> Self {
-        let mut by_name = HashMap::new();
-        for (name, agg) in OHLCV_DEFAULTS {
-            by_name.insert(name.to_string(), agg);
-        }
-        AggSpec {
+        Self {
             default: Agg::Last,
             ohlcv_defaults: true,
-            by_name,
+            by_name: HashMap::new(),
             options: ReductionOptions::default(),
         }
     }
@@ -134,13 +128,16 @@ impl AggSpec {
     #[doc(hidden)]
     pub fn from_assignments(snapshot: AggSpecSnapshot) -> Result<Self> {
         let AggSpecSnapshot { default, ohlcv_defaults, by_name, options } = snapshot;
-        let by_name: HashMap<_, _> = by_name.into_iter().collect();
+        let mut by_name: HashMap<_, _> = by_name.into_iter().collect();
         if ohlcv_defaults {
             for (name, _) in OHLCV_DEFAULTS {
                 if !by_name.contains_key(name) {
                     return Err(VolasError::Value(format!("aggregation spec: missing OHLCV assignment for {name:?}")));
                 }
             }
+        }
+        if ohlcv_defaults {
+            by_name.retain(|name, op| !OHLCV_DEFAULTS.contains(&(name.as_str(), *op)));
         }
         Ok(AggSpec { default, ohlcv_defaults, by_name, options })
     }
@@ -149,7 +146,13 @@ impl AggSpec {
     /// revert to the OHLCV baseline, assignments sorted by name, and reduction options.
     #[doc(hidden)]
     pub fn assignments(&self) -> AggSpecSnapshot {
-        let mut by_name: Vec<(String, Agg)> = self.by_name.iter().map(|(name, agg)| (name.clone(), *agg)).collect();
+        let mut by_name: Vec<(String, Agg)> =
+            self.by_name.iter().map(|(name, &op)| (name.clone(), op)).collect();
+        if self.ohlcv_defaults {
+            by_name.extend(OHLCV_DEFAULTS.into_iter()
+                .filter(|(name, _)| !self.by_name.contains_key(*name))
+                .map(|(name, op)| (name.to_owned(), op)));
+        }
         by_name.sort_by(|a, b| a.0.cmp(&b.0));
         AggSpecSnapshot {
             default: self.default,
@@ -191,37 +194,10 @@ impl AggSpec {
         )
     }
 
-    /// Build a 0-row aggregated frame matching `source`'s schema on `(tz, index_name)`.
-    pub(crate) fn empty_aggregate_frame_on(
-        &self,
-        source: &DataFrame,
-        tz: &Tz,
-        index_name: Option<&str>,
-    ) -> Result<DataFrame> {
-        let columns = source
-            .names()
-            .iter()
-            .zip(source.columns())
-            .map(|(name, column)| Column::na_of(self.result_dtype(name, column.dtype()), 0))
-            .collect::<Result<Vec<_>>>()?;
-        let index = Index::new(
-            index_name.map(str::to_owned),
-            IndexKind::Datetime(Vec::new().into(), tz.clone()),
-        )?;
-        DataFrame::new(source.names().to_vec(), columns, Some(index))
-    }
-
-    /// Column names with assignments other than the built-in OHLCV baseline.
-    /// In a literal spec, every named assignment is an override.
+    /// Explicit per-column assignments.
     #[doc(hidden)]
     pub fn override_names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.iter().filter_map(|(name, &agg)| {
-            if self.ohlcv_defaults && OHLCV_DEFAULTS.contains(&(name.as_str(), agg)) {
-                None
-            } else {
-                Some(name.as_str())
-            }
-        })
+        self.by_name.keys().map(String::as_str)
     }
 
     /// This spec for columns renamed by `mapping` (old name -> new name): each renamed
@@ -243,23 +219,19 @@ impl AggSpec {
     }
 
     fn retain_overrides(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.by_name.retain(|name, agg| {
-            if keep(name) {
-                return true;
-            }
-            if self.ohlcv_defaults {
-                if let Some((_, baseline)) = OHLCV_DEFAULTS.iter().find(|(key, _)| *key == name) {
-                    *agg = *baseline;
-                    return true;
-                }
-            }
-            false
-        });
+        self.by_name.retain(|name, _| keep(name));
     }
 
     /// The aggregator for a column (the default if unset).
     pub fn agg_for(&self, name: &str) -> Agg {
-        self.by_name.get(name).copied().unwrap_or(self.default)
+        self.by_name.get(name).copied().unwrap_or_else(|| {
+            if self.ohlcv_defaults {
+                OHLCV_DEFAULTS.into_iter().find_map(|(key, op)| (key == name).then_some(op))
+                    .unwrap_or(self.default)
+            } else {
+                self.default
+            }
+        })
     }
 
     /// The core combine operation for a column.
@@ -282,6 +254,11 @@ impl AggSpec {
     /// `cumulate` and by a `time_frame` frame's construction alike.
     #[doc(hidden)]
     pub fn check(&self, df: &DataFrame) -> Result<()> {
+        if let Some(name) = self.override_names().filter(|&name| !df.has_column(name)).min() {
+            return Err(VolasError::Value(format!(
+                "aggregation spec: column {name:?} is not in the input frame"
+            )));
+        }
         for (name, col) in df.names().iter().zip(df.columns()) {
             let op = self.op_for(name);
             if !op.supports(col.dtype()) {

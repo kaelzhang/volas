@@ -16,7 +16,7 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use prod_source::{collect_rs_files, prod_source, tokenize_rust, Token};
+use prod_source::{call_lines, collect_rs_files, prod_source, production_rs_files, tokenize_rust, Token};
 use volas_arrow::{
     column_from_c_stream_in_budget, frame_from_c_stream, owned_column_budget, schema_dtype,
     ArrowInput, BudgetImportOptions, ImportOptions,
@@ -109,14 +109,14 @@ fn schema_dtype_maps_supported_types_and_rejects_decimal32_and_decimal64() {
 
 #[test]
 fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
-    assert_eq!(owned_column_budget(&[], ImportOptions::default()).unwrap(), (0, 0));
+    assert_eq!(owned_column_budget(&[], FloatNaNMode::Preserve).unwrap(), (0, 0));
 
     // Multi-chunk Int64: 2 chunks of 3 rows (one with a null) -> 6 * 8 + 8 = 56 bytes.
     let c1: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3)]));
     let c2: ArrayRef = Arc::new(Int64Array::from(vec![Some(4), None, Some(6)]));
     let inputs = [make_arrow_input(&c1), make_arrow_input(&c2)];
     assert_eq!(inputs[0].dtype(), DType::I64);
-    let (peak, retained) = owned_column_budget(&inputs, ImportOptions::default()).unwrap();
+    let (peak, retained) = owned_column_budget(&inputs, FloatNaNMode::Preserve).unwrap();
     assert_eq!(retained, 6 * 8 + 8);
     assert_eq!(peak, retained);
 
@@ -125,7 +125,7 @@ fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
     let s2: ArrayRef = Arc::new(StringArray::from(vec!["cde", ""]));
     let s_inputs = [make_arrow_input(&s1), make_arrow_input(&s2)];
     assert_eq!(s_inputs[0].dtype(), DType::Utf8);
-    let (s_peak, s_retained) = owned_column_budget(&s_inputs, ImportOptions::default()).unwrap();
+    let (s_peak, s_retained) = owned_column_budget(&s_inputs, FloatNaNMode::Preserve).unwrap();
     assert_eq!(s_retained, 4 * 8 + 5);
     assert_eq!(s_peak, s_retained);
 
@@ -134,12 +134,12 @@ fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
     let f_input = [make_arrow_input(&f1)];
     let (_, retained_preserve) = owned_column_budget(
         &f_input,
-        ImportOptions { nan_to_na: FloatNaNMode::Preserve, ..ImportOptions::default() },
+        FloatNaNMode::Preserve,
     )
     .unwrap();
     let (_, retained_as_na) = owned_column_budget(
         &f_input,
-        ImportOptions { nan_to_na: FloatNaNMode::AsNA, ..ImportOptions::default() },
+        FloatNaNMode::AsNA,
     )
     .unwrap();
     assert_eq!(retained_preserve, 16);
@@ -150,7 +150,7 @@ fn owned_column_budget_prices_single_and_multi_chunk_inputs() {
     let d_arr: ArrayRef = Arc::new(dict);
     let d_input = [make_arrow_input(&d_arr)];
     assert_eq!(d_input[0].dtype(), DType::Utf8);
-    let (_, d_retained) = owned_column_budget(&d_input, ImportOptions::default()).unwrap();
+    let (_, d_retained) = owned_column_budget(&d_input, FloatNaNMode::Preserve).unwrap();
     assert_eq!(d_retained, 4 * 8 + 7);
 
     // Decimal128 and Decimal256 report F64 dtype.
@@ -418,28 +418,98 @@ fn budgeted_column_and_stream_charge_only_the_requested_nan_mask() {
 }
 
 #[test]
+fn single_column_stream_refuses_two_columns_before_requesting_batches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("first", DataType::Int64, false),
+        Field::new("second", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![8, 9])),
+            Arc::new(Int64Array::from(vec![10, 11])),
+        ],
+    ).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stream = || {
+        let calls = Arc::clone(&calls);
+        let mut batch = Some(batch.clone());
+        let next = std::iter::from_fn(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            batch.take().map(Ok::<_, arrow_schema::ArrowError>)
+        });
+        FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(next, schema.clone())))
+    };
+    let options = BudgetImportOptions { copy: true, nan_to_na: false };
+
+    let bytes = 2 * 2 * size_of::<i64>() as u64;
+    assert_eq!(bytes, 32);
+    for cap in [bytes, bytes * 2] {
+        let mut budget = MemoryBudget::with_cap(Some(cap));
+        let mut scope = budget.scope();
+        scope.charge_persistent(1, 8, "prior column").unwrap();
+        scope.commit();
+
+        // SAFETY: a fresh stream backed by a live record-batch iterator.
+        let error = unsafe { column_from_c_stream_in_budget(stream(), options, &mut budget) }.unwrap_err();
+        assert!(matches!(error, VolasError::Value(message)
+            if message == "expected a single-column Arrow stream, got 2 columns"));
+        assert_eq!(budget.committed(), 8);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    // SAFETY: a fresh stream backed by a live record-batch iterator.
+    let error = unsafe {
+        volas_arrow::column_from_c_stream(stream(), ImportOptions { copy: true, max_bytes: Some(0), ..ImportOptions::default() })
+    }.unwrap_err();
+    assert!(matches!(error, VolasError::Value(message) if message.contains("got 2 columns")));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn pricing_and_materialization_use_the_same_arrow_layout_plan() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let owners: Vec<_> = production_rs_files(&src).into_iter().filter_map(|file| {
+        let content = fs::read_to_string(&file).expect("read Arrow source");
+        let count = call_lines(&content, "plan_import").len();
+        (count != 0).then(|| (file.file_name().unwrap().to_owned(), count))
+    }).collect();
+    assert_eq!(owners, [(std::ffi::OsString::from("import.rs"), 3)]);
+}
+
+#[test]
+fn source_call_scan_ignores_declarations_literals_comments_and_test_items() {
+    let source = r#"
+        fn materialize_batches() {}
+        // materialize_batches();
+        const LABEL: &str = "materialize_batches()";
+        #[cfg(test)]
+        fn fixture() { materialize_batches(); }
+        fn from_stream() { materialize_batches
+            (); }
+        fn from_capsules() { crate::import::materialize_batches(); }
+    "#;
+    assert_eq!(call_lines(source, "materialize_batches"), [7, 9]);
+    assert!(call_lines(source, "plan_import").is_empty());
+}
+
+#[test]
 fn arrow_import_budget_refusal_does_not_parse_error_messages() {
     let mut files = Vec::new();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     collect_rs_files(&src, &mut files);
     for file in files {
         let source = fs::read_to_string(&file).expect("read Arrow source");
-        assert!(
-            !source.contains("map_max_bytes_error"),
-            "{} contains an Arrow budget error mapper",
-            file.display(),
-        );
+        assert!(!source.contains("map_max_bytes_error"), "{} contains an Arrow budget error mapper", file.display());
         let parses_arrow_error = source.match_indices("split_once").any(|(offset, name)| {
             source[offset + name.len()..]
                 .trim_start()
                 .strip_prefix('(')
                 .is_some_and(|arg| arg.trim_start().starts_with("\"Arrow import:"))
         });
-        assert!(
-            !parses_arrow_error,
-            "{} parses Arrow budget error text",
-            file.display(),
-        );
+        assert!(!parses_arrow_error, "{} parses Arrow budget error text", file.display());
     }
 }
 
@@ -447,22 +517,17 @@ fn check_single_budgeted_import_owner(rel: &str, source: &str) -> Vec<String> {
     let stripped = prod_source(source);
     let tokens = tokenize_rust(&stripped);
     let mut violations = Vec::new();
-    for (idx, &(line, tok)) in tokens.iter().enumerate() {
-        if tok == Token::Ident("format_as_max_bytes") {
-            violations.push(format!("{rel}:{line}: forbidden format_as_max_bytes flag"));
-        }
-        if tok == Token::Ident("fn") {
-            if let Some(&(_, Token::Ident(name))) = tokens.get(idx + 1) {
-                if matches!(
-                    name,
-                    "column_from_imported"
-                        | "import_batch"
-                        | "import_batches"
-                        | "import_batches_with_budget"
-                ) {
-                    violations.push(format!("{rel}:{line}: forbidden duplicate import twin `fn {name}`"));
-                }
+    for (idx, &(line, token)) in tokens.iter().enumerate() {
+        match (token, tokens.get(idx + 1)) {
+            (Token::Ident("format_as_max_bytes"), _) => {
+                violations.push(format!("{rel}:{line}: forbidden format_as_max_bytes flag"));
             }
+            (Token::Ident("fn"), Some((_, Token::Ident(name @ (
+                "column_from_imported" | "import_batch" | "import_batches" | "import_batches_with_budget"
+            ))))) => {
+                violations.push(format!("{rel}:{line}: forbidden duplicate import twin `fn {name}`"));
+            }
+            _ => {}
         }
     }
     violations

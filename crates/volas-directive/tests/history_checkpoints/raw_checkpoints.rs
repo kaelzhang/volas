@@ -81,7 +81,7 @@ fn advancing_past_a_raw_checkpoint_retains_its_prefix_in_the_new_lead() {
     )
     .unwrap();
     let mut frame = base
-        .with_continuation(carried, |_| Ok((directive_close(), reach)), |_, _| true)
+        .with_continuation(carried, |_| Ok((directive_close(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     // Place valid state anchors at boundary 1069 so slice_rows(520, 580) keeps them as boundary checkpoints.
     for name in ["full", "part"] {
@@ -161,7 +161,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
     )
     .unwrap();
     let mut frame = base
-        .with_continuation(carried, |_| Ok((directive_close(), reach)), |_, _| true)
+        .with_continuation(carried, |_| Ok((directive_close(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame
         .set_computed_checkpoint(
@@ -265,7 +265,7 @@ fn advancing_past_a_zero_column_raw_checkpoint_retains_its_row_extent() {
         .with_continuation(
             carried,
             |_| Ok(((*volas_directive::parse("unused").unwrap()).clone(), reach)),
-            |_, _| true,
+            |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
         )
         .unwrap();
     let anchor = state_at(&frame, "const_chain", 1069, vec![1.0]);
@@ -328,7 +328,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
         .with_continuation(
             carried,
             |_| Ok(((*volas_directive::parse("x").unwrap()).clone(), reach)),
-            |_, _| true,
+            |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
         )
         .unwrap();
     assert_eq!((frame.origin(), frame.lead_rows()), (0, 0));
@@ -427,7 +427,7 @@ fn zero_origin_raw_checkpoint_guards_cell_append_replace_and_fold_writes() {
     .with_continuation(
         sc,
         |_| Ok(((*volas_directive::parse("x").unwrap()).clone(), reach)),
-        |_, _| true,
+        |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
     )
     .unwrap();
     assert!(matches!(
@@ -532,7 +532,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         .unwrap(),
     )
     .unwrap()
-    .with_continuation(carried, |_| Ok((ast_x.clone(), reach)), |_, _| true)
+    .with_continuation(carried, |_| Ok((ast_x.clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert!(guarded(&restored));
 
@@ -629,7 +629,7 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
         .unwrap(),
     )
     .unwrap()
-    .with_continuation(sc, |_| Ok((ast_x.clone(), reach)), |_, _| true)
+    .with_continuation(sc, |_| Ok((ast_x.clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert!(guarded(&shifted));
     update_computed_tail(&mut shifted, "a", 0, &Column::f64(vec![1.0, 2.0, 3.0])).unwrap();

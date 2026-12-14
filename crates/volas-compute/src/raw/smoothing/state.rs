@@ -554,58 +554,16 @@ impl Smoothed {
 mod tests {
     use super::*;
 
-    impl SmoothingCodec {
-        /// Advance consecutive rows with one activity and one caller-owned output span.
-        /// An output of another length than `data` or activity of another rule or
-        /// period is rejected before the activity or any output row changes.
-        pub(crate) fn advance_block(
-            self,
-            state: &mut SmoothingState,
-            data: &[f64],
-            output: &mut [f64],
-        ) -> Result<()> {
-            if data.len() != output.len() {
-                return Err(VolasError::Shape(format!(
-                    "{} smoothing rows cannot fill an output of {} rows",
-                    data.len(),
-                    output.len()
-                )));
-            }
-            self.admit(state)?;
-            self.advance_rows(&mut state.live, data, output);
-            Ok(())
-        }
-
-        /// Restore the state of the same bound operation. The activity is validated
-        /// before the configuration can advance it.
-        pub(crate) fn restore_bound(self, snapshot: &[f64]) -> Option<SmoothingState> {
-            let (activity, binding) = snapshot.split_at_checked(Self::WORDS)?;
-            (binding == self.binding())
-                .then(|| self.restore(activity))
-                .flatten()
-                .map(|live| SmoothingState { codec: self, live })
-        }
-
-        /// Append the bound snapshot. Activity of another rule or period is
-        /// rejected before any word is appended.
-        pub(crate) fn snapshot_bound(self, state: SmoothingState, words: &mut Vec<f64>) -> Result<()> {
-            let mut bound = [0.0; Self::BOUND_WORDS];
-            self.write_bound(state, &mut bound)?;
-            words.extend(bound);
-            Ok(())
-        }
-
-    }
-
     #[test]
     fn tagged_smoothing_state_keeps_width_and_retains_poison_after_restore() {
         let codec = SmoothingCodec::ema(2);
         let mut seeded = codec.capture(&[1.0, 3.0]).unwrap();
         let mut snapshot = [0.0; SmoothingCodec::BOUND_WORDS];
         codec.write_bound(seeded, &mut snapshot).unwrap();
-        assert_eq!(codec.restore_bound(&snapshot).unwrap().value(), 2.0);
+        let restore = |words: &[f64]| codec.restore(&words[..SmoothingCodec::WORDS]).map(|live| codec.bind_live(live));
+        assert_eq!(restore(&snapshot).unwrap().value(), 2.0);
 
-        let mut continued = codec.restore_bound(&snapshot).unwrap();
+        let mut continued = restore(&snapshot).unwrap();
         let actual = codec.advance_positions(&mut continued, 6.0, 2).unwrap();
         let old = (1.0_f64 - 2.0 / 3.0).powi(2);
         let expected = (old * 2.0 + (2.0 / 3.0) * 6.0) / (old + 2.0 / 3.0);
@@ -614,10 +572,10 @@ mod tests {
         assert!(codec.advance(&mut seeded, f64::NAN).unwrap().is_nan());
         codec.write_bound(seeded, &mut snapshot).unwrap();
         assert_eq!(snapshot[2], POISON_WORD);
-        let mut poisoned = codec.restore_bound(&snapshot).unwrap();
+        let mut poisoned = restore(&snapshot).unwrap();
         assert!(codec.advance(&mut poisoned, 5.0).unwrap().is_nan());
 
         snapshot[2] = 0.0;
-        assert!(codec.restore_bound(&snapshot).is_none());
+        assert!(restore(&snapshot).is_none());
     }
 }

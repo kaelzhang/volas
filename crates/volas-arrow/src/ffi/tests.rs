@@ -381,7 +381,7 @@ fn an_arrow_input_prices_its_import_and_its_text_cast_before_reading() {
     let peak = 16 * 3 + retained;
     assert_eq!(decimal.import_bytes(ImportOptions::default()).unwrap(), (u128::from(peak), u128::from(retained)));
     assert_eq!(
-        crate::request::owned_column_budget(std::slice::from_ref(&decimal), ImportOptions::default()).unwrap(),
+        crate::request::owned_column_budget(std::slice::from_ref(&decimal), volas_core::FloatNaNMode::Preserve).unwrap(),
         (u128::from(peak), u128::from(retained)),
     );
     assert_eq!(decimal.dtype(), volas_core::DType::F64);

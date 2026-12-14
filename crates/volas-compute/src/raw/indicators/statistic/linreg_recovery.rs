@@ -7,13 +7,9 @@ pub(crate) fn try_linreg_exact_with_unit(
     sum_xy: &WideExpansion<'_>,
     period: usize,
     line: LinregLine,
-    unit_divisor: f64,
+    unit_divisor: u64,
     budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    let n = period as f64;
-    let span = n - 1.0;
-    let square = span * (n + 1.0);
-    let denom = n * square * unit_divisor;
     let add_i128_scaled = |acc: &mut WideExpansion<'_>,
                            src: &WideExpansion<'_>,
                            coeff: i128|
@@ -37,13 +33,38 @@ pub(crate) fn try_linreg_exact_with_unit(
     let q = period as i128;
     let sp = q - 1;
     let sq = sp * (q + 1);
+    let factors = [q, sp, q + 1, i128::from(unit_divisor)];
+    // The common short-period path has an exactly representable denominator.
+    // Otherwise multiply the integer factors as expansions before dividing.
+    let denominator = factors.into_iter().try_fold(1u128, |product, factor| {
+        product.checked_mul(factor as u128)
+    });
+    let narrow = denominator.filter(|&denom| {
+        denom != 0 && denom.ilog2() + 1 - denom.trailing_zeros() <= f64::MANTISSA_DIGITS
+    });
+    let mut exact = WideExpansion::with_budget(Some(budget));
+    if narrow.is_none() {
+        exact.try_add_f64(1.0)?;
+        for factor in factors {
+            let mut product = WideExpansion::with_budget(Some(budget));
+            add_i128_scaled(&mut product, &exact, factor)?;
+            exact = product;
+        }
+    }
+    let divide = |numerator: &WideExpansion<'_>| {
+        if let Some(denom) = narrow {
+            numerator.try_divided_by_wide(Wide::of(denom as f64))
+        } else {
+            Ok(numerator.try_divided_by_exact_ref(&exact)?.unwrap_or(f64::NAN))
+        }
+    };
     match line {
         LinregLine::Slope | LinregLine::Angle => {
             // Σ 6·(2j - span)·y_j = 6·span·Σy - 12·Σ(age·y)
             let mut num = WideExpansion::with_budget(Some(budget));
             add_i128_scaled(&mut num, sum_y, 6 * sp)?;
             add_i128_scaled(&mut num, sum_xy, -12)?;
-            let slope = num.try_divided_by_wide(Wide::of(denom))?;
+            let slope = divide(&num)?;
             if line == LinregLine::Slope {
                 return Ok(slope);
             }
@@ -51,7 +72,7 @@ pub(crate) fn try_linreg_exact_with_unit(
             if slope.abs() <= f64::MIN_POSITIVE {
                 let mut scaled = WideExpansion::with_budget(Some(budget));
                 scaled.try_add_scaled(&num, degrees)?;
-                scaled.try_divided_by_wide(Wide::of(denom))
+                divide(&scaled)
             } else {
                 Ok(slope.atan() * degrees)
             }
@@ -71,7 +92,7 @@ pub(crate) fn try_linreg_exact_with_unit(
             let mut num = WideExpansion::with_budget(Some(budget));
             add_i128_scaled(&mut num, sum_y, a)?;
             add_i128_scaled(&mut num, sum_xy, b)?;
-            num.try_divided_by_wide(Wide::of(denom))
+            divide(&num)
         }
     }
 }

@@ -160,7 +160,7 @@ fn set_bit(words: &mut [u32], at: usize, present: bool) {
 
 fn position(word: f64) -> Option<usize> {
     let row = word as usize;
-    (word <= (1u64 << 53) as f64 && (row as f64).to_bits() == word.to_bits()).then_some(row)
+    (word <= (1u64 << f64::MANTISSA_DIGITS) as f64 && (row as f64).to_bits() == word.to_bits()).then_some(row)
 }
 
 pub struct RingOperands<'a> {

@@ -136,24 +136,28 @@ impl Tz {
     /// The unique instant of a wall clock; reject both a gap and a fold.
     #[doc(hidden)]
     pub fn localize(&self, wall: Civil) -> Result<i64> {
-        self.localize_with_carry(wall, 0)
+        self.localize_text_floor(wall, 0).and_then(datetime::instant_wide)
     }
 
     /// Text ingress may normalize a parsed leap second after resolving the
-    /// preceding civil second. Apply the carry before the single range check.
-    pub(crate) fn localize_with_carry(&self, wall: Civil, carry_ns: i64) -> Result<i64> {
+    /// preceding civil second. Return the wide floor for text positioning.
+    pub(crate) fn localize_text_floor(&self, wall: Civil, carry_ns: i64) -> Result<i128> {
         let wide = wall.epoch_nanoseconds() + carry_ns as i128;
         match self {
-            Tz::Named(rules) => self.resolve_local(wide, rules.local(wall.epoch_seconds()), false),
-            _ => datetime::instant_wide(wide - self.fixed_offset_secs().unwrap() as i128 * 1_000_000_000),
+            Tz::Named(rules) => self.resolve_local_wide(wide, rules.local(wall.epoch_seconds()), false),
+            _ => Ok(wide - self.fixed_offset_secs().unwrap() as i128 * 1_000_000_000),
         }
     }
 
     fn resolve_local(&self, wall_ns: i128, local: rules::Local, earliest: bool) -> Result<i64> {
+        self.resolve_local_wide(wall_ns, local, earliest).and_then(datetime::instant_wide)
+    }
+
+    fn resolve_local_wide(&self, wall_ns: i128, local: rules::Local, earliest: bool) -> Result<i128> {
         let off = match local {
             rules::Local::Unique(off) => off,
             rules::Local::Fold { first, .. } if earliest => first,
-            rules::Local::Gap(at) if earliest => return datetime::instant_wide(at as i128 * 1_000_000_000),
+            rules::Local::Gap(at) if earliest => return Ok(at as i128 * 1_000_000_000),
             kind => {
                 let wall = Civil::from_epoch_seconds((wall_ns.div_euclid(1_000_000_000)) as i64, wall_ns.rem_euclid(1_000_000_000) as u32);
                 let reason = match kind {
@@ -164,7 +168,7 @@ impl Tz {
                 return Err(VolasError::Value(format!("wall clock {wall} {reason} in {} (a DST {anomaly})", self.name())));
             }
         };
-        datetime::instant_wide(wall_ns - off as i128 * 1_000_000_000)
+        Ok(wall_ns - off as i128 * 1_000_000_000)
     }
 
     #[doc(hidden)]

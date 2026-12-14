@@ -26,7 +26,7 @@ use std::ops::{Deref, DerefMut};
 
 use crate::{host_memory, Result, VolasError};
 
-use super::state::{Capacity, StateShare};
+use super::state::{Capacity, StateShare, Ticket};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CapSource {
@@ -64,16 +64,20 @@ impl CapSource {
     }
 }
 
-/// Memory budget ledger bounding both transient peak and live resident bytes
-/// against the host's physical memory (or a lower explicit cap).
+/// Limit covered transient peaks and live resident capacity against the host's
+/// physical memory or a lower explicit cap.
 ///
-/// For streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), each live
-/// object holds an RAII reservation on this budget's shared ledger: `committed()`
-/// equals the allocated data and state buffer capacity currently held by live objects charged
-/// to this budget (with copy-on-write buffers charged conservatively per holder),
-/// dropping a live object refunds its reservation automatically, returned snapshots
-/// are admitted as transient peaks only, and a failed operation leaves the object
-/// and `committed()` unchanged.
+/// In a streaming session, each live holder attached to the budget reserves
+/// allocated data and state buffer capacity, including spare capacity.
+/// Shared buffers are charged at full capacity to each holder. Dropping a
+/// holder releases its reservation. Fixed object metadata is outside these
+/// reservations, so total heap use can exceed the budget.
+///
+/// Detached snapshots are admitted as transient peaks. A failed admission
+/// leaves the live object and `committed()` unchanged. Refreshing every cached
+/// column with `LiveFrame::refresh_cached(None, budget)` commits each column
+/// independently, so a later error preserves already published columns and
+/// their charges.
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: u128,
@@ -84,6 +88,15 @@ pub struct MemoryBudget {
     pub(super) inline_plan_committed: u128,
     cap_source: CapSource,
     pub(super) state_capacity: Option<StateShare<Capacity>>,
+    pub(super) cold_state: Option<Ticket>,
+}
+
+impl Drop for MemoryBudget {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.cold_state {
+            ticket.detach();
+        }
+    }
 }
 
 /// Rollback guard for a multi-step operation sharing one [`MemoryBudget`].
@@ -115,7 +128,7 @@ impl MemoryBudget {
             limit: u128::from(host),
             workspace_ceiling: None,
             inline_plan_committed: 0,
-            state_capacity: None,
+            state_capacity: None,            cold_state: None,
             cap_source: CapSource::HostPhysical(host),
         }
     }
@@ -130,14 +143,14 @@ impl MemoryBudget {
                 limit: u128::from(cap),
                 workspace_ceiling: None,
                 inline_plan_committed: 0,
-                state_capacity: None,
+                state_capacity: None,                cold_state: None,
                 cap_source: CapSource::ExplicitCap { cap, host },
             },
             _ => Self {
                 limit: u128::from(host),
                 workspace_ceiling: None,
                 inline_plan_committed: 0,
-                state_capacity: None,
+                state_capacity: None,                cold_state: None,
                 cap_source: CapSource::HostPhysical(host),
             },
         }
@@ -170,7 +183,7 @@ impl MemoryBudget {
             workspace_ceiling: Some(remaining.min(parent_limit)),
             inline_plan_committed: 0,
             cap_source,
-            state_capacity: None,
+            state_capacity: None,            cold_state: None,
         }
     }
 
@@ -200,7 +213,7 @@ impl MemoryBudget {
     pub fn committed(&self) -> u128 {
         self.state_capacity
             .as_ref()
-            .map_or(self.inline_plan_committed, |capacity| {
+            .map_or_else(|| self.inline_plan_committed + self.cold_bytes(), |capacity| {
                 u128::from(capacity.get().used())
             })
     }
@@ -211,7 +224,7 @@ impl MemoryBudget {
     pub fn state_committed(&self) -> u128 {
         self.state_capacity
             .as_ref()
-            .map_or(0, |capacity| u128::from(capacity.get().state_committed()))
+            .map_or_else(|| self.cold_bytes(), |capacity| u128::from(capacity.get().state_committed()))
     }
 
     #[inline]
@@ -248,7 +261,11 @@ impl MemoryBudget {
         }
     }
 
-    pub(super) fn new_state_capacity(&self) -> Capacity {
+    pub(super) fn cold_bytes(&self) -> u128 {
+        self.cold_state.map_or(0, |ticket| u128::from(ticket.bytes()))
+    }
+
+    fn new_state_capacity(&self) -> Capacity {
         Capacity::new(
             self.ceiling() as u64,
             self.inline_plan_committed as u64,
@@ -261,6 +278,9 @@ impl MemoryBudget {
     pub(super) fn state_capacity(&mut self, role: &'static str) -> Result<StateShare<Capacity>> {
         if self.state_capacity.is_none() {
             let cap = StateShare::try_new(self.new_state_capacity(), None, role)?;
+            if let Some(ticket) = self.cold_state.take() {
+                ticket.promote(&cap);
+            }
             self.inline_plan_committed = 0;
             self.state_capacity = Some(cap);
         }
@@ -269,6 +289,9 @@ impl MemoryBudget {
 
     #[doc(hidden)]
     pub fn owns_state<T>(&self, share: &StateShare<T>) -> bool {
+        if let Some(ticket) = self.cold_state {
+            return share.cold_ticket() == Some(ticket);
+        }
         self.state_capacity
             .as_ref()
             .is_some_and(|capacity| share.is_charged_to(capacity))
@@ -276,6 +299,9 @@ impl MemoryBudget {
 
     #[doc(hidden)]
     pub fn state_bytes<T>(&self, share: &StateShare<T>) -> u128 {
+        if let Some(ticket) = self.cold_state {
+            return if share.cold_ticket() == Some(ticket) { u128::from(ticket.bytes()) } else { 0 };
+        }
         self.state_capacity
             .as_ref()
             .map_or(0, |capacity| share.charged_bytes_on(capacity))
@@ -709,7 +735,7 @@ mod tests {
         assert!(!msg.contains("513 bytes"), "must not fabricate cap+1 in {msg:?}");
 
         let ws = budget.workspace("spill ws");
-        let ws_msg = ws.over_budget_for_spill("spill", 1).to_string();
+        let ws_msg = ws.over_budget_for_spill("spill").to_string();
         assert!(ws_msg.contains("memory budget of 512 bytes"), "unexpected {ws_msg:?}");
         assert!(!ws_msg.contains("513 bytes"), "must not fabricate cap+1 in {ws_msg:?}");
     }

@@ -237,7 +237,7 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
     let bound = node.clone();
     let reach = crate::lookback::reach(&bound);
     sliced = base
-        .with_continuation(cont, |_| Ok((bound.clone(), reach)), |_, _| true)
+        .with_continuation(cont, |_| Ok((bound.clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     // Baseline: same frame but with history_lost already recorded, so compact_to skips execute_in.
@@ -539,7 +539,7 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     let (cp1, _) = crate::replay::stage_checkpoint_for_retention_in(
         &unanchored,
         "ema5",
-        head,
+        head - 1,
         head,
         &mut stage_budget,
     )
@@ -548,7 +548,7 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     let (cp2, _) = crate::replay::stage_checkpoint_for_retention_in(
         &unanchored,
         "ema5_b",
-        head,
+        head - 1,
         head,
         &mut stage_budget,
     )

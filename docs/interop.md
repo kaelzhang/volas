@@ -46,6 +46,9 @@ and so do byte-string and void scalars, zero-dimensional arrays included, wherev
 a cell value is read.
 
 CSV escapes every field, including index labels, index names and column headers.
+A leading U+FEFF in the first field is quoted so it remains field content. The
+reader strips a stream BOM at byte zero. See the CSV round-trip rules for empty
+fields, missing markers, and string indices. [DataFrame CSV export](dataframe-api.md)
 The supported printf float formats `%f`, `%e`, `%g` (and their unsigned decimal precision forms)
 apply to CSV and `to_string`; `%g` counts significant digits and uses scientific
 notation when its rounded exponent is below −4 or at least the precision.
@@ -53,8 +56,9 @@ notation when its rounded exponent is below −4 or at least the precision.
 `max_rows` means no explicit truncation.
 Text dimensions use the selected column count. The displayed rows determine the
 default float precision, and HTML preserves the source whitespace in string cells.
-CSV and text exports raise `MemoryError` when their output exceeds the host's
-physical-memory budget. NumPy exports check the budget before allocating: a
+CSV string output and text exports check the materialized output against the
+host's physical-memory budget, raising `MemoryError` on refusal. CSV file output
+streams rows. NumPy exports check the budget before allocating a
 frame's matrix, a Series' 1-D copy, an `index` array, the missing-value masks a
 `na_value` fill writes through, and a DLPack copy. `to_list`, `to_dict`,
 `items`, `to_numpy(dtype='object')`, a text column's or a mixed frame's default

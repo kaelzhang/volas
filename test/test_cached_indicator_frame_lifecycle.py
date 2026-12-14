@@ -229,7 +229,7 @@ def test_time_frame_restore_rejects_overrides_for_absent_columns(name, agg):
     held['by_name'].append((name, agg))
     with pytest.raises(ValueError, match=rf'(?:cumulators|aggregation spec): column "{name}" does not exist in the frame'):
         DataFrame({'keep': [1.]}, index=_timestamps(0), time_frame='5m', cumulators={name: agg})
-    with pytest.raises(ValueError, match=rf'aggregation spec: column "{name}" does not exist in the frame'):
+    with pytest.raises(ValueError, match=rf'aggregation spec: column "{name}" is not in the input frame'):
         restore(state)
 
 
@@ -238,7 +238,7 @@ def test_time_frame_restore_rejects_absent_baseline_name_in_literal_policy():
     restore, (state,) = source.__reduce__()
     state['time_frame']['ohlcv_defaults'] = False
     state['time_frame']['by_name'] = [('volume', 'sum')]
-    with pytest.raises(ValueError, match=r'aggregation spec: column "volume" does not exist in the frame'):
+    with pytest.raises(ValueError, match=r'aggregation spec: column "volume" is not in the input frame'):
         restore(state)
 
 
@@ -316,3 +316,28 @@ def test_window_exec_respects_the_class_two_history_rule():
     with pytest.raises(ValueError, match='class-2 directive'):
         frame.exec('ma:3@volume')
     assert frame['ma:3@volume'].to_list() == [11., 12., 13., 14.]
+
+
+
+def test_pickle_rejects_an_invalid_cache_extent_and_preserves_stale_provenance():
+    import volas_rs
+    from volas import DataFrame
+
+    close = np.full(2_000, 3.0)
+    source = DataFrame({"close": close})
+    name = "ema:2"
+    _ = source[name]
+    source["close"] = np.full(2_000, 7, dtype=np.int64)
+    _, (stale,) = source.__reduce__()
+    assert stale["stale_by_write"]
+    corrupt = dict(stale, computed=[dict(stale["computed"][0], valid_rows=2_001)])
+    with pytest.raises(ValueError, match="cached column"):
+        volas_rs._unpickle(corrupt)
+
+    restored = volas_rs._unpickle(stale)
+    _, (restored_state,) = restored.__reduce__()
+    assert restored_state["stale_by_write"]
+    assert restored_state["computed"][0]["binding_key"] == stale["computed"][0]["binding_key"]
+    restored.fulfill()
+    assert restored[name].iloc[-1] == 7.0
+    assert restored["close"].iloc[0] == 7

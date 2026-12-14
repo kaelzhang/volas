@@ -9,7 +9,7 @@ use crate::agg::AggSpec;
 
 use super::{check_tz_awareness, datetime_index_slice, open_bar_timestamps, FormingBar};
 
-/// Validate open fine bars (`from_bars`, `from_cumulated`, `follow`, `refold`, `rezoned`).
+/// Validate the fine bars of an open period.
 /// Runs index-kind and `spec.check` before the non-empty check.
 pub(super) fn validate_open_bars_input(bars: &DataFrame, spec: &AggSpec) -> Result<Tz> {
     if !matches!(bars.index().kind(), IndexKind::Datetime(..)) {
@@ -22,7 +22,7 @@ pub(super) fn validate_open_bars_input(bars: &DataFrame, spec: &AggSpec) -> Resu
     Ok(tz.clone())
 }
 
-/// Validate a zero-row raw seed (`from_cumulated` / `from_parts`).
+/// Validate a zero-row raw seed before constructing or restoring a period.
 /// Runs index-kind and `spec.check` before the zero-row height check.
 pub(super) fn validate_empty_raw_seed_input(seed: &DataFrame, spec: &AggSpec) -> Result<()> {
     if datetime_index_slice(seed.index()).is_none() {
@@ -55,7 +55,7 @@ pub(super) fn validate_seeded_grid_input<'a>(
 }
 
 impl FormingBar {
-    /// Validate an incoming fine batch (`fold_batch`, `fold_batch_checked`, `fold_batch_into`).
+    /// Validate an incoming fine batch before its publication boundary.
     /// Runs `DatetimeIndex`, tz-awareness, and schema/dtype/spec validation before
     /// any empty-batch short-circuit.
     pub(super) fn validate_fine_batch<'a>(

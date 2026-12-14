@@ -126,8 +126,8 @@ fn directive_stringify(directive: &str) -> PyResult<String> {
     Ok(volas_directive::stringify(&form))
 }
 
-/// Get the lookback period of a `directive` — the minimum number of prior rows it needs
-/// before it can emit its first value after warm-up.
+/// Return the directive's lookback in rows for sizing a retained history margin.
+/// The default KDJ lines use 27 rows of lookback and can publish from row zero.
 ///
 /// Usage::
 ///

@@ -58,6 +58,10 @@ pub(super) struct Lead {
 }
 
 impl Lead {
+    pub(super) fn recorded_name(&self, name: &str) -> bool {
+        self.name_to_idx.contains_key(name)
+    }
+
     pub(super) fn metadata_bytes(&self) -> u128 {
         self.columns.capacity() as u128 * size_of::<Option<Column>>() as u128
     }
@@ -199,14 +203,6 @@ impl Lead {
 
     pub(super) fn len(&self) -> usize {
         self.to - self.from
-    }
-
-    pub(super) fn has_dense_suffix(
-        &self, name: &str, rows: usize, gap: &impl Fn(&Column, usize) -> bool,
-    ) -> bool {
-        rows <= self.len() && self.column(name).is_some_and(|column| {
-            (self.to - rows..self.to).all(|row| !gap(column, row))
-        })
     }
 
     fn column(&self, name: &str) -> Option<&Column> {
@@ -478,7 +474,7 @@ impl LiveFrame {
             let total = own
                 .checked_mul(data_count)
                 .ok_or_else(|| {
-                volas_core::materialization::reservation_error(own, "float lead values")
+                volas_core::materialization::capacity_overflow("float lead values")
             })?;
             let slot = mat.push(
                 BufferKind::RawWords {
@@ -707,7 +703,8 @@ impl LiveFrame {
             return Ok(());
         };
         self.check_lead_values(name, col, 0, col.len())?;
-        held.slice(lead.from, lead.to)?.check_join_lossless(col).map_err(|e| {
+        let segments = [ColumnSegment::Slice(held, lead.from..lead.to), ColumnSegment::Slice(col, 0..col.len())];
+        Column::plan_join_segments(&segments, col.dtype()).map(|_| ()).map_err(|e| {
             let new_dtype = col.dtype();
             let old_dtype = held.dtype();
             e.map_message(|m| {
@@ -755,6 +752,9 @@ impl LiveFrame {
             .values()
             .filter_map(|m| m.checkpoint.as_ref())
             .filter_map(|cp| {
+                if cp.observation_positions().is_some() {
+                    return None;
+                }
                 let (raw_start, raw_end) = cp.raw_span()?;
                 (raw_end >= before_held && raw_start < before_held)
                     .then(|| (before_held - raw_start).min(missing))
@@ -769,6 +769,9 @@ impl LiveFrame {
             .values()
             .filter_map(|m| m.checkpoint.as_ref())
             .filter_map(|cp| {
+                if cp.observation_positions().is_some() {
+                    return None;
+                }
                 let (raw_start, raw_end) = cp.raw_span()?;
                 let (_, held) = cp.raw.iter().find(|(input, _)| input == name)?;
                 (raw_end >= before_held && raw_start < before_held && held.len() == cp.raw_rows)
@@ -798,133 +801,10 @@ impl LiveFrame {
         self.lead.as_ref().map_or(0, Lead::len)
     }
 
-    #[doc(hidden)]
-    pub fn led_in(
-        &self,
-        target: &LiveFrame,
-        rows: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<LiveFrame> {
-        self.materialize_lead_in(target, rows, budget)
-    }
-
-    fn materialize_lead_in(
-        &self,
-        target: &LiveFrame,
-        rows: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<LiveFrame> {
-        let Some(lead) = self.lead.as_ref().filter(|_| rows > 0) else {
-            return target.try_clone(budget);
-        };
-        let take = rows.min(lead.len());
-        let origin = target.origin.checked_sub(take).ok_or_else(|| {
-            VolasError::Shape(format!("lead of {take} rows exceeds origin {}", target.origin))
-        })?;
-        let lead_range = (lead.to - take)..lead.to;
-        let out_rows = target.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
-        WindowState::admit_origin(origin, out_rows, false)?;
-        let mut scope = budget.scope();
-        let source = self.source_for_selection(&self.computed, origin, out_rows, 0, &mut scope)?;
-        let mut mat = MaterializationPlan::new("lead history bytes", out_rows);
-        let width = target.frame.width();
-        let plan_size = size_of::<(JoinSegmentPlan, PlanSlot)>() as u128;
-        scope.check_transient(width, width as u128 * plan_size, "lead join plans")?;
-        let mut planned: Vec<(JoinSegmentPlan, PlanSlot)> = volas_core::reserve_rows(width, "lead join plans")?;
-        let planning_bytes = planned.capacity() as u128 * plan_size;
-        let planning_slot = mat.push(
-            BufferKind::Overhead { bytes: planning_bytes }, SharingMode::Owned, Lifetime::Transient { stage: 0 },
-        );
-        let metadata_bytes = lead_frame_metadata_bytes(width);
-        let metadata_slot = mat.push(
-            BufferKind::Overhead { bytes: metadata_bytes }, SharingMode::Owned, Lifetime::Persistent,
-        );
-        // Keep the execution dtype equal to the target's dtype whenever the held
-        // values can be represented exactly. Otherwise the original segments
-        // still need a common lossless dtype.
-        let mut cast_scope = scope.scope();
-        let casts_bytes = width as u128 * size_of::<Option<Column>>() as u128;
-        cast_scope.charge_persistent(width, casts_bytes, "lead cast directory")?;
-        let mut casts = volas_core::reserve_rows(width, "lead cast directory")?;
-        for (name, col) in target.frame.names().iter().zip(target.frame.columns()) {
-            let cast = match lead.column(name) {
-                Some(held) if held.dtype() != col.dtype() && held.dtype().is_numeric() && col.dtype().is_numeric() => {
-                    let held = held.slice(lead_range.start, lead_range.end)?;
-                    let cast = cast_scope.transient(|cast_budget| held.convert_lossless(col.dtype(), cast_budget));
-                    match cast {
-                        Ok(cast) if super::computed::same_indicator_f64_prefix(&held, &cast, take) => {
-                            let existing = held.allocated_bytes();
-                            let both = volas_core::DataFrame::allocated_storage_bytes([&held, &cast], None);
-                            cast_scope.charge_persistent(take, both - existing, "exact lead cast")?;
-                            Some(cast)
-                        }
-                        Ok(_) | Err(VolasError::PrecisionLoss(_) | VolasError::Overflow(_) | VolasError::DType(_) | VolasError::InvalidCastValue(_)) => None,
-                        Err(error) => return Err(error),
-                    }
-                }
-                _ => None,
-            };
-            casts.push(cast);
-        }
-        let leading = |pos: usize, name: &str| match &casts[pos] {
-            Some(cast) => ColumnSegment::Slice(cast, 0..take),
-            None => lead.column(name).map_or(ColumnSegment::Missing(take), |column| {
-                ColumnSegment::Slice(column, lead_range.clone())
-            }),
-        };
-        for (pos, (name, col)) in target.frame.names().iter().zip(target.frame.columns()).enumerate() {
-            let segs = [leading(pos, name), ColumnSegment::Slice(col, 0..col.len())];
-            let join_plan = Column::plan_join_segments(&segs, col.dtype())?;
-            let slot = mat.push(
-                join_plan.buffer_kind(),
-                SharingMode::Owned,
-                Lifetime::Persistent,
-            );
-            planned.push((join_plan, slot));
-        }
-        let mut admitted = mat.admit(&mut cast_scope)?;
-        admitted.claim_external(planning_slot, planning_bytes);
-        let mut columns = volas_core::reserve_rows(width, "lead frame columns")?;
-        admitted.claim_external(metadata_slot, metadata_bytes);
-        for (pos, ((name, col), (join_plan, slot))) in target.frame.names().iter()
-            .zip(target.frame.columns()).zip(planned).enumerate()
-        {
-            let segs = [leading(pos, name), ColumnSegment::Slice(col, 0..col.len())];
-            columns.push(Column::join_segments_admitted(&segs, join_plan, &mut admitted, slot)?);
-        }
-        admitted.finish();
-        let frame = target.frame.same_schema(columns, Index::positional(out_rows)?)?;
-        drop(casts);
-        drop(cast_scope);
-        scope.charge_persistent(out_rows, frame.allocated_bytes() + metadata_bytes, "lead history bytes")?;
-        scope.commit();
-        Ok(LiveFrame {
-            frame,
-            computed: SeededHashMap::default(),
-            first_computed: None,
-            origin,
-            stale_by: StaleCause::Append,
-            lead: None,
-            raw_checkpoints: 0,
-            source,
-            window: None,
-            reservation: volas_core::materialization::MemoryReservation::untracked(),
-        })
-    }
 }
 
-pub(crate) fn lead_frame_in(
-    frame: &LiveFrame, rows: usize, workspace: &AdmittedWorkspace, resident: u128,
-) -> Result<LiveFrame> {
-    let Some(lead) = frame.lead.as_ref().filter(|_| rows > 0) else {
-        let mut budget = workspace.sub_budget(frame.frame.height(), resident)?;
-        return frame.try_clone(&mut budget);
-    };
-    let take = rows.min(lead.len());
-    let out_rows = frame.frame.height().checked_add(take).ok_or_else(|| VolasError::Overflow("lead rows".into()))?;
-    let mut budget = workspace.sub_budget(out_rows, resident)?;
-    frame.materialize_lead_in(frame, rows, &mut budget)
-}
+mod selection;
+pub(crate) use selection::lead_frame_in;
 
 pub(crate) fn lead_frame_metadata_bytes(width: usize) -> u128 {
     width as u128 * size_of::<Column>() as u128

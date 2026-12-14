@@ -119,7 +119,7 @@ fn starting_a_period_uses_the_destination_index_name() {
     )
     .unwrap();
     let mut budget = MemoryBudget::host_default();
-    let mut forming = FormingBar::from_cumulated(TimeFrame::Min5, AggSpec::ohlcv(), &empty_target, &mut budget).unwrap();
+    let mut forming = restore_raw_period(TimeFrame::Min5, AggSpec::ohlcv(), &empty_target, &mut budget).unwrap();
     let rows = named_bar(5 * MIN, None);
     let FoldOutcome::Updated { row, .. } = forming.fold_bar(&rows, 0, &mut budget).unwrap() else {
         panic!("expected initial period start");
@@ -146,4 +146,17 @@ fn checking_a_restart_retains_the_aggregates_index_name() {
     let rolled = forming.rollover(&rows, 0, &mut budget).unwrap();
     assert_eq!(rolled.index().name(), Some("aggregate"));
     assert_eq!(forming.bars().unwrap().index().name(), Some("aggregate"));
+}
+
+fn restore_raw_period(
+    timeframe: TimeFrame,
+    spec: AggSpec,
+    data: &DataFrame,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<FormingBar> {
+    let key = match data.index().kind() {
+        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
+        _ => 0,
+    };
+    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
 }

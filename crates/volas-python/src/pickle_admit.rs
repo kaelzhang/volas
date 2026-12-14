@@ -29,6 +29,7 @@ pub(crate) struct PickleBudget {
     budget: volas_core::MemoryBudget,
     workspace: u128,
     transfer: Option<volas_core::MemoryReservation>,
+    continuation: volas_core::MemoryReservation,
 }
 
 impl PickleBudget {
@@ -37,6 +38,7 @@ impl PickleBudget {
             budget: volas_core::MemoryBudget::host_default(),
             workspace: 0,
             transfer: None,
+            continuation: volas_core::MemoryReservation::untracked(),
         }
     }
 
@@ -46,7 +48,13 @@ impl PickleBudget {
             budget: volas_core::MemoryBudget::with_cap(Some(cap)),
             workspace: 0,
             transfer: None,
+            continuation: volas_core::MemoryReservation::untracked(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn committed(&self) -> u128 {
+        self.budget.committed()
     }
 
     /// Charge `bytes` for `count` items of `storage`, refusing past physical memory
@@ -76,11 +84,56 @@ impl PickleBudget {
         &mut self,
         admit: impl FnOnce(&mut Self) -> PyResult<T>,
     ) -> PyResult<(T, volas_core::MemoryReservation)> {
+        self.admit_reserved(volas_core::MemoryReservation::untracked(), admit)
+    }
+
+    fn admit_reserved<T>(
+        &mut self,
+        reservation: volas_core::MemoryReservation,
+        admit: impl FnOnce(&mut Self) -> PyResult<T>,
+    ) -> PyResult<(T, volas_core::MemoryReservation)> {
         assert!(self.transfer.is_none(), "pickle preflight transfers cannot nest");
-        self.transfer = Some(volas_core::MemoryReservation::untracked());
+        self.transfer = Some(reservation);
         let result = admit(self);
         let reservation = self.transfer.take().expect("active pickle preflight transfer");
         result.map(|plan| (plan, reservation))
+    }
+
+    /// Add the preflight charge for buffers that will move into the live frame.
+    pub(crate) fn admit_live<T>(&mut self, admit: impl FnOnce(&mut Self) -> PyResult<T>) -> PyResult<T> {
+        let reservation = std::mem::take(&mut self.continuation);
+        let (plan, reservation) = self.admit_reserved(reservation, admit)?;
+        self.continuation = reservation;
+        Ok(plan)
+    }
+
+    pub(crate) fn finish_live<T>(
+        &mut self,
+        restore: impl FnOnce(volas_core::MemoryReservation, &mut volas_core::MemoryBudget) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let reservation = std::mem::take(&mut self.continuation);
+        // The replay workspace is a preflight ceiling, and restore itself admits
+        // the specific state/lead allocations it uses.
+        restore(reservation, &mut self.budget)
+    }
+
+    pub(crate) fn materialize_live_words<T>(
+        &mut self,
+        count: usize,
+        bytes: u128,
+        build: impl FnOnce(&mut volas_core::MemoryBudget) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let live_bytes = self.continuation.bytes();
+        let reduced = live_bytes.checked_sub(bytes)
+            .ok_or_else(|| pyerr(volas_core::VolasError::Value("missing checkpoint word credit".into())))?;
+        self.continuation.shrink_to(reduced);
+        let role = "checkpoint state words";
+        let result = self.materialize(|budget| {
+            let mut workspace = budget.workspace(role).sub_budget(count, 0).map_err(pyerr)?;
+            build(&mut workspace)
+        });
+        self.continuation.try_resize(&mut self.budget, count, live_bytes, role).map_err(pyerr)?;
+        result
     }
 
     pub(crate) fn materialize<T>(

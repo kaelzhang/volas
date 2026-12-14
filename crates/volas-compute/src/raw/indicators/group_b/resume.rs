@@ -116,7 +116,7 @@ pub(super) fn wvad_wide(
     range.add_f64(-l);
     term.try_add_weighted_sum_ratio_in(location, range, Wide::of(v), &spill)
         .map_err(memory)?;
-    term.divided_by(Wide::of(1.0), Some(&spill)).map_err(memory)
+    term.divided_by(Wide::of(1.0), &spill).map_err(memory)
 }
 
 /// VR's per-bar `(up, down, flat)` volumes at `i` (NaN at the first bar). They read the

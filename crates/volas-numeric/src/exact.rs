@@ -378,7 +378,7 @@ impl Csum {
         Ok(sum)
     }
 
-    /// Like [`try_of`](Self::try_of) for `K` sums from rows of `K` terms each.
+    /// Like [`Self::try_of`] for `K` sums from rows of `K` terms each.
     /// The common case needs one pass over the rows.
     #[cold]
     #[inline(never)]

@@ -649,3 +649,83 @@ fn cell_write_cow_reservation_failure_preserves_frame() {
     assert_eq!(target.column("a").unwrap().get_f64(0), 9.0);
     assert_eq!(target.column("b").unwrap().get_f64(0), 8.0);
 }
+
+#[test]
+fn dropping_prepared_rows_refunds_growth_and_preserves_capacity_and_labels() {
+    let frame = |label, value| {
+        DataFrame::new(
+            vec!["value".into()],
+            vec![Column::i64(vec![value])],
+            Some(Index::new(None, IndexKind::Int64(vec![label].into())).unwrap()),
+        ).unwrap()
+    };
+    let mut target = frame(10, 15);
+    let incoming = frame(20, 25);
+    let old_values = target.columns()[0].as_i64().unwrap().as_ptr();
+    let mut budget = volas_core::MemoryBudget::with_cap(Some(128));
+    let plan = target.index().admit_input(incoming.index()).unwrap().row_plan(0, 0).unwrap();
+    let prepared = target.prepare_row_append(&incoming, true, &plan, &mut budget).unwrap();
+    assert_eq!(budget.committed(), 64);
+    drop(prepared);
+    assert_eq!(budget.committed(), 0);
+    assert_eq!(target.allocated_bytes(), 16);
+    assert_eq!(target.columns()[0].as_i64().unwrap().as_ptr(), old_values);
+    assert_eq!(target.columns()[0].as_i64().unwrap(), [15]);
+    assert_eq!(target.index().label_at(0), Label::I64(10));
+
+    let prepared = target.prepare_row_append(&incoming, true, &plan, &mut budget).unwrap();
+    target.commit_prepared_rows(&incoming, true, plan, prepared);
+    assert_eq!(target.columns()[0].as_i64().unwrap(), [15, 25]);
+    assert_eq!(target.index().label_at(1), Label::I64(20));
+    assert_eq!(target.allocated_bytes(), 64);
+}
+
+#[test]
+fn zero_payload_growth_releases_old_utf8_value_and_label_capacity() {
+    let text = |label, value: String| {
+        DataFrame::new(
+            vec!["text".into()],
+            vec![Column::str(vec![value])],
+            Some(Index::new(None, IndexKind::Datetime(vec![label].into(), Tz::Utc)).unwrap()),
+        ).unwrap()
+    };
+    let mut source = text(0, "x".repeat(5000));
+    source.append(&text(0, String::new())).unwrap();
+    let mut sibling = source.try_clone().unwrap();
+    sibling.append(&text(1, "x".into())).unwrap();
+    drop(sibling);
+    let mut draft = source.try_clone().unwrap();
+    let incoming = text(1, String::new());
+    let layout = draft.row_growth_layout(&incoming, false).unwrap();
+    assert_eq!(layout.retained_bytes, 64);
+    assert!(layout.peak_bytes >= 5000 + 64);
+    draft.append(&incoming).unwrap();
+    assert_eq!(draft.allocated_bytes(), 64);
+    assert_eq!(source.columns()[0].allocated_bytes() - draft.columns()[0].allocated_bytes(), 5000);
+    assert_eq!(draft.columns()[0].str_at(0), Some(""));
+    assert_eq!(draft.columns()[0].str_at(1), Some(""));
+
+    let indexed = |labels, values| {
+        DataFrame::new(
+            vec!["value".into()],
+            vec![Column::f64(values)],
+            Some(Index::new(None, IndexKind::Str(labels)).unwrap()),
+        ).unwrap()
+    };
+    let reserved = volas_core::StrBufferBuilder::try_with_total(0, 5000).unwrap().finish();
+    let original = indexed(reserved, vec![]);
+    let mut sibling = original.try_clone().unwrap();
+    sibling.append(&indexed(volas_core::StrBuffer::from_vec(vec!["abc".into()]), vec![1.0])).unwrap();
+    drop(sibling);
+
+    let incoming = indexed(volas_core::StrBuffer::from_vec(vec![String::new()]), vec![2.0]);
+    let mut draft = original.try_clone().unwrap();
+    let layout = draft.row_growth_layout(&incoming, false).unwrap();
+    assert_eq!(layout.retained_bytes, 64);
+    assert_eq!(layout.peak_bytes, 5000 + 8 + 64);
+    draft.append(&incoming).unwrap();
+    assert_eq!(draft.index().allocated_bytes(), 32);
+    assert_eq!(draft.allocated_bytes(), 64);
+    assert_eq!(original.index().allocated_bytes(), 5008);
+    assert_eq!(draft.index().label_at(0), Label::Str(String::new()));
+}

@@ -235,7 +235,7 @@ fn freeze(frame: &LiveFrame, node: &Ast, name: &str) -> LiveFrame {
                     binding.options, binding.history_start, binding, words.len(), |i| words[i]).is_ok(),
                 Carried::Checkpoint(point) => validate_checkpoint_record(node, &point.binding().key,
                     point.binding().options, point.binding().history_start, point).is_ok(),
-            },
+            }, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
         ).unwrap()
 }
 

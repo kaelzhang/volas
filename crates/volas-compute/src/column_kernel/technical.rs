@@ -223,7 +223,9 @@ pub(crate) fn ppo_dense_column(
     use super::{contiguous_input, contiguous_input_bytes, dense_output};
     use crate::missing::is_dense_within_band;
 
-    if !is_dense_within_band(data) {
+    // Scaled KAMA extends the dense PPO pass to finite prices outside the plain band.
+    let ([_, slow], _) = ppo.stages();
+    if !slow.kind().is_kama() && !is_dense_within_band(data) {
         return Ok(None);
     }
     let fact = data.input_fact();

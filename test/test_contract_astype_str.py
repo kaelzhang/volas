@@ -59,7 +59,7 @@ def test_str_to_int_na_preserved():
     assert out[0] == 1 and out[1] is volas.NA and out[2] == 2
 
 
-# --- round-trip float -> str -> float (review's 3rd repro) -------------------
+# Float text preserves the values on a string round trip.
 
 def test_float_str_float_roundtrip():
     s = _s([1.5, 2.0, -3.25])

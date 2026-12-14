@@ -50,13 +50,17 @@ pub(crate) fn execute_resume_in(
 
     crate::exec::validate_clocks(frame, node.node())?;
     if !super::history::applicable(frame, &node, since, state)? { return Ok(None); }
+    let carried = state.state.as_ref().map_or(0, |words| {
+        super::history::checkpoint_bytes(state).saturating_sub(words.charged_state_bytes(budget))
+    });
+    let planned = frame.with_resident(carried);
     let mut scope = budget.scope();
     let storage = match (node.continuation(), state.state.as_deref()) {
         (crate::types::Continuation::Own(_), Some(words)) => {
-            super::plan::DirectiveExecPlan::resume_own_in(frame, &node, words, rows.start..end, &mut scope)?
+            super::plan::DirectiveExecPlan::resume_own_in(planned, &node, words, rows.start..end, &mut scope)?
         }
         (crate::types::Continuation::Chain(_), Some(words)) => {
-            super::plan::DirectiveExecPlan::resume_chain_in(frame, &node, words, rows.start..end, &mut scope)?
+            super::plan::DirectiveExecPlan::resume_chain_in(planned, &node, words, rows.start..end, &mut scope)?
         }
         (_, None) => {
             use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
@@ -68,12 +72,13 @@ pub(crate) fn execute_resume_in(
         }
         _ => return Ok(None),
     };
-    let admitted = frame.with_storage(&storage);
+    let admitted = frame.with_storage(&storage).with_resident(carried);
     let Some((values, point)) = super::history::replay_in(admitted, &node, state, end, since)?
     else { return Ok(None); };
     // An explicit checkpoint can be taken to a frame whose covered head was
     // removed. The cache path keeps raw coverage for as long as it is available.
-    let resident = values.allocated_bytes() + super::history::checkpoint_bytes(state);
+    let raw_bytes = if state.state.is_none() { super::history::checkpoint_bytes(state) } else { 0 };
+    let resident = values.allocated_bytes() + raw_bytes;
     let closed_at = point.binding().covered.end;
     let point = super::history::retain_checkpoint(
         admitted.with_resident(resident),
@@ -100,17 +105,18 @@ pub(crate) fn resume_for(
 pub(super) fn resume_carried(
     df: Frame<'_>, node: &Ast, prev_state: &[f64], rows: std::ops::Range<usize>, since: usize,
 ) -> Result<Option<(Column, Vec<f64>)>> {
-    if !super::holds_operands(df.origin(), node, rows.start, since, df.options()) {
-        return Ok(None);
-    }
     match node.continuation() {
+        // The chain validates its held rows and proves the remainder's
+        // observation prefix against the reconstructed slots.
         crate::types::Continuation::Chain(_) => super::chain::resume(df, node, prev_state, rows, since),
-        crate::types::Continuation::Own(command) => {
+        crate::types::Continuation::Own(command)
+            if super::holds_operands(df.origin(), node, rows.start, since, df.options()) =>
+        {
             let command = bound(command);
             crate::exec::special::validate_clocks(&command, df.options())?;
             super::recurrence::resume_typed(df, node, &command, prev_state, rows, since)
         }
-        crate::types::Continuation::None => Ok(None),
+        _ => Ok(None),
     }
 }
 

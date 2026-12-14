@@ -54,13 +54,14 @@ mod validate;
 mod tests;
 #[cfg(test)]
 mod tests_budget;
+#[cfg(test)]
+mod tests_validation;
 
 pub(crate) use aggregate::{
     materialize_new_period, FoldAccount, RowLanding, RunningAggregate, RunningAggregatePlan, TimedBar,
 };
 use validate::validate_open_bars_input;
 
-#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum FormingState {
     Unseeded,
@@ -81,17 +82,49 @@ impl FormingState {
         }
     }
 
-    pub(super) fn retained_bytes(&self) -> u128 {
+    fn storage(&self) -> (Option<&DataFrame>, Option<&RunningAggregate>) {
         match self {
-            FormingState::Unseeded => 0,
-            FormingState::EmptySeed(seed) => seed.allocated_bytes(),
-            FormingState::Open {
-                bars, aggregate, ..
-            } => bars
-                .allocated_bytes()
-                .saturating_add(aggregate.as_ref().map_or(0, RunningAggregate::retained_bytes)),
+            Self::Unseeded => (None, None),
+            Self::EmptySeed(seed) => (Some(seed), None),
+            Self::Open { bars, aggregate, .. } => (Some(bars), aggregate.as_ref()),
         }
     }
+
+    pub(super) fn retained_bytes(&self) -> u128 {
+        self.retained_with_closed(None)
+    }
+
+    fn retained_with_closed(&self, closed: Option<&DataFrame>) -> u128 {
+        let (bars, aggregate) = self.storage();
+        let frames = bars.into_iter().chain(aggregate.map(RunningAggregate::current)).chain(closed);
+        DataFrame::allocated_union_bytes(frames) + aggregate.map_or(0, |agg| agg.state_bytes(None))
+    }
+
+    pub(super) fn coexisting_bytes(&self, next: &Self, output: Option<&DataFrame>) -> u128 {
+        let (old_bars, old_agg) = self.storage();
+        let (next_bars, next_agg) = next.storage();
+        let frames = old_bars.into_iter().chain(next_bars)
+            .chain(old_agg.map(RunningAggregate::current))
+            .chain(next_agg.map(RunningAggregate::current))
+            .chain(output);
+        DataFrame::allocated_union_bytes(frames)
+            + old_agg.or(next_agg).map_or(0, |agg| agg.state_bytes(old_agg.and(next_agg)))
+    }
+
+    pub(super) fn try_stage(&self, budget: &mut volas_core::BudgetScope<'_>) -> Result<Self> {
+        use aggregate::clone_frame_for_fold;
+        Ok(match self {
+            Self::Unseeded => Self::Unseeded,
+            Self::EmptySeed(frame) => Self::EmptySeed(clone_frame_for_fold(frame, budget)?),
+            Self::Open { bars, key, aggregate, layout } => Self::Open {
+                bars: clone_frame_for_fold(bars, budget)?,
+                key: *key,
+                aggregate: aggregate.as_ref().map(|agg| agg.try_stage(budget)).transpose()?,
+                layout: layout.clone(),
+            },
+        })
+    }
+
 }
 
 /// Single aggregate root for a live forming OHLCV period.
@@ -166,6 +199,10 @@ impl FormingBar {
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> u128 {
         self.state.retained_bytes()
+    }
+
+    pub(crate) fn retained_with_closed(&self, closed: Option<&DataFrame>) -> u128 {
+        self.state.retained_with_closed(closed)
     }
 
     /// Re-aggregate the open period's fine bars from scratch within `budget`.

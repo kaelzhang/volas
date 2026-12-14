@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, MemoryReservation, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{CachedColumn, LiveFrame, TfDerivation};
 
@@ -151,8 +151,9 @@ impl PyDataFrame {
         if let Ok(name) = key.extract::<&str>() {
             let this = &mut *this;
             let series = py.detach(|| {
-                let cached = this.materialize_refresh(name)?;
-                this.present_cached(cached)
+                let mut budget = MemoryBudget::host_default();
+                let cached = this.materialize_refresh(name, &mut budget)?;
+                this.present_cached(cached, &mut budget)
             })?;
             return Ok(Py::new(py, series)?.into_any());
         }
@@ -326,11 +327,9 @@ impl PyDataFrame {
         Ok(())
     }
 
-    fn materialize_refresh(&mut self, name: &str) -> PyResult<CachedColumn> {
-        let mut budget = MemoryBudget::host_default();
-        let (cached, mutated) = self
-            .inner
-            .materialize_refresh(name, &mut budget)
+    fn materialize_refresh(&mut self, name: &str, budget: &mut MemoryBudget) -> PyResult<CachedColumn> {
+        let (cached, mutated) = self.inner
+            .materialize_refresh(name, budget)
             .map_err(crate::frame_bounded::format_service_error)?;
         if mutated {
             self.record_write();
@@ -338,11 +337,15 @@ impl PyDataFrame {
         Ok(cached)
     }
 
-    fn present_cached(&self, cached: CachedColumn) -> PyResult<PySeries> {
+    fn present_cached(&self, cached: CachedColumn, budget: &mut MemoryBudget) -> PyResult<PySeries> {
         match cached {
-            CachedColumn::Frame(name) => self.present_series(name),
+            CachedColumn::Frame(name) => {
+                let (start, len) = self.logical_range();
+                let projected = self.inner.project(std::slice::from_ref(&name), start, start + len, budget).map_err(pyerr)?;
+                Ok(PySeries { inner: projected.series(name).map_err(pyerr)? })
+            }
             CachedColumn::Detached(name, col) => Ok(PySeries {
-                inner: self.inner.present_detached(name, col).map_err(pyerr)?,
+                inner: self.inner.present_detached(name, col, budget).map_err(pyerr)?,
             }),
         }
     }
@@ -370,7 +373,7 @@ impl PyDataFrame {
     pub(crate) fn project(&mut self, list: &[String]) -> PyResult<PyDataFrame> {
         let mut budget = MemoryBudget::host_default();
         let mut next = self.copy_in(&mut budget)?;
-        let data = next.project_staged(list, None, &mut budget)?;
+        let (data, _projection_credit) = next.project_staged(list, None, &mut budget)?;
         let result = next.derive_new_series_in(data, TfDerivation::Project, &mut budget)?;
         if let Some(cache) = next.into_projection_cache() {
             self.install_projection_cache(cache);
@@ -392,15 +395,16 @@ impl PyDataFrame {
         list: &[String],
         options: Option<IndicatorOptions>,
         budget: &mut MemoryBudget,
-    ) -> PyResult<DataFrame> {
-        let (projected, mutated) = self
-            .inner
-            .project_columns(list, options, budget)
+    ) -> PyResult<(DataFrame, Option<MemoryReservation>)> {
+        let (projected, mutated) = budget.transient(|scope| self.inner.project_columns(list, options, scope))
             .map_err(crate::frame_bounded::format_service_error)?;
+        let credit = crate::frame_budget::hold_visible_slice(
+            &projected, self.logical_range(), self.inner.frame().height(), budget,
+        )?;
         if mutated {
             self.record_write();
         }
-        Ok(projected)
+        Ok((projected, credit))
     }
 
     /// Bind a directive against a pure data-column tabular [`DataFrame`].

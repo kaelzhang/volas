@@ -9,11 +9,9 @@ use volas_numeric::wide::Wide;
 
 /// Batch computation on sparse observed positions admitted under `workspace`.
 ///
-/// `origin` is part of the input contract: it gives the absolute row index of position 0
-/// and determines the `period`-sized block-anchor shift used to center returns. Passing
-/// the true `origin` preserves bit-for-bit equality across batch, resume, and bounded
-/// slices; recomputing a slice with `origin = 0` shifts the anchor phase and can differ
-/// by up to 1 ULP.
+/// Use the absolute row index of the first input as `origin`. It sets the
+/// block anchor and keeps batch, continuation, and bounded slices aligned.
+/// An incorrect origin can change the result's bit pattern.
 pub(crate) fn beta_selected_pass(
     x: &[f64],
     y: &[f64],
@@ -34,11 +32,9 @@ pub(crate) fn beta_selected_pass(
 
 /// Batch computation admitted under `workspace`.
 ///
-/// `origin` is part of the input contract: it gives the absolute row index of `x[0]`/`y[0]`
-/// and determines the `period`-sized block-anchor shift used to center returns. Passing
-/// the true `origin` preserves bit-for-bit equality across batch, resume, and bounded
-/// slices; recomputing a slice with `origin = 0` shifts the anchor phase and can differ
-/// by up to 1 ULP.
+/// Use the absolute row index of the first input as `origin`. It sets the
+/// block anchor and keeps batch, continuation, and bounded slices aligned.
+/// An incorrect origin can change the result's bit pattern.
 pub fn beta_pass(
     x: &[f64],
     y: &[f64],
@@ -211,7 +207,7 @@ fn beta_careful_with(
     let mut anchors = Anchors::from(origin, period);
     let mut k = beta_returns::<true>(x, y, 0);
     let mut peak_win = volas_numeric::window::PeakWindow::with_budget(Some(&spill));
-    let mut amort = volas_numeric::window::SlidingBetaState::with_budget(Some(&spill));
+    let mut amort = volas_numeric::window::SlidingBetaState::with_budget(&spill);
     let plain_ret = |t: usize| {
         let ok = complete(x, y, t);
         if ok {
@@ -441,7 +437,7 @@ fn beta_recover_at(
             let [x1, y1] = bar(i + 1);
             (wide_return([x0, x1]), wide_return([y0, y1]))
         }),
-        Some(&spill),
+        &spill,
     )
     .map_err(|_| crate::admission::spill_error(workspace, "beta quotient recovery"))
 }

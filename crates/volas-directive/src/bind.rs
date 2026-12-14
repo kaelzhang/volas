@@ -244,7 +244,7 @@ pub(crate) fn finish(node: BoundNode) -> Result<Ast> {
     let lookback = crate::lookback::lookback_node(&node);
     if lookback > MAX_LOOKBACK {
         return Err(VolasError::Directive(format!(
-            "\"{}\" needs more rows before its first value than a frame can hold (at most {MAX_LOOKBACK})",
+            "\"{}\" needs a lookback larger than a frame can hold (at most {MAX_LOOKBACK})",
             crate::stringify::stringify_node(&node)
         )));
     }
@@ -265,25 +265,29 @@ fn continuation_command(node: &BoundNode) -> Option<Cow<'_, Command<Bound>>> {
     }
 }
 
-fn keeps_continuation_state(node: &BoundNode) -> bool {
+fn keeps_continuation_state(node: &BoundNode, recursive_chain: bool) -> bool {
     if !matches!(node, Node::Command(_) | Node::Name(_)) {
         return false;
     }
-    continuation_command(node)
-        .is_some_and(|c| c.args.spec.resume(&c.args) != crate::spec::Resume::Recompute)
+    continuation_command(node).is_some_and(|cmd| {
+        // A recursive chain keeps RSV's stochastic window with its other
+        // stages, so consumers do not replay the discarded source prefix.
+        cmd.args.spec.resume(&cmd.args) != crate::spec::Resume::Recompute
+            || recursive_chain && cmd.name == "rsv"
+    })
 }
 
-fn stateful_nodes<'a>(node: &'a BoundNode, out: &mut Vec<&'a BoundNode>) {
+fn stateful_nodes<'a>(node: &'a BoundNode, recursive_chain: bool, out: &mut Vec<&'a BoundNode>) {
     match node {
-        Node::Command(c) => c.series.iter().for_each(|s| stateful_nodes(s, out)),
-        Node::Unary { operand, .. } => stateful_nodes(operand, out),
+        Node::Command(c) => c.series.iter().for_each(|s| stateful_nodes(s, recursive_chain, out)),
+        Node::Unary { operand, .. } => stateful_nodes(operand, recursive_chain, out),
         Node::Binary { left, right, .. } => {
-            stateful_nodes(left, out);
-            stateful_nodes(right, out);
+            stateful_nodes(left, recursive_chain, out);
+            stateful_nodes(right, recursive_chain, out);
         }
         Node::Data(_) | Node::Name(_) | Node::Scalar(_) => {}
     }
-    if keeps_continuation_state(node) {
+    if keeps_continuation_state(node, recursive_chain) {
         out.push(node);
     }
 }
@@ -304,7 +308,7 @@ fn integer_chain_result(node: &BoundNode) -> bool {
     }
 }
 
-fn substitute_slots(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
+pub(crate) fn substitute_slots(node: &BoundNode, done: &[&BoundNode]) -> BoundNode {
     if let Some(k) = done.iter().position(|d| std::ptr::eq(*d, node)) {
         let command = match node {
             Node::Command(command) => Cow::Borrowed(command),
@@ -356,7 +360,7 @@ fn own_stage_node(nodes: &[&BoundNode], k: usize) -> BoundNode {
 pub(crate) fn continuation_for(node: &BoundNode) -> crate::types::Continuation {
     use crate::types::{ChainPlan, Continuation};
     let mut nodes = Vec::new();
-    stateful_nodes(node, &mut nodes);
+    stateful_nodes(node, crate::lookback::highest_history(node).recursive(), &mut nodes);
     let own_only = nodes.len() == 1 && std::ptr::eq(nodes[0], node);
     if !nodes.is_empty() && !own_only {
         let top = substitute_slots(node, &nodes);
@@ -365,7 +369,11 @@ pub(crate) fn continuation_for(node: &BoundNode) -> crate::types::Continuation {
         let mut input_span = top_lookback;
         let prepared = (0..nodes.len())
             .map(|k| {
-                let own = seal_bound(own_stage_node(&nodes, k));
+                let stage = own_stage_node(&nodes, k);
+                let Node::Command(command) = &stage else { unreachable!("a chain stage is a command"); };
+                let continuation = Continuation::Own(Box::new(command.clone()));
+                let (resume_rows, resume_inputs) = crate::lookback::resume_rows(&continuation);
+                let own = Ast::new(stage, continuation, resume_rows, resume_inputs);
                 frame_span = frame_span.max(own.resume_rows());
                 input_span = input_span.max(own.resume_inputs());
                 own

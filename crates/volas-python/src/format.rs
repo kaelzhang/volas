@@ -397,6 +397,18 @@ impl ColFmt {
             }
         }
     }
+
+    fn measure_cell(
+        self, col: &Column, i: usize, na_rep: &str, na_width: &mut Option<usize>, scratch: &mut String,
+    ) -> (usize, u128) {
+        if !col.is_valid(i) {
+            let width = *na_width.get_or_insert_with(|| na_rep.chars().count());
+            return (width, (na_rep.len() - width) as u128);
+        }
+        self.write_cell(col, i, na_rep, true, scratch);
+        let width = scratch.chars().count();
+        (width, (scratch.len() - width) as u128)
+    }
 }
 
 /// The empty-frame placeholder (pandas's `Empty DataFrame\nColumns: [...]\n
@@ -465,6 +477,7 @@ pub(crate) fn render_frame_in(
     let mut col_fmts: Vec<ColFmt> = Vec::with_capacity(col_pos.len());
     let mut vws: Vec<usize> = Vec::with_capacity(col_pos.len());
     let mut body_utf8_extra = 0u128;
+    let mut na_width = None;
     for &j in col_pos {
         let col = &df.columns()[j];
         let name = &df.names()[j];
@@ -476,10 +489,9 @@ pub(crate) fn render_frame_in(
         let fmt = ColFmt::plan(col, &rows, opts.float_format);
         let mut vw = 0usize;
         for i in rows.iter() {
-            fmt.write_cell(col, i, opts.na_rep, true, &mut scratch);
-            let chars = scratch.chars().count();
+            let (chars, extra) = fmt.measure_cell(col, i, opts.na_rep, &mut na_width, &mut scratch);
             vw = vw.max(chars);
-            body_utf8_extra = body_utf8_extra.saturating_add((scratch.len() - chars) as u128);
+            body_utf8_extra = body_utf8_extra.saturating_add(extra);
         }
         col_fmts.push(fmt);
         vws.push(vw);
@@ -646,15 +658,15 @@ pub(crate) fn render_series_in(
     let mut l_extra = 0u128;
     let mut vw = 0usize;
     let mut v_extra = 0u128;
+    let mut na_width = None;
     for i in rows.iter() {
         idx_fmt.write_cell(s.index(), i, &mut scratch);
         let lc = scratch.chars().count();
         lw = lw.max(lc);
         l_extra = l_extra.saturating_add((scratch.len() - lc) as u128);
-        col_fmt.write_cell(s.data(), i, na_rep, true, &mut scratch);
-        let vc = scratch.chars().count();
+        let (vc, extra) = col_fmt.measure_cell(s.data(), i, na_rep, &mut na_width, &mut scratch);
         vw = vw.max(vc);
-        v_extra = v_extra.saturating_add((scratch.len() - vc) as u128);
+        v_extra = v_extra.saturating_add(extra);
     }
     let ell = if vw > 3 { "..." } else { ".." };
     let ell_w = vw.max(ell.len());

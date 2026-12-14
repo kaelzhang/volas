@@ -21,8 +21,13 @@ pub(crate) fn words<T>(mat: &mut MaterializationPlan, count: usize) -> PlanSlot 
 
 pub(crate) struct FrameFold<'g, 's> {
     source: &'s DataFrame,
-    folds: Vec<std::result::Result<FoldPlan<'g, 's>, (usize, VolasError)>>,
+    folds: Vec<std::result::Result<FoldColumn<'g, 's>, (usize, VolasError)>>,
     columns: PlanSlot,
+}
+
+enum FoldColumn<'g, 's> {
+    Share,
+    Reduce(FoldPlan<'g, 's>),
 }
 
 /// Closed output headroom and the other output bytes live during cumulation.
@@ -113,8 +118,17 @@ impl<'g, 's> FrameFold<'g, 's> {
         }
         let spare_rows = spare.as_ref().map_or(0, |spare| spare.rows);
         let mut folds = volas_core::reserve_rows(source.width(), "column fold plans")?;
+        // A first-observation fold over one retained row can borrow its text
+        // storage. Mixed reductions keep independently writable output.
+        let share_singleton = spare.is_none() && groups.covers_singleton()
+            && spec.reduction_options().min_count <= 1
+            && source.names().iter().all(|name| spec.op_for(name) == volas_core::CombineOp::Keep);
         for (name, col) in source.names().iter().zip(source.columns()) {
             let op = spec.op_for(name);
+            if share_singleton && col.dtype() == DType::Utf8 && !col.has_missing() && selects_text(op, col.dtype()) {
+                folds.push(Ok(FoldColumn::Share));
+                continue;
+            }
             let bytes = match &spare {
                 Some(spare) if selects_text(op, col.dtype()) => {
                     col.selected_string_bytes(op, spare.open.clone(), spec.reduction_options())?
@@ -123,7 +137,7 @@ impl<'g, 's> FrameFold<'g, 's> {
             };
             match groups.plan_fold(mat, col, op, spec.reduction_options(), spare_rows, bytes) {
                 Err((_, error @ VolasError::Memory(_))) => return Err(error),
-                fold => folds.push(fold),
+                fold => folds.push(fold.map(FoldColumn::Reduce)),
             }
         }
         Ok(Self { source, folds, columns })
@@ -145,8 +159,11 @@ impl<'g, 's> FrameFold<'g, 's> {
         self.check()?;
         let mut columns = admitted.alloc_vec(self.columns, self.folds.len())?;
         let mut first_error = None;
-        for fold in self.folds {
-            match fold.and_then(|plan| plan.execute(admitted)) {
+        for (original, fold) in self.source.columns().iter().zip(self.folds) {
+            match fold.and_then(|plan| match plan {
+                FoldColumn::Share => Ok(original.clone()),
+                FoldColumn::Reduce(plan) => plan.execute(admitted),
+            }) {
                 Ok(column) => columns.push(column),
                 Err((_, error @ VolasError::Memory(_))) => return Err(error.into()),
                 Err((0, error)) => return Err(FrameFoldError::Reduction(error)),

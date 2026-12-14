@@ -299,7 +299,7 @@ impl Column {
             }
             DType::Utf8 => {
                 let payload = usize::try_from(plan.str_payload)
-                    .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
+                    .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
                 let mut builder = admitted.alloc_str_builder(slot, n, 0, payload, 0)?;
                 for seg in segments {
                     match seg {
@@ -350,7 +350,7 @@ impl Column {
         budget: &mut crate::MemoryBudget,
     ) -> Result<Column> {
         let total = rows.checked_add(self.len()).ok_or_else(|| {
-            crate::materialization::reservation_error(rows, "padded column bytes")
+            crate::materialization::capacity_overflow("padded column bytes")
         })?;
         let segments = [
             ColumnSegment::Missing(rows),

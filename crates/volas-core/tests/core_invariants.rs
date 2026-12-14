@@ -40,7 +40,7 @@ fn sample_column(dtype: DType) -> Column {
 fn over_budget_for_spill_reports_real_budget_cap() {
     let budget = MemoryBudget::with_cap(Some(1024));
     let ws = budget.workspace("spill test").with_resident(800);
-    let err = ws.over_budget_for_spill("rolling spill", 500);
+    let err = ws.over_budget_for_spill("rolling spill");
     assert!(
         matches!(err, VolasError::Memory(ref msg) if msg.contains("1024 bytes") && msg.contains("rolling spill")),
         "expected real budget cap 1024 in message, got {err:?}"
@@ -259,8 +259,8 @@ fn text_instant_sub_nanosecond_bounds_and_comparisons() {
     let ns = parse_ns("2024-01-15 12:00:00.123456789").unwrap();
     assert_eq!(exact, TextInstant::Exact(ns));
     assert_eq!(exact.exact(), Some(ns));
-    assert_eq!(exact.slice_start_ns(), ns);
-    assert_eq!(exact.slice_end_ns(), ns);
+    assert_eq!(exact.slice_start_ns(), Some(ns));
+    assert_eq!(exact.slice_end_ns(), Some(ns));
     assert_eq!(exact.cmp_target(CmpOp::Eq), TextInstantCmp::Exact(CmpOp::Eq, ns));
     assert_eq!(exact.cmp_target(CmpOp::Gt), TextInstantCmp::Exact(CmpOp::Gt, ns));
     assert_eq!(exact.cmp_target(CmpOp::Lt), TextInstantCmp::Exact(CmpOp::Lt, ns));
@@ -268,8 +268,8 @@ fn text_instant_sub_nanosecond_bounds_and_comparisons() {
     let between = locate_ns_in_tz("2024-01-15 12:00:00.1234567895", &Tz::Utc).unwrap();
     assert_eq!(between, TextInstant::Between { floor: ns, ceil: ns + 1 });
     assert_eq!(between.exact(), None);
-    assert_eq!(between.slice_start_ns(), ns + 1);
-    assert_eq!(between.slice_end_ns(), ns);
+    assert_eq!(between.slice_start_ns(), Some(ns + 1));
+    assert_eq!(between.slice_end_ns(), Some(ns));
     assert_eq!(between.cmp_target(CmpOp::Ge), TextInstantCmp::Exact(CmpOp::Ge, ns + 1));
     assert_eq!(between.cmp_target(CmpOp::Gt), TextInstantCmp::Exact(CmpOp::Ge, ns + 1));
     assert_eq!(between.cmp_target(CmpOp::Le), TextInstantCmp::Exact(CmpOp::Le, ns));
@@ -718,4 +718,64 @@ fn dataframe_slice_rows_supports_read_only_and_live_append_modes() {
     live.append(&extra).unwrap();
     assert_eq!(live.height(), 3);
     assert_eq!(live.column("a").unwrap().as_f64(), Some(&[2.0, 3.0, 5.0][..]));
+}
+
+#[test]
+fn fractional_text_just_outside_the_axis_has_mathematical_bounds() {
+    use CmpOp::*;
+    let cases = [
+        ("1677-09-21 00:12:43.1452241925", Some(i64::MIN + 1), None, false),
+        ("2262-04-11 23:47:16.8547758075", None, Some(i64::MAX), true),
+    ];
+    for (text, start, end, axis_is_lower) in cases {
+        let location = locate_ns_in_tz(text, &Tz::Utc).unwrap();
+        assert_eq!(location.exact(), None);
+        assert_eq!(location.slice_start_ns(), start);
+        assert_eq!(location.slice_end_ns(), end);
+        for (op, expected) in [
+            (Eq, false), (Ne, true), (Lt, axis_is_lower), (Le, axis_is_lower),
+            (Gt, !axis_is_lower), (Ge, !axis_is_lower),
+        ] {
+            assert_eq!(location.cmp_target(op), TextInstantCmp::Const(expected));
+        }
+        let formatted = volas_core::datetime::Strptime::new("%Y-%m-%d %H:%M:%S%.f");
+        assert!(matches!(parse_ns(text), Err(VolasError::PrecisionLoss(_))));
+        assert!(matches!(formatted.parse(text, &Tz::Utc), Err(VolasError::PrecisionLoss(_))));
+    }
+    let source = Column::str(cases.iter().map(|(text, ..)| (*text).into()).collect());
+    for format in [None, Some("%Y-%m-%d %H:%M:%S%.f")] {
+        use volas_core::{CastTarget, DatetimeParseErrors, FloatNaNMode};
+        let target = CastTarget::Ingest {
+            unit: "ns", format, tz: &Tz::Utc, errors: DatetimeParseErrors::Coerce,
+            nan_to_na: FloatNaNMode::AsNA,
+        };
+        let coerced = source.astype(target).unwrap();
+        assert_eq!(coerced.dtype(), DType::Datetime);
+        assert_eq!(coerced.null_count(), 2);
+        assert!(!coerced.is_valid(0));
+        assert!(!coerced.is_valid(1));
+    }
+    for text in ["1677-09-21 00:12:43.145224192", "2262-04-11 23:47:16.854775808"] {
+        assert!(matches!(parse_ns(text), Err(VolasError::Overflow(_))));
+    }
+}
+
+#[test]
+fn mapping_error_detail_preserves_structured_payloads() {
+    let payload = volas_core::ValueConflict::AppendIncludesCachedDirectiveColumns {
+        cached: vec!["mean".into()],
+        data: vec!["close".into()],
+    };
+    let conflict = VolasError::ValueConflict(Box::new(payload.clone()));
+    assert!(matches!(conflict.with_column("close"), VolasError::ValueConflict(value) if *value == payload));
+
+    let error = VolasError::Io(Box::new(volas_core::IoFailure {
+        errno: Some(2),
+        message: "no such file".into(),
+        path: "prices.csv".into(),
+    }));
+    let mapped = error.map_message(|message| format!("opening: {message}"));
+    assert!(matches!(mapped, VolasError::Io(failure)
+        if failure.errno == Some(2) && failure.path == "prices.csv"
+            && failure.message == "opening: no such file"));
 }

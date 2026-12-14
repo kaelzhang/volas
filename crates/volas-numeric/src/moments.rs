@@ -105,13 +105,13 @@ fn try_scaled_variance(
 /// in the same order. An infinite value keeps the IEEE mean.
 pub fn mean(v: &[f64]) -> f64 {
     let mean = v.iter().sum::<f64>() / v.len() as f64;
-    if mean.is_finite() || v.is_empty() { mean } else { mean_wide(v, mean) }
+    if mean.is_finite() || v.is_empty() { mean } else { mean_wide(v) }
 }
 
 /// [`mean`] whose plain sum is not finite.
 #[cold]
 #[inline(never)]
-fn mean_wide(v: &[f64], _mean: f64) -> f64 {
+fn mean_wide(v: &[f64]) -> f64 {
     let mut special = 0.0;
     let mut has_nonfinite = false;
     for &x in v {

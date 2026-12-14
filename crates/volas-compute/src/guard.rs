@@ -432,31 +432,6 @@ pub(crate) fn own_sums<const K: usize>(
     own
 }
 
-/// The state after resuming `step` over rows `0..n` from `init` — the resumable form of
-/// a full computation, built from the very step that continues it. `None` if a step
-/// declines.
-pub(crate) fn state_after(
-    init: Vec<f64>,
-    n: usize,
-    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Option<f64>,
-) -> Option<Vec<f64>> {
-    try_state_after(init, n, |row, prev, next| Ok::<_, std::convert::Infallible>(step(row, prev, next)))
-        .unwrap_or_else(|err| match err {})
-}
-
-pub(crate) fn try_state_after<E>(
-    init: Vec<f64>,
-    n: usize,
-    mut step: impl FnMut(usize, &[f64], &mut [f64]) -> Result<Option<f64>, E>,
-) -> Result<Option<Vec<f64>>, E> {
-    let mut prev = init;
-    let mut next = prev.clone();
-    for row in 0..n {
-        if step(row, &prev, &mut next)?.is_none() { return Ok(None); }
-        std::mem::swap(&mut prev, &mut next);
-    }
-    Ok(Some(prev))
-}
 
 /// Shift a ring of the last `ring.len()` values of a stage's output by one row: drop the
 /// oldest, append `newest` (the ring as of the next row, written into `next`).

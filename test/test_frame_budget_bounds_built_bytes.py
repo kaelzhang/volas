@@ -465,3 +465,33 @@ def test_a_sequence_needs_a_length_before_a_single_column_is_built():
     assert outcome(setup, 'df.__setitem__("b", Sized()) or df', after='print(df["b"].to_list())') == (
         "built 6 {'a': 'int64', 'b': 'int64'}\n[0, 1, 2, 3, 4, 5]"
     )
+
+
+
+@pytest.mark.parametrize("storage", ["numpy", "arrow"])
+def test_bounded_construction_moves_the_admitted_column_to_its_final_holder(storage, host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    body = """
+        import numpy as np
+        from volas import DataFrame
+        values = np.arange(8_000, dtype=np.float64)
+        assert values.nbytes == 64_000
+        assert values.nbytes < cap == 98_304 < 2 * values.nbytes
+    """
+    if storage == "arrow":
+        body += """
+        import pyarrow as pa
+        values = pa.array(values)
+        """
+    body += """
+        frame = DataFrame({"x": values}, window=4_000, max_lookback=4_000)
+        assert frame.shape == (4_000, 1)
+        assert frame.iat[0, 0] == 4_000
+        assert frame.iat[-1, 0] == 7_999
+        assert frame.iloc[50:53, [0]]["x"].to_list() == [4050.0, 4051.0, 4052.0]
+        assert frame.loc[4_050:4_052, ["x"]]["x"].to_list() == [4050.0, 4051.0, 4052.0]
+    """
+    result = run_capped(body, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

@@ -85,7 +85,7 @@ fn fail_alloc<T>(min_size: usize, skip: usize, f: impl FnOnce() -> T) -> (T, boo
 }
 
 #[test]
-fn fold_reduce_with_spare_overflow_returns_memory_error() {
+fn fold_reduce_with_spare_distinguishes_arithmetic_from_allocation_failure() {
     let groups = [vec![0usize]];
     let rg = RowGroups::new(&groups, 1).unwrap();
     let f64_col = Column::f64(vec![1.0]);
@@ -111,8 +111,8 @@ fn fold_reduce_with_spare_overflow_returns_memory_error() {
     ] {
         let err = rg.reduce_with_spare(col, op, usize::MAX, 0);
         assert!(
-            matches!(err, Err((0, VolasError::Memory(_)))),
-            "expected Memory error on spare overflow for {col:?} / {op:?}, got {err:?}"
+            matches!(err, Err((0, VolasError::Overflow(_)))),
+            "expected Overflow on spare size overflow for {col:?} / {op:?}, got {err:?}"
         );
     }
 

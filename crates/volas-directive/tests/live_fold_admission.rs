@@ -1,5 +1,10 @@
 //! Fold admission contracts for computed columns and retained history on LiveFrame.
 
+use volas_time::FormingBar;
+use volas_core::VolasError;
+use volas_compute::IndicatorOptions;
+use volas_directive::bind_live_frame;
+
 use std::sync::Arc;
 
 use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, Tz};
@@ -40,7 +45,7 @@ fn projected_frame_with_lead() -> LiveFrame {
     };
     LiveFrame::new(plain)
         .unwrap()
-        .with_continuation(history, |_| unreachable!(), |_, _| unreachable!())
+        .with_continuation(history, |_| unreachable!(), |_, _| unreachable!(), volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
 }
 
@@ -162,7 +167,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
             .with_continuation(
                 cached.continuation().unwrap(),
                 |_| Ok((dummy_ast(), reach())),
-                |_, _| true,
+                |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
             )
             .unwrap()
     };
@@ -211,3 +216,215 @@ fn append_folded_compacts_dropped_prefix_when_tail_reuses_label() {
 
 #[path = "support/checkpoints.rs"]
 mod role_fixtures;
+
+#[test]
+fn folded_replacement_pads_omitted_data_and_rejects_extra_columns() {
+    let make = |name: &str, value: f64| {
+        DataFrame::new(vec![name.into()], vec![Column::f64(vec![value])], None).unwrap()
+    };
+    let base = DataFrame::new(
+        vec!["close".into(), "volume".into()],
+        vec![Column::f64(vec![10.0, 20.0]), Column::f64(vec![1.0, 2.0])],
+        None,
+    ).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(base).unwrap();
+    let node = volas_directive::bind_live_frame(&live, &volas_directive::parse("ema:2").unwrap()).unwrap();
+    live.install_computed("ema:2", node, IndicatorOptions::default(), &mut budget).unwrap();
+    live.append_folded(&make("close", 25.0), true, &mut budget).unwrap();
+    assert_eq!(live.height(), 2);
+    assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[10.0, 25.0]);
+    let volume = live.frame().column("volume").unwrap();
+    assert!(volume.is_valid(0));
+    assert_eq!(volume.get_f64(0), 1.0);
+    assert!(!volume.is_valid(1));
+    assert_eq!(volume.null_count(), 1);
+    assert_eq!(live.stale_computed_names().collect::<Vec<_>>(), vec!["ema:2"]);
+    live.refresh_cached(Some("ema:2"), &mut budget).unwrap();
+    let cached = live.frame().column("ema:2").unwrap();
+    assert!(!cached.is_valid(0));
+    assert_eq!(cached.get_f64(1), 17.5);
+    let before = budget.committed();
+    let extra = make("unknown", 30.0);
+    let ordinary = live.append_rows(&extra, &mut budget).unwrap_err();
+    let folded = live.append_folded(&extra, true, &mut budget).unwrap_err();
+    assert!(matches!(folded, volas_core::VolasError::Value(_)));
+    assert_eq!(ordinary, folded);
+    let extra_with_later_label = DataFrame::new(
+        vec!["unknown".into()], vec![Column::f64(vec![30.0])],
+        Some(Index::new(None, IndexKind::Int64(vec![7].into())).unwrap()),
+    ).unwrap();
+    let ordinary = live.append_rows(&extra_with_later_label, &mut budget).unwrap_err();
+    let folded = live.append_folded(&extra_with_later_label, true, &mut budget).unwrap_err();
+    assert_eq!(ordinary, folded);
+    assert_eq!(live.frame().column("close").unwrap().get_f64(1), 25.0);
+    assert_eq!(budget.committed(), before);
+}
+
+fn bar_row(timestamp: i64, volume: f64, tag: &str) -> DataFrame {
+    DataFrame::new(
+        ["volume", "tag", "open", "high", "low"].map(str::to_owned).into(),
+        vec![
+            Column::f64(vec![volume]),
+            Column::str(vec![tag.into()]),
+            Column::f64(vec![4.0]),
+            Column::f64(vec![5.0]),
+            Column::f64(vec![3.0]),
+        ],
+        Some(Index::new(None, IndexKind::Datetime(vec![timestamp].into(), Tz::Utc)).unwrap()),
+    )
+    .unwrap()
+}
+
+fn make_forming_frame(budget: &mut MemoryBudget) -> (LiveFrame, FormingBar) {
+    let tag = "x".repeat(137);
+    let mut live = LiveFrame::new(bar_row(0, 10.0, &tag)).unwrap();
+    let ast = bind_live_frame(&live, &parse("ema:1@volume").unwrap()).unwrap();
+    live.install_computed("ema:1@volume", ast, IndicatorOptions::default(), budget)
+        .unwrap();
+    let tf = TimeFrame::from_label("1h").unwrap();
+    let mut spec = AggSpec::ohlcv();
+    spec.set("tag", Agg::First);
+    let forming = FormingBar::from_bars(bar_row(0, 10.0, &tag), tf, spec, budget).unwrap();
+    (live, forming)
+}
+
+#[test]
+fn refused_batch_probe_leaves_frame_unchanged() {
+    let mut host = MemoryBudget::host_default();
+    let (mut live, mut tf) = make_forming_frame(&mut host);
+    let before = live.frame().try_clone().unwrap();
+    let continuation = live.continuation().unwrap();
+    let mut incoming = bar_row(1, 2.0, "");
+    incoming.append(&bar_row(2, 3.0, "")).unwrap();
+    let err = live
+        .append_rows_with_tf(&incoming, Some(&mut tf), &mut MemoryBudget::with_cap(Some(0)))
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)));
+    assert!(live.frame().equals(&before));
+    assert_eq!(live.continuation().unwrap(), continuation);
+    assert_eq!(tf.last_ts(), Some(0));
+}
+
+#[test]
+fn same_period_append_updates_forming_bar_and_marks_computed_stale() {
+    let mut budget = MemoryBudget::host_default();
+    let (mut live, mut tf) = make_forming_frame(&mut budget);
+    live.append_rows_with_tf(&bar_row(1, 2.0, ""), Some(&mut tf), &mut budget)
+        .unwrap();
+    assert_eq!(live.frame().column("volume").unwrap().get_f64(0), 12.0);
+    assert!(live.has_stale_computed());
+    assert_eq!(tf.last_ts(), Some(1));
+    assert_eq!(tf.bars().unwrap().height(), 2);
+}
+
+#[test]
+fn same_period_append_reservation_and_admission_failures_leave_frame_unchanged() {
+    let mut host = MemoryBudget::host_default();
+    let (mut live, mut tf) = make_forming_frame(&mut host);
+    let before = live.frame().try_clone().unwrap();
+    let cont_before = live.continuation().unwrap();
+    let host_before = host.committed();
+    let incoming = bar_row(1, 2.0, &"y".repeat(4096));
+    let mut saw_oom = false;
+    for cap in [0_u64, 128, 512, 1024, 2048, 4096] {
+        let mut tight = MemoryBudget::with_cap(Some(cap));
+        if let Err(VolasError::Memory(_)) =
+            live.append_rows_with_tf(&incoming, Some(&mut tf), &mut tight)
+        {
+            saw_oom = true;
+            assert!(live.frame().equals(&before));
+            assert_eq!(live.continuation().unwrap(), cont_before);
+            assert_eq!(tf.last_ts(), Some(0));
+            assert_eq!(tight.committed(), 0);
+            assert_eq!(host.committed(), host_before);
+        }
+    }
+    assert!(saw_oom);
+}
+
+#[test]
+fn fold_append_in_budget_enforces_budget_and_retains_forming_bar_state() {
+    let mut host = MemoryBudget::host_default();
+    let (mut live, mut tf) = make_forming_frame(&mut host);
+    let mut incoming = bar_row(60_000_000_000, 2.0, &"m".repeat(4096));
+    for i in 1..50_i64 {
+        incoming
+            .append(&bar_row(60_000_000_000 * (i + 1), 2.0 + i as f64, &"m".repeat(4096)))
+            .unwrap();
+    }
+    let mut tight = MemoryBudget::with_cap(Some(1024));
+    let err = live
+        .append_rows_with_tf(&incoming, Some(&mut tf), &mut tight)
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)));
+    assert_eq!(tight.committed(), 0);
+    let mut ok_budget = MemoryBudget::host_default();
+    live.append_rows_with_tf(&incoming, Some(&mut tf), &mut ok_budget)
+        .unwrap();
+    let min_fine_strings = 50_u128 * 4096;
+    assert!(
+        ok_budget.committed() >= live.retained_bytes() + min_fine_strings,
+        "committed {} must retain live {} + fine strings {min_fine_strings}",
+        ok_budget.committed(),
+        live.retained_bytes()
+    );
+    assert_eq!(ok_budget.committed(), live.retained_bytes() + tf.retained_bytes());
+    drop(tf);
+    drop(live);
+    assert_eq!(ok_budget.committed(), 0);
+}
+
+#[test]
+fn fold_append_maps_tz_awareness_mismatch_and_restored_rejects_non_datetime() {
+    let mut host = MemoryBudget::host_default();
+    let (mut live, mut tf) = make_forming_frame(&mut host);
+    let before = live.frame().try_clone().unwrap();
+    let empty_naive = DataFrame::new(
+        ["volume", "tag", "open", "high", "low"].map(str::to_owned).into(),
+        vec![
+            Column::f64(vec![]),
+            Column::str(vec![]),
+            Column::f64(vec![]),
+            Column::f64(vec![]),
+            Column::f64(vec![]),
+        ],
+        Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Naive)).unwrap()),
+    )
+    .unwrap();
+    let err = live
+        .append_rows_with_tf(&empty_naive, Some(&mut tf), &mut host)
+        .unwrap_err();
+    assert!(matches!(err, VolasError::Value(_)));
+    assert!(live.frame().equals(&before));
+    assert_eq!(tf.last_ts(), Some(0));
+    let plain = DataFrame::new(
+        vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])], None,
+    ).unwrap();
+    let restored_err = FormingBar::from_restored(
+        TimeFrame::from_label("1h").unwrap(), AggSpec::ohlcv(), plain, 0, None, &mut host,
+    )
+    .err()
+    .expect("expected non-datetime FormingBar::from_restored error");
+    assert!(matches!(restored_err, VolasError::Value(_) | VolasError::Index(_)));
+}
+
+#[test]
+fn rust_cumulator_propagates_same_period_budget_failure() {
+    let seed = bar_row(0, 10.0, &"x".repeat(137));
+    let incoming = bar_row(1, 2.0, &"y".repeat(4096));
+    let mut spec = AggSpec::ohlcv();
+    spec.set("tag", Agg::Last);
+    let mut cum = Cumulator::new(TimeFrame::from_label("1h").unwrap(), spec);
+    let mut budget = MemoryBudget::host_default();
+    cum.append(&seed, &mut budget).unwrap();
+    let mut tight = MemoryBudget::with_cap(Some(256));
+    let err = cum.append(&incoming, &mut tight).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)));
+    assert_eq!(tight.committed(), 0);
+    assert!(cum.last(&mut budget).unwrap().unwrap().equals(&seed));
+    cum.append(&incoming, &mut budget).unwrap();
+    let (output, forming) = cum.into_parts(&mut budget).unwrap();
+    assert_eq!(output.height(), 1);
+    assert_eq!(forming.unwrap().bars().unwrap().height(), 2);
+}

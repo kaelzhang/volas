@@ -277,7 +277,7 @@ def test_a_time_frame_bar_must_match_the_frame_awareness():
     assert state(df) == before
 
 
-# --- the dict form takes its own index (review: tz awareness, positional windows) ----------
+# Dict append uses its explicit labels or the frame's next positional labels.
 
 
 def _dated(tz=None):

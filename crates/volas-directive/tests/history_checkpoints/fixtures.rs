@@ -57,7 +57,7 @@ pub(crate) fn with_origin(df: DataFrame, origin: usize) -> LiveFrame {
     }
     LiveFrame::new(df)
         .unwrap()
-        .with_continuation(snapshot, |_| unreachable!("uncached fixture"), |_, _| false)
+        .with_continuation(snapshot, |_| unreachable!("uncached fixture"), |_, _| false, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
 }
 

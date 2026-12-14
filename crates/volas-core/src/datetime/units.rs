@@ -8,10 +8,62 @@ use crate::error::{Result, VolasError};
 use super::{civil, instant_wide, out_of_range, text_preview, Civil, NAT, NS_PER_SEC};
 
 const AS_PER_SEC: u128 = 1_000_000_000_000_000_000;
-const AS_PER_MS: u128 = 1_000_000_000_000_000;
-const AS_PER_US: u128 = 1_000_000_000_000;
 const AS_PER_NS: u128 = 1_000_000_000;
 const AS_PER_DAY: u128 = 86_400 * AS_PER_SEC;
+
+/// Unit of an epoch value accepted by datetime ingestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochUnit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+impl EpochUnit {
+    const ALL: [Self; 4] = [
+        Self::Seconds, Self::Milliseconds, Self::Microseconds, Self::Nanoseconds,
+    ];
+
+    pub fn parse(unit: &str) -> Result<Self> {
+        Self::from_symbol(unit).ok_or_else(|| {
+            VolasError::Value(format!(
+                "unknown epoch unit {unit:?} (use \"s\" / \"ms\" / \"us\" / \"ns\")"
+            ))
+        })
+    }
+
+    fn from_symbol(unit: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.as_str() == unit)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seconds => "s",
+            Self::Milliseconds => "ms",
+            Self::Microseconds => "us",
+            Self::Nanoseconds => "ns",
+        }
+    }
+
+    const fn scale(self) -> i128 {
+        match self {
+            Self::Seconds => 1_000_000_000,
+            Self::Milliseconds => 1_000_000,
+            Self::Microseconds => 1_000,
+            Self::Nanoseconds => 1,
+        }
+    }
+
+    pub(crate) fn integer_to_ns(self, value: i64) -> Result<i64> {
+        instant_wide(i128::from(value) * self.scale())
+            .map_err(|_| epoch_out_of_range(value, self.as_str()))
+    }
+
+    const fn time_unit(self) -> TimeUnit {
+        TimeUnit::Fixed(self.scale() as u128 * AS_PER_NS)
+    }
+}
 
 /// A NumPy `datetime64` / `timedelta64` time unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,13 +76,13 @@ pub enum TimeUnit {
 
 impl TimeUnit {
     /// Nanosecond unit (`"ns"`).
-    pub const NANOSECOND: Self = Self::Fixed(AS_PER_NS);
+    pub const NANOSECOND: Self = EpochUnit::Nanoseconds.time_unit();
     /// Microsecond unit (`"us"`).
-    pub const MICROSECOND: Self = Self::Fixed(AS_PER_US);
+    pub const MICROSECOND: Self = EpochUnit::Microseconds.time_unit();
     /// Millisecond unit (`"ms"`).
-    pub const MILLISECOND: Self = Self::Fixed(AS_PER_MS);
+    pub const MILLISECOND: Self = EpochUnit::Milliseconds.time_unit();
     /// Second unit (`"s"`).
-    pub const SECOND: Self = Self::Fixed(AS_PER_SEC);
+    pub const SECOND: Self = EpochUnit::Seconds.time_unit();
     /// Day unit (`"D"`).
     pub const DAY: Self = Self::Fixed(AS_PER_DAY);
 
@@ -44,26 +96,12 @@ impl TimeUnit {
             "D" => Self::DAY,
             "h" => Self::Fixed(3_600 * AS_PER_SEC),
             "m" => Self::Fixed(60 * AS_PER_SEC),
-            "s" => Self::SECOND,
-            "ms" => Self::MILLISECOND,
-            "us" | "μs" => Self::MICROSECOND,
-            "ns" => Self::NANOSECOND,
+            "μs" => Self::MICROSECOND,
             "ps" => Self::Fixed(1_000_000),
             "fs" => Self::Fixed(1_000),
             "as" => Self::Fixed(1),
-            _ => return None,
+            _ => return EpochUnit::from_symbol(unit).map(EpochUnit::time_unit),
         })
-    }
-
-    /// Parse one of the four documented epoch unit spellings (`"s"`, `"ms"`, `"us"`, `"ns"`).
-    pub fn parse_epoch(unit: &str) -> Option<Self> {
-        match unit {
-            "s" => Some(Self::Fixed(AS_PER_SEC)),
-            "ms" => Some(Self::Fixed(1_000_000_000_000_000)),
-            "us" => Some(Self::Fixed(1_000_000_000_000)),
-            "ns" => Some(Self::NANOSECOND),
-            _ => None,
-        }
     }
 
     /// Whether this unit is a calendar unit (`Y` or `M`).
@@ -73,13 +111,16 @@ impl TimeUnit {
 
     /// Canonical spelling (`"s"`, `"ms"`, `"us"`, `"ns"`) for an epoch unit.
     pub const fn epoch_unit_str(self) -> Option<&'static str> {
-        match self {
-            Self::Fixed(AS_PER_SEC) => Some("s"),
-            Self::Fixed(1_000_000_000_000_000) => Some("ms"),
-            Self::Fixed(1_000_000_000_000) => Some("us"),
-            Self::Fixed(AS_PER_NS) => Some("ns"),
-            _ => None,
+        let Self::Fixed(atto) = self else { return None };
+        let mut i = 0;
+        while i < EpochUnit::ALL.len() {
+            let epoch = EpochUnit::ALL[i];
+            if atto == epoch.scale() as u128 * AS_PER_NS {
+                return Some(epoch.as_str());
+            }
+            i += 1;
         }
+        None
     }
 
     /// Whole nanoseconds per unit for fixed units at or coarser than nanoseconds.
@@ -99,13 +140,13 @@ impl TimeUnit {
         if total_ns % 1_000 == 0 {
             if let Ok(us) = i64::try_from(total_ns / 1_000) {
                 if us != NAT {
-                    return Some((us, "us"));
+                    return Some((us, EpochUnit::Microseconds.as_str()));
                 }
             }
         }
         if let Ok(ns) = i64::try_from(total_ns) {
             if ns != NAT {
-                return Some((ns, "ns"));
+                return Some((ns, EpochUnit::Nanoseconds.as_str()));
             }
         }
         None
@@ -372,18 +413,7 @@ pub fn timedelta64_to_ns(value: i64, unit: &str, count: i64) -> Result<i64> {
 
 /// The epoch units [`epoch_to_ns`] / [`epoch_to_ns_f64`] accept.
 pub fn validate_epoch_unit(unit: &str) -> Result<()> {
-    epoch_scale(unit).map(|_| ())
-}
-
-/// The nanoseconds in one epoch `unit` (`"s"` / `"ms"` / `"us"` / `"ns"`).
-fn epoch_scale(unit: &str) -> Result<i128> {
-    TimeUnit::parse_epoch(unit)
-        .and_then(TimeUnit::ns_per_unit)
-        .ok_or_else(|| {
-            VolasError::Value(format!(
-                "unknown epoch unit {unit:?} (use \"s\" / \"ms\" / \"us\" / \"ns\")"
-            ))
-        })
+    EpochUnit::parse(unit).map(|_| ())
 }
 
 /// Convert an epoch integer with a strongly typed [`TimeUnit`] to a UTC instant
@@ -414,8 +444,7 @@ pub fn epoch_value_to_ns(value: i64, unit: TimeUnit) -> Result<i64> {
 /// numeric timestamp. An unknown unit is a `Value` error; an instant outside the
 /// datetime64[ns] range (or on the `NaT` sentinel) an `Overflow` error.
 pub fn epoch_to_ns(value: i64, unit: &str) -> Result<i64> {
-    instant_wide(i128::from(value) * epoch_scale(unit)?)
-        .map_err(|_| epoch_out_of_range(value, unit))
+    EpochUnit::parse(unit)?.integer_to_ns(value)
 }
 
 fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {
@@ -432,7 +461,12 @@ fn epoch_out_of_range(value: impl std::fmt::Display, unit: &str) -> VolasError {
 /// pandas). An unknown unit is a `Value` error; `NaN` is an `InvalidCastValue`
 /// error; `±inf` or an out-of-range result is an `Overflow` error.
 pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
-    let scale = epoch_scale(unit)?;
+    epoch_float_to_ns(value, EpochUnit::parse(unit)?)
+}
+
+pub(crate) fn epoch_float_to_ns(value: f64, unit: EpochUnit) -> Result<i64> {
+    let scale = unit.scale();
+    let unit = unit.as_str();
     if value.is_infinite() {
         return Err(epoch_out_of_range(value, unit));
     }
@@ -461,8 +495,9 @@ pub fn epoch_to_ns_f64(value: f64, unit: &str) -> Result<i64> {
 /// nonzero sub-nanosecond digits raise `PrecisionLoss`). Text that is not a finite
 /// decimal number (`inf`, `nan`, a date) is a `Value` error; an instant outside the
 /// range an `Overflow` error.
-pub fn epoch_text_to_ns(text: &str, unit: &str) -> Result<i64> {
-    let scale = epoch_scale(unit)?;
+pub fn epoch_text_to_ns(text: &str, unit: EpochUnit) -> Result<i64> {
+    let scale = unit.scale();
+    let unit = unit.as_str();
     let t = text.trim();
     let bad = || {
         let (preview, suffix) = text_preview(t);

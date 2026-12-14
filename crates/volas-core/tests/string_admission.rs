@@ -86,7 +86,7 @@ fn strbuf_builders_admit_total_bytes_before_allocating() {
     ));
     assert!(matches!(
         StrBufferBuilder::try_with_total(usize::MAX, 0),
-        Err(VolasError::Memory(_))
+        Err(VolasError::Overflow(_))
     ));
     assert!(matches!(
         StrBufferBuilder::try_with_capacities(1, (host_memory() as usize).saturating_add(1)),
@@ -498,32 +498,18 @@ fn shared_frame_ops_slice_shift_cast_and_writes_admit_total_bytes() {
 
     // Exact byte estimators across dtypes and shift / fill / cummax / cast.
     let s = Column::str_from_options([Some("alpha".into()), None, Some("beta".into())]);
-    assert_eq!(s.shift(1).unwrap().storage_bytes(), s.shift_bytes(1));
-    assert_eq!(s.shift(-1).unwrap().storage_bytes(), s.shift_bytes(-1));
-    assert_eq!(s.shift(0).unwrap().storage_bytes(), s.shift_bytes(0));
-    assert_eq!(s.shift(5).unwrap().storage_bytes(), s.shift_bytes(5));
+    assert_eq!(s.shift(1).unwrap().storage_bytes(), 4 * 8 + 5 + 8);
+    assert_eq!(s.shift(-1).unwrap().storage_bytes(), 4 * 8 + 4 + 8);
+    assert_eq!(s.shift(0).unwrap().storage_bytes(), 4 * 8 + 9 + 8);
+    assert_eq!(s.shift(5).unwrap().storage_bytes(), 4 * 8 + 8);
     assert_eq!(s.slice(1, 3).unwrap().storage_bytes(), s.slice_bytes(1, 3));
-    assert_eq!(
-        s.fill_dir(true).unwrap().storage_bytes(),
-        s.fill_dir_bytes(true)
-    );
-    assert_eq!(
-        s.fill_dir(false).unwrap().storage_bytes(),
-        s.fill_dir_bytes(false)
-    );
-    assert_eq!(
-        s.cummax().unwrap().storage_bytes(),
-        s.cum_extreme_bytes(true)
-    );
-    assert_eq!(
-        s.cummin().unwrap().storage_bytes(),
-        s.cum_extreme_bytes(false)
-    );
-    assert_eq!(
-        s.take(&[1, 0]).unwrap().storage_bytes(),
-        s.gather_bytes([1, 0].into_iter())
-    );
-    assert!(s.gather_bytes([2, 0].into_iter()) >= s.take(&[2, 0]).unwrap().storage_bytes());
+    assert_eq!(s.fill_dir(true).unwrap().storage_bytes(), 4 * 8 + 14);
+    assert_eq!(s.fill_dir(false).unwrap().storage_bytes(), 4 * 8 + 13);
+    assert_eq!(s.cummax().unwrap().storage_bytes(), 4 * 8 + 9 + 8);
+    assert_eq!(s.cummin().unwrap().storage_bytes(), 4 * 8 + 10 + 8);
+    assert_eq!(s.take(&[1, 0]).unwrap().storage_bytes(), 3 * 8 + 5 + 8);
+    assert_eq!(s.gather_buffer_kind([2, 0].into_iter(), 0, 0).unwrap().bytes(), 3 * 8 + 9 + 8);
+    assert_eq!(s.take(&[2, 0]).unwrap().storage_bytes(), 3 * 8 + 9);
     assert_eq!(
         BufferKind::FixedColumn {
             dtype: DType::F64,

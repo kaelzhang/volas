@@ -425,10 +425,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
     .unwrap()
     .unwrap();
     let cp = checkpoints::rebind(&source, &ast, cp);
-    source
-        .computed_anchors_ref("ema:5 + ma:8")
-        .unwrap()
-        .keep_all_in(vec![cp], &mut volas_core::MemoryBudget::host_default())
+    source.keep_computed_anchors_in("ema:5 + ma:8", vec![cp], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let tail = source.slice_rows(90, 100, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
@@ -474,10 +471,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
     .unwrap()
     .unwrap();
     let cp = checkpoints::rebind(&source, &ast, cp);
-    source
-        .computed_anchors_ref("ema:5 + ma:8")
-        .unwrap()
-        .keep_all_in(vec![cp], &mut volas_core::MemoryBudget::host_default())
+    source.keep_computed_anchors_in("ema:5 + ma:8", vec![cp], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -499,7 +493,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
                 let m = meta(&tail, name);
                 Ok(((*m.directive).clone(), m.reach))
             },
-            |_, _| true,
+            |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
         )
         .unwrap();
     let dropped_restored = restored.drop_columns(&["ma:3"], &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -524,7 +518,6 @@ fn a_nested_slice_uses_an_earlier_anchor_when_the_latest_lacks_raw_coverage() {
             &mut MemoryBudget::host_default(),
         )
         .unwrap();
-    let anchors = source.computed_anchors_ref("ema:5").unwrap();
     for at in [599, 619, 639] {
         let cp = session::capture(
             &source.data_frame().unwrap(),
@@ -534,8 +527,7 @@ fn a_nested_slice_uses_an_earlier_anchor_when_the_latest_lacks_raw_coverage() {
         )
         .unwrap()
         .unwrap();
-        anchors
-            .keep_all_in(vec![checkpoints::rebind(&source, &ast, cp)], &mut volas_core::MemoryBudget::host_default())
+        source.keep_computed_anchors_in("ema:5", vec![checkpoints::rebind(&source, &ast, cp)], &mut MemoryBudget::host_default())
             .unwrap();
     }
     let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();

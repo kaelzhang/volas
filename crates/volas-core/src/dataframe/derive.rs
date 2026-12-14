@@ -241,12 +241,20 @@ impl DataFrame {
     /// gather buffer, even when there are no columns or rows.
     #[doc(hidden)]
     pub fn take_data_stride(&self, stride: crate::index::RowStride) -> Result<DataFrame> {
+        self.take_data_stride_in_budget(stride, &mut MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn take_data_stride_in_budget(
+        &self,
+        stride: crate::index::RowStride,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
         stride.check(self.height)?;
+        let count = stride.iter().len();
+        let role = "gathered frame bytes";
         if let Some(index) = self.index.strided_range(stride)? {
             let (names, columns) = self.data_parts();
-            let count = stride.iter().len();
-            let role = "gathered frame bytes";
-            let mut budget = MemoryBudget::host_default();
             budget.check_transient(count, gather_columns_lower_bytes(&columns, count), role)?;
             let mut mat = crate::MaterializationPlan::new(role, count);
             let first_slot = plan_gather_columns(&columns, stride.iter(), &mut mat)?;
@@ -254,18 +262,30 @@ impl DataFrame {
             let mut admitted = mat.admit(&mut scope)?;
             let out = gather_columns_admitted(&columns, stride.iter(), &mut admitted, first_slot)?;
             admitted.finish();
+            let frame = DataFrame::new_series(names, out, index)?;
             scope.commit();
-            DataFrame::new_series(names, out, index)
+            Ok(frame)
         } else {
-            self.take(&stride.positions()?)
+            let mut scope = budget.scope();
+            scope.charge_persistent(count, count as u128 * size_of::<usize>() as u128, "gather positions")?;
+            let mut positions = crate::reserve_rows(count, "gather positions")?;
+            positions.extend(stride.iter());
+            let frame = self.take_in_budget(&positions, &mut scope)?;
+            drop(positions);
+            scope.commit_net(count, frame.allocated_bytes(), role)?;
+            Ok(frame)
         }
     }
 
-    /// Gather every column's values at `positions`.
     #[doc(hidden)]
     pub fn take(&self, positions: &[usize]) -> Result<DataFrame> {
-        self.index.validate_take(positions)?;
-        let (columns, index) = self.gather_columns_and_index(&self.columns, positions)?;
+        self.take_in_budget(positions, &mut MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn take_in_budget(&self, positions: &[usize], budget: &mut MemoryBudget) -> Result<DataFrame> {
+        self.index.validate_take(positions, budget)?;
+        let (columns, index) = self.gather_columns_and_index(&self.columns, positions, budget)?;
         self.same_schema(columns, index)
     }
 
@@ -273,10 +293,10 @@ impl DataFrame {
         &self,
         columns: &[Column],
         positions: &[usize],
+        budget: &mut MemoryBudget,
     ) -> Result<(Vec<Column>, Index)> {
         let role = "gathered frame bytes";
         let count = positions.len();
-        let mut budget = MemoryBudget::host_default();
         let labels = self
             .index
             .take_layout_for_count(count)

@@ -237,7 +237,10 @@ checkpoint and lead retain the history needed to replay a visible write exactly.
 
 #### `ready` — has the window warmed up?
 
-`ready` (a property) is `True` only when every declared directive is past its warm-up on every visible row, counting the rows it reads complete (non-missing): the first value of each declared column is at or before the first visible row. It is `False` if any declared column has lost its history.
+`ready` is `True` when every declared column has recoverable history and its
+recorded first value falls at or before the first visible row. KDJ can meet
+that condition on its first bar while the frame still uses a 27-row
+lookback margin for the default parameters.
 The frame records each cached column's first value when an append or an assignment produces it, whether or not the column is read, so `ready` depends on the data alone. The record survives compaction and later missing values; rewriting the row that produced it withdraws it.
 Until its first value, a cached column of a bounded frame is refreshed as rows arrive, at a cost bounded by the rows added; after it, appends leave the column lazy and `ready` is O(1).
 An input the column cannot read (an int64 past 2^53) is raised by its next read, and the values before that row still count.
@@ -354,8 +357,8 @@ and is the producer's guarantee: see the [Arrow import trust boundary](interop.m
 A null string slot's bytes are unspecified in Arrow and are never read.
 A frame holds at most 2⁶⁰ − 1 rows (every row of an 8-byte cell then fits one allocation): a source
 with no columns names its row count without any buffer, and one past that bound raises `ValueError`.
-An import that would materialize more bytes than its [memory budget](interop.md#arrow-import-trust-boundary)
-raises `ValueError` before anything is allocated.
+An import with a planned materialization peak above its budget raises
+`ValueError` before allocating the destination columns. [Arrow import budget](interop.md#arrow-import-trust-boundary)
 
 On a zero-column frame with a range index, slicing with a step and sorting by
 index preserve an implicit range, including descending ranges. Equality compares
@@ -770,10 +773,9 @@ conversion details.
 
 - `to_numpy()` is a bulk read; it does not auto-refresh stale indicator columns and
   raises if any are stale — call [`df.fulfill()`](#dffulfill---none) first.
-- Every export is admitted against the host's physical memory before its first
-  buffer exists: the output, a fill's mask, and each column's source and converted
-  cells while it is converted. An export that does not fit raises `MemoryError`
-  and allocates nothing.
+- The export admits its materialization peak against the host's physical memory.
+  This covers the output, a fill's mask, and the source and converted cells
+  needed during conversion. A refused reservation raises `MemoryError`.
 - Direct fixed-width conversions that need no Python boxes write cell by cell
   without allocating Python objects (for example, a text column exported to a
   native-order `'U'` dtype, or to an `'S'` dtype when its cells are ASCII); boxed
@@ -859,16 +861,23 @@ choose exactly what to write — e.g. the raw columns only. Like every bulk read
 `to_csv` first requires the frame to be fresh: call `fulfill()` after an `append`,
 or it raises while a cached column is stale.
 
-Every shape reads back with `read_csv` (`index_col=0` when the index is written, preserving a blank index name):
-every row, column and missing value, with 0, 1 or more data columns. As in pandas,
-CSV does not distinguish a valid empty string (`""`) or text equal to `na_rep` from
-a missing value: because `read_csv` treats an empty field (and any configured NA
-token) as missing, those string cells read back as `volas.NA`. A record of a
-single empty field — for example, `na_rep=""` in a one-column `index=False`
-export, or the header of an unnamed index with no column — is written `""`, as pandas writes it,
-never as an empty line a reader would skip. With `index=False` and no column
-selected there is no field to write, so `to_csv` raises `ValueError` (pandas
-writes empty lines no reader reads back).
+An export can include zero, one, or more data columns. Use `index_col=0` when
+reading back a written index. A blank index name is preserved.
+
+`read_csv` always treats empty fields as missing, including quoted empty strings.
+It also matches `na_values` and, with `keep_default_na=True` (the default), the
+built-in missing tokens. A custom `na_rep` needs a matching read token. For
+example, use `read_csv(path, na_values=["MISSING"])` after writing with
+`na_rep="MISSING"`. Both missing cells and valid text matching an active read
+token become `volas.NA`. A string index label that becomes missing causes
+`ValueError`. Disable default tokens with `keep_default_na=False` or omit a custom
+token from `na_values` to preserve those labels. Empty labels always become
+missing. [CSV read options](functions.md)
+
+The writer encodes a record of one empty field as `""` so the reader counts it
+as a record. This includes a missing cell in a one-column `index=False` export
+and the header of an unnamed index-only export. With `index=False` and no
+selected columns, `to_csv` raises `ValueError`.
 
 ```py
 from volas import DataFrame

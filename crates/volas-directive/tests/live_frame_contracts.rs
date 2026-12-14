@@ -454,7 +454,7 @@ fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
     let mut target = target.with_continuation(
         continuation,
         |_| unreachable!("frame has no computed columns"),
-        |_, _| false,
+        |_, _| false, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
     ).unwrap();
     let before_stale = target.is_stale_by_write();
     assert!(before_stale);
@@ -628,12 +628,12 @@ fn schema_frame(rows: usize) -> LiveFrame {
 #[test]
 fn a_projection_keeps_the_rows_and_the_listed_columns_as_data() {
     let tail = schema_frame(10).slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let p = LiveFrame::new(tail.project(&["ema".into(), "close".into()], 0, tail.height()).unwrap()).unwrap();
+    let p = LiveFrame::new(tail.project(&["ema".into(), "close".into()], 0, tail.height(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!((p.is_computed("ema"), p.frame().has_column("ma")), (false, false));
     assert!(p.frame().column("ema").unwrap().equals(tail.frame().column("ema").unwrap()));
     assert!(p.computed_columns().is_empty() && p.lead_rows() == 0);
-    assert!(tail.project(&["nope".into()], 0, tail.height()).is_err());
-    let twice = tail.project(&["close".into(), "close".into()], 0, tail.height()).unwrap_err();
+    assert!(tail.project(&["nope".into()], 0, tail.height(), &mut volas_core::MemoryBudget::host_default()).is_err());
+    let twice = tail.project(&["close".into(), "close".into()], 0, tail.height(), &mut volas_core::MemoryBudget::host_default()).unwrap_err();
     assert!(twice.to_string().contains("duplicate column name \"close\""));
 }
 
@@ -688,14 +688,14 @@ fn public_projection_owns_coordinates_but_internal_data_view_keeps_them() {
     let tail = schema_frame(10).slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let names = ["ema".to_string(), "close".to_string()];
     assert_eq!(tail.origin(), 7);
-    let public = LiveFrame::new(tail.project(&names, 1, 3).unwrap()).unwrap();
+    let public = LiveFrame::new(tail.project(&names, 1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!(public.origin(), 0);
     assert_eq!(public.frame().index().label_at(0), tail.frame().index().label_at(1));
     assert!(public.computed_columns().is_empty() && public.lead_rows() == 0);
     assert!(public.frame().column("ema").unwrap().equals(&tail.frame().column("ema").unwrap().slice(1, 3).unwrap()));
-    assert_eq!(LiveFrame::new(tail.project(&names, 0, 3).unwrap()).unwrap().origin(), 0);
-    assert_eq!(tail.project(&names, 20, 1).unwrap().height(), 0);
-    assert!(tail.project(&["absent".into()], 0, 3).is_err());
+    assert_eq!(LiveFrame::new(tail.project(&names, 0, 3, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap().origin(), 0);
+    assert_eq!(tail.project(&names, 20, 1, &mut volas_core::MemoryBudget::host_default()).unwrap().height(), 0);
+    assert!(tail.project(&["absent".into()], 0, 3, &mut volas_core::MemoryBudget::host_default()).is_err());
 }
 
 fn known_clean_live() -> LiveFrame {

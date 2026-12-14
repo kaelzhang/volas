@@ -143,9 +143,9 @@ fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
     let ws = crate::raw::codec_test_support::workspace();
     let mut points = KernelPoints::try_with_workspace(3, 8, ws).unwrap();
     assert!(points.is_empty());
-    points.try_capture(512, 2, |out| out.extend_from_slice(&[1.0, f64::NAN])).unwrap();
-    points.try_capture_if(1024, 1, |out| { out.push(99.0); false }).unwrap();
-    points.try_capture(1536, 3, |out| out.extend_from_slice(&[2.0, 3.0, 4.0])).unwrap();
+    points.try_capture(512, 2, |out| out.copy_from_slice(&[1.0, f64::NAN])).unwrap();
+    points.try_capture_if(1024, 1, |out| { out.push(99.0)?; Ok(false) }).unwrap();
+    points.try_capture(1536, 3, |out| out.copy_from_slice(&[2.0, 3.0, 4.0])).unwrap();
     assert_eq!(points.len(), 2);
     assert!(!points.is_empty());
     assert_eq!(points.words_len(), 5);
@@ -162,8 +162,7 @@ fn publication_arena_keeps_opaque_words_and_discards_partial_compositions() {
     assert_eq!(cursor.seek(1537), None);
     assert_eq!(cursor.seek(2000), None);
     points.restore_offset(17);
-    points.try_transform(7, |_, state, out| { out.extend_from_slice(state); out.push(5.0); true }).unwrap();
-    assert_eq!(points.at(1553), Some(&[2.0, 3.0, 4.0, 5.0][..]));
+    assert_eq!(points.at(1553), Some(&[2.0, 3.0, 4.0][..]));
 }
 
 #[test]
@@ -182,16 +181,13 @@ fn kernel_snapshot_admission_refuses_over_host_reservations_and_propagates_error
     ));
     let mut rows_only_grow = KernelPoints::try_with_workspace(1, 4, ws()).unwrap();
     rows_only_grow.rows = Vec::new();
-    rows_only_grow.try_capture(1, 1, |out| out.push(1.0)).unwrap();
+    rows_only_grow.try_capture(1, 1, |out| out[0] = 1.0).unwrap();
     assert!(matches!(
         points.try_capture(1, over_words, |_| {}),
         Err(volas_core::VolasError::Memory(_))
     ));
-    points.try_capture(1, 1, |out| out.push(1.0)).unwrap();
-    assert!(matches!(
-        points.try_transform(over_words, |_, _, _| true),
-        Err(volas_core::VolasError::Memory(_))
-    ));
+    points.try_capture(1, 1, |out| out[0] = 1.0).unwrap();
+
 }
 
 #[test]
@@ -210,4 +206,15 @@ fn capture_pass_rejects_marks_outside_the_pass() {
     let pass = codec.capture_pass(&[&dc], 0, 0..4, &[2], &workspace()).unwrap();
     assert_eq!(pass.values.as_f64().unwrap()[2..], [2., 3.]);
     assert_eq!(pass.points.iter().map(|(end, _)| end).collect::<Vec<_>>(), [2]);
+}
+
+impl KernelPoints {
+    fn try_reserve_exact(&mut self, rows: usize, words: usize) -> Result<()> {
+        let rows = self.rows.len().checked_add(rows).ok_or_else(|| capacity_overflow("kernel snapshot rows"))?;
+        let words = self.words.len().checked_add(words).ok_or_else(|| capacity_overflow("kernel snapshot words"))?;
+        let (next_rows, next_words) = self.stage_storage(rows, words)?;
+        if let Some(rows) = next_rows { self.rows = rows; }
+        if let Some(words) = next_words { self.words = words; }
+        Ok(())
+    }
 }

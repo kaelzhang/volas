@@ -4,7 +4,7 @@
 //! ingestion: one [`CastTarget`]) rewrites the columns built.
 
 use pyo3::{prelude::*, types::PyString};
-use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode, MemoryBudget};
+use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode, MemoryBudget, MemoryReservation};
 
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
@@ -140,7 +140,19 @@ impl<'a> FrameBudget<'a> {
         budget: &MemoryBudget,
     ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
         preflight(values, index, cast, names)?;
-        let inspected = values.iter().map(|value| PyColumnPlan::inspect(value, mode)).collect::<PyResult<Vec<_>>>()?;
+        let mut inspected = Vec::with_capacity(values.len());
+        let mut retained = 0u128;
+        for value in values {
+            let input = PyColumnPlan::inspect(value, mode)?;
+            let price = match &input {
+                Inspected::Planned(plan) => single(plan.as_ref(), budget.limit())?,
+                Inspected::Pending(..) => input.budget(),
+            };
+            budget.check_transient(price.rows, retained.saturating_add(price.peak), STORAGE)
+                .map_err(pyerr)?;
+            retained = retained.saturating_add(price.retained);
+            inspected.push(input);
+        }
         let index = index.map(|value| PyColumnPlan::inspect(value, None)).transpose()?;
         let mut frame = Self::new(
             inspected.iter().map(Inspected::budget).collect(),
@@ -162,7 +174,7 @@ impl<'a> FrameBudget<'a> {
         if matches!(cast, Some(CastTarget::Ingest { .. })) {
             let frame = FrameBudget::new(frame.columns, index.as_ref().map(ColumnPlan::budget), cast);
             let peak = frame.peak()?;
-            volas_core::admit_bytes(frame.rows(), peak, STORAGE).map_err(pyerr)?;
+            budget.check_transient(frame.rows(), peak, STORAGE).map_err(pyerr)?;
         }
         Ok((columns, index))
     }
@@ -189,16 +201,17 @@ impl<'a> FrameBudget<'a> {
     /// Admit the frame — an input past the host's physical memory by itself refused by
     /// its own admission ([`ColumnPlan::admit_single`]), then the frame's peak — and start
     /// building it.
-    fn admit<P: ColumnPlan, E: ColumnPlan>(
+    fn admit<'b, P: ColumnPlan, E: ColumnPlan>(
         plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>, budget: MemoryBudget,
-    ) -> PyResult<FrameBuild<'a>> {
+        reservation: Option<&'b mut MemoryReservation>,
+    ) -> PyResult<FrameBuild<'a, 'b>> {
         let host = budget.limit();
         let columns = plans.iter().map(|plan| single(plan, host)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|plan| single(plan, host)).transpose()?;
         let frame = Self::new(columns, index, cast);
         budget.check_transient(frame.rows(), frame.peak()?, STORAGE).map_err(pyerr)?;
         let held_later = frame.columns.iter().chain(&frame.index).fold(0u128, |held, b| held.saturating_add(b.held));
-        Ok(FrameBuild { remaining: frame.retained(), held_later, budget, frame })
+        Ok(FrameBuild { remaining: frame.retained(), held_later, budget, frame, reservation })
     }
 }
 
@@ -265,14 +278,15 @@ fn single(plan: &impl ColumnPlan, host: u128) -> PyResult<ColumnBudget> {
 /// A frame being built from its admitted plans, in order — its columns, then its index —
 /// against its [`FrameBudget`]: what the inputs built so far use, what the columns not
 /// yet built are priced at, and what the inputs not yet built hold.
-struct FrameBuild<'a> {
+struct FrameBuild<'a, 'b> {
     frame: FrameBudget<'a>,
     budget: volas_core::MemoryBudget,
     remaining: u128,
     held_later: u128,
+    reservation: Option<&'b mut MemoryReservation>,
 }
 
-impl FrameBuild<'_> {
+impl FrameBuild<'_, '_> {
     /// Admit building the column of budget `b` next, and the derived budget the frame
     /// leaves it: the host's memory less what the columns built use, what the columns
     /// after it are priced at, and what they and the index hold or retain.
@@ -295,12 +309,10 @@ impl FrameBuild<'_> {
             return Ok(());
         }
         let bytes = col.allocated_bytes();
-        let mut scope = self.budget.scope();
-        scope.charge_persistent(col.len(), bytes, STORAGE).map_err(pyerr)?;
-        scope.commit();
         self.budget
-            .check_transient(col.len(), self.pending(), STORAGE)
-            .map_err(pyerr)
+            .check_transient(col.len(), bytes.saturating_add(self.pending()), STORAGE)
+            .map_err(pyerr)?;
+        self.retain(col.len(), bytes)
     }
 
     /// What the inputs not yet built are priced at or hold.
@@ -322,20 +334,18 @@ impl FrameBuild<'_> {
             .map_err(pyerr)
     }
 
-    /// Count the index labels `col` of budget `eb` built: `int32` labels are kept widened.
-    fn index_built(&mut self, eb: ColumnBudget, col: &Column) -> PyResult<()> {
-        let bytes = if col.dtype() == DType::I32 {
-            (col.len() as u128).saturating_mul(8)
-        } else if !eb.borrowed {
-            col.allocated_bytes()
+    fn retain(&mut self, rows: usize, bytes: u128) -> PyResult<()> {
+        if let Some(reservation) = &mut self.reservation {
+            let total = reservation.bytes().saturating_add(bytes);
+            reservation.try_resize(&mut self.budget, rows, total, STORAGE).map_err(pyerr)
         } else {
-            return Ok(());
-        };
-        let mut scope = self.budget.scope();
-        scope.charge_persistent(col.len(), bytes, STORAGE).map_err(pyerr)?;
-        scope.commit();
-        Ok(())
+            let mut scope = self.budget.scope();
+            scope.charge_persistent(rows, bytes, STORAGE).map_err(pyerr)?;
+            scope.commit();
+            Ok(())
+        }
     }
+
 }
 
 /// Admit and build a frame from its planned columns `plans` and optional planned
@@ -358,7 +368,52 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     cast: Option<CastTarget<'_>>,
     names: &[String],
 ) -> PyResult<(Vec<Column>, Option<Column>, volas_core::MemoryBudget)> {
-    materialize_plans_in(plans, index, cast, names, MemoryBudget::host_default())
+    let (columns, labels, budget) =
+        materialize_plans_in(plans, index, cast, names, MemoryBudget::host_default(), None)?;
+    Ok((columns, labels.map(|labels| labels.column), budget))
+}
+
+/// Retain a copied visible slice while the enclosing operation derives its result.
+pub(crate) fn hold_visible_slice(
+    frame: &volas_core::DataFrame,
+    visible: (usize, usize),
+    physical_rows: usize,
+    budget: &mut MemoryBudget,
+) -> PyResult<Option<MemoryReservation>> {
+    if visible == (0, physical_rows) {
+        return Ok(None);
+    }
+    MemoryReservation::try_reserve(budget, frame.height(), frame.allocated_bytes(), "frame slice bytes")
+        .map(Some)
+        .map_err(pyerr)
+}
+
+pub(crate) struct BuiltLabels {
+    pub(crate) column: Column,
+    charged: u128,
+}
+
+impl BuiltLabels {
+    pub(crate) fn into_index(
+        self,
+        tz: volas_core::Tz,
+        name: Option<String>,
+        budget: &mut MemoryBudget,
+        credit: &mut MemoryReservation,
+    ) -> PyResult<volas_core::Index> {
+        let index = volas_core::Index::from_column_tz_in_budget(&self.column, tz, budget)
+            .map_err(pyerr)?
+            .with_name(name);
+        let added = if self.charged != 0 || self.column.dtype() == DType::I32 {
+            index.allocated_bytes()
+        } else {
+            0
+        };
+        drop(self.column);
+        let bytes = credit.bytes().saturating_sub(self.charged).saturating_add(added);
+        credit.try_resize(budget, index.len(), bytes, STORAGE).map_err(pyerr)?;
+        Ok(index)
+    }
 }
 
 pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
@@ -367,7 +422,8 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     cast: Option<CastTarget<'_>>,
     names: &[String],
     budget: MemoryBudget,
-) -> PyResult<(Vec<Column>, Option<Column>, MemoryBudget)> {
+    reservation: Option<&mut MemoryReservation>,
+) -> PyResult<(Vec<Column>, Option<BuiltLabels>, MemoryBudget)> {
     // Refusals the dtypes alone decide come before any admission or value: an input
     // with no volas dtype, an index dtype that labels no row, a column dtype the cast
     // does not take — the cast's own rule, for a `dtype=` cast and an ingestion alike.
@@ -377,7 +433,7 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
     for plan in &plans {
         plan.budget().check_column(cast)?;
     }
-    let mut build = FrameBudget::admit(&plans, index.as_ref(), cast, budget)?;
+    let mut build = FrameBudget::admit(&plans, index.as_ref(), cast, budget, reservation)?;
     let mut cols = Vec::with_capacity(plans.len());
     for (at, plan) in plans.into_iter().enumerate() {
         let b = plan.budget();
@@ -389,8 +445,9 @@ pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
         Some(plan) => {
             let eb = plan.budget();
             let col = plan.build(build.index(eb)?, None)?;
-            build.index_built(eb, &col)?;
-            Some(col)
+            let charged = if eb.borrowed { 0 } else { col.allocated_bytes() };
+            build.retain(col.len(), charged)?;
+            Some(BuiltLabels { column: col, charged })
         }
         None => None,
     };

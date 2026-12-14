@@ -381,7 +381,7 @@ impl IndicatorCodec {
                 let get = |i| borrowed_sample(&operands.tails, operands.positions, start + i, spec.slots)
                     .expect("core ring admits matching position and operand tracks");
                 let spill = crate::admission::admit_wide_spill(1, workspace, resident)?;
-                let (mut math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true, &spill)
+                let (math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true, &spill)
                     .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
                 if let Some(offset) = deque {
                     let first = if old.len == expired { newest.row } else { get(expired).row };
@@ -449,11 +449,6 @@ impl IndicatorCodec {
                     spec.project_bars(math, newest, window_clock, &spill, workspace, |i| {
                         if i == math.len - 1 { newest } else { get(expired + i) }
                     })?.map(Projection::value)
-                } else if let WindowKind::LinearRegression(line) = spec.kind {
-                    let len = math.len;
-                    project_linreg_borrowed(spec, line, &mut math, newest, window_clock, resident, workspace, |i| {
-                        if i == len - 1 { newest } else { get(expired + i) }
-                    })?.map(Projection::value)
                 } else {
                     let auxiliary = &mut candidate[spec.auxiliary_offset()..spec.math_width(None)];
                     spec.advance_auxiliary(auxiliary, old, expired, newest, get)?;
@@ -470,44 +465,6 @@ impl IndicatorCodec {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn project_linreg_borrowed(
-    spec: WindowSpec,
-    line: crate::raw::indicators::LinregLine,
-    math: &mut Math,
-    newest: Sample,
-    clock: Clock,
-    resident: u128,
-    workspace: &AdmittedWorkspace,
-    get: impl Fn(usize) -> Sample,
-) -> Result<Option<f64>> {
-    let mut slot = None;
-    let entering = newest.values[0].unwrap_or(f64::NAN);
-    let full_window = spec.full_window(*math, newest, clock, || get(0).row);
-    let has_nonfinite = math.nans != 0 || math.positive != 0 || math.negative != 0;
-    let flat = (math.flat == spec.period).then_some(entering);
-    let window_has_period = math.len == spec.period;
-    let seq = math.seen - 1;
-    let [sum_y, .., sum_xy] = &mut math.sums;
-    crate::raw::indicators::linreg_step_and_project(
-        &mut slot,
-        spec.period,
-        line,
-        seq,
-        window_has_period,
-        full_window,
-        has_nonfinite,
-        flat,
-        entering,
-        None,
-        sum_y,
-        sum_xy,
-        workspace,
-        resident,
-        |j| get(j).values[0].unwrap_or(f64::NAN),
-    )
-}
-
 fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: usize, slots: usize) -> Option<Sample> {
     let row = read_position(*positions.get(index)?)?;
     let mut sample = Sample::new(row, &[]);
@@ -517,15 +474,23 @@ fn borrowed_sample(tails: &[Option<RingTail<'_>>; 8], positions: &[f64], index: 
     Some(sample)
 }
 
-fn snapshot_window(node: &RingNode<'_>, header: usize, prefix: usize, scalar_extrema: bool) -> Result<(WindowSpec, usize, usize)> {
+fn snapshot_window(
+    node: &RingNode<'_>, header: usize, prefix: usize, scalar_extrema: bool, tag: u32,
+) -> Result<(WindowSpec, usize, usize)> {
     let kernel_width = if scalar_extrema { header + SUMMARY } else { node.kernel.len() };
     if node.kernel.len() < kernel_width {
         return Err(invalid_state());
     }
-    let width = kernel_width.checked_sub(header).filter(|&width| width >= SUMMARY)
+    let kind = if tag == kernel::TAG_LINEAR_REGRESSION {
+        WindowKind::LinearRegression(crate::raw::indicators::LinregLine::Value)
+    } else {
+        WindowKind::Composition
+    };
+    let spec = WindowSpec::new(node.layout.reach, usize::from(node.layout.slots), kind).for_prefix(prefix);
+    let width = kernel_width.checked_sub(header).filter(|&width| width >= spec.math_width(None))
         .ok_or_else(invalid_state)?;
-    let spec = WindowSpec::new(node.layout.reach, usize::from(node.layout.slots), WindowKind::Composition).for_prefix(prefix);
-    let math = Math::from_slice(spec, node.kernel.get(header..).ok_or_else(invalid_state)?).ok_or_else(invalid_state)?;
+    let math = Math::from_slice(spec, node.kernel.get(header..kernel_width).ok_or_else(invalid_state)?)
+        .ok_or_else(invalid_state)?;
     let start = node.count.checked_sub(math.len).ok_or_else(invalid_state)?;
     if math.len > spec.extent || node.positions.len() != node.count { return Err(invalid_state()); }
     Ok((spec, width, start))
@@ -582,11 +547,11 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
             }
             node.kernel.len()
         } else {
-            let (spec, width, start) = snapshot_window(&node, header, prefix, scalar_window == Some(i))?;
+            let (spec, width, start) = snapshot_window(&node, header, prefix, scalar_window == Some(i), tag)?;
             for j in start..node.count {
                 borrowed_sample(&node.tails, node.positions, j, spec.slots).ok_or_else(invalid_state)?;
             }
-            spec.word_len(None)?.checked_add(width - SUMMARY + header).ok_or_else(capacity_error)?
+            (spec.word_len(None)? - spec.math_width(None)).checked_add(width + header).ok_or_else(capacity_error)?
         };
         expected = expected.checked_add(width).ok_or_else(capacity_error)?;
     }
@@ -602,8 +567,8 @@ pub fn write_ring_state(snapshot: RingSnapshot<'_>, nodes: Range<usize>, words: 
         remaining = if node.layout.slots == 0 {
             tail
         } else {
-            let (spec, _, start) = snapshot_window(&node, header, prefix, scalar_extrema)?;
-            let payload_width = spec.word_len(None)?.checked_sub(SUMMARY).ok_or_else(invalid_state)?;
+            let (spec, _, start) = snapshot_window(&node, header, prefix, scalar_extrema, tag)?;
+            let payload_width = spec.word_len(None)?.checked_sub(spec.math_width(None)).ok_or_else(invalid_state)?;
             let (payload, tail) = tail.split_at_mut(payload_width);
             write_payload(spec, |i| {
                 borrowed_sample(&node.tails, node.positions, start + i, spec.slots).unwrap_or_else(|| Sample::new(0, &[]))

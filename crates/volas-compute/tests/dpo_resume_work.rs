@@ -54,7 +54,7 @@ fn dpo_can_resume_before_its_first_full_window() {
 
 #[cfg(volas_test_work)]
 #[test]
-fn remainder_dpo_resumes_overflowing_sums_without_rescanning() {
+fn dpo_resumes_overflowing_sums_without_rescanning() {
     const N: usize = 192;
     const W: usize = 32;
     let close = Column::f64(vec![f64::MAX; N]);

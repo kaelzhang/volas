@@ -123,5 +123,5 @@ fn exact_division_admits_live_limbs_before_mutation() {
             .unwrap();
         oracle.try_add_weighted_ratio_in(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64), &oracle_budget).unwrap();
     }
-    assert_eq!(bits, oracle.divided_by(Wide::of(7.0), None).unwrap().to_bits());
+    assert_eq!(bits, oracle.divided_by(Wide::of(7.0), &oracle_budget).unwrap().to_bits());
 }

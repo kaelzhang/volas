@@ -32,6 +32,26 @@ pub struct ReservationStage {
     cap_source: CapSource,
 }
 
+/// Settlement checked against an exclusively borrowed reservation.
+#[doc(hidden)]
+pub struct ReservationCommit<'a> {
+    reservation: &'a mut MemoryReservation,
+    stage: ReservationStage,
+    final_bytes: u128,
+}
+
+impl ReservationCommit<'_> {
+    /// Publish the settled credit after all fallible work has succeeded.
+    pub fn publish(mut self) {
+        if self.stage.same_budget {
+            self.reservation.bytes += std::mem::take(&mut self.stage.extra.bytes);
+        } else {
+            std::mem::swap(self.reservation, &mut self.stage.extra);
+        }
+        self.reservation.shrink_to(self.final_bytes);
+    }
+}
+
 impl ReservationStage {
     /// An operation-local ledger for buffer plans covered by this stage.
     /// The parent already holds the staged capacity, so charging those plans
@@ -52,10 +72,45 @@ impl MemoryReservation {
     #[inline]
     pub fn bytes(&self) -> u128 { u128::from(self.bytes) }
 
+    /// Take over the credit for a newly published state after settling the
+    /// reservation. Its same-ledger credit must already be excluded from this
+    /// reservation, while a credit from another ledger must already be covered.
+    #[doc(hidden)]
+    pub fn settle_state_credit<T>(&mut self, state: &mut StateShare<T>) {
+        if let Some(capacity) = &self.capacity {
+            self.bytes += state.settle_budget_credit(capacity);
+        }
+    }
+
     /// Whether this reservation is attached to `budget`'s shared ledger.
     #[inline]
     pub fn is_tracked_by(&self, budget: &MemoryBudget) -> bool {
         matches!((&self.capacity, &budget.state_capacity), (Some(a), Some(b)) if a.identity() == b.identity())
+    }
+
+    /// Use the sole holder's existing ledger for a fresh equivalent budget.
+    /// A ledger shared with another holder or a surviving budget stays put.
+    #[doc(hidden)]
+    pub fn adopt_sole_ledger(&mut self, budget: &mut MemoryBudget) -> bool {
+        if budget.state_capacity.is_some() || budget.cold_state.is_some()
+            || budget.inline_plan_committed != 0
+        {
+            return false;
+        }
+        let Some(capacity) = &mut self.capacity else { return false; };
+        if !capacity.get_mut().is_some_and(|ledger| ledger.can_adopt_reservation(budget, self.bytes)) {
+            return false;
+        }
+        budget.state_capacity = Some(capacity.clone());
+        true
+    }
+
+    /// Undo adoption of this ledger by an otherwise fresh caller after an
+    /// operation declines or rolls back. The holder keeps its reservation.
+    #[doc(hidden)]
+    pub fn detach_adopted_ledger(&self, budget: &mut MemoryBudget) {
+        debug_assert!(self.is_tracked_by(budget));
+        budget.state_capacity = None;
     }
 
     /// Reserve `bytes` on `budget`'s shared ledger, returning an RAII handle
@@ -128,11 +183,24 @@ impl MemoryReservation {
     #[doc(hidden)]
     pub fn commit_stage(
         &mut self,
-        mut stage: ReservationStage,
+        stage: ReservationStage,
         final_bytes: u128,
         count: usize,
         role: &'static str,
     ) -> Result<()> {
+        self.preflight_stage(stage, final_bytes, count, role)?.publish();
+        Ok(())
+    }
+
+    /// Check the settlement before invoking a caller's publication boundary.
+    #[doc(hidden)]
+    pub fn preflight_stage(
+        &mut self,
+        stage: ReservationStage,
+        final_bytes: u128,
+        count: usize,
+        role: &'static str,
+    ) -> Result<ReservationCommit<'_>> {
         if final_bytes > stage.peak_bytes {
             return Err(stage.cap_source.workspace_exhausted(count, role));
         }
@@ -142,13 +210,14 @@ impl MemoryReservation {
         {
             return Err(crate::VolasError::Value("reservation changed before stage commit".into()));
         }
-        if stage.same_budget {
-            self.bytes += std::mem::take(&mut stage.extra.bytes);
-        } else {
-            std::mem::swap(self, &mut stage.extra);
+        Ok(ReservationCommit { reservation: self, stage, final_bytes })
+    }
+
+    /// Keep an admitted allocation charged to the enclosing plan on publication.
+    pub(crate) fn commit_to_plan(mut self) {
+        if let Some(capacity) = &self.capacity {
+            capacity.get().reservation_to_plan(std::mem::take(&mut self.bytes));
         }
-        self.shrink_to(final_bytes);
-        Ok(())
     }
 
     /// Release the staged charge after a failed mutation.

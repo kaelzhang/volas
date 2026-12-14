@@ -143,7 +143,7 @@ impl Body {
             }
         }
         candidates.clear();
-        let prefix = absolute + 1 - cursor.history_start;
+        candidates.resize_with(stages.len(), || pipeline::Update::Hold);
         let mut resident = stages.capacity() as u128 * size_of::<StageState>() as u128
             + candidates.capacity() as u128 * size_of::<pipeline::Update>() as u128
             + stages.iter().map(|stage| match stage {
@@ -151,23 +151,22 @@ impl Body {
                 _ => 0,
             }).sum::<u128>();
         let result = specs.advance(values, observed, |i, spec, value| {
-            let (candidate, output) = pipeline::preview(&stages[i], spec, cursor, absolute, &[value], options, workspace, resident)?;
-            if let pipeline::Update::Window(spec, _) = &candidate {
-                let StageState::Window(window) = &mut stages[i] else { unreachable!("stage window") };
-                let needed = spec.for_prefix(prefix);
-                if window.needs_extent(needed) {
-                    resident -= window.allocated_bytes();
-                    let storage = workspace.with_resident(resident);
-                    window.reserve_extent(needed, &storage)?;
-                    resident += window.allocated_bytes();
-                }
-            }
-            candidates.push(candidate);
+            let candidate = &mut candidates[i];
+            let output = pipeline::preview(candidate, &stages[i], spec, cursor, absolute, &[value], options, workspace, resident)?;
+            resident += candidate.allocated_bytes();
             Ok(output)
-        })?;
-        for (stage, candidate) in stages.iter_mut().zip(candidates.drain(..)) {
+        });
+        let result = match result {
+            Ok(value) => value,
+            Err(error) => {
+                candidates.clear();
+                return Err(error);
+            }
+        };
+        for (stage, candidate) in stages.iter_mut().zip(&mut *candidates) {
             candidate.commit(stage);
         }
+        candidates.clear();
         Ok(result)
     }
 

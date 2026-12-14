@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 mod prod_source;
 
 use prod_source::{
-    check_duplicate_policy_or_clock_tables, collect_rs_files,
-    is_test_file, prod_source, tokenize_rust, Token,
+    collect_rs_files,
+    call_lines, check_duplicate_policy_or_clock_tables, production_rs_files,
+    prod_source, tokenize_rust, Token,
 };
 
 fn python_src_dir() -> PathBuf {
@@ -16,17 +17,7 @@ fn python_src_dir() -> PathBuf {
 }
 
 fn prod_python_files() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    collect_rs_files(&python_src_dir(), &mut found);
-    found.sort();
-    found
-        .into_iter()
-        .filter(|path| {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let in_tests_dir = path.components().any(|c| c.as_os_str() == "tests");
-            !(is_test_file(path) || name.starts_with("tests_") || in_tests_dir)
-        })
-        .collect()
+    production_rs_files(&python_src_dir())
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -408,8 +399,8 @@ fn static_gate_single_epoch_time_unit_owner() {
         "coerce.rs must delegate epoch units to volas-core TimeUnit"
     );
     assert!(
-        coerce_rs.contains("TimeUnit::parse_epoch("),
-        "coerce.rs::datetime_unit_of must use TimeUnit::parse_epoch"
+        coerce_rs.contains("EpochUnit::parse("),
+        "coerce.rs::datetime_unit_of must use EpochUnit::parse"
     );
 }
 
@@ -770,8 +761,8 @@ fn isin_uses_the_shared_value_and_budget_owners() {
         ("host_default", "isin must use its caller's budget"),
         ("reserve_rows", "isin must allocate through its caller's budget"),
         ("pyany_to_column", "isin must materialize through materialize_input_in_budget"),
+        (r#""is_uint64""#, "Arrow UInt64 classification belongs to the validated Arrow schema"),
         (".is_float_nan(", "isin must use array_like::is_float_nan"),
-        ("\"is_uint64\"", "isin.rs must route Arrow uint64 checks through array_like::is_arrow_uint64"),
         ("cannot compare a datetime column with a non-datetime scalar", "isin.rs duplicates comparison error string"),
         ("a datetime scalar requires a datetime column", "isin.rs duplicates comparison error string"),
         ("cannot compare a str column with a non-string scalar", "isin.rs duplicates comparison error string"),
@@ -786,6 +777,27 @@ fn isin_uses_the_shared_value_and_budget_owners() {
         "isin single-owner gate violations:\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn arrow_isin_uses_the_validated_schema_for_array_and_chunk_types() {
+    let isin = prod_source(include_str!("../src/isin.rs"));
+    let body = isin.split_once("fn prepare_arrow_isin_source").unwrap().1
+        .split_once("fn materialize_typed_source").unwrap().0;
+    let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(compact.contains("ifinput.schema().is_uint64(){"));
+    assert!(compact.contains("crate::arrow::arrow_probe_schema("));
+    assert!(compact.contains("letschema=input.schema();"));
+    assert!(compact.contains("schema.is_untyped_null()==untyped_null&&schema.is_uint64()==uint64"));
+
+    let arrow = prod_source(include_str!("../src/arrow.rs"));
+    let probe = arrow.split_once("fn arrow_probe_schema(").unwrap().1
+        .split_once("fn arrow_materializes(").unwrap().0;
+    assert_eq!(call_lines(probe, "classify_schema").len(), 1);
+    assert_eq!(call_lines(probe, "is_uint64").len(), 1);
+    for source in [&isin, &arrow] {
+        assert!(!source.contains("\"is_uint64\"") && !source.contains("\"uint64\"") && !source.contains("\"L\""));
+    }
 }
 
 #[test]
@@ -851,25 +863,85 @@ fn static_gate_arrow_capsule_and_continuation_refuse_single_owners() {
         }
     }
     let arrow = prod_source(&fs::read_to_string(python_src_dir().join("arrow.rs")).expect("read"));
-    let (_, take_stream) = arrow.split_once("fn take_stream(").expect("stream capsule owner");
-    let body = take_stream.split_once("\n}").expect("take_stream body").0;
-    let lookup = "\"__arrow_c_stream__\"";
-    assert_eq!(arrow.matches(lookup).count(), 1, "one production stream lookup");
-    assert!(body.contains(lookup), "stream lookup belongs to take_stream");
-    assert_eq!(arrow.matches("let stream = take_stream(").count(), 2);
+    assert_eq!(arrow.matches("\"__arrow_c_stream__\"").count(), 1, "one production stream lookup");
+    assert_eq!(call_lines(&arrow, "take_stream").len(), 2);
+    assert_eq!(call_lines(&arrow, "take_c_stream").len(), 1);
     assert!(offenders.is_empty(), "single-owner structural gate violations:\n{}", offenders.join("\n"));
 }
 
 #[test]
-fn frame_projection_entries_pass_one_budget_to_each_stage() {
-    for (path, entry) in [("frame_access.rs", "fn project("), ("frame_construct.rs", "fn from_frame_projection(")] {
-        let text = prod_source(&fs::read_to_string(python_src_dir().join(path)).expect("read"));
-        let body = text.split_once(entry).expect("projection entry").1
-            .split_once("\n    }").expect("projection body").0;
-        assert_eq!(body.matches("host_default()").count(), 1, "{entry} budget count");
-        for call in ["copy_in(", "project_staged(", "derive_new_series_in("] {
-            let args = body.split_once(call).expect("budgeted projection stage").1;
-            assert!(args.split_once('?').unwrap().0.trim_end().ends_with("&mut budget)"), "{entry} {call}");
+fn text_probe_encoding_uses_budgeted_code_point_copy() {
+    let isin = fs::read_to_string(python_src_dir().join("isin.rs")).unwrap();
+    assert_eq!(call_lines(&isin, "code_point_copy").len(), 1);
+    assert_eq!(call_lines(&isin, "encode_probe_text").len(), 2);
+    assert!(call_lines(&isin, "to_cow").is_empty());
+    assert!(call_lines(&isin, "to_str").is_empty());
+}
+
+fn projection_uses_one_budget(body: &str, stages: &[(&str, &[Token<'_>])]) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let tokens: Vec<_> = tokenize_rust(body).into_iter().map(|(_, token)| token).collect();
+    let budget = [I("let"), I("mut"), I("budget"), P(b'='), I("MemoryBudget"),
+        P(b':'), P(b':'), I("host_default"), P(b'('), P(b')'), P(b';')];
+    if !tokens.windows(budget.len()).any(|window| window == budget)
+        || call_lines(body, "host_default").len() != 1
+        || tokens.windows(2).filter(|window| *window == [I("budget"), P(b'=')]).count() != 1
+    {
+        return false;
+    }
+    stages.iter().all(|&(stage, expected)| {
+        let mut calls = tokens.windows(2).enumerate().filter(|(_, pair)| *pair == [I(stage), P(b'(')]);
+        let Some((at, _)) = calls.next() else { return false; };
+        if calls.next().is_some() {
+            return false;
         }
+        let mut depth = 0;
+        let arguments = &tokens[at + 2..];
+        let end = arguments.iter().position(|token| match token {
+            P(b'(' | b'[' | b'{') => { depth += 1; false }
+            P(b')') if depth == 0 => true,
+            P(b')' | b']' | b'}') => { depth -= 1; false }
+            _ => false,
+        });
+        end.is_some_and(|end| arguments[..end].ends_with(expected))
+    })
+}
+
+#[test]
+fn frame_projection_entries_pass_one_budget_to_each_stage() {
+    use Token::{Ident as I, Punct as P};
+    let borrow = &[P(b'&'), I("mut"), I("budget")][..];
+    let common = [("copy_in", borrow), ("project_staged", borrow), ("derive_new_series_in", borrow)];
+    let source = prod_source(include_str!("../src/frame_access.rs"));
+    let body = source.split_once("fn project(").unwrap().1.split_once("\n    }").unwrap().0;
+    assert!(projection_uses_one_budget(body, &common));
+
+    let source = prod_source(include_str!("../src/frame_construct.rs"));
+    let body = source.split_once("fn from_frame_projection(").unwrap().1.split_once("\n    }").unwrap().0;
+    let mut stages = common.to_vec();
+    stages.extend([
+        ("remask_for_construction", borrow),
+        ("try_clone", borrow),
+        ("assemble", &[I("budget"), P(b','), I("reservation")][..]),
+    ]);
+    assert!(projection_uses_one_budget(body, &stages));
+}
+
+#[test]
+fn projection_gate_rejects_a_separate_ledger_at_each_stage() {
+    use Token::{Ident as I, Punct as P};
+    let borrow = &[P(b'&'), I("mut"), I("budget")][..];
+    let stages = [("copy_in", borrow), ("project_staged", borrow), ("derive_new_series_in", borrow)];
+    let valid = "let mut budget = MemoryBudget::host_default();
+        source.copy_in(&mut budget)?;
+        next.project_staged(list, None, &mut budget)?;
+        next.derive_new_series_in(data, TfDerivation::Project, &mut budget)?;";
+    assert!(projection_uses_one_budget(valid, &stages));
+    let shadow = valid.replace("next.project_staged", "let mut budget = other; next.project_staged");
+    assert!(!projection_uses_one_budget(&shadow, &stages));
+    for (stage, _) in stages {
+        let (before, after) = valid.split_once(stage).unwrap();
+        let invalid = format!("{before}{stage}{}", after.replacen("&mut budget", "&mut other", 1));
+        assert!(!projection_uses_one_budget(&invalid, &stages));
     }
 }

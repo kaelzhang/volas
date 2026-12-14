@@ -124,15 +124,14 @@ impl CheckpointFold {
             .saturating_add(share_bytes::<Vec<BranchEntry>>() as u128)
     }
 
-    /// Measured retained heap bytes of both checkpoint branches (branch vectors,
-    /// `StateShare` headers, `ColumnFold` float-sum accumulators, and retained
-    /// `FoldText` buffers deduplicated when shared between `current` and `previous`).
-    pub(crate) fn retained_bytes(&self) -> u128 {
-        let mut total = branch_bytes(&self.source, &self.current, None);
-        if let Some(previous) = &self.previous {
-            total = total.saturating_add(branch_bytes(&self.source, previous, Some(&self.current)));
-        }
-        total
+    /// Heap used by the branches and their deduplicated text payloads.
+    pub(crate) fn coexisting_bytes(&self, other: Option<&Self>) -> u128 {
+        checkpoint_bytes([
+            Some((&self.source[..], &self.current)),
+            self.previous.as_ref().map(|branch| (&self.source[..], branch)),
+            other.map(|fold| (&fold.source[..], &fold.current)),
+            other.and_then(|fold| fold.previous.as_ref().map(|branch| (&fold.source[..], branch))),
+        ])
     }
 
     /// Check the admitted bar's raw schema and effective aggregation identity.
@@ -299,18 +298,19 @@ impl PreparedCheckpoint<'_, '_> {
     ) -> Result<T> {
         self.land_checked(
             budget, 0, |budget| reserve_raw(budget).map(|raw| (raw, 0)),
-            None, &mut |_, _| Ok(()),
+            None, &mut |_, _| Ok(()), None::<fn(&DataFrame, &mut MemoryBudget) -> Result<()>>,
         )
     }
 
-    pub(crate) fn land_checked<T>(
+    pub(crate) fn land_checked<T, E: From<VolasError>>(
         self,
         budget: &mut MemoryBudget,
         raw_growth: u128,
         reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<(T, u128)>,
         account: Option<FoldAccount<'_>>,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
-    ) -> Result<T> {
+        publish: Option<impl FnOnce(&DataFrame, &mut MemoryBudget) -> std::result::Result<(), E>>,
+    ) -> std::result::Result<T, E> {
         const ROLE: &str = "forming bar";
         let Self { checkpoint, current, raw, ops, replace } = self;
         let mut resident = budget.scope();
@@ -326,7 +326,7 @@ impl PreparedCheckpoint<'_, '_> {
         let output = || values.iter().map(FoldCellValue::as_fold_value);
         let mut mat = MaterializationPlan::new("column write bytes", current.height());
         let mut current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
-        let mut staged = if mat.peak_bytes() > 0 || current.columns().iter().any(Column::has_missing) {
+        let mut staged = if publish.is_some() || mat.peak_bytes() > 0 || current.columns().iter().any(Column::has_missing) {
             Some(current.try_clone()?)
         } else {
             None
@@ -359,17 +359,21 @@ impl PreparedCheckpoint<'_, '_> {
             } else {
                 Some(&checkpoint.current)
             };
-            let branch_after = branch_bytes(&checkpoint.source, &candidate, None)
-                + previous.map_or(0, |branch| {
-                    branch_bytes(&checkpoint.source, branch, Some(&candidate))
-                });
+            let branch_after = checkpoint_bytes([
+                Some((&checkpoint.source[..], &candidate)),
+                previous.map(|branch| (&checkpoint.source[..], branch)),
+            ]);
             let after = account.fixed + raw_bytes + current_bytes + branch_after;
             let growth = scope.added_bytes();
             let peak = (account.resident + growth).max(after);
             drop(scope);
             drop(resident);
             let stage = account.reservation.stage_growth(budget, account.rows, peak, ROLE)?;
-            account.reservation.commit_stage(stage, after, account.rows, ROLE)?;
+            let settlement = account.reservation.preflight_stage(stage, after, account.rows, ROLE)?;
+            if let Some(publish) = publish {
+                publish(staged.as_ref().expect("publication has a staged aggregate row"), budget)?;
+            }
+            settlement.publish();
         } else {
             scope.commit();
             resident.commit();
@@ -408,25 +412,27 @@ fn observation(col: &Column, row: usize, op: CombineOp) -> FoldValue<'_> {
     }
 }
 
-fn branch_bytes(
-    source: &[SourceColumn],
-    branch: &FoldBranch,
-    dedup_against: Option<&FoldBranch>,
-) -> u128 {
-    let entries = branch.get();
-    let other = dedup_against.map(StateShare::get);
-    let mut total = (entries.capacity() as u128)
-        .saturating_mul(std::mem::size_of::<BranchEntry>() as u128)
-        .saturating_add(share_bytes::<Vec<BranchEntry>>() as u128);
-    for (i, (col, entry)) in source.iter().zip(entries.iter()).enumerate() {
-        total = total.saturating_add(ColumnFold::<()>::heap_bytes(col.dtype, col.op));
-        if let Some(text) = &entry.text {
-            let shared = other
-                .and_then(|o| o.get(i))
-                .and_then(|o| o.text.as_ref())
-                .is_some_and(|o| o.identity() == text.identity());
-            if !shared {
-                total = total.saturating_add(text.retained_bytes());
+fn checkpoint_bytes<const N: usize>(branches: [Option<(&[SourceColumn], &FoldBranch)>; N]) -> u128 {
+    let mut total = 0;
+    for (pos, branch) in branches.iter().enumerate() {
+        let Some((source, branch)) = branch else { continue };
+        let earlier = || branches[..pos].iter().flatten().map(|(_, branch)| *branch);
+        if earlier().any(|other| other.identity() == branch.identity()) {
+            continue;
+        }
+        let entries = branch.get();
+        total += entries.capacity() as u128 * std::mem::size_of::<BranchEntry>() as u128
+            + share_bytes::<Vec<BranchEntry>>() as u128;
+        for (index, (column, entry)) in source.iter().zip(entries).enumerate() {
+            total += ColumnFold::<()>::heap_bytes(column.dtype, column.op);
+            if let Some(text) = &entry.text {
+                let reused = earlier().any(|other| {
+                    other.get().get(index).and_then(|entry| entry.text.as_ref())
+                        .is_some_and(|other| text.identity() == other.identity())
+                });
+                if !reused {
+                    total += text.retained_bytes();
+                }
             }
         }
     }

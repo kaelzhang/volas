@@ -97,7 +97,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
 
     // Column projection returns a fresh NewSeries tabular DataFrame.
     let names = vec!["close".to_string(), "aux".to_string()];
-    let projected = LiveFrame::new(tail.project(&names, 1, 3).unwrap()).unwrap();
+    let projected = LiveFrame::new(tail.project(&names, 1, 3, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
     assert_eq!(
         (
             projected.origin(),
@@ -107,7 +107,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
         (0, 2, false)
     );
     assert!(matches!(
-        tail.project(&["close".into(), "close".into()], 0, 4),
+        tail.project(&["close".into(), "close".into()], 0, 4, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Value(_))
     ));
 }

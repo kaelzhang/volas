@@ -3,6 +3,12 @@
 use super::{Clock, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
 use volas_numeric::exact::{Csum, ExactExpansion, anchors_at, square_terms};
 
+impl WindowKind {
+    pub(super) fn has_dispersion_moments(self) -> bool {
+        matches!(self, Self::Boll(..) | Self::StandardDeviation { .. })
+    }
+}
+
 impl WindowSpec {
     fn expire(self, math: Math, absolute: usize, clock: Clock, get: impl Fn(usize) -> Sample) -> usize {
         if clock == Clock::Observations { return usize::from(math.len == self.period); }
@@ -111,18 +117,19 @@ impl WindowSpec {
                 if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get, budget)?; }
                 this.advance_triangle(&mut math, newest, expired, get);
             } else if matches!(this.kind, WindowKind::LinearRegression(_)) {
-                let entering = newest.values[0].filter(|value| value.is_finite());
-                let leaving = (0..expired).filter_map(|i| {
-                    get(i).values[0].filter(|value| value.is_finite()).map(|v| (old.len - i, v))
-                });
-                let [sum_y, .., sum_xy] = &mut math.sums;
-                crate::raw::indicators::linreg_slide_step(
-                    sum_y, sum_xy, entering, leaving, remaining != 0,
-                );
-                let (k, _) = crate::raw::indicators::block_anchor_step(
-                    this.period, cursor.last_observation, newest.row, newest.values[0], remaining == 0, old.sums[4].words().0,
-                );
-                math.sums[4] = Csum::from_parts(k, 0.0, k.is_finite());
+                let [sum_y, sum_xy, ..] = &mut math.exact;
+                if remaining != 0 {
+                    sum_xy.add(*sum_y);
+                    for i in 0..expired {
+                        if let Some(value) = get(i).values[0].filter(|value| value.is_finite()) {
+                            sum_y.add_product(-value, 1);
+                            sum_xy.add_product(-value, old.len - i);
+                        }
+                    }
+                }
+                if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
+                    sum_y.add_product(value, 1);
+                }
             } else if matches!(
                 this.kind,
                 WindowKind::Boll(..)
@@ -131,7 +138,8 @@ impl WindowSpec {
             ) {
                 let newest_abs = newest.values[0].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
                 let old_finite = old.sums[0].is_finite() && old.sums[1].is_finite();
-                let leaving_overflow = !old_finite
+                let maintained = this.kind.has_dispersion_moments();
+                let leaving_overflow = !maintained && !old_finite
                     && (0..expired).any(|i| {
                         get(i).values[0].filter(|v| v.is_finite()).is_some_and(|v| !(v * v).is_finite())
                     })
@@ -140,7 +148,7 @@ impl WindowSpec {
                     });
                 if math.flat < this.period
                     && (newest_abs * newest_abs).is_finite()
-                    && (block_anchor || (expired > 0 && old_finite) || leaving_overflow)
+                    && (block_anchor || (!maintained && expired > 0 && old_finite) || leaving_overflow)
                     && (!math.sums[0].is_exact() || !math.sums[1].is_exact() || !math.sums[5].is_exact())
                 {
                     let values = (expired..old.len)

@@ -72,8 +72,13 @@ impl FramedPoints {
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[f64])> {
         self.rows.iter().copied().zip(self.words.iter())
     }
+    #[cfg(test)]
     pub(in crate::exec_resume) fn allocated_bytes(&self) -> u128 {
         self.words.allocated_bytes() + self.rows.capacity() as u128 * size_of::<usize>() as u128
+    }
+
+    pub(in crate::exec_resume) fn uncovered_bytes(&self, workspace: &AdmittedWorkspace) -> u128 {
+        self.words.uncovered_bytes(workspace) + self.rows.capacity() as u128 * size_of::<usize>() as u128
     }
 
     /// Append a chain already formed through this owner's chain framing helpers.
@@ -104,7 +109,7 @@ impl FramedPoints {
         mut write: impl FnMut(usize, &[f64], &mut StateWordWriter<'_>) -> volas_core::Result<bool>,
     ) -> volas_core::Result<()> {
         let planned_words = widths.iter().copied().fold(0usize, usize::saturating_add);
-        let resident = self.allocated_bytes()
+        let resident = self.uncovered_bytes(&workspace)
             + widths.capacity() as u128 * size_of::<usize>() as u128;
         let mut next = Self::try_with_plan(
             self.rows.len(),
@@ -215,5 +220,31 @@ mod tests {
         }).expect("try_transform must not pin transient workspace into self.workspace");
         let batch = points.finish().expect("finish must succeed on base workspace");
         assert_eq!(batch.iter().count(), count);
+    }
+
+    #[test]
+    fn transforming_checkpoints_extends_each_record_and_refuses_over_host_storage() {
+        let mut budget = MemoryBudget::host_default();
+        let mut plan = MaterializationPlan::new("checkpoint transform", 2);
+        let slot = plan.push_workspace(0, budget.limit() - AdmittedWorkspace::owner_bytes());
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let ws = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        let mut points = FramedPoints::try_with_plan(2, 5, ws.clone()).unwrap();
+        points.push(529, &[1.0, f64::NAN]).unwrap();
+        points.push(1553, &[2.0, 3.0, 4.0]).unwrap();
+        points.try_transform(vec![3, 4], ws.clone(), |_, state, out| {
+            out.extend_from_slice(state)?;
+            out.push(5.0)?;
+            Ok(true)
+        }).unwrap();
+        assert_eq!(points.iter().nth(1), Some((1553, &[2.0, 3.0, 4.0, 5.0][..])));
+        let over_words = usize::try_from(volas_core::host_memory() / 8).unwrap() + 1;
+        assert!(matches!(
+            points.try_transform(vec![over_words, 4], ws, |_, _, _| Ok(true)),
+            Err(volas_core::VolasError::Memory(_))
+        ));
+        assert_eq!(points.iter().nth(1), Some((1553, &[2.0, 3.0, 4.0, 5.0][..])));
     }
 }

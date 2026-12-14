@@ -264,7 +264,7 @@ impl QuotientSum {
     /// bounded by `budget`.
     #[cold]
     #[inline(never)]
-    pub fn divided_by(self, divisor: Wide, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    pub fn divided_by(self, divisor: Wide, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         self.divided_by_sum(WideSum::from_wide(divisor), budget)
     }
 
@@ -272,13 +272,11 @@ impl QuotientSum {
     #[cold]
     #[inline(never)]
     pub(crate) fn divided_by_sum(
-        self, mut divisor: WideSum, budget: Option<&SpillBudget>,
+        self, mut divisor: WideSum, budget: &SpillBudget,
     ) -> Result<f64, SpillExhausted> {
         if self.special != 0.0 {
             return Ok(self.special / divisor.sign_f64());
         }
-        let unlimited = SpillBudget::new(u128::MAX);
-        let budget = budget.unwrap_or(&unlimited);
         let _terms = budget.hold(self.term_storage())?;
         if divisor.is_empty() || !divisor.is_finite() {
             return Ok(self.try_exact_sign(budget)? / divisor.sign_f64());
@@ -448,10 +446,8 @@ impl<'a> CenteredQuotientSums<'a> {
     #[inline(never)]
     pub(crate) fn exact_ratio(
         pairs: impl Iterator<Item = (Quotient, Quotient)>,
-        budget: Option<&SpillBudget>,
+        budget: &SpillBudget,
     ) -> Result<f64, SpillExhausted> {
-        let unlimited = SpillBudget::new(u128::MAX);
-        let budget = budget.unwrap_or(&unlimited);
         let hint = pairs.size_hint().0;
         let mut xs_exact = limbs::Buffer::new(budget, hint)?;
         let mut ys_exact = limbs::Buffer::new(budget, hint)?;
@@ -470,15 +466,13 @@ impl<'a> CenteredQuotientSums<'a> {
 #[inline(never)]
 pub fn centered_quotient_ratio(
     pairs: impl Iterator<Item = (Quotient, Quotient)>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    let unlimited = SpillBudget::new(u128::MAX);
-    let active_budget = budget.unwrap_or(&unlimited);
-    let mut collected = limbs::Buffer::new(active_budget, pairs.size_hint().0)?;
+    let mut collected = limbs::Buffer::new(budget, pairs.size_hint().0)?;
     for pair in pairs {
         collected.try_push(pair)?;
     }
-    let mut sums = CenteredQuotientSums::with_budget(budget);
+    let mut sums = CenteredQuotientSums::with_budget(Some(budget));
     for &(qx, qy) in &*collected {
         sums.try_add(qx, qy)?;
     }
@@ -618,7 +612,7 @@ mod tests {
         for k in [3.0, 6.0, -2.0] {
             sum.try_add_weighted_ratio_in(Wide::of(big), Wide::of(k * tiny), Wide::of(1.0), &budget).unwrap();
         }
-        assert_eq!(sum.divided_by(Wide::of(1.0), Some(&budget)).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(sum.divided_by(Wide::of(1.0), &budget).unwrap().to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]
@@ -632,14 +626,14 @@ mod tests {
         exact.try_add_wide_in(Wide::of(6.0), &budget).unwrap();
         exact.try_add_product_in(Wide::of(0.0), Wide::of(2.0), &budget).unwrap();
         exact.try_add_product_in(Wide::of(3.0), Wide::of(2.0), &budget).unwrap();
-        assert_eq!(exact.clone().divided_by(Wide::of(3.0), Some(&budget)).unwrap(), 4.0);
-        assert_eq!(exact.divided_by(Wide::of(-3.0), Some(&budget)).unwrap(), -4.0);
+        assert_eq!(exact.clone().divided_by(Wide::of(3.0), &budget).unwrap(), 4.0);
+        assert_eq!(exact.divided_by(Wide::of(-3.0), &budget).unwrap(), -4.0);
 
         let mut bounded = QuotientSum::default();
         bounded.try_add_weighted_ratio_in(Wide::of(0.0), Wide::of(3.0), Wide::of(1.0), &budget).unwrap();
         bounded.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(3.0), Wide::of(0.0), &budget).unwrap();
         bounded.try_add_weighted_sum_ratio_in(WideSum::of(1.0), WideSum::of(3.0), Wide::of(1.0), &budget).unwrap();
-        assert_eq!(bounded.divided_by(Wide::of(1.0), Some(&budget)).unwrap(), 1.0 / 3.0);
+        assert_eq!(bounded.divided_by(Wide::of(1.0), &budget).unwrap(), 1.0 / 3.0);
 
         let mut multi = QuotientSum::default();
         multi.try_add_wide_in(Wide::of(5.0), &budget).unwrap();
@@ -653,7 +647,7 @@ mod tests {
         den_ws.add(Wide::of(-2.0 * tiny));
         multi.try_add_weighted_sum_ratio_in(num_ws, den_ws, Wide::of(1.0), &budget).unwrap();
         multi.try_add_weighted_sum_ratio_in(WideSum::default(), WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
-        assert_eq!(multi.divided_by(Wide::of(1.0), Some(&budget)).unwrap(), -2.0_f64.powi(599));
+        assert_eq!(multi.divided_by(Wide::of(1.0), &budget).unwrap(), -2.0_f64.powi(599));
 
         let mut pos_ws = WideSum::default();
         pos_ws.add(Wide::of(big));
@@ -667,11 +661,11 @@ mod tests {
 
         let mut t1_pos = QuotientSum::default();
         t1_pos.try_add_wide_in(Wide::of(1.0), &budget).unwrap();
-        assert_eq!(t1_pos.divided_by_sum(WideSum::default(), Some(&budget)).unwrap(), f64::INFINITY);
+        assert_eq!(t1_pos.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
         let mut t1_neg = QuotientSum::default();
         t1_neg.try_add_wide_in(Wide::of(-1.0), &budget).unwrap();
-        assert_eq!(t1_neg.divided_by_sum(WideSum::default(), Some(&budget)).unwrap(), f64::NEG_INFINITY);
-        assert!(QuotientSum::default().divided_by_sum(WideSum::default(), Some(&budget)).unwrap().is_nan());
+        assert_eq!(t1_neg.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::NEG_INFINITY);
+        assert!(QuotientSum::default().divided_by_sum(WideSum::default(), &budget).unwrap().is_nan());
 
         let zero_cancel = |extra: f64| {
             let mut s = QuotientSum::default();
@@ -679,35 +673,36 @@ mod tests {
                 s.try_add_weighted_ratio_in(Wide::of(big), Wide::of(k * tiny), Wide::of(1.0), &budget).unwrap();
             }
             s.try_add_wide_in(Wide::of(extra), &budget).unwrap();
-            s.divided_by_sum(WideSum::default(), Some(&budget)).unwrap()
+            s.divided_by_sum(WideSum::default(), &budget).unwrap()
         };
         assert!(zero_cancel(0.0).is_nan());
         assert_eq!(zero_cancel(1.0), f64::INFINITY);
         assert_eq!(zero_cancel(-1.0), f64::NEG_INFINITY);
         let mut exact_zero_div = QuotientSum::default();
         exact_zero_div.try_add_weighted_sum_ratio_in(pos_ws, WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
-        assert_eq!(exact_zero_div.divided_by_sum(WideSum::default(), Some(&budget)).unwrap(), f64::INFINITY);
+        assert_eq!(exact_zero_div.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
 
         let mut s_inf = QuotientSum::default();
         s_inf.try_add_wide_in(Wide::of(f64::INFINITY), &budget).unwrap();
-        assert_eq!(s_inf.clone().divided_by(Wide::of(-2.0), Some(&budget)).unwrap(), f64::NEG_INFINITY);
-        assert_eq!(s_inf.divided_by_sum(WideSum::default(), Some(&budget)).unwrap(), f64::INFINITY);
+        assert_eq!(s_inf.clone().divided_by(Wide::of(-2.0), &budget).unwrap(), f64::NEG_INFINITY);
+        assert_eq!(s_inf.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
 
         let mut s_prod = QuotientSum::default();
         s_prod.try_add_product_in(Wide::of(f64::INFINITY), Wide::of(-1.0), &budget).unwrap();
-        assert_eq!(s_prod.divided_by(Wide::of(1.0), Some(&budget)).unwrap(), f64::NEG_INFINITY);
+        assert_eq!(s_prod.divided_by(Wide::of(1.0), &budget).unwrap(), f64::NEG_INFINITY);
 
         let mut s_ratio = QuotientSum::default();
         s_ratio.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(0.0), Wide::of(1.0), &budget).unwrap();
-        assert_eq!(s_ratio.divided_by(Wide::of(1.0), Some(&budget)).unwrap(), f64::INFINITY);
+        assert_eq!(s_ratio.divided_by(Wide::of(1.0), &budget).unwrap(), f64::INFINITY);
 
         let mut s_sum_ratio = QuotientSum::default();
         s_sum_ratio.try_add_weighted_sum_ratio_in(WideSum::of(1.0), WideSum::default(), Wide::of(1.0), &budget).unwrap();
-        assert_eq!(s_sum_ratio.divided_by(Wide::of(1.0), Some(&budget)).unwrap(), f64::INFINITY);
+        assert_eq!(s_sum_ratio.divided_by(Wide::of(1.0), &budget).unwrap(), f64::INFINITY);
     }
 
     #[test]
     fn centered_quotient_ratio_covers_tier1_and_tier2_paths() {
+        let spill = SpillBudget::new(1 << 20);
         let big = 2.0_f64.powi(600);
         let tiny = 2.0_f64.powi(-600);
 
@@ -716,25 +711,25 @@ mod tests {
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), -1.0),
              Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), -1.0)),
         ];
-        assert_eq!(centered_quotient_ratio(pos.into_iter(), None).unwrap(), 1.0);
+        assert_eq!(centered_quotient_ratio(pos.into_iter(), &spill).unwrap(), 1.0);
         let neg = [
             (Quotient::of(0.0), Quotient::of(0.0)),
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), -1.0),
              Quotient::ratio_offset(Wide::of(-big), Wide::of(3.0 * tiny), 1.0)),
         ];
-        assert_eq!(centered_quotient_ratio(neg.into_iter(), None).unwrap(), -1.0);
+        assert_eq!(centered_quotient_ratio(neg.into_iter(), &spill).unwrap(), -1.0);
 
         let flat = [
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), -1.0), Quotient::of(1.0)),
             (Quotient::ratio_offset(Wide::of(2.0 * big), Wide::of(6.0 * tiny), -1.0), Quotient::of(2.0)),
         ];
-        assert_eq!(centered_quotient_ratio(flat.into_iter(), None).unwrap(), 0.0);
+        assert_eq!(centered_quotient_ratio(flat.into_iter(), &spill).unwrap(), 0.0);
 
         let zero_y = [
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 0.0), Quotient::of(0.0)),
             (Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 1.0), Quotient::of(0.0)),
         ];
-        assert_eq!(centered_quotient_ratio(zero_y.into_iter(), None).unwrap(), 0.0);
+        assert_eq!(centered_quotient_ratio(zero_y.into_iter(), &spill).unwrap(), 0.0);
 
         let cancel = [
             (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(3.0 * tiny), 0.0)),
@@ -744,7 +739,7 @@ mod tests {
             (Quotient::of(1.0), Quotient::ratio_offset(Wide::of(big), Wide::of(-2.0 * tiny), 0.0)),
             (Quotient::of(0.0), Quotient::of(0.0)),
         ];
-        assert_eq!(centered_quotient_ratio(cancel.into_iter(), None).unwrap(), 0.0);
+        assert_eq!(centered_quotient_ratio(cancel.into_iter(), &spill).unwrap(), 0.0);
 
         let huge = Wide::new(1.0, 200);
         let small = Wide::new(1.0, 100);
@@ -771,15 +766,15 @@ mod tests {
         }
         sliding.compress();
         assert_eq!(sliding.try_ratio(w).unwrap(), None);
-        assert_eq!(CenteredQuotientSums::exact_ratio(stream[..w].iter().copied(), None).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(CenteredQuotientSums::exact_ratio(stream[..w].iter().copied(), &spill).unwrap().to_bits(), 0.0_f64.to_bits());
         for i in w..stream.len() {
             sliding.try_add(stream[i].0, stream[i].1).unwrap();
             sliding.try_sub(stream[i - w].0, stream[i - w].1).unwrap();
             let win = &stream[i + 1 - w..=i];
             let got = sliding.try_ratio(w).unwrap().unwrap_or_else(|| {
-                CenteredQuotientSums::exact_ratio(win.iter().copied(), None).unwrap()
+                CenteredQuotientSums::exact_ratio(win.iter().copied(), &spill).unwrap()
             });
-            let want = centered_quotient_ratio(win.iter().copied(), None).unwrap();
+            let want = centered_quotient_ratio(win.iter().copied(), &spill).unwrap();
             assert_eq!(got.to_bits(), want.to_bits(), "slide step {i}");
         }
         assert_eq!(sliding.try_ratio(w).unwrap(), Some(2.0));
@@ -804,24 +799,24 @@ mod tests {
         try_nan_over_zero
             .try_add_weighted_sum_ratio_in(WideSum::of(f64::NAN), WideSum::default(), Wide::of(1.0), &budget)
             .unwrap();
-        assert!(try_nan_over_zero.divided_by_sum(WideSum::of(1.0), Some(&budget)).unwrap().is_nan());
+        assert!(try_nan_over_zero.divided_by_sum(WideSum::of(1.0), &budget).unwrap().is_nan());
 
         for special in [f64::INFINITY, f64::NEG_INFINITY] {
             for divisor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 let mut sum = QuotientSum::default();
                 sum.try_add_wide_in(Wide::of(special), &budget).unwrap();
-                assert!(sum.divided_by_sum(WideSum::of(divisor), Some(&budget)).unwrap().is_nan());
+                assert!(sum.divided_by_sum(WideSum::of(divisor), &budget).unwrap().is_nan());
             }
             let mut neg_div = QuotientSum::default();
             neg_div.try_add_wide_in(Wide::of(special), &budget).unwrap();
-            assert_eq!(neg_div.divided_by_sum(WideSum::of(-2.0), Some(&budget)).unwrap(), -special);
+            assert_eq!(neg_div.divided_by_sum(WideSum::of(-2.0), &budget).unwrap(), -special);
         }
 
         let mut finite = QuotientSum::default();
         finite.try_add_wide_in(Wide::of(3.0), &budget).unwrap();
-        assert!(finite.clone().divided_by_sum(WideSum::of(f64::NAN), Some(&budget)).unwrap().is_nan());
-        assert_eq!(finite.clone().divided_by_sum(WideSum::of(f64::INFINITY), Some(&budget)).unwrap().to_bits(), 0.0_f64.to_bits());
-        assert_eq!(finite.divided_by_sum(WideSum::of(f64::NEG_INFINITY), Some(&budget)).unwrap().to_bits(), (-0.0_f64).to_bits());
+        assert!(finite.clone().divided_by_sum(WideSum::of(f64::NAN), &budget).unwrap().is_nan());
+        assert_eq!(finite.clone().divided_by_sum(WideSum::of(f64::INFINITY), &budget).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(finite.divided_by_sum(WideSum::of(f64::NEG_INFINITY), &budget).unwrap().to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]
@@ -834,7 +829,7 @@ mod tests {
         }
         let tight = SpillBudget::new(1);
         assert_eq!(
-            centered_quotient_ratio(pairs.into_iter(), Some(&tight)),
+            centered_quotient_ratio(pairs.into_iter(), &tight),
             Err(SpillExhausted),
             "centered_quotient_ratio must refuse expansion spill beyond SpillBudget"
         );

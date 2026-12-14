@@ -53,6 +53,9 @@ impl RecursivePpo {
         bounded: bool,
         workspace: &AdmittedWorkspace,
     ) -> VolasResult<Vec<f64>> {
+        if self.slow.kind().is_kama() && data.iter().copied().any(near_decay) {
+            return self.wide_pass(data, origin, workspace);
+        }
         let Some(mut fast) = self.fast.pass(data, workspace)? else {
             return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
         };
@@ -109,25 +112,6 @@ impl RecursivePpo {
             }
         }
         Ok(out)
-    }
-
-    /// Capture over all rows under the caller's workspace.
-    pub fn state(self, data: &[f64], origin: usize, workspace: &AdmittedWorkspace) -> VolasResult<Option<Vec<f64>>> {
-        let Some((mut state, mut next)) = self.buffers(data.len(), origin, workspace, 0)? else {
-            return Ok(None);
-        };
-        let live = (state.capacity() as u128 + next.capacity() as u128) * size_of::<f64>() as u128;
-        let spill = crate::admission::admit_wide_spill(data.len(), workspace, live)?;
-        for (offset, &input) in data.iter().enumerate() {
-            if self.step(input, origin + offset, &state, &mut next, &spill)
-                .map_err(|_| crate::admission::spill_error(workspace, "PPO stage recovery"))?
-                .is_none()
-            {
-                return Ok(None);
-            }
-            std::mem::swap(&mut state, &mut next);
-        }
-        Ok(Some(state))
     }
 
     fn buffers(

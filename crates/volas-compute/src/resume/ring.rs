@@ -16,7 +16,7 @@ use super::{
 use crate::window::classify::{SampleClass as Class, classify_sample};
 use crate::raw::indicators::{BollLine, FiniteComposition, FiniteKind, MaKind, PowerSums};
 
-use crate::raw::exact_average::Numerator;
+use crate::raw::exact_average::{DispersionMoments, Numerator};
 
 mod checkpoint;
 mod codec;
@@ -149,11 +149,12 @@ struct Math {
     sums: [Csum; SUMS],
     exact: [Numerator; 4],
     kama: Kama,
+    dispersion: DispersionMoments,
 }
 
 impl Default for Math {
     fn default() -> Self {
-        Self { len: 0, seen: 0, gaps: 0, nans: 0, positive: 0, negative: 0, flat: 0, sums: [Csum::default(); SUMS], exact: [Numerator::default(); 4], kama: Kama::default() }
+        Self { len: 0, seen: 0, gaps: 0, nans: 0, positive: 0, negative: 0, flat: 0, sums: [Csum::default(); SUMS], exact: [Numerator::default(); 4], kama: Kama::default(), dispersion: DispersionMoments::default() }
     }
 }
 
@@ -192,6 +193,9 @@ impl Math {
                 Class::Finite => {
                     let sign = if entering { 1.0 } else { -1.0 };
                     let x = sample.values[0].expect("finite input");
+                    if spec.kind.has_dispersion_moments() {
+                        this.dispersion.update(x, entering);
+                    }
                     this.sums[0].add(sign * x);
                     if spec.exact_width != 0 { this.exact[0].add_product(sign * x, 1); }
                     if !matches!(spec.kind, WindowKind::Average(_) | WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::ConnorsRank | WindowKind::ExtremeIndex(_) | WindowKind::CenterOfGravity | WindowKind::LinearRegression(_) | WindowKind::Kama | WindowKind::Reduction(Reduction::Sum | Reduction::Mean | Reduction::Min | Reduction::Max | Reduction::Skew | Reduction::Kurt) | WindowKind::Composition) {
@@ -340,16 +344,15 @@ pub(super) struct Window {
     math: Math,
     auxiliary: Auxiliary,
     composition: Vec<f64>,
-    candidate: Vec<f64>,
     width: usize,
     extent: usize,
     prior_close: [f64; Rolling::CLOSE_WORDS],
-    linreg_recovery: Option<crate::raw::indicators::LinregRecovery>,
 }
 
 impl WindowSpec {
     pub(super) fn new(period: usize, slots: usize, kind: WindowKind) -> Self {
-        Self { period, slots, kind, exact_width: 0, extent: period }
+        let exact_width = if matches!(kind, WindowKind::LinearRegression(_)) { 2 * Numerator::WORDS } else { 0 };
+        Self { period, slots, kind, exact_width, extent: period }
     }
 
     pub(super) fn for_prefix(self, rows: usize) -> Self {
@@ -391,9 +394,17 @@ impl WindowSpec {
         if matches!(self.kind, WindowKind::Kama) { Clock::Observations } else { clock }
     }
 
+    fn summary_words(self) -> usize {
+        COUNTS + 3 * self.sum_indices().len()
+    }
+
     fn auxiliary_offset(self) -> usize {
-        let adaptive = if matches!(self.kind, WindowKind::Kama) { Kama::WORDS } else { 0 };
-        SUMMARY + self.exact_width + adaptive
+        let extra = match self.kind {
+            WindowKind::Kama => Kama::WORDS,
+            kind if kind.has_dispersion_moments() => DispersionMoments::WORDS,
+            _ => self.exact_width,
+        };
+        self.summary_words() + extra
     }
 
     fn auxiliary_width(self) -> usize {
@@ -515,7 +526,7 @@ impl WindowSpec {
     pub(super) fn live_bytes(self, composition: Option<&FiniteComposition>) -> u128 {
         self.extent as u128 * row_bytes(self.slots)
             + self.auxiliary_width() as u128 * size_of::<f64>() as u128
-            + composition.map_or(0, |kernel| kernel.state_words() as u128 * 16)
+            + composition.map_or(0, |kernel| kernel.state_words() as u128 * size_of::<f64>() as u128)
     }
 
     fn payload(self, math_width: usize, slot: usize) -> usize {
@@ -549,6 +560,28 @@ impl Rows {
     }
 }
 
+pub(super) struct WindowGrowth {
+    extent: usize,
+    positions: Option<VecDeque<usize>>,
+    values: Option<VecDeque<Option<f64>>>,
+    auxiliary: Option<Vec<f64>>,
+    bytes: u128,
+}
+
+impl WindowGrowth {
+    pub(super) fn allocated_bytes(&self) -> u128 { self.bytes }
+}
+
+fn allocate_deque<T>(count: usize, workspace: &AdmittedWorkspace, live: u128) -> Result<VecDeque<T>> {
+    use volas_core::materialization::reservation_error;
+    let layout = std::alloc::Layout::array::<T>(count).map_err(|_| capacity_error())?;
+    workspace.check(count, live + layout.size() as u128)?;
+    let mut deque = VecDeque::new();
+    deque.try_reserve_exact(count).map_err(|_| reservation_error(count, "window entries"))?;
+    workspace.check(count, live + deque.capacity() as u128 * size_of::<T>() as u128)?;
+    Ok(deque)
+}
+
 impl Window {
     pub(super) fn discard_derived_queues(&mut self) {
         self.auxiliary = Auxiliary::Fixed(Vec::new());
@@ -568,8 +601,7 @@ impl Window {
     ) -> Result<Self> {
         workspace.check(spec.extent, spec.live_bytes(composition))?;
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
-        let mut positions = VecDeque::new();
-        positions.try_reserve_exact(spec.extent).map_err(|_| capacity_error())?;
+        let positions = allocate_deque::<usize>(spec.extent, workspace, 0)?;
         let position_bytes = positions.capacity() as u128 * size_of::<usize>() as u128;
         let values = if packed {
             let mut data = workspace.alloc_vec(payload, position_bytes)?;
@@ -578,9 +610,7 @@ impl Window {
             validity.resize(payload.div_ceil(64), 0);
             RowValues::Packed { payload: data, validity, head: 0, len: 0 }
         } else {
-            let mut values = VecDeque::new();
-            values.try_reserve_exact(payload).map_err(|_| capacity_error())?;
-            RowValues::Optional(values)
+            RowValues::Optional(allocate_deque(payload, workspace, position_bytes)?)
         };
         let width = composition.map_or(0, FiniteComposition::state_words);
         let resident = position_bytes + values.allocated_bytes();
@@ -600,50 +630,66 @@ impl Window {
         };
         let resident = resident + auxiliary.allocated_bytes();
         let mut composition = workspace.alloc_vec(width, resident)?;
-        let mut candidate = workspace.alloc_vec(width, resident + composition.capacity() as u128 * 8)?;
         composition.resize(width, 0.0);
-        candidate.resize(width, 0.0);
         let rows = Rows { positions, values, slots: spec.slots };
-        Ok(Self { rows, math: Math::default(), auxiliary, composition, candidate, width, extent: spec.extent,
-            prior_close: [0.0; Rolling::CLOSE_WORDS], linreg_recovery: None })
-    }
-
-    fn base_allocated_bytes(&self) -> u128 {
-        self.rows.positions.capacity() as u128 * size_of::<usize>() as u128
-            + self.rows.values.allocated_bytes()
-            + self.auxiliary.allocated_bytes()
-            + (self.composition.capacity() as u128
-                + self.candidate.capacity() as u128) * size_of::<f64>() as u128
+        Ok(Self { rows, math: Math::default(), auxiliary, composition, width, extent: spec.extent,
+            prior_close: [0.0; Rolling::CLOSE_WORDS] })
     }
 
     pub(super) fn allocated_bytes(&self) -> u128 {
-        self.base_allocated_bytes()
-            + self.linreg_recovery.as_ref().map_or(0, crate::raw::indicators::LinregRecovery::live_bytes)
+        self.rows.positions.capacity() as u128 * size_of::<usize>() as u128
+            + self.rows.values.allocated_bytes()
+            + self.auxiliary.allocated_bytes()
+            + self.composition.capacity() as u128 * size_of::<f64>() as u128
     }
 
-    pub(super) fn reserve_extent(&mut self, spec: WindowSpec, workspace: &AdmittedWorkspace) -> Result<()> {
-        if spec.extent <= self.extent { return Ok(()); }
-        let RowValues::Optional(values) = &mut self.rows.values else {
+    pub(super) fn stage_extent(
+        &self, spec: WindowSpec, workspace: &AdmittedWorkspace, resident: u128,
+    ) -> Result<Option<WindowGrowth>> {
+        if spec.extent <= self.extent { return Ok(None); }
+        let RowValues::Optional(values) = &self.rows.values else {
             unreachable!("scalar capture reserves the entire input extent before the pass")
         };
         let payload = spec.extent.checked_mul(spec.slots).ok_or_else(capacity_error)?;
-        let words = spec.auxiliary_width();
-        let auxiliary = self.auxiliary.fixed_mut();
-        let live = self.rows.positions.capacity().max(spec.extent) as u128 * size_of::<usize>() as u128
-            + values.capacity().max(payload) as u128 * size_of::<Option<f64>>() as u128
-            + (auxiliary.capacity().max(words) as u128 + 2 * self.width as u128) * size_of::<f64>() as u128;
-        workspace.check(spec.extent, live)?;
-        self.rows.positions.try_reserve_exact(spec.extent - self.rows.positions.len()).map_err(|_| capacity_error())?;
-        values.try_reserve_exact(payload - values.len()).map_err(|_| capacity_error())?;
-        let old_words = auxiliary.len();
-        auxiliary.try_reserve_exact(words - old_words).map_err(|_| capacity_error())?;
-        auxiliary.resize(words, 0.0);
-        if spec.kind.has_extrema_pair() {
-            auxiliary.copy_within(old_words / 2..old_words, words / 2);
-            auxiliary[old_words / 2..words / 2].fill(0.0);
+        let mut growth = WindowGrowth { extent: spec.extent, positions: None, values: None, auxiliary: None, bytes: 0 };
+        if spec.extent > self.rows.positions.capacity() {
+            let mut next = allocate_deque::<usize>(spec.extent, workspace, resident)?;
+            next.extend(self.rows.positions.iter().copied());
+            growth.bytes += next.capacity() as u128 * size_of::<usize>() as u128;
+            growth.positions = Some(next);
         }
-        self.extent = spec.extent;
-        Ok(())
+        if payload > values.capacity() {
+            let mut next = allocate_deque::<Option<f64>>(payload, workspace, resident + growth.bytes)?;
+            next.extend(values.iter().copied());
+            growth.bytes += next.capacity() as u128 * size_of::<Option<f64>>() as u128;
+            growth.values = Some(next);
+        }
+        let current = self.auxiliary.fixed();
+        let words = spec.auxiliary_width();
+        if words > current.len() {
+            std::alloc::Layout::array::<f64>(words).map_err(|_| capacity_error())?;
+            let mut next = workspace.alloc_vec(words, resident + growth.bytes)?;
+            growth.bytes += next.capacity() as u128 * size_of::<f64>() as u128;
+            workspace.check(words, resident + growth.bytes)?;
+            next.resize(words, 0.0);
+            if spec.kind.has_extrema_pair() {
+                let half = current.len() / 2;
+                next[..half].copy_from_slice(&current[..half]);
+                next[words / 2..words / 2 + half].copy_from_slice(&current[half..]);
+            } else {
+                next[..current.len()].copy_from_slice(current);
+            }
+            growth.auxiliary = Some(next);
+        }
+        Ok(Some(growth))
+    }
+
+    pub(super) fn install_extent(&mut self, growth: Option<WindowGrowth>) {
+        let Some(growth) = growth else { return; };
+        if let Some(positions) = growth.positions { self.rows.positions = positions; }
+        if let Some(values) = growth.values { self.rows.values = RowValues::Optional(values); }
+        if let Some(auxiliary) = growth.auxiliary { self.auxiliary = Auxiliary::Fixed(auxiliary); }
+        self.extent = growth.extent;
     }
 
     pub(super) fn storage_spec(&self, spec: WindowSpec) -> WindowSpec { spec.for_prefix(self.extent) }
@@ -796,87 +842,49 @@ impl Window {
         self.math = math;
     }
 
-    fn step_linreg(
-        &mut self,
-        spec: WindowSpec,
-        line: crate::raw::indicators::LinregLine,
-        update: &mut WindowUpdate,
-        clock: Clock,
-        workspace: &AdmittedWorkspace,
-    ) -> Result<Option<f64>> {
-        let base_bytes = self.base_allocated_bytes();
-        let seq = update.math.seen - 1;
-        let entering = update.newest.values[0].unwrap_or(f64::NAN);
-        let leaving = (update.expired == 1 && self.math.len == spec.period)
-            .then(|| self.rows.sample(0).values[0].unwrap_or(f64::NAN));
-        let first_row = || {
-            if update.math.len == 1 {
-                update.newest.row
-            } else {
-                self.rows.sample(update.expired).row
-            }
-        };
-        let full_window = spec.full_window(update.math, update.newest, clock, first_row);
-        let has_nonfinite = update.math.nans != 0 || update.math.positive != 0 || update.math.negative != 0;
-        let flat = (update.math.flat == spec.period).then_some(entering);
-        let [sum_y, .., sum_xy] = &mut update.math.sums;
-        let window_has_period = update.math.len == spec.period;
-        let rows = &self.rows;
-        let expired = update.expired;
-        let len = update.math.len;
-        crate::raw::indicators::linreg_step_and_project(
-            &mut self.linreg_recovery,
-            spec.period,
-            line,
-            seq,
-            window_has_period,
-            full_window,
-            has_nonfinite,
-            flat,
-            entering,
-            leaving,
-            sum_y,
-            sum_xy,
-            workspace,
-            base_bytes,
-            |j| if j + 1 == len { entering } else { rows.sample(expired + j).values[0].unwrap_or(f64::NAN) },
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(&mut self, spec: WindowSpec, kernel: Option<&FiniteComposition>, cursor: IndicatorCursor,
         absolute: usize, values: &[Option<f64>], clock: Clock, recursive_clock: Clock,
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
-        let spill = crate::admission::admit_wide_spill(spec.period, workspace, self.allocated_bytes())?;
-        let Some(mut update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, &spill, workspace)? else { return Ok(None); };
-        self.reserve_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace)?;
-        workspace.check(1, self.allocated_bytes())?;
-        let storage = spec.for_prefix(self.extent);
+        let resident = self.allocated_bytes();
+        let spill = crate::admission::admit_wide_spill(spec.period, workspace, resident)?;
+        let Some(update) = self.preview(spec, cursor, absolute, values, clock, recursive_clock, &spill, workspace)? else {
+            return Ok(None);
+        };
+        let mut growth = self.stage_extent(spec.for_prefix(absolute + 1 - cursor.history_start), workspace, resident)?;
+        let storage = spec.for_prefix(growth.as_ref().map_or(self.extent, |growth| growth.extent));
+        let resident = resident + growth.as_ref().map_or(0, WindowGrowth::allocated_bytes);
+        spill.set_limit(workspace.remaining_for(spec.period, resident)?)
+            .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
         let value = if let Some(kernel) = kernel {
-            spec.step_composition(kernel, cursor, spec.clock(clock), &self.composition, &mut self.candidate,
-                update.math, self.math, update.newest, |i| self.rows.sample(i))?
+            let mut candidate = [0.0; FiniteComposition::MAX_WORDS];
+            let candidate = &mut candidate[..self.width];
+            let value = spec.step_composition(kernel, cursor, spec.clock(clock), &self.composition, candidate,
+                update.math, self.math, update.newest, |i| self.rows.sample(i))?;
+            self.composition.copy_from_slice(candidate);
+            value
         } else if let WindowKind::Rolling(rolling) = spec.kind {
             let mut next = [0.0; Rolling::MAX_WORDS];
             let next = &mut next[..rolling.words()];
             let value = rolling.step(spec, self.math, update.math, update.newest, clock, cursor.history_start,
-                |i| self.rows.sample(i), self.auxiliary.fixed(), next, workspace, self.allocated_bytes())?;
+                |i| self.rows.sample(i), self.auxiliary.fixed(), next, workspace, resident)?;
             self.auxiliary.fixed_mut().copy_from_slice(next);
             value
         } else if spec.kind.bar_window() {
-            let spill = crate::admission::admit_wide_spill(1, workspace, self.allocated_bytes())?;
             spec.project_bars(update.math, update.newest, clock, &spill, workspace, |i| {
                 if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
             })?
-        } else if let WindowKind::LinearRegression(line) = spec.kind {
-            self.step_linreg(spec, line, &mut update, clock, workspace)?
         } else {
-            let spill = crate::admission::admit_wide_spill(spec.period, workspace, self.allocated_bytes())?;
-            storage.advance_auxiliary(self.auxiliary.fixed_mut(), self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
-            self.project_update(storage, &update, clock, cursor.history_start, &spill, workspace)?.map(|output| output.value)
+            let auxiliary = growth.as_mut().and_then(|growth| growth.auxiliary.as_mut())
+                .unwrap_or_else(|| self.auxiliary.fixed_mut());
+            storage.advance_auxiliary(auxiliary, self.math, update.expired, update.newest, |i| self.rows.sample(i))?;
+            storage.projection(update.math, update.newest, spec.clock(clock), cursor.history_start, auxiliary, &spill, workspace, |i| {
+                if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
+            })?.map(|output| output.value)
         };
+        self.install_extent(growth);
         self.commit(update);
-        std::mem::swap(&mut self.composition, &mut self.candidate);
         Ok(value)
     }
 }

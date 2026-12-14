@@ -355,6 +355,29 @@ pub fn is_test_file(path: &Path) -> bool {
     name == "tests.rs" || name.ends_with("_tests.rs") || name.starts_with("tests_") || in_test_dir
 }
 
+/// All Rust production modules below a crate's source root.
+pub fn production_rs_files(src: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_rs_files(src, &mut files);
+    files.retain(|path| !is_test_file(path));
+    files.sort();
+    files
+}
+
+/// Function call sites identified by token adjacency, excluding declarations,
+/// comments, literal contents and items gated to tests.
+pub fn call_lines(source: &str, name: &str) -> Vec<usize> {
+    let source = prod_source(source);
+    let tokens = tokenize_rust(&source);
+    tokens.windows(2).enumerate().filter_map(|(index, pair)| {
+        let (line, first) = pair[0];
+        let second = pair[1].1;
+        let declaration = index > 0 && tokens[index - 1].1 == Token::Ident("fn");
+        (first == Token::Ident(name) && second == Token::Punct(b'(') && !declaration)
+            .then_some(line)
+    }).collect()
+}
+
 /// Heuristic single-line source gate catching literal copies of the canonical
 /// `NanPolicy` / `Clock` wire-code and string-mapping tables in production code
 /// (excluding `options.rs`, which owns the `Clock` code table).

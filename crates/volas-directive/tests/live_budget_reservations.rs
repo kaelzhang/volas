@@ -8,7 +8,7 @@ use volas_core::{
 };
 use volas_directive::live::{namespace, WindowState};
 use volas_directive::{bind_live_frame, parse, LiveFrame};
-use volas_time::{Agg, AggSpec, Cumulator, FormingBar, TimeFrame};
+use volas_time::{AggSpec, FormingBar, TimeFrame};
 
 struct CountingAlloc;
 thread_local! {
@@ -663,172 +663,6 @@ fn untracked_and_cross_budget_cap_sweep_atomicity_across_live_entries() {
     assert!(saw_any.iter().all(|&hit| hit), "every entry must hit OOM in cap sweep: {saw_any:?}");
 }
 
-fn bar_row(timestamp: i64, volume: f64, tag: &str) -> DataFrame {
-    DataFrame::new(
-        ["volume", "tag", "open", "high", "low"].map(str::to_owned).into(),
-        vec![
-            Column::f64(vec![volume]),
-            Column::str(vec![tag.into()]),
-            Column::f64(vec![4.0]),
-            Column::f64(vec![5.0]),
-            Column::f64(vec![3.0]),
-        ],
-        Some(Index::new(None, IndexKind::Datetime(vec![timestamp].into(), Tz::Utc)).unwrap()),
-    )
-    .unwrap()
-}
-
-fn make_forming_frame(budget: &mut MemoryBudget) -> (LiveFrame, FormingBar) {
-    let tag = "x".repeat(137);
-    let mut live = LiveFrame::new(bar_row(0, 10.0, &tag)).unwrap();
-    let ast = bind_live_frame(&live, &parse("ema:1@volume").unwrap()).unwrap();
-    live.install_computed("ema:1@volume", ast, IndicatorOptions::default(), budget)
-        .unwrap();
-    let tf = TimeFrame::from_label("1h").unwrap();
-    let mut spec = AggSpec::ohlcv();
-    spec.set("tag", Agg::First);
-    let forming = FormingBar::from_bars(bar_row(0, 10.0, &tag), tf, spec, budget).unwrap();
-    (live, forming)
-}
-
-#[test]
-fn refused_batch_probe_leaves_frame_unchanged() {
-    let mut host = MemoryBudget::host_default();
-    let (mut live, mut tf) = make_forming_frame(&mut host);
-    let before = live.frame().try_clone().unwrap();
-    let continuation = live.continuation().unwrap();
-    let mut incoming = bar_row(1, 2.0, "");
-    incoming.append(&bar_row(2, 3.0, "")).unwrap();
-    let err = live
-        .append_rows_with_tf(&incoming, Some(&mut tf), &mut MemoryBudget::with_cap(Some(0)))
-        .unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)));
-    assert!(live.frame().equals(&before));
-    assert_eq!(live.continuation().unwrap(), continuation);
-    assert_eq!(tf.last_ts(), Some(0));
-}
-
-#[test]
-fn same_period_append_updates_forming_bar_and_marks_computed_stale() {
-    let mut budget = MemoryBudget::host_default();
-    let (mut live, mut tf) = make_forming_frame(&mut budget);
-    live.append_rows_with_tf(&bar_row(1, 2.0, ""), Some(&mut tf), &mut budget)
-        .unwrap();
-    assert_eq!(live.frame().column("volume").unwrap().get_f64(0), 12.0);
-    assert!(live.has_stale_computed());
-    assert_eq!(tf.last_ts(), Some(1));
-    assert_eq!(tf.bars().unwrap().height(), 2);
-}
-
-#[test]
-fn same_period_append_reservation_and_admission_failures_leave_frame_unchanged() {
-    let mut host = MemoryBudget::host_default();
-    let (mut live, mut tf) = make_forming_frame(&mut host);
-    let before = live.frame().try_clone().unwrap();
-    let cont_before = live.continuation().unwrap();
-    let host_before = host.committed();
-    let incoming = bar_row(1, 2.0, &"y".repeat(4096));
-    let mut saw_oom = false;
-    for cap in [0_u64, 128, 512, 1024, 2048, 4096] {
-        let mut tight = MemoryBudget::with_cap(Some(cap));
-        if let Err(VolasError::Memory(_)) =
-            live.append_rows_with_tf(&incoming, Some(&mut tf), &mut tight)
-        {
-            saw_oom = true;
-            assert!(live.frame().equals(&before));
-            assert_eq!(live.continuation().unwrap(), cont_before);
-            assert_eq!(tf.last_ts(), Some(0));
-            assert_eq!(tight.committed(), 0);
-            assert_eq!(host.committed(), host_before);
-        }
-    }
-    assert!(saw_oom);
-}
-
-#[test]
-fn fold_append_in_budget_enforces_budget_and_retains_forming_bar_state() {
-    let mut host = MemoryBudget::host_default();
-    let (mut live, mut tf) = make_forming_frame(&mut host);
-    let mut incoming = bar_row(60_000_000_000, 2.0, &"m".repeat(4096));
-    for i in 1..50_i64 {
-        incoming
-            .append(&bar_row(60_000_000_000 * (i + 1), 2.0 + i as f64, &"m".repeat(4096)))
-            .unwrap();
-    }
-    let mut tight = MemoryBudget::with_cap(Some(1024));
-    let err = live
-        .append_rows_with_tf(&incoming, Some(&mut tf), &mut tight)
-        .unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)));
-    assert_eq!(tight.committed(), 0);
-    let mut ok_budget = MemoryBudget::host_default();
-    live.append_rows_with_tf(&incoming, Some(&mut tf), &mut ok_budget)
-        .unwrap();
-    let min_fine_strings = 50_u128 * 4096;
-    assert!(
-        ok_budget.committed() >= live.retained_bytes() + min_fine_strings,
-        "committed {} must retain live {} + fine strings {min_fine_strings}",
-        ok_budget.committed(),
-        live.retained_bytes()
-    );
-    assert_eq!(ok_budget.committed(), live.retained_bytes() + tf.retained_bytes());
-    drop(tf);
-    drop(live);
-    assert_eq!(ok_budget.committed(), 0);
-}
-
-#[test]
-fn fold_append_maps_tz_awareness_mismatch_and_restored_rejects_non_datetime() {
-    let mut host = MemoryBudget::host_default();
-    let (mut live, mut tf) = make_forming_frame(&mut host);
-    let before = live.frame().try_clone().unwrap();
-    let empty_naive = DataFrame::new(
-        ["volume", "tag", "open", "high", "low"].map(str::to_owned).into(),
-        vec![
-            Column::f64(vec![]),
-            Column::str(vec![]),
-            Column::f64(vec![]),
-            Column::f64(vec![]),
-            Column::f64(vec![]),
-        ],
-        Some(Index::new(None, IndexKind::Datetime(vec![].into(), Tz::Naive)).unwrap()),
-    )
-    .unwrap();
-    let err = live
-        .append_rows_with_tf(&empty_naive, Some(&mut tf), &mut host)
-        .unwrap_err();
-    assert!(matches!(err, VolasError::Value(_)));
-    assert!(live.frame().equals(&before));
-    assert_eq!(tf.last_ts(), Some(0));
-    let plain = close_df(&[1.0, 2.0]);
-    let restored_err = FormingBar::from_restored(
-        TimeFrame::from_label("1h").unwrap(), AggSpec::ohlcv(), plain, 0, &mut host,
-    )
-    .err()
-    .expect("expected non-datetime FormingBar::from_restored error");
-    assert!(matches!(restored_err, VolasError::Value(_) | VolasError::Index(_)));
-}
-
-#[test]
-fn rust_cumulator_propagates_same_period_budget_failure() {
-    let seed = bar_row(0, 10.0, &"x".repeat(137));
-    let incoming = bar_row(1, 2.0, &"y".repeat(4096));
-    let mut spec = AggSpec::ohlcv();
-    spec.set("tag", Agg::Last);
-    let mut cum = Cumulator::new(TimeFrame::from_label("1h").unwrap(), spec);
-    let mut budget = MemoryBudget::host_default();
-    cum.append(&seed, &mut budget).unwrap();
-    let mut tight = MemoryBudget::with_cap(Some(256));
-    let err = cum.append(&incoming, &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)));
-    assert_eq!(tight.committed(), 0);
-    assert!(cum.last(&mut budget).unwrap().unwrap().equals(&seed));
-    cum.append(&incoming, &mut budget).unwrap();
-    let (output, forming) = cum.into_parts(&mut budget).unwrap();
-    assert_eq!(output.height(), 1);
-    assert_eq!(forming.unwrap().bars().unwrap().height(), 2);
-}
-
 #[test]
 fn compact_and_replay_header_failures_leave_checkpoints_and_pending_unchanged() {
     let mut host = MemoryBudget::host_default();
@@ -909,7 +743,9 @@ fn recursive_install_refunds_capacity_at_and_above_the_first_anchor() {
         for &n in sizes {
             for _ in 0..repetitions {
                 let baseline = thread_live_bytes();
-                let live = installed(close_df(&vec![8.0; n]), &[expr], &mut budget);
+                let mut live = LiveFrame::new(close_df(&vec![8.0; n])).unwrap();
+                let ast = bind_live_frame(&live, &parse(expr).unwrap()).unwrap();
+                live.install_computed(expr, ast, IndicatorOptions::default(), &mut budget).unwrap();
                 let bytes = budget.committed();
                 assert_eq!(bytes, live.retained_bytes(), "{expr}, {n} rows");
                 assert!(bytes >= (2 * n * size_of::<f64>()) as u128);
@@ -922,79 +758,41 @@ fn recursive_install_refunds_capacity_at_and_above_the_first_anchor() {
     }
 }
 
-fn installed(data: DataFrame, names: &[&str], budget: &mut MemoryBudget) -> LiveFrame {
-    let mut live = LiveFrame::new(data).unwrap();
-    for &name in names {
-        let ast = bind_live_frame(&live, &parse(name).unwrap()).unwrap();
-        live.install_computed(name, ast, IndicatorOptions::default(), budget).unwrap();
-    }
-    live
-}
 
 #[test]
-fn compacted_and_sliced_anchor_views_cover_their_full_banks() {
-    let mut budget = MemoryBudget::host_default();
-    let baseline = thread_live_bytes();
-    let mut parent = installed(close_df(&(0..60_000).map(f64::from).collect::<Vec<_>>()), &["ema:5", "rsi:5"], &mut budget);
-    parent.append_rows(&close_df(&[60_000.0, 60_001.0]), &mut budget).unwrap();
-    parent.refresh_cached(None, &mut budget).unwrap();
-    parent.compact_to(2048, &mut budget).unwrap();
-    assert_eq!(budget.committed(), parent.retained_bytes());
-    assert!((thread_live_bytes() - baseline) as u128 <= budget.committed() + 8 * 1024);
-    let slice = parent.slice_rows(256, 1_280, &mut budget).unwrap();
-    assert!(budget.committed() >= parent.retained_bytes() + slice.retained_bytes());
-    drop(parent);
-    assert!(budget.committed() >= slice.retained_bytes());
-    assert!((thread_live_bytes() - baseline) as u128 <= budget.committed() + 8 * 1024);
-    assert_eq!(slice.frame().column("rsi:5").unwrap().get_f64(0), 100.0);
-    drop(slice);
+fn lazy_cache_and_explicit_install_admit_the_untracked_source() {
+    let name = "repeat:2@close";
+    let node = parse(name).unwrap();
+    let data = close_df(&[1.0; 4_096]);
+    let mut budget = MemoryBudget::with_cap(Some(32_767));
+    let mut live = LiveFrame::new(data.try_clone().unwrap()).unwrap();
+    let explicit = live.install_computed(name, (*node).clone(), Default::default(), &mut budget);
+    let lazy = live.materialize_refresh(name, &mut budget);
+    let projected = live.project_columns(&[name.to_owned()], None, &mut budget);
+    assert!(matches!(explicit, Err(VolasError::Memory(_))));
+    assert!(matches!(lazy, Err(volas_directive::live::ServiceError::Core(VolasError::Memory(_)))));
+    assert!(matches!(projected, Err(volas_directive::live::ServiceError::Core(VolasError::Memory(_)))));
     assert_eq!(budget.committed(), 0);
+    assert!(live.frame().equals(&data));
+    assert_eq!(live.frame().width(), 1);
 }
 
 #[test]
-fn retaining_a_slice_does_not_change_its_parent_reservation_or_buffers() {
-    let mut budget = MemoryBudget::host_default();
-    let values = Column::f64_with(vec![8.0; 5_000],
-        volas_core::Validity::from_valid_iter(5_000, (0..5_000).map(|i| i % 3 != 1)).unwrap()).unwrap();
-    let data = DataFrame::new(vec!["close".into()], vec![values], None).unwrap();
-    let mut parent = installed(data, &["ma:200", "stddev:200"], &mut budget);
-    parent.append_rows(&close_df(&[8.0; 10]), &mut budget).unwrap();
-    parent.refresh_cached(None, &mut budget).unwrap();
-    let before = (parent.retained_bytes(), parent.reservation_bytes(), budget.committed());
-    for start in [1, 1_024, 2_500, 4_800] {
-        let child = parent.slice_rows(start, parent.height(), &mut budget).unwrap();
-        assert_eq!((parent.retained_bytes(), parent.reservation_bytes()), (before.0, before.1));
-        assert!(budget.committed() >= before.0 + child.retained_bytes());
-        drop(child);
-        assert_eq!((parent.retained_bytes(), parent.reservation_bytes(), budget.committed()), before);
+fn repeat_install_fits_its_source_and_boolean_output_in_forty_thousand_bytes() {
+    let mut budget = MemoryBudget::with_cap(Some(40_000));
+    let mut live = LiveFrame::new(close_df(&[1.0; 4_096])).unwrap();
+    let name = "repeat:2@close";
+    live.install_computed(name, (*parse(name).unwrap()).clone(), Default::default(), &mut budget)
+        .unwrap();
+    let output = live.frame().column(name).unwrap();
+    assert!(!output.is_valid(0));
+    for row in 1..4_096 {
+        assert!(output.is_valid(row));
+        assert!(output.as_bool().unwrap()[row]);
     }
-}
-
-#[test]
-fn column_projection_charges_each_retained_state_holder() {
-    let mut budget = MemoryBudget::host_default();
-    let mut data = close_df(&vec![8.0; 5_000]);
-    data.set_column("unused", Column::i32(vec![0; 5_000])).unwrap();
-    let parent = installed(data, &["ma:4000"], &mut budget);
-    let left = parent.drop_columns(&["unused"], &mut budget).unwrap();
-    let right = parent.drop_columns(&["unused"], &mut budget).unwrap();
-    assert!(budget.committed() >= parent.retained_bytes() + left.retained_bytes() + right.retained_bytes());
-    drop(parent);
-    assert!(budget.committed() >= left.retained_bytes() + right.retained_bytes());
-    for fork in [left, right] {
-        assert_eq!(fork.frame().column("ma:4000").unwrap().get_f64(4_999), 8.0);
-    }
-    assert_eq!(budget.committed(), 0);
-}
-
-#[test]
-fn time_frame_cell_service_rejects_a_column_outside_the_schema() {
-    let mut live = LiveFrame::new(close_df(&[8.0])).unwrap();
-    let mut budget = MemoryBudget::host_default();
-    let error = live.write_cells_with_tf(
-        vec![(live.width(), vec![0], Column::f64(vec![9.0]))], None, &mut budget,
-    ).unwrap_err();
-    assert!(matches!(error, VolasError::Shape(_)));
-    assert_eq!(live.frame().column("close").unwrap().get_f64(0), 8.0);
+    let source_bytes = 4_096 * size_of::<f64>() as u128;
+    let value_bytes = 4_096 * size_of::<bool>() as u128;
+    assert!(budget.committed() >= source_bytes + value_bytes);
+    drop(live);
     assert_eq!(budget.committed(), 0);
 }

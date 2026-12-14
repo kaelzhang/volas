@@ -1,4 +1,4 @@
-"""Pickle state validation, NumPy import and export, and exception mapping."""
+"""CSV missing markers, pickle state validation, and NumPy interchange."""
 
 import os
 import pickle
@@ -152,3 +152,42 @@ def test_pickle_roundtrip_windowed_frame():
     df = volas.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, window=3, max_lookback=1)
     restored = pickle.loads(pickle.dumps(df))
     assert restored["close"].to_list() == [2.0, 3.0, 4.0]
+
+
+def test_csv_custom_missing_marker_must_be_configured_on_read(tmp_path):
+    marker = "MISSING_CUSTOM"
+    path = tmp_path / "custom.csv"
+    frame = volas.DataFrame({"a": [1, None, 3], "s": ["x", None, marker]})
+    frame.to_csv(path, index=False, na_rep=marker)
+    assert path.read_bytes() == b"a,s\n1,x\nMISSING_CUSTOM,MISSING_CUSTOM\n3,MISSING_CUSTOM\n"
+
+    untreated = volas.read_csv(path)
+    assert untreated["a"].to_list() == ["1", marker, "3"]
+    assert untreated["s"].to_list() == ["x", marker, marker]
+
+    decoded = volas.read_csv(path, keep_default_na=False, na_values=[marker])
+    assert decoded["a"].dtype == "int64"
+    assert decoded["a"].to_list() == [1, volas.NA, 3]
+    assert decoded["s"].to_list() == ["x", volas.NA, volas.NA]
+
+
+def test_csv_string_index_labels_follow_read_missing_markers(tmp_path):
+    path = tmp_path / "labels.csv"
+    for label, default_missing in [("", True), ("NA", True), ("MISSING_CUSTOM", False)]:
+        frame = volas.DataFrame({"x": [4, 7]}, index=[label, "ok"])
+        frame.to_csv(path)
+        if default_missing:
+            with pytest.raises(ValueError, match="missing"):
+                volas.read_csv(path, index_col=0)
+        else:
+            assert volas.read_csv(path, index_col=0).index.tolist() == [label, "ok"]
+
+        if not label:
+            with pytest.raises(ValueError, match="missing"):
+                volas.read_csv(path, index_col=0, keep_default_na=False)
+        else:
+            recovered = volas.read_csv(path, index_col=0, keep_default_na=False)
+            assert recovered.index.tolist() == [label, "ok"]
+            assert recovered["x"].to_list() == [4, 7]
+            with pytest.raises(ValueError, match="missing"):
+                volas.read_csv(path, index_col=0, keep_default_na=False, na_values=[label])

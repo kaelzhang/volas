@@ -460,7 +460,15 @@ def test_bitwise_ops_with_0d_masked_scalars():
             assert res.dtype == s.dtype
             assert res.to_list() == [volas.NA, volas.NA]
 
+    for s, mask in ((sb, np.ma.array(True, mask=True, dtype=bool)),
+                    (si, np.ma.array(1, mask=True, dtype=np.int64)),
+                    (si32, np.ma.array(1, mask=True, dtype=np.int32))):
+        for result in (s ^ mask, mask ^ s):
+            assert result.dtype == s.dtype
+            assert result.to_list() == [volas.NA, volas.NA]
+
     non_bitwise = [
+        np.ma.array(object(), mask=True, dtype=object),
         np.ma.array(1.0, mask=True, dtype="float64"),
         np.ma.array(1.0, mask=True, dtype="float32"),
         np.ma.array("x", mask=True, dtype="U4"),

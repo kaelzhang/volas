@@ -1,3 +1,4 @@
+use crate::raw::raw_tests::kernel_contract_matrix::{capture_average_steps};
 use super::*;
 use crate::indicators as prod;
 use crate::raw::codec_test_support::{capture_words, capture_words_with, workspace};
@@ -74,7 +75,7 @@ fn a_trima_checkpoint_without_the_numerator_is_declined() {
     let data = [1.0; 16];
     let stage = super::super::MaStage::new(5, 5).unwrap();
     let spill = volas_numeric::SpillBudget::new(1 << 20);
-    let mut checkpoint = stage.state(15, 0, |j| data[j], &spill).unwrap();
+    let mut checkpoint = capture_average_steps(&stage, 15, 0, |j| data[j], &spill).unwrap();
     checkpoint.truncate(3 * kernels::SMA_STATE);
     let mut next = [42.0; TRIMA_STATE_WORDS];
     assert!(!stage.admits_state(&checkpoint));
@@ -94,7 +95,7 @@ fn a_trima_state_whose_delayed_slide_claims_a_clean_window_before_its_rows_is_de
         let (a, b) = trima_windows(period);
         let spill = volas_numeric::SpillBudget::new(1 << 20);
         for row in b..a + b - 1 {
-            let own = stage.state(row, 0, |j| data[j], &spill).unwrap();
+            let own = capture_average_steps(&stage, row, 0, |j| data[j], &spill).unwrap();
             let lag = 2 * kernels::SMA_STATE;
             assert!(own[lag + 2] > 0.0, "period {period} row {row}: its own slide counts the missing rows");
             let mut forged = own.clone();
@@ -130,7 +131,7 @@ fn trima_step_resumes_inexact_three_word_inner_window_without_residual() {
     let spill = volas_numeric::SpillBudget::new(1 << 20);
     // Resume from k=11 (before win5 leaves outer window) and k=15 (right when s_lag holds win5).
     for split in [11usize, 15] {
-        let mut state = stage.state(split, 0, |j| data[j], &spill).unwrap();
+        let mut state = capture_average_steps(&stage, split, 0, |j| data[j], &spill).unwrap();
         let mut next = state.clone();
         for (row, &want) in batch.iter().enumerate().skip(split) {
             let got = stage.step(row, |j| data[j], &state, &mut next, &spill).unwrap().unwrap();

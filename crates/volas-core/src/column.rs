@@ -14,7 +14,7 @@ use crate::buffer::Buffer;
 use crate::datetime;
 use crate::dtype::DType;
 use crate::error::{Result, VolasError};
-use crate::missing::{FloatFacts, InputFact};
+use crate::missing::FloatFacts;
 use crate::numeric::{
     binary_supertype, cmp_i64_f64, exact_into, fits, i64_to_f64_exact, in_f64_domain,
     outside_f64_domain, overflow, ExactConverted, ExactTarget, ExactValue, Numeric,
@@ -360,21 +360,6 @@ impl Column {
         Ok(())
     }
 
-    /// Convert a validated non-null label column into an [`crate::IndexKind`] without copying.
-    pub(crate) fn to_index_kind(&self, tz: crate::Tz) -> Result<crate::IndexKind> {
-        Ok(match &self.data {
-            ColumnValues::Datetime(v) => crate::IndexKind::Datetime(v.clone(), tz),
-            ColumnValues::I64(v) => crate::IndexKind::Int64(v.clone()),
-            ColumnValues::I32(v) => {
-                let mut labels = crate::reserve_rows::<i64>(v.len(), "integer index labels")?;
-                labels.extend(v.iter().copied().map(i64::from));
-                crate::IndexKind::Int64(labels.into())
-            }
-            ColumnValues::Str(v) => crate::IndexKind::Str(v.clone()),
-            _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
-        })
-    }
-
     /// Publish `f64` values already allocated under `slot` with a leading
     /// `missing` warm-up prefix, without another allocation. The first clone or
     /// export can share the values in place.
@@ -586,108 +571,6 @@ impl Column {
         if let ColumnValues::Str(v) = &self.data { Some(v.get(i)) } else { None }
     }
 
-    /// Borrow the underlying epoch-ns slice, if this is a `Datetime` column.
-    pub fn as_datetime(&self) -> Option<&[i64]> {
-        if let ColumnValues::Datetime(v) = &self.data { Some(v.as_slice()) } else { None }
-    }
-
-    /// Whether any valid float cell contains an IEEE NaN.
-    #[doc(hidden)]
-    pub fn has_nan(&self) -> bool {
-        let valid = &self.validity;
-        match &self.data {
-            ColumnValues::F64(v) if valid.has_nulls() => v.valid_float_facts(valid).has_nan(),
-            ColumnValues::F32(v) if valid.has_nulls() => v.valid_float_facts(valid).has_nan(),
-            ColumnValues::F64(v) => self.known_has_nan().unwrap_or_else(|| v.has_nan()),
-            ColumnValues::F32(v) => self.known_has_nan().unwrap_or_else(|| v.has_nan()),
-            _ => false,
-        }
-    }
-
-    /// The NaN fact when already known for the valid cells.
-    #[doc(hidden)]
-    pub fn known_has_nan(&self) -> Option<bool> {
-        let valid = &self.validity;
-        match &self.data {
-            ColumnValues::F64(v) if valid.has_nulls() => v.known_valid_float_facts(valid).map(|facts| facts.has_nan())
-                .or_else(|| v.known_has_nan().filter(|has_nan| !has_nan)),
-            ColumnValues::F32(v) if valid.has_nulls() => v.known_valid_float_facts(valid).map(|facts| facts.has_nan())
-                .or_else(|| v.known_has_nan().filter(|has_nan| !has_nan)),
-            ColumnValues::F64(v) => v.known_has_nan().or_else(|| {
-                v.known_valid_float_facts(valid).map(|facts| facts.has_nan())
-            }),
-            ColumnValues::F32(v) => v.known_has_nan().or_else(|| {
-                v.known_valid_float_facts(valid).map(|facts| facts.has_nan())
-            }),
-            _ => Some(false),
-        }
-    }
-
-    pub(super) fn valid_float_at(&self, row: usize) -> Option<f64> {
-        if !self.is_valid_in_bounds(row) { return None; }
-        match &self.data {
-            ColumnValues::F64(v) => Some(v[row]),
-            ColumnValues::F32(v) => Some(f64::from(v[row])),
-            _ => None,
-        }
-    }
-
-    /// An input column's numeric fact, learning it on the first query.
-    #[doc(hidden)]
-    pub fn input_fact(&self) -> InputFact {
-        let valid = &self.validity;
-        match &self.data {
-            ColumnValues::F64(v) if valid.has_nulls() => v.valid_float_facts(valid).input_fact(),
-            ColumnValues::F32(v) if valid.has_nulls() => v.valid_float_facts(valid).input_fact(),
-            ColumnValues::F64(v) => self.known_input_fact().unwrap_or_else(|| v.input_fact()),
-            ColumnValues::F32(v) => self.known_input_fact().unwrap_or_else(|| v.input_fact()),
-            _ => InputFact::Bounded,
-        }
-    }
-
-    /// Also establish a lower bound on nonzero values, remembering it on demand.
-    #[doc(hidden)]
-    pub fn input_fact_with_floor(&self) -> InputFact {
-        let valid = &self.validity;
-        match &self.data {
-            ColumnValues::F64(v) if valid.has_nulls() => { v.valid_float_facts(valid).input_fact_with_floor() }
-            ColumnValues::F32(v) if valid.has_nulls() => { v.valid_float_facts(valid).input_fact_with_floor() }
-            ColumnValues::F64(v) => v.known_valid_float_facts(valid).map_or_else( || v.input_fact_with_floor(),
-                |facts| facts.input_fact_with_floor(),
-            ),
-            _ => match self.input_fact() { InputFact::Bounded => InputFact::WithinBand, fact => fact, },
-        }
-    }
-
-    /// The numeric input fact already known for a column, without a scan.
-    #[doc(hidden)]
-    pub fn known_input_fact(&self) -> Option<InputFact> {
-        let valid = &self.validity;
-        match &self.data {
-            ColumnValues::F64(v) if valid.has_nulls() => v.known_valid_float_facts(valid)
-                .map(|facts| facts.input_fact()),
-            ColumnValues::F32(v) if valid.has_nulls() => v.known_valid_float_facts(valid)
-                .map(|facts| facts.input_fact()),
-            ColumnValues::F64(v) => v.known_input_fact().or_else(|| {
-                v.known_valid_float_facts(valid).map(|facts| facts.input_fact())
-            }),
-            ColumnValues::F32(v) => v.known_input_fact().or_else(|| {
-                v.known_valid_float_facts(valid).map(|facts| facts.input_fact())
-            }),
-            _ => Some(InputFact::Bounded),
-        }
-    }
-
-    /// Whether an input column has a valid NaN or infinity.
-    #[doc(hidden)]
-    pub fn has_nonfinite(&self) -> bool { self.input_fact() == crate::missing::InputFact::NonFinite }
-
-    /// Whether any input is non-finite, when already known without scanning.
-    #[doc(hidden)]
-    pub fn known_has_nonfinite(&self) -> Option<bool> {
-        self.known_input_fact().map(|fact| fact == crate::missing::InputFact::NonFinite)
-    }
-
     /// Materialize the default float64 export. A present int64 or datetime epoch
     /// nanosecond count that float64 cannot hold exactly raises [`VolasError::PrecisionLoss`].
     /// Bool becomes 0/1, and null / NaT or string values become NaN.
@@ -889,3 +772,5 @@ pub use plan::{
     plan_astype_unbuilt, plan_cast_unbuilt, plan_column_op, AdmittedColumnOps, ArithOp, ColumnOp,
     ColumnOpAction, ColumnOpPlan, OperandShape, UnaryOp,
 };
+
+mod storage;

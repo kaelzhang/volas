@@ -13,6 +13,8 @@ use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 
 use crate::align::{present, View};
 use crate::arrow_error;
+use crate::request::{column_schema, ColumnSchema};
+pub use crate::request::schema_dtype;
 use crate::import::{materialize_column, ImportBudget, Imported};
 use crate::{BudgetImportOptions, ImportOptions};
 
@@ -579,33 +581,7 @@ pub(crate) unsafe fn column_from_c_capsules_with(
 /// known, exactly, before anything is allocated.
 pub struct ArrowInput {
     imported: Imported,
-    dtype: volas_core::DType,
-}
-
-/// Derive the target volas `DType` from an Arrow C-Data schema, enforcing the
-/// same schema validation and Decimal128/256 rules as column import.
-///
-/// # Safety
-/// `schema` is null or points to a live `ArrowSchema` struct (the producer's, which
-/// this only reads); alignment and release status are validated before dereferencing.
-/// Any non-null aligned live schema must conform to the Arrow C Data Interface
-/// specification (valid NUL-terminated `format` strings and `children`/`dictionary`
-/// pointers).
-pub unsafe fn schema_dtype(schema: *const FFI_ArrowSchema) -> Result<volas_core::DType> {
-    check_schema(schema, SchemaKind::Column)?;
-    let node = SchemaNode::read(live_schema(schema)?)?;
-    let leaf = match node.dictionary {
-        Some(values) => SchemaNode::read(values)?,
-        None => node,
-    };
-    format_spec(leaf.format.as_bytes())
-        .and_then(|spec| spec.dtype)
-        .ok_or_else(|| {
-            VolasError::UnsupportedDType(format!(
-                "unsupported Arrow column format {:?}",
-                leaf.format
-            ))
-        })
+    schema: ColumnSchema,
 }
 
 impl ArrowInput {
@@ -633,7 +609,7 @@ impl ArrowInput {
         if array.is_null() || (*array).is_released() {
             return Err(released("array"));
         }
-        let dtype = schema_dtype(schema)?;
+        let classification = column_schema(schema)?;
         let (at, to) = (array as usize, schema as usize);
         if at < to.saturating_add(size_of::<FFI_ArrowSchema>())
             && to < at.saturating_add(size_of::<FFI_ArrowArray>())
@@ -649,7 +625,7 @@ impl ArrowInput {
         check_array(&array, &*schema)?;
         Ok(Self {
             imported: Imported::foreign(from_ffi(array, &*schema).map_err(arrow_error)?)?,
-            dtype,
+            schema: classification,
         })
     }
 
@@ -660,7 +636,30 @@ impl ArrowInput {
 
     /// The volas dtype this admitted Arrow column imports as (derived from `format_spec`).
     pub fn dtype(&self) -> volas_core::DType {
-        self.dtype
+        self.schema.dtype()
+    }
+
+    pub fn schema(&self) -> ColumnSchema {
+        self.schema
+    }
+
+    /// Validate a schema-only capsule by the same rules as an imported array.
+    ///
+    /// # Safety
+    /// See [`schema_dtype`].
+    pub unsafe fn classify_schema(schema: *const FFI_ArrowSchema) -> Result<ColumnSchema> {
+        column_schema(schema)
+    }
+
+    /// Read unsigned comparison probes without applying the signed storage bound.
+    pub fn uint64_probes(&self) -> impl Iterator<Item = Result<Option<u64>>> + '_ {
+        let data = self.imported.data();
+        (0..data.len()).map(move |row| {
+            if !self.schema.is_uint64() {
+                return Err(VolasError::Value("expected an Arrow UInt64 probe".into()));
+            }
+            crate::chunks::uint64_probe_at(&data, row)
+        })
     }
 
     pub(crate) fn imported(&self) -> &Imported {

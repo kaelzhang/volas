@@ -55,9 +55,9 @@ pub(super) fn window(ops: &Operands<'_>, request: WindowRequest) -> Result<Colum
 }
 
 #[expect(clippy::ptr_arg, reason = "budgeting depends on whether the operand owns its column")]
-pub(super) fn owned_bytes(input: &std::borrow::Cow<'_, Column>) -> u128 {
+pub(crate) fn owned_bytes(input: &std::borrow::Cow<'_, Column>) -> u128 {
     match input {
-        std::borrow::Cow::Owned(column) => column.storage_bytes(),
+        std::borrow::Cow::Owned(column) => column.allocated_bytes(),
         std::borrow::Cow::Borrowed(_) => 0,
     }
 }
@@ -168,7 +168,9 @@ mod tests {
                     let infinite = eval(&inf);
                     let poisoned = eval(&nan);
                     let first_read = if matches!(slot, 0 | 3) { lane } else { 80 };
+                    let expected = [inf[3][lane] > inf[0][lane], inf[3][lane] < inf[0][lane]];
                     for k in 0..2 {
+                        assert_eq!(infinite[k][lane], Some(expected[k]));
                         assert_eq!(infinite[k][..first_read], baseline[k][..first_read]);
                         assert_eq!(poisoned[k][..first_read], baseline[k][..first_read]);
                         if matches!(slot, 0 | 3) {

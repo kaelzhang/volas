@@ -89,7 +89,7 @@ fn float_select_converts_only_the_picked_cells() {
     assert!(matches!(select_aligned(&st, &[false], &Column::f64(vec![0.5])), Err(VolasError::DType(_))));
     // fillna promoting an int column to float is lossless too
     let holes = Column::i64_masked(vec![B, 0], Validity::from_valid_iter(2, [true, false]).unwrap());
-    assert!(holes.fillna(0.5).is_err());
+    assert!(fill_numeric_cell(&holes, 0.5).is_err());
 }
 
 #[test]
@@ -128,4 +128,15 @@ fn change_detection_compares_present_bits_and_ignores_missing_payloads() {
     ] {
         assert!(!a.equals_exact(&b) && !b.equals_exact(&a));
     }
+}
+
+fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
+    use crate::column::selection::{Keep, Replacement, Selection};
+    let cell = Column::f64(vec![value]);
+    Selection::new(
+        source,
+        Keep::ValidOrBeyondLimit { limit: None },
+        Replacement::Cell(&cell),
+    )?
+    .execute(&mut crate::MemoryBudget::host_default())
 }

@@ -187,7 +187,7 @@ fn rvi_signal_wide_with(
             return Ok(resume::swma4_wide(rows));
         }
     }
-    sum.divided_by(Wide::of(6.0), Some(spill)).map_err(memory)
+    sum.divided_by(Wide::of(6.0), spill).map_err(memory)
 }
 
 volas_numeric::fma_dispatch! {

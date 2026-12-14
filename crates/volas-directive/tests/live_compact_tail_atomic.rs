@@ -738,7 +738,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
         .unwrap(),
     )
     .unwrap()
-    .with_continuation(cont, |_| Ok((ema_ast.clone(), reach_car)), |_, _| true)
+    .with_continuation(cont, |_| Ok((ema_ast.clone(), reach_car)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
 
     restored

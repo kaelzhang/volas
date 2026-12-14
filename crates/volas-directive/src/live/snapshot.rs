@@ -233,6 +233,8 @@ impl LiveFrame {
         continuation: LiveContinuation,
         bind: impl Fn(&str) -> Result<(Ast, Reach)>,
         admits: impl Fn(&Ast, Carried<'_>) -> bool,
+        reservation: volas_core::materialization::MemoryReservation,
+        budget: &mut MemoryBudget,
     ) -> Result<LiveFrame> {
         let LiveContinuation {
             origin,
@@ -259,6 +261,8 @@ impl LiveFrame {
         source_history
             .validate(retained_start..held_end)
             .map_err(|error| LiveContinuation::refuse(error.detail()))?;
+        let preadmitted = reservation.is_tracked_by(budget);
+        self.adopt_reservation(Some(reservation), budget)?;
         let names = self.frame.names();
         let cols = self.frame.columns();
         let data: HashSet<String> = {
@@ -281,7 +285,6 @@ impl LiveFrame {
             };
             held[position] = Some(column);
         }
-        let mut budget = MemoryBudget::host_default();
         if lead_rows > 0 {
             let unheld = LiveContinuation::unheld_lead_bytes(
                 lead_rows,
@@ -382,7 +385,11 @@ impl LiveFrame {
                 }
                 if let Some(point) = &column.checkpoint {
                     let binding = point.binding();
-                    let matches_checkpoint = binding.key == column.binding_key
+                    let same_key = binding.key == column.binding_key
+                        || (stale_by_write && crate::exec_resume::history::same_binding_lineage(
+                            &column.binding_key, &binding.key,
+                        ));
+                    let matches_checkpoint = same_key
                         && binding.options == column.options
                         && crate::exec_resume::history::checkpoint_history_start_matches(&directive, point, column.since)
                         && source_history.proves(binding)
@@ -394,14 +401,13 @@ impl LiveFrame {
                         return Err(field("checkpoint.raw"));
                     }
                     if point.state.is_none()
-                        && (point.raw_rows != binding.covered.len()
-                            || !point.raw.iter().all(|(col_name, col)| {
+                        && !point.raw.iter().all(|(col_name, col)| {
                                 data.contains(col_name)
                                     && self
                                         .frame
                                         .column_pos(col_name)
                                         .is_some_and(|pos| history[pos].admit(col).is_ok())
-                            }))
+                            })
                     {
                         return Err(field("checkpoint.raw"));
                     }
@@ -451,10 +457,24 @@ impl LiveFrame {
                     record.words
                 })
             });
-            let [state, state_before_last] =
-                StateBuffer::word_pair_in_budget([state, before], 0, &mut budget)?;
+            let mut workspace = budget.workspace("restore endpoint state").sub_budget(1, 0)?;
+            let [state, state_before_last] = if preadmitted {
+                let bytes = StateBuffer::word_pair_bytes([state.as_ref(), before.as_ref()]);
+                let reserved = self.reservation.bytes();
+                let stage = self.reservation.stage_growth(budget, height, reserved, "restored frame")?;
+                let mut prepaid = stage.mutation_budget(budget, reserved.saturating_sub(bytes));
+                StateBuffer::word_pair_in_budget([state, before], 0, &mut prepaid)?
+            } else {
+                StateBuffer::word_pair_in_budget([state, before], 0, &mut workspace)?
+            };
             let state_bindings =
-                super::state_binding::own_state_proofs_in(state_bindings, &budget)?;
+                super::state_binding::own_state_proofs_in(state_bindings, &workspace)?;
+            let endpoints = if preadmitted { 0 } else {
+                StateBuffer::resident_bytes([state.as_ref(), state_before_last.as_ref()])
+            };
+            let proofs = if state_bindings.is_some() { super::state_binding::STATE_PROOF_BYTES } else { 0 };
+            let bytes = self.reservation.bytes().saturating_add(endpoints).saturating_add(proofs);
+            self.reservation.try_resize(budget, height, bytes, "restore endpoint state")?;
             let checkpoint_lead_rows = checkpoint
                 .as_ref()
                 .map(|point| point.lead_rows_required(&directive))
@@ -462,10 +482,21 @@ impl LiveFrame {
                 .unwrap_or(0);
             let checkpoint = checkpoint
                 .map(|mut point| {
+                    let mut workspace = budget.workspace("restore checkpoint").sub_budget(1, 0)?;
                     if point.binding().covered.end < held_end {
-                        point.set_phase_in(CheckpointPhase::Closed, &mut budget)?;
+                        point.set_phase_in(CheckpointPhase::Closed, &mut workspace)?;
                     }
-                    CheckpointRef::admit_owned(point, 0, &mut budget)
+                    let payload = point.allocated_bytes();
+                    let credit = point.state.as_ref().map_or(0, |words| words.charged_state_bytes(budget));
+                    let (point, added) = if preadmitted {
+                        (CheckpointRef::admit_staged(point, &mut workspace)?, 0)
+                    } else {
+                        (CheckpointRef::admit_owned(point, 0, &mut workspace)?, payload.saturating_sub(credit))
+                    };
+                    let bytes = self.reservation.bytes().saturating_add(added)
+                        .saturating_add(CheckpointRef::HEADER_BYTES as u128);
+                    self.reservation.try_resize(budget, height, bytes, "restore checkpoint")?;
+                    Ok::<_, VolasError>(point)
                 })
                 .transpose()?;
             restored.insert(
@@ -502,6 +533,7 @@ impl LiveFrame {
         if lead_rows > 0 {
             self.lead = Some(Lead::holding(self.frame.name_to_idx_arc(), held, lead_rows));
         }
+        self.sync_reservation(budget)?;
         Ok(self)
     }
 }

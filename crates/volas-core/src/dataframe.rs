@@ -10,7 +10,6 @@ use crate::materialization::MemoryBudget;
 use crate::seeded_hash::SeededHashMap;
 use crate::series::Series;
 
-use admit_prepare::ResidentCapacity;
 
 /// Memory layout mode for [`DataFrame::slice_rows`] and
 /// [`DataFrame::slice_rows_in_budget`].
@@ -71,78 +70,6 @@ impl DataFrame {
         }
     }
 
-    /// Exact byte footprint of materializing the distinct columns and index of this frame
-    /// (logical length only, excluding spare backing capacity).
-    #[doc(hidden)]
-    pub fn storage_bytes(&self) -> u128 {
-        crate::column::capacity::distinct_column_bytes(self.columns.iter(), Column::storage_bytes)
-            .saturating_add(self.index.slice_bytes(0, self.index.len()))
-    }
-
-    /// Capacity of the distinct backing column and index allocations currently held by this frame.
-    #[doc(hidden)]
-    pub fn allocated_bytes(&self) -> u128 {
-        Self::allocated_storage_bytes(&self.columns, Some(self.index.as_ref()))
-    }
-
-    #[doc(hidden)]
-    pub fn allocated_storage_bytes<'a>(
-        columns: impl IntoIterator<Item = &'a Column>,
-        index: Option<&crate::Index>,
-    ) -> u128 {
-        let mut capacity = ResidentCapacity::default();
-        for col in columns {
-            col.visit_resident_allocations(|id, bytes| capacity.add(id, bytes));
-        }
-        if let Some(index) = index {
-            index.visit_resident_allocations(|id, bytes| capacity.add(id, bytes));
-        }
-        capacity.total
-    }
-
-    /// Backing capacity after appending validated incoming rows, optionally
-    /// replacing the last row with the first incoming row.
-    #[doc(hidden)]
-    pub fn allocated_bytes_after_growth(&self, incoming: &DataFrame, replaces_last: bool) -> Result<u128> {
-        self.row_growth_capacity(incoming, replaces_last, false)
-    }
-
-    /// Peak backing capacity while preparing the same row mutation.
-    #[doc(hidden)]
-    pub fn growth_peak_bytes(&self, incoming: &DataFrame, replaces_last: bool) -> Result<u128> {
-        self.row_growth_capacity(incoming, replaces_last, true)
-    }
-
-    fn row_growth_capacity(&self, incoming: &DataFrame, replaces_last: bool, peak: bool) -> Result<u128> {
-        let added = incoming.height.saturating_sub(usize::from(replaces_last));
-        let replaces = replaces_last && incoming.height != 0 && self.height != 0;
-        let role = "frame row growth";
-        let len = self.height.checked_add(added)
-            .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
-        crate::index::admit_rows(len)?;
-        let mut capacity = ResidentCapacity::default();
-        let mut add = |id, current, grown: Option<u128>| {
-            if peak || grown.is_none() {
-                capacity.add(id, current);
-            }
-            capacity.total += grown.unwrap_or(0);
-        };
-        let leads = self.leads_with(incoming);
-        for (pos, col) in self.columns.iter().enumerate() {
-            if added == 0 && !replaces {
-                col.visit_resident_allocations(|id, bytes| add(id, bytes, None));
-            } else {
-                let source = Self::source_of(&self.names[pos], pos, incoming, leads)
-                    .map(|j| &incoming.columns[j]);
-                col.visit_frame_growth(added, source, replaces, peak, &mut add)?;
-            }
-        }
-        self.index.visit_frame_growth(
-            incoming.index(), added, replaces, Arc::strong_count(&self.index) > 1,
-            |id, current, grown| add(id, current, (grown > 0).then_some(grown)),
-        )?;
-        Ok(capacity.total)
-    }
 }
 
 /// The layout every column a frame admits must hold (its validity covers its values,
@@ -413,6 +340,37 @@ impl DataFrame {
         Ok(())
     }
 
+    /// Stage only the validity buffer when a scalar write can reuse its values.
+    #[doc(hidden)]
+    pub fn stage_scalar_validity(
+        &self,
+        pos: usize,
+        row: usize,
+        missing: bool,
+        resident: u128,
+        workspace: &crate::materialization::AdmittedWorkspace,
+    ) -> Result<Option<(crate::Validity, u128)>> {
+        let column = &self.columns[pos];
+        if column.scatter_value_growth_bytes(row)? != 0 {
+            return Ok(None);
+        }
+        let bytes = column.validity().scatter_growth_bytes_after_clone(self.height, row, missing)?;
+        let (plan, slot) = crate::MaterializationPlan::single(
+            "scalar validity scatter", 1, crate::BufferKind::Overhead { bytes },
+        );
+        let mut admitted = plan.admit_in_workspace(workspace, resident)?;
+        let mut validity = column.validity().clone();
+        let staged = validity.stage_scatter_admitted(self.height, row, missing, &mut admitted, slot)?;
+        validity.install_staged(staged);
+        admitted.finish();
+        Ok(Some((validity, bytes)))
+    }
+
+    #[doc(hidden)]
+    pub fn publish_scalar_validity(&mut self, pos: usize, validity: crate::Validity) {
+        self.columns[pos].install_scalar_validity(validity);
+    }
+
     /// Write a single `value` into row `row` of column `pos` after
     /// [`prepare_column_scatter`](Self::prepare_column_scatter) and close its
     /// temporary growth flags, validating column/row bounds and dtype.
@@ -438,15 +396,6 @@ impl DataFrame {
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
-    }
-
-    /// Clear temporary growth flags on every column after a prepared append or
-    /// rollback.
-    #[doc(hidden)]
-    pub fn finish_growth(&mut self) {
-        for col in &mut self.columns {
-            col.finish_growth();
-        }
     }
 
     /// The shared row index.
@@ -705,7 +654,7 @@ impl DataFrame {
         let mut insert_or_mark = |row: usize, out: &mut [bool]| -> Result<()> {
             if used * 10 >= table.len() * 7 {
                 let next_cap = table.len().checked_mul(2).ok_or_else(|| {
-                    crate::materialization::reservation_error(n, "row_duplicated hash table")
+                    crate::materialization::capacity_overflow("row_duplicated hash table")
                 })?;
                 let bytes = (table.len() as u128)
                     .saturating_add(next_cap as u128)
@@ -827,6 +776,10 @@ impl crate::column::F64Export for RowMajorF64<'_> {
 
 mod admit;
 mod admit_prepare;
+
+#[doc(hidden)]
+pub(crate) mod metrics;
+pub use metrics::RowGrowthLayout;
 #[doc(hidden)]
 pub use admit_prepare::{FoldCleanup, FoldTargetPlan, PreparedRowAppend};
 mod cells;

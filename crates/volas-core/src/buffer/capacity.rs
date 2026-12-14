@@ -38,12 +38,12 @@ impl<T: Element + Clone> Buffer<T> {
     }
 
     /// Whether [`try_reserve_from`](Self::try_reserve_from) has nothing to do: this
-    /// view holds the spare for `additional` rows at the end of its allocation and no
-    /// other view or export can read rows `[from, len)` — the state every appended
-    /// bar after the first leaves behind.
+    /// view holds the spare for `additional` rows and the write can reuse its
+    /// allocation. The write can reclaim a published prefix after its last reader
+    /// drops. The mutable write path acquires the sole allocation before touching it.
     #[inline]
     pub(crate) fn is_reserved_from(&self, from: usize, additional: usize) -> bool {
-        self.has_tail(additional) && self.exclusive_from(from)
+        self.has_tail(additional) && (self.exclusive_from(from) || self.is_sole_owner())
     }
 
     /// Reserve via an [`crate::AdmittedPlan`] slot, auditing exact growth bytes in debug builds.
@@ -99,7 +99,7 @@ impl<T: Element + Clone> Buffer<T> {
         let total = source
             .len()
             .checked_add(spare)
-            .ok_or_else(|| crate::materialization::reservation_error(source.len(), "buffer slice values"))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("buffer slice values"))?;
         let nan = if self.nan_state() == NO_NAN {
             NO_NAN
         } else {
@@ -146,19 +146,33 @@ impl<T: Element + Clone> Buffer<T> {
     /// Bytes [`try_reserve_from`](Self::try_reserve_from) will require for its new
     /// backing capacity (`0` when this view already owns the tail and range).
     pub(crate) fn growth_bytes(&self, from: usize, additional: usize) -> crate::Result<u128> {
-        if self.is_reserved_from(from, additional) {
-            return Ok(0);
-        }
-        Ok(self.plan_growth(additional)?.bytes::<T>())
+        Ok(self.growth_replacement_bytes(from, additional, false)?.unwrap_or(0))
     }
 
     /// Bytes a reservation would require after cloning this view. The clone
     /// publishes every visible row, even if this view is currently the sole owner.
     pub(crate) fn growth_bytes_after_clone(&self, from: usize, additional: usize) -> crate::Result<u128> {
-        if from >= self.len && self.has_tail(additional) {
-            return Ok(0);
+        Ok(self.growth_replacement_bytes(from, additional, true)?.unwrap_or(0))
+    }
+
+    /// New backing capacity, including a copy that releases the old allocation
+    /// without allocating replacement storage.
+    pub(crate) fn growth_replacement_bytes(
+        &self, from: usize, additional: usize, cloned: bool,
+    ) -> crate::Result<Option<u128>> {
+        let reserved = if cloned {
+            from >= self.len && self.has_tail(additional)
+        } else {
+            self.is_reserved_from(from, additional)
+        };
+        if reserved {
+            return Ok(None);
         }
-        Ok(self.plan_growth_for_owner(additional, false)?.bytes::<T>())
+        let growth = self.plan_growth_for_owner(additional, !cloned && self.is_sole_owner())?;
+        Ok(match growth {
+            BufferGrowth::Reset => None,
+            growth => Some(growth.bytes::<T>()),
+        })
     }
 
     fn plan_growth(&self, additional: usize) -> crate::Result<BufferGrowth> {
@@ -184,7 +198,7 @@ impl<T: Element + Clone> Buffer<T> {
                 BufferGrowth::Grow(grow(capacity, needed))
             }
         } else {
-            BufferGrowth::Copy(if needed == 0 { 0 } else { grow(self.len, needed) })
+            BufferGrowth::Copy(if additional == 0 { needed } else { grow(self.len, needed) })
         })
     }
 

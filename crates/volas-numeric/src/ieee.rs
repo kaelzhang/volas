@@ -397,12 +397,6 @@ pub fn is_ordinary(x: f64) -> bool {
     (mag == 0) | (mag.wrapping_sub(LOW) <= HIGH - LOW)
 }
 
-/// Whether every value in `xs` satisfies [`is_ordinary`].
-#[inline]
-pub fn slice_is_ordinary(xs: &[f64]) -> bool {
-    xs.chunks(64)
-        .all(|block| block.iter().fold(true, |all, &x| all & is_ordinary(x)))
-}
 
 /// Single integer-range check for `MOMENT_LOW <= m2 <= MOMENT_HIGH`.
 /// Returns `false` for zero, negative values, infinities, and `NaN`.
@@ -636,8 +630,8 @@ mod tests {
         assert!(is_ordinary(ORDINARY_LOW) && is_ordinary(ORDINARY_HIGH));
         assert!(!is_ordinary(ORDINARY_LOW * 0.5) && !is_ordinary(ORDINARY_HIGH * 2.0));
         assert!(!is_ordinary(f64::NAN) && !is_ordinary(f64::INFINITY));
-        assert!(slice_is_ordinary(&[0.0, 1.0, -ORDINARY_HIGH]));
-        assert!(!slice_is_ordinary(&[1.0, ORDINARY_LOW * 0.5]));
+        assert!([0.0, 1.0, -ORDINARY_HIGH].iter().copied().all(is_ordinary));
+        assert!(![1.0, ORDINARY_LOW * 0.5].iter().copied().all(is_ordinary));
 
         assert!(is_moment_safe(MOMENT_LOW) && is_moment_safe(MOMENT_HIGH));
         assert!(!is_moment_safe(0.0) && !is_moment_safe(-1.0) && !is_moment_safe(f64::NAN));

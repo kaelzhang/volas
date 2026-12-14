@@ -1,7 +1,6 @@
-//! A directive's row-reach facts — its lookback (the rows before its first value), and
-//! the [`volas_core::Reach`] a cached column carries — derived from the specs of the
-//! commands in it ([`crate::spec::CommandSpec`]): each command line owns its lookback and
-//! history class, and this module only walks the tree.
+//! A directive's lookback for history retention and the [`volas_core::Reach`]
+//! its cached columns carry. [`crate::spec::CommandSpec`] owns each command
+//! line's lookback and history class, and this module composes those facts.
 
 use std::borrow::Cow;
 
@@ -46,13 +45,12 @@ fn command_of(node: &BoundNode) -> Option<(Cow<'_, CommandSpec>, Cow<'_, [ArgVal
 /// among its series operands; an operator takes the max of its operands plus the earlier
 /// rows it reads itself ([`crate::types::Op::lookback`]: a cross reads one). The sums
 /// saturate, and a bound directive's is at most [`crate::spec::MAX_LOOKBACK`].
+/// The default KDJ lines can publish on the first bar and use a 27-row lookback
+/// when sizing the retention margin.
 pub fn lookback(node: &Ast) -> usize { lookback_node(node.node()) }
 
-/// The rows a consumer reads to be past a warm-up of `lookback` rows with a margin: twice
-/// the rows through the first value, `2·(lookback + 1)`. The head a one-pass computation
-/// seeds on, the window a continuation or a stateless recompute reads, the tail a chain
-/// keeps, and the longest unseeded tail a state carries are all this span. Saturating:
-/// past `usize` it is every row there is.
+/// Retained evaluation span, `2 * (lookback + 1)` rows, saturated at `usize::MAX`.
+/// This supports warm evaluation, replay and retained continuation input.
 pub fn warm_span(lookback: usize) -> usize {
     lookback.saturating_add(1).saturating_mul(2)
 }
@@ -159,7 +157,7 @@ fn operand_lookback(series: &[BoundNode]) -> usize {
 
 /// The highest history class among a directive's commands (`History::Window` with none).
 /// A bare name is the command it binds to; an unbindable one is a column.
-fn highest_history(node: &BoundNode) -> History {
+pub(crate) fn highest_history(node: &BoundNode) -> History {
     let own = |node: &BoundNode| {
         command_of(node).map_or(History::Window, |(spec, args)| spec.history(&args))
     };

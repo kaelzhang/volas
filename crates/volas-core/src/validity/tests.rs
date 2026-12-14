@@ -203,3 +203,50 @@ fn validity_and_bitmap_constructors_refuse_lengths_past_host_memory() {
         assert!(!dense.has_nulls());
     }
 }
+
+#[test]
+fn validity_flags_are_truncated_and_missing_flags_pad() {
+    let flags = Validity::from_valid_iter(3, [true]).unwrap();
+    assert_eq!((0..3).map(|row| flags.is_valid(row)).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!(flags.null_count(), 2);
+    let flags = Validity::from_valid_iter(1, [true, false]).unwrap();
+    assert!(flags.is_valid(0));
+    assert_eq!(flags.null_count(), 0);
+}
+
+#[test]
+fn live_slices_preserve_every_validity_bit_across_word_boundaries() {
+    use crate::{BufferKind, Lifetime, MaterializationPlan, MemoryBudget, SharingMode};
+    for len in [63, 64, 65, 79, 128, 129] {
+        for start in [0, 7] {
+            for spare in [0, 64, 131] {
+                for mixed in [false, true] {
+                    let expected = |row: usize| !mixed || row % 11 != 5;
+                    let validity = Validity::from_valid_iter(start + len + 1,
+                        (0..start + len + 1).map(expected)).unwrap();
+                    let mut budget = MemoryBudget::host_default();
+                    let mut plan = MaterializationPlan::new("live validity", len);
+                    let slot = plan.push(
+                        BufferKind::Overhead { bytes: Validity::live_slice_bytes(len, spare) },
+                        SharingMode::Owned,
+                        Lifetime::Persistent,
+                    );
+                    let mut scope = budget.scope();
+                    let mut admitted = plan.admit(&mut scope).unwrap();
+                    let sliced = validity.live_slice_admitted(start, start + len, spare, &mut admitted, slot).unwrap();
+                    let cloned = sliced.clone();
+                    admitted.finish();
+                    let mut nulls = 0;
+                    for row in 0..len {
+                        let present = expected(start + row);
+                        nulls += usize::from(!present);
+                        assert_eq!(sliced.is_valid(row), present, "len={len}, spare={spare}, row={row}");
+                        assert_eq!(cloned.is_valid(row), present, "cloned len={len}, spare={spare}, row={row}");
+                    }
+                    assert_eq!(sliced.null_count(), nulls);
+                    assert_eq!(cloned.null_count(), nulls);
+                }
+            }
+        }
+    }
+}

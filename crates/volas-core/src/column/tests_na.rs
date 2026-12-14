@@ -297,51 +297,58 @@ fn na_take_slice_append_preserve_validity() {
     assert_eq!(b.len(), 69);
 }
 
+fn fill_missing_cells(source: &Column, replacement: &Column) -> crate::Result<Column> {
+    use super::selection::{Keep, Replacement, Selection};
+    Selection::new(source, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(replacement))?
+        .execute(&mut crate::MemoryBudget::host_default())
+}
+
 #[test]
-fn na_fillna() {
-    // keep dtype when the fill fits; promote int -> float on a non-integral fill
+fn a_typed_fill_preserves_or_promotes_numeric_dtype_and_requires_boolean_values() {
     let c = na_i64(&[1, 0, 3], &[true, false, true]);
-    assert_eq!(c.fillna(9.0).unwrap().dtype(), DType::I64);
-    assert_na(&c.fillna(9.0).unwrap(), &[1.0, 9.0, 3.0]);
-    assert_eq!(c.fillna(2.5).unwrap().dtype(), DType::F64);
-    assert_na(&c.fillna(2.5).unwrap(), &[1.0, 2.5, 3.0]);
-    let i32c = Column::i32_masked(
-        vec![1, 0, 3],
-        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
-    );
-    assert_eq!(i32c.fillna(9.0).unwrap().dtype(), DType::I32);
-    assert_na(&i32c.fillna(9.0).unwrap(), &[1.0, 9.0, 3.0]);
-    assert_eq!(i32c.fillna(2.5).unwrap().dtype(), DType::F64);
-    // bool: a 0/1 fill keeps bool, else promote to float
-    let bc = Column::bool_masked(
-        vec![true, false, false],
-        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
-    );
-    assert_eq!(bc.fillna(1.0).unwrap().dtype(), DType::Bool);
-    assert_na(&bc.fillna(1.0).unwrap(), &[1.0, 1.0, 0.0]);
-    assert_eq!(bc.fillna(5.0).unwrap(), Column::f64(vec![1.0, 5.0, 0.0]));
-    // float fill; a dense column is cloned unchanged
-    assert_na(
-        &nullable_f64([Some(1.), None]).fillna(0.0).unwrap(),
-        &[1.0, 0.0],
-    );
-    assert_na(
-        &nullable_f32([Some(1.), None]).fillna(0.0).unwrap(),
-        &[1.0, 0.0],
-    );
-    assert_eq!(
-        Column::i64(vec![1, 2]).fillna(9.0).unwrap(),
-        Column::i64(vec![1, 2])
-    );
-    // a numeric fill on a non-numeric column (str / datetime) is rejected, not
-    // silently funneled through f64 (which corrupted strings / lost the dtype)
-    assert!({ let values = vec![i64::MIN, 20]; let valid = crate::Validity::from_valid_iter(values.len(), values.iter().map(|&value| value != i64::MIN)).unwrap(); Column::datetime_with(values, valid).unwrap() }.fillna(9.0).is_err());
-    assert!(Column::str_masked(
-        vec!["a".into(), String::new()],
-        Validity::from_valid_iter(2, [true, false]).unwrap()
-    )
-    .fillna(0.0)
-    .is_err());
+    let int = fill_missing_cells(&c, &Column::i64(vec![9])).unwrap();
+    assert_eq!(int.dtype(), DType::I64);
+    assert_na(&int, &[1.0, 9.0, 3.0]);
+    let fractional = fill_missing_cells(&c, &Column::f64(vec![2.5])).unwrap();
+    assert_eq!(fractional.dtype(), DType::F64);
+    assert_na(&fractional, &[1.0, 2.5, 3.0]);
+
+    let mask = || Validity::from_valid_iter(3, [true, false, true]).unwrap();
+    let i32c = Column::i32_masked(vec![1, 0, 3], mask());
+    let int = fill_missing_cells(&i32c, &Column::i32(vec![9])).unwrap();
+    assert_eq!(int.dtype(), DType::I32);
+    assert_na(&int, &[1.0, 9.0, 3.0]);
+    assert_eq!(fill_missing_cells(&i32c, &Column::f64(vec![2.5])).unwrap().dtype(), DType::F64);
+
+    for (source, dtype) in [(&c, DType::I64), (&i32c, DType::I32)] {
+        let integral = fill_missing_cells(source, &Column::f64(vec![9.0])).unwrap();
+        assert_eq!(integral.dtype(), dtype);
+        assert_na(&integral, &[1.0, 9.0, 3.0]);
+    }
+
+    let bc = Column::bool_masked(vec![true, false, false], mask());
+    let filled = fill_missing_cells(&bc, &Column::bool(vec![true])).unwrap();
+    assert_eq!(filled.dtype(), DType::Bool);
+    assert_na(&filled, &[1.0, 1.0, 0.0]);
+    for value in [1.0, 5.0] {
+        assert!(matches!(fill_missing_cells(&bc, &Column::f64(vec![value])), Err(VolasError::DType(_))));
+    }
+
+    assert_na(&fill_missing_cells(
+        &nullable_f64([Some(1.), None]), &Column::f64(vec![0.0]),
+    ).unwrap(), &[1.0, 0.0]);
+    assert_na(&fill_missing_cells(
+        &nullable_f32([Some(1.), None]), &Column::f32(vec![0.0]),
+    ).unwrap(), &[1.0, 0.0]);
+    let dense = Column::i64(vec![1, 2]);
+    assert_eq!(fill_missing_cells(&dense, &Column::i64(vec![9])).unwrap(), dense);
+
+    let short_mask = || Validity::from_valid_iter(2, [false, true]).unwrap();
+    let datetime = Column::datetime_with(vec![i64::MIN, 20], short_mask()).unwrap();
+    let strings = Column::str_masked(vec![String::new(), "a".into()], short_mask());
+    for source in [datetime, strings] {
+        assert!(matches!(fill_missing_cells(&source, &Column::f64(vec![9.0])), Err(VolasError::DType(_))));
+    }
 }
 
 #[test]
@@ -703,8 +710,8 @@ fn arith_missing_scalar_preserves_result_dtype_and_plan_width() {
 #[test]
 fn fillna_rejects_non_numeric_columns_even_without_missing_cells() {
     let text = Column::str(vec!["a".to_owned(), "b".to_owned()]);
-    assert!(matches!(text.fillna(0.0), Err(VolasError::DType(_))));
+    assert!(matches!(fill_missing_cells(&text, &Column::f64(vec![0.0])), Err(VolasError::DType(_))));
 
     let stamps = Column::datetime(vec![1_000, 2_000]).unwrap();
-    assert!(matches!(stamps.fillna(0.0), Err(VolasError::DType(_))));
+    assert!(matches!(fill_missing_cells(&stamps, &Column::f64(vec![0.0])), Err(VolasError::DType(_))));
 }

@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use crate::exact::Csum;
-use crate::ieee::{level, lsb_msb_exponent, mean_of_words, shift, unbiased_exponent};
+use crate::ieee::{level, mean_of_words, shift, unbiased_exponent};
 use crate::partials::ordinary;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::SpillBudget;
@@ -27,7 +27,6 @@ mod sum;
 mod variance;
 mod weighted;
 mod wide_ring;
-use exp::ExpWindow;
 pub use exp::PeakWindow;
 pub use pair::{PairStatistic, SlidingBetaState, SlidingPairState};
 pub use power::{read_kurt, SlidingPowerState};
@@ -59,16 +58,6 @@ pub fn window_max_exp(rows: impl Iterator<Item = f64>) -> i32 {
     }
 }
 
-/// Binary scale exponent `s = max_exp.max(-1022)` when dividing every nonzero
-/// window row by `2^s` preserves every input bit (including exact subnormals),
-/// or `None` when scaling would drop low-order bits or all rows are zero.
-#[inline]
-pub fn lossless_scale_exp(bounds: Option<(i32, i32)>) -> Option<i32> {
-    bounds.and_then(|(min_lsb, max_exp)| {
-        let s = max_exp.max(-1022);
-        (s - min_lsb <= 1074).then_some(s)
-    })
-}
 
 /// Exclusive end of the amortized segment starting at row `i`.
 /// Rolling windows use `W` rows; expanding windows double (`max(i, 64)`),

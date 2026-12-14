@@ -312,6 +312,8 @@ fn continuation_rejects_first_present_before_since() {
             Ok((bound, r))
         },
         |_, _| true,
+        volas_core::MemoryReservation::untracked(),
+        &mut budget,
     );
     assert!(
         err.is_err(),

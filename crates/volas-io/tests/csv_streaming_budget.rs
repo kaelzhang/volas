@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use volas_core::{ColumnView, DType, DataFrame, IndexKind, MemoryBudget, Tz, VolasError};
+use volas_core::{datetime::EpochUnit, ColumnView, DType, DataFrame, IndexKind, MemoryBudget, Tz, VolasError};
 use volas_io::{read_csv, read_csv_table, read_csv_table_from_reader, DateParse, ReadCsvOptions};
 
 thread_local! {
@@ -247,4 +247,131 @@ fn wide_records_preserve_blank_headers_and_reject_wrong_field_counts() {
         csv_frame(b"a,b\r\n1,2\r\n3", 64 * 1024),
         Err(VolasError::Value(message)) if message.contains("bad CSV record") && message.contains("expected 2")
     ));
+}
+
+#[test]
+fn index_validation_accounts_for_decoded_columns_with_progressive_duplicate_detection() {
+    use std::fmt::Write;
+
+    const COUNT: usize = 8192;
+    const CAP: u64 = 256 * 1024;
+    const INDEX_CAP: u64 = 320 * 1024;
+    const ROOMY: u64 = 512 * 1024;
+    let opts = ReadCsvOptions::default();
+    let read_index = |input: &str, cap| {
+        read_csv_table_from_reader(input.as_bytes(), &opts, MemoryBudget::with_cap(Some(cap)))?
+            .into_frame(&[], Some(("k", Tz::Naive)))
+    };
+    let make_input = |labels: &[i64]| {
+        let mut input = String::from("k\n");
+        for label in labels {
+            writeln!(input, "{label}").unwrap();
+        }
+        input
+    };
+
+    let duplicate: Vec<_> = (0..COUNT).map(|i| if i < 2 { 2 } else { i as i64 + 2 }).collect();
+    let duplicate_input = make_input(&duplicate);
+    assert!(matches!(
+        read_index(&duplicate_input, CAP),
+        Err(VolasError::Value(message)) if message.contains("duplicate labels")
+    ));
+
+    let ordered: Vec<_> = (1..=COUNT as i64).collect();
+    let ordered_frame = read_index(&make_input(&ordered), CAP).unwrap();
+    let IndexKind::Int64(labels) = ordered_frame.index().kind() else { panic!("expected integer index") };
+    assert_eq!(labels.as_slice(), ordered.as_slice());
+
+    let mut unordered = ordered;
+    for pair in unordered.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+    let unordered_input = make_input(&unordered);
+    assert!(matches!(
+        read_index(&unordered_input, CAP),
+        Err(VolasError::Memory(message)) if message.contains("index label uniqueness table")
+            && message.contains(&CAP.to_string())
+    ));
+
+    // A standalone uniqueness table fits under CAP. The decoder's label
+    // buffer remains live while Core rehashes and makes the same cap insufficient.
+    let (_, unique_peak) = measure(|| {
+        volas_core::Index::new_in_budget(
+            None,
+            IndexKind::Int64(unordered.clone().into()),
+            &MemoryBudget::with_cap(Some(CAP)),
+        ).unwrap()
+    });
+    let raw_labels = COUNT * size_of::<i64>();
+    assert!(unique_peak > CAP as usize && unique_peak - raw_labels <= CAP as usize);
+
+    // Keep the offset sentinel within the last power-of-two decoding buffer.
+    // This lets both columns decode before testing their joint resident cost.
+    let with_data_labels = &unordered[..COUNT - 1];
+    let index_only = read_index(&make_input(with_data_labels), INDEX_CAP).unwrap();
+    assert_eq!(index_only.height(), COUNT - 1);
+
+    let mut with_data = String::from("k,v\n");
+    for label in with_data_labels {
+        writeln!(with_data, "{label},7").unwrap();
+    }
+    assert!(matches!(
+        read_index(&with_data, INDEX_CAP),
+        Err(VolasError::Memory(message)) if message.contains("index label uniqueness table")
+            && message.contains(&INDEX_CAP.to_string())
+    ));
+
+    let (frame, peak) = measure(|| read_index(&with_data, ROOMY));
+    let frame = frame.unwrap();
+    assert!(peak as u64 > INDEX_CAP && peak as u64 <= ROOMY, "allocation peak {peak}");
+    assert_eq!(frame.height(), COUNT - 1);
+    let data = frame.column("v").unwrap().as_i64().unwrap();
+    assert_eq!(data.len(), COUNT - 1);
+    assert!(data.iter().all(|&value| value == 7));
+    let IndexKind::Int64(labels) = frame.index().kind() else { panic!("expected integer index") };
+    assert_eq!(labels.as_slice(), with_data_labels);
+    assert_eq!(frame.index().name(), Some("k"));
+}
+
+#[test]
+fn declared_epoch_columns_use_exact_core_unit_conversion() {
+    for (unit, exact, lossy) in [
+        (EpochUnit::Seconds, "-0.0000000020000", "0.0000000025"),
+        (EpochUnit::Milliseconds, "-0.0000020000", "0.0000025"),
+        (EpochUnit::Microseconds, "-0.0020000", "0.0025"),
+        (EpochUnit::Nanoseconds, "-2.0000", "2.5"),
+    ] {
+        let dates = [("t".to_string(), DateParse::Epoch(unit))];
+        let read = |input: &str| {
+            read_csv_table_from_reader(
+                input.as_bytes(),
+                &ReadCsvOptions::default(),
+                MemoryBudget::host_default(),
+            )?.into_frame(&dates, None)
+        };
+        let frame = read(&format!("t\n{exact}\nNA\n")).unwrap();
+        let date = frame.column("t").unwrap();
+        assert_eq!(frame.height(), 2);
+        assert_eq!(date.as_datetime().unwrap()[0], -2);
+        assert!(date.is_valid(0) && !date.is_valid(1));
+        assert!(matches!(
+            read(&format!("t\n{lossy}\n")),
+            Err(VolasError::PrecisionLoss(_))
+        ));
+    }
+}
+
+#[test]
+fn datetime_csv_preserves_fractional_precision_errors_at_range_edges() {
+    let dates = [("t".to_string(), DateParse::Text(Tz::Utc))];
+    for text in ["2262-04-11T23:47:16.8547758075Z", "1677-09-21T00:12:43.1452241925Z"] {
+        let input = format!("t\n{text}\n");
+        let table = read_csv_table_from_reader(
+            input.as_bytes(), &ReadCsvOptions::default(), MemoryBudget::host_default(),
+        ).unwrap();
+        assert!(matches!(
+            table.into_frame(&dates, None),
+            Err(VolasError::PrecisionLoss(_))
+        ));
+    }
 }

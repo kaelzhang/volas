@@ -110,7 +110,7 @@ fn reduced<'py>(state: Bound<'py, PyDict>) -> PyResult<(Bound<'py, PyAny>, (Boun
 
 /// (dtype, payload, NA bitmap). Dense columns carry None; otherwise the bitmap
 /// is a 1-D NumPy bool array with true at each missing position.
-fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn column_state<'py>(py: Python<'py>, column: &Column) -> PyResult<Bound<'py, PyAny>> {
     use crate::numpy_export::encoded;
     let payload = match column.view() {
         ColumnView::F64(v, valid) => from_vec(py, encoded(v, valid, 0.0)?)?.into_any(),
@@ -301,9 +301,12 @@ fn pickle_checkpoint_words(
                 bytes = bytes.saturating_add(std::mem::size_of_val(&**words) as u128);
             }
             resident = resident.saturating_add(volas_core::sum_column_bytes(
-                cp.raw.iter().map(|(_, col)| col),
+                cp.raw.iter().map(|(_, col)| col).chain(cp.stage_history().iter().map(|stage| &stage.input)),
                 pickle_column_bytes,
             ));
+            resident = resident.saturating_add(cp.stage_history().iter().map(|stage| {
+                stage.positions.len() as u128 * size_of::<usize>() as u128
+            }).sum::<u128>());
         }
     }
     if let Some(bars) = open {
@@ -441,7 +444,7 @@ impl PyDataFrame {
     ) -> PyResult<PyDataFrame> {
         // Phase 1: admit every structure, invariant and cumulative byte budget before
         // copying or allocating any payload buffer.
-        let frame_plan = FramePlan::admit(state, None, budget)?;
+        let frame_plan = budget.admit_live(|budget| FramePlan::admit(state, None, budget))?;
         let mut raw_computed = Vec::new();
         let mut computed_names = HashSet::new();
         for item in sequence_iter(&entry(state, "computed")?)? {
@@ -492,11 +495,13 @@ impl PyDataFrame {
         let lead_rows = read_count(state, "lead_rows")?;
         let held_end = admit_origin_range(origin, height, !raw_computed.is_empty())?;
         let retained_start = admit_retained_start(origin, lead_rows)?;
-        let source_history = read_source_history(
-            &entry(state, "source_history")?,
-            retained_start..held_end,
-            budget,
-        )?;
+        let source_history = budget.admit_live(|budget| {
+            read_source_history(
+                &entry(state, "source_history")?,
+                retained_start..held_end,
+                budget,
+            )
+        })?;
         let computed_dtypes: Vec<volas_core::DType> = raw_computed
             .iter()
             .map(|(n, _)| frame_plan.dtype_of(n).expect("computed column exists"))
@@ -707,21 +712,22 @@ impl PyDataFrame {
             None => LiveFrame::new(frame),
         }
         .map_err(pyerr)?;
-        let inner = live
-            .with_continuation(
+        let inner = budget.finish_live(|reservation, budget| {
+            live.with_continuation(
                 continuation,
                 |name| {
                     let (directive, reach) = bound.get(name).expect("every cached column is bound");
                     Ok((directive.clone(), *reach))
                 },
                 admits_carried,
-            )
-            .map_err(pyerr)?;
+                reservation,
+                budget,
+            ).map_err(pyerr)
+        })?;
         let tf = tf_materialized
             .map(|(time_frame, spec, bars, last_ts, reservation)| {
-                drop(reservation);
                 budget.materialize(|budget| {
-                    FormingBar::from_restored(time_frame, spec, bars, last_ts, budget)
+                    FormingBar::from_restored(time_frame, spec, bars, last_ts, reservation, budget)
                         .map(Box::new)
                         .map_err(pyerr)
                 })
@@ -906,3 +912,29 @@ pub(crate) fn _unpickle(py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<Py
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+mod resident_credit {
+    use super::*;
+
+    #[test]
+    fn restored_frame_owns_the_decoded_column_charge_until_drop() {
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let rows = 8_000usize;
+            let bytes = rows as u128 * size_of::<f64>() as u128;
+            let column = Column::f64((0..rows).map(|i| i as f64).collect());
+            let data = DataFrame::new(vec!["x".to_string()], vec![column], None).unwrap();
+            let state = PyDataFrame::plain(data).unwrap().pickle_state(py).unwrap();
+            let mut budget = PickleBudget::with_cap(98_304);
+            let restored = PyDataFrame::from_pickle_state(&state, &mut budget).unwrap();
+            assert_eq!(restored.inner.reservation_bytes(), bytes);
+            let with_frame = budget.committed();
+            let values = restored.inner.frame().column("x").unwrap().as_f64().unwrap();
+            assert_eq!((values.len(), values[0], values[rows - 1]), (rows, 0.0, 7_999.0));
+            drop(restored);
+            assert_eq!(with_frame - budget.committed(), bytes);
+        });
+    }
+}

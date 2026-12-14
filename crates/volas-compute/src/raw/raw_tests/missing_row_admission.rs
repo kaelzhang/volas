@@ -2,6 +2,7 @@
 //! state through the same admission decoder as finite-row steps, leaving `next` untouched on
 //! malformed input.
 
+use crate::raw::raw_tests::kernel_contract_matrix::{capture_average_steps, capture_ppo_steps, step_from_shared_prices};
 use crate::raw::indicators::{MaStage, RecursivePpo};
 
 fn sample(n: usize) -> Vec<f64> {
@@ -15,7 +16,7 @@ fn ma_stage_step_rejects_malformed_state_on_missing_row() {
     for matype in [1usize, 3, 4, 6, 7, 8] {
         let stage = MaStage::new(4, matype).unwrap();
         let budget = volas_numeric::SpillBudget::new(1 << 20);
-        let valid = stage.state(data.len(), 0, |i| data[i], &budget).unwrap();
+        let valid = capture_average_steps(&stage, data.len(), 0, |i| data[i], &budget).unwrap();
         // Corrupt a kernel word (word 1) and a tail word (last word) separately.
         let last = valid.len() - 1;
         for (label, idx, bad) in [
@@ -45,7 +46,7 @@ fn recursive_ppo_step_rejects_malformed_state_on_missing_row() {
     let mut accepted = Vec::new();
     for matype in [1usize, 3, 4, 6, 7, 8] {
         let ppo = RecursivePpo::new(2, 4, matype).unwrap();
-        let valid = ppo.state(&data, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+        let valid = capture_ppo_steps(ppo, &data, 0).unwrap();
         let last_slow = valid.len() - 3; // last word of slow stage before the 2 scale words
         for (label, idx, bad) in [
             ("fast_kernel_nan", 1usize, f64::NAN),
@@ -158,10 +159,11 @@ fn step_over_and_window_count_bounds_reject_malformed_states() {
 
     let stage = MaStage::new(4, 1).unwrap();
     let mut next = vec![0.0; 2];
-    assert!(!stage.admits_own(&[]));
-    assert!(stage.step_over(&[4.0, f64::NAN], &[1.0; 5], &mut next).is_none());
-    assert!(stage.step_over(&[4.0, 10.0], &[1.0, 2.0, f64::NAN, 4.0, 5.0], &mut next).is_none());
-    assert!(stage.step_over(&[2.0, 99.0], &[0.0, 0.0, 0.0, 1.0, 2.0], &mut next).is_none());
+    let budget = volas_numeric::SpillBudget::new(0);
+    assert!(!stage.admits_state(&[]));
+    assert!(step_from_shared_prices(&stage, &[4.0, f64::NAN], &[1.0; 5], &mut next, &budget).unwrap().is_none());
+    assert!(step_from_shared_prices(&stage, &[4.0, 10.0], &[1.0, 2.0, f64::NAN, 4.0, 5.0], &mut next, &budget).unwrap().is_none());
+    assert!(step_from_shared_prices(&stage, &[2.0, 99.0], &[0.0, 0.0, 0.0, 1.0, 2.0], &mut next, &budget).unwrap().is_none());
 
     let data = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
     use crate::raw::codec_test_support::{capture_words, workspace};

@@ -1,14 +1,7 @@
 """The public API inventory and its contract test coverage.
 
-Every public symbol (class member or top-level) MUST have a disposition:
-  - an audit subject -> it is audited by that subject's matrix;
-  - "ignore:<reason>"             -> deliberately not matrixed (protocol/trivial);
-  - "remove"                      -> intentionally absent from the public surface.
-
-The meta-test asserts runtime-surface == classified-surface (no unknown symbol,
-no orphan classification), so a new/renamed public API can never silently escape
-the audit. This is the external anchor that makes "complete coverage" provable
-rather than asserted.
+Every public symbol has a contract test group or a documented exclusion.
+The manifest compares the declared names against the extension's runtime surface.
 """
 
 from __future__ import annotations
@@ -203,15 +196,15 @@ TOPLEVEL = {
     "directive_stringify": "directives", "directive_lookback": "directives",
     "__version__": "ignore:package metadata",
     "errors": "ignore:exception hierarchy submodule",
-    "NA": "ignore:singleton instance — NAType audited as a class",
+    "NA": "ignore:singleton instance — NAType has its own class coverage",
 }
 
 _DUNDER_KEEP = set(_COMPARE) | set(_ARITH) | set(_LOGIC) | {
     "__getitem__", "__setitem__", "__bool__", "__len__", "__contains__", "__iter__",
     "__array__", "__array_priority__", "__reversed__", "__hash__", "__repr__", "__str__", "__new__",
-    # Arrow PyCapsule protocol — public interop surface, audited like __array__.
+    # Arrow PyCapsule protocol — public interop surface, covered alongside __array__.
     "__arrow_c_array__", "__arrow_c_schema__", "__arrow_c_stream__",
-    # DLPack protocol — zero-copy numeric export, audited like __array__.
+    # DLPack protocol — zero-copy numeric export, covered alongside __array__.
     "__dlpack__", "__dlpack_device__",
 }
 
@@ -266,8 +259,7 @@ def test_no_unclassified_class_on_the_surface():
     """Every public class is in the manifest — including the REACHED-only
     classes (accessor / window result types) that never appear in `__all__`.
     The universe is reflected from the extension module itself, so a newly
-    registered pyclass cannot escape by being forgotten here (the
-    DatetimeAccessor gap, self-audit 2026-06-12)."""
+    registered pyclass must have a manifest entry."""
     universe = {n for n in volas.__all__ if inspect.isclass(getattr(volas, n))}
     universe |= {n for n in dir(volas_rs)
                  if not n.startswith("_") and inspect.isclass(getattr(volas_rs, n))}

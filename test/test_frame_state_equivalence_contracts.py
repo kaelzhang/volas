@@ -41,7 +41,7 @@ def _present(s):
 
 def _equiv(s1, s2, label):
     """Structural Series equivalence: dtype + length + NA-mask + present values
-    (avoids depending on `equals`, which is itself under audit)."""
+    by comparing typed values, masks and labels directly."""
     assert s1.dtype == s2.dtype, f"{label}: dtype {s1.dtype} != {s2.dtype}"
     assert len(s1) == len(s2), f"{label}: len {len(s1)} != {len(s2)}"
     m1, v1 = _present(s1)
@@ -220,7 +220,7 @@ def test_nat_guard_symmetry():
     a tf-aware frame — batch cumulate, tf-construction, and the live append —
     never accepted by one and rejected by another.
     (The deeper per-entry assertions live in test_cumulate_nat.py; this is the
-    audit-level law tying them together.)"""
+    equality rule tying them together.)"""
     import numpy as np
     nat = volas.DataFrame({"close": [1.0, 2.0]})
     nat["t"] = volas.DataFrame(

@@ -178,6 +178,38 @@ mod tests {
     }
 
     #[test]
+    fn composed_io_detail_keeps_os_subclass_and_filename() {
+        use pyo3::exceptions::PyFileNotFoundError;
+        use volas_core::IoFailure;
+
+        crate::entry_budget::initialize();
+        Python::attach(|py| {
+            let error = VolasError::Io(Box::new(IoFailure {
+                errno: Some(2),
+                message: "file missing".into(),
+                path: "quotes.csv".into(),
+            })).map_message(|message| format!("reading input: {message}"));
+            let error = pyerr(error);
+            assert!(error.is_instance_of::<PyFileNotFoundError>(py));
+            let value = error.value(py);
+            assert_eq!(value.getattr("errno").unwrap().extract::<i32>().unwrap(), 2);
+            assert_eq!(value.getattr("strerror").unwrap().extract::<String>().unwrap(), "reading input: file missing");
+            assert_eq!(value.getattr("filename").unwrap().extract::<String>().unwrap(), "quotes.csv");
+        });
+    }
+
+    #[test]
+    fn structured_conflict_keeps_its_python_hint_after_detail_mapping() {
+        let conflict = VolasError::value_conflict(ValueConflict::RetainedInHiddenMargin {
+            label: "20".into(),
+        });
+        let composed = conflict.map_message(|_| "unstructured detail".into());
+        let message = pyerr_value_message(composed);
+        assert!(message.contains("20"), "{message}");
+        assert!(message.ends_with(" (max_lookback)"), "{message}");
+    }
+
+    #[test]
     fn formats_single_and_multiple_command_shadow_hints() {
         let single = VolasError::value_conflict(ValueConflict::CachedDirectiveUsesBuiltinCommand {
             column: "change".into(),

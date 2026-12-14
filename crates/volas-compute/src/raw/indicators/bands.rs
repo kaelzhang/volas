@@ -42,14 +42,14 @@ fn boll_project_wide(mean: Wide, std: Wide, times: f64, line: BollLine) -> f64 {
 }
 
 pub(crate) fn project_bollinger(
-    mean: f64, std: f64, times: f64, line: BollLine,
-    rows: impl Iterator<Item = f64> + Clone, period: usize, flat: bool,
-) -> f64 {
-    if flat || !boll_needs_wide(mean, std, times, line) || rows.clone().any(|value| !value.is_finite()) {
-        return boll_project(mean, std, times, line);
+    mean: f64, std: f64, times: f64, line: BollLine, period: usize, flat: bool,
+    recover: impl FnOnce() -> volas_core::Result<(Wide, Wide)>,
+) -> volas_core::Result<f64> {
+    if flat || !boll_needs_wide(mean, std, times, line) {
+        return Ok(boll_project(mean, std, times, line));
     }
-    let (mean, moment) = super::exact_window_moment(rows, period);
-    boll_project_wide(mean, moment.sqrt() / Wide::of(period as f64), times, line)
+    let (mean, moment) = recover()?;
+    Ok(boll_project_wide(mean, moment.sqrt() / Wide::of(period as f64), times, line))
 }
 
 /// Bollinger band projection admitted under `workspace`.
@@ -62,9 +62,7 @@ pub fn boll_band_pass(
 ) -> volas_core::Result<Vec<f64>> {
     kernels::rolling_dispersion_projected(
         close, period, workspace,
-        |m, s| boll_project(m, s, times, line),
-        |m, s| boll_needs_wide(m, s, times, line),
-        |m, s| boll_project_wide(m, s, times, line),
+        |mean, std, flat, recover| project_bollinger(mean, std, times, line, period, flat, recover),
     )
 }
 

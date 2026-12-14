@@ -111,8 +111,7 @@ pub fn bbi(
 ///
 /// `origin` is part of the input contract: it gives the absolute row index of row 0 and
 /// sets the block-anchor shift phase. Passing the true `origin` keeps batch, resume, and
-/// bounded slices bit-identical; recomputing a slice with `origin = 0` can differ by up
-/// to 1 ULP.
+/// bounded slices bit-identical. An incorrect origin can change the resulting bits.
 pub fn beta(
     x: &Column, y: &Column, period: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -308,8 +307,8 @@ macro_rules! regression {
     ($name:ident, $line:ident) => {
         /// Rolling linear regression projection over `period`.
         ///
-        /// `origin` is part of the input contract: it gives the absolute row index of row 0
-        /// and keeps batch, resume, and bounded slices aligned to the same rows.
+        /// `origin` gives the absolute row index of row 0 for continuation coordinates.
+        /// The fit over a given window is independent of its absolute position.
         pub fn $name(
             data: &Column, period: usize, origin: usize,
             options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -544,24 +543,14 @@ pub fn ttm_squeeze_momentum(
     high: &Column, low: &Column, close: &Column, n: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    use crate::column_kernel::batch::{Layout, evaluate_with_layout};
+    use crate::column_kernel::batch::evaluate_with_layout;
 
     validate_period(n)?;
     evaluate_with_layout([high, low, close], warmup(n).saturating_mul(2), None, origin, options, budget,
-        |bars, workspace, layout| {
+        |bars, workspace, _| {
             let len = bars[2].len();
             workspace.check(len, raw_lines(len, 8).peak_bytes)?;
-            match layout {
-                Layout::Positions(rows) => {
-                    let [high, low, close] = bars;
-                    raw::ttm_squeeze_momentum_with_workspace(
-                        high, low, close, n, origin.saturating_add(rows.start), &workspace,
-                    )
-                }
-                Layout::Selected(positions) => {
-                    raw::ttm_squeeze_momentum_selected_with_workspace(bars, n, origin, positions, &workspace)
-                }
-            }
+            raw::ttm_squeeze_momentum_with_workspace(bars, n, &workspace)
         })
 }
 #[allow(clippy::too_many_arguments)]

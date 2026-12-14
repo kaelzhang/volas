@@ -351,7 +351,7 @@ def test_cumulate_does_not_carry_a_cached_column_as_data():
     assert coarse["ma:2"].to_list() == [volas.NA, 5.0]
 
 
-# --- review: every write judged by the forming cell it leaves ----------------------------
+# Writes to the forming cell and to closed rows
 
 
 @pytest.mark.parametrize("via", ["iloc", "loc"])
@@ -514,3 +514,13 @@ def test_constructor_explicit_time_frame_overrides_source_tf_state_without_old_v
     with pytest.raises(ValueError, match="cumulators requires time_frame"):
         DataFrame(tf_df, dtype="str", cumulators={"close": "last", "volume": "last"})
 
+
+
+
+def test_explicit_cumulator_names_must_exist_with_optional_defaults():
+    raw = frame([0, 1, 5], close=[1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match='column "missing" does not exist'):
+        raw.cumulate("5m", cumulators={"missing": "sum"})
+    with pytest.raises(ValueError, match='column "missing" does not exist'):
+        DataFrame(raw, time_frame="5m", cumulators={"missing": "sum"})
+    assert raw.cumulate("5m")["close"].to_list() == [2.0, 3.0]

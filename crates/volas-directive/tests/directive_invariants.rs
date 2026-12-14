@@ -948,3 +948,26 @@ fn refresh_keeps_an_earlier_column_commit_when_a_later_column_fails() {
     assert!(live.has_stale_computed());
     assert_eq!(budget.committed(), live.retained_bytes());
 }
+
+#[test]
+fn style_comparison_keeps_the_first_arithmetic_nan_present() {
+    let data = DataFrame::new(
+        vec!["open".into(), "high".into(), "close".into()],
+        vec![
+            Column::f64(vec![0.0, 0.0, 0.0]),
+            Column::f64(vec![1.0, f64::INFINITY, 4.0]),
+            Column::f64(vec![2.0, f64::INFINITY, 5.0]),
+        ],
+        None,
+    ).unwrap();
+    let node = parse("style.bullish@open,(close-high)").unwrap();
+    let options = IndicatorOptions {
+        nan_policy: volas_core::NanPolicy::Propagate,
+        ..Default::default()
+    };
+    let output = execute(&data, &node, options).unwrap();
+    for (row, expected) in [true, false, true].into_iter().enumerate() {
+        assert!(output.is_valid(row), "row {row}");
+        assert_eq!(output.as_bool().unwrap()[row], expected, "row {row}");
+    }
+}

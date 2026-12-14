@@ -282,7 +282,7 @@ pub(crate) fn cmf_step_at(
     let full = (row + 1 >= n).then_some(row + 1);
     let quote_fifo = || -> volas_core::Result<()> {
         let ring = SlidingWideSum::compact_storage(n)
-            .ok_or_else(|| workspace.over_budget_for_spill("money flow recovery", resident.max(1)))?;
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("money flow recovery"))?;
         workspace.remaining_for(n, resident.saturating_add(ring as u128))?;
         Ok(())
     };
@@ -292,7 +292,7 @@ pub(crate) fn cmf_step_at(
         volas_numeric::exact::work::count_statistic_work(1);
         bar(j)[3]
     };
-    let volume_scratch = std::cell::OnceCell::new();
+    let scratch = std::cell::OnceCell::new();
     let Some(vol) = super::math_ops::try_sum_row_with_terms(
         n, row, |j| Ok(volume(j)), &state[S..2 * S], n_vol, workspace, || {
             // The staged sum may need an exact re-sum before it can report
@@ -307,11 +307,10 @@ pub(crate) fn cmf_step_at(
                 });
                 if all_finite && total.total().is_infinite() { return Err(refusal); }
             }
-            crate::admission::lazy_sum_recovery(&volume_scratch, n, workspace, resident)
+            crate::admission::lazy_sum_recovery(&scratch, n, workspace, resident)
         },
     )? else { return Ok(None); };
     if vol.is_infinite() { quote_fifo()?; }
-    let scratch = std::cell::OnceCell::new();
     let budget = || crate::admission::lazy_sum_recovery(&scratch, n, workspace, resident);
     let Some(flow) = super::math_ops::try_sum_row_with_terms(
         n, row, |j| mfv_in(bar(j), workspace, budget), &state[..S], n_mfv, workspace, budget,
@@ -319,6 +318,7 @@ pub(crate) fn cmf_step_at(
     let value = flow / vol;
     staged[2 * S] = horizon as f64;
     let recover = full.is_some() && (flow.is_infinite() || vol.is_infinite() || horizon != 0);
+    drop(scratch);
     let value = if recover { cmf_wide_at(bar, n, row, value, &mut None, workspace, resident)? } else { value };
     next.copy_from_slice(&staged);
     Ok(Some(value))

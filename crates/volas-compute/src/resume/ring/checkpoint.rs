@@ -1,6 +1,6 @@
 //! Encoding, validation, and restoration of finite window checkpoints.
 
-use super::{COUNTS, SUMMARY, SUMS, Class, Csum, FiniteComposition, IndicatorCursor, Kama,
+use super::{COUNTS, SUMMARY, SUMS, Class, Csum, DispersionMoments, FiniteComposition, IndicatorCursor, Kama,
     Math, Numerator, PowerSums, Reduction, Rolling, Sample, Window, WindowKind, WindowSpec, Words, extrema,
     read_integer, read_position, read_u32, write_integer};
 
@@ -11,7 +11,9 @@ impl Math {
         {
             write_integer(count, target);
         }
-        for (sum, target) in self.sums.into_iter().zip(words[COUNTS..SUMMARY].chunks_exact_mut(3)) {
+        let summary = spec.summary_words();
+        for (&index, target) in spec.sum_indices().iter().zip(words[COUNTS..summary].chunks_exact_mut(3)) {
+            let sum = self.sums[index];
             let sum = sum.canonical();
             if sum.is_exact() {
                 let (hi, lo) = sum.words();
@@ -20,11 +22,14 @@ impl Math {
                 target.copy_from_slice(&[f64::NAN, 0.0, 0.0]);
             }
         }
-        for (sum, words) in self.exact.into_iter().zip(words[SUMMARY..SUMMARY + spec.exact_width].chunks_exact_mut(Numerator::WORDS)) {
+        for (sum, words) in self.exact.into_iter().zip(words[summary..summary + spec.exact_width].chunks_exact_mut(Numerator::WORDS)) {
             sum.write(words);
         }
         if matches!(spec.kind, WindowKind::Kama) {
             self.kama.write(&mut words[SUMMARY..SUMMARY + Kama::WORDS]);
+        }
+        if spec.kind.has_dispersion_moments() {
+            self.dispersion.write(&mut words[SUMMARY..SUMMARY + DispersionMoments::WORDS]);
         }
     }
 
@@ -37,24 +42,29 @@ impl Math {
         let negative = read_integer(&words.array::<2>(10))?;
         let flat = read_integer(&words.array::<2>(12))?;
         let mut sums = [Csum::default(); SUMS];
-        for (i, sum) in sums.iter_mut().enumerate() {
+        for (i, &index) in spec.sum_indices().iter().enumerate() {
             let [hi, lo, exact] = words.array::<3>(COUNTS + 3 * i);
             let exact = match read_u32(exact)? {
                 0 if hi.to_bits() == f64::NAN.to_bits() && lo.to_bits() == 0 => false,
                 1 if hi.is_finite() && lo.is_finite() => true,
                 _ => return None,
             };
-            *sum = Csum::from_parts(hi, lo, exact);
+            sums[index] = Csum::from_parts(hi, lo, exact);
         }
         let mut exact = [Numerator::default(); 4];
         for (i, sum) in exact.iter_mut().take(spec.exact_width / Numerator::WORDS).enumerate() {
-            *sum = Numerator::read(words.sub(SUMMARY + i * Numerator::WORDS, Numerator::WORDS))?;
+            *sum = Numerator::read(words.sub(spec.summary_words() + i * Numerator::WORDS, Numerator::WORDS))?;
         }
         let kama = if matches!(spec.kind, WindowKind::Kama) {
             Kama::read(words.sub(SUMMARY, Kama::WORDS))?
         } else { Kama::default() };
+        let dispersion = if spec.kind.has_dispersion_moments() {
+            DispersionMoments::read(words.sub(SUMMARY, DispersionMoments::WORDS))?
+        } else {
+            DispersionMoments::default()
+        };
         (len <= seen && gaps.checked_add(nans)? <= len && positive <= len && negative <= len && flat <= len)
-            .then_some(Self { len, seen, gaps, nans, positive, negative, flat, sums, exact, kama })
+            .then_some(Self { len, seen, gaps, nans, positive, negative, flat, sums, exact, kama, dispersion })
     }
 
     pub(super) fn from_slice(spec: WindowSpec, words: &[f64]) -> Option<Self> {
@@ -65,6 +75,14 @@ impl Math {
 }
 
 impl WindowSpec {
+    pub(super) fn sum_indices(self) -> &'static [usize] {
+        if matches!(self.kind, WindowKind::LinearRegression(_)) {
+            &[]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6, 7]
+        }
+    }
+
     pub(in crate::resume) fn inspect(self, words: Words<'_>, cursor: IndicatorCursor, composition: Option<&FiniteComposition>) -> bool {
         let Some(math) = Math::read(self, words) else { return false; };
         let Some(physical) = cursor.next_row.checked_sub(cursor.history_start) else { return false; };
@@ -93,6 +111,7 @@ impl WindowSpec {
         }
         let mut classes = [0; 4];
         let mut exact = [Numerator::default(); 4];
+        let mut dispersion = DispersionMoments::default();
         let mut latest = None;
         let mut flat = 0;
         let mut prev = None;
@@ -110,7 +129,7 @@ impl WindowSpec {
                 return false;
             }
             if self.exact_width != 0 && matches!(class, Class::Finite) {
-                self.inspect_numerators(&mut exact, sample, i);
+                self.inspect_numerators(&mut exact, sample, i, math.len);
             }
             match class {
                 Class::Gap => classes[0] += 1,
@@ -118,7 +137,11 @@ impl WindowSpec {
                 Class::Positive => classes[2] += 1,
                 Class::Negative => classes[3] += 1,
                 Class::Mixed => { classes[2] += 1; classes[3] += 1; }
-                Class::Finite => {}
+                Class::Finite => {
+                    if self.kind.has_dispersion_moments() {
+                        dispersion.update(sample.values[0].expect("finite dispersion price"), true);
+                    }
+                }
             }
             if !matches!(class, Class::Gap) { latest = Some(sample.row); }
             flat = if prev.is_some_and(|previous| self.same(previous, sample)) { flat + 1 } else { 1 };
@@ -126,6 +149,7 @@ impl WindowSpec {
         }
         if classes != [math.gaps, math.nans, math.positive, math.negative]
             || exact != math.exact
+            || dispersion != math.dispersion
             || math.flat > flat || (math.len > 0 && math.flat == 0)
             || latest.is_some_and(|latest| Some(latest) != cursor.last_observation)
             || cursor.last_observation.zip(last).is_some_and(|(observed, last)| observed > last)
@@ -193,9 +217,12 @@ impl WindowSpec {
         true
     }
 
-    fn inspect_numerators(self, exact: &mut [Numerator; 4], sample: Sample, index: usize) {
+    fn inspect_numerators(self, exact: &mut [Numerator; 4], sample: Sample, index: usize, len: usize) {
         self.add_exact(&mut exact[0], sample, 1.0, 1);
         match self.kind {
+            WindowKind::LinearRegression(_) => {
+                self.add_exact(&mut exact[1], sample, 1.0, len - 1 - index);
+            }
             WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) => self.add_exact(&mut exact[1], sample, 1.0, index + 1),
             WindowKind::Average(crate::raw::indicators::FiniteKind::Trima) => {
                 let half = self.period.div_ceil(2);

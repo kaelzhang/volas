@@ -1,5 +1,5 @@
 """pandas-parity for the count / nunique / unique / sort_values / head / tail
-methods (the NA-aware reductions the review flagged as missing).
+methods, including their treatment of missing cells.
 
 Count and nunique exclude NA by default. Unique retains NA and IEEE NaN as
 separate keys. Sorting puts NaN and NA after finite values in either direction.

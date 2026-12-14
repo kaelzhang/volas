@@ -99,14 +99,14 @@ fn coverage_excludes_a_derived_operands_synthetic_warmup() {
     let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
     let mut budget = MemoryBudget::host_default();
     let nested = crate::parse("close > alma:3@(ma:2)").unwrap();
-    assert!(!window_context_is_exact(&df, &nested, (3, 0), options, 0, &mut budget).unwrap());
-    assert!(window_context_is_exact(&df, &nested, (4, 0), options, 0, &mut budget).unwrap());
+    assert!(!window_context_is_exact(&df, &nested, (0, 3, 0), options, 0, &mut budget).unwrap());
+    assert!(window_context_is_exact(&df, &nested, (0, 4, 0), options, 0, &mut budget).unwrap());
     let direct = crate::parse("increase:3").unwrap();
-    assert!(!window_context_is_exact(&df, &direct, (3, 0), options, 0, &mut budget).unwrap());
-    assert!(window_context_is_exact(&df, &direct, (4, 0), options, 0, &mut budget).unwrap());
+    assert!(!window_context_is_exact(&df, &direct, (0, 3, 0), options, 0, &mut budget).unwrap());
+    assert!(window_context_is_exact(&df, &direct, (0, 4, 0), options, 0, &mut budget).unwrap());
     let positions = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..options };
-    assert!(!window_context_is_exact(&df, &direct, (2, 0), positions, 0, &mut budget).unwrap());
-    assert!(window_context_is_exact(&df, &direct, (3, 0), positions, 0, &mut budget).unwrap());
+    assert!(!window_context_is_exact(&df, &direct, (0, 2, 0), positions, 0, &mut budget).unwrap());
+    assert!(window_context_is_exact(&df, &direct, (0, 3, 0), positions, 0, &mut budget).unwrap());
 }
 
 fn rows_after_appends(appends: usize) -> usize {
@@ -265,7 +265,7 @@ fn window_context_reports_missing_input_as_directive_error() {
         let reach = crate::lookback::reach(&node);
         let reduced = df.frame().select(&["other".to_string(), expr.to_string()]).unwrap();
         let mut df = LiveFrame::new(reduced).unwrap()
-            .with_continuation(snapshot, |_| Ok((node.clone(), reach)), |_, _| true)
+            .with_continuation(snapshot, |_| Ok((node.clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         df.append_rows(
             &DataFrame::new(vec!["other".into()], vec![Column::f64(vec![9.0])], None).unwrap(),
@@ -274,7 +274,7 @@ fn window_context_reports_missing_input_as_directive_error() {
         .unwrap();
 
         let expected = format!("column \"{missing}\" not found");
-        let direct = window_context_is_exact(df.frame(), &node, (6, 0), options, 0, &mut MemoryBudget::host_default());
+        let direct = window_context_is_exact(df.frame(), &node, (0, 6, 0), options, 0, &mut MemoryBudget::host_default());
         assert!(
             matches!(&direct, Err(VolasError::Directive(message)) if message == &expected),
             "{expr}: expected Directive({expected:?}), got {direct:?}"
@@ -304,13 +304,13 @@ fn mike_strong_lines_do_not_read_close_in_window_context() {
     let mut budget = MemoryBudget::host_default();
     for expr in ["mike.strongr:3", "mike.strongs:3"] {
         let node = crate::parse(expr).unwrap();
-        assert!(!window_context_is_exact(&df, &node, (1, 0), options, 0, &mut budget).unwrap(), "{expr} at 1");
-        assert!(window_context_is_exact(&df, &node, (2, 0), options, 0, &mut budget).unwrap(), "{expr} at 2");
+        assert!(!window_context_is_exact(&df, &node, (0, 1, 0), options, 0, &mut budget).unwrap(), "{expr} at 1");
+        assert!(window_context_is_exact(&df, &node, (0, 2, 0), options, 0, &mut budget).unwrap(), "{expr} at 2");
     }
     for expr in ["mike.weakr:3", "mike.midr:3", "mike.weaks:3", "mike.mids:3"] {
         let node = crate::parse(expr).unwrap();
-        assert!(!window_context_is_exact(&df, &node, (2, 0), options, 0, &mut budget).unwrap(), "{expr} at 2");
-        assert!(!window_context_is_exact(&df, &node, (4, 0), options, 0, &mut budget).unwrap(), "{expr} at 4");
+        assert!(!window_context_is_exact(&df, &node, (0, 2, 0), options, 0, &mut budget).unwrap(), "{expr} at 2");
+        assert!(!window_context_is_exact(&df, &node, (0, 4, 0), options, 0, &mut budget).unwrap(), "{expr} at 4");
     }
 }
 

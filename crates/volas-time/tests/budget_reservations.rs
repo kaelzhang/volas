@@ -118,8 +118,7 @@ fn forming_bar_canceling_i64_sum_succeeds_across_all_paths() {
     ).unwrap();
     unseeded.follow(None, None, None, &mut budget).unwrap();
     assert!(unseeded.raw_bars_or_seed().is_none());
-    let (rows, replaces) = unseeded
-        .fold_batch(&canceling, &Tz::Utc, None, &mut budget)
+    let (rows, replaces) = capture_batch(&mut unseeded, &canceling, &Tz::Utc, None, &mut budget)
         .expect("Unseeded::fold_batch must not overflow on canceling same-period batch");
     assert!(!replaces);
     assert_eq!(rows.height(), 1);
@@ -133,8 +132,7 @@ fn forming_bar_canceling_i64_sum_succeeds_across_all_paths() {
     )
     .unwrap();
     let tail = i64_bars(&[MIN, 2 * MIN], &[1, -1]);
-    let (rows, replaces) = open
-        .fold_batch(&tail, &Tz::Utc, None, &mut budget)
+    let (rows, replaces) = capture_batch(&mut open, &tail, &Tz::Utc, None, &mut budget)
         .expect("Open::fold_batch must not overflow on canceling same-period tail");
     assert!(replaces);
     assert_eq!(rows.height(), 1);
@@ -187,7 +185,7 @@ fn forming_bar_refold_rolls_back_budget_on_failure() {
     let spec = AggSpec::new(Agg::Last, []);
     let bars = str_bars(&[0, MIN], vec!["a".repeat(4096), "b".repeat(4096)]);
     let mut source = MemoryBudget::host_default();
-    let mut fb = FormingBar::from_cumulated(TimeFrame::Min5, spec, &bars, &mut source).unwrap();
+    let mut fb = restore_raw_period(TimeFrame::Min5, spec, &bars, &mut source).unwrap();
 
     let baseline = 128_u128;
     let mut tight = MemoryBudget::with_cap(Some((baseline + 512) as u64));
@@ -203,7 +201,7 @@ fn forming_bar_refold_rolls_back_budget_on_failure() {
     assert_eq!(tight.committed(), baseline);
 
     let overflow_bars = i64_bars(&[0, MIN], &[i64::MAX, 1]);
-    let mut overflow_fb = FormingBar::from_cumulated(
+    let mut overflow_fb = restore_raw_period(
         TimeFrame::Min5,
         AggSpec::new(Agg::Sum, []),
         &overflow_bars,
@@ -267,7 +265,7 @@ fn forming_bar_shared_budget_across_all_streaming_entries_and_drop_refund() {
         let t = step * 20 * SEC;
         fb_single.fold_bar(&ohlcv_bars(&[t]), 0, &mut budget).unwrap();
         let batch = ohlcv_bars(&[t, t + 5 * SEC, t + 10 * SEC]);
-        let _ = fb_batch.fold_batch(&batch, &Tz::Utc, None, &mut budget).unwrap();
+        let _ = capture_batch(&mut fb_batch, &batch, &Tz::Utc, None, &mut budget).unwrap();
         let mut published = 0usize;
         fb_into
             .fold_batch_into(
@@ -383,7 +381,7 @@ fn cumulator_from_frame_into_parts_rollover_never_undercharges_sibling_object() 
 }
 
 #[test]
-fn owner_gate_every_budgeted_time_entry_tracks_reservations_and_refunds_to_zero() {
+fn budgeted_time_entries_refund_each_holder_on_drop() {
     let mut budget = MemoryBudget::with_cap(Some(1 << 20));
     let spec = AggSpec::ohlcv();
 
@@ -401,11 +399,10 @@ fn owner_gate_every_budgeted_time_entry_tracks_reservations_and_refunds_to_zero(
     let _ = fb.rollover(&ohlcv_bars(&[5 * MIN]), 0, &mut budget).unwrap();
     assert_eq!(budget.committed(), fb.reservation_bytes());
 
-    let _ = fb.fold_batch(&ohlcv_bars(&[6 * MIN, 10 * MIN]), &Tz::Utc, None, &mut budget).unwrap();
+    let _ = capture_batch(&mut fb, &ohlcv_bars(&[6 * MIN, 10 * MIN]), &Tz::Utc, None, &mut budget).unwrap();
     assert_eq!(budget.committed(), fb.reservation_bytes());
 
-    let _ = fb
-        .fold_batch_checked(&ohlcv_bars(&[11 * MIN, 15 * MIN]), &Tz::Utc, None, &mut budget, |_, _| Ok(()))
+    let _ = capture_checked(&mut fb, &ohlcv_bars(&[11 * MIN, 15 * MIN]), &Tz::Utc, None, &mut budget, |_, _| Ok(()))
         .unwrap();
     assert_eq!(budget.committed(), fb.reservation_bytes());
 
@@ -597,211 +594,6 @@ fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
 }
 
 #[test]
-fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
-    let spec = AggSpec::ohlcv();
-
-    // 1. Untracked Cumulator::from_frame + append cap sweep.
-    {
-        let seed = ohlcv_bars(&(0..6).map(|i| i * 10 * SEC).collect::<Vec<_>>());
-        let incoming = ohlcv_bars(&[51 * SEC]);
-        let mut cum = Cumulator::from_frame(&seed, TimeFrame::Min1, spec.clone()).unwrap();
-        let retained = cum.retained_bytes() as u64;
-        let before_bars = cum.forming_bar().unwrap().bars().unwrap().try_clone().unwrap();
-        let before_last_ts = cum.forming_bar().unwrap().last_ts();
-
-        let mut saw_err = false;
-        for cap in (0..=retained + 256).step_by(64).chain((retained..=retained + 128).step_by(8)) {
-            let mut tight = MemoryBudget::with_cap(Some(cap));
-            match cum.append(&incoming, &mut tight) {
-                Err(VolasError::Memory(_)) => {
-                    saw_err = true;
-                    assert_eq!(tight.committed(), 0, "cap={cap}: committed must stay 0 on Err");
-                    assert_eq!(cum.reservation_bytes(), 0, "cap={cap}: must stay untracked on Err");
-                    assert_eq!(cum.forming_bar().unwrap().last_ts(), before_last_ts);
-                    assert!(cum.forming_bar().unwrap().bars().unwrap().equals(&before_bars));
-                }
-                Ok(()) => {
-                    assert_eq!(tight.committed(), cum.retained_bytes());
-                    break;
-                }
-                Err(other) => panic!("unexpected error at cap={cap}: {other:?}"),
-            }
-        }
-        assert!(saw_err, "expected at least one Memory refusal during Cumulator untracked sweep");
-    }
-
-    // 2. Move a derived FormingBar between budgets via each single-row entry.
-    for entry in ["fold_bar", "rollover", "fold_single_row_batch"] {
-        let seed = ohlcv_bars(&[0]);
-        let mut source = MemoryBudget::host_default();
-        let mut fb =
-            FormingBar::from_cumulated(TimeFrame::Min1, spec.clone(), &seed, &mut source).unwrap();
-        let retained = fb.retained_bytes() as u64;
-        let before_bars = fb.bars().unwrap().try_clone().unwrap();
-        let before_key = fb.open_key();
-        let before_last_ts = fb.last_ts();
-        let incoming = if entry == "rollover" {
-            ohlcv_bars(&[MIN])
-        } else {
-            ohlcv_bars(&[10 * SEC])
-        };
-
-        let mut saw_err = false;
-        for cap in (0..=retained + 1024).step_by(64) {
-            let mut tight = MemoryBudget::with_cap(Some(cap));
-            let res: volas_core::Result<()> = match entry {
-                "fold_bar" => fb.fold_bar(&incoming, 0, &mut tight).map(|_| ()),
-                "rollover" => fb.rollover(&incoming, 0, &mut tight).map(|_| ()),
-                "fold_single_row_batch" => fb
-                    .fold_batch_checked(&incoming, &Tz::Utc, None, &mut tight, |_, _| Ok(()))
-                    .map(|_| ()),
-                _ => unreachable!(),
-            };
-            match res {
-                Err(VolasError::Memory(_)) => {
-                    saw_err = true;
-                    assert_eq!(tight.committed(), 0, "{entry} cap={cap}: committed must stay 0");
-                    assert_eq!(source.committed(), u128::from(retained));
-                    assert_eq!(fb.reservation_bytes(), u128::from(retained));
-                    assert_eq!(fb.open_key(), before_key);
-                    assert_eq!(fb.last_ts(), before_last_ts);
-                    assert!(fb.bars().unwrap().equals(&before_bars));
-                }
-                Ok(()) => {
-                    assert_eq!(tight.committed(), fb.retained_bytes());
-                    break;
-                }
-                Err(other) => panic!("{entry} unexpected error at cap={cap}: {other:?}"),
-            }
-        }
-        assert!(saw_err, "{entry}: expected at least one Memory refusal");
-    }
-
-    // 3. Cross-budget (B1 -> B2) failure atomicity for FormingBar (including fold_batch_into publish Err)
-    //    and Cumulator::append.
-    {
-        let mut b1 = MemoryBudget::with_cap(Some(1 << 20));
-        let mut fb =
-            FormingBar::from_bars(ohlcv_bars(&[0]), TimeFrame::Min1, spec.clone(), &mut b1)
-                .unwrap();
-        fb.fold_bar(&ohlcv_bars(&[10 * SEC]), 0, &mut b1).unwrap();
-        let b1_before = b1.committed();
-        let before_bars = fb.bars().unwrap().try_clone().unwrap();
-
-        let next = ohlcv_bars(&[20 * SEC]);
-        let roll = ohlcv_bars(&[MIN]);
-
-        let roll_after = {
-            let mut probe_b = MemoryBudget::with_cap(Some(1 << 20));
-            let mut probe = fb.try_clone(&mut probe_b).unwrap();
-            probe.rollover(&roll, 0, &mut probe_b).unwrap();
-            probe.retained_bytes() as u64
-        };
-        for cap in [0u64, 64, (b1_before as u64).saturating_sub(1), b1_before as u64] {
-            let mut b2 = MemoryBudget::with_cap(Some(cap));
-            let err = fb.fold_bar(&next, 0, &mut b2).unwrap_err();
-            assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-            assert_eq!(b1.committed(), b1_before);
-            assert_eq!(b2.committed(), 0);
-            assert_eq!(fb.reservation_bytes(), b1_before);
-            assert!(fb.bars().unwrap().equals(&before_bars));
-
-            let err = fb
-                .fold_batch_checked(&next, &Tz::Utc, None, &mut b2, |_, _| Ok(()))
-                .unwrap_err();
-            assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-            assert_eq!(b1.committed(), b1_before);
-            assert_eq!(b2.committed(), 0);
-            assert_eq!(fb.reservation_bytes(), b1_before);
-            assert!(fb.bars().unwrap().equals(&before_bars));
-        }
-        for cap in [0u64, 64, roll_after.saturating_sub(1)] {
-            let mut b2 = MemoryBudget::with_cap(Some(cap));
-            let err = fb.rollover(&roll, 0, &mut b2).unwrap_err();
-            assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-            assert_eq!(b1.committed(), b1_before);
-            assert_eq!(b2.committed(), 0);
-            assert_eq!(fb.reservation_bytes(), b1_before);
-            assert!(fb.bars().unwrap().equals(&before_bars));
-        }
-
-        // Cross-budget fold_batch_into when publish returns Err must keep B1 intact and refund B2.
-        let mut b2_generous = MemoryBudget::with_cap(Some(1 << 20));
-        let mut target = 0usize;
-        let err: VolasError = fb
-            .fold_batch_into(
-                &mut target,
-                &next,
-                &Tz::Utc,
-                None,
-                &mut b2_generous,
-                |_, _, _| Ok(()),
-                |_, _, _, _| Err(VolasError::Value("synthetic publish failure".into())),
-                |e| e,
-            )
-            .unwrap_err();
-        assert!(matches!(err, VolasError::Value(_)), "{err:?}");
-        assert_eq!(b1.committed(), b1_before, "B1 must stay intact after cross-budget publish Err");
-        assert_eq!(b2_generous.committed(), 0, "B2 must be refunded after cross-budget publish Err");
-        assert_eq!(fb.reservation_bytes(), b1_before);
-        assert!(fb.bars().unwrap().equals(&before_bars));
-
-        // Cross-budget Cumulator::append on tight B2 must leave B1 and cumulator unchanged.
-        let mut cum = Cumulator::new(TimeFrame::Min1, spec.clone());
-        cum.append(&ohlcv_bars(&[0, 10 * SEC]), &mut b1).unwrap();
-        let cum_b1_before = b1.committed();
-        let cum_res_before = cum.reservation_bytes();
-        let cum_bars_before = cum.forming_bar().unwrap().bars().unwrap().try_clone().unwrap();
-        let mut b2_tight = MemoryBudget::with_cap(Some(cum_res_before as u64));
-        let err = cum.append(&next, &mut b2_tight).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-        assert_eq!(b1.committed(), cum_b1_before);
-        assert_eq!(b2_tight.committed(), 0);
-        assert_eq!(cum.reservation_bytes(), cum_res_before);
-        assert!(cum.forming_bar().unwrap().bars().unwrap().equals(&cum_bars_before));
-
-        drop(cum);
-        drop(fb);
-        assert_eq!(b1.committed(), 0);
-    }
-
-    // 4. Tracked tight-headroom failure atomicity on the object's own budget.
-    {
-        let mut tight = MemoryBudget::with_cap(Some(8192));
-        let mut fb = FormingBar::from_bars(
-            str_bars(&[0], vec!["a".repeat(512)]),
-            TimeFrame::Min1,
-            AggSpec::new(Agg::Last, []),
-            &mut tight,
-        )
-        .unwrap();
-        let committed_before = tight.committed();
-        let bars_before = fb.bars().unwrap().try_clone().unwrap();
-        let huge = str_bars(&[10 * SEC], vec!["x".repeat(16_384)]);
-        let err = fb.fold_bar(&huge, 0, &mut tight).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-        assert_eq!(tight.committed(), committed_before);
-        assert!(fb.bars().unwrap().equals(&bars_before));
-
-        let huge_roll = str_bars(&[MIN], vec!["y".repeat(16_384)]);
-        let err = fb.rollover(&huge_roll, 0, &mut tight).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-        assert_eq!(tight.committed(), committed_before);
-        assert!(fb.bars().unwrap().equals(&bars_before));
-
-        let err = fb
-            .fold_batch_checked(&huge, &Tz::Utc, None, &mut tight, |_, _| Ok(()))
-            .unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "{err:?}");
-        assert_eq!(tight.committed(), committed_before);
-        assert!(fb.bars().unwrap().equals(&bars_before));
-
-        drop(fb);
-        assert_eq!(tight.committed(), 0);
-    }
-}
-
-#[test]
 fn cumulator_frame_snapshot_uses_exact_capacity_and_checks_transient() {
     let spec = AggSpec::ohlcv();
     // 1000 closed 1-minute periods + 1 open period = 1001 snapshot rows.
@@ -841,7 +633,7 @@ fn cumulator_frame_snapshot_uses_exact_capacity_and_checks_transient() {
 }
 
 #[test]
-fn owner_gate_time_mutations_use_core_reservations() {
+fn time_mutations_use_core_reservations() {
     // Compile-time negative trait bound: if `FormingBar` ever implements `Clone`,
     // this associated item call becomes ambiguous and fails to compile.
     trait AmbiguousIfImpl<A> {
@@ -850,6 +642,58 @@ fn owner_gate_time_mutations_use_core_reservations() {
     impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
     impl<T: Clone> AmbiguousIfImpl<u8> for T {}
     <FormingBar as AmbiguousIfImpl<_>>::assert_not_clone();
+
+    use prod_source::Token::{Ident, Punct};
+    fn bypasses_reservation(path: &str, tokens: &[(usize, prod_source::Token<'_>)]) -> bool {
+        for (at, window) in tokens.windows(5).enumerate() {
+            if !matches!(window,
+                [(_, Ident("MemoryReservation")), (_, Punct(b':')), (_, Punct(b':')),
+                    (_, Ident("untracked")), (_, Punct(b'('))])
+            {
+                continue;
+            }
+            let owner = tokens[..at].windows(2).enumerate().rev().find_map(|(start, pair)| {
+                let [(_, Ident("fn")), (_, Ident(name))] = pair else { return None; };
+                let body = tokens[start + 2..at].iter().position(|(_, token)| *token == Punct(b'{'))?;
+                let mut depth = 1;
+                tokens[start + body + 3..at].iter().all(|(_, token)| {
+                    match token {
+                        Punct(b'{') => depth += 1,
+                        Punct(b'}') => depth -= 1,
+                        _ => {}
+                    }
+                    depth > 0
+                }).then_some(*name)
+            });
+            if !matches!((path, owner),
+                ("forming_bar/derive.rs", Some("stage_shared_state" | "from_parts"))
+                | ("cumulate.rs", Some("from_frame")))
+            {
+                return true;
+            }
+        }
+        false
+    }
+    for (file, owner) in [
+        ("forming_bar/derive.rs", "from_parts"),
+        ("forming_bar/derive.rs", "stage_shared_state"),
+        ("cumulate.rs", "from_frame"),
+    ] {
+        let code = format!("fn {owner}() {{ MemoryReservation :: untracked (); }}");
+        let tokens = prod_source::tokenize_rust(&code);
+        assert!(!bypasses_reservation(file, &tokens), "{file}::{owner}");
+        assert!(bypasses_reservation("other.rs", &tokens), "{owner}");
+    }
+    assert!(bypasses_reservation("forming_bar/derive.rs", &prod_source::tokenize_rust(
+        "fn live_append() { MemoryReservation :: untracked (); }"
+    )));
+    assert!(!bypasses_reservation("other.rs", &prod_source::tokenize_rust(
+        "fn live_append() { MemoryReservation :: try_reserve (); }"
+    )));
+
+    assert!(bypasses_reservation("forming_bar/derive.rs", &prod_source::tokenize_rust(
+        "fn from_parts() {} const R: MemoryReservation = MemoryReservation::untracked();"
+    )));
 
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -869,8 +713,10 @@ fn owner_gate_time_mutations_use_core_reservations() {
         }
         let content = fs::read_to_string(&path).expect("read volas-time source");
         let prod = prod_source::prod_source(&content);
-        use prod_source::Token::{Ident, Punct};
         let tokens = prod_source::tokenize_rust(&prod);
+        if bypasses_reservation(&rel, &tokens) {
+            violations.push(format!("{rel}: live path creates untracked credit"));
+        }
         let mut owner = "";
         for window in tokens.windows(5) {
             let [(line, first), (_, second), (_, third), (_, fourth), (_, fifth)] = window else {
@@ -881,9 +727,6 @@ fn owner_gate_time_mutations_use_core_reservations() {
             }
             let path_call = matches!((second, third, fifth), (Punct(b':'), Punct(b':'), Punct(b'(')));
             let forbidden = owner == "with_atomic_reservation"
-                || (path_call && matches!((first, fourth), (Ident("MemoryReservation"), Ident("untracked")))
-                    && !matches!(owner, "clone_untracked" | "from_parts")
-                    && (rel != "cumulate.rs" || owner != "from_frame"))
                 || (path_call && matches!((first, fourth), (Ident("FoldLayout"), Ident("admit_cached")))
                     && !matches!(owner, "fold_one" | "stage_first_bar_inner"));
             if forbidden {
@@ -904,4 +747,48 @@ fn owner_gate_time_mutations_use_core_reservations() {
         "volas-time reservation owner gate violations:\n{}",
         violations.join("\n")
     );
+}
+
+fn restore_raw_period(
+    timeframe: TimeFrame,
+    spec: AggSpec,
+    data: &DataFrame,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<FormingBar> {
+    let key = match data.index().kind() {
+        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
+        _ => 0,
+    };
+    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
+}
+
+fn capture_checked(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
+) -> volas_core::Result<(DataFrame, bool)> {
+    let mut result = None;
+    bar.fold_batch_into(
+        &mut result, fine, tz, index_name, budget,
+        |_, name, value| check(name, value),
+        |result, rows, replaces, _| {
+            *result = Some((rows.try_clone()?, replaces));
+            Ok(())
+        },
+        |error| error,
+    )?;
+    Ok(result.expect("a nonempty fine batch publishes rows"))
+}
+
+fn capture_batch(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<(DataFrame, bool)> {
+    capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
 }

@@ -103,7 +103,7 @@ fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuati
     let raw_rows = raw_cols.first().map_or(0, |(_, column)| column.len());
     let mut point = Checkpoint::with_raw_in(proof(&carried, at), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     point.raw_rows = raw_rows;
-    point.raw = raw_cols;
+    point.raw = raw_cols.into_boxed_slice();
     carried.computed[0].checkpoint = Some(point);
     carried
 }
@@ -124,7 +124,7 @@ fn raw_warmup_frame() -> LiveFrame {
     history.lead.clear();
     history.computed[0].first_present = None;
     frame
-        .with_continuation(history, |_| Ok((node.clone(), reach(2))), admit)
+        .with_continuation(history, |_| Ok((node.clone(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
 }
 

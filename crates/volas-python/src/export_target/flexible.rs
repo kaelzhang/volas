@@ -137,38 +137,53 @@ fn admit_numeric_fill<'py>(
 fn ascii_bytes_fill<'py>(
     py: Python<'py>,
     fill: &Bound<'py, PyAny>,
-    dtype: &Bound<'py, PyArrayDescr>,
+    dtype: &Bound<'_, PyArrayDescr>,
 ) -> PyResult<Bound<'py, PyAny>> {
     if fill.is_instance_of::<PyBytes>() {
         return Ok(fill.clone());
     }
-    let Ok(text) = fill.cast::<PyString>() else {
-        return Err(crate::pyerr(VolasError::DType(format!(
-            "na_value for {dtype} must be bytes or an ASCII str"
-        ))));
-    };
-    let s = text.to_str()?;
-    super::check_ascii_bytes(s, None, dtype, None)?;
-    Ok(PyBytes::new(py, s.as_bytes()).into_any())
+    let text = fill.cast::<PyString>()?.to_str()?;
+    super::check_ascii_bytes(text, None, dtype, None)?;
+    Ok(PyBytes::new(py, text.as_bytes()).into_any())
 }
 
-fn admit_fixed_text_fill<'py>(
-    fill: &Bound<'py, PyAny>,
-    dtype: &Bound<'py, PyArrayDescr>,
-) -> PyResult<Bound<'py, PyAny>> {
-    if fill.is_instance_of::<PyString>() {
-        Ok(fill.clone())
-    } else {
-        Err(crate::pyerr(VolasError::DType(format!(
-            "na_value for {dtype} must be a str"
-        ))))
+/// Validate fill types that an inferred text width or temporal unit cannot change.
+pub(crate) fn admit_static_fill(
+    fill: &Bound<'_, PyAny>,
+    dtype: &Bound<'_, PyArrayDescr>,
+) -> PyResult<()> {
+    let elem = super::element_dtype(dtype)?;
+    match NumpyKind::of_dtype(&elem) {
+        NumpyKind::FixedText if !fill.is_instance_of::<PyString>() => {
+            return Err(crate::pyerr(VolasError::DType(format!("na_value for {elem} must be a str"))));
+        }
+        NumpyKind::Bytes if !fill.is_instance_of::<PyBytes>() && !fill.is_instance_of::<PyString>() => {
+            return Err(crate::pyerr(VolasError::DType(format!(
+                "na_value for {elem} must be bytes or an ASCII str"
+            ))));
+        }
+        kind @ (NumpyKind::Instant | NumpyKind::Duration) => {
+            let duration = kind == NumpyKind::Duration;
+            let python_scalar = if duration {
+                crate::scalar::is_python_timedelta(fill)
+            } else {
+                fill.is_instance_of::<crate::scalar::PyTimestamp>()
+                    || crate::scalar::is_python_date(fill)?
+            };
+            if !python_scalar && !crate::coerce::is_numpy_time_scalar(fill, if duration { "m" } else { "M" })? {
+                return Err(time_fill_type_error(&elem, duration));
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 pub(crate) fn admit_fill<'py>(
     fill: &Bound<'py, PyAny>,
     dtype: &Bound<'py, PyArrayDescr>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    admit_static_fill(fill, dtype)?;
     let py = fill.py();
     let elem = super::element_dtype(dtype)?;
     let kind = NumpyKind::of_dtype(&elem);
@@ -194,7 +209,7 @@ pub(crate) fn admit_fill<'py>(
             }
             NumpyKind::Signed | NumpyKind::Unsigned => admit_numeric_fill(py, fill, &elem, true)?,
             NumpyKind::Float | NumpyKind::Complex => admit_numeric_fill(py, fill, &elem, false)?,
-            NumpyKind::FixedText => admit_fixed_text_fill(fill, &elem)?,
+            NumpyKind::FixedText => fill.clone(),
             NumpyKind::Bytes => ascii_bytes_fill(py, fill, &elem)?,
             NumpyKind::VarText => {
                 admit_var_text_fill(fill, &elem)?;
@@ -371,29 +386,15 @@ pub(crate) fn resolve<'py>(
     }
     if target == ExportTarget::UnsizedText && routes.iter().any(|route| route.masked) {
         if let Some(nv) = na_value {
-            let elem = super::element_dtype(requested)?;
-            match NumpyKind::of_dtype(&elem) {
-                NumpyKind::Bytes => {
-                    let _ = ascii_bytes_fill(py, nv, &elem)?;
-                }
-                NumpyKind::FixedText => {
-                    let _ = admit_fixed_text_fill(nv, &elem)?;
-                }
-                NumpyKind::Bool
-                | NumpyKind::Signed
-                | NumpyKind::Unsigned
-                | NumpyKind::Float
-                | NumpyKind::Complex
-                | NumpyKind::VarText
-                | NumpyKind::Instant
-                | NumpyKind::Duration
-                | NumpyKind::Void
-                | NumpyKind::Object
-                | NumpyKind::Other => {}
-            }
             let payload = fill_payload_bytes(nv)?;
             descriptors.add(probe(payload, || {
-                cell.set_item(0, nv)?;
+                let elem = super::element_dtype(requested)?;
+                let value = if NumpyKind::of_dtype(&elem) == NumpyKind::Bytes {
+                    ascii_bytes_fill(py, nv, &elem)?
+                } else {
+                    nv.clone()
+                };
+                cell.set_item(0, value)?;
                 converted(&cell, requested)
             })?);
         }
@@ -548,14 +549,16 @@ fn admit_time_fill<'py>(
         }
         return generic_ns_scalar(np, ns, dtype, duration);
     }
+    Err(time_fill_type_error(dtype, duration))
+}
+
+fn time_fill_type_error(dtype: &Bound<'_, PyArrayDescr>, duration: bool) -> PyErr {
     let expected = if duration {
         "a timedelta64 or timedelta"
     } else {
         "a Timestamp, datetime64, datetime, or date"
     };
-    Err(crate::pyerr(VolasError::DType(format!(
-        "na_value for {dtype} must be {expected}"
-    ))))
+    crate::pyerr(VolasError::DType(format!("na_value for {dtype} must be {expected}")))
 }
 
 /// Check target-dependent units using the single time-unit exactness owner.

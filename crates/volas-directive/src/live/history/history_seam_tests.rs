@@ -197,7 +197,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
             .unwrap(),
         )
         .unwrap()
-        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
+        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
         let tail = Column::f64(vec![1.0, 2.0, 3.0]);
         let source_binding = shifted
@@ -338,7 +338,7 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
     .unwrap();
     carried.computed[0].checkpoint = Some(checkpoint.clone());
     let mut df = source
-        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
+        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     df.set_computed_column(
@@ -359,4 +359,29 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
     assert!(!df.is_computed("x") && df.is_computed("m"));
     assert_eq!(saved.lead, [("peer".into(), peer)]);
     assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
+}
+
+#[test]
+fn a_shared_empty_anchor_directory_exposes_later_publication_to_its_observer() {
+    let mut budget = MemoryBudget::host_default();
+    let owner = Anchors::default().try_share_in(&mut budget).unwrap();
+    let observer = owner.clone();
+    let independent = Anchors::default().try_share_in(&mut budget).unwrap();
+    assert!(observer.nearest(usize::MAX).is_none());
+    assert!(independent.nearest(usize::MAX).is_none());
+    let proof = CheckpointBinding {
+        key: Arc::from("ema"),
+        options: Default::default(),
+        source: SourceGeneration::from_words([0, 0, 1]).unwrap(),
+        history_start: 0,
+        covered: 0..512,
+        phase: CheckpointPhase::Closed,
+    };
+    let point = Checkpoint::with_raw_in(proof, Vec::new(), &mut budget).unwrap();
+    owner.keep_all_in(vec![point], &mut budget).unwrap();
+    let from_owner = owner.nearest(usize::MAX).unwrap();
+    let from_observer = observer.nearest(usize::MAX).unwrap();
+    assert_eq!(from_owner.at, 511);
+    assert!(std::ptr::eq(&*from_owner, &*from_observer));
+    assert!(independent.nearest(usize::MAX).is_none());
 }

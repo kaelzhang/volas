@@ -66,7 +66,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
 
     let step = |frame: &mut LiveFrame, row: usize, value: f64, reject| {
         assert_eq!(
-            frame.computed_tail(&key, 0).unwrap().1[0]
+            frame.computed_tail_in(&key, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().1[0]
                 .as_ref()
                 .unwrap()
                 .snapshot(0, &mut MemoryBudget::host_default())
@@ -101,7 +101,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
         })
     };
     let endpoints = |frame: &LiveFrame| {
-        frame.computed_tail(&key, 0).unwrap().1.map(|state| {
+        frame.computed_tail_in(&key, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().1.map(|state| {
             state.map(|state| {
                 state
                     .copy_snapshot(0, &mut MemoryBudget::host_default())
@@ -298,7 +298,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
     }
 
     fn endpoints(frame: &LiveFrame) -> [Vec<u64>; 2] {
-        let (_, states) = frame.computed_tail("queue", 0).unwrap();
+        let (_, states) = frame.computed_tail_in("queue", 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         states.map(|state| {
             state
                 .unwrap()

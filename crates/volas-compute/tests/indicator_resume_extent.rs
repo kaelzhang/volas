@@ -2,7 +2,7 @@ use volas_compute::indicators;
 use volas_compute::metadata::{DirectionalLine, MaStage};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel, StepOutcome};
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, DType, MaterializationPlan, MemoryBudget, Reduction, Scalar};
+use volas_core::{Column, DType, MaterializationPlan, MemoryBudget, Reduction, Scalar, VolasError};
 use volas_compute::Clock;
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
@@ -98,8 +98,19 @@ fn a_short_window_restores_with_its_retained_extent() {
         assert!(words.len() < 160);
         codec.write_words(&state, &mut words).unwrap();
         let mut state = codec.restore(&words, &storage).unwrap();
-        let storage = workspace(codec.peak_state_bytes_for_prefix(21).unwrap());
-        assert_eq!(codec.advance_row(&mut state, 20, &[Some(20.0)], codec.clock(), &storage).unwrap(), StepOutcome::Value(None));
+        let next_bytes = codec.peak_state_bytes_for_prefix(21).unwrap();
+        // A restored extent is still live while the next extent is staged.
+        // The fresh-prefix quote alone cannot fund that transaction.
+        let advance = |state: &mut _, bytes| {
+            codec.advance_row(state, 20, &[Some(20.0)], codec.clock(), &workspace(bytes))
+        };
+        assert!(matches!(advance(&mut state, next_bytes), Err(VolasError::Memory(_))));
+        let mut after_refusal = vec![0.0; state.word_len()];
+        codec.write_words(&state, &mut after_refusal).unwrap();
+        assert_eq!(after_refusal.iter().map(|word| word.to_bits()).collect::<Vec<_>>(),
+            words.iter().map(|word| word.to_bits()).collect::<Vec<_>>());
+        assert!(matches!(advance(&mut state, cap + next_bytes - 1), Err(VolasError::Memory(_))));
+        assert_eq!(advance(&mut state, cap + next_bytes).unwrap(), StepOutcome::Value(None));
     }
 }
 

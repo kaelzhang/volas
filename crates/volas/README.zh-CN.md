@@ -194,7 +194,7 @@ directive 的形态是 `name:arg0,arg1,...@col0,col1,...`——`name` 是指标�
 
 `volas::directive::parse` 返回经过校验、不可变更内部表示的 `volas::directive::Ast`。`execute`、`lookback` 与 `stringify` 都接受 `&Ast`。
 
-预热长度（出现第一个有效值之前的行数）无需计算即可获得：
+无需执行指令即可获得其回看行数。有界帧用它来确定应保留的历史余量。对输入完整的 20 周期 SMA，回看行数恰好也是 19 行预热期。默认 KDJ 的回看行数为 27，但从第一根 bar 起就可以产出值。
 
 ```rust
 use volas::directive::{lookback, parse};
@@ -246,13 +246,17 @@ assert!(matches!(err, VolasError::Value(_)));
 
 ## 内存预算
 
-接受 `&mut volas::MemoryBudget` 的接口（如 `volas::compute::window` 函数、`volas::LiveFrame`、`volas::time::FormingBar` 与 `volas::time::Cumulator` 流式入口）会将内存分配约束在预算上限之内，超出前返回 `VolasError::Memory`：
+接受 `&mut volas::MemoryBudget` 的接口（如 `volas::compute::window` 函数、`volas::LiveFrame`、`volas::time::FormingBar` 与 `volas::time::Cumulator` 流式入口）会检查预算覆盖的分配，超出上限前返回 `VolasError::Memory`。
 
 - `MemoryBudget::host_default()`——以宿主机物理内存为上限；
 - `MemoryBudget::with_cap(Option<u64>)`——将上限设为 `min(cap, host_memory)`（不会超过宿主机物理内存）；
 - `budget.limit()`、`budget.committed()` 与 `budget.remaining()`——查看生效上限、当前已提交字节数与剩余容量。
 
-在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，`committed()` 追踪挂在该预算上的存活对象当前持有的已分配字节数（按缓冲容量计量，而非仅计逻辑长度）：每个存活对象（包括 `try_clone`、`slice_rows`、`bounded` 与 `Cumulator::into_parts` 派生的对象）各自持有一份随已分配容量调整的预留额度（写时复制共享缓冲区按各持有者保守计费），并在析构（`Drop`）时自动退还；因此头部压缩、周期切换或释放派生对象都会将字节退回 `remaining()`。返回给调用方的独立快照（`Cumulator::frame`、`Cumulator::last` 与产出的 `FormingBar` 行）仅做瞬时峰值准入，不留持久记账。预留额度在发布状态变更前准入，因此失败的操作会同时保持对象状态与 `committed()` 不变；唯一的例外是 `LiveFrame::refresh_cached(None, budget)` 按列逐一提交刷新结果，若后续列失败，先前已发布列的驻留字节会保留在账本中。
+在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，驻留字节按数据和状态缓冲区的已分配容量计量，包括列、索引和续算缓冲区的备用容量。`committed()` 记录绑定到该预算的存活对象所持有的缓冲区容量。每个对象有自己的预留额度，包括由 `try_clone`、`slice_rows`、`bounded` 和 `Cumulator::into_parts` 派生的对象。写时复制共享缓冲区按每个持有者的完整容量保守计费。头部压缩或周期切换释放的容量会退回 `remaining()`，对象析构时会退回其全部预留额度。
+
+每个对象的固定元数据，例如指令语法树、名称表和缓存列描述，均在预留范围之外。总堆占用包含这部分分配，因此可能超过预算上限。
+
+返回给调用方的独立快照（`Cumulator::frame`、`Cumulator::last` 与产出的 `FormingBar` 行）只做瞬时峰值准入，释放后无需退还持久额度。预留额度在发布状态变更前完成准入，因此操作失败时对象和 `committed()` 保持不变。`LiveFrame::refresh_cached(None, budget)` 按列提交，后续列失败时，先前已发布的列及其驻留字节仍然保留。
 
 ```rust
 use volas::MemoryBudget;
@@ -263,7 +267,7 @@ assert_eq!(budget.committed(), 0);
 assert_eq!(budget.remaining(), budget.limit());
 ```
 
-一次性构造与编辑操作（`DataFrame::append`、`Column::append`、`Index::new`、`scatter` 等不接收 `MemoryBudget` 的接口）均按宿主机物理内存上限进行分配检查。
+一次性构造与编辑方法（例如 `DataFrame::append`、`Column::append`、`Index::new` 和 `scatter`）按宿主机物理内存上限检查预算覆盖的分配。接收调用方预算的流式方法使用该预算的上限。
 
 ## 读写 CSV
 
@@ -275,7 +279,7 @@ let df = read_csv("ohlcv.csv", &ReadCsvOptions::default()).unwrap();
 println!("{} rows x {} cols", df.height(), df.width());
 ```
 
-`path` 接受任意 `AsRef<Path>`（`&str`、`String`、`PathBuf`）。通过 `ReadCsvOptions`（`delimiter`、`has_header`、`na_values`、`keep_default_na`、`nan_to_na`）调整解析。默认保留有效 NaN。
+`path` 接受任意 `AsRef<Path>`（`&str`、`String`、`PathBuf`）。通过 `ReadCsvOptions`（`delimiter`、`has_header`、`na_values`、`keep_default_na`、`nan_to_na`）调整解析。空字段始终读成缺失。默认启用内置缺失标记，`na_values` 可添加精确匹配的标记。写出自定义 `na_rep` 时，请将它配置为读取端启用的缺失标记，才能读回 NA。默认保留有效 NaN。
 
 写入 CSV 可使用 `volas::write_csv`（流式写入任意 `std::io::Write`）或 `volas::write_csv_path`（写入文件），通过 `volas::WriteCsvOptions` 与 `volas::FloatFormat` 配置格式：
 

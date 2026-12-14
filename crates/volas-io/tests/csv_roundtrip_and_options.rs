@@ -1,7 +1,9 @@
-use std::io::Cursor;
-use std::path::Path;
+#[path = "../../test-support/prod_source.rs"]
+mod prod_source;
 
-use volas_core::{Column, DataFrame, Index, MemoryBudget, Tz, Validity, VolasError};
+use std::io::Cursor;
+
+use volas_core::{Column, DataFrame, Index, IndexKind, MemoryBudget, Tz, Validity, VolasError};
 use volas_io::{
     frame_to_csv_string, read_csv, read_csv_table_from_reader, write_csv, write_csv_path,
     DateParse, EpochUnit, FloatFormat, ReadCsvOptions, WriteCsvOptions,
@@ -205,12 +207,100 @@ fn csv_epoch_date_parse_roundtrips_all_epoch_units() {
 }
 
 #[test]
-fn read_rs_routes_epoch_unit_validation_through_typed_epoch_unit() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
-    let source = std::fs::read_to_string(&path).unwrap();
-    let prod = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
-    assert!(
-        !prod.contains("validate_epoch_unit"),
-        "volas-io/src/read.rs must not call validate_epoch_unit; DateParse::Epoch(EpochUnit) validates once via EpochUnit::parse"
-    );
+fn leading_bom_codepoint_roundtrips_in_the_first_wire_field() {
+    fn export(frame: &DataFrame, header: bool, index: bool, expected: &str) -> Vec<u8> {
+        let opts = WriteCsvOptions { header, index, ..Default::default() };
+        let mut stream = Vec::new();
+        write_csv(frame, &mut stream, &opts).unwrap();
+        assert_eq!(stream.as_slice(), expected.as_bytes());
+        let text = frame_to_csv_string(frame, &opts, &mut MemoryBudget::host_default()).unwrap();
+        assert_eq!(text, expected);
+        stream
+    }
+
+    fn decode(bytes: &[u8], has_header: bool, index: Option<&str>) -> DataFrame {
+        let opts = ReadCsvOptions { has_header, ..Default::default() };
+        read_csv_table_from_reader(bytes, &opts, MemoryBudget::host_default())
+            .unwrap()
+            .into_frame(&[], index.map(|name| (name, Tz::Naive)))
+            .unwrap()
+    }
+
+    let frame = DataFrame::new(
+        vec!["\u{feff}code".into(), "other".into()],
+        vec![Column::i64(vec![4]), Column::i64(vec![7])],
+        None,
+    ).unwrap();
+    let bytes = export(&frame, true, false, "\"\u{feff}code\",other\n4,7\n");
+    let back = decode(&bytes, true, None);
+    assert_eq!(back.names(), &["\u{feff}code", "other"]);
+    assert_eq!(back.height(), 1);
+    assert_eq!(back.columns()[0].as_i64().unwrap(), &[4]);
+    assert_eq!(back.columns()[1].as_i64().unwrap(), &[7]);
+
+    for (first, wire) in [
+        ("\u{feff}", "\"\u{feff}\"\n\u{feff}y\n"),
+        ("\u{feff}z", "\"\u{feff}z\"\n\u{feff}y\n"),
+    ] {
+        let frame = DataFrame::new(
+            vec!["x".into()],
+            vec![Column::str(vec![first.into(), "\u{feff}y".into()])],
+            None,
+        ).unwrap();
+        let bytes = export(&frame, false, false, wire);
+        let back = decode(&bytes, false, None);
+        assert_eq!(back.names(), &["0"]);
+        assert_eq!(back.height(), 2);
+        assert_eq!(back.columns()[0].str_at(0), Some(first));
+        assert_eq!(back.columns()[0].str_at(1), Some("\u{feff}y"));
+    }
+
+    let labels = Column::str(vec!["\u{feff}row".into(), "next".into()]);
+    let index = Index::from_column(&labels).unwrap().with_name(Some("\u{feff}key".into()));
+    let frame = DataFrame::new(vec!["x".into()], vec![Column::i64(vec![4, 7])], Some(index)).unwrap();
+    for (header, name, wire) in [
+        (true, "\u{feff}key", "\"\u{feff}key\",x\n\u{feff}row,4\nnext,7\n"),
+        (false, "0", "\"\u{feff}row\",4\nnext,7\n"),
+    ] {
+        let bytes = export(&frame, header, true, wire);
+        let with_bom = [b"\xef\xbb\xbf".as_slice(), bytes.as_slice()].concat();
+        for input in [&bytes, &with_bom] {
+            let back = decode(input, header, Some(name));
+            assert_eq!(back.height(), 2);
+            assert_eq!(back.index().name(), Some(name));
+            let IndexKind::Str(labels) = back.index().kind() else { panic!("expected string index") };
+            assert_eq!(labels.get(0), "\u{feff}row");
+            assert_eq!(labels.get(1), "next");
+            assert_eq!(back.names(), &[if header { "x" } else { "1" }]);
+            assert_eq!(back.columns()[0].as_i64().unwrap(), &[4, 7]);
+        }
+    }
+}
+
+fn uses_typed_epoch_decoder(source: &str) -> bool {
+    use prod_source::Token::{Ident as I, Punct as P};
+    let production = prod_source::prod_source(source);
+    let tokens: Vec<_> = prod_source::tokenize_rust(&production)
+        .into_iter().map(|(_, token)| token).collect();
+    let typed_branch = [I("DateParse"), P(b':'), P(b':'), I("Epoch"), P(b'('), I("unit"),
+        P(b')'), P(b'='), P(b'>'), I("datetime"), P(b':'), P(b':'), I("epoch_text_to_ns"),
+        P(b'('), I("t"), P(b','), P(b'*'), I("unit"), P(b')'), P(b'?'), P(b',')];
+    let reparses = tokens.windows(4).any(|window| window == [I("EpochUnit"), P(b':'), P(b':'), I("parse")]);
+    let validates = tokens.contains(&I("validate_epoch_unit"));
+    !reparses && !validates && tokens.windows(typed_branch.len()).any(|window| window == typed_branch)
+}
+
+#[test]
+fn the_csv_record_decoder_uses_the_core_typed_epoch_converter() {
+    let source = include_str!("../src/read.rs");
+    assert!(uses_typed_epoch_decoder(source));
+
+    let direct = "DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, *unit)?,";
+    assert!(uses_typed_epoch_decoder(direct));
+    for bypass in ["validate_epoch_unit(unit)?;", "EpochUnit :: parse(unit)?;"] {
+        assert!(!uses_typed_epoch_decoder(&format!("{bypass}{direct}")));
+    }
+    assert!(!uses_typed_epoch_decoder(
+        "DateParse::Epoch(unit) => local_epoch_decoder(t, *unit)?,"
+    ));
 }

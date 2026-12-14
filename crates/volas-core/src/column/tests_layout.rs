@@ -281,10 +281,10 @@ fn a_float32_fill_is_stored_by_the_lossless_conversion() {
     // A float32 column takes a fill the way every other write narrows to float32:
     // rounded to float32 precision, but never a finite value turned to infinity.
     let col = nullable_f32([Some(1.0), None]);
-    assert!(matches!(col.fillna(1e100), Err(VolasError::Overflow(_))));
-    assert!(matches!(col.fillna(-1e100), Err(VolasError::Overflow(_))));
-    assert_eq!(col.fillna(0.1).unwrap(), Column::f32(vec![1.0, 0.1]));
-    assert_eq!(col.fillna(f64::INFINITY).unwrap(), Column::f32(vec![1.0, f32::INFINITY]));
+    assert!(matches!(fill_numeric_cell(&col, 1e100), Err(VolasError::Overflow(_))));
+    assert!(matches!(fill_numeric_cell(&col, -1e100), Err(VolasError::Overflow(_))));
+    assert_eq!(fill_numeric_cell(&col, 0.1).unwrap(), Column::f32(vec![1.0, 0.1]));
+    assert_eq!(fill_numeric_cell(&col, f64::INFINITY).unwrap(), Column::f32(vec![1.0, f32::INFINITY]));
 }
 
 #[test]
@@ -420,7 +420,7 @@ fn column_and_stats_kernels_refuse_fallible_alloc_and_tight_budget() {
     }
     {
         let _g = fail_next_alloc_vec(0);
-        assert!(matches!(null_f64.fillna(0.0), Err(VolasError::Memory(_))), "transform fillna");
+        assert!(matches!(fill_numeric_cell(&null_f64, 0.0), Err(VolasError::Memory(_))), "transform fillna");
     }
     {
         let _g = fail_next_alloc_vec(0);
@@ -452,4 +452,15 @@ fn isnan_isfinite_and_na_mask_use_fallible_alloc() {
             "na_mask"
         );
     }
+}
+
+fn fill_numeric_cell(source: &Column, value: f64) -> crate::Result<Column> {
+    use crate::column::selection::{Keep, Replacement, Selection};
+    let cell = Column::f64(vec![value]);
+    Selection::new(
+        source,
+        Keep::ValidOrBeyondLimit { limit: None },
+        Replacement::Cell(&cell),
+    )?
+    .execute(&mut crate::MemoryBudget::host_default())
 }

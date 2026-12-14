@@ -107,7 +107,11 @@ pdf_arrow = df.to_pandas(dtype_backend='pyarrow')
 
 默认情况下，`to_csv` 会写出 **frame 持有的每一列——包括 directive（计算）列**。像 `ma:3` 这样的 directive 列一旦物化就是一个真实的列（计入 `df.columns`），因此会和原始 OHLCV 列一起被导出，预热期的 NA 默认写为空字段。想精确控制写哪些列，传 `columns=`——比如只导出原始列。和所有批量读取一样，`to_csv` 也要求 frame 处于刷新态：`append` 之后请先调用 `fulfill()`，否则在缓存列过期时会直接报错。
 
-每种形状都能用 `read_csv` 读回（写出索引时用 `index_col=0`）：0 列、1 列或多列数据时，每一行、每一列和每个缺失值都原样还原。与 pandas 一致，CSV 不区分有效的空字符串（`""`）或等于 `na_rep` 的文本与缺失值：由于 `read_csv` 将空字段（以及任意已配置的缺失标记）读作缺失，这类字符串单元格读回后会成为 `volas.NA`。只含一个空字段的记录——单列 `index=False, na_rep=""` 导出中的缺失值，或无名索引且无数据列时的表头——写成 `""`（与 pandas 相同），绝不写成会被读取器跳过的空行。`index=False` 且未选任何列时没有可写的字段，`to_csv` 抛 `ValueError`（pandas 会写出无法读回的空行）。
+CSV 可以写出 0 列、1 列或多列数据。写出索引后，使用 `index_col=0` 读回，空白索引名也会保留。
+
+`read_csv` 始终将空字段（包括带引号的空字符串）读作缺失。它还识别 `na_values` 指定的标记，以及默认开启的 `keep_default_na=True` 所启用的内置标记。自定义 `na_rep` 需要匹配的读取标记。例如，用 `na_rep="MISSING"` 写出后，读取时传入 `na_values=["MISSING"]`。缺失单元格和匹配任一启用标记的有效文本都会读成 `volas.NA`。如果字符串索引标签被读成缺失，读取会抛出 `ValueError`。可设置 `keep_default_na=False` 来保留与内置标记相同的标签，或从 `na_values` 中省略对应的自定义标记。空标签始终被读成缺失。
+
+只含一个空字段的记录写成 `""`，读取时仍计为一行。例如单列 `index=False` 导出中的空字段，或没有数据列、只有无名索引时的表头。`index=False` 且未选任何列时，`to_csv` 抛出 `ValueError`。
 
 ```py
 from volas import DataFrame

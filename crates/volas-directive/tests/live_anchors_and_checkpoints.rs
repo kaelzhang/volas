@@ -147,11 +147,15 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
     );
 
     // Selection bounds via LiveFrame::slice_rows keep only points inside the selected range.
-    let df = anchor_frame(2600);
-    let live_anchors = df.computed_anchors_ref("ema").unwrap();
-    live_anchors
-        .keep_all_in(vec![point(1023, 1.0), point(1535, 2.0)], &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
+    let mut df = anchor_frame(2600);
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let points = [(1023, 1.0), (1535, 2.0)].into_iter().map(|(at, value)| {
+        let key = df.computed_binding_key("ema").unwrap();
+        let binding = df.checkpoint_binding(key.into(), Default::default(), 0, at + 1).unwrap();
+        let words = volas_compute::StateWords::from_vec_in(vec![value], &mut budget).unwrap();
+        Checkpoint::with_state_in(binding, words, &mut budget).unwrap()
+    }).collect();
+    df.keep_computed_anchors_in("ema", points, &mut budget).unwrap();
     assert!(df
         .slice_rows(0, 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
@@ -287,8 +291,7 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
 
 #[test]
 fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
-    let df = anchor_frame(2100);
-    let anchors = df.computed_anchors_ref("ema").unwrap();
+    let anchors = Anchors::default();
     anchors
         .keep_all_in(vec![point(511, 1.0), point(1023, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
@@ -318,8 +321,7 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
         Some(volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
 
-    let sub = df.slice_rows(0, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let selected = sub.computed_anchors_ref("ema").unwrap();
+    let selected = anchors.bounded_in(0, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap();
     selected
         .keep_all_in(vec![point(800, 9.0), point(1100, 10.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
@@ -329,6 +331,36 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
     selected.keep_all_in(vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
     selected.keep_all_in(vec![point(1200, 11.0)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(anchors.nearest(1200).unwrap().at, 1023);
+}
+
+#[test]
+fn live_slicing_preserves_sorted_sparse_and_duplicate_anchor_identity() {
+    let mut live = anchor_frame(2100);
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let seed = |live: &mut LiveFrame, entries: &[(usize, f64)], budget: &mut volas_core::MemoryBudget| {
+        let points = entries.iter().map(|&(at, value)| {
+            let key = live.computed_binding_key("ema").unwrap();
+            let binding = live.checkpoint_binding(key.into(), Default::default(), 0, at + 1).unwrap();
+            let words = volas_compute::StateWords::from_vec_in(vec![value], budget).unwrap();
+            Checkpoint::with_state_in(binding, words, budget).unwrap()
+        }).collect();
+        live.keep_computed_anchors_in("ema", points, budget).unwrap();
+    };
+    seed(&mut live, &[(511, 1.0), (1023, 2.0)], &mut budget);
+    seed(&mut live, &[(1535, 3.0), (2047, 4.0)], &mut budget);
+    seed(&mut live, &[(1400, 5.0), (700, 6.0), (700, 7.0), (1535, 8.0)], &mut budget);
+    let parent = live.computed_anchors_ref("ema").unwrap();
+    assert_eq!(parent.nearest(700).unwrap().state.as_deref(), Some([6.0].as_slice()));
+    assert_eq!(parent.nearest(1600).unwrap().state.as_deref(), Some([3.0].as_slice()));
+    let mut selected = live.slice_rows(0, 1000, &mut budget).unwrap();
+    assert_eq!((selected.origin(), selected.height()), (0, 1000));
+    seed(&mut selected, &[(800, 9.0)], &mut budget);
+    let child = selected.computed_anchors_ref("ema").unwrap();
+    let inherited = child.nearest(700).unwrap();
+    assert!(std::ptr::eq(&*inherited, &*parent.nearest(700).unwrap()));
+    assert_eq!(child.nearest(2000).unwrap().at, 800);
+    assert_eq!(parent.nearest(800).unwrap().at, 700);
+    assert_eq!(parent.nearest(1100).unwrap().at, 1023);
 }
 
 #[test]

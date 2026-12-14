@@ -202,7 +202,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
         base.with_continuation(
             carried.clone(),
             |_| Ok(((*node).clone(), reach)),
-            |_, _| true,
+            |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
         ),
         "oversized zero-column raw checkpoint refused at continuation restore",
     );
@@ -217,7 +217,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
         .with_continuation(
             carried,
             |_| Ok(((*node).clone(), reach)),
-            |_, _| true,
+            |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
         )
         .expect("zero-column raw checkpoint within single-column budget");
     assert_memory_error(

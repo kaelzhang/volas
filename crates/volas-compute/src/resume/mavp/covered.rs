@@ -220,39 +220,39 @@ impl Covered {
         // Stage previews can reject generated NaNs. No mathematical state is
         // published until all previews and the retained prefix have succeeded.
         self.candidates.clear();
+        self.candidates.resize_with(self.lanes.len(), || Update::Hold);
         let mut resident = self.resident() + new_bytes;
-        let mut output = None;
-        for lane in &mut self.lanes {
-            let spec = specs.at(lane.index);
-            let (candidate, projection) =
-                pipeline::preview(&lane.state, spec, cursor, row, &[price], options, workspace, resident)
+        let projected = (|| -> volas_core::Result<_> {
+            let mut output = None;
+            for (lane, candidate) in self.lanes.iter().zip(&mut self.candidates) {
+                let spec = specs.at(lane.index);
+                let projection = pipeline::preview(candidate, &lane.state, spec, cursor, row, &[price], options, workspace, resident)
                     .map_err(crate::resume::StepError::into_volas_error)?;
-            if let (Update::Window(spec, _), StageState::Window(window)) =
-                (&candidate, &mut lane.state)
-            {
-                let needed = spec.for_prefix(rows);
-                if window.needs_extent(needed) {
-                    resident -= window.allocated_bytes();
-                    window.reserve_extent(needed, &workspace.with_resident(resident))?;
-                    resident += window.allocated_bytes();
+                resident += candidate.allocated_bytes();
+                if selection == Some(lane.index) {
+                    output = projection;
                 }
             }
-            if selection == Some(lane.index) {
-                output = projection;
+            if let Some((_, lane, _)) = &mut new_lane {
+                let spec = specs.at(lane.index);
+                let storage = workspace.with_resident(resident - new_bytes);
+                output = lane.state.advance(spec, cursor, row, price, options.recursive_clock, options, &storage)?;
             }
-            self.candidates.push(candidate);
-        }
-        if let Some((_, lane, _)) = &mut new_lane {
-            let spec = specs.at(lane.index);
-            output =
-                lane.state
-                    .advance(spec, cursor, row, price, options.recursive_clock, options, workspace)?;
-        }
+            Ok(output)
+        })();
+        let output = match projected {
+            Ok(output) => output,
+            Err(error) => {
+                self.candidates.clear();
+                return Err(error);
+            }
+        };
 
         self.retain(source, retain, options.nan_policy);
-        for (lane, candidate) in self.lanes.iter_mut().zip(self.candidates.drain(..)) {
+        for (lane, candidate) in self.lanes.iter_mut().zip(&mut self.candidates) {
             candidate.commit(&mut lane.state);
         }
+        self.candidates.clear();
         if let Some((at, lane, _)) = new_lane {
             self.lanes.insert(at, lane);
         }

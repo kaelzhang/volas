@@ -82,6 +82,43 @@ impl LiveFrame {
         publication: CachePublication<'_>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        if matches!(&publication, CachePublication::Install { .. } | CachePublication::RebindInstall { .. }) {
+            return self.publish_candidate_in(name, publication, budget);
+        }
+        let (candidate, ()) = self.stage_mutation_in(budget, |candidate, budget| {
+            let mut scope = budget.scope();
+            let rows = match &publication {
+                CachePublication::Rows { from, tail, .. } | CachePublication::RebindWindow { from, tail, .. } => Some((*from, *tail)),
+                _ => None,
+            };
+            if let Some((from, tail)) = rows.filter(|(from, tail)| {
+                !tail.is_empty() && tail.dtype() != DType::Utf8
+                    && from.checked_add(tail.len()).is_some_and(|end| end <= candidate.height())
+            }) {
+                let pos = candidate.frame.column_pos(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+                let output = &candidate.frame.columns()[pos];
+                if output.dtype() == tail.dtype() {
+                    let growth = output.scatter_growth_bytes(from, tail.has_missing())?;
+                    let workspace = scope.workspace("cache tail copy");
+                    scope.charge_persistent(tail.len(), growth, "cache tail copy")?;
+                    if growth > 0 && output.dtype() != DType::Datetime {
+                        candidate.frame.prepare_column_scatter(
+                            pos, from, tail.has_missing(), 0, &workspace, "cache tail copy",
+                        )?;
+                    }
+                }
+            }
+            candidate.publish_candidate_in(name, publication, &mut scope)
+        })?;
+        self.commit_staged_candidate(candidate, None, budget)
+    }
+
+    fn publish_candidate_in(
+        &mut self,
+        name: &str,
+        publication: CachePublication<'_>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
         let rebind_install = matches!(&publication, CachePublication::RebindInstall { .. });
         match publication {
             CachePublication::Install {
@@ -130,19 +167,24 @@ impl LiveFrame {
                     if meta.binding_key == binding_key
                         || meta.directive.as_ref() != &directive
                         || meta.options != options
-                        || (meta.since < self.origin && since != meta.since)
+                        || (meta.reach.history.recursive() && meta.since < self.origin && since != meta.since)
                         || crate::exec_resume::history::key_for(self, &directive)? != binding_key
                     {
                         return Err(VolasError::Value(
                             "computed rebind does not match the target directive and source".into(),
                         ));
                     }
-                } else if self.frame.column_pos(name).is_some_and(|pos| {
-                    self.column_replacement_start(
-                        pos, name, Some(&values), Some((&binding_key, options)), 0,
-                    ).is_some()
-                }) {
-                    return Err(VolasError::Value("cache installation would change its source".into()));
+                } else {
+                    if self.computed_binding_key(name).is_some_and(|key| key != binding_key.as_ref()) {
+                        return Err(VolasError::Value("cache installation requires an explicit rebind".into()));
+                    }
+                    if self.frame.column_pos(name).is_some_and(|pos| {
+                        self.column_replacement_start(
+                            pos, name, Some(&values), Some((&binding_key, options)), 0,
+                        ).is_some()
+                    }) {
+                        return Err(VolasError::Value("cache installation would change its source".into()));
+                    }
                 }
 
                 let (candidate, ()) = self.stage_mutation_in(budget, |frame, budget| {
@@ -161,7 +203,9 @@ impl LiveFrame {
                         scope.charge_persistent(1, super::state_binding::STATE_PROOF_BYTES, "computed endpoint proofs")?;
                     }
                     let history = Anchors::default();
-                    history.keep_all_in(anchors, &mut scope)?;
+                    let mut history_budget = scope.workspace("installed anchor directory").sub_budget(anchors.len(), 0)?;
+                    history.keep_all_in(anchors, &mut history_budget)?;
+                    scope.charge_persistent(values.len(), history.resident_bytes()?, "installed anchor directory")?;
                     if rebind_install {
                         return frame.publish_computed_rebind(name, values, binding_key, since, states, bindings, history);
                     }
@@ -172,7 +216,7 @@ impl LiveFrame {
                     frame.install_computed_anchors(name, history);
                     Ok(())
                 })?;
-                self.commit_staged_candidate(candidate, budget)
+                self.commit_staged_candidate(candidate, None, budget)
             }
             CachePublication::Rows {
                 from,
@@ -419,7 +463,7 @@ impl LiveFrame {
         let invalid_boundary =
             || VolasError::Value("raw rebind does not match the retained boundary".into());
         let old = meta.checkpoint.as_deref().ok_or_else(invalid_boundary)?;
-        self.validate_checkpoint(meta, old)?;
+        self.validate_checkpoint_lineage(meta, old)?;
         let (origin, height) = (self.origin, self.frame.height());
         let (since, end, options) = (meta.since, origin + height, meta.options);
         let binding = boundary.binding();
@@ -529,6 +573,7 @@ impl LiveFrame {
     fn normalized_raw_boundary(&self, old: &Checkpoint, new: &Checkpoint) -> bool {
         old.raw_span().is_some()
             && old.raw_span() == new.raw_span()
+            && old.observation_positions() == new.observation_positions()
             && old.raw.len() == new.raw.len()
             && old.raw.iter().all(|(name, before)| {
                 let Ok(visible) = self.frame.column(name) else {
@@ -661,7 +706,7 @@ impl LiveFrame {
             .slice_rows_in_budget(0, end, SliceMode::LiveAppend, budget)?;
         let mut computed = SeededHashMap::default();
         let end_at = self.origin + end;
-        let mut record = meta.forked_in(self.origin, budget)?;
+        let mut record = meta.forked_in(self.origin, true, budget)?;
         record.checkpoint = self.selection_point_in(
             record.checkpoint.filter(|point| point.position() < end_at),
             end_at,
@@ -709,14 +754,16 @@ impl LiveFrame {
     }
 
     #[doc(hidden)]
-    pub fn computed_tail(
+    pub fn computed_tail_in(
         &self,
         name: &str,
         from: usize,
+        budget: &mut MemoryBudget,
     ) -> Result<(Column, [Option<StateBuffer>; 2])> {
         let pos = self.require_column_pos(name)?;
         let meta = self.require_computed(name)?;
-        let tail = self.frame.columns()[pos].slice(from, meta.valid_rows)?;
+        let workspace = budget.workspace("cached output slice");
+        let tail = crate::exec::slice_operand(&self.frame.columns()[pos], from, meta.valid_rows, &workspace)?;
         Ok((tail, [meta.state.clone(), meta.state_before_last.clone()]))
     }
 

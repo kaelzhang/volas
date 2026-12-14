@@ -10,6 +10,110 @@ use volas_numeric::wide::Wide;
 pub(crate) const REMAINDER_BITS: usize = (4 * usize::BITS as usize + 53).next_multiple_of(64);
 const LIMBS: usize = (2120 + 2 * usize::BITS as usize).div_ceil(64) + REMAINDER_BITS / 64;
 
+fn accumulate(words: &mut [u64], product: u128, shift: usize, negative: bool) {
+    let offset = shift % 64;
+    let lo = product as u64;
+    let hi = (product >> 64) as u64;
+    let (mid, top) = if offset == 0 {
+        (hi, 0)
+    } else {
+        ((hi << offset) | (lo >> (64 - offset)), hi >> (64 - offset))
+    };
+    let terms = [lo << offset, mid, top];
+    let mut carry = 0;
+    for (i, word) in words[shift / 64..].iter_mut().enumerate() {
+        let term = i128::from(terms.get(i).copied().unwrap_or(0));
+        let next = i128::from(*word) + carry + if negative { -term } else { term };
+        *word = next as u64;
+        carry = next >> 64;
+        if i >= terms.len() - 1 && carry == 0 {
+            break;
+        }
+    }
+}
+
+// Binary64 values span 2098 bits in subnormal units. Squares double that
+// width. Each accumulator needs an additional count and sign bit.
+const FIRST_LIMBS: usize = (2098 + usize::BITS as usize + 1).div_ceil(64);
+const SECOND_LIMBS: usize = (4196 + usize::BITS as usize + 1).div_ceil(64);
+
+/// Reversible sums of finite prices and their exact squares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DispersionMoments {
+    sum: [u64; FIRST_LIMBS],
+    square: [u64; SECOND_LIMBS],
+}
+
+impl Default for DispersionMoments {
+    fn default() -> Self {
+        Self { sum: [0; FIRST_LIMBS], square: [0; SECOND_LIMBS] }
+    }
+}
+
+impl DispersionMoments {
+    pub(crate) const WORDS: usize = 2 * (FIRST_LIMBS + SECOND_LIMBS);
+
+    pub(crate) fn update(&mut self, value: f64, enter: bool) {
+        let (mantissa, exponent) = volas_numeric::ieee::finite_parts(value);
+        if mantissa == 0 { return; }
+        debug_assert!(value.is_finite());
+        let shift = (exponent + 1074) as usize;
+        let mantissa = u128::from(mantissa);
+        accumulate(&mut self.sum, mantissa, shift, value.is_sign_negative() == enter);
+        accumulate(&mut self.square, mantissa * mantissa, 2 * shift, !enter);
+        #[cfg(volas_test_work)]
+        volas_numeric::exact::work::count_work(1);
+    }
+
+    pub(crate) fn read(words: Words<'_>) -> Option<Self> {
+        let mut sums = Self::default();
+        for (i, limb) in sums.sum.iter_mut().chain(&mut sums.square).enumerate() {
+            let lo = u64::from(read_u32(words.get(2 * i))?);
+            let hi = u64::from(read_u32(words.get(2 * i + 1))?);
+            *limb = lo | (hi << 32);
+        }
+        Some(sums)
+    }
+
+    pub(crate) fn write(&self, words: &mut [f64]) {
+        for (&limb, pair) in self.sum.iter().chain(&self.square).zip(words.chunks_exact_mut(2)) {
+            pair.copy_from_slice(&[f64::from(limb as u32), f64::from((limb >> 32) as u32)]);
+        }
+    }
+
+    pub(crate) fn try_readout(
+        self, count: usize, budget: &volas_numeric::SpillBudget,
+    ) -> Result<(Wide, Wide), volas_numeric::SpillExhausted> {
+        let sum = expand_signed_words(&self.sum, -1074, budget)?;
+        let squared = expand_signed_words(&self.square, -2148, budget)?;
+        volas_numeric::window::UnanchoredVariance::try_read_wide_sums(&sum, &squared, count)
+    }
+}
+
+fn expand_signed_words<'a>(
+    words: &[u64], units: i64, budget: &'a volas_numeric::SpillBudget,
+) -> Result<volas_numeric::wide::WideExpansion<'a>, volas_numeric::SpillExhausted> {
+    let negative = words.last().is_some_and(|word| word >> 63 != 0);
+    let sign = if negative { -1.0 } else { 1.0 };
+    let mut carry = negative;
+    let mut sum = volas_numeric::wide::WideExpansion::with_budget(Some(budget));
+    for (i, &limb) in words.iter().enumerate() {
+        let limb = if negative {
+            let (value, overflow) = (!limb).overflowing_add(u64::from(carry));
+            carry = overflow;
+            value
+        } else {
+            limb
+        };
+        if limb != 0 {
+            let exponent = units + 64 * i as i64;
+            sum.try_add_bounded(Wide::new(sign * f64::from(limb as u32), exponent))?;
+            sum.try_add_bounded(Wide::new(sign * f64::from((limb >> 32) as u32), exponent + 32))?;
+        }
+    }
+    Ok(sum)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Numerator([u64; LIMBS]);
 
@@ -21,6 +125,12 @@ impl Default for Numerator {
 
 impl Numerator {
     pub(crate) const WORDS: usize = 2 * LIMBS;
+
+    pub(crate) fn try_expansion<'a>(
+        &self, budget: &'a volas_numeric::SpillBudget,
+    ) -> Result<volas_numeric::wide::WideExpansion<'a>, volas_numeric::SpillExhausted> {
+        expand_signed_words(&self.0, -1074 - REMAINDER_BITS as i64, budget)
+    }
 
     pub(crate) fn add_product(&mut self, value: f64, weight: usize) {
         self.add_scaled_product(value, 0, weight);
@@ -43,27 +153,7 @@ impl Numerator {
             return;
         }
 
-        let shift = shift.max(0) as usize;
-        let offset = shift % 64;
-        let lo = product as u64;
-        let hi = (product >> 64) as u64;
-        let (mid, top) = if offset == 0 {
-            (hi, 0)
-        } else {
-            ((hi << offset) | (lo >> (64 - offset)), hi >> (64 - offset))
-        };
-        let terms = [lo << offset, mid, top];
-        let negative = value.is_sign_negative();
-        let mut carry = 0;
-        for (i, word) in self.0[shift / 64..].iter_mut().enumerate() {
-            let term = i128::from(terms.get(i).copied().unwrap_or(0));
-            let next = i128::from(*word) + carry + if negative { -term } else { term };
-            *word = next as u64;
-            carry = next >> 64;
-            if i >= terms.len() - 1 && carry == 0 {
-                break;
-            }
-        }
+        accumulate(&mut self.0, product, shift.max(0) as usize, value.is_sign_negative());
     }
 
     pub(crate) fn add(&mut self, other: Self) {
@@ -175,6 +265,17 @@ impl Numerator {
 /// over the borrowed input alongside the original rounded batch values.
 use crate::raw::indicators::FiniteKind;
 
+/// Exact divisor factors for a complete finite moving-average window.
+pub(crate) fn average_factors(kind: FiniteKind, period: usize) -> [usize; 2] {
+    let half = period.div_ceil(2);
+    match kind {
+        FiniteKind::Sma => [period, 1],
+        FiniteKind::Wma => [half, period + usize::from(period.is_multiple_of(2))],
+        FiniteKind::Trima => [half, period / 2 + 1],
+    }
+}
+
+
 pub(crate) struct RollingNumerator<'a> {
     source: &'a [f64],
     period: usize,
@@ -241,13 +342,10 @@ impl<'a> RollingNumerator<'a> {
         if row + 1 < period {
             return None;
         }
-        Some(match self.kind {
-            FiniteKind::Sma => (self.total, [period, 1]),
-            FiniteKind::Wma => (
-                self.weighted,
-                [half, period + usize::from(period.is_multiple_of(2))],
-            ),
-            FiniteKind::Trima => (self.weighted, [half, period / 2 + 1]),
-        })
+        let numerator = match self.kind {
+            FiniteKind::Sma => self.total,
+            FiniteKind::Wma | FiniteKind::Trima => self.weighted,
+        };
+        Some((numerator, average_factors(self.kind, period)))
     }
 }

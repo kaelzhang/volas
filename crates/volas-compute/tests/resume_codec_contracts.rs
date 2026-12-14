@@ -154,12 +154,38 @@ fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
     // PPO additionally carries two scale words for each stage.
     let words = (2 + 6) + (period + 6) + 4;
     let cap = 2 * words as u128 * size_of::<f64>() as u128;
-    let tight = workspace(cap);
-    assert!(ppo.state(&prices[..period], 0, &tight).unwrap().is_some());
-    let error = ppo.state(&prices, 0, &tight).unwrap_err();
-    assert!(matches!(&error, VolasError::Memory(message) if message.contains("PPO stage recovery")),
-        "{error}");
-    assert!(ppo.state(&prices, 0, &workspace(1 << 20)).unwrap().is_some());
+    let advance = |rows: &[f64], ceiling: u128| {
+        let mut state = vec![0.0; words];
+        let mut next = vec![0.0; words];
+        let spill = volas_numeric::SpillBudget::new(
+            ceiling - (state.capacity() + next.capacity()) as u128 * size_of::<f64>() as u128,
+        );
+        for (row, &value) in rows.iter().enumerate() {
+            assert!(ppo.step(value, row, &state, &mut next, &spill)?.is_some());
+            std::mem::swap(&mut state, &mut next);
+        }
+        Ok(())
+    };
+    assert_eq!(advance(&prices[..period], cap), Ok(()));
+    assert_eq!(advance(&prices, cap), Err(volas_numeric::SpillExhausted));
+    assert_eq!(advance(&prices, 1 << 20), Ok(()));
+
+    let codec = IndicatorCodec::new(IndicatorKernel::RecursivePpo(ppo), IndicatorOptions::default()).unwrap();
+    let batch = |rows: &[f64], stage_bytes: u128| {
+        let input = Column::f64(rows.to_vec());
+        let output_bytes = rows.len() as u128 * size_of::<f64>() as u128;
+        let admitted = stage_bytes + output_bytes + AdmittedWorkspace::owner_bytes();
+        let mut budget = MemoryBudget::with_cap(Some(admitted as u64));
+        let output = codec.column(&[&input], 0, &mut budget);
+        if output.is_err() {
+            assert_eq!(budget.committed(), 0);
+        }
+        output
+    };
+    assert_eq!(batch(&prices[..period], cap).unwrap().len(), period);
+    let error = batch(&prices, cap).unwrap_err();
+    assert!(matches!(&error, VolasError::Memory(message) if message.contains("PPO stage recovery")), "{error}");
+    assert_eq!(batch(&prices, 1 << 20).unwrap().len(), prices.len());
 }
 
 #[test]

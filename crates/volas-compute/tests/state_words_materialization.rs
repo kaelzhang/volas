@@ -406,3 +406,14 @@ fn checkpoint_word_admission_propagates_a_declined_workspace() {
         );
     }
 }
+
+#[test]
+fn a_fixed_checkpoint_count_times_width_overflow_is_arithmetic() {
+    let budget = MemoryBudget::with_cap(Some(1024));
+    let workspace = budget.workspace("fixed checkpoint width");
+    assert!(matches!(
+        StateWordArena::try_with_uniform_workspace(3, usize::MAX / 2, workspace),
+        Err(VolasError::Overflow(_)),
+    ));
+    assert_eq!(budget.committed(), 0);
+}

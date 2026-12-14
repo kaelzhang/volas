@@ -365,7 +365,10 @@ fn column_op_plan_exact_dtypes_zero_copy_and_tight_caps() {
     assert_eq!(plan_column_op(&f64_col, ColumnOp::Unary(UnaryOp::NaMask { present: false })).persistent_bytes(), n as u128);
     assert_eq!(f64_col.plan_comparison((&f64_col).into()).unwrap().peak_bytes(), n as u128);
     assert_eq!(plan_column_op(&f64_col, ColumnOp::IsIn).persistent_bytes(), n as u128);
-    assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(), str_col.shift_bytes(1));
+    assert_eq!(
+        plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::Shift { n: 1 })).persistent_bytes(),
+        ((n + 1) * 8 + (n - 1) * 5 + n.div_ceil(64) * 8) as u128,
+    );
     assert_eq!(plan_column_op(&str_col, ColumnOp::Unary(UnaryOp::CumProd)), ColumnOpAction::ZeroCopy);
 }
 

@@ -362,7 +362,7 @@ fn missing_string_endpoint_writes_empty_payload_not_first_cell() {
             usize::MAX,
             0
         ),
-        Err((0, VolasError::Memory(_)))
+        Err((0, VolasError::Overflow(_)))
     ));
 }
 

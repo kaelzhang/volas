@@ -264,7 +264,7 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
     };
     let frame = LiveFrame::new(base_df)
         .unwrap()
-        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true)
+        .with_continuation(carried, |_| Ok((dummy_ast(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     // Selecting [1, 4) needs 1 own row + 2 older lead rows + 2 raw checkpoint rows -> MemoryError.
     assert!(matches!(frame.slice_rows(1, 4, &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));

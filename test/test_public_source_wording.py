@@ -31,6 +31,7 @@ INTERNAL_REFERENCE = re.compile(
     | (?<![A-Za-z0-9])
       (?:
           r\d+(?:_|-(?=[a-z]{2,}))                                                               # round/rule-numbered test prefixes (r12_*, test_r40_*)
+          | (?i:cor1[3-6])[_-]
           | (?i:overhaul)[_-]                                                                    # overhaul_* process-named test suites
           | (?i:cn)[_-]regressions(?![A-Za-z0-9])                                                # lane-abbreviated regression suite
           | (?i:round)[- _]?\d+[a-z]?(?![A-Za-z0-9])                                             # round 14j, Round-12, directive_round11_regression
@@ -168,6 +169,9 @@ def test_public_source_and_docs_have_no_private_tracking_references():
         "crates/volas-core/tests/materialization_regressions.rs",
         "test/test_admission_followups.py",
         "test/test_release_residuals.py",
+        "//! COR16-PY-04",
+        "def test_cor16_arrow_probe():",
+        "test/test_r16_arrow_probe.py",
         "test/test_consolidation_contracts.py",
     ],
 )

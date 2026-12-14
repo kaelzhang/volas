@@ -302,3 +302,93 @@ def test_an_array_like_of_an_unsupported_kind_is_refused_wherever_it_is_read(dty
 def test_a_masked_array_of_an_unsupported_kind_is_refused_wherever_it_is_read(dtype, refused, build):
     setup = f'col = np.ma.array(np.zeros(n, {dtype!r}))\ndf = volas.DataFrame({{"a": list(range(n))}})\ndef change(): pass'
     assert outcome(setup, build) == refused
+
+
+
+def test_projection_admits_the_visible_copy_beside_the_staged_frame(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        from volas import DataFrame
+        raw = np.arange(8_000, dtype=np.float64)
+        assert raw.nbytes == 64_000 and cap == 98_304
+        for window, lookback in [(4_000, 4_000), (4_500, 3_500)]:
+            frame = DataFrame({"x": raw}, window=window, max_lookback=lookback)
+            for project in (lambda: frame[["x"]], lambda: DataFrame(frame, columns=["x"])):
+                copy_bytes = 8 * window
+                if raw.nbytes + copy_bytes <= cap:
+                    out = project()
+                    assert out.shape == (window, 1)
+                    assert out.iat[0, 0] == 8_000 - window
+                    assert out.iat[-1, 0] == 7_999
+                else:
+                    try:
+                        project()
+                    except MemoryError:
+                        pass
+                    else:
+                        raise AssertionError("a live copy and its staged frame exceeded the cap")
+                assert frame.shape == (window, 1)
+                assert frame.iat[-1, 0] == 7_999
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+def test_known_overcommit_refuses_before_requesting_later_arrow_capsules(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        from volas import DataFrame
+        calls = []
+        class Later:
+            def __arrow_c_array__(self, schema=None):
+                calls.append(schema)
+                raise AssertionError("unreachable producer")
+        values = np.arange(8_000, dtype=np.float64)
+        assert values.nbytes == 64_000 and cap == 98_304
+        try:
+            DataFrame({"x": values, "y": values, "later": Later()})
+        except MemoryError as error:
+            assert "frame input bytes" in str(error)
+        else:
+            raise AssertionError("two independent owned columns exceeded the cap")
+        assert calls == []
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]
+
+
+
+def test_label_uniqueness_uses_the_frame_build_ceiling_for_dict_and_pandas(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        import pandas as pd
+        from volas import DataFrame
+        n = 5_000
+        values = np.arange(n, dtype=np.int64)
+        labels = values * 2
+        assert values.nbytes + labels.nbytes == 80_000 < cap == 98_304
+        for build in (lambda index: DataFrame({"x": values}, index=index),
+                      lambda index: DataFrame.from_pandas(pd.DataFrame({"x": values}, index=index))):
+            frame = build(labels)
+            assert frame.at[2, "x"] == 1
+            assert frame.at[9_998, "x"] == 4_999
+            # Interior inversion forces a uniqueness table. Its int64 keys
+            # alone require at least 40,000 bytes beside the 80,000 live bytes.
+            unordered = labels.copy()
+            unordered[10:12] = unordered[10:12][::-1]
+            assert 2 * values.nbytes + n * 8 > cap
+            try:
+                build(unordered)
+            except MemoryError as error:
+                assert str(cap) in str(error), error
+            else:
+                raise AssertionError("index construction escaped the admission ceiling")
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

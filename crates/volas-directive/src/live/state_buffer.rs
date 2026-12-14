@@ -246,11 +246,30 @@ impl StateBuffer {
         resident: u128,
         budget: &mut MemoryBudget,
     ) -> Result<StateSnapshot<'static>> {
-        let bytes = self.snapshot_bytes();
-        let accounted = budget.owns_state(&self.0);
-        let resident = resident.saturating_add(if accounted { 0 } else { self.allocated_bytes() });
-        let mut workspace =
-            StateWorkspace::admit("continuation snapshot", resident, bytes, budget)?;
+        self.copy_snapshot_with_resident(
+            resident.saturating_add(self.uncredited_bytes(budget)), budget,
+        )
+    }
+
+    pub(crate) fn uncredited_bytes(&self, budget: &MemoryBudget) -> u128 {
+        self.allocated_bytes().saturating_sub(budget.state_bytes(&self.0))
+    }
+
+    pub(crate) fn snapshot_for_resume(
+        &self, resident: u128, budget: &mut MemoryBudget,
+    ) -> Result<StateSnapshot<'_>> {
+        if let Some(words) = self.words() {
+            return Ok(StateSnapshot(SnapshotWords::Borrowed(words)));
+        }
+        self.copy_snapshot_with_resident(resident, budget)
+    }
+
+    fn copy_snapshot_with_resident(
+        &self, resident: u128, budget: &mut MemoryBudget,
+    ) -> Result<StateSnapshot<'static>> {
+        let mut workspace = StateWorkspace::admit(
+            "continuation snapshot", resident, self.snapshot_bytes(), budget,
+        )?;
         self.snapshot_vec(&mut workspace)
     }
 
@@ -441,7 +460,7 @@ impl StateBuffer {
         let role = "live continuation state";
         let count = width
             .checked_mul(2)
-            .ok_or_else(|| volas_core::materialization::reservation_error(width, role))?;
+            .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
         let bytes = Self::FROZEN_HEADER_BYTES as u128 + count as u128 * size_of::<f64>() as u128;
         let mut workspace = state_workspace_for(role, resident, bytes, workspace)?;
         let mut reservation = workspace.claim(width, bytes)?;

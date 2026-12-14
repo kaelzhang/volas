@@ -291,6 +291,14 @@ impl<'a> UnanchoredVariance<'a> {
         moment(self)
     }
 
+    /// Project reversible first and second sums carried by a caller's checkpoint.
+    #[doc(hidden)]
+    pub fn try_read_wide_sums(
+        sum: &WideExpansion<'_>, squared: &WideExpansion<'_>, count: usize,
+    ) -> Result<(Wide, Wide), SpillExhausted> {
+        Ok((sum.try_mean(count)?, squared.try_comoment_wide_bounded(sum, sum, count as f64)?))
+    }
+
     /// Mean and comoment without narrowing their exponents.
     pub fn try_mean_and_moment(&self) -> Result<(Wide, Wide), SpillExhausted> {
         crate::fma_dispatch! {
@@ -321,11 +329,12 @@ impl<'a> UnanchoredVariance<'a> {
     }
 
     /// Compare squared channel widths before rounding, with the common
-    /// population divisor already cancelled from both sides.
+    /// population divisor already cancelled from both sides. The two sums
+    /// hold the original upper and lower endpoints of each true range.
     pub fn try_compare_population_width(
         &self,
         deviation_multiplier: f64,
-        range_sum: &WideExpansion<'_>,
+        [upper, lower]: [&WideExpansion<'_>; 2],
         range_multiplier: f64,
     ) -> Result<std::cmp::Ordering, SpillExhausted> {
         let n = self.count as f64;
@@ -338,7 +347,8 @@ impl<'a> UnanchoredVariance<'a> {
         };
         let mut measured = moment.try_scaled(deviation_multiplier)?.try_scaled(deviation_multiplier)?;
         let mut range = WideExpansion::with_budget(self.budget);
-        range.try_add_scaled(range_sum, range_multiplier)?;
+        range.try_add_scaled(upper, range_multiplier)?;
+        range.try_add_scaled(lower, -range_multiplier)?;
         range.compress();
         measured.try_add_product_bounded(&range, &range, -1.0)?;
         measured.compress();

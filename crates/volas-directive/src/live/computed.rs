@@ -37,6 +37,21 @@ impl ComputedMeta {
             .saturating_add(self.state_bindings.as_ref().map_or(0, |_| super::state_binding::STATE_PROOF_BYTES))
     }
 
+    pub(super) fn retained_with(&self, other: &Self) -> u128 {
+        let endpoints = StateBuffer::resident_bytes([
+            self.state.as_ref(), self.state_before_last.as_ref(),
+            other.state.as_ref(), other.state_before_last.as_ref(),
+        ]);
+        let proofs = match (self.state_bindings.as_ref(), other.state_bindings.as_ref()) {
+            (None, None) => 0,
+            (Some(a), Some(b)) if a.identity() != b.identity() => 2,
+            _ => 1,
+        };
+        endpoints
+            .saturating_add(self.checkpoint_bytes_with(Some(other), None))
+            .saturating_add(proofs * super::state_binding::STATE_PROOF_BYTES)
+    }
+
     pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
         let endpoints = match (self.state.as_ref(), self.state_before_last.as_ref()) {
             (Some(a), Some(b)) if a.same_allocation(b) => a.charged_state_bytes(budget),
@@ -421,10 +436,25 @@ impl LiveFrame {
     }
 
     pub(super) fn validate_checkpoint(&self, meta: &ComputedMeta, point: &Checkpoint) -> Result<()> {
-        if !point.valid_record() || !meta.matches_checkpoint(point, || {
+        self.validate_checkpoint_lineage(meta, point)?;
+        if !meta.matches_checkpoint(point, || {
             crate::exec_resume::history::key_for(self, &meta.directive)
                 .is_ok_and(|key| key == point.binding().key)
-        }) || !self.proves_checkpoint(point.binding()) {
+        }) {
+            return Err(VolasError::Value("checkpoint does not match the computed binding".into()));
+        }
+        Ok(())
+    }
+
+    /// A boundary previously admitted on this holder keeps its source proof
+    /// through exact dtype changes, including a cut made between changes.
+    pub(super) fn validate_checkpoint_lineage(&self, meta: &ComputedMeta, point: &Checkpoint) -> Result<()> {
+        let binding = point.binding();
+        if !point.valid_record() || binding.options != meta.options
+            || !crate::exec_resume::history::same_binding_lineage(&meta.binding_key, &binding.key)
+            || !crate::exec_resume::history::checkpoint_history_start_matches(&meta.directive, point, meta.since)
+            || !self.proves_checkpoint(binding)
+        {
             return Err(VolasError::Value("checkpoint does not match the computed column or its source".into()));
         }
         Ok(())
@@ -476,6 +506,40 @@ impl LiveFrame {
             return None;
         }
         meta.state.as_ref()
+    }
+
+    pub(crate) fn resume_prior_resident(
+        &self, name: &str, prior: &StateBuffer, budget: &MemoryBudget,
+    ) -> u128 {
+        if self.reservation.is_tracked_by(budget)
+            && self.computed.get(name).is_some_and(|meta| {
+                meta.state.iter().chain(&meta.state_before_last)
+                    .any(|state| state.same_allocation(prior))
+            })
+        {
+            0
+        } else {
+            prior.uncredited_bytes(budget)
+        }
+    }
+
+    pub(crate) fn resume_state_resident(
+        &self, name: &str, prior: &StateBuffer, budget: &MemoryBudget,
+    ) -> u128 {
+        let prior_bytes = self.resume_prior_resident(name, prior, budget);
+        if self.reservation.is_tracked_by(budget) {
+            return prior_bytes;
+        }
+        let Some(meta) = self.computed.get(name) else { return prior_bytes; };
+        let mut resident = prior_bytes;
+        let mut last = prior;
+        for state in meta.state.iter().chain(&meta.state_before_last) {
+            if !state.same_allocation(prior) && !state.same_allocation(last) {
+                resident = resident.saturating_add(state.uncredited_bytes(budget));
+                last = state;
+            }
+        }
+        resident
     }
 
     pub(crate) fn computed_resume_resident(&self, name: &str) -> u128 {

@@ -118,3 +118,29 @@ def test_malformed_content_stays_a_value_error(tmp_path):
     header.write_bytes(b'\xff\xfe,b\n1,2\n')
     with pytest.raises(ValueError, match='bad CSV header'):
         volas.read_csv(header)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "error"),
+    [
+        (b'\r\n', "unterminated quoted field"),
+        (b'"junk\r\n', "unexpected byte after closing quote"),
+    ],
+)
+def test_csv_malformed_quotes_report_record_and_line_across_reads(tmp_path, suffix, error):
+    path = tmp_path / 'quotes.csv'
+    prefix = b'\r\nx\r\n"first\r\nvalid"\r\n\r\n'
+    payload = b'a' * (8192 - len(prefix) - 2)
+    path.write_bytes(prefix + b'"' + payload + suffix)
+    with pytest.raises(ValueError, match=rf'bad CSV record: record 3 \(line 6\): {error}'):
+        volas.read_csv(path)
+
+
+def test_csv_keeps_doubled_quotes_and_crlf_across_reads(tmp_path):
+    path = tmp_path / 'quotes.csv'
+    prefix = b'x\r\n"first\r\n'
+    padding = b'a' * (8191 - len(prefix))
+    path.write_bytes(prefix + padding + b'""last"\r\nbare"quote\r\n')
+    frame = volas.read_csv(path)
+    assert len(frame) == 2
+    assert frame['x'].to_list() == ['first\r\n' + padding.decode() + '"last', 'bare"quote']

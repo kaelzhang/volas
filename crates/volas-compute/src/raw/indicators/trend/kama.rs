@@ -118,12 +118,9 @@ fn kama_update<'a, const BOUNDED: bool>(
     k: &mut KamaState, [old, price]: [f64; 2], slide: Option<[f64; 2]>, window: impl Fn() -> &'a [f64],
     budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    if let Some([outgoing, incoming]) = slide {
-        k.sum_roc1.slide(outgoing, incoming);
-    }
-    if slide.is_none() || !k.sum_roc1.is_exact() {
-        k.sum_roc1 = volatility(window(), budget)?;
-    }
+    advance_volatility(&mut k.sum_roc1, slide, || {
+        window().array_windows().map(|&[prev, price]| price_change(prev, price))
+    }, budget)?;
     k.kama = kama_step::<BOUNDED>(k.kama, price, old, k.sum_roc1.value(), || kama_sc_wide(window()));
     Ok(k.kama)
 }
@@ -204,11 +201,19 @@ fn kama_step<const BOUNDED: bool>(
     if BOUNDED { smoothing::ema_blend_plain(prev, x, sc) } else { smoothing::ema_blend(prev, x, sc) }
 }
 
-fn volatility(window: &[f64], budget: &SpillBudget) -> Result<Csum, SpillExhausted> {
-    Csum::try_of(
-        window.array_windows().map(|&[prev, price]| price_change(prev, price)),
-        Some(budget),
-    )
+/// Advance the compensated change sum, rebuilding from the same window if
+/// the outgoing and incoming changes could not be represented exactly.
+fn advance_volatility<I: Iterator<Item = f64> + Clone>(
+    sum: &mut Csum, slide: Option<[f64; 2]>, terms: impl FnOnce() -> I,
+    budget: &SpillBudget,
+) -> Result<(), SpillExhausted> {
+    if let Some([outgoing, incoming]) = slide {
+        sum.slide(outgoing, incoming);
+    }
+    if slide.is_none() || !sum.is_exact() {
+        *sum = Csum::try_of(terms(), Some(budget))?;
+    }
+    Ok(())
 }
 
 /// Fit each difference and their sum before reading the scale-free efficiency.
@@ -301,13 +306,9 @@ fn kama_window_step(
     let (Some(&start), Some(&last)) = (window.first(), window.last()) else { return Ok(None); };
     let Some(mut k) = KamaState::from_state_in::<true>(state) else { return Ok(None); };
     let newest_change = price_change(last, newest);
-    k.sum_roc1.slide(price_change(oldest, start), newest_change);
-    if !k.sum_roc1.is_exact() {
-        k.sum_roc1 = Csum::try_of(
-            window.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),
-            Some(budget),
-        )?;
-    }
+    advance_volatility(&mut k.sum_roc1, Some([price_change(oldest, start), newest_change]), || {
+        window.array_windows().map(|&[a, b]| price_change(a, b)).chain(std::iter::once(newest_change))
+    }, budget)?;
     let sc = kama_sc_for::<false>(newest, start, k.sum_roc1.value(), || {
         kama_sc_wide_by(window.len() + 1, |i| window.get(i).copied().unwrap_or(newest))
     });
@@ -322,10 +323,10 @@ pub(super) fn kama_seed_scaled(
 ) -> Result<Option<(f64, ScalePower)>, SpillExhausted> {
     let (Some(&start), Some(&seed_price)) = (seed_prior.first(), seed_prior.last()) else { return Ok(None); };
     let newest_change = price_change(seed_price, newest);
-    let sum_roc1 = Csum::try_of(
-        seed_prior.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),
-        Some(budget),
-    )?;
+    let mut sum_roc1 = Csum::default();
+    advance_volatility(&mut sum_roc1, None, || {
+        seed_prior.array_windows().map(|&[a, b]| price_change(a, b)).chain(std::iter::once(newest_change))
+    }, budget)?;
     let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
         kama_sc_wide_by(seed_prior.len() + 1, |i| seed_prior.get(i).copied().unwrap_or(newest))
     });

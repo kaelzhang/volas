@@ -151,9 +151,10 @@ unshifted sum of returns.
 
 The `linearreg` family (`linearreg`, `linearreg_slope`, `linearreg_intercept`,
 `linearreg_angle`, `tsf`; period at least two) slides exact sums of `y` and
-`age·y`. It projects the fitted line from those exact sums, with wide recovery
-when the two-word sums leave their exact range. Supply the true absolute row
-position as `origin` when computing a slice or restoring a checkpoint.
+`age·y`. It divides the fit's exact numerator by exact integer denominator
+factors before rounding. Absolute row coordinates govern input validation,
+diagnostics, and checkpoint placement. The fit over the same participating
+values is independent of those coordinates.
 
 ### Values whose squares leave the float range
 
@@ -164,12 +165,10 @@ calculation. A standard deviation can take its square root before projecting
 back to float64, which can preserve a representable result even when the
 variance itself rounds to infinity or zero.
 
-Linear regression and CORREL use the ordinary formula on scaled rows when
-scaling preserves the inputs and the signed result resolves at the working
-precision. When scaling or cancellation would lose small terms, recovery uses
-the original inputs in a wide-exponent expansion. Weighted means, BETA, and
-both window and whole-column skewness use such expansions whenever
-cancellation or scaling makes rounded moments unreliable.
+CORREL uses certified, unshifted pair moments. When the ordinary sums cannot
+certify the result, it recovers from the original pairs in extended-exponent
+units. Weighted means, BETA, and skewness use expansions when cancellation or
+scaling makes ordinary arithmetic insufficient.
 
 BETA uses the shifted x sum of squares and an upper bound on the shifted y
 sum of squares to bound the absolute shifted products and centring correction.
@@ -338,7 +337,8 @@ every magnitude a float holds, on every path:
     ratio directly. CHOP retains the quotient's exponent through the logarithm
     when the quotient overflows or enters the subnormal range;
   - Supertrend reads the ATR at its carried scale when forming the trailing bands.
-    `ttm_squeeze.on` compares the bands at a common scale when a true range overflows;
+    `ttm_squeeze.on` uses exact price differences to compare half-widths near the
+    boundary at every scale, including when a true range overflows;
   - KAMA bounds the efficiency ratio at one for rising and falling prices and fits
     the prices in its efficiency window before summing absolute changes.
     Mean absolute deviation (`dev`) computes the mean and deviations at the window's

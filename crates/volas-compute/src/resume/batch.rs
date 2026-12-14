@@ -158,9 +158,7 @@ impl IndicatorCodec {
             if marks.next_if_eq(&(row + 1)).is_some() {
                 let width = state.word_len();
                 points.try_capture(origin + row + 1, width, |words| {
-                    let start = words.len();
-                    words.resize(start + width, 0.0);
-                    state.write(self, &mut words[start..]);
+                    state.write(self, words);
                 })?;
             }
         }
@@ -204,7 +202,7 @@ impl IndicatorCodec {
         if let Some(row) = last {
             if marks.next_if_eq(&(row + 1)).is_some() {
                 points.try_capture(origin + row + 1, after.len(), |words| {
-                    words.extend_from_slice(&after)
+                    words.copy_from_slice(&after)
                 })?;
             }
         }
@@ -416,7 +414,7 @@ impl IndicatorCodec {
                 let bounded = source.input_fact().is_bounded();
                 dense_output(len, period - 1, source_bytes + line_bytes, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
-                    raw::linreg_pass_with(&data, *period, *line, origin, bounded, &workspace.with_resident(source_bytes))
+                    raw::linreg_pass_with(&data, *period, *line, bounded, &workspace.with_resident(source_bytes))
                 }).map(Some)
             }
             IndicatorKernel::UltimateOscillator { periods } if inputs.iter().all(|input| is_dense_float(input)) => {

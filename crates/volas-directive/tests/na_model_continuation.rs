@@ -165,7 +165,7 @@ fn mavp_cache_keeps_covered_endpoints_through_the_warmup_boundary() {
         cached.append_rows(&data.slice_data(end - 1, end).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         refresh(&mut cached);
         assert_same(cached.frame().column(CACHE).unwrap(), &batch.slice(0, end).unwrap());
-        let (_, endpoints) = cached.computed_tail(CACHE, end - 1).unwrap();
+        let (_, endpoints) = cached.computed_tail_in(CACHE, end - 1, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let (_, after, before, _) =
             session::execute_for_cache(&data.slice_data(0, end).unwrap(), &node, options).unwrap();
         for ((state, expected), at) in endpoints.into_iter().zip([after, before]).zip([end, end - 1]) {

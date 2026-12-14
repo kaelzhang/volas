@@ -58,7 +58,7 @@ def mavp_words(state):
     return endpoint, words, 7
 
 
-# --- the review's abort: a period word the directive does not declare ------------
+# A state word cannot name a period outside the directive's bounds.
 
 TAMPERED_PERIOD = r'''
 import numpy as np, volas_rs
@@ -965,3 +965,35 @@ def test_a_state_lookup_that_reallocates_the_index_labels_never_reads_the_freed_
     done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, timeout=300, cwd=ROOT)
     assert done.returncode == 0, (done.returncode, done.stderr[-400:])
     assert done.stdout.strip() == outcome
+
+def test_pickle_moves_resident_bytes_once_without_raising_the_host_ceiling(host_cap_library):
+    import os
+    from test.host_cap import run_capped
+
+    result = run_capped("""
+        import numpy as np
+        import volas_rs
+        from volas import DataFrame
+
+        values = np.arange(8_000, dtype=np.float64)
+        assert values.nbytes == 64_000 and cap == 98_304 < 2 * values.nbytes
+        raw = DataFrame({"close": values})
+        _, (saved,) = raw.__reduce__()
+        decoded = volas_rs._unpickle(saved)
+        assert decoded.shape == (8_000, 1)
+        assert decoded.iat[0, 0] == 0.0 and decoded.iat[-1, 0] == 7_999.0
+
+        # The fixture reuses the current pickle layout and replaces only the
+        # two extents, so the serialized numeric buffer alone exceeds the cap.
+        oversized = np.zeros(12_289, dtype=np.float64)
+        assert oversized.nbytes == 98_312
+        large = dict(saved, index=dict(saved["index"], len=len(oversized)),
+                     columns=[("float64", oversized, None)])
+        try:
+            volas_rs._unpickle(large)
+        except MemoryError as error:
+            assert str(cap) in str(error)
+        else:
+            raise AssertionError("restore raised the host ceiling")
+    """, host_cap_library, pages=98_304 // os.sysconf("SC_PAGE_SIZE"))
+    assert result[0] == 0 and not result[-1], result[2]

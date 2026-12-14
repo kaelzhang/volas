@@ -300,7 +300,10 @@ for all directives are in
 `volas::directive::parse` returns a validated, opaque `volas::directive::Ast`.
 `execute`, `lookback`, and `stringify` all accept `&Ast`.
 
-Warm-up length (rows before the first valid value) is available without computing:
+A directive's lookback is available without executing it. Bounded frames use
+it to size their retained history margin. For a 20-period SMA on complete data
+the lookback is also its 19-row warm-up. The default KDJ lines use a 27-row
+lookback and can publish starting with the first bar.
 
 ```rust
 use volas::directive::{lookback, parse};
@@ -390,9 +393,9 @@ capacity per holder. When head compaction or period rollover releases capacity,
 the released bytes return to `remaining()`. Dropping an object refunds its
 reservation.
 
-Fixed per-object metadata, such as directive ASTs, name tables, and
-`ComputedMeta`, falls outside the reservation. Total heap use can exceed the
-budget ceiling because it also includes those allocations.
+Fixed per-object metadata, such as directive syntax trees, name tables, and
+cached column descriptors, falls outside the reservation. Total heap use can
+exceed the budget ceiling because it also includes those allocations.
 
 Returned detached snapshots (`Cumulator::frame`, `Cumulator::last`, and emitted
 `FormingBar` rows) check transient peak admission without leaving a permanent
@@ -411,9 +414,10 @@ assert_eq!(budget.committed(), 0);
 assert_eq!(budget.remaining(), budget.limit());
 ```
 
-One-shot construction and edits (`DataFrame::append`, `Column::append`,
-`Index::new`, `scatter`, and similar helpers that do not take a `MemoryBudget`)
-allocate against the host physical memory limit.
+One-shot construction and edit methods such as `DataFrame::append`,
+`Column::append`, `Index::new`, and `scatter` check covered allocations
+against the host's physical memory. The caller's streaming cap applies to
+methods that take its budget.
 
 ## Reading and writing CSV
 
@@ -427,7 +431,10 @@ println!("{} rows x {} cols", df.height(), df.width());
 
 `path` is any `AsRef<Path>` (`&str`, `String`, `PathBuf`). Tune parsing via
 `ReadCsvOptions` (`delimiter`, `has_header`, `na_values`, `keep_default_na`, and
-`nan_to_na`). Floating NaN tokens are valid by default.
+`nan_to_na`). Empty fields are always missing. The defaults recognize built-in
+missing markers, and `na_values` adds exact tokens. When writing a custom
+`na_rep`, include it among the reader's active missing tokens to recover NA.
+Floating NaN tokens are valid by default.
 
 Stream a `DataFrame` to any `std::io::Write` with `volas::write_csv` or directly
 to a file with `volas::write_csv_path`, configured via `volas::WriteCsvOptions`

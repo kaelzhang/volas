@@ -2,7 +2,9 @@ use volas_compute::{
     IndicatorCodec, IndicatorKernel, indicators as prod, metadata::LinregLine,
 };
 use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget};
-use volas_core::{Column, NanPolicy, VolasError};
+use volas_core::{Column, NanPolicy, ReductionOptions, VolasError};
+use volas_compute::indicators::{IchimokuLine, MikeLine};
+use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
 
 fn col(values: &[f64]) -> Column {
@@ -215,4 +217,145 @@ fn linreg_resume_recovery_respects_tight_workspace() {
         codec.advance_row(&mut state, period - 1, &[Some(prices[period - 1])], Clock::Observations, &workspace(cap)),
         Err(VolasError::Memory(_))
     ));
+}
+
+#[test]
+fn repeat_column_entry_matches_expected_truths_and_enforces_memory_budget() {
+    let truths = vec![Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)];
+    let bool_col = Column::bool_from_options(truths);
+    let cases: &[(usize, &[Option<bool>])] = &[
+        (0, &[None, None, None, None, None, None, None]),
+        (1, &[Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)]),
+        (2, &[None, Some(true), None, None, Some(false), Some(false), Some(true)]),
+        (3, &[None, None, None, None, Some(false), Some(false), Some(false)]),
+    ];
+    for &(period, expected) in cases {
+        let mut budget = MemoryBudget::with_cap(None);
+        let actual = prod::repeat(&bool_col, period, &mut budget).expect("repeat bool");
+        let values = actual.as_bool().expect("bool output");
+        assert_eq!(actual.len(), expected.len());
+        for (row, exp) in expected.iter().enumerate() {
+            let got = actual.is_valid(row).then_some(values[row]);
+            assert_eq!(got, *exp, "period={period} row={row}");
+        }
+    }
+
+    let ints = Column::i64(vec![1, 2, 0, 3, 4]);
+    let mut budget = MemoryBudget::with_cap(None);
+    let actual = prod::repeat(&ints, 2, &mut budget).expect("repeat i64");
+    let expected = [None, Some(true), Some(false), Some(false), Some(true)];
+    let values = actual.as_bool().expect("bool output");
+    for (row, exp) in expected.iter().enumerate() {
+        assert_eq!(actual.is_valid(row).then_some(values[row]), *exp, "i64 row={row}");
+    }
+
+    let floats = Column::f64_with(
+        vec![f64::NAN, f64::INFINITY, -0.0, 1.0, 0.0, 2.0],
+        volas_core::Validity::from_valid_iter(6, [true, true, true, true, false, true]).unwrap(),
+    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(None);
+    let actual = prod::repeat(&floats, 1, &mut budget).expect("repeat f64");
+    let values = actual.as_bool().expect("bool output");
+    for (row, &val) in values.iter().enumerate() {
+        assert_eq!(actual.is_valid(row).then_some(val), floats.truth_at(row), "f64 row={row}");
+    }
+
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let err = prod::repeat(&bool_col, 2, &mut tight).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    assert_eq!(tight.committed(), 0);
+}
+
+#[test]
+fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
+    let n = 64;
+    let high = Column::f64((0..n).map(|i| 105.0 + i as f64).collect());
+    let low = Column::f64((0..n).map(|i| 95.0 + i as f64).collect());
+    let close = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
+    let options = IndicatorOptions::default();
+
+    for line in [MikeLine::WeakR, MikeLine::MidR, MikeLine::StrongR] {
+        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
+        let err = prod::mike(&high, &low, &close, 5, line, 0, options, &mut tight).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "mike {line:?}: expected Memory error, got {err:?}");
+        assert_eq!(tight.committed(), 0);
+
+        let mut ok_budget = MemoryBudget::with_cap(None);
+        let col = prod::mike(&high, &low, &close, 5, line, 0, options, &mut ok_budget).expect("mike ok");
+        assert_eq!(col.len(), n);
+    }
+
+    for line in [IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
+        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
+        let err = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut tight).unwrap_err();
+        assert!(matches!(err, VolasError::Memory(_)), "ichimoku {line:?}: expected Memory error, got {err:?}");
+        assert_eq!(tight.committed(), 0);
+
+        let mut ok_budget = MemoryBudget::with_cap(None);
+        let col = prod::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut ok_budget)
+            .expect("ichimoku ok");
+        assert_eq!(col.len(), n);
+    }
+}
+
+#[test]
+fn mfi_dense_path_respects_budget_through_value_sink() {
+    let n = 32;
+    let high_v: Vec<f64> = (0..n).map(|i| 102.0 + (i as f64 * 0.3).sin()).collect();
+    let low_v: Vec<f64> = (0..n).map(|i| 98.0 + (i as f64 * 0.3).sin()).collect();
+    let close_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).cos()).collect();
+    let vol_v: Vec<f64> = (0..n).map(|i| 1000.0 + i as f64 * 10.0).collect();
+
+    let high = Column::f64(high_v);
+    let low = Column::f64(low_v);
+    let close = Column::f64(close_v);
+    let volume = Column::f64(vol_v);
+
+    let mut tight = MemoryBudget::with_cap(Some(0));
+    let err = prod::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut tight).unwrap_err();
+    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
+    assert_eq!(tight.committed(), 0);
+
+    let mut ok_budget = MemoryBudget::with_cap(None);
+    let col = prod::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut ok_budget)
+        .expect("mfi ok");
+    assert_eq!(col.len(), n);
+    for row in 0..5 { assert!(!col.is_valid(row), "expected warmup NA at row {row}"); }
+    for row in 5..n {
+        assert!(col.is_valid(row), "expected valid MFI at row {row}");
+        let v = col.get_f64(row);
+        assert!((0.0..=100.0).contains(&v), "MFI out of range at row {row}: {v}");
+    }
+}
+
+#[test]
+fn adosc_raise_reports_canonical_indicator_input_row_error() {
+    let high = Column::f64(vec![2.0, 2.0, 2.0, 2.0]);
+    let low = Column::f64(vec![1.0, 1.0, 1.0, 1.0]);
+    let close = Column::f64(vec![2.0, 1.0, 1.5, 1.5]);
+    let volume = Column::f64(vec![f64::INFINITY, f64::INFINITY, 1.0, 1.0]);
+    let options = IndicatorOptions { nan_policy: NanPolicy::Raise,..IndicatorOptions::default() };
+    let mut budget = MemoryBudget::with_cap(None);
+    let err = prod::adosc(&high, &low, &close, &volume, 2, 3, options, &mut budget).unwrap_err();
+    assert!(
+        matches!(err, VolasError::Value(ref msg) if msg == "NaN in an indicator input at row 1"),
+        "expected canonical row error, got {err:?}",
+    );
+}
+
+#[test]
+fn window_nunique_canonicalizes_distinct_nan_payloads() {
+    let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+    let col = Column::f64(vec![nan_a, nan_b, 1.0]);
+    let request = WindowRequest::Trailing {
+        window: 3,
+        min_periods: 1,
+        center: false,
+        metric: WindowMetric::Nunique,
+        options: ReductionOptions { skipna: true, min_count: 1, nan_policy: NanPolicy::Propagate },
+    };
+    let mut budget = MemoryBudget::with_cap(None);
+    let out = request.run(&col, None, &mut budget).expect("nunique");
+    assert_eq!(out.as_i64().expect("i64 output"), &[1, 1, 2]);
 }

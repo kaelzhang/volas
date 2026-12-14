@@ -7,7 +7,7 @@ use volas_core::materialization::{
     state::{share_bytes, StateCharge, StateReservation, StateShare}, AdmittedWorkspace, BufferKind,
     Lifetime, MaterializationPlan, MemoryBudget, SharingMode, StateWorkspace,
 };
-use volas_core::{Result, VolasError};
+use volas_core::{Result, VolasError, materialization::capacity_overflow};
 
 /// An immutable range of a physically shared state word block.
 #[derive(Clone)]
@@ -31,6 +31,27 @@ impl StateWords {
     #[doc(hidden)]
     pub fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
         budget.state_bytes(&self.block)
+    }
+
+    #[doc(hidden)]
+    pub fn settle_state_credit(&mut self, reservation: &mut volas_core::materialization::MemoryReservation) {
+        reservation.settle_state_credit(&mut self.block);
+    }
+
+    /// Preserve the other owner's credit when this range enters a holder.
+    /// The caller has already accounted for the source block in the workspace.
+    #[doc(hidden)]
+    pub fn own_shared_credit_in(&mut self, budget: &mut MemoryBudget) -> Result<()> {
+        if self.block.has_shared_budget_credit() {
+            let len = self.len();
+            let bytes = Self::OWNED_HEADER_BYTES + len as u128 * 8;
+            let mut workspace = StateWorkspace::admit("checkpoint snapshots", 0, bytes, budget)?;
+            let mut reservation = workspace.claim(len, bytes)?;
+            let mut words = reservation.alloc_vec(len)?;
+            words.extend_from_slice(self);
+            *self = Self::owned(reservation.share(words)?, 0..len);
+        }
+        Ok(())
     }
 
     pub fn allocated_bytes(&self) -> u128 {
@@ -65,11 +86,8 @@ impl StateWords {
             copy.extend_from_slice(&words);
             return Ok(Self::owned(reservation.share(copy)?, 0..len));
         }
-        let bytes = Self::OWNED_HEADER_BYTES + words.capacity() as u128 * 8;
-        let mut workspace = StateWorkspace::admit("checkpoint snapshots", 0, bytes, budget)?;
-        let mut reservation = workspace.claim(len, bytes)?;
-        reservation.adopt_vec(&words)?;
-        Ok(Self::owned(reservation.share(words)?, 0..len))
+        let state = budget.adopt_state_vec("checkpoint snapshots", words)?;
+        Ok(Self::owned(state, 0..len))
     }
 
     fn owned(words: StateShare<Vec<f64>>, range: Range<usize>) -> Self {
@@ -187,6 +205,25 @@ impl<'a> StateWordWriter<'a> {
         self.target.resize(self.start + len, word);
         Ok(())
     }
+
+    pub(crate) fn fixed_slice(&mut self) -> &mut [f64] {
+        self.target.resize(self.start + self.limit, 0.0);
+        &mut self.target[self.start..]
+    }
+
+    pub(crate) fn write(
+        words: &mut Vec<f64>, width: usize, write: impl FnOnce(&mut StateWordWriter<'_>) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        let start = words.len();
+        let mut writer = StateWordWriter::new(words, width)?;
+        let result = write(&mut writer).and_then(|written| {
+            if written && writer.overrun { Err(StateWordWriter::over_limit()) } else { Ok(written) }
+        });
+        if !matches!(result, Ok(true)) {
+            words.truncate(start);
+        }
+        result.map(|written| written.then_some(words.len()))
+    }
 }
 
 /// An admitted publication pass. Ranges share their completed chunks, and an
@@ -215,17 +252,22 @@ impl StateWordArena {
             + std::mem::size_of::<StateWords>() as u128)
     }
 
-    fn directory_bytes(states: usize) -> u128 {
-        states as u128 * (std::mem::size_of::<StateShare<Vec<f64>>>() + std::mem::size_of::<(usize, Range<usize>)>()) as u128
+    fn directory_bytes(states: usize, chunks: usize) -> u128 {
+        chunks as u128 * size_of::<StateShare<Vec<f64>>>() as u128
+            + states as u128 * size_of::<(usize, Range<usize>)>() as u128
+    }
+
+    fn uniform_chunks(states: usize, width: usize) -> usize {
+        states.div_ceil((Self::WORDS / width.max(1)).max(1))
     }
 
     /// Open and retained arena bytes for a pass with uniform, fixed-width publications.
     #[doc(hidden)]
     pub fn uniform_bytes(states: usize, width: usize) -> (u128, u128) {
-        let per_chunk = (Self::WORDS / width.max(1)).max(1);
+        let chunks = Self::uniform_chunks(states, width);
         let retained = (states as u128 * width as u128).saturating_mul(8)
-            .saturating_add(states.div_ceil(per_chunk) as u128 * Self::CHUNK_HEADER);
-        (Self::directory_bytes(states).saturating_add(retained), retained)
+            .saturating_add(chunks as u128 * Self::CHUNK_HEADER);
+        (Self::directory_bytes(states, chunks).saturating_add(retained), retained)
     }
 
     /// Start a publication in the producing kernel's admitted workspace.
@@ -233,24 +275,31 @@ impl StateWordArena {
         let bytes = Self::metadata_bytes(states).saturating_add(words as u128 * 8);
         workspace.check(states, bytes)?;
         let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
-        Self::new(states, words, workspace)
+        Self::new(states, words, states, workspace)
     }
 
     /// Start the arena for a pass whose checkpoint width is fixed.
     #[doc(hidden)]
     pub fn try_with_uniform_workspace(states: usize, width: usize, workspace: AdmittedWorkspace) -> Result<Self> {
+        let words = states.checked_mul(width).ok_or_else(|| capacity_overflow("checkpoint words"))?;
         workspace.check(states, Self::uniform_bytes(states, width).0)?;
         let workspace = StateWorkspace::within("checkpoint snapshots", &workspace)?;
-        Self::new(states, states.saturating_mul(width), workspace)
+        Self::new(states, words, Self::uniform_chunks(states, width), workspace)
     }
 
-    fn new(states: usize, words: usize, mut workspace: StateWorkspace) -> Result<Self> {
-        let mut reservation = workspace.claim(states, Self::directory_bytes(states))?;
+    fn new(states: usize, words: usize, chunks: usize, mut workspace: StateWorkspace) -> Result<Self> {
+        let mut reservation = workspace.claim(states, Self::directory_bytes(states, chunks))?;
         let ranges = reservation.alloc_vec(states)?;
-        let chunks = reservation.alloc_vec(states)?;
+        let chunks = reservation.alloc_vec(chunks)?;
         let charge = reservation.charge();
         drop(reservation);
         Ok(Self { ranges, chunks, allocated_words: 0, max_words: words, workspace, _metadata_charge: charge })
+    }
+
+    /// Existing arena bytes that the destination workspace has not already funded.
+    #[doc(hidden)]
+    pub fn uncovered_bytes(&self, workspace: &AdmittedWorkspace) -> u128 {
+        if self.workspace.shares_capacity(workspace) { 0 } else { self.allocated_bytes() }
     }
 
     /// Total physical word capacity across the arena's chunks.
@@ -283,12 +332,12 @@ impl StateWordArena {
         let tail = self.chunks.last().map(StateShare::get);
         let start = tail.map_or(0, Vec::len);
         let capacity = tail.map_or(0, Vec::capacity);
-        let end = start.saturating_add(width);
+        let end = start.checked_add(width).ok_or_else(|| capacity_overflow("checkpoint words"))?;
         let append = tail.is_some() && (start == 0 || end <= Self::WORDS);
         if append && end <= capacity {
             let slot = self.chunks.len() - 1;
             let tail = self.chunks[slot].get_mut().expect("open arena chunk");
-            if let Some(end) = Self::write(tail, width, write)? {
+            if let Some(end) = StateWordWriter::write(tail, width, write)? {
                 self.ranges.push((slot, start..end));
                 return Ok(true);
             }
@@ -298,6 +347,9 @@ impl StateWordArena {
         let available = self.max_words - self.allocated_words;
         let needed = if append { end.saturating_sub(capacity) } else { width };
         let trim = !append && capacity > start;
+        if !append && self.chunks.len() == self.chunks.capacity() {
+            return Err(VolasError::Memory("checkpoint chunks exceed the directive plan".into()));
+        }
         let available = if trim { available + capacity - start } else { available };
         if needed > available {
             return Err(VolasError::Memory(format!(
@@ -320,7 +372,7 @@ impl StateWordArena {
         } else {
             None
         };
-        let Some(end) = Self::write(next.get_mut().expect("new arena chunk"), width, write)? else {
+        let Some(end) = StateWordWriter::write(next.get_mut().expect("new arena chunk"), width, write)? else {
             return Ok(false);
         };
 
@@ -343,20 +395,6 @@ impl StateWordArena {
         };
         self.ranges.push((slot, if append { start..end } else { 0..end }));
         Ok(true)
-    }
-
-    fn write(
-        words: &mut Vec<f64>, width: usize, write: impl FnOnce(&mut StateWordWriter<'_>) -> Result<bool>,
-    ) -> Result<Option<usize>> {
-        let start = words.len();
-        let mut writer = StateWordWriter::new(words, width)?;
-        let result = write(&mut writer).and_then(|written| {
-            if written && writer.overrun { Err(StateWordWriter::over_limit()) } else { Ok(written) }
-        });
-        if !matches!(result, Ok(true)) {
-            words.truncate(start);
-        }
-        result.map(|written| written.then_some(words.len()))
     }
 
     /// States in publication order, while the arena is still open.
@@ -492,7 +530,7 @@ mod arena_tests {
             }
             let available = bytes.saturating_add(Self::WORDS as u128 * 8).min(budget.limit());
             let workspace = StateWorkspace::admit("checkpoint snapshots", 0, available, &mut budget)?;
-            Self::new(states, words, workspace)
+            Self::new(states, words, states, workspace)
         }
     }
 

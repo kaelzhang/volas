@@ -243,13 +243,17 @@ macro_rules! impl_volas_error_tables {
         }
 
         impl VolasError {
-            /// Transform the error's detail message while keeping its domain variant.
+            /// Transform freeform detail, including an I/O message. Structured
+            /// value conflicts derive their detail from their fields.
             #[doc(hidden)]
             pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
                 match self {
                     $(Self::$variant(m) => Self::$variant(f(m)),)*
-                    Self::Io(failure) => Self::Io(failure),
-                    Self::ValueConflict(conflict) => Self::Value(f(conflict.to_string())),
+                    Self::Io(mut failure) => {
+                        failure.message = f(std::mem::take(&mut failure.message));
+                        Self::Io(failure)
+                    }
+                    Self::ValueConflict(conflict) => Self::ValueConflict(conflict),
                 }
             }
 

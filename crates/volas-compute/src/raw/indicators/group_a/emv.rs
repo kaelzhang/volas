@@ -253,7 +253,7 @@ fn emv_window_wide_at(
             }
         }
     }
-    sum.divided_by(Wide::of(n as f64), Some(spill)).map_err(memory)
+    sum.divided_by(Wide::of(n as f64), spill).map_err(memory)
 }
 
 #[cold]

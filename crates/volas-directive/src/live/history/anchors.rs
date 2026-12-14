@@ -1,6 +1,6 @@
 //! Retained anchor banks, their directories and publication transactions.
 
-use std::sync::Mutex;
+use volas_core::materialization::StateLock;
 
 use volas_core::materialization::{
     state::share_bytes, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot,
@@ -20,9 +20,10 @@ const ANCHOR_CHUNK_WORDS: usize = 2 * volas_compute::StateWordArena::WORDS;
 /// with the column.
 #[derive(Debug, Default)]
 pub struct Anchors {
-    pub(super) held: std::sync::OnceLock<StateShare<Mutex<Publication>>>,
-    initialize: Mutex<()>,
+    pub(super) held: std::sync::OnceLock<StateShare<StateLock<Publication>>>,
+    initialize: StateLock<()>,
     pub(super) frozen: Option<AnchorSnapshot>,
+    new_frozen_directory: bool,
 }
 
 /// Immutable batches have one shared bank, not one Arc handle per point. The
@@ -445,80 +446,6 @@ pub(super) fn bank_range(points: &CheckpointBank, start: u8, len: u8) -> &[Check
     &points.slice()[usize::from(start)..usize::from(start) + usize::from(len)]
 }
 
-impl AnchorSnapshot {
-    fn one(dense: bool, points: StateShare<CheckpointBank>, start: usize, len: usize) -> Self {
-        debug_assert!(start + len <= ANCHOR_CHUNK_POINTS && len > 0);
-        Self::Bank { points, start: start as u8, len: len as u8, dense }
-    }
-
-    fn from_store(mut store: AnchorStore, budget: &mut MemoryBudget) -> Result<Self> {
-        if store.chunks.len() == 1 {
-            let chunk = store.chunks.pop().expect("one chunk");
-            Ok(Self::one(store.grid.is_some(), chunk.points, chunk.start, store.len))
-        } else {
-            Ok(Self::Many(store.shared_owner(budget)?))
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self { Self::Bank { len, .. } => usize::from(*len), Self::Many(store) => store.get().len }
-    }
-    fn position(&self, slot: usize) -> usize {
-        match self {
-            Self::Bank { points, start, dense: true, .. } => {
-                points.get().point(usize::from(*start)).at + slot * ANCHOR_SPACING
-            }
-            Self::Bank { points, start, .. } => points.get().point(usize::from(*start) + slot).at,
-            Self::Many(store) => store.get().position(slot),
-        }
-    }
-    fn before(&self, at: usize) -> usize {
-        match self {
-            Self::Bank { points, start, len, dense: true } => at
-                .saturating_sub(points.get().point(usize::from(*start)).at)
-                .div_ceil(ANCHOR_SPACING).min(usize::from(*len)),
-            Self::Bank { points, start, len, .. } => bank_range(points.get(), *start, *len)
-                .partition_point(|point| point.at < at),
-            Self::Many(store) => store.get().before(at),
-        }
-    }
-    fn nearest(&self, at: usize) -> Option<CheckpointRef> {
-        if let Self::Many(store) = self { return store.get().index().nearest(at); }
-        let after = if at == usize::MAX { self.len() } else { self.before(at + 1) };
-        let slot = after.checked_sub(1)?;
-        let Self::Bank { points, start, .. } = self else { unreachable!() };
-        Some(CheckpointRef { points: points.clone(), slot: *start + slot as u8, cached_position: self.position(slot), forked: false })
-    }
-    fn bounded(&self, first: usize, upto: usize, budget: &mut MemoryBudget) -> Result<Option<Self>> {
-        if let Self::Many(store) = self {
-            let store = store.get();
-            return if first <= store.position(0) && upto > store.position(store.len - 1) {
-                Ok(Some(self.clone()))
-            } else { store.index().range(first, upto, budget) };
-        }
-        let start = self.before(first);
-        let end = self.before(upto).max(start);
-        if start == end { return Ok(None); }
-        let Self::Bank { points, start: base, dense, .. } = self else { unreachable!() };
-        Ok(Some(Self::one(*dense, points.clone(), usize::from(*base) + start, end - start)))
-    }
-    fn into_store(self, budget: &mut MemoryBudget) -> Result<AnchorStore> {
-        match self {
-            Self::Many(store) => match store.try_unwrap() {
-                Ok(store) => Ok(store),
-                Err(store) => store.get().copy_directory(0, 0, budget),
-            },
-            Self::Bank { points, start, len, dense } => {
-                let first = points.get().point(usize::from(start)).at;
-                let len = usize::from(len);
-                let grid = dense.then_some(first);
-                let chunks = ChunkDirectory::Inline(Some(AnchorChunk { points, start: usize::from(start), end: len }));
-                Ok(AnchorStore { grid, len, stride: 0, chunks })
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct AnchorIndex<'a> {
     grid: Option<usize>,
@@ -531,138 +458,7 @@ pub(super) struct AnchorIndex<'a> {
 #[cfg(test)]
 thread_local! { static TAIL_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-impl AnchorIndex<'_> {
-    fn visit_allocations(&self, memory: &mut CheckpointMemory<'_>) {
-        memory.resident(self.chunk_capacity as u128 * size_of::<AnchorChunk>() as u128);
-        for chunk in self.chunks {
-            memory.bank(&chunk.points);
-        }
-    }
 
-    fn retained_bytes(&self) -> Result<u128> {
-        let mut memory = CheckpointMemory::new(None);
-        let mut end = 0;
-        // Complete banks in an ordered directory cannot repeat a checkpoint
-        // binding. Clipped banks can retain proofs outside their visible range.
-        memory.distinct_proofs = self.chunks.iter().all(|chunk| {
-            let width = chunk.end - end;
-            end = chunk.end;
-            chunk.start == 0 && width == chunk.points.get().slice().len()
-        });
-        self.visit_allocations(&mut memory);
-        memory.total()
-    }
-
-    fn locate(&self, slot: usize) -> (&AnchorChunk, usize) {
-        if self.stride != 0 {
-            let at = slot / self.stride as usize;
-            let chunk = &self.chunks[at];
-            return (chunk, chunk.start + slot - at * self.stride as usize);
-        }
-        #[cfg(test)]
-        TAIL_INDEX_READS.with(|reads| reads.set(reads.get() + 1));
-        let last = self.chunks.len() - 1;
-        let base = last.checked_sub(1).map_or(0, |i| self.chunks[i].end);
-        if slot >= base {
-            let chunk = &self.chunks[last];
-            return (chunk, chunk.start + slot - base);
-        }
-        let at = self.chunks.partition_point(|chunk| chunk.end <= slot);
-        let base = at.checked_sub(1).map_or(0, |i| self.chunks[i].end);
-        let chunk = &self.chunks[at];
-        (chunk, chunk.start + slot - base)
-    }
-
-    #[inline]
-    fn position(&self, slot: usize) -> usize {
-        if let Some(first) = self.grid { return first + slot * ANCHOR_SPACING; }
-        self.sparse_position(slot)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn sparse_position(&self, slot: usize) -> usize {
-        let (chunk, slot) = self.locate(slot);
-        chunk.points.get().point(slot).at
-    }
-
-    #[inline]
-    fn selected(&self, slot: usize) -> CheckpointRef {
-        let (chunk, local) = self.locate(slot);
-        CheckpointRef { points: chunk.points.clone(), slot: local as u8, cached_position: self.position(slot), forked: false }
-    }
-
-    fn before(&self, at: usize) -> usize {
-        if let Some(first) = self.grid {
-            return at.saturating_sub(first).div_ceil(ANCHOR_SPACING).min(self.len);
-        }
-        let (mut low, mut high) = (0, self.len);
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if self.position(mid) < at { low = mid + 1; } else { high = mid; }
-        }
-        low
-    }
-
-    fn range(&self, first: usize, upto: usize, budget: &mut MemoryBudget) -> Result<Option<AnchorSnapshot>> {
-        let start = self.before(first);
-        let end = self.before(upto).max(start);
-        if start == end { return Ok(None); }
-        self.range_slots(start, end, budget).map(Some)
-    }
-
-    fn range_slots(&self, start: usize, end: usize, budget: &mut MemoryBudget) -> Result<AnchorSnapshot> {
-        debug_assert!(start < end);
-        let (begin, finish) = if self.stride != 0 {
-            (start / self.stride as usize, (end - 1) / self.stride as usize + 1)
-        } else {
-            (self.chunks.partition_point(|chunk| chunk.end <= start), self.chunks.partition_point(|chunk| chunk.end < end) + 1)
-        };
-        let mut base = begin.checked_sub(1).map_or(0, |i| self.chunks[i].end);
-        if finish == begin + 1 {
-            let chunk = &self.chunks[begin];
-            return Ok(AnchorSnapshot::one(self.grid.is_some(), chunk.points.clone(),
-                chunk.start + start - base, end - start));
-        }
-        let count = finish - begin;
-        let resident = self.retained_bytes()?;
-        let mut plan = MaterializationPlan::new("selected anchor directory", count);
-        let existing = plan.push(
-            BufferKind::Overhead { bytes: resident }, SharingMode::Owned, Lifetime::Transient { stage: 0 },
-        );
-        let directory = plan.push(
-            BufferKind::RawWords { count, elem_bytes: size_of::<AnchorChunk>() },
-            SharingMode::Owned, Lifetime::Transient { stage: 0 },
-        );
-        let mut scope = budget.scope(); let mut admitted = plan.admit(&mut scope)?;
-        admitted.claim_external(existing, resident);
-        let mut chunks = admitted.alloc_vec(directory, count)?;
-        chunks.extend(self.chunks[begin..finish].iter().map(|chunk| {
-            let selected = AnchorChunk { points: chunk.points.clone(),
-                start: chunk.start + start.saturating_sub(base), end: chunk.end.min(end) - start };
-            base = chunk.end;
-            selected
-        }));
-        let store = AnchorStore {
-            grid: self.grid.map(|first| first + start * ANCHOR_SPACING), chunks: ChunkDirectory::Heap(chunks), len: end - start,
-            stride: if self.stride != 0 && start.is_multiple_of(self.stride as usize) { self.stride } else { 0 },
-        };
-        admitted.finish();
-        let bytes = share_bytes::<AnchorStore>() as u128;
-        let peak = resident + store.chunks.heap_capacity() as u128 * size_of::<AnchorChunk>() as u128;
-        let mut workspace = StateWorkspace::admit("selected anchor directory", peak, bytes, &mut scope)?;
-        let owner = workspace.claim(1, bytes)?.share(store)?;
-        scope.commit();
-        Ok(AnchorSnapshot::Many(owner))
-    }
-
-    fn nearest(&self, at: usize) -> Option<CheckpointRef> {
-        let after = if at == usize::MAX { self.len } else { self.before(at + 1) };
-        after.checked_sub(1).map(|slot| self.selected(slot))
-    }
-}
-
-#[inline]
 fn combine(a: Option<AnchorSnapshot>, b: Option<AnchorSnapshot>, budget: &mut MemoryBudget) -> Result<Option<AnchorSnapshot>> {
     let (a, b) = match (a, b) { (Some(a), Some(b)) => (a, b), (a, b) => return Ok(a.or(b)) };
     merge_snapshots(a, b, budget).map(Some)
@@ -717,163 +513,42 @@ impl Clone for Anchors {
                 .cloned()
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
-            initialize: Mutex::new(()),
+            initialize: StateLock::new(()),
             frozen: self.frozen.clone(),
+            new_frozen_directory: self.new_frozen_directory,
         }
     }
 }
 
 impl Anchors {
-    fn memo(&self, budget: &mut MemoryBudget) -> Result<StateShare<Mutex<Publication>>> {
+    fn memo(&self, budget: &mut MemoryBudget) -> Result<StateShare<StateLock<Publication>>> {
         if let Some(memo) = self.held.get() {
             return Ok(memo.clone());
         }
-        budget.share_state("anchor publication owner", 0, Mutex::new(Publication::default()))
+        budget.share_state("anchor publication owner", 0, StateLock::new(Publication::default()))
     }
 
     pub(super) fn try_share_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let memo = self.memo(budget)?;
-        drop(memo.get().lock().expect("anchors lock"));
+        drop(memo.get().lock());
         Ok(Self {
             held: std::sync::OnceLock::from(memo),
-            initialize: Mutex::new(()),
+            initialize: StateLock::new(()),
             frozen: self.frozen.clone(),
+            new_frozen_directory: self.new_frozen_directory,
         })
-    }
-
-    pub(super) fn visit_allocations(&self, memory: &mut CheckpointMemory<'_>) {
-        fn shared(store: &StateShare<AnchorStore>, memory: &mut CheckpointMemory<'_>) {
-            if memory.share(store) {
-                store.get().index().visit_allocations(memory);
-            }
-        }
-
-        match &self.frozen {
-            Some(AnchorSnapshot::Bank { points, .. }) => memory.bank(points),
-            Some(AnchorSnapshot::Many(store)) => shared(store, memory),
-            None => {}
-        }
-        if let Some(memo) = self.held.get().filter(|memo| memory.share(memo)) {
-            let publication = memo.get().lock().expect("anchors lock");
-            match &*publication {
-                Publication::Open(store) => store.index().visit_allocations(memory),
-                Publication::Shared(store) => shared(store, memory),
-            }
-        }
     }
 
     /// The anchor at the latest row at or before absolute row `at`.
     pub fn nearest(&self, at: usize) -> Option<CheckpointRef> {
         let frozen = self.frozen.as_ref().and_then(|snapshot| snapshot.nearest(at));
         let Some(store) = self.held.get() else { return frozen; };
-        let held = store.get().lock().expect("anchors lock");
+        let held = store.get().lock();
         let published = held.read().index().nearest(at);
         match (frozen, published) {
             (Some(a), Some(b)) => Some(if a.position() >= b.position() { a } else { b }),
             (a, b) => a.or(b),
         }
-    }
-
-    /// Publish a sorted pass in bounded banks.
-    #[doc(hidden)]
-    pub fn keep_all_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, false, |_| Ok(())) }
-    /// Publish an already admitted anchor, retaining its bank.
-    #[doc(hidden)]
-    pub fn keep_ref_in(&self, point: CheckpointRef, budget: &mut MemoryBudget) -> Result<()> {
-        if self.frozen_contains(point.position()) {
-            return Ok(());
-        }
-        let incoming = AnchorStore::from_reference(point);
-        let mut memory = CheckpointMemory::new(Some(budget));
-        incoming.index().visit_allocations(&mut memory);
-        let uncredited = incoming.index().retained_bytes()?.saturating_sub(memory.total()?);
-        let owner = if self.held.get().is_none() { share_bytes::<Mutex<Publication>>() as u128 } else { 0 };
-        budget.check_transient(1, uncredited + owner, "anchor publication")?;
-        self.publish_after(budget, true, false, |_, _| Ok(incoming), |_| Ok(()))
-    }
-
-    pub(crate) fn keep_staged_in(&self, checkpoints: Vec<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> { self.keep_all_after_in(checkpoints, budget, false, true, |_| Ok(())) }
-    pub(in crate::live) fn keep_all_after<T>(
-        &self, incoming: Vec<Checkpoint>, budget: &mut MemoryBudget, track_live: bool,
-        commit: impl FnOnce(u128) -> Result<T>,
-    ) -> Result<T> {
-        self.keep_all_after_in(incoming, budget, track_live, false, commit)
-    }
-    fn keep_all_after_in<T>(
-        &self, mut incoming: Vec<Checkpoint>, budget: &mut MemoryBudget, track_live: bool, staged: bool,
-        commit: impl FnOnce(u128) -> Result<T>,
-    ) -> Result<T> {
-        if incoming.is_empty() { return commit(0); }
-        if !incoming.windows(2).all(|pair| pair[0].at <= pair[1].at) {
-            let payload = if staged { 0 } else { points_resident(incoming.iter(), false)? };
-            let resident = incoming.capacity() as u128 * size_of::<Checkpoint>() as u128 + payload;
-            let count = incoming.len();
-            let bytes = count as u128 * size_of::<(usize, Checkpoint)>() as u128;
-            let space = anchor_workspace_in("unordered anchor checkpoints", count, resident, bytes, budget)?;
-            let mut ordered = space.alloc_vec(count, 0)?;
-            ordered.extend(incoming.drain(..).enumerate());
-            ordered.sort_unstable_by_key(|(ordinal, point)| (point.at, *ordinal));
-            incoming.extend(ordered.into_iter().map(|(_, point)| point));
-        }
-        incoming.dedup_by_key(|cp| cp.at);
-        if self.frozen.as_ref().is_some_and(|snapshot| snapshot.position(snapshot.len() - 1) >= incoming[0].at) {
-            incoming.retain(|point| !self.frozen_contains(point.at));
-            if incoming.is_empty() { return commit(0); }
-        }
-        let single = incoming.len() == 1;
-        self.publish_after(budget, single, track_live, |current, budget| {
-            AnchorStore::from_points_in(incoming, current.index().retained_bytes()?, staged, budget)
-        }, commit)
-    }
-
-    fn publish_after<T>(
-        &self, budget: &mut MemoryBudget, single: bool, track_live: bool,
-        prepare: impl FnOnce(&AnchorStore, &mut MemoryBudget) -> Result<AnchorStore>,
-        commit: impl FnOnce(u128) -> Result<T>,
-    ) -> Result<T> {
-        let _first_publication = self.held.get().is_none()
-            .then(|| self.initialize.lock().expect("anchors initialization lock"));
-        let mut memo = self.memo(budget)?;
-        let mut locked;
-        let held = if single && self.held.get().is_none() {
-            memo.get_mut().expect("new memo").get_mut().expect("new anchors lock")
-        } else {
-            locked = memo.get().lock().expect("anchors lock");
-            &mut *locked
-        };
-        let current = held.read();
-        let incoming = prepare(current, budget)?;
-        if current.len == 0 || current.position(current.len - 1) < incoming.position(0) {
-            let result = if current.len == 0 && incoming.chunks.len() > 1 {
-                let bytes = incoming.index().retained_bytes()? + share_bytes::<AnchorStore>() as u128;
-                let owner = incoming.shared_owner(budget)?;
-                let result = commit(bytes)?;
-                *held = Publication::Shared(owner);
-                result
-            } else {
-                held.update(incoming, budget, |incoming| Ok((incoming.chunks.len(), incoming.index().retained_bytes()?)),
-                    |store, incoming, detached, budget| store.extend_after(incoming, budget, track_live, detached, commit))?
-            };
-            if self.held.get().is_none() { self.held.get_or_init(|| memo.clone()); }
-            return Ok(result);
-        }
-        let count = current.len + incoming.len;
-        let resident = current.index().retained_bytes()? + incoming.index().retained_bytes()?;
-        let space = anchor_workspace_in("merged anchor directory", count, resident,
-            count as u128 * (size_of::<CheckpointRef>() + size_of::<AnchorChunk>()) as u128, budget)?;
-        let mut merged = space.alloc_vec(count, 0)?;
-        merge_handles(&mut merged, current, &incoming);
-        let replacement = AnchorStore::from_handles(merged, &space)?;
-        let result = commit(resident + replacement.chunks.heap_capacity() as u128 * size_of::<AnchorChunk>() as u128)?;
-        *held = Publication::Open(replacement);
-        Ok(result)
-    }
-
-    fn frozen_contains(&self, at: usize) -> bool {
-        self.frozen.as_ref().is_some_and(|snapshot| {
-            let slot = snapshot.before(at);
-            slot < snapshot.len() && snapshot.position(slot) == at
-        })
     }
 
     pub(in crate::live) fn raw_history_start(&self, name: &str) -> Option<usize> {
@@ -891,7 +566,7 @@ impl Anchors {
             Some(AnchorSnapshot::Many(store)) => of_store(store.get()),
             None => None,
         };
-        let held = self.held.get().and_then(|memo| of_store(memo.get().lock().expect("anchors lock").read()));
+        let held = self.held.get().and_then(|memo| of_store(memo.get().lock().read()));
         frozen.into_iter().chain(held).min()
     }
 
@@ -903,7 +578,9 @@ impl Anchors {
         }
     }
 
-    pub(in crate::live) fn bounded_in(&self, first: usize, upto: usize, budget: &mut MemoryBudget) -> Result<Anchors> {
+    /// Freeze the selected range into a standalone anchor directory.
+    #[doc(hidden)]
+    pub fn bounded_in(&self, first: usize, upto: usize, budget: &mut MemoryBudget) -> Result<Anchors> {
         self.selection_in(first, upto, None, budget).map(|selection| selection.0)
     }
 
@@ -917,8 +594,12 @@ impl Anchors {
     ) -> Result<(Anchors, Option<CheckpointRef>)> {
         let frozen = self.frozen.as_ref().map(|snapshot| snapshot.bounded(first, upto, budget)).transpose()?.flatten();
         let mut nearest = at.and_then(|at| self.frozen.as_ref().and_then(|snapshot| snapshot.nearest(at)));
+        let mut published_directory = None;
         let published = self.held.get().and_then(|store| {
-            let held = store.get().lock().expect("anchors lock");
+            let held = store.get().lock();
+            if let Publication::Shared(owner) = &*held {
+                published_directory = Some(owner.identity());
+            }
             let index = held.read().index();
             let start = index.before(first);
             let boundary = at.and_then(|at| {
@@ -933,7 +614,18 @@ impl Anchors {
                 else { index.before(upto).max(start) };
             (start < end).then(|| held.select(start, end, budget))
         }).transpose()?;
-        Ok((Anchors { frozen: combine(frozen, published, budget)?, ..Anchors::default() }, nearest))
+        let frozen = combine(frozen, published, budget)?;
+        let new_frozen_directory = match &frozen {
+            Some(AnchorSnapshot::Many(owner)) => {
+                let old = match &self.frozen {
+                    Some(AnchorSnapshot::Many(owner)) => Some(owner.identity()),
+                    _ => None,
+                };
+                old != Some(owner.identity()) && published_directory != Some(owner.identity())
+            }
+            _ => false,
+        };
+        Ok((Anchors { frozen, new_frozen_directory, ..Anchors::default() }, nearest))
     }
 }
 
@@ -956,3 +648,6 @@ mod chunk_index_tests;
 #[cfg(test)]
 #[path = "storage_edge_tests.rs"]
 mod storage_edge_tests;
+
+mod accounting;
+mod publication;

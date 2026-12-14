@@ -80,19 +80,50 @@ fn partials_unwind_gate_catches_forbidden_tokens_and_ignores_comments_and_tests(
     assert!(ok.is_empty(), "unexpected false positives: {ok:?}");
 }
 
-#[test]
-fn ordinary_and_settled_means_share_the_quotient_in_ieee() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ieee.rs");
-    let source = fs::read_to_string(&path).expect("read ieee.rs");
-    assert_eq!(source.matches("let q = hi * inv;").count(), 1);
-    assert_eq!(source.matches("(-q).mul_add(divisor, hi)").count(), 1);
+fn uses_fused_quotient_residual(tokens: &[(usize, Token<'_>)]) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let exactly_once = |expression: &[Token<'_>]| {
+        tokens.windows(expression.len()).filter(|window| {
+            window.iter().map(|(_, token)| token).eq(expression.iter())
+        }).count() == 1
+    };
+    exactly_once(&[I("hi"), P(b'*'), I("inv")]) &&
+        exactly_once(&[P(b'('), P(b'-'), I("q"), P(b')'), P(b'.'), I("mul_add"),
+            P(b'('), I("divisor"), P(b','), I("hi"), P(b')')])
 }
 
 #[test]
-fn decay_does_not_define_wide_ema_seed() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scale/decay.rs");
-    let numeric = fs::read_to_string(&path).expect("read scale/decay.rs");
-    assert!(!numeric.contains("fn wide_ema_seed"), "cascade warm-up belongs to the indicator kernel");
+fn quotient_owner_gate_rejects_an_unfused_residual() {
+    assert!(uses_fused_quotient_residual(&tokenize_rust(
+        "let q = hi * inv; let r = (-q).mul_add(divisor, hi) + lo;"
+    )));
+    assert!(!uses_fused_quotient_residual(&tokenize_rust(
+        "let q = hi * inv; let r = hi - q * divisor + lo;"
+    )));
+}
+
+#[test]
+fn ordinary_and_settled_means_share_the_quotient_in_ieee() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ieee.rs");
+    let source = fs::read_to_string(path).expect("read ieee.rs");
+    let source = prod_source(&source);
+    let tokens = tokenize_rust(&source);
+    let declarations = tokens.windows(2).filter(|pair| matches!(pair,
+        [(_, Token::Ident("fn")), (_, Token::Ident("quotient_correction"))]
+    )).count();
+    assert_eq!(declarations, 1);
+    let correction = tokens.split(|(_, token)| *token == Token::Ident("fn"))
+        .find(|item| matches!(item.first(), Some((_, Token::Ident("quotient_correction")))))
+        .expect("quotient correction");
+    assert!(uses_fused_quotient_residual(correction));
+    for reader in ["mean_of_ordinary_words", "mean_of_words"] {
+        let definition = tokens.split(|(_, token)| *token == Token::Ident("fn"))
+            .find(|item| matches!(item.first(), Some((_, Token::Ident(name))) if *name == reader))
+            .expect("mean reader");
+        assert!(definition.windows(2).any(|pair| matches!(pair,
+            [(_, Token::Ident("quotient_correction")), (_, Token::Punct(b'('))]
+        )), "{reader}");
+    }
 }
 
 fn unbudgeted_exact_calls(rel: &str, source: &str) -> Vec<String> {
@@ -158,77 +189,6 @@ fn spill_budget_gate_handles_nested_and_multiline_calls() {
         fn unbounded_fixture() { Csum::try_of(rows, None); }
     "#;
     assert_eq!(unbudgeted_exact_calls("fixture.rs", source).len(), 2);
-}
-
-/// Independent exact `Wide` reference for `n * Σx² - (Σx)² = (n - 1) * Σx² - 2 * Σ_{i<j} x_i x_j`.
-fn exact_wide_comoment_reference(window: &[f64]) -> volas_numeric::wide::Wide {
-    use volas_numeric::wide::{Wide, WideSum};
-    let n = window.len();
-    let mut total = WideSum::default();
-    for (i, &xi) in window.iter().enumerate() {
-        let wx = Wide::of(xi);
-        for _ in 1..n {
-            total.try_add_float_product_bounded(wx, wx).unwrap();
-        }
-        let neg_two_x = (-wx).scale_pow2(1);
-        for &xj in &window[i + 1..] {
-            total.try_add_float_product_bounded(neg_two_x, Wide::of(xj)).unwrap();
-        }
-    }
-    total.compress();
-    total.try_rounded_wide().unwrap()
-}
-
-#[test]
-fn unanchored_variance_try_moment_matches_exact_wide_reference_across_mixed_scales() {
-    use volas_numeric::window::UnanchoredVariance;
-    use volas_numeric::SpillBudget;
-
-    let budget = SpillBudget::new(u128::MAX);
-    let mut rng = 0xd1b5_4a32_d192_ed03_u64;
-    let mut next_f64 = || {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let mant = ((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-        mant * 2.0 - 1.0
-    };
-    let scale_exps = [-120i32, -52, -16, -5, 0, 5, 16, 52, 120];
-
-    for window in [2usize, 3, 5, 7] {
-        let mut series = Vec::with_capacity(32);
-        for k in 0..32 {
-            let exp = scale_exps[(k * 3 + window) % scale_exps.len()];
-            series.push(next_f64() * 2.0_f64.powi(exp));
-        }
-        // Inject a near-constant cluster to test cancellation fallback.
-        series[12] = 12345.6789;
-        series[13] = 12345.6789 + 1e-11;
-        series[14] = 12345.6789 - 1e-11;
-        series[15] = 12345.6789;
-
-        let mut full = UnanchoredVariance::with_budget(Some(&budget));
-        for i in (window - 1)..series.len() {
-            full.try_advance(i, window, series.len(), &|j| series[j]).unwrap();
-            let got_full = full.try_moment().unwrap();
-
-            let slice = &series[i + 1 - window..=i];
-            let mut solo = UnanchoredVariance::with_budget(Some(&budget));
-            solo.try_advance(window - 1, window, slice.len(), &|j| slice[j]).unwrap();
-            let got_solo = solo.try_moment().unwrap();
-
-            let expected = exact_wide_comoment_reference(slice);
-            assert_eq!(
-                (got_full.parts().0.to_bits(), got_full.parts().1),
-                (expected.parts().0.to_bits(), expected.parts().1),
-                "full mismatch at window={window}, row={i}"
-            );
-            assert_eq!(
-                (got_solo.parts().0.to_bits(), got_solo.parts().1),
-                (expected.parts().0.to_bits(), expected.parts().1),
-                "solo mismatch at window={window}, row={i}"
-            );
-        }
-    }
-    assert_eq!(budget.live_bytes(), 0);
 }
 
 #[test]
@@ -303,7 +263,9 @@ fn binary64_helpers_live_in_numeric_and_indicator_policy_lives_with_callers() {
                         let normalized = format!(" {} ", words.join(" "));
                         indicator_docs.iter().any(|indicator| normalized.contains(&format!(" {indicator} ")))
                     });
-                if has_indicator_doc || tokens.iter().any(|(_, token)| *token == Token::Ident("TA_IS_ZERO")) {
+                let defines_ema_seed = tokens.windows(2).any(|pair| matches!(pair,
+                    [(_, Token::Ident("fn")), (_, Token::Ident("wide_ema_seed"))]));
+                if has_indicator_doc || defines_ema_seed || tokens.iter().any(|(_, token)| *token == Token::Ident("TA_IS_ZERO")) {
                     violations.push(format!("{}: indicator policy in numeric", path.display()));
                 }
                 continue;

@@ -435,12 +435,17 @@ fn subnormal_t3_and_adaptive_period_banks_agree_with_capture() {
                 let oracle = if scale == 1e-316 { 0x5fd3113 } else { 0x438cc7aa63e141 };
                 assert_eq!(actual, oracle);
             } else {
-                // Each seeded period-2 EMA lags the ramp by half a row.
-                // Three generalized DEMA stages with v=0.7 lag by 0.45 rows.
-                // Allow the intermediate EMA rounding here. The entry-point
-                // comparison above requires exact bits for every row.
-                let expected = (row as f64 + 0.55) * scale;
-                assert!(actual.abs_diff(expected.to_bits()) <= 4);
+                // Reference computed in units of 2^-1074. Each period-two
+                // stage starts with the two-term mean and rounds each product
+                // and addition to 53 significand bits. The last four stage
+                // outputs round to binary64 before an exact rational polynomial
+                // in the binary64 value of 0.7 and final projection.
+                let expected = if scale == 1e-316 {
+                    [0x07e6_e923, 0x0f23_f569]
+                } else {
+                    [0x0027_8cbe_62ee_7417, 0x0036_8fa0_e59e_1746]
+                };
+                assert_eq!(actual, expected[case]);
             }
         }
     }
@@ -503,31 +508,51 @@ fn indicator_extrema_share_window_reduction_integer_admission() {
 }
 
 #[test]
-fn squeeze_channel_uses_the_certified_deviation_on_dense_and_selected_rows() {
+fn squeeze_channel_is_off_at_an_exact_tie_on_dense_and_selected_rows() {
     use volas_compute::indicators::ttm_squeeze_on;
     use volas_core::Validity;
 
     let options = IndicatorOptions::default();
-    // High=1 and low=0 give a true range of 1 on every complete row.
-    // Fraction.from_float for each close in [0.1, 0.55, 0.7] gives a
-    // population deviation of 0x1.0511de5a8265fp-2 under the certified
-    // moment rounding contract. The Bollinger and Keltner widths touch.
-    let width = f64::from_bits(0x3fd0_511d_e5a8_265f);
+    // The last two closes are 1/4 and 3/4, so their deviation is 1/4.
+    // The true ranges are both 2, giving the same width at a multiplier of 1/8.
+    let width = 0.125_f64;
     for (prices, validity) in [
-        (vec![0.5, 0.1, 0.55, 0.7], vec![true, true, true, true]),
-        (vec![0.5, 0.1, 0.0, 0.0, 0.0, 0.55, 0.7], vec![true, true, false, false, false, true, true]),
+        (vec![0.5, 0.25, 0.75], vec![true, true, true]),
+        (vec![0.5, 0.25, 0.0, 0.0, 0.0, 0.75], vec![true, true, false, false, false, true]),
     ] {
-        let n = prices.len();
-        let mask = Validity::from_valid_iter(n, validity).unwrap();
-        let high = Column::f64_with(vec![1.0; n], mask.clone()).unwrap();
-        let low = Column::f64_with(vec![0.0; n], mask.clone()).unwrap();
-        let close = Column::f64_with(prices, mask).unwrap();
+        for scale in [1.0, 2.0_f64.powi(1023), 2.0_f64.powi(-1022)] {
+            let n = prices.len();
+            let mask = Validity::from_valid_iter(n, validity.iter().copied()).unwrap();
+            let high = Column::f64_with(vec![scale; n], mask.clone()).unwrap();
+            let low = Column::f64_with(vec![-scale; n], mask.clone()).unwrap();
+            let close = Column::f64_with(prices.iter().map(|price| price * scale).collect(), mask).unwrap();
+            let mut budget = MemoryBudget::with_cap(None);
+            let touching = ttm_squeeze_on(&high, &low, &close, 2, 1.0, width, 0, options, &mut budget).unwrap();
+            let inside = ttm_squeeze_on(&high, &low, &close, 2, 1.0, width.next_up(), 0, options, &mut budget).unwrap();
+            assert!(touching.is_valid(n - 1) && inside.is_valid(n - 1));
+            assert_eq!(touching.get_f64(n - 1), 0.0, "scale {scale:e}");
+            assert_eq!(inside.get_f64(n - 1), 1.0, "scale {scale:e}");
+        }
+    }
+}
+
+#[test]
+fn squeeze_channel_uses_exact_true_range_when_rounded_widths_tie() {
+    use volas_compute::indicators::ttm_squeeze_on;
+
+    // The final closes [0, 1/2] have deviation 1/4. Each true range is
+    // 2 + 2^-53, so its width at multiplier 1/8 exceeds 1/4 by 2^-56.
+    let high = 1.5;
+    let low = -0.5_f64.next_up();
+    assert_eq!((high - low) * 0.125, 0.25);
+    for scale in [1.0, 2.0_f64.powi(1023), 2.0_f64.powi(-1021)] {
+        let high = Column::f64(vec![high * scale; 3]);
+        let low = Column::f64(vec![low * scale; 3]);
+        let close = Column::f64(vec![0.25 * scale, 0.0, 0.5 * scale]);
         let mut budget = MemoryBudget::with_cap(None);
-        let touching = ttm_squeeze_on(&high, &low, &close, 3, 1.0, width, 0, options, &mut budget).unwrap();
-        let inside = ttm_squeeze_on(&high, &low, &close, 3, 1.0, width.next_up(), 0, options, &mut budget).unwrap();
-        assert!(touching.is_valid(n - 1) && inside.is_valid(n - 1));
-        assert_eq!(touching.get_f64(n - 1), 0.0);
-        assert_eq!(inside.get_f64(n - 1), 1.0);
+        let flag = ttm_squeeze_on(&high, &low, &close, 2, 1.0, 0.125, 0, Default::default(), &mut budget).unwrap();
+        assert!(flag.is_valid(2));
+        assert_eq!(flag.get_f64(2), 1.0, "scale {scale:e}");
     }
 }
 
@@ -577,5 +602,93 @@ fn sample_variance_deviation_and_error_agree_with_hand_computed_moments() {
         let pass = codec.capture_pass(&[&dense], 0, 0..3, &[], &ws()).unwrap();
         assert!(pass.values.is_valid(2));
         assert_eq!(pass.values.get_f64(2).to_bits(), expected.to_bits());
+    }
+}
+
+
+#[test]
+fn long_linear_ramp_has_exact_unit_slope() {
+    const PERIOD: usize = 333_012;
+    let close = Column::f64((0..PERIOD).map(|row| row as f64).collect());
+    let codec = IndicatorCodec::new(
+        K::LinearRegression { period: PERIOD, line: LinregLine::Slope },
+        IndicatorOptions::default(),
+    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(None);
+    let out = codec.column(&[&close], 0, &mut budget).unwrap();
+    assert!(out.is_valid(PERIOD - 1));
+    assert_eq!(out.get_f64(PERIOD - 1).to_bits(), 1.0_f64.to_bits());
+}
+
+#[test]
+fn long_regression_divides_by_the_exact_integer_denominator() {
+    const PERIOD: usize = 1_000_000;
+    let mut random = XorShift64(77);
+    let close = Column::f64((0..=PERIOD).map(|_| {
+        100.0 + (random.next_u64() % 2001) as f64 / 100.0
+    }).collect());
+    let codec = IndicatorCodec::new(
+        K::LinearRegression { period: PERIOD, line: LinregLine::Value },
+        IndicatorOptions::default(),
+    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(None);
+    let out = codec.column(&[&close], 0, &mut budget).unwrap();
+    // Sum prices as exact integers in 2^-46 units and evaluate the endpoint
+    // weights with integer numerator and n*(n-1)*(n+1) before rounding once.
+    assert!(out.is_valid(PERIOD));
+    assert_eq!(out.get_f64(PERIOD).to_bits(), 0x405b_7f6b_3e6d_6e48);
+}
+
+#[test]
+fn standard_deviation_scales_before_rounding_a_subnormal() {
+    let tiny = f64::from_bits(1);
+    let close = Column::f64(vec![0.0, 3.0 * tiny]);
+    let codec = IndicatorCodec::new(
+        K::StandardDeviation { period: 2, multiplier: 1e308 },
+        IndicatorOptions::default(),
+    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(None);
+    let output = codec.column(&[&close], 0, &mut budget).unwrap();
+    // Population deviation is 3/2 in subnormal units. This is the
+    // binary64 rounding of the rational (3 / 2^1075) * Fraction(1e308).
+    let expected = 0x3cca_b36d_48e1_acf0;
+    assert!(!output.is_valid(0) && output.is_valid(1));
+    assert_eq!(output.get_f64(1).to_bits(), expected);
+    assert_codec_paths_agree("scaled subnormal deviation", &codec, &[vec![0.0, 3.0 * tiny]], false);
+}
+
+#[test]
+fn covariance_minimum_is_shared_by_missing_windows_and_continuations() {
+    let left = Column::f64(vec![2.0, 5.0, 8.0]);
+    let right = Column::f64(vec![6.0, 0.0, 9.0]);
+    for (ddof, expected) in [(1, Some(4.5)), (2, Some(9.0)), (3, None)] {
+        let request = WindowRequest::Trailing {
+            window: 3, min_periods: 0, center: false, metric: M::Cov(ddof),
+            options: ReductionOptions { min_count: 0, ..ReductionOptions::default() },
+        };
+        let mut budget = MemoryBudget::with_cap(None);
+        let output = request.run(&left, Some(&right), &mut budget).unwrap();
+        assert!(!output.is_valid(0));
+        if ddof > 1 { assert!(!output.is_valid(1)); }
+        // Full-window deviations [-3, 0, 3] and [1, -5, 4] have dot product 9.
+        assert_eq!(output.is_valid(2).then(|| output.get_f64(2)), expected);
+        let codec = IndicatorCodec::new(
+            K::WindowReduction { period: 3, reduction: Reduction::Cov { ddof } },
+            IndicatorOptions::default(),
+        ).unwrap();
+        let workspace = ws();
+        let mut state = codec.capture(&[&left, &right], 0, 0..2, &workspace).unwrap();
+        assert_eq!(
+            codec.advance_row(&mut state, 2, &[Some(8.0), Some(9.0)], Clock::Observations, &workspace).unwrap(),
+            StepOutcome::Value(expected),
+        );
+
+        let sparse = Column::f64_with(vec![2.0, 5.0, 8.0],
+            volas_core::Validity::from_valid_iter(3, [true, false, true]).unwrap(),
+        ).unwrap();
+        let output = request.run(&sparse, Some(&right), &mut budget).unwrap();
+        // Remaining pairs (2,6), (8,9) have deviation dot product 9.
+        let expected = (ddof == 1).then_some(9.0);
+        assert_eq!(output.is_valid(2).then(|| output.get_f64(2)), expected);
     }
 }

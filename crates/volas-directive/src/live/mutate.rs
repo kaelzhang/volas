@@ -7,7 +7,7 @@ use std::sync::Arc;
 use volas_core::index::{RowPlan, RowStride};
 use volas_core::materialization::{MemoryReservation, capacity_overflow};
 use volas_core::{
-    CellWrite, Column, CombineOp, DataFrame, Lifetime, MaterializationPlan, MemoryBudget, Result,
+    CellWrite, Column, CombineOp, DataFrame, MaterializationPlan, MemoryBudget, Result,
     SliceMode, ValueConflict, VolasError,
 };
 
@@ -46,27 +46,49 @@ impl LiveFrame {
     /// [`DataFrame`].
     #[doc(hidden)]
     pub fn take_data(&self, positions: &[usize]) -> Result<DataFrame> {
-        let data = self.data_frame()?;
-        data.take(positions)
+        self.take_data_in_budget(positions, &mut MemoryBudget::host_default())
     }
 
-    /// Gather non-computed columns at `stride` positions as a fresh tabular
-    /// [`DataFrame`].
+    #[doc(hidden)]
+    pub fn take_data_in_budget(
+        &self,
+        positions: &[usize],
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
+        self.data_frame()?.take_in_budget(positions, budget)
+    }
+
     #[doc(hidden)]
     pub fn take_data_stride(&self, stride: RowStride) -> Result<DataFrame> {
-        let data = self.data_frame()?;
-        data.take_data_stride(stride)
+        self.take_data_stride_in_budget(stride, &mut MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn take_data_stride_in_budget(
+        &self,
+        stride: RowStride,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
+        self.data_frame()?.take_data_stride_in_budget(stride, budget)
     }
 
     /// Project `names` over rows `[start, end)` as a fresh tabular [`DataFrame`].
     #[doc(hidden)]
-    pub fn project(&self, names: &[String], start: usize, end: usize) -> Result<DataFrame> {
-        let selected = self.frame.select(names)?;
-        if start == 0 && end == selected.height() {
-            Ok(selected)
-        } else {
-            selected.slice_rows(start, end, SliceMode::ReadOnly)
-        }
+    pub fn project(
+        &self,
+        names: &[String],
+        start: usize,
+        end: usize,
+        budget: &mut MemoryBudget,
+    ) -> Result<DataFrame> {
+        budget.transient(|scope| {
+            let selected = self.frame.select(names)?;
+            if start == 0 && end == selected.height() {
+                Ok(selected)
+            } else {
+                selected.slice_rows_in_budget(start, end, SliceMode::ReadOnly, scope)
+            }
+        })
     }
 
     /// Drop `names` from this live frame, demoting any cached column whose
@@ -87,7 +109,8 @@ impl LiveFrame {
             .filter(|&(i, _)| !dropped[i])
             .map(|(_, n)| n.clone())
             .collect();
-        let mut next = budget.transient(|scope| -> Result<Self> {
+        let mut workspace = budget.workspace("column selection").sub_budget(self.height(), 0)?;
+        let mut next = workspace.transient(|scope| -> Result<Self> {
             let next_frame = self.frame.select(&keep)?;
             let surviving_computed: volas_core::SeededHashMap<Arc<str>, super::ComputedMeta> = keep
                 .iter()
@@ -96,7 +119,7 @@ impl LiveFrame {
                         crate::exec_resume::history::inputs_present(&meta.directive, &next_frame)
                     })
                 })
-                .map(|(key, meta)| Ok((Arc::clone(key), meta.forked_in(self.origin, scope)?)))
+                .map(|(key, meta)| Ok((Arc::clone(key), meta.forked_in(self.origin, true, scope)?)))
                 .collect::<Result<_>>()?;
             let mut next = Self {
                 frame: next_frame,
@@ -142,21 +165,33 @@ impl LiveFrame {
     pub(crate) fn commit_staged_candidate(
         &mut self,
         mut candidate: Self,
+        stage: Option<volas_core::materialization::ReservationStage>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        candidate.reservation.release();
-        let target = candidate.retained_bytes()
-            .saturating_sub(candidate.budget_owned_state_bytes(budget));
-        // The transaction owner deducts the current holder's credits. Express
-        // the candidate's exact uncredited capacity in those same terms.
         let role = "live frame";
-        let peak = target.checked_add(self.budget_owned_state_bytes(budget))
-            .ok_or_else(|| capacity_overflow(role))?;
-        self.with_staged_reservation(budget, candidate.height(), peak, role, |frame, _| {
-            candidate.reservation = std::mem::take(&mut frame.reservation);
-            *frame = candidate;
-            Ok(())
-        })
+        candidate.reservation.release();
+        let target = candidate.checked_retained_bytes()?
+            .saturating_sub(candidate.budget_owned_state_bytes(budget));
+        let count = candidate.height();
+        let stage = match stage {
+            Some(stage) => stage,
+            None => self.reservation.stage_growth(budget, count, target, role)?,
+        };
+        self.reservation.preflight_stage(stage, target, count, role)?.publish();
+        candidate.reservation = std::mem::take(&mut self.reservation);
+        *self = candidate;
+        Ok(())
+    }
+
+    pub(crate) fn admit_current_in(&self, budget: &mut MemoryBudget) -> Result<()> {
+        if self.reservation.is_tracked_by(budget) {
+            return Ok(());
+        }
+        let bytes = self.checked_retained_bytes()?.saturating_sub(self.budget_owned_state_bytes(budget));
+        let mut scope = budget.scope();
+        scope.charge_persistent(self.height(), bytes, "live frame")?;
+        scope.commit();
+        Ok(())
     }
 
     /// Prepare an unpublished replacement for this holder. The budget already
@@ -167,13 +202,8 @@ impl LiveFrame {
         op: impl FnOnce(&mut Self, &mut MemoryBudget) -> Result<T>,
     ) -> Result<(Self, T)> {
         budget.transient(|scope| {
-            if !self.reservation.is_tracked_by(scope) {
-                let bytes = self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(scope));
-                scope.charge_persistent(self.height(), bytes, "live frame")?;
-            }
-            let computed = self.computed.iter().map(|(name, meta)| {
-                Ok((Arc::clone(name), meta.forked_in(self.origin, scope)?))
-            }).collect::<Result<_>>()?;
+            self.admit_current_in(scope)?;
+            let computed = self.fork_computed_in(false, scope)?;
             let mut candidate = Self {
                 frame: self.frame.try_clone()?,
                 computed,
@@ -244,8 +274,10 @@ impl LiveFrame {
         }
         let (from, shown) = (self.retained_start(), self.logical_range().0);
         let (admitted_rows, leads, plan, converted_bytes) = budget.transient(|scope| {
+            self.admit_current_in(scope)?;
+            let baseline = scope.added_bytes();
             let (admitted, leads, plan) = self.frame.plan_append_in_window(rows, from, shown, scope)?;
-            Ok::<_, VolasError>((admitted, leads, plan, scope.added_bytes()))
+            Ok::<_, VolasError>((admitted, leads, plan, scope.added_bytes() - baseline))
         })?;
         let prev_height = self.frame.height();
         let compact = plan.compact_from();
@@ -261,7 +293,7 @@ impl LiveFrame {
             .filter(|w| rows.height() != 0 && new_height >= w.drop_bound())
             .map(|w| w.capacity());
 
-        if compact > 0 || drop_bound_keep.is_some() {
+        if compact > 0 || drop_bound_keep.is_some() || self.lead.is_some() {
             let (candidate, ()) = self.stage_mutation_in(budget, |candidate, budget| {
                 let mut scope = budget.scope();
                 scope.charge_persistent(rows.height(), converted_bytes, "lossless append conversion")?;
@@ -280,7 +312,7 @@ impl LiveFrame {
                 Ok(())
             })?;
             drop(admitted_rows);
-            return self.commit_staged_candidate(candidate, budget);
+            return self.commit_staged_candidate(candidate, None, budget);
         }
 
         // An empty plan can still materialize explicit labels on an empty target.
@@ -288,38 +320,51 @@ impl LiveFrame {
         let role = "column growth";
         let unchanged_replacement =
             matches!(&plan, RowPlan::Replacement(_)) && !last_changed && !self.has_computed();
-        let additional = if unchanged_replacement {
-            0
+        let (layout_peak, layout_final) = if unchanged_replacement {
+            let held = self.frame.allocated_bytes();
+            (held, held)
         } else {
-            self.frame.growth_peak_bytes(&admitted_rows, plan.replaces())?
-                .max(self.frame.allocated_bytes_after_growth(&admitted_rows, plan.replaces())?)
-                .saturating_sub(self.frame.allocated_bytes())
+            let layout = self.frame.row_growth_layout(&admitted_rows, plan.replaces())?;
+            (layout.peak_bytes, layout.retained_bytes)
         };
         let source_bytes = self.source.append_allocation_bytes(&prepared_source)?;
-        let peak = self.retained_bytes()
-            .checked_add(additional)
+        let resident = self.checked_retained_bytes()?;
+        let other = resident.saturating_sub(self.frame.allocated_bytes());
+        let peak = other.checked_add(layout_peak.max(layout_final))
             .and_then(|bytes| bytes.checked_add(converted_bytes))
             .and_then(|bytes| bytes.checked_add(source_bytes))
             .ok_or_else(|| capacity_overflow(role))?;
-        self.with_staged_reservation(budget, new_height, peak, role, |this, workspace| {
-            let mut scope = workspace.scope();
-            scope.charge_persistent(rows.height(), converted_bytes, "lossless append conversion")?;
-            this.source.reserve_append(&mut prepared_source, &mut scope)?;
-            if unchanged_replacement {
-                // The admitted row already has the same values and validity.
-                // A physical write could detach an otherwise shareable column.
-                this.note_append();
-                this.commit_source_append(prepared_source);
-                return Ok(());
-            }
-            let prepared = this.frame.prepare_row_append(&admitted_rows, leads, &plan, &mut scope)?;
-            if rows.height() == 0 {
-                this.frame.commit_prepared_rows(&admitted_rows, leads, plan, prepared);
-            } else {
-                this.land_row_append(&admitted_rows, leads, plan, prepared, prepared_source, last_changed);
-            }
-            Ok(())
-        })?;
+        let final_source = if source_bytes == 0 { self.source.allocated_bytes() } else { source_bytes };
+        let final_bytes = other.saturating_sub(self.source.allocated_bytes())
+            .saturating_add(final_source)
+            .saturating_add(layout_final)
+            .saturating_sub(self.budget_owned_state_bytes(budget));
+        self.with_staged_reservation(
+            budget, (new_height, peak, final_bytes), role,
+            |this, workspace| {
+                let mut scope = workspace.scope();
+                scope.charge_persistent(rows.height(), converted_bytes, "lossless append conversion")?;
+                this.source.reserve_append(&mut prepared_source, &mut scope)?;
+                let prepared = if unchanged_replacement {
+                    None
+                } else {
+                    Some(this.frame.prepare_row_append(&admitted_rows, leads, &plan, &mut scope)?)
+                };
+                Ok((plan, prepared, prepared_source))
+            },
+            |this, (plan, prepared, prepared_source)| match prepared {
+                Some(prepared) if rows.height() == 0 => {
+                    this.frame.commit_prepared_rows(&admitted_rows, leads, plan, prepared);
+                }
+                Some(prepared) => {
+                    this.land_row_append(&admitted_rows, leads, plan, prepared, prepared_source, last_changed);
+                }
+                None => {
+                    this.note_append();
+                    this.commit_source_append(prepared_source);
+                }
+            },
+        )?;
         drop(admitted_rows);
         if rows.height() != 0 {
             self.observe_warmup(budget);
@@ -353,6 +398,8 @@ impl LiveFrame {
     /// Publish folded coarse rows from a forming bar onto this live frame within `budget`:
     /// when `replaces_forming` is true, `rows[0]` replaces this frame's last row (data
     /// columns only) and `rows[1..]` are appended; otherwise all `rows` are appended.
+    /// An unlabelled first row replaces by position on a Range index. A supplied
+    /// label must match the last label. Omitted data columns become missing.
     /// Resizes this frame's RAII reservation on `budget` atomically (including any drop-bound
     /// compaction).
     ///
@@ -379,75 +426,48 @@ impl LiveFrame {
             }
         }
         let last = prev_height - 1;
-        if (!self.frame.index().is_unlabelled() || !rows.index().is_unlabelled())
-            && self.frame.index().label_at(last) != rows.index().label_at(0)
-        {
-            return Err(VolasError::Index(
-                "append_folded with replaces_forming=true requires the first incoming row's label to match the frame's last label"
-                    .into(),
-            ));
-        }
-        // A complete labelled batch already has the replacement semantics of the
-        // ordinary row plan. That plan can consume the incoming tail without a copy.
-        if !rows.index().is_unlabelled() && !self.has_computed()
+        let unlabelled = rows.index().is_unlabelled();
+        let positional = unlabelled
+            && matches!(self.frame.index().kind(), volas_core::IndexKind::Range { .. });
+        let check_forming_label = || {
+            if !positional && self.frame.index().label_at(last) != rows.index().label_at(0)
+            {
+                return Err(VolasError::Index(
+                    "append_folded with replaces_forming=true requires the first incoming row's label to match the frame's last label"
+                        .into(),
+                ));
+            }
+            Ok(())
+        };
+        // A complete labelled batch can use the ordinary replacement plan
+        // without materializing a separate first row or tail.
+        if !unlabelled && !self.has_computed()
             && rows.width() == self.frame.width()
+            && rows.names().iter().all(|name| self.frame.has_column(name))
         {
+            check_forming_label()?;
             return self.append_rows(rows, budget);
         }
 
-        let unlabelled = rows.index().is_unlabelled();
         let (ops, first_converted, last_changed, tail_slice, folded_bytes) =
             budget.transient(|scope| -> Result<_> {
+                self.admit_current_in(scope)?;
+                let baseline = scope.added_bytes();
                 let first_row = if rows.height() == 1 {
                     Cow::Borrowed(rows)
                 } else {
                     Cow::Owned(rows.slice_rows_in_budget(0, 1, SliceMode::ReadOnly, scope)?)
                 };
-                let mut ops = Vec::with_capacity(first_row.width());
-                let mut needs_convert = false;
-                for (src_idx, (name, src_col)) in first_row
-                    .names()
-                    .iter()
-                    .zip(first_row.columns())
-                    .enumerate()
-                {
-                    let dst_idx = self.frame.require_column_pos(name)?;
-                    if self.frame.columns()[dst_idx].dtype() != src_col.dtype() {
-                        needs_convert = true;
-                    }
-                    ops.push((dst_idx, src_idx, CombineOp::Replace));
-                }
-                let first_converted = if needs_convert {
-                    let mut names = Vec::with_capacity(first_row.width());
-                    let mut cols = Vec::with_capacity(first_row.width());
-                    for (&(dst_idx, src_idx, _), name) in ops.iter().zip(first_row.names()) {
-                        let target_dtype = self.frame.columns()[dst_idx].dtype();
-                        let src_col = &first_row.columns()[src_idx];
-                        let col = if src_col.dtype() == target_dtype {
-                            src_col.clone()
-                        } else {
-                            let mut mat = MaterializationPlan::new("lossless cast bytes", src_col.len());
-                            let cast = src_col.plan_lossless_cast(target_dtype, &mut mat, Lifetime::Persistent, 0)?;
-                            let mut admitted = mat.admit(scope)?;
-                            let out = cast.execute(&mut admitted)?;
-                            admitted.finish();
-                            out
-                        };
-                        names.push(name.clone());
-                        cols.push(col);
-                    }
-                    Cow::Owned(DataFrame::new(names, cols, None)?)
-                } else {
-                    first_row
+                let data = self.data_frame()?;
+                let first_converted = match data.admit_data_rows_in_budget(&first_row, scope)? {
+                    Cow::Borrowed(_) => first_row,
+                    Cow::Owned(converted) => Cow::Owned(converted),
                 };
-                let last_changed = ops.iter().any(|&(dst_idx, src_idx, _)| {
-                    !super::computed::same_cell(
-                        &self.frame.columns()[dst_idx],
-                        last,
-                        &first_converted.columns()[src_idx],
-                        0,
-                    )
-                });
+                check_forming_label()?;
+                let ops = first_converted.names().iter().enumerate()
+                    .map(|(src, name)| Ok((self.frame.require_column_pos(name)?, src, CombineOp::Replace)))
+                    .collect::<Result<Vec<_>>>()?;
+                let last_changed = self.incoming_last_row_changes(&first_converted, false);
                 let tail_slice = if rows.height() > 1 {
                     let tail = rows.slice_rows_in_budget(1, rows.height(), SliceMode::ReadOnly, scope)?;
                     Some(if unlabelled {
@@ -458,11 +478,12 @@ impl LiveFrame {
                 } else {
                     None
                 };
-                Ok((ops, first_converted, last_changed, tail_slice, scope.added_bytes()))
+                Ok((ops, first_converted, last_changed, tail_slice, scope.added_bytes() - baseline))
             })?;
         let (tail_plan, converted_bytes) = if let Some(ref tail) = tail_slice {
             let (from, shown) = (self.retained_start(), self.logical_range().0);
             budget.transient(|scope| {
+                self.admit_current_in(scope)?;
                 scope.charge_persistent(rows.height(), folded_bytes, "folded rows")?;
                 let mut conversion = scope.scope();
                 let plan = self.frame.plan_append_in_window(tail, from, shown, &mut conversion)?;
@@ -500,29 +521,15 @@ impl LiveFrame {
             Ok(())
         };
 
-        if tail_plan.is_none() && drop_bound_keep.is_none() {
-            let fold = last_changed.then(|| plan_fold(&self.frame)).transpose()?;
-            let mut source = self.prepare_source_append(0, last_changed)?;
-            let role = "folded append";
-            let peak = self.retained_bytes()
-                .checked_add(fold.as_ref().map_or(0, |(_, mat)| mat.peak_bytes()))
-                .and_then(|bytes| bytes.checked_add(folded_bytes))
-                .ok_or_else(|| capacity_overflow(role))?;
-            self.with_staged_reservation(budget, new_height, peak, role, |target, workspace| {
-                let mut scope = workspace.scope();
-                scope.charge_persistent(rows.height(), folded_bytes, "folded rows")?;
-                target.source.reserve_append(&mut source, &mut scope)?;
-                if let Some(fold) = fold {
-                    land_fold(&mut target.frame, fold, &mut scope)?;
-                    target.commit_source_append(source);
-                    target.invalidate_computed_forming_row(last);
-                }
-                Ok(())
-            })?;
-            if last_changed {
-                self.observe_warmup(budget);
-            }
-            return Ok(());
+        if tail_plan.is_none() && drop_bound_keep.is_none() && !last_changed {
+            let retained = self.checked_retained_bytes()?;
+            let final_bytes = retained.saturating_sub(self.budget_owned_state_bytes(budget));
+            let peak = retained.checked_add(folded_bytes)
+                .ok_or_else(|| capacity_overflow("folded append"))?;
+            return self.with_staged_reservation(
+                budget, (new_height, peak, final_bytes), "folded append",
+                |_, _| Ok(()), |_, ()| (),
+            );
         }
 
         let (candidate, ()) = self.stage_mutation_in(budget, |target, budget| {
@@ -553,7 +560,7 @@ impl LiveFrame {
             }
             Ok(())
         })?;
-        self.commit_staged_candidate(candidate, budget)
+        self.commit_staged_candidate(candidate, None, budget)
     }
 
     /// Add or replace a data column on this live frame, preserving any valid prefix
@@ -570,7 +577,7 @@ impl LiveFrame {
         let (candidate, ()) = self.stage_mutation_in(budget, |this, budget| {
             this.stage_data_column_in(name, col, preserved_prefix, budget)
         })?;
-        self.commit_staged_candidate(candidate, budget)
+        self.commit_staged_candidate(candidate, None, budget)
     }
 
     /// Apply an assignment to a candidate whose existing allocations have
@@ -682,6 +689,7 @@ impl LiveFrame {
         row: usize,
         budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
+        let mut scope = budget.scope();
         let width = self.frame.width();
         let mut written_col = vec![false; width];
         let mut overrides: Vec<Option<Column>> = vec![None; width];
@@ -690,15 +698,19 @@ impl LiveFrame {
             if w.rows.is_empty() {
                 continue;
             }
-            let converted = self.validate_cell_write(w, budget)?;
+            let converted = self.validate_cell_write(w, &mut scope)?;
             written_col[w.col] = true;
             if let Some(pos) = w.rows.iter().rposition(|&r| r == row) {
                 let src_idx = if converted.len() == 1 { 0 } else { pos };
-                overrides[w.col] = Some(converted.slice(src_idx, src_idx + 1)?);
+                let workspace = scope.workspace("forming row preview")
+                    .with_resident(converted.allocated_bytes());
+                let value = crate::exec::slice_operand(&converted, src_idx, src_idx + 1, &workspace)?;
+                scope.charge_persistent(1, value.allocated_bytes(), "forming row preview")?;
+                overrides[w.col] = Some(value);
             }
         }
 
-        let base = self.frame.slice_rows_in_budget(row, row + 1, SliceMode::ReadOnly, budget)?;
+        let base = self.frame.slice_rows_in_budget(row, row + 1, SliceMode::ReadOnly, &mut scope)?;
         let mut kept_names = Vec::with_capacity(width);
         let mut kept_cols = Vec::with_capacity(width);
         for (j, name) in self.frame.names().iter().enumerate() {
@@ -710,7 +722,9 @@ impl LiveFrame {
                 kept_cols.push(col);
             }
         }
-        DataFrame::new(kept_names, kept_cols, Some((**base.index()).clone()))
+        let out = DataFrame::new(kept_names, kept_cols, Some((**base.index()).clone()))?;
+        scope.commit();
+        Ok(out)
     }
 
     /// Apply a batch of cell writes atomically to this live frame: any written
@@ -833,19 +847,29 @@ impl LiveFrame {
                 &mut scope,
             )?;
 
-            let role = "live cell write";
-            let mut local;
-            let (write_budget, settlement) = if in_place {
+            if in_place {
+                let role = "live cell write";
                 let resident = this.retained_bytes();
-                let peak = resident.saturating_add(changed.as_ref().map_or(0, |(_, source, _)| source.allocated_bytes()));
+                let next_source = changed.as_ref().map_or(
+                    this.source.allocated_bytes(), |(_, source, _)| source.allocated_bytes(),
+                );
+                let final_bytes = resident - this.source.allocated_bytes() + next_source;
+                let peak = resident.saturating_add(
+                    changed.as_ref().map_or(0, |(_, source, _)| source.allocated_bytes()),
+                );
+                let height = this.height();
+                let checked = this.frame.check_writes(non_empty, &mut scope)?;
                 drop(scope);
-                let stage = this.reservation.stage_growth(budget, this.height(), peak, role)?;
-                local = stage.mutation_budget(budget, resident);
-                (&mut local, Some(stage))
-            } else {
-                (&mut *scope, None)
-            };
-            this.frame.check_writes(non_empty, write_budget)?.land();
+                let stage = this.reservation.stage_growth(budget, height, peak, role)?;
+                this.reservation.preflight_stage(stage, final_bytes, height, role)?.publish();
+                checked.land();
+                if let Some((_, source, _)) = changed {
+                    this.source = source;
+                    this.note_write();
+                }
+                return Ok(());
+            }
+            this.frame.check_writes(non_empty, &mut scope)?.land();
             for col in written_cols {
                 this.remove_computed_role(col);
             }
@@ -858,15 +882,12 @@ impl LiveFrame {
                 this.invalidate_cached_suffix(at, StaleCause::Write);
             }
             this.prune_window_declarations();
-            if let Some(stage) = settlement {
-                this.reservation.commit_stage(stage, this.retained_bytes(), this.height(), role)?;
-            }
             Ok(())
         };
         if in_place {
             return apply(self, budget);
         }
         let (candidate, ()) = self.stage_mutation_in(budget, apply)?;
-        self.commit_staged_candidate(candidate, budget)
+        self.commit_staged_candidate(candidate, None, budget)
     }
 }

@@ -258,7 +258,7 @@ fn recursive_ppo_handles_overshooting_mas_above_f64_max() {
         let ppo = raw::RecursivePpo::new(3, 6, matype).unwrap();
         let got = ppo.pass(&xs, 0, false, &ws).unwrap();
         let ref_s = ppo.pass(&scaled, 0, false, &ws).unwrap();
-        let mut st = ppo.state(&xs[..32], 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+        let mut st = crate::raw::raw_tests::kernel_contract_matrix::capture_ppo_steps(ppo, &xs[..32], 0).unwrap();
         let mut next = vec![0.0; st.len()];
         let mut stepped = vec![f64::NAN; 32];
         for (row, &x) in xs.iter().enumerate().skip(32) {
@@ -278,7 +278,7 @@ fn recursive_ppo_handles_overshooting_mas_above_f64_max() {
 
     // Overshooting fast DEMA with exact-zero slow DEMA follows the zero-base PPO rule -> 0.0
     let ppo0 = raw::RecursivePpo::new(2, 3, 3).unwrap();
-    let mut st0 = ppo0.state(&[-1.75e308; 10], 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+    let mut st0 = crate::raw::raw_tests::kernel_contract_matrix::capture_ppo_steps(ppo0, &[-1.75e308; 10], 0).unwrap();
     let lf = raw::MaStage::new(2, 3).unwrap().state_len();
     st0[1] = 1.75e308;
     st0[2] = -1.75e308;
@@ -655,20 +655,22 @@ fn kcw_and_asi_preserve_special_values() {
     let h_kcw = [1.75e308; 3];
     let l_kcw = [-1.75e308; 3];
     let seed_atr = raw::VolatilityCodec::atr(1).capture([&[1.0; 2], &[0.0; 2], &[0.0; 2]]).unwrap();
-    let mut atr_words = Vec::new();
-    raw::VolatilityCodec::atr(1).snapshot_bound(seed_atr, &mut atr_words).unwrap();
+    let mut atr_words = vec![0.0; raw::VolatilityCodec::atr(1).bound_words()];
+    raw::VolatilityCodec::atr(1).write_bound(seed_atr, &mut atr_words).unwrap();
     // bound layout for VolatilityCodec::width: [atr(3), ema(3), prior(1), binding(4)]
     let mut bound = atr_words[..3].to_vec();
     let seed_ema = raw::SmoothingCodec::ema(1).capture(&[2.0_f64.powi(-950)]).unwrap();
-    let mut ema_words = Vec::new();
-    raw::SmoothingCodec::ema(1).snapshot_bound(seed_ema, &mut ema_words).unwrap();
+    let mut ema_words = [0.0; raw::SmoothingCodec::BOUND_WORDS];
+    raw::SmoothingCodec::ema(1).write_bound(seed_ema, &mut ema_words).unwrap();
     bound.extend_from_slice(&ema_words[..3]);
     bound.push(0.0); // prior close
     bound.extend_from_slice(&[5.0, 2.0, ep as f64, f64::INFINITY]);
     let kcw_codec = raw::VolatilityCodec::width(ep, 2, f64::INFINITY);
-    let mut kcw_st = kcw_codec.restore_bound(&bound).unwrap();
+    let mut kcw_st = kcw_codec.restore_typed(&bound).unwrap();
     let mut out_kcw = [0.0; 2];
-    kcw_codec.advance_block(&mut kcw_st, [&h_kcw[1..], &l_kcw[1..], &c_kcw[1..]], &mut out_kcw).unwrap();
+    for row in 1..3 {
+        out_kcw[row - 1] = kcw_codec.advance_typed(&mut kcw_st, [h_kcw[row], l_kcw[row], c_kcw[row]], 1).unwrap();
+    }
     assert_eq!(out_kcw[1], f64::INFINITY, "kcw infinite mult with lowered ATR and subnormal lowered EMA");
 
     // asi: r == 0 (h == l == cp == op) must still propagate NaN/inf in open/close or t == 0
@@ -798,7 +800,7 @@ fn ma_stage_read_wide_refuses_malformed_states() {
         let mut xs = vec![-1.75e308; 20];
         xs.extend([1.75e308; 4]);
         let spill = volas_numeric::SpillBudget::new(1 << 20);
-        let st = stage.state(xs.len(), 0, |i| xs[i], &spill).unwrap();
+        let st = crate::raw::raw_tests::kernel_contract_matrix::capture_average_steps(&stage, xs.len(), 0, |i| xs[i], &spill).unwrap();
         let scaled: Vec<f64> = xs.iter().map(|&x| x * 0.0625).collect();
         let want = values(prod::generic_ma(&col(&scaled), 2, kind, 0, prop_options(), &mut budget()).unwrap()).last().copied().unwrap();
         let got_wide = stage.read_wide(&st, f64::INFINITY).unwrap();
@@ -810,10 +812,10 @@ fn ma_stage_read_wide_refuses_malformed_states() {
     let sma = raw::MaStage::new(3, 0).unwrap();
     assert!(sma.read_wide(&[], f64::INFINITY).is_none());
     let spill = volas_numeric::SpillBudget::new(1 << 20);
-    let sma_st = sma.state(3, 0, |i| i as f64, &spill).unwrap();
+    let sma_st = crate::raw::raw_tests::kernel_contract_matrix::capture_average_steps(&sma, 3, 0, |i| i as f64, &spill).unwrap();
     assert_eq!(sma.read_wide(&sma_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
     let ema = raw::MaStage::new(2, 1).unwrap();
-    let ema_st = ema.state(3, 0, |i| i as f64, &spill).unwrap();
+    let ema_st = crate::raw::raw_tests::kernel_contract_matrix::capture_average_steps(&ema, 3, 0, |i| i as f64, &spill).unwrap();
     assert_eq!(ema.read_wide(&ema_st, f64::INFINITY).unwrap().value(), f64::INFINITY);
 }
 

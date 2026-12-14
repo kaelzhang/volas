@@ -1,7 +1,7 @@
 //! The command table: one [`CommandSpec`] per output line — a command and its canonical
 //! sub-command — naming its parameters in order (the [`Arg`] constructor used for a slot
 //! documents that parameter's domain), its operand slots, and its structural facts: the
-//! history class, the lookback (the rows before the kernel publishes its first value),
+//! history class, the lookback used to size retained history,
 //! a row-position output, a resume reading past the lookback, and the resume it has.
 
 use std::borrow::Cow;

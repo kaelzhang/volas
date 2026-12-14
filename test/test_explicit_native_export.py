@@ -273,3 +273,20 @@ def test_native_export_allocates_only_its_output(entry, source, target, missing)
         tracemalloc.stop()
     assert got.nbytes == 8 * length
     assert peak < 1.25 * got.nbytes, peak
+
+
+
+@pytest.mark.parametrize(("dtype", "rows", "fill"), [
+    ("S", ["café"], 1),
+    ("U", [1, None], b"bytes"),
+    ("datetime64", [-(2**63)], "bad"),
+    ("datetime64", ["invalid datetime", None], 42),
+    ("timedelta64", ["invalid duration", None], "text"),
+])
+def test_inferred_target_validates_static_fill_before_reading_values(dtype, rows, fill):
+    from volas import DTypeError
+
+    frame = DataFrame({"x": rows})
+    for value in (frame, frame["x"]):
+        with pytest.raises(DTypeError, match="na_value"):
+            value.to_numpy(dtype=dtype, na_value=fill)

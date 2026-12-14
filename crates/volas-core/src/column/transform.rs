@@ -358,63 +358,6 @@ impl Column {
         }
     }
 
-    pub(super) fn fillna_kernel(&self, value: f64) -> Result<Column> {
-        // A numeric fill cannot apply to a non-numeric column: volas has no
-        // `object` dtype to hold a mixed string/number or datetime/number
-        // column. Reject before checking whether any row is missing.
-        if matches!(self.data, ColumnValues::Str(_) | ColumnValues::Datetime(_)) {
-            return Err(VolasError::DType(format!(
-                "cannot fill a {} column with the numeric value {value} (volas has \
-                 no object dtype); drop or select the missing rows instead",
-                self.dtype(),
-            )));
-        }
-        if !self.has_missing() {
-            return Ok(self.clone());
-        }
-        let len = self.len();
-        let val = &self.validity;
-        let target = super::plan::fillna_target_dtype(self.dtype(), value)
-            .expect("non-numeric columns rejected above");
-        Ok(match (&self.data, target) {
-            (ColumnValues::F64(v), DType::F64) => Column::f64(
-                stats::collect_rows((0..len).map(|i| if val.is_valid_in_bounds(i) { v[i] } else { value }))?,
-            ),
-            (ColumnValues::F32(v), DType::F32) => {
-                let fill = crate::numeric::exact_into(
-                    crate::numeric::ExactValue::Float(value),
-                    crate::numeric::ExactTarget::F32,
-                )?
-                .as_f32();
-                Column::f32(stats::collect_rows((0..len).map(|i| if val.is_valid_in_bounds(i) { v[i] } else { fill }))?)
-            }
-            (ColumnValues::I64(v), DType::I64) => {
-                let iv = i64::try_from_f64(value).expect("checked by fillna_target_dtype");
-                Column::i64(stats::collect_rows((0..len).map(|i| if val.is_valid(i) { v[i] } else { iv }))?)
-            }
-            // a fractional fill promotes to float64 losslessly: an int past
-            // 2^53 raises rather than rounding
-            (ColumnValues::I64(v), DType::F64) => Column::f64(stats::try_collect(len, (0..len).map(|i| {
-                if !val.is_valid_in_bounds(i) { return Ok(value); }
-                i64_to_f64_exact(v[i]).ok_or_else(|| outside_f64_domain(v[i], "fillna"))
-            }))?),
-            (ColumnValues::I32(v), DType::I32) => {
-                let iv = i32::try_from_f64(value).expect("checked by fillna_target_dtype");
-                Column::i32(stats::collect_rows((0..len).map(|i| if val.is_valid(i) { v[i] } else { iv }))?)
-            }
-            (ColumnValues::I32(v), DType::F64) => Column::f64(
-                stats::collect_rows((0..len).map(|i| if val.is_valid(i) { v[i] as f64 } else { value }))?,
-            ),
-            (ColumnValues::Bool(v), DType::Bool) => Column::bool(
-                stats::collect_rows((0..len).map(|i| if val.is_valid(i) { v[i] } else { value != 0.0 }))?,
-            ),
-            (ColumnValues::Bool(v), DType::F64) => Column::f64(
-                stats::collect_rows((0..len).map(|i| if val.is_valid_in_bounds(i) { f64::from(u8::from(v[i])) } else { value }))?,
-            ),
-            _ => unreachable!("fillna_target_dtype covers every numeric/bool promotion"),
-        })
-    }
-
     pub(super) fn fill_dir_kernel(&self, forward: bool) -> Result<Column> {
         if !self.has_missing() {
             return Ok(self.clone());
@@ -533,7 +476,7 @@ impl Column {
                     if i > left + 1 {
                         let (a, b) = (out[left], out[i]);
                         volas_numeric::quotient::interpolate_linear_gap(
-                            a, b, &mut out[left + 1..i], Some(&spill),
+                            a, b, &mut out[left + 1..i], &spill,
                         )
                         .map_err(|_| budget.spill_over_budget(self.len(), "linear interpolation recovery"))?;
                     }

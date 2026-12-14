@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod moved_tests {
     use crate::algebra::*;
-    use crate::ieee::{level, shift, slice_is_ordinary, trusted, unbiased_exponent, within};
+    use crate::ieee::{level, shift, is_ordinary, trusted, unbiased_exponent, within};
     use crate::moments::scale_in_place;
     use crate::window::{constant, FlatRun};
 
@@ -35,11 +35,11 @@ mod moved_tests {
 
     #[test]
     fn ordinary_values_are_zero_or_within_the_magnitudes() {
-        assert!(slice_is_ordinary(&[0.0, -0.0, 1.0, -3e100, 2f64.powi(-380), 2f64.powi(480)]) && slice_is_ordinary(&[]));
+        assert!([0.0, -0.0, 1.0, -3e100, 2f64.powi(-380), 2f64.powi(480)].iter().copied().all(is_ordinary) && [].iter().copied().all(is_ordinary));
         for odd in [1e-200, -1e200, f64::NAN, f64::INFINITY, 5e-324] {
             let mut rows = vec![1.0; 200];
             rows[130] = odd;
-            assert!(!slice_is_ordinary(&rows), "{odd}");
+            assert!(!rows.iter().copied().all(is_ordinary), "{odd}");
         }
         assert!(within(&[1e-50, 0.0], -200, 200) && !within(&[1e-70], -200, 200));
     }

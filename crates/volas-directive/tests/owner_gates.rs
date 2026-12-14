@@ -433,7 +433,21 @@ fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
     if !(runtime || replay || live) || path == "live/snapshot.rs" {
         return Vec::new();
     }
-    let production = prod_source(content);
+    let mut production = prod_source(content);
+    if path == "live/mutate.rs" {
+        for (name, delegation) in [
+            ("take_data", "self.take_data_in_budget(positions, &mut MemoryBudget::host_default())"),
+            ("take_data_stride", "self.take_data_stride_in_budget(stride, &mut MemoryBudget::host_default())"),
+        ] {
+            let body = production.split_once(&format!("pub fn {name}("))
+                .and_then(|(_, rest)| rest.split_once('{'))
+                .and_then(|(_, body)| body.split_once('}'))
+                .map(|(body, _)| body.trim());
+            if body == Some(delegation) {
+                production = production.replacen(delegation, "", 1);
+            }
+        }
+    }
     let tokens = prod_source::tokenize_rust(&production);
     let mut violations = Vec::new();
     for (idx, &(line, token)) in tokens.iter().enumerate() {
@@ -441,13 +455,13 @@ fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
         let call = next(1) == Some(Punct(b'('));
         let direct_append = (runtime || replay) && token == Ident("append") && call
             && idx > 0 && tokens[idx - 1].1 == Punct(b'.');
-        let legacy_record = replay && matches!(token, Ident("with_raw" | "with_state")) && call;
         let global_state_charge = token == Ident("state_committed") && call;
-        let host_budget = token == Ident("host_default") && call
-            && !(path == "live/history.rs"
-                && production.lines().nth(line - 1).is_some_and(|s| s.contains("Self::with_raw_in(")));
-        let late_reservation = runtime && matches!(token, Ident("try_resize_reservation" | "sync_reservation")) && call;
-        if direct_append || legacy_record || global_state_charge || host_budget || late_reservation {
+        let host_budget = token == Ident("host_default") && call;
+        let late_reservation = runtime
+            && matches!(token, Ident("sync_reservation" | "try_resize_reservation")) && call;
+        let legacy_checkpoint = (replay || path == "replay.rs")
+            && matches!(token, Ident("with_raw" | "with_state")) && call;
+        if direct_append || global_state_charge || host_budget || late_reservation || legacy_checkpoint {
             violations.push(format!("{path}:{line}: admission bypass {token:?}"));
         }
     }
@@ -491,13 +505,21 @@ fn streaming_admission_gate_catches_independent_bypasses() {
         fn publish(budget: &mut MemoryBudget) {
             let available = retained - budget.state_committed();
             let ws = MemoryBudget::host_default();
-            let _ = frame.try_resize_reservation(budget, bytes, role);
+            frame.try_resize_reservation(budget)?;
             col.append
                 (&part)?;
+            let _ = reservation.try_resize(budget, rows, bytes, role);
             return Err(VolasError::Memory("column capacity overflow".into()));
         }
     "#;
     assert_eq!(check_streaming_admission("frame_runtime/install.rs", forbidden).len(), 6);
+    let late = "fn publish() { frame.publish_computed_in(name, output, budget)?; frame . try_resize_reservation (budget)?; }";
+    assert_eq!(check_streaming_admission("replay.rs", late).len(), 1);
+    let legacy = "fn replay() { Checkpoint :: with_raw(binding, columns)?; Checkpoint::with_state(binding, words)?; }";
+    for path in ["replay.rs", "exec_resume/history.rs"] {
+        assert_eq!(check_streaming_admission(path, legacy).len(), 2);
+    }
+    assert_eq!(check_streaming_admission("frame_runtime/install.rs", "fn finish() { frame.sync_reservation(budget)?; }").len(), 1);
     assert_eq!(check_streaming_admission("live/mod.rs", "let bytes = peak - budget.state_committed();").len(), 1);
 }
 
@@ -548,7 +570,7 @@ fn refresh_and_before_cut_replay_share_prefix_proofs() {
         ("replay.rs", "rebind_boundary"),
         ("live/compact.rs", "stage_checkpoint_for_retention_in"),
         ("live/mod.rs", "stage_checkpoint_for_retention_in"),
-        ("live/compact.rs", "window_context_is_exact"),
+        ("live/compact.rs", "retained_prefix_is_exact"),
         ("frame_runtime.rs", "window_context_is_exact"),
         ("exec_resume/history.rs", "retained_suffix_start"),
         ("exec_resume/window_context.rs", "earliest_exact_row"),
@@ -561,6 +583,7 @@ fn refresh_and_before_cut_replay_share_prefix_proofs() {
         ("replay.rs", "nearest_in", "usable_boundary"),
         ("exec_resume/window_context.rs", "window_context_is_exact", "exact_from"),
         ("exec_resume/window_context.rs", "retained_suffix_start", "exact_from"),
+        ("exec_resume/window_context.rs", "retained_prefix_is_exact", "exact_from"),
     ] {
         let source = fs::read_to_string(root.join(file)).unwrap();
         assert!(body_calls_owner(&source, entry, owner), "{file}::{entry} must use {owner}");
@@ -587,12 +610,13 @@ fn checkpoint_capture_planning_uses_typed_owners_without_inline_pricing() {
     for file in ["plan.rs", "anchor_plan.rs"] {
         let source = fs::read_to_string(dir.join(file)).unwrap();
         let prod = prod_source(&source);
-        for forbidden in ["ScaledState::", "compact_ma_capture", "kernel_row_bytes"] {
-            assert!(
-                !prod.contains(forbidden),
-                "exec_resume/{file} must not inline capture layout/pricing (`{forbidden}`)"
-            );
-        }
+        use prod_source::Token::{Ident, Punct};
+        let tokens = prod_source::tokenize_rust(&prod);
+        assert!(!tokens.iter().any(|(_, token)| matches!(token, Ident("compact_ma_capture" | "kernel_row_bytes"))),
+            "exec_resume/{file} must use the owners of checkpoint layout and pricing");
+        assert!(!tokens.windows(3).any(|window| matches!(window,
+            [(_, Ident("ScaledState")), (_, Punct(b':')), (_, Punct(b':'))])),
+            "exec_resume/{file} must use the owner of scaled-state layout");
     }
     let states = fs::read_to_string(dir.join("states.rs")).unwrap();
     let states_prod = prod_source(&states);
@@ -603,16 +627,82 @@ fn checkpoint_capture_planning_uses_typed_owners_without_inline_pricing() {
 }
 
 #[test]
-fn full_cache_rebind_requires_explicit_publication() {
-    let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/live");
-    let source = fs::read_to_string(live.join("publish.rs")).unwrap();
-    let source = prod_source(&source);
-    let dispatcher = source.split("fn publish_computed_in(").nth(1).unwrap()
-        .split("fn publish_computed_rebind(").next().unwrap();
-    assert!(dispatcher.contains("matches!(&publication, CachePublication::RebindInstall { .. })"));
-    assert_eq!(dispatcher.matches(".publish_computed_rebind(").count(), 1);
-    let (_, gated) = dispatcher.rsplit_once("if rebind_install {").unwrap();
-    let (explicit_branch, ordinary_branch) = gated.split_once("frame.set_computed_column(").unwrap();
-    assert!(explicit_branch.contains(".publish_computed_rebind("));
-    assert!(!ordinary_branch.contains(".publish_computed_rebind("));
+fn full_cache_rebind_requires_an_explicit_new_binding() {
+    use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+    use volas_directive::live::CachePublication;
+    use volas_directive::{LiveFrame, bind_live_frame, parse};
+
+    let frame = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])], None).unwrap();
+    let mut live = LiveFrame::new(frame).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let options = Default::default();
+    let current = bind_live_frame(&live, &parse("close + 1").unwrap()).unwrap();
+    live.install_computed("out", current.clone(), options, &mut budget).unwrap();
+    let key: std::sync::Arc<str> = live.computed_binding_key("out").unwrap().into();
+    let source = live.checkpoint_binding(key.clone(), options, 0, 2).unwrap();
+    let values = Column::f64(vec![2.0, 3.0]);
+    let reach = volas_directive::lookback::reach(&current);
+    live.publish_computed_in("out", CachePublication::Install {
+        values: values.clone(), directive: current.clone(), reach, states: [None, None],
+        anchors: Vec::new(), options, binding_key: key.clone(), source_binding: Some(source.clone()),
+    }, &mut budget).unwrap();
+    let before = budget.committed();
+    let same_key = live.publish_computed_in("out", CachePublication::RebindInstall {
+        values, directive: current, reach, states: [None, None], anchors: Vec::new(),
+        options, binding_key: key.clone(), source_binding: Some(source),
+    }, &mut budget);
+    assert!(matches!(same_key, Err(VolasError::Value(_))));
+    let different = bind_live_frame(&live, &parse("close + 2").unwrap()).unwrap();
+    let different_key = volas_directive::exec::checkpoint_key(
+        &different, |name| live.frame().column(name).ok().map(Column::dtype),
+    ).unwrap();
+    let different_source = live.checkpoint_binding(different_key.clone(), options, 0, 2).unwrap();
+    let implicit = live.publish_computed_in("out", CachePublication::Install {
+        values: Column::f64(vec![3.0, 4.0]), reach: volas_directive::lookback::reach(&different),
+        directive: different, states: [None, None], anchors: Vec::new(), options,
+        binding_key: different_key, source_binding: Some(different_source),
+    }, &mut budget);
+    assert!(matches!(implicit, Err(VolasError::Value(_))));
+    assert_eq!(budget.committed(), before);
+    assert_eq!(live.computed_binding_key("out"), Some(key.as_ref()));
+    assert_eq!(live.frame().column("out").unwrap().as_f64().unwrap(), &[2.0, 3.0]);
+
+    // The cached directive is unchanged when its source dtype changes.
+    live.set_data_column_in("close", Column::i64(vec![1, 2]), 1, &mut budget).unwrap();
+    let directive = live.computed_directive("out").unwrap().clone();
+    let rebound_key = volas_directive::exec::checkpoint_key(
+        &directive, |name| live.frame().column(name).ok().map(Column::dtype),
+    ).unwrap();
+    assert_ne!(rebound_key, key);
+    let source = live.checkpoint_binding(rebound_key.clone(), options, 0, 2).unwrap();
+    let values = volas_directive::execute(live.frame(), &directive, options).unwrap();
+    live.publish_computed_in("out", CachePublication::RebindInstall {
+        values: values.clone(), reach: volas_directive::lookback::reach(&directive),
+        directive, states: [None, None], anchors: Vec::new(), options,
+        binding_key: rebound_key.clone(), source_binding: Some(source),
+    }, &mut budget).unwrap();
+    assert_eq!(live.computed_binding_key("out"), Some(rebound_key.as_ref()));
+    assert!(live.frame().column("out").unwrap().equals(&values));
+    assert!(!live.has_stale_computed());
+}
+
+#[test]
+fn ordinary_cache_publication_cannot_dispatch_to_rebind() {
+    let source = prod_source(include_str!("../src/live/publish.rs"));
+    let dispatch = source.split_once("fn publish_candidate_in(").unwrap().1
+        .split_once("fn publish_computed_rebind(").unwrap().0;
+    let compact: String = dispatch.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(compact.contains("letrebind_install=matches!(&publication,CachePublication::RebindInstall{..});"));
+    assert_eq!(compact.matches("publish_computed_rebind(").count(), 1);
+    assert!(compact.contains("ifrebind_install{returnframe.publish_computed_rebind("));
+    for (branch, rebind) in [
+        ("RebindWindow", "publish_window_rebind"),
+        ("RebindRaw", "publish_checkpoint_rebind"),
+        ("RebindState", "publish_checkpoint_rebind"),
+    ] {
+        let arm = compact.rsplit_once(&format!("CachePublication::{branch}")).unwrap().1;
+        assert!(arm.split_once("=>").unwrap().1.starts_with(&format!("self.{rebind}(")));
+    }
+    assert_eq!(compact.matches("publish_window_rebind(").count(), 1);
+    assert_eq!(compact.matches("publish_checkpoint_rebind(").count(), 2);
 }

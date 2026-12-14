@@ -1,11 +1,15 @@
 //! Capacity claimed by state storage from a materialization plan.
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc, Layout};
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
 use crate::Result;
+
+mod cold;
+pub(super) use cold::Ticket;
+use cold::ColdCredit;
 
 use super::budget::CapSource;
 use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
@@ -97,12 +101,29 @@ impl Capacity {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
+    pub(super) fn can_adopt_reservation(&self, budget: &MemoryBudget, bytes: u64) -> bool {
+        self.used() == bytes
+            && self.reservation_committed.load(Ordering::Relaxed) == bytes
+            && self.limit as u128 == budget.ceiling()
+            && self.parent_limit == budget.limit()
+            && self.cap_source == budget.cap_source()
+    }
+
     pub(super) fn reserve_reservation(&self, bytes: u64) -> std::result::Result<(), u64> {
         self.reserve(bytes, bytes)?;
         if bytes > 0 {
             self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    pub(super) fn reservation_to_plan(&self, bytes: u64) {
+        self.reservation_committed.fetch_sub(bytes, Ordering::Relaxed);
+        self.plan_committed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn state_to_reservation(&self, bytes: u64) {
+        self.reservation_committed.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(super) fn refund_reservation(&self, bytes: u64) {
@@ -203,19 +224,30 @@ impl MemoryBudget {
     /// Admit one shared state value directly on the caller's ledger.
     #[doc(hidden)]
     pub fn share_state<T>(&mut self, role: &'static str, resident: u128, value: T) -> Result<StateShare<T>> {
-        let bytes = share_bytes::<T>() as u64;
-        self.check_transient(1, resident.saturating_add(u128::from(bytes)), role)?;
-        let Some(capacity) = &self.state_capacity else {
-            let (capacity, mut state) = StateShare::try_pair_with_ledger(
-                value, self.new_state_capacity(), role,
-            )?;
-            let credit = Credit::reserve(&capacity, 1, bytes, resident, role)?;
-            state.set_paired_credit(credit);
-            self.inline_plan_committed = 0;
-            self.state_capacity = Some(capacity);
+        self.share_state_bytes(role, resident, share_bytes::<T>() as u128, value)
+    }
+
+    /// Adopt an already allocated payload and give its shared owner the
+    /// capacity credit for both the header and the vector.
+    #[doc(hidden)]
+    pub fn adopt_state_vec<T>(&mut self, role: &'static str, values: Vec<T>) -> Result<StateShare<Vec<T>>> {
+        let bytes = share_bytes::<Vec<T>>() as u128 + values.capacity() as u128 * size_of::<T>() as u128;
+        self.share_state_bytes(role, 0, bytes, values)
+    }
+
+    fn share_state_bytes<T>(
+        &mut self, role: &'static str, resident: u128, bytes: u128, value: T,
+    ) -> Result<StateShare<T>> {
+        self.check_transient(1, resident.saturating_add(bytes), role)?;
+        let bytes = u64::try_from(bytes).map_err(|_| super::capacity_overflow(role))?;
+        if self.state_capacity.is_none() && self.cold_bytes() == 0 {
+            let ticket = Ticket::new();
+            let state = StateShare::try_cold(value, ticket, bytes, role)?;
+            self.cold_state = Some(ticket);
             return Ok(state);
-        };
-        let mut budget = Credit::reserve(capacity, 1, bytes, resident, role)?;
+        }
+        let capacity = self.state_capacity(role)?;
+        let mut budget = Credit::reserve(&capacity, 1, bytes, resident, role)?;
         let charge = StateCharge {
             _local: budget.split(0),
             _budget: Some(budget),
@@ -240,7 +272,6 @@ pub struct StateCredit {
     role: &'static str,
     credit: Option<Credit>,
     budget: Option<StateShare<Capacity>>,
-    budget_resident: u128,
 }
 
 impl StateCredit {
@@ -260,48 +291,8 @@ impl StateCredit {
             role,
             credit: Some(credit),
             budget: workspace.state_budget().cloned(),
-            budget_resident: 0,
         })
     }
-
-    /// Admit independently owned persistent state on the caller's ledger.
-    #[doc(hidden)]
-    pub fn from_budget(
-        role: &'static str,
-        resident: u128,
-        bytes: u128,
-        budget: &mut MemoryBudget,
-    ) -> Result<Self> {
-        budget.check_transient(1, resident.saturating_add(bytes), role)?;
-        let local = StateShare::try_new(
-            Capacity::new(bytes as u64, 0, budget.limit(), budget.cap_source(), false),
-            None,
-            role,
-        )?;
-        let credit = Credit::reserve(&local, 1, bytes as u64, 0, role)?;
-        Ok(Self {
-            role,
-            credit: Some(credit),
-            budget: Some(budget.state_capacity(role)?),
-            budget_resident: resident,
-        })
-    }
-
-    pub(super) fn into_charge(mut self, bytes: u64) -> Result<StateCharge> {
-        let mut grant = self.credit.take().ok_or_else(|| reservation_error(1, self.role))?;
-        if bytes > grant.bytes {
-            return Err(grant.capacity.get().cap_source.workspace_exhausted(1, self.role));
-        }
-        let budget = self.budget.as_ref()
-            .map(|capacity| Credit::reserve(capacity, 1, bytes, self.budget_resident, self.role))
-            .transpose()?;
-        Ok(StateCharge {
-            _local: grant.split(bytes),
-            _budget: budget,
-            _upstream: None,
-        })
-    }
-
 }
 
 /// An exclusive share of a plan for simultaneously resident state buffers.
@@ -382,16 +373,14 @@ impl StateWorkspace {
         let parent_limit = credit.capacity.get().parent_limit();
         let cap_source = credit.capacity.get().cap_source();
         let upstream = StateShare::try_new(credit, None, grant.role)?;
-        let mut workspace = Self::new(
+        Self::new(
             grant.role,
             bytes,
             parent_limit,
             cap_source,
             grant.budget.take(),
             Some(upstream),
-        )?;
-        workspace.budget_resident = grant.budget_resident;
-        Ok(workspace)
+        )
     }
 
     /// Share the upstream accounting for a phased operation whose earlier
@@ -408,6 +397,12 @@ impl StateWorkspace {
             local_resident,
             budget_resident: 0,
         })
+    }
+
+    #[doc(hidden)]
+    pub fn shares_capacity(&self, workspace: &AdmittedWorkspace) -> bool {
+        workspace.state_capacity(self.role)
+            .is_ok_and(|capacity| self.capacity.identity() == capacity.identity())
     }
 
     #[doc(hidden)]
@@ -565,36 +560,11 @@ struct SharedBlock<T> {
     charge: Option<StateCharge>,
 }
 
-/// One physical allocation for the first shared value and the cold ledger.
-/// The two blocks keep separate reference counts so dropping either one
-/// releases its value and credit without invalidating the other block.
+/// One allocation carries the first share and its independently tracked credit.
 #[repr(C)]
-struct PairedBlock<T> {
-    header: PairedHeader,
-    capacity: SharedBlock<Capacity>,
+struct ColdBlock<T> {
+    credit: ColdCredit,
     state: SharedBlock<T>,
-}
-
-struct PairedHeader {
-    blocks: AtomicUsize,
-    layout: Layout,
-}
-
-struct PairedBacking(NonNull<PairedHeader>);
-
-impl Drop for PairedBacking {
-    fn drop(&mut self) {
-        // SAFETY: This handle owns one of the two blocks. The last block
-        // deallocates the shared storage after both blocks have been dropped.
-        unsafe {
-            let header = self.0.as_ref();
-            if header.blocks.fetch_sub(1, Ordering::Release) == 1 {
-                fence(Ordering::Acquire);
-                let layout = header.layout;
-                dealloc(self.0.cast().as_ptr(), layout);
-            }
-        }
-    }
 }
 
 #[cfg(any(test, volas_test_work))]
@@ -651,11 +621,8 @@ unsafe impl<T: Send + Sync> Send for StateShare<T> {}
 // SAFETY: all mutation of T requires exclusive ownership of the allocation.
 unsafe impl<T: Send + Sync> Sync for StateShare<T> {}
 
-// SharedBlock contains an AtomicUsize, leaving two low address bits for
-// the rare co-allocated handles without changing the layout of any block.
-const PAIRED_LEDGER: usize = 1;
-const PAIRED_STATE: usize = 2;
-const PAIRED_MASK: usize = PAIRED_LEDGER | PAIRED_STATE;
+// SharedBlock alignment leaves one low address bit for the cold allocation.
+const COLD: usize = 1;
 
 impl<T> StateShare<T> {
     #[doc(hidden)]
@@ -671,72 +638,44 @@ impl<T> StateShare<T> {
         Ok(Self(NonNull::from(Box::leak(block))))
     }
 
-    /// Layout used when the first shared state also creates its budget ledger.
+    /// Layout used when the first shared state carries the cold credit.
     #[doc(hidden)]
     pub const fn cold_allocation_layout() -> Layout {
-        Layout::new::<PairedBlock<T>>()
+        Layout::new::<ColdBlock<T>>()
     }
 
-    fn try_pair_with_ledger(
-        value: T, capacity: Capacity, role: &'static str,
-    ) -> Result<(StateShare<Capacity>, Self)> {
-        let layout = Self::cold_allocation_layout();
-        // SAFETY: Allocate the exact layout and initialize each field before
-        // handing out owning handles. The header is at the allocation base.
+    fn try_cold(value: T, ticket: Ticket, bytes: u64, role: &'static str) -> Result<Self> {
+        let block = try_box(ColdBlock {
+            credit: ColdCredit::new(ticket, bytes),
+            state: SharedBlock { refs: AtomicUsize::new(1), value, charge: None },
+        }, role)?;
+        let block = Box::into_raw(block);
+        // SAFETY: The registered credit stays at this address until the last
+        // reference releases the block. Both fields have been initialized.
         unsafe {
-            let ptr = NonNull::new(alloc(layout).cast::<PairedBlock<T>>())
-                .ok_or_else(|| reservation_error(1, role))?.as_ptr();
-            let header = NonNull::new_unchecked(&raw mut (*ptr).header);
-            header.as_ptr().write(PairedHeader { blocks: AtomicUsize::new(2), layout });
-            let ledger = NonNull::new_unchecked(&raw mut (*ptr).capacity);
-            ledger.as_ptr().write(SharedBlock {
-                refs: AtomicUsize::new(1),
-                value: capacity,
-                charge: None,
-            });
-            let state = NonNull::new_unchecked(&raw mut (*ptr).state);
-            state.as_ptr().write(SharedBlock {
-                refs: AtomicUsize::new(1),
-                value,
-                charge: None,
-            });
-            Ok((
-                StateShare(StateShare::<Capacity>::tag(ledger, PAIRED_LEDGER)),
-                Self(Self::tag(state, PAIRED_STATE)),
-            ))
+            ColdCredit::register(NonNull::new_unchecked(&raw mut (*block).credit));
+            let state = NonNull::new_unchecked(&raw mut (*block).state);
+            Ok(Self(state.map_addr(|address| address | NonZeroUsize::MIN)))
         }
     }
 
-    fn tag(block: NonNull<SharedBlock<T>>, kind: usize) -> NonNull<SharedBlock<T>> {
-        debug_assert_eq!(block.addr().get() & PAIRED_MASK, 0);
-        block.map_addr(|address| address | NonZeroUsize::new(kind).expect("paired block kind"))
-    }
-
     fn block(&self) -> NonNull<SharedBlock<T>> {
-        self.0.map_addr(|address| NonZeroUsize::new(address.get() & !PAIRED_MASK).expect("block address"))
+        self.0.map_addr(|address| NonZeroUsize::new(address.get() & !COLD).expect("block address"))
     }
 
-    /// Recover the header only while taking the last reference to this block.
-    fn paired_backing(&self) -> Option<PairedBacking> {
-        let offset = match self.0.addr().get() & PAIRED_MASK {
-            0 => return None,
-            PAIRED_LEDGER => std::mem::offset_of!(PairedBlock<()>, capacity),
-            PAIRED_STATE => std::mem::offset_of!(PairedBlock<T>, state),
-            _ => unreachable!("invalid shared block tag"),
-        };
-        // SAFETY: The tag identifies the field of the paired allocation.
-        // Both offsets are from its base, which is the header address.
-        let header = unsafe { self.block().cast::<u8>().sub(offset).cast::<PairedHeader>() };
-        Some(PairedBacking(header))
+    fn cold_block(&self) -> Option<NonNull<ColdBlock<T>>> {
+        if self.0.addr().get() & COLD == 0 {
+            return None;
+        }
+        // SAFETY: The tag identifies the state field in a live ColdBlock<T>.
+        Some(unsafe {
+            self.block().cast::<u8>().sub(std::mem::offset_of!(ColdBlock<T>, state)).cast()
+        })
     }
 
-    fn set_paired_credit(&mut self, mut budget: Credit) {
-        // SAFETY: Called before the first state share leaves its constructor.
-        unsafe { self.block().as_mut() }.charge = Some(StateCharge {
-            _local: budget.split(0),
-            _budget: Some(budget),
-            _upstream: None,
-        });
+    pub(super) fn cold_ticket(&self) -> Option<Ticket> {
+        // SAFETY: This share keeps the block alive.
+        self.cold_block().map(|block| unsafe { block.as_ref().credit.ticket() })
     }
 
     fn charge(&self) -> Option<&StateCharge> {
@@ -745,16 +684,59 @@ impl<T> StateShare<T> {
     }
 
     pub(super) fn is_charged_to(&self, capacity: &StateShare<Capacity>) -> bool {
-        self.charge()
-            .and_then(|charge| charge._budget.as_ref())
-            .is_some_and(|credit| credit.capacity.identity() == capacity.identity())
+        self.charged_bytes_on(capacity) != 0
     }
 
     pub(super) fn charged_bytes_on(&self, capacity: &StateShare<Capacity>) -> u128 {
+        if let Some(block) = self.cold_block() {
+            // SAFETY: The share keeps the block alive during the credit lookup.
+            return u128::from(unsafe { block.as_ref().credit.charged_bytes_on(capacity) });
+        }
         self.charge()
             .and_then(|charge| charge._budget.as_ref())
             .filter(|credit| credit.capacity.identity() == capacity.identity())
             .map_or(0, |credit| u128::from(credit.bytes))
+    }
+
+    /// Shared standalone credit stays with the original owner's allocation.
+    #[doc(hidden)]
+    pub fn has_shared_budget_credit(&mut self) -> bool {
+        // SAFETY: This handle keeps the allocation alive. With one strong
+        // reference an exclusive borrow prevents any concurrent new alias.
+        if unsafe { self.block().as_ref().refs.load(Ordering::Acquire) } == 1 {
+            return false;
+        }
+        if let Some(cold) = self.cold_block() {
+            // SAFETY: The cold credit remains live as long as this handle.
+            return unsafe { cold.as_ref().credit.has_budget_credit() };
+        }
+        self.charge().and_then(|charge| charge._budget.as_ref()).is_some_and(|credit| credit.bytes != 0)
+    }
+
+    /// Remove a standalone credit once an exclusive value has landed in a holder.
+    /// A credit on the holder's ledger is reclassified without changing its total.
+    /// A credit on another ledger is refunded after the holder has admitted the value.
+    pub(super) fn settle_budget_credit(&mut self, capacity: &StateShare<Capacity>) -> u64 {
+        // SAFETY: One reference and an exclusive borrow let us take the block's
+        // charge without touching values or credits still owned by another reader.
+        let credit = unsafe {
+            let mut block = self.block();
+            if block.as_ref().refs.load(Ordering::Acquire) != 1 {
+                return 0;
+            }
+            if let Some(cold) = self.cold_block() {
+                cold.as_ref().credit.take()
+            } else {
+                block.as_mut().charge.as_mut().and_then(|charge| charge._budget.take())
+            }
+        };
+        let Some(mut credit) = credit else { return 0; };
+        if credit.capacity.identity() != capacity.identity() {
+            return 0;
+        }
+        let bytes = std::mem::take(&mut credit.bytes);
+        capacity.get().state_to_reservation(bytes);
+        bytes
     }
 
     #[doc(hidden)]
@@ -768,10 +750,12 @@ impl<T> StateShare<T> {
             let ptr = self.block().as_ptr();
             #[cfg(any(test, volas_test_work))]
             let id = ptr.addr();
-            let backing = self.paired_backing();
+            let cold = self.cold_block();
             std::mem::forget(self);
-            let SharedBlock { value, .. } = if backing.is_some() {
-                ptr.read()
+            let SharedBlock { value, .. } = if let Some(block) = cold {
+                block.as_ref().credit.ticket().detach();
+                let ColdBlock { state, .. } = *Box::from_raw(block.as_ptr());
+                state
             } else {
                 *Box::from_raw(ptr)
             };
@@ -839,8 +823,9 @@ impl<T> Drop for StateShare<T> {
                 fence(Ordering::Acquire);
                 #[cfg(any(test, volas_test_work))]
                 release_watch::notify(block.addr().get());
-                if let Some(_backing) = self.paired_backing() {
-                    block.as_ptr().drop_in_place();
+                if let Some(cold) = self.cold_block() {
+                    cold.as_ref().credit.ticket().detach();
+                    drop(Box::from_raw(cold.as_ptr()));
                 } else {
                     drop(Box::from_raw(block.as_ptr()));
                 }

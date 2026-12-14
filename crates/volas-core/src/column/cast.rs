@@ -212,25 +212,25 @@ impl Column {
 
     /// Cast integer epochs in the given unit to nanosecond timestamps.
     pub(crate) fn epoch_to_datetime(&self, unit: &str) -> Result<Column> {
-        datetime::validate_epoch_unit(unit)?;
+        let unit = datetime::EpochUnit::parse(unit)?;
         self.dtype().check_epoch_cast()?;
-        self.convert_datetime_cells(|row| datetime::epoch_to_ns(self.get_i64(row), unit).map(Some))
+        self.convert_datetime_cells(|row| unit.integer_to_ns(self.get_i64(row)).map(Some))
     }
 
     /// Ingest float epochs rounded to the nearest nanosecond, preserving sub-`unit` fractions (matching
     /// `pandas.to_datetime(..., unit=...)`). Ingestion accepts 32- and 64-bit
     /// integers and floats.
     fn ingest_epoch(&self, unit: &str, errors: DatetimeParseErrors, nan_to_na: FloatNaNMode) -> Result<Column> {
-        datetime::validate_epoch_unit(unit)?;
+        let unit = datetime::EpochUnit::parse(unit)?;
         self.dtype().check_epoch(EpochConversion::Ingest)?;
         self.convert_datetime_cells(|row| {
             let Some(value) = self.valid_float_at(row) else {
-                return datetime::epoch_to_ns(self.get_i64(row), unit).map(Some);
+                return unit.integer_to_ns(self.get_i64(row)).map(Some);
             };
             if nan_to_na.is_na(value) {
                 return Ok(None);
             }
-            errors.cell(datetime::epoch_to_ns_f64(value, unit))
+            errors.cell(datetime::epoch_float_to_ns(value, unit))
         })
     }
 
@@ -431,7 +431,7 @@ impl Column {
     fn cast_utf8_pre_admitted(&self, payload: u128, has_nulls: bool) -> Result<Column> {
         let n = self.len();
         let data_len = usize::try_from(payload)
-            .map_err(|_| crate::materialization::reservation_error(n, "cast column bytes"))?;
+            .map_err(|_| crate::materialization::capacity_overflow("cast column bytes"))?;
         let mut builder = crate::strbuf::StrBufferBuilder::try_with_capacities_admitted(n, data_len)?;
         // Each cell's text and price follow the same encoding.
         let mut scratch = String::new();

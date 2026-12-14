@@ -32,7 +32,7 @@ fn str_index_in_budget(names: &[String], scope: &mut BudgetScope<'_>) -> Result<
     };
     let (plan, slot) = MaterializationPlan::single("index string bytes", n, kind);
     let mut admitted = plan.admit(scope)?;
-    let data_len = usize::try_from(payload_bytes).map_err(|_| reservation_error(n, "index string bytes"))?;
+    let data_len = usize::try_from(payload_bytes).map_err(|_| crate::materialization::capacity_overflow("index string bytes"))?;
     let mut builder = admitted.alloc_str_builder(slot, n, 0, data_len, 0)?;
     for name in names {
         builder.push(name);
@@ -288,7 +288,7 @@ impl DataFrame {
                 scope.check_transient(width, pos_bytes.saturating_add(plan.peak_bytes()), "extreme string labels")?;
                 let mut admitted = plan.admit(&mut scope)?;
                 let data_len = usize::try_from(payload_bytes)
-                    .map_err(|_| reservation_error(width, "extreme string labels"))?;
+                    .map_err(|_| crate::materialization::capacity_overflow("extreme string labels"))?;
                 let mut builder = admitted.alloc_str_builder(slot, width, 0, data_len, 0)?;
                 for p in &positions {
                     builder.push(p.map_or("", |row| values.get(row)));

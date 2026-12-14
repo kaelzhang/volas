@@ -204,8 +204,9 @@ fn no_override_constructor_takes_one_snapshot() {
         py.run(c"import numpy as np", Some(&scope), None).unwrap();
         for kind in ["plain", "window", "tf", "stale"] {
             scope.set_item("kind", kind).unwrap();
-            py.run(
-                c"
+            let make_source = || {
+                py.run(
+                    c"
 source = DataFrame({'close': [1., 2., 3.],
     'time': np.array([1, 'NaT', 3], dtype='datetime64[ns]')},
     index=np.array([0, 60, 120], dtype='datetime64[s]'),
@@ -218,12 +219,16 @@ if kind == 'stale':
         'time': np.array([4], dtype='datetime64[ns]')},
         index=np.array([180], dtype='datetime64[s]')))
 ",
-                Some(&scope),
-                None,
-            )
-            .unwrap();
-            let source = scope.get_item("source").unwrap().unwrap();
-            let source: Bound<'_, PyDataFrame> = source.cast_into().unwrap();
+                    Some(&scope),
+                    None,
+                ).unwrap();
+                scope.get_item("source").unwrap().unwrap().cast_into::<PyDataFrame>().unwrap()
+            };
+            // Prepare equivalent owners independently. The first copy of an
+            // appended buffer may promote its unique backing to shared storage.
+            let source = make_source();
+            let double = make_source();
+            let constructor = make_source();
             let (reference, calls, bytes) = allocation::measure(|| {
                 source
                     .as_any()
@@ -237,7 +242,7 @@ if kind == 'stale':
                 "the fixture must observe snapshot work"
             );
             let (_, twice_calls, twice_bytes) = allocation::measure(|| {
-                let source = source.as_any().extract::<PyRefMut<PyDataFrame>>().unwrap();
+                let source = double.as_any().extract::<PyRefMut<PyDataFrame>>().unwrap();
                 (source.copy().unwrap(), source.copy().unwrap())
             });
             assert!(
@@ -246,7 +251,7 @@ if kind == 'stale':
             );
             let (copied, actual_calls, actual_bytes) = allocation::measure(|| {
                 PyDataFrame::new(
-                    source.as_any(),
+                    constructor.as_any(),
                     None,
                     None,
                     None,

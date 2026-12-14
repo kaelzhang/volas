@@ -94,7 +94,6 @@ pub(super) fn slide_into<const FINITE: bool>(
     mut present_rows: Vec<(f64, f64)>,
     budget: Option<&SpillBudget>,
 ) -> Result<Vec<f64>, SpillExhausted> {
-    let minimum = statistic.minimum(minimum);
     let mut read_direct = |start, i| {
         direct_at::<FINITE>(x, y, start, i, minimum, statistic, &mut present_rows, budget)
     };

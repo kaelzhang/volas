@@ -20,6 +20,7 @@ pub(super) const TAG_CONNORS_RSI: u32 = 25;
 pub(super) const TAG_LAGGED_MOMENTUM: u32 = 29;
 pub(super) const TAG_WILLIAMS_R: u32 = 33;
 pub(super) const TAG_HISTORICAL_VOLATILITY: u32 = 35;
+pub(super) const TAG_LINEAR_REGRESSION: u32 = 36;
 pub(super) const TAG_DETRENDED_PRICE: u32 = 39;
 pub(super) const TAG_MASS_INDEX: u32 = 46;
 pub(super) const TAG_ULTIMATE_OSCILLATOR: u32 = 53;
@@ -382,6 +383,9 @@ impl IndicatorKernel {
         if rows.start > rows.end || rows.end.saturating_sub(rows.start) < prior {
             return Ok(usize::MAX);
         }
+        if inputs.len() != self.inputs() || inputs.iter().any(|input| rows.end > input.len()) {
+            return Err(VolasError::Shape("invalid indicator participation range".into()));
+        }
         match *self {
             Self::HistoricalVolatility { period, .. } if options.nan_policy == NanPolicy::Omit => {
                 // A log return participates only when both neighboring participating
@@ -411,7 +415,7 @@ impl IndicatorKernel {
                 }
                 Ok(usize::MAX)
             }
-            Self::Stochastic { period, stages, rsi_period: None } => {
+            Self::Stochastic { period, stages, rsi_period: None } if stages[0].is_some() => {
                 let mut first = crate::missing::observation_end(
                     inputs, rows.clone(), period.saturating_sub(1), options.nan_policy,
                 );
@@ -434,18 +438,31 @@ impl IndicatorKernel {
                         0 => [None, None],
                         _ => [stages[0], None],
                     };
-                    let [h, l, c] = [
-                        inputs[0].slice(0, rows.end)?,
-                        inputs[1].slice(0, rows.end)?,
-                        inputs[2].slice(0, rows.end)?,
-                    ];
-                    let prior_output = super::IndicatorCodec::new(
+                    let codec = super::IndicatorCodec::new(
                         Self::Stochastic { period, stages: prior_stages, rsi_period: None },
                         options,
-                    )?.column(&[&h, &l, &c], 0, budget)?;
-                    first = crate::missing::observation_end(
-                        &[&prior_output], first..rows.end, lb, options.nan_policy,
-                    );
+                    )?;
+                    first = budget.transient(|scope| {
+                        let prior_output = if inputs.iter().all(|input| input.len() == rows.end) {
+                            codec.column(inputs, 0, scope)?
+                        } else {
+                            use volas_core::{Lifetime, MaterializationPlan, SharingMode};
+                            let mut plan = MaterializationPlan::new("indicator participation prefix", rows.end);
+                            let [high, low, close] = [inputs[0], inputs[1], inputs[2]];
+                            let slots = [high, low, close].map(|column| {
+                                plan.push(column.slice_buffer_kind(0, rows.end, 0), SharingMode::Owned, Lifetime::Persistent)
+                            });
+                            let mut admitted = plan.admit(scope)?;
+                            let high = high.slice_admitted(0, rows.end, &mut admitted, slots[0])?;
+                            let low = low.slice_admitted(0, rows.end, &mut admitted, slots[1])?;
+                            let close = close.slice_admitted(0, rows.end, &mut admitted, slots[2])?;
+                            admitted.finish();
+                            codec.column(&[&high, &low, &close], 0, scope)?
+                        };
+                        Ok::<_, VolasError>(crate::missing::observation_end(
+                            &[&prior_output], first..rows.end, lb, options.nan_policy,
+                        ))
+                    })?;
                     if first == usize::MAX {
                         return Ok(usize::MAX);
                     }
@@ -689,7 +706,7 @@ impl IndicatorKernel {
                     LinregLine::Forecast => 4,
                 };
                 args[..2].copy_from_slice(&[period, line]);
-                (36.0, 0.0)
+                (f64::from(TAG_LINEAR_REGRESSION), 0.0)
             }
             Self::ElderForce { period } => {
                 crate::column_kernel::period(period)?;

@@ -340,20 +340,35 @@ pub(crate) fn tr_value([h, l, prev_close]: [f64; 3]) -> f64 {
 /// only when `|prev_close − high|` or `|prev_close − low|` is strictly greater.
 #[cold]
 #[inline(never)]
-pub(crate) fn tr_wide(reads @ [h, l, prev_close]: [f64; 3]) -> volas_numeric::wide::Wide {
+pub(crate) fn tr_wide(reads: [f64; 3]) -> volas_numeric::wide::Wide {
+    let [upper, lower] = tr_endpoints(reads);
+    Wide::difference(upper, lower)
+}
+
+/// The selected true range as two original binary64 prices. Finite prices
+/// are never subtracted until the caller chooses a projection.
+pub(crate) fn tr_endpoints(reads @ [h, l, prev]: [f64; 3]) -> [f64; 2] {
     if reads.iter().any(|value| !value.is_finite()) {
-        return Wide::of(missing::term(&reads, tr_value(reads)));
+        return [missing::term(&reads, tr_value(reads)), 0.0];
     }
-    let mut range = Wide::difference(h, l);
-    let high_gap = Wide::difference(prev_close.max(h), prev_close.min(h));
-    if range < high_gap {
-        range = high_gap;
+    if h >= l {
+        return if prev > h { [prev, l] } else if prev < l { [h, prev] } else { [h, l] };
     }
-    let low_gap = Wide::difference(prev_close.max(l), prev_close.min(l));
-    if range < low_gap {
-        range = low_gap;
+    let from_high = [prev.max(h), prev.min(h)];
+    let from_low = [prev.max(l), prev.min(l)];
+    let [a, b] = from_high;
+    let [c, d] = from_low;
+    match Wide::difference(a, b).partial_cmp(&Wide::difference(c, d)) {
+        Some(std::cmp::Ordering::Greater) => from_high,
+        Some(std::cmp::Ordering::Less) => from_low,
+        _ => {
+            let mut difference = volas_numeric::wide::WideExpansion::with_budget(None);
+            for price in [a, -b, -c, d] {
+                difference.try_add(Wide::of(price)).expect("four prices fit inline");
+            }
+            if difference.cmp_zero().is_lt() { from_low } else { from_high }
+        }
     }
-    range
 }
 
 /// Form the true range in the caller's scale after admitting the original prices.

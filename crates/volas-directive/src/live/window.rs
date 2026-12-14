@@ -515,7 +515,7 @@ impl LiveFrame {
         options: BoundedOptions,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
-        Self::new(frame)?.into_bounded(options, budget)
+        Self::new(frame)?.into_bounded(options, None, budget)
     }
 
     /// Apply pre-validated [`BoundedOptions`] to an existing [`LiveFrame`],
@@ -530,8 +530,10 @@ impl LiveFrame {
             options,
             require_directive,
         }: BoundedOptions,
+        reservation: Option<volas_core::materialization::MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> std::result::Result<Self, BoundedError> {
+        self.adopt_reservation(reservation, budget)?;
         self.install_window_structured(state, budget)?;
         let mut nodes = Vec::with_capacity(declared.len());
         for text in &declared {
@@ -554,12 +556,14 @@ impl LiveFrame {
             if self.is_computed(canonical) {
                 self.require_cached_options(canonical, options)?;
             } else {
-                self.cache_new_in(canonical, node, options, budget)?;
+                let prepared = budget.transient(|scope| {
+                    crate::PreparedCache::prepare_declaration_in(&self, node, canonical, options, scope)
+                })?;
+                self.cache_prepared_in(prepared, budget)?;
             }
             self.declare_window_column(canonical.clone());
         }
         self.maybe_compact_in(budget)?;
-        self.sync_reservation(budget)?;
         Ok(self)
     }
 
@@ -594,7 +598,7 @@ impl LiveFrame {
             frame.set_window(state);
             Ok(())
         })?;
-        self.commit_staged_candidate(candidate, budget)?;
+        self.commit_staged_candidate(candidate, None, budget)?;
         Ok(())
     }
 
@@ -650,6 +654,73 @@ impl LiveFrame {
         })
     }
 
+    /// Find an execution input that proves the first visible value. Try the
+    /// physical frame first and materialize older retained rows only if needed.
+    pub(crate) fn exact_visible_lead(
+        &self,
+        node: &Ast,
+        options: IndicatorOptions,
+        budget: &mut MemoryBudget,
+    ) -> Result<Option<Self>> {
+        if self.origin == 0 || self.window.is_none() || self.height() == 0 {
+            return Ok(None);
+        }
+        if let (Some(lead), crate::types::Node::Command(cmd)) = (&self.lead, node.node()) {
+            let slots = cmd.args.spec.read_slots_range();
+            if slots.len() == 1 && crate::lookback::history(node) == History::Window {
+                let name = match crate::exec::operand(&cmd.series, slots.start) {
+                    Some(crate::types::Node::Data(name)) => Some(name.as_str()),
+                    None => Some(cmd.args.spec.series[slots.start]),
+                    _ => None,
+                };
+                // A name added since the retained input schema was recorded
+                // has no earlier observations in that history.
+                if name.is_some_and(|name| !lead.recorded_name(name)) {
+                    return Ok(None);
+                }
+            }
+        }
+        let (visible, _) = self.logical_range();
+        let exact = |input: &Self, offset, resident, budget: &mut MemoryBudget| {
+            if input.visible_suffix_start(node, visible + offset, options, budget)? != 0 {
+                return Ok(true);
+            }
+            crate::exec_resume::window_context::window_context_is_exact(
+                input.frame(), node, (input.origin(), visible + offset, 0),
+                options, resident, budget,
+            )
+        };
+        if exact(self, 0, 0, budget)? {
+            return Ok(None);
+        }
+        if self.lead_rows() != 0 {
+            let led = self.led_in(self, self.lead_rows(), budget)?;
+            let offset = self.origin() - led.origin();
+            if led.origin() == 0 || exact(&led, offset, led.materialized_lead_bytes(), budget)? {
+                return Ok(Some(led));
+            }
+        }
+        Err(crate::exec_resume::window_context::bounded_history_error(node))
+    }
+
+    /// Start a finite evaluation at the most recent complete physical warm-up.
+    /// Gapped windows can still request older rows from the normal lead owner.
+    pub(crate) fn visible_suffix_start(
+        &self, node: &Ast, visible: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+    ) -> Result<usize> {
+        let reach = crate::lookback::reach(node);
+        if reach.history != crate::spec::History::Window {
+            return Ok(0);
+        }
+        let start = visible.saturating_sub(reach.lookback);
+        if start != 0 && crate::exec_resume::window_context::retained_prefix_is_exact(
+            self.frame(), node, self.origin(), start..visible, 0, options, budget,
+        )? {
+            return Ok(start);
+        }
+        Ok(0)
+    }
+
     /// Prepare a whole-column assignment over visible rows, returning the physical column
     /// and the number of leading hidden-margin rows whose raw history is preserved.
     ///
@@ -689,7 +760,8 @@ impl LiveFrame {
         };
         let (mut col, protected_rows) = match self.frame.column(name) {
             Ok(old) => {
-                let hidden = old.slice(0, start)?;
+                let workspace = budget.workspace("visible column history");
+                let hidden = crate::exec::slice_operand(old, 0, start, &workspace)?;
                 let kept = hidden
                     .convert_lossless(dtype, budget)
                     .map_err(|e| e.with_message(hidden_msg()))?;

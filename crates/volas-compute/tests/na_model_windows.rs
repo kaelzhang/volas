@@ -558,7 +558,7 @@ fn kernel_pass_accounts_for_shared_payload_capacity_and_snapshot_storage() {
     let view = Column::from_f64_buffer(view, Validity::dense()).unwrap();
     let ws = MemoryBudget::host_default().workspace("kernel pass test");
     let mut points = KernelPoints::try_with_workspace(1, 3, ws).unwrap();
-    points.try_capture(2, 3, |words| words.extend([1.0, 2.0, 3.0])).unwrap();
+    points.try_capture(2, 3, |words| words.copy_from_slice(&[1.0, 2.0, 3.0])).unwrap();
     let pass = KernelPass { values: view, before: Vec::with_capacity(2), after: Vec::with_capacity(3), points };
     let bytes = pass.allocated_bytes();
     assert_eq!(bytes, column.allocated_bytes() + 40 + pass.points.allocated_bytes());

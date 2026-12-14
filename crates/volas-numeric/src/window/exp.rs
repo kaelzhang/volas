@@ -4,7 +4,7 @@ use std::mem::size_of;
 use crate::partials::BudgetRef;
 use crate::{SpillBudget, SpillExhausted};
 
-use super::{charge, win_start, unbiased_exponent, lsb_msb_exponent};
+use super::charge;
 
 struct BudgetedDeque<'a, T> {
     deque: VecDeque<T>,
@@ -86,83 +86,6 @@ impl<T> Drop for BudgetedDeque<'_, T> {
             budget.release(self.charged);
             self.charged = 0;
         }
-    }
-}
-
-/// Tracks exact `(min_bound, max_exp)` of finite nonzero values in a trailing
-/// `period`-row window in O(1) amortized per row.
-/// When `LSB` is `false`, tracks `(min_exp, max_exp)`; when `LSB` is `true`,
-/// tracks `(min_lsb, max_exp)` for lossless power-of-two scaling.
-pub(super) struct ExpWindow<'a, const LSB: bool = false> {
-    min_q: BudgetedDeque<'a, (usize, i32)>,
-    max_q: BudgetedDeque<'a, (usize, i32)>,
-}
-
-impl<const LSB: bool> Default for ExpWindow<'_, LSB> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
-impl<'a, const LSB: bool> ExpWindow<'a, LSB> {
-    pub(super) fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        Self::with_budget_ref(budget.map(BudgetRef::Borrowed))
-    }
-
-    pub(super) fn with_budget_ref(budget: Option<BudgetRef<'a>>) -> Self {
-        Self { min_q: BudgetedDeque::new(budget.clone()), max_q: BudgetedDeque::new(budget) }
-    }
-
-    pub(super) fn try_rebuild(
-        &mut self,
-        start: usize,
-        end_inclusive: usize,
-        row: &impl Fn(usize) -> f64,
-    ) -> Result<(), SpillExhausted> {
-        self.min_q.clear();
-        self.max_q.clear();
-        charge(end_inclusive + 1 - start);
-        for j in start..=end_inclusive {
-            self.try_push(j, row(j))?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(super) fn try_advance(&mut self, i: usize, period: usize, val: f64) -> Result<(), SpillExhausted> {
-        let start = win_start(i, period);
-        while self.min_q.front().is_some_and(|&(idx, _)| idx < start) {
-            self.min_q.pop_front();
-        }
-        while self.max_q.front().is_some_and(|&(idx, _)| idx < start) {
-            self.max_q.pop_front();
-        }
-        self.try_push(i, val)
-    }
-
-    #[inline]
-    fn try_push(&mut self, idx: usize, val: f64) -> Result<(), SpillExhausted> {
-        let pair = if LSB {
-            lsb_msb_exponent(val)
-        } else {
-            unbiased_exponent(val).map(|e| (e, e))
-        };
-        if let Some((lo, hi)) = pair {
-            while self.min_q.back().is_some_and(|&(_, back)| back >= lo) {
-                self.min_q.pop_back();
-            }
-            self.min_q.try_push_back((idx, lo))?;
-            while self.max_q.back().is_some_and(|&(_, back)| back <= hi) {
-                self.max_q.pop_back();
-            }
-            self.max_q.try_push_back((idx, hi))?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(super) fn bounds(&self) -> Option<(i32, i32)> {
-        Some((self.min_q.front()?.1, self.max_q.front()?.1))
     }
 }
 

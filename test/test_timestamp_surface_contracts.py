@@ -75,7 +75,7 @@ def test_timestamp_out_of_scope_absent():
 # --- Timestamp construction across input types -----------------------------
 # disposition: ok=accept & match pandas · F<n>=finding. Findings use strict-xfail
 # markers (NOT imperative pytest.xfail) and the body asserts the *target*
-# behaviour, so a volas fix XPASSes and flips the marker loudly (review feedback).
+# behavior so a changed result requires updating the expected outcome.
 # All construction categories now FIXED: natural
 # datetime scalars are accepted, None/NaT raise a clean ValueError (no NaT
 # scalar), an offset string keeps its zone, time-only means today.
@@ -130,21 +130,18 @@ def test_timestamp_tz_param_census(label, tz):
 
 
 # --- Column construction from sequences of datetime scalars ----------------
-# DataFrame({'t': [<scalar>]}) per input category. pandas infers datetime64 from
-# a list of datetime-ish scalars; volas rejects every natural form (only a
-# prebuilt np.array works). list[str] -> str is pandas-consistent (waiver: both
-# keep it as a string column unless explicitly to_datetime'd).
-# a list of natural datetime scalars infers a datetime column.
+# Lists of datetime scalars infer a datetime column. Lists of datetime text
+# stay strings until explicitly parsed.
 _COLUMN = {
     "py-datetime": "datetime", "np-datetime64": "datetime", "pd-Timestamp": "datetime",
-    "volas-Timestamp": "datetime", "str-datetime": "waiver-str",
+    "volas-Timestamp": "datetime", "str-datetime": "str",
 }
 
 
 @pytest.mark.parametrize("label", list(_COLUMN), ids=list(_COLUMN))
 def test_datetime_column_construct_census(label):
     val = dict(I.datetime_scalars())[label]
-    if _COLUMN[label] == "waiver-str":      # str list stays str in BOTH (no auto-datetime) — consistent
+    if _COLUMN[label] == "str":
         assert volas.DataFrame({"t": [val]})["t"].dtype == "str"
     else:                                   # accepted + inferred datetime64
         assert str(volas.DataFrame({"t": [val]})["t"].dtype).startswith("datetime64")

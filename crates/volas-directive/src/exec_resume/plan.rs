@@ -1,6 +1,6 @@
 //! Admission for evaluation, carried states, and checkpoint replay.
 
-use volas_core::materialization::{AdmittedWorkspace, BudgetScope, MaterializationPlan, MemoryBudget, WorkspaceSlot};
+use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan, MemoryBudget, WorkspaceSlot};
 use volas_core::{Result, VolasError};
 
 use crate::operands::Frame;
@@ -8,9 +8,10 @@ use crate::types::{Ast, Bound, BoundNode, Command, Continuation, Node, UnaryOp};
 
 use super::anchor_plan::AnchorPlan;
 
+const WORKING_VALUES: &str = "directive working values";
+
 #[derive(Clone, Copy)]
 pub(crate) enum ExecMode {
-    Stateless,
     WithStates,
     ForCache { anchors: bool },
     RawReplay { raw_rows: usize },
@@ -73,7 +74,16 @@ impl AnchorSchedule {
     pub(super) fn cache_range(
         self, df: Frame<'_>, node: &Ast, stop: usize,
     ) -> (impl ExactSizeIterator<Item = usize> + Clone, AnchorPlan) {
-        self.range(node, df.origin(), df.origin(), df.origin(), stop)
+        let (_, periodic) = self.grid(df.origin(), df.origin(), df.origin(), stop);
+        if periodic.len() == 0 && stop != 0 {
+            // A covered prefix can have a checkpoint interval wider than the
+            // frame. Capture the pending cut during the same evaluation.
+            if let Some(end) = df.proof().and_then(|live| live.covered_compaction_capture_end(df.origin(), stop, node)) {
+                return ((end..end + 1).step_by(self.spacing), AnchorPlan::for_marks(node, &[end], df.options()));
+            }
+        }
+        let capture = AnchorPlan::for_periodic(node, periodic.len());
+        (periodic, capture)
     }
 
     fn grid(self, origin: usize, since: usize, done: usize, stop: usize) -> (usize, std::iter::StepBy<std::ops::Range<usize>>) {
@@ -111,28 +121,25 @@ impl DirectiveExecPlan {
     ) -> Self {
         let (peak, output) = row_storage(df, node.node(), node.continuation());
         let height = rows as u128;
-        let stateless = matches!(mode, ExecMode::Stateless);
-        let direct_bitmap = u128::from(output != 0 && !stateless);
+        let direct_bitmap = u128::from(output != 0);
         let validity = direct_bitmap * height.div_ceil(64) * 8;
-        let operator_validity = if stateless { 0 } else { nullable_operators(node.node()) * height.div_ceil(64) * 8 };
+        let operator_validity = nullable_operators(node.node()) * height.div_ceil(64) * 8;
         let options = df.map_or_else(volas_compute::IndicatorOptions::default, Frame::options);
         let own_capture = match node.continuation() {
-            Continuation::Own(cmd) if !stateless && super::can_carry(node, options) => {
+            Continuation::Own(cmd) if super::can_carry(node, options) => {
                 super::recurrence::typed_codec(&super::bound(cmd), options).ok().flatten()
                     .map(|(codec, _)| (cmd, codec))
             }
             _ => None,
         };
         let rolling_scratch = own_capture.as_ref().map_or_else(
-            || {
-                if stateless { 0 } else { indicator_scratch(df, node.node(), rows) }
-            },
+            || indicator_scratch(df, node.node(), rows),
             |(cmd, _)| {
                 cmd.series.iter().map(|operand| indicator_scratch(df, operand, rows)).max().unwrap_or(0)
             },
         );
         let count = match mode {
-            ExecMode::ForCache { anchors: false } | ExecMode::Stateless => 0,
+            ExecMode::ForCache { anchors: false } => 0,
             _ => capture.mark_count,
         };
         let capture_bytes = capture.framed_words.saturating_mul(8);
@@ -140,7 +147,7 @@ impl DirectiveExecPlan {
             debug_assert!(raw_rows <= rows);
             "checkpoint raw rows"
         } else {
-            "directive working values"
+            WORKING_VALUES
         };
         let marks_bytes = (count as u128).saturating_mul(size_of::<usize>() as u128);
         let fixed_f64 = volas_core::BufferKind::FixedColumn {
@@ -162,7 +169,7 @@ impl DirectiveExecPlan {
                 return Self::prepare_chain(&inputs, chain, &fixed_f64);
             }
         }
-        Self::prepare_stateless_or_fallback(&inputs, node, mode, capture)
+        Self::prepare_fallback(&inputs, node, mode, capture)
     }
 
     fn prepare_own_capture(
@@ -218,14 +225,8 @@ impl DirectiveExecPlan {
         let typed_peak = operand_peak.max(retained_per_row.saturating_add(8));
         let operands = typed_peak.saturating_mul(height).saturating_sub(retained).saturating_add(rolling_scratch)
             .saturating_add(operator_validity).saturating_sub(output);
-        // The bound tree owns both the root command and its boxed continuation.
-        let command_bytes = size_of::<Command<Bound>>() as u128 + 2 * (
-            size_of_val(cmd.args.values.as_ref()) + cmd.name.len()
-                + cmd.sub.as_ref().map_or(0, String::len)
-        ) as u128;
         let transient = capture.max(framing).max(publish).saturating_add(column_owners).max(operands)
             .saturating_add(retained).saturating_add(marks_bytes).saturating_add(resident)
-            .saturating_add(command_bytes)
             .saturating_add(3 * AdmittedWorkspace::owner_bytes());
         Self { role, rows: rows.max(count), output, transient, mark_count: count }
     }
@@ -288,7 +289,7 @@ impl DirectiveExecPlan {
         Self { role, rows: rows.max(count), output, transient, mark_count: count }
     }
 
-    fn prepare_stateless_or_fallback(
+    fn prepare_fallback(
         inputs: &PlanInputs<'_>,
         node: &Ast,
         mode: ExecMode,
@@ -299,12 +300,7 @@ impl DirectiveExecPlan {
             validity, operator_validity, rolling_scratch, capture_bytes, marks_bytes, ..
         } = inputs;
         let height = rows as u128;
-        let carried = match mode {
-            ExecMode::Stateless => 0,
-            ExecMode::WithStates | ExecMode::ForCache { .. } | ExecMode::RawReplay { .. } => {
-                super::anchor_plan::terminal_bytes(node, prefix, options)
-            }
-        };
+        let carried = super::anchor_plan::terminal_bytes(node, prefix, options);
         let terminal_proof = if matches!(mode, ExecMode::RawReplay { .. }) && rows != 0 {
             super::history::terminal_proof_bytes()
         } else {
@@ -314,24 +310,33 @@ impl DirectiveExecPlan {
         let capture_scratch = capture.peak_bytes.saturating_sub(capture_bytes.saturating_add(marks_bytes));
         let operands = peak.saturating_sub(output).saturating_mul(height).saturating_add(resident);
         let output = output.saturating_mul(height).saturating_add(validity);
-        let chain_slots = match (mode, node.continuation()) {
-            (ExecMode::Stateless, _) => 0,
-            (_, Continuation::Chain(chain)) => {
+        let chain_slots = match node.continuation() {
+            Continuation::Chain(chain) => {
                 chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128
             }
             _ => 0,
         };
-        let recurrence = if matches!(mode, ExecMode::Stateless) {
-            0
-        } else {
-            typed_working_bytes(node.continuation(), options, rows, prefix)
-        };
+        let recurrence = typed_working_bytes(node.continuation(), options, rows, prefix);
         let transient = operands.saturating_add(chain_slots)
             .saturating_add(operator_validity).saturating_add(rolling_scratch)
             .saturating_add(capture_scratch).saturating_add(marks_bytes)
             .saturating_add(carried).saturating_add(capture_bytes).saturating_add(recurrence)
             .saturating_add(anchor_proof).saturating_add(terminal_proof);
         Self { role, rows: rows.max(count), output, transient, mark_count: count }
+    }
+
+    /// Check the combined value buffers for expressions over a virtual frame.
+    /// Each literal can fit individually even when the expression cannot.
+    pub(crate) fn check_unbacked_values(frame: Frame<'_>, node: &Ast) -> Result<()> {
+        let (peak, output) = row_storage(Some(frame), node.node(), node.continuation());
+        // An all-virtual input can have no column allocation to establish its
+        // extent. Admit the literal input and the generated result together.
+        let literal_input = super::as_command(node.node()).is_some_and(|cmd| {
+            cmd.args.spec.read_slots_range().any(|slot| crate::operands::repeated_literal(&cmd.series, slot).is_some())
+        });
+        let values = peak.max(output + u128::from(literal_input) * size_of::<f64>() as u128);
+        let rows = frame.height();
+        frame.sub_budget(rows)?.check_transient(rows, values.saturating_mul(rows as u128), WORKING_VALUES)
     }
 
     /// Storage incurred by playing the retained prefix, before adding any
@@ -370,7 +375,7 @@ impl DirectiveExecPlan {
         self, budget: &mut MemoryBudget, marks: Option<impl ExactSizeIterator<Item = usize>>,
     ) -> Result<AdmittedDirective> {
         if marks.as_ref().is_some_and(|marks| marks.len() != self.mark_count) {
-            return Err(VolasError::Memory("checkpoint marks exceed the directive plan".into()));
+            return Err(VolasError::Value("checkpoint marks do not match the directive plan".into()));
         }
         let mut budget = budget.scope();
         budget.check_transient(self.rows, self.peak_bytes(), self.role)?;
@@ -390,22 +395,6 @@ impl DirectiveExecPlan {
         Ok(AdmittedDirective { marks: rows, storage })
     }
 
-    pub(crate) fn admit_replay(
-        self, frame: Frame<'_>, marks: Option<impl ExactSizeIterator<Item = usize>>,
-    ) -> Result<AdmittedDirective> {
-        let storage = frame.storage();
-        if marks.as_ref().is_some_and(|marks| marks.len() != self.mark_count) {
-            return Err(VolasError::Memory("checkpoint marks exceed the directive plan".into()));
-        }
-        storage.check(self.rows, self.peak_bytes())?;
-        let mut rows = Vec::new();
-        if let Some(marks) = marks {
-            rows = storage.alloc_vec(self.mark_count, 0)?;
-            rows.extend(marks);
-        }
-        Ok(AdmittedDirective { marks: rows, storage })
-    }
-
     #[cfg(test)]
     pub(crate) fn execution(
         df: &volas_core::DataFrame, node: &Ast, rows: usize, options: volas_compute::IndicatorOptions, mode: ExecMode,
@@ -414,22 +403,9 @@ impl DirectiveExecPlan {
         let ws = budget.workspace("directive execution");
         let frame = Frame::new(df, &ws).with_options(options);
         let mut scope = budget.scope();
-        let workspace = Self::execution_with_resident_in(frame, node, rows, mode, 0, &mut scope)?;
-        scope.commit();
-        Ok(workspace)
-    }
-
-    pub(crate) fn execution_with_resident_in(
-        df: Frame<'_>,
-        node: &Ast,
-        rows: usize,
-        mode: ExecMode,
-        resident: u128,
-        scope: &mut BudgetScope<'_>,
-    ) -> Result<AdmittedWorkspace> {
-        let plan = Self::prepare(Some(df), node, rows, mode, AnchorPlan::default(), resident);
+        let plan = Self::prepare(Some(frame), node, rows, mode, AnchorPlan::default(), 0);
         let (layout, slot) = plan.layout(plan.transient);
-        let (admitted, workspace) = layout.admit_with_conditional_workspace(scope, slot)?;
+        let (admitted, workspace) = layout.admit_with_conditional_workspace(&mut scope, slot)?;
         admitted.finish();
         Ok(workspace)
     }
@@ -467,7 +443,6 @@ impl DirectiveExecPlan {
             if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
                 let bytes = df
                     .resident()
-                    .saturating_add(size_of_val(state) as u128)
                     .saturating_add(proof)
                     .saturating_add(owner);
                 return (working, bytes);
@@ -484,7 +459,7 @@ impl DirectiveExecPlan {
             let advance = math.saturating_add(terminal).saturating_add(rows.len() as u128).saturating_add(proof);
             let publish = terminal.saturating_add(volas_compute::StateWords::OWNED_HEADER_BYTES)
                 .saturating_add(proof);
-            let bytes = df.resident().saturating_add(size_of_val(state) as u128)
+            let bytes = df.resident()
                 .saturating_add(output.bytes()).saturating_add(output.vec_column_owner_bytes().unwrap_or(0))
                 .saturating_add(advance.max(publish)).saturating_add(owner);
             return (working, bytes);
@@ -496,7 +471,7 @@ impl DirectiveExecPlan {
             prefix,
             ExecMode::WithStates,
             AnchorPlan::default(),
-            df.resident().saturating_add(size_of_val(state) as u128),
+            df.resident(),
         );
         let peak = plan
             .peak_bytes()
@@ -546,7 +521,7 @@ impl DirectiveExecPlan {
         let column = size_of::<volas_core::Column>() as u128;
         let slice_owners = (df.data().width() as u128 + 1) * column + size_of::<volas_core::Index>() as u128;
         let proof = crate::live::Checkpoint::binding_storage_for_batch(1);
-        let mut live = df.resident() + proof + slice.peak_bytes() + size_of_val(state) as u128
+        let mut live = df.resident() + proof + slice.peak_bytes()
             + slice_owners + chain.nodes.len() as u128 * column;
         let next_span = span.saturating_add(rows.len()).min(chain.span);
         let mut next = size_of_val(state) as u128
@@ -567,7 +542,7 @@ impl DirectiveExecPlan {
             }
             let run = Self::prepare_for_prefix(Some(df), own, rows.end - start, prefix, ExecMode::WithStates,
                 AnchorPlan::default(), 0).peak_bytes();
-            let handoff = added + working_bytes + size_of_val(saved) as u128 + column;
+            let handoff = added + working_bytes + column;
             peak = peak.max(live + next + run.max(handoff));
             live += working_bytes + column;
         }
@@ -628,6 +603,9 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize) -> u1
         if crate::exec::special::window_request(&cmd.name, &cmd.args.values, options).is_some() {
             return super::workset::window_scratch(df, cmd, rows).unwrap_or(0);
         }
+        if cmd.name == "repeat" {
+            return 0;
+        }
         let bound_cmd = super::bound(cmd);
         let codec = super::recurrence::typed_codec(&bound_cmd, options);
         let math = codec.and_then(|codec| {
@@ -638,11 +616,7 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize) -> u1
             .ok()
             .flatten()
             .map(|k| volas_compute::metadata::indicator_scratch_bytes(&k, rows))
-            .unwrap_or_else(|| {
-                let inputs = cmd.args.spec.series.len() as u128;
-                let adapter = (rows as u128 + 1) * (inputs * 8 + 3 * size_of::<usize>() as u128 + 1);
-                adapter.saturating_add((rows as u128).saturating_mul(40))
-            });
+            .unwrap_or(0);
         math.saturating_add(kernel_scratch)
     };
     match node {
@@ -650,9 +624,9 @@ fn indicator_scratch(df: Option<Frame<'_>>, node: &BoundNode, rows: usize) -> u1
             let casts = if *op == crate::types::UnaryOp::Neg {
                 rows as u128 * 8 + rows.div_ceil(64) as u128 * 8
             } else { 0 };
-            recurse(operand).max(casts + 512)
+            recurse(operand).max(casts)
         }
-        Node::Binary { left, right, .. } => recurse(left).max(recurse(right)).max(768),
+        Node::Binary { left, right, .. } => recurse(left).max(recurse(right)),
         Node::Command(cmd) if cmd.args.slot.is_none() => {
             own(cmd).max(cmd.series.iter().map(recurse).max().unwrap_or(0))
         }
@@ -833,7 +807,7 @@ mod tests {
         let capture = AnchorPlan::for_marks(&node, &[512], Default::default());
         let plan = DirectiveExecPlan::prepare(None, &node, 513, ExecMode::WithStates, capture, 0);
         let mut budget = MemoryBudget::host_default();
-        assert!(matches!(plan.admit(&mut budget, Some(std::iter::empty())), Err(VolasError::Memory(_))));
+        assert!(matches!(plan.admit(&mut budget, Some(std::iter::empty())), Err(VolasError::Value(_))));
         assert_eq!(budget.committed(), 0);
     }
 

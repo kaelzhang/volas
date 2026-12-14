@@ -204,12 +204,13 @@ pub(crate) fn parse_dtype(s: &str) -> PyResult<DType> {
 /// not a datetime dtype. Bare `datetime` / `datetime64` / `datetime64[ns]` mean
 /// nanoseconds; `datetime64[s|ms|us]` carry their own unit (pandas-aligned).
 pub(crate) fn datetime_unit_of(s: &str) -> Option<&'static str> {
+    use volas_core::datetime::EpochUnit;
+
     if matches!(s, "datetime" | "datetime64") {
-        return volas_core::datetime::TimeUnit::NANOSECOND.epoch_unit_str();
+        return Some(EpochUnit::Nanoseconds.as_str());
     }
     let unit = s.strip_prefix("datetime64[")?.strip_suffix(']')?;
-    volas_core::datetime::TimeUnit::parse_epoch(unit)
-        .and_then(volas_core::datetime::TimeUnit::epoch_unit_str)
+    EpochUnit::parse(unit).ok().map(EpochUnit::as_str)
 }
 
 /// Parse a pandas-style `astype` dtype string into the core cast target shared by
@@ -270,8 +271,9 @@ pub(crate) fn missing_bitwise_dtype(
         dt.itemsize(),
     ) {
         crate::array_like::Materializes::To(d @ (DType::Bool | DType::I32 | DType::I64)) => Ok(d),
-        crate::array_like::Materializes::Undecided => Ok(series_dtype),
-        crate::array_like::Materializes::To(_) | crate::array_like::Materializes::Refused(_) => {
+        crate::array_like::Materializes::Undecided
+        | crate::array_like::Materializes::To(_)
+        | crate::array_like::Materializes::Refused(_) => {
             Err(pyerr(volas_core::bitwise_dtype_error()))
         }
     }

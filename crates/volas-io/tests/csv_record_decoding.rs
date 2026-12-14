@@ -1,7 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::io::{self, Read};
 
-use volas_core::{datetime::epoch_text_to_ns, DataFrame, MemoryBudget, VolasError};
+use volas_core::{datetime::{epoch_text_to_ns, EpochUnit}, DataFrame, MemoryBudget, VolasError};
 use volas_io::{read_csv_table_from_reader, ReadCsvOptions};
 
 thread_local! {
@@ -50,10 +51,10 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
 #[test]
 fn epoch_parsing_is_exact_without_joining_digits() {
     for (unit, exact, sub_ns) in [
-        ("ns", "2.", "2.5"),
-        ("us", "0.002", "0.0025"),
-        ("ms", "0.000002", "0.0000025"),
-        ("s", "0.000000002", "0.0000000025"),
+        (EpochUnit::Nanoseconds, "2.", "2.5"),
+        (EpochUnit::Microseconds, "0.002", "0.0025"),
+        (EpochUnit::Milliseconds, "0.000002", "0.0000025"),
+        (EpochUnit::Seconds, "0.000000002", "0.0000000025"),
     ] {
         for (sign, multiplier) in [("", 1), ("-", -1)] {
             let exact_text = format!("{sign}{exact}{}0", "0".repeat(128 * 1024));
@@ -71,13 +72,13 @@ fn epoch_parsing_is_exact_without_joining_digits() {
         "+15e-1", "-15e-1", "-.5", "2.499999999999999999999999999999999999999",
         "9223372036854775807.4999", "-9223372036854775807.4999",
     ] {
-        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::PrecisionLoss(_))), "{text}");
+        assert!(matches!(epoch_text_to_ns(text, EpochUnit::Nanoseconds), Err(VolasError::PrecisionLoss(_))), "{text}");
     }
     for text in ["9223372036854775808", "-9223372036854775808"] {
-        assert!(matches!(epoch_text_to_ns(text, "ns"), Err(VolasError::Overflow(_))), "{text}");
+        assert!(matches!(epoch_text_to_ns(text, EpochUnit::Nanoseconds), Err(VolasError::Overflow(_))), "{text}");
     }
     for text in ["\u{1}🧪".repeat(64 * 1024), format!("9223372036854775808.{}", "0".repeat(128 * 1024))] {
-        let (error, peak) = measure(|| epoch_text_to_ns(&text, "ns"));
+        let (error, peak) = measure(|| epoch_text_to_ns(&text, EpochUnit::Nanoseconds));
         assert!(error.is_err());
         assert!(peak < 2048, "epoch error allocated {peak} live bytes");
     }
@@ -171,5 +172,58 @@ fn numeric_tokens_are_parsed_once_for_the_winning_candidate() {
             }
             (_, result) => panic!("unexpected CSV result for {tail} with {typing_bytes} bytes: {result:?}"),
         }
+    }
+}
+
+struct ShortReads<'a> {
+    remaining: &'a [u8],
+    max_bytes: usize,
+}
+
+impl Read for ShortReads<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let limit = self.max_bytes.min(output.len());
+        self.remaining.read(&mut output[..limit])
+    }
+}
+
+#[test]
+fn quote_errors_report_the_start_of_the_record_across_reads() {
+    for max_bytes in [1, 2, 7, 8192] {
+        let read = |remaining: &[u8], has_header| {
+            let reader = ShortReads { remaining, max_bytes };
+            let opts = ReadCsvOptions { has_header, ..Default::default() };
+            read_csv_table_from_reader(reader, &opts, MemoryBudget::host_default())?
+                .into_frame(&[], None)
+        };
+        for (tail, reason) in [
+            ("\"unterminated\r\n", "unterminated quoted field"),
+            ("\"a\"junk\r\n", "unexpected byte after closing quote"),
+        ] {
+            let input = format!("\u{feff}\r\nx\r\n\"first\r\nvalid\"\r\n\r\n{tail}");
+            assert!(matches!(
+                read(input.as_bytes(), true),
+                Err(VolasError::Value(message))
+                    if message == format!("bad CSV record: record 3 (line 6): {reason}")
+            ));
+        }
+        for (has_header, context) in [(true, "header"), (false, "record")] {
+            let input = b"\r\n\"unclosed";
+            assert!(matches!(
+                read(input, has_header),
+                Err(VolasError::Value(message)) if message == format!(
+                    "bad CSV {context}: record 1 (line 2): unterminated quoted field"
+                )
+            ));
+        }
+
+        let frame = read(b"\xef\xbb\xbfx\r\n\"line 1\r\nline \"\"2\"\"\"\r\nbare\"quote\r\"last\"", true).unwrap();
+        let values = frame.column("x").unwrap();
+        assert_eq!(frame.height(), 3);
+        assert_eq!(values.str_at(0), Some("line 1\r\nline \"2\""));
+        assert_eq!(values.str_at(1), Some("bare\"quote"));
+        assert_eq!(values.str_at(2), Some("last"));
+        let empty = read(b"\xef\xbb\xbf", false).unwrap();
+        assert_eq!((empty.height(), empty.width()), (0, 0));
     }
 }

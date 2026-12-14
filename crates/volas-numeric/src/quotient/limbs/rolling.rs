@@ -320,7 +320,7 @@ pub fn interpolate_linear_gap(
     a: f64,
     b: f64,
     out: &mut [f64],
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(), SpillExhausted> {
     if out.is_empty() {
         return Ok(());
@@ -333,8 +333,6 @@ pub fn interpolate_linear_gap(
         out.fill(a + 0.0);
         return Ok(());
     }
-    let unlimited = SpillBudget::new(u128::MAX);
-    let budget = budget.unwrap_or(&unlimited);
     let gap = (out.len() + 1) as u64;
     let tz = gap.trailing_zeros();
     let odd_gap = [gap >> tz];

@@ -479,12 +479,11 @@ impl<T: Element> Buffer<T> {
 
     /// Move this view onto a fresh allocation of its own, keeping its facts.
     pub(super) fn replace_storage(&mut self, values: Vec<T>) {
-        let len = values.len();
-        let alloc = Allocation::new(values);
         self.release_unique_storage();
-        self.ptr = alloc.ptr();
+        let (ptr, len, owner) = SharedAllocation::take_unique_vec(values);
+        self.ptr = ptr;
         self.len = len;
-        self.owner = Owner::Shared(SharedAllocation::from_vec_owner(alloc));
+        self.owner = Owner::Shared(owner);
         if self.nan_state() == super::IMMUTABLE_UNKNOWN {
             self.set_nan_state(super::UNKNOWN);
         }

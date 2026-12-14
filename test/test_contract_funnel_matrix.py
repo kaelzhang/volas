@@ -1,11 +1,7 @@
 """The f64-funnel contract matrix.
 
-The recurring contract gaps all had ONE root cause: the f64 funnel
-(`to_f64_vec` / `map_f64` / the row-major export) leaking into an API surface
-that should not ride the f64 channel for a str / datetime column. Fixing those
-reactively (one finding at a time) kept leaving un-audited siblings, so this
-module enumerates EVERY public funnel consumer and pins its classification, on
-BOTH a str and a datetime column:
+The matrix covers public operations that can pass through floating-point
+conversion. It checks each operation on both string and datetime columns.
 
   * ARITHMETIC      — a numeric-only op; must RAISE on str/datetime (no silent
                       0.0 / NaN / epoch funnel).
@@ -14,9 +10,7 @@ BOTH a str and a datetime column:
   * EXPLICIT_BOUNDARY — an explicit export/cast; WORKS, producing a typed
                       (object / datetime64) result, never a silent funnel.
 
-A new funnel consumer that is not listed here, or one that changes class, should
-break this matrix — that is the point. It is the regression guard that the
-audit's conclusions stay true.
+The manifest check requires each operation to declare its input and result contract.
 """
 
 import numpy as np

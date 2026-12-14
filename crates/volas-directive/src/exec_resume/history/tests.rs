@@ -232,7 +232,7 @@ fn checkpoint_admission_enforces_state_xor_raw_and_exact_column_set() {
     let sealed = crate::session_fixtures::capture(&df, &ema, 4, Default::default()).unwrap().unwrap();
     assert!(admits_checkpoint(&ema, &sealed));
     let mut mixed = sealed.clone();
-    mixed.raw = vec![("close".into(), col())];
+    mixed.raw = Box::new([("close".into(), col())]);
     assert!(!admits_checkpoint(&ema, &mixed));
     assert!(!admits_checkpoint(
         &ema,
@@ -613,7 +613,7 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
     assert!(Checkpoint::with_raw_in(binding.clone(), short_column.clone(), &mut volas_core::MemoryBudget::host_default()).is_err());
     let mut bad_cp =
         Checkpoint::with_raw_in(binding, vec![("close".into(), Column::f64(vec![1.0; 5]))], &mut volas_core::MemoryBudget::host_default()).unwrap();
-    bad_cp.raw = short_column;
+    bad_cp.raw = short_column.into_boxed_slice();
     assert!(replay_raw(&df, &ema, &bad_cp, None).unwrap().is_none());
     assert!(replay_raw_states(Frame::new(&df, &ws), &ema, &bad_cp, 9, true)
         .unwrap()
@@ -745,7 +745,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     ];
     assert!(Checkpoint::with_raw_in(raw_binding.clone(), duplicate.clone(), &mut volas_core::MemoryBudget::host_default()).is_err());
     let mut dup_col_cp = missing_col_cp;
-    dup_col_cp.raw = duplicate;
+    dup_col_cp.raw = duplicate.into_boxed_slice();
     assert!(replay_raw_in(
         Frame::live(&df_f64, &ws),
         &ema_close,
@@ -970,4 +970,31 @@ fn replay_anchored_prefix_includes_periodic_anchor_when_at_equals_last_row() {
         vec![spacing - 1],
         "periodic anchor at spacing - 1 must not be dropped when at == last_row"
     );
+}
+
+#[test]
+fn replay_reports_original_positions_of_packed_observations() {
+    let raw = DataFrame::new(
+        vec!["close".into()],
+        vec![Column::f64(vec![9., f64::NAN, f64::NAN, 8., f64::NAN, f64::NAN,
+            f64::NAN, 7., f64::NAN, f64::NAN, 1., 2.])],
+        None,
+    ).unwrap();
+    let live = LiveFrame::new(raw).unwrap();
+    let node = crate::bind_frame(&crate::parse("maxindex:4").unwrap(), &|n| n == "close").unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let point = Checkpoint::with_observations_in(
+        binding(&live, &node, 0, 10),
+        vec![("close".into(), Column::f64(vec![9., 8., 7.]))],
+        vec![0, 3, 7],
+        &mut budget,
+    ).unwrap();
+    let workspace = budget.workspace("checkpoint replay");
+    let frame = Frame::live(&live, &workspace);
+    let (tail, _, _, _) = replay_raw_in(frame, &node, &point, 12, None).unwrap().unwrap();
+    assert_eq!(tail.null_count(), 0);
+    assert_eq!(tail.as_f64(), Some([0.0, 3.0].as_slice()));
+    let (replayed, _) = replay_in(frame, &node, &point, 12, 0).unwrap().unwrap();
+    assert_eq!(replayed.null_count(), 0);
+    assert_eq!(replayed.as_f64(), Some([0.0, 3.0].as_slice()));
 }

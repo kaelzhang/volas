@@ -7,8 +7,8 @@ use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    ExpWindow, LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled,
-    decide_segment, exact_mean_from_csum, fits_scale, lossless_scale_exp,
+    LINEAR_SPAN, ScaleChoice, SegmentAction, charge, csum_from_scaled,
+    decide_segment, exact_mean_from_csum, fits_scale,
     pick_scale, segment_end,
 };
 
@@ -227,7 +227,6 @@ enum LinregMode<'a> {
 pub struct SlidingLinearState<'a> {
     budget: Option<BudgetRef<'a>>,
     mode: LinregMode<'a>,
-    bounds: ExpWindow<'a, true>,
     next_row: usize,
     seg_end: usize,
 }
@@ -251,7 +250,6 @@ impl<'a> SlidingLinearState<'a> {
 
     fn with_budget_ref(budget: Option<BudgetRef<'a>>) -> Self {
         Self {
-            bounds: ExpWindow::with_budget_ref(budget.clone()),
             budget,
             mode: LinregMode::Scaled { exp: 0, sum_y: Csum::default(), sum_xy: Csum::default() },
             next_row: usize::MAX,
@@ -302,7 +300,6 @@ impl<'a> SlidingLinearState<'a> {
                     return self.slide_one_values(seq, period, entering, leaving, self.seg_end, &window);
                 }
                 if seq < self.seg_end {
-                    self.bounds.try_advance(seq, period, if entering.is_finite() { entering } else { 0.0 })?;
                     return self.promote_wide_values(seq, period, seq.saturating_add(period), &window);
                 }
             }
@@ -330,7 +327,6 @@ impl<'a> SlidingLinearState<'a> {
             let p = period as f64;
             let has_in = entering.is_finite();
             let has_out = leaving.is_finite();
-            this.bounds.try_advance(i, period, if has_in { entering } else { 0.0 })?;
             match &mut this.mode {
                 LinregMode::Scaled { exp, sum_y, sum_xy } => {
                     charge(1);
@@ -380,8 +376,6 @@ impl<'a> SlidingLinearState<'a> {
         choice: ScaleChoice,
         window: &impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
-        let start = i + 1 - period;
-        self.bounds.try_rebuild(start, i, &|j| window(j - start))?;
         if let ScaleChoice::Common(exp) = choice {
             let (mut sum_y, mut sum_xy) = (Csum::default(), Csum::default());
             charge(period);
@@ -431,33 +425,6 @@ impl<'a> SlidingLinearState<'a> {
         self.seg_end = seg_end;
         self.next_row = i + 1;
         Ok(())
-    }
-
-    /// Current lossless units for an ordinary linear projection.
-    pub fn scale_exponent(&self) -> Option<i32> {
-        lossless_scale_exp(self.bounds.bounds())
-    }
-
-    /// Re-express `(sum_y, sum_xy)` as `Csum`s at `2^win_exp` in O(1).
-    pub fn try_scaled_sums_at(&self, win_exp: i32) -> Result<(Csum, Csum), SpillExhausted> {
-        match &self.mode {
-            LinregMode::Scaled { exp, sum_y, sum_xy } => {
-                let d = *exp - win_exp;
-                if d == 0 {
-                    return Ok((*sum_y, *sum_xy));
-                }
-                let shift_csum = |c: Csum| {
-                    let (h, l) = c.words();
-                    Csum::from_parts(shift(h, d), shift(l, d), c.is_exact())
-                };
-                Ok((shift_csum(*sum_y), shift_csum(*sum_xy)))
-            }
-            LinregMode::Wide { sum_y, sum_xy } => {
-                let (h1, l1) = sum_y.try_shifted_csum_words(win_exp)?;
-                let (h2, l2) = sum_xy.try_shifted_csum_words(win_exp)?;
-                Ok((Csum::from_parts(h1, l1, true), Csum::from_parts(h2, l2, true)))
-            }
-        }
     }
 
     /// Read the exact sums in their original units, borrowing existing expansions.

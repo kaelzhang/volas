@@ -84,17 +84,16 @@ fn natr_resume_can_smooth_a_lowered_atr_at_the_largest_period() {
     let low = [0.0, -f64::MAX, -f64::MAX];
     let close = [0.0, f64::MAX, f64::MAX];
     let seeded = VolatilityCodec::natr(1).capture([&high[..2], &low[..2], &close[..2]]).unwrap();
-    let mut words = Vec::new();
-    VolatilityCodec::natr(1).snapshot_bound(seeded, &mut words).unwrap();
+    let mut words = vec![0.0; VolatilityCodec::natr(1).bound_words()];
+    VolatilityCodec::natr(1).write_bound(seeded, &mut words).unwrap();
     // Rebind the captured lowered-ATR state to period = usize::MAX to exercise max-period smoothing.
     let largest = VolatilityCodec::natr(usize::MAX);
     let mut bound = words[..words.len() - 4].to_vec();
     bound.extend_from_slice(&[2.0, usize::MAX as f64, 0.0, 0.0]);
-    let mut block_state = largest.restore_bound(&bound).unwrap();
-    let mut out = [0.0; 1];
-    largest.advance_block(&mut block_state, [&high[2..], &low[2..], &close[2..]], &mut out).unwrap();
+    let mut block_state = largest.restore_typed(&bound).unwrap();
+    let out = [largest.advance_typed(&mut block_state, [high[2], low[2], close[2]], 1).unwrap()];
     assert_same_bits(&out, &[200.0]);
-    let mut single_state = largest.restore_bound(&bound).unwrap();
+    let mut single_state = largest.restore_typed(&bound).unwrap();
     let one = largest.advance(&mut single_state, [high[2], low[2], close[2]]).unwrap();
     assert_same_bits(&[one], &out);
     let mut next_block = vec![0.0; largest.bound_words()];

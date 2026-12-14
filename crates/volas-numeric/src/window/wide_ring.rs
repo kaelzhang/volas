@@ -21,7 +21,7 @@ use sparse::{SparseSum, EXPONENT_MARGIN};
 
 const COMPACT_TERMS: usize = 64;
 const WORK_TERMS: usize = COMPACT_TERMS + 1;
-const MAX_COUNT: u64 = 1 << 53;
+const MAX_COUNT: u64 = 1 << f64::MANTISSA_DIGITS;
 const COMPACT_BYTES: usize = WORK_TERMS * size_of::<Wide>();
 
 /// A numeric state could not be admitted or its storage could not be reserved.
@@ -29,6 +29,8 @@ const COMPACT_BYTES: usize = WORK_TERMS * size_of::<Wide>();
 pub enum WideWindowError {
     Invalid,
     Memory,
+    Capacity,
+    Allocation(usize),
 }
 
 impl From<SpillExhausted> for WideWindowError {
@@ -133,20 +135,27 @@ impl SlidingWideSum {
     /// `max_storage(window)` covers every admitted input. Smaller reservations
     /// can refuse wide advances before updating the FIFO or its active sum.
     pub fn try_new(window: usize, storage: usize) -> Result<Self, WideWindowError> {
-        let compact = Self::compact_storage(window).ok_or(WideWindowError::Invalid)?;
-        let maximum = Self::max_storage(window).ok_or(WideWindowError::Invalid)?;
+        if window == 0 || window as u64 > MAX_COUNT {
+            return Err(WideWindowError::Invalid);
+        }
+        let compact = Self::compact_storage(window).ok_or(WideWindowError::Capacity)?;
+        let maximum = Self::max_storage(window).ok_or(WideWindowError::Capacity)?;
+        std::alloc::Layout::array::<Wide>(window).map_err(|_| WideWindowError::Capacity)?;
         let sparse_bytes = storage
             .min(maximum)
             .checked_sub(compact)
             .ok_or(WideWindowError::Memory)?;
+        if sparse_bytes > isize::MAX as usize {
+            return Err(WideWindowError::Capacity);
+        }
         let mut values = Vec::new();
         values
             .try_reserve_exact(window)
-            .map_err(|_| WideWindowError::Memory)?;
+            .map_err(|_| WideWindowError::Allocation(window))?;
         let mut sum = WideSum::default();
-        sum.try_reserve(WORK_TERMS)?;
+        sum.try_reserve(WORK_TERMS).map_err(|_| WideWindowError::Allocation(WORK_TERMS))?;
         let mut sparse = SparseSum::default();
-        sparse.try_reserve_bytes(sparse_bytes)?;
+        sparse.try_reserve_bytes(sparse_bytes).map_err(|_| WideWindowError::Allocation(sparse_bytes))?;
         Ok(Self {
             window,
             values,

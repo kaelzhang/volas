@@ -176,11 +176,14 @@ Small states use 512-row spacing. Wider states increase the spacing to bound
 the total snapshot storage by the number of rows. Checkpoints also retain the
 states of finite-window children in a recursive expression. Cached
 recursive `mavp` and expressions containing it omit these periodic checkpoints and
-seal only where a history boundary needs it. A purely
-finite-window expression keeps only its terminal continuation states.
+seal only where a history boundary needs it. Finite-window checkpoints keep
+the inputs each stage needs for its next output. An observation window keeps
+participating inputs with their original row positions. A positional window
+keeps a physical suffix so missing rows still count. If the available history
+cannot prove a bounded replay, the operation raises a history error.
 Recovering terminal states for a slice advances only the periods used by the
-history and the replayed rows. A warm-up checkpoint stores raw inputs and can
-replay after a column replacement when both parts share a lossless dtype.
+history and the replayed rows. A warm-up checkpoint can replay after a column
+replacement when both parts share a lossless dtype.
 In Rust, cached directive execution and its continuation checkpoints are
 managed automatically by `volas::LiveFrame`.
 
@@ -263,14 +266,18 @@ except DirectiveSyntaxError as e:
     ...                          # message carries the line / column of the error
 ```
 
-A period is any integer its argument admits, but a directive must be one a frame can
-meet: its lookback — the rows before its first value, summed down its `@` operands —
-may not exceed the rows a frame holds (2⁶⁰ − 1 on a 64-bit build). A longer
-one raises `DirectiveValueError` when the directive is bound (`df[...]`, `exec`,
-`directive_lookback`, a `max_lookback` declaration); it never wraps into a short
-warm-up. Below that bound a period longer than the frame is the ordinary case: every
-row is missing until the frame has the rows, and what the frame carries for the
-column is sized by the rows it holds, not by the period.
+A directive's lookback is its history margin in rows, including the greatest
+lookback among its `@` operands. The total must fit within the frame row limit
+(2⁶⁰ − 1 on a 64-bit build). More raises `DirectiveValueError` when binding the
+directive for `df[...]`, `exec`, `directive_lookback`, or a `max_lookback`
+declaration. Periods within that limit can exceed the frame's current height.
+A kernel that requires a full window yields missing rows until that window is
+available. Its carried state is sized using the rows the frame actually holds.
+
+Warm-up depends on the output. The default KDJ lines use a 27-row lookback for
+retention and can publish at row zero from the bars available so far. Pivots
+publish on confirmation, which can come later than their lookback.
+`increase` and `repeat` can publish false before their windows are full.
 
 A name that is neither a column of the frame nor a built-in command raises
 `DirectiveValueError` too — not the `KeyError` pandas raises for a missing column —

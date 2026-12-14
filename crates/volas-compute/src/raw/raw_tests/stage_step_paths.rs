@@ -5,6 +5,7 @@
 //! change sums). The KAMA period bank continues every period of such prices as that
 //! period's own batch average over its rows does.
 
+use crate::raw::raw_tests::kernel_contract_matrix::{initial_with_retained_prices, step_with_retained_prices};
 use crate::raw::indicators as ind;
 
 fn ordinary() -> Vec<f64> {
@@ -44,7 +45,7 @@ fn every_stage_steps_to_its_batch_average() {
                     ).unwrap(),
                 );
                 let term = |i: usize| data[i];
-                let (mut own, mut chained) = (stage.initial(data.len(), 0).unwrap(), stage.chained_initial(data.len(), 0).unwrap());
+                let (mut own, mut chained) = (stage.initial(data.len(), 0).unwrap(), initial_with_retained_prices(&stage, data.len(), 0).unwrap());
                 let spill = volas_numeric::SpillBudget::new(1 << 20);
                 for row in 0..data.len() {
                     let mut next = vec![0.0; own.len()];
@@ -55,7 +56,7 @@ fn every_stage_steps_to_its_batch_average() {
                     }
                     own = next;
                     let mut next = vec![0.0; chained.len()];
-                    let got = stage.step_chained(row, data[row], &chained, &mut next, &spill).unwrap();
+                    let got = step_with_retained_prices(&stage, row, data[row], &chained, &mut next, &spill).unwrap();
                     if !got.is_some_and(|v| same(v, want[row])) {
                         faults.push(format!("{name} ma({period}, {matype}).step_chained at {row}: {got:?} != {}", want[row]));
                         break;

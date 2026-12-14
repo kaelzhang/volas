@@ -61,7 +61,7 @@ fn make_unseeded() -> FormingBar {
 
 fn make_empty_seed() -> FormingBar {
     let seed = f64_frame("volume", &[], Tz::Utc);
-    FormingBar::from_cumulated(TF, AggSpec::ohlcv(), &seed, &mut MemoryBudget::host_default()).unwrap()
+    restore_raw_period(TF, AggSpec::ohlcv(), &seed, &mut MemoryBudget::host_default()).unwrap()
 }
 
 fn make_open() -> FormingBar {
@@ -180,9 +180,9 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         ("open_bars range index", &empty_range, &one_range),
     ] {
         assert_same_error(
-            &format!("FormingBar::from_cumulated({label})"),
-            FormingBar::from_cumulated(TF, spec.clone(), empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
-            FormingBar::from_cumulated(TF, spec.clone(), non_empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
+            &format!("restore_raw_period({label})"),
+            restore_raw_period(TF, spec.clone(), empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
+            restore_raw_period(TF, spec.clone(), non_empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
         );
     }
 
@@ -232,8 +232,8 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
             let mut b2 = MemoryBudget::host_default();
             assert_same_error(
                 &format!("fold_batch({tag})"),
-                make_fb().fold_batch(empty_df, &Tz::Utc, Some("t"), &mut b1).map(|_| ()),
-                make_fb().fold_batch(non_empty_df, &Tz::Utc, Some("t"), &mut b2).map(|_| ()),
+                capture_batch(&mut make_fb(), empty_df, &Tz::Utc, Some("t"), &mut b1).map(|_| ()),
+                capture_batch(&mut make_fb(), non_empty_df, &Tz::Utc, Some("t"), &mut b2).map(|_| ()),
             );
             assert_eq!(b1.committed(), 0, "fold_batch({tag}) empty failure leaked budget");
 
@@ -241,11 +241,9 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
             let mut b4 = MemoryBudget::host_default();
             assert_same_error(
                 &format!("fold_batch_checked({tag})"),
-                make_fb()
-                    .fold_batch_checked(empty_df, &Tz::Utc, Some("t"), &mut b3, |_, _| Ok(()))
+                capture_checked(&mut make_fb(), empty_df, &Tz::Utc, Some("t"), &mut b3, |_, _| Ok(()))
                     .map(|_| ()),
-                make_fb()
-                    .fold_batch_checked(non_empty_df, &Tz::Utc, Some("t"), &mut b4, |_, _| Ok(()))
+                capture_checked(&mut make_fb(), non_empty_df, &Tz::Utc, Some("t"), &mut b4, |_, _| Ok(()))
                     .map(|_| ()),
             );
             assert_eq!(b3.committed(), 0, "fold_batch_checked({tag}) empty failure leaked budget");
@@ -338,29 +336,116 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
     );
     assert_same_error(
         "FormingBar::from_restored(utf8 volume)",
-        FormingBar::from_restored(TF, spec.clone(), empty_utf8_vol.clone(), t0, &mut MemoryBudget::host_default())
+        FormingBar::from_restored(TF, spec.clone(), empty_utf8_vol.clone(), t0, None, &mut MemoryBudget::host_default())
             .map(|_| ()),
-        FormingBar::from_restored(TF, spec.clone(), on_grid_utf8.clone(), t0, &mut MemoryBudget::host_default())
+        FormingBar::from_restored(TF, spec.clone(), on_grid_utf8.clone(), t0, None, &mut MemoryBudget::host_default())
             .map(|_| ()),
     );
 }
 
 #[test]
-fn from_cumulated_rejects_invalid_empty_raw_schemas() {
+fn restoration_rejects_invalid_empty_raw_schemas() {
     let spec = AggSpec::ohlcv();
 
     // Bad dtype on empty_raw_seed -> DType
     let bad_dtype_seed = utf8_frame("volume", &[], Tz::Utc);
-    let err = FormingBar::from_cumulated(TF, spec.clone(), &bad_dtype_seed, &mut MemoryBudget::host_default())
+    let err = restore_raw_period(TF, spec.clone(), &bad_dtype_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("utf8 volume empty_raw_seed must be rejected");
     assert!(matches!(err, VolasError::DType(_)), "expected DType, got {err:?}");
 
     // Non-DatetimeIndex on empty_raw_seed -> Value
     let bad_index_seed = range_f64_frame("volume", 0);
-    let err = FormingBar::from_cumulated(TF, spec.clone(), &bad_index_seed, &mut MemoryBudget::host_default())
+    let err = restore_raw_period(TF, spec.clone(), &bad_index_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("range-indexed empty_raw_seed must be rejected");
     assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err:?}");
 
+}
+
+fn restore_raw_period(
+    timeframe: TimeFrame,
+    spec: AggSpec,
+    data: &DataFrame,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<FormingBar> {
+    let key = match data.index().kind() {
+        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
+        _ => 0,
+    };
+    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
+}
+
+fn capture_checked(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
+) -> volas_core::Result<(DataFrame, bool)> {
+    let mut result = None;
+    bar.fold_batch_into(
+        &mut result, fine, tz, index_name, budget,
+        |_, name, value| check(name, value),
+        |result, rows, replaces, _| {
+            *result = Some((rows.try_clone()?, replaces));
+            Ok(())
+        },
+        |error| error,
+    )?;
+    Ok(result.expect("a nonempty fine batch publishes rows"))
+}
+
+fn capture_batch(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<(DataFrame, bool)> {
+    capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
+}
+
+#[test]
+fn rust_aggregation_entries_reject_explicit_unknown_columns() {
+    let frame = |labels: &[i64]| {
+        DataFrame::new(
+            vec!["volume".into()],
+            vec![Column::f64(vec![2.0; labels.len()])],
+            Some(Index::new(None, IndexKind::Datetime(labels.to_vec().into(), Tz::Utc)).unwrap()),
+        ).unwrap()
+    };
+    for labels in [&[][..], &[0][..]] {
+        let rows = frame(labels);
+        let spec = AggSpec::new(Agg::Last, [("volum".to_owned(), Agg::Sum)]);
+        assert!(matches!(Cumulator::from_frame(&rows, TF, spec.clone()),
+            Err(VolasError::Value(message)) if message.contains("\"volum\"")));
+        let mut budget = MemoryBudget::host_default();
+        assert!(matches!(FormingBar::from_restored(TF, spec, rows, 0, None, &mut budget),
+            Err(VolasError::Value(message)) if message.contains("\"volum\"")));
+        assert_eq!(budget.committed(), 0);
+    }
+    let only_volume = frame(&[0]);
+    let sum = cumulate(&only_volume, TF, &AggSpec::ohlcv()).unwrap();
+    assert_eq!(sum.column("volume").unwrap().as_f64().unwrap(), [2.0]);
+}
+
+#[test]
+fn an_explicit_override_for_an_absent_column_is_rejected_at_every_time_entry() {
+    for (name, agg) in [("typo", Agg::Max), ("open", Agg::First)] {
+        let mut spec = AggSpec::ohlcv();
+        spec.set(name, agg);
+        let expected = VolasError::Value(format!("aggregation spec: column {name:?} is not in the input frame"));
+        for stamps in [&[][..], &[0_i64][..]] {
+            let frame = f64_frame("close", stamps, Tz::Utc);
+            let mut budget = MemoryBudget::host_default();
+            assert_eq!(cumulate(&frame, TF, &spec).unwrap_err(), expected);
+            assert_eq!(aggregate_period(&frame, &spec, TF, &Tz::Utc).unwrap_err(), expected);
+            assert_eq!(FormingBar::seeded(TF, spec.clone(), &frame, &mut budget).err(), Some(expected.clone()));
+            let mut cumulator = Cumulator::new(TF, spec.clone());
+            assert_eq!(cumulator.append(&frame, &mut budget).unwrap_err(), expected);
+            assert_eq!(budget.committed(), 0);
+    }
+    }
 }

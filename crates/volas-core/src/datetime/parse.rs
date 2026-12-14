@@ -31,10 +31,9 @@ impl ParsedWall {
         }
     }
 
-    pub fn instant(&self, offset: i32) -> Result<i64> {
-        super::instant_wide(
-            self.civil.epoch_nanoseconds() + self.carry as i128 - offset as i128 * 1_000_000_000,
-        )
+    pub fn offset_floor(&self, offset: i32) -> i128 {
+        self.civil.epoch_nanoseconds() + i128::from(self.carry)
+            - i128::from(offset) * i128::from(super::NS_PER_SEC)
     }
 }
 
@@ -577,14 +576,13 @@ fn read_tokens(mut text: &str, mut tokens: &[Token<'_>], tz: &Tz) -> Result<Opti
                 Ok(wall) => wall,
                 Err(err) => return Some(Err(err)),
             };
-            let ns = match (fields.offset, fields.timestamp) {
-                (None, None) => tz.localize_with_carry(wall.civil, wall.carry),
-                (offset, _) => wall.instant(offset.unwrap_or(0) as i32),
+            let floor = match (fields.offset, fields.timestamp) {
+                (None, None) => tz.localize_text_floor(wall.civil, wall.carry),
+                (offset, _) => Ok(wall.offset_floor(offset.unwrap_or(0) as i32)),
             };
-            Some(match ns {
-                Ok(_) if fields.sub_ns => Err(super::sub_nanosecond_precision_loss()),
-                other => other,
-            })
+            Some(floor.and_then(|floor| {
+                super::TextInstant::from_floor(floor, fields.sub_ns)?.require_exact()
+            }))
         })();
         match parsed {
             Some(Ok(ns)) => return Ok(Some(ns)),

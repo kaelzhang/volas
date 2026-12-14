@@ -13,7 +13,7 @@ fn an_exact_float_epoch_does_not_allocate() {
 
 #[test]
 fn decimal_epoch_parsing_reads_digits_without_allocating() {
-    let (ns, calls, bytes) = measure(|| datetime::epoch_text_to_ns("1.25", "s").unwrap());
+    let (ns, calls, bytes) = measure(|| datetime::epoch_text_to_ns("1.25", datetime::EpochUnit::Seconds).unwrap());
     assert_eq!(ns, 1_250_000_000);
     assert_eq!(calls, 0, "{bytes} bytes allocated");
 }

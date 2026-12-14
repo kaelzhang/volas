@@ -2,7 +2,7 @@
 
 pub(crate) const HALF_WORDS: usize = 2;
 
-const MAX_EXACT_COUNT: u64 = 1u64 << 53;
+const MAX_EXACT_COUNT: u64 = 1u64 << f64::MANTISSA_DIGITS;
 
 pub(crate) fn encode_u64(value: u64) -> [f64; HALF_WORDS] {
     [f64::from(value as u32), f64::from((value >> 32) as u32)]

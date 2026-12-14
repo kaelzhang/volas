@@ -117,7 +117,7 @@ impl DataFrame {
         if let Some(name) = extra {
             return Err(VolasError::Value(format!(
                 "append: column {name:?} is not in the target frame — appended rows must \
-                 not introduce a new column (a missing column is NaN-padded; an extra one \
+                 not introduce a new column (a missing column is NA-padded; an extra one \
                  is rejected so data is never silently dropped)"
             )));
         }
@@ -252,9 +252,10 @@ impl DataFrame {
         prepared: PreparedRowAppend,
     ) {
         let added = plan.appended();
+        let index = prepared.publish(self, added != 0 || plan.replaces());
         match plan {
             RowPlan::Range(step) => {
-                if let PreparedFrameIndex::Range(staged) = prepared.index {
+                if let PreparedFrameIndex::Range(staged) = index {
                     if let Some(staged) = staged {
                         self.index = staged;
                     }
@@ -276,9 +277,9 @@ impl DataFrame {
                 let plan = tail.into_plan();
                 if plan.replaces() {
                     self.write_last_row(rows, 0, leads);
-                    self.commit_prepared_plan::<1>(rows, leads, plan, prepared);
+                    self.commit_prepared_plan::<1>(rows, leads, plan, index);
                 } else {
-                    self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
+                    self.commit_prepared_plan::<0>(rows, leads, plan, index);
                 }
             }
         }
@@ -311,7 +312,8 @@ impl DataFrame {
         budget: &mut crate::MemoryBudget,
     ) -> Result<()> {
         let prepared = self.prepare_plan_append_with_budget(rows, leads, &plan, budget)?;
-        self.commit_prepared_plan::<0>(rows, leads, plan, prepared);
+        let index = prepared.publish(self, plan.appended() != 0);
+        self.commit_prepared_plan::<0>(rows, leads, plan, index);
         Ok(())
     }
 
@@ -320,10 +322,10 @@ impl DataFrame {
         rows: &DataFrame,
         leads: bool,
         plan: AppendPlan<'_>,
-        prepared: PreparedRowAppend,
+        index: PreparedFrameIndex,
     ) {
         let added = plan.appended();
-        match prepared.index {
+        match index {
             PreparedFrameIndex::Unchanged => {}
             PreparedFrameIndex::InPlace(prepared) => {
                 Arc::get_mut(&mut self.index)

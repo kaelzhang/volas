@@ -75,7 +75,10 @@ impl Fresh<'_> {
                 .slice_rows(start, start + len, budget)
                 .map_err(pyerr),
             Derivation::NewSeries => {
-                let data = self.physical().data_slice(start, start + len).map_err(pyerr)?;
+                let data = self.physical().data_frame().map_err(pyerr)?;
+                let data = budget.transient(|scope| {
+                    data.slice_rows_in_budget(start, start + len, volas_core::SliceMode::ReadOnly, scope)
+                }).map_err(pyerr)?;
                 LiveFrame::new(data).map_err(pyerr)
             }
         }
@@ -144,28 +147,46 @@ impl PyDataFrame {
     /// series ([`Derivation::NewSeries`]); a time-frame frame's model is kept where the
     /// result is still one of its bars.
     pub(crate) fn derive_rows(&self, view: &Fresh, sel: &RowSel) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
+        self.derive_rows_in(view, sel, &mut MemoryBudget::host_default())
+    }
+
+    pub(crate) fn derive_rows_in(
+        &self,
+        view: &Fresh,
+        sel: &RowSel,
+        budget: &mut MemoryBudget,
+    ) -> PyResult<PyDataFrame> {
         let selection = sel.selection();
         let range = selection.contiguous_range();
         let (inner, mode) = match (range, selection) {
-            (Some((a, b)), _) => (view.contiguous_in(a, b, &mut budget)?, Derivation::Continue),
+            (Some((a, b)), _) => (view.contiguous_in(a, b, budget)?, Derivation::Continue),
             (None, RowSelection::Stride(stride)) => {
                 let (first, len, step) = stride.parts();
                 let physical = RowStride::new(view.range().0 + first, len, step);
-                let df = view.physical().take_data_stride(physical).map_err(pyerr)?;
+                let df = view.physical().take_data_stride_in_budget(physical, budget).map_err(pyerr)?;
                 (LiveFrame::new(df).map_err(pyerr)?, Derivation::NewSeries)
             }
             (None, RowSelection::Positions(p)) => {
                 let start = view.range().0;
+                let mut scope = budget.scope();
+                let RowSel::Positions(positions) = sel else {
+                    unreachable!("selection came from explicit positions");
+                };
+                let position_width = size_of::<usize>() as u128;
+                scope.charge_persistent(
+                    p.len(), positions.capacity() as u128 * position_width, "selected row positions",
+                ).map_err(pyerr)?;
                 let df = if start == 0 {
-                    view.physical().take_data(p)
+                    view.physical().take_data_in_budget(p, &mut scope)
                 } else {
-                    let mut physical =
-                        volas_core::reserve_rows(p.len(), "derived row positions").map_err(pyerr)?;
+                    scope.charge_persistent(
+                        p.len(), p.len() as u128 * position_width, "derived row positions",
+                    ).map_err(pyerr)?;
+                    let mut physical = volas_core::reserve_rows(p.len(), "derived row positions").map_err(pyerr)?;
                     physical.extend(p.iter().map(|&i| start + i));
-                    view.physical().take_data(&physical)
-                }
-                .map_err(pyerr)?;
+                    view.physical().take_data_in_budget(&physical, &mut scope)
+                }.map_err(pyerr)?;
+                scope.commit_net(p.len(), df.allocated_bytes(), "gathered frame bytes").map_err(pyerr)?;
                 (LiveFrame::new(df).map_err(pyerr)?, Derivation::NewSeries)
             }
         };
@@ -175,7 +196,7 @@ impl PyDataFrame {
         } else {
             TfDerivation::Relabel
         };
-        self.derive_frame_in(inner, mode, tf_rule, &mut budget)
+        self.derive_frame_in(inner, mode, tf_rule, budget)
     }
 }
 

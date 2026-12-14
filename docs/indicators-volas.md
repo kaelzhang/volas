@@ -114,8 +114,10 @@ to `50.0`.
 
 Before the first full `period_rsv` window, KDJ's RSV covers the bars available so far
 (the 通达信 convention: `LLV` / `HHV` of fewer bars than the period reduce what there is),
-so %K is seeded from real values from the very first bar. This differs from
-stock-pandas, which feeds an RSV of `0` into the first `period_rsv − 1` bars.
+so on complete input %K, %D, and %J can publish from the very first bar.
+The lookback used for bounded retention is `3 * period_rsv` rows (27 by
+default), independent of the first published row. Stock-pandas feeds an RSV
+of `0` into the first `period_rsv − 1` bars.
 
 ```
 kdj.k:<period_rsv>,<period_k>,<init_value>@<high>,<low>,<close>
@@ -803,7 +805,11 @@ ttm_squeeze.on:<period>,<bb_mult>,<kc_mult>@<high>,<low>,<close>
 John Carter's volatility-breakout indicator. `ttm_squeeze` is the momentum histogram — the
 linear regression over `period` of `close − ((HH+LL)/2 + SMA(close))/2`. `ttm_squeeze.on` is
 `1.0` while the market is "squeezed" (the Bollinger Bands sit inside the Keltner Channels —
-low volatility, a breakout is brewing), else `0.0`.
+low volatility, a breakout is brewing), else `0.0`. The flag compares the
+Bollinger and Keltner half-widths. Near the boundary it uses the exact
+comparison from the input prices and true ranges, including when the rounded
+widths coincide. A true tie gives `0.0`. A change of scale that preserves the
+input values' proportions preserves the flag.
 
 - **period?** `int >= 2`, default `20` (one-bar regression / squeeze is degenerate)
 - **bb_mult?** `float=2.0` The Bollinger σ multiplier (squeeze flag only).

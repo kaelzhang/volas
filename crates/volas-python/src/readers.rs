@@ -181,7 +181,7 @@ pub fn read_csv(
         ));
     }
     let epoch_unit = date_unit
-        .map(volas_io::EpochUnit::parse)
+        .map(volas_core::datetime::EpochUnit::parse)
         .transpose()
         .map_err(pyerr)?;
 

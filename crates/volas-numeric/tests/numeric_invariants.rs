@@ -117,15 +117,22 @@ fn quotient_sum_counts_spilled_wide_sum_bytes_in_budget() {
 fn sliding_linear_state_wide_promotion_updates_bounds() {
     use volas_numeric::window::SlidingLinearState;
 
-    let mut state = SlidingLinearState::default();
+    let spill = volas_numeric::SpillBudget::new(1 << 20);
+    let mut state = SlidingLinearState::with_budget(Some(&spill));
     let w3 = [1e-300, 1e-300, 1e-300, 1e-300];
     let w4 = [1e-300, 1e-300, 1e-300, 1e308];
     let w5 = [1e-300, 1e-300, 1e308, 1.0];
     state.try_step_stream(3, 4, 1e-300, None, |j| w3[j]).unwrap();
     state.try_step_stream(4, 4, 1e308, Some(1e-300), |j| w4[j]).unwrap();
-    assert_eq!(state.scale_exponent(), None, "seq=4 span exceeds 1074 bits");
+    state.with_sums(|sum, weighted| {
+        assert_eq!(sum.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 1e308);
+        assert_eq!(weighted.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 6e-300);
+    });
     state.try_step_stream(5, 4, 1.0, Some(1e-300), |j| w5[j]).unwrap();
-    assert_eq!(state.scale_exponent(), None, "seq=5 still holds 1e308 and 1e-300");
+    state.with_sums(|sum, weighted| {
+        assert_eq!(sum.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 1e308);
+        assert_eq!(weighted.try_divided_by_wide(volas_numeric::wide::Wide::of(1.0)).unwrap(), 1e308);
+    });
 }
 
 #[test]

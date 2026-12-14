@@ -97,7 +97,13 @@ fn export_uses_validity_without_scanning_nan_facts() {
     assert_eq!(floats.value(1).to_bits(), f64::NAN.to_bits());
     drop(a);
     assert_eq!(c.known_has_nan(), None);
-    let filled = c.fillna(7.).unwrap();
+    let fill = Column::f64(vec![7.0]);
+    let fill_missing = |source: &Column| {
+        use volas_core::column::selection::{Keep, Replacement, Selection};
+        Selection::new(source, Keep::ValidOrBeyondLimit { limit: None }, Replacement::Cell(&fill))
+            .unwrap().execute(&mut volas_core::MemoryBudget::host_default()).unwrap()
+    };
+    let filled = fill_missing(&c);
     assert_eq!(filled.as_f64().unwrap()[0].to_bits(), (-0f64).to_bits());
     assert_eq!(filled.as_f64().unwrap()[1].to_bits(), f64::NAN.to_bits());
     assert_eq!(ffi_helpers::column_to_arrow(&c).unwrap().null_count(), 0);
@@ -107,7 +113,7 @@ fn export_uses_validity_without_scanning_nan_facts() {
     let a = ffi_helpers::column_to_arrow(&nullable).unwrap();
     assert_eq!(a.null_count(), 1);
     assert!(a.is_null(1));
-    assert_eq!(nullable.fillna(7.).unwrap().get_f64(1), 7.);
+    assert_eq!(fill_missing(&nullable).get_f64(1), 7.);
 }
 
 /// `__arrow_c_schema__` describes a column by its dtype: no scan of the values for

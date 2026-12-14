@@ -473,7 +473,7 @@ mod tests {
             &one_ws,
             1 << 28,
             crate::raw::indicators::LinregLine::Value,
-            1.0,
+            1,
             &spill,
         )
         .unwrap();
@@ -907,5 +907,4 @@ mod tests {
 mod window_edge_contracts;
 
 #[cfg(test)]
-#[path = "window_work/remainder.rs"]
 mod composite_window_work;

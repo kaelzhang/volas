@@ -1,3 +1,4 @@
+use crate::raw::raw_tests::kernel_contract_matrix::{initial_with_retained_prices};
 use crate::raw::indicators::{self as ind, MaStage};
 
 const CLOSE: [f64; 10] = [1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0, 1.0, 2.0];
@@ -98,7 +99,7 @@ fn stage_initializers_respect_the_available_rows() {
     let rows = CLOSE.len();
     let ema = MaStage::ema(8192);
     let sma = MaStage::new(8192, 0).unwrap();
-    let unused = [ema.initial(rows, 0), sma.chained_initial(rows, 0)];
+    let unused = [ema.initial(rows, 0), initial_with_retained_prices(&sma, rows, 0)];
     assert!(
         unused.iter().all(Option::is_none),
         "cannot capture a seed or ring on {rows} rows: {:?}",

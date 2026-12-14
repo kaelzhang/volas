@@ -551,7 +551,7 @@ impl Column {
         let total_rows = parts
             .iter()
             .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
-            .ok_or_else(|| crate::materialization::reservation_error(parts.len(), "concatenated column bytes"))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("concatenated column bytes"))?;
         let segments: Vec<super::join::ColumnSegment<'_>> = stats::collect_rows(
             parts.iter().map(|part| super::join::ColumnSegment::Slice(part, 0..part.len())),
         )?;

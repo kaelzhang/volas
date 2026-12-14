@@ -381,6 +381,12 @@ impl Owned {
         let mut text = 0u128;
         let mut mask = false;
         for src in chunks {
+            if src.data_type() != dtype {
+                return Err(VolasError::Value(format!(
+                    "Arrow column chunks have mismatched types: {dtype:?} vs {:?}",
+                    src.data_type()
+                )));
+            }
             mask |= src.needs_validity(mode)?;
             if let Source::Text(layout) = source {
                 let bytes = match layout {
@@ -460,7 +466,7 @@ impl Owned {
                 CellSource::Bool => Values::Bool(values!()),
             },
             Source::Text(layout) => {
-                let bytes = addressable_text(rows, self.text)?;
+                let bytes = addressable_text(self.text)?;
                 let out = admitted.alloc_str_builder(slot, rows, 0, bytes, 0)?;
                 Values::Text(out, layout)
             }
@@ -643,12 +649,20 @@ fn copy_present<T: Copy>(
     Ok(())
 }
 
-fn addressable_text(len: usize, bytes: u128) -> Result<usize> {
-    usize::try_from(bytes).map_err(|_| {
-        VolasError::Memory(format!(
-            "cannot reserve {len} strings of {bytes} bytes: past the address space"
-        ))
-    })
+fn addressable_text(bytes: u128) -> Result<usize> {
+    usize::try_from(bytes).map_err(|_| volas_core::materialization::capacity_overflow("Arrow string payload"))
+}
+
+/// A UInt64 comparison probe preserves the unsigned value and ignores masked payloads.
+pub(crate) fn uint64_probe_at(data: &ArrayData, row: usize) -> Result<Option<u64>> {
+    let Some((leaf, index)) = align::leaf_row(data, row)? else {
+        return Ok(None);
+    };
+    let leaf = Leaf::Bytes(leaf, index);
+    if !leaf.present(FloatNaNMode::Preserve)? {
+        return Ok(None);
+    }
+    leaf.primitive::<UInt64Type, 8>(u64::from_ne_bytes).map(Some)
 }
 
 /// Offsets were checked during planning. Validate each present value's UTF-8 as it is copied.
@@ -707,13 +721,9 @@ mod tests {
     #[test]
     fn a_text_past_the_address_space_is_refused_before_any_reservation() {
         let past = usize::MAX as u128 + 1;
-        let error = super::addressable_text(1, past).unwrap_err().to_string();
-        assert!(
-            error.contains(&format!(
-                "cannot reserve 1 strings of {past} bytes: past the address space"
-            )),
-            "{error}"
-        );
+        let error = super::addressable_text(past).unwrap_err();
+        assert!(matches!(error, VolasError::Overflow(message)
+            if message == "cannot reserve Arrow string payload: capacity overflow"));
     }
 
     #[test]

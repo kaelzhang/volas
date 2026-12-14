@@ -3,6 +3,7 @@
 use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
 use volas_numeric::exact::{Csum, certified_comoment};
+use crate::raw::{exact_average::average_factors, indicators::FiniteKind};
 
 impl WindowSpec {
     pub(super) fn project_scalar_tail(self, math: Math, newest: Sample, clock: Clock, history_start: usize,
@@ -105,14 +106,9 @@ impl WindowSpec {
             return Some((numerator, [1; 2]));
         }
         if self.exact_width == 0 { return None; }
-        let half = self.period.div_ceil(2);
-        use crate::raw::indicators::FiniteKind;
-        match self.kind {
-            WindowKind::Average(FiniteKind::Sma) => Some((math.exact[0], [self.period, 1])),
-            WindowKind::Average(FiniteKind::Wma) => Some((math.exact[1], [half, self.period + usize::from(self.period.is_multiple_of(2))])),
-            WindowKind::Average(FiniteKind::Trima) => Some((math.exact[1], [half, self.period / 2 + 1])),
-            _ => None,
-        }
+        let WindowKind::Average(kind) = self.kind else { unreachable!("average window") };
+        let numerator = math.exact[usize::from(kind != FiniteKind::Sma)];
+        Some((numerator, average_factors(kind, self.period)))
     }
 
     pub(super) fn full_window(self, math: Math, newest: Sample, clock: Clock, first: impl FnOnce() -> usize) -> bool {
@@ -138,14 +134,7 @@ impl WindowSpec {
                 return Ok(None);
             }
             if let WindowKind::Reduction(reduction) = this.kind {
-                let minimum = match reduction {
-                    Reduction::Cov { ddof } | Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof.saturating_add(1),
-                    Reduction::Corr => 2,
-                    Reduction::Skew => 3,
-                    Reduction::Kurt => 4,
-                    _ => 1,
-                };
-                if math.len < minimum { return Ok(None); }
+                if math.len < reduction.minimum_observations() { return Ok(None); }
             }
             if matches!(this.kind, WindowKind::StandardDeviation { ddof, .. } if math.len <= ddof) {
                 return Ok(None);
@@ -164,7 +153,7 @@ impl WindowSpec {
             };
             let mean = || {
                 if nonfinite { return sum(); }
-                if this.signal_terms() { return math.exact[0].mean([math.len, 1]); }
+                if this.signal_terms() { return math.exact[0].mean(average_factors(FiniteKind::Sma, math.len)); }
                 if math.sums[0].is_exact() && math.sums[0].is_finite() { math.sums[0].mean(count) }
                 else if this.exact_width != 0 { math.exact[0].mean([math.len, 1]) }
                 else { crate::raw::indicators::exact_linear_window(rows().map(|value| (value, 1)), [math.len, 1]) }
@@ -215,26 +204,11 @@ impl WindowSpec {
                     if nonfinite || math.len <= ddof { return Ok(Some(f64::NAN)); }
                     if math.flat == this.period { return Ok(Some(0.0)); }
                     let sums = [math.sums[0], math.sums[1], math.sums[5]];
-                    let mut recovered = None;
-                    let recover = || crate::raw::indicators::exact_window_moment(rows(), math.len).1;
-                    let deviation = crate::raw::kernels::read_variance_statistic(
-                        &sums, math.len, ddof, 1, &|v, _| v.sqrt(),
-                        || {
-                            let moment = recover();
-                            recovered = Some(moment);
-                            Ok::<_, volas_core::VolasError>(moment)
-                        },
-                    )?;
-                    let scaled = deviation * multiplier;
-                    if volas_numeric::ieee::trusted(scaled.abs())
-                        || (scaled == 0.0 && recovered.is_none())
-                    {
-                        scaled
-                    } else {
-                        let moment = recovered.unwrap_or_else(recover);
-                        let length = Wide::of(count) * (math.len - ddof) as f64;
-                        ((moment / length).sqrt() * multiplier).value()
-                    }
+                    crate::raw::kernels::read_scaled_deviation(
+                        &sums, math.len, ddof, multiplier,
+                        || math.dispersion.try_readout(math.len, budget).map(|(_, moment)| moment)
+                            .map_err(|_| crate::admission::spill_error(workspace, "deviation recovery")),
+                    )?
                 }
                 WindowKind::Correlation => {
                     if nonfinite { return Ok(Some(f64::NAN)); }
@@ -257,8 +231,24 @@ impl WindowSpec {
                     });
                     crate::raw::indicators::vwma_recover_window(pairs, budget, workspace)?
                 }
-                WindowKind::LinearRegression(_) => {
-                    unreachable!("linear regression projects through budgeted recovery")
+                WindowKind::LinearRegression(line) => {
+                    use crate::raw::indicators::statistic::linreg_recovery::try_linreg_exact_with_unit;
+                    use crate::raw::indicators::LinregLine;
+                    if nonfinite { return Ok(Some(f64::NAN)); }
+                    if math.flat == this.period {
+                        let level = newest.values[0].expect("flat regression window");
+                        return Ok(Some(match line {
+                            LinregLine::Slope | LinregLine::Angle => 0.0,
+                            LinregLine::Intercept => level,
+                            LinregLine::Value | LinregLine::Forecast => 0.0 + level,
+                        }));
+                    }
+                    let quotient = || try_linreg_exact_with_unit(
+                        &math.exact[0].try_expansion(budget)?,
+                        &math.exact[1].try_expansion(budget)?,
+                        this.period, line, 1, budget,
+                    );
+                    quotient().map_err(|_| crate::admission::spill_error(workspace, "linear regression recovery"))?
                 }
                 WindowKind::CenterOfGravity => {
                     let total = math.sums[0];
@@ -281,8 +271,7 @@ impl WindowSpec {
                 WindowKind::Average(crate::raw::indicators::FiniteKind::Sma) => mean(),
                 WindowKind::Kama => math.kama.project().value(),
                 WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) => {
-                    let half = this.period.div_ceil(2);
-                    let factors = [half, this.period + usize::from(this.period.is_multiple_of(2))];
+                    let factors = average_factors(FiniteKind::Wma, this.period);
                     if nonfinite {
                         sum()
                     } else if this.signal_terms() {
@@ -299,8 +288,7 @@ impl WindowSpec {
                 }
                 WindowKind::Average(crate::raw::indicators::FiniteKind::Trima) => {
                     if nonfinite { return Ok(Some(sum())); }
-                    let inner = this.period.div_ceil(2);
-                    let outer = this.period - inner + 1;
+                    let [inner, outer] = average_factors(FiniteKind::Trima, this.period);
                     if this.signal_terms() { return Ok(Some(math.exact[1].mean([inner, outer]))); }
                     if math.flat == this.period {
                         return Ok(newest.values[0].map(crate::raw::kernels::canonical_zero));
@@ -328,27 +316,24 @@ impl WindowSpec {
                 }
                 WindowKind::Boll(times, line) => {
                     let flat = math.flat == this.period;
+                    let mut cached = None;
+                    let mut recover = || {
+                        if let Some(moment) = cached { return Ok(moment); }
+                        let moment = math.dispersion.try_readout(math.len, budget)
+                            .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))?;
+                        cached = Some(moment);
+                        Ok(moment)
+                    };
                     let (mean, std) = if nonfinite {
                         (sum(), f64::NAN)
                     } else if flat {
                         (newest.values[0].unwrap(), 0.0)
                     } else {
                         crate::raw::kernels::read_certified_mean_std(
-                            &[math.sums[0], math.sums[1], math.sums[5]],
-                            math.len,
-                            0,
-                            || {
-                                let mut variance = volas_numeric::window::UnanchoredVariance::with_budget(Some(budget));
-                                variance
-                                    .try_advance(math.len - 1, math.len, math.len, &|i| {
-                                        get(i).values[0].expect("full window")
-                                    })
-                                    .and_then(|()| variance.try_mean_and_moment())
-                                    .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))
-                            },
+                            &[math.sums[0], math.sums[1], math.sums[5]], math.len, 0, &mut recover,
                         )?
                     };
-                    crate::raw::indicators::project_bollinger(mean, std, times, line, rows(), this.period, flat)
+                    crate::raw::indicators::project_bollinger(mean, std, times, line, this.period, flat, recover)?
                 }
                 WindowKind::Reduction(reduction) => match reduction {
                     Reduction::Sum => sum(),
@@ -371,7 +356,6 @@ impl WindowSpec {
                         )?
                     }
                     Reduction::Cov { ddof } => {
-                        if ddof >= math.len { return Ok(None); }
                         if nonfinite { f64::NAN } else {
                             if [0, 2, 4, 7].iter().all(|&i| math.sums[i].is_exact()) {
                                 if let Some(centered) = certified_comoment(
@@ -394,14 +378,12 @@ impl WindowSpec {
                         }
                     }
                     Reduction::Corr => {
-                        if math.len < 2 { return Ok(None); }
                         if nonfinite { f64::NAN } else {
                             volas_numeric::moments::correlation_wide(pair_moments())
                         }
                     }
                     Reduction::Skew | Reduction::Kurt => {
                         let kurt = reduction == Reduction::Kurt;
-                        if math.len < if kurt { 4 } else { 3 } { return Ok(None); }
                         if nonfinite { f64::NAN } else {
                             let at = |i| auxiliary[i];
                             PowerSums::read(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)

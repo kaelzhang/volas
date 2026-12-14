@@ -55,36 +55,37 @@ fn quotient_projection_handles_halfway_subnormal_and_overflow() {
 fn interpolate_linear_gap_rounds_exact_rational_once() {
     let q = f64::from_bits(1);
     let mut empty = [];
-    interpolate_linear_gap(1.0, 2.0, &mut empty, None).unwrap();
+    let spill = SpillBudget::new(1 << 20);
+    interpolate_linear_gap(1.0, 2.0, &mut empty, &spill).unwrap();
 
     let mut same = [0.0; 2];
-    interpolate_linear_gap(-0.0, -0.0, &mut same, None).unwrap();
+    interpolate_linear_gap(-0.0, -0.0, &mut same, &spill).unwrap();
     assert!(same.iter().all(|v| v.to_bits() == 0.0_f64.to_bits()));
 
     let mut fwd = [0.0; 7];
-    interpolate_linear_gap(0.0, 4.0 * q, &mut fwd, None).unwrap();
+    interpolate_linear_gap(0.0, 4.0 * q, &mut fwd, &spill).unwrap();
     assert_eq!(fwd, [0.0, q, 2.0 * q, 2.0 * q, 2.0 * q, 3.0 * q, 4.0 * q]);
 
     let mut rev = [0.0; 7];
-    interpolate_linear_gap(4.0 * q, 0.0, &mut rev, None).unwrap();
+    interpolate_linear_gap(4.0 * q, 0.0, &mut rev, &spill).unwrap();
     assert_eq!(rev, [4.0 * q, 3.0 * q, 2.0 * q, 2.0 * q, 2.0 * q, q, 0.0]);
 
     let lo = -((1u64 << 52) as f64);
     let hi = ((1u64 << 52) + 1) as f64;
     let mut mid = [0.0; 1];
-    interpolate_linear_gap(lo, hi, &mut mid, None).unwrap();
+    interpolate_linear_gap(lo, hi, &mut mid, &spill).unwrap();
     assert_eq!(mid[0], 0.5);
-    interpolate_linear_gap(hi, lo, &mut mid, None).unwrap();
+    interpolate_linear_gap(hi, lo, &mut mid, &spill).unwrap();
     assert_eq!(mid[0], 0.5);
 
     let mut wide = [0.0; 3];
-    interpolate_linear_gap(-1e308, 1e308, &mut wide, None).unwrap();
+    interpolate_linear_gap(-1e308, 1e308, &mut wide, &spill).unwrap();
     assert_eq!(wide, [-5e307, 0.0, 5e307]);
 
     let mut inf_gap = [0.0; 1];
-    interpolate_linear_gap(f64::INFINITY, 1.0, &mut inf_gap, None).unwrap();
+    interpolate_linear_gap(f64::INFINITY, 1.0, &mut inf_gap, &spill).unwrap();
     assert_eq!(inf_gap[0], f64::INFINITY);
-    interpolate_linear_gap(f64::INFINITY, f64::NEG_INFINITY, &mut inf_gap, None).unwrap();
+    interpolate_linear_gap(f64::INFINITY, f64::NEG_INFINITY, &mut inf_gap, &spill).unwrap();
     assert!(inf_gap[0].is_nan());
 }
 
@@ -349,7 +350,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
     let all_zero_x = [Quotient::of(0.0), Quotient::of(0.0)];
     let nonzero_y = [q_ratio(1.0, 3.0, 0), q_ratio(1.0, 5.0, 0)];
     assert_eq!(
-        centered_quotient_ratio(all_zero_x.into_iter().zip(nonzero_y), Some(&budget)).unwrap(),
+        centered_quotient_ratio(all_zero_x.into_iter().zip(nonzero_y), &budget).unwrap(),
         0.0
     );
 
@@ -364,7 +365,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
         q_ratio(2.0, 7.0, 0),
     ];
     assert_eq!(
-        centered_quotient_ratio(odd_x.into_iter().zip(odd_y), Some(&budget)).unwrap(),
+        centered_quotient_ratio(odd_x.into_iter().zip(odd_y), &budget).unwrap(),
         2.0
     );
 
@@ -379,7 +380,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
         q_ratio(2.0, 5.0, 10),
     ];
     assert_eq!(
-        centered_quotient_ratio(cancel_left_x.into_iter().zip(cancel_left_y), Some(&budget))
+        centered_quotient_ratio(cancel_left_x.into_iter().zip(cancel_left_y), &budget)
             .unwrap(),
         2.0
     );
@@ -397,7 +398,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
     assert_eq!(
         centered_quotient_ratio(
             cancel_right_x.into_iter().zip(cancel_right_y),
-            Some(&budget)
+            &budget
         )
         .unwrap(),
         3.0
@@ -485,7 +486,7 @@ fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
         make_quotients(32, 0)
             .into_iter()
             .zip(make_quotients(32, 1000)),
-        Some(&b32),
+        &b32,
     )
     .unwrap();
     let cp32 = b32.peak_bytes();
@@ -496,7 +497,7 @@ fn hostile_distinct_denominators_stay_within_tree_cost_bound() {
         make_quotients(64, 0)
             .into_iter()
             .zip(make_quotients(64, 1000)),
-        Some(&b64),
+        &b64,
     )
     .unwrap();
     let cp64 = b64.peak_bytes();

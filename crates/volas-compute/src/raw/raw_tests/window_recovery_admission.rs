@@ -609,7 +609,7 @@ fn pass_output_respects_workspace_cap() {
     let tight = || workspace(16);
 
     assert!(matches!(
-        raw::linreg_pass_with(&data, 4, raw::LinregLine::Value, 0, false, &tight()),
+        raw::linreg_pass_with(&data, 4, raw::LinregLine::Value, false, &tight()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
@@ -645,18 +645,49 @@ fn squeeze_selected_residuals_respect_workspace_cap() {
     let low: Vec<f64> = (0..len).map(|i| 95.0 + i as f64).collect();
     let close: Vec<f64> = (0..len).map(|i| 100.0 + i as f64).collect();
     let positions: Vec<usize> = (0..len).map(|i| i * 2).collect();
-    let delta_live = (3 * len * size_of::<f64>()) as u64;
-    let tight = workspace(delta_live + 16);
-    assert!(matches!(
-        raw::ttm_squeeze_momentum_selected_with_workspace(
-            [&high, &low, &close],
-            period,
-            0,
-            &positions,
-            &tight
-        ),
-        Err(VolasError::Memory(_))
-    ));
+    let scatter = |source: &[f64]| {
+        let mut values = vec![0.0; 2 * len];
+        for (&row, &value) in positions.iter().zip(source) {
+            values[row] = value;
+        }
+        let validity = volas_core::Validity::from_valid_iter(2 * len, (0..2 * len).map(|row| row % 2 == 0)).unwrap();
+        volas_core::Column::f64_with(values, validity).unwrap()
+    };
+    let selected = [scatter(&high), scatter(&low), scatter(&close)];
+    let gathered = selected.each_ref().map(|column| {
+        positions.iter().map(|&row| {
+            assert!(column.is_valid(row));
+            column.get_f64(row)
+        }).collect::<Vec<_>>()
+    });
+    let bars = gathered.each_ref().map(Vec::as_slice);
+    let cap = (3 * len * size_of::<f64>() + 16) as u64;
+    let budget = MemoryBudget::with_cap(Some(cap));
+    let tight = budget.workspace("selected Squeeze residuals");
+    // Both extrema fit under the same headroom before residual admission begins.
+    let high_max = crate::raw::kernels::rolling_max_in(bars[0], period, &tight).unwrap();
+    let low_min = crate::raw::kernels::rolling_min_in(bars[1], period,
+        &tight.with_resident(high_max.capacity() as u128 * 8)).unwrap();
+    let resident = (high_max.capacity() + low_min.capacity()) as u128 * 8;
+    tight.check(len, resident + len as u128 * 8).unwrap();
+    drop((high_max, low_min));
+    let error = raw::ttm_squeeze_momentum_with_workspace(bars, period, &tight).unwrap_err();
+    assert!(matches!(error, VolasError::Memory(message) if message == format!("cannot reserve {period} selected Squeeze residuals: exceeds the memory budget of {cap} bytes")));
+    assert_eq!(budget.committed(), 0);
+
+    let expected = raw::ttm_squeeze_momentum_with_workspace(bars, period, &workspace(1 << 20)).unwrap();
+    assert!(expected[2 * (period - 1)..].iter().all(|value| value.is_finite()));
+    let output = crate::indicators::ttm_squeeze_momentum(
+        &selected[0], &selected[1], &selected[2], period, 0,
+        crate::IndicatorOptions::default(), &mut MemoryBudget::with_cap(Some(1 << 20)),
+    ).unwrap();
+    for (observation, (&row, &value)) in positions.iter().zip(&expected).enumerate() {
+        assert!(!output.is_valid(row + 1));
+        if observation >= 2 * (period - 1) {
+            assert!(output.is_valid(row));
+            assert_eq!(output.get_f64(row).to_bits(), value.to_bits());
+        }
+    }
 }
 
 #[test]
@@ -701,7 +732,7 @@ fn squeeze_wide_recovery_respects_spill_budget() {
     let tight = workspace(base_live + deque_bytes + ring_bytes + 64);
     assert!(
         matches!(
-            raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, &tight),
+            raw::ttm_squeeze_momentum_with_workspace([&high, &low, &close], period, &tight),
             Err(VolasError::Memory(_))
         ),
         "squeeze_momentum_wide must enforce SpillBudget on residual/total/ages heap spills"
@@ -709,7 +740,7 @@ fn squeeze_wide_recovery_respects_spill_budget() {
 
     let generous = workspace(1 << 20);
     let out =
-        raw::ttm_squeeze_momentum_with_workspace(&high, &low, &close, period, 0, &generous)
+        raw::ttm_squeeze_momentum_with_workspace([&high, &low, &close], period, &generous)
             .expect("generous workspace must succeed");
     assert_eq!(out.len(), len);
     assert!(out[len - 1].is_finite());
@@ -753,14 +784,14 @@ fn linreg_nonfinite_recovery_respects_spill_budget() {
     let tight = workspace(out_bytes + 64);
     assert!(
         matches!(
-            raw::linreg_pass_with(&data, period, raw::LinregLine::Value, 0, false, &tight),
+            raw::linreg_pass_with(&data, period, raw::LinregLine::Value, false, &tight),
             Err(VolasError::Memory(_))
         ),
         "linreg_nonfinite must enforce SpillBudget on SlidingLinearState"
     );
 
     let generous = workspace(1 << 20);
-    let out = raw::linreg_pass_with(&data, period, raw::LinregLine::Value, 0, false, &generous)
+    let out = raw::linreg_pass_with(&data, period, raw::LinregLine::Value, false, &generous)
         .expect("generous workspace must succeed");
     assert_eq!(out.len(), len);
     assert!(out[len - 1].is_finite());

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::{
     AdmittedPlan, AdmittedWorkspace, Column, KernelRow, PlanSlot, ReductionOptions, Result,
-    VolasError, classify_row, distinct_bytes, distinct_capacity,
+    classify_row, distinct_bytes, distinct_capacity,
 };
 
 #[derive(Clone)]
@@ -118,7 +118,7 @@ pub(super) fn distinct_values(source: &Column, window: usize, forward: usize, mi
     let capacity = distinct_capacity(rows, window);
     workspace.check(rows, distinct_bytes(capacity))?;
     let mut counts = HashMap::new();
-    counts.try_reserve(capacity).map_err(|_| VolasError::Memory("cannot reserve window distinct counts".into()))?;
+    counts.try_reserve(capacity).map_err(|_| volas_core::materialization::reservation_error(capacity, "window rows"))?;
     let observed = |row| classify_row(&[source], row, options.nan_policy) != KernelRow::Gap;
     let get = |row| (row < rows && observed(row)).then(|| source.get_f64(row));
     let mut out = admitted.alloc_vec(slot, rows)?;

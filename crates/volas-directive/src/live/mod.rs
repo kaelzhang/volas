@@ -30,11 +30,12 @@ pub use self::advance::CacheSession;
 pub use self::computed::StaleComputed;
 pub use self::derive::{Derivation, TfDerivation};
 pub use self::generation::{GenerationSpan, SourceGeneration, SourceHistory};
+pub use self::history::StageHistory;
 pub use self::history::{
-    Anchors, CarriedStates, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef,
+    AnchorView, Anchors, CarriedStates, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef,
     CompactionCheckpoint, History, Reach, ANCHOR_CHUNK_POINTS, ANCHOR_SPACING,
 };
-pub(crate) use self::lead::{lead_frame_in, lead_frame_metadata_bytes};
+pub(crate) use self::lead::lead_frame_in;
 pub use self::publish::{CachePublication, CacheStates, RawCheckpointRebind};
 pub use self::service::{CachedColumn, ResolvedColumn, ServiceError};
 pub use self::snapshot::{BoundStateWords, Carried, ComputedContinuation, LiveContinuation};
@@ -170,20 +171,43 @@ impl LiveFrame {
     /// and per-column continuation state, checkpoints, and anchors).
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> u128 {
-        let mut total = if let Some(lead) = &self.lead {
-            DataFrame::allocated_storage_bytes(
-                self.frame.columns().iter().chain(lead.columns()),
-                Some(self.frame.index().as_ref()),
-            )
-            .saturating_add(lead.metadata_bytes())
-        } else {
-            self.frame.allocated_bytes()
-        };
-        total = total.saturating_add(self.source.allocated_bytes());
-        for meta in self.computed.values() {
-            total = total.saturating_add(meta.retained_bytes());
+        Self::retained_components(
+            self.frame.columns(),
+            self.frame.index().as_ref(),
+            self.lead.as_ref(),
+            &self.source,
+            &self.computed,
+        )
+    }
+
+    pub(crate) fn materialized_lead_bytes(&self) -> u128 {
+        self.retained_bytes().saturating_add(lead::lead_frame_metadata_bytes(self.width()))
+    }
+
+    fn checked_retained_bytes(&self) -> Result<u128> {
+        let retained = self.retained_bytes();
+        if retained == u128::MAX {
+            return Err(volas_core::materialization::reservation_error(
+                self.height(), "live frame allocation identities",
+            ));
         }
-        total
+        Ok(retained)
+    }
+
+    fn retained_components<'a>(
+        columns: impl IntoIterator<Item = &'a Column>,
+        index: &'a volas_core::Index,
+        lead: Option<&'a lead::Lead>,
+        source: &generation::SourceDirectory,
+        computed: &SeededHashMap<Arc<str>, ComputedMeta>,
+    ) -> u128 {
+        let columns = columns.into_iter().chain(lead.into_iter().flat_map(lead::Lead::columns));
+        let data = DataFrame::allocated_storage_bytes(columns, Some(index));
+        computed.values().fold(
+            data.saturating_add(source.allocated_bytes())
+                .saturating_add(lead.map_or(0, lead::Lead::metadata_bytes)),
+            |bytes, meta| bytes.saturating_add(meta.retained_bytes()),
+        )
     }
 
     /// Bytes currently reserved by this live frame's RAII reservation handle
@@ -203,49 +227,52 @@ impl LiveFrame {
             .fold(0u128, u128::saturating_add)
     }
 
-    /// Admit peak capacity before mutation and settle to the remaining resident buffers.
-    pub(crate) fn with_staged_reservation<T, F>(
+    /// Prepare on an operation-local ledger, then settle before landing the result.
+    pub(crate) fn with_staged_reservation<P, T>(
         &mut self,
-        budget: &mut volas_core::MemoryBudget,
-        count: usize,
-        peak_bytes: u128,
+        budget: &mut MemoryBudget,
+        (count, peak_bytes, final_bytes): (usize, u128, u128),
         role: &'static str,
-        op: F,
-    ) -> volas_core::Result<T>
-    where
-        F: FnOnce(&mut Self, &mut volas_core::MemoryBudget) -> volas_core::Result<T>,
-    {
+        prepare: impl FnOnce(&mut Self, &mut MemoryBudget) -> Result<P>,
+        publish: impl FnOnce(&mut Self, P) -> T,
+    ) -> Result<T> {
         let owned = self.budget_owned_state_bytes(budget);
         let stage = self.reservation.stage_growth(
             budget, count, peak_bytes.saturating_sub(owned), role,
         )?;
-        let resident = self.retained_bytes().saturating_sub(owned);
+        let resident = self.checked_retained_bytes()?.saturating_sub(owned);
         let mut mutation = stage.mutation_budget(budget, resident);
-        match op(self, &mut mutation) {
-            Ok(result) => {
-                let retained = self.retained_bytes();
-                let credited = self.budget_owned_state_bytes(budget);
-                self.reservation.commit_stage(
-                    stage, retained.saturating_sub(credited), count, role,
-                )?;
-                Ok(result)
-            }
-            Err(error) => {
-                self.reservation.rollback_stage(stage);
-                Err(error)
-            }
-        }
+        let prepared = prepare(self, &mut mutation)?;
+        self.reservation.preflight_stage(stage, final_bytes, count, role)?.publish();
+        Ok(publish(self, prepared))
     }
 
     /// Attach the reservation for an independently retained derivative.
     pub(crate) fn finalize_derived(
         &mut self, budget: &mut volas_core::MemoryBudget,
     ) -> volas_core::Result<()> {
-        for meta in self.computed.values_mut() {
-            meta.mark_forked();
-        }
         self.note_append();
         self.sync_reservation(budget)
+    }
+
+    pub(super) fn adopt_reservation(
+        &mut self,
+        incoming: Option<volas_core::materialization::MemoryReservation>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        if let Some(incoming) = incoming.filter(|incoming| incoming.is_tracked_by(budget)) {
+            if self.reservation.bytes() != 0 {
+                return Err(VolasError::Value("live frame already has a reservation".into()));
+            }
+            self.reservation = incoming;
+        }
+        let owed = self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget));
+        let bytes = if self.reservation.is_tracked_by(budget) {
+            owed.max(self.reservation.bytes())
+        } else {
+            owed
+        };
+        self.reservation.try_resize(budget, self.height(), bytes, "live frame")
     }
 
     pub(super) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
@@ -253,11 +280,23 @@ impl LiveFrame {
         self.reservation.try_resize(budget, self.height(), owed, "live frame")
     }
 
-    pub(super) fn clone_untracked_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+    fn fork_computed_in(
+        &self,
+        inherited: bool,
+        budget: &mut MemoryBudget,
+    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
         let mut computed = SeededHashMap::default();
-        for (k, v) in &self.computed {
-            computed.insert(Arc::clone(k), v.forked_in(self.origin, budget)?);
+        volas_core::reserve_row_storage(self.computed.len(), "computed columns", |count| {
+            computed.try_reserve(count)
+        })?;
+        for (name, meta) in &self.computed {
+            computed.insert(Arc::clone(name), meta.forked_in(self.origin, inherited, budget)?);
         }
+        Ok(computed)
+    }
+
+    pub(super) fn clone_untracked_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let computed = self.fork_computed_in(true, budget)?;
         Ok(Self {
             frame: self.frame.try_clone()?,
             computed,
@@ -280,7 +319,8 @@ impl LiveFrame {
     ///
     /// Returns [`VolasError::Memory`] if cloning frame metadata or continuation state exceeds `budget`.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut cloned = budget.transient(|scope| self.clone_untracked_in(scope))?;
+        let mut workspace = budget.workspace("live clone").sub_budget(self.height(), 0)?;
+        let mut cloned = workspace.transient(|scope| self.clone_untracked_in(scope))?;
         cloned.finalize_derived(budget)?;
         Ok(cloned)
     }
@@ -456,6 +496,7 @@ impl LiveFrame {
         &self,
         start: usize,
         end: usize,
+        independent: bool,
         updates: Vec<(String, CompactionCheckpoint)>,
         budget: &mut volas_core::BudgetScope<'_>,
     ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
@@ -486,7 +527,10 @@ impl LiveFrame {
         }
         for (name, meta) in &self.computed {
             let valid = meta.valid_rows.saturating_sub(start).min(new_height);
-            let mut record = meta.forked_in(self.origin, budget)?;
+            let mut record = meta.clone();
+            if independent {
+                record.mark_forked();
+            }
             record.valid_rows = valid;
             if self.origin + meta.valid_rows != new_origin + valid || valid == 0 {
                 record.state = None;
@@ -505,6 +549,7 @@ impl LiveFrame {
             } else {
                 (Anchors::default(), None)
             };
+            record.forked_anchors = anchors.has_snapshot() && (independent || meta.forked_anchors);
             record.anchors = if meta.anchors.has_writer() && !anchors.has_snapshot() {
                 Anchors::with_writer_in(new_origin, new_height, budget)?
             } else {
@@ -614,6 +659,15 @@ impl LiveFrame {
                     }
                 }
             }
+            if meta.reach.history == History::Window
+                && record.checkpoint.as_ref().is_some_and(|point| {
+                    point.state.is_none()
+                        && point.binding().covered.end < new_origin.saturating_sub(meta.reach.lead())
+                })
+            {
+                record.checkpoint = None;
+                record.checkpoint_lead_rows = 0;
+            }
             record.pending = self.selection_point_in(
                 record
                     .pending
@@ -641,9 +695,10 @@ impl LiveFrame {
         let new_origin = self.origin + start;
         let new_height = end - start;
 
-        let mut live = budget.transient(|scope| -> Result<Self> {
+        let mut workspace = budget.workspace("live row selection").sub_budget(new_height, 0)?;
+        let mut live = workspace.transient(|scope| -> Result<Self> {
             let next_computed =
-                self.prepare_continued_columns(start, end, updates, scope)?;
+                self.prepare_continued_columns(start, end, true, updates, scope)?;
 
             let use_float_slab = new_height > 0
                 && self.frame.width() > 1
@@ -660,7 +715,7 @@ impl LiveFrame {
                     .checked_mul(self.frame.width())
                     .and_then(|v| lead_rows.checked_mul(raw).and_then(|l| v.checked_add(l)))
                     .ok_or_else(|| {
-                        volas_core::materialization::reservation_error(new_height, "float slab values")
+                        volas_core::materialization::capacity_overflow("float slab values")
                     })?;
                 let mut mat = MaterializationPlan::new("frame slice bytes", new_height);
                 let index_slot = mat.push(

@@ -44,6 +44,7 @@ pub(crate) mod history;
 pub(crate) mod initial_state;
 mod mavp;
 pub(crate) mod window_context;
+pub(crate) mod window_history;
 pub(crate) use mavp::{required_raw_from, values as mavp_values};
 #[cfg(all(test, volas_test_work))]
 mod projection_read_tests;

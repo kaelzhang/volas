@@ -368,9 +368,9 @@ impl Index {
             _ => 0,
         };
         let mut bytes = 0;
-        self.visit_growth_layout(
+        self.visit_growth_allocations(
             added, str_bytes, self.materializes_range(plan), false,
-            |_, _, grown| bytes += grown,
+            |part| bytes += part.publication_bytes,
         )?;
         Ok(bytes)
     }

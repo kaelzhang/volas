@@ -1,5 +1,6 @@
 mod aroon_reference;
 mod candidate_coverage;
+pub(crate) mod kernel_contract_matrix;
 
 pub(super) fn col_to_f64(col: volas_core::Column) -> Vec<f64> {
     (0..col.len())

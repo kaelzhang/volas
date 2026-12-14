@@ -61,7 +61,7 @@ impl StrBuffer {
     ) -> Result<Self> {
         let offsets_len = count
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(count, "string offsets"))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let offsets = admitted.alloc_repeat(slot, 0i64, offsets_len)?;
         Ok(StrBuffer {
             offsets: Buffer::from_vec(offsets),
@@ -316,6 +316,7 @@ impl StrBuffer {
 
     /// Bytes [`prepare_growth`](Self::prepare_growth) will require across offsets
     /// and UTF-8 data (`0` when both buffers are already prepared).
+    #[cfg(test)]
     pub(crate) fn growth_bytes(&self, rows: usize, bytes: usize, replaces: bool) -> Result<u128> {
         let cells = self.len();
         let last = if replaces && cells > 0 { cells - 1 } else { cells };
@@ -517,9 +518,9 @@ impl StrBufferBuilder {
     pub fn try_with_total(n: usize, data_bytes: u128) -> Result<Self> {
         let _offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let data_len = usize::try_from(data_bytes)
-            .map_err(|_| crate::materialization::reservation_error(n, "string bytes"))?;
+            .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
         crate::materialization::with_single_admitted(
             "string bytes",
             n,
@@ -537,7 +538,7 @@ impl StrBufferBuilder {
     pub(crate) fn try_with_capacities_admitted(n: usize, data_len: usize) -> Result<Self> {
         let offsets_len = n
             .checked_add(1)
-            .ok_or_else(|| crate::materialization::reservation_error(n, "string offsets"))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("string offsets"))?;
         let refused = |e| VolasError::Memory(format!("cannot reserve {n} strings of {data_len} bytes: {e}"));
         let mut offsets = Vec::new();
         offsets.try_reserve_exact(offsets_len).map_err(refused)?;
@@ -605,7 +606,7 @@ fn reserve_streaming<T>(
 ) -> Result<()> {
     let len = values.len();
     let required = len.checked_add(additional)
-        .ok_or_else(|| crate::materialization::reservation_error(additional, role))?;
+        .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
     if required > values.capacity() {
         let target = crate::materialization::growth_capacity(values.capacity(), required);
         budget.check_transient(

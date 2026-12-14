@@ -283,7 +283,7 @@ impl Index {
     }
 
     /// Validate positions for [`Index::take`] without reading the index labels.
-    pub(crate) fn validate_take(&self, idx: &[usize]) -> Result<()> {
+    pub(crate) fn validate_take(&self, idx: &[usize], budget: &crate::MemoryBudget) -> Result<()> {
         crate::bounds::check_positions(idx.iter().copied(), self.len(), "index selection position")?;
         // Every index already owns unique labels (and strictly increasing ones for
         // Datetime), so duplicate or misordered positions are rejected on the integer
@@ -291,19 +291,19 @@ impl Index {
         match &self.kind {
             IndexKind::Datetime(_, _) => {
                 if !idx.windows(2).all(|w| w[0] < w[1]) {
-                    if has_duplicate_positions(idx, self.len())? {
+                    if has_duplicate_positions(idx, self.len(), budget)? {
                         return Err(duplicate_label_error("datetime"));
                     }
                     return Err(datetime_order_error());
                 }
             }
             IndexKind::Str(_) => {
-                if has_duplicate_positions(idx, self.len())? {
+                if has_duplicate_positions(idx, self.len(), budget)? {
                     return Err(duplicate_label_error("str"));
                 }
             }
             IndexKind::Range { .. } | IndexKind::IntRange(_) | IndexKind::Int64(_) => {
-                if has_duplicate_positions(idx, self.len())? {
+                if has_duplicate_positions(idx, self.len(), budget)? {
                     return Err(duplicate_label_error("int64"));
                 }
             }
@@ -378,7 +378,7 @@ impl Index {
             IndexLabels::Str(values) => {
                 let payload = usize::try_from(str_payload)
                     .map_err(|_| {
-                    crate::materialization::reservation_error(rows, "string index labels")
+                    crate::materialization::capacity_overflow("string index labels")
                 })?;
                 let mut builder = admitted.alloc_str_builder(slot, rows, 0, payload, 0)?;
                 for &i in idx {
@@ -392,9 +392,12 @@ impl Index {
         Ok(Index::from_validated(name.clone(), ValidatedLabels { kind, order }))
     }
 
-    pub(super) fn take_validated(&self, idx: &[usize]) -> Result<Index> {
-        self.validate_take(idx)?;
-        let mut budget = crate::MemoryBudget::host_default();
+    pub(super) fn take_validated(
+        &self,
+        idx: &[usize],
+        budget: &mut crate::MemoryBudget,
+    ) -> Result<Index> {
+        self.validate_take(idx, budget)?;
         let role = self.growth_role();
         budget.check_transient(idx.len(), self.take_layout_for_count(idx.len()).buffer_kind().bytes(), role)?;
         let layout = self.take_layout(idx.iter().copied());
@@ -408,7 +411,7 @@ impl Index {
     }
 }
 
-fn has_duplicate_positions(idx: &[usize], domain: usize) -> Result<bool> {
+fn has_duplicate_positions(idx: &[usize], domain: usize, budget: &crate::MemoryBudget) -> Result<bool> {
     if idx.len() <= 1 {
         return Ok(false);
     }
@@ -418,13 +421,14 @@ fn has_duplicate_positions(idx: &[usize], domain: usize) -> Result<bool> {
     if idx.windows(2).all(|w| w[0] < w[1]) || idx.windows(2).all(|w| w[0] > w[1]) {
         return Ok(false);
     }
+    let role = "index selection positions";
     let total = idx.len();
-    crate::admit_hashset::<usize>(total, "index selection positions")?;
+    budget.check_transient(total, crate::hashset_table_bytes::<usize>(total), role)?;
     let mut seen = crate::SeededHashSet::default();
-    crate::materialization::grow_hashset(&mut seen, total, "index selection positions")?;
+    crate::grow_hashset_in_budget(budget, &mut seen, total, role)?;
     for &i in idx {
         if seen.len() == seen.capacity() {
-            crate::materialization::grow_hashset(&mut seen, total, "index selection positions")?;
+            crate::grow_hashset_in_budget(budget, &mut seen, total, role)?;
         }
         if !seen.insert(i) {
             return Ok(true);

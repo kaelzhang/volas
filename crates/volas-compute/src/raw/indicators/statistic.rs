@@ -10,26 +10,6 @@ pub(crate) use beta::{beta_step_at, BETA_STATE};
 // Statistic — rolling regression
 // ---------------------------------------------------------------------------
 
-/// Update the anchor recorded in a linear-regression checkpoint.
-/// Re-anchors when the window restarted or `row` enters a new `period`-sized block.
-///
-/// The absolute row index (`origin + i`) is part of the input contract for block-anchored
-/// kernels. Use the true `origin` to preserve the checkpoint's absolute block phase.
-#[inline(always)]
-pub(crate) fn block_anchor_step(
-    period: usize,
-    previous_observation: Option<usize>,
-    row: usize,
-    value: Option<f64>,
-    restarted: bool,
-    previous_anchor: f64,
-) -> (f64, bool) {
-    let first_in_block = previous_observation.is_none_or(|prev| prev / period != row / period);
-    let reanchor = restarted || (value.is_some() && first_in_block);
-    let k = if reanchor { value.unwrap_or(f64::NAN) } else { previous_anchor };
-    (k, reanchor)
-}
-
 /// Shared cross-block anchor predicate for dense (`positions == None`) and
 /// position-indexed (`positions == Some(...)`) sliding passes.
 #[inline(always)]
@@ -52,21 +32,15 @@ pub(crate) fn block_anchor_at(
     }
 }
 
-pub(crate) struct LinregRecovery {
+struct LinregRecovery {
     state: volas_numeric::window::SlidingLinearState<'static>,
     budget: std::sync::Arc<volas_numeric::SpillBudget>,
 }
 
-impl LinregRecovery {
-    pub(crate) fn live_bytes(&self) -> u128 {
-        self.budget.live_bytes()
-    }
-}
-
 /// Single-owner linear regression recovery and projection state machine shared by
-/// batch, streaming, and borrowed-checkpoint paths.
+/// batch recovery.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn linreg_step_and_project(
+fn linreg_step_and_project(
     slot: &mut Option<LinregRecovery>,
     period: usize,
     line: LinregLine,
@@ -165,16 +139,12 @@ pub(crate) fn linreg_step_and_project(
 fn linreg_fit_pass<const BOUNDED: bool>(
     data: &[f64],
     period: usize,
-    origin: usize,
-    selected: &[usize],
     workspace: &volas_core::materialization::AdmittedWorkspace,
     line: LinregLine,
 ) -> volas_core::Result<Vec<f64>> {
     let n = data.len();
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
-    if period < 2 || period > n
-        || origin.checked_add(n.max(selected.last().copied().unwrap_or(0))).is_none()
-    {
+    if period < 2 || period > n {
         return Ok(out);
     }
     let live = out.capacity() as u128 * 8;
@@ -247,9 +217,9 @@ fn linreg_sums_iter(
 
 /// Slide `(Σy, Σ age·y)` one step: every retained point ages by one (`Σ age·y` gains
 /// the old `Σy`), leaving points drop `age·y`, then `Σy` takes the entering point and
-/// drops the leaving ones. Shared by batch (`statistic.rs`) and resume (`resume/ring/update.rs`).
+/// drops the leaving ones.
 #[inline(always)]
-pub(crate) fn linreg_slide_step(
+fn linreg_slide_step(
     sum_y: &mut Csum,
     sum_xy: &mut Csum,
     entering: Option<f64>,
@@ -306,7 +276,7 @@ fn linreg_project_narrow(
         Ok::<_, volas_numeric::SpillExhausted>(exact)
     };
     linreg_recovery::try_linreg_exact_with_unit(
-        &expand(sum_y)?, &expand(sum_xy)?, period, line, 1.0, budget,
+        &expand(sum_y)?, &expand(sum_xy)?, period, line, 1, budget,
     )
 }
 
@@ -318,25 +288,21 @@ fn linreg_recover_project(
     budget: &volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     amort.with_sums(|sy, sxy| {
-        linreg_recovery::try_linreg_exact_with_unit(sy, sxy, period, line, 1.0, budget)
+        linreg_recovery::try_linreg_exact_with_unit(sy, sxy, period, line, 1, budget)
     })
 }
 
 /// Linear regression with prices known bounded when `bounded` is true.
-///
-/// `origin` is part of the input contract: it gives the absolute row index of `data[0]`
-/// and aligns batch, resume, and bounded slices on the same rows for bitwise comparison.
 pub fn linreg_pass_with(
     data: &[f64],
     period: usize,
     line: LinregLine,
-    origin: usize,
     bounded: bool,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if bounded {
-        linreg_fit_pass::<true>(data, period, origin, &[], workspace, line)
+        linreg_fit_pass::<true>(data, period, workspace, line)
     } else {
-        linreg_fit_pass::<false>(data, period, origin, &[], workspace, line)
+        linreg_fit_pass::<false>(data, period, workspace, line)
     }
 }

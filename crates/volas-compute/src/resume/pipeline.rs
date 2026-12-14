@@ -1,7 +1,7 @@
 //! Typed stage graphs and transactional owned advancement.
 
 use super::activity::{Deferred, RowInput};
-use super::ring::{WindowSpec, WindowUpdate};
+use super::ring::{WindowGrowth, WindowSpec, WindowUpdate};
 #[cfg(test)]
 use super::IndicatorKernel;
 use super::{
@@ -288,32 +288,38 @@ pub(super) enum Update {
     Streak(Streak),
     GainLoss(GainLossActivity),
     Momentum(Momentum),
-    Window(WindowSpec, WindowUpdate),
+    Window(WindowSpec, WindowUpdate, Option<WindowGrowth>),
 }
 
 impl Update {
-    pub(super) fn commit(self, state: &mut StageState) {
+    pub(super) fn allocated_bytes(&self) -> u128 {
         match self {
-            Self::Hold => {}
-            Self::Smooth(stages) => *state = StageState::Smooth(stages),
-            Self::Mama(activity) => *state = StageState::Mama(activity),
-            Self::Initialized(stage) => *state = StageState::Initialized(stage),
-            Self::Streak(streak) => *state = StageState::Streak(streak),
-            Self::GainLoss(activity) => *state = StageState::GainLoss(activity),
-            Self::Momentum(activity) => *state = StageState::Momentum(activity),
-            Self::Window(spec, update) => {
-                let StageState::Window(window) = state else {
-                    unreachable!()
-                };
-                window.commit_pending(spec, update);
+            Self::Window(_, _, Some(growth)) => growth.allocated_bytes(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn commit(&mut self, state: &mut StageState) {
+        match (self, state) {
+            (Self::Hold, _) => {}
+            (Self::Smooth(next), StageState::Smooth(state)) => *state = *next,
+            (Self::Mama(next), StageState::Mama(state)) => state.clone_from(next),
+            (Self::Initialized(next), StageState::Initialized(state)) => *state = *next,
+            (Self::Streak(next), StageState::Streak(state)) => *state = *next,
+            (Self::GainLoss(next), StageState::GainLoss(state)) => state.clone_from(next),
+            (Self::Momentum(next), StageState::Momentum(state)) => *state = *next,
+            (Self::Window(spec, update, growth), StageState::Window(window)) => {
+                window.install_extent(growth.take());
+                window.commit_pending(*spec, *update);
             }
+            _ => unreachable!("a staged update matches the state it was prepared from"),
         }
     }
 }
 
 struct Pending {
     update: Update,
-    last: Option<usize>,
+    last: Option<Option<usize>>,
 }
 
 impl Pipeline {
@@ -466,8 +472,9 @@ impl Pipeline {
                 }
             }
         }
-        let mut pending: [Option<Pending>; MAX_STAGES] = std::array::from_fn(|_| None);
+        let mut pending = [const { Pending { update: Update::Hold, last: None } }; MAX_STAGES];
         let result = spec.advance(input, options, |index, stage, values| {
+            let pending = &mut pending[index];
             let local = IndicatorCursor {
                 last_observation: self.stages[index].last,
                 ..cursor
@@ -485,15 +492,14 @@ impl Pipeline {
                         values[0],
                         options.window_clock,
                     ) {
-                        pending[index] = Some(Pending {
-                            update: Update::Hold,
-                            last: Some(absolute),
-                        });
+                        pending.update = Update::Hold;
+                        pending.last = Some(Some(absolute));
                         return Ok(output);
                     }
                 }
             }
-            let (update, output) = preview(
+            let output = preview(
+                &mut pending.update,
                 &self.stages[index].state,
                 stage,
                 local,
@@ -503,32 +509,13 @@ impl Pipeline {
                 workspace,
                 resident,
             )?;
-            if let Update::Window(window_spec, _) = update {
-                let StageState::Window(window) = &mut self.stages[index].state else {
-                    unreachable!()
-                };
-                let needed = window_spec.for_prefix(absolute + 1 - cursor.history_start);
-                if window.needs_extent(needed) {
-                    resident -= window.allocated_bytes();
-                    let storage = workspace.with_resident(resident);
-                    window.reserve_extent(needed, &storage)?;
-                    resident += window.allocated_bytes();
-                }
-            }
-            pending[index] = Some(Pending {
-                update,
-                last: if stage.observes(values) {
-                    Some(absolute)
-                } else {
-                    local.last_observation
-                },
-            });
+            resident += pending.update.allocated_bytes();
+            pending.last = Some(if stage.observes(values) { Some(absolute) } else { local.last_observation });
             Ok(output)
         })?;
-        for (stage, pending) in self.stages.iter_mut().zip(pending) {
-            let Pending { update, last } = pending.expect("all stages are evaluated");
-            update.commit(&mut stage.state);
-            stage.last = last;
+        for (stage, pending) in self.stages.iter_mut().zip(&mut pending) {
+            pending.update.commit(&mut stage.state);
+            stage.last = pending.last.expect("all stages are evaluated");
         }
         Ok(result)
     }
@@ -620,16 +607,14 @@ impl Pipeline {
                 &spill,
                 workspace,
             )?;
-            if window.needs_extent(needed) {
-                let storage = workspace.with_resident(resident - window.allocated_bytes());
-                window.reserve_extent(needed, &storage)?;
-            }
-            pending = Some(update);
+            let growth = window.stage_extent(needed, workspace, resident)?;
+            pending = Some((update, growth));
             Ok(output)
         })?;
         if let Some(prices) = flat {
             window.advance_full_flat_pair(absolute, prices);
-        } else if let Some(update) = pending {
+        } else if let Some((update, growth)) = pending {
+            window.install_extent(growth);
             window.commit_pending(window_spec, update);
         }
         if result.0 {
@@ -682,6 +667,7 @@ fn stage_allocated_bytes(state: &StageState) -> u128 {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn preview(
+    candidate: &mut Update,
     state: &StageState,
     spec: StageSpec,
     cursor: IndicatorCursor,
@@ -690,7 +676,8 @@ pub(super) fn preview(
     options: IndicatorOptions,
     workspace: &AdmittedWorkspace,
     resident: u128,
-) -> super::StepResult<(Update, Option<Projection>)> {
+) -> super::StepResult<Option<Projection>> {
+    *candidate = Update::Hold;
     if let (StageState::Window(window), StageSpec::Window(spec)) = (state, spec) {
         let spill = crate::admission::admit_wide_spill(spec.period, workspace, resident)?;
         let Some(update) = window.preview(
@@ -704,7 +691,7 @@ pub(super) fn preview(
             workspace,
         )?
         else {
-            return Ok((Update::Hold, None));
+            return Ok(None);
         };
         let output = window.project_pending(
             window.storage_spec(spec),
@@ -714,12 +701,15 @@ pub(super) fn preview(
             &spill,
             workspace,
         )?;
-        return Ok((Update::Window(spec, update), output));
+        let needed = spec.for_prefix(row + 1 - cursor.history_start);
+        let growth = window.stage_extent(needed, workspace, resident)?;
+        *candidate = Update::Window(spec, update, growth);
+        return Ok(output);
     }
     let Some(value) = values[0] else {
-        return Ok((Update::Hold, None));
+        return Ok(None);
     };
-    let (update, value) = match (state, spec) {
+    let value = match (state, spec) {
         (StageState::Smooth(stages), StageSpec::Smooth { .. }) => {
             let mut stages = *stages;
             let result = super::borrowed::advance_smooth(
@@ -730,7 +720,8 @@ pub(super) fn preview(
                 options.recursive_clock,
                 options.nan_policy,
             )?;
-            (Update::Smooth(stages), result)
+            *candidate = Update::Smooth(stages);
+            result
         }
         (StageState::Smooth(stages), StageSpec::MassCascade) => {
             let mut stages = *stages;
@@ -741,18 +732,21 @@ pub(super) fn preview(
                 options.recursive_clock,
                 options.nan_policy,
             )?;
-            (Update::Smooth(stages), value)
+            *candidate = Update::Smooth(stages);
+            value
         }
         (StageState::Streak(state), StageSpec::Streak) => {
             let mut next = *state;
             let output = next.advance(value);
-            (Update::Streak(next), Some(Projection::value(output)))
+            *candidate = Update::Streak(next);
+            Some(Projection::value(output))
         }
         (StageState::Initialized(state), StageSpec::Initialized { .. }) => {
             let mut next = *state;
             let output =
                 next.advance_from(row, value, options.recursive_clock, cursor.history_start);
-            (Update::Initialized(next), output.map(Projection::value))
+            *candidate = Update::Initialized(next);
+            output.map(Projection::value)
         }
         (StageState::Mama(activity), StageSpec::Mama) => {
             let mut activity = activity.clone();
@@ -761,22 +755,25 @@ pub(super) fn preview(
                     Ok(value) => value.map(|wide| Projection::wide(wide.value(), wide)),
                     Err(_) => return Err(super::StepError::RescaleDeclined),
                 };
-            (Update::Mama(activity), result)
+            *candidate = Update::Mama(activity);
+            result
         }
         (StageState::Momentum(activity), StageSpec::Momentum(_)) => {
             let mut activity = *activity;
             let result = activity.advance(row, values, options)?;
-            (Update::Momentum(activity), result.map(Projection::value))
+            *candidate = Update::Momentum(activity);
+            result.map(Projection::value)
         }
         (StageState::GainLoss(activity), StageSpec::GainLoss(codec)) => {
             let mut activity = activity.clone();
             let result =
                 activity.advance(codec, value, elapsed(cursor, row, options.recursive_clock));
-            (Update::GainLoss(activity), result.map(Projection::value))
+            *candidate = Update::GainLoss(activity);
+            result.map(Projection::value)
         }
         _ => unreachable!("typed pipeline stage matches its specification"),
     };
-    Ok((update, value))
+    Ok(value)
 }
 
 pub(super) fn mass_ratio(

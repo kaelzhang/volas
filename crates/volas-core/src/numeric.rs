@@ -249,7 +249,7 @@ pub fn binary_supertype(a: DType, b: DType) -> DType {
 
 /// The float64 integer range: every integer with `|x| <= 2^53` is exactly
 /// representable, and so are all its neighbours.
-pub const F64_EXACT_INT: u64 = 1 << 53;
+pub const F64_EXACT_INT: u64 = 1 << f64::MANTISSA_DIGITS;
 
 /// Whether integer `x` may enter float64 math (`|x| <= 2^53`).
 #[inline]

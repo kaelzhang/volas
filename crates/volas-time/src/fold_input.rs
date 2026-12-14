@@ -294,7 +294,7 @@ impl<'f, 'r> AdmittedAppend<'f, 'r> {
         Ok(ReservedAppend {
             frame,
             rows,
-            prepared: Some((plan, prepared)),
+            prepared: (plan, prepared),
         })
     }
 }
@@ -303,22 +303,13 @@ impl<'f, 'r> AdmittedAppend<'f, 'r> {
 pub(crate) struct ReservedAppend<'f, 'r> {
     frame: &'f mut DataFrame,
     rows: &'r DataFrame,
-    prepared: Option<(RowPlan<'r>, PreparedRowAppend)>,
+    prepared: (RowPlan<'r>, PreparedRowAppend),
 }
 
 impl ReservedAppend<'_, '_> {
-    pub(crate) fn land(mut self) {
-        let (plan, prepared) = self.prepared.take().unwrap();
-        self.frame
-            .commit_prepared_rows(self.rows, true, plan, prepared);
-    }
-}
-
-impl Drop for ReservedAppend<'_, '_> {
-    fn drop(&mut self) {
-        if self.prepared.is_some() {
-            self.frame.finish_growth();
-        }
+    pub(crate) fn land(self) {
+        let (plan, prepared) = self.prepared;
+        self.frame.commit_prepared_rows(self.rows, true, plan, prepared);
     }
 }
 

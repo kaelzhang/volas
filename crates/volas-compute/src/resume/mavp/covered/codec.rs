@@ -196,9 +196,7 @@ impl IndicatorCodec {
             if requested.next_if_eq(&cursor.next_row).is_some() {
                 let width = state.word_len(specs, cursor);
                 points.try_capture(cursor.next_row, width, |words| {
-                    let start = words.len();
-                    words.resize(start + width, 0.0);
-                    state.write(specs, &self.binding, cursor, &mut words[start..]);
+                    state.write(specs, &self.binding, cursor, words);
                 })?;
             }
         }

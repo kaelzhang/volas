@@ -1,15 +1,17 @@
 //! Prove which outputs can be recomputed from a retained suffix.
 
+use crate::operands::Frame;
+
 use std::borrow::Cow;
 
 use volas_core::{Column, DataFrame, MemoryBudget, Result};
 use volas_compute::{Clock, IndicatorOptions};
 
-use crate::exec::{execute_with_resident_in, operand};
+use crate::exec::operand;
 use crate::spec::History;
 use crate::types::{Ast, Bound, BoundNode, Command, Node};
 
-fn kernel_uses_observations(
+pub(super) fn kernel_uses_observations(
     kernel: Option<&volas_compute::resume::IndicatorKernel>,
     cmd: &Command<Bound>,
     options: IndicatorOptions,
@@ -20,7 +22,7 @@ fn kernel_uses_observations(
     )
 }
 
-fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions) -> bool {
+pub(super) fn uses_observations(cmd: &Command<Bound>, options: IndicatorOptions) -> bool {
     let kernel = super::recurrence::kernel(&super::bound(cmd)).ok().flatten();
     kernel_uses_observations(kernel.as_ref(), cmd, options)
 }
@@ -41,40 +43,46 @@ pub(crate) fn needs_observation_prefix(node: &BoundNode, options: IndicatorOptio
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProofInput<'a> {
+    df: &'a DataFrame,
+    slots: &'a [Column],
+    origin: usize,
+    options: IndicatorOptions,
+    resident: u128,
+}
+
 /// The first row whose value and validity agree with a full-history evaluation.
 /// An operand's synthetic warm-up cannot count toward its consumer's window.
 fn exact_from(
-    df: &DataFrame,
+    input: ProofInput<'_>,
     node: &BoundNode,
     rows: std::ops::Range<usize>,
     extra: usize,
-    options: IndicatorOptions,
-    resident: u128,
     budget: &mut MemoryBudget,
 ) -> Result<usize> {
     Ok(match node {
-        Node::Unary { operand, .. } => exact_from(df, operand, rows, extra, options, resident, budget)?,
+        Node::Unary { operand, .. } => exact_from(input, operand, rows, extra, budget)?,
         Node::Binary { left, op, right } => {
-            let left = exact_from(df, left, rows.clone(), extra, options, resident, budget)?;
-            let right = exact_from(df, right, rows, extra, options, resident, budget)?;
+            let left = exact_from(input, left, rows.clone(), extra, budget)?;
+            let right = exact_from(input, right, rows, extra, budget)?;
             left.max(right).saturating_add(op.lookback())
         }
         _ => match super::as_command(node) {
-            Some(cmd) => command_exact_from(df, &cmd, rows, extra, options, resident, budget)?,
+            Some(cmd) => command_exact_from(input, &cmd, rows, extra, budget)?,
             None => rows.start,
         },
     })
 }
 
 fn command_exact_from(
-    df: &DataFrame,
+    input: ProofInput<'_>,
     cmd: &Command<Bound>,
     rows: std::ops::Range<usize>,
     extra: usize,
-    options: IndicatorOptions,
-    mut resident: u128,
     budget: &mut MemoryBudget,
 ) -> Result<usize> {
+    let ProofInput { df, slots: slot_columns, origin, options, mut resident } = input;
     if cmd.args.spec.history(&cmd.args.values) == History::Recursive {
         return Ok(usize::MAX);
     }
@@ -83,7 +91,7 @@ fn command_exact_from(
     let end = rows.end;
     for slot in slots.clone() {
         if let Some(node) = operand(&cmd.series, slot) {
-            first = first.max(exact_from(df, node, rows.clone(), 0, options, resident, budget)?);
+            first = first.max(exact_from(input, node, rows.clone(), 0, budget)?);
         }
     }
     let prior = cmd.args.spec.lookback_of(&cmd.args.values);
@@ -101,11 +109,16 @@ fn command_exact_from(
     for slot in slots.clone() {
         let column = match operand(&cmd.series, slot) {
             Some(Node::Data(name)) => Cow::Borrowed(crate::operands::input_column(df, name)?),
+            Some(Node::Command(cmd)) if cmd.args.slot.is_some() => {
+                Cow::Borrowed(&slot_columns[cmd.args.slot.expect("bound continuation slot")])
+            }
             Some(node) => {
                 let mut ast = crate::bind::seal_bound(node.clone());
                 ast.frame_bound = true;
                 let column = budget.transient(|scope| {
-                    execute_with_resident_in(df, &ast, options, resident, scope)
+                    let workspace = scope.workspace("window operand history");
+                    let frame = Frame::with_slots(df, slot_columns, &workspace).with_origin(origin).with_options(options);
+                    crate::exec::execute_frame_in(frame, &ast, resident, scope)
                 })?;
                 resident = resident.saturating_add(column.allocated_bytes());
                 Cow::Owned(column)
@@ -146,12 +159,52 @@ fn command_exact_from(
 pub(crate) fn window_context_is_exact(
     df: &DataFrame,
     node: &Ast,
-    (from, extra): (usize, usize),
+    (origin, from, extra): (usize, usize, usize),
     options: IndicatorOptions,
     resident: u128,
     budget: &mut MemoryBudget,
 ) -> Result<bool> {
-    Ok(exact_from(df, node.node(), 0..from, extra, options, resident, budget)? <= from)
+    let input = ProofInput { df, slots: &[], origin, options, resident };
+    Ok(exact_from(input, node.node(), 0..from, extra, budget)? <= from)
+}
+
+/// Prove the rows immediately ahead of a retained cut. A direct command can
+/// read these input columns in place. Evaluated operands keep their own
+/// bounded execution frame so their warm-up starts at the cut's prefix.
+pub(crate) fn retained_prefix_is_exact(
+    df: &DataFrame,
+    node: &Ast,
+    origin: usize,
+    rows: std::ops::Range<usize>,
+    extra: usize,
+    options: IndicatorOptions,
+    budget: &mut MemoryBudget,
+) -> Result<bool> {
+    let direct = super::as_command(node.node()).is_some_and(|cmd| {
+        cmd.series.iter().all(|input| matches!(input, Node::Data(_)))
+    });
+    if direct {
+        let end = rows.end;
+        let input = ProofInput { df, slots: &[], origin, options, resident: 0 };
+        return Ok(exact_from(input, node.node(), rows, extra, budget)? <= end);
+    }
+    let workspace = budget.workspace("retained observation prefix");
+    let (prefix, bytes) = df.slice_data_for_execution(rows.start, rows.end, &workspace, 0)?;
+    window_context_is_exact(
+        &prefix, node, (origin + rows.start, rows.len(), extra), options, bytes, budget,
+    )
+}
+
+/// Prove the consumer's warm-up from the same slot columns used by typed replay.
+pub(super) fn chain_prefix_is_exact(
+    frame: Frame<'_>, node: &BoundNode, slots: &[Column], rows: std::ops::Range<usize>,
+) -> Result<bool> {
+    let end = rows.end;
+    let input = ProofInput {
+        df: frame.data(), slots, origin: frame.origin(), options: frame.options(), resident: 0,
+    };
+    let mut budget = frame.sub_budget(end)?;
+    Ok(exact_from(input, node, rows, 0, &mut budget)? <= end)
 }
 
 pub(crate) fn retained_suffix_is_exact(
@@ -162,7 +215,7 @@ pub(crate) fn retained_suffix_is_exact(
 ) -> Result<bool> {
     let extra = reach.lead().saturating_sub(reach.lookback);
     let mut budget = frame.sub_budget(end)?;
-    window_context_is_exact(frame.data(), node, (end, extra), frame.options(), 0, &mut budget)
+    window_context_is_exact(frame.data(), node, (frame.origin(), end, extra), frame.options(), 0, &mut budget)
 }
 
 /// Find the latest start that supplies the finite window's raw lead, including
@@ -177,14 +230,28 @@ pub(super) fn retained_suffix_start(
     let lead = reach.lead();
     let extra = lead.saturating_sub(reach.lookback);
     let mut budget = frame.sub_budget(end)?;
+    let input = ProofInput { df: frame.data(), slots: &[], origin: frame.origin(), options: frame.options(), resident: 0 };
     let (mut start, mut limit) = (0, end.saturating_sub(lead));
     while start < limit {
         let candidate = start + (limit - start).div_ceil(2);
-        if exact_from(frame.data(), node.node(), candidate..end, extra, frame.options(), 0, &mut budget)? <= end {
+        if exact_from(input, node.node(), candidate..end, extra, &mut budget)? <= end {
             start = candidate;
         } else {
             limit = candidate - 1;
         }
     }
     Ok(start)
+}
+
+pub(super) fn copy_input_name(frame: Frame<'_>, name: &str, resident: u128) -> Result<String> {
+    let mut bytes = frame.alloc(name.len(), "checkpoint input name", resident)?;
+    bytes.extend_from_slice(name.as_bytes());
+    Ok(String::from_utf8(bytes).expect("copied UTF-8 column name"))
+}
+
+pub(crate) fn bounded_history_error(node: &Ast) -> volas_core::VolasError {
+    volas_core::VolasError::Shape(format!(
+        "cannot compute '{}' exactly: this frame no longer holds enough prior observations to reconstruct its window. Declare it when constructing the frame, or compute it on an unbounded frame.",
+        crate::stringify(node),
+    ))
 }

@@ -77,22 +77,16 @@ fn beta_scaled_terms(rx: f64, ry: f64) -> [f64; 6] {
     [rx, ry, xx_h, xx_l, xy_h, xy_l]
 }
 
-/// Rolling regression slope recovery with an optional request-owned expansion allowance.
+/// Rolling regression slope recovery under a request-owned spill allowance.
 pub struct SlidingBetaState<'a> {
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     mode: BetaMode<'a>,
     next_j: usize,
     seg_end: usize,
 }
 
-impl Default for SlidingBetaState<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
 impl<'a> SlidingBetaState<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self {
             budget,
             mode: BetaMode::Scaled {
@@ -106,7 +100,7 @@ impl<'a> SlidingBetaState<'a> {
     }
 
     /// Advance to window `[j + 1 - period ..= j]` and read its slope as cross-deviation
-    /// divided by the first series’ squared deviation, bounded by `self.budget`.
+    /// divided by the first series’ squared deviation, bounded by the caller's spill allowance.
     pub fn try_step(
         &mut self,
         j: usize,
@@ -221,8 +215,7 @@ impl<'a> SlidingBetaState<'a> {
             // calls guarantee both entering return `j` and leaving return `j - period` are complete.
             let (ax, ay, _) = plain_return(j);
             let (ox, oy, _) = plain_return(j - period);
-            let unlimited = SpillBudget::new(u128::MAX);
-            let budget = this.budget.unwrap_or(&unlimited);
+            let budget = this.budget;
             match &mut this.mode {
                 BetaMode::Scaled { ex, ey, sums } => {
                     charge(1);
@@ -333,7 +326,7 @@ impl<'a> SlidingBetaState<'a> {
     ) -> Result<(), SpillExhausted> {
         let start = j + 1 - period;
         let mut wb =
-            RecoveryBox::try_new(CenteredQuotientSums::with_budget(self.budget), self.budget)?;
+            RecoveryBox::try_new(CenteredQuotientSums::with_budget(Some(self.budget)), Some(self.budget))?;
         charge(period);
         for t in start..=j {
             if plain_return(t).2 {
@@ -355,13 +348,12 @@ impl<'a> SlidingBetaState<'a> {
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) -> Result<f64, SpillExhausted> {
         let p = period as f64;
-        let unlimited = SpillBudget::new(u128::MAX);
-        let budget = self.budget.unwrap_or(&unlimited);
+        let budget = self.budget;
         match &mut self.mode {
             BetaMode::Scaled { ex, ey, sums } => {
-                let sx = csum_to_wide(sums[0], *ex, self.budget);
-                let sy = csum_to_wide(sums[1], *ey, self.budget);
-                let mut sxx = csum_to_wide(sums[2], 2 * *ex, self.budget);
+                let sx = csum_to_wide(sums[0], *ex, Some(self.budget));
+                let sy = csum_to_wide(sums[1], *ey, Some(self.budget));
+                let mut sxx = csum_to_wide(sums[2], 2 * *ex, Some(self.budget));
                 let (l_hi, l_lo) = sums[3].words();
                 if l_hi != 0.0 {
                     sxx.try_add(Wide::new(l_hi, 2 * i64::from(*ex)))?;
@@ -369,7 +361,7 @@ impl<'a> SlidingBetaState<'a> {
                 if l_lo != 0.0 {
                     sxx.try_add(Wide::new(l_lo, 2 * i64::from(*ex)))?;
                 }
-                let mut sxy = csum_to_wide(sums[4], *ex + *ey, self.budget);
+                let mut sxy = csum_to_wide(sums[4], *ex + *ey, Some(self.budget));
                 let (c_hi, c_lo) = sums[5].words();
                 if c_hi != 0.0 {
                     sxy.try_add(Wide::new(c_hi, i64::from(*ex + *ey)))?;
@@ -399,10 +391,9 @@ impl<'a> SlidingBetaState<'a> {
         period: usize,
         wide_return: &impl Fn(usize) -> (Quotient, Quotient),
     ) -> Result<f64, SpillExhausted> {
-        let unlimited = SpillBudget::new(u128::MAX);
-        let budget = self.budget.unwrap_or(&unlimited);
+        let budget = self.budget;
         let mut exact =
-            RecoveryBox::try_new(ExactPairMoments::with_budget(self.budget), self.budget)?;
+            RecoveryBox::try_new(ExactPairMoments::with_budget(Some(self.budget)), Some(self.budget))?;
         charge(period);
         for j in row + 1 - period..=row {
             exact.try_update(wide_return(j), true, budget)?;
@@ -415,16 +406,17 @@ impl<'a> SlidingBetaState<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::SlidingBetaState;
+    use super::{SlidingBetaState, SpillBudget};
     use crate::exact::work::measure_work;
-    use crate::quotient::{CenteredQuotientSums, Quotient};
+    use crate::quotient::Quotient;
     use crate::wide::Wide;
 
     #[test]
-    fn remainder_beta_equal_nondyadic_returns_keep_exact_fallback_bounded() {
+    fn beta_equal_nondyadic_returns_keep_exact_fallback_bounded() {
         const N: usize = 192;
         const W: usize = 32;
-        let mut beta = SlidingBetaState::default();
+        let budget = SpillBudget::new(1 << 20);
+        let mut beta = SlidingBetaState::with_budget(&budget);
         // A constant, non-dyadic x has exactly zero variance, but its error
         // interval overlaps zero. The overflowing plain witness selects wide mode.
         let plain = |_| (f64::INFINITY, 1.0, true);
@@ -465,12 +457,14 @@ mod tests {
         ];
         let ratio = |(num, den)| Quotient::ratio_offset(Wide::of(num), Wide::of(den), 0.0);
         let returns = |i: usize| (ratio(x[i]), ratio(y[i]));
-        let mut beta = SlidingBetaState::default();
-        for i in 2..x.len() {
+        let budget = SpillBudget::new(1 << 20);
+        let mut beta = SlidingBetaState::with_budget(&budget);
+        // Exact covariance divided by variance for each rational window:
+        // 0, -103/6, -42329/54834, and -902363/1733958.
+        let expected = [0, 0xc031_2aaa_aaaa_aaab, 0xbfe8_b3cc_6bc0_8b3d, 0xbfe0_a72b_83f4_20ee];
+        for (i, expected) in (2..x.len()).zip(expected) {
             let got = beta.try_step(i, 3, x.len(), &|_| (f64::INFINITY, 1.0, true), &returns).unwrap();
-            let expected =
-                CenteredQuotientSums::exact_ratio((i - 2..=i).map(returns), None).unwrap();
-            assert_eq!(got.to_bits(), expected.to_bits(), "row {i}");
+            assert_eq!(got.to_bits(), expected, "row {i}");
         }
     }
 }

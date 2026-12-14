@@ -1,34 +1,14 @@
 //! Inventory and data classes for the resume-vs-full matrix.
 //!
-//! The output lines are derived, never hand-listed: commands from `spec::COMMANDS`,
-//! sub-command tokens from every `Some("..")` match in the spec's command table (validated by
-//! `command_spec` after `canon_sub`), candlestick patterns from `CANDLE_PATTERNS`, and
-//! argument values from each slot's `ArgBound` / `ArgDefault`.
+//! Command and subcommand spellings are discovered from the production spec.
 
 use std::collections::BTreeSet;
 
 use volas_core::{Column, DataFrame};
-use volas_directive::spec::{canon_sub, command_spec, Arg, ArgBound, ArgDefault, COMMANDS};
+use volas_directive::spec::{canon_sub, command_spec, Arg, ArgBound, ArgDefault, CommandSpec, COMMANDS};
 
-/// The spec source, read for its sub-command tokens: the aliases and the table.
-const SPEC_RS: &str = concat!(include_str!("../../src/spec/mod.rs"), include_str!("../../src/spec/table.rs"));
-
-/// Every token named inside a `Some(..)` in the spec (sub-commands and aliases).
-fn sub_tokens() -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut rest = SPEC_RS;
-    while let Some(at) = rest.find("Some(") {
-        rest = &rest[at + 5..];
-        let group = &rest[..rest.find(')').unwrap_or(0)];
-        for (i, part) in group.split('"').enumerate() {
-            let token = part.trim();
-            if i % 2 == 1 && !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                out.insert(token.to_string());
-            }
-        }
-    }
-    out
-}
+#[path = "../support/spec_inventory.rs"]
+mod spec_inventory;
 
 /// One output line: its head (`ma`, `macd.signal`, `style.doji`) and argument slots.
 pub struct Line {
@@ -40,36 +20,44 @@ pub struct Line {
 
 /// Every distinct output line of the language (aliases collapsed to the canonical sub).
 pub fn lines() -> Vec<Line> {
-    let tokens = sub_tokens();
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for &cmd in COMMANDS {
-        let mut subs: Vec<Option<String>> = vec![None];
-        subs.extend(tokens.iter().map(|t| Some(t.clone())));
-        if cmd == "style" {
-            subs.extend(volas_compute::metadata::CANDLE_PATTERNS.iter().map(|p| Some(p.to_string())));
-        }
-        for sub in subs {
-            let canon = canon_sub(cmd, sub.as_deref()).map(|c| c.into_owned());
-            let Some(spec) = command_spec(cmd, canon.as_deref()) else { continue };
-            let head = match &canon {
-                Some(s) => format!("{cmd}.{s}"),
-                None => cmd.to_string(),
-            };
-            if !seen.insert(head.clone()) {
-                continue;
-            }
-            // a required operand (an empty default) filled in
-            let series = match spec.series {
-                [_, ""] if cmd == "mavp" => "@close,periods",
-                [_, ""] => "@close,open",
-                [""] => "@close",
-                _ => "",
-            };
-            out.push(Line { head, args: spec.args.to_vec(), series });
-        }
+    spec_inventory::accepted(COMMANDS, |name, sub| matrix_line(name, sub, command_spec, &mut seen))
+}
+
+fn matrix_line(
+    cmd: &str,
+    sub: Option<&str>,
+    spec: impl Fn(&str, Option<&str>) -> Option<CommandSpec>,
+    seen: &mut BTreeSet<String>,
+) -> Option<Line> {
+    let canon = canon_sub(cmd, sub);
+    let spec = spec(cmd, canon.as_deref())?;
+    let head = match canon {
+        Some(sub) => format!("{cmd}.{sub}"),
+        None => cmd.to_owned(),
+    };
+    if !seen.insert(head.clone()) {
+        return None;
     }
-    out
+    let series = match spec.series {
+        [_, ""] if cmd == "mavp" => "@close,periods",
+        [_, ""] => "@close,open",
+        [""] => "@close",
+        _ => "",
+    };
+    Some(Line { head, args: spec.args.to_vec(), series })
+}
+
+#[test]
+fn integration_matrix_discovers_a_newly_accepted_line() {
+    let mut seen = BTreeSet::new();
+    let lines = spec_inventory::discover(r#"("ema", Some("new_output")) => spec"#, COMMANDS, |name, sub| {
+        matrix_line(name, sub, |name, sub| match (name, sub) {
+            ("ema", Some("new_output")) => command_spec("ema", None),
+            _ => command_spec(name, sub),
+        }, &mut seen)
+    });
+    assert!(lines.iter().any(|line| line.head == "ema.new_output"));
 }
 
 /// An in-domain token for one slot: the default when there is one (`""`), else a

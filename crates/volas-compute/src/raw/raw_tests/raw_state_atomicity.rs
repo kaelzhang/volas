@@ -1,5 +1,6 @@
 //! Hostile states against the published raw continuation surface.
 
+use crate::raw::raw_tests::kernel_contract_matrix::{capture_average_steps, capture_ppo_steps, step_with_retained_prices, step_from_shared_prices};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use crate::raw::indicators as ind;
 
@@ -181,10 +182,10 @@ fn declined_stage_steps_preserve_outputs() {
     for matype in 0..=8 {
         let stage = ind::MaStage::new(3, matype).unwrap();
         check_step(&format!("MaStage({matype}).step"), &data, |state, next, row| stage.step(row, term, state, next, &budget).unwrap(), &mut faults);
-        check_step(&format!("MaStage({matype}).step_chained"), &data, |state, next, row| stage.step_chained(row, term(row), state, next, &budget).unwrap(), &mut faults);
+        check_step(&format!("MaStage({matype}).step_chained"), &data, |state, next, row| step_with_retained_prices(&stage, row, term(row), state, next, &budget).unwrap(), &mut faults);
         check_step(&format!("MaStage({matype}).step_over"), &data, |state, next, _| {
-            let own = state.len().checked_sub(stage.carried_inputs())?;
-            stage.step_over(&state[..own], &state[own..], &mut next[..own])
+            let own = state.len().checked_sub(if stage.kind().finite().is_some() { 0 } else { stage.lookback().saturating_add(2) })?;
+            step_from_shared_prices(&stage, &state[..own], &state[own..], &mut next[..own], &budget).unwrap()
         }, &mut faults);
     }
     assert!(faults.is_empty(), "a declined stage step panicked or partially wrote: {faults:?}");
@@ -198,7 +199,7 @@ fn a_stage_seed_from_missing_carried_inputs_declines_without_writing() {
     for matype in [1, 3, 4, 6, 7, 8] {
         let stage = ind::MaStage::new(3, matype).unwrap();
         let mut state = stage.initial(stage.lookback() + 1, 0).unwrap();
-        let carried = stage.carried_inputs();
+        let carried = stage.lookback().saturating_add(2);
         let at = state.len() - carried;
         state[0] = (carried - 2) as f64; // one row short of the seed
         state[at..].fill(f64::NAN);
@@ -220,7 +221,7 @@ fn a_declined_mama_stage_preserves_both_ordinary_and_shared_tail_outputs() {
     let data = std::array::from_fn::<_, 64, _>(|i| 10.0 + (i % 5) as f64);
     let stage = ind::MaStage::new(3, 7).unwrap();
     let budget = volas_numeric::SpillBudget::new(1 << 20);
-    let mut state = stage.state(data.len() - 1, 0, |i| data[i], &budget).unwrap();
+    let mut state = capture_average_steps(&stage, data.len() - 1, 0, |i| data[i], &budget).unwrap();
     let own_len = 1 + ind::MAMA_STATE_LEN;
     state[own_len - 2] = 42.0; // MAMA's scale marker
     let (own, tail) = state.split_at(own_len);
@@ -228,7 +229,7 @@ fn a_declined_mama_stage_preserves_both_ordinary_and_shared_tail_outputs() {
     let full = stage.step(data.len() - 1, |i| data[i], &state, &mut next, &budget).unwrap();
     let untouched = next.iter().all(|x| x.to_bits() == SENTINEL.to_bits());
     next.fill(SENTINEL);
-    let shared = stage.step_over(own, tail, &mut next[..own_len]);
+    let shared = step_from_shared_prices(&stage, own, tail, &mut next[..own_len], &budget).unwrap();
     assert!(full.is_none() && shared.is_none());
     assert!(untouched && next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()));
 }
@@ -245,7 +246,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
             let fast_len = fast_stage.state_len();
 
             // 1. Bad slow stage count: fast succeeds, slow declines -> next untouched (finite & missing input).
-            let mut bad_count = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+            let mut bad_count = capture_ppo_steps(ppo, &seed, 0).unwrap();
             bad_count[fast_len] = -1.0;
             for input in [12.0, 0.0, f64::NAN] {
                 let mut next = vec![SENTINEL; bad_count.len()];
@@ -258,8 +259,8 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
             // 2. Slow seeding failure (EMA-family and KAMA decline NaN seeds; KAMA/MAMA reject pre-seed or dual scale).
             let mut next = vec![SENTINEL; bad_count.len()];
             if matches!(matype, 1 | 3 | 4 | 6 | 8) {
-                let mut bad_seed = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
-                let slow_carried = slow_stage.carried_inputs();
+                let mut bad_seed = capture_ppo_steps(ppo, &seed, 0).unwrap();
+                let slow_carried = slow_stage.lookback().saturating_add(2);
                 let slow_tail_start = fast_len + slow_stage.state_len() - slow_carried;
                 bad_seed[fast_len] = (slow_carried - 2) as f64;
                 bad_seed[slow_tail_start..fast_len + slow_stage.state_len()].fill(f64::NAN);
@@ -271,7 +272,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                         "matype {matype} ({fast},{slow}) input {input} partial write on slow seed failure");
                 }
                 if matype == 6 {
-                    let valid = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+                    let valid = capture_ppo_steps(ppo, &seed, 0).unwrap();
                     let slow_decay_idx = valid.len() - 2;
                     let mut pre_seed_scaled = valid;
                     pre_seed_scaled[fast_len] = 1.0;
@@ -285,7 +286,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                 }
             } else if matype == 7 {
                 // Reject invalid scales, scales before seeding, and a second encoded MAMA scale.
-                let valid = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+                let valid = capture_ppo_steps(ppo, &seed, 0).unwrap();
                 let mama_scale_idx = fast_len + ind::MAMA_STATE_LEN - 1;
                 let mut bad_mama_scale = valid.clone();
                 bad_mama_scale[mama_scale_idx] = 42.0;

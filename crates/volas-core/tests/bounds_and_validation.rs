@@ -141,10 +141,10 @@ fn datetime_parse_classifies_extreme_years_and_epoch_overflow() {
 
     assert!(matches!(datetime::parse_freq_ns("99999999999999999999s"), Err(VolasError::Overflow(_))));
     assert!(matches!(datetime::parse_freq_ns("99999999999999999999bogus"), Err(VolasError::Value(_))));
-    assert!(matches!(datetime::epoch_text_to_ns("1e999999999999", "s"), Err(VolasError::Overflow(_))));
-    assert!(matches!(datetime::epoch_text_to_ns("1e-999999999999", "s"), Err(VolasError::PrecisionLoss(_))));
-    assert_eq!(datetime::epoch_text_to_ns("0e-999999999999", "s").unwrap(), 0);
-    assert!(matches!(datetime::epoch_text_to_ns("abc1e999999999999", "s"), Err(VolasError::Value(_))));
+    assert!(matches!(datetime::epoch_text_to_ns("1e999999999999", datetime::EpochUnit::Seconds), Err(VolasError::Overflow(_))));
+    assert!(matches!(datetime::epoch_text_to_ns("1e-999999999999", datetime::EpochUnit::Seconds), Err(VolasError::PrecisionLoss(_))));
+    assert_eq!(datetime::epoch_text_to_ns("0e-999999999999", datetime::EpochUnit::Seconds).unwrap(), 0);
+    assert!(matches!(datetime::epoch_text_to_ns("abc1e999999999999", datetime::EpochUnit::Seconds), Err(VolasError::Value(_))));
 }
 
 #[test]
@@ -453,4 +453,79 @@ fn admitted_scalar_write_and_scatter_reject_unsupported_dtypes_without_panicking
         str_df.write_admitted_scalar_at(0, 0, Scalar::NA(DType::Utf8)),
         Err(VolasError::DType(_))
     ));
+}
+
+#[test]
+fn capacity_arithmetic_and_allocation_admission_have_distinct_errors() {
+    use volas_core::{BufferKind, MaterializationPlan, MemoryBudget, StrBufferBuilder};
+    let (plan, slot) = MaterializationPlan::single("string storage", 1, BufferKind::Overhead { bytes: 0 });
+    let mut budget = MemoryBudget::with_cap(Some(0));
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
+    assert!(matches!(admitted.alloc_str_builder(slot, 1, usize::MAX, 0, 0), Err(VolasError::Overflow(_))));
+    let mut existing = vec![3u8];
+    assert!(matches!(admitted.reserve_existing(slot, &mut existing, usize::MAX), Err(VolasError::Overflow(_))));
+    assert_eq!(existing, [3]);
+    admitted.finish();
+    drop(scope);
+    assert_eq!(budget.committed(), 0);
+
+    assert!(matches!(StrBufferBuilder::try_with_total(usize::MAX, 0), Err(VolasError::Overflow(_))));
+    assert!(matches!(
+        StrBufferBuilder::try_with_total(1, usize::MAX as u128 + 1),
+        Err(VolasError::Overflow(_)),
+    ));
+    let (plan, _) = MaterializationPlan::single("string storage", 1, BufferKind::Overhead { bytes: 1 });
+    let mut scope = budget.scope();
+    assert!(matches!(plan.admit(&mut scope), Err(VolasError::Memory(_))));
+}
+
+#[path = "../../test-support/prod_source.rs"]
+mod prod_source;
+
+fn capacity_arithmetic_memory_errors(source: &str) -> Vec<usize> {
+    use prod_source::Token::{Ident, Punct};
+    let tokens = prod_source::tokenize_rust(source);
+    tokens.iter().enumerate().filter_map(|(index, &(line, token))| {
+        if !matches!(token, Ident("checked_add" | "checked_mul" | "try_from")) {
+            return None;
+        }
+        let mut error_conversion = false;
+        for &(_, token) in &tokens[index + 1..] {
+            match token {
+                Punct(b';' | b'?') => break,
+                Ident("ok_or_else" | "map_err") => error_conversion = true,
+                Ident("reservation_error") if error_conversion => return Some(line),
+                Ident("capacity_overflow") if error_conversion => break,
+                _ => {},
+            }
+        }
+        None
+    }).collect()
+}
+
+#[test]
+fn capacity_error_scan_distinguishes_arithmetic_from_allocator_refusal() {
+    assert_eq!(capacity_arithmetic_memory_errors(
+        "let count = len.checked_add(spare).ok_or_else(|| reservation_error(n, role))?;"
+    ), [1]);
+    assert_eq!(capacity_arithmetic_memory_errors(
+        "let count = usize::try_from(bytes).map_err(|_| reservation_error(n, role))?;"
+    ), [1]);
+    assert!(capacity_arithmetic_memory_errors(
+        "let count = len.checked_add(spare).ok_or_else(|| capacity_overflow(role))?;
+         rows.try_reserve_exact(count).map_err(|_| reservation_error(count, role))?;"
+    ).is_empty());
+}
+
+#[test]
+fn production_capacity_arithmetic_uses_the_overflow_variant() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    prod_source::collect_rs_files(&root, &mut files);
+    for path in files.into_iter().filter(|path| !prod_source::is_test_file(path)) {
+        let source = prod_source::prod_source(&std::fs::read_to_string(&path).unwrap());
+        let wrong_variants = capacity_arithmetic_memory_errors(&source);
+        assert!(wrong_variants.is_empty(), "{path:?}: arithmetic uses Memory on {wrong_variants:?}");
+    }
 }

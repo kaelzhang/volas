@@ -376,8 +376,8 @@ impl<'a> TypedInputs<'a> {
         for (column, offset) in inputs.columns[..inputs.len].iter_mut().flatten() {
             let end = *offset + ops.len();
             if *offset == 0 && end == column.len() { continue; }
-            ops.frame().with_resident(inputs.bytes).storage().check(ops.len(), column.slice_bytes(*offset, end))?;
-            let slice = column.slice(*offset, end)?;
+            let workspace = ops.frame().with_resident(inputs.bytes).storage();
+            let slice = crate::exec::slice_operand(column, *offset, end, &workspace)?;
             if let Cow::Owned(column) = column { inputs.bytes -= column.allocated_bytes(); }
             inputs.bytes += slice.allocated_bytes();
             *column = Cow::Owned(slice);
@@ -561,7 +561,6 @@ pub(super) fn resume_typed(
     if cursor.history_start != since || cursor.next_row != first || rows.end > frame.height() { return Ok(None); }
     let crate::types::Continuation::Own(command) = node.continuation() else { return Ok(None); };
     if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
-        let frame = frame.with_resident(size_of_val(prior) as u128);
         let start = super::mavp::resume_start(frame, command, rows.start, since);
         let ops = Operands::rows(frame, cmd.series, start, rows.end);
         let keep = super::mavp::keep_from(frame, cmd, ops.origin(), frame.origin() + rows.end);
@@ -575,7 +574,6 @@ pub(super) fn resume_typed(
     let start = super::window_start(command, rows.start);
     let ops = Operands::rows(frame, cmd.series, start, rows.end);
     let inputs = TypedInputs::new(&ops, cmd, true)?;
-    let frame = frame.with_resident(size_of_val(prior) as u128);
     let advancing = frame.with_resident(inputs.bytes);
     let prefix = first - since + rows.len();
     let storage = advancing.storage();
@@ -671,6 +669,7 @@ pub struct CacheResume {
 }
 
 /// Reserve output and checkpoint slots within `budget` before advancing a seeded cache entry.
+/// `resident` includes any endpoint capacity the budget does not already cover.
 #[expect(clippy::too_many_arguments, reason = "the continuation entry admits an explicit range, checkpoint and workspace")]
 #[doc(hidden)]
 pub fn resume_cache_in(
@@ -689,8 +688,7 @@ pub fn resume_cache_in(
     let bc = super::bound(cmd);
     crate::exec::special::validate_clocks(&bc, options)?;
     let Some((codec, clock)) = typed_codec(&bc, options)? else { return Ok(None); };
-    let resident = resident + previous.allocated_bytes();
-    let snapshot = previous.snapshot(resident.saturating_sub(previous.allocated_bytes()), budget)?;
+    let snapshot = previous.snapshot_for_resume(resident, budget)?;
     let Some(words) = super::state::typed_words(&snapshot) else { return Ok(None); };
     let Ok(cursor) = codec.inspect_words(words.len(), |i| words[i]) else { return Ok(None); };
     if cursor.history_start != since || Some(cursor.next_row) != df.origin().checked_add(rows.start) { return Ok(None); }

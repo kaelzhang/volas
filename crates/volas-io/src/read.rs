@@ -6,12 +6,14 @@ use std::io::Read;
 use std::path::Path;
 
 use volas_core::{
-    datetime, Column, ColumnView, DataFrame, FloatNaNMode, Index, MemoryBudget, Result, StrBuffer,
+    datetime, Column, DataFrame, FloatNaNMode, Index, MemoryBudget, Result, StrBuffer,
     StrBufferBuilder, Tz, VolasError, BUFFER_OWNER_BYTES,
 };
 
 use crate::inference::{infer_column_in_budget, input_validity, token_is_missing};
-use crate::records::{na_bytes, na_tokens, set_bytes, vec_bytes, Live, Records};
+use crate::records::{na_bytes, na_tokens, vec_bytes, Live, Records};
+
+pub use volas_core::datetime::EpochUnit;
 
 /// Default text tokens treated as missing before type inference. Empty fields
 /// are always missing, and floating-point NaN spellings are parsed as values.
@@ -29,7 +31,7 @@ pub struct ReadCsvOptions {
     pub has_header: bool,
     /// Additional strings to treat as missing (beyond [`DEFAULT_NA_VALUES`]).
     pub na_values: Vec<String>,
-    /// Whether [`DEFAULT_NA_VALUES`] are recognized at all.
+    /// Whether to recognize [`DEFAULT_NA_VALUES`]. Empty fields are always missing.
     pub keep_default_na: bool,
     /// Whether parsed floating-point NaNs become missing.
     pub nan_to_na: FloatNaNMode,
@@ -62,40 +64,6 @@ impl Default for ReadCsvOptions {
 /// [`VolasError::Memory`] if the file exceeds the host memory budget.
 pub fn read_csv(path: impl AsRef<Path>, opts: &ReadCsvOptions) -> Result<DataFrame> {
     read_csv_table(path, opts)?.into_frame(&[], None)
-}
-
-/// Validated epoch unit for [`DateParse::Epoch`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum EpochUnit {
-    Seconds,
-    Milliseconds,
-    Microseconds,
-    Nanoseconds,
-}
-
-impl EpochUnit {
-    /// Parse one of the four documented epoch unit spellings (`"s"`, `"ms"`, `"us"`, `"ns"`).
-    pub fn parse(unit: &str) -> Result<Self> {
-        match datetime::TimeUnit::parse_epoch(unit) {
-            Some(datetime::TimeUnit::SECOND) => Ok(Self::Seconds),
-            Some(datetime::TimeUnit::MILLISECOND) => Ok(Self::Milliseconds),
-            Some(datetime::TimeUnit::MICROSECOND) => Ok(Self::Microseconds),
-            Some(datetime::TimeUnit::NANOSECOND) => Ok(Self::Nanoseconds),
-            _ => Err(VolasError::Value(format!(
-                "unknown epoch unit {unit:?} (use \"s\" / \"ms\" / \"us\" / \"ns\")"
-            ))),
-        }
-    }
-
-    /// Canonical spelling (`"s"`, `"ms"`, `"us"`, `"ns"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Seconds => "s",
-            Self::Milliseconds => "ms",
-            Self::Microseconds => "us",
-            Self::Nanoseconds => "ns",
-        }
-    }
 }
 
 /// How a column declared as dates is read from its text tokens.
@@ -179,8 +147,11 @@ impl CsvTable {
         let index = if let (Some(pos), Some((_, tz))) = (index_pos, index) {
             let header = self.headers.remove(pos);
             let labels = columns.remove(pos);
-            admit_index(&labels, live)?;
-            let mut index = Index::from_column_tz(&labels, tz)?;
+            let index_budget = live
+                .budget
+                .workspace("CSV index construction")
+                .sub_budget(labels.len(), live.bytes)?;
+            let mut index = Index::from_column_tz_in_budget(&labels, tz, &index_budget)?;
             if self.blank_headers.get(pos) == Some(&true) {
                 live.release(header.capacity() as u128)?;
             } else {
@@ -201,36 +172,6 @@ impl CsvTable {
     }
 }
 
-/// An unordered index needs both the current uniqueness table and the next
-/// table during a rehash. Ordered labels share the admitted column storage.
-fn admit_index(labels: &Column, live: &Live) -> Result<()> {
-    fn unordered<T: Ord>(mut pairs: impl Iterator<Item = (T, T)> + Clone) -> bool {
-        !pairs.clone().all(|(a, b)| a < b) && !pairs.all(|(a, b)| a > b)
-    }
-
-    let n = labels.len();
-    let bytes = match labels.view() {
-        ColumnView::I64(values, validity) if !validity.has_nulls() => {
-            unordered(values.windows(2).map(|w| (w[0], w[1])))
-                .then(|| set_bytes::<&i64>(n).saturating_add(set_bytes::<&i64>(n / 2)))
-        }
-        ColumnView::Str(values, validity) if !validity.has_nulls() => {
-            let pairs = (1..n).map(|i| (values.get(i - 1), values.get(i)));
-            unordered(pairs)
-                .then(|| set_bytes::<&str>(n).saturating_add(set_bytes::<&str>(n / 2)))
-        }
-        ColumnView::Datetime(values, validity) if !validity.has_nulls() => {
-            unordered(values.windows(2).map(|w| (w[0], w[1])))
-                .then(|| set_bytes::<&i64>(n).saturating_add(set_bytes::<&i64>(n / 2)))
-        }
-        _ => None,
-    };
-    if let Some(bytes) = bytes {
-        live.check(n, bytes, "CSV index label uniqueness")?;
-    }
-    Ok(())
-}
-
 /// A declared date column from its raw tokens (see [`CsvTable::into_frame`]).
 fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live: &mut Live) -> Result<Column> {
     let mut values = live.vec(cells.len(), "CSV datetime values")?;
@@ -248,7 +189,7 @@ fn date_column(cells: &StrBuffer, parse: &DateParse, na: &HashSet<String>, live:
             let t = cell.trim();
             match parse {
                 DateParse::Text(tz) => datetime::parse_cell_ns_in_tz(t, tz)?,
-                DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, unit.as_str())?,
+                DateParse::Epoch(unit) => datetime::epoch_text_to_ns(t, *unit)?,
             }
         };
         values.push(ns);
@@ -354,6 +295,7 @@ pub(crate) fn infer_column(cells: StrBuffer, na: &HashSet<String>) -> Result<Col
 mod tests {
     use super::*;
     use std::io::Write;
+    use volas_core::ColumnView;
 
     #[test]
     fn both_csv_readers_reject_quote_and_line_break_delimiters() {

@@ -65,13 +65,46 @@ impl CheckpointBinding {
     }
 }
 
+/// The retained input of a finite stage, ordered by its source coordinates.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
+pub struct StageHistory {
+    pub positions: Vec<usize>,
+    pub input: Column,
+}
+
+impl StageHistory {
+    pub(crate) fn allocated_bytes(&self) -> u128 {
+        self.positions.capacity() as u128 * size_of::<usize>() as u128 + self.input.allocated_bytes()
+    }
+}
+
+#[derive(Debug)]
+struct WindowHistory {
+    positions: Vec<usize>,
+    stages: Vec<StageHistory>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Checkpoint {
     binding: proof::Proof,
     pub at: usize,
     pub state: Option<StateWords>,
     pub raw_rows: usize,
-    pub raw: Vec<(String, Column)>,
+    pub raw: Box<[(String, Column)]>,
+    observations: Option<StateShare<WindowHistory>>,
+}
+
+impl PartialEq for Checkpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.binding == other.binding
+            && self.at == other.at
+            && self.state == other.state
+            && self.raw_rows == other.raw_rows
+            && self.raw == other.raw
+            && self.observation_positions() == other.observation_positions()
+            && self.stage_history() == other.stage_history()
+    }
 }
 
 #[derive(Clone)]
@@ -98,8 +131,7 @@ impl Checkpoint {
     }
 
     pub(crate) fn binding_storage_for_points(points: &[Self]) -> u128 {
-        let mut page = None;
-        points.iter().map(|point| point.binding.resident_bytes(&mut page)).sum()
+        points.iter().map(|point| point.binding.allocated_bytes()).sum()
     }
 
     pub(crate) fn with_state_batch_in(
@@ -144,7 +176,7 @@ impl Checkpoint {
     }
 
     fn state_record(binding: proof::Proof, state: StateWords) -> Self {
-        Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Vec::new() }
+        Self { at: binding.covered.end - 1, binding, state: Some(state), raw_rows: 0, raw: Box::default(), observations: None }
     }
 
     /// Lead rows before `self.at + 1` that a stateful checkpoint requires retained in the lead.
@@ -162,8 +194,70 @@ impl Checkpoint {
         raw: Vec<(String, Column)>,
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
-        let raw_rows = binding.covered.len();
-        if !binding.valid_extent() || raw.iter().any(|(_, column)| column.len() != raw_rows) {
+        Self::raw_record(binding, raw, None, budget)
+    }
+
+    /// A finite observation window represented by its participating inputs and
+    /// their absolute row coordinates.
+    #[doc(hidden)]
+    pub fn with_observations_in(
+        binding: CheckpointBinding,
+        raw: Vec<(String, Column)>,
+        positions: Vec<usize>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        Self::with_window_history_in(binding, raw, positions, Vec::new(), budget)
+    }
+
+    #[doc(hidden)]
+    pub fn with_window_history_in(
+        binding: CheckpointBinding,
+        raw: Vec<(String, Column)>,
+        positions: Vec<usize>,
+        stages: Vec<StageHistory>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        budget.check_transient(positions.len(), Self::OBSERVATION_OWNER_BYTES, "checkpoint window history")?;
+        let history = StateShare::try_new(WindowHistory { positions, stages }, None, "checkpoint window history")?;
+        Self::raw_record(binding, raw, Some(history), budget)
+    }
+
+    #[doc(hidden)]
+    pub fn stage_history(&self) -> &[StageHistory] {
+        self.observations.as_ref().map_or(&[], |history| history.get().stages.as_slice())
+    }
+
+    const OBSERVATION_OWNER_BYTES: u128 = share_bytes::<WindowHistory>() as u128;
+
+    /// Absolute coordinates of a packed observation window.
+    #[doc(hidden)]
+    pub fn observation_positions(&self) -> Option<&[usize]> {
+        self.observations.as_ref().map(|history| history.get().positions.as_slice())
+    }
+
+    fn raw_record(
+        binding: CheckpointBinding,
+        raw: Vec<(String, Column)>,
+        observations: Option<StateShare<WindowHistory>>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        let raw_rows = observations.as_ref().map_or(binding.covered.len(), |rows| rows.get().positions.len());
+        let extent = observations.as_ref().is_none_or(|history| {
+            let history = history.get();
+            let rows = &history.positions;
+            rows.first().is_some_and(|&row| {
+                row == binding.history_start || !history.stages.is_empty() && row >= binding.history_start
+            }) && rows.last().is_some_and(|last| *last < binding.covered.end)
+                && rows.windows(2).all(|pair| pair[0] < pair[1])
+                && (!raw.is_empty() || !history.stages.is_empty())
+        });
+        let valid_stages = observations.as_ref().is_none_or(|history| history.get().stages.iter().all(|stage| {
+            stage.input.len() == stage.positions.len() && stage.input.check_layout().is_ok()
+                && stage.positions.first().is_none_or(|&row| row >= binding.history_start)
+                && stage.positions.last().is_none_or(|&row| row < binding.covered.end)
+                && stage.positions.windows(2).all(|pair| pair[0] < pair[1])
+        }));
+        if !extent || !valid_stages || !binding.valid_extent() || raw.iter().any(|(_, column)| column.len() != raw_rows) {
             return Err(VolasError::Value("raw checkpoint rows do not match its extent".into()));
         }
         for (i, (name, column)) in raw.iter().enumerate() {
@@ -172,12 +266,20 @@ impl Checkpoint {
             }
             column.check_layout()?;
         }
+        let mut raw = raw;
+        if raw.len() != raw.capacity() {
+            let prior = raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
+            let mut exact = budget.workspace("raw checkpoint columns").alloc_vec(raw.len(), prior)?;
+            exact.append(&mut raw);
+            raw = exact;
+        }
         Ok(Self {
             at: binding.covered.end - 1,
             binding: proof::Proof::new_in(binding, budget)?,
             state: None,
             raw_rows,
-            raw,
+            raw: raw.into_boxed_slice(),
+            observations,
         })
     }
 
@@ -201,7 +303,8 @@ impl Checkpoint {
             && if self.state.is_some() {
                 self.raw_rows == 0 && self.raw.is_empty()
             } else {
-                self.raw_rows == self.binding.covered.len()
+                self.raw_rows == self.observation_positions()
+                    .map_or(self.binding.covered.len(), <[usize]>::len)
                     && self.raw.iter().enumerate().all(|(i, (name, col))| {
                         col.len() == self.raw_rows && col.check_layout().is_ok()
                             && self.raw[..i].iter().all(|(other, _)| name != other)
@@ -229,7 +332,7 @@ impl Checkpoint {
             return None;
         }
         let end = self.at.checked_add(1)?;
-        let start = end.checked_sub(self.raw_rows)?;
+        let start = self.binding.history_start;
         (self.binding.valid_extent() && self.binding.covered == (start..end)).then_some((start, end))
     }
 
@@ -248,13 +351,31 @@ impl Checkpoint {
             + self.raw.iter().map(|(name, _)| name.len() as u128).sum::<u128>()
     }
 
+    pub(crate) fn rebind_raw_in(
+        &self,
+        binding: CheckpointBinding,
+        raw: Vec<(String, Column)>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Self> {
+        Self::raw_record(binding, raw, self.observations.clone(), budget)
+    }
+
     pub(crate) fn allocated_bytes(&self) -> u128 {
         self.binding.allocated_bytes() + self.state.as_ref().map_or(0, StateWords::allocated_bytes)
             + self.raw_allocated_bytes()
     }
 
+    pub(crate) fn observation_allocated_bytes(&self) -> u128 {
+        self.observations.as_ref().map_or(0, |history| {
+            let history = history.get();
+            Self::OBSERVATION_OWNER_BYTES + history.positions.capacity() as u128 * size_of::<usize>() as u128
+                + history.stages.capacity() as u128 * size_of::<StageHistory>() as u128
+                + history.stages.iter().map(StageHistory::allocated_bytes).sum::<u128>()
+        })
+    }
+
     fn raw_allocated_bytes(&self) -> u128 {
-        self.raw.capacity() as u128 * size_of::<(String, Column)>() as u128
+        self.observation_allocated_bytes() + self.raw.len() as u128 * size_of::<(String, Column)>() as u128
             + self.raw.iter().map(|(name, _)| name.capacity() as u128).sum::<u128>()
             + volas_core::DataFrame::allocated_storage_bytes(self.raw.iter().map(|(_, column)| column), None)
     }
@@ -280,7 +401,7 @@ impl Checkpoint {
             name.extend_from_slice(source.as_bytes());
             raw.push((String::from_utf8(name).expect("copied a UTF-8 name"), column.clone()));
         }
-        Ok(Self { at: self.at, binding: self.binding.clone(), state: self.state.clone(), raw_rows: self.raw_rows, raw })
+        Ok(Self { at: self.at, binding: self.binding.clone(), state: self.state.clone(), raw_rows: self.raw_rows, raw: raw.into_boxed_slice(), observations: self.observations.clone() })
     }
 }
 
@@ -315,6 +436,7 @@ impl AllocationIdentities {
 struct CheckpointMemory<'a> {
     budget: Option<&'a MemoryBudget>,
     seen: AllocationIdentities,
+    seen_proofs: AllocationIdentities,
     seen_words: AllocationIdentities,
     distinct_proofs: bool,
     bytes: u128,
@@ -322,14 +444,21 @@ struct CheckpointMemory<'a> {
 
 impl<'a> CheckpointMemory<'a> {
     fn total(&self) -> Result<u128> {
-        if self.seen.exhausted || self.seen_words.exhausted {
+        if self.seen.exhausted || self.seen_proofs.exhausted || self.seen_words.exhausted {
             return Err(volas_core::materialization::reservation_error(1, "checkpoint allocation identities"));
         }
         Ok(self.bytes)
     }
 
     fn new(budget: Option<&'a MemoryBudget>) -> Self {
-        Self { budget, seen: AllocationIdentities::default(), seen_words: AllocationIdentities::default(), distinct_proofs: false, bytes: 0 }
+        Self {
+            budget,
+            seen: AllocationIdentities::default(),
+            seen_proofs: AllocationIdentities::default(),
+            seen_words: AllocationIdentities::default(),
+            distinct_proofs: false,
+            bytes: 0,
+        }
     }
 
     fn resident(&mut self, bytes: u128) {
@@ -357,7 +486,7 @@ impl<'a> CheckpointMemory<'a> {
         }
         if self.budget.is_none() {
             let proof = std::ptr::from_ref(point.binding()) as usize;
-            if self.distinct_proofs || self.seen.insert(proof) {
+            if self.distinct_proofs || self.seen_proofs.insert(proof) {
                 self.resident(point.binding.allocated_bytes());
             }
             self.resident(point.raw_allocated_bytes());
@@ -418,6 +547,13 @@ impl CheckpointRef {
         StateShare::<CheckpointBank>::cold_allocation_layout();
 
     pub(super) fn position(&self) -> usize { self.cached_position }
+
+    fn settle_boundary_credit(&mut self, reservation: &mut volas_core::materialization::MemoryReservation) {
+        let Some(CheckpointBank::One(point)) = self.points.get_mut() else { return; };
+        if let Some(words) = &mut point.state {
+            words.settle_state_credit(reservation);
+        }
+    }
 
     #[doc(hidden)]
     pub fn into_owned_in(self, budget: &mut MemoryBudget) -> Result<Checkpoint> {
@@ -530,9 +666,15 @@ impl ComputedMeta {
         }
     }
 
-    pub(super) fn forked_in(&self, origin: usize, budget: &mut MemoryBudget) -> Result<Self> {
+    pub(super) fn forked_in(
+        &self, origin: usize, independent: bool, budget: &mut MemoryBudget,
+    ) -> Result<Self> {
         let upto = origin + self.valid_rows;
-        Ok(self.with_anchors(self.anchors.bounded_in(0, upto, budget)?))
+        let mut fork = self.with_anchors(self.anchors.bounded_in(0, upto, budget)?);
+        if independent {
+            fork.mark_forked();
+        }
+        Ok(fork)
     }
 }
 
@@ -544,14 +686,20 @@ impl CheckpointRef {
 
 impl ComputedMeta {
     pub(super) fn checkpoint_bytes(&self, budget: Option<&MemoryBudget>) -> u128 {
+        self.checkpoint_bytes_with(None, budget)
+    }
+
+    pub(super) fn checkpoint_bytes_with(
+        &self, also: Option<&Self>, budget: Option<&MemoryBudget>,
+    ) -> u128 {
         let mut memory = CheckpointMemory::new(budget);
-        for point in self.checkpoint.iter().chain(&self.pending) {
-            if budget.is_none() || !point.forked {
-                memory.bank(&point.points);
+        for meta in std::iter::once(self).chain(also) {
+            for point in meta.checkpoint.iter().chain(&meta.pending) {
+                if budget.is_none() || !point.forked {
+                    memory.bank(&point.points);
+                }
             }
-        }
-        if budget.is_none() || !self.forked_anchors {
-            self.anchors.visit_allocations(&mut memory);
+            meta.anchors.visit_allocations(&mut memory, budget.is_some() && meta.forked_anchors);
         }
         // A capacity quote that cannot finish must refuse admission. A failed
         // credit lookup must leave all of the bytes payable by the holder.
@@ -563,19 +711,39 @@ impl Clone for ComputedMeta {
     fn clone(&self) -> Self { self.with_anchors(self.anchors.clone()) }
 }
 
+/// Read access to a frame's admitted anchor directory.
+///
+/// Publication requires the mutable frame so it can settle the reservation.
+/// ```compile_fail
+/// fn publish(frame: &volas_directive::LiveFrame, budget: &mut volas_core::MemoryBudget) {
+///     frame.computed_anchors_ref("cache").unwrap().keep_all_in(Vec::new(), budget).unwrap();
+/// }
+/// ```
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct AnchorView<'a>(&'a Anchors);
+
+impl AnchorView<'_> {
+    pub fn nearest(&self, at: usize) -> Option<CheckpointRef> {
+        self.0.nearest(at)
+    }
+
+    /// Freeze a standalone snapshot for a caller that owns a separate directory.
+    pub fn snapshot_in(&self, budget: &mut MemoryBudget) -> Result<Anchors> {
+        self.0.bounded_in(0, usize::MAX, budget)
+    }
+}
+
 impl LiveFrame {
     #[doc(hidden)]
-    pub fn computed_anchors_ref(&self, name: &str) -> Option<&Anchors> {
-        Some(&self.computed.get(name)?.anchors)
+    pub fn computed_anchors_ref(&self, name: &str) -> Option<AnchorView<'_>> {
+        Some(AnchorView(&self.computed.get(name)?.anchors))
     }
 
     /// Publish anchors on the holder whose reservation covers their buffers.
     #[doc(hidden)]
     pub fn keep_computed_anchors_in(
-        &mut self,
-        name: &str,
-        anchors: Vec<Checkpoint>,
-        budget: &mut MemoryBudget,
+        &mut self, name: &str, anchors: Vec<Checkpoint>, budget: &mut MemoryBudget,
     ) -> Result<()> {
         let Some(meta) = self.computed.get(name).filter(|_| !anchors.is_empty()) else {
             return Ok(());
@@ -584,14 +752,45 @@ impl LiveFrame {
             self.validate_checkpoint(meta, point)?;
             self.check_anchor_endpoint(point)?;
         }
-        let (candidate, ()) = self.stage_mutation_in(budget, |candidate, scope| {
-            let record = candidate.computed.get_mut(name).expect("validated anchor column");
-            let detached = record.anchors.bounded_in(0, usize::MAX, scope)?;
-            detached.keep_all_in(anchors, scope)?;
-            record.anchors = detached;
-            Ok(())
+        self.publish_anchor_directory(name, anchors.len(), budget, |owner, workspace, settle| {
+            owner.keep_all_with_growth(anchors, workspace, settle)
+        })
+    }
+
+    /// Publish an admitted checkpoint bank without copying its checkpoint.
+    #[doc(hidden)]
+    pub fn keep_computed_anchor_ref_in(
+        &mut self, name: &str, point: CheckpointRef, budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let meta = self.require_computed(name)?;
+        self.validate_checkpoint(meta, &point)?;
+        self.check_anchor_endpoint(&point)?;
+        self.publish_anchor_directory(name, 1, budget, |owner, workspace, settle| {
+            owner.keep_ref_after(point, workspace, true, settle)
+        })
+    }
+
+    fn publish_anchor_directory(
+        &mut self, name: &str, count: usize, budget: &mut MemoryBudget,
+        publish: impl FnOnce(&Anchors, &mut MemoryBudget, &mut dyn FnMut(u128) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let role = "live anchor publication";
+        let resident = self.checked_retained_bytes()?.saturating_sub(self.budget_owned_state_bytes(budget));
+        let owner = &self.computed.get(name).expect("validated anchor column").anchors;
+        let uncovered = if self.reservation.is_tracked_by(budget) {
+            0
+        } else {
+            resident.saturating_sub(owner.resident_bytes()?)
+        };
+        let mut workspace = budget.workspace(role).sub_budget(count, uncovered)?;
+        publish(owner, &mut workspace, &mut |growth| {
+            let peak = resident.checked_add(growth)
+                .ok_or_else(|| volas_core::materialization::capacity_overflow(role))?;
+            let stage = self.reservation.stage_growth(budget, count, peak, role)?;
+            self.reservation.commit_stage(stage, peak, count, role)
         })?;
-        self.commit_staged_candidate(candidate, budget)
+        self.reservation.shrink_to(self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget)));
+        Ok(())
     }
 
     pub(super) fn check_anchor_endpoint(&self, point: &Checkpoint) -> Result<()> {
@@ -609,18 +808,26 @@ impl LiveFrame {
     pub(crate) fn computed_checkpoint_ref(&self, name: &str) -> Option<&CheckpointRef> {
         let meta = self.computed.get(name)?;
         let point = meta.checkpoint.as_ref()?;
-        self.validate_checkpoint(meta, point).ok().map(|()| point)
+        self.validate_checkpoint_lineage(meta, point).ok().map(|()| point)
     }
 
-    #[doc(hidden)] pub fn set_computed_checkpoint(&mut self, name: &str, checkpoint: std::result::Result<Checkpoint, Option<VolasError>>, budget: &mut MemoryBudget) -> Result<()> {
-        if let Some(meta) = self.computed.get(name) {
-            if let Ok(point) = &checkpoint { self.validate_checkpoint(meta, point)?; }
-            let meta = self.computed.get_mut(name).expect("tracked column");
-            let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
-            let checkpoint = match checkpoint { Ok(point) => Ok(CheckpointRef::admit_owned(point, 0, budget)?), Err(error) => Err(error) };
-            let was_raw = meta.record_checkpoint(checkpoint)?;
-            self.adjust_raw_checkpoints(was_raw, is_raw);
-        }
+    #[doc(hidden)]
+    pub fn set_computed_checkpoint(
+        &mut self,
+        name: &str,
+        checkpoint: std::result::Result<Checkpoint, Option<VolasError>>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let Some(meta) = self.computed.get(name) else { return Ok(()); };
+        let is_raw = checkpoint.as_ref().is_ok_and(Checkpoint::has_raw_rows);
+        let checkpoint = match checkpoint {
+            Ok(point) => Ok(self.prepare_boundary(meta, point, budget)?),
+            Err(error) => Err(error),
+        };
+        let mut candidate = meta.clone();
+        let was_raw = candidate.record_checkpoint(checkpoint)?;
+        self.publish_boundary(name, candidate, budget)?;
+        self.adjust_raw_checkpoints(was_raw, is_raw);
         Ok(())
     }
 
@@ -628,12 +835,55 @@ impl LiveFrame {
         self.computed.get(name)?.lost.as_ref()
     }
 
-    #[doc(hidden)] pub fn set_computed_pending(&mut self, name: &str, checkpoint: Option<Checkpoint>, budget: &mut MemoryBudget) -> Result<()> {
-        if let Some(meta) = self.computed.get(name) {
-            if let Some(point) = &checkpoint { self.validate_checkpoint(meta, point)?; }
-            let meta = self.computed.get_mut(name).expect("tracked column");
-            meta.pending = checkpoint.map(|point| CheckpointRef::admit_owned(point, 0, budget)).transpose()?;
+    #[doc(hidden)]
+    pub fn set_computed_pending(
+        &mut self,
+        name: &str,
+        checkpoint: Option<Checkpoint>,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let Some(meta) = self.computed.get(name) else { return Ok(()); };
+        if checkpoint.is_none() && meta.pending.is_none() {
+            return Ok(());
         }
+        let pending = checkpoint.map(|point| self.prepare_boundary(meta, point, budget)).transpose()?;
+        let mut candidate = meta.clone();
+        candidate.pending = pending;
+        self.publish_boundary(name, candidate, budget)
+    }
+
+    fn prepare_boundary(
+        &self, meta: &ComputedMeta, mut point: Checkpoint, budget: &mut MemoryBudget,
+    ) -> Result<CheckpointRef> {
+        self.validate_checkpoint(meta, &point)?;
+        budget.transient(|scope| {
+            self.admit_current_in(scope)?;
+            let uncovered = point.allocated_bytes().saturating_sub(point.state.as_ref().map_or(0, |words| words.charged_state_bytes(scope)));
+            let mut workspace = scope.workspace("computed checkpoint publication").sub_budget(1, uncovered)?;
+            if let Some(words) = &mut point.state {
+                words.own_shared_credit_in(&mut workspace)?;
+            }
+            CheckpointRef::admit_staged(point, &mut workspace)
+        })
+    }
+
+    fn publish_boundary(&mut self, name: &str, mut candidate: ComputedMeta, budget: &mut MemoryBudget) -> Result<()> {
+        let current = self.require_computed(name)?;
+        let target = self.checked_retained_bytes()?.saturating_sub(current.retained_bytes());
+        let other_credits = self.budget_owned_state_bytes(budget).saturating_sub(current.charged_state_bytes(budget));
+        let endpoints = current.charged_state_bytes(budget).saturating_sub(current.checkpoint_bytes(Some(budget)));
+        let coexisting_credits = other_credits + endpoints + current.checkpoint_bytes_with(Some(&candidate), Some(budget));
+        let peak = target.saturating_add(current.retained_with(&candidate)).saturating_sub(coexisting_credits);
+        let after = target.saturating_add(candidate.retained_bytes())
+            .saturating_sub(other_credits + candidate.charged_state_bytes(budget));
+        let count = self.height();
+        let role = "computed checkpoint publication";
+        let stage = self.reservation.stage_growth(budget, count, peak.max(after), role)?;
+        self.reservation.preflight_stage(stage, after, count, role)?.publish();
+        for point in candidate.checkpoint.iter_mut().chain(candidate.pending.iter_mut()) {
+            point.settle_boundary_credit(&mut self.reservation);
+        }
+        *self.computed.get_mut(name).expect("validated computed column") = candidate;
         Ok(())
     }
 

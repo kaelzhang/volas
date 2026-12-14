@@ -25,7 +25,7 @@ mod sealed {
 }
 
 /// Largest integer magnitude (`2^53`) where every consecutive integer is exact in `f64`.
-const F64_EXACT_INT: u128 = 1 << 53;
+const F64_EXACT_INT: u128 = 1 << f64::MANTISSA_DIGITS;
 
 /// A float type decimal rounding produces (`f64` / `f32`), computed through `f64`, which
 /// holds every `f32` exactly.

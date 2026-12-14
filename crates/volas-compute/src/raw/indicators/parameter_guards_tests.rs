@@ -1,3 +1,4 @@
+use crate::raw::raw_tests::kernel_contract_matrix::{step_with_retained_prices, step_from_shared_prices};
 use crate::column_kernel::gain_loss::GainLossCodec;
 use crate::raw::indicators::{self as ind, KdjLine, MaStage, VolatilityCodec};
 use crate::raw::smoothing::SmoothingCodec;
@@ -65,8 +66,8 @@ fn zero_period_stages_decline_before_reading() {
         let budget = volas_numeric::SpillBudget::new(1 << 20);
         assert!(stage.step(0, |_| 1., &state, &mut next, &budget).unwrap().is_none(), "{stage:?}");
         assert!(next.iter().all(|&x| x == 42.));
-        let (own, tail) = state.split_at(state.len() - stage.carried_inputs());
-        assert!(stage.step_over(own, tail, &mut next[..own.len()]).is_none(), "{stage:?}");
+        let (own, tail) = state.split_at(state.len() - (if stage.kind().finite().is_some() { 0 } else { stage.lookback().saturating_add(2) }));
+        assert!(step_from_shared_prices(&stage, own, tail, &mut next[..own.len()], &budget).unwrap().is_none(), "{stage:?}");
         assert!(next.iter().all(|&x| x == 42.));
     }
 }
@@ -93,5 +94,5 @@ fn trima_reach_does_not_overflow() {
 #[test]
 fn chained_stage_declines_an_unrepresentable_state_length() {
     let budget = volas_numeric::SpillBudget::new(1 << 20);
-    assert!(MaStage::new(usize::MAX, 0).unwrap().step_chained(0, 1., &[], &mut [], &budget).unwrap().is_none());
+    assert!(step_with_retained_prices(&MaStage::new(usize::MAX, 0).unwrap(), 0, 1.0, &[], &mut [], &budget).unwrap().is_none());
 }

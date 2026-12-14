@@ -410,6 +410,16 @@ impl Index {
     /// each NA into its physical placeholder (`0` / `""`) — an ordinary label a
     /// `.loc` lookup can match. Datetime labels cannot contain `NaT`.
     #[doc(hidden)] pub fn from_column_tz(col: &Column, tz: Tz) -> Result<Index> {
+        Self::from_column_tz_in_budget(col, tz, &crate::MemoryBudget::host_default())
+    }
+
+    /// Build and validate column labels against the caller's remaining budget.
+    #[doc(hidden)]
+    pub fn from_column_tz_in_budget(
+        col: &Column,
+        tz: Tz,
+        budget: &crate::MemoryBudget,
+    ) -> Result<Index> {
         col.dtype().check_label()?;
         let kind_name = match col.dtype() {
             DType::Datetime => "datetime",
@@ -419,8 +429,14 @@ impl Index {
             _ => unreachable!("refused by DType::check_label"), // LCOV_EXCL_LINE
         };
         require_no_missing_labels(col, kind_name)?;
+        let widened = if col.dtype() == DType::I32 {
+            let bytes = col.len() as u128 * size_of::<i64>() as u128;
+            Some(budget.workspace("integer index labels").sub_budget(col.len(), bytes)?)
+        } else {
+            None
+        };
         let kind = col.to_index_kind(tz)?;
-        Index::new(None, kind)
+        Index::new_in_budget(None, kind, widened.as_ref().unwrap_or(budget))
     }
 
     /// The timezone of a `Datetime` index ([`Tz::Naive`] for every other kind).
@@ -494,7 +510,12 @@ impl Index {
 
     /// Gather the given positions (preserving name and datetime tz). # Errors: `Index`/`Value`/`Memory` on out-of-bounds or invalid labels.
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
-        self.take_validated(idx)
+        self.take_in_budget(idx, &mut crate::MemoryBudget::host_default())
+    }
+
+    #[doc(hidden)]
+    pub fn take_in_budget(&self, idx: &[usize], budget: &mut crate::MemoryBudget) -> Result<Index> {
+        self.take_validated(idx, budget)
     }
 
     /// Value equality of the **labels** (pandas `.equals` index semantics): a

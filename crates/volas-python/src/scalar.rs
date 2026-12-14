@@ -77,18 +77,26 @@ fn delta_ns(delta: &Bound<'_, PyAny>) -> PyResult<i64> {
     if let Some(integer) = crate::convert::index_integer(delta)? {
         return <i64 as crate::convert::IntegerArgument>::from_py_int(&integer);
     }
-    if delta.is_instance_of::<pyo3::types::PyDelta>() {
+    if is_python_timedelta(delta) {
         return timedelta_ns(delta);
     }
     let (unit, count, raw) = numpy_time_value(delta, "m").ok_or_else(unsupported)??;
     datetime::timedelta64_to_ns(raw, &unit, count).map_err(pyerr)
 }
 
+pub(crate) fn is_python_timedelta(value: &Bound<'_, PyAny>) -> bool {
+    value.is_instance_of::<pyo3::types::PyDelta>()
+}
+
+pub(crate) fn is_python_date(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.is_instance_of::<pyo3::types::PyDate>() && !is_pandas_nat(value)?)
+}
+
 /// Extract the exact nanosecond count of a `datetime.timedelta` (plus the
 /// `nanoseconds` a `pd.Timedelta` carries) via `volas_core::datetime::duration_parts_to_ns`.
 /// Returns `Ok(None)` if `delta` is not a `datetime.timedelta` instance.
 pub(crate) fn py_delta_parts_ns(delta: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
-    if !delta.is_instance_of::<pyo3::types::PyDelta>() {
+    if !is_python_timedelta(delta) {
         return Ok(None);
     }
     let field = |name: &str| -> PyResult<i128> {
@@ -109,7 +117,7 @@ pub(crate) fn py_delta_parts_ns(delta: &Bound<'_, PyAny>) -> PyResult<Option<i12
 /// (naive treated as UTC; aware shifted by its fixed UTC offset). Returns `Ok(None)`
 /// if `obj` is not a `datetime.date` (or is `pd.NaT`).
 pub(crate) fn py_date_utc_ns(obj: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
-    if !obj.is_instance_of::<pyo3::types::PyDate>() || is_pandas_nat(obj)? {
+    if !is_python_date(obj)? {
         return Ok(None);
     }
     let (wall, offset) = datetime_wall_and_offset(obj)?;

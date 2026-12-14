@@ -1,3 +1,4 @@
+use crate::raw::raw_tests::kernel_contract_matrix::{capture_ppo_steps};
 use volas_numeric::scale::work::run_counted;
 use crate::indicators as prod;
 use crate::raw::codec_test_support::{capture_words, resume_batch};
@@ -74,7 +75,7 @@ fn maximum_scale_recursive_ratios_append_in_bounded_work() {
     assert!(out.len() == ROWS && out.iter().all(|&v| v == 0.0) && ops <= ROWS * 2);
 
     let ppo = RecursivePpo::new(3, 4, 1).unwrap();
-    let mut ppo_state = ppo.state(&seed_c, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
+    let mut ppo_state = capture_ppo_steps(ppo, &seed_c, 0).unwrap();
     ppo_state.last_chunk_mut::<2>().unwrap().copy_from_slice(&max_scale);
     let mut ppo_next = vec![0.0; ppo_state.len()];
     let (values, ops) = run_counted(ROWS * 12, || {
@@ -114,7 +115,7 @@ fn adaptive_ppo_scale_shifts_stay_bounded_in_work() {
 
     // Wide seed window where endpoint / 1-bar differences overflow on the seed bar.
     let wide_kama = RecursivePpo::new(1, 2, 6).unwrap();
-    assert!(wide_kama.state(&[-1e308, 1e308, 0.0], 0, &crate::raw::codec_test_support::workspace()).unwrap().is_some());
+    assert!(capture_ppo_steps(wide_kama, &[-1e308, 1e308, 0.0], 0).is_some());
 
     let mut mama_data = vec![1.0; 40];
     mama_data.resize(1600, 0.0);

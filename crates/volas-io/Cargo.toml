@@ -12,4 +12,3 @@ repository.workspace = true
 
 [dependencies]
 volas-core = { workspace = true }
-csv-core = "0.1.13"

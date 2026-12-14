@@ -38,6 +38,19 @@ impl Changes {
         self.fitted.add_product(sign * (new * scale - old * scale).abs(), 1);
     }
 
+    /// Remove the expiring edge before adding the newest edge. Price and
+    /// wider signal inputs supply the same two edges in their native units.
+    fn slide<T: Copy>(
+        &mut self, remaining: usize, expired: usize, newest: T, old: &impl Fn(usize) -> T,
+        update: impl Fn(&mut Self, T, T, bool),
+    ) -> Option<T> {
+        if expired == 1 { update(self, old(0), old(1), false); }
+        if remaining == 0 { return None; }
+        let previous = old(expired + remaining - 1);
+        update(self, previous, newest, true);
+        Some(previous)
+    }
+
     fn alpha(self, start: f64, newest: f64, scale: f64) -> f64 {
         if self.nan_edges != 0 { return f64::NAN; }
         if self.inf_edges != 0 { return kama_sc(newest - start, f64::INFINITY); }
@@ -70,12 +83,10 @@ impl Kama {
     pub(super) fn advance(&mut self, span: usize, remaining: usize, expired: usize, newest: f64,
         elapsed: usize, old: impl Fn(usize) -> f64) {
         let scale = Self::scale(span);
-        if expired == 1 {
-            self.changes.update(old(0), old(1), scale, false);
-        }
-        if remaining != 0 {
-            let previous = old(expired + remaining - 1);
-            self.changes.update(previous, newest, scale, true);
+        let previous = self.changes.slide(remaining, expired, newest, &old, |changes, a, b, entering| {
+            changes.update(a, b, scale, entering);
+        });
+        if let Some(previous) = previous {
             self.poisoned |= newest.is_nan();
             if !self.poisoned && remaining + 1 == span {
                 let elapsed = if self.average.is_some() { elapsed } else { 1 };
@@ -102,7 +113,7 @@ impl Kama {
 
     pub(super) fn advance_signal(&mut self, span: usize, remaining: usize, expired: usize, newest: [Wide; 2],
         elapsed: usize, old: impl Fn(usize) -> [Wide; 2]) {
-        let update = |changes: &mut Changes, new: [Wide; 2], old: [Wide; 2], entering: bool| {
+        let update = |changes: &mut Changes, old: [Wide; 2], new: [Wide; 2], entering: bool| {
             if new[0].is_finite() && old[0].is_finite() {
                 let sign = if entering { 1.0 } else { -1.0 };
                 changes.direct.add_wide_product(difference(new[0], old[0]).abs() * sign, 1);
@@ -110,13 +121,8 @@ impl Kama {
                 changes.update_nonfinite(old[0].value(), new[0].value(), entering);
             }
         };
-        if expired == 1 {
-            update(&mut self.changes, old(1), old(0), false);
-        }
         self.poisoned |= newest[0].is_nan();
-        if remaining != 0 {
-            let previous = old(expired + remaining - 1);
-            update(&mut self.changes, newest, previous, true);
+        if let Some(previous) = self.changes.slide(remaining, expired, newest, &old, update) {
             if !self.poisoned && remaining + 1 == span {
                 let start = old(expired)[0];
                 let alpha = if self.changes.nan_edges != 0 {

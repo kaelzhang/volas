@@ -4,7 +4,7 @@
 
 use pyo3::prelude::*;
 use volas_compute::IndicatorOptions;
-use volas_core::MemoryBudget;
+use volas_core::{MemoryBudget, MemoryReservation};
 use volas_directive::live::{
     BoundRejection, BoundRejectionKind, BoundedError, BoundedLookback, BoundedOptions,
     ServiceError,
@@ -160,13 +160,14 @@ impl PyDataFrame {
     pub(crate) fn bounded(
         self,
         bounds: Option<BoundedOptions>,
+        reservation: Option<MemoryReservation>,
         budget: &mut MemoryBudget,
     ) -> PyResult<Self> {
         let tf = self.tf;
         let inner = match bounds {
             Some(b) => self
                 .inner
-                .into_bounded(b, budget)
+                .into_bounded(b, reservation, budget)
                 .map_err(format_bounded_error)?,
             None => self.inner,
         };

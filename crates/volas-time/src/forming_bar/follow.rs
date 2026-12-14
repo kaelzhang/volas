@@ -16,6 +16,17 @@ use super::{
     validate_open_bars_input, FoldOutcome, FormingBar, FormingState, RunningAggregate, TimedBar,
 };
 
+enum BatchFoldError<E> {
+    Fold(VolasError),
+    Publish(E),
+}
+
+impl<E> From<VolasError> for BatchFoldError<E> {
+    fn from(error: VolasError) -> Self {
+        Self::Fold(error)
+    }
+}
+
 enum FollowColumn<'a> {
     Missing(DType, PlanSlot),
     KeepRaw {
@@ -45,6 +56,23 @@ impl FormingBar {
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        match self.follow_state(before, after, empty_next, budget)? {
+            Some(state) => self.commit_state(state, budget),
+            None => {
+                let rows = self.state.rows();
+                let retained = self.retained_bytes();
+                self.reserve_state(budget, rows, retained, retained)
+            }
+        }
+    }
+
+    pub(super) fn follow_state(
+        &self,
+        before: Option<&DataFrame>,
+        after: Option<&DataFrame>,
+        empty_next: Option<&DataFrame>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Option<FormingState>> {
         let next_empty_seed = match empty_next {
             Some(frame) if frame.height() == 0 => Some(self.empty_seed_for(frame)?),
             _ => None,
@@ -57,15 +85,7 @@ impl FormingBar {
             } else {
                 None
             };
-            match next_state {
-                Some(state) => self.commit_state(state, budget)?,
-                None => {
-                    let rows = self.state.rows();
-                    let after_bytes = self.retained_bytes();
-                    self.reserve_state(budget, rows, after_bytes, after_bytes)?;
-                }
-            }
-            return Ok(());
+            return Ok(next_state);
         };
         let FormingState::Open {
             bars: held,
@@ -75,17 +95,13 @@ impl FormingBar {
         else {
             let tz = validate_open_bars_input(after, &self.spec)?;
             let key = period_key(after, self.time_frame, &tz)?;
-            let cloned = after.try_clone()?;
-            self.commit_state(
-                FormingState::Open {
-                    bars: cloned,
-                    key,
-                    aggregate: None,
-                    layout: None,
-                },
-                budget,
-            )?;
-            return Ok(());
+            let cloned = budget.transient(|scope| super::aggregate::clone_frame_for_fold(after, scope))?;
+            return Ok(Some(FormingState::Open {
+                bars: cloned,
+                key,
+                aggregate: None,
+                layout: None,
+            }));
         };
         let open_key = *open_key;
         let n = held.height();
@@ -225,112 +241,47 @@ impl FormingBar {
             let names = after.names().to_vec();
             DataFrame::new(names, columns, Some((**held.index()).clone()))
         })?;
-        self.commit_state(
-            FormingState::Open {
-                bars,
-                key: open_key,
-                aggregate: None,
-                layout: None,
-            },
-            budget,
-        )?;
-        Ok(())
+        Ok(Some(FormingState::Open {
+            bars,
+            key: open_key,
+            aggregate: None,
+            layout: None,
+        }))
     }
 
-    /// Fold all rows of `fine` into this forming bar atomically within `budget`,
-    /// returning `(coarse_rows, replaces_forming)`.
-    ///
-    /// - When `replaces_forming` is `true`, `coarse_rows[0]` replaces the target
-    ///   frame's current forming (last) row and `coarse_rows[1..]` are appended.
-    /// - When `replaces_forming` is `false`, all `coarse_rows` are appended.
-    /// - On any error, `self` is unchanged.
-    #[doc(hidden)]
-    pub fn fold_batch(
-        &mut self,
+    fn stage_batch(
+        &self,
         fine: &DataFrame,
         target_tz: &Tz,
         target_index_name: Option<&str>,
         budget: &mut MemoryBudget,
-    ) -> Result<(DataFrame, bool)> {
-        self.fold_batch_checked(fine, target_tz, target_index_name, budget, |_, _| Ok(()))
-    }
-
-    /// Like [`fold_batch`](Self::fold_batch), invoking `check_i64` for every
-    /// `i64` column value in destination order on each intermediate bar before
-    /// reducing later columns or bars.
-    #[doc(hidden)]
-    pub fn fold_batch_checked(
-        &mut self,
-        fine: &DataFrame,
-        target_tz: &Tz,
-        target_index_name: Option<&str>,
-        budget: &mut MemoryBudget,
-        mut check_i64: impl FnMut(&str, i64) -> Result<()>,
-    ) -> Result<(DataFrame, bool)> {
-        if fine.height() == 0 {
-            return budget.transient(|scope| {
-                self.fold_batch_in_place(fine, target_tz, target_index_name, scope, check_i64)
-            });
-        }
-        if fine.height() == 1 {
-            let (fine_ts, _) =
-                budget.transient(|scope| self.validate_fine_batch(fine, target_tz, scope))?;
+        check_i64: impl FnMut(&str, i64) -> Result<()>,
+    ) -> Result<(FormingState, DataFrame, bool)> {
+        budget.transient(|scope| {
+            let (fine_ts, fine_tz) = self.validate_fine_batch(fine, target_tz, scope)?;
             self.check_batch_order(fine_ts)?;
-            let had_open = self.bars().is_some();
-            let grid = Some((target_tz, target_index_name));
-            let outcome = self.fold_single(fine, 0, grid, false, budget, &mut check_i64)?;
-            return Ok(match outcome {
-                FoldOutcome::Updated { row, .. } => (row, had_open),
-                FoldOutcome::RolledOver { new_row, .. } => (new_row, false),
-            });
-        }
-        let mut staged = self.clone_untracked();
-        let result = budget.transient(|scope| {
-            let mut prep = scope.scope();
-            if !self.reservation.is_tracked_by(&prep) {
-                prep.charge_persistent(self.state.rows(), self.retained_bytes(), FORMING_ROLE)?;
+            if !self.reservation.is_tracked_by(scope) {
+                scope.charge_persistent(self.state.rows(), self.retained_bytes(), FORMING_ROLE)?;
             }
-            staged.fold_batch_in_place(fine, target_tz, target_index_name, &mut prep, check_i64)
-        })?;
-        self.commit_state(staged.state, budget)?;
-        Ok(result)
+            let mut staged = self.stage_shared_state(scope)?;
+            let (rows, replaces) = staged.fold_batch_in_place(
+                fine, fine_ts, fine_tz, target_tz, target_index_name, scope, check_i64,
+            )?;
+            Ok((staged.state, rows, replaces))
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fold_batch_in_place(
         &mut self,
         fine: &DataFrame,
+        fine_ts: &[i64],
+        fine_tz: &Tz,
         target_tz: &Tz,
         target_index_name: Option<&str>,
         budget: &mut MemoryBudget,
         mut check_i64: impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<(DataFrame, bool)> {
-        let (fine_ts, fine_tz) = self.validate_fine_batch(fine, target_tz, budget)?;
-        self.check_batch_order(fine_ts)?;
-        if fine.height() == 0 {
-            let schema_src = self.raw_bars_or_seed().unwrap_or(fine);
-            let empty =
-                self.spec
-                    .empty_aggregate_frame_on(schema_src, target_tz, target_index_name)?;
-            return Ok((empty, false));
-        }
-
-        if fine.height() == 1 {
-            let had_open = self.bars().is_some();
-            let mut scope = budget.scope();
-            let outcome = self.fold_staged(
-                fine,
-                0,
-                (target_tz, target_index_name),
-                &mut scope,
-                &mut check_i64,
-            )?;
-            scope.commit();
-            return Ok(match outcome {
-                FoldOutcome::Updated { row, .. } => (row, had_open),
-                FoldOutcome::RolledOver { new_row, .. } => (new_row, false),
-            });
-        }
-
         let had_open = self.bars().is_some();
         let mut replaces_forming = false;
         let mut scope = budget.scope();
@@ -509,7 +460,7 @@ impl FormingBar {
                 &grid_tz,
                 &mut scope,
             )?;
-            let row = agg.current().try_clone()?;
+            let row = super::aggregate::clone_frame_for_fold(agg.current(), &mut scope)?;
             check_row_i64(&row, check_i64)?;
             if let FormingState::Open {
                 aggregate, layout, ..
@@ -580,7 +531,7 @@ impl FormingBar {
             &grid_tz,
             &mut scope,
         )?;
-        let row = agg.current().try_clone()?;
+        let row = super::aggregate::clone_frame_for_fold(agg.current(), &mut scope)?;
         check_row_i64(&row, check_i64)?;
         self.state = FormingState::Open {
             bars: next_open,
@@ -592,8 +543,9 @@ impl FormingBar {
         Ok((row, false))
     }
 
-    /// Like [`fold_batch_checked`](Self::fold_batch_checked), passing the folded
-    /// coarse rows `(rows, replaces_forming)` to `publish` before dropping them.
+    /// Fold a fine batch atomically and hand its coarse rows to `publish`.
+    /// The first row replaces the target's forming row when the batch extends
+    /// the existing period. Empty batches validate the schema without publishing.
     ///
     /// Only genuinely transient coarse batch rows (and rolled-over intermediate
     /// periods) are released by lifetime when `publish` finishes; this forming
@@ -612,45 +564,49 @@ impl FormingBar {
         publish: impl FnOnce(&mut T, &DataFrame, bool, &mut MemoryBudget) -> std::result::Result<(), E>,
         mut map_err: impl FnMut(VolasError) -> E,
     ) -> std::result::Result<(), E> {
+        if fine.height() == 0 {
+            return budget.transient(|scope| {
+                self.validate_fine_batch(fine, target_tz, scope).map(drop)
+            }).map_err(&mut map_err);
+        }
+        if fine.height() == 1 {
+            budget.transient(|scope| {
+                let (timestamps, _) = self.validate_fine_batch(fine, target_tz, scope)?;
+                self.check_batch_order(timestamps)
+            }).map_err(&mut map_err)?;
+            // The prepared append lends the raw buffers until the publisher succeeds.
+            // Landing afterward preserves unique buffers and makes callback refusal atomic.
+            let target = std::cell::RefCell::new(target);
+            let mut publish = Some(publish);
+            return self.fold_single_into(
+                fine, (target_tz, target_index_name), budget,
+                &mut |name, value| check_i64(&**target.borrow(), name, value),
+                &mut |rows, replaces, budget| {
+                    publish.take().expect("one batch publication")(
+                        &mut **target.borrow_mut(), rows, replaces, budget,
+                    ).map_err(BatchFoldError::Publish)
+                },
+            ).map_err(|error| match error {
+                BatchFoldError::Fold(error) => map_err(error),
+                BatchFoldError::Publish(error) => error,
+            });
+        }
+        let (state, rows, replaces) = self.stage_batch(
+            fine, target_tz, target_index_name, budget,
+            |name, value| check_i64(target, name, value),
+        ).map_err(&mut map_err)?;
+        let retained = state.retained_bytes();
+        let peak = self.state.coexisting_bytes(&state, Some(&rows));
+        let count = state.rows();
         let mut scope = budget.scope();
-        if !self.reservation.is_tracked_by(&scope) {
-            scope.charge_persistent(self.state.rows(), self.retained_bytes(), FORMING_ROLE)
-                .map_err(&mut map_err)?;
-        }
-        let mut staged = self.clone_untracked();
-        let (rows, replaces_forming) = staged
-            .fold_batch_in_place(
-                fine,
-                target_tz,
-                target_index_name,
-                &mut scope,
-                |name, value| check_i64(target, name, value),
-            )
+        let stage = self.reservation.stage_growth(&mut scope, count, peak, FORMING_ROLE)
             .map_err(&mut map_err)?;
-        if rows.height() == 0 {
-            drop(rows);
-            drop(scope);
-            return Ok(());
-        }
-        let after = staged.retained_bytes();
-        let open_rows = staged.state.rows();
-        let peak = self.retained_bytes() + after;
-        drop(scope);
-
-        let mut scope = budget.scope();
-        scope.charge_persistent(rows.height(), rows.allocated_bytes(), "folded period rows")
+        let settlement = self.reservation.preflight_stage(stage, retained, count, FORMING_ROLE)
             .map_err(&mut map_err)?;
-        scope.mark_transient();
-        let stage = self.reservation.stage_growth(&mut scope, open_rows, peak, FORMING_ROLE)
-            .map_err(&mut map_err)?;
-        if let Err(error) = publish(target, &rows, replaces_forming, &mut scope) {
-            self.reservation.rollback_stage(stage);
-            return Err(error);
-        }
-        self.reservation.commit_stage(stage, after, open_rows, FORMING_ROLE)
-            .map_err(&mut map_err)?;
-        self.state = staged.state;
+        publish(target, &rows, replaces, &mut scope)?;
         drop(rows);
+        settlement.publish();
+        self.state = state;
         scope.commit();
         Ok(())
     }

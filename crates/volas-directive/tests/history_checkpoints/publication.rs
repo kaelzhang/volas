@@ -307,56 +307,43 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
 }
 
 #[test]
-fn an_empty_derived_memo_is_lazy_and_shares_later_publication_with_its_copies() {
-    let parent_df = anchor_frame(2000);
-    let parent = parent_df.computed_anchors_ref("ema").unwrap();
-    let selected_df = parent_df.slice_rows(0, 2000, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let selected = selected_df.computed_anchors_ref("ema").unwrap();
-    assert!(selected.nearest(1000).is_none());
-    let handle = selected.clone();
-    selected.keep_all_in(vec![checkpoint(511)], &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert_eq!(handle.nearest(1000).unwrap().at, 511);
-    assert!(parent.nearest(1000).is_none());
-    let empty_df = selected_df.slice_rows(1000, 1500, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let empty = empty_df.computed_anchors_ref("ema").unwrap();
-    assert!(empty.nearest(usize::MAX).is_none());
-    assert!(empty_df
-        .slice_rows(0, 200, &mut volas_core::MemoryBudget::host_default())
-        .unwrap()
-        .computed_anchors_ref("ema")
-        .unwrap()
-        .nearest(usize::MAX)
-        .is_none());
-    let empty_copy = empty.clone();
-    let sibling_empty_frame = selected_df
-        .slice_rows(1000, 1500, &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
-    let sibling_empty = sibling_empty_frame
-        .computed_anchors_ref("ema")
-        .unwrap();
-    let other_slice_frame = selected_df
-        .slice_rows(0, 1500, &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
-    let other_slice = other_slice_frame
-        .computed_anchors_ref("ema")
-        .unwrap();
-    empty.keep_all_in(vec![checkpoint(1023)], &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let from_empty = empty.nearest(usize::MAX).unwrap();
-    let from_copy = empty_copy.nearest(usize::MAX).unwrap();
+fn an_empty_derived_directory_publishes_for_its_owner_and_leaves_siblings_empty() {
+    let mut budget = MemoryBudget::host_default();
+    let parent = anchor_frame(2000);
+    let mut selected = parent.slice_rows(0, 2000, &mut budget).unwrap();
+    assert!(selected.computed_anchors_ref("ema").unwrap().nearest(1000).is_none());
+    let point = state_at(&selected, "ema", 511, vec![511.0]);
+    selected.keep_computed_anchors_in("ema", vec![point], &mut budget).unwrap();
+    assert_eq!(selected.computed_anchors_ref("ema").unwrap().nearest(1000).unwrap().at, 511);
+    assert!(parent.computed_anchors_ref("ema").unwrap().nearest(1000).is_none());
+
+    let mut empty = selected.slice_rows(1000, 1500, &mut budget).unwrap();
+    assert!(empty.computed_anchors_ref("ema").unwrap().nearest(usize::MAX).is_none());
+    assert!(empty.slice_rows(0, 200, &mut budget).unwrap()
+        .computed_anchors_ref("ema").unwrap().nearest(usize::MAX).is_none());
+    let sibling = selected.slice_rows(1000, 1500, &mut budget).unwrap();
+    let other = selected.slice_rows(0, 1500, &mut budget).unwrap();
+    let point = state_at(&empty, "ema", 1023, vec![1023.0]);
+    empty.keep_computed_anchors_in("ema", vec![point], &mut budget).unwrap();
+    let directory = empty.computed_anchors_ref("ema").unwrap();
+    let from_empty = directory.nearest(usize::MAX).unwrap();
+    let snapshot = directory.snapshot_in(&mut budget).unwrap();
+    let from_copy = snapshot.nearest(usize::MAX).unwrap();
     assert_eq!(from_empty.at, 1023);
     assert!(std::ptr::eq(&*from_empty, &*from_copy));
-    assert!(sibling_empty.nearest(usize::MAX).is_none());
-    assert_eq!(other_slice.nearest(usize::MAX).unwrap().at, 511);
+    assert!(sibling.computed_anchors_ref("ema").unwrap().nearest(usize::MAX).is_none());
+    assert_eq!(other.computed_anchors_ref("ema").unwrap().nearest(usize::MAX).unwrap().at, 511);
 }
 
 #[test]
 fn derived_history_shares_checkpoint_and_word_chunks() {
-    let df = anchor_frame(32 * 512);
-    let anchors = df.computed_anchors_ref("ema").unwrap();
-    anchors
-        .keep_all_in((0..32).map(|i| checkpoint((i + 1) * 512 - 1)).collect(), &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
-    let original = anchors.nearest(8191).unwrap();
+    let mut df = anchor_frame(32 * 512 + 1);
+    let points = (1..=32).map(|i| {
+        let at = i * 512 - 1;
+        state_at(&df, "ema", at, vec![at as f64])
+    }).collect();
+    df.keep_computed_anchors_in("ema", points, &mut MemoryBudget::host_default()).unwrap();
+    let original = df.computed_anchors_ref("ema").unwrap().nearest(8191).unwrap();
     let selected_frame = df
         .slice_rows(8000, 9000, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
@@ -381,13 +368,11 @@ fn chunk_selections_merge_later_publications_without_pinning_the_parent() {
                 (i + 1) * 512 - 1
             }
         };
-        let parent_df = anchor_frame(row(80) + 2);
-        let parent = parent_df.computed_anchors_ref("ema").unwrap();
+        let parent = Anchors::default();
         parent
             .keep_all_in((0..80).map(|i| checkpoint(row(i))).collect(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
-        let selected_df = parent_df.slice_rows(row(8), row(32), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let selected = selected_df.computed_anchors_ref("ema").unwrap();
+        let selected = parent.bounded_in(row(8), row(32), &mut MemoryBudget::host_default()).unwrap();
         let original = parent.nearest(row(9)).unwrap();
         assert!(std::ptr::eq(
             &*original,
@@ -403,14 +388,12 @@ fn chunk_selections_merge_later_publications_without_pinning_the_parent() {
             .unwrap();
         selected.keep_all_in(vec![checkpoint(row(7) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(selected.nearest(row(7) + 1).unwrap().at, row(7) + 1);
-        let nested_df = selected_df.slice_rows(0, row(32) - row(8), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let nested = nested_df.computed_anchors_ref("ema").unwrap();
+        let nested = selected.bounded_in(row(8), row(32), &mut MemoryBudget::host_default()).unwrap();
         assert_eq!(nested.nearest(row(31) + 1).unwrap().at, row(31) + 1);
         assert_eq!(nested.nearest(row(9) + 1).unwrap().at, row(9) + 1);
         assert!(std::ptr::eq(&*original, &*nested.nearest(row(9)).unwrap()));
-        let clipped_df = parent_df.slice_rows(row(0), row(3), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let clipped = clipped_df.computed_anchors_ref("ema").unwrap();
-        drop(parent_df);
+        let clipped = parent.bounded_in(row(0), row(3), &mut MemoryBudget::host_default()).unwrap();
+        drop(parent);
         clipped.keep_all_in(vec![checkpoint(row(6) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(clipped.nearest(row(5)).unwrap().at, row(2));
         assert_eq!(clipped.nearest(row(6) + 1).unwrap().at, row(6) + 1);
@@ -436,20 +419,15 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
                 (i + 1) * 512 - 1
             }
         };
-        let parent_df = anchor_frame(row(300) + 2);
-        let parent = parent_df.computed_anchors_ref("ema").unwrap();
+        let parent = Anchors::default();
         parent
             .keep_all_in((0..300).map(|i| checkpoint(row(i))).collect(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
-        let selected_df = parent_df.slice_rows(row(8), row(180), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let selected = selected_df.computed_anchors_ref("ema").unwrap();
+        let selected = parent.bounded_in(row(8), row(180), &mut MemoryBudget::host_default()).unwrap();
         selected.keep_all_in(vec![checkpoint(row(181))], &mut volas_core::MemoryBudget::host_default()).unwrap();
         selected.keep_all_in(vec![checkpoint(row(7) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         for (first, upto) in [(row(9), row(12)), (row(179), row(180))] {
-            let sub = selected_df
-                .slice_rows(first - selected_df.origin(), upto - selected_df.origin(), &mut volas_core::MemoryBudget::host_default())
-                .unwrap();
-            let range = sub.computed_anchors_ref("ema").unwrap();
+            let range = selected.bounded_in(first, upto, &mut MemoryBudget::host_default()).unwrap();
             assert!(range.nearest(first - 1).is_none());
             assert_eq!(
                 range.nearest(first).unwrap().at,
@@ -460,12 +438,7 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
                 selected.nearest(upto - 1).unwrap().at
             );
         }
-        let empty_frame = parent_df
-            .slice_rows(0, 1, &mut volas_core::MemoryBudget::host_default())
-            .unwrap();
-        let empty = empty_frame
-            .computed_anchors_ref("ema")
-            .unwrap();
+        let empty = parent.bounded_in(0, 1, &mut MemoryBudget::host_default()).unwrap();
         assert!(empty.nearest(0).is_none());
     }
 }
@@ -488,19 +461,12 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
                 );
                 cp
             };
-            let parent_df = anchor_frame(row(310) + 2);
-            let parent = parent_df.computed_anchors_ref("ema").unwrap();
+            let parent = Anchors::default();
             parent.keep_all_in((0..300).map(point).collect(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            let clipped_df = parent_df.slice_rows(row(64), row(300), &mut volas_core::MemoryBudget::host_default()).unwrap();
+            let clipped = parent.bounded_in(row(64), row(300), &mut MemoryBudget::host_default()).unwrap();
             parent.keep_all_in(vec![point(300)], &mut volas_core::MemoryBudget::host_default()).unwrap();
             parent.keep_all_in((301..310).map(point).collect(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            let nested_df = clipped_df
-                .slice_rows(
-                    row(96) - clipped_df.origin(),
-                    row(290) - clipped_df.origin(),
-                 &mut volas_core::MemoryBudget::host_default())
-                .unwrap();
-            let nested = nested_df.computed_anchors_ref("ema").unwrap();
+            let nested = clipped.bounded_in(row(96), row(290), &mut MemoryBudget::host_default()).unwrap();
             for i in 0..310 {
                 assert_eq!(
                     parent.nearest(row(i)).unwrap().state.as_ref().unwrap()[0],
@@ -519,13 +485,86 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
 }
 
 #[test]
-fn a_publication_identity_differs_from_an_unopened_independent_owner() {
-    let owner_df = anchor_frame(2000);
-    let owner = owner_df.computed_anchors_ref("ema").unwrap();
-    let observer = owner.clone();
-    let independent = Anchors::default();
+fn sliced_frames_select_only_their_anchors_and_share_checkpoint_banks() {
+    fn seed(frame: &mut LiveFrame, entries: impl IntoIterator<Item = (usize, Vec<f64>)>, budget: &mut MemoryBudget) {
+        let points = entries.into_iter().map(|(at, words)| state_at(frame, "ema", at, words)).collect();
+        frame.keep_computed_anchors_in("ema", points, budget).unwrap();
+    }
 
-    owner.keep_all_in(vec![checkpoint(511)], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    for sparse in [false, true] {
+        let row = |i: usize| if sparse { i * 513 + 11 } else { (i + 1) * 512 - 1 };
+        let mut budget = MemoryBudget::host_default();
+        let mut parent = anchor_frame(row(80) + 2);
+        seed(&mut parent, (0..80).map(|i| (row(i), vec![i as f64])), &mut budget);
+        let mut selected = parent.slice_rows(row(8), row(32), &mut budget).unwrap();
+        let oldest = parent.computed_anchors_ref("ema").unwrap().nearest(row(9)).unwrap();
+        seed(&mut selected, [
+            (row(9), vec![-1.0]), (row(8), vec![-1.0]), (row(9), vec![-2.0]),
+            (row(9) + 1, vec![90.0]), (row(10), vec![-1.0]), (row(31) + 1, vec![310.0]),
+        ], &mut budget);
+        let nested = selected.slice_rows(0, row(32) - row(8), &mut budget).unwrap();
+        assert_eq!((nested.origin(), nested.height()), (row(8), row(32) - row(8)));
+        let anchors = nested.computed_anchors_ref("ema").unwrap();
+        assert!(anchors.nearest(row(8) - 1).is_none());
+        assert_eq!(anchors.nearest(row(31) + 1).unwrap().at, row(31) + 1);
+        assert_eq!(anchors.nearest(row(9) + 1).unwrap().at, row(9) + 1);
+        assert!(std::ptr::eq(&*oldest, &*anchors.nearest(row(9)).unwrap()));
+        assert_eq!(parent.computed_anchors_ref("ema").unwrap().nearest(row(9) + 1).unwrap().at, row(9));
+        let clipped = parent.slice_rows(row(0), row(3), &mut budget).unwrap();
+        drop(parent);
+        assert_eq!(clipped.computed_anchors_ref("ema").unwrap().nearest(row(5)).unwrap().at, row(2));
+
+        for growing in [false, true] {
+            let mut parent = anchor_frame(row(310) + 2);
+            let points = |from, to| (from..to).map(|i| (row(i), vec![i as f64; if growing && i >= 128 { 4097 } else { 1 }]));
+            seed(&mut parent, points(0, 300), &mut budget);
+            let selected = parent.slice_rows(row(8), row(180), &mut budget).unwrap();
+            for (first, upto) in [(row(9), row(12)), (row(179), row(180))] {
+                let sub = selected.slice_rows(first - selected.origin(), upto - selected.origin(), &mut budget).unwrap();
+                assert_eq!((sub.origin(), sub.height()), (first, upto - first));
+                let anchors = sub.computed_anchors_ref("ema").unwrap();
+                let prior = selected.computed_anchors_ref("ema").unwrap();
+                assert!(anchors.nearest(first - 1).is_none());
+                for at in [first, upto - 1] {
+                    assert!(std::ptr::eq(&*anchors.nearest(at).unwrap(), &*prior.nearest(at).unwrap()));
+                }
+            }
+            let empty = parent.slice_rows(0, 1, &mut budget).unwrap();
+            assert!(empty.computed_anchors_ref("ema").unwrap().nearest(0).is_none());
+
+            let clipped = parent.slice_rows(row(64), row(300), &mut budget).unwrap();
+            seed(&mut parent, points(300, 301), &mut budget);
+            seed(&mut parent, points(301, 310), &mut budget);
+            let nested = clipped.slice_rows(row(96) - clipped.origin(), row(290) - clipped.origin(), &mut budget).unwrap();
+            assert_eq!((nested.origin(), nested.height()), (row(96), row(290) - row(96)));
+            let anchors = nested.computed_anchors_ref("ema").unwrap();
+            let parent_anchors = parent.computed_anchors_ref("ema").unwrap();
+            for i in 0..310 {
+                let parent_point = parent_anchors.nearest(row(i)).unwrap();
+                assert_eq!(parent_point.state.as_ref().unwrap()[0], i as f64);
+                let point = anchors.nearest(row(i));
+                assert_eq!(point.as_ref().map(|p| p.at), (i >= 96).then(|| row(i.min(289))));
+                if let Some(point) = point {
+                    let retained = parent_anchors.nearest(point.at).unwrap();
+                    assert!(std::ptr::eq(&*point, &*retained));
+                    assert_eq!(point.state.as_ref().unwrap().len(), if growing && i.min(289) >= 128 { 4097 } else { 1 });
+                }
+            }
+            let retained = anchors.nearest(row(310)).unwrap();
+            drop(parent);
+            assert!(std::ptr::eq(&*retained, &*anchors.nearest(row(310)).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn a_publication_identity_differs_from_an_unopened_independent_owner() {
+    let owner = Anchors::default();
+    let independent = Anchors::default();
+    let mut budget = MemoryBudget::host_default();
+    owner.keep_all_in(vec![checkpoint(7)], &mut budget).unwrap();
+    let observer = owner.clone();
+    owner.keep_all_in(vec![checkpoint(511)], &mut budget).unwrap();
     let from_owner = owner.nearest(1000).unwrap();
     let from_observer = observer.nearest(1000).unwrap();
     assert_eq!(from_owner.at, 511);
@@ -733,7 +772,7 @@ fn rewriting_a_cached_column_from_row_zero_keeps_a_first_present_position_before
                 },
             ))
         },
-        |_, _| true,
+        |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()
     )
     .unwrap();
     update_computed_tail(&mut fresh, "signal", 0, &nullable_f64([None, Some(7.)])).unwrap();

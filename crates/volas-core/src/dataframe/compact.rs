@@ -62,7 +62,7 @@ impl DataFrame {
         if use_float_slab {
             let total = kept
                 .checked_mul(self.width())
-                .ok_or_else(|| crate::materialization::reservation_error(kept, "float slab values"))?;
+                .ok_or_else(|| crate::materialization::capacity_overflow("float slab values"))?;
             let slab_slot = mat.push(
                 crate::BufferKind::RawWords {
                     count: total,

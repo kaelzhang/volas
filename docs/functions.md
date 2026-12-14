@@ -33,14 +33,18 @@ dtypes — a fast, pandas-subset CSV reader.
   to type the index by: its index is an empty integer index (an empty datetime
   index when the column is parsed as dates). An index selected from a blank
   header is unnamed. A literal header such as `Unnamed: 0` stays the index name.
+  A label that reads as missing raises `ValueError`.
 - **na_values?** `str | list[str] | None = None` extra missing-value tokens. A token
   matches a cell exactly as it is written, as in pandas: surrounding whitespace is
   data, so a `" "` cell is the string `" "` (and makes its column text) unless `' '`
   is listed here. An empty field is always missing. A whitespace-only field in
   a date column raises `ValueError` unless its exact text is a missing token.
   A number or a bool is still read with its whitespace trimmed.
-- **keep_default_na?** `bool = True` also treat the default NA tokens as missing.
-  Floating NaN spelling is a value by default. List a token in `na_values` to mark it missing.
+- **keep_default_na?** `bool = True` include the built-in missing tokens
+  `#N/A`, `#N/A N/A`, `#NA`, `<NA>`, `N/A`, `NA`, `NULL`, `None`, `n/a`, and `null`.
+  Disabling this option still leaves empty fields and custom `na_values` missing.
+  Floating-point NaN spelling is a value by default. List its exact spelling in
+  `na_values` to mark that token missing.
 - **nan_to_na?** `bool | None = None` converts valid parsed NaN to NA when true.
 - **tz?** `str | tzinfo | None = None` the timezone for the `index_col` datetime: a *naive* date
   string is read in `tz` (stored UTC, the index tagged with `tz` — `'UTC'` included,
@@ -169,8 +173,11 @@ directive_stringify('ma:05')
 
 ## directive_lookback(directive: str) -> int
 
-Get the lookback period of a `directive` — the minimum number of prior data points
-required before the indicator produces a valid result.
+Get the directive's lookback in rows. Bounded frames use it when sizing the
+history margin. On complete input it often equals the number of missing warm-up
+rows, as with `ma:20`. The default KDJ lines have a 27-row lookback and can
+produce values from the very first bar. Pivots can first appear later than
+their lookback, and `increase` and `repeat` can return false early.
 
 ```py
 from volas import directive_lookback

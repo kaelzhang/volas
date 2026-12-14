@@ -3,6 +3,9 @@
 mod alloc;
 #[doc(hidden)]
 pub mod state;
+mod state_lock;
+#[doc(hidden)]
+pub use state_lock::StateLock;
 pub use state::{StateCredit, StateWorkspace};
 pub(crate) use state::try_box;
 mod budget;
@@ -13,7 +16,7 @@ mod reservation;
 pub(crate) use alloc::fail_next_alloc_vec;
 pub use alloc::{AdmittedPlan, AdmittedWorkspace, WorkspaceSlot};
 pub use budget::{BudgetScope, MemoryBudget};
-pub use reservation::{MemoryReservation, ReservationStage};
+pub use reservation::{MemoryReservation, ReservationCommit, ReservationStage};
 pub use plan::{
     hashtable_bytes, BufferKind, Lifetime, MaterializationPlan, PlanSlot, ShareKey, SharingMode,
     ValiditySpec,

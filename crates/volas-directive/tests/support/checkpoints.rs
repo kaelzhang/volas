@@ -31,7 +31,7 @@ pub fn with_origin(frame: DataFrame, origin: usize) -> LiveFrame {
     }
     LiveFrame::new(frame)
         .unwrap()
-        .with_continuation(snapshot, |_| unreachable!("uncached source fixture"), |_, _| false)
+        .with_continuation(snapshot, |_| unreachable!("uncached source fixture"), |_, _| false, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
 }
 
@@ -50,7 +50,7 @@ pub fn retained(frame: &LiveFrame, cut: usize) -> LiveFrame {
             .unwrap(),
     )
     .unwrap()
-    .with_continuation(snapshot, |_| unreachable!("uncached source fixture"), |_, _| false)
+    .with_continuation(snapshot, |_| unreachable!("uncached source fixture"), |_, _| false, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
     .unwrap()
 }
 
@@ -82,7 +82,7 @@ pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
     let bound = frame.checkpoint_binding(key, b.options, b.history_start, b.covered.end).unwrap();
     match point.state {
         Some(words) => Checkpoint::with_state_in(bound, words, &mut volas_core::MemoryBudget::host_default()).unwrap(),
-        None => Checkpoint::with_raw_in(bound, point.raw, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        None => Checkpoint::with_raw_in(bound, point.raw.into_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(),
     }
 }
 
@@ -126,9 +126,10 @@ pub fn publish_fixture(
     reach: volas_directive::live::Reach,
 ) -> volas_core::Result<()> {
     let Some(pos) = live.frame().column_pos(name) else { return Ok(()); };
+    let key = std::sync::Arc::from(name);
     live.replace_column_role(
         pos, name, None,
-        Some((directive, reach, std::sync::Arc::from(name), Default::default())),
+        Some((directive, reach, key, Default::default())),
         0, &mut volas_core::MemoryBudget::host_default(),
     )
 }

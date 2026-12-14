@@ -1,12 +1,4 @@
-"""CSV input and output across options, dtypes, and missing-value states.
-
-read_csv is the primary ingestion boundary. Most of it is sound (float/str/NA,
-parse_dates, round-trip of value columns); the finding is that an integer column
-with a gap is demoted to float64 (legacy numpy behaviour) instead of volas's
-native int64+validity — inconsistent with volas's OWN constructor.
-
-Cell IDs:  conversion and interchange.read_csv/<param> · conversion and interchange.to_csv.roundtrip
-"""
+"""CSV inference, quoting, and round trips for data columns and indices."""
 
 from __future__ import annotations
 
@@ -20,7 +12,7 @@ _CSV = "a,b,c,t\n1,1.5,x,2021-01-01\n2,,y,2021-01-02\n,3.5,z,2021-01-03\n"
 
 
 def _write(tmp_path, text=_CSV):
-    p = tmp_path / "audit.csv"
+    p = tmp_path / "data.csv"
     p.write_text(text)
     return str(p)
 
@@ -55,19 +47,14 @@ def test_to_csv_roundtrip_preserves_values(tmp_path):
     assert back["b"].isna().to_list() == [False, True, False]
 
 
-# read_csv demotes an int column with a gap to float64
-# (legacy numpy), while volas's own constructor keeps int64 + native NA
-# (DataFrame({'a':[1,None,3]}).dtype == 'int64'). The ingestion boundary should
-# follow volas's native-NA model, not legacy float demotion. FIXED.
+# A gap in integer input is represented by the validity mask.
 def test_read_csv_int_with_gap_keeps_int(tmp_path):
     df = volas.read_csv(_write(tmp_path))
     assert df["a"].dtype == "int64"                   # native-NA int, not legacy float
     assert df["a"].isna().to_list() == [False, False, True]
 
 
-# to_csv has no RFC-4180 quoting — a string with a comma /
-# quote / newline is written raw, corrupting the file (volas's own read_csv then
-# can't parse it back). Silent data corruption. FIXED: RFC-4180 quoting.
+# Commas, quotes, and line breaks must survive cell escaping.
 def test_to_csv_quotes_special_chars(tmp_path):
     df = volas.DataFrame({"s": ["a,b", 'q"x', "l1\nl2"], "v": [1.0, 2.0, 3.0]})
     p = tmp_path / "q.csv"
@@ -76,9 +63,7 @@ def test_to_csv_quotes_special_chars(tmp_path):
     assert back["s"].to_list() == ["a,b", 'q"x', "l1\nl2"]
 
 
-# a CSV with a duplicate header
-# must be disambiguated (a, a.1, b), not read as duplicate columns. owner ruling:
-# error is unacceptable (the user can't fix the file). FIXED: mangles a.1.
+# Duplicate headers receive distinct names in file order.
 def test_read_csv_duplicate_header_mangles(tmp_path):
     p = tmp_path / "dup.csv"
     p.write_text("a,a,b\n1,2,3\n")
@@ -128,10 +113,7 @@ def test_read_csv_index_col_selects_original_suffixed_header(tmp_path):
     assert df["a.2"].to_list() == [20, 21]
 
 
-# One round-trip contract for every shape: read_csv(to_csv(df)) gives back every
-# row, column and missing value — 0, 1 and 2 data columns, with and without the
-# index. A record of one empty field is written `""` (a blank line is no record to
-# any CSV reader), and an index-only record carries no trailing separator.
+# These fixtures use the default missing marker and integer index labels.
 _POOL = {"x": [1.5, float("nan"), 3.25], "s": ["p", None, "r"]}
 
 
@@ -193,3 +175,71 @@ def test_to_csv_rejects_a_separator_read_csv_cannot_read(sep):
     df = volas.DataFrame({"a": [1, 2], "b": [3, 4]})
     with pytest.raises(ValueError, match="sep"):
         df.to_csv(sep=sep)
+
+
+def test_csv_preserves_a_bom_codepoint_in_the_first_column_name(tmp_path):
+    path = tmp_path / "header.csv"
+    frame = volas.DataFrame({"\ufeffcode": [4], "other": [7]})
+    wire = b'"\xef\xbb\xbfcode",other\n4,7\n'
+    assert frame.to_csv(index=False).encode() == wire
+    frame.to_csv(path, index=False)
+    assert path.read_bytes() == wire
+    back = volas.read_csv(path)
+    assert back.columns == ["\ufeffcode", "other"]
+    assert len(back) == 1
+    assert back["\ufeffcode"].to_list() == [4]
+    assert back["other"].to_list() == [7]
+
+
+@pytest.mark.parametrize("first", ["\ufeff", "\ufeffz"])
+def test_csv_preserves_a_bom_codepoint_in_the_first_headerless_field(tmp_path, first):
+    path = tmp_path / "values.csv"
+    frame = volas.DataFrame({"x": [first, "\ufeffy"]})
+    wire = f'"{first}"\n\ufeffy\n'.encode()
+    assert frame.to_csv(index=False, header=False).encode() == wire
+    frame.to_csv(path, index=False, header=False)
+    assert path.read_bytes() == wire
+    back = volas.read_csv(path, header=False)
+    assert back.columns == ["0"]
+    assert len(back) == 2
+    assert back["0"].to_list() == [first, "\ufeffy"]
+
+
+@pytest.mark.parametrize(
+    ("header", "name", "data_name", "wire"),
+    [
+        (True, "\ufeffkey", "x", b'"\xef\xbb\xbfkey",x\n\xef\xbb\xbfrow,4\nnext,7\n'),
+        (False, "0", "1", b'"\xef\xbb\xbfrow",4\nnext,7\n'),
+    ],
+)
+def test_csv_preserves_bom_codepoints_in_index_names_and_labels(
+    tmp_path, header, name, data_name, wire
+):
+    path = tmp_path / "index.csv"
+    labels = ["\ufeffrow", "next"]
+    frame = volas.DataFrame.from_pandas(
+        pd.DataFrame({"x": [4, 7]}, index=pd.Index(labels, name="\ufeffkey"))
+    )
+    assert frame.to_csv(header=header).encode() == wire
+    frame.to_csv(path, header=header)
+    assert path.read_bytes() == wire
+    for prefix in (b"", b"\xef\xbb\xbf"):
+        path.write_bytes(prefix + wire)
+        back = volas.read_csv(path, header=header, index_col=0)
+        assert len(back) == 2
+        assert back.to_pandas().index.name == name
+        assert back.index.tolist() == labels
+        assert back.columns == [data_name]
+        assert back[data_name].to_list() == [4, 7]
+
+
+@pytest.mark.parametrize("header", [True, False])
+def test_read_csv_removes_an_unquoted_stream_bom(tmp_path, header):
+    path = tmp_path / "bom.csv"
+    data = b"code,other\r\n4,7\r\n" if header else b"4,7\r\n"
+    path.write_bytes(b"\xef\xbb\xbf" + data)
+    back = volas.read_csv(path, header=header)
+    expected_names = ["code", "other"] if header else ["0", "1"]
+    assert back.columns == expected_names
+    assert len(back) == 1
+    assert [back[name].to_list() for name in expected_names] == [[4], [7]]

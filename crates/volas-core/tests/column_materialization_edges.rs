@@ -12,8 +12,9 @@ use volas_core::{
 #[test]
 fn zero_shift_prices_dense_string_offsets_and_multibyte_payload() {
     let column = Column::str(vec!["é".into()]);
-    assert_eq!(column.shift_bytes(0), 2 * 8 + 2);
-    assert_eq!(column.shift(0).unwrap().str_at(0), Some("é"));
+    let shifted = column.shift(0).unwrap();
+    assert_eq!(shifted.storage_bytes(), 2 * 8 + 2);
+    assert_eq!(shifted.str_at(0), Some("é"));
 }
 
 #[test]
@@ -39,8 +40,8 @@ fn gather_with_spare_uses_the_minimum_fixed_width_capacity() {
 fn forward_fill_keeps_an_unfilled_leading_string_mask() {
     let column = Column::str_from_options([None, Some("é".into()), None]);
     // Four offsets, two copies of the two UTF-8 bytes and one validity word.
-    assert_eq!(column.fill_dir_bytes(true), 4 * 8 + 4 + 8);
     let result = column.fill_dir(true).unwrap();
+    assert_eq!(result.storage_bytes(), 4 * 8 + 4 + 8);
     assert!(!result.is_valid(0));
     assert_eq!(result.str_at(0), Some(""));
     assert_eq!(result.str_at(1), Some("é"));
@@ -51,7 +52,8 @@ fn forward_fill_keeps_an_unfilled_leading_string_mask() {
 #[test]
 fn forward_fill_of_a_dense_column_charges_no_output_storage() {
     let column = Column::i32(vec![12]);
-    assert_eq!(column.fill_dir_bytes(true), 0);
+    let op = volas_core::ColumnOp::Unary(volas_core::UnaryOp::FillDir { forward: true });
+    assert_eq!(volas_core::plan_column_op(&column, op).persistent_bytes(), 0);
     let (out, calls, bytes) = allocation::measure(|| column.fill_dir(true).unwrap());
     assert_eq!(out.storage_identity(), column.storage_identity());
     assert_eq!((calls, bytes), (0, 0));

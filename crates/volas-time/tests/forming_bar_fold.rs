@@ -99,7 +99,7 @@ fn a_fold_that_overflows_changes_nothing() {
     )
     .unwrap();
     let mut fb2 =
-        FormingBar::from_cumulated(TimeFrame::Hour1, spec, &period, &mut budget).unwrap();
+        restore_raw_period(TimeFrame::Hour1, spec, &period, &mut budget).unwrap();
     let bad_rev = bar_i64(1, &["high", "volume"], &[4, 1]);
     assert!(matches!(
         fb2.fold_bar(&bad_rev, 0, &mut budget),
@@ -204,8 +204,7 @@ fn prepared_fold_checks_each_destination_before_reducing_the_next() {
                 let committed = budget.committed();
                 let mut probe_budget = MemoryBudget::host_default();
                 let mut probe = fb.try_clone(&mut probe_budget).unwrap();
-                let err = probe
-                    .fold_batch_checked(&incoming, &Tz::Utc, None, &mut budget, |name, val| {
+                let err = capture_checked(&mut probe, &incoming, &Tz::Utc, None, &mut budget, |name, val| {
                         if name == "close" && val.unsigned_abs() > (1u64 << 53) {
                             Err(VolasError::PrecisionLoss(format!(
                                 "column {name:?} exceeds f64 exact integer"
@@ -230,8 +229,7 @@ fn prepared_fold_checks_each_destination_before_reducing_the_next() {
 
             // A legal incoming bar succeeds cleanly.
             let ok_bar = make(ts, -1, 0);
-            let (rows, replaces_forming) = fb
-                .fold_batch_checked(&ok_bar, &Tz::Utc, None, &mut budget, |name, val| {
+            let (rows, replaces_forming) = capture_checked(&mut fb, &ok_bar, &Tz::Utc, None, &mut budget, |name, val| {
                     if name == "close" && val.unsigned_abs() > (1u64 << 53) {
                         Err(VolasError::PrecisionLoss(format!(
                             "column {name:?} exceeds f64 exact integer"
@@ -296,4 +294,38 @@ fn defer_non_memory_propagates_memory_and_defers_other_errors() {
         volas_core::DType::F64
     );
     assert_eq!(fb_ok.bars().unwrap().column("x").unwrap().get_f64(0), 1.0);
+}
+
+fn restore_raw_period(
+    timeframe: TimeFrame,
+    spec: AggSpec,
+    data: &DataFrame,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<FormingBar> {
+    let key = match data.index().kind() {
+        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
+        _ => 0,
+    };
+    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
+}
+
+fn capture_checked(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
+) -> volas_core::Result<(DataFrame, bool)> {
+    let mut result = None;
+    bar.fold_batch_into(
+        &mut result, fine, tz, index_name, budget,
+        |_, name, value| check(name, value),
+        |result, rows, replaces, _| {
+            *result = Some((rows.try_clone()?, replaces));
+            Ok(())
+        },
+        |error| error,
+    )?;
+    Ok(result.expect("a nonempty fine batch publishes rows"))
 }

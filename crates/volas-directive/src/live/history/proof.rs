@@ -56,9 +56,6 @@ impl Proof {
         Self::BYTES
     }
 
-    pub(super) fn resident_bytes(&self, _previous: &mut Option<usize>) -> u128 {
-        Self::BYTES
-    }
 }
 
 impl Deref for Proof {

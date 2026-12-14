@@ -622,22 +622,24 @@ enum PreparedCompare<'a> {
 pub(crate) enum DatetimeTextEq {
     Missing,
     Exact(i64),
-    Between,
+    Inexact,
 }
 
-/// Single owner of datetime-text equality parsing (`NaT` -> `Missing`, exact ns -> `Exact`,
-/// sub-nanosecond non-zero tail -> `Between`).
+/// Locate a datetime cell operand, including the text spelling of missingness.
+pub(crate) fn locate_datetime_operand(text: &str) -> PyResult<Option<volas_core::datetime::TextInstant>> {
+    use volas_core::datetime::{is_nat_text, locate_ns_in_tz};
+    if is_nat_text(text) {
+        Ok(None)
+    } else {
+        locate_ns_in_tz(text, &volas_core::Tz::Naive).map(Some).map_err(pyerr)
+    }
+}
+
 pub(crate) fn parse_datetime_text_eq(text: &str) -> PyResult<DatetimeTextEq> {
-    if volas_core::datetime::is_nat_text(text) {
-        return Ok(DatetimeTextEq::Missing);
-    }
-    match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive)
-        .map_err(pyerr)?
-        .exact()
-    {
-        Some(ns) => Ok(DatetimeTextEq::Exact(ns)),
-        None => Ok(DatetimeTextEq::Between),
-    }
+    Ok(match locate_datetime_operand(text)? {
+        None => DatetimeTextEq::Missing,
+        Some(instant) => instant.exact().map_or(DatetimeTextEq::Inexact, DatetimeTextEq::Exact),
+    })
 }
 
 /// One value per column dtype, built the first time a column of that dtype asks for

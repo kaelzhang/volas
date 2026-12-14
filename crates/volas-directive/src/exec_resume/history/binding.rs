@@ -110,6 +110,46 @@ pub fn checkpoint_key(node: &Ast, source_dtype: impl Fn(&str) -> Option<DType>) 
     Ok(key.into())
 }
 
+/// Match the bound directive, argument and input identity fields while
+/// permitting the numeric dtypes of previously admitted inputs to change.
+#[doc(hidden)]
+pub fn same_binding_lineage(mut left: &str, mut right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    fn field<'a>(key: &mut &'a str) -> Option<&'a str> {
+        let (len, rest) = key.split_once(':')?;
+        let len = len.parse::<usize>().ok()?;
+        let value = rest.get(..len)?;
+        *key = rest.get(len..)?;
+        Some(value)
+    }
+    let numeric = |dtype: &str| matches!(dtype, "int32" | "int64" | "float32" | "float64");
+    let head = field(&mut left);
+    if head.is_none() || head != field(&mut right) {
+        return false;
+    }
+    while !left.is_empty() && !right.is_empty() {
+        let part = field(&mut left);
+        if part.is_none() || part != field(&mut right) {
+            return false;
+        }
+        if part == Some("data") {
+            let name = field(&mut left);
+            if name.is_none() || name != field(&mut right) {
+                return false;
+            }
+            let (Some(a), Some(b)) = (field(&mut left), field(&mut right)) else {
+                return false;
+            };
+            if a != b && !(numeric(a) && numeric(b)) {
+                return false;
+            }
+        }
+    }
+    left.is_empty() && right.is_empty()
+}
+
 pub(crate) fn key_for(frame: &LiveFrame, node: &Ast) -> Result<Arc<str>> {
     checkpoint_key(node, |name| {
         (!frame.is_computed(name)).then(|| frame.frame().column(name).ok().map(Column::dtype)).flatten()
@@ -197,7 +237,9 @@ pub fn validate_checkpoint_record(
         }
         return state::validate_state_record_by(node, key, options, since, binding, words.len(), |i| words[i]);
     }
-    if !raw_checkpoint_supported(node, options) {
+    if !raw_checkpoint_supported(node, options)
+        || (point.observation_positions().is_some() && !crate::exec_resume::window_history::validate(node, options, point))
+    {
         return Err(invalid());
     }
     let mut expected = checkpoint_raw_columns(node, options).ok_or_else(invalid)?;

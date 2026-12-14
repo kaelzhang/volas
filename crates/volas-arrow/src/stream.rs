@@ -85,6 +85,7 @@ pub unsafe fn frame_from_c_stream(
         stream,
         options.data_options(),
         ImportBudget::Standalone(options.max_bytes),
+        false,
     )
 }
 
@@ -122,13 +123,7 @@ unsafe fn materialize_single_column_stream(
     options: BudgetImportOptions,
     budget: ImportBudget<'_>,
 ) -> Result<Column> {
-    let (_, mut cols, _) = unsafe { materialize_stream(stream, options, budget) }?;
-    if cols.len() != 1 {
-        return Err(VolasError::Value(format!(
-            "expected a single-column Arrow stream, got {} columns",
-            cols.len()
-        )));
-    }
+    let (_, mut cols, _) = unsafe { materialize_stream(stream, options, budget, true) }?;
     Ok(cols.swap_remove(0))
 }
 
@@ -140,6 +135,7 @@ unsafe fn materialize_stream(
     mut stream: FFI_ArrowArrayStream,
     options: BudgetImportOptions,
     budget: ImportBudget<'_>,
+    single_column: bool,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
@@ -158,6 +154,12 @@ unsafe fn materialize_stream(
     }
     check_schema(&ffi_schema, SchemaKind::Stream)?;
     let fields = stream_fields(&ffi_schema)?;
+    if single_column && fields.len() != 1 {
+        return Err(VolasError::Value(format!(
+            "expected a single-column Arrow stream, got {} columns",
+            fields.len()
+        )));
+    }
     let row_type = DataType::Struct(fields.clone());
     let mut batches = Vec::new();
     let mut height = 0usize;

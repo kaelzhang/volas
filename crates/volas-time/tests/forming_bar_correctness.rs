@@ -87,14 +87,23 @@ fn follow_rejects_non_i64_count_display_dtype() {
 }
 
 #[test]
-fn fold_batch_empty_returns_aggregated_display_dtype() {
+fn empty_fold_keeps_the_target_and_empty_resampling_uses_display_dtype() {
     let spec = AggSpec::new(Agg::Count, []);
     let seed = utc_bar(0, vec!["c"], vec![Column::f32(vec![1.0])]);
     let empty = empty_utc_frame(vec!["c"], vec![Column::f32(vec![])]);
     let mut budget = MemoryBudget::host_default();
     let mut fb = FormingBar::seeded(TimeFrame::Min5, spec, &seed, &mut budget).unwrap();
-    let (out, replaces) = fb.fold_batch(&empty, &Tz::Utc, Some("grid"), &mut budget).unwrap();
-    assert!(!replaces);
+    fb.fold_batch_into(
+        &mut (), &empty, &Tz::Utc, Some("grid"), &mut budget,
+        |_, _, _| Ok(()), |_, _, _, _| panic!("empty input published rows"), |error| error,
+    ).unwrap();
+    let empty = DataFrame::new(
+        empty.names().to_vec(),
+        empty.columns().to_vec(),
+        Some((**empty.index()).clone().with_name(Some("grid".into()))),
+    ).unwrap();
+    let out = volas_time::Cumulator::from_frame(&empty, TimeFrame::Min5, AggSpec::new(Agg::Count, []))
+        .unwrap().into_frame(&mut budget).unwrap();
     assert_eq!(out.height(), 0);
     assert_eq!(out.column("c").unwrap().dtype(), DType::I64);
     assert_eq!(out.index().name(), Some("grid"));

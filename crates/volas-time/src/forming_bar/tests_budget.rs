@@ -1,3 +1,4 @@
+use super::tests::capture_checked;
 use volas_core::{
     column::fold::ColumnFold,
     materialization::state::share_bytes,
@@ -55,8 +56,7 @@ fn fold_batch_into_tight_budget_failure_leaves_target_bar_and_budget_unchanged()
     // Measure exact bytes charged by fold_batch_checked alone.
     let mut probe_budget = MemoryBudget::host_default();
     let mut probe_fb = fb.try_clone(&mut probe_budget).unwrap();
-    let (_rows, _) = probe_fb
-        .fold_batch_checked(&incoming, &Tz::Utc, None, &mut probe_budget, |_, _| Ok(()))
+    let (_rows, _) = capture_checked(&mut probe_fb, &incoming, &Tz::Utc, None, &mut probe_budget, |_, _| Ok(()))
         .unwrap();
     let fold_only = probe_budget.committed();
 

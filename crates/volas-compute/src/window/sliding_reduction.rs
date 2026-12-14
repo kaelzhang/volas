@@ -649,7 +649,7 @@ fn integer(dtype: DType) -> bool {
 
 fn reserve<T>(rows: &mut VecDeque<T>, window: usize) -> Result<()> {
     rows.try_reserve_exact(window)
-        .map_err(|_| VolasError::Memory("cannot reserve sliding observations".into()))
+        .map_err(|_| volas_core::materialization::reservation_error(window, "window rows"))
 }
 
 fn left(observation: SlidingObservation) -> Scalar {

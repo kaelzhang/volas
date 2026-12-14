@@ -124,7 +124,7 @@ fn squeeze_overflowing_delta_keeps_linear_work() {
     const N: usize = 4 * W;
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { f64::MAX } else { -f64::MAX }).collect();
     let ws = crate::raw::codec_test_support::workspace();
-    let (values, _) = measure_work(24 * N, || ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, &ws).unwrap());
+    let (values, _) = measure_work(24 * N, || ind::ttm_squeeze_momentum_with_workspace([&close, &close, &close], W, &ws).unwrap());
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..].iter().all(|x| x.is_finite()));
 }
@@ -137,7 +137,7 @@ fn squeeze_near_midpoint_keeps_linear_work() {
     let close: Vec<_> = (0..N).map(|i| if i % 3 == 2 { 1.0_f64.next_up() } else { 1.0 }).collect();
     let extrema = [1.0; N];
     let ws = crate::raw::codec_test_support::workspace();
-    let (values, _) = measure_work(16 * N, || ind::ttm_squeeze_momentum_with_workspace(&extrema, &extrema, &close, W, 0, &ws).unwrap());
+    let (values, _) = measure_work(16 * N, || ind::ttm_squeeze_momentum_with_workspace([&extrema, &extrema, &close], W, &ws).unwrap());
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..].iter().all(|x| x.is_finite()));
 }
@@ -182,7 +182,8 @@ fn beta_sparse_recovery_keeps_linear_work() {
         (q(), q())
     };
     for overflow in [false, true] {
-        let mut recovery = SlidingBetaState::default();
+        let spill = volas_numeric::SpillBudget::new(1 << 20);
+        let mut recovery = SlidingBetaState::with_budget(&spill);
         let returns = |i| if overflow { (f64::INFINITY, f64::INFINITY, true) } else { plain(i) };
         measure_work(16 * N, || {
             for i in (W - 1..N).step_by(2) {
@@ -248,7 +249,7 @@ fn squeeze_keeps_the_unscaled_fit_before_the_first_overflowing_delta() {
     let mut close = vec![1.0; PREFIX];
     close.extend((0..3 * W).map(|i| if i % 3 == 2 { f64::MAX } else { -f64::MAX }));
     let ws = crate::raw::codec_test_support::workspace();
-    let values = ind::ttm_squeeze_momentum_with_workspace(&close, &close, &close, W, 0, &ws).unwrap();
+    let values = ind::ttm_squeeze_momentum_with_workspace([&close, &close, &close], W, &ws).unwrap();
     assert!(values[..2 * (W - 1)].iter().all(|x| x.is_nan()));
     assert!(values[2 * (W - 1)..PREFIX].iter().all(|x| x.to_bits() == 0));
     assert!(values.last().unwrap().is_finite());

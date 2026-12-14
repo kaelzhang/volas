@@ -4,7 +4,7 @@
 //! While all `K` running sums stay 2-word exact, updates stay in `[Csum; K]`.
 //! When a sum loses 2-word exactness (overflow or >106-bit span across rows),
 //! upgrades to compressed sliding `[WideSum; K]` (rebuilt at most once per
-//! anchor segment) whose `csum_words` read matches `Csum::of_rows` bit-for-bit
+//! anchor segment) whose `csum_words` read matches `Csum::try_of_rows` bit-for-bit
 //! in O(1), or reports `None` when any valid row's shifted term is non-finite.
 
 use std::ops::RangeInclusive;
@@ -94,7 +94,7 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
 
     /// Update for row `i` covering window `range`.
     ///
-    /// Returns `Ok(Some(sums))` bit-identical to `Csum::of_rows` over the window's
+    /// Returns `Ok(Some(sums))` bit-identical to `Csum::try_of_rows` over the window's
     /// valid rows when every shifted term is finite, or `Ok(None)` when at least one
     /// valid row's shifted term is non-finite (e.g. `(x - k)²` overflowed).
     pub fn try_step(

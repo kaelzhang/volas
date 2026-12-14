@@ -201,6 +201,10 @@ pub(crate) fn explicit_export<'py>(
 ) -> PyResult<ExplicitExport<'py>> {
     let requested = requested_descr(py, dtype)?;
     let target = ExportTarget::of(&requested)?;
+    let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
+    if let Some(value) = na_value.filter(|_| infer) {
+        flexible::admit_static_fill(value, &requested)?;
+    }
     crate::export_target::admit_dtypes(
         &requested,
         cols.iter().map(|c| (c.dtype(), None)),
@@ -250,7 +254,6 @@ pub(crate) fn explicit_export<'py>(
         routes.push(Route::of(col));
     }
     // A value-dependent descriptor must reject incompatible cells before it can read them to infer its layout.
-    let infer = requested.itemsize() == 0 || flexible::generic_time_unit(&requested)?;
     let validation = if infer {
         ExplicitExport::validate_requested(&requested, na_value.is_some(), cols, names)?;
         ValidationPhase::ValidatedBeforeResolution

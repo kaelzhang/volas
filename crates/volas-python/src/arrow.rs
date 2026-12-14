@@ -159,11 +159,6 @@ pub(crate) fn owned_column_budget(
     mode: FloatNaNMode,
 ) -> PyResult<ColumnBudget> {
     let rows = obj.len()?;
-    let options = ImportOptions {
-        copy: true,
-        max_bytes: None,
-        nan_to_na: mode,
-    };
     if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
         let input = arrow_input(&method)?;
         if input.rows() != rows {
@@ -174,11 +169,24 @@ pub(crate) fn owned_column_budget(
         let materializes = Materializes::To(input.dtype());
         let (peak, retained) = obj
             .py()
-            .detach(|| arrow_owned_column_budget(&[input], options))
+            .detach(|| arrow_owned_column_budget(&[input], mode))
             .map_err(pyerr)?;
         return Ok(ColumnBudget::owned(rows, peak, retained, materializes));
     }
 
+    let inputs = arrow_chunks(obj, rows)?;
+    let materializes = match inputs.first() {
+        Some(first) => Materializes::To(first.dtype()),
+        None => arrow_materializes(&obj.getattr("type")?)?,
+    };
+    let (peak, retained) = obj
+        .py()
+        .detach(|| arrow_owned_column_budget(&inputs, mode))
+        .map_err(pyerr)?;
+    Ok(ColumnBudget::owned(rows, peak, retained, materializes))
+}
+
+pub(crate) fn arrow_chunks(obj: &Bound<'_, PyAny>, rows: usize) -> PyResult<Vec<ArrowInput>> {
     let chunks = obj.getattr("num_chunks")?.extract::<usize>()?;
     let mut inputs = Vec::new();
     let mut chunk_rows = 0usize;
@@ -187,10 +195,10 @@ pub(crate) fn owned_column_budget(
         let input = arrow_input(&chunk.getattr("__arrow_c_array__")?)?;
         chunk_rows = chunk_rows
             .checked_add(input.rows())
-            .ok_or_else(|| crate::errors::val_err("Arrow chunked array chunk row count overflow"))?;
+            .ok_or_else(|| pyerr(volas_core::materialization::capacity_overflow("Arrow chunk row count")))?;
         inputs
             .try_reserve(1)
-            .map_err(|_| crate::errors::memory_err("out of memory while budgeting Arrow chunks"))?;
+            .map_err(|_| pyerr(volas_core::materialization::reservation_error(chunks, "Arrow chunks")))?;
         inputs.push(input);
     }
     if chunk_rows != rows {
@@ -198,33 +206,35 @@ pub(crate) fn owned_column_budget(
             "Arrow chunked array declared {rows} rows, but its chunks hold {chunk_rows}"
         )));
     }
-    let materializes = match inputs.first() {
-        Some(first) => Materializes::To(first.dtype()),
-        None => arrow_materializes(&obj.getattr("type")?)?,
-    };
-    let (peak, retained) = obj
-        .py()
-        .detach(|| arrow_owned_column_budget(&inputs, options))
-        .map_err(pyerr)?;
-    Ok(ColumnBudget::owned(rows, peak, retained, materializes))
+    Ok(inputs)
+}
+
+pub(crate) fn arrow_probe_schema(dtype: &Bound<'_, PyAny>) -> PyResult<Option<(bool, bool)>> {
+    with_arrow_schema(dtype, |ptr| {
+        // SAFETY: with_arrow_schema retains the live named capsule through the call.
+        unsafe { ArrowInput::classify_schema(ptr) }
+            .map(|schema| (schema.is_untyped_null(), schema.is_uint64()))
+            .map_err(pyerr)
+    })
 }
 
 pub(crate) fn arrow_materializes(dtype: &Bound<'_, PyAny>) -> PyResult<Materializes> {
-    let Some(method) = dtype.getattr_opt("__arrow_c_schema__")? else {
-        return Ok(Materializes::Undecided);
-    };
+    Ok(with_arrow_schema(dtype, |ptr| {
+        // SAFETY: with_arrow_schema retains the live named capsule through the call.
+        Ok(unsafe { schema_dtype(ptr) }.map_or(Materializes::Undecided, Materializes::To))
+    })?.unwrap_or(Materializes::Undecided))
+}
+
+fn with_arrow_schema<T>(
+    dtype: &Bound<'_, PyAny>,
+    read: impl FnOnce(*const FFI_ArrowSchema) -> PyResult<T>,
+) -> PyResult<Option<T>> {
+    let Some(method) = dtype.getattr_opt("__arrow_c_schema__")? else { return Ok(None) };
     let cap = method.call0()?.extract::<Bound<'_, PyCapsule>>()?;
-    let ptr = capsule_pointer(&cap, SCHEMA_NAME)?
-        .cast_const()
-        .cast::<FFI_ArrowSchema>();
-    // SAFETY: a named `arrow_schema` capsule's payload, alive across the call;
-    // `schema_dtype` validates alignment and release status before reading it.
-    let result = unsafe { schema_dtype(ptr) };
+    let ptr = capsule_pointer(&cap, SCHEMA_NAME)?.cast_const().cast::<FFI_ArrowSchema>();
+    let result = read(ptr);
     drop(cap);
-    match result {
-        Ok(dt) => Ok(Materializes::To(dt)),
-        Err(_) => Ok(Materializes::Undecided),
-    }
+    result.map(Some)
 }
 
 /// The Arrow array the `__arrow_c_array__` method `method` exports, taken out of its

@@ -777,16 +777,14 @@ fn parse_ts_with(
         // Text names no instant when it is not a datetime, lies between nanosecond grid
         // points, or names a wall clock `tz` skips (a DST gap) or repeats (a fold). A
         // row-label lookup turns these into a missing label ([`parse_label_in_tz`]).
-        return match datetime::locate_ns_in_tz(&s, tz) {
-            Ok(instant) => instant.exact().ok_or_else(|| TimestampError {
-                invalid_wall: true,
-                bad_type: false,
-                cause: pyerr(volas_core::VolasError::PrecisionLoss(
-                    "fractional seconds beyond nanosecond precision cannot match an exact datetime64[ns] label".into(),
-                )),
-            }),
-            Err(err) => Err(TimestampError::wall(err)),
-        };
+        let instant = datetime::locate_ns_in_tz(&s, tz).map_err(TimestampError::wall)?;
+        return instant.exact().ok_or_else(|| TimestampError {
+            invalid_wall: true,
+            bad_type: false,
+            cause: pyerr(volas_core::VolasError::PrecisionLoss(
+                "fractional seconds beyond nanosecond precision cannot match an exact datetime64[ns] label".into(),
+            )),
+        });
     }
     // A stdlib `datetime.datetime` / `datetime.date` — and their subclasses,
     // notably `pd.Timestamp` and `pd.NaT`: read from its components

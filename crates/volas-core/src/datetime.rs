@@ -251,6 +251,10 @@ pub fn parse_cell_ns_in_tz(text: &str, tz: &Tz) -> Result<i64> {
 pub enum TextInstant {
     Exact(i64),
     Between { floor: i64, ceil: i64 },
+    /// Strictly between the NaT encoding and the first legal instant.
+    BeforeFirst,
+    /// Strictly between the last legal instant and the next grid point.
+    AfterLast,
 }
 
 /// Reduced comparison against a nanosecond datetime column for a [`TextInstant`].
@@ -263,43 +267,69 @@ pub enum TextInstantCmp {
 }
 
 impl TextInstant {
-    /// Return the exact nanosecond instant, or `None` if the text lies strictly between two nanoseconds.
-    #[inline]
+    fn from_floor(floor: i128, sub_ns: bool) -> Result<Self> {
+        if !sub_ns {
+            return instant_wide(floor).map(Self::Exact);
+        }
+        if floor == i128::from(NAT) {
+            return Ok(Self::BeforeFirst);
+        }
+        let floor = instant_wide(floor)?;
+        if floor == i64::MAX {
+            return Ok(Self::AfterLast);
+        }
+        Ok(Self::Between { floor, ceil: floor + 1 })
+    }
+
+    fn require_exact(self) -> Result<i64> {
+        self.exact().ok_or_else(sub_nanosecond_precision_loss)
+    }
+
+    /// Return the exact nanosecond instant, if there is one.
     pub fn exact(self) -> Option<i64> {
         match self {
             Self::Exact(ns) => Some(ns),
-            Self::Between { .. } => None,
+            _ => None,
         }
     }
 
-    /// Inclusive slice start bound: first nanosecond `>= T`.
-    #[inline]
-    pub fn slice_start_ns(self) -> i64 {
+    /// Inclusive slice start bound: first legal nanosecond `>= T`.
+    pub fn slice_start_ns(self) -> Option<i64> {
         match self {
-            Self::Exact(ns) => ns,
-            Self::Between { ceil, .. } => ceil,
+            Self::Exact(ns) => Some(ns),
+            Self::Between { ceil, .. } => Some(ceil),
+            Self::BeforeFirst => Some(NAT + 1),
+            Self::AfterLast => None,
         }
     }
 
-    /// Inclusive slice end bound: last nanosecond `<= T`.
-    #[inline]
-    pub fn slice_end_ns(self) -> i64 {
+    /// Inclusive slice end bound: last legal nanosecond `<= T`.
+    pub fn slice_end_ns(self) -> Option<i64> {
         match self {
-            Self::Exact(ns) => ns,
-            Self::Between { floor, .. } => floor,
+            Self::Exact(ns) => Some(ns),
+            Self::Between { floor, .. } => Some(floor),
+            Self::BeforeFirst => None,
+            Self::AfterLast => Some(i64::MAX),
         }
     }
 
-    /// Reduce a comparison `col <op> self` against a nanosecond grid.
-    #[inline]
+    /// Reduce a comparison `col <op> self` against the legal nanosecond grid.
     pub fn cmp_target(self, op: crate::CmpOp) -> TextInstantCmp {
-        match self {
-            Self::Exact(ns) => TextInstantCmp::Exact(op, ns),
-            Self::Between { floor, ceil } => match op {
-                crate::CmpOp::Ge | crate::CmpOp::Gt => TextInstantCmp::Exact(crate::CmpOp::Ge, ceil),
-                crate::CmpOp::Le | crate::CmpOp::Lt => TextInstantCmp::Exact(crate::CmpOp::Le, floor),
-                crate::CmpOp::Eq => TextInstantCmp::Const(false),
-                crate::CmpOp::Ne => TextInstantCmp::Const(true),
+        use crate::CmpOp::*;
+        use TextInstantCmp::{Const, Exact};
+        if let Some(ns) = self.exact() {
+            return Exact(op, ns);
+        }
+        match op {
+            Eq => Const(false),
+            Ne => Const(true),
+            Ge | Gt => match self {
+                Self::BeforeFirst => Const(true),
+                _ => self.slice_start_ns().map_or(Const(false), |ns| Exact(Ge, ns)),
+            },
+            Le | Lt => match self {
+                Self::AfterLast => Const(true),
+                _ => self.slice_end_ns().map_or(Const(false), |ns| Exact(Le, ns)),
             },
         }
     }
@@ -313,20 +343,13 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
         let (preview, suffix) = text_preview(s);
         format!("{preview:?}{suffix} is outside the datetime64[ns] range")
     };
-    let finish = |floor: i64, sub_ns: bool| -> Result<TextInstant> {
-        if !sub_ns {
-            return Ok(TextInstant::Exact(floor));
-        }
-        let ceil = shift(floor, 1).map_err(|_| VolasError::Overflow(range_msg()))?;
-        Ok(TextInstant::Between { floor, ceil })
-    };
     match parse_offset_aware(s) {
-        Ok((wall, offset)) => return finish(wall.instant(offset)?, wall.sub_ns),
+        Ok((wall, offset)) => return TextInstant::from_floor(wall.offset_floor(offset), wall.sub_ns),
         Err(ParseFailure::Overflow) => return Err(VolasError::Overflow(range_msg())),
         Err(ParseFailure::Invalid) => {}
     }
     match parse::naive_wall(s) {
-        Ok(wall) => return finish(tz.localize_with_carry(wall.civil, wall.carry)?, wall.sub_ns),
+        Ok(wall) => return TextInstant::from_floor(tz.localize_text_floor(wall.civil, wall.carry)?, wall.sub_ns),
         Err(ParseFailure::Overflow) => return Err(VolasError::Overflow(range_msg())),
         Err(ParseFailure::Invalid) => {}
     }
@@ -338,7 +361,7 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
             .map_or(0, |d| d.as_nanos() as i64);
         let today = tz.wall(now);
         let wall = today.with_time(h, mi, sec.min(59), nano).expect("a parsed time is valid");
-        return finish(tz.localize_with_carry(wall, i64::from(sec == 60) * NS_PER_SEC)?, sub_ns);
+        return TextInstant::from_floor(tz.localize_text_floor(wall, i64::from(sec == 60) * NS_PER_SEC)?, sub_ns);
     }
     let (preview, suffix) = text_preview(s);
     Err(VolasError::Value(format!("could not parse datetime {preview:?}{suffix}")))
@@ -350,10 +373,7 @@ pub fn locate_ns_in_tz(s: &str, tz: &Tz) -> Result<TextInstant> {
 /// repeats); an `Overflow` error for an instant outside the datetime64[ns] range;
 /// a `PrecisionLoss` error for nonzero fractional digits beyond nanoseconds.
 pub fn parse_ns_in_tz(s: &str, tz: &Tz) -> Result<i64> {
-    match locate_ns_in_tz(s, tz)? {
-        TextInstant::Exact(ns) => Ok(ns),
-        TextInstant::Between { .. } => Err(sub_nanosecond_precision_loss()),
-    }
+    locate_ns_in_tz(s, tz)?.require_exact()
 }
 
 fn text_preview(text: &str) -> (&str, &'static str) {
@@ -394,9 +414,10 @@ fn parse_offset_aware(s: &str) -> std::result::Result<(parse::ParsedWall, i32), 
 }
 
 mod units;
+pub(crate) use units::epoch_float_to_ns;
 pub use units::{
     datetime64_to_ns, epoch_text_to_ns, epoch_to_ns, epoch_to_ns_f64, epoch_value_to_ns,
-    rescale_exact, timedelta64_to_ns, validate_epoch_unit, Datetime64Comparison, TimeUnit,
+    rescale_exact, timedelta64_to_ns, validate_epoch_unit, Datetime64Comparison, EpochUnit, TimeUnit,
 };
 /// Civil UTC parts `(year, month, day, hour, minute, second)` of the instant `ns`
 /// (see [`Tz::civil_parts`]). `NaT` has no civil date: callers that produce

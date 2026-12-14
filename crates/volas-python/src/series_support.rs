@@ -222,16 +222,13 @@ pub(crate) fn series_cmp(s: &Series, other: &Bound<'_, PyAny>, op: CmpOp) -> PyR
 /// Compare a datetime column against a text scalar using [`volas_core::datetime::locate_ns_in_tz`]
 /// and [`volas_core::datetime::TextInstant::cmp_target`].
 pub(crate) fn compare_datetime_text(col: &Column, text: &str, op: CmpOp) -> PyResult<Column> {
-    if volas_core::datetime::is_nat_text(text) {
+    let Some(instant) = crate::cell_scalar::locate_datetime_operand(text)? else {
         let cell = Column::na_of(DType::Datetime, 1).map_err(pyerr)?;
         return col
             .compare(Operand::Cell { cell: &cell, reflected: false }, op)
             .map_err(pyerr);
-    }
-    match volas_core::datetime::locate_ns_in_tz(text, &volas_core::tz::Tz::Naive)
-        .map_err(pyerr)?
-        .cmp_target(op)
-    {
+    };
+    match instant.cmp_target(op) {
         volas_core::datetime::TextInstantCmp::Exact(cmp_op, ns) => {
             let cell = Column::datetime(vec![ns]).map_err(pyerr)?;
             col.compare(Operand::Cell { cell: &cell, reflected: false }, cmp_op)

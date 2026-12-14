@@ -73,7 +73,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
             0,
             Some(mark),
             Default::default(),
-            0, &mut volas_core::MemoryBudget::host_default())
+            base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
@@ -169,22 +169,22 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     let base =
         StateBuffer::try_from(state_words(&df.data_frame().unwrap(), &ema, 3).unwrap()).unwrap();
     assert!(
-        resume_cache_in(&df, &other, &base, 3..4, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
+        resume_cache_in(&df, &other, &base, 3..4, 0, None, Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        resume_cache_in(&df, &rsi, &base, 3..4, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
+        resume_cache_in(&df, &rsi, &base, 3..4, 0, None, Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        resume_cache_in(&df, &ema, &base, 3..3, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
+        resume_cache_in(&df, &ema, &base, 3..3, 0, None, Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        resume_cache_in(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
+        resume_cache_in(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
@@ -244,7 +244,7 @@ fn a_resident_block_passes_a_missing_close_without_advancing() {
     let ema = parse("ema:3").unwrap();
     let base =
         StateBuffer::try_from(state_words(&df.data_frame().unwrap(), &ema, 3).unwrap()).unwrap();
-    let result = resume_cache_in(&df, &ema, &base, 3..6, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
+    let result = resume_cache_in(&df, &ema, &base, 3..6, 0, None, Default::default(), base.allocated_bytes(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .unwrap();
     let values = result.output.as_f64().unwrap();
@@ -544,7 +544,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
         )
         .unwrap();
         frame = base
-            .with_continuation(carried, |_| Ok(((*node).clone(), reach)), |_, _| true)
+            .with_continuation(carried, |_| Ok(((*node).clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     match checkpoint_at_in(&frame, &expr, rows - 2, &mut volas_core::MemoryBudget::host_default()) {

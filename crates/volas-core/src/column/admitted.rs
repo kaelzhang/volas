@@ -128,7 +128,6 @@ impl Column {
             UnaryOp::Diff { n } => self.admitted(operation, budget, |col| col.diff_kernel(n)),
             UnaryOp::Shift { n } => self.admitted(operation, budget, |col| col.shift_kernel(n)),
             UnaryOp::FillDir { forward } => self.admitted(operation, budget, |col| col.fill_dir_kernel(forward)),
-            UnaryOp::FillNa { value } => self.admitted(operation, budget, |col| col.fillna_kernel(value)),
             UnaryOp::Rank { method, ascending, pct } => self.admitted(operation, budget, |col| {
                 col.rank_kernel(method, ascending, pct)
             }),
@@ -358,16 +357,6 @@ impl Column {
     #[doc(hidden)]
     pub fn diff(&self, n: isize) -> Result<Column> {
         self.unary(UnaryOp::Diff { n })
-    }
-
-    /// Replace missing cells with the constant `value` (pandas `fillna`),
-    /// dtype-preserving when `value` fits the dtype, else promoting an int column
-    /// to float (a non-integral fill). A float32 column takes the fill through the
-    /// lossless conversion ([`convert_lossless`](Self::convert_lossless)): rounded to
-    /// float32, a finite value past its range an `Overflow` error.
-    #[doc(hidden)]
-    pub fn fillna(&self, value: f64) -> Result<Column> {
-        self.unary(UnaryOp::FillNa { value })
     }
 
     /// Forward-fill (`forward = true`, pandas `ffill`) or backward-fill (`bfill`)

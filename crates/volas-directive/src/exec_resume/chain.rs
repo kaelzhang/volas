@@ -93,7 +93,7 @@ pub(super) fn evaluate(
     let mut slot_bytes = 0;
     for own in &plan.nodes {
         let carried = carried_bytes(&after, &before);
-        let live = df.with_resident(slot_bytes + carried + points.allocated_bytes());
+        let live = df.with_resident(slot_bytes + carried + points.uncovered_bytes(df.storage_ref()));
         let frame = Frame::with_slots(df.data(), &slots, df.storage_ref())
             .with_origin(df.origin())
             .with_proof_opt(df.proof())
@@ -184,7 +184,7 @@ pub(super) fn evaluate(
         slots.push(col);
     }
     let carried = carried_bytes(&after, &before);
-    let live = df.with_resident(slot_bytes + points.allocated_bytes() + carried);
+    let live = df.with_resident(slot_bytes + points.uncovered_bytes(df.storage_ref()) + carried);
     let top = crate::exec::evaluate_node(
         Frame::with_slots(df.data(), &slots, df.storage_ref())
             .with_origin(df.origin())
@@ -192,7 +192,8 @@ pub(super) fn evaluate(
             .inherit_storage(live),
         &plan.top,
     )?;
-    let finish_live = df.with_resident(slot_bytes + carried + top.allocated_bytes());
+    drop(slots);
+    let finish_live = df.with_resident(carried + top.allocated_bytes());
     Ok((top, after, before, points.finish_in(finish_live.storage())?))
 }
 
@@ -210,6 +211,7 @@ pub(super) fn capture(
     let frame = head.as_ref().map_or(df, |(head, bytes)| df.sliced(head, 0).with_resident(*bytes));
     let plan = chain_plan(node);
     let span = end.min(plan.span);
+    let prove_top = span < end && super::needs_observation_prefix(&plan.top, frame.options());
     let mut slots = frame.alloc(plan.nodes.len(), "chain slots", 0)?;
     let frame = frame.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
     let mut words = frame.repeat(span as f64, 1, "continuation state", 0)?;
@@ -239,15 +241,21 @@ pub(super) fn capture(
         // The final encoder only reads the last stage's output and state.
         // Release the operand columns before growing the checkpoint vector.
         let last = index + 1 == plan.nodes.len();
-        if last {
+        if last && !prove_top {
             slots.clear();
             slot_bytes = 0;
         }
         keep(frame.with_resident(slot_bytes), &mut words, &state, math_nodes, &col, end, span)?;
-        if !last {
+        if !last || prove_top {
             slot_bytes += col.allocated_bytes();
             slots.push(col);
         }
+    }
+    if prove_top && !super::window_context::chain_prefix_is_exact(
+        frame.with_resident(slot_bytes + words.capacity() as u128 * 8),
+        &plan.top, &slots, end - span..end,
+    )? {
+        return Ok(None);
     }
     Ok(Some(words))
 }
@@ -290,21 +298,22 @@ pub(super) fn resume(
         return Ok(None);
     }
     let workspace = df.storage();
-    let chain_bytes = size_of_val(chain) as u128;
+    // The caller either owns this endpoint in its reservation or includes it
+    // in the frame resident passed here. Inner stages borrow slices of it.
     let (win, window_bytes) =
-        df.slice_data_for_execution(from - held, end, &workspace, chain_bytes)?;
+        df.slice_data_for_execution(from - held, end, &workspace, 0)?;
     let df = df.with_resident(window_bytes);
-    let mut slots = df.alloc(plan.nodes.len(), "chain slots", chain_bytes)?;
+    let mut slots = df.alloc(plan.nodes.len(), "chain slots", 0)?;
     let mut df = df.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
     let next_l = l
         .checked_add(new)
         .map(|span| span.min(plan.span))
         .ok_or_else(|| volas_core::materialization::capacity_overflow("chain range"))?;
-    let mut next = df.repeat(next_l as f64, 1, "continuation state", chain_bytes)?;
+    let mut next = df.repeat(next_l as f64, 1, "continuation state", 0)?;
     let mut at = 1;
     for own in &plan.nodes {
         let (state, ring) = continued!(super::state::chain_node(chain, &mut at, l));
-        let resident = chain_bytes - size_of_val(state) as u128 + next.capacity() as u128 * 8;
+        let resident = next.capacity() as u128 * 8;
         let frame = Frame::with_slots(&win, &slots, df.storage_ref())
             .with_origin(df.origin() + from - held)
             .with_proof_opt(df.proof())
@@ -314,8 +323,7 @@ pub(super) fn resume(
         else {
             return Ok(None);
         };
-        let resident = chain_bytes
-            + next.capacity() as u128 * 8
+        let resident = next.capacity() as u128 * 8
             + col.allocated_bytes()
             + state.capacity() as u128 * 8;
         let stored = l - held..l;
@@ -330,6 +338,7 @@ pub(super) fn resume(
         {
             return Ok(None);
         }
+        df.storage().check(total, resident + total.div_ceil(64) as u128 * 8)?;
         let valid = Validity::from_valid_iter(
             total,
             stored
@@ -412,7 +421,19 @@ pub(super) fn resume(
     let frame = Frame::with_slots(&win, &slots, df.storage_ref())
         .with_origin(df.origin() + from - held)
         .with_proof_opt(df.proof())
-        .inherit_storage(df.with_resident(chain_bytes + next.capacity() as u128 * 8));
+        .inherit_storage(df.with_resident(next.capacity() as u128 * 8));
+    if super::needs_observation_prefix(&plan.top, frame.options()) {
+        let exact = |rows: std::ops::Range<usize>| {
+            if frame.origin().saturating_add(rows.start) <= since {
+                Ok(true)
+            } else {
+                super::window_context::chain_prefix_is_exact(frame, &plan.top, &slots, rows)
+            }
+        };
+        if !exact(0..held)? || !exact(total.saturating_sub(next_l)..total)? {
+            return Err(super::window_context::bounded_history_error(node));
+        }
+    }
     let top = continued!(super::propagate_memory(crate::exec::evaluate_node(
         frame, &plan.top
     ))?);
@@ -421,9 +442,8 @@ pub(super) fn resume(
     let output = if held == 0 {
         top
     } else {
-        let live = chain_bytes + next.capacity() as u128 * 8 + top.allocated_bytes();
-        workspace.check(new, live + top.slice_bytes(held, held + new))?;
-        top.slice(held, held + new)?
+        let live = next.capacity() as u128 * 8 + top.allocated_bytes();
+        crate::exec::slice_operand(&top, held, held + new, &workspace.with_resident(live))?
     };
     Ok(Some((output, next)))
 }

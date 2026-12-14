@@ -645,7 +645,7 @@ fn state_workspace_and_admitted_workspace_exhaustion_report_real_caller_cap() {
     assert_eq!(workspace.check(4, 512).unwrap_err(), expected);
     assert_eq!(workspace.with_resident(300).check(4, 1).unwrap_err(), expected);
     assert_eq!(
-        workspace.over_budget_for_spill("spill buffer", 300),
+        workspace.over_budget_for_spill("spill buffer"),
         memory("cannot reserve 1 spill buffer: exceeds the memory budget of 1000 bytes"),
     );
 }
@@ -798,10 +798,18 @@ fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
     let mut target = frame(10, 1.0);
     let incoming = frame(11, 2.0);
     // Each old allocation holds one 8-byte element, and each new allocation holds four.
-    assert_eq!(target.index().allocated_bytes_after_growth(1, 0, false).unwrap(), 32);
-    assert_eq!(target.columns()[0].allocated_bytes_after_growth(1, 0, false, false).unwrap(), 32);
-    assert_eq!(target.allocated_bytes_after_growth(&incoming, false).unwrap(), 64);
-    assert_eq!(target.growth_peak_bytes(&incoming, false).unwrap(), 80);
+    let layout = target.row_growth_layout(&incoming, false).unwrap();
+    assert_eq!(layout.retained_bytes, 64);
+    assert_eq!(layout.peak_bytes, 80);
+
+    let mut short = MemoryBudget::with_cap(Some(79));
+    let mut baseline = volas_core::MemoryReservation::try_reserve(&mut short, 1, 16, "frame").unwrap();
+    assert!(matches!(baseline.stage_growth(&mut short, 2, layout.peak_bytes, "frame"), Err(VolasError::Memory(_))));
+    assert_eq!(short.committed(), 16);
+    assert_eq!(baseline.bytes(), 16);
+    assert_eq!(target.allocated_bytes(), 16);
+    assert_eq!(target.columns()[0].as_f64().unwrap(), [1.0]);
+    assert_eq!(target.index().label_at(0), volas_core::Label::I64(10));
 
     let mut budget = MemoryBudget::with_cap(Some(80));
     let mut reservation = volas_core::MemoryReservation::try_reserve(&mut budget, 1, 16, "frame").unwrap();
@@ -811,23 +819,17 @@ fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
     reservation.commit_stage(stage, target.allocated_bytes(), 2, "frame").unwrap();
     assert_eq!(target.column("a").unwrap().as_f64().unwrap(), [1.0, 2.0]);
     assert_eq!(budget.committed(), 64);
+    assert_eq!(target.columns()[0].allocated_bytes(), 32);
+    assert_eq!(target.index().allocated_bytes(), 32);
     assert_eq!(target.allocated_bytes(), 64);
 }
 
 #[test]
 fn persistent_shared_state_refunds_on_last_owner_drop() {
-    use volas_core::materialization::{state::share_bytes, StateCredit};
-    use volas_core::{BufferKind, Lifetime, MaterializationPlan, SharingMode};
+    use volas_core::materialization::state::share_bytes;
     let cost = share_bytes::<u64>() as u128;
     let mut budget = MemoryBudget::with_cap(Some(cost as u64));
-    let mut scope = budget.scope();
-    let mut plan = MaterializationPlan::new("state owner", 1);
-    let slot = plan.push(BufferKind::Overhead { bytes: cost }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
-    let mut admitted = plan.admit(&mut scope).unwrap();
-    let credit = StateCredit::from_budget("state owner", 0, cost, &mut scope).unwrap();
-    let state = admitted.share(slot, 17u64, credit).unwrap();
-    admitted.finish();
-    scope.commit();
+    let state = budget.share_state("state owner", 0, 17u64).unwrap();
     assert_eq!(budget.committed(), cost);
     assert!(budget.owns_state(&state));
     let copy = state.clone();
@@ -875,16 +877,50 @@ fn materialization_error_formatters_own_cap_sources_and_overflow() {
 }
 
 #[test]
-fn admitted_state_share_requires_a_credit() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/materialization/alloc.rs");
-    let source = prod_source::prod_source(&fs::read_to_string(path).unwrap());
-    for (start, _) in source.match_indices("StateShare::try_new(") {
-        let call = &source[start + "StateShare::try_new(".len()..];
-        let arguments = call.split_once(")?").map_or(call, |(args, _)| args);
-        assert!(
-            arguments.trim_start().starts_with("super::state::Capacity::new(")
-                || arguments.starts_with("value, Some(charge),"),
-            "admitted shares require a charge: {arguments}",
-        );
+fn a_shared_state_has_a_budget_credit_on_cold_and_warm_admission() {
+    use volas_core::materialization::state::share_bytes;
+    let expected = share_bytes::<u64>() as u128;
+    let mut budget = MemoryBudget::with_cap(Some((expected * 2) as u64));
+    let cold = budget.share_state("state", 0, 17u64).unwrap();
+    let warm = budget.share_state("state", 0, 23u64).unwrap();
+    assert_eq!(budget.state_bytes(&cold), expected);
+    assert_eq!(budget.state_bytes(&warm), expected);
+    assert_eq!(budget.committed(), 2 * expected);
+    assert!(matches!(budget.share_state("state", 0, 5u64), Err(VolasError::Memory(_))));
+    drop(cold);
+    assert_eq!(budget.committed(), expected);
+    assert_eq!(*warm.get(), 23);
+    drop(warm);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn wide_resident_capacity_counts_each_backing_without_heap_scratch() {
+    for width in [32, 33, 65] {
+        let columns: Vec<_> = (0..width).map(|i| Column::f64(vec![i as f64])).collect();
+        let names = (0..width).map(|i| format!("value_{i}")).collect();
+        let frame = DataFrame::new(names, columns, None).unwrap();
+        let holder = frame.try_clone().unwrap();
+        for (left, right) in frame.columns().iter().zip(holder.columns()) {
+            assert_eq!(left.as_f64().unwrap().as_ptr(), right.as_f64().unwrap().as_ptr());
+        }
+        let (bytes, allocations, allocated, _) = measure_allocs(|| {
+            (
+                frame.allocated_bytes(),
+                holder.allocated_bytes(),
+                DataFrame::allocated_union_bytes([&frame, &holder]),
+            )
+        });
+        assert_eq!((allocations, allocated), (0, 0));
+        let expected = width as u128 * 8;
+        assert_eq!(bytes, (expected, expected, expected));
+        let mut budget = MemoryBudget::with_cap(Some((expected * 2) as u64));
+        let first = volas_core::MemoryReservation::try_reserve(&mut budget, 1, expected, "first holder").unwrap();
+        let second = volas_core::MemoryReservation::try_reserve(&mut budget, 1, expected, "second holder").unwrap();
+        assert_eq!(budget.committed(), expected * 2);
+        drop(first);
+        assert_eq!(budget.committed(), expected);
+        drop(second);
+        assert_eq!(budget.committed(), 0);
     }
 }

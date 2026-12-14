@@ -20,6 +20,6 @@ pub(crate) mod codec_test_support;
 #[cfg(test)]
 mod coverage_edges_tests;
 #[cfg(test)]
-mod raw_tests;
+pub(crate) mod raw_tests;
 #[cfg(all(test, volas_test_work))]
 mod read_work;

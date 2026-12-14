@@ -23,7 +23,7 @@ from pathlib import Path
 import volas
 
 ROOT = Path(__file__).resolve().parent.parent
-SPEC_RS = ROOT / "crates/volas-directive/src/spec/mod.rs"
+SPEC_RS = ROOT / "crates/volas-directive/src/spec/validation.rs"
 CANDLES_RS = ROOT / "crates/volas-compute/src/raw/indicators/candles/mod.rs"
 README = ROOT / "README.md"
 README_ZH = ROOT / "README.zh-CN.md"

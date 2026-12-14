@@ -90,7 +90,7 @@ impl AdmittedWorkspace {
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn over_budget_for_spill(&self, role: &str, _requested_bytes: u128) -> crate::VolasError {
+    pub fn over_budget_for_spill(&self, role: &str) -> crate::VolasError {
         self.cap_source.workspace_exhausted(1, role)
     }
 
@@ -391,21 +391,6 @@ impl AdmittedPlan {
         }
     }
 
-    /// Redeem a state slot backed by a single-use RAII credit. Use a transient
-    /// plan slot for its peak so the returned owner supplies the persistent charge.
-    #[doc(hidden)]
-    pub fn share<T>(
-        &mut self,
-        slot: PlanSlot,
-        value: T,
-        credit: super::StateCredit,
-    ) -> Result<super::state::StateShare<T>> {
-        let bytes = super::state::share_bytes::<T>();
-        let charge = credit.into_charge(bytes as u64)?;
-        self.charge_slot(slot, bytes as u128);
-        super::state::StateShare::try_new(value, Some(charge), self.role)
-    }
-
     /// Redeem a fixed-width `Vec<T>` with exact capacity `capacity`.
     #[inline]
     pub fn alloc_vec<T>(&mut self, slot: PlanSlot, capacity: usize) -> Result<Vec<T>> {
@@ -447,13 +432,13 @@ impl AdmittedPlan {
     ) -> Result<StrBufferBuilder> {
         let total_rows = rows
             .checked_add(spare_rows)
-            .ok_or_else(|| reservation_error(rows, self.role))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow(self.role))?;
         let offset_entries = total_rows
             .checked_add(1)
-            .ok_or_else(|| reservation_error(rows, self.role))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow(self.role))?;
         let total_payload = payload_bytes
             .checked_add(spare_bytes)
-            .ok_or_else(|| reservation_error(rows, self.role))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow(self.role))?;
         let bytes = (offset_entries as u128)
             .saturating_mul(std::mem::size_of::<i64>() as u128)
             .saturating_add(total_payload as u128);
@@ -509,7 +494,7 @@ impl AdmittedPlan {
         let needed = vec
             .len()
             .checked_add(additional)
-            .ok_or_else(|| reservation_error(additional, self.role))?;
+            .ok_or_else(|| crate::materialization::capacity_overflow(self.role))?;
         let charged = if needed > vec.capacity() {
             (needed as u128).saturating_mul(std::mem::size_of::<T>() as u128)
         } else {

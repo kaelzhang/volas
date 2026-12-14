@@ -52,6 +52,7 @@ impl Cumulator {
     /// with `fine`'s columns, aggregation overflows, or allocation fails.
     pub fn from_frame(fine: &DataFrame, tf: TimeFrame, spec: AggSpec) -> Result<Self> {
         let mut cumulator = Self::new(tf, spec);
+        let mut host = MemoryBudget::host_default();
         if fine.height() == 0 {
             // A one-shot empty result still owns its schema and datetime grid. Live
             // append keeps its non-empty contract; no open period exists to fold yet.
@@ -61,6 +62,9 @@ impl Cumulator {
                     "cumulation target must have a DatetimeIndex".into(),
                 ));
             }
+            cumulator.reservation = MemoryReservation::try_reserve(
+                &mut host, 0, fine.allocated_bytes(), ROLE,
+            )?;
             let empty = fine.slice_rows(0, 0, SliceMode::ReadOnly)?;
             cumulator.closed = Some(cumulator.spec.empty_aggregate_frame(&empty)?);
             cumulator.forming = Some(FormingBar::from_parts(
@@ -71,18 +75,21 @@ impl Cumulator {
                 None,
             )?);
         } else {
-            let mut host = MemoryBudget::host_default();
             cumulator.validate_append_input(fine)?;
-            let (closing, next_forming) =
-                cumulator.stage_append_general(fine, true, &mut host)?;
-            if let Some(rows) = closing {
-                match &mut cumulator.closed {
-                    Some(closed) => closed.append_new_with_budget(&rows, &mut host)?,
-                    None => cumulator.closed = Some(rows),
+            host.transient(|scope| -> Result<()> {
+                let (closing, next_forming) = cumulator.stage_append_general(fine, true, scope)?;
+                if let Some(rows) = closing {
+                    match &mut cumulator.closed {
+                        Some(closed) => closed.append_new_with_budget(&rows, scope)?,
+                        None => cumulator.closed = Some(rows),
+                    }
                 }
-            }
-            cumulator.forming = Some(next_forming);
+                cumulator.forming = Some(next_forming);
+                Ok(())
+            })?;
         }
+        let retained = cumulator.retained_bytes();
+        cumulator.reservation.try_resize(&mut host, fine.height(), retained, ROLE)?;
         Ok(cumulator)
     }
 
@@ -90,10 +97,11 @@ impl Cumulator {
     /// (closed rows plus the open forming period).
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> u128 {
-        self.closed
-            .as_ref()
-            .map_or(0, DataFrame::allocated_bytes)
-            .saturating_add(self.forming.as_ref().map_or(0, FormingBar::retained_bytes))
+        let closed = self.closed.as_ref();
+        self.forming.as_ref().map_or_else(
+            || closed.map_or(0, DataFrame::allocated_bytes),
+            |forming| forming.retained_with_closed(closed),
+        )
     }
 
     /// Bytes currently reserved by this cumulator on its budget ledger.
@@ -262,12 +270,10 @@ impl Cumulator {
         })
     }
 
-    /// Consume the output buffers, retaining the [`FormingBar`] for a caller
-    /// that will continue the live series. Moves closed buffers without
-    /// snapshot COW; `from_frame` reserves room for the forming row and live
-    /// append. Errors from the open period retain `last`'s timing. Transfers
-    /// persistent reservation to the returned [`FormingBar`] (if any) and
-    /// admits the detached frame transiently.
+    /// Move the closed frame and materialize the open period as in [`Self::last`].
+    /// Appending the open row admits any growth against `budget`. The returned
+    /// frame is detached. A returned [`FormingBar`] keeps its own retained
+    /// reservation, transferred from this cumulator to `budget`.
     ///
     /// # Errors
     ///
@@ -304,9 +310,8 @@ impl Cumulator {
         Ok((frame, forming))
     }
 
-    /// Consume a one-shot cumulator without snapshotting its closed history.
-    /// Releases this cumulator's reservation on `budget` and admits the returned
-    /// detached frame transiently.
+    /// Consume the closed history and append the open period as in [`Self::into_parts`].
+    /// The detached frame survives the forming period and its reservation.
     ///
     /// # Errors
     ///
@@ -425,7 +430,7 @@ fn concat_snapshot(
     let total_rows = closed
         .height()
         .checked_add(open.height())
-        .ok_or_else(|| VolasError::Overflow("cumulated frame height overflow".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("cumulated frame height"))?;
     let (closed_ts, tz) = match closed.index().kind() {
         IndexKind::Datetime(ts, tz) => (ts.as_slice(), tz),
         _ => {

@@ -6,24 +6,14 @@ use std::path::{Path, PathBuf};
 #[path = "../../test-support/prod_source.rs"]
 mod prod_source;
 
-use prod_source::{collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
+use prod_source::{production_rs_files, prod_source, tokenize_rust, Token};
 
 fn python_src_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
 fn prod_python_files() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    collect_rs_files(&python_src_dir(), &mut found);
-    found.sort();
-    found
-        .into_iter()
-        .filter(|path| {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let in_tests_dir = path.components().any(|c| c.as_os_str() == "tests");
-            !(is_test_file(path) || name.starts_with("tests_") || in_tests_dir)
-        })
-        .collect()
+    production_rs_files(&python_src_dir())
 }
 
 #[test]
@@ -95,7 +85,10 @@ fn static_gate_values_route_decided_has_single_owner() {
         }
         let source = fs::read_to_string(&path).expect("read");
         let prod = prod_source(&source);
-        if prod.contains("ValuesRoute::decided") {
+        let tokens = tokenize_rust(&prod);
+        if tokens.windows(4).any(|pair| pair[0].1 == Token::Ident("ValuesRoute")
+            && pair[1].1 == Token::Punct(b':') && pair[2].1 == Token::Punct(b':')
+            && pair[3].1 == Token::Ident("decided")) {
             violations.push(format!("{rel}: calls ValuesRoute::decided outside coerce.rs"));
         }
     }

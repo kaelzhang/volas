@@ -478,7 +478,7 @@ impl Column {
         }
         let data_bytes: u128 = cells.iter().map(|s| s.len() as u128).sum();
         let data_len = usize::try_from(data_bytes)
-            .map_err(|_| crate::materialization::reservation_error(len, "string bytes"))?;
+            .map_err(|_| crate::materialization::capacity_overflow("string bytes"))?;
         let mut builder = admitted.alloc_str_builder(str_slot, len, 0, data_len, 0)?;
         for s in &cells {
             builder.push(s);

@@ -100,3 +100,14 @@ pub fn refuse_next_layout<T>(size: usize, align: usize, f: impl FnOnce() -> T) -
     let fired = REFUSED.with(|target| target.replace(None)).is_none();
     (result, fired)
 }
+
+/// Measure the net live allocator bytes when the measured operation returns.
+#[allow(dead_code, reason = "only release-lifetime tests need the final balance")]
+pub fn measure_retained<T>(f: impl FnOnce() -> T) -> (T, isize) {
+    LIVE.with(|v| v.set((0, 0)));
+    ACTIVE.with(|v| v.set(true));
+    let out = f();
+    ACTIVE.with(|v| v.set(false));
+    let (live, _) = LIVE.with(Cell::get);
+    (out, live)
+}

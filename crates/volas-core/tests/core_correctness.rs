@@ -327,11 +327,11 @@ fn datetime_text_sub_nanosecond_precision_loss_is_uniform_across_all_entries() {
         ("1e-10", "0e-10", "s", 0i64),
     ] {
         assert!(
-            matches!(datetime::epoch_text_to_ns(lossy, unit), Err(VolasError::PrecisionLoss(_))),
+            matches!(datetime::epoch_text_to_ns(lossy, datetime::EpochUnit::parse(unit).unwrap()), Err(VolasError::PrecisionLoss(_))),
             "epoch {lossy} ({unit}) must raise PrecisionLoss"
         );
         assert_eq!(
-            datetime::epoch_text_to_ns(exact, unit).unwrap(),
+            datetime::epoch_text_to_ns(exact, datetime::EpochUnit::parse(unit).unwrap()).unwrap(),
             want,
             "epoch {exact} ({unit}) trailing zeros must be accepted"
         );

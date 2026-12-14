@@ -115,3 +115,54 @@ def test_trailing_zeros_past_nine_digits_remain_exact():
     assert df.loc[EXACT_TRAILING_ZEROS]["v"] == 10
     assert df.loc[EXACT_TRAILING_ZEROS:]["v"].to_list() == [10, 20]
     assert df.loc[:EXACT_TRAILING_ZEROS]["v"].to_list() == [10]
+
+
+FIRST_NS = "1677-09-21T00:12:43.145224193"
+LAST_NS = "2262-04-11T23:47:16.854775807"
+BEFORE_FIRST_NS = "1677-09-21T00:12:43.1452241925"
+AFTER_LAST_NS = "2262-04-11T23:47:16.8547758075"
+
+
+def test_sub_ns_text_at_axis_endpoints_preserves_order_and_exact_lookup():
+    values = to_datetime([FIRST_NS, LAST_NS, None])
+    frame = DataFrame({"v": [10, 20]}, index=to_datetime([FIRST_NS, LAST_NS]))
+    for text, below, above in [
+        (BEFORE_FIRST_NS, [False, False, NA], [True, True, NA]),
+        (AFTER_LAST_NS, [True, True, NA], [False, False, NA]),
+    ]:
+        assert (values < text).to_list() == below
+        assert (values <= text).to_list() == below
+        assert (values > text).to_list() == above
+        assert (values >= text).to_list() == above
+        assert (values == text).to_list() == [False, False, NA]
+        assert (values != text).to_list() == [True, True, NA]
+        assert values.isin([text]).to_list() == [False, False, False]
+        assert text not in frame["v"]
+        for get in (lambda: frame.loc[text], lambda: frame.at[text, "v"],
+                    lambda: frame["v"].loc[text], lambda: frame["v"].at[text]):
+            with pytest.raises(KeyError):
+                get()
+    for select in (lambda key: frame.loc[key]["v"], lambda key: frame.loc[key, ["v"]]["v"],
+                   lambda key: frame["v"].loc[key], lambda key: frame[key]["v"]):
+        assert select(slice(BEFORE_FIRST_NS, AFTER_LAST_NS)).to_list() == [10, 20]
+        assert select(slice(None, BEFORE_FIRST_NS)).to_list() == []
+        assert select(slice(AFTER_LAST_NS, None)).to_list() == []
+        assert select(slice(AFTER_LAST_NS, LAST_NS, -1)).to_list() == [20]
+        assert select(slice(BEFORE_FIRST_NS, AFTER_LAST_NS, -1)).to_list() == []
+        with pytest.raises(ValueError, match="strictly increasing"):
+            select(slice(AFTER_LAST_NS, BEFORE_FIRST_NS, -1))
+
+
+@pytest.mark.parametrize("text", [BEFORE_FIRST_NS, AFTER_LAST_NS])
+def test_creating_an_instant_just_outside_the_axis_reports_precision_loss(text, tmp_path):
+    values = DataFrame({"x": [text]})["x"]
+    for convert in (lambda: Timestamp(text), lambda: to_datetime([text]),
+                    lambda: to_datetime([text], format="%Y-%m-%dT%H:%M:%S%.f"),
+                    lambda: values.astype("datetime64[ns]")):
+        with pytest.raises(PrecisionLossError):
+            convert()
+    assert to_datetime([text], errors="coerce").to_list() == [NA]
+    path = tmp_path / "instant.csv"
+    path.write_text(f"stamp\n{text}\n")
+    with pytest.raises(PrecisionLossError):
+        read_csv(path, parse_dates=["stamp"])

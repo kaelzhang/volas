@@ -25,7 +25,7 @@ fn uniform_capture_does_not_reallocate_each_mark() {
         let mut previous = allocated;
         let mut observed = previous;
         for end in 1..=count {
-            points.try_capture(end, width, |words| words.extend([end as f64; 120])).unwrap();
+            points.try_capture(end, width, |words| words.fill(end as f64)).unwrap();
             let bytes = points.allocated_bytes();
             if bytes != previous {
                 allocated += bytes;
@@ -55,7 +55,7 @@ fn uniform_capture_does_not_reallocate_each_mark() {
         let mut allocated_words = (previous - metadata) / 8;
         let mut copied_words = 0;
         for end in 1..=count {
-            variable.try_capture(end, width, |words| words.extend([1.0; 120])).unwrap();
+            variable.try_capture(end, width, |words| words.fill(1.0)).unwrap();
             let bytes = variable.allocated_bytes();
             if bytes != previous {
                 allocated_words += (bytes - metadata) / 8;
@@ -209,7 +209,7 @@ fn restored_supertrend_preserves_band_decisions_across_magnitudes() {
         let mut state = codec.capture([&high[..8], &low[..8], &close[..8]]).unwrap();
         let mut words = vec![0.0; codec.bound_words()];
         codec.write_bound(state, &mut words).unwrap();
-        state = codec.restore_bound(&words).unwrap();
+        state = codec.restore_typed(&words).unwrap();
         for row in 8..12 {
             let got = codec.advance(&mut state, [high[row], low[row], close[row]]).unwrap();
             assert_eq!(got.to_bits(), batch[row].to_bits());

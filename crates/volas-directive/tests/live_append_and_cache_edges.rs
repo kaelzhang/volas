@@ -526,7 +526,7 @@ fn a_frame_with_only_a_lead_keeps_its_origin() {
     };
     let live = LiveFrame::new(plain)
         .unwrap()
-        .with_continuation(history, |_| unreachable!(), |_, _| unreachable!())
+        .with_continuation(history, |_| unreachable!(), |_, _| unreachable!(), volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(live.lead_rows(), 1);
     assert!(!live.is_computed("x"));

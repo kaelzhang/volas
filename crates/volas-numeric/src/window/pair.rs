@@ -14,15 +14,6 @@ pub enum PairStatistic {
     Correlation,
 }
 
-impl PairStatistic {
-    pub fn minimum(self, minimum: usize) -> usize {
-        match self {
-            Self::Covariance(ddof) => minimum.max(ddof.saturating_add(1)),
-            Self::Correlation => minimum.max(2),
-        }
-    }
-}
-
 /// Pair sums with optional request-owned spill storage.
 #[derive(Default)]
 pub struct SlidingPairState<'a> {

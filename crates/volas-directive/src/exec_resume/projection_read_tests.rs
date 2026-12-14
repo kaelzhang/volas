@@ -129,7 +129,7 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
         (ROWS - CUT..=LIMIT).contains(&reads),
         "scalar resume read {reads} prices"
     );
-    let (_, endpoints) = cached.computed_tail(NAME, ROWS - 2).unwrap();
+    let (_, endpoints) = cached.computed_tail_in(NAME, ROWS - 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let current = endpoints.map(|state| {
         state.map(|state| {
             bits(

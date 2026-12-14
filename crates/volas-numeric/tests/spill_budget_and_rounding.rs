@@ -64,23 +64,23 @@ fn quotient_sum_divided_by_accounts_for_term_storage() {
     }
 
     let measure = SpillBudget::new(u128::MAX);
-    let expected = sum.clone().divided_by(Wide::of(-3.0), Some(&measure)).unwrap();
+    let expected = sum.clone().divided_by(Wide::of(-3.0), &measure).unwrap();
     assert_eq!(expected, -528.0 / 3.0);
     let peak = measure.peak_bytes();
     assert!(peak > 0);
     assert_eq!(measure.live_bytes(), 0);
 
     let short = SpillBudget::new(peak - 1);
-    assert_eq!(sum.clone().divided_by(Wide::of(-3.0), Some(&short)), Err(SpillExhausted));
+    assert_eq!(sum.clone().divided_by(Wide::of(-3.0), &short), Err(SpillExhausted));
     assert_eq!(short.live_bytes(), 0);
 
     // Zero divisor exercises try_exact_sign under the same term_storage hold.
     let tiny = SpillBudget::new(1);
-    assert_eq!(sum.clone().divided_by(Wide::of(0.0), Some(&tiny)), Err(SpillExhausted));
+    assert_eq!(sum.clone().divided_by(Wide::of(0.0), &tiny), Err(SpillExhausted));
     assert_eq!(tiny.live_bytes(), 0);
 
     let exact_fit = SpillBudget::new(peak);
-    let actual = sum.divided_by(Wide::of(-3.0), Some(&exact_fit)).unwrap();
+    let actual = sum.divided_by(Wide::of(-3.0), &exact_fit).unwrap();
     assert_eq!(actual, expected);
     assert_eq!(exact_fit.live_bytes(), 0);
 }
@@ -299,10 +299,10 @@ fn quotient_and_interpolation_limbs_respect_budget_and_boundaries() {
     let q = f64::from_bits(1);
     let tight = SpillBudget::new(0);
     let mut out = [0.0; 7];
-    assert_eq!(interpolate_linear_gap(0.0, 4.0 * q, &mut out, Some(&tight)), Err(SpillExhausted));
+    assert_eq!(interpolate_linear_gap(0.0, 4.0 * q, &mut out, &tight), Err(SpillExhausted));
 
     let ample = SpillBudget::new(u128::MAX);
-    interpolate_linear_gap(0.0, 4.0 * q, &mut out, Some(&ample)).unwrap();
+    interpolate_linear_gap(0.0, 4.0 * q, &mut out, &ample).unwrap();
     assert_eq!(out, [0.0, q, 2.0 * q, 2.0 * q, 2.0 * q, 3.0 * q, 4.0 * q]);
     assert_eq!(ample.live_bytes(), 0);
 
@@ -315,9 +315,9 @@ fn quotient_and_interpolation_limbs_respect_budget_and_boundaries() {
         }
         s
     };
-    assert_eq!(build_cancel().divided_by(Wide::of(1.0), Some(&tight)), Err(SpillExhausted));
+    assert_eq!(build_cancel().divided_by(Wide::of(1.0), &tight), Err(SpillExhausted));
     assert_eq!(
-        build_cancel().divided_by(Wide::of(1.0), Some(&ample)).unwrap().to_bits(),
+        build_cancel().divided_by(Wide::of(1.0), &ample).unwrap().to_bits(),
         0.0_f64.to_bits()
     );
 
@@ -326,7 +326,7 @@ fn quotient_and_interpolation_limbs_respect_budget_and_boundaries() {
         (Quotient::ratio_offset(Wide::of(2.0 * big), Wide::of(6.0 * tiny), -1.0), Quotient::of(2.0)),
     ];
     assert_eq!(
-        centered_quotient_ratio(flat.into_iter(), Some(&ample)).unwrap().to_bits(),
+        centered_quotient_ratio(flat.into_iter(), &ample).unwrap().to_bits(),
         0.0_f64.to_bits()
     );
     assert_eq!(ample.live_bytes(), 0);
@@ -345,7 +345,7 @@ fn sliding_wma_linear_and_beta_respect_spill_budget() {
     assert_eq!(lin.try_step(2, 3, &extreme), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut beta = SlidingBetaState::with_budget(Some(&tight));
+    let mut beta = SlidingBetaState::with_budget(&tight);
     let plain = |_| (f64::INFINITY, 1.0, true);
     let wide = |i| (
         Quotient::ratio_offset(Wide::of(1.0), Wide::of(3.0), 0.0),

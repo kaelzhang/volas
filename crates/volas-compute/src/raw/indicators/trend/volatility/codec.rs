@@ -285,7 +285,7 @@ impl VolatilityCodec {
 
     pub(crate) fn restore_typed(self, words: &[f64]) -> Option<VolatilityState> {
         let (activity, binding) = words.split_at_checked(self.bound_words() - self.binding().len())?;
-        if binding.len() != self.binding().len()
+        if !self.valid() || binding.len() != self.binding().len()
             || !binding.iter().zip(self.binding()).all(|(a, b)| a.to_bits() == b.to_bits())
         {
             return None;
@@ -611,103 +611,4 @@ fn foreign_activity() -> VolasError {
 
 fn aligned([high, low, close]: [&[f64]; 3]) -> bool {
     high.len() == close.len() && low.len() == close.len()
-}
-
-#[cfg(test)]
-mod activity_contract_support {
-    use super::*;
-    use super::super::atr_walk;
-
-    impl VolatilityState {
-        /// Advance over paired rows whose first true range starts from the close `prior`.
-        fn advance_rows(
-            &mut self, bars @ [high, low, close]: [&[f64]; 3], prior: f64, mut emit: impl FnMut(usize, f64),
-        ) {
-            let average = Wilder::new(self.atr_period);
-            let ema = SmoothingCodec::ema(self.ema_period);
-            let initial = self.atr;
-            self.atr = match &mut self.live {
-                Live::Atr => walk_atr(average, bars, prior, initial, |i, atr| emit(i, atr.value())),
-                Live::Natr => walk_atr(average, bars, prior, initial, |i, atr| emit(i, atr.natr(close[i]))),
-                Live::Band(mult, upper, smoothed) => {
-                    let mult = if *upper { *mult } else { -*mult };
-                    walk_atr(average, bars, prior, initial, |i, atr| {
-                        ema.step(smoothed, close[i]);
-                        emit(i, channel_band(atr, *smoothed, mult));
-                    })
-                }
-                Live::Width(mult, smoothed) => {
-                    let mult = *mult;
-                    walk_atr(average, bars, prior, initial, |i, atr| {
-                        ema.step(smoothed, close[i]);
-                        emit(i, atr.kcw(smoothed.scaled(), mult));
-                    })
-                }
-                Live::Trend(mult, direction, bands) => {
-                    let (mult, direction) = (*mult, *direction);
-                    let mut before = self.prior;
-                    walk_atr(average, bars, prior, initial, |i, atr| {
-                        *bands = bands.advance(atr, [high[i], low[i]], mult, before, close[i]);
-                        before = close[i];
-                        emit(i, bands.value(direction));
-                    })
-                }
-            };
-            if let Some(&last) = close.last() {
-                self.prior = last;
-            }
-        }
-    }
-
-    #[inline]
-    fn walk_atr(
-        average: Wilder, bars @ [high, low, _]: [&[f64]; 3], prior: f64, initial: Atr,
-        mut emit: impl FnMut(usize, Atr),
-    ) -> Atr {
-        let (Some(&high_0), Some(&low_0)) = (high.first(), low.first()) else { return initial; };
-        let atr = initial.step(average, [high_0, low_0, prior]);
-        emit(0, atr);
-        atr_walk::<false>(bars, 1, average, atr, emit)
-    }
-
-    impl VolatilityCodec {
-        /// Advance the activity over paired high, low and close rows into an output
-        /// of the same length. Unpaired columns, another output length or activity
-        /// of another kind or other parameters are rejected before the activity or
-        /// any output row changes.
-        pub(crate) fn advance_block(self, state: &mut VolatilityState, bars: [&[f64]; 3], sink: &mut [f64]) -> Result<()> {
-            if !aligned(bars) || sink.len() != bars[2].len() {
-                return Err(VolasError::Shape(format!(
-                    "high, low and close of {:?} rows cannot fill an output of {} rows",
-                    bars.map(<[f64]>::len), sink.len()
-                )));
-            }
-            self.admit(state)?;
-            let prior = state.prior;
-            state.advance_rows(bars, prior, |i, value| sink[i] = value);
-            Ok(())
-        }
-
-        pub(crate) fn restore_bound(self, words: &[f64]) -> Option<VolatilityState> {
-            let (activity, binding) = words.split_at_checked(self.bound_words() - self.binding().len())?;
-            if binding.len() != self.binding().len()
-                || !binding.iter().zip(self.binding()).all(|(a, b)| a.to_bits() == b.to_bits())
-                || !self.valid()
-            {
-                return None;
-            }
-            let (payload, prior) = activity.split_at(self.word_len());
-            let prior = prior.first().copied().unwrap_or(0.0);
-            prior.is_finite().then(|| self.decode::<true>(payload, prior)).flatten()
-        }
-
-        /// Append the bound snapshot. A rejected activity leaves `words` untouched.
-        pub(crate) fn snapshot_bound(self, state: VolatilityState, words: &mut Vec<f64>) -> Result<()> {
-            let mut bound = [0.0; Self::MAX_BOUND_WORDS];
-            let bound = &mut bound[..self.bound_words()];
-            self.write_bound(state, bound)?;
-            words.extend_from_slice(bound);
-            Ok(())
-        }
-    }
 }

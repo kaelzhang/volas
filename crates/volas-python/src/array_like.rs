@@ -461,23 +461,6 @@ fn dtype_attr_kind(dtype: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
     })
 }
 
-/// Whether a PyArrow type `pa_dt` is `uint64`, unwrapping `dictionary<..., values=uint64>`
-/// recursively.
-pub(crate) fn is_arrow_uint64(
-    pa: &Bound<'_, PyModule>,
-    pa_dt: &Bound<'_, PyAny>,
-) -> PyResult<bool> {
-    let types = pa.getattr("types")?;
-    let mut current = pa_dt.clone();
-    while types
-        .call_method1("is_dictionary", (&current,))?
-        .is_truthy()?
-    {
-        current = current.getattr("value_type")?;
-    }
-    types.call_method1("is_uint64", (&current,))?.is_truthy()
-}
-
 /// Whether a declared dtype holds unsigned 64-bit integers, including pandas
 /// nullable integers and Arrow dictionary values.
 pub(crate) fn is_uint64_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -492,9 +475,7 @@ pub(crate) fn is_uint64_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
         }
     }
     if let Some(pa_dt) = dtype.getattr_opt("pyarrow_dtype")? {
-        if let Some(pa) = loaded_module(dtype.py(), "pyarrow")? {
-            return is_arrow_uint64(&pa, &pa_dt);
-        }
+        return Ok(crate::arrow::arrow_probe_schema(&pa_dt)?.is_some_and(|(_, uint64)| uint64));
     }
     Ok(false)
 }

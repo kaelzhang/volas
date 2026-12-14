@@ -129,7 +129,7 @@ fn truncated_with_checkpoint(
     )
     .unwrap();
     plain
-        .with_continuation(carried, |_| Ok((node.clone(), r)), |_, _| true)
+        .with_continuation(carried, |_| Ok((node.clone(), r)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
 }
 

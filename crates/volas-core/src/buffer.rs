@@ -44,7 +44,7 @@ use shared::{Allocation, SharedAllocation};
 mod input_fact;
 
 /// Identity of the byte allocation charged to a resident frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum BufferAllocation {
     RustVec(usize),
     ForeignRange(usize, usize),

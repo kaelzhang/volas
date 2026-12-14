@@ -126,7 +126,7 @@ pub fn execute_for_live_cache(
     let mut budget = MemoryBudget::host_default();
     let name = "_cached";
     live.install_computed(name, node.clone(), options, &mut budget)?;
-    let (values, [after, before]) = live.computed_tail(name, 0)?;
+    let (values, [after, before]) = live.computed_tail_in(name, 0, &mut volas_core::MemoryBudget::host_default())?;
     let mut anchors_at = live.height().checked_sub(1);
     let store = live.computed_anchors_ref(name).expect("installed directive");
     let node = live.computed_directive(name).expect("installed directive");

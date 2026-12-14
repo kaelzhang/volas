@@ -84,7 +84,7 @@ fn forming_bar_rollover_refold_and_select_columns() {
         &[12.0, 16.0],
         &[40.0, 60.0],
     );
-    let mut fb = FormingBar::from_cumulated(TimeFrame::Min5, AggSpec::ohlcv(), &bars, &mut budget).unwrap();
+    let mut fb = restore_raw_period(TimeFrame::Min5, AggSpec::ohlcv(), &bars, &mut budget).unwrap();
 
     // Refold computes the aggregate from the open bars.
     let row = fb.refold(&mut budget).unwrap();
@@ -175,7 +175,7 @@ fn restored_period_rejects_off_grid_display_and_mismatched_open_bars() {
     ));
 
     let mut budget = MemoryBudget::host_default();
-    let restored = FormingBar::from_restored(TimeFrame::Min5, spec, open, t5, &mut budget).unwrap();
+    let restored = FormingBar::from_restored(TimeFrame::Min5, spec, open, t5, None, &mut budget).unwrap();
     assert_eq!(restored.open_key(), Some(t5));
     assert_eq!(restored.raw_bars_or_seed().map(DataFrame::height), Some(1));
 }
@@ -239,8 +239,7 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[25.0, 40.0],
     );
     let mut budget = MemoryBudget::host_default();
-    let (rows, replaces_forming) = forming
-        .fold_batch(&fine, &Tz::Utc, None, &mut budget)
+    let (rows, replaces_forming) = capture_batch(&mut forming, &fine, &Tz::Utc, None, &mut budget)
         .unwrap();
     assert!(replaces_forming);
     assert_eq!(rows.height(), 2);
@@ -255,7 +254,7 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[1.5],
         &[1.0],
     );
-    assert!(forming.fold_batch(&stale, &Tz::Utc, None, &mut budget).is_err());
+    assert!(capture_batch(&mut forming, &stale, &Tz::Utc, None, &mut budget).is_err());
     assert_eq!(forming.last_ts(), Some(datetime::parse_ns("2024-01-01 00:10:00").unwrap()));
 }
 
@@ -283,8 +282,8 @@ fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
         "relabelled" => source.relabelled(&display, budget).map(Option::unwrap),
         "reseeded" => source.reseeded(&display, budget),
         "seeded" => FormingBar::seeded(grid, spec.clone(), &display, budget),
-        "restored" => FormingBar::from_restored(grid, spec.clone(), open.try_clone()?, last_ts, budget),
-        "cumulated" => FormingBar::from_cumulated(grid, spec.clone(), open, budget),
+        "restored" => FormingBar::from_restored(grid, spec.clone(), open.try_clone()?, last_ts, None, budget),
+        "cumulated" => restore_raw_period(grid, spec.clone(), open, budget),
         _ => unreachable!(),
     };
 
@@ -340,6 +339,7 @@ mod heap {
 
     thread_local! {
         static LIVE: Cell<Option<i128>> = const { Cell::new(None) };
+        static PEAK: Cell<i128> = const { Cell::new(0) };
     }
 
     struct Counting;
@@ -347,7 +347,9 @@ mod heap {
     fn record(bytes: i128) {
         let _ = LIVE.try_with(|live| {
             if let Some(count) = live.get() {
-                live.set(Some(count + bytes));
+                let next = count + bytes;
+                live.set(Some(next));
+                PEAK.set(PEAK.get().max(next));
             }
         });
     }
@@ -377,6 +379,12 @@ mod heap {
 
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
+
+    pub(super) fn measure_peak<T>(op: impl FnOnce() -> T) -> (T, i128) {
+        PEAK.set(0);
+        let (out, _) = measure(op);
+        (out, PEAK.get())
+    }
 
     pub(super) fn measure<T>(op: impl FnOnce() -> T) -> (T, i128) {
         LIVE.set(Some(0));
@@ -566,7 +574,7 @@ fn single_tick_budget_threshold_is_at_most_three_tick_batch_threshold() {
             let mut bar = FormingBar::from_bars(roomy_seed, TimeFrame::Day1, spec.clone(), &mut source).unwrap();
             let mut budget = MemoryBudget::with_cap(Some(cap));
             let result = if batch {
-                bar.fold_batch(&ticks, &Tz::Utc, None, &mut budget).map(|(row, _)| row)
+                capture_batch(&mut bar, &ticks, &Tz::Utc, None, &mut budget).map(|(row, _)| row)
             } else {
                 bar.fold_bar(&ticks, 0, &mut budget).map(|out| match out {
                     FoldOutcome::Updated { row, .. } => row,
@@ -597,4 +605,117 @@ fn single_tick_budget_threshold_is_at_most_three_tick_batch_threshold() {
         upper
     }
     assert!(first_passing_cap(false) <= first_passing_cap(true));
+}
+
+#[test]
+fn batch_callback_reuses_shared_tails_and_admits_publication_at_the_exact_peak() {
+    const SPARE: usize = 8192;
+    const RAW_BYTES: u128 = 6 * SPARE as u128 * 8;
+    // Two five-column checkpoint branches, their exact sum workspaces, the
+    // operation table, and one row with six 8-byte values.
+    const AGGREGATE_BYTES: u128 = 2808;
+    const PUBLISH_BYTES: u128 = 16_384;
+    const EXACT_CAP: u128 = RAW_BYTES + 2 * AGGREGATE_BYTES + PUBLISH_BYTES;
+    fn spare_seed() -> DataFrame {
+        let values = || {
+            let mut buf = Vec::with_capacity(SPARE);
+            buf.extend([1.0; 3]);
+            Column::f64(buf)
+        };
+        let mut labels = Vec::with_capacity(SPARE);
+        labels.extend([100, 200, 300]);
+        DataFrame::new(
+            ["open", "high", "low", "close", "volume"].map(str::to_owned).to_vec(),
+            (0..5).map(|_| values()).collect(),
+            Some(Index::new(None, IndexKind::Datetime(labels.into(), Tz::Utc)).unwrap()),
+        ).unwrap()
+    }
+    fn pointers(frame: &DataFrame) -> [usize; 6] {
+        let IndexKind::Datetime(labels, _) = frame.index().kind() else { unreachable!() };
+        std::array::from_fn(|pos| {
+            if pos == 5 { labels.as_ptr() as usize }
+            else { frame.columns()[pos].as_f64().unwrap().as_ptr() as usize }
+        })
+    }
+
+    for short in [true, false] {
+        let mut budget = MemoryBudget::with_cap(Some((EXACT_CAP - u128::from(short)) as u64));
+        let before = spare_seed();
+        let mut bar = FormingBar::from_bars(spare_seed(), TimeFrame::Day1, AggSpec::ohlcv(), &mut budget).unwrap();
+        let before_ptrs = pointers(bar.bars().unwrap());
+        let before_account = budget.committed();
+        assert_eq!(before_account, RAW_BYTES + AGGREGATE_BYTES);
+        let incoming = constant_float_bars(vec![400, 500]);
+        let mut published = None;
+        let (result, peak) = heap::measure_peak(|| bar.fold_batch_into(
+            &mut published, &incoming, &Tz::Utc, None, &mut budget,
+            |_, _, _| Ok(()),
+            |target, rows, replaces, budget| {
+                assert!(replaces);
+                assert_eq!(rows.columns()[4].as_f64().unwrap(), [5.0]);
+                budget.check_transient(1, PUBLISH_BYTES, "publication buffer")?;
+                *target = Some(rows.height());
+                Ok(())
+            },
+            |error| error,
+        ));
+        assert_eq!(pointers(bar.bars().unwrap()), before_ptrs);
+        assert_eq!(budget.committed(), before_account);
+        assert_eq!(bar.reservation_bytes(), before_account);
+        if short {
+            assert!(matches!(result, Err(VolasError::Memory(_))));
+            assert_eq!(published, None);
+            assert!(bar.bars().unwrap().equals(&before));
+        } else {
+            result.unwrap();
+            assert_eq!(published, Some(1));
+            assert_eq!(bar.bars().unwrap().height(), 5);
+            assert_eq!(bar.last_ts(), Some(500));
+            assert!(peak > AGGREGATE_BYTES as i128 && peak < PUBLISH_BYTES as i128, "{peak}");
+        }
+    }
+}
+
+fn restore_raw_period(
+    timeframe: TimeFrame,
+    spec: AggSpec,
+    data: &DataFrame,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<FormingBar> {
+    let key = match data.index().kind() {
+        IndexKind::Datetime(labels, tz) if !labels.is_empty() => timeframe.period_start(labels[0], tz)?,
+        _ => 0,
+    };
+    FormingBar::from_restored(timeframe, spec, data.try_clone()?, key, None, budget)
+}
+
+fn capture_checked(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+    mut check: impl FnMut(&str, i64) -> volas_core::Result<()>,
+) -> volas_core::Result<(DataFrame, bool)> {
+    let mut result = None;
+    bar.fold_batch_into(
+        &mut result, fine, tz, index_name, budget,
+        |_, name, value| check(name, value),
+        |result, rows, replaces, _| {
+            *result = Some((rows.try_clone()?, replaces));
+            Ok(())
+        },
+        |error| error,
+    )?;
+    Ok(result.expect("a nonempty fine batch publishes rows"))
+}
+
+fn capture_batch(
+    bar: &mut FormingBar,
+    fine: &DataFrame,
+    tz: &Tz,
+    index_name: Option<&str>,
+    budget: &mut MemoryBudget,
+) -> volas_core::Result<(DataFrame, bool)> {
+    capture_checked(bar, fine, tz, index_name, budget, |_, _| Ok(()))
 }

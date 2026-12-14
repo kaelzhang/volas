@@ -7,7 +7,6 @@ use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 
 use crate::exec_resume::history::{self, anchors_bytes, checkpoint_bytes};
-use crate::exec_resume::plan::{DirectiveExecPlan, ExecMode};
 use crate::exec_resume::publication_endpoints;
 use crate::live::{
     CachePublication, CacheStates, Checkpoint, CheckpointBinding, LiveFrame, RawCheckpointRebind,
@@ -16,10 +15,10 @@ use crate::operands::Frame;
 use crate::types::Ast;
 
 use super::resume_prep::{
-    align_rebound_values, lead_bytes, position_error, prepare_raw_rebind, prepare_raw_replay,
+    align_rebound_values, position_error, prepare_raw_rebind, prepare_raw_replay,
     prepare_stateful_replay, publication_binding, PreparedRawRebind,
 };
-use super::{install::publish_refresh_in, pending_boundary_in, work, CacheWindow};
+use super::{pending_boundary_in, work, CacheWindow};
 
 #[expect(clippy::too_many_arguments, reason = "checkpoint replay coordinates and caller budget")]
 #[inline(never)]
@@ -62,7 +61,7 @@ pub(super) fn replay_column_in(
         let (plan, workspace) = plan.admit_with_conditional_workspace(budget, slot)?;
         plan.finish();
         let led = (lead > 0).then(|| crate::live::lead_frame_in(base, lead, &workspace, owner)).transpose()?;
-        let led_bytes = led.as_ref().map_or(0, lead_bytes);
+        let led_bytes = led.as_ref().map_or(0, LiveFrame::materialized_lead_bytes);
         let df = led.as_ref().unwrap_or(base);
         let off = origin.checked_sub(df.origin()).ok_or_else(position_error)?;
         let end = absolute_end.checked_sub(df.origin()).ok_or_else(position_error)?;
@@ -73,9 +72,7 @@ pub(super) fn replay_column_in(
         // rows the frame holds, or in those dropped without a checkpoint
         let fail = || match inner.computed_history_lost(name) {
             Some(e) => e.clone(),
-            None => match DirectiveExecPlan::prepare(Some(frame), node, df.height(), ExecMode::Stateless, Default::default(), 0)
-                .admit_replay(frame, None::<std::iter::Empty<usize>>)
-                .and_then(|_| crate::exec::evaluate_node(frame, node.node())) {
+            None => match crate::exec::evaluate_node(frame, node.node()) {
                 Err(e) => e,
                 Ok(_) => lost(),
             },
@@ -123,8 +120,7 @@ pub(super) fn replay_column_in(
                     let states = [last, before].map(|p| p.as_ref().and_then(|p| p.state.as_ref()));
                     let states = publication_endpoints(states, height);
                     drop((led, workspace));
-                    return publish_refresh_in(
-                        inner, name,
+                    return inner.publish_computed_in(name,
                         CachePublication::RebindState(RawCheckpointRebind {
                             previous_boundary: &previous_boundary,
                             boundary,
@@ -198,7 +194,7 @@ fn publish_raw_replay_in(
             volas_core::DataFrame::allocated_storage_bytes(point.raw.iter().map(|(_, col)| col), None)
         });
         publication.charge_persistent(tail.len(), raw_resident, "staged replay checkpoints")?;
-        publish_refresh_in(inner, name, CachePublication::Rows {
+        inner.publish_computed_in(name, CachePublication::Rows {
             from, tail: &tail, continues: true,
             states: CacheStates::Replay { states: [after.as_ref(), before.as_ref()], pending: kept.as_ref() },
             anchors, pending: None, source_binding,
@@ -223,7 +219,7 @@ fn publish_stateful_replay_in(
     let states = [last, before].map(|point| point.as_ref().and_then(|point| point.state.as_ref()));
     let states = publication_endpoints(states, height);
     budget.transient(|publication| {
-        publish_refresh_in(inner, name, CachePublication::Rows {
+        inner.publish_computed_in(name, CachePublication::Rows {
             from, tail: &tail, continues: true,
             states: CacheStates::Replay { states, pending: kept },
             anchors, pending: None, source_binding,
@@ -247,8 +243,7 @@ fn publish_raw_rebind_in(
         kept,
         anchors,
     } = prepared;
-    publish_refresh_in(
-        inner, name,
+    inner.publish_computed_in(name,
         CachePublication::RebindRaw(RawCheckpointRebind {
             previous_boundary: &previous_boundary,
             boundary,

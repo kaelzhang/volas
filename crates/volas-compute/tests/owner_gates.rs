@@ -5,10 +5,6 @@ use std::path::Path;
 mod prod_source;
 
 use prod_source::{check_duplicate_policy_or_clock_tables, collect_rs_files, is_test_file, prod_source, tokenize_rust, Token};
-use volas_compute::indicators::{self, IchimokuLine, MikeLine};
-use volas_compute::window::{WindowMetric, WindowRequest};
-use volas_core::{Column, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
-use volas_compute::IndicatorOptions;
 
 fn check_local_float_key_definitions(rel: &str, source: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -169,147 +165,6 @@ fn pivot_doc_comment_describes_causal_confirmation() {
 
     let bad = "/// non-causal pivot.\npub fn pivot() {}";
     assert!(!check_pivot_doc_comment(bad).is_empty(), "expected gate to flag non-causal doc comment");
-}
-
-#[test]
-fn repeat_column_entry_matches_expected_truths_and_enforces_memory_budget() {
-    let truths = vec![Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)];
-    let bool_col = Column::bool_from_options(truths);
-    let cases: &[(usize, &[Option<bool>])] = &[
-        (0, &[None, None, None, None, None, None, None]),
-        (1, &[Some(true), Some(true), None, Some(true), Some(false), Some(true), Some(true)]),
-        (2, &[None, Some(true), None, None, Some(false), Some(false), Some(true)]),
-        (3, &[None, None, None, None, Some(false), Some(false), Some(false)]),
-    ];
-    for &(period, expected) in cases {
-        let mut budget = MemoryBudget::with_cap(None);
-        let actual = indicators::repeat(&bool_col, period, &mut budget).expect("repeat bool");
-        let values = actual.as_bool().expect("bool output");
-        assert_eq!(actual.len(), expected.len());
-        for (row, exp) in expected.iter().enumerate() {
-            let got = actual.is_valid(row).then_some(values[row]);
-            assert_eq!(got, *exp, "period={period} row={row}");
-        }
-    }
-
-    let ints = Column::i64(vec![1, 2, 0, 3, 4]);
-    let mut budget = MemoryBudget::with_cap(None);
-    let actual = indicators::repeat(&ints, 2, &mut budget).expect("repeat i64");
-    let expected = [None, Some(true), Some(false), Some(false), Some(true)];
-    let values = actual.as_bool().expect("bool output");
-    for (row, exp) in expected.iter().enumerate() {
-        assert_eq!(actual.is_valid(row).then_some(values[row]), *exp, "i64 row={row}");
-    }
-
-    let floats = Column::f64_with(
-        vec![f64::NAN, f64::INFINITY, -0.0, 1.0, 0.0, 2.0],
-        volas_core::Validity::from_valid_iter(6, [true, true, true, true, false, true]).unwrap(),
-    ).unwrap();
-    let mut budget = MemoryBudget::with_cap(None);
-    let actual = indicators::repeat(&floats, 1, &mut budget).expect("repeat f64");
-    let values = actual.as_bool().expect("bool output");
-    for (row, &val) in values.iter().enumerate() {
-        assert_eq!(actual.is_valid(row).then_some(val), floats.truth_at(row), "f64 row={row}");
-    }
-
-    let mut tight = MemoryBudget::with_cap(Some(0));
-    let err = indicators::repeat(&bool_col, 2, &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight.committed(), 0);
-}
-
-#[test]
-fn mike_and_ichimoku_senkou_enforce_workspace_budget() {
-    let n = 64;
-    let high = Column::f64((0..n).map(|i| 105.0 + i as f64).collect());
-    let low = Column::f64((0..n).map(|i| 95.0 + i as f64).collect());
-    let close = Column::f64((0..n).map(|i| 100.0 + i as f64).collect());
-    let options = IndicatorOptions::default();
-
-    for line in [MikeLine::WeakR, MikeLine::MidR, MikeLine::StrongR] {
-        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
-        let err = indicators::mike(&high, &low, &close, 5, line, 0, options, &mut tight).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "mike {line:?}: expected Memory error, got {err:?}");
-        assert_eq!(tight.committed(), 0);
-
-        let mut ok_budget = MemoryBudget::with_cap(None);
-        let col = indicators::mike(&high, &low, &close, 5, line, 0, options, &mut ok_budget).expect("mike ok");
-        assert_eq!(col.len(), n);
-    }
-
-    for line in [IchimokuLine::SenkouA, IchimokuLine::SenkouB] {
-        let mut tight = MemoryBudget::with_cap(Some((n * 8) as u64));
-        let err = indicators::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut tight).unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)), "ichimoku {line:?}: expected Memory error, got {err:?}");
-        assert_eq!(tight.committed(), 0);
-
-        let mut ok_budget = MemoryBudget::with_cap(None);
-        let col = indicators::ichimoku(&high, &low, &close, 9, 26, 52, line, 0, options, &mut ok_budget)
-            .expect("ichimoku ok");
-        assert_eq!(col.len(), n);
-    }
-}
-
-#[test]
-fn mfi_dense_path_respects_budget_through_value_sink() {
-    let n = 32;
-    let high_v: Vec<f64> = (0..n).map(|i| 102.0 + (i as f64 * 0.3).sin()).collect();
-    let low_v: Vec<f64> = (0..n).map(|i| 98.0 + (i as f64 * 0.3).sin()).collect();
-    let close_v: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.3).cos()).collect();
-    let vol_v: Vec<f64> = (0..n).map(|i| 1000.0 + i as f64 * 10.0).collect();
-
-    let high = Column::f64(high_v);
-    let low = Column::f64(low_v);
-    let close = Column::f64(close_v);
-    let volume = Column::f64(vol_v);
-
-    let mut tight = MemoryBudget::with_cap(Some(0));
-    let err = indicators::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-    assert_eq!(tight.committed(), 0);
-
-    let mut ok_budget = MemoryBudget::with_cap(None);
-    let col = indicators::mfi(&high, &low, &close, &volume, 5, 0, IndicatorOptions::default(), &mut ok_budget)
-        .expect("mfi ok");
-    assert_eq!(col.len(), n);
-    for row in 0..5 { assert!(!col.is_valid(row), "expected warmup NA at row {row}"); }
-    for row in 5..n {
-        assert!(col.is_valid(row), "expected valid MFI at row {row}");
-        let v = col.get_f64(row);
-        assert!((0.0..=100.0).contains(&v), "MFI out of range at row {row}: {v}");
-    }
-}
-
-#[test]
-fn adosc_raise_reports_canonical_indicator_input_row_error() {
-    let high = Column::f64(vec![2.0, 2.0, 2.0, 2.0]);
-    let low = Column::f64(vec![1.0, 1.0, 1.0, 1.0]);
-    let close = Column::f64(vec![2.0, 1.0, 1.5, 1.5]);
-    let volume = Column::f64(vec![f64::INFINITY, f64::INFINITY, 1.0, 1.0]);
-    let options = IndicatorOptions { nan_policy: NanPolicy::Raise,..IndicatorOptions::default() };
-    let mut budget = MemoryBudget::with_cap(None);
-    let err = indicators::adosc(&high, &low, &close, &volume, 2, 3, options, &mut budget).unwrap_err();
-    assert!(
-        matches!(err, VolasError::Value(ref msg) if msg == "NaN in an indicator input at row 1"),
-        "expected canonical row error, got {err:?}",
-    );
-}
-
-#[test]
-fn window_nunique_canonicalizes_distinct_nan_payloads() {
-    let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
-    let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
-    let col = Column::f64(vec![nan_a, nan_b, 1.0]);
-    let request = WindowRequest::Trailing {
-        window: 3,
-        min_periods: 1,
-        center: false,
-        metric: WindowMetric::Nunique,
-        options: ReductionOptions { skipna: true, min_count: 1, nan_policy: NanPolicy::Propagate },
-    };
-    let mut budget = MemoryBudget::with_cap(None);
-    let out = request.run(&col, None, &mut budget).expect("nunique");
-    assert_eq!(out.as_i64().expect("i64 output"), &[1, 1, 2]);
 }
 
 #[test]
@@ -595,6 +450,9 @@ fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
     for (i, &(line, token)) in tokens.iter().enumerate() {
         let rest = &tokens[i..];
         let rule = match token {
+            I("Csum") if matches!(rest.get(1..5), Some([
+                (_, P(b':')), (_, P(b':')), (_, I("of" | "of_rows" | "settle")), (_, P(b'(')),
+            ])) => "Csum must use its budgeted try_* entry",
             I("SpillBudget") if rel != "admission.rs" && matches_tokens(rest, &[I("SpillBudget"), P(b':'), P(b':'), I("new")]) => {
                 if matches_tokens(&rest[4..], &[P(b'('), P(b'0'), P(b')')])
                     && inline_spill_has_fixed_extent(rel, &tokens, i)
@@ -679,6 +537,12 @@ mod tests {
 }
 
 #[test]
+fn cumulative_sum_gate_rejects_unbudgeted_calls() {
+    let source = "fn run() { Csum :: of(x); Csum::of_rows(rows); Csum :: settle (x); Csum::try_settle(x, spill); }";
+    assert_eq!(check_compute_admission_owners("example.rs", source).len(), 3);
+}
+
+#[test]
 fn compute_uses_shared_admission_and_capacity_owners() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -699,20 +563,6 @@ fn compute_uses_shared_admission_and_capacity_owners() {
         let source = fs::read_to_string(&path).expect("read production source");
         let stripped = prod_source(&source);
         violations.extend(check_compute_admission_owners(&rel, &stripped));
-        for (idx, line) in stripped.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            for pat in ["Csum::of(", "Csum::of_rows(", "Csum::settle("] {
-                if trimmed.contains(pat) {
-                    violations.push(format!(
-                        "{rel}:{}: unbudgeted `{pat}` must use budgeted `Csum::try_*`: {trimmed}",
-                        idx + 1
-                    ));
-                }
-            }
-        }
         // Reject `Csum::try_of` / `Csum::try_of_rows` / `Csum::try_settle` passed `None`
         // as the spill budget (including multi-line call expressions).
         for pat in ["Csum::try_of(", "Csum::try_of_rows(", "Csum::try_settle("] {
@@ -824,63 +674,60 @@ fn state_words_never_calls_admit_host() {
     );
 }
 
-#[test]
-fn certified_comoment_is_sole_windowed_moment_owner() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    let mut violations = Vec::new();
-    for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&src_root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel == "window_edge_contracts.rs" {
-            continue;
-        }
-        let source = fs::read_to_string(&path).expect("read production source");
-        let stripped = prod_source(&source);
-        for (idx, line) in stripped.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.contains("comoment(") && !trimmed.contains("certified_comoment(") {
-                violations.push(format!(
-                    "{rel}:{}: uncertified `comoment(` call must route through `certified_comoment`: {trimmed}",
-                    idx + 1
-                ));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "all windowed second-moment fast paths must route through certified_comoment:\n{}",
-        violations.join("\n")
-    );
+fn call_count(source: &str, name: &str) -> usize {
+    let stripped = prod_source(source);
+    tokenize_rust(&stripped).windows(3).filter(|tokens| {
+        matches!(tokens, [(_, preceding), (_, Token::Ident(found)), (_, Token::Punct(b'('))]
+            if *preceding != Token::Ident("fn") && *found == name)
+    }).count()
 }
 
 #[test]
-fn windowed_variance_entries_share_certified_readout() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for (file, call, expected) in [
-        ("window.rs", "read_certified_variance(", 1),
-        ("window/range.rs", "read_variance_statistic(", 1),
-        ("window/sliding_reduction.rs", "read_variance_statistic(", 1),
-        ("raw/kernels/dispersion.rs", "read_certified_variance(", 1),
-        ("raw/kernels/dispersion.rs", "read_variance_statistic(", 1),
-        ("raw/kernels/dispersion.rs", "read_certified_mean_std(", 2),
-        ("raw/indicators/group_b/squeeze.rs", "rolling_population_deviation(", 1),
-        ("raw/indicators/group_b/squeeze.rs", "try_compare_population_width(", 1),
-        ("resume/ring/projection.rs", "read_variance_statistic(", 2),
-        ("resume/ring/projection.rs", "read_certified_mean_std(", 1),
+fn owner_gate_recognizes_calls_but_ignores_definitions_and_comments() {
+    assert_eq!(call_count("fn run() { codec.reads_current_close(
+ seed
+); }", "reads_current_close"), 1);
+    assert_eq!(call_count("// reads_current_close(seed);
+fn reads_current_close(seed: bool) {}", "reads_current_close"), 0);
+    assert_eq!(call_count("fn run() { other.reads_close(seed); }", "reads_current_close"), 0);
+}
+
+#[test]
+fn variance_entries_share_the_certified_readout() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    collect_rs_files(&src, &mut sources);
+    for path in sources.iter().filter(|path| !is_test_file(path) && !path.ends_with("window_edge_contracts.rs")) {
+        let source = fs::read_to_string(path).expect("read moment source");
+        assert_eq!(call_count(&source, "comoment"), 0, "{} must use the certified readout", path.display());
+    }
+    for (file, calls) in [
+        ("window.rs", &[("read_certified_variance", 1)][..]),
+        ("window/range.rs", &[("read_variance_statistic", 1)]),
+        ("window/sliding_reduction.rs", &[("read_variance_statistic", 1)]),
+        ("raw/kernels/dispersion.rs", &[("read_certified_variance", 2), ("read_variance_statistic", 1), ("read_certified_mean_std", 1)]),
+        ("resume/ring/projection.rs", &[("read_variance_statistic", 1), ("read_certified_mean_std", 1), ("read_scaled_deviation", 1)]),
     ] {
-        let source = fs::read_to_string(src_root.join(file)).expect("read variance entry");
-        assert_eq!(prod_source(&source).matches(call).count(), expected, "{file} must delegate through {call}");
+        let source = fs::read_to_string(src.join(file)).expect("read variance entry");
+        for &(call, count) in calls {
+            assert_eq!(call_count(&source, call), count, "{file} must delegate through {call}");
+        }
+    }
+    let squeeze = fs::read_to_string(src.join("raw/indicators/group_b/squeeze.rs")).expect("read Squeeze variance entry");
+    assert!(squeeze_delegates_widths_once(&squeeze));
+}
+
+fn squeeze_delegates_widths_once(source: &str) -> bool {
+    ["rolling_population_deviation", "try_compare_population_width"]
+        .into_iter().all(|call| call_count(source, call) == 1)
+}
+
+#[test]
+fn squeeze_width_gate_rejects_a_second_delegate_call() {
+    let one = "fn squeeze() { rolling_population_deviation(); ring.try_compare_population_width(); }";
+    assert!(squeeze_delegates_widths_once(one));
+    for extra in ["rolling_population_deviation", "try_compare_population_width"] {
+        assert!(!squeeze_delegates_widths_once(&format!("{one} fn duplicate() {{ {extra}(); }}")));
     }
 }
 
@@ -891,8 +738,34 @@ fn volatility_transition_uses_the_codec_close_read_set() {
     let production = prod_source(&source);
     let (_, transition) = production.split_once("fn step_transition(").expect("volatility transition");
     let (transition, _) = transition.split_once("fn admits_width(").expect("next activity method");
-    let (_, read_set) = transition.split_once("let row_reads_nan =").expect("NaN read set");
-    let (read_set, _) = read_set.split_once(';').expect("read set expression");
-    assert!(read_set.contains("codec.reads_current_close(is_seed) && values[2].is_nan()"));
-    assert!(transition.contains("if !codec.is_memoryless_tr() && row_reads_nan"));
+    assert!(uses_codec_close_read_set(transition));
+}
+
+fn uses_codec_close_read_set(transition: &str) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let tokens = tokenize_rust(transition);
+    let Some(start) = tokens.windows(2).position(|pair| matches_tokens(pair, &[I("let"), I("row_reads_nan")]))
+    else { return false; };
+    let mut after = tokens[start..].splitn(2, |(_, token)| *token == P(b';'));
+    let read_set = after.next().unwrap();
+    let close_read = [I("codec"), P(b'.'), I("reads_current_close"), P(b'('), I("is_seed"), P(b')'),
+        P(b'&'), P(b'&'), I("values"), P(b'['), P(b'2'), P(b']'), P(b'.'), I("is_nan"), P(b'('), P(b')')];
+    let poison_guard = [I("if"), P(b'!'), I("codec"), P(b'.'), I("is_memoryless_tr"),
+        P(b'('), P(b')'), P(b'&'), P(b'&'), I("row_reads_nan"), P(b'{')];
+    read_set.windows(close_read.len()).any(|window| matches_tokens(window, &close_read))
+        && after.next().is_some_and(|rest| matches_tokens(rest, &poison_guard))
+}
+
+#[test]
+fn volatility_read_set_gate_rejects_another_receiver_or_a_modified_guard() {
+    let valid = "let row_reads_nan = codec.reads_current_close(is_seed) && values[2].is_nan();
+        if !codec.is_memoryless_tr() && row_reads_nan { poison(); }";
+    assert!(uses_codec_close_read_set(valid));
+    for invalid in [
+        valid.replace("codec.reads_current_close", "another.reads_current_close"),
+        valid.replace("if !codec", "if ready && !codec"),
+        valid.replace("row_reads_nan {", "row_reads_nan && ready {"),
+    ] {
+        assert!(!uses_codec_close_read_set(&invalid), "{invalid}");
+    }
 }

@@ -299,6 +299,7 @@ impl<'py> DefaultTarget<'py> {
         build: &mut Build,
         cols: &[Column],
         height: usize,
+        cells: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
         let width = cols.len();
         macro_rules! matrix {
@@ -307,7 +308,7 @@ impl<'py> DefaultTarget<'py> {
                 build.values_matrix(
                     py,
                     || {
-                        matrix_cells(cols, height, |col, row| {
+                        matrix_cells(cols, height, cells, |col, row| {
                             let ColumnView::$view(values, valid) = col.view() else {
                                 unreachable!()
                             };
@@ -326,14 +327,14 @@ impl<'py> DefaultTarget<'py> {
         match self {
             Self::F64(missing) => build.values_matrix(
                 py,
-                || matrix_cells(cols, height, |col, row| cell_f64(col, row, missing)),
+                || matrix_cells(cols, height, cells, |col, row| cell_f64(col, row, missing)),
                 height,
                 width,
             ),
             Self::F32(missing) => matrix!(F32, missing),
             Self::I64(missing) => build.values_matrix(
                 py,
-                || matrix_cells(cols, height, |col, row| cell_i64(col, row, missing)),
+                || matrix_cells(cols, height, cells, |col, row| cell_i64(col, row, missing)),
                 height,
                 width,
             ),
@@ -509,6 +510,7 @@ pub(crate) fn build_default<'py>(
 /// The default target of a frame or row after bare-export admission.
 struct MatrixPlan<'py> {
     target: DefaultTarget<'py>,
+    cells: usize,
     buffers: ExportPlan,
 }
 
@@ -533,21 +535,19 @@ impl<'py> MatrixPlan<'py> {
         if masked {
             buffers.hold(Buffer::Mask(cells));
         }
-        Ok(Self { target, buffers })
+        Ok(Self { target, cells, buffers })
     }
 }
 
 fn matrix_cells<T>(
     cols: &[Column],
     height: usize,
+    cells: usize,
     mut value: impl FnMut(&Column, usize) -> T,
 ) -> PyResult<Vec<T>> {
     if cols.is_empty() {
         return Ok(Vec::new());
     }
-    let cells = height
-        .checked_mul(cols.len())
-        .ok_or_else(|| crate::errors::memory_err("NumPy matrix cell count overflow"))?;
     let mut out = volas_core::reserve_rows(cells, "NumPy matrix cells").map_err(pyerr)?;
     for row in 0..height {
         out.extend(cols.iter().map(|col| value(col, row)));
@@ -570,9 +570,9 @@ pub(crate) fn matrix_to_numpy<'py>(
     height: usize,
     fill: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let MatrixPlan { target, buffers } = MatrixPlan::new(py, cols, height, fill, false)?;
+    let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, fill, false)?;
     let mut build = buffers.admit("NumPy matrix cells")?;
-    let out = target.build_matrix(py, &mut build, cols, height)?;
+    let out = target.build_matrix(py, &mut build, cols, height, cells)?;
     build.finish()?;
     Ok(out)
 }
@@ -607,12 +607,12 @@ pub(crate) fn to_masked<'py>(
     frame: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (data, mask) = if frame {
-        let MatrixPlan { target, buffers } = MatrixPlan::new(py, cols, height, None, true)?;
+        let MatrixPlan { target, cells, buffers } = MatrixPlan::new(py, cols, height, None, true)?;
         let mut build = buffers.admit("masked array cells")?;
-        let data = target.build_matrix(py, &mut build, cols, height)?;
+        let data = target.build_matrix(py, &mut build, cols, height, cells)?;
         let mask = build.values_matrix(
             py,
-            || matrix_cells(cols, height, |col, row| !col.is_valid(row)),
+            || matrix_cells(cols, height, cells, |col, row| !col.is_valid(row)),
             height,
             cols.len(),
         )?;

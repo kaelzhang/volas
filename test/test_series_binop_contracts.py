@@ -150,10 +150,7 @@ def test_corr_cov():
 
 
 def test_binop_promotion_tripwire():
-    """Promotion rules, verified against pandas (the cross-review showed every
-    pinned case MATCHES pandas-nullable: Int32+Int32 stays Int32, bool+bool
-    stays bool, f32 mixing follows numpy) — so these are `# pandas` assertions,
-    not a tripwire. Kept as the single promotion-rule anchor."""
+    """Nullable integer and boolean pairs retain their common dtype, as do paired float32 values."""
     assert (A.series("i32", "N0") + A.series("i32", "N0")).dtype == "int32"   # narrowest
     assert (A.series("i32", "N0") + A.series("i64", "N0")).dtype == "int64"   # widen to max
     assert (A.series("f32", "N0") + A.series("f32", "N0")).dtype == "float32"

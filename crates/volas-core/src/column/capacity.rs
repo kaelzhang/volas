@@ -2,7 +2,7 @@
 //! admitted value, offset, payload and validity capacity, including missing pads.
 use std::sync::Arc;
 use super::*;
-use crate::buffer::BufferAllocation;
+pub(crate) use super::storage::{buffer_growth_layout, resident_buffer, string_growth_layout, visit_string_allocations, AllocationGrowth, ResidentAllocation};
 
 #[inline]
 fn missing(source: Option<&Column>, cell: Option<usize>) -> bool {
@@ -28,13 +28,13 @@ fn source_str_bytes(source: Option<&Column>, cell: Option<usize>) -> usize {
 /// The first row an admitted commit writes: the last row when it is replaced,
 /// else only the rows it appends.
 #[inline]
-fn written_from(len: usize, replaces: bool) -> usize {
+pub(super) fn written_from(len: usize, replaces: bool) -> usize {
     len - usize::from(replaces && len > 0)
 }
 
 /// Pointer-level storage identity of a [`Column`]: two columns with equal
 /// identities share the same backing buffers and validity bitmap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColumnIdentity(u8, usize, usize, Option<(usize, u64)>, usize);
 
 /// Tiny 4-slot FIFO stack cache keyed by `K` so repeated `Arc`-shared columns
@@ -67,57 +67,6 @@ fn validity_id(v: &Validity) -> Option<(usize, u64)> {
     v.identity()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ResidentAllocation {
-    Values(BufferAllocation),
-    ValidityTail(usize),
-}
-
-pub(crate) fn resident_buffer<T: crate::Element>(buffer: &Buffer<T>) -> (ResidentAllocation, u128) {
-    (ResidentAllocation::Values(buffer.allocation_identity()), buffer.allocated_bytes())
-}
-
-pub(crate) fn visit_string_allocations(
-    buffer: &StrBuffer,
-    mut visit: impl FnMut(ResidentAllocation, u128),
-) {
-    let (offsets, data) = buffer.buffers();
-    for (id, bytes) in [resident_buffer(offsets), resident_buffer(data)] {
-        visit(id, bytes);
-    }
-}
-
-pub(crate) fn string_growth_layout(
-    buffer: &StrBuffer,
-    added: usize,
-    bytes: usize,
-    replaces: bool,
-    cloned: bool,
-) -> Result<[(ResidentAllocation, u128, u128); 2]> {
-    let (offsets, data) = buffer.buffers();
-    let last = written_from(buffer.len(), replaces);
-    let start = offsets.get(last).map_or(data.len(), |&offset| offset as usize);
-    Ok([
-        buffer_growth_layout(offsets, last + 1, added, cloned)?,
-        buffer_growth_layout(data, start, bytes, cloned)?,
-    ])
-}
-
-pub(crate) fn buffer_growth_layout<T: crate::Element + Clone>(
-    buffer: &Buffer<T>,
-    from: usize,
-    added: usize,
-    cloned: bool,
-) -> Result<(ResidentAllocation, u128, u128)> {
-    let (id, current) = resident_buffer(buffer);
-    let grown = if cloned {
-        buffer.growth_bytes_after_clone(from, added)?
-    } else {
-        buffer.growth_bytes(from, added)?
-    };
-    Ok((id, current, grown))
-}
-
 /// Exact byte footprint of an all-missing column of `dtype` with `len` rows
 /// (values or string offsets plus validity words for nullable dtypes).
 #[inline]
@@ -147,34 +96,9 @@ pub fn distinct_column_bytes<'a>(
     cols: impl IntoIterator<Item = &'a Column>,
     mut bytes_of: impl FnMut(&Column) -> u128,
 ) -> u128 {
-    let mut inline: [Option<ColumnIdentity>; 32] = [None; 32];
-    let mut inline_len = 0usize;
-    let mut overflow: Option<crate::SeededHashSet<ColumnIdentity>> = None;
-    let mut total = 0u128;
-    for col in cols {
-        let id = col.storage_identity();
-        let is_new = if let Some(set) = overflow.as_mut() {
-            set.insert(id)
-        } else if inline[..inline_len].contains(&Some(id)) {
-            false
-        } else if inline_len < inline.len() {
-            inline[inline_len] = Some(id);
-            inline_len += 1;
-            true
-        } else {
-            let mut set = crate::SeededHashSet::default();
-            for slot in inline.into_iter().flatten() {
-                set.insert(slot);
-            }
-            let inserted = set.insert(id);
-            overflow = Some(set);
-            inserted
-        };
-        if is_new {
-            total = total.saturating_add(bytes_of(col));
-        }
-    }
-    total
+    crate::dataframe::metrics::distinct_bytes(
+        cols.into_iter().map(|col| (col.storage_identity(), bytes_of(col))),
+    )
 }
 
 /// Admit cumulative materialized bytes across a multi-column frame operation
@@ -357,13 +281,6 @@ impl Column {
         }
     }
 
-    /// Exact byte footprint of materializing [`Column::shift`].
-    #[doc(hidden)]
-    #[inline]
-    pub fn shift_bytes(&self, n: isize) -> u128 {
-        self.shift_buffer_kind(n).bytes()
-    }
-
     /// Exact [`crate::BufferKind`] for materializing a gather over `rows`.
     #[doc(hidden)]
     pub fn gather_buffer_kind(
@@ -390,7 +307,7 @@ impl Column {
                 crate::bounds::check_positions(rows, len, "column gather position")?;
                 let total = count
                     .checked_add(spare)
-                    .ok_or_else(|| crate::materialization::reservation_error(count, "column values"))?;
+                    .ok_or_else(|| crate::materialization::capacity_overflow("column values"))?;
                 let elem = crate::materialization::fixed_elem_bytes(self.dtype());
                 let cap = if spare == 0 {
                     total
@@ -409,12 +326,6 @@ impl Column {
                 }
             }
         })
-    }
-
-    /// Exact byte footprint of materializing a gather over `rows`.
-    #[doc(hidden)]
-    pub fn gather_bytes(&self, rows: impl ExactSizeIterator<Item = usize>) -> u128 {
-        self.gather_buffer_kind(rows, 0, 0).map_or(u128::MAX, crate::BufferKind::bytes)
     }
 
     /// Exact [`crate::BufferKind`] for materializing [`Column::fill_dir`].
@@ -457,19 +368,6 @@ impl Column {
         }
     }
 
-    /// Exact byte footprint of materializing [`Column::fill_dir`] (`0` when no
-    /// cell is missing and the column is cloned zero-copy).
-    #[doc(hidden)]
-    pub fn fill_dir_bytes(&self, forward: bool) -> u128 {
-        self.fill_dir_buffer_kind(forward).bytes()
-    }
-
-    /// Exact byte footprint of materializing [`Column::cum_extreme`].
-    #[doc(hidden)]
-    pub fn cum_extreme_bytes(&self, want_max: bool) -> u128 {
-        self.cum_extreme_buffer_kind(want_max, crate::ReductionOptions::default()).bytes()
-    }
-
     /// Whether growing by `added` rows (rewriting the last one when `replaces`) needs
     /// no preparation: value-only storage that already holds its spare rows and the
     /// rows it rewrites, the state every appended bar after the
@@ -510,9 +408,9 @@ impl Column {
         let len = self.len();
         let data_bytes = dispatch_fixed_buffer!(
             &self.data,
-            b => buffer_growth_layout(b, written_from(len, replaces), added, cloned)?.2,
+            b => buffer_growth_layout(b, written_from(len, replaces), added, cloned)?.replacement.unwrap_or(0),
             Str(b) => string_growth_layout(b, added, str_net_growth(b, str_bytes, replaces), replaces, cloned)?
-                .into_iter().map(|(_, _, grown)| grown).sum()
+                .into_iter().map(|part| part.replacement.unwrap_or(0)).sum()
         );
         let validity = cloned.then(|| self.validity.clone());
         let validity = validity.as_ref().unwrap_or(&self.validity);
@@ -536,7 +434,7 @@ impl Column {
         has_missing: bool,
         replaces: bool,
     ) -> Result<u128> {
-        if self.growth_bytes_with(added, str_bytes, has_missing, replaces)? == 0 {
+        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replaces)? {
             return Ok(0);
         }
         self.planned_growth_bytes(added, str_bytes, has_missing, replaces, true)
@@ -558,29 +456,27 @@ impl Column {
         }
     }
 
-    fn visit_growth_layout(
+    pub(crate) fn visit_frame_growth(
         &self,
         added: usize,
-        str_bytes: usize,
-        has_missing: bool,
+        source: Option<&Self>,
         replaces: bool,
-        (cloned, peak): (bool, bool),
-        mut visit: impl FnMut(ResidentAllocation, u128, Option<u128>),
+        mut visit: impl FnMut(AllocationGrowth),
     ) -> Result<()> {
+        let str_bytes = source_str_bytes(source, None);
+        let has_missing = missing(source, None);
+        let cloned = self.frame_growth_needs_staging(added, str_bytes, has_missing, replaces)?;
+        let releases_validity = replaces && !has_missing && self.null_count() == 1
+            && !self.is_valid_in_bounds(self.len() - 1) && !self.validity.keeps_capacity();
         let len = self.len();
         dispatch_fixed_buffer!(
             &self.data,
-            buffer => {
-                let (id, current, grown) =
-                    buffer_growth_layout(buffer, written_from(len, replaces), added, cloned)?;
-                let reallocates = grown > 0 || (buffer.is_borrowed() && len == 0);
-                visit(id, current, reallocates.then_some(grown));
-            },
+            buffer => visit(buffer_growth_layout(buffer, written_from(len, replaces), added, cloned)?),
             Str(buffer) => {
-                for (id, current, grown) in string_growth_layout(
+                for part in string_growth_layout(
                     buffer, added, str_net_growth(buffer, str_bytes, replaces), replaces, cloned,
                 )? {
-                    visit(id, current, (grown > 0).then_some(grown));
+                    visit(part);
                 }
             }
         );
@@ -590,78 +486,55 @@ impl Column {
         let word_bytes = size_of::<u64>() as u128;
         if let Some((tail, words, tail_bytes, shared)) = validity.resident_words() {
             let (id, bytes) = resident_buffer(words);
-            visit(id, bytes, (grown > 0).then_some(grown));
+            let mut words = AllocationGrowth::new(id, bytes, (grown != 0).then_some(grown));
             let next_tail = if added > 0 { word_bytes } else { tail_bytes };
-            visit(ResidentAllocation::ValidityTail(tail), tail_bytes,
-                (shared || next_tail != tail_bytes).then_some(next_tail));
+            let mut tail = AllocationGrowth::new(
+                ResidentAllocation::ValidityTail(tail), tail_bytes,
+                (shared || next_tail != tail_bytes).then_some(next_tail),
+            );
+            if releases_validity {
+                words.replacement = Some(0);
+                tail.replacement = Some(0);
+            }
+            visit(words);
+            visit(tail);
         } else {
-            // A staged clone can drop an all-valid reserved mask. Its original
-            // buffers still coexist with the new column until publication.
+            // A clone may discard a reserved all-valid mask.
             if let Some((tail, words, tail_bytes, _)) = self.validity.resident_words() {
                 let (id, bytes) = resident_buffer(words);
-                visit(id, bytes, Some(0));
-                visit(ResidentAllocation::ValidityTail(tail), tail_bytes, Some(0));
+                visit(AllocationGrowth::new(id, bytes, Some(0)));
+                visit(AllocationGrowth::new(ResidentAllocation::ValidityTail(tail), tail_bytes, Some(0)));
             }
-            if grown == 0 {
-                return Ok(());
+            if grown != 0 {
+                let shells = if validity.has_inline_missing_prefix() {
+                    crate::BUFFER_OWNER_BYTES + crate::VALIDITY_OWNER_BYTES
+                } else {
+                    0
+                };
+                let tail = if len != 0 || added != 0 { word_bytes } else { 0 };
+                let id = ResidentAllocation::ValidityTail(std::ptr::from_ref(self) as usize);
+                let mut part = AllocationGrowth::new(id, 0, Some(grown - shells + tail));
+                part.publication_bytes += shells;
+                if releases_validity {
+                    part.replacement = Some(0);
+                }
+                visit(part);
             }
-            // The allocation plan includes the owner shells when materializing a prefix.
-            let bytes = if validity.has_inline_missing_prefix() && !peak {
-                grown - crate::BUFFER_OWNER_BYTES - crate::VALIDITY_OWNER_BYTES
-            } else {
-                grown
-            };
-            let id = ResidentAllocation::ValidityTail(std::ptr::from_ref(self) as usize);
-            let tail_bytes = if len != 0 || added != 0 { word_bytes } else { 0 };
-            visit(id, 0, Some(bytes + tail_bytes));
         }
         Ok(())
     }
 
-    /// Backing capacity after preparing this write.
-    #[doc(hidden)]
-    pub fn allocated_bytes_after_growth(
-        &self,
-        added: usize,
-        str_bytes: usize,
-        has_missing: bool,
-        replaces: bool,
-    ) -> Result<u128> {
-        let mut total = 0;
-        self.visit_growth_layout(added, str_bytes, has_missing, replaces, (false, false), |_, current, grown| {
-            total += grown.unwrap_or(current);
-        })?;
-        Ok(total)
-    }
-
-    /// Existing and newly allocated buffer capacity that coexist during preparation.
-    #[doc(hidden)]
-    pub fn growth_peak_bytes(
-        &self,
-        added: usize,
-        str_bytes: usize,
-        has_missing: bool,
-        replaces: bool,
-    ) -> Result<u128> {
-        let mut total = 0;
-        self.visit_growth_layout(added, str_bytes, has_missing, replaces, (false, true), |_, current, grown| {
-            total += current + grown.unwrap_or(0);
-        })?;
-        Ok(total)
-    }
-
-    pub(crate) fn visit_frame_growth(
-        &self,
-        added: usize,
-        source: Option<&Self>,
-        replaces: bool,
-        peak: bool,
-        visit: impl FnMut(ResidentAllocation, u128, Option<u128>),
-    ) -> Result<()> {
-        let str_bytes = source_str_bytes(source, None);
-        let has_missing = missing(source, None);
-        let cloned = self.growth_bytes_with(added, str_bytes, has_missing, replaces)? != 0;
-        self.visit_growth_layout(added, str_bytes, has_missing, replaces, (cloned, peak), visit)
+    fn frame_growth_needs_staging(
+        &self, added: usize, str_bytes: usize, has_missing: bool, replaces: bool,
+    ) -> Result<bool> {
+        let ready = dispatch_fixed_buffer!(
+            &self.data,
+            buffer => buffer.is_reserved_from(written_from(buffer.len(), replaces), added),
+            Str(buffer) => buffer.is_growth_prepared(
+                added, str_net_growth(buffer, str_bytes, replaces), replaces,
+            )
+        );
+        Ok(!ready || self.validity.growth_needs_staging(self.len(), added, has_missing)?)
     }
 
     /// Prepare COW and allocation before index/replacement/cache publication.
@@ -694,18 +567,26 @@ impl Column {
         Ok(())
     }
 
-    pub(crate) fn stage_frame_growth(
-        &mut self,
+    pub(crate) fn stage_row_growth(
+        &self,
         added: usize,
         source: Option<&Self>,
-        cell: Option<usize>,
         replaces: bool,
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Option<Self>> {
-        self.stage_frame_growth_with(
-            added, source_str_bytes(source, cell), missing(source, cell), replaces, admitted, slot,
-        )
+        let bytes = source_str_bytes(source, None);
+        let missing = missing(source, None);
+        if !self.frame_growth_needs_staging(added, bytes, missing, replaces)? {
+            return Ok(None);
+        }
+        let mut column = self.clone();
+        column.prepare_growth_with_admitted(added, bytes, missing, replaces, admitted, slot)?;
+        Ok(Some(column))
+    }
+
+    pub(crate) fn mark_growth_prepared(&mut self) {
+        self.validity.mark_growth_prepared();
     }
 
     pub(crate) fn stage_frame_growth_with(
@@ -717,7 +598,7 @@ impl Column {
         admitted: &mut crate::AdmittedPlan,
         slot: crate::PlanSlot,
     ) -> Result<Option<Self>> {
-        if self.growth_bytes_with(added, str_bytes, has_missing, replaces)? == 0 {
+        if !self.frame_growth_needs_staging(added, str_bytes, has_missing, replaces)? {
             self.prepare_growth_with_admitted(added, str_bytes, has_missing, replaces, admitted, slot)?;
             Ok(None)
         } else {
@@ -754,12 +635,16 @@ impl Column {
     pub fn scatter_growth_bytes(&self, from: usize, has_missing: bool) -> Result<u128> {
         let len = self.len();
         crate::bounds::check_start(from, len, "scatter start")?;
-        let data_bytes = dispatch_fixed_buffer!(
-            &self.data,
-            b => b.growth_bytes(from, 0)?,
-            Str(_s) => return Err(VolasError::DType("cannot scatter in place into a string column".into()))
-        );
+        let data_bytes = self.scatter_value_growth_bytes(from)?;
         Ok(data_bytes.saturating_add(self.validity.scatter_growth_bytes(len, from, has_missing)?))
+    }
+
+    pub(crate) fn scatter_value_growth_bytes(&self, from: usize) -> Result<u128> {
+        dispatch_fixed_buffer!(
+            &self.data,
+            b => b.growth_bytes(from, 0),
+            Str(_s) => Err(VolasError::DType("cannot scatter in place into a string column".into()))
+        )
     }
 
     /// Fallibly make rows `[from, len)` exclusively writable without publishing
@@ -788,6 +673,10 @@ impl Column {
             Str(_s) => return Err(VolasError::DType("cannot scatter in place into a string column".into()))
         );
         self.validity.stage_scatter_admitted(len, from, has_missing, admitted, slot)
+    }
+
+    pub(crate) fn install_scalar_validity(&mut self, validity: crate::Validity) {
+        self.validity = validity;
     }
 
     pub(crate) fn install_staged_validity(&mut self, staged: Option<Arc<crate::Bitmap>>) {
