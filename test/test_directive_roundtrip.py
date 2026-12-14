@@ -124,16 +124,7 @@ def test_cached_composite_refreshes_exactly(key):
     assert_exact(got, full)
 
 
-def _candle_patterns():
-    from pathlib import Path
-
-    src = (Path(__file__).resolve().parent.parent
-           / "crates/volas-compute/src/raw/indicators/candles/mod.rs").read_text()
-    body = re.search(r"pub const CANDLE_PATTERNS[^=]*=\s*&\[(.*?)\];", src, re.S).group(1)
-    return re.findall(r'"([a-z0-9]+)"', body)
-
-
-@pytest.mark.parametrize("pattern", _candle_patterns())
+@pytest.mark.parametrize("pattern", _WL.CANDLES)
 def test_cached_candle_pattern_refreshes_exactly(pattern):
     directive = f"cdl.{pattern} != 0"
     base = {k: v for k, v in _WL.BASE.items()}

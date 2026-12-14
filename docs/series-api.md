@@ -78,9 +78,12 @@ digits beyond nanoseconds (position 10+) raises `KeyError` on exact lookup
 a datetime Series with such text evaluates exactly against `floor` / `ceil`
 (`>=`/`>` use `ceil`, `<=`/`<` use `floor`, `==` all `False`, `!=` all `True`,
 preserving NA), while writes and value creation still raise `PrecisionLossError`
-(trailing zeros are exact). `Series.isin` follows `==` admission (parsing datetime
-text with `==`'s rules and raising `DTypeError` on incompatible dtypes, including
-`NaT` on non-datetime Series). Linear `series.interpolate()` fills interior
+(trailing zeros are exact). `Series.isin` accepts 1-D list-like containers —
+lists, tuples, ranges, `set` / `frozenset`, `Series`, and 1-D NumPy/pandas/Arrow
+arrays — and rejects scalars, strings, generators, and dict views with
+`TypeError`. Element matching follows `==` admission (parsing datetime text with
+`==`'s rules and raising `DTypeError` on incompatible dtypes, including `NaT` on
+non-datetime Series). Linear `series.interpolate()` fills interior
 gaps and leaves leading and trailing gaps missing. For pandas' default
 trailing fill, use `series.interpolate().ffill()`. See
 [Differences from pandas](https://github.com/kaelzhang/volas/blob/main/PANDAS-DIFFERENCES.md#at-a-glance).

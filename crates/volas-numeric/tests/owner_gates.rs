@@ -130,10 +130,15 @@ fn no_dead_infallible_wrappers_reintroduced() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let forbidden: &[(&str, &[&str])] = &[
         ("wide.rs", &["negated", "add_product"]),
-        ("exact.rs", &["add_exact"]),
+        ("exact.rs", &["add_exact", "settle", "try_add_prod", "from_exact", "try_from_exact"]),
+        ("exact/running.rs", &["push"]),
         ("exact/center.rs", &["of"]),
-        ("algebra.rs", &["try_value_minus_mean"]),
+        ("scale/decay.rs", &["advance_signed_decay"]),
+        ("window/sum.rs", &["try_csum_state_without"]),
+        ("algebra.rs", &["try_value_minus_mean", "value_minus_window_mean"]),
+        ("window.rs", &["window_lsb_exp_bounds"]),
         ("window/wide_ring.rs", &["push", "step", "has_nonfinite"]),
+        ("window/wide_ring/indexed.rs", &["write_finite_checkpoint", "try_from_finite_checkpoint"]),
         ("window/wide_ring/codec.rs", &["max_words", "encode_into", "decode"]),
     ];
     let mut violations = Vec::new();
@@ -225,4 +230,32 @@ fn unanchored_variance_try_moment_matches_exact_wide_reference_across_mixed_scal
         }
     }
     assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn certified_comoment_is_sole_midpoint_certification_owner() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let variance = prod_source(&fs::read_to_string(src.join("window/variance.rs")).expect("read variance.rs"));
+    let variance_tokens = tokenize_rust(&variance);
+    assert!(
+        variance_tokens.iter().any(|&(_, t)| t == Token::Ident("certified_comoment")),
+        "window/variance.rs must delegate scaled moment certification to exact::certified_comoment"
+    );
+    assert!(
+        !variance_tokens.iter().any(|&(_, t)| t == Token::Ident("ERR_FACTOR")),
+        "window/variance.rs must not duplicate midpoint-certification error constants"
+    );
+    let mut files = Vec::new();
+    collect_rs_files(&src, &mut files);
+    let mut def_count = 0usize;
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read numeric source");
+        if has_pub_fn(&content, "certified_comoment") {
+            def_count += 1;
+        }
+    }
+    assert_eq!(def_count, 1, "certified_comoment must have exactly one public definition");
 }

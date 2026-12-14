@@ -330,7 +330,10 @@ fn advance(
     }
     let mut staged = [0.0; 7];
     let staged = &mut staged[..own.len()];
-    let value = kind.advance(stage.period, count, converted, &[desired.input(input)], staged)?;
+    let inline = volas_numeric::SpillBudget::new(0);
+    let value = kind
+        .advance(stage.period, count, converted, &[desired.input(input)], staged, &inline)
+        .ok()??;
     let result = finish(value, desired, after)?;
     write_stage(next, staged, prior, input);
     Some(result)
@@ -373,10 +376,11 @@ fn advance_kama(
     let head_len = 1 + KAMA_STATE;
     let (own, prior) = state.split_at(head_len);
     let mut staged = [0.0; 1 + KAMA_STATE];
+    let inline = volas_numeric::SpillBudget::new(0);
     let (value, next_scale) = if count < seed {
-        kama_seed_scaled(&prior[2..], input, (&mut staged[1..]).try_into().unwrap())?
+        kama_seed_scaled(&prior[2..], input, (&mut staged[1..]).try_into().unwrap(), &inline).ok()??
     } else {
-        kama_step_one_scaled(&prior[1..], input, &own[1..], scale, &mut staged[1..])?
+        kama_step_one_scaled(&prior[1..], input, &own[1..], scale, &mut staged[1..], &inline).ok()??
     };
     staged[0] = seed as f64;
     let result = finish(value, next_scale, after)?;

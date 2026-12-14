@@ -3,7 +3,7 @@
 The audit treats the bug space as a Cartesian product
 ``API × inherent-data-state × parameter-config``; this module builds the
 ``inherent-data-state`` axis — every dtype (D) in every NA-combination state (N)
-— so each ``test_audit_*`` module only declares its parameter axis (P) and its
+— so each contract matrix module only declares its parameter axis (P) and its
 oracle table, and the parametrization enumerates the full product.
 
 Dimensions shared by the generated test matrices:
@@ -75,7 +75,7 @@ def series(dtype: str, na: str):
     if na == "N2":
         # all-NA, dtype-preserving: a typed all-None list collapses to float (or
         # rejects NaN->int), so hole out a dense column with an all-False `where`
-        # (the contract-basic NA fill — audited independently in test_audit_t4).
+        # (the contract-basic NA fill — tested independently in the fill contracts).
         dense = _typed(dtype, list(present))
         return dense.where(DataFrame({"m": [False, False, False]})["m"])
     if na == "N3":

@@ -87,18 +87,6 @@ impl<const N: usize> ScaledState<N> {
             fit_between_blocks)
     }
 
-    /// Step a signed cascade, preserving its carry and accepting the caller's
-    /// direct reconstruction of a raw input that overflowed before scaling.
-    pub fn advance_signed_decay(
-        &mut self,
-        input: f64,
-        lowered_input: impl Fn() -> f64,
-        step: impl Fn([f64; N], f64) -> [f64; N],
-    ) {
-        let scale = self.decay_step_scale(&[input]);
-        self.advance_signed_in(scale, input, lowered_input, step);
-    }
-
     /// Advance a weighted cascade whose live lanes can decay at different rates.
     /// Its codec admits intermediate units when a whole block would overflow.
     pub fn advance_signed_decay_between_blocks(

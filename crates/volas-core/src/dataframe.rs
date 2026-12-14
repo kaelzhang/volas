@@ -69,11 +69,19 @@ impl DataFrame {
         }
     }
 
-    /// Exact byte footprint of the distinct columns and index currently held by this frame.
+    /// Exact byte footprint of materializing the distinct columns and index of this frame
+    /// (logical length only, excluding spare backing capacity).
     #[doc(hidden)]
     pub fn storage_bytes(&self) -> u128 {
         crate::column::capacity::distinct_column_bytes(self.columns.iter(), Column::storage_bytes)
             .saturating_add(crate::materialization::index_storage_bytes(&self.index))
+    }
+
+    /// Capacity of the distinct backing column and index allocations currently held by this frame.
+    #[doc(hidden)]
+    pub fn allocated_bytes(&self) -> u128 {
+        crate::column::capacity::distinct_column_bytes(self.columns.iter(), Column::allocated_bytes)
+            .saturating_add(crate::materialization::index_allocated_bytes(&self.index))
     }
 }
 
@@ -764,6 +772,8 @@ pub use admit_prepare::{FoldCleanup, FoldTargetPlan, PreparedRowAppend};
 mod cells;
 pub use cells::{CellWrite, CellWrites};
 mod compact;
+#[doc(hidden)]
+pub use compact::CompactReplacements;
 mod derive;
 pub use derive::FrameSlicePlan;
 #[doc(hidden)]

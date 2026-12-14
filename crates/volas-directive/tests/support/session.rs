@@ -1,12 +1,15 @@
-//! Advance a cached column by one row through the core's one-row entry, as the
-//! frame runtime does.
-use volas_core::Result;
-use volas_directive::{live::LiveFrame, types::Ast};
+//! Test-only convenience wrappers around budgeted directive runtime entries.
+use volas_core::{MemoryBudget, Result};
+use volas_directive::{
+    live::{CarriedStates, Checkpoint, LiveFrame},
+    types::Ast,
+};
 
+#[allow(dead_code)]
 pub fn advance_cached_session(
     df: &mut LiveFrame, input: Option<&LiveFrame>, name: &str, node: &Ast, position: (usize, usize),
 ) -> Result<Option<f64>> {
-    volas_directive::advance_cached_in_budget(df, name, node, position, input, &mut volas_core::MemoryBudget::host_default()).map(|value| value.map(|value| {
+    volas_directive::advance_cached_in_budget(df, name, node, position, input, &mut MemoryBudget::host_default()).map(|value| value.map(|value| {
         match value {
             volas_core::Scalar::F64(value) => value,
             volas_core::Scalar::Bool(value) => f64::from(value),
@@ -16,4 +19,23 @@ pub fn advance_cached_session(
             volas_core::Scalar::NA(_) => f64::NAN,
         }
     }))
+}
+
+#[allow(dead_code)]
+pub fn checkpoint_at(frame: &LiveFrame, name: &str, at: usize) -> Result<Option<Checkpoint>> {
+    volas_directive::checkpoint_at_in(frame, name, at, &mut MemoryBudget::host_default())
+}
+
+#[allow(dead_code)]
+pub fn states_at(frame: &LiveFrame, name: &str, end: usize) -> Result<Option<CarriedStates>> {
+    volas_directive::states_at_in(frame, name, end, &mut MemoryBudget::host_default())
+}
+
+#[allow(dead_code)]
+pub fn stage_checkpoint_at(
+    frame: &LiveFrame,
+    name: &str,
+    at: usize,
+) -> Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
+    volas_directive::stage_checkpoint_at_in_budget(frame, name, at, &mut MemoryBudget::host_default())
 }

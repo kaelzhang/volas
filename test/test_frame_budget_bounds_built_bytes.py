@@ -172,12 +172,13 @@ def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
     setup = 'col = pd.Series(["a"] * n, dtype="string[python]")\ndef change(): col.iloc[:] = "bb"'
     assert outcome(setup, after='print(df["a"].to_list())') == \
         "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
-    filler_rows = (_host_memory_bytes() - SPARE) // 8
-    left = _host_memory_bytes() - 8 * filler_rows
+    host = _host_memory_bytes()
+    filler_rows = (host - SPARE) // 8
+    total = 8 * filler_rows + text_bytes(1000)
     setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 1000] * n, dtype="string[python]")')
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: {text_bytes(1000)} bytes exceed the {left} bytes "
-        "the frame's other inputs leave of the host's physical memory")
+        f"MemoryError: cannot reserve {N} str values: {total} bytes exceed "
+        f"the host's physical memory of {host} bytes")
 
 
 LONGER = '''
@@ -280,14 +281,15 @@ col = Values()''',
 
 @pytest.mark.parametrize('source', UNPRICED)
 def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_built(source):
-    filler_rows = (_host_memory_bytes() - SPARE) // 8
+    host = _host_memory_bytes()
+    filler_rows = (host - SPARE) // 8
     # The conversion keeps one object slot per row while it builds the string column.
-    left = _host_memory_bytes() - 8 * filler_rows - struct.calcsize('P') * N
+    committed = 8 * filler_rows + struct.calcsize('P') * N
     setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
     built = text_bytes(1000)
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: {built} bytes exceed the {left} bytes "
-        "the frame's other inputs leave of the host's physical memory")
+        f"MemoryError: cannot reserve {N} str values: {committed + built} bytes exceed "
+        f"the host's physical memory of {host} bytes")
 
 
 def test_an_arrow_column_is_priced_with_the_frame():
@@ -373,12 +375,23 @@ def test_a_pandas_frame_column_of_an_unsupported_kind_is_refused():
         'UnsupportedDTypeError: complex values have no volas dtype; take .real / .imag / abs() explicitly'
 
 
-@pytest.mark.parametrize('build', ['df.__setitem__("b", bytearray(b"abcdef")) or df', 'df.isin(b"ab")'],
-                         ids=['assigned', 'membership'])
-def test_bytes_read_as_column_values_outside_a_plan_keep_their_refusal(build):
+@pytest.mark.parametrize(
+    ('build', 'expected'),
+    [
+        (
+            'df.__setitem__("b", bytearray(b"abcdef")) or df',
+            'UnsupportedDTypeError: bytes have no volas dtype; decode them to str, or pass a list of integers',
+        ),
+        (
+            'df.isin(b"ab")',
+            'TypeError: only list-like objects and sets are allowed to be passed to isin(), got bytes',
+        ),
+    ],
+    ids=['assigned', 'membership'],
+)
+def test_bytes_read_as_column_values_outside_a_plan_keep_their_refusal(build, expected):
     setup = 'df = volas.DataFrame({"a": list(range(n))})\ndef change(): pass'
-    assert outcome(setup, build) == \
-        'UnsupportedDTypeError: bytes have no volas dtype; decode them to str, or pass a list of integers'
+    assert outcome(setup, build) == expected
 
 
 def test_a_half_precision_array_is_built_from_its_listed_cells():

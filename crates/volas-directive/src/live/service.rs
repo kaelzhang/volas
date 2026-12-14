@@ -139,8 +139,13 @@ impl LiveFrame {
             let (name, col) = prepared.into_values();
             return Ok((CachedColumn::Detached(name, col), false));
         }
-        let name = budget.transient(|scope| prepared.publish_in(self, scope))?;
-        self.sync_reservation(budget)?;
+        let (mut next, name) = budget.transient(|scope| -> Result<_> {
+            let mut candidate = self.clone_untracked_in(scope)?;
+            let name = prepared.publish_in(&mut candidate, scope)?;
+            Ok((candidate, name))
+        })?;
+        next.reservation.release();
+        self.commit_staged_candidate(next, budget)?;
         Ok((CachedColumn::Frame(name), true))
     }
 
@@ -344,8 +349,7 @@ impl LiveFrame {
 
     /// Stage a [`FormingBar::follow`] transition from this frame's current forming row
     /// to `after` (or `empty_next`), leaving the caller's state untouched on error.
-    #[doc(hidden)]
-    pub fn stage_tf_follow(
+    pub(crate) fn stage_tf_follow(
         &self,
         tfs: &FormingBar,
         after: Option<&DataFrame>,
@@ -358,14 +362,13 @@ impl LiveFrame {
             .checked_sub(1)
             .map(|last| self.data_slice(last, last + 1))
             .transpose()?;
-        let mut staged = Box::new(tfs.clone());
+        let mut staged = Box::new(tfs.try_clone(budget)?);
         staged.follow(before.as_ref(), after, empty_next, budget)?;
         Ok(staged)
     }
 
     /// Fold incoming fine bars into a time-frame [`LiveFrame`] atomically.
-    #[doc(hidden)]
-    pub fn fold_append_in(
+    pub(crate) fn fold_append_in(
         &mut self,
         tf: &mut FormingBar,
         fine: &DataFrame,
@@ -456,24 +459,24 @@ impl LiveFrame {
         let adds_rows =
             self.frame.height() == 0 && self.frame.width() == 0 && !col.is_empty();
         self.admit_assignment(introduced, adds_rows, tf.is_some())?;
-        match tf {
-            Some(tfs) => {
-                let (mut next, staged_tf) = budget.transient(|scope| -> Result<_> {
-                    let mut next = self.clone_untracked_in(scope)?;
-                    next.set_data_column_in(name, col, protected_rows, scope)?;
-                    next.reservation.release();
-                    if converts_cached_column {
-                        next.prune_window_declarations();
+        let (mut next, staged_tf) = budget.transient(|scope| -> Result<_> {
+            let mut next = self.clone_untracked_in(scope)?;
+            next.set_data_column_in(name, col, protected_rows, scope)?;
+            next.reservation.release();
+            if converts_cached_column {
+                next.prune_window_declarations();
+            }
+            next.observe_warmup(scope);
+            if adds_rows {
+                if let Some(w) = next.window() {
+                    if next.frame.height() >= w.drop_bound() {
+                        let keep = w.capacity();
+                        next.compact_to_untracked(keep, scope)?;
                     }
-                    next.observe_warmup(scope);
-                    if adds_rows {
-                        if let Some(w) = next.window() {
-                            if next.frame.height() >= w.drop_bound() {
-                                let keep = w.capacity();
-                                next.compact_to_untracked(keep, scope)?;
-                            }
-                        }
-                    }
+                }
+            }
+            let staged_tf = match tf.as_deref() {
+                Some(tfs) => {
                     let after = next
                         .frame
                         .height()
@@ -485,28 +488,21 @@ impl LiveFrame {
                     } else {
                         None
                     };
-                    let staged_tf = self.stage_tf_follow(
+                    Some(self.stage_tf_follow(
                         tfs,
                         after.as_ref(),
                         empty_next.as_deref(),
                         scope,
-                    )?;
-                    Ok((next, staged_tf))
-                })?;
-                next.reservation.release();
-                self.commit_staged_candidate(next, budget)?;
-                *tfs = staged_tf;
-            }
-            None => {
-                self.set_data_column_in(name, col, protected_rows, budget)?;
-                if converts_cached_column {
-                    self.prune_window_declarations();
+                    )?)
                 }
-                self.observe_warmup(budget);
-                if adds_rows {
-                    self.maybe_compact_in(budget)?;
-                }
-            }
+                None => None,
+            };
+            Ok((next, staged_tf))
+        })?;
+        next.reservation.release();
+        self.commit_staged_candidate(next, budget)?;
+        if let (Some(tfs), Some(staged)) = (tf, staged_tf) {
+            *tfs = staged;
         }
         Ok(())
     }

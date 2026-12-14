@@ -343,7 +343,7 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     let node = parse("ema:5").unwrap();
     let cached = |mut df: LiveFrame| {
         let col = execute(df.frame(), &node, Default::default()).unwrap();
-        df.set_data_column("ema:5", col, 0).unwrap();
+        df.set_data_column_in("ema:5", col, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         df.set_computed(
             "ema:5",
             (*node).clone(),
@@ -355,12 +355,12 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     let empty = cached(LiveFrame::new(frame().slice_data(0, 0).unwrap()).unwrap());
     for at in [0, 1, 7] {
         assert_eq!(
-            volas_directive::checkpoint_at(&empty, "ema:5", at).unwrap(),
+            volas_directive::checkpoint_at_in(&empty, "ema:5", at, &mut volas_core::MemoryBudget::host_default()).unwrap(),
             None,
             "an empty frame, row {at}"
         );
     }
-    assert!(volas_directive::states_at(&empty, "ema:5", 0)
+    assert!(volas_directive::states_at_in(&empty, "ema:5", 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .is_none());
     // a history that starts at absolute row 40: no checkpoint as of a row before it
@@ -371,12 +371,12 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     assert_eq!(later.origin(), CUT);
     for at in [0, CUT - 2, CUT - 1] {
         assert_eq!(
-            volas_directive::checkpoint_at(&later, "ema:5", at).unwrap(),
+            volas_directive::checkpoint_at_in(&later, "ema:5", at, &mut volas_core::MemoryBudget::host_default()).unwrap(),
             None,
             "row {at} before the history"
         );
     }
-    assert!(volas_directive::checkpoint_at(&later, "ema:5", CUT + 10)
+    assert!(volas_directive::checkpoint_at_in(&later, "ema:5", CUT + 10, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .is_some());
 }

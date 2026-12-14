@@ -115,20 +115,31 @@ impl LiveFrame {
                 let rebinding_existing = self.computed.get(name).is_some_and(|meta| {
                     meta.directive.as_ref() == &directive
                         && meta.options == options
-                        && meta.since >= self.origin
+                        && (meta.since >= self.origin || since == meta.since)
                 });
-                if !rebinding_existing
-                    && self.frame.column_pos(name).is_some_and(|pos| {
-                        self.column_replacement_start(
-                            pos,
-                            name,
-                            Some(&values),
-                            Some((&binding_key, options)),
-                            0,
-                        )
-                        .is_some()
-                    })
-                {
+                if rebinding_existing {
+                    self.publish_computed_rebind(
+                        name,
+                        values,
+                        binding_key,
+                        since,
+                        states,
+                        bindings,
+                        history,
+                    )?;
+                    scope.commit();
+                    return Ok(());
+                }
+                if self.frame.column_pos(name).is_some_and(|pos| {
+                    self.column_replacement_start(
+                        pos,
+                        name,
+                        Some(&values),
+                        Some((&binding_key, options)),
+                        0,
+                    )
+                    .is_some()
+                }) {
                     return Err(VolasError::Value(
                         "cache installation would change its source".into(),
                     ));
@@ -266,6 +277,44 @@ impl LiveFrame {
         }
     }
 
+    /// Single owner for in-place `Install` rebind of an existing cached computed
+    /// column: updates column values, binding key, endpoints, and anchors without
+    /// rewriting `self.source` or invalidating sibling cached columns.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_computed_rebind(
+        &mut self,
+        name: &str,
+        values: Column,
+        binding_key: Arc<str>,
+        since: usize,
+        states: [Option<StateBuffer>; 2],
+        bindings: Option<super::state_binding::StateProofs>,
+        history: Anchors,
+    ) -> Result<()> {
+        let pos = self.require_column_pos(name)?;
+        let (origin, height) = (self.origin, self.frame.height());
+        values.check_layout()?;
+        self.frame.replace_column_at(pos, values)?;
+        let meta = self
+            .computed
+            .get_mut(name)
+            .expect("validated cached column");
+        let was_raw = meta.has_raw_checkpoint();
+        meta.binding_key = binding_key;
+        meta.since = since;
+        meta.checkpoint = None;
+        meta.checkpoint_lead_rows = 0;
+        meta.pending = None;
+        meta.lost = None;
+        meta.first_present = None;
+        meta.anchors = history;
+        meta.attach_endpoints(states, bindings);
+        meta.valid_rows = height;
+        meta.note_written(&self.frame.columns()[pos], origin, 0, height);
+        self.adjust_raw_checkpoints(was_raw, false);
+        Ok(())
+    }
+
     fn publish_window_rebind(
         &mut self,
         name: &str,
@@ -355,14 +404,13 @@ impl LiveFrame {
         let (since, end, options) = (meta.since, origin + height, meta.options);
         let binding = boundary.binding();
         let key = binding.key.clone();
-        let vouched = origin + meta.valid_rows;
         if old.binding() != previous_boundary
             || previous_boundary.covered != binding.covered
             || key == meta.binding_key
         {
             return Err(invalid_boundary());
         }
-        self.check_publication_point(&boundary, &key, options, since, vouched)?;
+        self.check_publication_point(&boundary, &key, options, since, end)?;
         let boundary_ok = if is_state {
             Self::same_state_boundary(old, &boundary)
         } else {
@@ -470,7 +518,8 @@ impl LiveFrame {
                         && after.dtype() == visible.dtype()
                         && !self.is_computed(name)
                         && after.len() == before.len()
-                        && super::computed::same_lossless_prefix(before, after, before.len())
+                        && (super::computed::same_lossless_prefix(before, after, before.len())
+                            || super::computed::same_lossless_prefix(after, before, before.len()))
                 })
             })
             && old.raw.iter().any(|(name, before)| {
@@ -628,7 +677,6 @@ impl LiveFrame {
             source,
             window: None,
             reservation: volas_core::materialization::MemoryReservation::untracked(),
-            last_owned_state_bytes: 0,
         };
         staged.replace_computed(computed);
         staged.refresh_first_computed();
@@ -731,6 +779,7 @@ impl LiveFrame {
             meta.attach_endpoints(states, bindings);
             if let Some(point) = staged_pending {
                 meta.pending = Some(point);
+                meta.anchors.forked_state &= !Anchors::FORKED_CHECKPOINTS;
             }
         } else if !meta.resume_ready(origin) {
             meta.state = None;
@@ -739,6 +788,7 @@ impl LiveFrame {
         }
         if let Some(point) = pending {
             meta.pending = point;
+            meta.anchors.forked_state &= !Anchors::FORKED_CHECKPOINTS;
         }
         if cleared_raw_checkpoint {
             self.adjust_raw_checkpoints(true, false);
@@ -823,5 +873,6 @@ impl ComputedMeta {
         self.state = state;
         self.state_before_last = before;
         self.state_bindings = bindings;
+        self.anchors.forked_state &= !Anchors::FORKED_ENDPOINTS;
     }
 }

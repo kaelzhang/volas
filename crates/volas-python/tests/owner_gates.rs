@@ -890,29 +890,35 @@ fn static_gate_no_manual_budget_committed_arithmetic_in_python() {
 }
 
 #[test]
-fn static_gate_isin_routes_comparison_errors_through_cell_scalar() {
+fn static_gate_isin_single_owners() {
+    let mut offenders = Vec::new();
+    for path in prod_python_files() {
+        let rel = path.strip_prefix(python_src_dir()).unwrap_or(&path).display().to_string();
+        let text = prod_source(&fs::read_to_string(&path).expect("read"));
+        if text.contains("admit_comparison_dtypes") {
+            offenders.push(format!(
+                "{rel}: defines or calls removed admit_comparison_dtypes (use volas_core::column::pair::check_comparable_dtypes)"
+            ));
+        }
+    }
     let isin_rs = prod_source(
         &fs::read_to_string(python_src_dir().join("isin.rs")).expect("read"),
     );
-    assert!(
-        isin_rs.contains("admit_comparison_dtypes("),
-        "isin.rs must route dtype-pair admission through cell_scalar::admit_comparison_dtypes"
-    );
-    let forbidden = [
-        "cannot compare a datetime column with a non-datetime scalar",
-        "a datetime scalar requires a datetime column",
-        "cannot compare a str column with a non-string scalar",
-        "unsupported operand for a comparison",
-    ];
-    let mut offenders = Vec::new();
-    for needle in forbidden {
+    for (needle, why) in [
+        ("host_default", "isin.rs must thread caller MemoryBudget instead of creating host_default()"),
+        ("\"is_uint64\"", "isin.rs must route Arrow uint64 checks through array_like::is_arrow_uint64"),
+        ("cannot compare a datetime column with a non-datetime scalar", "isin.rs duplicates comparison error string"),
+        ("a datetime scalar requires a datetime column", "isin.rs duplicates comparison error string"),
+        ("cannot compare a str column with a non-string scalar", "isin.rs duplicates comparison error string"),
+        ("unsupported operand for a comparison", "isin.rs duplicates comparison error string"),
+    ] {
         if isin_rs.contains(needle) {
-            offenders.push(format!("isin.rs duplicates comparison error string: {needle:?}"));
+            offenders.push(format!("{why}: found {needle:?}"));
         }
     }
     assert!(
         offenders.is_empty(),
-        "isin.rs comparison owner-gate violations:\n{}",
+        "isin single-owner gate violations:\n{}",
         offenders.join("\n")
     );
 }
@@ -943,31 +949,39 @@ fn static_gate_no_forged_arrow_max_bytes_from_remaining() {
             }
         }
     }
+    let budget_rs = prod_source(
+        &fs::read_to_string(python_src_dir().join("frame_input/budget.rs")).expect("read"),
+    );
+    if budget_rs.contains("frame_budget.remaining()") {
+        offenders.push("frame_input/budget.rs: forges error with frame_budget.remaining()".into());
+    }
     assert!(
         offenders.is_empty(),
-        "forged Arrow max_bytes from local remaining():\n{}",
+        "forged budget remaining() violations:\n{}",
         offenders.join("\n")
     );
 }
 
 #[test]
-fn static_gate_numpy_output_uses_check_stride_range() {
-    let output_rs = prod_source(
-        &fs::read_to_string(python_src_dir().join("numpy_output.rs")).expect("read"),
-    );
+fn static_gate_arrow_capsule_and_continuation_refuse_single_owners() {
+    let mut offenders = Vec::new();
+    for path in prod_python_files() {
+        let rel = path.strip_prefix(python_src_dir()).unwrap_or(&path).display().to_string();
+        let text = prod_source(&fs::read_to_string(&path).expect("read"));
+        if rel != "arrow.rs" && text.contains("capsule_pointer") {
+            offenders.push(format!(
+                "{rel}: duplicates Arrow capsule_pointer outside arrow.rs"
+            ));
+        }
+        if text.contains("continuation is not its own") {
+            offenders.push(format!(
+                "{rel}: hardcodes continuation refusal prefix instead of LiveContinuation::refuse"
+            ));
+        }
+    }
     assert!(
-        output_rs.contains("check_stride_range("),
-        "numpy_output.rs must validate 2-D strides through numpy_input::check_stride_range"
-    );
-}
-
-#[test]
-fn static_gate_series_describe_delegates_to_core() {
-    let reduce_rs = prod_source(
-        &fs::read_to_string(python_src_dir().join("series_reduce.rs")).expect("read"),
-    );
-    assert!(
-        reduce_rs.contains(".describe(") && reduce_rs.contains("DESCRIBE_LABELS"),
-        "series_reduce.rs must delegate describe to volas_core::Column::describe and DESCRIBE_LABELS"
+        offenders.is_empty(),
+        "single-owner structural gate violations:\n{}",
+        offenders.join("\n")
     );
 }

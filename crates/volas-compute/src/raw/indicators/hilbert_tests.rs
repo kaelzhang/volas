@@ -217,7 +217,7 @@ fn dcperiod_single_row_matches_the_batch_resume_state() {
         assert_bits(&next, &expected, "single-row state");
         assert!(resume_one(kernel.clone(), &[&prices], 0, row + 1, &state).is_err());
         let mut short = [0.0; 1];
-        assert!(codec.advance_words(&state, &mut short, row, &[Some(prices[row])], Clock::Observations, &ws).is_err());
+        assert!(codec.advance_scalar_words(&state, &mut short, row, &[Some(prices[row])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     }
 }
 

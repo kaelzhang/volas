@@ -62,6 +62,7 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
     let mut highest = crate::raw::kernels::SlidingExtrema::new();
     let mut lowest = crate::raw::kernels::SlidingExtrema::new();
     // raw %K starts at row 4, slowK (STAGES 2) at row 6
+    let inline = volas_numeric::SpillBudget::new(0);
     let mut k_mean = StreamMean::<3>::new();
     let mut d_mean = StreamMean::<3>::new();
 
@@ -74,11 +75,15 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
         }
         let fastk = fastk::<BOUNDED>(c, hi, lo);
 
-        if let Some(slowk) = k_mean.push(fastk) {
+        k_mean.try_push(fastk, Some(&inline)).ok()?;
+        if let Some(slowk) = k_mean.mean() {
             if STAGES == 1 {
                 out[today] = slowk;
-            } else if let Some(slowd) = d_mean.push(slowk) {
-                out[today] = slowd;
+            } else {
+                d_mean.try_push(slowk, Some(&inline)).ok()?;
+                if let Some(slowd) = d_mean.mean() {
+                    out[today] = slowd;
+                }
             }
         }
 

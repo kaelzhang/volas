@@ -496,6 +496,7 @@ impl LiveFrame {
             mut word_scratch,
             ..
         } = session;
+        let replaced_state = matches!(candidate, Candidate::Copied(_) | Candidate::StagedCopy(_, _));
         let advanced = match candidate {
             Candidate::Exclusive(write) => {
                 write.commit(&mut committed, &mut word_scratch);
@@ -518,6 +519,9 @@ impl LiveFrame {
         meta.valid_rows = row + 1;
         meta.state_before_last = advanced.previous();
         meta.state = Some(advanced);
+        if replaced_state {
+            meta.anchors.forked_state &= !super::Anchors::FORKED_ENDPOINTS;
+        }
         bindings.land(meta);
     }
 }

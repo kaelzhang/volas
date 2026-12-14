@@ -158,6 +158,12 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         matches!(self.source, Source::Missing | Source::MissingInstant)
     }
 
+    /// Whether this scalar is a floating-point NaN (used when a pandas `object` container
+    /// spells missing cells as `float('nan')`).
+    pub(crate) fn is_float_nan(&self) -> bool {
+        matches!(self.source, Source::Float(x) if x.is_nan())
+    }
+
     /// A NaT: missing, and of the datetime kind when a list infers its dtype.
     pub(crate) fn is_missing_instant(&self) -> bool {
         self.source == Source::MissingInstant
@@ -623,26 +629,6 @@ pub(crate) enum DatetimeTextEq {
     Missing,
     Exact(i64),
     Between,
-}
-
-/// Single owner of comparison dtype-pair admission and error messages for `==` and `isin`.
-pub(crate) fn admit_comparison_dtypes(target: DType, operand: DType) -> PyResult<()> {
-    match (target, operand) {
-        (DType::Datetime, DType::Datetime | DType::Utf8) | (DType::Utf8, DType::Utf8) => Ok(()),
-        (DType::Datetime, _) => Err(pyerr(VolasError::DType(
-            "cannot compare a datetime column with a non-datetime scalar".into(),
-        ))),
-        (_, DType::Datetime) => Err(pyerr(VolasError::DType(
-            "a datetime scalar requires a datetime column".into(),
-        ))),
-        (DType::Utf8, _) => Err(pyerr(VolasError::DType(
-            "cannot compare a str column with a non-string scalar".into(),
-        ))),
-        (_, DType::Utf8) => Err(pyerr(VolasError::DType(
-            "unsupported operand for a comparison".into(),
-        ))),
-        _ => Ok(()),
-    }
 }
 
 /// Single owner of datetime-text equality parsing (`NaT` -> `Missing`, exact ns -> `Exact`,

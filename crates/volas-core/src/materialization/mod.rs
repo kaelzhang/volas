@@ -26,10 +26,16 @@ pub const BUFFER_OWNER_BYTES: u128 = crate::Buffer::<u8>::VEC_OWNER_BYTES as u12
 /// Heap header overhead of a shared [`crate::validity::Bitmap`].
 pub const VALIDITY_OWNER_BYTES: u128 = crate::validity::Bitmap::SHARED_BYTES as u128;
 
-/// Byte footprint of an [`crate::Index`]'s label storage.
+/// Byte footprint of an [`crate::Index`]'s label storage (logical length only).
 #[inline]
 pub fn index_storage_bytes(index: &crate::Index) -> u128 {
     index.slice_bytes(0, index.len())
+}
+
+/// Capacity of the backing label allocations held by `index`.
+#[inline]
+pub fn index_allocated_bytes(index: &crate::Index) -> u128 {
+    index.allocated_bytes()
 }
 
 /// Byte footprint of a [`crate::DataFrame`]'s schema lookup table, column name

@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use volas_compute::window::WindowMetric;
 use volas_core::{Column, DataFrame, MemoryBudget, Validity, VolasError};
 use volas_directive::exec::{
-    capture, execute, execute_resume, execute_with_resident,
+    capture, execute, execute_resume, execute_with_resident_in,
     execute_with_states_and_anchors_in, DirectiveExecPlan,
 };
 use volas_directive::live::Checkpoint;
@@ -246,7 +246,13 @@ fn dispatch_and_capture_use_the_inspected_workspace() {
     let bytes = u64::try_from(request.peak_bytes(source, None).unwrap()).unwrap();
     let direct = request.run(source, None, &mut MemoryBudget::with_cap(Some(bytes))).unwrap();
     let run = |cap| {
-        execute_with_resident(&data, &node, Default::default(), (volas_core::host_memory() - cap) as u128)
+        execute_with_resident_in(
+            &data,
+            &node,
+            Default::default(),
+            (volas_core::host_memory() - cap) as u128,
+            &mut MemoryBudget::host_default(),
+        )
     };
     let result = run(bytes).unwrap();
     assert_eq!(result.validity_mask(true).unwrap(), direct.validity_mask(true).unwrap());
@@ -259,7 +265,7 @@ fn dispatch_and_capture_use_the_inspected_workspace() {
 
     for expression in ["sum:20", "ma:20", "vr:14", "cci:14"] {
         let node = parse(expression).unwrap();
-        let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
+        let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
         let mut short = MemoryBudget::with_cap(Some(cap - size_of::<f64>() as u64));
         let (result, heap) = measure(|| {
             execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short)
@@ -376,7 +382,7 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
             }
             result
         };
-        let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
+        let cap = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
         let (refusal, heap) = measure(|| capture_run(cap - 1));
         assert_admission_refused(refusal, "directive working values", cap - 1, expression);
         assert!(heap.largest < size_of_val(close.as_slice()), "{expression}");
@@ -390,7 +396,8 @@ fn recovery_respects_the_request_during_capture_and_continuation() {
     let (cap, exact) = cmf_structural_refusal.expect("CMF:4 was exercised");
     assert!(
         matches!(&exact, Err(VolasError::Memory(message))
-            if message == "cannot reserve 4 directive continuation"),
+            if message.starts_with("cannot reserve 4 directive continuation:")
+                && message.contains(&format!("memory budget of {cap} bytes"))),
         "cmf:4 at {cap}: {exact:?}"
     );
 }

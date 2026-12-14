@@ -2,7 +2,6 @@
 
 use std::cmp::Ordering;
 
-use crate::exact::{Center, Csum};
 use crate::ieee::{BAND_LIMIT, binade, shift, two_sum};
 use crate::scale::widened;
 use crate::wide::{Wide, WideSum};
@@ -152,20 +151,6 @@ fn relative_change_overflow(current: f64, prior: f64, difference: f64) -> f64 {
     } else {
         difference / prior
     }
-}
-
-/// Exact `value - mean(window)` using the window sum's two-word center, falling
-/// back to a wide expansion when the sum is not exact/finite or cancellation
-/// exposes the mean's residual.
-#[inline(always)]
-pub fn value_minus_window_mean(value: f64, sum: &Csum, period: usize, recover: impl FnOnce() -> f64) -> f64 {
-    let center = Center::from_sum(sum.words(), period as f64);
-    let delta = center.deviation(value);
-    let low = center.low();
-    if !delta.is_finite() || !sum.is_exact() || (low != 0.0 && delta.abs() <= 16.0 * low.abs()) {
-        return recover();
-    }
-    delta
 }
 
 /// Exact comparison of `cur[0] + cur[1] + cur[2]` against `prev[0] + prev[1] + prev[2]`.

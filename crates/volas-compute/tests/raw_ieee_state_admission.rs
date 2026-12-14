@@ -111,7 +111,7 @@ fn directional_family_raw_ieee_states_resume() {
             let mut words = vec![0.0; captured.word_len()];
             codec.write_words(&captured, &mut words).expect(name);
             let mut next = vec![SENTINEL; words.len()];
-            match codec.advance_words(&words, &mut next, from, &row_vals, Clock::Observations, &ws)
+            match codec.advance_scalar_words(&words, &mut next, from, &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
             {
                 Ok(StepOutcome::Value(got)) => {
                     let want = full.is_valid(from).then(|| full.get_f64(from));
@@ -136,11 +136,11 @@ fn directional_family_raw_ieee_states_resume() {
                 );
                 assert!(
                     codec
-                        .advance_words(
+                        .advance_scalar_words(
                             &forged,
                             &mut cand,
                             from,
-                            &row_vals,
+                            &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
                             Clock::Observations,
                             &ws
                         )

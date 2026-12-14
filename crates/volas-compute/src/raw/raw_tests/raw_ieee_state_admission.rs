@@ -43,7 +43,7 @@ fn reject_words(kernel: &K, state: &[f64], row: usize, operands: usize) {
     assert!(codec.inspect_words(state.len(), |i| state[i]).is_err());
     if codec.ring_node_count().unwrap() == 0 {
         let mut candidate = vec![SENTINEL; state.len()];
-        assert!(codec.advance_words(state, &mut candidate, row, &vec![None; operands],
+        assert!(codec.advance_scalar_words(state, &mut candidate, row, &vec![None; operands].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
             Clock::Observations, &ws).is_err());
         assert_next_untouched(&candidate, "rejected typed checkpoint");
     }

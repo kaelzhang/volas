@@ -140,13 +140,13 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
 
     // drop_columns triggers Lead::trimmed(3) -> MemoryError, no panic.
     assert!(matches!(
-        sub.drop_columns(&["ma_long".to_string()]),
+        sub.drop_columns(&["ma_long"], &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 
     // set_data_column on ma_long triggers Lead::trimmed(3) -> MemoryError, frame unchanged.
     assert!(matches!(
-        sub.set_data_column("ma_long", Column::f64(vec![9.0]), 0),
+        sub.set_data_column_in("ma_long", Column::f64(vec![9.0]), 0, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
     assert!(sub.is_computed("ma_long"));
@@ -194,7 +194,7 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
 
     // LiveFrame::led refuses cumulative lead + frame join before allocating.
     assert!(matches!(
-        sub.led(&sub, full_lead),
+        sub.led_in(&sub, full_lead, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
 }
@@ -282,7 +282,7 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
         .unwrap(),
         10,
     );
-    let joined = frame.led(&small_vis, 2).unwrap();
+    let joined = frame.led_in(&small_vis, 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(joined.height(), 3);
     assert_eq!(joined.frame().column("close").unwrap().dtype(), DType::F64);
     assert!(!joined.frame().column("added").unwrap().is_valid(0));
@@ -306,7 +306,7 @@ fn small_frame_lead_trim_succeeds_across_column_and_cell_writes() {
     let mut via_set = base.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(via_set.lead_rows(), 6);
     via_set
-        .set_data_column("ma_long", Column::f64(vec![9.0]), 0)
+        .set_data_column_in("ma_long", Column::f64(vec![9.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(via_set.lead_rows(), 2);
 

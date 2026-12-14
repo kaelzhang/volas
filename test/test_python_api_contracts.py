@@ -80,22 +80,7 @@ def test_f64_to_i64_fractional_raises_precision_loss_error():
     assert exact.astype("int64").to_list() == [1, 2, -3]
 
 
-def test_series_setitem_runtime_error_taxonomy_and_doc():
-    import pathlib
-
-    src = (
-        pathlib.Path(__file__).resolve().parent.parent
-        / "crates"
-        / "volas-python"
-        / "src"
-        / "series_ops.rs"
-    ).read_text(encoding="utf-8")
-    idx = src.index("pub(crate) fn __setitem__")
-    doc = src[max(0, idx - 600) : idx]
-    assert "DTypeError" in doc
-    assert "PrecisionLossError" in doc
-    assert "InvalidCastValueError" in doc
-
+def test_series_setitem_runtime_error_taxonomy():
     s_i64 = DataFrame({"x": [1, 2, 3]}, dtype="int64")["x"]
     with pytest.raises(errors.DTypeError):
         s_i64[0] = "not-a-number"

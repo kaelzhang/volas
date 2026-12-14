@@ -8,7 +8,7 @@ use volas_compute::IndicatorOptions;
 use volas_directive::exec::{capture, checkpoint_key, execute_resume, execute_with_states_and_anchors};
 use volas_directive::PreparedCache;
 use volas_directive::live::{CachePublication, Checkpoint, CheckpointPhase, LiveFrame, ANCHOR_SPACING};
-use volas_directive::{checkpoint_at, execute, parse, Ast};
+use volas_directive::{checkpoint_at_in, execute, parse, Ast};
 
 const CACHE: &str = "average";
 const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
@@ -270,7 +270,7 @@ fn truncation_and_compaction_keep_absolute_anchors() {
     let mut retained = cached.slice_rows(500, 1300, &mut volas_core::MemoryBudget::host_default()).unwrap();
     retained.compact_to(500, &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(retained.origin(), 900);
-    let checkpoint = checkpoint_at(&retained, CACHE, 1023).unwrap().unwrap();
+    let checkpoint = checkpoint_at_in(&retained, CACHE, 1023, &mut MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(checkpoint.at, 1023);
     let mut check_tail = retained.slice_rows(123, 124, &mut volas_core::MemoryBudget::host_default()).unwrap();
     check_tail.append_rows(&retained.data_slice(124, 125).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -288,18 +288,18 @@ fn replay_checks_the_binding_before_publishing_shared_anchors() {
     let shared = cached.computed_anchors(CACHE).unwrap();
     assert!(shared.nearest(at).is_none());
 
-    cached.set_data_column("close", Column::i64(vec![2; end]), 0).unwrap();
-    let (point, staged) = volas_directive::stage_checkpoint_at(&cached, CACHE, at)
+    cached.set_data_column_in("close", Column::i64(vec![2; end]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let (point, staged) = volas_directive::stage_checkpoint_at_in_budget(&cached, CACHE, at, &mut MemoryBudget::host_default())
         .unwrap().unwrap();
     assert_eq!(staged.len(), 1);
     assert!(cached.proves_checkpoint(point.binding()));
-    let err = checkpoint_at(&cached, CACHE, at).unwrap_err();
+    let err = checkpoint_at_in(&cached, CACHE, at, &mut MemoryBudget::host_default()).unwrap_err();
     assert!(matches!(err, VolasError::Value(message)
         if message == "checkpoint does not match the computed column or its source"));
     assert!(shared.nearest(at).is_none());
 
-    cached.set_data_column("close", Column::f64(vec![2.0; end]), 0).unwrap();
-    let point = checkpoint_at(&cached, CACHE, at).unwrap().unwrap();
+    cached.set_data_column_in("close", Column::f64(vec![2.0; end]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let point = checkpoint_at_in(&cached, CACHE, at, &mut MemoryBudget::host_default()).unwrap().unwrap();
     assert!(cached.proves_checkpoint(point.binding()));
     assert_eq!(shared.nearest(at).unwrap().binding(), point.binding());
 }
@@ -331,13 +331,13 @@ fn stale_recompute_restarts_at_the_retained_origin_only_when_rewriting_from_zero
     assert_eq!(retained.lead_rows(), 0);
     assert_eq!(retained.computed_since(CACHE), Some(90));
 
-    retained.set_data_column("close", Column::f64(vec![2.0, 3.0, 5.0]), 2).unwrap();
+    retained.set_data_column_in("close", Column::f64(vec![2.0, 3.0, 5.0]), 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(retained.stale_computed_columns(Some(CACHE))[0].valid_rows, 2);
     refresh(&mut retained);
     assert_eq!(retained.computed_since(CACHE), Some(90));
     assert_same(retained.frame().column(CACHE).unwrap(), &eval(retained.frame(), text));
 
-    retained.set_data_column("close", Column::f64(vec![9.0, 3.0, 5.0]), 0).unwrap();
+    retained.set_data_column_in("close", Column::f64(vec![9.0, 3.0, 5.0]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(retained.stale_computed_columns(Some(CACHE))[0].valid_rows, 0);
     refresh(&mut retained);
     assert_eq!(retained.computed_since(CACHE), Some(retained.origin()));
@@ -357,7 +357,7 @@ fn prepared_cache_refuses_changed_input_identity_or_generation() {
 
     let mut revised = checkpoints::with_origin(frame(&[Some(2.0), Some(4.0), Some(7.0)]), 90);
     let prepared = PreparedCache::prepare(&revised, &node, CACHE, 0, options).unwrap();
-    revised.set_data_column("close", Column::f64(vec![2.0, 4.0, 9.0]), 0).unwrap();
+    revised.set_data_column_in("close", Column::f64(vec![2.0, 4.0, 9.0]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let err = prepared.publish(&mut revised).unwrap_err();
     assert!(matches!(err, VolasError::Value(message)
         if message == "computed publication does not match its source"));

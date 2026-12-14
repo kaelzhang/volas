@@ -246,5 +246,5 @@ fn refused_plan_bookkeeping_is_a_memory_error_within_budget() {
     };
     REFUSED.set(0);
     let error = imported.unwrap_err().to_string();
-    assert!(error.contains("cannot reserve 0 Arrow import"), "{error}");
+    assert!(error.contains("cannot reserve 1 Arrow import"), "{error}");
 }

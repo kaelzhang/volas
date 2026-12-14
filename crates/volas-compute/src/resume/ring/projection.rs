@@ -2,7 +2,7 @@
 
 use super::{AdmittedWorkspace, Clock, FiniteComposition, IndicatorCursor, Math, Numerator, PowerSums, Reduction,
     Result, Sample, Wide, WindowKind, WindowSpec, Words, extrema, invalid_state, previous_position};
-use volas_numeric::exact::{Csum, comoment};
+use volas_numeric::exact::{Csum, certified_comoment};
 
 impl WindowSpec {
     pub(super) fn project_scalar_tail(self, math: Math, newest: Sample, clock: Clock, history_start: usize,
@@ -174,23 +174,25 @@ impl WindowSpec {
             let pair_moments = || {
                 let x = math.sums[0].words();
                 let y = math.sums[2].words();
-                let centered = [
-                    comoment(count, x, x, &[math.sums[1], math.sums[5]]),
-                    comoment(count, y, y, &[math.sums[3], math.sums[6]]),
-                    comoment(count, x, y, &[math.sums[4], math.sums[7]]),
-                ];
-                if centered[..2].iter().copied().all(volas_numeric::ieee::trusted)
-                    && volas_numeric::ieee::trusted(centered[2].abs())
-                    && math.sums.iter().all(Csum::is_exact)
-                {
-                    centered.map(Wide::of)
-                } else {
-                    let pairs = (0..math.len).map(|i| {
-                        let values = get(i).values;
-                        (values[0].expect("full pair"), values[1].expect("full pair"))
-                    });
-                    crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len)
+                if math.sums.iter().all(Csum::is_exact) {
+                    if let (Some(xx), Some(yy), Some(xy)) = (
+                        certified_comoment(count, x, x, &[math.sums[1], math.sums[5]]),
+                        certified_comoment(count, y, y, &[math.sums[3], math.sums[6]]),
+                        certified_comoment(count, x, y, &[math.sums[4], math.sums[7]]),
+                    ) {
+                        if volas_numeric::ieee::trusted(xx)
+                            && volas_numeric::ieee::trusted(yy)
+                            && volas_numeric::ieee::trusted(xy.abs())
+                        {
+                            return [xx, yy, xy].map(Wide::of);
+                        }
+                    }
                 }
+                let pairs = (0..math.len).map(|i| {
+                    let values = get(i).values;
+                    (values[0].expect("full pair"), values[1].expect("full pair"))
+                });
+                crate::raw::indicators::exact_pair_moments::<true>(pairs, math.len)
             };
             Ok(Some(match this.kind {
                 WindowKind::CommodityChannel | WindowKind::RelativeVigor { .. } => unreachable!("price bar window"),
@@ -216,10 +218,15 @@ impl WindowSpec {
                     if math.flat == this.period { return Ok(Some(0.0)); }
                     let sums = [math.sums[1], math.sums[5]];
                     let x = math.sums[0];
-                    let moment = comoment(count, x.words(), x.words(), &sums);
-                    if volas_numeric::ieee::trusted(moment) && sums.iter().all(Csum::is_exact) && x.is_exact() {
-                        let deviation = (moment / (count * (math.len - ddof) as f64)).sqrt() * multiplier;
-                        if deviation.is_finite() { return Ok(Some(deviation)); }
+                    if sums.iter().all(Csum::is_exact) && x.is_exact() {
+                        if let Some(moment) = certified_comoment(count, x.words(), x.words(), &sums) {
+                            if volas_numeric::ieee::trusted(moment) {
+                                let deviation = (moment / (count * (math.len - ddof) as f64)).sqrt() * multiplier;
+                                if deviation == 0.0 || volas_numeric::ieee::trusted(deviation.abs()) {
+                                    return Ok(Some(deviation));
+                                }
+                            }
+                        }
                     }
                     let shifted = crate::raw::indicators::exact_window_moment(rows(), math.len).1;
                     let length = Wide::of(count) * (math.len - ddof) as f64;
@@ -322,21 +329,28 @@ impl WindowSpec {
                     } else if flat {
                         (newest.values[0].unwrap(), 0.0)
                     } else {
-                        let k = math.sums[4].words().0;
-                        crate::raw::kernels::read_shifted_mean_std(
-                            &[math.sums[0], math.sums[1]],
-                            k,
+                        crate::raw::kernels::read_certified_mean_std(
+                            &[math.sums[0], math.sums[1], math.sums[5]],
                             math.len,
                             0,
                             || {
-                                volas_numeric::window::try_window_shifted_mean_std_in(
-                                    rows(),
-                                    k,
-                                    math.len,
-                                    0,
-                                    budget,
-                                )
-                                .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))
+                                let mut variance = volas_numeric::window::UnanchoredVariance::with_budget(Some(budget));
+                                variance
+                                    .try_advance(math.len - 1, math.len, math.len, &|i| {
+                                        get(i).values[0].expect("full window")
+                                    })
+                                    .and_then(|()| variance.try_mean_and_moment())
+                                    .map(|(mean, moment)| {
+                                        let std = volas_numeric::window::variance_from_moment(
+                                            moment,
+                                            math.len,
+                                            0,
+                                            1,
+                                            &|v, _| v.sqrt(),
+                                        );
+                                        (mean.value(), std)
+                                    })
+                                    .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))
                             },
                         )?
                     };
@@ -355,36 +369,38 @@ impl WindowSpec {
                         if math.flat == this.period { return Ok(Some(finish(0.0, math.len))); }
                         let x = math.sums[0].words();
                         let squares = [math.sums[1], math.sums[5]];
-                        let moment = comoment(count, x, x, &squares);
-                        if volas_numeric::ieee::trusted(moment) && squares.iter().all(Csum::is_exact) && math.sums[0].is_exact() {
-                            finish(moment / (count * (math.len - ddof) as f64), math.len)
-                        } else {
-                            let moment = crate::raw::indicators::exact_window_moment(rows(), math.len).1;
-                            let degree = if matches!(reduction, Reduction::Var { .. }) { 2 } else { 1 };
-                            volas_numeric::window::variance_from_moment(moment, math.len, ddof, degree, &finish)
+                        if squares.iter().all(Csum::is_exact) && math.sums[0].is_exact() {
+                            if let Some(moment) = certified_comoment(count, x, x, &squares) {
+                                if volas_numeric::ieee::trusted(moment) {
+                                    return Ok(Some(finish(moment / (count * (math.len - ddof) as f64), math.len)));
+                                }
+                            }
                         }
+                        let moment = crate::raw::indicators::exact_window_moment(rows(), math.len).1;
+                        let degree = if matches!(reduction, Reduction::Var { .. }) { 2 } else { 1 };
+                        volas_numeric::window::variance_from_moment(moment, math.len, ddof, degree, &finish)
                     }
                     Reduction::Cov { ddof } => {
                         if ddof >= math.len { return Ok(None); }
                         if nonfinite { f64::NAN } else {
-                            let centered = comoment(
-                                count,
-                                math.sums[0].words(),
-                                math.sums[2].words(),
-                                &[math.sums[4], math.sums[7]],
-                            );
-                            if volas_numeric::ieee::trusted(centered.abs())
-                                && [0, 2, 4, 7].iter().all(|&i| math.sums[i].is_exact())
-                            {
-                                (centered / count) / (math.len - ddof) as f64
-                            } else {
-                                let pairs = (0..math.len).map(|i| {
-                                    let values = get(i).values;
-                                    (values[0].expect("full pair"), values[1].expect("full pair"))
-                                });
-                                let [_, _, xy] = crate::raw::indicators::exact_pair_moments::<false>(pairs, math.len);
-                                (xy / Wide::of(count) / Wide::of((math.len - ddof) as f64)).value()
+                            if [0, 2, 4, 7].iter().all(|&i| math.sums[i].is_exact()) {
+                                if let Some(centered) = certified_comoment(
+                                    count,
+                                    math.sums[0].words(),
+                                    math.sums[2].words(),
+                                    &[math.sums[4], math.sums[7]],
+                                ) {
+                                    if volas_numeric::ieee::trusted(centered.abs()) {
+                                        return Ok(Some((centered / count) / (math.len - ddof) as f64));
+                                    }
+                                }
                             }
+                            let pairs = (0..math.len).map(|i| {
+                                let values = get(i).values;
+                                (values[0].expect("full pair"), values[1].expect("full pair"))
+                            });
+                            let [_, _, xy] = crate::raw::indicators::exact_pair_moments::<false>(pairs, math.len);
+                            (xy / Wide::of(count) / Wide::of((math.len - ddof) as f64)).value()
                         }
                     }
                     Reduction::Corr => {

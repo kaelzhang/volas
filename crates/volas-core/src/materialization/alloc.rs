@@ -143,19 +143,16 @@ impl AdmittedWorkspace {
     /// Check a concurrent allocation against this workspace's admitted capacity.
     pub fn check(&self, count: usize, bytes: u128) -> Result<()> {
         let Some(remaining) = self.remaining else {
-            if self.state_capacity.is_none() {
-                super::MemoryBudget::from_derived(self.parent_limit, 0, self.cap_source)
-                    .check_transient(count, bytes.max(1), self.role)?;
-            }
-            return Err(reservation_error(count, self.role));
+            let derived = super::MemoryBudget::from_derived(self.parent_limit, 0, self.cap_source);
+            derived.check_transient(count, bytes.max(1), self.role)?;
+            return Err(derived.spill_over_budget_str(count, self.role));
         };
         let capacity = u128::from(remaining);
         if bytes > capacity {
-            if self.state_capacity.is_none() {
-                super::MemoryBudget::from_derived(self.parent_limit, capacity, self.cap_source)
-                    .check_transient(count, bytes, self.role)?;
-            }
-            return Err(reservation_error(count, self.role));
+            let derived =
+                super::MemoryBudget::from_derived(self.parent_limit, capacity, self.cap_source);
+            derived.check_transient(count, bytes, self.role)?;
+            return Err(derived.spill_over_budget_str(count, self.role));
         }
         Ok(())
     }
@@ -332,7 +329,7 @@ impl AdmittedPlan {
         )
         .expect("admitted within host memory");
         let state_capacity = super::state::StateShare::try_new(
-            super::state::Capacity::new(capacity, 0),
+            super::state::Capacity::new(capacity, 0, self.parent_limit, self.cap_source),
             None,
             self.role,
         )?;

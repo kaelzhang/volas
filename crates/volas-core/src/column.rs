@@ -227,7 +227,8 @@ mod admitted;
 pub use admitted::Operand;
 mod replace;
 pub use replace::CellReplacement;
-mod pair;
+#[doc(hidden)]
+pub mod pair;
 use pair::{CellSide, Pair};
 
 impl Column {

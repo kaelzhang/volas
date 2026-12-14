@@ -285,12 +285,15 @@ impl PyDataFrame {
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
-        Ok(Self::from_parts(
-            self.inner
-                .try_clone(&mut volas_core::MemoryBudget::host_default())
-                .map_err(pyerr)?,
-            self.tf.clone(),
-        ))
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let inner = self.inner.try_clone(&mut budget).map_err(pyerr)?;
+        let tf = self
+            .tf
+            .as_deref()
+            .map(|bar| bar.try_clone(&mut budget).map(Box::new))
+            .transpose()
+            .map_err(pyerr)?;
+        Ok(Self::from_parts(inner, tf))
     }
 
     /// Convert to a `pandas.DataFrame`, keeping the index and its zone.

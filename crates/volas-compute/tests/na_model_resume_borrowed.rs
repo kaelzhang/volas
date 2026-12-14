@@ -82,7 +82,7 @@ fn borrowed_words_match_owned_seed_gap_and_poison_and_preserve_rejected_candidat
         ] {
             let prior = current.clone();
             let got = unwrap_value(
-                codec.advance_words(&current, &mut candidate, row, &[value], clock, &storage).unwrap(),
+                codec.advance_scalar_words(&current, &mut candidate, row, &[value].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), clock, &storage).unwrap(),
             );
             let expected = unwrap_value(
                 codec.advance_row(&mut owned, row, &[value], clock, &storage).unwrap(),
@@ -93,17 +93,17 @@ fn borrowed_words_match_owned_seed_gap_and_poison_and_preserve_rejected_candidat
             std::mem::swap(&mut current, &mut candidate);
         }
         let retry = candidate.clone();
-        assert!(codec.advance_words(&current, &mut candidate, 61, &[Some(9.0)], clock, &storage).is_err());
+        assert!(codec.advance_scalar_words(&current, &mut candidate, 61, &[Some(9.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), clock, &storage).is_err());
         assert_words(&candidate, &retry);
-        assert!(codec.advance_words(&current, &mut candidate, 62, &[], clock, &storage).is_err());
+        assert!(codec.advance_scalar_words(&current, &mut candidate, 62, &[], clock, &storage).is_err());
         assert_words(&candidate, &retry);
         current[0] = -1.0;
-        assert!(codec.advance_words(&current, &mut candidate, 62, &[Some(9.0)], Clock::Positions, &storage).is_err());
+        assert!(codec.advance_scalar_words(&current, &mut candidate, 62, &[Some(9.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &storage).is_err());
         assert_words(&candidate, &retry);
 
         let raise = IndicatorCodec::new(kernel, IndicatorOptions { nan_policy: NanPolicy::Raise, ..options }).unwrap();
         let current = state_words(&raise, &raise.start(50, &storage).unwrap());
-        assert!(raise.advance_words(&current, &mut candidate, 50, &[Some(f64::NAN)], Clock::Positions, &storage).is_err());
+        assert!(raise.advance_scalar_words(&current, &mut candidate, 50, &[Some(f64::NAN)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &storage).is_err());
         assert_words(&candidate, &retry);
     }
 }
@@ -131,7 +131,7 @@ fn borrowed_volatility_skips_incomplete_bars_and_admits_seed_scratch_before_writ
         if row == 105 {
             let untouched = candidate.clone();
             assert!(matches!(
-                codec.advance_words(&current, &mut candidate, row, &bar, Clock::Positions, &thin),
+                codec.advance_scalar_words(&current, &mut candidate, row, &bar.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &thin),
                 Err(VolasError::Memory(_))
             ));
             assert_words(&candidate, &untouched);
@@ -140,7 +140,7 @@ fn borrowed_volatility_skips_incomplete_bars_and_admits_seed_scratch_before_writ
             codec.advance_row(&mut owned, row, &bar, Clock::Positions, &storage).unwrap(),
         );
         let value = unwrap_value(
-            codec.advance_words(&current, &mut candidate, row, &bar, Clock::Positions, &storage).unwrap(),
+            codec.advance_scalar_words(&current, &mut candidate, row, &bar.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &storage).unwrap(),
         );
         assert_value(value, expected);
         assert_words(&candidate, &state_words(&codec, &owned));
@@ -225,7 +225,7 @@ impl RingHarness {
         let resident = ring.allocated_bytes();
         let outcome = {
             let mut s = ring.step(from, next_words);
-            let outcome = codec.advance_ring(&mut s, 0, row, values, clock, workspace, resident)?;
+            let outcome = codec.advance_scalar_ring(&mut s, 0, row, &(values).iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), clock, workspace, resident)?;
             if reject {
                 return Err(VolasError::Value("refused candidate".into()));
             }
@@ -321,7 +321,7 @@ fn cache_word_step_retries_the_same_committed_activity() {
     let advance = |harness: &mut RingHarness, reject| -> Result<Option<Scalar>> {
         assert_words(&harness.after, &prior);
         let mut candidate = vec![0.0; harness.after.len()];
-        let outcome = codec.advance_words(&harness.after, &mut candidate, 2, &[Some(6.0)], Clock::Observations, &storage)?;
+        let outcome = codec.advance_scalar_words(&harness.after, &mut candidate, 2, &[Some(6.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &storage)?;
         if reject {
             return Err(VolasError::Value("refused candidate".into()));
         }

@@ -57,23 +57,34 @@ impl Fresh<'_> {
             .map_err(pyerr)
     }
 
-    /// Derive the visible rows from this fresh view under `mode`:
+    /// Derive the visible rows from this fresh view under `mode`, charging
+    /// continuation allocations to `budget`:
     /// - [`Derivation::Continue`]: contiguous continuation of the visible rows (retains
     ///   source origin, cached columns, checkpoints, and lead from the physical frame).
     /// - [`Derivation::NewSeries`]: data columns only of the visible rows starting a new
     ///   series (`origin = 0`, fresh stale cause, no cached columns, no lead).
-    pub(crate) fn derive_data(&self, mode: Derivation) -> PyResult<LiveFrame> {
+    pub(crate) fn derive_data_in(
+        &self,
+        mode: Derivation,
+        budget: &mut MemoryBudget,
+    ) -> PyResult<LiveFrame> {
         let (start, len) = self.range();
         match mode {
             Derivation::Continue => self
                 .physical()
-                .slice_rows(start, start + len, &mut volas_core::MemoryBudget::host_default())
+                .slice_rows(start, start + len, budget)
                 .map_err(pyerr),
             Derivation::NewSeries => {
                 let data = self.physical().data_slice(start, start + len).map_err(pyerr)?;
                 LiveFrame::new(data).map_err(pyerr)
             }
         }
+    }
+
+    /// Derive the visible rows from this fresh view under `mode`.
+    pub(crate) fn derive_data(&self, mode: Derivation) -> PyResult<LiveFrame> {
+        let mut budget = volas_core::MemoryBudget::host_default();
+        self.derive_data_in(mode, &mut budget)
     }
 }
 
@@ -126,16 +137,6 @@ impl PyDataFrame {
             .apply(self.tf.as_deref(), &inner, budget)
             .map_err(pyerr)?;
         Ok(Self::from_parts(inner, tf))
-    }
-
-    pub(crate) fn derive_frame(
-        &self,
-        inner: LiveFrame,
-        mode: Derivation,
-        tf_rule: TfDerivation<'_>,
-    ) -> PyResult<PyDataFrame> {
-        let mut budget = MemoryBudget::host_default();
-        self.derive_frame_in(inner, mode, tf_rule, &mut budget)
     }
 
     /// The visible rows `sel` selects as a derived frame: a contiguous selection

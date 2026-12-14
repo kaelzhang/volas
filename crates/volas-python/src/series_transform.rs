@@ -43,10 +43,11 @@ impl PySeries {
     /// else `PrecisionLossError`); datetime text is parsed via `locate_ns_in_tz`.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PySeries> {
         let dtype = self.inner.data().dtype();
-        let source = crate::isin::prepare_isin_source(values)?;
-        let probes = crate::isin::admit_isin_source(dtype, &source)?;
+        let mut budget = MemoryBudget::host_default();
+        let source = crate::isin::prepare_isin_source(values, &mut budget)?;
+        let probes = crate::isin::admit_isin_source(dtype, &source, &mut budget)?;
         let out = py
-            .detach(|| self.inner.data().isin_many(&probes, &mut MemoryBudget::host_default()))
+            .detach(|| self.inner.data().isin_many(&probes, &mut budget))
             .map_err(pyerr)?;
         col_to_series(&self.inner, out)
     }

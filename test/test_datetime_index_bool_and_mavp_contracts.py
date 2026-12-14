@@ -1,5 +1,5 @@
-"""Pre-release residuals: the DatetimeIndex invariant's own words, NumPy bool arrays read
-by value, conversion errors that are the caller's, and mavp's cost over a wide range."""
+"""DatetimeIndex invariant wording, NumPy bool arrays read by value, caller
+conversion errors, and mavp cost over a wide period range."""
 
 import time
 

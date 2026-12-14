@@ -62,7 +62,7 @@ fn assert_checkpoints(name: &str, codec: &IndicatorCodec, inputs: &[&Column], ex
             let values: Vec<_> = inputs.iter().map(|col| col.is_valid(mark).then(|| col.get_f64(mark))).collect();
             let mut next = vec![0.0; words.len()];
             let value = unwrap_value(
-                codec.advance_words(words, &mut next, absolute, &values, codec.clock(), &workspace(0)).unwrap(),
+                codec.advance_scalar_words(words, &mut next, absolute, &values.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), codec.clock(), &workspace(0)).unwrap(),
             );
             let fresh = codec.capture(inputs, ORIGIN, 0..mark + 1, &storage).unwrap();
             let mut expected = vec![0.0; fresh.word_len()];

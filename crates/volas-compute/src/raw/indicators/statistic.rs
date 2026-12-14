@@ -41,8 +41,14 @@ impl RegressionRows<'_> {
     }
 }
 
-/// Shared block-anchor update for LinearRegression (batch & resume) and Bollinger (resume).
+/// Shared block-anchor update for LinearRegression (batch & resume).
 /// Re-anchors when the window restarted or `row` enters a new `period`-sized block.
+///
+/// The absolute row index (`origin + i`) is part of the input contract for block-anchored
+/// kernels (`beta`, `linearreg*`, `tsf`): passing the true `origin`
+/// preserves bit-for-bit equality across batch, resume, and bounded slices, whereas
+/// recomputing a slice from `origin = 0` shifts the anchor phase and can differ by up to
+/// 1 ULP.
 #[inline(always)]
 pub(crate) fn block_anchor_step(
     period: usize,
@@ -56,6 +62,28 @@ pub(crate) fn block_anchor_step(
     let reanchor = restarted || (value.is_some() && first_in_block);
     let k = if reanchor { value.unwrap_or(f64::NAN) } else { previous_anchor };
     (k, reanchor)
+}
+
+/// Shared cross-block anchor predicate for dense (`positions == None`) and
+/// position-indexed (`positions == Some(...)`) sliding passes.
+#[inline(always)]
+pub(crate) fn block_anchor_at(
+    origin: usize,
+    period: usize,
+    i: usize,
+    positions: Option<&[usize]>,
+    anchors: &mut Anchors,
+) -> bool {
+    match positions {
+        Some(pos) => {
+            if i == 0 {
+                volas_numeric::exact::anchors_at(origin + pos[0], period)
+            } else {
+                (origin + pos[i - 1]) / period != (origin + pos[i]) / period
+            }
+        }
+        None => anchors.step(),
+    }
 }
 
 pub(crate) struct LinregRecovery {
@@ -305,26 +333,16 @@ pub(crate) fn linreg_sums_iter(
     budget: Option<&volas_numeric::SpillBudget>,
 ) -> std::result::Result<(Csum, Csum), volas_numeric::SpillExhausted> {
     let fast: [Csum; 2] = linreg_sums_in(rows.clone(), period);
-    if fast.iter().all(Csum::is_exact) {
-        return Ok((fast[0], fast[1]));
-    }
-    let mut sum_y = volas_numeric::exact::ExactExpansion::with_budget(budget);
-    let mut sum_xy = volas_numeric::exact::ExactExpansion::with_budget(budget);
-    for (j, value) in rows.enumerate() {
-        if let Some(v) = value {
-            sum_y.try_add(v)?;
-            sum_xy.try_add_product((period - 1 - j) as f64, v)?;
+    let [sum_y, sum_xy] = Csum::try_settle(fast, budget, |[sum_y, sum_xy]| {
+        for (j, value) in rows.enumerate() {
+            if let Some(v) = value {
+                sum_y.try_add(v)?;
+                sum_xy.try_add_product((period - 1 - j) as f64, v)?;
+            }
         }
-    }
-    let settle = |c: Csum, ex: &volas_numeric::exact::ExactExpansion<'_>| {
-        if c.is_exact() {
-            Ok(c)
-        } else {
-            let (s, comp, exact) = ex.try_csum_words()?;
-            Ok(Csum::from_parts(s, comp, exact))
-        }
-    };
-    Ok((settle(fast[0], &sum_y)?, settle(fast[1], &sum_xy)?))
+        Ok(())
+    })?;
+    Ok((sum_y, sum_xy))
 }
 
 volas_numeric::fma_dispatch! {
@@ -398,7 +416,10 @@ fn linreg_projection_fits(
     match line {
         LinregLine::Slope | LinregLine::Angle => m.abs() > noise / n,
         LinregLine::Intercept => b.abs() > noise,
-        LinregLine::Value | LinregLine::Forecast => value.abs() > noise,
+        LinregLine::Value | LinregLine::Forecast => {
+            let x = if matches!(line, LinregLine::Value) { (period - 1) as f64 } else { n };
+            value.abs() > noise && 0.25 * b.abs() + 0.25 * (m * x).abs() <= value.abs()
+        }
     }
 }
 
@@ -549,16 +570,7 @@ fn var_nonfinite_with(
     let row = |j: usize| data[j];
     for i in 0..n {
         let x = data[i];
-        let anchor = match positions {
-            Some(pos) => {
-                if i == 0 {
-                    (origin + pos[0]).is_multiple_of(period)
-                } else {
-                    (origin + pos[i - 1]) / period != (origin + pos[i]) / period
-                }
-            }
-            None => anchors.step(),
-        };
+        let anchor = block_anchor_at(origin, period, i, positions, &mut anchors);
         if anchor {
             k = x;
         }
@@ -797,6 +809,12 @@ pub(crate) fn linreg_recover_project(
 }
 
 /// Linear regression with prices known bounded when `bounded` is true.
+///
+/// `origin` is part of the input contract: it gives the absolute row index of `data[0]`
+/// and determines the `period`-sized block-anchor shift used to center `y - k`. Passing
+/// the true `origin` preserves bit-for-bit equality across batch, resume, and bounded
+/// slices; recomputing a slice with `origin = 0` shifts the anchor phase and can differ
+/// by up to 1 ULP.
 pub fn linreg_pass_with(
     data: &[f64],
     period: usize,

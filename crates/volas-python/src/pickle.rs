@@ -19,7 +19,7 @@ use crate::series::PySeries;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString};
 use volas_core::{
-    Column, ColumnView, DataFrame, Index, IndexKind, Series, SliceMode, Tz, VolasError,
+    Column, ColumnView, DataFrame, Index, IndexKind, Series, Tz, VolasError,
 };
 use volas_directive::live::namespace::{validate_column_names, ColumnRole};
 use volas_directive::live::{LiveContinuation, LiveFrame, Reach, WindowState};
@@ -344,24 +344,6 @@ impl PyDataFrame {
     fn pickle_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let frame = self.inner.frame();
         let continuation = self.inner.continuation().map_err(pyerr)?;
-        if !continuation.computed.is_empty() && !continuation.stale_by_write {
-            let empty = self
-                .inner
-                .data_frame()
-                .map_err(pyerr)?
-                .slice_rows(0, 0, SliceMode::ReadOnly)
-                .map_err(pyerr)?;
-            for column in &continuation.computed {
-                let name = &column.name;
-                let held = frame.column(name).map_err(pyerr)?.dtype();
-                let (_, _, key) = rebind(&empty, name, Some(held), column.options)?;
-                if key != column.binding_key {
-                    return Err(malformed(&format!(
-                        "the cached column {name:?} has a mismatched binding key"
-                    )));
-                }
-            }
-        }
         let open_bars = self.tf.as_ref().and_then(|tf| tf.bars());
         let checkpoint_words = pickle_checkpoint_words(frame, &continuation, open_bars)?;
         let LiveContinuation {
@@ -468,9 +450,9 @@ impl PyDataFrame {
             let name_py: Bound<'_, PyString> = entry(&dict, "name")?.extract()?;
             let name_str = name_py.to_str()?;
             if !frame_plan.has_column(name_str) || computed_names.contains(name_str) {
-                return Err(crate::errors::val_err(format!(
-                    "the frame's continuation is not its own: the cached column \"{name_str}\""
-                )));
+                return Err(pyerr(LiveContinuation::refuse(format!(
+                    "the cached column \"{name_str}\""
+                ))));
             }
             let name = name_str.to_owned();
             let entry_bytes = std::mem::size_of::<(String, Bound<'_, PyDict>)>() as u128

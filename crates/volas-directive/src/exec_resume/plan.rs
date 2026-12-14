@@ -226,7 +226,7 @@ impl DirectiveExecPlan {
         let transient = capture.max(framing).max(publish).saturating_add(column_owners).max(operands)
             .saturating_add(retained).saturating_add(marks_bytes).saturating_add(resident)
             .saturating_add(command_bytes)
-            .saturating_add(2 * AdmittedWorkspace::owner_bytes());
+            .saturating_add(3 * AdmittedWorkspace::owner_bytes());
         Self { role, rows: rows.max(count), output, transient, mark_count: count }
     }
 
@@ -242,7 +242,7 @@ impl DirectiveExecPlan {
         let height = rows as u128;
         let slots = chain.nodes.len() as u128 * size_of::<volas_core::Column>() as u128;
         let base = resident.saturating_add(marks_bytes).saturating_add(slots)
-            .saturating_add(2 * AdmittedWorkspace::owner_bytes());
+            .saturating_add(3 * AdmittedWorkspace::owner_bytes());
         let one_word = size_of::<f64>() as u128;
         let mut endpoints = 2 * one_word;
         let mut points = count as u128 * one_word;
@@ -338,10 +338,16 @@ impl DirectiveExecPlan {
 
     /// Byte ceiling used by explicit checkpoint capture for this frame.
     #[doc(hidden)]
-    pub fn checkpoint_capture_peak(df: &volas_core::DataFrame, node: &Ast) -> u128 {
+    pub fn checkpoint_capture_peak(
+        df: &volas_core::DataFrame,
+        node: &Ast,
+        budget: &mut MemoryBudget,
+    ) -> u128 {
         crate::bind::bind_for_execution(df, node).map_or(u128::MAX, |node| {
-            let ws = MemoryBudget::host_default().workspace("directive plan");
-            let peak = super::states::scheduled_plan(Frame::new(df, &ws), &node, true).0.peak_bytes();
+            let ws = budget.workspace("directive plan");
+            let peak = super::states::scheduled_plan(Frame::new(df, &ws), &node, true)
+                .0
+                .peak_bytes();
             peak
         })
     }

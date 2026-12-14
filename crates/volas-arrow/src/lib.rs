@@ -61,8 +61,7 @@ pub use import::ImportOptions;
 pub(crate) use import::{column_from_arrow, column_from_arrow_with};
 pub use request::{check_column_request, check_frame_request, owned_column_budget};
 pub use stream::{
-    column_from_c_stream_in_budget, frame_from_c_stream, frame_from_c_stream_in_budget,
-    frame_to_c_stream, take_c_stream,
+    column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream, take_c_stream,
 };
 #[cfg(test)]
 pub(crate) use stream::frame_from_c_stream_with;

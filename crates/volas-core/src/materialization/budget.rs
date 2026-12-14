@@ -39,10 +39,11 @@ pub(super) enum CapSource {
 ///
 /// For streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), each live
 /// object holds an RAII reservation on this budget's shared ledger: `committed()`
-/// equals the bytes currently held by live objects charged to this budget (with
-/// copy-on-write buffers charged conservatively per holder), dropping a live
-/// object refunds its reservation automatically, returned snapshots are admitted
-/// as transient peaks only, and a failed operation leaves `committed()` unchanged.
+/// equals the allocated backing capacity currently held by live objects charged
+/// to this budget (with copy-on-write buffers charged conservatively per holder),
+/// dropping a live object refunds its reservation automatically, returned snapshots
+/// are admitted as transient peaks only, and a failed operation leaves the object
+/// and `committed()` unchanged.
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: u128,
@@ -160,10 +161,11 @@ impl MemoryBudget {
         Ok((value, self.committed().saturating_sub(before)))
     }
 
-    /// Bytes currently held by the live objects charged to this budget
-    /// (unified total of active plan/scope charges and live RAII `StateShare`
-    /// allocations). Streaming entries settle the signed net change of resident
-    /// bytes so compaction and rollover refund released storage.
+    /// Bytes currently charged to this budget (unified total of active
+    /// plan/scope charges, live RAII [`MemoryReservation`] handles sized to
+    /// allocated capacity, and live RAII `StateShare` allocations).
+    /// Dropping a live object or shrinking its reservation during compaction
+    /// or rollover refunds the released capacity automatically.
     #[inline]
     pub fn committed(&self) -> u128 {
         self.state_capacity
@@ -220,7 +222,7 @@ impl MemoryBudget {
         if self.state_capacity.is_none() {
             let initial = self.inline_plan_committed;
             let cap = StateShare::try_new(
-                Capacity::new(self.limit as u64, initial as u64),
+                Capacity::new(self.limit as u64, initial as u64, self.limit, self.cap_source),
                 None,
                 role,
             )?;
@@ -235,6 +237,13 @@ impl MemoryBudget {
         self.state_capacity
             .as_ref()
             .is_some_and(|capacity| share.is_charged_to(capacity))
+    }
+
+    #[doc(hidden)]
+    pub fn state_bytes<T>(&self, share: &StateShare<T>) -> u128 {
+        self.state_capacity
+            .as_ref()
+            .map_or(0, |capacity| share.charged_bytes_on(capacity))
     }
 
     /// Remaining bytes available before hitting [`Self::limit`].

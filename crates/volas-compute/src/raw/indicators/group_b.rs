@@ -480,7 +480,8 @@ pub fn wvad_pass_with(open: &[f64],
         wvad_flows(open, high, low, close, volume, workspace, 0)?.0
     };
     let ws = workspace.with_resident(w.capacity() as u128 * 8);
-    Ok(super::math_ops::sum_pass_with_finiteness(&w, n, origin, &ws)?.0)
+    let _ = origin;
+    Ok(super::math_ops::sum_pass_with_finiteness(&w, n, &ws)?.0)
 }
 
 /// Write the ordinary flows, then check suspicious outputs against their volume.

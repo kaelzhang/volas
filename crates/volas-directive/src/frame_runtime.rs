@@ -13,18 +13,18 @@
 //! successful resume leaves both. A one-row step advances one live session in place
 //! (typed recurrence activity or mirrored rolling tails) that holds both in one
 //! shared owner. The earlier row is its last-row record.
-//! Every one-row step goes through the core's one entry
-//! (`DataFrame::advance_computed`, see [`advance_cached`]). A new row resumes from the
-//! first in one step; a replaced last row first drops back to the second
-//! (`DataFrame::invalidate_computed_forming_row`) and resumes from it — so a refresh
-//! never re-steps or recomputes the rows before the stale ones.
+//! Every one-row step goes through the live frame's one entry
+//! (`LiveFrame::advance_computed_in`, see [`advance_cached_in_budget`]). A new row
+//! resumes from the first in one step; a replaced last row first drops back to the
+//! second (`LiveFrame::invalidate_computed_forming_row`) and resumes from it — so a
+//! refresh never re-steps or recomputes the rows before the stale ones.
 //!
 //! A refresh of one cached column is one transaction: a multi-row resume, a recovered
 //! slice state and the anchors it passes are prepared aside and published together
 //! with the values, so a failure at any row leaves the column, its cursor, its
 //! continuation and its history exactly as they were. A recursion whose
 //! history starts before the frame's row 0 (a bounded window dropped its head) is
-//! recomputed only by replaying its checkpoint (`volas_core::Checkpoint`); without one
+//! recomputed only by replaying its checkpoint (`crate::live::Checkpoint`); without one
 //! a recompute raises rather than restart the recursion on the rows the frame holds.
 //!
 //! ```compile_fail,E0432
@@ -119,12 +119,11 @@ pub(crate) struct CacheWindow {
 
 /// Advance cached column `name` of `frame` by its next row, `position` (the row and
 /// where its history starts, in `led`'s rows when given: the frame preceded by rows
-/// of its lead). The core lends the column's continuation for this one call
-/// ([`DataFrame::advance_computed`]): a recurrence advances its live session (a
+/// of its lead). The live frame lends the column's continuation for this one call
+/// (`LiveFrame::advance_computed_in`): a recurrence advances its live session (a
 /// warm-up included), other scalar continuations their rolling tails, and the
 /// row is published with it. `None` when the column has no row to advance or the
 /// step declines.
-#[doc(hidden)]
 #[doc(hidden)]
 pub fn advance_cached_in_budget(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
@@ -286,6 +285,18 @@ pub(super) fn retained_window_is_exact(
     )
 }
 
+/// Single owner for whether a cached column needs observation-clock history
+/// retention before a head-dropping compaction or slice cut, and how many prior
+/// observations on its clock it requires (`None` = no observation-clock
+/// retention needed; `Some(n)` = keep enough rows to hold `n` observations on
+/// the column's clock before the cut, or seal a retention checkpoint).
+pub(crate) fn retention_observations_needed(
+    meta: &crate::live::ComputedMeta,
+    frame: &DataFrame,
+) -> Option<usize> {
+    install::retention_observations_needed_impl(meta, frame)
+}
+
 /// Execute a finite window over the retained rows `[start, height)` and align the
 /// output to `vr`, keeping endpoints only when the retained slice starts at `since`.
 #[cold]
@@ -372,35 +383,41 @@ impl CacheRefresh<'_> {
             let cold = stale.first_present.is_none();
             // A column without a first output yet reads its whole stale range: a
             // restart at the retained rows would skip the output that ends its warm-up.
-            let mut scope = self.budget.scope();
-            let result = {
-                let mut step = CacheRefresh {
-                    inner: self.inner,
-                    window: self.window,
-                    observe: self.observe,
-                    budget: &mut scope,
-                };
-                match step.refresh_column(&stale.name, node, Stale::of(&stale), height, cold, options) {
-                    Ok(()) => {
-                        *published = true;
-                        Ok(())
-                    }
-                    Err(error @ VolasError::Memory(_)) => Err(error),
-                    Err(error) if cold => step.refresh_cold(&stale.name, node, height, error, published, options),
-                    Err(error) => Err(error),
-                }
-            };
-            drop(scope);
-            let after = usize::try_from(self.inner.retained_bytes()).unwrap_or(usize::MAX);
-            match result {
-                Ok(()) => {
-                    self.inner.try_resize_reservation(self.budget, after, "live frame")?;
-                }
-                Err(error) => {
-                    self.inner.commit_reservation(self.budget, after);
-                    return Err(error);
-                }
+            let upper = self
+                .inner
+                .retained_bytes()
+                .saturating_add(install::column_refresh_upper(self.inner, &stale.name, node, height));
+            let window = self.window;
+            let observe = self.observe;
+            let name = &stale.name;
+            let stale_cursor = Stale::of(&stale);
+            let mut col_published = false;
+            let result = self.inner.with_atomic_reservation(
+                self.budget,
+                upper,
+                "live frame",
+                |inner, budget| {
+                    let mut scope = budget.scope();
+                    let mut step = CacheRefresh { inner, window, observe, budget: &mut scope };
+                    let res = match step.refresh_column(name, node, stale_cursor, height, cold, options) {
+                        Ok(()) => {
+                            col_published = true;
+                            Ok(())
+                        }
+                        Err(error @ VolasError::Memory(_)) => Err(error),
+                        Err(error) if cold => {
+                            step.refresh_cold(name, node, height, error, &mut col_published, options)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    drop(scope);
+                    if observe && col_published { Ok(()) } else { res }
+                },
+            );
+            if col_published {
+                *published = true;
             }
+            result?;
         }
         Ok(())
     }
@@ -532,10 +549,7 @@ impl CacheRefresh<'_> {
         let origin = self.inner.origin();
         let schema_changed = (self.inner.is_stale_by_write() || height - vr > 1)
             && self.inner.computed_binding_key(name) != Some(history::key_for(self.inner, node)?.as_ref());
-        if !reach.history.recursive()
-            && (self.inner.is_stale_by_write() || height - vr > 1)
-            && schema_changed
-        {
+        if !reach.history.recursive() && schema_changed {
             // The protected prefix survived the schema change. Recompute the stale
             // suffix from exact raw context before publishing any new endpoints.
             stale.rebind_window = true;
@@ -747,7 +761,7 @@ impl CacheRefresh<'_> {
                     return self.refresh_led(name, node, led, stale, height, options);
                 }
             }
-            if rebind_window {
+            if rebind_window && df.computed_checkpoint(name).is_none() {
                 return Err(window_history_lost(df, name));
             }
             // The rows the recursion started on are gone: replay its checkpoint.
@@ -812,7 +826,7 @@ impl CacheRefresh<'_> {
                     return self.refresh_led(name, node, extended, stale, height, options);
                 }
             }
-            if rebind_window {
+            if rebind_window && self.inner.computed_checkpoint(name).is_none() {
                 return Err(window_history_lost(self.inner, name));
             }
             drop(led);

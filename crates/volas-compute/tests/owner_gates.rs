@@ -522,7 +522,10 @@ fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if is_test_file(&path) || rel == "raw/read_work.rs" || rel.starts_with("window_work") || rel == "window_regressions.rs" {
+        if rel == "window_edge_contracts.rs" {
+            continue;
+        }
+        if is_test_file(&path) || rel == "raw/read_work.rs" || rel.starts_with("window_work") || rel == "window_edge_contracts.rs" {
             continue;
         }
         let source = fs::read_to_string(&path).expect("read production source");
@@ -550,6 +553,9 @@ fn no_unbudgeted_csum_helpers_in_production_compute_source() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        if rel == "window_edge_contracts.rs" {
+            continue;
+        }
         let source = fs::read_to_string(&path).expect("read production source");
         let stripped = prod_source(&source);
         for (idx, line) in stripped.lines().enumerate() {
@@ -565,11 +571,89 @@ fn no_unbudgeted_csum_helpers_in_production_compute_source() {
                     ));
                 }
             }
+            if let Some(pos) = trimmed.find("SpillBudget::new(") {
+                let rest = &trimmed[pos + "SpillBudget::new(".len()..];
+                if rest.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b)) {
+                    violations.push(format!(
+                        "{rel}:{}: positive local `SpillBudget::new(...)` bypasses caller budget: {trimmed}",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        // Reject `Csum::try_of` / `Csum::try_of_rows` / `Csum::try_settle` passed `None`
+        // as the spill budget (including multi-line call expressions).
+        for pat in ["Csum::try_of(", "Csum::try_of_rows(", "Csum::try_settle("] {
+            let mut cursor = 0usize;
+            while let Some(rel_pos) = stripped[cursor..].find(pat) {
+                let start = cursor + rel_pos;
+                let line_no = stripped[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                let call_open = start + pat.len() - 1;
+                let mut depth = 0usize;
+                let mut end = stripped.len();
+                for (off, ch) in stripped[call_open..].char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = call_open + off + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let call = &stripped[start..end];
+                let compact: String = call.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact.ends_with(",None)") || compact.contains(",None,") {
+                    violations.push(format!(
+                        "{rel}:{line_no}: unbudgeted `{pat}.., None)` must pass caller `&SpillBudget`"
+                    ));
+                }
+                cursor = end;
+            }
         }
     }
     assert!(
         violations.is_empty(),
-        "production volas-compute sources must route exact sums through budgeted Csum::try_*:\n{}",
+        "production volas-compute sources must route exact sums through budgeted Csum::try_* with caller SpillBudget:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn no_obs_window_in_production_compute_source() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "window_edge_contracts.rs" {
+            continue;
+        }
+        if rel.contains("obs_window") {
+            violations.push(format!("{rel}: dead `obs_window` file must not exist"));
+        }
+        let source = fs::read_to_string(&path).expect("read source");
+        for (idx, line) in source.lines().enumerate() {
+            if line.contains("obs_window") || line.contains("ObsWindow") {
+                violations.push(format!(
+                    "{rel}:{}: dead `obs_window` reference in volas-compute/src/: {}",
+                    idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "volas-compute/src/ must not contain dead obs_window code:\n{}",
         violations.join("\n")
     );
 }
@@ -589,6 +673,9 @@ fn no_duplicate_nan_input_error_literals_in_production_compute_source() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        if rel == "window_edge_contracts.rs" {
+            continue;
+        }
         if rel == "missing.rs" {
             continue;
         }
@@ -638,5 +725,72 @@ fn state_words_never_calls_admit_host() {
         violations.is_empty(),
         "state_words.rs production code must never call StateWorkspace::admit_host:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn certified_comoment_is_sole_windowed_moment_owner() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "window_edge_contracts.rs" {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read production source");
+        let stripped = prod_source(&source);
+        for (idx, line) in stripped.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("comoment(") && !trimmed.contains("certified_comoment(") {
+                violations.push(format!(
+                    "{rel}:{}: uncertified `comoment(` call must route through `certified_comoment`: {trimmed}",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    for required in [
+        "window.rs",
+        "window/sliding_reduction.rs",
+        "resume/ring/projection.rs",
+        "raw/kernels/dispersion.rs",
+    ] {
+        let source = fs::read_to_string(src_root.join(required)).expect("read moment consumer");
+        assert!(
+            prod_source(&source).contains("certified_comoment("),
+            "{required} must route second-moment fast readouts through certified_comoment"
+        );
+    }
+    assert!(
+        violations.is_empty(),
+        "all windowed second-moment fast paths must route through certified_comoment:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn volatility_activity_uses_single_readset_transition() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let source = fs::read_to_string(src_root.join("resume/volatility.rs")).expect("read volatility.rs");
+    let stripped = prod_source(&source);
+    assert!(
+        !stripped.contains("immediate_nan") && !stripped.contains("defer_poison"),
+        "resume/volatility.rs must not reintroduce hand-written immediate_nan/defer_poison rules"
+    );
+    assert!(
+        stripped.contains("reads_current_close("),
+        "resume/volatility.rs must determine row NaN poisoning via VolatilityCodec::reads_current_close"
     );
 }

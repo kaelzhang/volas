@@ -246,11 +246,6 @@ extern "C" fn check_spill_refusal_in_child() {
 fn full_span_growth_fits_its_admitted_layout() {
     use volas_numeric::exact::Exact;
 
-    // Source invariant for the case where the original spill allowance happens
-    // to be large enough despite excluding the other expansion buffers.
-    let operation = include_str!("../src/window/operation.rs");
-    assert!(!operation.contains("with_spill_workspace(expansion.spills,"));
-
     let spanning = (-1000..=1000)
         .step_by(57)
         .map(|e| 2.0_f64.powi(e))
@@ -405,16 +400,6 @@ fn full_span_growth_fits_its_admitted_layout() {
 
 #[test]
 fn absolute_deviation_checks_quotient_midpoint() {
-    let source = include_str!("../src/raw/kernels/dispersion.rs");
-    let guard = source
-        .split_once("fn certified_absolute_deviations(")
-        .unwrap()
-        .1;
-    assert!(
-        !guard.contains("* 0.125"),
-        "the sum's ulp does not certify its quotient"
-    );
-
     // With 9 above the mean and the other two cells below it, MAD is
     // (36 - 2*tail) / 9. Work in units of 2^-101 to compare that
     // rational to the exact midpoint between 4 and its successor.

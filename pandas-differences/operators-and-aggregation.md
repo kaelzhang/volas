@@ -71,7 +71,7 @@ rounding bound and range behavior.
 ## Window aggregations (`rolling` / `expanding`): deliberate divergences
 
 The window API is pandas-aligned and differential-tested method by method
-(`test_audit_window.py`), with these deliberate departures:
+(`test_window_method_contracts.py`), with these deliberate departures:
 
 - **`sum()` / `mean()` are exact.** Each window's sum is the correctly rounded exact
   sum of its present values (`math.fsum`), however the window was reached: an

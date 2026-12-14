@@ -6,16 +6,6 @@ use volas_core::{
     ColumnOpAction, DType, MemoryBudget, TextCastCell, Tz, VolasError,
 };
 
-const PLAN: &str = include_str!("../src/column/plan.rs");
-
-/// The body of the item that starts at `signature` in `source`, up to the next item.
-fn item<'a>(source: &'a str, signature: &str) -> &'a str {
-    let start = source.find(signature).unwrap_or_else(|| panic!("{signature} is defined"));
-    let rest = &source[start..];
-    let end = rest[1..].find("\npub fn ").or_else(|| rest[1..].find("\nfn ")).map_or(rest.len(), |at| at + 1);
-    &rest[..end]
-}
-
 fn nullable_i32<const N: usize>(cells: [Option<i32>; N]) -> Column {
     let values = Buffer::from_vec(cells.iter().map(|cell| cell.unwrap_or_default()).collect());
     let valid = Validity::from_valid_iter(N, cells.iter().map(Option::is_some)).unwrap();
@@ -38,16 +28,6 @@ fn columns(new_york: bool) -> Vec<Column> {
 
 #[test]
 fn ingest_layout_has_one_fallible_owner() {
-    // No accepted-dtype table beside the cast's own rule: the plan of an ingestion asks
-    // the target, and no caller swallows its refusal as a zero price.
-    let ingest = item(PLAN, "pub fn plan_cast_unbuilt(");
-    assert!(ingest.contains(".check("), "the ingest plan asks the cast's dtype rule:\n{ingest}");
-    for table in ["DType::Bool", "DType::I32", "DType::F32", "unreadable"] {
-        assert!(!ingest.contains(table), "the ingest plan names {table} itself:\n{ingest}");
-    }
-    let column_op = item(PLAN, "pub fn plan_column_op(");
-    assert!(!column_op.contains("unwrap_or(ColumnOpAction::ZeroCopy)"), "{column_op}");
-
     let new_york = Tz::parse("America/New_York").unwrap();
     let targets = [
         CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc },
@@ -66,7 +46,13 @@ fn ingest_layout_has_one_fallible_owner() {
             match (planned, built) {
                 (Err(VolasError::DType(planned)), Err(VolasError::DType(built))) => {
                     assert_eq!(planned, built, "{at}");
-                    assert!(target.action(&col).is_err(), "{at}");
+                    assert_eq!(target.action(&col), Err(VolasError::DType(built.clone())), "{at}");
+                    // A refused ingestion is refused before any budget is asked, never swallowed as ZeroCopy.
+                    assert_eq!(
+                        col.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(0))),
+                        Err(VolasError::DType(built)),
+                        "{at}"
+                    );
                 }
                 (Ok(action), Ok(out)) => {
                     let built = target.action(&col).unwrap();
@@ -92,10 +78,23 @@ fn ingest_layout_has_one_fallible_owner() {
         let unknown = plan_cast_unbuilt(target, None, 7).unwrap();
         assert_eq!(unknown.persistent_bytes(), 7 * 8 + volas_core::ValiditySpec::Bitmap { rows: 7 }.bytes(), "{target:?}");
     }
-    // A refused ingestion is refused by its admission too, before any budget is asked.
-    let flags = Column::bool(vec![true]);
-    let target = CastTarget::Ingest { errors: volas_core::DatetimeParseErrors::Raise, nan_to_na: volas_core::FloatNaNMode::Preserve, unit: "s", format: None, tz: &Tz::Utc };
-    assert!(matches!(flags.astype_in_budget(target, &mut MemoryBudget::with_cap(Some(0))), Err(VolasError::DType(_))));
+    // Invalid epoch unit is rejected identically by unbuilt planning, target action, and execution.
+    let bad_unit = CastTarget::Ingest {
+        errors: volas_core::DatetimeParseErrors::Raise,
+        nan_to_na: volas_core::FloatNaNMode::Preserve,
+        unit: "bogus",
+        format: None,
+        tz: &Tz::Utc,
+    };
+    let ints = Column::i64(vec![1, 2]);
+    let planned_err = plan_cast_unbuilt(bad_unit, Some(DType::I64), ints.len()).unwrap_err();
+    let built_err = ints.astype(bad_unit).unwrap_err();
+    assert_eq!(planned_err, built_err);
+    assert_eq!(bad_unit.action(&ints).unwrap_err(), built_err);
+    assert_eq!(
+        ints.astype_in_budget(bad_unit, &mut MemoryBudget::with_cap(Some(0))).unwrap_err(),
+        built_err
+    );
 }
 
 /// Columns holding text-width edge values: halves, negative zero, subnormals, extremes,

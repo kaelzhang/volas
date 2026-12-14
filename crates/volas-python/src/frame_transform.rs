@@ -59,7 +59,8 @@ impl PyDataFrame {
     /// following `==` admission per column.
     pub(crate) fn isin(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let df = &self.data_view()?;
-        let source = crate::isin::prepare_isin_source(values)?;
+        let mut budget = volas_core::MemoryBudget::host_default();
+        let source = crate::isin::prepare_isin_source(values, &mut budget)?;
         let mut by_dtype = crate::cell_scalar::PerDType::<Vec<volas_core::Column>>::new();
         let probes: Vec<Vec<volas_core::Column>> = df
             .columns()
@@ -67,13 +68,14 @@ impl PyDataFrame {
             .map(|col| {
                 let dt = col.dtype();
                 by_dtype
-                    .get_or_try_init(dt, || crate::isin::admit_isin_source(dt, &source))
+                    .get_or_try_init(dt, || {
+                        crate::isin::admit_isin_source(dt, &source, &mut budget)
+                    })
                     .cloned()
             })
             .collect::<PyResult<_>>()?;
         let out = py
             .detach(|| {
-                let mut budget = volas_core::MemoryBudget::host_default();
                 let mut scope = budget.scope();
                 let mut cols = Vec::with_capacity(df.width());
                 for (col, col_probes) in df.columns().iter().zip(&probes) {

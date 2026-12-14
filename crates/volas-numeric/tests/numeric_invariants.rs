@@ -1,6 +1,6 @@
 use volas_numeric::algebra::doubled_minus_midpoint;
 use volas_numeric::ieee::mean_of_words;
-use volas_numeric::window::{SlidingCorrel, SlidingShiftedSums, SlidingWideSums};
+use volas_numeric::window::{SlidingCorrel, SlidingShiftedSums};
 
 #[test]
 fn mean_of_words_rounds_exact_when_exponent_gap_exceeds_74() {
@@ -51,24 +51,7 @@ fn sliding_correl_uses_valid_pair_count_with_nonfinite_entries() {
 }
 
 #[test]
-fn sliding_wide_sums_finite_checkpoint_rejects_nonzero_trailing_words() {
-    let mut words = [0.0; SlidingWideSums::<1>::FINITE_CHECKPOINT_WORDS];
-    words[0] = 0.0;
-    words[1] = f64::NAN;
-    words[2] = 123.0;
-    let decoded = SlidingWideSums::<1>::try_from_finite_checkpoint(3, 0, &words, None).unwrap();
-    assert!(decoded.is_none());
-
-    // Negative zero in trailing padding is also non-canonical.
-    let mut neg_zero = [0.0; SlidingWideSums::<1>::FINITE_CHECKPOINT_WORDS];
-    neg_zero[1] = -0.0;
-    let decoded_nz =
-        SlidingWideSums::<1>::try_from_finite_checkpoint(3, 0, &neg_zero, None).unwrap();
-    assert!(decoded_nz.is_none());
-}
-
-#[test]
-fn wide_words_and_checkpoints_reject_non_canonical_and_malformed_inputs() {
+fn wide_words_and_decode_unsigned_reject_non_canonical_and_malformed_inputs() {
     use volas_numeric::state_words::decode_unsigned;
     use volas_numeric::wide::Wide;
 
@@ -90,17 +73,6 @@ fn wide_words_and_checkpoints_reject_non_canonical_and_malformed_inputs() {
         assert!(!Wide::admits_words(pair), "admits_words accepted {pair:?}");
         assert!(Wide::from_words(pair).is_none(), "from_words accepted {pair:?}");
     }
-
-    // SlidingWideSums::try_from_finite_checkpoint rejects -0.0 power word inside active terms.
-    let mut neg_power = [0.0; SlidingWideSums::<1>::FINITE_CHECKPOINT_WORDS];
-    neg_power[0] = 1.0;
-    neg_power[1] = 1.5;
-    neg_power[2] = -0.0;
-    assert!(
-        SlidingWideSums::<1>::try_from_finite_checkpoint(3, 0, &neg_power, None)
-            .unwrap()
-            .is_none()
-    );
 
     // decode_unsigned rejects non-canonical / non-integer values.
     for &bad in &[-0.0, -1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, ((1u64 << 53) + 2) as f64] {

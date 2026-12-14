@@ -6,8 +6,7 @@
 //! carries the reduction options and per-column operations. Count returns the
 //! number of valid source cells as I64.
 //!
-//! Depends on `volas-core` only — a sibling of `volas-io` / `volas-directive`
-//! with no cross-sibling coupling.
+//! Depends only on `volas-core`.
 
 mod agg;
 mod cumulate;

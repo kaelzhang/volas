@@ -13,7 +13,7 @@ use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 
 use crate::align::{present, View};
 use crate::arrow_error;
-use crate::import::{column_from_imported, column_from_imported_in_budget, Imported};
+use crate::import::{column_from_imported_in_budget, map_max_bytes_error, Imported};
 use crate::ImportOptions;
 
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
@@ -573,7 +573,7 @@ pub(crate) unsafe fn column_from_c_capsules_with(
 }
 
 /// Consume live capsule payloads into a `Column`, charging directly against
-/// `budget` and reporting its real cap (ignoring `options.max_bytes` when `None`).
+/// `budget` and reporting its real cap (ignoring `options.max_bytes`).
 ///
 /// # Safety
 /// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
@@ -702,12 +702,14 @@ impl ArrowInput {
 
     /// Import the array, under the crate's ownership contract for `options.copy`.
     pub fn into_column(self, options: ImportOptions) -> Result<Column> {
-        column_from_imported(self.imported, options)
+        let mut budget = MemoryBudget::with_cap(options.max_bytes);
+        self.into_column_in_budget(options, &mut budget)
+            .map_err(|error| map_max_bytes_error(&budget, error))
     }
 
     /// Import the array under the crate's ownership contract for `options.copy`,
     /// charging directly against `budget` and reporting its real cap (ignoring
-    /// `options.max_bytes` when `None`).
+    /// `options.max_bytes`).
     pub fn into_column_in_budget(
         self,
         options: ImportOptions,

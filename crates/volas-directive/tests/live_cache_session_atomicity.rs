@@ -169,16 +169,42 @@ fn total_step(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
 
 #[test]
 fn publication_requires_a_decided_source() {
-    let publication = include_str!("../src/live/advance.rs");
-    assert!(
-        publication
-            .lines()
-            .filter(|line| line.trim_end().ends_with(".commit_staged();"))
-            .all(|line| line.trim_start().starts_with("let ")),
-        "a required staged commit must be checked"
-    );
     let mut frame = frozen(vec![3.0], vec![1.0]);
     frame.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    // Declining a staged ring step leaves endpoints unchanged; a subsequent step commits cleanly.
+    let before_ring = endpoints(&frame);
+    let declined_ring = frame.advance_computed("total", |frame, session| {
+        const LAYOUT: RingLayout = RingLayout {
+            reach: 0,
+            slots: 0,
+            kernel_words: 1,
+        };
+        fn encode(snapshot: RingSnapshot<'_>, out: &mut [f64]) -> Result<()> {
+            out[0] = snapshot.node(0).unwrap().kernel[0];
+            Ok(())
+        }
+        session.step_ring_words(
+            frame,
+            &[LAYOUT],
+            1,
+            |words, seeds| {
+                if words.len() != 1 {
+                    return None;
+                }
+                seeds[0].kernel = words;
+                Some(())
+            },
+            encode,
+            |_, ring| {
+                ring.hold_row(0)?;
+                ring.set_kernel_word(0, 0, 999.0)?;
+                Ok(None)
+            },
+        )?;
+        Ok(())
+    });
+    assert_eq!(declined_ring.unwrap(), None);
+    assert_eq!(endpoints(&frame), before_ring);
     assert_eq!(total_step(&mut frame).unwrap(), Some(Scalar::F64(7.0))); // copied committed activity
     assert_eq!(
         endpoints(&frame)
@@ -376,11 +402,12 @@ fn replay_budget_refuses_retained_anchors_before_publishing_rows() {
     let tail = Column::f64(vec![7.0]);
     let state = volas_compute::StateWords::from_vec_in(vec![7.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let prior = volas_compute::StateWords::from_vec_in(vec![3.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let point = Checkpoint::with_state(
+    let point = Checkpoint::with_state_in(
         frame
             .checkpoint_binding("total".into(), Default::default(), 0, 2)
             .unwrap(),
         volas_compute::StateWords::from_vec_in(vec![3.0; 1024], &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        &mut volas_core::MemoryBudget::host_default(),
     )
     .unwrap();
     let publish = |frame: &mut LiveFrame, anchors, budget: &mut MemoryBudget| {

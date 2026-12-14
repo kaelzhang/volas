@@ -1,16 +1,17 @@
+use volas_core::materialization::{index_allocated_bytes, MemoryReservation};
 use volas_core::{
     AdmittedPlan, BufferKind, CombineOp, DataFrame, IndexKind, MaterializationPlan, MemoryBudget,
     PlanSlot, Result, RowGroups, Tz, VolasError,
 };
 
 use crate::agg::AggSpec;
-use crate::fold_input::{AdmittedAppend, AdmittedBar, CheckpointFold, FoldLayout};
+use crate::fold_input::{single_row_slice, AdmittedAppend, AdmittedBar, CheckpointFold, FoldLayout};
 use crate::fold_plan::{
     frame_output_floor, row_positions, words, FrameFold, FrameFoldError, GridLabels, ROLE,
 };
 use crate::time_frame::{period_key, TimeFrame};
 
-use super::{check_tz_awareness, last_timestamp};
+use super::{check_row_i64, check_tz_awareness, last_timestamp, FoldOutcome, FormingBar, FormingState};
 
 /// The running aggregate and checkpoint for an open period.
 #[derive(Clone)]
@@ -208,12 +209,22 @@ impl RunningAggregate {
     }
 
     pub(crate) fn retained_bytes(&self) -> u128 {
-        let mut total = self.current.storage_bytes();
+        let mut total = self.current.allocated_bytes();
         total = total.saturating_add(
             (self.ops.capacity() as u128)
                 .saturating_mul(std::mem::size_of::<(usize, usize, CombineOp)>() as u128),
         );
         total.saturating_add(self.checkpoint.retained_bytes())
+    }
+
+    /// Conservative upper bound on [`Self::retained_bytes`] after folding one
+    /// incoming 1-row `bar` into this running aggregate.
+    pub(crate) fn step_upper_bytes(&self, bar: &DataFrame) -> u128 {
+        let width = bar.width() as u128;
+        self.retained_bytes()
+            .saturating_mul(2)
+            .saturating_add(bar.allocated_bytes().saturating_mul(2))
+            .saturating_add(width.saturating_mul(576))
     }
 
     #[cfg(test)]
@@ -302,4 +313,307 @@ pub(crate) fn materialize_new_period(
     admitted.finish();
     scope.commit();
     Ok((next_open, new_row, next_agg))
+}
+
+/// Conservative upper bound on `dst.allocated_bytes()` after appending `incoming`
+/// (covering geometric doubling, CoW splits of shared columns, and validity
+/// bitmap materialization).
+pub(crate) fn frame_append_upper_bytes(dst: &DataFrame, incoming: &DataFrame) -> u128 {
+    let new_n = dst.height().saturating_add(incoming.height()).max(4) as u128;
+    let width = dst.width() as u128;
+    let bitmap_upper = new_n.div_ceil(64).saturating_mul(16);
+    let min_fixed = new_n.saturating_mul(8);
+    let dst_cols_sum: u128 = dst
+        .columns()
+        .iter()
+        .fold(0u128, |acc, col| acc.saturating_add(col.allocated_bytes()));
+    let dst_total = dst_cols_sum.saturating_add(index_allocated_bytes(dst.index()));
+    let inc_cols_sum: u128 = incoming
+        .columns()
+        .iter()
+        .fold(0u128, |acc, col| acc.saturating_add(col.allocated_bytes()));
+    let inc_total = inc_cols_sum.saturating_add(index_allocated_bytes(incoming.index()));
+    dst_total
+        .saturating_mul(2)
+        .max(width.saturating_add(1).saturating_mul(min_fixed))
+        .saturating_add(inc_total.saturating_mul(2))
+        .saturating_add(width.saturating_mul(bitmap_upper.saturating_add(64)))
+}
+
+impl FormingBar {
+    /// Single admit-before-publish reservation owner for [`FormingBar`].
+    ///
+    /// Admits `upper_bytes` on `budget` before running `op`, then infallibly
+    /// shrinks the reservation to `self.retained_bytes()`. On any error from
+    /// admission or `op`, `self.reservation` and `budget.committed()` are
+    /// restored unchanged (including when `self` was untracked or tracked on a
+    /// different budget).
+    pub(super) fn with_atomic_reservation<R>(
+        &mut self,
+        budget: &mut MemoryBudget,
+        rows: usize,
+        upper_bytes: u128,
+        role: &'static str,
+        op: impl FnOnce(&mut Self, &mut MemoryBudget) -> Result<R>,
+    ) -> Result<R> {
+        if self.reservation.is_tracked_by(budget) {
+            let prev_bytes = self.reservation.bytes();
+            if upper_bytes > prev_bytes {
+                self.reservation
+                    .try_resize(budget, rows, upper_bytes, role)?;
+            }
+            match budget.transient(|scope| op(self, scope)) {
+                Ok(out) => {
+                    let final_bytes = self.retained_bytes();
+                    debug_assert!(
+                        final_bytes <= self.reservation.bytes(),
+                        "FormingBar retained_bytes ({final_bytes}) exceeded pre-admitted upper bound ({})",
+                        self.reservation.bytes()
+                    );
+                    self.reservation.shrink_to(final_bytes);
+                    Ok(out)
+                }
+                Err(err) => {
+                    self.reservation.shrink_to(prev_bytes);
+                    Err(err)
+                }
+            }
+        } else {
+            let mut next_res = MemoryReservation::try_reserve(budget, rows, upper_bytes, role)?;
+            match budget.transient(|scope| op(self, scope)) {
+                Ok(out) => {
+                    let final_bytes = self.retained_bytes();
+                    debug_assert!(
+                        final_bytes <= next_res.bytes(),
+                        "FormingBar retained_bytes ({final_bytes}) exceeded pre-admitted upper bound ({})",
+                        next_res.bytes()
+                    );
+                    next_res.shrink_to(final_bytes);
+                    self.reservation = next_res;
+                    Ok(out)
+                }
+                Err(err) => {
+                    drop(next_res);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Admit `next_state`'s exact retained bytes on `budget` before publishing it.
+    pub(super) fn commit_state(
+        &mut self,
+        next_state: FormingState,
+        budget: &mut MemoryBudget,
+    ) -> Result<()> {
+        let rows = next_state.rows();
+        let after = next_state.retained_bytes();
+        self.with_atomic_reservation(budget, rows, after, "forming bar", |this, _| {
+            this.state = next_state;
+            Ok(())
+        })
+    }
+
+    /// Conservative upper bound on [`Self::retained_bytes`] after folding one
+    /// incoming 1-row `incoming` bar into this forming bar.
+    pub(crate) fn in_place_step_upper_bytes(&self, incoming: &DataFrame) -> u128 {
+        match &self.state {
+            FormingState::Open {
+                bars, aggregate, ..
+            } => {
+                let bars_upper = frame_append_upper_bytes(bars, incoming);
+                let agg_upper = match aggregate {
+                    Some(agg) => agg.step_upper_bytes(incoming),
+                    None => {
+                        let width = bars.width() as u128;
+                        let ops_bytes = width
+                            .saturating_mul(std::mem::size_of::<(usize, usize, CombineOp)>() as u128);
+                        bars.allocated_bytes()
+                            .saturating_mul(2)
+                            .saturating_add(incoming.allocated_bytes().saturating_mul(3))
+                            .saturating_add(ops_bytes)
+                            .saturating_add(width.saturating_mul(1536))
+                            .saturating_add(256)
+                    }
+                };
+                bars_upper.saturating_add(agg_upper)
+            }
+            FormingState::EmptySeed(_) | FormingState::Unseeded => {
+                let width = incoming.width() as u128;
+                let ops_bytes = width
+                    .saturating_mul(std::mem::size_of::<(usize, usize, CombineOp)>() as u128);
+                incoming
+                    .allocated_bytes()
+                    .saturating_mul(4)
+                    .saturating_add(ops_bytes)
+                    .saturating_add(width.saturating_mul(1536))
+                    .saturating_add(256)
+            }
+        }
+    }
+
+    pub(super) fn fold_bar_in_place(
+        &mut self,
+        bar: &DataFrame,
+        row: usize,
+        budget: &mut MemoryBudget,
+        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
+        on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
+    ) -> Result<FoldOutcome> {
+        budget.transient(|scope| {
+            if row >= bar.height() {
+                self.validate_fine_bar(bar, scope)?;
+                volas_core::bounds::check_pos(row, bar.height(), "forming bar row")?;
+            }
+            let single = single_row_slice(bar, row, scope)?;
+            if !matches!(self.state, FormingState::Open { .. }) {
+                scope.mark_transient();
+                let (next_state, new_row) =
+                    self.stage_first_bar_inner(&single, None, scope, check_i64)?;
+                self.state = next_state;
+                drop(single);
+                return Ok(FoldOutcome::Updated {
+                    row: new_row,
+                    replaced_last_fine: false,
+                });
+            }
+            let FormingState::Open {
+                bars: open_bars,
+                key: open_key,
+                aggregate,
+                layout: held_layout,
+            } = &self.state
+            else {
+                unreachable!("checked Open above");
+            };
+            let open_key = *open_key;
+            let has_aggregate = aggregate.is_some();
+            let tz = open_bars.index().tz();
+            let last_ts = last_timestamp(open_bars)?;
+            let mut layout = held_layout.clone();
+            let admitted = FoldLayout::admit_cached(
+                &mut layout,
+                open_bars,
+                &single,
+                |n| self.spec.op_for(n),
+                self.spec.reduction_options(),
+                scope,
+            )?;
+            scope.mark_transient();
+            let proof = admitted.bar()?;
+            let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
+            let key = timed.key();
+            let out = if key > open_key && timed.timestamp() > last_ts {
+                let (next_state, new_row) =
+                    self.stage_rollover(&proof, &timed, scope, check_i64, on_rollover)?;
+                self.state = next_state;
+                FoldOutcome::RolledOver {
+                    closed_key: open_key,
+                    new_row,
+                }
+            } else if key != open_key {
+                return Err(VolasError::Value(
+                    "period aggregate push requires an increasing bar in the same period, or a re-send of its latest timestamp"
+                        .into(),
+                ));
+            } else if !has_aggregate && timed.timestamp() == last_ts {
+                let mut corrected = open_bars.try_clone()?;
+                let append = proof.prepare_append(&mut corrected)?;
+                let replaced_last_fine = append.replaces();
+                append.reserve(scope)?.land();
+                let agg = RunningAggregate::new_in_budget(
+                    &corrected,
+                    &self.spec,
+                    self.time_frame,
+                    &tz,
+                    scope,
+                )?;
+                let out_row = agg.current().try_clone()?;
+                check_row_i64(&out_row, check_i64)?;
+                self.state = FormingState::Open {
+                    bars: corrected,
+                    key: open_key,
+                    aggregate: Some(agg),
+                    layout: None,
+                };
+                FoldOutcome::Updated {
+                    row: out_row,
+                    replaced_last_fine,
+                }
+            } else {
+                let FormingState::Open {
+                    bars: open_bars,
+                    aggregate,
+                    ..
+                } = &mut self.state
+                else {
+                    unreachable!("checked Open above");
+                };
+                let mut new_agg = if aggregate.is_none() {
+                    Some(RunningAggregate::new_in_budget(
+                        open_bars,
+                        &self.spec,
+                        self.time_frame,
+                        &tz,
+                        scope,
+                    )?)
+                } else {
+                    None
+                };
+                let target_agg = new_agg
+                    .as_mut()
+                    .or(aggregate.as_mut())
+                    .expect("initialized above");
+                let append = proof.prepare_append(open_bars)?;
+                let replaced_last_fine = append.replaces();
+                let out_row =
+                    target_agg.publish_bar_checked(append, &timed, last_ts, scope, check_i64)?;
+                if let Some(agg) = new_agg {
+                    *aggregate = Some(agg);
+                }
+                FoldOutcome::Updated {
+                    row: out_row,
+                    replaced_last_fine,
+                }
+            };
+            drop(admitted);
+            self.set_layout(layout);
+            drop(single);
+            Ok(out)
+        })
+    }
+
+    pub(super) fn stage_rollover(
+        &self,
+        proof: &AdmittedBar<'_, '_>,
+        timed: &TimedBar<'_, '_, '_, '_>,
+        budget: &mut MemoryBudget,
+        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
+        on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
+    ) -> Result<(FormingState, DataFrame)> {
+        let (index_name, prev_row) = match &self.state {
+            FormingState::Open {
+                bars, aggregate, ..
+            } => (
+                bars.index().name(),
+                aggregate.as_ref().map(RunningAggregate::current),
+            ),
+            _ => unreachable!("rollover requires an open period"),
+        };
+        let mut scope = budget.scope();
+        let (next_open, new_row, next_agg) =
+            materialize_new_period(proof, timed, index_name, &mut scope)?;
+        check_row_i64(&new_row, check_i64)?;
+        if let Some(prev_row) = prev_row {
+            on_rollover(prev_row, &mut scope)?;
+        }
+        scope.commit();
+        let next_state = FormingState::Open {
+            bars: next_open,
+            key: timed.key(),
+            aggregate: Some(next_agg),
+            layout: None,
+        };
+        Ok((next_state, new_row))
+    }
 }

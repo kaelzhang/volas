@@ -8,7 +8,7 @@ use crate::missing::WindowClass;
 use crate::raw::exact_average::Numerator;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
-use volas_numeric::exact::{comoment, Csum, SliceSum};
+use volas_numeric::exact::{certified_comoment, Csum, SliceSum};
 use volas_numeric::wide::Wide;
 use volas_numeric::window::{
     variance_from_moment, PairStatistic, SlidingPairState, SlidingPowerState, UnanchoredVariance,
@@ -619,14 +619,17 @@ impl<'a> SlidingReduction<'a> {
             };
             let n = this.present;
             let nf = n as f64;
-            let moment = comoment(nf, narrow[0].words(), narrow[0].words(), &narrow[1..]);
             let finish = |value: f64| match this.reduction {
                 Reduction::Sem { .. } => (value / nf).sqrt(),
                 Reduction::Std { .. } => value.sqrt(),
                 _ => value,
             };
-            if narrow.iter().all(Csum::is_exact) && volas_numeric::ieee::trusted(moment) {
-                return Ok(finish(moment / (nf * (n - ddof) as f64)));
+            if narrow.iter().all(Csum::is_exact) {
+                if let Some(moment) = certified_comoment(nf, narrow[0].words(), narrow[0].words(), &narrow[1..]) {
+                    if volas_numeric::ieee::trusted(moment) {
+                        return Ok(finish(moment / (nf * (n - ddof) as f64)));
+                    }
+                }
             }
             let moment = recovery.borrow_mut().read(
                 &this.rows,

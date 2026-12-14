@@ -369,5 +369,4 @@ fn wide_channels_retire_missing_rows_independently() {
     assert_eq!(wide.try_values().unwrap()[1], 4.0);
     wide.try_step_values(2, |i| data[i]).unwrap();
     assert_eq!(wide.try_values().unwrap(), [6.0, 8.0]);
-    assert!(SlidingWideSums::<'static, 1>::try_from_finite_checkpoint(2, 3, &[], None).unwrap().is_none());
 }

@@ -548,6 +548,11 @@ impl StateBuffer {
         self.0.identity() == other.0.identity()
     }
 
+    #[inline]
+    pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
+        budget.state_bytes(&self.0)
+    }
+
     pub(super) fn can_step_words(&mut self) -> bool {
         match self.0.get_mut() {
             Some(StateStorage::WordSession(_)) => true,

@@ -41,7 +41,7 @@ pub(crate) fn checkpoint_raw_start(node: &Ast, point: &Checkpoint) -> volas_core
 pub(crate) fn boundary_checkpoint(frame: &LiveFrame, name: &str, start: usize) -> volas_core::Result<Option<Checkpoint>> {
     if start > frame.frame().height() { return Ok(None); }
     let Some(at) = (frame.origin() + start).checked_sub(1) else { return Ok(None); };
-    checkpoint_for_retention(frame, name, at, frame.origin() + start)
+    checkpoint_for_retention_in(frame, name, at, frame.origin() + start, &mut volas_core::MemoryBudget::host_default())
 }
 
 #[cfg(test)]
@@ -54,23 +54,23 @@ fn replay_boundary_declines_a_start_past_the_frame() {
 
 /// The carried states of recursive cached column `name` as of `frame`'s rows `end - 1` and
 /// `end - 2` (the latter when there is one), replayed from the nearest point of its
-/// history before them the frame keeps ([`checkpoint_at`]) — what a selection ending
+/// history before them the frame keeps ([`checkpoint_at_in`]) — what a selection ending
 /// before its source's last row continues the column from. `Ok(None)` when they cannot be
 /// replayed, or that point is more than `ANCHOR_SPACING` rows before them (the rows a
 /// write left without anchors: the column is recomputed in one pass instead).
 #[doc(hidden)]
-pub fn states_at(frame: &LiveFrame, name: &str, end: usize) -> volas_core::Result<Option<CarriedStates>> {
-    let Some((words, anchors)) = stage_states_at(frame, name, end)? else { return Ok(None); };
-    frame.keep_computed_anchors(name, anchors)?;
+pub fn states_at_in(
+    frame: &LiveFrame,
+    name: &str,
+    end: usize,
+    budget: &mut volas_core::MemoryBudget,
+) -> volas_core::Result<Option<CarriedStates>> {
+    let Some((words, anchors)) = stage_states_at_in(frame, name, end, budget)? else { return Ok(None); };
+    frame.keep_computed_anchors_in(name, anchors, budget)?;
     Ok(Some(words))
 }
 
 type StagedStates = (CarriedStates, Vec<Checkpoint>);
-
-/// Recover a slice's continuation and collect its anchors without publishing them.
-pub(crate) fn stage_states_at(frame: &LiveFrame, name: &str, end: usize) -> volas_core::Result<Option<StagedStates>> {
-    stage_states_at_in(frame, name, end, &mut volas_core::MemoryBudget::host_default())
-}
 
 pub(crate) fn stage_states_at_in(
     frame: &LiveFrame,
@@ -127,21 +127,15 @@ pub(crate) fn stage_states_at_in(
     })
 }
 
-pub fn checkpoint_at(frame: &LiveFrame, name: &str, at: usize) -> volas_core::Result<Option<Checkpoint>> {
-    let Some(keep_from) = at.checked_add(1) else { return Ok(None); };
-    checkpoint_for_retention(frame, name, at, keep_from)
-}
-
-fn checkpoint_for_retention(
-    frame: &LiveFrame, name: &str, at: usize, keep_from: usize,
+#[doc(hidden)]
+pub fn checkpoint_at_in(
+    frame: &LiveFrame,
+    name: &str,
+    at: usize,
+    budget: &mut volas_core::MemoryBudget,
 ) -> volas_core::Result<Option<Checkpoint>> {
-    checkpoint_for_retention_in(
-        frame,
-        name,
-        at,
-        keep_from,
-        &mut volas_core::MemoryBudget::host_default(),
-    )
+    let Some(keep_from) = at.checked_add(1) else { return Ok(None); };
+    checkpoint_for_retention_in(frame, name, at, keep_from, budget)
 }
 
 pub(crate) fn stage_checkpoint_for_retention_in(
@@ -192,8 +186,13 @@ pub(crate) fn checkpoint_for_retention_in(
 }
 
 #[doc(hidden)]
-pub fn stage_checkpoint_at(frame: &LiveFrame, name: &str, at: usize) -> volas_core::Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
-    replayed(frame, name, |history, budget| {
+pub fn stage_checkpoint_at_in_budget(
+    frame: &LiveFrame,
+    name: &str,
+    at: usize,
+    budget: &mut volas_core::MemoryBudget,
+) -> volas_core::Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
+    replayed_in(frame, name, budget, |history, budget| {
         let ws = budget.workspace("checkpoint replay");
         history.stage_at_in_budget(Frame::live(history.rows.as_ref(), &ws), at, budget)
     })
@@ -209,10 +208,6 @@ pub(crate) fn stage_checkpoint_at_in(
     }
     let ready = Replayed { history, rows: FrameRows::Borrowed(frame), kept };
     ready.stage_at_in_budget(rows, at, budget)
-}
-
-fn replayed<R>(frame: &LiveFrame, name: &str, f: impl FnOnce(&Replayed<'_>, &mut volas_core::MemoryBudget) -> volas_core::Result<Option<R>>) -> volas_core::Result<Option<R>> {
-    replayed_in(frame, name, &mut volas_core::MemoryBudget::host_default(), f)
 }
 
 fn replayed_in<R>(
@@ -295,7 +290,7 @@ impl Replayed<'_> {
         let mut budget = volas_core::MemoryBudget::host_default();
         let ws = budget.workspace("checkpoint replay");
         let Some((point, anchors)) = self.stage_at_in_budget(Frame::live(self.rows.as_ref(), &ws), at, &mut budget)? else { return Ok(None); };
-        self.history.frame.keep_computed_anchors(self.history.name, anchors)?;
+        self.history.frame.keep_computed_anchors_in(self.history.name, anchors, &mut budget)?;
         Ok(Some(point))
     }
 
@@ -541,7 +536,7 @@ mod cache_policy_tests {
         let text = "mavp:2,16,1@close,p";
         let node = crate::parse(text).unwrap();
         let mut source = closes(1600, 17);
-        source.set_data_column("p", Column::f64(vec![3.0; 1600]), 0).unwrap();
+        source.set_data_column_in("p", Column::f64(vec![3.0; 1600]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         crate::frame_runtime::PreparedCache::prepare(&source, &node, text, 0, Default::default())
             .unwrap().publish(&mut source).unwrap();
 
@@ -572,6 +567,23 @@ mod checkpoint_sharing_tests {
     use super::*;
     use crate::checkpoint_fixtures::{binding, retained, with_origin};
     use volas_core::{Column, MemoryBudget, VolasError};
+
+    fn checkpoint_at(frame: &LiveFrame, name: &str, at: usize) -> volas_core::Result<Option<Checkpoint>> {
+        checkpoint_at_in(frame, name, at, &mut MemoryBudget::host_default())
+    }
+
+    fn states_at(frame: &LiveFrame, name: &str, end: usize) -> volas_core::Result<Option<CarriedStates>> {
+        states_at_in(frame, name, end, &mut MemoryBudget::host_default())
+    }
+
+    fn checkpoint_for_retention(
+        frame: &LiveFrame,
+        name: &str,
+        at: usize,
+        keep_from: usize,
+    ) -> volas_core::Result<Option<Checkpoint>> {
+        checkpoint_for_retention_in(frame, name, at, keep_from, &mut MemoryBudget::host_default())
+    }
 
     #[test]
     fn a_retained_mavp_point_can_recover_an_endpoint_that_lost_its_raw_prefix() {
@@ -675,7 +687,7 @@ mod checkpoint_sharing_tests {
         let values = Column::f64(vec![1.0; frame.height()]);
         crate::checkpoint_fixtures::install_words(&mut frame, "ema:5", &node, values, [None, None], Vec::new());
         frame.set_computed_checkpoint("ema:5", Ok(saved)).unwrap();
-        replayed(&frame, "ema:5", |history, budget| {
+        replayed_in(&frame, "ema:5", &mut volas_core::MemoryBudget::host_default(), |history, budget| {
             let ws = budget.workspace("test");
             let nearest = history.nearest_in(Frame::live(history.rows.as_ref(), &ws).with_proof(&frame), 600)?.unwrap();
             assert!(std::ptr::eq(&*nearest, frame.computed_checkpoint("ema:5").unwrap()));
@@ -696,9 +708,9 @@ mod checkpoint_sharing_tests {
                 vec![volas_core::Column::f64(close.clone()), volas_core::Column::f64(vec![4.0; 40])], None).unwrap();
             let node = crate::parse(text).unwrap();
             let mut frame = LiveFrame::new(source.clone()).unwrap();
-            frame.set_data_column(text, crate::execute(&source, &node, Default::default()).unwrap(),
+            frame.set_data_column_in(text, crate::execute(&source, &node, Default::default()).unwrap(),
                     0,
-                ).unwrap();
+                 &mut volas_core::MemoryBudget::host_default()).unwrap();
             frame.set_computed(text, (*node).clone(), crate::lookback::reach(&node)).unwrap();
             assert!(checkpoint_at(&frame, text, 30).unwrap().is_some(), "{text}");
             for at in [40, 41, usize::MAX - 1, usize::MAX] {

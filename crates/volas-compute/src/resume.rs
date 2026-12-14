@@ -27,7 +27,6 @@ mod ema_oscillator;
 mod kernel;
 mod mavp;
 pub use mavp::{MavpQuote, MavpSource, MavpStepQuote};
-pub mod obs_window;
 mod pipeline;
 mod ring;
 mod smoothing;
@@ -540,14 +539,6 @@ impl IndicatorCodec {
         self.require_state(state)?;
         self.check_live_step(state, workspace)?;
         into_step_outcome(state.step_input(absolute, RowInput::Scalars(values), clock, workspace))
-    }
-
-    /// Advance a kernel with no rolling layout, using caller-owned checkpoint storage.
-    ///
-    /// The current words are read-only and any error leaves the candidate untouched.
-    pub fn advance_words(&self, current: &[f64], candidate: &mut [f64], absolute: usize,
-        values: &[Option<f64>], clock: Clock, workspace: &AdmittedWorkspace) -> Result<StepOutcome> {
-        into_step_outcome(self.advance_input_words(current, candidate, absolute, RowInput::Values(values), clock, workspace))
     }
 
     /// Advance borrowed words from native numeric slots without eager float conversion.

@@ -11,7 +11,7 @@ use volas_core::{
 };
 
 use crate::agg::AggSpec;
-use crate::fold_input::{single_row_slice, AdmittedBar, FoldLayout};
+use crate::fold_input::{single_row_slice, FoldLayout};
 use crate::time_frame::{period_key, TimeFrame};
 
 /// Outcome of folding a single fine bar into a [`FormingBar`].
@@ -57,7 +57,10 @@ mod tests;
 #[cfg(test)]
 mod tests_budget;
 
-pub(crate) use aggregate::{materialize_new_period, RunningAggregate, RunningAggregatePlan, TimedBar};
+pub(crate) use aggregate::{
+    frame_append_upper_bytes, materialize_new_period, RunningAggregate, RunningAggregatePlan,
+    TimedBar,
+};
 use validate::{
     validate_empty_raw_seed_input, validate_open_bars_input, validate_seeded_grid_input,
 };
@@ -75,6 +78,27 @@ pub(super) enum FormingState {
     },
 }
 
+impl FormingState {
+    pub(super) fn rows(&self) -> usize {
+        match self {
+            FormingState::Open { bars, .. } => bars.height(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn retained_bytes(&self) -> u128 {
+        match self {
+            FormingState::Unseeded => 0,
+            FormingState::EmptySeed(seed) => seed.allocated_bytes(),
+            FormingState::Open {
+                bars, aggregate, ..
+            } => bars
+                .allocated_bytes()
+                .saturating_add(aggregate.as_ref().map_or(0, RunningAggregate::retained_bytes)),
+        }
+    }
+}
+
 /// Single aggregate root for a live forming OHLCV period.
 ///
 /// Owns the target [`TimeFrame`], per-column [`AggSpec`], and a closed
@@ -87,8 +111,24 @@ pub struct FormingBar {
     reservation: MemoryReservation,
 }
 
-impl Clone for FormingBar {
-    fn clone(&self) -> Self {
+impl FormingBar {
+    /// Clone this forming bar and reserve its capacity-based retained bytes on `budget`.
+    ///
+    /// # Errors
+    /// Returns an error if `budget` refuses the clone's retained bytes.
+    pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
+        let rows = self.state.rows();
+        let reservation =
+            MemoryReservation::try_reserve(budget, rows, self.retained_bytes(), "forming bar")?;
+        Ok(Self {
+            time_frame: self.time_frame,
+            spec: self.spec.clone(),
+            state: self.state.clone(),
+            reservation,
+        })
+    }
+
+    pub(super) fn clone_untracked(&self) -> Self {
         Self {
             time_frame: self.time_frame,
             spec: self.spec.clone(),
@@ -96,9 +136,7 @@ impl Clone for FormingBar {
             reservation: MemoryReservation::untracked(),
         }
     }
-}
 
-impl FormingBar {
     /// Build a forming bar from the fine bars of one open period within `budget`.
     /// Reserves the forming bar's retained resident bytes on `budget`.
     ///
@@ -115,19 +153,24 @@ impl FormingBar {
         let aggregate = budget.transient(|scope| {
             RunningAggregate::new_in_budget(&bars, &spec, tf, &tz, scope)
         })?;
-        let mut fb = Self {
+        let state = FormingState::Open {
+            bars,
+            key,
+            aggregate: Some(aggregate),
+            layout: None,
+        };
+        let reservation = MemoryReservation::try_reserve(
+            budget,
+            state.rows(),
+            state.retained_bytes(),
+            "forming bar",
+        )?;
+        Ok(Self {
             time_frame: tf,
             spec,
-            state: FormingState::Open {
-                bars,
-                key,
-                aggregate: Some(aggregate),
-                layout: None,
-            },
-            reservation: MemoryReservation::untracked(),
-        };
-        fb.sync_reservation(budget)?;
-        Ok(fb)
+            state,
+            reservation,
+        })
     }
 
     /// Build a forming bar from already-cumulated parts (either open fine bars
@@ -376,9 +419,9 @@ impl FormingBar {
     }
 
     /// Fold fine bar `bar[row]` into this forming period (updating in place or
-    /// rolling over to a later period). Commits the signed net change in retained
-    /// bytes to `budget` (refunding released bytes on rollover). On any error,
-    /// `self` and `budget` are unchanged.
+    /// rolling over to a later period). Admits the updated capacity-based
+    /// retained reservation on `budget` before publishing (refunding released
+    /// bytes on rollover). On any error, `self` and `budget` are unchanged.
     ///
     /// # Errors
     /// Returns an error on out-of-bounds row, schema/order mismatch, overflow, or budget refusal.
@@ -398,7 +441,17 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
     ) -> Result<FoldOutcome> {
-        self.fold_bar_inner(bar, row, budget, false, &mut |_, _| Ok(()), on_rollover)
+        self.fold_bar_in_place(bar, row, budget, &mut |_, _| Ok(()), on_rollover)
+    }
+
+    pub(super) fn fold_bar_untracked(
+        &mut self,
+        bar: &DataFrame,
+        row: usize,
+        budget: &mut MemoryBudget,
+        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
+    ) -> Result<FoldOutcome> {
+        self.fold_bar_in_place(bar, row, budget, check_i64, |_, _| Ok(()))
     }
 
     pub(crate) fn fold_bar_checked(
@@ -408,121 +461,129 @@ impl FormingBar {
         budget: &mut MemoryBudget,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<FoldOutcome> {
-        self.fold_bar_inner(bar, row, budget, true, check_i64, |_, _| Ok(()))
-    }
-
-    fn fold_bar_inner(
-        &mut self,
-        bar: &DataFrame,
-        row: usize,
-        budget: &mut MemoryBudget,
-        settle_net: bool,
-        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
-        on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
-    ) -> Result<FoldOutcome> {
-        self.with_open_bar_step(
-            bar,
-            row,
-            budget,
-            settle_net,
-            check_i64,
-            |new_row| FoldOutcome::Updated {
+        if !matches!(self.state, FormingState::Open { .. }) {
+            let (next_state, new_row) = budget.transient(|scope| -> Result<_> {
+                if row >= bar.height() {
+                    self.validate_fine_bar(bar, scope)?;
+                    volas_core::bounds::check_pos(row, bar.height(), "forming bar row")?;
+                }
+                let single = single_row_slice(bar, row, scope)?;
+                scope.mark_transient();
+                let staged = self.stage_first_bar_inner(&single, None, scope, check_i64)?;
+                drop(single);
+                Ok(staged)
+            })?;
+            self.commit_state(next_state, budget)?;
+            return Ok(FoldOutcome::Updated {
                 row: new_row,
                 replaced_last_fine: false,
-            },
-            |this, open_key, tz, last_ts, proof, timed, scope, check_i64| {
-                let key = timed.key();
-                let has_aggregate = matches!(
-                    &this.state,
-                    FormingState::Open {
-                        aggregate: Some(_),
-                        ..
-                    }
-                );
-                if key > open_key && timed.timestamp() > last_ts {
-                    let new_row =
-                        this.commit_rollover(proof, timed, scope, check_i64, on_rollover)?;
-                    Ok(FoldOutcome::RolledOver {
+            });
+        }
+
+        #[allow(clippy::large_enum_variant)]
+        enum OpenPlan {
+            Stage(FormingState, FoldOutcome),
+            InPlace { rows: usize, upper: u128 },
+        }
+
+        let plan = budget.transient(|scope| -> Result<OpenPlan> {
+            if row >= bar.height() {
+                self.validate_fine_bar(bar, scope)?;
+                volas_core::bounds::check_pos(row, bar.height(), "forming bar row")?;
+            }
+            let single = single_row_slice(bar, row, scope)?;
+            let FormingState::Open {
+                bars: open_bars,
+                key: open_key,
+                aggregate,
+                layout: held_layout,
+            } = &self.state
+            else {
+                unreachable!("checked Open above");
+            };
+            let open_key = *open_key;
+            let has_aggregate = aggregate.is_some();
+            let tz = open_bars.index().tz();
+            let last_ts = last_timestamp(open_bars)?;
+            let mut layout = held_layout.clone();
+            let admitted = FoldLayout::admit_cached(
+                &mut layout,
+                open_bars,
+                &single,
+                |n| self.spec.op_for(n),
+                self.spec.reduction_options(),
+                scope,
+            )?;
+            scope.mark_transient();
+            let proof = admitted.bar()?;
+            let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
+            let key = timed.key();
+            if key > open_key && timed.timestamp() > last_ts {
+                let (next_state, new_row) =
+                    self.stage_rollover(&proof, &timed, scope, &mut *check_i64, |_, _| Ok(()))?;
+                return Ok(OpenPlan::Stage(
+                    next_state,
+                    FoldOutcome::RolledOver {
                         closed_key: open_key,
                         new_row,
-                    })
-                } else if key != open_key {
-                    Err(VolasError::Value(
-                        "period aggregate push requires an increasing bar in the same period, or a re-send of its latest timestamp"
-                            .into(),
-                    ))
-                } else if !has_aggregate && timed.timestamp() == last_ts {
-                    let FormingState::Open {
-                        bars: open_bars, ..
-                    } = &this.state
-                    else {
-                        unreachable!("checked Open above");
-                    };
-                    let mut corrected = open_bars.try_clone()?;
-                    let append = proof.prepare_append(&mut corrected)?;
-                    let replaced_last_fine = append.replaces();
-                    append.reserve(scope)?.land();
-                    let agg = RunningAggregate::new_in_budget(
-                        &corrected,
-                        &this.spec,
-                        this.time_frame,
-                        tz,
-                        scope,
-                    )?;
-                    let row = agg.current().try_clone()?;
-                    check_row_i64(&row, check_i64)?;
-                    this.state = FormingState::Open {
-                        bars: corrected,
-                        key: open_key,
-                        aggregate: Some(agg),
-                        layout: None,
-                    };
-                    Ok(FoldOutcome::Updated {
-                        row,
+                    },
+                ));
+            }
+            if key != open_key {
+                return Err(VolasError::Value(
+                    "period aggregate push requires an increasing bar in the same period, or a re-send of its latest timestamp"
+                        .into(),
+                ));
+            }
+            if !has_aggregate && timed.timestamp() == last_ts {
+                let mut corrected = open_bars.try_clone()?;
+                let append = proof.prepare_append(&mut corrected)?;
+                let replaced_last_fine = append.replaces();
+                append.reserve(scope)?.land();
+                let agg = RunningAggregate::new_in_budget(
+                    &corrected,
+                    &self.spec,
+                    self.time_frame,
+                    &tz,
+                    scope,
+                )?;
+                let out_row = agg.current().try_clone()?;
+                check_row_i64(&out_row, &mut *check_i64)?;
+                let next_state = FormingState::Open {
+                    bars: corrected,
+                    key: open_key,
+                    aggregate: Some(agg),
+                    layout: None,
+                };
+                return Ok(OpenPlan::Stage(
+                    next_state,
+                    FoldOutcome::Updated {
+                        row: out_row,
                         replaced_last_fine,
-                    })
-                } else {
-                    let FormingState::Open {
-                        bars: open_bars,
-                        aggregate,
-                        ..
-                    } = &mut this.state
-                    else {
-                        unreachable!("checked Open above");
-                    };
-                    let mut new_agg = if aggregate.is_none() {
-                        Some(RunningAggregate::new_in_budget(
-                            open_bars,
-                            &this.spec,
-                            this.time_frame,
-                            tz,
-                            scope,
-                        )?)
-                    } else {
-                        None
-                    };
-                    let target_agg = new_agg
-                        .as_mut()
-                        .or(aggregate.as_mut())
-                        .expect("initialized above");
-                    let append = proof.prepare_append(open_bars)?;
-                    let replaced_last_fine = append.replaces();
-                    let row = target_agg
-                        .publish_bar_checked(append, timed, last_ts, scope, check_i64)?;
-                    if let Some(agg) = new_agg {
-                        *aggregate = Some(agg);
-                    }
-                    Ok(FoldOutcome::Updated {
-                        row,
-                        replaced_last_fine,
-                    })
-                }
-            },
-        )
+                    },
+                ));
+            }
+            let rows = open_bars.height().saturating_add(1);
+            let upper = self.in_place_step_upper_bytes(proof.rows());
+            Ok(OpenPlan::InPlace { rows, upper })
+        })?;
+
+        match plan {
+            OpenPlan::Stage(next_state, outcome) => {
+                self.commit_state(next_state, budget)?;
+                Ok(outcome)
+            }
+            OpenPlan::InPlace { rows, upper } => {
+                self.with_atomic_reservation(budget, rows, upper, "forming bar", |this, scope| {
+                    this.fold_bar_in_place(bar, row, scope, check_i64, |_, _| Ok(()))
+                })
+            }
+        }
     }
 
     /// Roll over to a later period starting with `bar[row]`, returning the new coarse row.
-    /// Commits the signed net change in retained bytes to `budget` (refunding released bytes).
+    /// Admits the new period's capacity-based retained reservation on `budget` before
+    /// publishing (refunding released bytes). On any error, `self` and `budget` are unchanged.
     ///
     /// # Errors
     /// Returns an error if `bar[row]` does not open a later period, schema mismatches, or `budget` refuses.
@@ -532,49 +593,7 @@ impl FormingBar {
         row: usize,
         budget: &mut MemoryBudget,
     ) -> Result<DataFrame> {
-        self.with_open_bar_step(
-            bar,
-            row,
-            budget,
-            true,
-            &mut |_, _| Ok(()),
-            |new_row| new_row,
-            |this, open_key, _tz, last_ts, proof, timed, scope, check_i64| {
-                if timed.key() <= open_key || timed.timestamp() <= last_ts {
-                    return Err(VolasError::Value(
-                        "period aggregate restart requires a later period on the same grid".into(),
-                    ));
-                }
-                this.commit_rollover(proof, timed, scope, check_i64, |_, _| Ok(()))
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_open_bar_step<R, C: FnMut(&str, i64) -> Result<()>>(
-        &mut self,
-        bar: &DataFrame,
-        row: usize,
-        budget: &mut MemoryBudget,
-        settle_net: bool,
-        check_i64: &mut C,
-        on_first: impl FnOnce(DataFrame) -> R,
-        on_open: impl FnOnce(
-            &mut Self,
-            i64,
-            &Tz,
-            i64,
-            &crate::fold_input::AdmittedBar<'_, '_>,
-            &TimedBar,
-            &mut MemoryBudget,
-            &mut C,
-        ) -> Result<R>,
-    ) -> Result<R> {
-        if settle_net && !self.reservation.is_tracked_by(budget) {
-            let rows = self.bars().map_or(0, DataFrame::height);
-            budget.check_transient(rows, self.retained_bytes(), "forming bar")?;
-        }
-        let out = budget.transient(|scope| -> Result<R> {
+        let (next_state, new_row) = budget.transient(|scope| -> Result<_> {
             if row >= bar.height() {
                 self.validate_fine_bar(bar, scope)?;
                 volas_core::bounds::check_pos(row, bar.height(), "forming bar row")?;
@@ -582,9 +601,10 @@ impl FormingBar {
             let single = single_row_slice(bar, row, scope)?;
             if !matches!(self.state, FormingState::Open { .. }) {
                 scope.mark_transient();
-                let new_row = self.start_first_bar(&single, scope, check_i64)?;
+                let staged =
+                    self.stage_first_bar_inner(&single, None, scope, &mut |_, _| Ok(()))?;
                 drop(single);
-                return Ok(on_first(new_row));
+                return Ok(staged);
             }
             let FormingState::Open {
                 bars: open_bars,
@@ -598,7 +618,6 @@ impl FormingBar {
             let open_key = *open_key;
             let tz = open_bars.index().tz();
             let last_ts = last_timestamp(open_bars)?;
-
             let mut layout = held_layout.clone();
             let admitted = FoldLayout::admit_cached(
                 &mut layout,
@@ -611,26 +630,19 @@ impl FormingBar {
             scope.mark_transient();
             let proof = admitted.bar()?;
             let timed = TimedBar::new(&proof, self.time_frame, &tz)?;
-            let res = on_open(
-                self,
-                open_key,
-                &tz,
-                last_ts,
-                &proof,
-                &timed,
-                scope,
-                check_i64,
-            );
+            if timed.key() <= open_key || timed.timestamp() <= last_ts {
+                return Err(VolasError::Value(
+                    "period aggregate restart requires a later period on the same grid".into(),
+                ));
+            }
+            let staged =
+                self.stage_rollover(&proof, &timed, scope, &mut |_, _| Ok(()), |_, _| Ok(()))?;
             drop(admitted);
-            let out = res?;
-            self.set_layout(layout);
             drop(single);
-            Ok(out)
+            Ok(staged)
         })?;
-        if settle_net {
-            self.sync_reservation(budget)?;
-        }
-        Ok(out)
+        self.commit_state(next_state, budget)?;
+        Ok(new_row)
     }
 
     /// Bytes currently reserved by this forming bar on its budget ledger.
@@ -643,64 +655,17 @@ impl FormingBar {
         self.reservation = reservation;
     }
 
-    pub(crate) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
-        let rows = self.bars().map_or(0, DataFrame::height);
-        self.reservation
-            .try_resize(budget, rows, self.retained_bytes(), "forming bar")
-    }
-
-    /// Measured retained storage bytes of the open forming period (fine bars and
+    /// Measured retained allocated bytes of the open forming period (fine bars and
     /// running aggregate), or the empty schema seed when unopen.
-    #[doc(hidden)] pub fn retained_bytes(&self) -> u128 {
-        match &self.state {
-            FormingState::Unseeded => 0,
-            FormingState::EmptySeed(seed) => seed.storage_bytes(),
-            FormingState::Open {
-                bars, aggregate, ..
-            } => bars
-                .storage_bytes()
-                .saturating_add(aggregate.as_ref().map_or(0, RunningAggregate::retained_bytes)),
-        }
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> u128 {
+        self.state.retained_bytes()
     }
 
-    fn set_layout(&mut self, next: Option<FoldLayout>) {
+    pub(super) fn set_layout(&mut self, next: Option<FoldLayout>) {
         if let FormingState::Open { layout, .. } = &mut self.state {
             *layout = next;
         }
-    }
-
-    fn commit_rollover(
-        &mut self,
-        proof: &AdmittedBar<'_, '_>,
-        timed: &TimedBar<'_, '_, '_, '_>,
-        budget: &mut MemoryBudget,
-        check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
-        on_rollover: impl FnOnce(&DataFrame, &mut MemoryBudget) -> Result<()>,
-    ) -> Result<DataFrame> {
-        let (index_name, prev_row) = match &self.state {
-            FormingState::Open {
-                bars, aggregate, ..
-            } => (
-                bars.index().name(),
-                aggregate.as_ref().map(RunningAggregate::current),
-            ),
-            _ => unreachable!("rollover requires an open period"),
-        };
-        let mut scope = budget.scope();
-        let (next_open, new_row, next_agg) =
-            materialize_new_period(proof, timed, index_name, &mut scope)?;
-        check_row_i64(&new_row, check_i64)?;
-        if let Some(prev_row) = prev_row {
-            on_rollover(prev_row, &mut scope)?;
-        }
-        scope.commit();
-        self.state = FormingState::Open {
-            bars: next_open,
-            key: timed.key(),
-            aggregate: Some(next_agg),
-            layout: None,
-        };
-        Ok(new_row)
     }
 
     /// Re-aggregate the open period's fine bars from scratch within `budget`.
@@ -720,14 +685,16 @@ impl FormingBar {
                 let row = next_agg.current().try_clone()?;
                 Ok((next_agg, row))
             })?;
-            let after = open_bars.storage_bytes().saturating_add(next_agg.retained_bytes());
+            let after = open_bars.allocated_bytes().saturating_add(next_agg.retained_bytes());
             (next_key, next_agg, row, open_bars.height(), after)
         };
-        self.reservation.try_resize(budget, rows, after, "forming bar")?;
-        if let FormingState::Open { key, aggregate, .. } = &mut self.state {
-            *key = next_key;
-            *aggregate = Some(next_agg);
-        }
+        self.with_atomic_reservation(budget, rows, after, "forming bar", |this, _| {
+            if let FormingState::Open { key, aggregate, .. } = &mut this.state {
+                *key = next_key;
+                *aggregate = Some(next_agg);
+            }
+            Ok(())
+        })?;
         Ok(row)
     }
 
@@ -843,7 +810,7 @@ impl FormingBar {
     /// Project this forming bar onto `data` (a column projection of its frame's data
     /// columns), bringing the open period's bars in line within `budget`.
     #[doc(hidden)] pub fn projected(&self, data: &DataFrame, budget: &mut MemoryBudget) -> Result<Self> {
-        let mut next = self.clone();
+        let mut next = self.clone_untracked();
         next.spec.retain_columns(data);
         budget.transient(|scope| -> Result<()> {
             let row = data
@@ -879,12 +846,15 @@ impl FormingBar {
         })
     }
 
-    /// Move the open period's bars and empty seed into `data`'s timezone using `rezone`.
+    /// Move the open period's bars and empty seed into `data`'s timezone using `rezone`
+    /// within `budget`, reserving the resulting forming bar's retained bytes on `budget`.
     /// Returns `Ok(None)` if any label of `data` or any open bar falls off the target grid.
-    #[doc(hidden)] pub fn rezoned(
+    #[doc(hidden)]
+    pub fn rezoned(
         &self,
         data: &DataFrame,
-        rezone: impl Fn(&DataFrame) -> Result<DataFrame>,
+        budget: &mut MemoryBudget,
+        rezone: impl Fn(&DataFrame, &mut MemoryBudget) -> Result<DataFrame>,
     ) -> Result<Option<Self>> {
         let IndexKind::Datetime(labels, tz) = data.index().kind() else {
             return Ok(None);
@@ -896,34 +866,47 @@ impl FormingBar {
         {
             return Ok(None);
         }
-        let state = match &self.state {
-            FormingState::Unseeded => FormingState::Unseeded,
-            FormingState::EmptySeed(seed) => FormingState::EmptySeed(rezone(seed)?),
-            FormingState::Open { bars, .. } => {
-                let Some(key) = labels.last().copied() else {
-                    return Ok(None);
-                };
-                let moved = rezone(bars)?;
-                let IndexKind::Datetime(ts, _) = moved.index().kind() else {
-                    return Ok(None);
-                };
-                if !ts.iter().all(|&t| cursor.period_start(t).ok() == Some(key)) {
-                    return Ok(None);
+        let state = budget.transient(|scope| -> Result<Option<FormingState>> {
+            match &self.state {
+                FormingState::Unseeded => Ok(Some(FormingState::Unseeded)),
+                FormingState::EmptySeed(seed) => {
+                    Ok(Some(FormingState::EmptySeed(rezone(seed, scope)?)))
                 }
-                validate_open_bars_input(&moved, &self.spec)?;
-                FormingState::Open {
-                    bars: moved,
-                    key,
-                    aggregate: None,
-                    layout: None,
+                FormingState::Open { bars, .. } => {
+                    let Some(key) = labels.last().copied() else {
+                        return Ok(None);
+                    };
+                    let moved = rezone(bars, scope)?;
+                    let IndexKind::Datetime(ts, _) = moved.index().kind() else {
+                        return Ok(None);
+                    };
+                    if !ts.iter().all(|&t| cursor.period_start(t).ok() == Some(key)) {
+                        return Ok(None);
+                    }
+                    validate_open_bars_input(&moved, &self.spec)?;
+                    Ok(Some(FormingState::Open {
+                        bars: moved,
+                        key,
+                        aggregate: None,
+                        layout: None,
+                    }))
                 }
             }
+        })?;
+        let Some(state) = state else {
+            return Ok(None);
         };
+        let reservation = MemoryReservation::try_reserve(
+            budget,
+            state.rows(),
+            state.retained_bytes(),
+            "forming bar",
+        )?;
         Ok(Some(Self {
             time_frame: self.time_frame,
             spec: self.spec.clone(),
             state,
-            reservation: MemoryReservation::untracked(),
+            reservation,
         }))
     }
 }

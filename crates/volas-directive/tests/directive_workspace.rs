@@ -4,7 +4,7 @@ use std::cell::Cell;
 use volas_compute::window;
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError, host_memory};
 use volas_directive::exec::{
-    DirectiveExecPlan, execute, execute_resume, execute_with_resident,
+    DirectiveExecPlan, execute, execute_resume, execute_with_resident_in,
     execute_with_states_and_anchors_in,
 };
 use volas_directive::{parse, spec::COMMANDS, types::Ast};
@@ -96,7 +96,7 @@ fn assert_values(got: &[f64], expected: &[f64], expr: &str) {
 }
 
 fn run_with_cap(frame: &DataFrame, node: &Ast, cap: u64) -> volas_core::Result<Column> {
-    execute_with_resident(frame, node, Default::default(), u128::from(host_memory() - cap))
+    execute_with_resident_in(frame, node, Default::default(), u128::from(host_memory() - cap), &mut MemoryBudget::host_default())
 }
 
 fn stateless_ceiling(frame: &DataFrame, node: &Ast) -> u64 {
@@ -188,18 +188,18 @@ fn window_directives_use_admitted_scratch() {
         };
         let short = ((actual + guessed) / 2).min(actual - 1);
         let (refused, measurement) = measure(|| {
-            execute_with_resident(&input, &node, pos, u128::from(host_memory() - short))
+            execute_with_resident_in(&input, &node, pos, u128::from(host_memory() - short), &mut MemoryBudget::host_default())
         });
         assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
         assert!(measurement.largest < guessed as usize, "{expr}: refusal must precede the output allocation");
-        let result = execute_with_resident(&input, &node, pos, u128::from(host_memory() - actual)).unwrap();
+        let result = execute_with_resident_in(&input, &node, pos, u128::from(host_memory() - actual), &mut MemoryBudget::host_default()).unwrap();
         let direct = request.run(source, None, &mut MemoryBudget::with_cap(Some(actual))).unwrap();
         assert!(result.equals(&direct), "{expr}");
         let got = result.as_f64().unwrap();
         assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             direct.as_f64().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{expr}");
         let (short, heap) = measure(|| {
-            execute_with_resident(&input, &node, pos, u128::from(host_memory() - (actual - 1)))
+            execute_with_resident_in(&input, &node, pos, u128::from(host_memory() - (actual - 1)), &mut MemoryBudget::host_default())
         });
         assert!(matches!(short, Err(VolasError::Memory(_))), "{expr}");
         assert!(heap.largest < guessed as usize, "{expr}");
@@ -244,7 +244,7 @@ fn observation_window_admits_compacted_buffer_for_kernel_peak() {
 
     let node = parse("median:2048").unwrap();
     let cap = u64::try_from(cap_without_overlap).unwrap();
-    let result = execute_with_resident(&input, &node, Default::default(), u128::from(host_memory() - cap));
+    let result = execute_with_resident_in(&input, &node, Default::default(), u128::from(host_memory() - cap), &mut MemoryBudget::host_default());
     assert!(
         matches!(result, Err(VolasError::Memory(_))),
         "observation-clock window must refuse a budget that cannot hold the compacted buffer and kernel peak concurrently (cap={cap})"
@@ -259,7 +259,7 @@ fn observation_window_all_missing_refuses_before_allocating() {
     let node = parse("median:37").unwrap();
     let cap = (rows * size_of::<f64>()) as u64;
     let (result, heap) = measure(|| {
-        execute_with_resident(&input, &node, Default::default(), u128::from(host_memory() - cap))
+        execute_with_resident_in(&input, &node, Default::default(), u128::from(host_memory() - cap), &mut MemoryBudget::host_default())
     });
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert!(
@@ -375,7 +375,7 @@ fn kernel_working_sets_bound_the_real_peak() {
         assert!(u128::from(cap) * 10 <= heap.peak as u128 * 11, "{expression}: peak {}, cap {cap}", heap.peak);
         assert!(matches!(run_with_cap(&data, &node, cap - 1), Err(VolasError::Memory(_))));
 
-        let cap = DirectiveExecPlan::checkpoint_capture_peak(&data, &node) as u64;
+        let cap = DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default()) as u64;
         let mut short = MemoryBudget::with_cap(Some(cap - 1));
         let (failed, failed_heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
         assert!(matches!(failed, Err(VolasError::Memory(_))), "{expression}");
@@ -408,7 +408,7 @@ fn complete_short_k_checkpoints_have_measured_bounds() {
         let data = frame(rows, false, None);
         for expr in SHORT.into_iter().chain(LONG) {
             let node = parse(expr).unwrap();
-            let ceiling = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
+            let ceiling = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
             let mut short = MemoryBudget::with_cap(Some(ceiling - 1));
             let (refused, usage) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
             assert!(matches!(refused, Err(VolasError::Memory(_))), "{expr}");
@@ -441,7 +441,7 @@ fn nonrecursive_capture_honors_uniform_width() {
     let data = frame(4096, false, None);
     for expression in ["sum:20", "ma:20", "vr:14", "cci:14"] {
         let node = parse(expression).unwrap();
-        let peak = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node)).unwrap();
+        let peak = u64::try_from(DirectiveExecPlan::checkpoint_capture_peak(&data, &node, &mut MemoryBudget::host_default())).unwrap();
         let mut short = MemoryBudget::with_cap(Some(peak - size_of::<f64>() as u64));
         let (result, heap) = measure(|| execute_with_states_and_anchors_in(&data, &node, Default::default(), &mut short));
         assert!(matches!(result, Err(VolasError::Memory(_))), "{expression}");

@@ -367,7 +367,7 @@ mod tests {
 
         // 2. Internal sum & dispersion with -inf entering and leaving, plus constant 1e200 window.
         let neg_inf_series = [1.0, f64::NEG_INFINITY, 1e200, 1e200, 1e200, 2.0];
-        let (sum_int, _) = ind::sum_pass_with_finiteness(&neg_inf_series, 2, 0, &ws).unwrap();
+        let (sum_int, _) = ind::sum_pass_with_finiteness(&neg_inf_series, 2, &ws).unwrap();
         assert_eq!(sum_int[1], f64::NEG_INFINITY);
         let sma_int = kernels::sma_internal_pass(&neg_inf_series, 2, 0, &ws).unwrap();
         assert_eq!(sma_int[1], f64::NEG_INFINITY);
@@ -920,8 +920,8 @@ mod tests {
     }
 }
 
-#[path = "window_regressions.rs"]
-mod window_regressions;
+#[path = "window_edge_contracts.rs"]
+mod window_edge_contracts;
 
 #[cfg(test)]
 mod remainder;

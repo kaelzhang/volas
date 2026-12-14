@@ -61,7 +61,7 @@ pub fn ema_state_admits(state: &[f64]) -> bool {
 }
 
 /// WMA batch pass admitted under `workspace`.
-pub fn wma_pass(data: &[f64], period: usize, _origin: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+pub fn wma_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
         return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
@@ -547,7 +547,7 @@ mod tests {
                 expected_after = next;
             }
             let ws = crate::raw::codec_test_support::workspace();
-            let values = wma_pass(&data, 2, 0, &ws).unwrap();
+            let values = wma_pass(&data, 2, &ws).unwrap();
             assert!(values.iter().all(|value| value.is_nan()));
         }
     }
@@ -580,7 +580,7 @@ mod tests {
         let ws = crate::raw::codec_test_support::workspace();
         assert!(matches!(wma_finite_in(&input, period, &ws, &zero), Err(volas_core::VolasError::Memory(_))));
         let bounded = wma_finite_in(&input, period, &ws, &admitted).unwrap();
-        let batch = wma_pass(&input, period, 0, &ws).unwrap();
+        let batch = wma_pass(&input, period, &ws).unwrap();
         assert_eq!(bounded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             batch.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
 

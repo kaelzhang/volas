@@ -218,11 +218,15 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     let renamed = forming.renamed(&mapping).unwrap();
     assert!(renamed.bars().unwrap().has_column("vol"));
 
+    let mut rezone_budget = MemoryBudget::host_default();
     let rezoned = forming
-        .rezoned(&bars, |b| b.tz_convert(Tz::Utc))
+        .rezoned(&bars, &mut rezone_budget, |b, _| b.tz_convert(Tz::Utc))
         .unwrap()
         .expect("still on grid");
     assert_eq!(rezoned.bars().unwrap().height(), 1);
+    assert_eq!(rezone_budget.committed(), rezoned.retained_bytes());
+    drop(rezoned);
+    assert_eq!(rezone_budget.committed(), 0);
 
     let fine = bar_frame(
         &["2024-01-01 00:06:00", "2024-01-01 00:10:00"],

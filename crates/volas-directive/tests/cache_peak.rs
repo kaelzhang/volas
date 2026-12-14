@@ -127,5 +127,7 @@ fn poisoned_seed_ema_cache_peak_tracks_full_recompute() {
 /// 11 periodic anchors' state words, one `StateShare<CheckpointBinding>` proof
 /// each, and 1672 bytes of fixed anchor framing.
 fn ema_anchor_allowance(anchor_words: usize) -> usize {
-    1672 + anchor_words * size_of::<f64>() + 11 * share_bytes::<CheckpointBinding>()
+    1672 + anchor_words * size_of::<f64>()
+        + 11 * share_bytes::<CheckpointBinding>()
+        + 2 * volas_core::materialization::AdmittedWorkspace::owner_bytes() as usize
 }

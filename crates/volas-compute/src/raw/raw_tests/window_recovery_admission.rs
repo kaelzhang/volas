@@ -628,7 +628,7 @@ fn pass_output_respects_workspace_cap() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        raw::wma_pass(&data, 4, 0, &tight()),
+        raw::wma_pass(&data, 4, &tight()),
         Err(VolasError::Memory(_))
     ));
 }
@@ -932,13 +932,13 @@ fn wma_pass_infinite_input_admits_output_against_workspace() {
     let line = (data.len() * size_of::<f64>()) as u64;
     assert!(
         matches!(
-            raw::wma_pass(&data, 2, 0, &workspace(line - 1)),
+            raw::wma_pass(&data, 2, &workspace(line - 1)),
             Err(VolasError::Memory(_))
         ),
         "wma_pass infinite-input path must admit output against workspace"
     );
-    let expected = raw::wma_pass(&data, 2, 0, &workspace(1 << 20)).unwrap();
-    let got = raw::wma_pass(&data, 2, 0, &workspace(line)).unwrap();
+    let expected = raw::wma_pass(&data, 2, &workspace(1 << 20)).unwrap();
+    let got = raw::wma_pass(&data, 2, &workspace(line)).unwrap();
     check_bits(&got, &expected);
 }
 

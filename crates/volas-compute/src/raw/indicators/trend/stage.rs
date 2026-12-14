@@ -3,7 +3,7 @@
 //! seeding, the existing kernel resumes over a fixed complete tail.
 use super::generic::{FiniteKind, MaKind, RecursiveKind};
 use super::ma::{wma_initial, wma_row_in, Smoothed, SmoothingCodec, WMA_STATE};
-use crate::guard::{ring_push, state_after, Order, Slide};
+use crate::guard::{state_after, Order, Slide};
 use crate::raw::kernels;
 
 mod ppo;
@@ -92,7 +92,7 @@ impl MaStage {
     ) -> volas_core::Result<Option<Vec<f64>>> {
         Ok(Some(match self.kind {
             MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, origin, workspace)?,
-            MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, origin, workspace)?,
+            MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, workspace)?,
             MaKind::Finite(FiniteKind::Trima) => {
                 super::trima_pass(data, self.period, origin, workspace)?
             }
@@ -182,7 +182,7 @@ impl MaStage {
                 wma_row_in(self.period, row, &term, state, next, Some(budget))
             }
             MaKind::Recursive(kind) if state.len() == next.len() && next.len() == kind.state_len(self.period) => {
-                Ok(kind.step_then(self.period, term(row), state, next, Some))
+                kind.step_then(self.period, term(row), state, next, budget, Some)
             }
             _ => Ok(None),
         }
@@ -197,7 +197,7 @@ impl MaStage {
     ) -> Result<Option<T>, volas_numeric::SpillExhausted> {
         debug_assert!(self.period > 0 && state.len() == self.state_len() && next.len() == state.len());
         match self.kind {
-            MaKind::Recursive(kind) => Ok(kind.step_then(self.period, term(row), state, next, then)),
+            MaKind::Recursive(kind) => kind.step_then(self.period, term(row), state, next, budget, then),
             MaKind::Finite(_) => {
                 let mut words = [0.0; super::cascade::TRIMA_STATE_WORDS];
                 let staged = &mut words[..next.len()];
@@ -210,25 +210,6 @@ impl MaStage {
     }
 
     /// One complete row of a recursive stage whose inputs its owner holds: `own` is the
-    /// stage's state without its [`carried_inputs`](Self::carried_inputs), `tail` those
-    /// inputs as of this row (the row's own value last), and `next` receives the own
-    /// words as of the row. What [`step`](Self::step) computes, without moving the
-    /// inputs through the stage's state. `None` for a finite stage or words of another
-    /// length.
-    pub fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
-        let MaKind::Recursive(kind) = self.kind else { return None;
-        };
-        let len = kind.kernel_len() + 1;
-        if self.period == 0 || own.len() != len || next.len() != len || tail.len() != self.carried_inputs() {
-            return None;
-        }
-        if !self.admits_own(own) || !tail.iter().all(|w| w.is_finite()) {
-            return None;
-        }
-        let seen = kind.seen(self.period, own[0])?;
-        kind.advance(self.period, seen, own, tail, next)
-    }
-
     /// Its state before its first row, at absolute position `origin`.
     /// The available `rows` must be enough to hold any recursive seed.
     pub fn initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
@@ -258,27 +239,6 @@ impl MaStage {
             return None;
         }
         Some(self.state_len())
-    }
-
-    /// Initialize an already reserved state of exactly this stage's width.
-    pub fn write_initial(&self, rows: usize, origin: usize, state: &mut [f64]) -> Option<()> {
-        if state.len() != self.initial_width(rows, origin)? { return None; }
-        match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => Slide::<1>::at(origin).write_state(state),
-            MaKind::Finite(FiniteKind::Trima) => super::cascade::trima_write_initial(origin, state),
-            _ => state.fill(0.0),
-        }
-        Some(())
-    }
-
-    /// Its state as a stage over a series produced one row at a time, before its first
-    /// row (at absolute position `origin`): [`initial`](Self::initial), then the
-    /// series' previous values, initially zero. The ring must fit in `rows`.
-    pub fn chained_initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
-        if self.reach() > rows { return None; }
-        let mut v = self.initial(rows, origin)?;
-        v.resize(self.chained_len(), 0.0);
-        Some(v)
     }
 
     /// The length of its state as a stage over a series produced one row at a time:
@@ -429,30 +389,6 @@ impl MaStage {
         }
     }
 
-    /// One row of the average of a series produced one row at a time — `newest` is its
-    /// value at `row` — from `state` into `next` (both [`chained_len`](Self::chained_len)
-    /// long: the stage's state, then the series' previous values, oldest first).
-    pub fn step_chained(
-        &self, row: usize, newest: f64, state: &[f64], next: &mut [f64],
-        budget: &volas_numeric::SpillBudget,
-    ) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
-        let (len, reach) = (self.state_len(), self.reach());
-        let Some(total) = len.checked_add(reach) else { return Ok(None); };
-        if state.len() != total || next.len() != state.len() {
-            return Ok(None);
-        }
-        let (own, ring) = state.split_at(len);
-        let (n_own, n_ring) = next.split_at_mut(len);
-        // the series at row j: `ring` holds rows `row-reach .. row-1`, oldest first
-        let at = |j: usize| {
-            if j == row { newest } else { ring[reach - (row - j)]
-            }
-        };
-        let Some(value) = self.step(row, at, own, n_own, budget)? else { return Ok(None); };
-        ring_push(ring, newest, n_ring);
-        Ok(Some(value))
-    }
-
     /// The state after the rows `0..n` of `term`, row 0 at absolute position `origin`.
     /// A period-sized seed is allocated only when those rows can hold it.
     pub fn state(
@@ -534,15 +470,18 @@ impl RecursiveKind {
     // [complete count (saturated), kernel..., complete tail + newest scratch].
     // The seed uses exactly the same rows and kernels as generic_ma. NaN stage
     // inputs are skipped, matching ma_typed's complete-row evaluation.
-    fn step_then<T>(self, p: usize, x: f64, state: &[f64], next: &mut [f64],
-                    then: impl FnOnce(f64) -> Option<T>) -> Option<T> {
+    fn step_then<T>(
+        self, p: usize, x: f64, state: &[f64], next: &mut [f64],
+        budget: &volas_numeric::SpillBudget,
+        then: impl FnOnce(f64) -> Option<T>,
+    ) -> Result<Option<T>, volas_numeric::SpillExhausted> {
         let head_len = 1 + self.kernel_len();
         let (own, prior) = state.split_at(head_len);
-        let seen = self.admit_own_and_tail(p, own, prior)?;
+        let Some(seen) = self.admit_own_and_tail(p, own, prior) else { return Ok(None); };
         if crate::missing::is_nan(x) {
-            let result = then(f64::NAN)?;
+            let Some(result) = then(f64::NAN) else { return Ok(None); };
             next.copy_from_slice(state);
-            return Some(result);
+            return Ok(Some(result));
         }
         let mut words = [0.0; 1 + crate::raw::indicators::MAMA_STATE_LEN];
         let staged = &mut words[..head_len];
@@ -551,33 +490,33 @@ impl RecursiveKind {
             || self.is_ema_identity(p)
             || (seen >= seed && !matches!(self, Self::Kama | Self::Mama)));
         if !needs_tail {
-            let value = self.advance(p, seen, own, &[x], staged)?;
-            let result = then(value)?;
+            let Some(value) = self.advance(p, seen, own, &[x], staged, budget)? else { return Ok(None); };
+            let Some(result) = then(value) else { return Ok(None); };
             let (head, tail) = next.split_at_mut(head_len);
             head.copy_from_slice(staged);
             tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
             tail[prior.len() - 1] = x;
-            return Some(result);
+            return Ok(Some(result));
         }
         if prior.len() <= 64 {
             let mut scratch = [0.0; 64];
             let scratch = &mut scratch[..prior.len()];
             scratch[..prior.len() - 1].copy_from_slice(&prior[1..]);
             scratch[prior.len() - 1] = x;
-            let value = self.advance(p, seen, own, scratch, staged)?;
-            let result = then(value)?;
+            let Some(value) = self.advance(p, seen, own, scratch, staged, budget)? else { return Ok(None); };
+            let Some(result) = then(value) else { return Ok(None); };
             let (head, tail) = next.split_at_mut(head_len);
             head.copy_from_slice(staged);
             tail.copy_from_slice(scratch);
-            return Some(result);
+            return Ok(Some(result));
         }
         let (head, tail) = next.split_at_mut(head_len);
         tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
         tail[prior.len() - 1] = x;
-        let value = self.advance(p, seen, own, tail, staged)?;
-        let result = then(value)?;
+        let Some(value) = self.advance(p, seen, own, tail, staged, budget)? else { return Ok(None); };
+        let Some(result) = then(value) else { return Ok(None); };
         head.copy_from_slice(staged);
-        Some(result)
+        Ok(Some(result))
     }
 
     /// One complete row from the stage's own words `own` (`[complete count, kernel…]`)
@@ -588,7 +527,10 @@ impl RecursiveKind {
         crate::guard::decode_state_count(count).filter(|&seen| seen <= self.seed_len(period))
     }
 
-    fn advance(self, p: usize, seen: usize, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
+    fn advance(
+        self, p: usize, seen: usize, own: &[f64], tail: &[f64], next: &mut [f64],
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
         let seed = self.seed_len(p);
         let kernel = &mut next[1..];
         let newest = tail[tail.len() - 1];
@@ -599,62 +541,68 @@ impl RecursiveKind {
             Smoothed::plain(newest).write_snapshot(kernel);
             newest
         } else if seen < seed {
-            self.seed(p, &tail[1..], kernel)?
+            let Some(value) = self.seed(p, &tail[1..], kernel, budget)? else { return Ok(None); };
+            value
         } else {
             let prev = &own[1..];
-            match self {
+            let stepped = match self {
                 Self::Ema => super::ema_resume_one(&[newest], p, 0, prev, kernel),
                 Self::Dema => super::dema_resume_one(&[newest], p, 0, prev, kernel),
                 Self::Tema => super::tema_resume_one(&[newest], p, 0, prev, kernel),
                 Self::T3 => super::t3_resume_one(&[newest], p, 0.7, 0, prev, kernel),
-                Self::Kama => super::kama_resume_one(tail, p, seed, prev, kernel),
+                Self::Kama => super::kama_resume_one(tail, p, seed, prev, kernel, budget)?,
                 Self::Mama => {
                     crate::raw::indicators::hilbert::mama_resume_one(tail, 0.5, 0.05, false, seed, prev, kernel)
                 }
-            }?
+            };
+            let Some(value) = stepped else { return Ok(None); };
+            value
         };
         next[0] = (seen + 1).min(seed) as f64;
-        Some(value)
+        Ok(Some(value))
     }
 
     #[cold]
     #[inline(never)]
-    fn seed(self, period: usize, data: &[f64], kernel: &mut [f64]) -> Option<f64> {
+    fn seed(
+        self, period: usize, data: &[f64], kernel: &mut [f64],
+        budget: &volas_numeric::SpillBudget,
+    ) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
         let (captured, value) = match self {
             Self::Ema => {
-                let state = super::ema_final_state(data, period)?;
-                let value = SmoothingCodec::ema(period).restore(&state)?.value();
+                let Some(state) = super::ema_final_state(data, period) else { return Ok(None); };
+                let Some(value) = SmoothingCodec::ema(period).restore(&state).map(|s| s.value()) else { return Ok(None); };
                 (state, value)
             }
             Self::Dema => {
-                let state = super::dema_final_state(data, period)?;
+                let Some(state) = super::dema_final_state(data, period) else { return Ok(None); };
                 let value = super::cascade::dema_of(state[0], state[1]);
                 (state, value)
             }
             Self::Tema => {
-                let state = super::tema_final_state(data, period)?;
+                let Some(state) = super::tema_final_state(data, period) else { return Ok(None); };
                 let value = super::cascade::tema_of(state[0], state[1], state[2]);
                 (state, value)
             }
             Self::Kama => {
-                let state = super::kama_final_state(data, period)?;
+                let Some(state) = super::kama_final_state(data, period, budget)? else { return Ok(None); };
                 let value = state[0];
                 (state, value)
             }
             Self::Mama => {
-                let state = crate::raw::indicators::hilbert::mama_final_state(data, 0.5, 0.05)?;
-                let value = crate::raw::indicators::hilbert::mama_value_from_state(&state)?;
+                let Some(state) = crate::raw::indicators::hilbert::mama_final_state(data, 0.5, 0.05) else { return Ok(None); };
+                let Some(value) = crate::raw::indicators::hilbert::mama_value_from_state(&state) else { return Ok(None); };
                 (state, value)
             }
             Self::T3 => {
-                let state = super::t3_final_state(data, period)?;
-                let arr: [f64; 6] = state.as_slice().try_into().ok()?;
+                let Some(state) = super::t3_final_state(data, period) else { return Ok(None); };
+                let Ok(arr): std::result::Result<[f64; 6], _> = state.as_slice().try_into() else { return Ok(None); };
                 let value = super::cascade::t3_of(period, 0.7, &arr);
                 (state, value)
             }
         };
         kernel.copy_from_slice(&captured);
-        Some(value)
+        Ok(Some(value))
     }
 }
 
@@ -825,20 +773,90 @@ mod leading_missing_tests {
 }
 
 #[cfg(test)]
+mod test_methods {
+    use super::*;
+    use crate::guard::ring_push;
+
+    impl MaStage {
+        pub(crate) fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
+            let MaKind::Recursive(kind) = self.kind else {
+                return None;
+            };
+            let len = kind.kernel_len() + 1;
+            if self.period == 0
+                || own.len() != len
+                || next.len() != len
+                || tail.len() != self.carried_inputs()
+            {
+                return None;
+            }
+            if !self.admits_own(own) || !tail.iter().all(|w| w.is_finite()) {
+                return None;
+            }
+            let seen = kind.seen(self.period, own[0])?;
+            let budget = volas_numeric::SpillBudget::new(0);
+            kind.advance(self.period, seen, own, tail, next, &budget).ok().flatten()
+        }
+
+        pub(crate) fn chained_initial(&self, rows: usize, origin: usize) -> Option<Vec<f64>> {
+            if self.reach() > rows {
+                return None;
+            }
+            let mut v = self.initial(rows, origin)?;
+            v.resize(self.chained_len(), 0.0);
+            Some(v)
+        }
+
+        pub(crate) fn step_chained(
+            &self,
+            row: usize,
+            newest: f64,
+            state: &[f64],
+            next: &mut [f64],
+            budget: &volas_numeric::SpillBudget,
+        ) -> Result<Option<f64>, volas_numeric::SpillExhausted> {
+            let (len, reach) = (self.state_len(), self.reach());
+            let Some(total) = len.checked_add(reach) else {
+                return Ok(None);
+            };
+            if state.len() != total || next.len() != state.len() {
+                return Ok(None);
+            }
+            let (own, ring) = state.split_at(len);
+            let (n_own, n_ring) = next.split_at_mut(len);
+            let at = |j: usize| {
+                if j == row {
+                    newest
+                } else {
+                    ring[reach - (row - j)]
+                }
+            };
+            let Some(value) = self.step(row, at, own, n_own, budget)? else {
+                return Ok(None);
+            };
+            ring_push(ring, newest, n_ring);
+            Ok(Some(value))
+        }
+    }
+}
+
+#[cfg(test)]
 mod boundary_tests {
     use super::RecursiveKind;
 
     #[test]
     fn a_recursive_seed_without_enough_values_leaves_the_kernel_untouched() {
         let mut kernel = [7.0];
-        assert_eq!(RecursiveKind::Ema.seed(2, &[1.0], &mut kernel), None);
+        let inline = volas_numeric::SpillBudget::new(0);
+        assert_eq!(RecursiveKind::Ema.seed(2, &[1.0], &mut kernel, &inline), Ok(None));
         assert_eq!(kernel, [7.0]);
     }
 
     #[test]
     fn advancing_a_stage_without_its_seeded_kernel_writes_no_words() {
         let mut next = [7.0, 8.0];
-        assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], &[1.0, 2.0, 3.0], &mut next), None);
+        let inline = volas_numeric::SpillBudget::new(0);
+        assert_eq!(RecursiveKind::Ema.advance(2, 2, &[2.0], &[1.0, 2.0, 3.0], &mut next, &inline), Ok(None));
         assert_eq!(next, [7.0, 8.0]);
     }
 

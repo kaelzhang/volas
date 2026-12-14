@@ -4,6 +4,7 @@
 
 use super::anchor_plan::AnchorPlan;
 use super::plan::{AdmittedDirective, AnchorSchedule, DirectiveExecPlan, ExecMode};
+use super::recurrence::directive_carries_continuation;
 use crate::live::{Checkpoint, CheckpointBinding};
 use crate::operands::Frame;
 use crate::types::Ast;
@@ -40,15 +41,13 @@ pub(crate) fn propagate_memory<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
-fn supported(node: &Ast) -> bool {
-    !matches!(node.continuation(), crate::types::Continuation::None)
-}
-
-pub(super) fn raw_supported(node: &Ast, options: IndicatorOptions) -> bool {
-    supported(node)
-        || (options.window_clock == volas_compute::Clock::Observations
-            && crate::lookback::history(node) == crate::spec::History::Window
-            && crate::lookback::lookback(node) > 0)
+/// Single owner: whether a bound directive may carry a raw checkpoint across
+/// head-dropping compaction, slicing, or replay. Routes clock inspection through
+/// [`super::window_context::needs_observation_prefix`] (`kernel_uses_observations`)
+/// with zero direct `window_clock ==` bypasses.
+pub(crate) fn raw_checkpoint_supported(node: &Ast, options: IndicatorOptions) -> bool {
+    directive_carries_continuation(node)
+        || super::window_context::needs_observation_prefix(node.node(), options)
 }
 
 pub(crate) fn raw_boundary_schema_changed(frame: &crate::live::LiveFrame, point: &Checkpoint) -> bool {
@@ -79,18 +78,38 @@ pub(crate) fn widen_raw_boundary(
     let mut resident = proof_bytes + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
     for (name, source) in &point.raw {
         let target = crate::operands::input_column(proof.frame(), name)?.dtype();
-        if Column::history_join_dtype(source.dtype(), target)? != target {
+        let column = if Column::history_join_dtype(source.dtype(), target)? == target {
+            let mut plan = volas_core::MaterializationPlan::new("raw checkpoint widening", source.len());
+            let cast = source.plan_lossless_cast(target, &mut plan, volas_core::Lifetime::Persistent, 0)?;
+            frame.storage().check(source.len(), resident + plan.peak_bytes())?;
+            let mut budget = frame.sub_budget(source.len())?;
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope)?;
+            let column = cast.execute(&mut admitted)?;
+            admitted.finish();
+            scope.commit();
+            column
+        } else if source.dtype() == volas_core::DType::F64 && target == volas_core::DType::I64 {
+            let mut values = frame.alloc(source.len(), "raw checkpoint exact narrowing", resident)?;
+            for row in 0..source.len() {
+                if !source.is_valid(row) {
+                    values.push(0i64);
+                    continue;
+                }
+                let v = source.get_f64(row);
+                if !v.is_finite() || v.fract() != 0.0 || v < i64::MIN as f64 || v >= 9223372036854775808.0 {
+                    return Err(VolasError::DType(format!("cannot rebind raw checkpoint column {name:?} to {target}")));
+                }
+                let narrowed = v as i64;
+                if (narrowed as f64).to_bits() != v.to_bits() && !(v == 0.0 && narrowed == 0) {
+                    return Err(VolasError::DType(format!("cannot rebind raw checkpoint column {name:?} to {target}")));
+                }
+                values.push(narrowed);
+            }
+            Column::i64_with(values, source.validity().clone())?
+        } else {
             return Err(VolasError::DType(format!("cannot widen raw checkpoint column {name:?} to {target}")));
-        }
-        let mut plan = volas_core::MaterializationPlan::new("raw checkpoint widening", source.len());
-        let cast = source.plan_lossless_cast(target, &mut plan, volas_core::Lifetime::Persistent, 0)?;
-        frame.storage().check(source.len(), resident + plan.peak_bytes())?;
-        let mut budget = frame.sub_budget(source.len())?;
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let column = cast.execute(&mut admitted)?;
-        admitted.finish();
-        scope.commit();
+        };
         resident += column.allocated_bytes();
         let mut bytes = frame.alloc(name.len(), "raw checkpoint input name", resident)?;
         bytes.extend_from_slice(name.as_bytes());
@@ -104,17 +123,19 @@ pub(crate) fn widen_raw_boundary(
     Ok(Some(boundary))
 }
 
-/// Rebind a proven state boundary preceding the held rows after a data column
-/// changes dtype. State words are dtype-independent, so the boundary keeps the
-/// exact carried state under the new schema key.
+/// Rebind a proven state boundary after a data column changes dtype.
+/// State words are dtype-independent, so the boundary keeps the exact carried
+/// state under the new schema key when `proof` proves `[since..=point.at]` is
+/// an unchanged prefix (including `lead > 0` where `frame.origin() < proof.origin()`
+/// and `resume >= 1` where `point.at >= proof.origin()`).
 pub(crate) fn rebind_state_boundary(
     frame: Frame<'_>, node: &Ast, since: usize, point: &Checkpoint,
 ) -> Result<Option<Checkpoint>> {
     let Some(words) = point.state.as_ref() else { return Ok(None); };
     let Some(proof) = frame.proof() else { return Ok(None); };
     let prior = point.binding();
-    if point.at >= frame.origin()
-        || point.at.checked_add(1) != Some(frame.origin())
+    if point.at < since
+        || point.at.checked_add(1).is_none_or(|next| next < proof.origin())
         || !proof.proves_checkpoint(prior)
     {
         return Ok(None);
@@ -131,7 +152,7 @@ pub(crate) fn rebind_state_boundary(
 
 pub fn capture(df: &DataFrame, node: &Ast, end: usize, options: IndicatorOptions) -> Result<Option<Checkpoint>> {
     let node = crate::bind::bind_for_execution(df, node)?;
-    if !supported(&node) || end == 0 || end > df.height() { return Ok(None); }
+    if !directive_carries_continuation(&node) || end == 0 || end > df.height() { return Ok(None); }
     let mut budget = MemoryBudget::host_default();
     let plan_ws = budget.workspace("directive capture");
     let plan_frame = Frame::new(df, &plan_ws).with_options(options);
@@ -217,7 +238,7 @@ fn seal_checkpoint(
 ) -> Result<Option<Checkpoint>> {
     if end == 0 || end > df.height() { return Ok(None); }
     if let Some(state) = state {
-        if !supported(node) { return Ok(None); }
+        if !directive_carries_continuation(node) { return Ok(None); }
         let binding = source_binding(df, node, since, end)?;
         super::state::validate_state_record_by(node, &binding.key, df.options(), since, &binding,
             state.len(), |i| state[i])?;
@@ -225,7 +246,7 @@ fn seal_checkpoint(
         let mut proof_budget = df.sub_budget(1)?;
         return Checkpoint::with_state_in(binding, state, &mut proof_budget).map(Some);
     }
-    if !raw_supported(node, df.options()) || !whole || since != df.origin() { return Ok(None); }
+    if !raw_checkpoint_supported(node, df.options()) || !whole || since != df.origin() { return Ok(None); }
     let mut raw: Vec<(String, Column)> = Vec::new();
     let mut resident = 0;
     let mut save = |name: &str| -> Result<()> {
@@ -303,7 +324,7 @@ pub(crate) fn checkpoints(df: &DataFrame, node: &Ast, states: Vec<(usize, StateW
 }
 
 pub(super) fn publish_checkpoints(df: Frame<'_>, node: &Ast, states: super::state::FramedBatch) -> Result<(Vec<Checkpoint>, u128)> {
-    let count = if supported(node) {
+    let count = if directive_carries_continuation(node) {
         states.iter().filter(|(end, _)| valid_checkpoint_end(df, *end)).count()
     } else { 0 };
     if count == 0 { return Ok((Vec::new(), 0)); }
@@ -330,9 +351,9 @@ fn checkpoint_words<'a>(
     df: Frame<'a>, node: &'a Ast,
     states: impl IntoIterator<Item = (usize, StateWords), IntoIter: 'a>,
 ) -> impl Iterator<Item = Result<(CheckpointBinding, StateWords)>> + 'a {
-    let supported = supported(node);
+    let carries = directive_carries_continuation(node);
     let mut key = None;
-    states.into_iter().filter(move |(end, _)| supported && valid_checkpoint_end(df, *end)).map(move |(end, state)| {
+    states.into_iter().filter(move |(end, _)| carries && valid_checkpoint_end(df, *end)).map(move |(end, state)| {
         let binding = binding_for_key(df, df.origin(), end, || {
             key.get_or_insert_with(|| {
                 df.proof().map_or_else(|| key_for_data(df.data(), node), |live| key_for(live, node))
@@ -397,7 +418,11 @@ pub(crate) fn replay_live_in(
     df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since: usize,
 ) -> Result<Option<LiveReplay>> {
     let Some(prev) = end.checked_sub(1) else { return Ok(None); };
-    let ok = if cp.state.is_none() { raw_supported(node, df.options()) } else { supported(node) };
+    let ok = if cp.state.is_none() {
+        raw_checkpoint_supported(node, df.options())
+    } else {
+        directive_carries_continuation(node)
+    };
     if !ok || !applicable(df, node, since, cp)? { return Ok(None); }
     let Some(next) = cp.at.checked_add(1) else { return Ok(None); };
     let Some(first) = next.checked_sub(df.origin()) else { return Ok(None); };
@@ -534,10 +559,15 @@ fn join_raw(
     let admitted = match marks {
         RawMarks::Periodic { at, last_row } => {
             let schedule = AnchorSchedule::new(node);
-            if schedule.next_end(raw_start, next).is_none() { return Ok(None); }
-            let stop = last_row.min(at).saturating_add(1).saturating_sub(raw_start);
-            let (ends, capture) = schedule.range(node, raw_start, raw_start, next, stop);
-            prepare(capture).admit(budget, Some(ends))?
+            if schedule.next_end(raw_start, next).is_some() {
+                let stop = last_row.min(at).saturating_add(1).saturating_sub(raw_start);
+                let (ends, capture) = schedule.range(node, raw_start, raw_start, next, stop);
+                prepare(capture).admit(budget, Some(ends))?
+            } else if crate::exec_resume::recurrence::directive_carries_continuation(node) {
+                return Ok(None);
+            } else {
+                prepare(AnchorPlan::default()).admit(budget, None::<std::iter::Empty<usize>>)?
+            }
         }
         RawMarks::Rebind(_) => {
             let (ends, capture) = AnchorSchedule::new(node).range(node, raw_start, raw_start, next, total);
@@ -612,7 +642,7 @@ pub(crate) fn replay_rebound_raw(
 fn replay_raw_pass(
     df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, marks: RawMarks,
 ) -> Result<Option<RawReplayPass>> {
-    if !raw_supported(node, df.options()) || cp.state.is_some() { return Ok(None); }
+    if !raw_checkpoint_supported(node, df.options()) || cp.state.is_some() { return Ok(None); }
     let mut budget = df.sub_budget(end)?;
     let Some(RawInputs { frame: joined, origin, held, pending: pending_end, admitted, resident }) =
         join_raw(df, node, cp, end, marks, 0, &mut budget)?
@@ -776,7 +806,11 @@ fn replay_for(
     df: Frame<'_>, node: &Ast, cp: &Checkpoint, end: usize, since: usize,
     live_bytes: u128,
 ) -> Result<Option<Replayed>> {
-    let ok = if cp.state.is_none() { raw_supported(node, df.options()) } else { supported(node) };
+    let ok = if cp.state.is_none() {
+        raw_checkpoint_supported(node, df.options())
+    } else {
+        directive_carries_continuation(node)
+    };
     if !ok || !applicable(df, node, since, cp)? { return Ok(None); }
     // the checkpoint is a caller's: its row and its rows are checked, never trusted
     let Some(next) = cp.at.checked_add(1) else { return Ok(None); };

@@ -384,7 +384,7 @@ fn exec_resume_history_uses_budgeted_checkpoint_constructors() {
 }
 
 #[test]
-fn no_internal_directive_module_cycles() {
+fn no_spec_bind_live_back_edges() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut violations = Vec::new();
 
@@ -433,7 +433,132 @@ fn no_internal_directive_module_cycles() {
 
     assert!(
         violations.is_empty(),
-        "internal volas-directive module cycle violations:\n{}",
+        "spec/bind/live back-edge violations:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn no_direct_window_clock_comparison_outside_window_context() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src, &mut files);
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let norm = path.strip_prefix(&src).unwrap_or(&path).display().to_string().replace('\\', "/");
+        if norm == "exec_resume/window_context.rs" {
+            continue;
+        }
+        let prod = prod_source(&fs::read_to_string(&path).expect("read source"));
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("//") && trimmed.contains("window_clock ==") {
+                violations.push(format!("{norm}:{}: direct window_clock == bypass: {trimmed}", idx + 1));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "direct window_clock == outside exec_resume/window_context.rs:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn no_duplicate_continuation_or_raw_checkpoint_predicates() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src, &mut files);
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let norm = path.strip_prefix(&src).unwrap_or(&path).display().to_string().replace('\\', "/");
+        let prod = prod_source(&fs::read_to_string(&path).expect("read source"));
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("fn supported(") || trimmed.contains("fn raw_supported(") {
+                violations.push(format!("{norm}:{}: duplicate predicate: {trimmed}", idx + 1));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "duplicate continuation/raw-checkpoint predicate violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn no_dead_state_tracking_or_post_publish_reservation_in_runtime_and_live() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src, &mut files);
+    files.sort();
+    let mut violations = Vec::new();
+    for path in files {
+        if is_test_file(&path) {
+            continue;
+        }
+        let norm = path.strip_prefix(&src).unwrap_or(&path).display().to_string().replace('\\', "/");
+        let prod = prod_source(&fs::read_to_string(&path).expect("read source"));
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("last_owned_state_bytes") {
+                violations.push(format!("{norm}:{}: dead last_owned_state_bytes: {trimmed}", idx + 1));
+            }
+            if norm.starts_with("live/") && trimmed.contains("budget.state_committed()") {
+                violations.push(format!(
+                    "{norm}:{}: global budget.state_committed() heuristic in live/: {trimmed}",
+                    idx + 1
+                ));
+            }
+            if (norm == "frame_runtime.rs" || norm == "frame_runtime/install.rs")
+                && (trimmed.contains("try_resize_reservation(") || trimmed.contains("sync_reservation("))
+            {
+                violations.push(format!(
+                    "{norm}:{}: post-publish reservation call in frame_runtime (use with_atomic_reservation): {trimmed}",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "reservation/state-accounting owner violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn checkpoint_capture_planning_uses_typed_owners_without_inline_pricing() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/exec_resume");
+    for file in ["plan.rs", "anchor_plan.rs"] {
+        let source = fs::read_to_string(dir.join(file)).unwrap();
+        let prod = prod_source(&source);
+        for forbidden in ["ScaledState::", "compact_ma_capture", "kernel_row_bytes"] {
+            assert!(
+                !prod.contains(forbidden),
+                "exec_resume/{file} must not inline capture layout/pricing (`{forbidden}`)"
+            );
+        }
+    }
+    let states = fs::read_to_string(dir.join("states.rs")).unwrap();
+    let states_prod = prod_source(&states);
+    assert!(
+        !states_prod.contains(".name == \"adx\""),
+        "exec_resume/states.rs must not select prefix borrowing by literal command name \"adx\""
     );
 }

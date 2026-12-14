@@ -115,7 +115,7 @@ fn compact_to_smaller_than_resume_reach_preserves_replay_after_write() {
 
     // Overwrite from row 0 of the 3-row tail and refresh; must match full-history batch.
     let updated_tail = vec![100.0, 105.0, 110.0];
-    live.set_data_column("close", Column::f64(updated_tail.clone()), 0)
+    live.set_data_column_in("close", Column::f64(updated_tail.clone()), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     live.refresh_cached(None, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
@@ -146,7 +146,7 @@ fn rank_window_context_follows_nan_policy_under_observations() {
     PreparedCache::prepare(&live_omit, &ast, "rank:3", 0, omit).unwrap().publish(&mut live_omit).unwrap();
     let mut budget = MemoryBudget::host_default();
     live_omit.compact_to(3, &mut budget).unwrap();
-    live_omit.set_data_column("close", Column::f64(vec![2.0, f64::NAN, 4.0]), 2).unwrap();
+    live_omit.set_data_column_in("close", Column::f64(vec![2.0, f64::NAN, 4.0]), 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let err = live_omit.refresh_cached(None, &mut budget).unwrap_err();
     assert!(matches!(err, volas_core::VolasError::Shape(_)), "expected Shape error under Omit, got {err}");
 
@@ -168,7 +168,7 @@ fn rank_window_context_follows_nan_policy_under_observations() {
     assert_eq!(live.origin(), 4);
 
     // Widen close to f64 and modify only row 2 (preserving rows 0..2: [2.0, NaN]).
-    live.set_data_column("close", Column::f64(vec![2.0, f64::NAN, 4.0]), 2)
+    live.set_data_column_in("close", Column::f64(vec![2.0, f64::NAN, 4.0]), 2, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     live.refresh_cached(None, &mut volas_core::MemoryBudget::host_default()).unwrap();
 

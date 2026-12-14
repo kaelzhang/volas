@@ -59,7 +59,7 @@ fn obv_scalar_resume_rejects_unaligned_inputs_before_writing_next() {
         assert!(resume_one(kernel.clone(), &[real, volume], 0, FROM, &state).is_err(), "{real:?}, {volume:?}");
     });
     let mut next = sentinel.clone();
-    assert!(codec.advance_words(&state, &mut next, 0, &[Some(REAL[0]), Some(VOLUME[0])], Clock::Observations, &ws).is_err());
+    assert!(codec.advance_scalar_words(&state, &mut next, 0, &[Some(REAL[0]), Some(VOLUME[0])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert_eq!(next, sentinel);
 
     let (val, next) = resume_one(kernel.clone(), &[&REAL, &VOLUME], 0, FROM, &state).unwrap();

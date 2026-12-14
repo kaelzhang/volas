@@ -3,7 +3,7 @@
 The directive tests sample representative combinations: indicator value
 correctness is owned by the talib / stock-pandas parity suites (not duplicated
 here), and the three-entry value parity + warm-up lookback is the directive entry points law
-(test_audit_state.py). What remains for the matrix is the guard surface —
+(test_frame_state_equivalence_contracts.py). What remains for the matrix is the guard surface —
 malformed directives must raise a typed DirectiveError, never panic.
 
 Cell IDs:  directives.guard/<directive> · directives.exc-hierarchy

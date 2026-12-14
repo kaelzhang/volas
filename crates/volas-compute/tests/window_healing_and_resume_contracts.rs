@@ -6,10 +6,12 @@ use volas_compute::resume::{
     write_ring_state, IndicatorCodec, IndicatorKernel, StepOutcome,
 };
 use volas_compute::ring::{RingBuffer, RingLayout, RingRow, RingSeed, RingSnapshot};
+use volas_compute::window::{WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::materialization::{AdmittedWorkspace, StateWorkspace};
 use volas_core::{
-    Column, DType, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, Validity, VolasError,
+    Column, DType, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
+    Scalar, Validity, VolasError,
 };
 
 fn workspace(bytes: u128) -> AdmittedWorkspace {
@@ -94,11 +96,15 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
         let outcome = {
             let mut step = ring.step(RingRow::Last, next_words);
             let out = codec
-                .advance_ring(
+                .advance_scalar_ring(
                     &mut step,
                     0,
                     row,
-                    &[h[row], l[row], c[row]],
+                    &[
+                        h[row].map_or(Scalar::NA(volas_core::DType::F64), Scalar::F64),
+                        l[row].map_or(Scalar::NA(volas_core::DType::F64), Scalar::F64),
+                        c[row].map_or(Scalar::NA(volas_core::DType::F64), Scalar::F64),
+                    ],
                     Clock::Observations,
                     &ws,
                     resident,
@@ -275,6 +281,232 @@ fn window_moments_heal_inexact_csum_for_full_vs_slice_bit_exactness() {
             );
         }
     }
+}
+
+/// Independent Lagrange-identity naive oracle for `S_ab = Σ_{i<j} (a_i - a_j)(b_i - b_j)`
+/// (equals `n * Σ(a_i - ā)(b_i - b̄)`), computed directly without `Csum` or `certified_comoment`.
+fn naive_lagrange_comoment(xs: &[f64], ys: &[f64]) -> f64 {
+    let mut total = 0.0_f64;
+    for i in 0..xs.len() {
+        for j in (i + 1)..xs.len() {
+            total += (xs[i] - xs[j]) * (ys[i] - ys[j]);
+        }
+    }
+    total
+}
+
+/// Public `WindowRequest` (`Var`/`Std`/`Sem`) and `indicators::*` (`stddev`/`var`/`correl`)
+/// plus ring `WindowReduction` (`Var`/`Std`/`Sem`/`Cov`/`Corr`) must be bit-identical
+/// between full series and true-origin slices after `1e200` / `-6.114e156` overflow and
+/// mixed-magnitude history, matching independent exact/rational oracles.
+#[test]
+fn second_moment_windows_are_bit_identical_after_overflow_and_mixed_magnitude_history() {
+    let mut budget = MemoryBudget::host_default();
+    let ws = workspace(4 << 20);
+    let opt = IndicatorOptions::default();
+
+    // 1. Exact rational oracle (Python `fractions.Fraction`):
+    //    `Var(ddof=0)` over period=4 after `-6.114166038803977e156` overflow leaves at row 5.
+    let overflow_x = vec![
+        -0.9495844868927508,
+        -6.114166038803977e156,
+        -1.0097044625054918,
+        6.233922602257573,
+        -4.221156691534134,
+        -1.8756354892435487,
+    ];
+    let exact_var0_bits: u64 = 0x402e8378ab7aa0cd;
+    let col_full = Column::f64(overflow_x.clone());
+    let col_slice = Column::f64(overflow_x[2..].to_vec());
+
+    let var_codec = IndicatorCodec::new(
+        IndicatorKernel::WindowReduction {
+            period: 4,
+            reduction: Reduction::Var { ddof: 0 },
+        },
+        opt,
+    )
+    .unwrap();
+    let full_ring = var_codec
+        .capture_pass(&[&col_full], 0, 0..col_full.len(), &[], &ws)
+        .unwrap()
+        .values;
+    let slice_ring = var_codec
+        .capture_pass(&[&col_slice], 2, 0..col_slice.len(), &[], &ws)
+        .unwrap()
+        .values;
+    assert_eq!(full_ring.get_f64(5).to_bits(), exact_var0_bits);
+    assert_eq!(slice_ring.get_f64(3).to_bits(), exact_var0_bits);
+
+    let full_ind_var = indicators::var(&col_full, 4, 0, opt, &mut budget).unwrap();
+    let slice_ind_var = indicators::var(&col_slice, 4, 2, opt, &mut budget).unwrap();
+    assert_eq!(full_ind_var.get_f64(5).to_bits(), exact_var0_bits);
+    assert_eq!(slice_ind_var.get_f64(3).to_bits(), exact_var0_bits);
+
+    // 2. Exact rational oracle (Python `fractions.Fraction`) on PUBLIC `WindowRequest::Trailing`:
+    //    22-row series with `-4.6680512046023114e156` at row 8; tail [19..22] has exact Var(1).
+    let mut win_data = vec![
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        -4.6680512046023114e156,
+        1.5, -2.5, 3.5, -4.5, 5.5, -6.5, 7.5, -8.5, 9.5, -10.5,
+        7.0245171401016115,
+        -1.1170032310881406,
+        -2.193103746002607,
+    ];
+    let exact_var1_bits: u64 = 0x403966b18f460f3d;
+    let col_win_full = Column::f64(win_data.clone());
+    let col_win_slice = Column::f64(win_data[9..].to_vec());
+
+    for metric in [WindowMetric::Var(1), WindowMetric::Std(1), WindowMetric::Sem(1)] {
+        let req = WindowRequest::Trailing {
+            window: 3,
+            min_periods: 3,
+            center: false,
+            metric,
+            options: ReductionOptions::default(),
+        };
+        let out_full = req.run(&col_win_full, None, &mut budget).unwrap();
+        let out_slice = req.run(&col_win_slice, None, &mut budget).unwrap();
+        let fv = out_full.get_f64(21);
+        let sv = out_slice.get_f64(12);
+        assert_eq!(
+            fv.to_bits(),
+            sv.to_bits(),
+            "WindowRequest {metric:?} diverged full vs slice after overflow history"
+        );
+        if matches!(metric, WindowMetric::Var(1)) {
+            assert_eq!(fv.to_bits(), exact_var1_bits);
+        }
+    }
+    // Also check `kernels::rolling_std` on the same series.
+    let rstd_full =
+        volas_compute::kernels::rolling_std(&col_win_full, 3, 1, 0, opt, &mut budget).unwrap();
+    let rstd_slice =
+        volas_compute::kernels::rolling_std(&col_win_slice, 3, 1, 9, opt, &mut budget).unwrap();
+    assert_eq!(rstd_full.get_f64(21).to_bits(), rstd_slice.get_f64(12).to_bits());
+
+    // 3. `1e200` expiring at a non-anchor row (period=5, row 6 % 5 != 0):
+    //    single-column `var`/`stddev`/`Var`/`Std`/`Sem` and pair `correl`/`Corr`/`Cov`.
+    let x_1e200 = vec![
+        1.0,
+        1e200,
+        0.0012252752846631397,
+        0.00824217894655703,
+        0.002639876207718597,
+        0.00516939650526489,
+        0.0034225159321032736,
+    ];
+    let col_x_full = Column::f64(x_1e200.clone());
+    let col_x_slice = Column::f64(x_1e200[2..].to_vec());
+    let oracle_sxx = naive_lagrange_comoment(&x_1e200[2..], &x_1e200[2..]);
+    let oracle_var0 = oracle_sxx / (5.0 * 5.0);
+    let oracle_std0 = oracle_var0.sqrt();
+    let oracle_sem1 = (oracle_sxx / (5.0 * 4.0) / 5.0).sqrt();
+
+    let ind_var_f = indicators::var(&col_x_full, 5, 0, opt, &mut budget).unwrap();
+    let ind_var_s = indicators::var(&col_x_slice, 5, 2, opt, &mut budget).unwrap();
+    assert_eq!(ind_var_f.get_f64(6).to_bits(), ind_var_s.get_f64(4).to_bits());
+    assert!((ind_var_f.get_f64(6) - oracle_var0).abs() <= oracle_var0 * 1e-14);
+
+    let ind_std_f = indicators::stddev(&col_x_full, 5, 1.0, 0, opt, &mut budget).unwrap();
+    let ind_std_s = indicators::stddev(&col_x_slice, 5, 1.0, 2, opt, &mut budget).unwrap();
+    assert_eq!(ind_std_f.get_f64(6).to_bits(), ind_std_s.get_f64(4).to_bits());
+    assert!((ind_std_f.get_f64(6) - oracle_std0).abs() <= oracle_std0 * 1e-14);
+
+    for (name, reduction, oracle) in [
+        ("Var(0)", Reduction::Var { ddof: 0 }, oracle_var0),
+        ("Std(0)", Reduction::Std { ddof: 0 }, oracle_std0),
+        ("Sem(1)", Reduction::Sem { ddof: 1 }, oracle_sem1),
+    ] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::WindowReduction { period: 5, reduction },
+            opt,
+        )
+        .unwrap();
+        let f_out = codec.capture_pass(&[&col_x_full], 0, 0..7, &[], &ws).unwrap().values;
+        let s_out = codec.capture_pass(&[&col_x_slice], 2, 0..5, &[], &ws).unwrap().values;
+        assert_eq!(
+            f_out.get_f64(6).to_bits(),
+            s_out.get_f64(4).to_bits(),
+            "{name} diverged full vs slice at non-anchor 1e200 expiry"
+        );
+        assert!((f_out.get_f64(6) - oracle).abs() <= oracle * 1e-14);
+    }
+
+    let px = vec![
+        1.0,
+        1e200,
+        0.00235936724752173,
+        0.006606883830765003,
+        0.010522552024461923,
+        0.0033813497816169054,
+        0.0018869027092323879,
+    ];
+    let py = vec![
+        1.0,
+        1e200,
+        0.002981156142889791,
+        0.010575855473423344,
+        0.0010943559617955134,
+        0.006776839788485514,
+        0.006773674460540916,
+    ];
+    let cpx_f = Column::f64(px.clone());
+    let cpy_f = Column::f64(py.clone());
+    let cpx_s = Column::f64(px[2..].to_vec());
+    let cpy_s = Column::f64(py[2..].to_vec());
+    let o_xx = naive_lagrange_comoment(&px[2..], &px[2..]);
+    let o_yy = naive_lagrange_comoment(&py[2..], &py[2..]);
+    let o_xy = naive_lagrange_comoment(&px[2..], &py[2..]);
+    let o_corr = o_xy / (o_xx * o_yy).sqrt();
+    let o_cov1 = o_xy / (5.0 * 4.0);
+
+    let correl_f = indicators::correl(&cpx_f, &cpy_f, 5, 0, opt, &mut budget).unwrap();
+    let correl_s = indicators::correl(&cpx_s, &cpy_s, 5, 2, opt, &mut budget).unwrap();
+    assert_eq!(correl_f.get_f64(6).to_bits(), correl_s.get_f64(4).to_bits());
+    assert!((correl_f.get_f64(6) - o_corr).abs() <= 1e-14);
+
+    for (name, reduction, oracle) in [
+        ("Corr", Reduction::Corr, o_corr),
+        ("Cov(1)", Reduction::Cov { ddof: 1 }, o_cov1),
+    ] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::WindowReduction { period: 5, reduction },
+            opt,
+        )
+        .unwrap();
+        let f_out = codec
+            .capture_pass(&[&cpx_f, &cpy_f], 0, 0..7, &[], &ws)
+            .unwrap()
+            .values;
+        let s_out = codec
+            .capture_pass(&[&cpx_s, &cpy_s], 2, 0..5, &[], &ws)
+            .unwrap()
+            .values;
+        assert_eq!(
+            f_out.get_f64(6).to_bits(),
+            s_out.get_f64(4).to_bits(),
+            "{name} diverged full vs slice at non-anchor 1e200 expiry"
+        );
+        assert!((f_out.get_f64(6) - oracle).abs() <= oracle.abs().max(1.0) * 1e-14);
+    }
+
+    // 4. Mixed-magnitude (non-overflowing 2^±50) prefix followed by ordinary tail.
+    win_data[8] = 2.0_f64.powi(50);
+    win_data[7] = 2.0_f64.powi(-50);
+    let col_mix_full = Column::f64(win_data.clone());
+    let col_mix_slice = Column::f64(win_data[9..].to_vec());
+    let req_var1 = WindowRequest::Trailing {
+        window: 3,
+        min_periods: 3,
+        center: false,
+        metric: WindowMetric::Var(1),
+        options: ReductionOptions::default(),
+    };
+    let mix_full = req_var1.run(&col_mix_full, None, &mut budget).unwrap();
+    let mix_slice = req_var1.run(&col_mix_slice, None, &mut budget).unwrap();
+    assert_eq!(mix_full.get_f64(21).to_bits(), exact_var1_bits);
+    assert_eq!(mix_slice.get_f64(12).to_bits(), exact_var1_bits);
 }
 
 /// `ultosc` and `imi` preserve IEEE `±inf` across batch, resume, and bounded paths.

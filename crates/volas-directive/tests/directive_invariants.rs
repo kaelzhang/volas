@@ -197,8 +197,13 @@ fn append_after_widening_write_preserves_schema_rebind() {
     let key_before = live.computed_binding_key("ma:3").unwrap().to_owned();
     assert!(key_before.contains("int64"));
 
-    live.set_data_column("close", Column::f64(vec![10.0, 20.0, 30.0, 40.0]), 3)
-        .unwrap();
+    live.set_data_column_in(
+        "close",
+        Column::f64(vec![10.0, 20.0, 30.0, 40.0]),
+        3,
+        &mut MemoryBudget::host_default(),
+    )
+    .unwrap();
     let update = DataFrame::new(
         vec!["close".into()],
         vec![Column::f64(vec![45.0])],
@@ -268,7 +273,8 @@ fn nan_policy_raise_allows_cold_retained_restart_and_accumulating_prepare_matche
     };
     live.install_computed("hhv:3@close", node, opts, &mut MemoryBudget::host_default())
         .unwrap();
-    live.set_data_column("close", Column::i64(vec![bad, 20]), 0).unwrap();
+    live.set_data_column_in("close", Column::i64(vec![bad, 20]), 0, &mut MemoryBudget::host_default())
+        .unwrap();
     live.append_rows(&i64_frame(&[30, 40, 50, 60, 70]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     live.install_window(WindowState::new(4, 2).unwrap(), &mut MemoryBudget::host_default())
         .unwrap();
@@ -297,7 +303,7 @@ fn install_window_and_column_replacement_are_atomic_on_failure() {
         .unwrap();
     let schema_before = std::sync::Arc::as_ptr(live.frame().names_arc());
     let wrong_len = Column::f64(vec![1.0, 2.0]);
-    assert!(live.set_data_column("close", wrong_len, 0).is_err());
+    assert!(live.set_data_column_in("close", wrong_len, 0, &mut MemoryBudget::host_default()).is_err());
     assert_eq!(std::sync::Arc::as_ptr(live.frame().names_arc()), schema_before);
 
     // Part B: install_window succeeds when carried states can be checkpointed and leaves
@@ -355,5 +361,284 @@ fn refresh_cached_enforces_caller_capped_budget() {
         assert!(published, "ample budget must publish");
         res.expect("refresh must succeed under ample budget");
         assert!(!live.has_stale_computed());
+    }
+}
+
+fn assert_column_bits_equal(actual: &Column, expected: &Column, label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: length");
+    assert_eq!(actual.dtype(), expected.dtype(), "{label}: dtype");
+    for row in 0..actual.len() {
+        assert_eq!(actual.is_valid(row), expected.is_valid(row), "{label}: validity at {row}");
+        if actual.is_valid(row) {
+            match actual.dtype() {
+                volas_core::DType::Bool => {
+                    assert_eq!(actual.as_bool().unwrap()[row], expected.as_bool().unwrap()[row], "{label}: row {row}");
+                }
+                _ => {
+                    assert_eq!(actual.get_f64(row).to_bits(), expected.get_f64(row).to_bits(), "{label}: row {row}");
+                }
+            }
+        }
+    }
+}
+
+fn typed_close_col(vals: &[i32], kind: &str) -> Column {
+    match kind {
+        "i32" => Column::i32(vals.to_vec()),
+        "i64" => Column::i64(vals.iter().map(|&v| i64::from(v)).collect()),
+        "f32" => Column::f32(vals.iter().map(|&v| v as f32).collect()),
+        "f64" => Column::f64(vals.iter().map(|&v| f64::from(v)).collect()),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn dtype_rebind_matrix_matches_full_history_oracle() {
+    let mut budget = MemoryBudget::host_default();
+    let opts = IndicatorOptions::default();
+    let vals: Vec<i32> = (0..24).map(|i| 50 + (i % 7) * 4 + (i / 6) * 2).collect();
+    let pairs = [
+        ("i64", "f64"),
+        ("f32", "f64"),
+        ("i32", "i64"),
+        ("i32", "f64"),
+        ("f64", "i64"),
+    ];
+    let exprs = [
+        "ema:3",
+        "rsi:3",
+        "kama:3",
+        "macd:2,4",
+        "rsi:3@(ema:2)",
+        "ema:3 > ma:3",
+    ];
+    for (src, dst) in pairs {
+        let full_src = DataFrame::new(vec!["close".into()], vec![typed_close_col(&vals, src)], None).unwrap();
+        let full_dst = DataFrame::new(vec!["close".into()], vec![typed_close_col(&vals, dst)], None).unwrap();
+        for expr in exprs {
+            let parsed = parse(expr).unwrap();
+            let oracle = execute(&full_dst, &parsed, opts).unwrap();
+            for lazy in [false, true] {
+                // 1. Unbounded
+                let mut u = LiveFrame::new(full_src.slice_data(0, 14).unwrap()).unwrap();
+                let ast = bind(&u, expr);
+                u.install_computed(expr, ast, opts, &mut budget).unwrap();
+                u.append_rows(&full_src.slice_data(14, vals.len()).unwrap(), &mut budget).unwrap();
+                if !lazy {
+                    u.refresh_cached(None, &mut budget).unwrap();
+                }
+                u.assign_column_with_tf("close", typed_close_col(&vals, dst), None, &mut budget).unwrap();
+                u.refresh_cached(None, &mut budget).unwrap();
+                assert_column_bits_equal(u.frame().column(expr).unwrap(), &oracle, &format!("unbounded {src}->{dst} {expr} lazy={lazy}"));
+
+                // 2. Unbounded slice
+                let mut p = LiveFrame::new(full_src.slice_data(0, 18).unwrap()).unwrap();
+                let ast = bind(&p, expr);
+                p.install_computed(expr, ast, opts, &mut budget).unwrap();
+                let mut s = p.slice_rows(10, 18, &mut budget).unwrap();
+                s.append_rows(&full_src.slice_data(18, vals.len()).unwrap(), &mut budget).unwrap();
+                if !lazy {
+                    s.refresh_cached(None, &mut budget).unwrap();
+                }
+                s.assign_column_with_tf("close", typed_close_col(&vals[10..], dst), None, &mut budget).unwrap();
+                s.refresh_cached(None, &mut budget).unwrap();
+                assert_column_bits_equal(s.frame().column(expr).unwrap(), &oracle.slice(10, vals.len()).unwrap(), &format!("slice {src}->{dst} {expr} lazy={lazy}"));
+
+                // 3. Bounded
+                let mut b = LiveFrame::bounded(full_src.slice_data(0, 8).unwrap(), 3, &[expr], opts, &mut budget).unwrap();
+                for i in 8..vals.len() {
+                    b.append_rows(&full_src.slice_data(i, i + 1).unwrap(), &mut budget).unwrap();
+                    if !lazy {
+                        b.refresh_cached(None, &mut budget).unwrap();
+                    }
+                }
+                assert!(b.origin() > 0);
+                let vis_start = b.logical_range().0;
+                let (o, h) = (b.origin(), b.height());
+                b.assign_column_with_tf("close", typed_close_col(&vals[o + vis_start..o + h], dst), None, &mut budget).unwrap();
+                b.refresh_cached(None, &mut budget)
+                    .unwrap_or_else(|e| panic!("bounded {src}->{dst} {expr} lazy={lazy} o={o} h={h} vis_start={vis_start}: {e}"));
+                assert_column_bits_equal(
+                    &b.frame().columns().last().unwrap().slice(vis_start, h).unwrap(),
+                    &oracle.slice(o + vis_start, o + h).unwrap(),
+                    &format!("bounded {src}->{dst} {expr} lazy={lazy}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retention_over_na_and_nan_gaps_slice_and_bounded_lazy_matches_batch() {
+    let mut budget = MemoryBudget::host_default();
+    let n = 60;
+    let opt_col = |vals: &[Option<f64>]| -> Column {
+        let data: Vec<f64> = vals.iter().map(|v| v.unwrap_or(0.0)).collect();
+        let mask = Validity::from_valid_iter(vals.len(), vals.iter().map(Option::is_some)).unwrap();
+        Column::f64_with(data, mask).unwrap()
+    };
+    let make_ohlcv = |gap: usize, use_nan: bool| -> DataFrame {
+        let mut o = Vec::with_capacity(n);
+        let mut h = Vec::with_capacity(n);
+        let mut l = Vec::with_capacity(n);
+        let mut c = Vec::with_capacity(n);
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let in_gap = (i % (gap + 3)) >= 3;
+            let base = 100.0 + (i as f64) * 0.5 + ((i % 5) as f64);
+            if in_gap {
+                if use_nan {
+                    o.push(Some(f64::NAN));
+                    h.push(Some(f64::NAN));
+                    l.push(Some(f64::NAN));
+                    c.push(Some(f64::NAN));
+                    v.push(Some(3.0));
+                } else {
+                    o.push(None);
+                    h.push(None);
+                    l.push(None);
+                    c.push(None);
+                    v.push(Some(3.0));
+                }
+            } else {
+                o.push(Some(base));
+                h.push(Some(base + 2.0));
+                l.push(Some(base - 2.0));
+                c.push(Some(base + 0.5));
+                v.push(Some(if i % 2 == 0 { 2.0 } else { 4.0 }));
+            }
+        }
+        DataFrame::new(
+            vec!["open".into(), "high".into(), "low".into(), "close".into(), "volume".into()],
+            vec![opt_col(&o), opt_col(&h), opt_col(&l), opt_col(&c), opt_col(&v)],
+            None,
+        ).unwrap()
+    };
+
+    let obs_opts = IndicatorOptions { window_clock: Clock::Observations, nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
+    let obs_exprs = [
+        "alma:5", "aroon.up:4", "aroon.down:4", "aroonosc:4",
+        "brar.ar:5", "brar.br:5", "chop:5", "donchian:4",
+        "ichimoku.kijun:3,5,8", "ichimoku.senkou_a:3,5,8", "ichimoku.senkou_b:3,5,8",
+        "midpoint:4", "midprice:4", "mike.strongr:4", "mike.weakr:4",
+        "minmax.max:4", "minmax.min:4", "pivothigh:2,2", "pivotlow:2,2",
+        "psy:5", "rsv:5", "stochf.k:4,3,0", "style.doji", "style.morningstar",
+        "swma", "ttm_squeeze:5", "ttm_squeeze.on:5", "vortex.plus:4", "vortex.minus:4",
+    ];
+    for gap in [2, 6] {
+        let df = make_ohlcv(gap, false);
+        for expr in obs_exprs {
+            let parsed = parse(expr).unwrap();
+            let oracle = execute(&df, &parsed, obs_opts).unwrap();
+            // Slice + append + refresh
+            let mut parent = LiveFrame::new(df.slice_data(0, 48).unwrap()).unwrap();
+            let ast = bind(&parent, expr);
+            parent.install_computed(expr, ast, obs_opts, &mut budget).unwrap();
+            let mut sliced = parent.slice_rows(45, 48, &mut budget).unwrap();
+            sliced.append_rows(&df.slice_data(48, n).unwrap(), &mut budget).unwrap();
+            sliced.refresh_cached(None, &mut budget).unwrap();
+            assert_column_bits_equal(sliced.frame().column(expr).unwrap(), &oracle.slice(45, n).unwrap(), &format!("slice {expr} gap={gap}"));
+            // Bounded lazy multi-append
+            let mut bounded = LiveFrame::bounded(df.slice_data(0, 12).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
+            for chunk in (12..n).step_by(4) {
+                bounded.append_rows(&df.slice_data(chunk, (chunk + 4).min(n)).unwrap(), &mut budget).unwrap();
+            }
+            bounded.refresh_cached(None, &mut budget).unwrap();
+            let vis = bounded.logical_range().0;
+            let (o, h) = (bounded.origin(), bounded.height());
+            let col_name = bounded.frame().names().last().unwrap().as_str();
+            assert_column_bits_equal(
+                &bounded.frame().column(col_name).unwrap().slice(vis, h).unwrap(),
+                &oracle.slice(o + vis, o + h).unwrap(),
+                &format!("bounded lazy {expr} gap={gap}"),
+            );
+        }
+    }
+
+    // NaN gaps under NanPolicy::Omit for cdp, pivot_points, tr.
+    let nan_df = make_ohlcv(4, true);
+    for expr in ["cdp", "cdp.ah", "pivot_points", "pivot_points.r2", "tr"] {
+        let oracle = execute(&nan_df, &parse(expr).unwrap(), obs_opts).unwrap();
+        let mut bounded = LiveFrame::bounded(nan_df.slice_data(0, 10).unwrap(), 4, &[expr], obs_opts, &mut budget).unwrap();
+        for chunk in (10..n).step_by(5) {
+            bounded.append_rows(&nan_df.slice_data(chunk, (chunk + 5).min(n)).unwrap(), &mut budget).unwrap();
+        }
+        bounded.refresh_cached(None, &mut budget).unwrap();
+        let vis = bounded.logical_range().0;
+        let (o, h) = (bounded.origin(), bounded.height());
+        assert_column_bits_equal(
+            &bounded.frame().column(expr).unwrap().slice(vis, h).unwrap(),
+            &oracle.slice(o + vis, o + h).unwrap(),
+            &format!("bounded lazy NaN {expr}"),
+        );
+    }
+
+    // mavp under Clock::Positions with NA gaps.
+    let pos_opts = IndicatorOptions { window_clock: Clock::Positions, ..IndicatorOptions::default() };
+    let gap_df = make_ohlcv(3, false);
+    let expr = "mavp:2,6,0@close,volume";
+    let oracle = execute(&gap_df, &parse(expr).unwrap(), pos_opts).unwrap();
+    let mut bounded = LiveFrame::bounded(gap_df.slice_data(0, 10).unwrap(), 4, &[expr], pos_opts, &mut budget).unwrap();
+    for chunk in (10..n).step_by(5) {
+        bounded.append_rows(&gap_df.slice_data(chunk, (chunk + 5).min(n)).unwrap(), &mut budget).unwrap();
+    }
+    bounded.refresh_cached(None, &mut budget).unwrap();
+    let vis = bounded.logical_range().0;
+    let (o, h) = (bounded.origin(), bounded.height());
+    let col_name = bounded.frame().names().last().unwrap().as_str();
+    assert_column_bits_equal(
+        &bounded.frame().column(col_name).unwrap().slice(vis, h).unwrap(),
+        &oracle.slice(o + vis, o + h).unwrap(),
+        "bounded lazy mavp Positions",
+    );
+}
+
+#[test]
+fn sliding_minmax_exact_int_admission_matches_across_batch_install_refresh() {
+    let mut budget = MemoryBudget::host_default();
+    let inexact = (1i64 << 53) + 1;
+    // Value at row 5 is inexact and never becomes the min (positive > others) or max (negative < others).
+    let pos_vals = vec![10, 20, 30, 40, 50, inexact, 60, 70];
+    let neg_vals = vec![10, 20, 30, 40, 50, -inexact, 60, 70];
+    for clock in [Clock::Observations, Clock::Positions] {
+        let opts = IndicatorOptions { window_clock: clock, ..IndicatorOptions::default() };
+        for (expr, vals) in [
+            ("llv:4", &pos_vals),
+            ("donchian.lower:4", &pos_vals),
+            ("minmax.min:4", &pos_vals),
+            ("hhv:4", &neg_vals),
+            ("donchian.upper:4", &neg_vals),
+            ("minmax.max:4", &neg_vals),
+        ] {
+            let df = DataFrame::new(
+                vec!["high".into(), "low".into(), "close".into()],
+                vec![Column::i64(vals.clone()), Column::i64(vals.clone()), Column::i64(vals.clone())],
+                None,
+            ).unwrap();
+            let parsed = parse(expr).unwrap();
+            let batch_err = execute(&df, &parsed, opts).unwrap_err();
+            assert!(matches!(batch_err, VolasError::PrecisionLoss(_)), "{expr}: {batch_err:?}");
+            assert!(batch_err.to_string().contains("row 5"), "{expr}: {batch_err}");
+
+            // Unbounded install_computed
+            let mut live = LiveFrame::new(df.clone()).unwrap();
+            let ast = bind(&live, expr);
+            let install_err = live.install_computed(expr, ast, opts, &mut budget).unwrap_err();
+            assert_eq!(install_err.to_string(), batch_err.to_string(), "install {expr} {clock:?}");
+
+            // Unbounded refresh_cached
+            let mut inc = LiveFrame::new(df.slice_data(0, 5).unwrap()).unwrap();
+            let ast = bind(&inc, expr);
+            inc.install_computed(expr, ast, opts, &mut budget).unwrap();
+            inc.append_rows(&df.slice_data(5, vals.len()).unwrap(), &mut budget).unwrap();
+            let refresh_err = inc.refresh_cached(None, &mut budget).unwrap_err();
+            assert_eq!(refresh_err.to_string(), batch_err.to_string(), "refresh {expr} {clock:?}");
+
+            // Bounded refresh_cached
+            let mut b = LiveFrame::bounded(df.slice_data(0, 5).unwrap(), 2, &[expr], opts, &mut budget).unwrap();
+            b.append_rows(&df.slice_data(5, vals.len()).unwrap(), &mut budget).unwrap();
+            let bounded_err = b.refresh_cached(None, &mut budget).unwrap_err();
+            assert_eq!(bounded_err.to_string(), batch_err.to_string(), "bounded {expr} {clock:?}");
+        }
     }
 }

@@ -12,7 +12,7 @@ use volas_directive::exec::{
     capture, execute, execute_for_cache, execute_resume, execute_with_states_and_anchors,
 };
 use volas_directive::live::{Checkpoint, LiveFrame};
-use volas_directive::{checkpoint_at, parse};
+use volas_directive::{checkpoint_at_in, parse};
 
 const HUGE_ROWS: usize = (1usize << 53) - 10;
 const HUGE_ANCHOR_ROWS: usize = 1usize << 40;
@@ -216,7 +216,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
         )
         .expect("zero-column raw checkpoint within single-column budget");
     assert_memory_error(
-        checkpoint_at(&frame, expr, over_work + 5),
+        checkpoint_at_in(&frame, expr, over_work + 5, &mut volas_core::MemoryBudget::host_default()),
         "raw anchor replay over working-set budget must refuse without aborting",
     );
 }

@@ -206,17 +206,27 @@ impl PyDataFrame {
                 if !drop_names.iter().any(|name| df.is_computed(name)) {
                     pf.require_fresh()?;
                 }
-                let mut next = pf.copy()?;
+                let mut budget = MemoryBudget::host_default();
+                let mut next_inner = pf.inner.try_clone(&mut budget).map_err(pyerr)?;
                 // Refresh retained caches before removing their inputs. The result owns
                 // those refreshes, and the dropped caches never have to run.
                 for stale in df.stale_computed_names() {
                     if !drop_names.iter().any(|name| name == stale) {
-                        next.refresh_computed(Some(stale))?;
+                        let (_, result) =
+                            next_inner.refresh_cached_reporting(Some(stale), &mut budget);
+                        result.map_err(pyerr)?;
                     }
                 }
-                next.inner = next.inner.drop_columns(&drop_names).map_err(pyerr)?;
-                let inner = next.read()?.derive_data(Derivation::Continue)?;
-                return Ok(pf.derive_frame(inner, Derivation::Continue, TfDerivation::Project)?);
+                let drop_refs: Vec<&str> = drop_names.iter().map(String::as_str).collect();
+                next_inner = next_inner.drop_columns(&drop_refs, &mut budget).map_err(pyerr)?;
+                let next = PyDataFrame::from_parts(next_inner, None);
+                let inner = next.read()?.derive_data_in(Derivation::Continue, &mut budget)?;
+                return Ok(pf.derive_frame_in(
+                    inner,
+                    Derivation::Continue,
+                    TfDerivation::Project,
+                    &mut budget,
+                )?);
             }
             let view = pf.read()?;
             let df = view.as_ref();
@@ -430,7 +440,7 @@ impl PyDataFrame {
         }
         let mut budget = MemoryBudget::host_default();
         let inner = base.cast_columns(&targets, &mut budget).map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Relabel)
+        self.derive_new_series_in(inner, TfDerivation::Relabel, &mut budget)
     }
 }
 

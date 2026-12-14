@@ -40,15 +40,6 @@ impl KernelPoints {
         capacity.saturating_mul(2).max(1).min(limit)
     }
 
-    /// Storage when a transform or composition reserves all words before writing.
-    pub fn reserved_capture_bytes(count: usize, words_per_mark: usize) -> (u128, u128) {
-        let words = count.saturating_mul(words_per_mark);
-        let retained = Self::storage_bytes(count, words);
-        let initial = count.saturating_mul(Self::INITIAL_WORDS_PER_MARK);
-        let growth = if initial < words { Self::storage_bytes(0, initial) } else { 0 };
-        (retained, retained.saturating_add(growth))
-    }
-
     /// Reserve snapshot storage from the workspace of the producing pass.
     pub fn try_with_workspace(
         count: usize,
@@ -119,9 +110,6 @@ impl KernelPoints {
 
     /// Whether no snapshot rows have been captured yet.
     pub fn is_empty(&self) -> bool { self.rows.is_empty() }
-
-    /// Total `f64` words currently stored across captured snapshots.
-    pub fn words_len(&self) -> usize { self.words.len() }
 
     /// Bytes currently held by the row table and word buffer capacities.
     pub fn allocated_bytes(&self) -> u128 {
@@ -206,14 +194,6 @@ impl KernelPoints {
         Some(&self.words[self.rows[at].1.clone()])
     }
 
-    /// Walk an ascending series of requested rows once, including repeated rows.
-    pub fn cursor(&self) -> KernelCursor<'_> { KernelCursor { points: self, at: 0 } }
-
-    /// A child pass's rows become the enclosing pass's rows.
-    pub fn restore_offset(&mut self, start: usize) {
-        for (end, _) in &mut self.rows { *end += start; }
-    }
-
     /// Transform a composition's publication into a fallibly admitted arena.
     pub fn try_transform(
         &mut self,
@@ -245,22 +225,6 @@ impl KernelPoints {
         next.workspace = self.workspace.clone();
         *self = next;
         Ok(())
-    }
-}
-
-/// A forward lookup over one publication arena. Requested row counts must ascend;
-/// duplicate counts reuse the same borrowed state without advancing the cursor.
-pub struct KernelCursor<'a> {
-    points: &'a KernelPoints,
-    at: usize,
-}
-
-impl<'a> KernelCursor<'a> {
-    /// Borrow a requested state, skipping only earlier publications.
-    pub fn seek(&mut self, end: usize) -> Option<&'a [f64]> {
-        while self.points.rows.get(self.at).is_some_and(|(row, _)| *row < end) { self.at += 1; }
-        let (row, range) = self.points.rows.get(self.at)?;
-        (*row == end).then(|| &self.points.words[range.clone()])
     }
 }
 

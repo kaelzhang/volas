@@ -284,7 +284,7 @@ ENTRY_POINTS = {
 
 @pytest.mark.parametrize("owner", ["Series", "DataFrame", "Row"])
 def test_the_catalog_covers_every_export(owner):
-    from .test_audit_manifest import CLASSIFICATION
+    from .test_public_api_manifest import CLASSIFICATION
 
     exports = {m for m, subject in CLASSIFICATION[owner].items() if subject == "conversion and interchange"}
     if owner == "Row":

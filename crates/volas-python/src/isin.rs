@@ -1,20 +1,23 @@
 //! `Series.isin` / `DataFrame.isin` element-wise admission following `==`
-//! ([`CellScalar::comparison`] and [`crate::cell_scalar::admit_comparison_dtypes`]).
+//! ([`CellScalar::comparison`] and [`volas_core::column::pair::check_comparable_dtypes`]).
 
 use pyo3::prelude::*;
+use pyo3::types::{PyFrozenSet, PyList, PySet};
+use volas_core::column::pair::check_comparable_dtypes;
 use volas_core::materialization::MemoryBudget;
 use volas_core::{Column, DType};
 
-use crate::cell_scalar::{
-    admit_comparison_dtypes, parse_datetime_text_eq, CellScalar, DatetimeTextEq,
-};
+use crate::cell_scalar::{parse_datetime_text_eq, CellScalar, DatetimeTextEq};
 use crate::coerce::pyany_to_column;
 use crate::errors::pyerr;
 use crate::series::PySeries;
 
 /// Prepared `isin` lookup source, evaluated once per `Series.isin` / `DataFrame.isin` call.
 pub(crate) enum IsInSource<'py> {
-    Items(Bound<'py, pyo3::types::PyList>),
+    Items {
+        items: Bound<'py, PyList>,
+        nan_as_na: bool,
+    },
     WideInts {
         values: Bound<'py, PyAny>,
         arrow_scalars: bool,
@@ -22,40 +25,132 @@ pub(crate) enum IsInSource<'py> {
     TypedColumn(Column),
 }
 
-/// Classify `values` for `isin`: untyped sequences / 1-D `object` arrays (including
-/// `object` `MaskedArray`) are kept as element lists so each element goes through
-/// [`CellScalar::comparison`] (matching `==`); 1-D `uint64` containers (NumPy, pandas,
-/// PyArrow) and out-of-`i64` `range` objects go through exact-`f64` admission; all other
-/// typed containers materialize once via `pyany_to_column`.
-pub(crate) fn prepare_isin_source<'py>(values: &Bound<'py, PyAny>) -> PyResult<IsInSource<'py>> {
+/// Classify `values` for `isin`: sized `set`/`frozenset`, untyped sequences, and 1-D
+/// `object` arrays (including `object` `MaskedArray` and pandas `object` containers) are
+/// kept as element lists so each element goes through [`CellScalar::comparison`] (matching
+/// `==`); 1-D `uint64` containers (NumPy, pandas, PyArrow including dictionary-encoded
+/// `uint64`) and out-of-`i64` `range` objects go through exact-`f64` admission; all other
+/// typed containers (including pandas `Series`/`Index`/`ExtensionArray`/`category`)
+/// materialize once via `pyany_to_column`.
+pub(crate) fn prepare_isin_source<'py>(
+    values: &Bound<'py, PyAny>,
+    budget: &mut MemoryBudget,
+) -> PyResult<IsInSource<'py>> {
+    if values.is_instance_of::<PySet>() || values.is_instance_of::<PyFrozenSet>() {
+        let len = values.len()?;
+        budget
+            .check_transient(
+                len,
+                (len as u128).saturating_mul(crate::sequence::LIST_SLOT as u128),
+                "isin values",
+            )
+            .map_err(pyerr)?;
+        let list = PyList::empty(values.py());
+        let mut seen = 0usize;
+        for item in values.try_iter()? {
+            seen += 1;
+            if seen > len {
+                return Err(crate::errors::val_err(format!(
+                    "set changed past {len} items after admission"
+                )));
+            }
+            list.append(item?)?;
+        }
+        return Ok(IsInSource::Items {
+            items: list,
+            nan_as_na: false,
+        });
+    }
     if let Some(arrow_scalars) = classify_wide_int_source(values)? {
         return Ok(IsInSource::WideInts {
             values: values.clone(),
             arrow_scalars,
         });
     }
+    if is_pandas_container(values)? {
+        let is_object = values.getattr("dtype")?.cast::<numpy::PyArrayDescr>().is_ok_and(
+            |descr| {
+                crate::array_like::NumpyKind::of_dtype(descr)
+                    == crate::array_like::NumpyKind::Object
+            },
+        );
+        if is_object {
+            return list_object_source(values, true, budget);
+        }
+        return Ok(IsInSource::TypedColumn(pyany_to_column(values, None)?));
+    }
     match isin_untyped_route(values)? {
         Some(crate::coerce::ValuesRoute::Listed) => {
-            if let Ok(list) = values.cast::<pyo3::types::PyList>() {
-                Ok(IsInSource::Items(list.clone()))
+            let list = if let Ok(list) = values.cast::<PyList>() {
+                list.clone()
             } else {
-                Ok(IsInSource::Items(crate::sequence::listed(values, None)?))
+                crate::sequence::listed(values, None)?
+            };
+            Ok(IsInSource::Items {
+                items: list,
+                nan_as_na: false,
+            })
+        }
+        Some(crate::coerce::ValuesRoute::Objects) => list_object_source(values, false, budget),
+        _ => {
+            if is_typed_isin_container(values)? {
+                Ok(IsInSource::TypedColumn(pyany_to_column(values, None)?))
+            } else {
+                Err(isin_values_type_error(values))
             }
         }
-        Some(crate::coerce::ValuesRoute::Objects) => {
-            crate::sequence::admit_cells(
-                crate::sequence::declared_cells(values)?,
-                crate::sequence::LIST_SLOT,
-                "NumPy values",
-            )?;
-            let raw = values.call_method0("tolist")?;
-            let list = raw.cast_into::<pyo3::types::PyList>().map_err(|_| {
-                crate::errors::val_err("object array-like tolist() did not return a list")
-            })?;
-            Ok(IsInSource::Items(list))
-        }
-        _ => Ok(IsInSource::TypedColumn(pyany_to_column(values, None)?)),
     }
+}
+
+fn is_pandas_container(values: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Some(pd) = crate::array_like::loaded_module(values.py(), "pandas")? else {
+        return Ok(false);
+    };
+    crate::pandas::is_pandas_input(&pd, values)
+}
+
+fn is_typed_isin_container(values: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(values.is_instance_of::<PySeries>()
+        || values.is_instance_of::<numpy::PyUntypedArray>()
+        || values.is_instance_of::<pyo3::types::PyRange>()
+        || values.hasattr("__arrow_c_array__")?
+        || crate::arrow::chunked_array_module(values)?.is_some()
+        || crate::array_like::dtype_kind(values)?.is_some())
+}
+
+fn isin_values_type_error(values: &Bound<'_, PyAny>) -> PyErr {
+    let ty = values
+        .get_type()
+        .name()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    crate::errors::type_err(format!(
+        "only list-like objects and sets are allowed to be passed to isin(), got {ty}"
+    ))
+}
+
+fn list_object_source<'py>(
+    values: &Bound<'py, PyAny>,
+    nan_as_na: bool,
+    budget: &mut MemoryBudget,
+) -> PyResult<IsInSource<'py>> {
+    if let Some(len) = crate::sequence::declared_cells(values)? {
+        budget
+            .check_transient(
+                len,
+                (len as u128).saturating_mul(crate::sequence::LIST_SLOT as u128),
+                "NumPy values",
+            )
+            .map_err(pyerr)?;
+    }
+    let raw = values.call_method0("tolist")?;
+    let list = raw.cast_into::<PyList>().map_err(|_| {
+        crate::errors::val_err("object array-like tolist() did not return a list")
+    })?;
+    Ok(IsInSource::Items {
+        items: list,
+        nan_as_na,
+    })
 }
 
 /// Return `Some(arrow_scalars)` when `values` is a 1-D `uint64` container (NumPy, pandas,
@@ -76,23 +171,13 @@ fn classify_wide_int_source(values: &Bound<'_, PyAny>) -> PyResult<Option<bool>>
         return Ok(None);
     }
     if let Some(pa) = crate::arrow::chunked_array_module(values)? {
-        if pa
-            .getattr("types")?
-            .call_method1("is_uint64", (values.getattr("type")?,))?
-            .is_truthy()?
-        {
-            return Ok(Some(true));
-        }
-        return Ok(None);
+        let ty = values.getattr("type")?;
+        return Ok(crate::array_like::is_arrow_uint64(&pa, &ty)?.then_some(true));
     }
     if values.hasattr("__arrow_c_array__")? {
         if let Some(pa) = crate::array_like::loaded_module(values.py(), "pyarrow")? {
             if let Some(ty) = values.getattr_opt("type")? {
-                if pa
-                    .getattr("types")?
-                    .call_method1("is_uint64", (ty,))?
-                    .is_truthy()?
-                {
+                if crate::array_like::is_arrow_uint64(&pa, &ty)? {
                     return Ok(Some(true));
                 }
             }
@@ -132,14 +217,20 @@ fn classify_wide_int_source(values: &Bound<'_, PyAny>) -> PyResult<Option<bool>>
 
 /// Admit a prepared `isin` lookup source for a column of `target` dtype, using the
 /// exact same per-element admission as `==` ([`CellScalar::comparison`]).
-pub(crate) fn admit_isin_source(target: DType, source: &IsInSource<'_>) -> PyResult<Vec<Column>> {
+pub(crate) fn admit_isin_source(
+    target: DType,
+    source: &IsInSource<'_>,
+    budget: &mut MemoryBudget,
+) -> PyResult<Vec<Column>> {
     match source {
         IsInSource::TypedColumn(col) => Ok(vec![admit_isin_probe(target, col)?.into_owned()]),
         IsInSource::WideInts {
             values,
             arrow_scalars,
-        } => admit_isin_wide_ints(target, values, *arrow_scalars),
-        IsInSource::Items(items) => build_isin_probes_from_items(target, items),
+        } => admit_isin_wide_ints(target, values, *arrow_scalars, budget),
+        IsInSource::Items { items, nan_as_na } => {
+            build_isin_probes_from_items(target, items, *nan_as_na, budget)
+        }
     }
 }
 
@@ -147,11 +238,12 @@ fn admit_isin_wide_ints(
     target: DType,
     values: &Bound<'_, PyAny>,
     arrow_scalars: bool,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Vec<Column>> {
-    admit_comparison_dtypes(target, DType::I64)?;
+    check_comparable_dtypes(target, DType::I64).map_err(pyerr)?;
     if !arrow_scalars && values.is_exact_instance_of::<numpy::PyUntypedArray>() {
         if let Some(input) = crate::numpy_input::numpy_input::<u64>(values)? {
-            return admit_isin_uint64_input(target, &input);
+            return admit_isin_uint64_input(target, &input, budget);
         }
     }
     let len = crate::sequence::declared_cells(values)?
@@ -159,7 +251,7 @@ fn admit_isin_wide_ints(
     if len == 0 {
         return Ok(Vec::new());
     }
-    MemoryBudget::host_default()
+    budget
         .check_transient(
             len,
             (len as u128).saturating_mul(std::mem::size_of::<i64>() as u128),
@@ -193,6 +285,7 @@ fn admit_isin_wide_ints(
 fn admit_isin_uint64_input(
     target: DType,
     input: &crate::numpy_input::NumpyInput<'_, u64>,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Vec<Column>> {
     use crate::numpy_input::NumpyValues;
 
@@ -200,7 +293,7 @@ fn admit_isin_uint64_input(
     if len == 0 {
         return Ok(Vec::new());
     }
-    MemoryBudget::host_default()
+    budget
         .check_transient(
             len,
             (len as u128).saturating_mul(std::mem::size_of::<i64>() as u128),
@@ -341,7 +434,9 @@ fn check_isin_list_len(items: &Bound<'_, pyo3::types::PyList>, expected: usize) 
 
 fn build_isin_probes_from_items(
     target: DType,
-    items: &Bound<'_, pyo3::types::PyList>,
+    items: &Bound<'_, PyList>,
+    nan_as_na: bool,
+    budget: &mut MemoryBudget,
 ) -> PyResult<Vec<Column>> {
     let expected = items.len();
     if expected == 0 {
@@ -356,7 +451,7 @@ fn build_isin_probes_from_items(
                 check_isin_list_len(items, expected)?;
                 let item = items.get_item(idx)?;
                 let scalar = CellScalar::of(&item)?;
-                if scalar.is_missing_symbol() {
+                if scalar.is_missing_symbol() || (nan_as_na && scalar.is_float_nan()) {
                     has_na = true;
                     continue;
                 }
@@ -381,7 +476,6 @@ fn build_isin_probes_from_items(
             Ok(vec![build_datetime_probe(instants, has_na)?])
         }
         DType::Utf8 => {
-            let budget = MemoryBudget::host_default();
             let mut total_bytes =
                 (expected as u128).saturating_mul(std::mem::size_of::<usize>() as u128);
             let mut has_na = false;
@@ -391,6 +485,10 @@ fn build_isin_probes_from_items(
                 let scalar = CellScalar::of(&item)?;
                 if scalar.is_missing_symbol() {
                     scalar.require_missing_operand_dtype(DType::Utf8)?;
+                    has_na = true;
+                    continue;
+                }
+                if nan_as_na && scalar.is_float_nan() {
                     has_na = true;
                     continue;
                 }
@@ -435,7 +533,7 @@ fn build_isin_probes_from_items(
             Ok(probes)
         }
         DType::I64 | DType::I32 | DType::F64 | DType::F32 | DType::Bool => {
-            MemoryBudget::host_default()
+            budget
                 .check_transient(
                     expected,
                     (expected as u128).saturating_mul(std::mem::size_of::<i64>() as u128),
@@ -449,6 +547,10 @@ fn build_isin_probes_from_items(
                 check_isin_list_len(items, expected)?;
                 let item = items.get_item(idx)?;
                 let scalar = CellScalar::of(&item)?;
+                if nan_as_na && scalar.is_float_nan() {
+                    has_na = true;
+                    continue;
+                }
                 let cell = scalar.comparison(target)?;
                 push_numeric_comparison_cell(&cell, &mut i64s, &mut f64s, &mut has_na)?;
             }
@@ -495,15 +597,15 @@ fn isin_untyped_route(
 }
 
 /// Admit a typed probe column for `isin` on a column of `target` dtype, delegating
-/// dtype-pair admission to [`admit_comparison_dtypes`] so `isin` never diverges from `==`.
+/// dtype-pair admission to [`check_comparable_dtypes`] so `isin` shares the core rule.
 fn admit_isin_probe<'a>(
     target: DType,
     probe: &'a Column,
 ) -> PyResult<std::borrow::Cow<'a, Column>> {
-    admit_comparison_dtypes(target, probe.dtype())?;
     if target == DType::Datetime && probe.dtype() == DType::Utf8 {
         return parse_datetime_text_probe(probe).map(std::borrow::Cow::Owned);
     }
+    check_comparable_dtypes(target, probe.dtype()).map_err(pyerr)?;
     Ok(std::borrow::Cow::Borrowed(probe))
 }
 

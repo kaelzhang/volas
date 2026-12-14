@@ -224,7 +224,7 @@ fn cell_and_column_edits_keep_only_the_unchanged_prefix() {
     assert!(!frame.proves_checkpoint(&last));
     let still = frame.checkpoint_binding(key, options, 0, 3).unwrap();
     frame
-        .set_data_column("x", Column::f64(vec![1.0, 2.0, 30.0, 40.0]), 0)
+        .set_data_column_in("x", Column::f64(vec![1.0, 2.0, 30.0, 40.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame.proves_checkpoint(&first) && frame.proves_checkpoint(&still));
 }

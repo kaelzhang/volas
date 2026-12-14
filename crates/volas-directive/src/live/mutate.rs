@@ -71,9 +71,9 @@ impl LiveFrame {
     /// Drop `names` from this live frame, demoting any cached column whose
     /// directive inputs are no longer present in the remaining schema to plain data.
     #[doc(hidden)]
-    pub fn drop_columns(&self, names: &[String]) -> Result<Self> {
+    pub fn drop_columns(&self, names: &[&str], budget: &mut MemoryBudget) -> Result<Self> {
         let mut dropped = vec![false; self.frame.width()];
-        for name in names {
+        for &name in names {
             if let Some(pos) = self.frame.column_pos(name) {
                 dropped[pos] = true;
             }
@@ -86,44 +86,46 @@ impl LiveFrame {
             .filter(|&(i, _)| !dropped[i])
             .map(|(_, n)| n.clone())
             .collect();
-        let next_frame = self.frame.select(&keep)?;
-        let mut budget = MemoryBudget::host_default();
-        let surviving_computed: volas_core::SeededHashMap<Arc<str>, super::ComputedMeta> = keep
-            .iter()
-            .filter_map(|n| {
-                self.computed.get_key_value(n.as_str()).filter(|(_, meta)| {
-                    crate::exec_resume::history::inputs_present(&meta.directive, &next_frame)
+        let mut next = budget.transient(|scope| -> Result<Self> {
+            let next_frame = self.frame.select(&keep)?;
+            let surviving_computed: volas_core::SeededHashMap<Arc<str>, super::ComputedMeta> = keep
+                .iter()
+                .filter_map(|n| {
+                    self.computed.get_key_value(n.as_str()).filter(|(_, meta)| {
+                        crate::exec_resume::history::inputs_present(&meta.directive, &next_frame)
+                    })
                 })
-            })
-            .map(|(key, meta)| Ok((Arc::clone(key), meta.forked_in(self.origin, &mut budget)?)))
-            .collect::<Result<_>>()?;
-        let mut next = Self {
-            frame: next_frame,
-            computed: volas_core::SeededHashMap::default(),
-            first_computed: None,
-            origin: self.origin,
-            stale_by: self.stale_by,
-            lead: None,
-            raw_checkpoints: 0,
-            source: self.source.fork(),
-            window: self.window.clone(),
-            reservation: volas_core::materialization::MemoryReservation::untracked(),
-            last_owned_state_bytes: 0,
-        };
-        next.replace_computed(surviving_computed);
-        next.refresh_first_computed();
-        if !next.computed.is_empty() {
-            next.lead = self.lead.as_ref().map(|l| l.over(&next));
-            next.retrim_lead(&mut budget)?;
-        }
-        next.source = self.source_for_selection(
-            &next.computed,
-            next.origin,
-            next.frame.height(),
-            next.lead_rows(),
-            &mut budget,
-        )?;
-        next.prune_window_declarations();
+                .map(|(key, meta)| Ok((Arc::clone(key), meta.forked_in(self.origin, scope)?)))
+                .collect::<Result<_>>()?;
+            let mut next = Self {
+                frame: next_frame,
+                computed: volas_core::SeededHashMap::default(),
+                first_computed: None,
+                origin: self.origin,
+                stale_by: self.stale_by,
+                lead: None,
+                raw_checkpoints: 0,
+                source: self.source.fork(),
+                window: self.window.clone(),
+                reservation: volas_core::materialization::MemoryReservation::untracked(),
+            };
+            next.replace_computed(surviving_computed);
+            next.refresh_first_computed();
+            if !next.computed.is_empty() {
+                next.lead = self.lead.as_ref().map(|l| l.over(&next));
+                next.retrim_lead(scope)?;
+            }
+            next.source = self.source_for_selection(
+                &next.computed,
+                next.origin,
+                next.frame.height(),
+                next.lead_rows(),
+                scope,
+            )?;
+            next.prune_window_declarations();
+            Ok(next)
+        })?;
+        next.sync_reservation(budget)?;
         Ok(next)
     }
 
@@ -151,9 +153,128 @@ impl LiveFrame {
             &mut self.reservation,
             volas_core::materialization::MemoryReservation::untracked(),
         );
-        candidate.last_owned_state_bytes = new_owned;
         *self = candidate;
         Ok(())
+    }
+
+    /// Single owner for estimating the persistent retained-byte upper bound of
+    /// this live frame after an in-place append or last-row fold.
+    pub(super) fn estimate_append_retained_upper(
+        &self,
+        added: usize,
+        replaced_last: bool,
+        incoming: Option<(&DataFrame, bool)>,
+        touched_only: Option<&[(usize, usize, CombineOp)]>,
+        first_row: Option<&DataFrame>,
+    ) -> Result<u128> {
+        let old_len = self.frame.height();
+        let idx_upper = index_after_upper(
+            self.frame.index(),
+            incoming.map(|(rows, _)| rows.index().as_ref()),
+            old_len,
+            added,
+        )?;
+        let src_added = if !self.computed.is_empty() || self.source.allocated_bytes() > 0 {
+            added.max(usize::from(first_row.is_some() || replaced_last))
+        } else {
+            added
+        };
+        let src_upper = source_growth_upper(self.source.allocated_bytes(), src_added)?;
+        self.estimate_retained_with(idx_upper, src_upper, |pos, name, col| {
+            let fold_src = touched_only
+                .and_then(|ops| ops.iter().find(|&&(dst, _, _)| dst == pos))
+                .and_then(|&(_, src_idx, _)| first_row.map(|df| &df.columns()[src_idx]));
+            let tail_src = incoming.and_then(|(rows, leads)| {
+                if leads && pos < rows.width() {
+                    Some(&rows.columns()[pos])
+                } else {
+                    rows.column_pos(name).map(|j| &rows.columns()[j])
+                }
+            });
+            let is_touched =
+                added > 0 || fold_src.is_some() || (touched_only.is_none() && incoming.is_some());
+            if !is_touched {
+                return Ok(None);
+            }
+            let has_missing = (added > 0 && tail_src.is_none())
+                || fold_src.is_some_and(Column::has_missing)
+                || tail_src.is_some_and(Column::has_missing);
+            let str_bytes = if col.dtype() == volas_core::DType::Utf8 {
+                let total = fold_src
+                    .map_or(0, Column::allocated_bytes)
+                    .checked_add(tail_src.map_or(0, Column::allocated_bytes))
+                    .ok_or_else(growth_overflow)?;
+                usize::try_from(total).map_err(|_| growth_overflow())?
+            } else {
+                0
+            };
+            Ok(Some(col.allocated_bytes_after_growth(
+                added,
+                str_bytes,
+                has_missing,
+                first_row.is_some() || replaced_last || added == 0,
+            )?))
+        })
+    }
+
+    fn estimate_cell_writes_retained_upper(&self, writes: &[CellWrite]) -> Result<u128> {
+        self.estimate_retained_with(
+            self.frame.index().allocated_bytes(),
+            source_growth_upper(self.source.allocated_bytes(), 1)?,
+            |pos, _, col| {
+                let (mut touched, mut has_missing, mut str_bytes) = (false, false, 0u128);
+                for w in writes.iter().filter(|w| w.col == pos) {
+                    touched = true;
+                    has_missing |= w.values.has_missing();
+                    if col.dtype() == volas_core::DType::Utf8 {
+                        let base = w.values.allocated_bytes();
+                        let add = if w.values.len() == 1 {
+                            base.checked_mul(w.rows.len() as u128).ok_or_else(growth_overflow)?
+                        } else {
+                            base
+                        };
+                        str_bytes = str_bytes.checked_add(add).ok_or_else(growth_overflow)?;
+                    }
+                }
+                if !touched {
+                    return Ok(None);
+                }
+                let str_bytes = usize::try_from(str_bytes).map_err(|_| growth_overflow())?;
+                Ok(Some(col.allocated_bytes_after_growth(0, str_bytes, has_missing, true)?))
+            },
+        )
+    }
+
+    fn estimate_retained_with(
+        &self,
+        idx_upper: u128,
+        src_upper: u128,
+        mut touched_upper: impl FnMut(usize, &str, &Column) -> Result<Option<u128>>,
+    ) -> Result<u128> {
+        let mut untouched: Vec<&Column> = Vec::new();
+        let mut touched_bytes = 0u128;
+        for (pos, (name, col)) in self.frame.names().iter().zip(self.frame.columns()).enumerate() {
+            match touched_upper(pos, name, col)? {
+                Some(bytes) => touched_bytes = touched_bytes.checked_add(bytes).ok_or_else(growth_overflow)?,
+                None => untouched.push(col),
+            }
+        }
+        let lead_cols = self.lead.iter().flat_map(super::lead::Lead::columns);
+        let mut total = volas_core::distinct_column_bytes(
+            untouched.into_iter().chain(lead_cols),
+            Column::allocated_bytes,
+        )
+        .checked_add(touched_bytes)
+        .and_then(|v| v.checked_add(idx_upper))
+        .and_then(|v| v.checked_add(src_upper))
+        .ok_or_else(growth_overflow)?;
+        if let Some(lead) = &self.lead {
+            total = total.checked_add(lead.metadata_bytes()).ok_or_else(growth_overflow)?;
+        }
+        for meta in self.computed.values() {
+            total = total.checked_add(meta.retained_bytes()).ok_or_else(growth_overflow)?;
+        }
+        Ok(total)
     }
 
     /// Append `rows` to this live frame within `budget`, respecting bounded-window label
@@ -208,7 +329,7 @@ impl LiveFrame {
         if compact > 0 || drop_bound_keep.is_some() {
             let candidate = budget.transient(|scope| -> Result<Self> {
                 if let std::borrow::Cow::Owned(ref owned) = admitted_rows {
-                    scope.charge_persistent(owned.height(), owned.storage_bytes(), "lossless append conversion")?;
+                    scope.charge_persistent(owned.height(), owned.allocated_bytes(), "lossless append conversion")?;
                 }
                 let mut candidate = self.clone_untracked_in(scope)?;
                 if compact > 0 {
@@ -241,38 +362,37 @@ impl LiveFrame {
             return self.commit_staged_candidate(candidate, budget);
         }
 
-        let (prepared_source, prepared_frame) = budget.transient(|scope| -> Result<_> {
-            if let std::borrow::Cow::Owned(ref owned) = admitted_rows {
-                scope.charge_persistent(owned.height(), owned.storage_bytes(), "lossless append conversion")?;
-            }
-            let mut prepared_source = self.prepare_source_append(added, last_changed)?;
-            self.source.reserve_append(&mut prepared_source, scope)?;
-            let prepared_frame =
-                self.frame.prepare_row_append(&admitted_rows, leads, &plan, scope)?;
-            Ok((prepared_source, prepared_frame))
-        })?;
-        let upper_after = self
-            .retained_bytes()
-            .saturating_add(admitted_rows.storage_bytes())
-            .saturating_add(volas_core::index_storage_bytes(admitted_rows.index()))
-            .saturating_add(128);
-        self.try_resize_reservation(
-            budget,
-            usize::try_from(upper_after).unwrap_or(usize::MAX),
-            "live frame",
+        let upper_after = self.estimate_append_retained_upper(
+            added,
+            replaced_last,
+            Some((&admitted_rows, leads)),
+            None,
+            None,
         )?;
-        self.frame
-            .commit_prepared_rows(&admitted_rows, leads, plan, prepared_frame);
-        self.commit_source_append(prepared_source);
-        if last_changed {
-            self.invalidate_cached_suffix(self.origin + prev_height - 1, StaleCause::Append);
-        } else if replaced_last && prev_height > 0 && added == 0 {
-            self.revisit_computed_forming_row();
-        } else {
-            self.note_append();
-        }
+        self.with_atomic_reservation_for(budget, new_height, upper_after, "column growth", |this, budget| {
+            let (prepared_source, prepared_frame) = budget.transient(|scope| -> Result<_> {
+                if let std::borrow::Cow::Owned(ref owned) = admitted_rows {
+                    scope.charge_persistent(owned.height(), owned.allocated_bytes(), "lossless append conversion")?;
+                }
+                let mut prepared_source = this.prepare_source_append(added, last_changed)?;
+                this.source.reserve_append(&mut prepared_source, scope)?;
+                let prepared_frame =
+                    this.frame.prepare_row_append(&admitted_rows, leads, &plan, scope)?;
+                Ok((prepared_source, prepared_frame))
+            })?;
+            this.frame
+                .commit_prepared_rows(&admitted_rows, leads, plan, prepared_frame);
+            this.commit_source_append(prepared_source);
+            if last_changed {
+                this.invalidate_cached_suffix(this.origin + prev_height - 1, StaleCause::Append);
+            } else if replaced_last && prev_height > 0 && added == 0 {
+                this.revisit_computed_forming_row();
+            } else {
+                this.note_append();
+            }
+            Ok(())
+        })?;
         drop(admitted_rows);
-        self.commit_reservation(budget, usize::try_from(self.retained_bytes()).unwrap_or(usize::MAX));
         self.observe_warmup(budget);
         Ok(())
     }
@@ -303,7 +423,8 @@ impl LiveFrame {
     /// Publish folded coarse rows from a forming bar onto this live frame within `budget`:
     /// when `replaces_forming` is true, `rows[0]` replaces this frame's last row (data
     /// columns only) and `rows[1..]` are appended; otherwise all `rows` are appended.
-    /// Commits the signed net change in resident bytes to `budget`.
+    /// Resizes this frame's RAII reservation on `budget` atomically (including any drop-bound
+    /// compaction).
     ///
     /// # Errors
     ///
@@ -423,6 +544,20 @@ impl LiveFrame {
             .window()
             .filter(|w| new_height >= w.drop_bound())
             .map(|w| w.capacity());
+        let upper_after = if compact == 0 && drop_bound_keep.is_none() {
+            let incoming_tail = tail_plan
+                .as_ref()
+                .map(|(admitted_tail, leads, _)| (admitted_tail.as_ref(), *leads));
+            self.estimate_append_retained_upper(
+                actual_added,
+                last_changed,
+                incoming_tail,
+                last_changed.then_some(ops.as_slice()),
+                last_changed.then_some(first_converted.as_ref()),
+            )?
+        } else {
+            0
+        };
 
         struct GrowthGuard<'a>(&'a mut DataFrame, bool);
         impl Drop for GrowthGuard<'_> {
@@ -507,35 +642,10 @@ impl LiveFrame {
             return self.commit_staged_candidate(candidate, budget);
         }
 
-        let prev_tracked = self.reservation.is_tracked_by(budget);
-        let prev_bytes = self.reservation.bytes();
-        let upper_after = self
-            .retained_bytes()
-            .saturating_add(self.frame.storage_bytes())
-            .saturating_add(volas_core::index_storage_bytes(self.frame.index()))
-            .saturating_add(first_converted.storage_bytes())
-            .saturating_add(tail_slice.as_ref().map_or(0, DataFrame::storage_bytes))
-            .saturating_add(
-                tail_slice
-                    .as_ref()
-                    .map_or(0, |t| volas_core::index_storage_bytes(t.index())),
-            )
-            .saturating_add(128);
-        self.try_resize_reservation(
-            budget,
-            usize::try_from(upper_after).unwrap_or(usize::MAX),
-            "live frame",
-        )?;
-        if let Err(err) = budget.transient(|scope| commit_folded(self, scope, last)) {
-            if !prev_tracked {
-                self.reservation.release();
-            } else {
-                self.reservation.shrink_to(prev_bytes);
-            }
-            return Err(err);
-        }
+        self.with_atomic_reservation_for(budget, new_height, upper_after, "column growth", |this, budget| {
+            budget.transient(|scope| commit_folded(this, scope, last))
+        })?;
         drop((tail_slice, first_converted));
-        self.commit_reservation(budget, usize::try_from(self.retained_bytes()).unwrap_or(usize::MAX));
         self.observe_warmup(budget);
         Ok(())
     }
@@ -544,16 +654,7 @@ impl LiveFrame {
     /// up to `preserved_prefix` rows, removing computed status if `name` was cached,
     /// and marking surviving computed columns stale from the first changed row.
     #[doc(hidden)]
-    pub fn set_data_column(
-        &mut self,
-        name: &str,
-        col: Column,
-        preserved_prefix: usize,
-    ) -> Result<()> {
-        self.set_data_column_in(name, col, preserved_prefix, &mut MemoryBudget::host_default())
-    }
-
-    pub(super) fn set_data_column_in(
+    pub fn set_data_column_in(
         &mut self,
         name: &str,
         col: Column,
@@ -561,7 +662,7 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let prev_height = self.frame.height();
-        if preserved_prefix > 0 {
+        let preserved_pos = if preserved_prefix > 0 {
             let pos = self
                 .frame
                 .column_pos(name)
@@ -584,39 +685,42 @@ impl LiveFrame {
                     "column replacement changes the protected prefix of \"{name}\""
                 )));
             }
-            budget.transient(|scope| {
-                self.replace_column_role(pos, name, Some(col), None, preserved_prefix, scope)
-            })?;
-            self.prune_window_declarations();
-            self.sync_reservation(budget)?;
-            return Ok(());
-        }
-        if let Some(pos) = self.frame.column_pos(name) {
-            budget.transient(|scope| {
-                self.replace_column_role(pos, name, Some(col), None, preserved_prefix, scope)
-            })?;
-            self.prune_window_declarations();
-            self.sync_reservation(budget)?;
-            Ok(())
+            Some(pos)
         } else {
-            let new_height = col.len();
-            let mut prepared = budget.transient(|scope| -> Result<_> {
-                if prev_height == 0 && new_height > 0 {
-                    let mut p = self.prepare_source_append(new_height, false)?;
-                    self.source.reserve_append(&mut p, scope)?;
-                    Ok(Some(p))
-                } else {
-                    Ok(None)
+            None
+        };
+        let src_growth = source_growth_upper(self.source.allocated_bytes(), 1)?
+            .saturating_sub(self.source.allocated_bytes());
+        let upper_after = self
+            .retained_bytes()
+            .saturating_add(col.allocated_bytes())
+            .saturating_add(src_growth)
+            .saturating_add(256);
+        self.with_atomic_reservation(budget, upper_after, "live frame", |this, budget| {
+            if let Some(pos) = preserved_pos.or_else(|| this.frame.column_pos(name)) {
+                budget.transient(|scope| {
+                    this.replace_column_role(pos, name, Some(col), None, preserved_prefix, scope)
+                })?;
+                this.prune_window_declarations();
+            } else {
+                let new_height = col.len();
+                let mut prepared = budget.transient(|scope| -> Result<_> {
+                    if prev_height == 0 && new_height > 0 {
+                        let mut p = this.prepare_source_append(new_height, false)?;
+                        this.source.reserve_append(&mut p, scope)?;
+                        Ok(Some(p))
+                    } else {
+                        Ok(None)
+                    }
+                })?;
+                this.frame.set_column(name, col)?;
+                if let Some(p) = prepared.take() {
+                    this.commit_source_append(p);
                 }
-            })?;
-            self.frame.set_column(name, col)?;
-            if let Some(p) = prepared.take() {
-                self.commit_source_append(p);
+                this.refresh_first_computed();
             }
-            self.refresh_first_computed();
-            self.sync_reservation(budget)?;
             Ok(())
-        }
+        })
     }
 
     /// Whether `writes` may change row `row` of this frame's data columns (writing
@@ -659,11 +763,7 @@ impl LiveFrame {
     /// Preview row `row` of this frame's data columns as `writes` would leave it,
     /// without mutating `self`.
     #[doc(hidden)]
-    pub fn preview_data_row_after(&self, writes: &[CellWrite], row: usize) -> Result<DataFrame> {
-        self.preview_data_row_after_in(writes, row, &mut MemoryBudget::host_default())
-    }
-
-    pub(super) fn preview_data_row_after_in(
+    pub fn preview_data_row_after_in(
         &self,
         writes: &[CellWrite],
         row: usize,
@@ -713,269 +813,181 @@ impl LiveFrame {
         if non_empty.is_empty() {
             return Ok(());
         }
-        budget.transient(|scope| -> Result<()> {
-            let earliest_changed: Option<usize> = scope.transient(|conv_scope| -> Result<_> {
-                let mut touches_computed = false;
-                let mut converted_writes: Vec<(usize, Column)> = Vec::with_capacity(non_empty.len());
-                for w in &non_empty {
-                    let converted = self.validate_cell_write(w, conv_scope)?;
-                    if let Some(name) = self.frame.names().get(w.col) {
-                        if self.is_computed(name) {
-                            touches_computed = true;
-                        } else if self.has_retained_inputs() {
-                            self.check_lead_values(name, &converted, 0, converted.len())?;
-                        }
-                    }
-                    converted_writes.push((w.col, converted));
-                }
-
-                if touches_computed {
-                    Ok(Some(self.origin))
-                } else {
-                    let total_cells: usize = non_empty.iter().map(|w| w.rows.len()).sum();
-                    let mut last_write: volas_core::SeededHashMap<(usize, usize), (usize, usize)> =
-                        volas_core::SeededHashMap::default();
-                    for (wi, w) in non_empty.iter().enumerate() {
-                        let single = converted_writes[wi].1.len() == 1;
-                        for (pos, &row) in w.rows.iter().enumerate() {
-                            if last_write.len() == last_write.capacity() {
-                                let cap = last_write.capacity();
-                                let target = if cap == 0 {
-                                    total_cells.clamp(1, 1024)
-                                } else {
-                                    cap.saturating_mul(2).max(last_write.len() + 1).min(total_cells)
-                                };
-                                let mut peak =
-                                    volas_core::hashmap_table_bytes::<(usize, usize), (usize, usize)>(cap);
-                                if target > cap {
-                                    peak = peak.saturating_add(
-                                        volas_core::hashmap_table_bytes::<(usize, usize), (usize, usize)>(target),
-                                    );
-                                }
-                                conv_scope.check_transient(target, peak, "cell write map")?;
-                                let additional = target.saturating_sub(last_write.len());
-                                volas_core::reserve_row_storage(target, "cell write map", |_| {
-                                    last_write.try_reserve(additional)
-                                })?;
+        let upper_after = self.estimate_cell_writes_retained_upper(&non_empty)?;
+        self.with_atomic_reservation(budget, upper_after, "live frame", |this, budget| {
+            budget.transient(|scope| -> Result<()> {
+                let earliest_changed: Option<usize> = scope.transient(|conv_scope| -> Result<_> {
+                    let mut touches_computed = false;
+                    let mut converted_writes: Vec<(usize, Column)> =
+                        Vec::with_capacity(non_empty.len());
+                    for w in &non_empty {
+                        let converted = this.validate_cell_write(w, conv_scope)?;
+                        if let Some(name) = this.frame.names().get(w.col) {
+                            if this.is_computed(name) {
+                                touches_computed = true;
+                            } else if this.has_retained_inputs() {
+                                this.check_lead_values(name, &converted, 0, converted.len())?;
                             }
-                            let src_idx = if single { 0 } else { pos };
-                            last_write.insert((w.col, row), (wi, src_idx));
                         }
+                        converted_writes.push((w.col, converted));
                     }
-                    Ok(last_write
-                        .into_iter()
-                        .filter_map(|((col_idx, row), (wi, src_idx))| {
-                            let old_col = &self.frame.columns()[col_idx];
-                            let new_col = &converted_writes[wi].1;
-                            (!super::computed::same_cell(old_col, row, new_col, src_idx))
-                                .then_some(self.origin + row)
-                        })
-                        .min())
+                    if touches_computed {
+                        Ok(Some(this.origin))
+                    } else {
+                        let total_cells: usize = non_empty.iter().map(|w| w.rows.len()).sum();
+                        let mut last_write: volas_core::SeededHashMap<
+                            (usize, usize),
+                            (usize, usize),
+                        > = volas_core::SeededHashMap::default();
+                        for (wi, w) in non_empty.iter().enumerate() {
+                            let single = converted_writes[wi].1.len() == 1;
+                            for (pos, &row) in w.rows.iter().enumerate() {
+                                if last_write.len() == last_write.capacity() {
+                                    let cap = last_write.capacity();
+                                    let target = if cap == 0 {
+                                        total_cells.clamp(1, 1024)
+                                    } else {
+                                        cap.saturating_mul(2)
+                                            .max(last_write.len() + 1)
+                                            .min(total_cells)
+                                    };
+                                    let mut peak = volas_core::hashmap_table_bytes::<
+                                        (usize, usize),
+                                        (usize, usize),
+                                    >(cap);
+                                    if target > cap {
+                                        peak = peak.saturating_add(
+                                            volas_core::hashmap_table_bytes::<
+                                                (usize, usize),
+                                                (usize, usize),
+                                            >(target),
+                                        );
+                                    }
+                                    conv_scope.check_transient(target, peak, "cell write map")?;
+                                    let additional = target.saturating_sub(last_write.len());
+                                    volas_core::reserve_row_storage(target, "cell write map", |_| {
+                                        last_write.try_reserve(additional)
+                                    })?;
+                                }
+                                let src_idx = if single { 0 } else { pos };
+                                last_write.insert((w.col, row), (wi, src_idx));
+                            }
+                        }
+                        Ok(last_write
+                            .into_iter()
+                            .filter_map(|((col_idx, row), (wi, src_idx))| {
+                                let old_col = &this.frame.columns()[col_idx];
+                                let new_col = &converted_writes[wi].1;
+                                (!super::computed::same_cell(old_col, row, new_col, src_idx))
+                                    .then_some(this.origin + row)
+                            })
+                            .min())
+                    }
+                })?;
+
+                let written_cols: Vec<usize> = non_empty.iter().map(|w| w.col).collect();
+                let changed = earliest_changed
+                    .map(|at| {
+                        Ok::<_, VolasError>((
+                            at,
+                            this.source
+                                .rewrite(at, this.origin + this.frame.height(), scope)?,
+                            this.prepare_cached_suffix_in(at, scope)?,
+                        ))
+                    })
+                    .transpose()?;
+                let next_lead = this.prepared_trimmed_lead(
+                    |k| {
+                        written_cols
+                            .iter()
+                            .any(|&c| this.frame.names().get(c).is_some_and(|n| n == k))
+                    },
+                    scope,
+                )?;
+
+                let batch = this.frame.check_writes(non_empty, scope)?;
+                batch.land();
+                for col in written_cols {
+                    this.remove_computed_role(col);
                 }
+                if let Some(lead) = next_lead {
+                    this.lead = lead;
+                }
+                if let Some((at, source, anchors)) = changed {
+                    this.source = source;
+                    this.install_kept_anchors(anchors);
+                    this.invalidate_cached_suffix(at, StaleCause::Write);
+                }
+                Ok(())
             })?;
-
-            let written_cols: Vec<usize> = non_empty.iter().map(|w| w.col).collect();
-            let changed = earliest_changed
-                .map(|at| {
-                    Ok::<_, VolasError>((
-                        at,
-                        self.source
-                            .rewrite(at, self.origin + self.frame.height(), scope)?,
-                        self.prepare_cached_suffix_in(at, scope)?,
-                    ))
-                })
-                .transpose()?;
-            let next_lead = self.prepared_trimmed_lead(
-                |k| {
-                    written_cols
-                        .iter()
-                        .any(|&c| self.frame.names().get(c).is_some_and(|n| n == k))
-                },
-                scope,
-            )?;
-
-            let batch = self.frame.check_writes(non_empty, scope)?;
-            batch.land();
-            for col in written_cols {
-                self.remove_computed_role(col);
-            }
-            if let Some(lead) = next_lead {
-                self.lead = lead;
-            }
-            if let Some((at, source, anchors)) = changed {
-                self.source = source;
-                self.install_kept_anchors(anchors);
-                self.invalidate_cached_suffix(at, StaleCause::Write);
-            }
+            this.prune_window_declarations();
             Ok(())
-        })?;
-        self.prune_window_declarations();
-        self.sync_reservation(budget)?;
-        Ok(())
+        })
     }
 }
 
-#[cfg(test)]
-mod mutate_tests {
-    use super::*;
-    use volas_core::MemoryBudget;
-    use volas_compute::IndicatorOptions;
+fn growth_overflow() -> VolasError {
+    VolasError::Overflow("cannot reserve column growth: capacity overflow".into())
+}
 
-    #[test]
-    fn append_folded_tail_failure_leaves_last_row_unchanged() {
-        let base_idx =
-            volas_core::Index::new(None, volas_core::IndexKind::Int64(vec![0, 1, 2, 3].into()))
-                .unwrap();
-        let base = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])],
-            Some(base_idx),
-        )
-        .unwrap();
-        let mut live = LiveFrame::new(base.clone()).unwrap();
-        // Keep a shared reference to the underlying column so tail append must allocate.
-        let _shared = base;
-        let incoming_idx = volas_core::Index::new(
-            None,
-            volas_core::IndexKind::Int64((3..104).collect::<Vec<i64>>().into()),
-        )
-        .unwrap();
-        let mut incoming_vals = vec![99.0];
-        incoming_vals.extend((0..100).map(|i| 100.0 + i as f64));
-        let incoming = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64(incoming_vals)],
-            Some(incoming_idx),
-        )
-        .unwrap();
-        // Enough budget for source history metadata, but not enough for the 100-row tail append.
-        let mut tight = MemoryBudget::with_cap(Some(256));
-        let err = live.append_folded(&incoming, true, &mut tight).expect_err("tight budget must refuse tail append");
-        assert!(matches!(err, VolasError::Memory(_)), "unexpected error: {err:?}");
-        assert_eq!(live.frame().height(), 4);
-        assert_eq!(live.frame().column("close").unwrap().get_f64(3), 8.0);
+fn index_after_upper(index: &volas_core::Index, incoming: Option<&volas_core::Index>, old_len: usize, added: usize) -> Result<u128> {
+    let cur = index.allocated_bytes();
+    if added == 0 {
+        return Ok(match index.kind() {
+            volas_core::IndexKind::Int64(_) | volas_core::IndexKind::Datetime(_, _) => {
+                cur.max(4 * std::mem::size_of::<i64>() as u128)
+            }
+            _ => cur,
+        });
     }
-
-    #[test]
-    fn set_data_column_rejects_mismatched_length_without_panic_or_mutation() {
-        let base = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], None).unwrap();
-        let mut live = LiveFrame::new(base).unwrap();
-        let err = live.set_data_column("close", Column::f64(vec![2.0, 4.0]), 0).expect_err("short data column must be rejected");
-        assert!(matches!(err, VolasError::Shape(_)), "expected Shape, got {err:?}");
-        assert_eq!(live.frame().column("close").unwrap().get_f64(3), 8.0);
-
-        let ast = (*crate::parse("ema:3").unwrap()).clone();
-        live.install_computed("ema:3", ast, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
-        assert!(live.is_computed("ema:3"));
-        let err = live.set_data_column("ema:3", Column::f64(vec![1.0, 2.0]), 0).expect_err("short replacement of computed column must be rejected");
-        assert!(matches!(err, VolasError::Shape(_)), "expected Shape, got {err:?}");
-        assert!(live.is_computed("ema:3"));
-    }
-
-    #[test]
-    fn append_folded_in_without_replace_respects_caller_budget() {
-        let base_idx = volas_core::Index::new(None, volas_core::IndexKind::Int64(vec![0, 1, 2, 3].into())).unwrap();
-        let base = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], Some(base_idx)).unwrap();
-        let mut live = LiveFrame::new(base).unwrap();
-        let incoming_idx = volas_core::Index::new(None, volas_core::IndexKind::Int64(vec![4, 5].into())).unwrap();
-        let incoming = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![10.0, 12.0])], Some(incoming_idx)).unwrap();
-        let mut tight = MemoryBudget::with_cap(Some(1));
-        let err = live.append_folded(&incoming, false, &mut tight).expect_err("tight budget must refuse non-replacing folded append");
-        assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-        assert_eq!(live.frame().height(), 4);
-    }
-
-    #[test]
-    fn apply_cell_writes_respects_caller_budget() {
-        let base = DataFrame::new(vec!["tag".into()], vec![Column::str(vec!["alpha".to_string(); 512])], None).unwrap();
-        let mut live = LiveFrame::new(base).unwrap();
-        let mut tight = MemoryBudget::with_cap(Some(512));
-        let err = live
-            .apply_cell_writes(vec![CellWrite { col: 0, rows: vec![0], values: Column::str(vec!["beta".to_string()]) }], &mut tight)
-            .expect_err("tight budget must refuse cell write allocation");
-        assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
-        assert_eq!(tight.committed(), 0);
-        match live.frame().column("tag").unwrap().view() {
-            volas_core::ColumnView::Str(s, _) => assert_eq!(s.get(0), "alpha"),
-            other => panic!("expected Utf8 column, got {other:?}"),
+    let new_len = old_len.checked_add(added).ok_or_else(growth_overflow)?;
+    match index.kind() {
+        volas_core::IndexKind::Range { .. }
+            if index.is_unlabelled() && incoming.is_none_or(volas_core::Index::is_unlabelled) =>
+        {
+            Ok(0)
+        }
+        volas_core::IndexKind::Range { .. } | volas_core::IndexKind::IntRange(_) => {
+            (volas_core::materialization::growth_capacity(old_len, new_len).max(4) as u128)
+                .checked_mul(std::mem::size_of::<i64>() as u128)
+                .and_then(|v| v.checked_add(volas_core::BUFFER_OWNER_BYTES))
+                .ok_or_else(growth_overflow)
+        }
+        volas_core::IndexKind::Int64(_) | volas_core::IndexKind::Datetime(_, _) => {
+            let elem = std::mem::size_of::<i64>() as u128;
+            let cur_cap = usize::try_from(cur / elem).unwrap_or(usize::MAX);
+            let grow_cap = volas_core::materialization::growth_capacity(cur_cap.min(new_len.saturating_sub(1)), new_len).max(4);
+            let grown = (grow_cap as u128)
+                .checked_mul(elem)
+                .and_then(|v| v.checked_add(volas_core::BUFFER_OWNER_BYTES))
+                .ok_or_else(growth_overflow)?;
+            Ok(cur.max(grown))
+        }
+        volas_core::IndexKind::Str(_) => {
+            let off_old = old_len.checked_add(1).ok_or_else(growth_overflow)?;
+            let off_new = new_len.checked_add(1).ok_or_else(growth_overflow)?;
+            let off_cap = volas_core::materialization::growth_capacity(off_old, off_new).max(4);
+            let offsets = (off_cap as u128)
+                .checked_mul(std::mem::size_of::<i64>() as u128)
+                .ok_or_else(growth_overflow)?;
+            cur.checked_mul(2)
+                .and_then(|v| v.checked_add(incoming.map_or(0, volas_core::Index::allocated_bytes)))
+                .and_then(|v| v.checked_add(offsets))
+                .and_then(|v| v.checked_add(8))
+                .ok_or_else(growth_overflow)
         }
     }
+}
 
-    #[test]
-    fn append_rows_in_enforces_budget_on_lossless_conversion() {
-        let base = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64(vec![1.0, 2.0, 3.0, 4.0])],
-            None,
-        )
-        .unwrap();
-        let mut live = LiveFrame::new(base).unwrap();
-        // 1024 i64 rows need 8192B for lossless i64->f64 conversion plus >=8224B to grow `close`.
-        // A 10 KiB cap fits the column growth alone, so only charging conversion to `tight` refuses it.
-        let incoming = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::i64((10..1034).collect())],
-            None,
-        )
-        .unwrap();
-        let mut tight = MemoryBudget::with_cap(Some(10_240));
-        let err = live
-            .append_rows(&incoming, &mut tight)
-            .expect_err("lossless conversion in append_rows_in must obey caller budget");
-        assert!(
-            matches!(err, VolasError::Memory(_)),
-            "expected Memory error, got {err:?}"
-        );
-        assert_eq!(tight.committed(), 0, "refused append_rows_in must not leak budget");
-        assert_eq!(live.frame().height(), 4, "frame height must stay unchanged");
-        assert_eq!(live.frame().column("close").unwrap().get_f64(3), 4.0);
+fn source_growth_upper(cur_src: u128, added: usize) -> Result<u128> {
+    if added == 0 {
+        return Ok(cur_src);
     }
-
-    #[test]
-    fn append_folded_in_enforces_budget_on_tail_lossless_conversion() {
-        let base_idx =
-            volas_core::Index::new(None, volas_core::IndexKind::Int64(vec![0, 1, 2, 3].into()))
-                .unwrap();
-        let base = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])],
-            Some(base_idx),
-        )
-        .unwrap();
-        let mut live = LiveFrame::new(base).unwrap();
-        let incoming_idx = volas_core::Index::new(
-            None,
-            volas_core::IndexKind::Int64((3..1028).collect::<Vec<i64>>().into()),
-        )
-        .unwrap();
-        let incoming = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::i64((10..1035).collect())],
-            Some(incoming_idx),
-        )
-        .unwrap();
-        // Measure without conversion (same-dtype tail) to pick a cap that covers slicing + growth
-        // but cannot cover an extra 8192B lossless i64->f64 conversion in plan_append_in_window.
-        let same_dtype = DataFrame::new(
-            vec!["close".into()],
-            vec![Column::f64((10..1035).map(|v| v as f64).collect())],
-            Some(incoming.index().as_ref().clone()),
-        )
-        .unwrap();
-        let mut measure = MemoryBudget::host_default();
-        let mut probe = live.try_clone(&mut MemoryBudget::host_default()).unwrap();
-        probe.append_folded(&same_dtype, true, &mut measure).unwrap();
-        let cap = (measure.committed() as u64).saturating_add(4096);
-        let mut tight = MemoryBudget::with_cap(Some(cap));
-        let err = live
-            .append_folded(&incoming, true, &mut tight)
-            .expect_err("tail lossless conversion in append_folded_in must obey caller budget");
-        assert!(
-            matches!(err, VolasError::Memory(_)),
-            "expected Memory error, got {err:?}"
-        );
-        assert_eq!(tight.committed(), 0, "refused append_folded_in must not leak budget");
-        assert_eq!(live.frame().height(), 4, "frame height must stay unchanged");
-        assert_eq!(live.frame().column("close").unwrap().get_f64(3), 8.0);
-    }
+    let span_bytes = (std::mem::size_of::<std::ops::Range<usize>>() + std::mem::size_of::<u64>()) as u128;
+    let header = (std::mem::size_of::<Vec<u8>>() + 2 * std::mem::size_of::<usize>()) as u128;
+    cur_src
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(4 * span_bytes))
+        .and_then(|v| v.checked_add(header))
+        .ok_or_else(growth_overflow)
 }

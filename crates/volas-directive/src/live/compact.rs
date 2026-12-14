@@ -1,11 +1,62 @@
 //! Bounded-window compaction, warm-up observation, and carried-state checkpointing
 //! on [`LiveFrame`].
 
-use volas_core::{MemoryBudget, Result, VolasError};
+use volas_core::{Column, CompactReplacements, MemoryBudget, Result, VolasError};
 
-use super::{CheckpointRef, CompactionCheckpoint, ComputedMeta, LiveFrame};
+use super::{CheckpointRef, CompactionCheckpoint, ComputedMeta, History, LiveFrame};
+
+fn has_non_data_operand(node: &crate::types::BoundNode) -> bool {
+    match node {
+        crate::types::Node::Command(cmd) => cmd
+            .series
+            .iter()
+            .any(|s| !matches!(s, crate::types::Node::Data(_) | crate::types::Node::Name(_))),
+        crate::types::Node::Unary { operand, .. } => has_non_data_operand(operand),
+        crate::types::Node::Binary { left, right, .. } => {
+            has_non_data_operand(left) || has_non_data_operand(right)
+        }
+        crate::types::Node::Data(_)
+        | crate::types::Node::Name(_)
+        | crate::types::Node::Scalar(_) => false,
+    }
+}
 
 impl LiveFrame {
+    /// Whether `meta` needs a carried continuation checkpoint across head-dropping
+    /// compaction or slicing. Recursive columns always carry a checkpoint; finite-window
+    /// and accumulating columns defer their clock/observation requirement to
+    /// [`crate::frame_runtime::retention_observations_needed`].
+    pub(super) fn needs_retention_checkpoint(&self, meta: &ComputedMeta) -> bool {
+        if meta.reach.history.recursive() {
+            return true;
+        }
+        let Some(needed) = crate::frame_runtime::retention_observations_needed(meta, &self.frame)
+        else {
+            return false;
+        };
+        if needed == 0 {
+            return false;
+        }
+        if !matches!(meta.reach.history, History::Window)
+            || matches!(meta.directive.continuation(), crate::types::Continuation::Chain(_))
+            || has_non_data_operand(meta.directive.node())
+        {
+            return true;
+        }
+        let omit_nan = meta.options.nan_policy == volas_core::NanPolicy::Omit;
+        let col_has_gap = |c: &Column| c.validity().has_nulls() || (omit_nan && c.has_nan());
+        let has_data_gap = self
+            .frame
+            .names()
+            .iter()
+            .zip(self.frame.columns())
+            .any(|(name, c)| !self.computed.contains_key(name.as_str()) && col_has_gap(c));
+        has_data_gap
+            || self
+                .lead
+                .as_ref()
+                .is_some_and(|lead| lead.columns().any(col_has_gap))
+    }
     #[allow(clippy::type_complexity)]
     pub(super) fn stage_carried_checkpoints(
         &self,
@@ -91,18 +142,26 @@ impl LiveFrame {
             && self.lead.is_none()
             && self.frame.can_compact_in_place(start, height, kept)
         {
-            if settle && !self.reservation.is_tracked_by(budget) {
-                budget.check_transient(kept, self.retained_bytes(), "live frame")?;
+            let source = budget
+                .transient(|scope| {
+                    self.source_for_selection(&self.computed, head, kept, 0, scope)
+                })?
+                .with_live_tail();
+            if settle {
+                let exact_after = self
+                    .frame
+                    .allocated_bytes()
+                    .saturating_add(source.allocated_bytes());
+                return self.with_atomic_reservation(budget, exact_after, "live frame", |frame, _| {
+                    frame.frame.compact_in_place_fast(start, height)?;
+                    frame.origin = head;
+                    frame.source = source;
+                    Ok(())
+                });
             }
-            let source = budget.transient(|scope| {
-                self.source_for_selection(&self.computed, head, kept, 0, scope)
-            })?;
             self.frame.compact_in_place_fast(start, height)?;
             self.origin = head;
-            self.source = source.with_live_tail();
-            if settle {
-                self.sync_reservation(budget)?;
-            }
+            self.source = source;
             return Ok(());
         }
 
@@ -287,31 +346,46 @@ impl LiveFrame {
             })?;
 
         if settle {
-            let col_bytes: u128 = self
+            let replacement_for = |pos: usize| -> Option<&Column> {
+                match &replacements {
+                    CompactReplacements::Inline { len, items } => items[..*len]
+                        .iter()
+                        .flatten()
+                        .find(|(idx, _)| *idx == pos)
+                        .map(|(_, col)| col),
+                    CompactReplacements::Heap(items) => items
+                        .iter()
+                        .find(|(idx, _)| *idx == pos)
+                        .map(|(_, col)| col),
+                }
+            };
+            let next_cols = self
                 .frame
                 .columns()
                 .iter()
-                .map(|c| c.slice_bytes(start, height))
-                .sum();
-            let lead_col_bytes = volas_core::distinct_column_bytes(
-                lead.iter().flat_map(super::lead::Lead::columns),
-                volas_core::Column::storage_bytes,
+                .enumerate()
+                .map(|(pos, col)| replacement_for(pos).unwrap_or(col));
+            let lead_cols = lead.iter().flat_map(super::lead::Lead::columns);
+            let col_bytes = volas_core::distinct_column_bytes(
+                next_cols.chain(lead_cols),
+                Column::allocated_bytes,
             );
             let computed_bytes: u128 = next_computed
                 .values()
                 .map(ComputedMeta::retained_bytes)
                 .sum();
-            let estimated_after = col_bytes
-                .saturating_add(lead_col_bytes)
-                .saturating_add(volas_core::index_storage_bytes(&index))
+            let exact_after = col_bytes
+                .saturating_add(index.allocated_bytes())
                 .saturating_add(source.allocated_bytes())
                 .saturating_add(lead.as_ref().map_or(0, super::lead::Lead::metadata_bytes))
                 .saturating_add(computed_bytes);
-            self.try_resize_reservation(
-                budget,
-                usize::try_from(estimated_after).unwrap_or(usize::MAX),
-                "live frame",
-            )?;
+            let old_owned = self.budget_owned_state_bytes(budget);
+            let next_owned = next_computed
+                .values()
+                .map(|m| m.charged_state_bytes(budget))
+                .fold(0u128, u128::saturating_add);
+            let upper = exact_after.saturating_add(old_owned.saturating_sub(next_owned));
+            self.try_resize_reservation(budget, upper, "live frame")?;
         }
 
         // Commit phase: every fallible allocation and reservation has succeeded; nothing below can fail.
@@ -322,7 +396,8 @@ impl LiveFrame {
         self.origin = head;
         self.source = source;
         if settle {
-            self.commit_reservation(budget, usize::try_from(self.retained_bytes()).unwrap_or(usize::MAX));
+            let retained = self.retained_bytes();
+            self.commit_reservation(budget, retained);
         }
         Ok(())
     }

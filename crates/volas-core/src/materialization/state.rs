@@ -6,6 +6,7 @@ use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
 use crate::Result;
 
+use super::budget::CapSource;
 use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
 
 /// Bytes held in a budget or in one admitted portion of a plan.
@@ -18,18 +19,52 @@ use super::{reservation_error, AdmittedWorkspace, MemoryBudget};
 #[derive(Debug)]
 pub(super) struct Capacity {
     limit: u64,
+    parent_limit: u128,
+    cap_source: CapSource,
     used: AtomicU64,
     plan_committed: AtomicU64,
     reservation_committed: AtomicU64,
 }
 
 impl Capacity {
-    pub(super) fn new(limit: u64, plan_committed: u64) -> Self {
+    pub(super) fn new(
+        limit: u64,
+        plan_committed: u64,
+        parent_limit: u128,
+        cap_source: CapSource,
+    ) -> Self {
         Self {
             limit,
+            parent_limit,
+            cap_source,
             used: AtomicU64::new(plan_committed),
             plan_committed: AtomicU64::new(plan_committed),
             reservation_committed: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn parent_limit(&self) -> u128 {
+        self.parent_limit
+    }
+
+    pub(super) fn cap_source(&self) -> CapSource {
+        self.cap_source
+    }
+
+    pub(super) fn over_budget_error(
+        &self,
+        count: usize,
+        role: &'static str,
+        used: u64,
+        peak: u128,
+    ) -> crate::VolasError {
+        let rem = u128::from(self.limit.saturating_sub(used));
+        let budget = MemoryBudget::from_derived(self.parent_limit, rem, self.cap_source);
+        let total = budget.committed().saturating_add(peak);
+        if total > self.parent_limit {
+            budget.over_limit(count, role, total)
+        } else {
+            budget.spill_over_budget_str(count, role)
         }
     }
 
@@ -52,7 +87,7 @@ impl Capacity {
         let peak = peak.max(retained);
         self.used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (peak <= self.limit - used).then(|| used + retained)
+                (peak <= self.limit.saturating_sub(used)).then(|| used.saturating_add(retained))
             })
             .map(drop)
     }
@@ -101,13 +136,22 @@ impl Capacity {
 
 #[cfg(test)]
 mod capacity_tests {
-    use super::Capacity;
+    use super::{CapSource, Capacity};
 
     #[test]
     fn capacity_reserve_enforces_peak_at_least_retained() {
-        let cap = Capacity::new(100, 0);
+        let cap = Capacity::new(100, 0, 100, CapSource::ExplicitCap { cap: 100, host: 100 });
         assert!(cap.reserve(50, 200).is_err());
         assert_eq!(cap.used(), 0);
+    }
+
+    #[test]
+    fn capacity_reserve_saturates_when_used_exceeds_limit() {
+        let cap = Capacity::new(100, 0, 100, CapSource::ExplicitCap { cap: 100, host: 100 });
+        cap.restore_plan(150);
+        assert_eq!(cap.used(), 150);
+        assert_eq!(cap.reserve(1, 1), Err(150));
+        assert_eq!(cap.used(), 150);
     }
 }
 
@@ -124,12 +168,15 @@ impl Credit {
         resident: u128,
         role: &'static str,
     ) -> Result<Self> {
-        let peak = u64::try_from(u128::from(bytes).saturating_add(resident))
-            .map_err(|_| reservation_error(count, role))?;
+        let peak_u128 = u128::from(bytes).saturating_add(resident);
+        let Ok(peak) = u64::try_from(peak_u128) else {
+            let cap = capacity.get();
+            return Err(cap.over_budget_error(count, role, cap.used(), peak_u128));
+        };
         capacity
             .get()
             .reserve(peak, bytes)
-            .map_err(|_| reservation_error(count, role))?;
+            .map_err(|used| capacity.get().over_budget_error(count, role, used, peak_u128))?;
         Ok(Self {
             capacity: capacity.clone(),
             bytes,
@@ -176,9 +223,16 @@ impl StateCredit {
         workspace: &AdmittedWorkspace,
     ) -> Result<Self> {
         workspace.check(1, resident.saturating_add(bytes))?;
-        let bytes = u64::try_from(bytes).map_err(|_| reservation_error(1, role))?;
+        let bytes = u64::try_from(bytes).map_err(|_| {
+            MemoryBudget::from_derived(
+                workspace.parent_limit(),
+                workspace.capacity(),
+                workspace.cap_source(),
+            )
+            .over_limit(1, role, bytes)
+        })?;
         let capacity = workspace.state_capacity(role)?;
-        let occupied = capacity.get().limit as u128 - workspace.capacity();
+        let occupied = u128::from(capacity.get().limit).saturating_sub(workspace.capacity());
         let credit = Credit::reserve(capacity, 1, bytes, resident.saturating_add(occupied), role)?;
         Ok(Self {
             role,
@@ -203,13 +257,21 @@ impl StateWorkspace {
     fn new(
         role: &'static str,
         bytes: u128,
+        parent_limit: u128,
+        cap_source: CapSource,
         budget: Option<StateShare<Capacity>>,
         upstream: Option<StateShare<Credit>>,
     ) -> Result<Self> {
-        let bytes = u64::try_from(bytes).map_err(|_| reservation_error(1, role))?;
+        let bytes = u64::try_from(bytes).map_err(|_| {
+            MemoryBudget::from_derived(parent_limit, 0, cap_source).over_limit(1, role, bytes)
+        })?;
         Ok(Self {
             role,
-            capacity: StateShare::try_new(Capacity::new(bytes, 0), None, role)?,
+            capacity: StateShare::try_new(
+                Capacity::new(bytes, 0, parent_limit, cap_source),
+                None,
+                role,
+            )?,
             budget,
             upstream,
             local_resident: 0,
@@ -220,8 +282,12 @@ impl StateWorkspace {
     /// Admit a standalone operation whose state owners only share this ledger.
     /// The caller includes existing allocations that coexist with the workspace.
     pub fn admit_host(role: &'static str, resident: u128, bytes: u128) -> Result<Self> {
-        MemoryBudget::host_default().check_transient(1, resident.saturating_add(bytes), role)?;
-        Self::new(role, bytes, None, None)
+        let host = crate::host_memory();
+        let cap_source = CapSource::HostPhysical(host);
+        let parent_limit = u128::from(host);
+        MemoryBudget::from_derived(parent_limit, parent_limit, cap_source)
+            .check_transient(1, resident.saturating_add(bytes), role)?;
+        Self::new(role, bytes, parent_limit, cap_source, None, None)
     }
 
     /// Admit the simultaneous peak. The budget is charged as buffers are allocated.
@@ -232,7 +298,16 @@ impl StateWorkspace {
         budget: &mut MemoryBudget,
     ) -> Result<Self> {
         budget.check_transient(1, resident.saturating_add(bytes), role)?;
-        let mut workspace = Self::new(role, bytes, Some(budget.state_capacity(role)?), None)?;
+        let parent_limit = budget.limit();
+        let cap_source = budget.cap_source();
+        let mut workspace = Self::new(
+            role,
+            bytes,
+            parent_limit,
+            cap_source,
+            Some(budget.state_capacity(role)?),
+            None,
+        )?;
         workspace.budget_resident = resident;
         Ok(workspace)
     }
@@ -245,8 +320,17 @@ impl StateWorkspace {
             .take()
             .ok_or_else(|| reservation_error(1, grant.role))?;
         let bytes = u128::from(credit.bytes);
+        let parent_limit = credit.capacity.get().parent_limit();
+        let cap_source = credit.capacity.get().cap_source();
         let upstream = StateShare::try_new(credit, None, grant.role)?;
-        Self::new(grant.role, bytes, grant.budget.take(), Some(upstream))
+        Self::new(
+            grant.role,
+            bytes,
+            parent_limit,
+            cap_source,
+            grant.budget.take(),
+            Some(upstream),
+        )
     }
 
     /// Share the upstream accounting for a phased operation whose earlier
@@ -254,7 +338,7 @@ impl StateWorkspace {
     #[doc(hidden)]
     pub fn within(role: &'static str, workspace: &AdmittedWorkspace) -> Result<Self> {
         let capacity = workspace.state_capacity(role)?.clone();
-        let local_resident = capacity.get().limit as u128 - workspace.capacity();
+        let local_resident = u128::from(capacity.get().limit).saturating_sub(workspace.capacity());
         Ok(Self {
             role,
             capacity,
@@ -270,7 +354,8 @@ impl StateWorkspace {
         if self.capacity.identity() != workspace.state_capacity(self.role)?.identity() {
             return Err(reservation_error(1, self.role));
         }
-        self.local_resident = self.capacity.get().limit as u128 - workspace.capacity();
+        self.local_resident =
+            u128::from(self.capacity.get().limit).saturating_sub(workspace.capacity());
         Ok(())
     }
 
@@ -288,9 +373,10 @@ impl StateWorkspace {
     ) -> Result<StateReservation<'_>> {
         let resident = resident.saturating_add(self.local_resident);
         let peak = bytes.saturating_add(resident);
-        if peak > u128::from(self.capacity.get().limit - self.capacity.get().used()) {
-            MemoryBudget::host_default().check_transient(count, peak, self.role)?;
-            return Err(reservation_error(count, self.role));
+        let cap = self.capacity.get();
+        let used = cap.used();
+        if peak > u128::from(cap.limit.saturating_sub(used)) {
+            return Err(cap.over_budget_error(count, self.role, used, peak));
         }
         let bytes = bytes as u64;
         let local = Credit::reserve(&self.capacity, count, bytes, resident, self.role)?;
@@ -495,6 +581,13 @@ impl<T> StateShare<T> {
         self.charge()
             .and_then(|charge| charge._budget.as_ref())
             .is_some_and(|credit| credit.capacity.identity() == capacity.identity())
+    }
+
+    pub(super) fn charged_bytes_on(&self, capacity: &StateShare<Capacity>) -> u128 {
+        self.charge()
+            .and_then(|charge| charge._budget.as_ref())
+            .filter(|credit| credit.capacity.identity() == capacity.identity())
+            .map_or(0, |credit| u128::from(credit.bytes))
     }
 
     #[doc(hidden)]

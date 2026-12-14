@@ -1,11 +1,14 @@
-//! Red-first regression tests for fold column mapping, checkpoint refold
-//! transactions, exact lead joins, exact string gather sizing, astype string
-//! admission, and fallible column ordering/grouping.
+//! Materialization accounting, resident capacity, fallible allocation, and
+//! comparison-dtype invariants.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::fs;
+use std::path::Path;
 
-use volas_core::{host_memory, Column, ColumnView, DType, DataFrame, VolasError};
+use volas_core::{
+    host_memory, CmpOp, Column, ColumnView, DType, DataFrame, Index, MemoryBudget, Tz, VolasError,
+};
 
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
@@ -15,6 +18,7 @@ thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static NET_LIVE: Cell<isize> = const { Cell::new(0) };
 }
 
 struct TrackingAlloc;
@@ -26,6 +30,7 @@ fn on_alloc(size: usize) -> bool {
             c.set((calls + 1, bytes + size));
         });
         let _ = LARGEST.try_with(|m| m.set(m.get().max(size)));
+        let _ = NET_LIVE.try_with(|n| n.set(n.get() + size as isize));
     }
     if !ARMED.try_with(Cell::get).unwrap_or(false) {
         return false;
@@ -41,6 +46,12 @@ fn on_alloc(size: usize) -> bool {
     } else {
         REMAINING.with(|r| r.set(left - 1));
         false
+    }
+}
+
+fn on_dealloc(size: usize) {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = NET_LIVE.try_with(|n| n.set(n.get() - size as isize));
     }
 }
 
@@ -63,10 +74,15 @@ unsafe impl GlobalAlloc for TrackingAlloc {
         if on_alloc(new_size) {
             return std::ptr::null_mut();
         }
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let out = unsafe { System.realloc(ptr, layout, new_size) };
+        if !out.is_null() {
+            on_dealloc(layout.size());
+        }
+        out
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        on_dealloc(layout.size());
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -86,12 +102,25 @@ fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize, usize) {
     let _guard = Disarm;
     ALLOCS.with(|c| c.set((0, 0)));
     LARGEST.with(|m| m.set(0));
+    NET_LIVE.with(|n| n.set(0));
     COUNTING.with(|c| c.set(true));
     let out = f();
     COUNTING.with(|c| c.set(false));
     let (calls, bytes) = ALLOCS.with(Cell::get);
     let largest = LARGEST.with(Cell::get);
     (out, calls, bytes, largest)
+}
+
+fn measure_resident_heap<T>(f: impl FnOnce() -> T) -> (T, u128) {
+    let _guard = Disarm;
+    ALLOCS.with(|c| c.set((0, 0)));
+    LARGEST.with(|m| m.set(0));
+    NET_LIVE.with(|n| n.set(0));
+    COUNTING.with(|c| c.set(true));
+    let out = f();
+    COUNTING.with(|c| c.set(false));
+    let resident = NET_LIVE.with(Cell::get).max(0) as u128;
+    (out, resident)
 }
 
 #[test]
@@ -477,4 +506,254 @@ fn plan_admit_and_scope_rollback_perform_zero_heap_allocations() {
     assert_eq!(budget.committed(), base + 128);
     drop(held);
     assert_eq!(budget.committed(), 256);
+}
+
+#[test]
+fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
+    const SHELL_ALLOWANCE: u128 = 4096;
+
+    // 1. DataFrame with Datetime index and 3 columns appended past a power-of-two boundary
+    //    (1026 rows -> geometric doubling to capacity 2048).
+    let (df, resident_heap) = measure_resident_heap(|| {
+        let idx = Index::from_column_tz(&Column::datetime(vec![0]).unwrap(), Tz::Utc).unwrap();
+        let mut df = DataFrame::new(
+            vec!["a".into(), "b".into(), "s".into()],
+            vec![
+                Column::f64(vec![1.0]),
+                Column::i64(vec![10]),
+                Column::str(vec!["x".into()]),
+            ],
+            Some(idx),
+        )
+        .unwrap();
+        for i in 1..1026i64 {
+            let step_idx =
+                Index::from_column_tz(&Column::datetime(vec![i * 1_000_000_000]).unwrap(), Tz::Utc)
+                    .unwrap();
+            let row = DataFrame::new(
+                vec!["a".into(), "b".into(), "s".into()],
+                vec![
+                    Column::f64(vec![i as f64]),
+                    Column::i64(vec![i]),
+                    Column::str(vec![format!("r{i}")]),
+                ],
+                Some(step_idx),
+            )
+            .unwrap();
+            df.append(&row).unwrap();
+        }
+        df
+    });
+
+    let allocated = df.allocated_bytes();
+    let logical = df.storage_bytes();
+    let idx_alloc = df.index().allocated_bytes();
+    let idx_logical = volas_core::index_storage_bytes(df.index());
+    assert_eq!(
+        idx_alloc,
+        volas_core::materialization::index_allocated_bytes(df.index())
+    );
+    assert!(
+        idx_alloc > idx_logical,
+        "index allocated_bytes ({idx_alloc}) must exceed logical storage_bytes ({idx_logical}) after doubling"
+    );
+    assert!(
+        allocated > logical,
+        "dataframe allocated_bytes ({allocated}) must exceed logical storage_bytes ({logical}) after doubling"
+    );
+    assert!(
+        resident_heap <= allocated + SHELL_ALLOWANCE,
+        "resident heap ({resident_heap}) must be bounded by allocated_bytes ({allocated}) + shell ({SHELL_ALLOWANCE}); logical was {logical}"
+    );
+    drop(df);
+
+    // 2. Range, Int64, and Str indexes: Range holds 0 backing buffer bytes; Int64 and Str cover doubled capacity.
+    let range_idx = Index::positional(1026).unwrap();
+    assert_eq!(range_idx.allocated_bytes(), 0);
+    assert_eq!(volas_core::materialization::index_allocated_bytes(&range_idx), 0);
+
+    let (str_idx, str_resident) = measure_resident_heap(|| {
+        let mut idx = Index::from_column(&Column::str(vec!["k0".into()])).unwrap();
+        for i in 1..1026usize {
+            let next = Index::from_column(&Column::str(vec![format!("k{i}")])).unwrap();
+            idx.extend(&next).unwrap();
+        }
+        idx
+    });
+    assert!(str_idx.allocated_bytes() > volas_core::index_storage_bytes(&str_idx));
+    assert!(
+        str_resident <= str_idx.allocated_bytes() + SHELL_ALLOWANCE,
+        "str index resident heap ({str_resident}) exceeds allocated_bytes ({}) + shell",
+        str_idx.allocated_bytes()
+    );
+}
+
+#[test]
+fn state_workspace_and_admitted_workspace_exhaustion_report_real_caller_cap() {
+    use volas_core::materialization::StateWorkspace;
+    use volas_core::MaterializationPlan;
+
+    // 1. StateWorkspace::claim hitting parent MemoryBudget cap reports real cap and total.
+    let mut budget = MemoryBudget::with_cap(Some(1000));
+    let mut ws = StateWorkspace::admit("indicator state", 0, 800, &mut budget).unwrap();
+    let mut scope = budget.scope();
+    scope.charge_persistent(1, 500, "sibling buffer").unwrap();
+    scope.commit();
+    let err = ws.claim(1, 800).err().expect("claim must fail over cap");
+    assert!(
+        matches!(&err, VolasError::Memory(msg)
+            if msg.contains("cannot reserve 1 indicator state:")
+                && msg.contains("1300 bytes exceed the memory budget of 1000 bytes")),
+        "expected real budget cap error, got {err:?}"
+    );
+
+    // 2. StateWorkspace::claim hitting local workspace cap still reports real caller cap.
+    let mut budget2 = MemoryBudget::with_cap(Some(1000));
+    let mut ws2 = StateWorkspace::admit("indicator state", 0, 200, &mut budget2).unwrap();
+    let err2 = ws2.claim(1, 300).err().expect("claim must fail over workspace cap");
+    assert!(
+        matches!(&err2, VolasError::Memory(msg)
+            if msg.contains("cannot reserve 1 indicator state:")
+                && msg.contains("memory budget of 1000 bytes")),
+        "expected real budget cap error, got {err2:?}"
+    );
+
+    // 3. StateWorkspace::admit_host claim exhaustion reports host physical memory.
+    let mut host_ws = StateWorkspace::admit_host("host state", 0, 64).unwrap();
+    let host_err = host_ws.claim(1, 128).err().expect("claim must fail over host workspace cap");
+    assert!(
+        matches!(&host_err, VolasError::Memory(msg)
+            if msg.contains("cannot reserve 1 host state:")
+                && msg.contains("host's physical memory")),
+        "expected host physical memory error, got {host_err:?}"
+    );
+
+    // 4. AdmittedWorkspace::check with state_capacity present reports real caller cap
+    //    both when bytes > remaining and when with_resident exhausted remaining to None.
+    let mut budget3 = MemoryBudget::with_cap(Some(1000));
+    let mut plan = MaterializationPlan::new("continuation workspace", 4);
+    let slot = plan.push_workspace(128, 128);
+    let mut scope3 = budget3.scope();
+    let mut admitted = plan.admit(&mut scope3).unwrap();
+    let workspace = admitted.workspace(slot).unwrap();
+    admitted.finish();
+    scope3.commit();
+
+    let err_over = workspace.check(4, 512).unwrap_err();
+    assert!(
+        matches!(&err_over, VolasError::Memory(msg)
+            if msg.contains("cannot reserve 4 continuation workspace:")
+                && msg.contains("memory budget of 1000 bytes")),
+        "expected real budget cap from AdmittedWorkspace::check, got {err_over:?}"
+    );
+
+    let depleted = workspace.with_resident(300);
+    let err_none = depleted.check(4, 1).unwrap_err();
+    assert!(
+        matches!(&err_none, VolasError::Memory(msg)
+            if msg.contains("cannot reserve 4 continuation workspace:")
+                && msg.contains("memory budget of 1000 bytes")),
+        "expected real budget cap from depleted AdmittedWorkspace::check, got {err_none:?}"
+    );
+}
+
+#[test]
+fn check_comparable_dtypes_full_matrix_matches_compare_and_isin() {
+    fn sample(dtype: DType) -> Column {
+        match dtype {
+            DType::F64 => Column::f64(vec![1.0]),
+            DType::F32 => Column::f32(vec![1.0]),
+            DType::I64 => Column::i64(vec![1]),
+            DType::I32 => Column::i32(vec![1]),
+            DType::Bool => Column::bool(vec![true]),
+            DType::Utf8 => Column::str(vec!["a".into()]),
+            DType::Datetime => Column::datetime(vec![0]).unwrap(),
+        }
+    }
+
+    let is_numeric_or_bool = |dt: DType| {
+        matches!(dt, DType::F64 | DType::F32 | DType::I64 | DType::I32 | DType::Bool)
+    };
+    let mut budget = MemoryBudget::host_default();
+    for left in DType::ALL {
+        let lcol = sample(left);
+        for right in DType::ALL {
+            let rcol = sample(right);
+            let expected_ok =
+                left == right || (is_numeric_or_bool(left) && is_numeric_or_bool(right));
+            let owner = volas_core::column::pair::check_comparable_dtypes(left, right);
+            let cmp_res = lcol.compare(&rcol, CmpOp::Eq);
+            let isin_res = lcol.isin(&rcol, &mut budget);
+            assert_eq!(owner.is_ok(), expected_ok, "({left}, {right})");
+            assert_eq!(cmp_res.is_ok(), expected_ok, "compare ({left}, {right})");
+            assert_eq!(isin_res.is_ok(), expected_ok, "isin ({left}, {right})");
+            if let Err(expected_err) = owner {
+                assert_eq!(cmp_res.unwrap_err(), expected_err, "compare ({left}, {right})");
+                assert_eq!(isin_res.unwrap_err(), expected_err, "isin ({left}, {right})");
+            }
+        }
+    }
+}
+
+fn prod_source_lines(rel_path: &str) -> Vec<(usize, String)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    let source = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel_path}: {e}"));
+    let mut out = Vec::new();
+    let mut in_cfg_test = false;
+    let mut brace_depth = 0usize;
+    let mut saw_open_brace = false;
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if !in_cfg_test && trimmed.starts_with("#[cfg(test)]") {
+            in_cfg_test = true;
+            brace_depth = 0;
+            saw_open_brace = false;
+            continue;
+        }
+        if in_cfg_test {
+            for ch in trimmed.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                    saw_open_brace = true;
+                } else if ch == '}' {
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+            }
+            if saw_open_brace && brace_depth == 0 {
+                in_cfg_test = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        out.push((idx + 1, trimmed.to_owned()));
+    }
+    out
+}
+
+#[test]
+fn owner_gate_state_materialization_has_no_host_default_or_bare_limit_subtraction() {
+    let lines = prod_source_lines("src/materialization/state.rs");
+    let host_default_hits: Vec<String> = lines
+        .iter()
+        .filter(|(_, line)| line.contains("MemoryBudget::host_default()"))
+        .map(|(n, line)| format!("state.rs:{n}: {line}"))
+        .collect();
+    assert!(
+        host_default_hits.is_empty(),
+        "materialization/state.rs must not construct MemoryBudget::host_default():\n{}",
+        host_default_hits.join("\n")
+    );
+
+    let bare_sub_hits: Vec<String> = lines
+        .iter()
+        .filter(|(_, line)| line.contains("limit - "))
+        .map(|(n, line)| format!("state.rs:{n}: {line}"))
+        .collect();
+    assert!(
+        bare_sub_hits.is_empty(),
+        "materialization/state.rs must use saturating_sub instead of bare `limit - ...`:\n{}",
+        bare_sub_hits.join("\n")
+    );
 }

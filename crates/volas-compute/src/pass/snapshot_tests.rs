@@ -1,5 +1,36 @@
 use super::*;
 
+struct KernelCursor<'a> {
+    points: &'a KernelPoints,
+    at: usize,
+}
+
+impl<'a> KernelCursor<'a> {
+    fn seek(&mut self, end: usize) -> Option<&'a [f64]> {
+        while self.points.rows.get(self.at).is_some_and(|(row, _)| *row < end) {
+            self.at += 1;
+        }
+        let (row, range) = self.points.rows.get(self.at)?;
+        (*row == end).then(|| &self.points.words[range.clone()])
+    }
+}
+
+impl KernelPoints {
+    fn words_len(&self) -> usize {
+        self.words.len()
+    }
+
+    fn cursor(&self) -> KernelCursor<'_> {
+        KernelCursor { points: self, at: 0 }
+    }
+
+    fn restore_offset(&mut self, start: usize) {
+        for (end, _) in &mut self.rows {
+            *end += start;
+        }
+    }
+}
+
 #[test]
 fn captured_sma_matches_value_only_at_dynamic_window_edges() {
     use crate::raw::codec_test_support::workspace;

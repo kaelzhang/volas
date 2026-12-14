@@ -53,14 +53,13 @@ fn volume_index_recovers_after_projected_range_excursions() {
             let mut next = vec![42.0; state.len()];
             for (row, &value) in expected.iter().enumerate().skip(cut) {
                 let StepOutcome::Value(Some(got)) = codec
-                    .advance_words(
+                    .advance_scalar_words(
                         &state,
                         &mut next,
                         row,
-                        &[Some(close[row]), Some(volume[row])],
+                        &[Some(close[row]), Some(volume[row])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
                         Clock::Observations,
-                        &ws,
-                    )
+                        &ws)
                     .unwrap()
                 else {
                     panic!("expected numeric value at row {row}");
@@ -130,14 +129,13 @@ fn volume_index_wide_snapshots_replay_and_validate_atomically() {
                 assert!(codec.restore(&invalid, &ws).is_err());
                 let mut next = vec![42.0; state.len()];
                 assert!(codec
-                    .advance_words(
+                    .advance_scalar_words(
                         &invalid,
                         &mut next,
                         cut,
-                        &[Some(close[cut]), Some(volume[cut])],
+                        &[Some(close[cut]), Some(volume[cut])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
                         Clock::Observations,
-                        &ws,
-                    )
+                        &ws)
                     .is_err());
                 assert_bits(&next, &vec![42.0; state.len()]);
             }
@@ -145,14 +143,13 @@ fn volume_index_wide_snapshots_replay_and_validate_atomically() {
             assert!(codec.restore(truncated, &ws).is_err());
             let mut next = vec![42.0; state.len()];
             assert!(codec
-                .advance_words(
+                .advance_scalar_words(
                     truncated,
                     &mut next,
                     cut,
-                    &[Some(close[cut]), Some(volume[cut])],
+                    &[Some(close[cut]), Some(volume[cut])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
                     Clock::Observations,
-                    &ws,
-                )
+                    &ws)
                 .is_err());
             assert_bits(&next, &vec![42.0; state.len()]);
         }

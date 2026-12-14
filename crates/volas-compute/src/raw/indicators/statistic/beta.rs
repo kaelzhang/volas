@@ -8,6 +8,12 @@ use volas_numeric::quotient::{centered_quotient_ratio, Quotient};
 use volas_numeric::wide::Wide;
 
 /// Batch computation on sparse observed positions admitted under `workspace`.
+///
+/// `origin` is part of the input contract: it gives the absolute row index of position 0
+/// and determines the `period`-sized block-anchor shift used to center returns. Passing
+/// the true `origin` preserves bit-for-bit equality across batch, resume, and bounded
+/// slices; recomputing a slice with `origin = 0` shifts the anchor phase and can differ
+/// by up to 1 ULP.
 pub(crate) fn beta_selected_pass(
     x: &[f64],
     y: &[f64],
@@ -27,6 +33,12 @@ pub(crate) fn beta_selected_pass(
 }
 
 /// Batch computation admitted under `workspace`.
+///
+/// `origin` is part of the input contract: it gives the absolute row index of `x[0]`/`y[0]`
+/// and determines the `period`-sized block-anchor shift used to center returns. Passing
+/// the true `origin` preserves bit-for-bit equality across batch, resume, and bounded
+/// slices; recomputing a slice with `origin = 0` shifts the anchor phase and can differ
+/// by up to 1 ULP.
 pub fn beta_pass(
     x: &[f64],
     y: &[f64],
@@ -211,16 +223,7 @@ fn beta_careful_with(
     };
     let wide_ret = |t: usize| (wide_return([x[t], x[t + 1]]), wide_return([y[t], y[t + 1]]));
     for j in 0..n_ret {
-        let anchor = match positions {
-            Some(pos) => {
-                if j == 0 {
-                    (origin + pos[0]).is_multiple_of(period)
-                } else {
-                    (origin + pos[j - 1]) / period != (origin + pos[j]) / period
-                }
-            }
-            None => anchors.step(),
-        };
+        let anchor = super::block_anchor_at(origin, period, j, positions, &mut anchors);
         if anchor {
             k = beta_returns::<true>(x, y, j);
             y_peak = 0.0;

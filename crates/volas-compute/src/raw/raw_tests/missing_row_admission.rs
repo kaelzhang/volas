@@ -174,7 +174,7 @@ fn step_over_and_window_count_bounds_reject_malformed_states() {
     lr[36] = 999.0; // bad > seen
     assert!(lr_codec.inspect_words(lr.len(), |i| lr[i]).is_err());
     let mut lr_next = vec![0.0; lr.len()];
-    assert!(lr_codec.advance_words(&lr, &mut lr_next, 5, &[Some(data[5])], Clock::Observations, &ws).is_err());
+    assert!(lr_codec.advance_scalar_words(&lr, &mut lr_next, 5, &[Some(data[5])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
 
     let wma_k = K::MovingAverage(ind::MaStage::new(5, 2).unwrap());
     let wma_codec = IndicatorCodec::new(wma_k.clone(), IndicatorOptions::default()).unwrap();
@@ -182,7 +182,7 @@ fn step_over_and_window_count_bounds_reject_malformed_states() {
     wma[36] = 999.0; // bad > seen
     assert!(wma_codec.inspect_words(wma.len(), |i| wma[i]).is_err());
     let mut wma_next = vec![0.0; wma.len()];
-    assert!(wma_codec.advance_words(&wma, &mut wma_next, 5, &[Some(data[5])], Clock::Observations, &ws).is_err());
+    assert!(wma_codec.advance_scalar_words(&wma, &mut wma_next, 5, &[Some(data[5])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
 
     // Complete-domain resume rejections for non-finite carried words, and raw structural rejections.
     let reject = |kernel, state: &[f64]| {

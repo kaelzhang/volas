@@ -107,6 +107,12 @@ pub fn bbi(
 ) -> Result<Column> {
     finite_composition(raw::FiniteComposition::bbi([a, b, c, d]), &[close], origin, options, budget)
 }
+/// Rolling beta of `x` against `y` over `period`.
+///
+/// `origin` is part of the input contract: it gives the absolute row index of row 0 and
+/// sets the block-anchor shift phase. Passing the true `origin` keeps batch, resume, and
+/// bounded slices bit-identical; recomputing a slice with `origin = 0` can differ by up
+/// to 1 ULP.
 pub fn beta(
     x: &Column, y: &Column, period: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -186,9 +192,9 @@ pub fn cmf(
         })
 }
 pub fn cog(
-    close: &Column, period: usize, _origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
+    close: &Column, period: usize, origin: usize, options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    IndicatorCodec::new(IndicatorKernel::CenterOfGravity { period }, options)?.column(&[close], _origin, budget)
+    IndicatorCodec::new(IndicatorKernel::CenterOfGravity { period }, options)?.column(&[close], origin, budget)
 }
 pub fn coppock(
     close: &Column, w: usize, roc_long: usize, roc_short: usize, origin: usize,
@@ -300,6 +306,12 @@ pub fn kst(
 
 macro_rules! regression {
     ($name:ident, $line:ident) => {
+        /// Rolling linear regression projection over `period`.
+        ///
+        /// `origin` is part of the input contract: it gives the absolute row index of row 0
+        /// and sets the block-anchor shift phase. Passing the true `origin` keeps batch,
+        /// resume, and bounded slices bit-identical; recomputing a slice with `origin = 0`
+        /// can differ by up to 1 ULP.
         pub fn $name(
             data: &Column, period: usize, origin: usize,
             options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -625,10 +637,10 @@ pub fn willr(
     IndicatorCodec::new(IndicatorKernel::WilliamsR { period }, options)?.column(&[high, low, close], 0, budget)
 }
 pub fn wma(
-    data: &Column, period: usize, _origin: usize,
+    data: &Column, period: usize, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    generic_ma(data, period, 2, _origin, options, budget)
+    generic_ma(data, period, 2, origin, options, budget)
 }
 #[allow(clippy::too_many_arguments)]
 pub fn wvad(

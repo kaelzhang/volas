@@ -791,11 +791,7 @@ impl LiveFrame {
     }
 
     #[doc(hidden)]
-    pub fn led(&self, target: &LiveFrame, rows: usize) -> Result<LiveFrame> {
-        self.materialize_lead_in(target, rows, &mut MemoryBudget::host_default())
-    }
-
-    pub(crate) fn led_in(
+    pub fn led_in(
         &self,
         target: &LiveFrame,
         rows: usize,
@@ -875,7 +871,6 @@ impl LiveFrame {
             source,
             window: None,
             reservation: volas_core::materialization::MemoryReservation::untracked(),
-            last_owned_state_bytes: 0,
         })
     }
 }

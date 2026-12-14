@@ -22,7 +22,7 @@ pub(super) fn is_constant_window(
     at: &impl Fn(usize) -> f64,
     window: usize,
     i: usize,
-    mean: f64,
+    _mean: f64,
     run: &mut volas_numeric::window::FlatRun,
 ) -> bool {
     let start = win_start(i, window);
@@ -31,7 +31,7 @@ pub(super) fn is_constant_window(
         let value = at(j);
         crate::missing::is_nan(value) || value == newest
     };
-    volas_numeric::window::constant(mean, || run.window(i, start, newest, same))
+    run.window(i, start, newest, same)
 }
 
 /// Finish a rolling / expanding `sum` pass from `start_i` in amortized `O(n)`.

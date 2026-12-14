@@ -13,7 +13,7 @@ pub const BAND_FLOOR: f64 = f64::from_bits((1023 - 400) << 52);
 pub(crate) const ORDINARY_LOW: f64 = f64::from_bits((1023 - 380) << 52);
 
 /// Upper bound (`2^480`) of the unscaled recursive/window ordinary band.
-pub(crate) const ORDINARY_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
+pub const ORDINARY_HIGH: f64 = f64::from_bits((1023 + 480) << 52);
 
 /// Lower magnitude guard (`2^-960`) for arithmetic that needs
 /// headroom before the subnormal range.

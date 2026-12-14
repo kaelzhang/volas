@@ -90,7 +90,7 @@ fn typed_observation_rejects_unaligned_extents_before_reading_operands() {
     let mut candidate = vec![42.0; words.len()];
     for operands in [&[None][..], &[Some(REAL[0])][..]] {
         assert!(matches!(
-            codec.advance_words(&words, &mut candidate, 0, operands, Clock::Observations, &workspace),
+            codec.advance_scalar_words(&words, &mut candidate, 0, &(operands).iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &workspace),
             Err(VolasError::Shape(_)),
         ));
         assert!(candidate.iter().all(|&word| word == 42.0));

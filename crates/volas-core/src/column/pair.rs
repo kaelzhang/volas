@@ -238,12 +238,7 @@ impl<'a> Pair<'a> {
     }
 
     pub(super) fn check_comparable(&self) -> Result<()> {
-        let (a, b) = (self.left.dtype(), self.right.dtype());
-        if a == b || (a.is_numeric() || a == DType::Bool) && (b.is_numeric() || b == DType::Bool) {
-            Ok(())
-        } else {
-            Err(VolasError::DType(format!("cannot compare a {a} column with a {b} column")))
-        }
+        check_comparable_dtypes(self.left.dtype(), self.right.dtype())
     }
 
     /// The exact order of every row pair, mapped to its final representation
@@ -289,12 +284,28 @@ impl<'a> Pair<'a> {
                         .flatten()
                 }),
             },
-            _ => Err(VolasError::DType(format!(
-                "cannot compare a {} column with a {} column",
-                a.dtype(),
-                b.dtype()
-            ))),
+            _ => {
+                check_comparable_dtypes(a.dtype(), b.dtype())?;
+                unreachable!("covered comparable dtype pair ({}, {})", a.dtype(), b.dtype())
+            }
         })
+    }
+}
+
+/// Single comparison-compatibility owner: two columns (or a column and a typed
+/// scalar/probe) are comparable iff they have the same [`DType`] or both are
+/// numeric / `Bool`.
+#[doc(hidden)]
+pub fn check_comparable_dtypes(left: DType, right: DType) -> Result<()> {
+    if left == right
+        || (left.is_numeric() || left == DType::Bool)
+            && (right.is_numeric() || right == DType::Bool)
+    {
+        Ok(())
+    } else {
+        Err(VolasError::DType(format!(
+            "cannot compare a {left} column with a {right} column"
+        )))
     }
 }
 
@@ -325,4 +336,48 @@ fn map_rows<T: Copy, U>(values: &[T], f: impl Fn(T) -> U) -> Result<Vec<U>> {
     let mut out = crate::reserve_rows(values.len(), "column values")?;
     out.extend(values.iter().map(|&x| f(x)));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_column(dtype: DType) -> Column {
+        match dtype {
+            DType::F64 => Column::f64(vec![1.0]),
+            DType::F32 => Column::f32(vec![1.0]),
+            DType::I64 => Column::i64(vec![1]),
+            DType::I32 => Column::i32(vec![1]),
+            DType::Bool => Column::bool(vec![true]),
+            DType::Utf8 => Column::str(vec!["a".into()]),
+            DType::Datetime => Column::datetime(vec![0]).unwrap(),
+        }
+    }
+
+    #[test]
+    fn check_comparable_dtypes_full_matrix_matches_pair_and_oracle() {
+        let is_numeric_or_bool = |dt: DType| {
+            matches!(dt, DType::F64 | DType::F32 | DType::I64 | DType::I32 | DType::Bool)
+        };
+        for left in DType::ALL {
+            let lcol = sample_column(left);
+            for right in DType::ALL {
+                let rcol = sample_column(right);
+                let expected_ok =
+                    left == right || (is_numeric_or_bool(left) && is_numeric_or_bool(right));
+                let direct = check_comparable_dtypes(left, right);
+                let via_pair = Pair::of(&lcol, Operand::Column(&rcol)).check_comparable();
+                assert_eq!(direct.is_ok(), expected_ok, "({left}, {right})");
+                assert_eq!(direct, via_pair, "({left}, {right})");
+                if !expected_ok {
+                    assert_eq!(
+                        direct.unwrap_err(),
+                        VolasError::DType(format!(
+                            "cannot compare a {left} column with a {right} column"
+                        ))
+                    );
+                }
+            }
+        }
+    }
 }

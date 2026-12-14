@@ -30,9 +30,9 @@ fn raw_entries_do_not_index_past_an_input() {
     probe!("emv_pass_with", 3, |input, _state| ind::emv_pass_with(input[0], input[1], input[2], 3, 0, None, &ws));
     probe!("cmf_pass", 4, |input, _state| ind::cmf_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
     probe!("relative_vigor_pass", 4, |input, _state| ind::relative_vigor_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
-    probe!("relative_vigor_pass_with", 4, |input, _state| ind::relative_vigor_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &ws));
+    probe!("relative_vigor_pass_with", 4, |input, _state| ind::relative_vigor_pass_with(input[0], input[1], input[2], input[3], 3, false, &ws));
     probe!("relative_vigor_signal_pass", 4, |input, _state| ind::relative_vigor_signal_pass(input[0], input[1], input[2], input[3], 3, 0, &ws));
-    probe!("relative_vigor_signal_pass_with", 4, |input, _state| ind::relative_vigor_signal_pass_with(input[0], input[1], input[2], input[3], 3, 0, false, &ws));
+    probe!("relative_vigor_signal_pass_with", 4, |input, _state| ind::relative_vigor_signal_pass_with(input[0], input[1], input[2], input[3], 3, false, &ws));
     probe!("vr_pass_with", 2, |input, _state| ind::vr_pass_with(input[0], input[1], 3, 0, false, &ws));
     probe!("wvad_pass", 5, |input, _state| ind::wvad_pass(input[0], input[1], input[2], input[3], input[4], 3, 0, &ws));
     probe!("wvad_pass_with", 5, |input, _state| ind::wvad_pass_with(input[0], input[1], input[2], input[3], input[4], 3, 0, None, &ws));

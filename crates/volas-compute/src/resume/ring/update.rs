@@ -1,7 +1,7 @@
 //! Window expiry and incremental updates to the mathematical summary.
 
 use super::{Clock, IndicatorCursor, Math, Numerator, Reduction, Sample, WindowKind, WindowSpec, previous_position};
-use volas_numeric::exact::{Csum, ExactExpansion, shifted_terms, square_terms};
+use volas_numeric::exact::{Csum, ExactExpansion, anchors_at, square_terms};
 
 impl WindowSpec {
     fn expire(self, math: Math, absolute: usize, clock: Clock, get: impl Fn(usize) -> Sample) -> usize {
@@ -72,7 +72,7 @@ impl WindowSpec {
             math.seen += 1;
             math.flat = if last_equal { math.flat.min(remaining) + 1 } else { 1 };
             math.account(newest, this, true);
-            let block_anchor = newest.row.is_multiple_of(this.period);
+            let block_anchor = anchors_at(newest.row, this.period);
             let heal = block_anchor && math.flat < this.period;
             if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Wma) | WindowKind::CenterOfGravity) {
                 if let Some(value) = newest.values[0].filter(|value| value.is_finite()) {
@@ -123,34 +123,24 @@ impl WindowSpec {
                     this.period, cursor.last_observation, newest.row, newest.values[0], remaining == 0, old.sums[4].words().0,
                 );
                 math.sums[4] = Csum::from_parts(k, 0.0, k.is_finite());
-            } else if matches!(this.kind, WindowKind::Boll(..)) {
-                let (k, reanchor) = crate::raw::indicators::block_anchor_step(
-                    this.period, cursor.last_observation, newest.row, newest.values[0], remaining == 0, old.sums[4].words().0,
-                );
-                math.sums[4] = Csum::from_parts(k, 0.0, k.is_finite());
-                let square = |sample: Sample| sample.values[0].filter(|value| value.is_finite())
-                    .map_or(0.0, |x| shifted_terms(x, k)[1]);
-                if !reanchor {
-                    math.sums[1].add(square(newest));
-                    for i in 0..expired { math.sums[1].sub(square(get(i))); }
-                }
-                if k.is_finite() && (reanchor || !math.sums[1].is_exact() || !math.sums[0].is_exact()) {
-                    let values = (expired..old.len).map(&get).chain(std::iter::once(newest))
-                        .filter_map(|row| row.values[0]).filter(|x| x.is_finite());
-                    let [sum, squares] = Csum::try_of_rows(values.map(|x| shifted_terms(x, k)), Some(budget))?;
-                    math.sums[0] = sum;
-                    math.sums[1] = squares;
-                }
             } else if matches!(
                 this.kind,
-                WindowKind::StandardDeviation { .. }
+                WindowKind::Boll(..)
+                    | WindowKind::StandardDeviation { .. }
                     | WindowKind::Reduction(Reduction::Var { .. } | Reduction::Std { .. } | Reduction::Sem { .. })
             ) {
                 let newest_abs = newest.values[0].filter(|v| v.is_finite()).map_or(0.0, f64::abs);
                 let old_finite = old.sums[0].is_finite() && old.sums[1].is_finite();
+                let leaving_overflow = !old_finite
+                    && (0..expired).any(|i| {
+                        get(i).values[0].filter(|v| v.is_finite()).is_some_and(|v| !(v * v).is_finite())
+                    })
+                    && (expired..old.len).all(|i| {
+                        get(i).values[0].filter(|v| v.is_finite()).is_none_or(|v| (v * v).is_finite())
+                    });
                 if math.flat < this.period
                     && (newest_abs * newest_abs).is_finite()
-                    && (block_anchor || (expired > 0 && old_finite))
+                    && (block_anchor || (expired > 0 && old_finite) || leaving_overflow)
                     && (!math.sums[0].is_exact() || !math.sums[1].is_exact() || !math.sums[5].is_exact())
                 {
                     let values = (expired..old.len)
@@ -178,8 +168,16 @@ impl WindowSpec {
                 let old_finite = old.sums[1].is_finite()
                     && old.sums[3].is_finite()
                     && old.sums[4].is_finite();
+                let pair_overflows = |row: Sample| {
+                    let lx = row.values[0].filter(|v| v.is_finite()).unwrap_or(0.0);
+                    let ly = row.values[1].filter(|v| v.is_finite()).unwrap_or(0.0);
+                    !(lx * lx).is_finite() || !(ly * ly).is_finite() || !(lx * ly).is_finite()
+                };
+                let leaving_overflow = !old_finite
+                    && (0..expired).any(|i| pair_overflows(get(i)))
+                    && (expired..old.len).all(|i| !pair_overflows(get(i)));
                 if newest_finite
-                    && (block_anchor || (old_finite && leaving_exceeds))
+                    && (block_anchor || (old_finite && leaving_exceeds) || leaving_overflow)
                     && !math.sums.iter().all(Csum::is_exact)
                 {
                     let pairs = (expired..old.len)
@@ -370,7 +368,7 @@ impl WindowSpec {
                     WindowSpec::recover_triangle_sum(inner_width, len, next, budget)?
                 };
             }
-            if newest.row.is_multiple_of(this.period) {
+            if anchors_at(newest.row, this.period) {
                 if !inner.is_exact() || !inner.is_finite() {
                     *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), Some(budget))?;
                 }

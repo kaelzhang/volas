@@ -49,12 +49,10 @@ def _unique_callsite(text, callee):
 
 
 def _execute_callsite(text):
-    if _forwarding_wrapper_call(text, "execute", "execute_with_resident") is None:
-        return None
-    if _forwarding_wrapper_call(text, "execute_with_resident", "execute_with_resident_in") is None:
+    if _forwarding_wrapper_call(text, "execute", "execute_with_resident_in") is None:
         return None
     match = re.search(
-        r"^pub\(crate\) fn execute_with_resident_in\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
+        r"^pub fn execute_with_resident_in\b[^{}]*\{([^{}]*)\}", text, re.MULTILINE
     )
     if match is None:
         return None

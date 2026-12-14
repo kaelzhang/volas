@@ -557,26 +557,28 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     pre_checkpointed.set_computed_checkpoint("ema5", Ok(cp1)).unwrap();
     pre_checkpointed.set_computed_checkpoint("ema5_b", Ok(cp2)).unwrap();
 
-    let min_cap = |frame: &LiveFrame| -> u64 {
+    let min_headroom = |frame: &LiveFrame| -> u64 {
+        let base = u64::try_from(frame.retained_bytes()).unwrap();
         let mut lo = 0_u64;
         let mut hi = 4 * 1024 * 1024_u64;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let mut probe = frame.try_clone(&mut MemoryBudget::host_default()).unwrap();
-            let mut b = MemoryBudget::with_cap(Some(mid));
-            if probe.compact_to(keep, &mut b).is_ok() {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+            let mut b = MemoryBudget::with_cap(Some(base.saturating_add(mid)));
+            if let Ok(mut probe) = frame.try_clone(&mut b) {
+                if probe.compact_to(keep, &mut b).is_ok() {
+                    hi = mid;
+                    continue;
+                }
             }
+            lo = mid + 1;
         }
         lo
     };
 
-    let cap_pre = min_cap(&pre_checkpointed);
-    let cap_unanchored = min_cap(&unanchored);
+    let headroom_pre = min_headroom(&pre_checkpointed);
+    let headroom_unanchored = min_headroom(&unanchored);
     assert!(
-        u128::from(cap_unanchored) >= u128::from(cap_pre) + staged_two,
-        "compact_to final slice admission ({cap_unanchored}) must include live staged checkpoints ({staged_two}) above pre-checkpointed baseline ({cap_pre})",
+        u128::from(headroom_unanchored) >= u128::from(headroom_pre) + staged_two,
+        "compact_to final slice admission headroom ({headroom_unanchored}) must include live staged checkpoints ({staged_two}) above pre-checkpointed baseline ({headroom_pre})",
     );
 }

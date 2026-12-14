@@ -202,7 +202,8 @@ fn prepared_fold_checks_each_destination_before_reducing_the_next() {
             for _ in 0..2 {
                 let incoming = make(ts, 1, 1);
                 let committed = budget.committed();
-                let mut probe = fb.clone();
+                let mut probe_budget = MemoryBudget::host_default();
+                let mut probe = fb.try_clone(&mut probe_budget).unwrap();
                 let err = probe
                     .fold_batch_checked(&incoming, &Tz::Utc, None, &mut budget, |name, val| {
                         if name == "close" && val.unsigned_abs() > (1u64 << 53) {

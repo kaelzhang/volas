@@ -10,7 +10,71 @@ pub(super) struct VolatilityActivity {
     pub(super) seen: usize,
 }
 
+enum VolatilityStep {
+    Poisoned { seen: usize, output: Option<f64> },
+    Warmup { seen: usize },
+    Bound { seen: usize, live: Option<crate::raw::indicators::VolatilityState>, output: f64 },
+}
+
 impl VolatilityActivity {
+    #[allow(clippy::too_many_arguments)]
+    fn step_transition(
+        codec: VolatilityCodec,
+        seen: usize,
+        poisoned: bool,
+        live: Option<crate::raw::indicators::VolatilityState>,
+        values: [f64; 3],
+        elapsed: usize,
+        prior: impl Fn(usize, &mut Vec<f64>),
+        workspace: &AdmittedWorkspace,
+        resident: u128,
+    ) -> Result<VolatilityStep> {
+        let minimum = codec.seed_rows();
+        let next_seen = seen.saturating_add(1).min(minimum);
+        if !codec.is_memoryless_tr() && poisoned {
+            return Ok(VolatilityStep::Poisoned {
+                seen: next_seen,
+                output: (next_seen == minimum).then_some(f64::NAN),
+            });
+        }
+        // Row 0 only supplies `close[0]` to TR[1]; `high[0]` and `low[0]` are never read.
+        if seen == 0 {
+            if !codec.is_memoryless_tr() && values[2].is_nan() {
+                return Ok(VolatilityStep::Poisoned { seen: next_seen, output: None });
+            }
+            return Ok(VolatilityStep::Warmup { seen: next_seen });
+        }
+        // Warmup rows 1..period contribute [high, low, close] to TR[1..=period].
+        if next_seen < minimum {
+            if !codec.is_memoryless_tr() && values.iter().any(|v| v.is_nan()) {
+                return Ok(VolatilityStep::Poisoned { seen: next_seen, output: None });
+            }
+            return Ok(VolatilityStep::Warmup { seen: next_seen });
+        }
+        // Output row: seed row when `live.is_none()`, bound row when `live.is_some()`.
+        let is_seed = live.is_none();
+        let row_reads_nan = values[0].is_nan()
+            || values[1].is_nan()
+            || (codec.reads_current_close(is_seed) && values[2].is_nan());
+        if !codec.is_memoryless_tr() && row_reads_nan {
+            return Ok(VolatilityStep::Poisoned { seen: next_seen, output: Some(f64::NAN) });
+        }
+        let carry_nan = !codec.is_memoryless_tr() && values[2].is_nan();
+        if let Some(mut state) = live {
+            let output = codec.advance_typed(&mut state, values, elapsed)?;
+            let keep = !carry_nan && (codec.is_memoryless_tr() || !state.is_poisoned());
+            return Ok(VolatilityStep::Bound {
+                seen: next_seen,
+                live: keep.then_some(state),
+                output,
+            });
+        }
+        let seeded = Self::seed(codec, values, prior, workspace, resident)?;
+        let output = seeded.map_or(f64::NAN, |state| codec.project(state, values[2]));
+        let live = seeded.filter(|state| !carry_nan && (codec.is_memoryless_tr() || !state.is_poisoned()));
+        Ok(VolatilityStep::Bound { seen: next_seen, live, output })
+    }
+
     pub(super) fn admits_width(codec: VolatilityCodec, words: usize) -> bool {
         let Some(payload) = words.checked_sub(3) else { return false; };
         Self::word_len(codec, payload / 3).ok() == Some(words)
@@ -37,50 +101,40 @@ impl VolatilityActivity {
     pub(super) fn advance(&mut self, codec: VolatilityCodec, values: [f64; 3], elapsed: usize,
         workspace: &AdmittedWorkspace,
     ) -> Result<Option<f64>> {
-        let minimum = codec.seed_rows();
-        let seen = self.seen.saturating_add(1).min(minimum);
-        let immediate_nan = values[0].is_nan()
-            || values[1].is_nan()
-            || (values[2].is_nan() && (!codec.is_atr() || seen < minimum));
-        if !codec.is_memoryless_tr() && (self.poisoned || immediate_nan) {
-            self.poisoned = true;
-            self.seed = Vec::new();
-            self.live = None;
-            self.seen = seen;
-            return Ok((seen == minimum).then_some(f64::NAN));
-        }
-        let defer_poison = !codec.is_memoryless_tr() && codec.is_atr() && values[2].is_nan();
-        if let Some(mut live) = self.live {
-            let value = codec.advance_typed(&mut live, values, elapsed)?;
-            if defer_poison {
-                self.poisoned = true;
-                self.live = None;
-            } else {
-                self.live = Some(live);
-            }
-            return Ok(Some(value));
-        }
-        if seen < minimum {
-            workspace.reserve(&mut self.seed, 1, 0)?;
-            self.seed.push(values);
-            self.seen = seen;
-            return Ok(None);
-        }
         let resident = self.seed.capacity() as u128 * size_of::<[f64; 3]>() as u128;
-        let seeded = Self::seed(codec, values, |slot, scratch| {
-            scratch.extend(self.seed.iter().map(|bar| bar[slot]));
-        }, workspace, resident)?;
-        self.seed = Vec::new();
-        self.seen = seen;
-        let out = seeded.map_or(f64::NAN, |live| codec.project(live, values[2]));
-        if defer_poison || seeded.is_none() {
-            self.poisoned = true;
-            self.live = None;
-        } else {
-            self.live = seeded;
-            self.poisoned = false;
+        let step = Self::step_transition(
+            codec,
+            self.seen,
+            self.poisoned,
+            self.live,
+            values,
+            elapsed,
+            |slot, scratch| scratch.extend(self.seed.iter().map(|bar| bar[slot])),
+            workspace,
+            resident,
+        )?;
+        match step {
+            VolatilityStep::Poisoned { seen, output } => {
+                self.poisoned = true;
+                self.seed = Vec::new();
+                self.live = None;
+                self.seen = seen;
+                Ok(output)
+            }
+            VolatilityStep::Warmup { seen } => {
+                workspace.reserve(&mut self.seed, 1, 0)?;
+                self.seed.push(values);
+                self.seen = seen;
+                Ok(None)
+            }
+            VolatilityStep::Bound { seen, live, output } => {
+                self.seed = Vec::new();
+                self.seen = seen;
+                self.live = live;
+                self.poisoned = live.is_none();
+                Ok(Some(output))
+            }
         }
-        Ok(Some(out))
     }
 
     fn seed(
@@ -101,51 +155,53 @@ impl VolatilityActivity {
     pub(super) fn advance_words(codec: VolatilityCodec, current: &[f64], candidate: &mut [f64],
         values: [f64; 3], elapsed: usize, workspace: &AdmittedWorkspace) -> Result<Option<f64>> {
         workspace.check(1, 0)?;
-        let minimum = codec.seed_rows();
         let seen = read_integer(&current[1..3]).ok_or_else(invalid_state)?;
-        let next_seen = seen.saturating_add(1).min(minimum);
-        let immediate_nan = values[0].is_nan()
-            || values[1].is_nan()
-            || (values[2].is_nan() && (!codec.is_atr() || next_seen < minimum));
-        let poisoned = !codec.is_memoryless_tr() && (current[0] == 2.0 || immediate_nan);
-
-        if poisoned {
-            candidate.fill(0.0);
-            candidate[0] = 2.0;
-            write_integer(next_seen, &mut candidate[1..3]);
-            return Ok((next_seen == minimum).then_some(f64::NAN));
-        }
-        let defer_poison = !codec.is_memoryless_tr() && codec.is_atr() && values[2].is_nan();
-        if current[0] == 0.0 && next_seen < minimum {
-            candidate.fill(0.0);
-            candidate[..3 + seen * 3].copy_from_slice(&current[..3 + seen * 3]);
-            write_integer(next_seen, &mut candidate[1..3]);
-            candidate[3 + seen * 3..3 + next_seen * 3].copy_from_slice(&values);
-            return Ok(None);
-        }
-
         let width = codec.bound_words();
-        let (live, result) = if current[0] == 1.0 {
-            let mut live = codec.restore_typed(&current[3..3 + width]).ok_or_else(invalid_state)?;
-            let result = codec.advance_typed(&mut live, values, elapsed)?;
-            (Some(live), result)
+        let live = if current[0] == 1.0 {
+            Some(codec.restore_typed(&current[3..3 + width]).ok_or_else(invalid_state)?)
         } else {
-            let live = Self::seed(codec, values, |slot, scratch| {
-                scratch.extend(current[3..3 + seen * 3].chunks_exact(3).map(|bar| bar[slot]));
-            }, workspace, 0)?;
-            (live, live.map_or(f64::NAN, |state| codec.project(state, values[2])))
+            None
         };
-        let keep_live = if defer_poison { None } else { live };
-        // Encode into a fixed local buffer before touching the candidate.
-        let mut words = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
-        if let Some(live) = keep_live {
-            codec.write_bound(live, &mut words[..width])?;
+        let step = Self::step_transition(
+            codec,
+            seen,
+            current[0] == 2.0,
+            live,
+            values,
+            elapsed,
+            |slot, scratch| {
+                scratch.extend(current[3..3 + seen * 3].chunks_exact(3).map(|bar| bar[slot]));
+            },
+            workspace,
+            0,
+        )?;
+        match step {
+            VolatilityStep::Poisoned { seen: next_seen, output } => {
+                candidate.fill(0.0);
+                candidate[0] = 2.0;
+                write_integer(next_seen, &mut candidate[1..3]);
+                Ok(output)
+            }
+            VolatilityStep::Warmup { seen: next_seen } => {
+                candidate.fill(0.0);
+                candidate[..3 + seen * 3].copy_from_slice(&current[..3 + seen * 3]);
+                write_integer(next_seen, &mut candidate[1..3]);
+                candidate[3 + seen * 3..3 + next_seen * 3].copy_from_slice(&values);
+                Ok(None)
+            }
+            VolatilityStep::Bound { seen: next_seen, live: keep_live, output } => {
+                // Encode into a fixed local buffer before touching the candidate.
+                let mut words = [0.0; VolatilityCodec::MAX_BOUND_WORDS];
+                if let Some(live) = keep_live {
+                    codec.write_bound(live, &mut words[..width])?;
+                }
+                candidate.fill(0.0);
+                candidate[0] = if keep_live.is_some() { 1.0 } else { 2.0 };
+                write_integer(next_seen, &mut candidate[1..3]);
+                candidate[3..3 + width].copy_from_slice(&words[..width]);
+                Ok(Some(output))
+            }
         }
-        candidate.fill(0.0);
-        candidate[0] = if keep_live.is_some() { 1.0 } else { 2.0 };
-        write_integer(next_seen, &mut candidate[1..3]);
-        candidate[3..3 + width].copy_from_slice(&words[..width]);
-        Ok(Some(result))
     }
 
     pub(super) fn write(&self, codec: VolatilityCodec, words: &mut [f64]) {
@@ -167,7 +223,8 @@ impl VolatilityActivity {
         match read_u32(words.get(0)) {
             Some(0) if seen < codec.seed_rows() => {
                 let used = 3 * seen;
-                ((codec.is_memoryless_tr() || (0..used).all(|i| !payload.get(i).is_nan()))
+                // Row 0 only supplies `close[0]` (slot 2); `high[0]` and `low[0]` are unread.
+                ((codec.is_memoryless_tr() || (2..used).all(|i| !payload.get(i).is_nan()))
                     && payload.sub(used, payload.len - used).is_zero())
                     .then_some((seen, 0, None))
             }

@@ -43,6 +43,7 @@ pub fn cmf_pass(
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(Vec::new()); }
+    let _ = origin;
     let bars = [high, low, close, volume];
     let rows = close.len();
     let mut flow = workspace.alloc_vec::<f64>(rows, 0)?;
@@ -52,9 +53,9 @@ pub fn cmf_pass(
     for row in 0..rows {
         flow.push(mfv_in(bars.map(|column| column[row]), workspace, term_budget)?);
     }
-    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, origin, &workspace.with_resident(flow_bytes))?;
+    let (sum_vol, volume_finite) = super::sum_pass_with_finiteness(volume, n, &workspace.with_resident(flow_bytes))?;
     let volume_bytes = sum_vol.capacity() as u128 * 8;
-    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, origin, &workspace.with_resident(flow_bytes + volume_bytes))?;
+    let (mut sum_mfv, flow_finite) = super::sum_pass_with_finiteness(&flow, n, &workspace.with_resident(flow_bytes + volume_bytes))?;
     drop(flow);
     let live = sum_mfv.capacity() as u128 * 8 + volume_bytes;
     let mut wide = None;
@@ -147,14 +148,14 @@ pub fn kst_pass(
     origin: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    kst_pass_with(close, origin, false, workspace)
+    let _ = origin;
+    kst_pass_with(close, false, workspace)
 }
 
 /// Batch pass using the caller's remembered all-finite input fact.
 #[allow(clippy::too_many_arguments)]
 pub fn kst_pass_with(
     close: &[f64],
-    _origin: usize,
     complete: bool,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {

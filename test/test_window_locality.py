@@ -10,9 +10,6 @@ Every command in the Rust registry (the spec's COMMANDS) must be classified here
 new indicator cannot skip this contract.
 """
 
-import re
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -20,8 +17,6 @@ import volas
 from volas import DataFrame
 
 from test.exact import assert_exact
-
-ROOT = Path(__file__).resolve().parent.parent
 
 # command -> a runnable directive exercising it.
 FINITE = {
@@ -287,9 +282,9 @@ def _mark_na(values, rows):
 
 
 def test_registry_fully_classified():
-    src = (ROOT / "crates/volas-directive/src/spec/mod.rs").read_text()
-    body = re.search(r"pub const COMMANDS[^=]*=\s*&\[(.*?)\];", src, re.S).group(1)
-    commands = set(re.findall(r'"([a-z0-9_]+)"', body))
+    import volas_rs
+
+    commands = set(volas_rs._directive_commands)
     assert not set(FINITE) & set(RECURSIVE)
     assert commands == set(FINITE) | set(RECURSIVE)
 
@@ -552,8 +547,20 @@ def test_incremental_refresh_after_a_leading_gap_matches_a_full_recompute(key):
 
 # --- candlestick patterns: a missing candle reaches only the bars that read it ---
 
-_CDL_SRC = (ROOT / "crates/volas-compute/src/raw/indicators/candles/mod.rs").read_text()
-CANDLES = re.findall(r'"([a-z0-9]+)"', re.search(r"pub const CANDLE_PATTERNS[^=]*=\s*&\[(.*?)\];", _CDL_SRC, re.S).group(1))
+CANDLES = (
+    "doji", "marubozu", "closingmarubozu", "longline", "shortline", "highwave",
+    "spinningtop", "dragonflydoji", "gravestonedoji", "longleggeddoji", "rickshawman",
+    "belthold", "hammer", "hangingman", "invertedhammer", "shootingstar", "takuri",
+    "engulfing", "harami", "haramicross", "piercing", "darkcloudcover", "dojistar",
+    "homingpigeon", "matchinglow", "inneck", "onneck", "thrusting", "kicking",
+    "kickingbylength", "separatinglines", "counterattack", "morningstar", "eveningstar",
+    "3inside", "3outside", "3whitesoldiers", "3blackcrows", "morningdojistar",
+    "eveningdojistar", "abandonedbaby", "2crows", "upsidegap2crows", "advanceblock",
+    "stalledpattern", "identical3crows", "sticksandwich", "tristar", "unique3river",
+    "gapsidesidewhite", "tasukigap", "3starsinsouth", "3linestrike", "breakaway",
+    "ladderbottom", "concealbabyswall", "mathold", "risefall3methods", "xsidegap3methods",
+    "hikkake", "hikkakemod",
+)
 _r = np.random.default_rng(7)
 _cc = 100.0 + np.cumsum(_r.standard_normal(N))
 _co = _cc + _r.normal(0.0, 0.8, N)

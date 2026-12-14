@@ -125,7 +125,8 @@ impl Checkpoint {
         Self::with_state_in(binding, state, &mut MemoryBudget::host_default())
     }
 
-    pub(crate) fn with_state_in(
+    #[doc(hidden)]
+    pub fn with_state_in(
         binding: CheckpointBinding,
         state: StateWords,
         budget: &mut MemoryBudget,
@@ -158,7 +159,8 @@ impl Checkpoint {
         Self::with_raw_in(binding, raw, &mut MemoryBudget::host_default())
     }
 
-    pub(crate) fn with_raw_in(
+    #[doc(hidden)]
+    pub fn with_raw_in(
         binding: CheckpointBinding,
         raw: Vec<(String, Column)>,
         budget: &mut MemoryBudget,
@@ -249,7 +251,7 @@ impl Checkpoint {
             + self.raw.iter().map(|(name, _)| name.len() as u128).sum::<u128>()
     }
 
-    pub(super) fn allocated_bytes(&self) -> u128 {
+    pub(crate) fn allocated_bytes(&self) -> u128 {
         self.binding.allocated_bytes() + self.state.as_ref().map_or(0, StateWords::allocated_bytes)
             + self.raw.capacity() as u128 * size_of::<(String, Column)>() as u128
             + self.raw.iter().map(|(name, _)| name.capacity() as u128).sum::<u128>()
@@ -287,23 +289,102 @@ impl Checkpoint {
 
 impl Anchors {
     pub(crate) fn retained_bytes(&self) -> u128 {
+        let mut total = 0u128;
+        let mut frozen_store_id = None;
         if let Some(frozen) = &self.frozen {
-            return match frozen {
+            total = total.saturating_add(match frozen {
                 anchors::AnchorSnapshot::Dense(range) | anchors::AnchorSnapshot::Sparse(range) => {
-                    volas_core::materialization::state::share_bytes::<CheckpointBank>() as u128
+                    share_bytes::<CheckpointBank>() as u128
                         + anchors::points_resident(range.points().iter())
                 }
                 anchors::AnchorSnapshot::Many(store) => {
-                    volas_core::materialization::state::share_bytes::<anchors::AnchorStore>() as u128
+                    frozen_store_id = Some(store.identity());
+                    share_bytes::<anchors::AnchorStore>() as u128
                         + store.get().index().retained_bytes()
                 }
-            };
+            });
         }
         if let Some(held) = self.held.get() {
+            total = total.saturating_add(
+                share_bytes::<std::sync::Mutex<anchors::Publication>>() as u128,
+            );
             let guard = held.get().lock().unwrap_or_else(|e| e.into_inner());
-            return guard.read().index().retained_bytes();
+            match &*guard {
+                anchors::Publication::Open(store) => {
+                    total = total.saturating_add(store.index().retained_bytes());
+                }
+                anchors::Publication::Shared(store) => {
+                    if frozen_store_id != Some(store.identity()) {
+                        total = total
+                            .saturating_add(share_bytes::<anchors::AnchorStore>() as u128)
+                            .saturating_add(store.get().index().retained_bytes());
+                    }
+                }
+            }
         }
-        0
+        total
+    }
+
+    pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
+        fn add_points(
+            points: &[Checkpoint],
+            budget: &MemoryBudget,
+            seen: &mut Vec<usize>,
+            total: &mut u128,
+        ) {
+            for cp in points {
+                if let Some(words) = &cp.state {
+                    let id = words.identity();
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                        *total = total.saturating_add(words.charged_state_bytes(budget));
+                    }
+                }
+            }
+        }
+        fn add_store(
+            store: &StateShare<anchors::AnchorStore>,
+            budget: &MemoryBudget,
+            seen: &mut Vec<usize>,
+            total: &mut u128,
+        ) {
+            *total = total.saturating_add(budget.state_bytes(store));
+            for chunk in &store.get().chunks {
+                *total = total.saturating_add(budget.state_bytes(&chunk.points));
+                add_points(chunk.points.get().slice(), budget, seen, total);
+            }
+        }
+        let mut seen_words = Vec::<usize>::new();
+        let mut total = 0u128;
+        let mut frozen_store_id = None;
+        if let Some(frozen) = &self.frozen {
+            match frozen {
+                anchors::AnchorSnapshot::Dense(range) | anchors::AnchorSnapshot::Sparse(range) => {
+                    total = total.saturating_add(budget.state_bytes(&range.points));
+                    add_points(range.points(), budget, &mut seen_words, &mut total);
+                }
+                anchors::AnchorSnapshot::Many(store) => {
+                    frozen_store_id = Some(store.identity());
+                    add_store(store, budget, &mut seen_words, &mut total);
+                }
+            }
+        }
+        if let Some(held) = self.held.get() {
+            total = total.saturating_add(budget.state_bytes(held));
+            let guard = held.get().lock().unwrap_or_else(|e| e.into_inner());
+            if let anchors::Publication::Shared(store) = &*guard {
+                if frozen_store_id != Some(store.identity()) {
+                    add_store(store, budget, &mut seen_words, &mut total);
+                }
+            }
+        }
+        total
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(super) fn is_charged_to(&self, budget: &MemoryBudget) -> bool {
+        self.charged_state_bytes(budget) > 0
     }
 }
 
@@ -384,7 +465,11 @@ impl CheckpointRef {
         let points = admitted.share(header, CheckpointBank::One(point))?;
         admitted.finish();
         scope.commit();
-        Ok(Self { cached_position: at, points, slot: 0 })
+        Ok(Self {
+            cached_position: at,
+            points,
+            slot: 0,
+        })
     }
 }
 
@@ -469,8 +554,17 @@ impl ComputedMeta {
 
 impl CheckpointRef {
     #[inline]
-    pub(super) fn is_charged_to(&self, budget: &MemoryBudget) -> bool {
-        budget.owns_state(&self.points)
+    pub(super) fn retained_bytes(&self) -> u128 {
+        (Self::HEADER_BYTES as u128).saturating_add(self.allocated_bytes())
+    }
+
+    #[inline]
+    pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
+        let words = self
+            .state
+            .as_ref()
+            .map_or(0, |w| w.charged_state_bytes(budget));
+        budget.state_bytes(&self.points).saturating_add(words)
     }
 }
 
@@ -666,7 +760,11 @@ pub(super) fn stage_replay(
         let mut reservation = workspace.claim(1, raw + header)?;
         let point = point.copy_reserved(&mut reservation)?;
         let points = reservation.share(CheckpointBank::One(point))?;
-        Ok::<_, VolasError>(CheckpointRef { points, slot: 0, cached_position: at })
+        Ok::<_, VolasError>(CheckpointRef {
+            points,
+            slot: 0,
+            cached_position: at,
+        })
     }).transpose()?;
     Ok((states, pending))
 }

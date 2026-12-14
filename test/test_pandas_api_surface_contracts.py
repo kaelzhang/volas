@@ -8,7 +8,7 @@ tripwire forces re-disposition when pandas's surface or volas's changes.
 
 `out-of-scope` (IO / viz / MultiIndex / method-arithmetic aliases / rolling-ewm
 -apply-groupby) is deliberately NOT enumerated as gaps — see the disposition doc.
-Timestamp's surface is fully name-frozen in test_audit_datetime.py.
+Timestamp's surface is fully name-frozen in test_timestamp_surface_contracts.py.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def test_dataframe_align_implemented(m):
 def test_datetime_component_access_implemented():
     """`dt` is implemented pandas-aligned and Series-only (owner ruling
     2026-06-12, superseding the earlier symmetric-shape idea) — full
-    differential coverage lives in test_audit_dt.py."""
+    differential coverage lives in test_series_dt_accessor_contracts.py."""
     assert "dt" in _pub(_S)
 
 

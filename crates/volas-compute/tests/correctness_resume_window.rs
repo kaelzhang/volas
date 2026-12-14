@@ -137,7 +137,7 @@ fn advance_words_multi_stage_error_leaves_candidate_untouched_without_raise() {
     current[width - 1] = f64::NAN;
     let sentinel = vec![42.5; width];
     let mut candidate = sentinel.clone();
-    let res = codec.advance_words(&current, &mut candidate, 2, &[Some(3.0)], Clock::Observations, &ws);
+    let res = codec.advance_scalar_words(&current, &mut candidate, 2, &[Some(3.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws);
     assert!(res.is_err());
     assert_eq!(candidate, sentinel, "candidate must remain untouched when multi-stage advance fails");
 }

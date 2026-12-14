@@ -24,7 +24,7 @@ use crate::Clock;
 
 use std::collections::HashMap;
 use volas_numeric::exact::Center;
-use volas_numeric::exact::{square_terms, try_comoment, Csum};
+use volas_numeric::exact::{certified_comoment, square_terms, Csum};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 /// The trailing window over `i`: `[start, i]`.
@@ -200,17 +200,6 @@ fn try_window_center(rows: &[f64], budget: Option<&SpillBudget>) -> Result<Cente
     Ok(Center::from_sum(sum.words(), rows.len() as f64))
 }
 
-/// The same exact formula reads both the running sums and recovered rows.
-#[inline(always)]
-fn variance_moment(
-    sums: &[Csum; 3],
-    n: usize,
-    budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    let sum = sums[0].words();
-    try_comoment(n as f64, sum, sum, &sums[1..], budget)
-}
-
 // Exact re-summing calls its iterator from a separately compiled function.
 volas_numeric::fma_dispatch! {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
@@ -222,16 +211,18 @@ fn recovery_square_terms(x: f64) -> [f64; 3] {
 volas_numeric::fma_dispatch! {
 /// The variance with `ddof` degrees of freedom of each window's present values, from
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
-/// by [`volas_numeric::exact::comoment`] — within an ulp or two of the exact variance however the window's
-/// level dwarfs its spread, exactly zero for a constant window, NaN when the window
-/// holds no more than `ddof` values. A function of the window's values alone (no shift
-/// by an absolute position: this API is a stateless snapshot). Amortized `O(n)` across
-/// both ordinary and extreme-magnitude inputs: windows whose sums leave the trusted
-/// range ([`volas_numeric::window`]: squares that overflowed, or underflowed) either prove
-/// constant in amortized `O(1)` or hand off to segment-amortized scaled / wide sliding
-/// sums ([`volas_numeric::window`]), rebuilding at most once per window length
-/// (doubling segments for expanding windows). `read(variance, count)` is the statistic,
-/// of degree `degree` in the data (2 a variance, 1 a standard deviation or error).
+/// by [`volas_numeric::exact::certified_comoment`] — bit-identical to the exact `Wide`
+/// fallback however the window's level dwarfs its spread, exactly zero for a constant
+/// window, NaN when the window holds no more than `ddof` values. A function of the
+/// window's values alone (no shift by an absolute position: this API is a stateless
+/// snapshot). Amortized `O(n)` across both ordinary and extreme-magnitude inputs:
+/// windows whose moments are uncertified or leave the trusted range
+/// ([`volas_numeric::window`]: squares that overflowed, underflowed, or sit near a
+/// rounding midpoint) either prove constant in amortized `O(1)` or hand off to
+/// segment-amortized scaled / wide sliding sums ([`volas_numeric::window`]), rebuilding
+/// at most once per window length (doubling segments for expanding windows).
+/// `read(variance, count)` is the statistic, of degree `degree` in the data (2 a
+/// variance, 1 a standard deviation or error).
 #[allow(clippy::too_many_arguments)]
 fn present_var(
     data: (usize, impl Fn(usize) -> f64), window: usize, min_periods: usize, ddof: usize, degree: u8,
@@ -250,16 +241,19 @@ fn present_var(
             }
             let nf = n as f64;
             let s = sums[0].words();
-            let moment = variance_moment(sums, n, budget)?;
-            // Present rows are finite: a moment that is not a trusted number is an
-            // overflowed or underflowed sum, or a constant window — never rounding noise.
-            if !volas_numeric::ieee::trusted(moment) {
-                if moment.is_finite() && range::is_constant_window(&at, window, i, s.0 / nf, &mut run) {
-                    return Ok(Some(read(0.0, n)));
+            match certified_comoment(nf, s, s, &sums[1..]) {
+                Some(moment) if volas_numeric::ieee::trusted(moment) => {
+                    Ok(Some(read(moment / (nf * (n - ddof) as f64), n)))
                 }
-                return Ok(None);
+                _ => {
+                    if s.0.is_finite()
+                        && range::is_constant_window(&at, window, i, s.0 / nf, &mut run)
+                    {
+                        return Ok(Some(read(0.0, n)));
+                    }
+                    Ok(None)
+                }
             }
-            Ok(Some(read(moment / (nf * (n - ddof) as f64), n)))
         },
         |start, out| range::finish_var((len, &at), window, min_periods, (ddof, degree), start, &read, out, budget),
         out,

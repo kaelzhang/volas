@@ -465,6 +465,55 @@ impl Column {
         Ok(data_bytes.saturating_add(self.validity.growth_bytes(len, added, has_missing)?))
     }
 
+    /// Upper bound on [`Self::allocated_bytes`] after preparing in-place growth.
+    #[doc(hidden)]
+    pub fn allocated_bytes_after_growth(
+        &self,
+        added: usize,
+        str_bytes: usize,
+        has_missing: bool,
+        replaces: bool,
+    ) -> Result<u128> {
+        let len = self.len();
+        let data_after = match &self.data {
+            ColumnValues::Str(b) => {
+                let g = b.growth_bytes(added, str_net_growth(b, str_bytes, replaces), replaces)?;
+                b.allocated_bytes()
+                    .checked_add(g)
+                    .and_then(|v| v.checked_add(if g > 0 { 2 * crate::BUFFER_OWNER_BYTES } else { 0 }))
+                    .ok_or_else(crate::materialization::capacity_error)?
+            }
+            _ => dispatch_fixed_buffer!(
+                &self.data,
+                b => {
+                    let g = b.growth_bytes(written_from(len, replaces), added)?;
+                    if g == 0 {
+                        b.allocated_bytes()
+                    } else {
+                        let grown = g
+                            .checked_add(crate::BUFFER_OWNER_BYTES)
+                            .ok_or_else(crate::materialization::capacity_error)?;
+                        b.allocated_bytes().max(grown)
+                    }
+                },
+                Str(_s) => unreachable!()
+            ),
+        };
+        let val_cur = self.validity.allocated_bytes();
+        let val_growth = self.validity.growth_bytes(len, added, has_missing)?;
+        let val_after = if val_growth == 0 {
+            val_cur
+        } else {
+            let grown = val_growth
+                .checked_add(crate::VALIDITY_OWNER_BYTES)
+                .ok_or_else(crate::materialization::capacity_error)?;
+            val_cur.max(grown)
+        };
+        data_after
+            .checked_add(val_after)
+            .ok_or_else(crate::materialization::capacity_error)
+    }
+
     /// Prepare COW and allocation before index/replacement/cache publication.
     /// Values and input facts stay unchanged, including on a reservation error.
     pub(crate) fn prepare_growth(&mut self, added: usize, source: Option<&Column>, cell: Option<usize>, replaces: bool) -> Result<()> {

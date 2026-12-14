@@ -194,7 +194,7 @@ impl Math {
                     let x = sample.values[0].expect("finite input");
                     this.sums[0].add(sign * x);
                     if spec.exact_width != 0 { this.exact[0].add_product(sign * x, 1); }
-                    if !matches!(spec.kind, WindowKind::Average(_) | WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::ConnorsRank | WindowKind::ExtremeIndex(_) | WindowKind::CenterOfGravity | WindowKind::LinearRegression(_) | WindowKind::Kama | WindowKind::Boll(..) | WindowKind::Reduction(Reduction::Sum | Reduction::Mean | Reduction::Min | Reduction::Max | Reduction::Skew | Reduction::Kurt) | WindowKind::Composition) {
+                    if !matches!(spec.kind, WindowKind::Average(_) | WindowKind::Extrema | WindowKind::ScalarExtrema | WindowKind::PartialExtrema | WindowKind::ConnorsRank | WindowKind::ExtremeIndex(_) | WindowKind::CenterOfGravity | WindowKind::LinearRegression(_) | WindowKind::Kama | WindowKind::Reduction(Reduction::Sum | Reduction::Mean | Reduction::Min | Reduction::Max | Reduction::Skew | Reduction::Kurt) | WindowKind::Composition) {
                         let [_, square, residual] = square_terms(x);
                         this.sums[1].add(sign * square);
                         this.sums[5].add(sign * residual);

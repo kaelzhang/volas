@@ -257,9 +257,9 @@ impl<'py> StateWordsPlan<'py> {
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let invalid = |reason: &str| {
-            crate::errors::val_err(format!(
-            "the frame's continuation is not its own: {field:?} of the cached column {column:?}: {reason}"
-        ))
+            pyerr(LiveContinuation::refuse(format!(
+                "{field:?} of the cached column {column:?}: {reason}"
+            )))
         };
         let view = NumpyView::<f64>::inspect(&array)?
             .ok_or_else(|| invalid("the state words are not a 1-D float64 array"))?;
@@ -334,9 +334,9 @@ impl<'py> RawPlan<'py> {
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
         let refuse = || {
-            crate::errors::val_err(format!(
-                "the frame's continuation is not its own: \"checkpoint.raw\" of the cached column \"{column}\""
-            ))
+            pyerr(LiveContinuation::refuse(format!(
+                "\"checkpoint.raw\" of the cached column \"{column}\""
+            )))
         };
         let items = state.cast_exact::<PyList>()?;
         let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node) else {
@@ -424,9 +424,9 @@ impl<'py> LeadPlan<'py> {
                     let (name_py, _) =
                         pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
                     let name_str = name_py.to_str()?;
-                    Err(crate::errors::val_err(format!(
-                        "the frame's continuation is not its own: rows of \"{name_str}\" before row 0"
-                    )))
+                    Err(pyerr(LiveContinuation::refuse(format!(
+                        "rows of \"{name_str}\" before row 0"
+                    ))))
                 }
             };
         }
@@ -437,9 +437,9 @@ impl<'py> LeadPlan<'py> {
                 pair?.extract::<(Bound<'py, PyString>, Bound<'py, PyAny>)>()?;
             let name_str = name_py.to_str()?;
             if !history_dtypes.contains_key(name_str) || seen.contains(name_str) {
-                return Err(crate::errors::val_err(format!(
-                    "the frame's continuation is not its own: rows of \"{name_str}\" before row 0"
-                )));
+                return Err(pyerr(LiveContinuation::refuse(format!(
+                    "rows of \"{name_str}\" before row 0"
+                ))));
             }
             let name = name_str.to_owned();
             seen.insert(name.clone());
@@ -494,10 +494,8 @@ impl CheckpointPlan<'_> {
             Self::State(state) => {
                 let BoundStateWords { binding, words } = state.materialize()?;
                 let mut budget = volas_core::MemoryBudget::host_default();
-                Checkpoint::with_state(
-                    binding,
-                    StateWords::from_vec_in(words, &mut budget).map_err(pyerr)?,
-                )
+                let words = StateWords::from_vec_in(words, &mut budget).map_err(pyerr)?;
+                Checkpoint::with_state_in(binding, words, &mut budget)
             }
             Self::Raw { binding, columns } => Checkpoint::with_raw(binding, columns.materialize()?),
         }
@@ -535,9 +533,7 @@ impl<'py> ComputedPlan<'py> {
         history_dtypes: &HashMap<&str, DType>,
         budget: &mut PickleBudget,
     ) -> PyResult<Self> {
-        let refuse = |why: String| {
-            crate::errors::val_err(format!("the frame's continuation is not its own: {why}"))
-        };
+        let refuse = |why: String| pyerr(LiveContinuation::refuse(why));
         let field = |what: &str| refuse(format!("\"{what}\" of the cached column \"{name}\""));
 
         if state.len() != 10 {

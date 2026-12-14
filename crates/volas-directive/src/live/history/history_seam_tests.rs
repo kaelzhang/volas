@@ -271,7 +271,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
 
         take_checks();
         df_col
-            .set_data_column(&raw_name, Column::f64(vec![9.0]), 0)
+            .set_data_column_in(&raw_name, Column::f64(vec![9.0]), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let col_checks = take_checks();
         assert!(
@@ -324,7 +324,7 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
     )
     .unwrap();
     source
-        .set_data_column("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0)
+        .set_data_column_in("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut carried: LiveContinuation = continued.continuation().unwrap();
     let peer = Column::f64(vec![17.0, 18.0, 19.0]);
@@ -360,7 +360,7 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
     assert_eq!(saved.lead, [("peer".into(), peer.clone())]);
     assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
 
-    df.set_data_column("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0]), 0)
+    df.set_data_column_in("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let saved = df.continuation().unwrap();
     assert!(!df.is_computed("x") && df.is_computed("m"));

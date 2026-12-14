@@ -28,6 +28,11 @@ impl StateWords {
         self.block.identity()
     }
 
+    #[doc(hidden)]
+    pub fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
+        budget.state_bytes(&self.block)
+    }
+
     pub fn allocated_bytes(&self) -> u128 {
         Self::OWNED_HEADER_BYTES + self.block.get().capacity() as u128 * 8
     }

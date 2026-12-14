@@ -45,7 +45,7 @@ fn unseeded_forming_bar_does_not_panic_on_empty_seed_paths() {
     assert_eq!(projected.empty_raw_seed().map(DataFrame::height), Some(0));
     let reseeded = fb.reseeded(&empty).unwrap();
     assert_eq!(reseeded.empty_raw_seed().map(DataFrame::height), Some(0));
-    let mut followed = fb.clone();
+    let mut followed = fb.try_clone(&mut budget).unwrap();
     followed.follow(None, None, Some(&empty), &mut budget).unwrap();
     assert_eq!(followed.empty_raw_seed().map(DataFrame::height), Some(0));
 }

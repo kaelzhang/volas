@@ -193,7 +193,7 @@ fn atr_resume_one_guards_and_matches_vec_resume() {
     let st = capture_words(kernel.clone(), &[&h[..2], &l[..2], &c[..2]], 0).unwrap();
     assert!(resume_one(kernel.clone(), &[&h, &l, &c], 0, 0, &st).is_err());
     assert!(resume_one(kernel.clone(), &[&h, &l, &c], 0, 2, &[]).is_err());
-    assert!(codec.advance_words(&st, &mut [], 2, &[Some(h[2]), Some(l[2]), Some(c[2])], Clock::Observations, &ws).is_err());
+    assert!(codec.advance_scalar_words(&st, &mut [], 2, &[Some(h[2]), Some(l[2]), Some(c[2])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert!(resume_one(kernel.clone(), &[&h, &l, &c], 0, 3, &st).is_err());
     let (tail, next_batch) = resume_batch(kernel.clone(), &[&h, &l, &c], 0, 2, &st).unwrap();
     let (v, next) = resume_one(kernel, &[&h, &l, &c], 0, 2, &st).unwrap();
@@ -218,7 +218,7 @@ fn rsi_cmo_resume_one_guards_and_match_vec_resume() {
         let st = capture_words(kernel.clone(), &[&c[..18]], 0).unwrap();
         assert!(resume_one(kernel.clone(), &[&c], 0, 0, &st).is_err());
         assert!(resume_one(kernel.clone(), &[&c], 0, 18, &[1.0]).is_err());
-        assert!(codec.advance_words(&st, &mut [0.0], 18, &[Some(c[18])], Clock::Observations, &ws).is_err());
+        assert!(codec.advance_scalar_words(&st, &mut [0.0], 18, &[Some(c[18])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(resume_one(kernel.clone(), &[&c], 0, c.len(), &st).is_err());
         let (tail, batch_st) = resume_batch(kernel.clone(), &[&c[..19]], 0, 18, &st).unwrap();
         let (val, one_st) = resume_one(kernel, &[&c], 0, 18, &st).unwrap();
@@ -254,7 +254,7 @@ fn scalar_resume_one_guards_and_inline_branches() {
     assert!(ind::tema_resume_one(&d, 5, 60, &[1.0; 3], &mut n[..3]).is_none());
     assert!(ind::t3_resume_one(&d, 5, 0.7, 1, &[1.0; 5], &mut n[..6]).is_none());
     assert!(ind::t3_resume_one(&d, 5, 0.7, 60, &[1.0; 6], &mut n[..6]).is_none());
-    assert!(ind::kama_resume_one(&d, 5, 5, &s2, &mut n[..2]).is_none());
+    assert!(ind::kama_resume_one(&d, 5, 5, &s2, &mut n[..2], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
     // IndicatorCodec rejects short/forged states for every kernel.
     for (kernel, inputs, row) in [
         (IndicatorKernel::CumulativeVolume(ind::CumulativeVolume::Obv), vec![&c[..], &v[..]], 1usize),

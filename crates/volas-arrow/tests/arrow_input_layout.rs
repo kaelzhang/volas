@@ -362,10 +362,3 @@ fn eight_aligned_view_imports_with_and_without_copy() {
         assert!(error.as_ref().unwrap_err().contains(&over(peak)), "{error:?}");
     }
 }
-
-#[test]
-fn decimal_import_does_not_assume_infallible_conversion() {
-    let writer = include_str!("../src/chunks.rs");
-    assert!(!writer.contains("expect(\"Arrow decimal fits f64\")"),
-        "Arrow decimal import must propagate conversion errors");
-}

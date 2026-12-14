@@ -22,6 +22,15 @@ const ANCHOR_CHUNK_WORDS: usize = 2 * volas_compute::StateWordArena::WORDS;
 pub struct Anchors {
     pub(super) held: std::sync::OnceLock<StateShare<Mutex<Publication>>>,
     pub(super) frozen: Option<AnchorSnapshot>,
+    pub(in crate::live) forked_state: u8,
+}
+
+impl Anchors {
+    pub(in crate::live) const FORKED_ANCHORS: u8 = 1 << 0;
+    pub(in crate::live) const FORKED_ENDPOINTS: u8 = 1 << 1;
+    pub(in crate::live) const FORKED_CHECKPOINTS: u8 = 1 << 2;
+    pub(in crate::live) const FORKED_ALL: u8 =
+        Self::FORKED_ANCHORS | Self::FORKED_ENDPOINTS | Self::FORKED_CHECKPOINTS;
 }
 
 /// Immutable batches have one shared bank, not one Arc handle per point. The
@@ -97,7 +106,7 @@ impl AnchorStore {
         (plan, existing, resident)
     }
 
-    fn append(&mut self, point: CheckpointRef) -> Result<()> {
+    fn append(&mut self, point: CheckpointRef, budget: &mut MemoryBudget) -> Result<()> {
         let first = point.position();
         let grid = if self.len == 0 {
             (first % ANCHOR_SPACING == ANCHOR_SPACING - 1).then_some(first)
@@ -112,7 +121,7 @@ impl AnchorStore {
                 if physical == last.end - base && physical < ANCHOR_CHUNK_POINTS
                     && bank.words().saturating_add(weight) <= ANCHOR_CHUNK_WORDS
                 {
-                    let point = point.into_owned()?;
+                    let point = point.into_owned_in(budget)?;
                     if let CheckpointBank::One(_) = bank {
                         let words = bank.words();
                         let capacity = (ANCHOR_CHUNK_WORDS / words.max(1)).clamp(2, ANCHOR_CHUNK_POINTS);
@@ -137,7 +146,7 @@ impl AnchorStore {
                 }
             }
         }
-        self.reserve_chunks(1)?;
+        self.reserve_chunks(1, budget)?;
         if self.stride != 0 && !self.len.is_multiple_of(self.stride as usize) { self.stride = 0; }
         self.grid = grid;
         self.len += 1;
@@ -145,9 +154,9 @@ impl AnchorStore {
         Ok(())
     }
 
-    fn reserve_chunks(&mut self, additional: usize) -> Result<()> {
+    fn reserve_chunks(&mut self, additional: usize, budget: &mut MemoryBudget) -> Result<()> {
         let count = self.chunks.len().saturating_add(additional);
-        if let Some(mut next) = self.prepare_chunks(count, 0, &mut MemoryBudget::host_default())? {
+        if let Some(mut next) = self.prepare_chunks(count, 0, budget)? {
             next.append(&mut self.chunks);
             self.chunks = next;
         }
@@ -375,7 +384,7 @@ pub(super) fn points_resident<'a>(points: impl Iterator<Item = &'a Checkpoint>) 
 
 #[derive(Clone, Debug)]
 pub(super) struct BankRange {
-    points: StateShare<CheckpointBank>,
+    pub(super) points: StateShare<CheckpointBank>,
     start: u8,
     len: u8,
 }
@@ -650,6 +659,7 @@ impl Clone for Anchors {
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
             frozen: self.frozen.clone(),
+            forked_state: self.forked_state,
         }
     }
 }
@@ -673,7 +683,7 @@ impl Anchors {
     }
 
     pub(super) fn try_share_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
-        Ok(Self { held: std::sync::OnceLock::from(self.memo(budget)?.clone()), frozen: self.frozen.clone() })
+        Ok(Self { held: std::sync::OnceLock::from(self.memo(budget)?.clone()), frozen: self.frozen.clone(), forked_state: self.forked_state })
     }
 
     /// The anchor at the latest row at or before absolute row `at`.
@@ -699,7 +709,7 @@ impl Anchors {
         let slot = current.before(point.position());
         if slot == current.len {
             return held.update(point, &mut budget, |point| (1, points_resident(std::iter::once(&**point))),
-                |store, point, _, _| store.append(point));
+                |store, point, _, budget| store.append(point, budget));
         }
         if current.position(slot) == point.position() { return Ok(()); }
         let count = current.len + 1;
@@ -799,10 +809,6 @@ impl Anchors {
         }
     }
 
-    pub(in crate::live) fn bounded(&self, first: usize, upto: usize) -> Result<Anchors> {
-        self.bounded_in(first, upto, &mut MemoryBudget::host_default())
-    }
-
     pub(in crate::live) fn bounded_in(&self, first: usize, upto: usize, budget: &mut MemoryBudget) -> Result<Anchors> {
         self.selection_in(first, upto, None, budget).map(|selection| selection.0)
     }
@@ -833,7 +839,7 @@ impl Anchors {
                 else { index.before(upto).max(start) };
             (start < end).then(|| held.select(start, end, budget))
         }).transpose()?;
-        Ok((Anchors { held: Default::default(), frozen: combine(frozen, published, budget)? }, nearest))
+        Ok((Anchors { held: Default::default(), frozen: combine(frozen, published, budget)?, forked_state: self.forked_state }, nearest))
     }
 }
 
@@ -874,7 +880,7 @@ mod chunk_index_tests {
         assert_eq!(store.stride as usize, ANCHOR_CHUNK_POINTS);
         assert_eq!(store.index().stride, store.stride);
         let held = store.selected(299);
-        store.append(point(300, 1).try_into().unwrap()).unwrap();
+        store.append(point(300, 1).try_into().unwrap(), &mut MemoryBudget::host_default()).unwrap();
         assert_eq!(store.stride, 0);
         assert_eq!(held.state.as_ref().unwrap()[0], 299.);
         assert_eq!(store.selected(300).state.as_ref().unwrap()[0], 300.);
@@ -939,7 +945,7 @@ mod storage_edge_tests {
             AnchorStore::from_points(vec![point(0, ANCHOR_CHUNK_WORDS / 2, false)], 0).unwrap();
         for i in 1..3 {
             store
-                .append(point(i, 1, false).try_into().unwrap())
+                .append(point(i, 1, false).try_into().unwrap(), &mut MemoryBudget::host_default())
                 .unwrap();
         }
         assert_eq!(store.chunks.len(), 1);
@@ -959,7 +965,7 @@ mod storage_edge_tests {
                     .unwrap();
             let old = std::ptr::from_ref(store.chunks[0].points.get().point(count - 1));
             store
-                .append(point(count, width, false).try_into().unwrap())
+                .append(point(count, width, false).try_into().unwrap(), &mut MemoryBudget::host_default())
                 .unwrap();
             assert_eq!(store.chunks.len(), 2);
             assert_eq!(std::ptr::from_ref(&*store.selected(count - 1)), old);
@@ -978,20 +984,12 @@ mod storage_edge_tests {
             let first = parent.selected(3);
             let mut budget = MemoryBudget::host_default();
             let workspace = anchor_workspace_in("test anchor directory", 2, 0, 1024, &mut budget).unwrap();
-            let selected =
-                AnchorStore::from_handles((3..5).map(|i| parent.selected(i)).collect(), &workspace)
-                    .unwrap();
+            let selected = AnchorStore::from_handles((3..5).map(|i| parent.selected(i)).collect(), &workspace).unwrap();
             let snapshot = AnchorSnapshot::from_store(selected, &mut budget).unwrap();
             assert_eq!(snapshot.len(), 2);
             assert!(snapshot.nearest(first.position() - 1).is_none());
-            assert!(std::ptr::eq(
-                &*snapshot.nearest(first.position()).unwrap(),
-                &*first
-            ));
-            assert_eq!(
-                snapshot.nearest(usize::MAX).unwrap().position(),
-                parent.position(4)
-            );
+            assert!(std::ptr::eq(&*snapshot.nearest(first.position()).unwrap(), &*first));
+            assert_eq!(snapshot.nearest(usize::MAX).unwrap().position(), parent.position(4));
         }
     }
 }

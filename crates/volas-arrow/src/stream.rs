@@ -14,9 +14,7 @@ use volas_core::{Column, MemoryBudget, Result, VolasError};
 use crate::arrow_error;
 use crate::ImportOptions;
 use crate::export::export_stream;
-use crate::import::{
-    import_batch, import_batch_in_budget, import_batches, import_batches_in_budget, Imported,
-};
+use crate::import::{import_batches_in_budget, map_max_bytes_error, Imported};
 use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, SchemaKind};
 
 /// Export a frame with an explicit row count, including zero-column frames.
@@ -83,25 +81,14 @@ pub unsafe fn frame_from_c_stream(
     stream: FFI_ArrowArrayStream,
     options: ImportOptions,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
-    frame_from_c_stream_inner(stream, options, None)
-}
-
-/// Consume an owned `FFI_ArrowArrayStream`, charging directly against `budget`
-/// and reporting its real cap (ignoring `options.max_bytes` when `None`).
-///
-/// # Safety
-/// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
-pub unsafe fn frame_from_c_stream_in_budget(
-    stream: FFI_ArrowArrayStream,
-    options: ImportOptions,
-    budget: &mut MemoryBudget,
-) -> Result<(Vec<String>, Vec<Column>, usize)> {
-    frame_from_c_stream_inner(stream, options, Some(budget))
+    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    frame_from_c_stream_in_budget(stream, options, &mut budget)
+        .map_err(|error| map_max_bytes_error(&budget, error))
 }
 
 /// Consume a single-column owned `FFI_ArrowArrayStream` (such as a chunked
 /// Arrow column), charging directly against `budget` and reporting its real cap
-/// (ignoring `options.max_bytes` when `None`).
+/// (ignoring `options.max_bytes`).
 ///
 /// # Safety
 /// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
@@ -120,10 +107,15 @@ pub unsafe fn column_from_c_stream_in_budget(
     Ok(cols.swap_remove(0))
 }
 
-unsafe fn frame_from_c_stream_inner(
+/// Consume an owned `FFI_ArrowArrayStream`, charging directly against `budget`
+/// and reporting its real cap (ignoring `options.max_bytes`).
+///
+/// # Safety
+/// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
+pub(crate) unsafe fn frame_from_c_stream_in_budget(
     mut stream: FFI_ArrowArrayStream,
     options: ImportOptions,
-    budget: Option<&mut MemoryBudget>,
+    budget: &mut MemoryBudget,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
@@ -183,14 +175,12 @@ unsafe fn frame_from_c_stream_inner(
         }
     }
     let names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
-    let cols = match (batches.len(), budget) {
-        (0, None) => import_batch(fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))).collect(), options)?,
-        (0, Some(budget)) => import_batch_in_budget(fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))).collect(), options, budget)?,
-        (1, None) => import_batch(batches.swap_remove(0), options)?,
-        (1, Some(budget)) => import_batch_in_budget(batches.swap_remove(0), options, budget)?,
-        (_, None) => import_batches(batches, height, options)?,
-        (_, Some(budget)) => import_batches_in_budget(batches, height, options, budget)?,
+    let batches = if batches.is_empty() {
+        vec![fields.iter().map(|f| Imported::Readable(new_empty_array(f.data_type()))).collect()]
+    } else {
+        batches
     };
+    let cols = import_batches_in_budget(batches, height, options, budget)?;
     Ok((names, cols, height))
 }
 

@@ -262,7 +262,7 @@ fn declared_dtype(ctx: &PandasInspectCtx<'_>, dtype: &Bound<'_, PyAny>) -> PyRes
 }
 
 /// Whether `v` is a pandas `Index`, `Series` or extension array.
-fn is_pandas_input(pd: &Bound<'_, PyModule>, v: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn is_pandas_input(pd: &Bound<'_, PyModule>, v: &Bound<'_, PyAny>) -> PyResult<bool> {
     let extension_array = pd.getattr("api")?.getattr("extensions")?.getattr("ExtensionArray")?;
     Ok(v.is_instance(&pd.getattr("Index")?)? || v.is_instance(&pd.getattr("Series")?)? || v.is_instance(&extension_array)?)
 }
@@ -716,7 +716,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                         )));
                     }
                 }
-                crate::frame_input::column_from_arrow_obj_in_budget(
+                crate::arrow::column_from_arrow_obj_in_budget(
                     &current,
                     volas_arrow::ImportOptions { copy: true, max_bytes: None, nan_to_na: contract.mode() },
                     &mut budget,

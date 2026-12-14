@@ -13,7 +13,7 @@ fn a_declined_keltner_resume_leaves_candidate_untouched() {
     let ws = workspace();
     let mut candidate = vec![-0.0, f64::from_bits(0x7ff8_0000_0000_1234)];
     let before: Vec<u64> = candidate.iter().map(|v| v.to_bits()).collect();
-    assert!(codec.advance_words(&[9.0, 1.0], &mut candidate, 0, &[Some(close[0]); 3], Clock::Observations, &ws).is_err());
+    assert!(codec.advance_scalar_words(&[9.0, 1.0], &mut candidate, 0, &[Some(close[0]); 3].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert_eq!(candidate.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), before);
 }
 

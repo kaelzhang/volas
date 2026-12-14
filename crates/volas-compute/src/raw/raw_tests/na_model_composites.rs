@@ -154,7 +154,7 @@ fn percentage_checkpoint_preflight_and_borrowed_step_share_the_full_projection()
     let result = {
         let mut s = ring.step(RingRow::Last, next_words);
         let outcome = codec
-            .advance_ring(&mut s, 0, 3, &[Some(4.0 * unit)], Clock::Observations, &workspace, resident)
+            .advance_scalar_ring(&mut s, 0, 3, &[Some(4.0 * unit)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &workspace, resident)
             .unwrap();
         assert!(s.prepare());
         super::unwrap_step(outcome)
@@ -227,8 +227,19 @@ fn typed_t3_and_recursive_ppo_preserve_dense_finite_projection_bits() {
         let source = Column::f64(data.clone());
         for factor in [0.7, 0.9] {
             let actual = indicators::t3(&source, 3, factor, options, &mut budget).unwrap();
-            for (row, wanted) in raw::t3_pass(&data, 3, factor, &ws).unwrap().into_iter().enumerate() {
-                exact(&actual, row, (row >= 12).then_some(wanted));
+            if (volas_numeric::ieee::BAND_FLOOR..=volas_numeric::ieee::BAND_LIMIT).contains(&scale) {
+                for (row, wanted) in raw::t3_pass(&data, 3, factor, &ws).unwrap().into_iter().enumerate() {
+                    exact(&actual, row, (row >= 12).then_some(wanted));
+                }
+            } else {
+                let codec = IndicatorCodec::new(
+                    IndicatorKernel::Tillson { period: 3, vfactor: factor },
+                    options,
+                ).unwrap();
+                let pass = codec.capture_pass(&[&source], 0, 0..data.len(), &[], &ws).unwrap();
+                for row in 0..data.len() {
+                    exact(&actual, row, pass.values.is_valid(row).then(|| pass.values.get_f64(row)));
+                }
             }
         }
         for matype in [1, 3, 4, 6, 7, 8] {
@@ -369,7 +380,7 @@ fn check_borrowed_columns(kernel: IndicatorKernel, inputs: &[&Column], options: 
         assert_eq!(codec.inspect_words(width, |i| indexed[2 * i]).unwrap().next_row, origin + row);
         let expected = codec.capture(inputs, origin, 0..row + 1, &storage).unwrap();
         let result = super::unwrap_step(
-            codec.advance_words(&current, &mut candidate, origin + row, &values, options.recursive_clock, &storage).unwrap(),
+            codec.advance_scalar_words(&current, &mut candidate, origin + row, &values.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), options.recursive_clock, &storage).unwrap(),
         );
         let mut expected_words = vec![0.0; width];
         codec.write_words(&expected, &mut expected_words).unwrap();
@@ -398,12 +409,12 @@ fn joint_channel_observations_match_owned_indexed_and_borrowed_endpoints() {
     let mut current = vec![0.0; state.word_len()];
     let mut candidate = vec![12.0; state.word_len()];
     codec.write_words(&state, &mut current).unwrap();
-    assert_eq!(codec.advance_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), None],
+    assert_eq!(codec.advance_scalar_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), None].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
         Clock::Observations, &storage).unwrap(), crate::resume::StepOutcome::Value(None));
     assert_eq!(codec.inspect_words(candidate.len(), |i| candidate[i]).unwrap().last_observation, None);
     candidate.fill(12.0);
     assert!(matches!(
-        codec.advance_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), Some(12.0)], Clock::Observations, &storage),
+        codec.advance_scalar_words(&current, &mut candidate, 1, &[Some(f64::NAN), Some(11.0), Some(12.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &storage),
         Err(VolasError::Value(_))
     ));
     assert!(candidate.iter().all(|word| *word == 12.0));
@@ -503,7 +514,7 @@ fn cumulative_borrowed_step_respects_internal_raise_and_workspace_before_writing
     let mut candidate = vec![12.0; state.word_len()];
     flow.write_words(&state, &mut current).unwrap();
     assert!(matches!(
-        flow.advance_words(&current, &mut candidate, 1, &[Some(2.0), Some(0.0), Some(0.0), Some(f64::INFINITY)],
+        flow.advance_scalar_words(&current, &mut candidate, 1, &[Some(2.0), Some(0.0), Some(0.0), Some(f64::INFINITY)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(),
             Clock::Observations, &storage),
         Err(VolasError::Value(_))
     ));
@@ -516,11 +527,11 @@ fn cumulative_borrowed_step_respects_internal_raise_and_workspace_before_writing
     ad.write_words(&state, &mut current).unwrap();
     let prices = [Some(f64::MAX), Some(-f64::MAX), Some(f64::MAX / 2.0), Some(1.0)];
     assert!(matches!(
-        ad.advance_words(&current, &mut candidate, 0, &prices, Clock::Observations, &admits_workspace(0)),
+        ad.advance_scalar_words(&current, &mut candidate, 0, &prices.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &admits_workspace(0)),
         Err(VolasError::Memory(_))
     ));
     assert!(candidate.iter().all(|word| *word == 12.0));
-    assert_eq!(ad.advance_words(&current, &mut candidate, 0, &prices, Clock::Observations, &storage).unwrap(), crate::resume::StepOutcome::Value(Some(0.5)));
+    assert_eq!(ad.advance_scalar_words(&current, &mut candidate, 0, &prices.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &storage).unwrap(), crate::resume::StepOutcome::Value(Some(0.5)));
 }
 
 #[test]
@@ -577,7 +588,7 @@ fn borrowed_mixed_signal_rolls_back_all_stages_on_internal_raise() {
         let next_words = codec.max_state_words()?;
         let outcome = {
             let mut s = ring.step(RingRow::Last, next_words);
-            let outcome = codec.advance_ring(&mut s, 0, 2, &[Some(price)], Clock::Observations, &storage, resident)?;
+            let outcome = codec.advance_scalar_ring(&mut s, 0, 2, &[Some(price)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &storage, resident)?;
             assert!(s.prepare());
             outcome
         };

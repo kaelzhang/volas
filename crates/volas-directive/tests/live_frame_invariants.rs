@@ -179,7 +179,7 @@ fn live_frame_append_cell_write_drop_and_compact_preserve_invariants() {
     assert_eq!(live.frame().height(), 4);
     assert_eq!(live.origin(), 4);
 
-    let dropped = live.drop_columns(&["close".into()]).expect("drop_columns");
+    let dropped = live.drop_columns(&["close"], &mut volas_core::MemoryBudget::host_default()).expect("drop_columns");
     assert!(!dropped.frame().has_column("close"));
     assert!(!dropped.is_computed("ema:3"));
 }

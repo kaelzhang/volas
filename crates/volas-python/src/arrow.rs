@@ -89,6 +89,48 @@ pub(crate) fn column_to_pyarrow<'py>(
 }
 
 /// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
+/// (such as a pyarrow `Array`) or a `pyarrow.ChunkedArray`, charging allocations
+/// against the caller's `MemoryBudget` while releasing the GIL for materialization.
+pub(crate) fn column_from_arrow_obj_in_budget(
+    obj: &Bound<'_, PyAny>,
+    options: ImportOptions,
+    budget: &mut volas_core::MemoryBudget,
+) -> PyResult<Column> {
+    if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
+        let input = arrow_input(&method)?;
+        return method
+            .py()
+            .detach(|| input.into_column_in_budget(options, budget))
+            .map_err(pyerr);
+    }
+    if let Some(pa) = chunked_array_module(obj)? {
+        let fields = PyDict::new(obj.py());
+        fields.set_item("values", obj)?;
+        let table = pa.call_method1("table", (fields,))?;
+        let method = table
+            .getattr_opt("__arrow_c_stream__")?
+            .ok_or_else(|| crate::errors::type_err("expected an object with __arrow_c_stream__"))?;
+        let cap = method.call0()?.extract::<Bound<'_, PyCapsule>>()?;
+        let ptr = capsule_pointer(&cap, STREAM_NAME)?;
+        // SAFETY: a valid, named `arrow_array_stream` capsule alive across this call
+        // while the GIL serializes capsule access; `take_c_stream` moves the struct
+        // out and leaves an empty (released) struct in the capsule.
+        let stream = unsafe { take_c_stream(ptr) }.map_err(pyerr)?;
+        drop(cap);
+        // SAFETY: `stream` is now exclusively owned and `Send`; `cap` is already empty.
+        return obj
+            .py()
+            .detach(move || unsafe {
+                volas_arrow::column_from_c_stream_in_budget(stream, options, budget)
+            })
+            .map_err(pyerr);
+    }
+    Err(crate::errors::type_err(
+        "expected an object with __arrow_c_array__ or a pyarrow.ChunkedArray",
+    ))
+}
+
+/// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
 /// (such as a pyarrow `Array`) or a `pyarrow.ChunkedArray` — the import half of `from_arrow`.
 pub(crate) fn column_from_arrow_obj(
     obj: &Bound<'_, PyAny>,

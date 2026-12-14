@@ -98,19 +98,19 @@ mod missing_window;
 mod na_model_composites;
 mod price_midpoints;
 mod range_and_missing_edges;
-mod ratio_kernel_regressions;
+mod ratio_kernel_edges;
 mod raw_entry_admission;
 mod raw_extent_probe;
 mod raw_ieee_state_admission;
 mod raw_state_atomicity;
 mod recursive_kernel_edges;
-mod scale_regressions;
+mod scale_invariance;
 mod smoothing_state;
 mod stage_period_bounds;
 mod stage_step_paths;
 mod stochrsi_storage;
 mod true_range_nonfinite;
-mod wide_arithmetic_regressions;
+mod wide_arithmetic_edges;
 mod window_recovery_admission;
 
 

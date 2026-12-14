@@ -171,8 +171,8 @@ fn fold_batch_respects_passed_budget_for_out_rows_and_combine_append() {
     .unwrap();
 
     // Measure budget consumed by the 4 `fold_bar` steps alone (without `out_rows` or `combined.append`).
-    let mut probe = forming.clone();
     let mut fold_only_budget = MemoryBudget::host_default();
+    let mut probe = forming.try_clone(&mut fold_only_budget).unwrap();
     for i in 0..fine.height() {
         probe.fold_bar(&fine, i, &mut fold_only_budget).unwrap();
     }

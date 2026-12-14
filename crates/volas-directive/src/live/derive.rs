@@ -29,7 +29,7 @@ pub enum TfDerivation<'a> {
     /// Rename the open period's columns and cumulators.
     Rename(&'a HashMap<String, String>),
     /// Re-zone the open period's bars if every bar stays on the target grid.
-    Rezone(&'a dyn Fn(&DataFrame) -> Result<DataFrame>),
+    Rezone(&'a dyn Fn(&DataFrame, &mut MemoryBudget) -> Result<DataFrame>),
     /// Install a freshly built time-frame state (coarser `cumulate`).
     Replace(Box<FormingBar>),
 }
@@ -45,7 +45,9 @@ impl TfDerivation<'_> {
     ) -> Result<Option<Box<FormingBar>>> {
         match self {
             Self::Drop => Ok(None),
-            Self::Keep => Ok(source.cloned().map(Box::new)),
+            Self::Keep => source
+                .map(|t| t.try_clone(budget).map(Box::new))
+                .transpose(),
             Self::Project => match source {
                 Some(t) => {
                     let data = derived.data_frame()?;
@@ -67,7 +69,7 @@ impl TfDerivation<'_> {
             Self::Rezone(rezone) => match source {
                 Some(t) => {
                     let data = derived.data_frame()?;
-                    Ok(t.rezoned(&data, rezone)?.map(Box::new))
+                    Ok(t.rezoned(&data, budget, rezone)?.map(Box::new))
                 }
                 None => Ok(None),
             },

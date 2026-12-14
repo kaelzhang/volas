@@ -10,7 +10,7 @@ use crate::live::{Checkpoint, CheckpointBinding, CheckpointPhase, LiveFrame, Sou
 use crate::operands::Frame;
 use crate::types::{Ast, BoundNode, Node};
 
-use super::supported;
+use super::raw_checkpoint_supported;
 
 pub(super) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bool) -> bool {
     match node {
@@ -195,7 +195,7 @@ pub fn validate_checkpoint_record(
         }
         return state::validate_state_record_by(node, key, options, since, binding, words.len(), |i| words[i]);
     }
-    if !super::raw_supported(node, options) {
+    if !raw_checkpoint_supported(node, options) {
         return Err(invalid());
     }
     let mut expected = checkpoint_raw_columns(node).ok_or_else(invalid)?;
@@ -214,13 +214,11 @@ pub fn validate_checkpoint_record(
     Ok(())
 }
 
-/// The data column names a raw (unseeded) checkpoint of `node` carries, or `None`
-/// when `node` has no continuation and therefore never carries a checkpoint.
+/// The data column names a raw checkpoint of `node` carries, or `None` when
+/// `node` does not support raw checkpoints (neither carries continuation state
+/// nor needs an observation-clock prefix).
 pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
-    let allows_raw = supported(node)
-        || (crate::lookback::history(node) == crate::spec::History::Window
-            && crate::lookback::lookback(node) > 0);
-    if !allows_raw {
+    if !raw_checkpoint_supported(node, IndicatorOptions::default()) {
         return None;
     }
     let mut seen = HashSet::new();

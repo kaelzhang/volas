@@ -16,7 +16,7 @@ use volas_directive::exec::{
     execute_with_states_and_anchors_in, replay_in_budget,
 };
 use volas_directive::live::{CachePublication, Checkpoint, LiveFrame, StateBuffer, ANCHOR_SPACING};
-use volas_directive::{checkpoint_at, parse};
+use volas_directive::{checkpoint_at_in, parse};
 
 fn state_words(df: &DataFrame, node: &volas_directive::Ast, end: usize) -> Option<Vec<f64>> {
     capture(df, node, end, Default::default())
@@ -547,7 +547,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
             .with_continuation(carried, |_| Ok(((*node).clone(), reach)), |_, _| true)
             .unwrap();
     }
-    match checkpoint_at(&frame, &expr, rows - 2) {
+    match checkpoint_at_in(&frame, &expr, rows - 2, &mut volas_core::MemoryBudget::host_default()) {
         Err(VolasError::Memory(message)) => assert!(
             message.contains("cannot reserve") && message.contains("physical memory"),
             "{expr}: {message}"
@@ -778,7 +778,7 @@ fn measure_anchor_capture(
     use volas_core::MemoryBudget;
     use volas_directive::exec::DirectiveExecPlan;
 
-    let peak = DirectiveExecPlan::checkpoint_capture_peak(frame, node);
+    let peak = DirectiveExecPlan::checkpoint_capture_peak(frame, node, &mut MemoryBudget::host_default());
     let mut one_short = MemoryBudget::with_cap(Some(u64::try_from(peak).unwrap() - 1));
     assert!(matches!(
         execute_with_states_and_anchors_in(frame, node, Default::default(), &mut one_short),

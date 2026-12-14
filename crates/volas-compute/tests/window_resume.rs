@@ -628,7 +628,7 @@ fn a_malformed_state_or_argument_declines() {
         );
         assert!(
             codec
-                .advance_words(&short, &mut big[..1], 5, &vals, Clock::Observations, &ws)
+                .advance_scalar_words(&short, &mut big[..1], 5, &vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
                 .is_err(),
             "{name}: short advance_words"
         );

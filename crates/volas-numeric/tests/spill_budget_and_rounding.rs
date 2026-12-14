@@ -12,7 +12,7 @@ use volas_numeric::state_words::decode_unsigned;
 use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
     PeakWindow, SlidingBetaState, SlidingCorrel, SlidingLinearState, SlidingShiftedSums,
-    SlidingVariance, SlidingWideSums, SlidingWmaState, UnanchoredVariance, WideWindowError,
+    SlidingVariance, SlidingWideSums, SlidingWmaState, UnanchoredVariance,
     try_repair_wide_means, try_window_shifted_mean_std_in, try_window_shifted_var_stat_in,
 };
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -287,16 +287,6 @@ fn sliding_wide_sums_tracks_infinities_separately_from_nan() {
     assert_eq!(sums.try_values().unwrap(), [20.0, 28.0]);
     assert!(sums.sum(0).is_some());
     assert!(sums.sum(1).is_some());
-
-    // Single-channel finite checkpoint must reject an active infinity and accept once evicted.
-    let mut single = SlidingWideSums::<1>::with_budget(2, None);
-    let seq = [f64::INFINITY, 2.0, 4.0];
-    single.try_step_values(1, |i| [seq[i]]).unwrap();
-    let mut words = [0.0; SlidingWideSums::<1>::FINITE_CHECKPOINT_WORDS];
-    assert_eq!(single.write_finite_checkpoint(&mut words), Err(WideWindowError::Invalid));
-    single.try_step_values(2, |i| [seq[i]]).unwrap();
-    assert_eq!(single.try_values().unwrap(), [6.0]);
-    assert!(single.write_finite_checkpoint(&mut words).is_ok());
 }
 
 #[test]
@@ -345,20 +335,6 @@ fn decode_unsigned_and_checkpoint_reject_negative_zero() {
     assert_eq!(decode_unsigned(-1.0), None);
     assert_eq!(decode_unsigned(1.5), None);
     assert_eq!(decode_unsigned(((1u64 << 53) + 2) as f64), None);
-
-    let mut words = [0.0; SlidingWideSums::<1>::FINITE_CHECKPOINT_WORDS];
-    words[0] = -0.0;
-    assert!(
-        SlidingWideSums::<'static, 1>::try_from_finite_checkpoint(2, 2, &words, None)
-            .unwrap()
-            .is_none()
-    );
-    words[0] = 0.0;
-    assert!(
-        SlidingWideSums::<'static, 1>::try_from_finite_checkpoint(2, 2, &words, None)
-            .unwrap()
-            .is_some()
-    );
 }
 
 #[test]

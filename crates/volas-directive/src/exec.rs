@@ -30,7 +30,7 @@ pub use crate::exec_resume::{execute_for_live_cache, resume_cache, uses_resume_c
 /// Returns an error if a referenced column is missing, types or options are invalid,
 /// an exact numeric conversion fails, a NaN policy rejects input, or allocation fails.
 pub fn execute(df: &DataFrame, node: &Ast, options: IndicatorOptions) -> Result<Column> {
-    execute_with_resident(df, node, options, 0)
+    execute_with_resident_in(df, node, options, 0, &mut MemoryBudget::host_default())
 }
 
 /// Execute a directive node against `df` within the caller's `budget`.
@@ -38,13 +38,14 @@ pub(crate) fn execute_in(df: &DataFrame, node: &Ast, options: IndicatorOptions, 
     execute_with_resident_in(df, node, options, 0, budget)
 }
 
-/// Execute while the caller's scratch input remains live.
-#[doc(hidden)]
-pub fn execute_with_resident(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<Column> {
+/// Execute while the caller's scratch input remains live (unit tests only).
+#[cfg(test)]
+pub(crate) fn execute_with_resident(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<Column> {
     execute_with_resident_in(df, node, options, resident, &mut MemoryBudget::host_default())
 }
 
-pub(crate) fn execute_with_resident_in(
+#[doc(hidden)]
+pub fn execute_with_resident_in(
     df: &DataFrame,
     node: &Ast,
     options: IndicatorOptions,
@@ -269,11 +270,6 @@ fn execute_typed(operands: &Operands<'_>, cmd: &crate::exec_resume::BoundCommand
             ma_complete(df.with_resident(owned), &data, period(), arg_usize(args, 1), origin)
         }),
         ("mavp", _) => crate::exec_resume::mavp_values(operands, args),
-        ("minmax", Some("min")) => compute!(column_indicators::llv_from, [close = 0 => "close"], period(), origin),
-        ("llv", _) => compute!(column_indicators::llv_from, [low = 0 => "low"], period(), origin),
-        ("donchian", Some("lower")) => compute!(column_indicators::llv_from, [low = 0 => "low"], period(), origin),
-        ("minmax", Some("max")) => compute!(column_indicators::hhv_from, [close = 0 => "close"], period(), origin),
-        ("donchian", Some("upper")) => compute!(column_indicators::hhv_from, [high = 0 => "high"], period(), origin),
         ("midpoint", _) => compute!(column_indicators::midpoint, [close = 0 => "close"], period(), origin),
         ("midprice", _) | ("donchian", None) => compute!(column_indicators::midprice, [high = 0 => "high", low = 1 => "low"], period(), origin),
         ("aroon", Some("up")) => compute!(column_indicators::aroon_up, [high = 0 => "high", low = 1 => "low"], period(), origin),

@@ -13,7 +13,7 @@
 use crate::exact::RecoveryBox;
 use crate::exact::{shift_row, spread, Csum};
 use crate::exact::{shifted_terms, square_terms};
-use crate::ieee::{shift, two_diff, two_prod, two_sum};
+use crate::ieee::shift;
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
@@ -604,45 +604,22 @@ impl<'a> UnanchoredVariance<'a> {
     }
 }
 
-/// Fast-path certified rounding of `n·Σx² − (Σx)²` from exact scaled `Csum`s.
+/// Fast-path certified rounding of `n·Σx² − (Σx)²` from exact scaled `Csum`s,
+/// delegating midpoint certification to [`crate::exact::certified_comoment`].
 /// Returns `Some(exact_rounded_wide)` only when the error bound proves the result
 /// is strictly closer to `est` than to any rounding midpoint, guaranteeing bit-for-bit
 /// agreement with `VarMode::Wide::try_comoment_wide_bounded`.
 #[inline(always)]
 fn certified_scaled_moment(n: f64, exp: i32, sums: &[Csum; 3]) -> Option<Wide> {
-    const MIN_SCALE: f64 = f64::from_bits((1023 - 850) << 52);
-    const MIN_EST: f64 = f64::from_bits((1023 - 900) << 52);
-    const ERR_FACTOR: f64 = f64::from_bits((1023 - 90) << 52);
-
-    let (sh, sl) = sums[0].words();
-    let (q1h, q1l) = sums[1].words();
-    let (q2h, q2l) = sums[2].words();
-
-    let (np1_hi, np1_lo) = two_prod(n, q1h);
-    let (s2_hi, s2_lo) = two_prod(sh, sh);
-    let scale = np1_hi.abs().max(s2_hi.abs());
-    if !scale.is_finite() || scale < MIN_SCALE {
+    if !sums[0].is_exact() {
         return None;
     }
-
-    let (d_hi, d_lo) = two_diff(np1_hi, s2_hi);
-    let q_lo = (q1l + q2h) + q2l;
-    let tail = ((d_lo + (np1_lo - s2_lo)) + n.mul_add(q_lo, (-2.0 * sh) * sl)) - sl * sl;
-    if !tail.is_finite() {
+    let s = sums[0].words();
+    let est = crate::exact::certified_comoment(n, s, s, &sums[1..])?;
+    if est < 0.0 {
         return None;
     }
-
-    let (est, rem) = two_sum(d_hi, tail);
-    if !est.is_finite() || est < MIN_EST {
-        return None;
-    }
-    let half_step = 0.5 * (est - est.next_down());
-    let bound = scale * ERR_FACTOR;
-    if rem.abs() + bound < half_step {
-        Some(Wide::new(est, 2 * i64::from(exp)))
-    } else {
-        None
-    }
+    Some(Wide::new(est, 2 * i64::from(exp)))
 }
 
 #[cold]

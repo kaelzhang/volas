@@ -5,7 +5,7 @@ use crate::{SpillBudget, SpillExhausted};
 
 use super::{
     LINEAR_SPAN, ScaleChoice, SegmentAction, SlidingWideSum, charge, csum_from_scaled,
-    csum_to_wide_sum, decide_segment, exact_mean_from_csum, fits_scale,
+    decide_segment, exact_mean_from_csum, fits_scale,
     pick_scale, segment_end, win_start,
 };
 
@@ -232,32 +232,6 @@ impl<'a> SlidingSumState<'a> {
 }
 
 impl SlidingSumState<'_> {
-    pub fn try_csum_state_without(&self, leaving: f64) -> Result<Csum, SpillExhausted> {
-        let (mut pos, mut neg) = (self.pos_inf, self.neg_inf);
-        if leaving.is_infinite() {
-            if leaving.is_sign_positive() { pos = pos.saturating_sub(1); } else { neg = neg.saturating_sub(1); }
-        }
-        if let Some(s) = Self::inf_special(pos, neg) {
-            return Ok(Csum::from_parts(s, 0.0, false));
-        }
-        if !leaving.is_finite() {
-            return self.try_finite_csum_state();
-        }
-        let (hi, lo, exact) = match &self.mode {
-            SumMode::Scaled { exp, sum } => {
-                let mut wide = csum_to_wide_sum(*sum, *exp);
-                wide.add_bounded(Wide::of(-leaving));
-                wide.try_csum_words()?
-            }
-            SumMode::Wide { sum } => {
-                let mut scratch = sum.try_clone()?;
-                scratch.try_add_bounded(Wide::of(-leaving))?;
-                scratch.try_csum_words()?
-            }
-        };
-        Ok(Csum::from_parts(hi, lo, exact))
-    }
-
     pub fn try_scaled_center_at(&self, unit: i32, period: f64) -> Result<Center, SpillExhausted> {
         crate::fma_dispatch! {
         #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]

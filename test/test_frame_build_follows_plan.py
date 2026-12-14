@@ -34,17 +34,18 @@ def budget(setup):
         _host_memory_bytes() - 8 * rows
 
 
-def left_out(rows, built, left):
-    return (f"MemoryError: cannot reserve {rows} str values: {built} bytes exceed the {left} bytes "
-            "the frame's other inputs leave of the host's physical memory")
+def over_host_memory(rows, total, host):
+    return (f"MemoryError: cannot reserve {rows} str values: {total} bytes exceed "
+            f"the host's physical memory of {host} bytes")
 
 
 def held_to_budget(refused, built, left):
     """Whether `refused` is the refusal of a six-row string column of `built` bytes
-    before it is copied, within at most the `left` bytes the filler leaves the frame (the
-    six-row index takes its share)."""
-    found = re.fullmatch(left_out(N, built, r'(\d+)'), refused)
-    return found is not None and int(found.group(1)) <= left
+    before it is copied, reporting the real host physical memory cap with total bytes
+    at least `(host - left) + built` (the six-row index takes its share)."""
+    host = _host_memory_bytes()
+    found = re.fullmatch(over_host_memory(N, r'(\d+)', host), refused)
+    return found is not None and int(found.group(1)) >= (host - left) + built
 
 
 # -- an input that grows another route after it was planned --------------------------------

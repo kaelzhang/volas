@@ -26,9 +26,9 @@ pub use live::{bind_live_frame, namespace, ComputedMeta, LiveFrame};
 #[doc(hidden)]
 pub use live::{BoundedLookback, BoundedOptions, WindowState};
 pub use parser::{canonical_data_name, parse, parse_cst};
-pub use replay::{checkpoint_at, refresh_frame};
+pub use replay::refresh_frame;
 #[doc(hidden)]
-pub use replay::{stage_checkpoint_at, states_at};
+pub use replay::{checkpoint_at_in, stage_checkpoint_at_in_budget, states_at_in};
 pub use spec::is_bare_command;
 pub use stringify::{stringify, Render};
 pub use types::{Ast, Continuation, Op};

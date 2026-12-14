@@ -68,7 +68,7 @@ fn sar_and_sarext_validate_direction_and_wide_exponent() {
         assert!(resume_batch(sar_k.clone(), &[&high, &low], 0, 5, &sar_st).is_err(), "sar dir={bad_dir}");
         assert!(resume_batch(sar_k.clone(), &[&high[..5], &low[..5]], 0, 5, &sar_st).is_err());
         let mut next = vec![42.0; sar_st.len()];
-        assert!(sar_codec.advance_words(&sar_st, &mut next, 5, &[Some(high[5]), Some(low[5])], Clock::Observations, &ws).is_err());
+        assert!(sar_codec.advance_scalar_words(&sar_st, &mut next, 5, &[Some(high[5]), Some(low[5])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(next.iter().all(|&x| x == 42.0));
     }
 
@@ -83,7 +83,7 @@ fn sar_and_sarext_validate_direction_and_wide_exponent() {
         assert!(resume_batch(ext_k.clone(), &[&high, &low], 0, 5, &ext_st).is_err(), "sarext dir={bad_dir}");
         assert!(resume_batch(ext_k.clone(), &[&high[..5], &low[..5]], 0, 5, &ext_st).is_err());
         let mut next = vec![42.0; ext_st.len()];
-        assert!(ext_codec.advance_words(&ext_st, &mut next, 5, &[Some(high[5]), Some(low[5])], Clock::Observations, &ws).is_err());
+        assert!(ext_codec.advance_scalar_words(&ext_st, &mut next, 5, &[Some(high[5]), Some(low[5])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(next.iter().all(|&x| x == 42.0));
     }
     // Valid sarext wide stop round-trip
@@ -126,10 +126,10 @@ fn efi_and_asi_reject_malformed_wide_exponents_on_all_paths() {
         assert!(resume_batch(efi3.clone(), &[&close[..4], &vol[..4]], 0, 4, &efi3_bad).is_err());
         assert!(resume_batch(efi1.clone(), &[&close, &vol], 0, 4, &efi1_bad).is_err());
         let mut next3 = vec![42.0; efi3_bad.len()];
-        assert!(efi3_codec.advance_words(&efi3_bad, &mut next3, 4, &[Some(close[4]), Some(vol[4])], Clock::Observations, &ws).is_err());
+        assert!(efi3_codec.advance_scalar_words(&efi3_bad, &mut next3, 4, &[Some(close[4]), Some(vol[4])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(next3.iter().all(|&x| x == 42.0));
         let mut next1 = vec![42.0; efi1_bad.len()];
-        assert!(efi1_codec.advance_words(&efi1_bad, &mut next1, 4, &[Some(close[4]), Some(vol[4])], Clock::Observations, &ws).is_err());
+        assert!(efi1_codec.advance_scalar_words(&efi1_bad, &mut next1, 4, &[Some(close[4]), Some(vol[4])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(next1.iter().all(|&x| x == 42.0));
 
         let mut asi_bad = asi_base.clone();
@@ -137,7 +137,7 @@ fn efi_and_asi_reject_malformed_wide_exponents_on_all_paths() {
         assert!(resume_batch(asi_k.clone(), &[&open, &high, &low, &close], 0, 4, &asi_bad).is_err());
         assert!(resume_batch(asi_k.clone(), &[&open[..4], &high[..4], &low[..4], &close[..4]], 0, 4, &asi_bad).is_err());
         let mut next_a = vec![42.0; asi_bad.len()];
-        assert!(asi_codec.advance_words(&asi_bad, &mut next_a, 4, &[Some(open[4]), Some(high[4]), Some(low[4]), Some(close[4])], Clock::Observations, &ws).is_err());
+        assert!(asi_codec.advance_scalar_words(&asi_bad, &mut next_a, 4, &[Some(open[4]), Some(high[4]), Some(low[4]), Some(close[4])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert!(next_a.iter().all(|&x| x == 42.0));
     }
 }
@@ -157,7 +157,7 @@ fn sliding_linreg_and_wma_reject_impossible_bad_row_counts() {
         let mut st = capture_words(kernel, &[&close[..5]], 0).unwrap();
         st[bad_idx] = bad_val;
         let mut next = vec![42.0; st.len()];
-        assert!(codec.advance_words(&st, &mut next, 5, &[Some(close[5])], Clock::Observations, &ws).is_err(), "{name}");
+        assert!(codec.advance_scalar_words(&st, &mut next, 5, &[Some(close[5])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err(), "{name}");
         assert_eq!(next, vec![42.0; st.len()], "{name}");
     }
 }
@@ -497,13 +497,13 @@ fn origin_and_position_precision_limits_are_enforced() {
     let sma_codec = IndicatorCodec::new(sma_k.clone(), opt).unwrap();
     let st = capture_words(sma_k, &[&[1.0, 2.0]], exact_limit - 2).unwrap();
     let mut next = vec![42.0; st.len()];
-    assert!(sma_codec.advance_words(&st, &mut next, exact_limit, &[Some(3.0)], Clock::Observations, &ws).is_err());
+    assert!(sma_codec.advance_scalar_words(&st, &mut next, exact_limit, &[Some(3.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert_eq!(next, vec![42.0; st.len()]);
 
     let lr_codec = IndicatorCodec::new(lr_k.clone(), opt).unwrap();
     let lr = capture_words(lr_k, &[&[1.0, 2.0]], exact_limit - 2).unwrap();
     let mut lr_next = vec![42.0; lr.len()];
-    assert!(lr_codec.advance_words(&lr, &mut lr_next, exact_limit, &[Some(3.0)], Clock::Observations, &ws).is_err());
+    assert!(lr_codec.advance_scalar_words(&lr, &mut lr_next, exact_limit, &[Some(3.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert_eq!(lr_next, vec![42.0; lr.len()]);
 
     // Candle column entries must reject overflowing origin + len with Value error
@@ -571,7 +571,7 @@ fn paired_entry_guards_match_across_raw_and_complete_wrappers() {
     ] {
         let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
         let mut candidate = vec![42.0; old.len()];
-        assert!(codec.advance_words(old, &mut candidate, 1, operands, Clock::Observations, &workspace).is_err());
+        assert!(codec.advance_scalar_words(old, &mut candidate, 1, &(operands).iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &workspace).is_err());
         assert_eq!(candidate, vec![42.0; old.len()]);
     }
 }

@@ -64,6 +64,8 @@ pub use validity::{Bitmap, BitmapView, Validity, ValidityBuilder};
 #[doc(hidden)]
 pub use datetime::{TextInstant, TextInstantCmp};
 pub use dataframe::{CellWrite, CellWrites, DataFrame, DuplicateKeep, FrameSlicePlan, SliceMode};
+#[doc(hidden)]
+pub use dataframe::CompactReplacements;
 pub use dtype::DType;
 pub use error::{ErrorKind, IoFailure, Result, ValueConflict, VolasError};
 pub use index::{

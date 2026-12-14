@@ -167,7 +167,7 @@ fn a_resume_declines_a_state_of_another_length() {
             if codec.ring_node_count().unwrap() == 0 {
                 let mut cand = vec![7.0; len];
                 let row_vals: Vec<Option<f64>> = inputs.iter().map(|s| Some(s[from])).collect();
-                assert!(codec.advance_words(&bad, &mut cand, from, &row_vals, Clock::Observations, &ws).is_err());
+                assert!(codec.advance_scalar_words(&bad, &mut cand, from, &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
                 assert_eq!(cand, vec![7.0; len], "{name}: {len} words mutated");
             }
         }
@@ -496,8 +496,8 @@ fn sarext_wide_exponent_overflow_on_raw_missing_prices_propagates_instead_of_pan
     let sar_codec = IndicatorCodec::new(sar_k, IndicatorOptions::default()).unwrap();
     let ext_codec = IndicatorCodec::new(ext_k, IndicatorOptions::default()).unwrap();
     let mut short = [42.0; 5];
-    assert!(sar_codec.advance_words(&sar_valid, &mut short, 2, &[Some(bh[2]), Some(bl[2])], Clock::Observations, &ws).is_err());
-    assert!(ext_codec.advance_words(&ext_valid, &mut short, 2, &[Some(bh[2]), Some(bl[2])], Clock::Observations, &ws).is_err());
+    assert!(sar_codec.advance_scalar_words(&sar_valid, &mut short, 2, &[Some(bh[2]), Some(bl[2])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
+    assert!(ext_codec.advance_scalar_words(&ext_valid, &mut short, 2, &[Some(bh[2]), Some(bl[2])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert_eq!(short, [42.0; 5]);
 }
 

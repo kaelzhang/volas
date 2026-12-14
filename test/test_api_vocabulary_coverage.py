@@ -37,36 +37,36 @@ def test_directive_vocabulary_is_registry_sourced():
             volas.directive_lookback(cmd)           # bare form: ok or needs args
         except volas.DirectiveError as e:
             assert "unknown command" not in str(e), f"registry command {cmd!r} unparsed"
-    # (the unknown-command rejection itself is guarded in test_audit_directive;
+    # (the unknown-command rejection itself is guarded in test_directive_guard_contracts;
     # bare directive_lookback treats an unknown name as a plain column reference.)
 
 
 _SUBJECT_MODULES = {
-    "metadata": ["test_audit_meta.py"],
-    "elementwise": ["test_audit_unary.py", "test_audit_param_census.py",
-           "test_audit_frame_series_features.py"],
-    "reductions": ["test_audit_reduce.py"],
-    "binary operations": ["test_audit_binop.py", "test_audit_irep.py"],
-    "fills and masks": ["test_audit_fill.py"],
-    "missingness": ["test_audit_namask.py"],
-    "ordering": ["test_audit_order.py"],
-    "indexing": ["test_audit_index.py", "test_audit_index_axis.py"],
-    "conversion and interchange": ["test_audit_astype.py", "test_audit_export.py", "test_audit_csv.py"],
-    "construction": ["test_audit_construct.py", "test_audit_datetime.py"],
-    "state and mutation": ["test_audit_state.py"],
-    "directives": ["test_audit_directive.py"],
-    "datetime scalars": ["test_audit_scalar.py", "test_audit_timestamp_methods.py"],
-    "timezones": ["test_audit_tz.py"],
-    "window methods": ["test_audit_window.py"],
-    "datetime accessors": ["test_audit_dt.py"],
-    "Row": ["test_audit_meta.py"],
+    "metadata": ["test_metadata_and_row_contracts.py"],
+    "elementwise": ["test_series_unary_transform_contracts.py", "test_method_parameter_matrix.py",
+           "test_frame_series_feature_contracts.py"],
+    "reductions": ["test_series_reduction_contracts.py"],
+    "binary operations": ["test_series_binop_contracts.py", "test_numeric_input_representation_contracts.py"],
+    "fills and masks": ["test_series_fillna_contracts.py"],
+    "missingness": ["test_missingness_mask_contracts.py"],
+    "ordering": ["test_ordering_and_reshape_contracts.py"],
+    "indexing": ["test_indexing_container_contracts.py", "test_label_index_matching_contracts.py"],
+    "conversion and interchange": ["test_astype_contracts.py", "test_export_surface_contracts.py", "test_csv_io_contracts.py"],
+    "construction": ["test_dataframe_construction_contracts.py", "test_timestamp_surface_contracts.py"],
+    "state and mutation": ["test_frame_state_equivalence_contracts.py"],
+    "directives": ["test_directive_guard_contracts.py"],
+    "datetime scalars": ["test_timestamp_scalar_contracts.py", "test_timestamp_method_contracts.py"],
+    "timezones": ["test_timezone_conversion_contracts.py"],
+    "window methods": ["test_window_method_contracts.py"],
+    "datetime accessors": ["test_series_dt_accessor_contracts.py"],
+    "Row": ["test_metadata_and_row_contracts.py"],
 }
 
 
-def test_every_covered_subject_has_audit_modules():
+def test_every_covered_subject_has_contract_modules():
     """a `covered` manifest disposition is only honest if the subject has at
-    least one existing audit module — 'declared' must imply 'exercised'."""
-    from .test_audit_manifest import CLASSIFICATION
+    least one existing contract module — 'declared' must imply 'exercised'."""
+    from .test_public_api_manifest import CLASSIFICATION
     here = pathlib.Path(__file__).parent
     used_subjects = {
         v for mapping in CLASSIFICATION.values() for v in mapping.values()

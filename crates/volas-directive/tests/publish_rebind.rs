@@ -116,7 +116,7 @@ fn raw_directive(df: &LiveFrame) -> Ast {
 fn raw_warmup_frame() -> LiveFrame {
     let mut frame = rebuilt(&continued());
     frame
-        .set_data_column("x", Column::i64(vec![4, 5, 6, 7]), 0)
+        .set_data_column_in("x", Column::i64(vec![4, 5, 6, 7]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let node = raw_directive(&frame);
     let mut history = with_checkpoint(3, vec![("x".into(), Column::i64(vec![0, 1, 2, 3]))]);
@@ -228,10 +228,10 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
         )
         .unwrap();
     assert!(frame
-        .set_data_column("x", Column::f32(vec![0., f32::NAN, 7.5, 8.5]), 2)
+        .set_data_column_in("x", Column::f32(vec![0., f32::NAN, 7.5, 8.5]), 2, &mut volas_core::MemoryBudget::host_default())
         .is_err());
     frame
-        .set_data_column("x", Column::f32(vec![-0., f32::NAN, 7.5, 8.5]), 2)
+        .set_data_column_in("x", Column::f32(vec![-0., f32::NAN, 7.5, 8.5]), 2, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame.proves_checkpoint(&prefix));
     assert!(!frame.proves_checkpoint(&obsolete));
@@ -294,14 +294,14 @@ fn raw_widening_preserves_hidden_generations_and_invalidates_at_the_visible_writ
         .checkpoint_binding(hidden.key.clone(), hidden.options, 0, 6)
         .unwrap();
     assert!(frame
-        .set_data_column("x", Column::f64(vec![99., 8.5, 9.5, 10.5]), 1)
+        .set_data_column_in("x", Column::f64(vec![99., 8.5, 9.5, 10.5]), 1, &mut volas_core::MemoryBudget::host_default())
         .is_err());
     assert_eq!(
         frame.frame().column("x").unwrap().as_i64(),
         Some(&[4, 5, 6, 7][..])
     );
     frame
-        .set_data_column("x", Column::f64(vec![4., 8.5, 9.5, 10.5]), 1)
+        .set_data_column_in("x", Column::f64(vec![4., 8.5, 9.5, 10.5]), 1, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(valid_rows(&frame, "m"), 1);
     assert!(frame.proves_checkpoint(&hidden));
@@ -342,7 +342,7 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
         .checkpoint_binding(f64_key.clone(), previous.options, 0, 8)
         .unwrap();
     frame
-        .set_data_column("x", Column::f64(vec![4.5, 5.5, 6.5, 7.5]), 0)
+        .set_data_column_in("x", Column::f64(vec![4.5, 5.5, 6.5, 7.5]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let current = frame
         .checkpoint_binding(f64_key, previous.options, 0, 8)

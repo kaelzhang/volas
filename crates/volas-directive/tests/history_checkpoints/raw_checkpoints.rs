@@ -187,7 +187,7 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
     )
     .unwrap();
     assert!(matches!(
-        frame.led(&zero_origin, 5),
+        frame.led_in(&zero_origin, 5, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::Shape(_))
     ));
     let str_frame = with_origin(
@@ -200,11 +200,11 @@ fn lead_before_and_led_return_errors_instead_of_panicking_on_mismatched_history(
         550,
     );
     assert!(matches!(
-        frame.led(&str_frame, 5),
+        frame.led_in(&str_frame, 5, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::DType(_))
     ));
     let empty_cols = with_origin(DataFrame::from_columns(vec![], vec![], 3).unwrap(), 550);
-    let led_empty = frame.led(&empty_cols, 5).unwrap();
+    let led_empty = frame.led_in(&empty_cols, 5, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         (led_empty.origin(), led_empty.height(), led_empty.width()),
         (545, 8, 0)
@@ -547,11 +547,11 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
     assert!(guarded(&restored));
 
     // drop_columns: dropping state column or one of two raw columns keeps guard; dropping the last lifts it.
-    let drop_s = df.drop_columns(&["s".into()]).unwrap();
+    let drop_s = df.drop_columns(&["s"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(guarded(&drop_s));
-    let drop_a = drop_s.drop_columns(&["a".into()]).unwrap();
+    let drop_a = drop_s.drop_columns(&["a"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(guarded(&drop_a));
-    let drop_b = drop_a.drop_columns(&["b".into()]).unwrap();
+    let drop_b = drop_a.drop_columns(&["b"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!guarded(&drop_b));
 
     let tail = df.slice_rows(2, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -563,11 +563,11 @@ fn raw_checkpoint_count_tracks_every_transition_removal_copy_and_restore() {
 
     let mut f_col = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     f_col
-        .set_data_column("a", Column::f64(vec![1.0]), 0)
+        .set_data_column_in("a", Column::f64(vec![1.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(guarded(&f_col));
     f_col
-        .set_data_column("b", Column::f64(vec![1.0]), 0)
+        .set_data_column_in("b", Column::f64(vec![1.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(!guarded(&f_col));
 

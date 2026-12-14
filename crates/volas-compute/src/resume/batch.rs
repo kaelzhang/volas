@@ -359,6 +359,9 @@ impl IndicatorCodec {
                 dense_sum(source.as_f64().expect("dense F64 input"), *period, budget)
             }
             IndicatorKernel::MovingAverage(stage) => {
+                if stage.kind().is_kama() && !is_dense_within_band(source) {
+                    return Ok(None);
+                }
                 let (period, _) = stage.parameters();
                 if let Some(data) = source.as_f64().filter(|_| stage.kind().is_sma() && is_dense_within_band(source)) {
                     return dense_output(len, stage.lookback(), line_bytes, budget, |workspace| {
@@ -396,7 +399,7 @@ impl IndicatorCodec {
                     let data = contiguous_input(source, workspace, 0)?;
                     raw::boll_band_pass(&data, *period, *times, *line, origin, &workspace.with_resident(source_bytes))
                 }).map(Some),
-            IndicatorKernel::CommodityChannel { period } if inputs.iter().all(|input| is_dense_float(input)) => {
+            IndicatorKernel::CommodityChannel { period } if inputs.iter().all(|input| is_dense_within_band(input)) => {
                 let cols = <[&Column; 3]>::try_from(inputs).expect("admitted HLC operands");
                 let staged = contiguous_inputs_bytes(&cols);
                 dense_output(len, period - 1, staged + line_bytes, budget, |workspace| {
@@ -511,7 +514,7 @@ impl IndicatorCodec {
                     Ok(out)
                 }).map(Some)
             }
-            IndicatorKernel::Tillson { period, vfactor } => dense_output(len, (period - 1).saturating_mul(6), source_bytes + line_bytes, budget, |workspace| {
+            IndicatorKernel::Tillson { period, vfactor } if is_dense_within_band(source) => dense_output(len, (period - 1).saturating_mul(6), source_bytes + line_bytes, budget, |workspace| {
                     let data = contiguous_input(source, workspace, 0)?;
                     raw::t3_admitted_pass(&data, *period, *vfactor, source.input_fact().is_bounded(), &workspace.with_resident(source_bytes))
                 }).map(Some),

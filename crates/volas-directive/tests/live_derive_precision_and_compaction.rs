@@ -35,7 +35,7 @@ fn meta(df: &LiveFrame, name: &str) -> ComputedMeta {
 
 fn lead_of(df: &LiveFrame, name: &str) -> Vec<f64> {
     let n = df.lead_rows();
-    df.led(df, n)
+    df.led_in(df, n, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .frame()
         .column(name)
@@ -151,7 +151,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
         .unwrap();
     let mut copied = df.slice_rows(900, 950, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(copied.lead_rows(), 20);
-    let led = copied.led(&copied, 20).unwrap();
+    let led = copied.led_in(&copied, 20, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         led.frame().column("raw_a").unwrap().as_f64().unwrap()[10].to_bits(),
         (-0.0f64).to_bits()
@@ -180,14 +180,14 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     let before = tail.frame().try_clone().unwrap();
     let replacement = Column::i64(vec![1 << 60, (1 << 53) + 1]);
     assert!(matches!(
-        tail.set_data_column("close", replacement, 0),
+        tail.set_data_column_in("close", replacement, 0, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::PrecisionLoss(_))
     ));
     assert!(tail.frame().equals(&before));
     // Sparse exact integers outside the contiguous math domain remain valid storage.
-    tail.set_data_column("close", Column::i64(vec![1 << 60, -(1 << 60)]), 0)
+    tail.set_data_column_in("close", Column::i64(vec![1 << 60, -(1 << 60)]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let joined = tail.led(&tail, tail.lead_rows()).unwrap();
+    let joined = tail.led_in(&tail, tail.lead_rows(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         joined
             .frame()
@@ -198,7 +198,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
     );
     // A missing integer payload cannot make a lossless join fail.
     source
-        .set_data_column("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0]), 0)
+        .set_data_column_in("close", Column::f32(vec![0.0, 1.0, 2.0, 3.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut narrow = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let values = Column::i64_with(
@@ -206,8 +206,8 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
         Validity::from_valid_iter(2, [false, true]).unwrap(),
     )
     .unwrap();
-    narrow.set_data_column("close", values, 0).unwrap();
-    let joined = narrow.led(&narrow, narrow.lead_rows()).unwrap();
+    narrow.set_data_column_in("close", values, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let joined = narrow.led_in(&narrow, narrow.lead_rows(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!joined
         .frame()
         .column("close")
@@ -218,7 +218,7 @@ fn an_integer_replacement_must_share_a_lossless_dtype_with_its_float_lead() {
 #[test]
 fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
     let mut tail = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    tail.set_data_column("close", Column::i64(vec![2, 3]), 0)
+    tail.set_data_column_in("close", Column::i64(vec![2, 3]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let before = tail.frame().try_clone().unwrap();
     let bad = (1 << 53) + 1;
@@ -260,7 +260,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
         DataFrame::new(vec!["close".into()], vec![Column::i64(vec![1 << 60])], None).unwrap();
     tail.append_rows(&exact, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
-        tail.led(&tail, tail.lead_rows()).unwrap().height(),
+        tail.led_in(&tail, tail.lead_rows(), &mut volas_core::MemoryBudget::host_default()).unwrap().height(),
         tail.height() + tail.lead_rows()
     );
 }
@@ -268,7 +268,7 @@ fn incoming_integer_rows_and_cells_must_remain_lossless_with_the_lead() {
 #[test]
 fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
     let mut tail = frame(4).slice_rows(3, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    tail.set_data_column("close", Column::i64(vec![1 << 53]), 0)
+    tail.set_data_column_in("close", Column::i64(vec![1 << 53]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let before = tail.frame().try_clone().unwrap();
     // Checking an inexact integer (2^53 + 1) against a float lead fails with PrecisionLoss.
@@ -292,7 +292,7 @@ fn an_integer_fold_cannot_make_the_float_lead_join_inexact() {
 #[test]
 fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic() {
     let mut tail = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    tail.set_data_column("close", Column::i64(vec![4, 3]), 0)
+    tail.set_data_column_in("close", Column::i64(vec![4, 3]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     // Folding 3 + 10 = 13 succeeds and joins cleanly with the float lead.
     tail.check_history_integer("close", 13).unwrap();
@@ -308,7 +308,7 @@ fn exact_integer_folds_with_float_history_succeed_and_inexact_folds_are_atomic()
         13
     );
     assert_eq!(
-        tail.led(&tail, tail.lead_rows())
+        tail.led_in(&tail, tail.lead_rows(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .frame()
             .column("close")
@@ -355,7 +355,7 @@ fn an_integer_history_keeps_native_integer_folds_outside_float_precision() {
         tail.frame().column("volume").unwrap().as_i64().unwrap()[1],
         (1 << 53) + 3
     );
-    let joined = tail.led(&tail, tail.lead_rows()).unwrap();
+    let joined = tail.led_in(&tail, tail.lead_rows(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(joined.frame().column("volume").unwrap().dtype(), DType::I64);
     assert_eq!(
         joined.frame().column("volume").unwrap().as_i64().unwrap()[tail.lead_rows() + 1],
@@ -486,7 +486,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
     let expected_lead = lead(&tail);
     assert!(expected_lead.len() >= 10);
 
-    let dropped = tail.drop_columns(&["ma:3".into()]).unwrap();
+    let dropped = tail.drop_columns(&["ma:3"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(lead(&dropped), expected_lead);
 
     let plain = LiveFrame::new(tail.frame().try_clone().unwrap()).unwrap();
@@ -500,7 +500,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
             |_, _| true,
         )
         .unwrap();
-    let dropped_restored = restored.drop_columns(&["ma:3".into()]).unwrap();
+    let dropped_restored = restored.drop_columns(&["ma:3"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(lead(&dropped_restored), expected_lead);
 }
 

@@ -19,7 +19,8 @@ pub fn relative_vigor_pass(
     origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    relative_vigor_pass_with(open, high, low, close, n, origin, false, workspace)
+    let _ = origin;
+    relative_vigor_pass_with(open, high, low, close, n, false, workspace)
 }
 
 /// Batch pass whose original prices are inside the magnitude band when `bounded` is true.
@@ -30,7 +31,6 @@ pub fn relative_vigor_pass_with(
     low: &[f64],
     close: &[f64],
     n: usize,
-    _origin: usize,
     bounded: bool,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
@@ -250,7 +250,8 @@ pub fn relative_vigor_signal_pass(
     origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    relative_vigor_signal_pass_with(open, high, low, close, n, origin, false, workspace)
+    let _ = origin;
+    relative_vigor_signal_pass_with(open, high, low, close, n, false, workspace)
 }
 
 /// Batch pass with its original prices known bounded when `bounded` is true.
@@ -261,7 +262,6 @@ pub fn relative_vigor_signal_pass_with(
     low: &[f64],
     close: &[f64],
     n: usize,
-    _origin: usize,
     bounded: bool,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {

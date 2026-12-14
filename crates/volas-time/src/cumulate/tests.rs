@@ -583,8 +583,12 @@ fn append_one_rollover_failure_preserves_forming_period_and_budget() {
     let next = make_bar(2 * SEC, "c".into());
 
     // Measure the exact budget needed by `forming.fold_bar` alone on a clone.
-    let mut probe_forming = cum.forming_bar().unwrap().clone();
     let mut probe_budget = MemoryBudget::host_default();
+    let mut probe_forming = cum
+        .forming_bar()
+        .unwrap()
+        .try_clone(&mut probe_budget)
+        .unwrap();
     probe_forming.fold_bar(&next, 0, &mut probe_budget).unwrap();
     let fold_only_bytes = probe_budget.committed() as u64;
 

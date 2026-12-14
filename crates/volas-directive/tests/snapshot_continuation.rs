@@ -130,7 +130,7 @@ fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuati
 
 fn releases_only_its_raw_lead(install: bool) {
     let mut source = rebuilt(&continued());
-    source.set_data_column("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0).unwrap();
+    source.set_data_column_in("peer", Column::f64(vec![20.0, 21.0, 22.0, 23.0]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut carried = continued().continuation().unwrap();
     let peer = Column::f64(vec![17.0, 18.0, 19.0]);
     carried.lead.push(("peer".into(), peer.clone()));
@@ -144,7 +144,7 @@ fn releases_only_its_raw_lead(install: bool) {
     assert_eq!(saved.lead, [("peer".into(), peer.clone())]);
     assert_eq!(df.computed_checkpoint("m"), Some(&checkpoint));
 
-    df.set_data_column("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0]), 0).unwrap();
+    df.set_data_column_in("x", Column::f64(vec![30.0, 31.0, 32.0, 33.0]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let saved = round_trip_role_change(&df);
     assert!(!df.is_computed("x") && df.is_computed("m"));
     assert_eq!(saved.lead, [("peer".into(), peer)]);
@@ -242,7 +242,7 @@ fn a_computed_column_made_data_has_no_raw_rows_from_its_computed_lifetime() {
                 &mut MemoryBudget::host_default(),
             ).unwrap();
         } else {
-            df.set_data_column("m", Column::f64(vec![9.0; 4]), 0).unwrap();
+            df.set_data_column_in("m", Column::f64(vec![9.0; 4]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         }
         let saved = round_trip_role_change(&df);
         assert!(!df.is_computed("m"));
@@ -255,7 +255,7 @@ fn a_computed_column_made_data_has_no_raw_rows_from_its_computed_lifetime() {
 #[test]
 fn dropping_a_directive_or_renaming_its_raw_input_restores_the_resulting_series() {
     let df = continued();
-    let dropped = df.drop_columns(&["m".into()]).unwrap();
+    let dropped = df.drop_columns(&["m"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let saved = round_trip_role_change(&dropped);
     assert_eq!((dropped.frame().names(), saved.origin, saved.lead_rows), (&["x".to_string()][..], 4, 0));
     assert!(saved.computed.is_empty());
@@ -289,7 +289,7 @@ fn a_continuation_restores_the_origin_lead_cursor_and_states() {
 #[test]
 fn a_stale_cursor_and_its_cause_are_carried() {
     let mut df = continued();
-    df.set_data_column("x", Column::f64(vec![9.0; 4]), 0).unwrap();
+    df.set_data_column_in("x", Column::f64(vec![9.0; 4]), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let carried = df.continuation().unwrap();
     assert!(carried.stale_by_write);
     let back = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
@@ -460,7 +460,7 @@ fn raw_checkpoint_and_lead_are_admitted_together_before_installing_state() {
         (Column::f64(vec![1.0; 4]), Column::i64(vec![inexact; 2])),
     ] {
         let mut frame = base_frame();
-        frame.set_data_column("x", vis, 0).unwrap();
+        frame.set_data_column_in("x", vis, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut bad = template.clone();
         bad.lead_rows = 2;
         bad.lead = vec![("x".into(), lead_col)];
@@ -630,7 +630,7 @@ fn raw_checkpoint_rows_and_visible_rows_share_a_lossless_dtype() {
         (Column::i64(vec![inexact; 4]), Column::i64(vec![inexact; 4]), true),
     ] {
         let mut frame = rebuilt(&df);
-        frame.set_data_column("x", visible, 0).unwrap();
+        frame.set_data_column_in("x", visible, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut carried = with_checkpoint(3, vec![("x".into(), raw_col)]);
         carried.lead_rows = 0;
         carried.lead.clear();

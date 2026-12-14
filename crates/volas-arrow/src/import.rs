@@ -60,7 +60,9 @@ pub(crate) fn column_from_arrow(src: &ArrayRef) -> Result<Column> {
 /// allocates.
 #[cfg(test)]
 pub(crate) fn column_from_arrow_with(src: &ArrayRef, options: ImportOptions) -> Result<Column> {
-    column_from_imported(Imported::Readable(src.clone()), options)
+    let mut budget = MemoryBudget::with_cap(options.max_bytes);
+    column_from_imported_in_budget(Imported::Readable(src.clone()), options, &mut budget)
+        .map_err(|error| map_max_bytes_error(&budget, error))
 }
 
 /// One column of Arrow data an import reads.
@@ -140,22 +142,10 @@ impl Imported {
     }
 }
 
-/// Import one admitted column. Dense floating-point storage read in place needs only
-/// its value buffer and coordinates, so its final owner borrows that buffer without a
-/// plan: a borrow materializes nothing.
-pub(crate) fn column_from_imported(column: Imported, options: ImportOptions) -> Result<Column> {
-    if let Some(src) = column.array().filter(|src| !options.copy && options.nan_to_na == FloatNaNMode::Preserve && src.null_count() == 0) {
-        match src.data_type() {
-            DataType::Float64 => return Column::from_f64_buffer(borrow_primitive(src.as_primitive::<Float64Type>().values()), Validity::dense()),
-            DataType::Float32 => return Column::from_f32_buffer(borrow_primitive(src.as_primitive::<Float32Type>().values()), Validity::dense()),
-            _ => {}
-        }
-    }
-    import_batch(vec![column], options).map(|mut cols| cols.swap_remove(0))
-}
-
 /// Import one admitted column charging directly against `budget` and reporting its
-/// real cap (ignoring `options.max_bytes` when `None`).
+/// real cap (ignoring `options.max_bytes`). Dense floating-point storage read in place
+/// needs only its value buffer and coordinates, so its final owner borrows that buffer
+/// without a plan: a borrow materializes nothing.
 pub(crate) fn column_from_imported_in_budget(
     column: Imported,
     options: ImportOptions,
@@ -168,22 +158,8 @@ pub(crate) fn column_from_imported_in_budget(
             _ => {}
         }
     }
-    import_batch_in_budget(vec![column], options, budget).map(|mut cols| cols.swap_remove(0))
-}
-
-/// One batch can borrow a matching column. Everything that needs to copy uses
-/// the same storage plan and writer as a multi-batch import.
-pub(crate) fn import_batch(columns: Vec<Imported>, options: ImportOptions) -> Result<Vec<Column>> {
-    import_batches(vec![columns], 0, options)
-}
-
-/// One batch imported directly against the caller's `budget`.
-pub(crate) fn import_batch_in_budget(
-    columns: Vec<Imported>,
-    options: ImportOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Vec<Column>> {
-    import_batches_in_budget(vec![columns], 0, options, budget)
+    import_batches_in_budget(vec![vec![column]], 0, options, budget)
+        .map(|mut cols| cols.swap_remove(0))
 }
 
 /// What importing `columns` (one batch) under `options` takes: `(peak, retained)`.
@@ -235,51 +211,20 @@ pub(crate) fn owned_column_bytes(
 }
 
 /// Import at least one batch into one column each (`rows` is the planned height
-/// for a multi-batch import). Keep the producer batches through pricing. After
-/// admitting final storage and the largest batch's copies, write and release
-/// one batch at a time.
-pub(crate) fn import_batches(batches: Vec<Vec<Imported>>, rows: usize, options: ImportOptions) -> Result<Vec<Column>> {
-    let mut budget = MemoryBudget::with_cap(options.max_bytes);
-    import_batches_with_budget(batches, rows, options, &mut budget, true)
-}
-
-/// Import batches charging directly against `budget` and reporting its real cap
-/// (ignoring `options.max_bytes` when `None`).
+/// for a multi-batch import), charging directly against `budget` and reporting its
+/// real cap (ignoring `options.max_bytes`). Keep the producer batches through
+/// pricing. After admitting final storage and the largest batch's copies, write
+/// and release one batch at a time.
 pub(crate) fn import_batches_in_budget(
     batches: Vec<Vec<Imported>>,
     rows: usize,
     options: ImportOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Vec<Column>> {
-    import_batches_with_budget(batches, rows, options, budget, false)
-}
-
-fn import_batches_with_budget(
-    batches: Vec<Vec<Imported>>,
-    rows: usize,
-    options: ImportOptions,
-    budget: &mut MemoryBudget,
-    format_as_max_bytes: bool,
-) -> Result<Vec<Column>> {
     let Planned { buffers, columns, copies } = plan(&batches, rows, options)?;
-    if !format_as_max_bytes {
-        if let Some(cap) = options.max_bytes {
-            let host = volas_core::host_memory();
-            let peak = buffers.peak_bytes();
-            if cap < host && peak > u128::from(cap) {
-                return Err(VolasError::Value(format!(
-                    "the Arrow import would materialize {peak} bytes, over max_bytes={cap}"
-                )));
-            }
-        }
-    }
     let fallback_workspace = budget.workspace("arrow import alignment");
     let mut scope = budget.scope();
-    let mut admitted = if format_as_max_bytes {
-        admit_import(buffers, &mut scope)?
-    } else {
-        buffers.admit(&mut scope)?
-    };
+    let mut admitted = buffers.admit(&mut scope)?;
     let scratch = match copies {
         Some(slot) => admitted.workspace(slot)?,
         None => fallback_workspace,
@@ -437,17 +382,24 @@ pub(crate) fn text_cast_price(column: &Imported, mode: FloatNaNMode) -> Result<O
     chunks::text_cast_price(&column.data(), mode)
 }
 
-pub(crate) fn admit_import(
-    plan: MaterializationPlan,
-    scope: &mut volas_core::BudgetScope<'_>,
-) -> Result<AdmittedPlan> {
-    let peak = plan.peak_bytes();
-    plan.admit(scope).map_err(|error| {
-        scope
-            .over_budget_message(peak, "the Arrow import", "max_bytes")
-            .map(VolasError::Value)
-            .unwrap_or(error)
-    })
+/// Map an over-budget `VolasError::Memory` emitted by [`import_batches_in_budget`]
+/// against a standalone `MemoryBudget::with_cap(options.max_bytes)` into the public
+/// `max_bytes` `VolasError::Value` wording via [`MemoryBudget::over_budget_message`].
+pub(crate) fn map_max_bytes_error(budget: &MemoryBudget, error: VolasError) -> VolasError {
+    if let VolasError::Memory(ref msg) = error {
+        if let Some((_, tail)) = msg.split_once("Arrow import: ") {
+            if let Some((bytes, _)) = tail.split_once(" bytes exceed ") {
+                if let Ok(peak) = bytes.parse::<u128>() {
+                    if let Some(formatted) =
+                        budget.over_budget_message(peak, "the Arrow import", "max_bytes")
+                    {
+                        return VolasError::Value(formatted);
+                    }
+                }
+            }
+        }
+    }
+    error
 }
 
 #[cfg(test)]
@@ -458,9 +410,12 @@ mod tests {
     fn the_budget_is_the_host_memory_unless_max_bytes_tightens_it() {
         let admit = |bytes, cap| {
             let mut budget = MemoryBudget::with_cap(cap);
-            let mut scope = budget.scope();
-            let (plan, _) = MaterializationPlan::single("Arrow import", 0, BufferKind::Overhead { bytes });
-            admit_import(plan, &mut scope).map(drop)
+            let result = {
+                let mut scope = budget.scope();
+                let (plan, _) = MaterializationPlan::single("Arrow import", 0, BufferKind::Overhead { bytes });
+                plan.admit(&mut scope).map(drop)
+            };
+            result.map_err(|err| map_max_bytes_error(&budget, err))
         };
         let host = volas_core::host_memory();
         let limit = |max_bytes| ImportOptions { max_bytes, ..ImportOptions::default() };

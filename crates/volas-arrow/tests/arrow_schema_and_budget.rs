@@ -1,6 +1,11 @@
 use std::ffi::{c_char, c_void};
+use std::fs;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+
+#[path = "../../test-support/prod_source.rs"]
+mod prod_source;
 
 use arrow_array::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
@@ -11,9 +16,10 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use prod_source::{prod_source, tokenize_rust, Token};
 use volas_arrow::{
-    column_from_c_capsules_in_budget, column_from_c_stream_in_budget, owned_column_budget,
-    schema_dtype, ArrowInput, ImportOptions,
+    column_from_c_capsules_in_budget, column_from_c_stream_in_budget, frame_from_c_stream,
+    owned_column_budget, schema_dtype, ArrowInput, ImportOptions,
 };
 use volas_core::{DType, FloatNaNMode, MemoryBudget, VolasError};
 
@@ -283,4 +289,185 @@ fn column_from_c_stream_in_budget_reports_parent_real_cap_and_charges_budget() {
     let expected: Vec<i64> = (0..16).collect();
     assert_eq!(col.as_i64().unwrap(), expected.as_slice());
     assert_eq!(ok_budget.committed(), 128);
+}
+
+#[test]
+fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
+    let values: Vec<i64> = (0..16).collect();
+    let arr: ArrayRef = Arc::new(Int64Array::from(values.clone()));
+    let make_stream = || {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from((0..8).collect::<Vec<i64>>())) as ArrayRef],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from((8..16).collect::<Vec<i64>>())) as ArrayRef],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(b1), Ok(b2)], schema);
+        FFI_ArrowArrayStream::new(Box::new(reader))
+    };
+
+    // Standalone column import with max_bytes maps over-budget admission to VolasError::Value.
+    let err = make_arrow_input(&arr)
+        .into_column(ImportOptions {
+            copy: true,
+            max_bytes: Some(127),
+            ..ImportOptions::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(&err, VolasError::Value(msg) if msg.contains("would materialize 128 bytes, over max_bytes=127")),
+        "expected VolasError::Value for max_bytes=127, got {err:?}",
+    );
+    let ok_col = make_arrow_input(&arr)
+        .into_column(ImportOptions {
+            copy: true,
+            max_bytes: Some(128),
+            ..ImportOptions::default()
+        })
+        .unwrap();
+    assert_eq!(ok_col.as_i64().unwrap(), values.as_slice());
+
+    // Standalone stream import with max_bytes maps over-budget admission to VolasError::Value.
+    // SAFETY: fresh valid stream owned by this test.
+    let stream_err = unsafe {
+        frame_from_c_stream(
+            make_stream(),
+            ImportOptions {
+                copy: true,
+                max_bytes: Some(127),
+                ..ImportOptions::default()
+            },
+        )
+    }
+    .unwrap_err();
+    assert!(
+        matches!(&stream_err, VolasError::Value(msg) if msg.contains("would materialize 128 bytes, over max_bytes=127")),
+        "expected VolasError::Value for stream max_bytes=127, got {stream_err:?}",
+    );
+    // SAFETY: fresh valid stream owned by this test.
+    let (names, cols, height) = unsafe {
+        frame_from_c_stream(
+            make_stream(),
+            ImportOptions {
+                copy: true,
+                max_bytes: Some(128),
+                ..ImportOptions::default()
+            },
+        )
+    }
+    .unwrap();
+    assert_eq!(names, ["v"]);
+    assert_eq!(height, 16);
+    assert_eq!(cols[0].as_i64().unwrap(), values.as_slice());
+
+    // Caller-budgeted ArrowInput::into_column_in_budget charges the parent budget directly
+    // and reports its real cap as VolasError::Memory (ignoring options.max_bytes).
+    let mut budget = MemoryBudget::with_cap(Some(1024));
+    {
+        let mut scope = budget.scope();
+        scope.charge_persistent(120, 960, "prior column").unwrap();
+        scope.commit();
+    }
+    let budgeted_err = make_arrow_input(&arr)
+        .into_column_in_budget(
+            ImportOptions {
+                copy: true,
+                max_bytes: Some(127),
+                ..ImportOptions::default()
+            },
+            &mut budget,
+        )
+        .unwrap_err();
+    match &budgeted_err {
+        VolasError::Memory(msg) => {
+            assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
+            assert!(!msg.contains("max_bytes"), "must not forge max_bytes label: {msg}");
+            assert!(!msg.contains("of 64 bytes"), "must not report local remaining 64 as cap: {msg}");
+        }
+        other => panic!("expected VolasError::Memory, got {other:?}"),
+    }
+    assert_eq!(budget.committed(), 960);
+
+    let mut ok_budget = MemoryBudget::with_cap(Some(1024));
+    let budgeted_col = make_arrow_input(&arr)
+        .into_column_in_budget(
+            ImportOptions {
+                copy: true,
+                max_bytes: None,
+                ..ImportOptions::default()
+            },
+            &mut ok_budget,
+        )
+        .unwrap();
+    assert_eq!(budgeted_col.as_i64().unwrap(), values.as_slice());
+    assert_eq!(ok_budget.committed(), 128);
+}
+
+fn check_single_budgeted_import_owner(rel: &str, source: &str) -> Vec<String> {
+    let stripped = prod_source(source);
+    let tokens = tokenize_rust(&stripped);
+    let mut violations = Vec::new();
+    for (idx, &(line, tok)) in tokens.iter().enumerate() {
+        if tok == Token::Ident("format_as_max_bytes") {
+            violations.push(format!("{rel}:{line}: forbidden format_as_max_bytes flag"));
+        }
+        if tok == Token::Ident("fn") {
+            if let Some(&(_, Token::Ident(name))) = tokens.get(idx + 1) {
+                if matches!(
+                    name,
+                    "column_from_imported"
+                        | "import_batch"
+                        | "import_batches"
+                        | "import_batches_with_budget"
+                ) {
+                    violations.push(format!("{rel}:{line}: forbidden duplicate import twin `fn {name}`"));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn import_module_has_single_budgeted_core_without_twins_or_flag() {
+    let import_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/import.rs");
+    let content = fs::read_to_string(&import_path).expect("read src/import.rs");
+    let violations = check_single_budgeted_import_owner("src/import.rs", &content);
+    assert!(
+        violations.is_empty(),
+        "volas-arrow import must route through one budgeted core without twins or mode flags:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn single_budgeted_import_gate_catches_twins_and_flag_and_ignores_comments_and_tests() {
+    let bad = r#"
+        pub(crate) fn column_from_imported() {}
+        pub(crate) fn import_batch() {}
+        pub(crate) fn import_batches() {}
+        fn import_batches_with_budget(format_as_max_bytes: bool) {
+            let _ = format_as_max_bytes;
+        }
+    "#;
+    let hits = check_single_budgeted_import_owner("synthetic.rs", bad);
+    assert_eq!(hits.len(), 6, "expected 4 twin fns + 2 format_as_max_bytes hits, got {hits:?}");
+
+    let good = r#"
+        // format_as_max_bytes fn import_batch fn import_batches fn column_from_imported
+        pub(crate) fn import_batches_in_budget() {}
+        #[cfg(test)]
+        mod tests {
+            fn column_from_imported() {}
+            fn import_batch() {}
+            fn import_batches() {}
+            fn helper(format_as_max_bytes: bool) { let _ = format_as_max_bytes; }
+        }
+    "#;
+    assert!(check_single_budgeted_import_owner("synthetic.rs", good).is_empty());
 }

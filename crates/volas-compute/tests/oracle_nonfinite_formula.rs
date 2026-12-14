@@ -639,10 +639,25 @@ fn nonfinite_ieee_formula_oracle_all_kernels() {
                 expected[i] = Some(atr);
             }
             check_oracle(
-                &format!("atr(3)@val={special}"),
+                &format!("atr(3)@high[3]={special}"),
                 K::Volatility(VolatilityCodec::atr(3)),
                 &[h_bad.clone(), wsr_l.clone(), wsr_c.clone()],
                 &expected,
+            );
+            // Also verify close[3] injection: ATR's seed row reads close[0..=2], not close[3].
+            let mut expected_c = vec![None; n];
+            let trs_c: Vec<f64> = (1..n).map(|i| tr_row(wsr_h[i], wsr_l[i], c_bad[i - 1])).collect();
+            let mut atr_c = (trs_c[0] + trs_c[1] + trs_c[2]) / 3.0;
+            expected_c[3] = Some(atr_c);
+            for i in 4..n {
+                atr_c = wilder_step(atr_c, trs_c[i - 1], 3.0);
+                expected_c[i] = Some(atr_c);
+            }
+            check_oracle(
+                &format!("atr(3)@close[3]={special}"),
+                K::Volatility(VolatilityCodec::atr(3)),
+                &[wsr_h.clone(), wsr_l.clone(), c_bad.clone()],
+                &expected_c,
             );
         }
 

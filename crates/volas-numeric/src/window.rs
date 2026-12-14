@@ -75,20 +75,6 @@ pub fn lossless_scale_exp(bounds: Option<(i32, i32)>) -> Option<i32> {
     })
 }
 
-/// Scan `(min_lsb, max_exp)` across finite nonzero rows of a single window.
-pub fn window_lsb_exp_bounds(rows: &[f64]) -> Option<(i32, i32)> {
-    charge(rows.len());
-    let mut min_lsb = i32::MAX;
-    let mut max_exp = i32::MIN;
-    for &x in rows {
-        if let Some((lsb, msb)) = lsb_msb_exponent(x) {
-            min_lsb = min_lsb.min(lsb);
-            max_exp = max_exp.max(msb);
-        }
-    }
-    (min_lsb <= max_exp).then_some((min_lsb, max_exp))
-}
-
 /// Exclusive end of the amortized segment starting at row `i`.
 /// Rolling windows use `W` rows; expanding windows double (`max(i, 64)`),
 /// keeping total rebuild work `O(n)` via a geometric series.

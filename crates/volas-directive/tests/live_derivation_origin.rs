@@ -62,7 +62,7 @@ fn derive_slice_and_columns_obey_continue_versus_new_series_coordinates() {
         (2, true, false)
     );
     // Trigger stale_by_write on a plain write to verify Continue preserves it while NewSeries clears it.
-    tail.set_data_column("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), 0)
+    tail.set_data_column_in("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(tail.is_stale_by_write());
 
@@ -166,7 +166,7 @@ fn derive_data_handles_cached_and_plain_frames_under_both_modes() {
 #[test]
 fn derive_new_series_columns_resets_coordinates_retires_schema_and_validates_shape() {
     let mut base = sliced_cached_frame();
-    base.set_data_column("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), 0)
+    base.set_data_column_in("close", Column::f64(vec![31.0, 40.0, 50.0, 60.0]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!((base.origin(), base.is_stale_by_write()), (2, true));
 
@@ -205,7 +205,7 @@ fn all_public_new_series_core_derivations_reset_origin_while_drop_columns_contin
     let tail = sliced_cached_frame();
     assert_eq!(tail.origin(), 2);
 
-    let dropped = tail.drop_columns(&["aux".into()]).unwrap();
+    let dropped = tail.drop_columns(&["aux"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((dropped.origin(), dropped.has_computed()), (2, true));
 
     let mut rename_map = HashMap::new();

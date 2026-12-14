@@ -37,6 +37,9 @@ INTERNAL_REFERENCE = re.compile(
           | (?i:test)[_-]review[_-]                                                              # test_review_*
           | (?i:ledger)[_-][a-z]\d+(?![A-Za-z0-9])                                               # ledger_b6 (allows test/harness/ledger.py)
           | (?i:ex)[_-]fixes(?![A-Za-z0-9])                                                      # test_ex_fixes
+          | (?i:test)[_-]audit[_-][a-z0-9_-]+\.(?:py|rs)(?![A-Za-z0-9])                          # test_audit_*.py / .rs
+          | (?i:[a-z0-9_-]+[_-](?:regressions|followups|residuals))\.(?:py|rs)(?![A-Za-z0-9])    # *_regressions / *_followups / *_residuals
+          | (?i:(?:test[_-])?consolidation[_-]contracts)\.(?:py|rs)(?![A-Za-z0-9])               # test_consolidation_contracts.py
       )
     | (?<!\bconst\s)\bfn\s+p\d+_                                                                 # Rust test fn p1_* (allows non-test p1 and const fn p2_req)
     """,
@@ -67,14 +70,14 @@ PUBLIC_TOKENS = {
     "test/test_pgo_binding_identity.py": {"V1", "V2"},
     "test/oracle_reference.py": {"R1", "R2", "R3"},
     "test/harness/inventory.py": {"D1"},
-    "test/test_audit_manifest.py": {"D1", "D3", "M1"},
+    "test/test_public_api_manifest.py": {"D1", "D3", "M1"},
     "test/test_pickle_copy.py": {"D1", "D3", "M1"},
     "test/test_numpy_export_kinds.py": {"V2", "V8"},
     "test/test_numpy_export_matrix.py": {"V2", "V8", "V16"},
     "test/test_numpy_missing_conversion.py": {"V2"},
     "test/test_numpy_resolved_dtype.py": {"M8", "V2", "V8"},
     "test/test_numpy_import_layouts.py": {"V4"},
-    "test/test_admission_followups.py": {"V4"},
+    "test/test_host_memory_and_payload_admission.py": {"V4"},
 }
 
 
@@ -144,6 +147,12 @@ def test_public_source_and_docs_have_no_private_tracking_references():
         "test/test_ledger_b6.py",
         "mod ledger_b6_tests {",
         "test/test_ex_fixes.py",
+        "test/test_audit_astype.py",
+        "test/test_long_harness_regressions.py",
+        "crates/volas-core/tests/materialization_regressions.rs",
+        "test/test_admission_followups.py",
+        "test/test_release_residuals.py",
+        "test/test_consolidation_contracts.py",
     ],
 )
 def test_internal_reference_rejects_private_process_and_round_names(sample):
@@ -161,6 +170,10 @@ def test_internal_reference_rejects_private_process_and_round_names(sample):
         "test/test_swma_rounding.py",
         "test/test_round_exact.py",
         "test/harness/ledger.py",
+        "linreg_residuals",
+        "def test_audit_shell_initializes_owned_inputs(tmp_path, mode):",
+        "test/test_astype_contracts.py",
+        "test/test_domain_rule_contracts.py",
     ],
 )
 def test_internal_reference_allows_ordinary_domain_and_math_identifiers(sample):

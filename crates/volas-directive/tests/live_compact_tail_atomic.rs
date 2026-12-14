@@ -650,11 +650,11 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
     let mut sub = base.slice_rows(4, 12, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((sub.origin(), sub.height(), sub.lead_rows()), (4, 8, 4));
     // Add columns absent from `sub`'s lead so `lead.tail_bytes` hits the `None` branch.
-    sub.set_data_column("new_str", Column::str(vec!["a".into(); 8]), 0)
+    sub.set_data_column_in("new_str", Column::str(vec!["a".into(); 8]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    sub.set_data_column("new_i64", Column::i64(vec![1; 8]), 0)
+    sub.set_data_column_in("new_i64", Column::i64(vec![1; 8]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    sub.set_data_column("new_f64", Column::f64(vec![1.0; 8]), 0)
+    sub.set_data_column_in("new_f64", Column::f64(vec![1.0; 8]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut sub_older = sub.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     sub_older

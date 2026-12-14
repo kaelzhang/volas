@@ -53,9 +53,13 @@ impl IndicatorState {
         }
         let values = if let (Some(rolling), Body::Window(window)) = (self.kernel.rolling(), &self.body) {
             let has_price = window.has_price(rolling.prior_prices());
-            rolling.input(input, has_price, clock, self.options.nan_policy)?
+            rolling
+                .input(input, has_price, clock, self.options.nan_policy)
+                .map_err(|err| crate::missing::input_error_at_row(err, absolute))?
         } else {
-            input.joint(slots, self.options.nan_policy)?
+            input
+                .joint(slots, self.options.nan_policy)
+                .map_err(|err| crate::missing::input_error_at_row(err, absolute))?
         };
         let values = &values[..slots];
         let observed = values.iter().all(Option::is_some);

@@ -252,7 +252,7 @@ assert!(matches!(err, VolasError::Value(_)));
 - `MemoryBudget::with_cap(Option<u64>)`——将上限设为 `min(cap, host_memory)`（不会超过宿主机物理内存）；
 - `budget.limit()`、`budget.committed()` 与 `budget.remaining()`——查看生效上限、当前已提交字节数与剩余容量。
 
-在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，`committed()` 追踪挂在该预算上的存活对象当前持有的字节数：每个存活对象（包括 `try_clone`、`slice_rows`、`bounded` 与 `Cumulator::into_parts` 派生的对象）各自持有一份随驻留字节调整的预留额度（写时复制共享缓冲区按各持有者保守计费），并在析构（`Drop`）时自动退还；因此头部压缩、周期切换或释放派生对象都会将字节退回 `remaining()`。返回给调用方的独立快照（`Cumulator::frame`、`Cumulator::last` 与产出的 `FormingBar` 行）仅做瞬时峰值准入，不留持久记账。失败的操作保持 `committed()` 不变；唯一的例外是 `LiveFrame::refresh_cached(None, budget)` 按列逐一提交刷新结果，若后续列失败，先前已发布列的驻留字节会保留在账本中。
+在流式会话（`LiveFrame`、`FormingBar`、`Cumulator`）中，`committed()` 追踪挂在该预算上的存活对象当前持有的已分配字节数（按缓冲容量计量，而非仅计逻辑长度）：每个存活对象（包括 `try_clone`、`slice_rows`、`bounded` 与 `Cumulator::into_parts` 派生的对象）各自持有一份随已分配容量调整的预留额度（写时复制共享缓冲区按各持有者保守计费），并在析构（`Drop`）时自动退还；因此头部压缩、周期切换或释放派生对象都会将字节退回 `remaining()`。返回给调用方的独立快照（`Cumulator::frame`、`Cumulator::last` 与产出的 `FormingBar` 行）仅做瞬时峰值准入，不留持久记账。预留额度在发布状态变更前准入，因此失败的操作会同时保持对象状态与 `committed()` 不变；唯一的例外是 `LiveFrame::refresh_cached(None, budget)` 按列逐一提交刷新结果，若后续列失败，先前已发布列的驻留字节会保留在账本中。
 
 ```rust
 use volas::MemoryBudget;
@@ -315,7 +315,7 @@ let _ = five_min;
 
 `TimeFrame` 是一个枚举（`Min1`、`Min5`、`Hour1`、`Day1` …），也可用 `TimeFrame::from_label("5m")` 从标签解析。
 
-Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut budget)`，开放周期的细粒度 bar 由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold`）维护。同族流式入口 `frame(&self, &mut budget)`、`last(&self, &mut budget)`、`into_parts(self, &mut budget)` 与 `into_frame(self, &mut budget)` 同样接收调用方的 `&mut MemoryBudget`：`frame` 返回独立快照且 cumulator 仍可继续使用；完成输入后，`into_frame` 消费 cumulator 并转移输出 buffer。
+Rust 增量输入可用 `volas::time::Cumulator::append(&mut self, fine, &mut budget)`，开放周期的细粒度 bar 由 `volas::time::FormingBar`（`fold_bar` / `rollover` / `refold` / `try_clone`）维护。同族流式入口 `frame(&self, &mut budget)`、`last(&self, &mut budget)`、`into_parts(self, &mut budget)` 与 `into_frame(self, &mut budget)` 同样接收调用方的 `&mut MemoryBudget`：`frame` 返回独立快照且 cumulator 仍可继续使用；完成输入后，`into_frame` 消费 cumulator 并转移输出 buffer。
 
 一次性入口（`Cumulator::from_frame(&fine, tf, spec)`、`cumulate`、`aggregate_period`）使用宿主机物理内存上限。`Cumulator::from_frame` 构建并摄入初始批次，为消费式输出和首次实时追加预留容量；验证行为与 `new` 后调用 `append` 一致，仍延迟检查未闭合周期的错误。
 

@@ -93,7 +93,7 @@ def test_rolling_zero_waiver():
 # ewm now takes the full pandas decay
 # quartet (exactly one of com/span/halflife/alpha) plus adjust / ignore_na /
 # min_periods — the old span-only waiver is retired; full census in
-# test_audit_window.py.
+# test_window_method_contracts.py.
 def test_ewm_full_decay_quartet():
     import inspect
     assert set(inspect.signature(_s().ewm).parameters) == {

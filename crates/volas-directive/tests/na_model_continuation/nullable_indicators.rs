@@ -323,11 +323,11 @@ fn cached_tr_and_willr_refresh_require_complete_hlc_observations() {
     )).unwrap();
     let tr_node = directive("tr");
     install(&mut cached_tr, &tr_node, options);
-    cached_tr.set_data_column(
+    cached_tr.set_data_column_in(
         "high",
         f64_col(&[Some(10.0), None, None, None, None, Some(13.0), Some(14.0)]),
         5,
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached_tr);
     let tr_expected = [None, None, None, None, None, Some(4.0f64.to_bits()), Some(3.0f64.to_bits())];
     assert_eq!(float_bits(cached_tr.frame().column(CACHE).unwrap()), tr_expected);
@@ -342,11 +342,11 @@ fn cached_tr_and_willr_refresh_require_complete_hlc_observations() {
     )).unwrap();
     let willr_node = directive("willr:3");
     install(&mut cached_willr, &willr_node, options);
-    cached_willr.set_data_column(
+    cached_willr.set_data_column_in(
         "high",
         f64_col(&[Some(10.0), Some(12.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(11.0), Some(16.0), Some(16.0)]),
         7,
-    ).unwrap();
+     &mut volas_core::MemoryBudget::host_default()).unwrap();
     refresh(&mut cached_willr);
     assert_eq!(float_bits(cached_willr.frame().column(CACHE).unwrap())[7], Some((-50.0f64).to_bits()));
     assert_same(cached_willr.frame().column(CACHE).unwrap(), &eval(cached_willr.frame(), "willr:3"));

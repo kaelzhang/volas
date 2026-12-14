@@ -588,9 +588,18 @@ impl LiveFrame {
                 state.check_kept_structured(directive, name)?;
             }
         }
-        let staged = self.stage_carried_checkpoints(budget)?;
-        self.commit_carried_checkpoints(staged)?;
-        self.set_window(state);
+        let staged = budget.transient(|scope| self.stage_carried_checkpoints(scope))?;
+        let added_bytes: u128 = staged
+            .iter()
+            .filter_map(|(_, cp, _)| cp.as_ref().ok())
+            .map(|cp| cp.retained_bytes())
+            .sum();
+        let upper = self.retained_bytes().saturating_add(added_bytes);
+        self.with_atomic_reservation(budget, upper, "live frame", |frame, _| {
+            frame.commit_carried_checkpoints(staged)?;
+            frame.set_window(state);
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -654,11 +663,7 @@ impl LiveFrame {
     /// values converted losslessly into `values.dtype()` (including exact `f64 -> f32`
     /// narrowing) — or, for a new column, missing values.
     #[doc(hidden)]
-    pub fn prepare_whole_column(&self, name: &str, values: Column) -> Result<(Column, usize)> {
-        self.prepare_whole_column_in(name, values, &mut MemoryBudget::host_default())
-    }
-
-    pub(super) fn prepare_whole_column_in(
+    pub fn prepare_whole_column_in(
         &self,
         name: &str,
         values: Column,
@@ -706,8 +711,10 @@ impl LiveFrame {
                 {
                     return Err(VolasError::PrecisionLoss(hidden_msg()));
                 }
+                let narrows_exact_int = old.dtype() == DType::F64 && dtype == DType::I64;
                 let preserves_raw = !self.is_computed(name)
                     && (narrows_float
+                        || narrows_exact_int
                         || Column::history_join_dtype(old.dtype(), dtype)
                             .is_ok_and(|joined| joined == dtype));
                 (kept, if preserves_raw { start } else { 0 })
@@ -834,15 +841,16 @@ mod tests {
         .unwrap();
         let live = LiveFrame::with_window(df, WindowState::new(2, 3).unwrap()).unwrap();
 
+        let mut budget = MemoryBudget::host_default();
         let (col, protected) = live
-            .prepare_whole_column("exact", Column::f32(vec![10.0, 20.0]))
+            .prepare_whole_column_in("exact", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap();
         assert_eq!(col.dtype(), DType::F32);
         assert_eq!(col.len(), 5);
         assert_eq!(protected, 3);
 
         let err = live
-            .prepare_whole_column("lossy", Column::f32(vec![10.0, 20.0]))
+            .prepare_whole_column_in("lossy", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -850,13 +858,13 @@ mod tests {
         ));
 
         let (nan_col, nan_protected) = live
-            .prepare_whole_column("with_nan", Column::f32(vec![10.0, 20.0]))
+            .prepare_whole_column_in("with_nan", Column::f32(vec![10.0, 20.0]), &mut budget)
             .unwrap();
         assert_eq!(nan_col.dtype(), DType::F32);
         assert_eq!(nan_protected, 3);
 
         let (new_col, new_protected) = live
-            .prepare_whole_column("brand_new", Column::i64(vec![7, 8]))
+            .prepare_whole_column_in("brand_new", Column::i64(vec![7, 8]), &mut budget)
             .unwrap();
         assert_eq!(new_col.len(), 5);
         assert_eq!(new_protected, 0);
@@ -865,7 +873,7 @@ mod tests {
         assert!(new_col.is_valid(3));
 
         let bad_len = live
-            .prepare_whole_column("exact", Column::f64(vec![1.0, 2.0, 3.0]))
+            .prepare_whole_column_in("exact", Column::f64(vec![1.0, 2.0, 3.0]), &mut budget)
             .unwrap_err();
         assert!(matches!(
             bad_len,

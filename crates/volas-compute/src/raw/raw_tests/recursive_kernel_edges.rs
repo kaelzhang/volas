@@ -11,7 +11,7 @@ fn ema_and_smma_single_rows_require_the_full_checkpoint() {
     for codec_sm in [SmoothingCodec::ema(2), SmoothingCodec::wilder(2)] {
         let codec = IndicatorCodec::new(IndicatorKernel::Smoothing(codec_sm), IndicatorOptions::default()).unwrap();
         let mut cand = [123.0; 2];
-        assert!(codec.advance_words(&[6.5, 0.0], &mut cand, 2, &[Some(8.0)], Clock::Observations, &ws).is_err());
+        assert!(codec.advance_scalar_words(&[6.5, 0.0], &mut cand, 2, &[Some(8.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
         assert_eq!(cand, [123.0; 2]);
     }
 }
@@ -138,7 +138,7 @@ fn missing_step_still_checks_recursive_state() {
     let codec = IndicatorCodec::new(IndicatorKernel::GainLoss(GainLossCodec::rsi(1)), IndicatorOptions::default()).unwrap();
     let ws = workspace();
     let mut next = [123.0];
-    assert!(codec.advance_words(&[0.0], &mut next, 1, &[Some(f64::NAN)], Clock::Observations, &ws).is_err());
+    assert!(codec.advance_scalar_words(&[0.0], &mut next, 1, &[Some(f64::NAN)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     assert_eq!(next, [123.0]);
 }
 
@@ -152,7 +152,7 @@ fn volume_index_step_declines_extra_state_words() {
     let ws = super::test_ws(1 << 14);
     let mut next = [123.0; 4];
     assert!(codec
-        .advance_words(&[1000.0, 10.0, 2.0, 0.0], &mut next, 1, &[Some(11.0), Some(1.0)], Clock::Observations, &ws)
+        .advance_scalar_words(&[1000.0, 10.0, 2.0, 0.0], &mut next, 1, &[Some(11.0), Some(1.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
         .is_err());
     assert_eq!(next, [123.0; 4]);
 }

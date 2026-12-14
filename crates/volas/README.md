@@ -381,15 +381,16 @@ and return `VolasError::Memory` before exceeding it:
   effective ceiling, currently committed bytes, and remaining capacity.
 
 In streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), `committed()`
-tracks the bytes held by the live objects attached to this budget: each live
-object (including derived objects from `try_clone`, `slice_rows`, `bounded`,
-and `Cumulator::into_parts`) holds a reservation resized to its retained bytes
-(with copy-on-write shared buffers counted conservatively per holder) and
-refunded automatically when dropped, so head compaction, period rollover, or
-dropping a derived object returns those bytes to `remaining()`. Returned
-detached snapshots (`Cumulator::frame`, `Cumulator::last`, and emitted
+tracks the allocated bytes held by the live objects attached to this budget:
+each live object (including derived objects from `try_clone`, `slice_rows`,
+`bounded`, and `Cumulator::into_parts`) holds a reservation resized to its
+allocated capacity (with copy-on-write shared buffers counted conservatively
+per holder) and refunded automatically when dropped, so head compaction, period
+rollover, or dropping a derived object returns those bytes to `remaining()`.
+Returned detached snapshots (`Cumulator::frame`, `Cumulator::last`, and emitted
 `FormingBar` rows) check transient peak admission without leaving a permanent
-charge. A failed operation leaves `committed()` unchanged, except
+charge. Reservations are admitted before publishing state changes, so a failed
+operation leaves both the live object and `committed()` unchanged, except
 `LiveFrame::refresh_cached(None, budget)`, which commits each refreshed
 computed column as it succeeds and retains the bytes of columns already
 published before a later column fails.
@@ -470,8 +471,8 @@ materialization siblings — `frame(&self, &mut budget)`, `last(&self, &mut budg
 `into_parts(self, &mut budget)`, and `into_frame(self, &mut budget)` — also take the
 caller's `&mut MemoryBudget`: `frame` returns an independent snapshot while the
 cumulator remains usable, and `into_frame` consumes the cumulator and transfers its
-output buffers. `FormingBar` exposes `fold_bar`, `rollover`, and `refold` for live
-forming-bar updates.
+output buffers. `FormingBar` exposes `fold_bar`, `rollover`, `refold`, and
+`try_clone` for live forming-bar updates.
 
 One-shot entries (`Cumulator::from_frame(&fine, tf, spec)`, `cumulate`, and
 `aggregate_period`) use the host physical memory limit. `Cumulator::from_frame`

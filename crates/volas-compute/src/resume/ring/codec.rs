@@ -208,13 +208,6 @@ impl IndicatorCodec {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn advance_ring(&self, ring: &mut RingStep<'_>, first_node: usize, absolute: usize,
-        values: &[Option<f64>], clock: Clock, workspace: &AdmittedWorkspace,
-        resident: u128) -> Result<StepOutcome> {
-        into_step_outcome(self.advance_input_ring(ring, first_node, absolute, RowInput::Values(values), clock, workspace, resident))
-    }
-
     /// Stage a borrowed ring update from native numeric slots.
     #[allow(clippy::too_many_arguments)]
     pub fn advance_scalar_ring(

@@ -3,6 +3,7 @@
 use volas_numeric::exact::Csum;
 use volas_numeric::scale::{ScalePower, Magnitude};
 use volas_numeric::wide::Wide;
+use volas_numeric::{SpillBudget, SpillExhausted};
 use crate::raw::smoothing;
 
 /// Batch KAMA admitted under `workspace`.
@@ -30,9 +31,11 @@ fn kama_pass_rows<const BOUNDED: bool>(
     if period == 0 || period >= tail.len() {
         return Ok(out);
     }
+    let spill = crate::admission::sum_recovery_budget(tail, period, workspace, out.capacity() as u128 * 8)?;
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
     let mut k = KamaState::seed(tail, period);
-    out[start + period] = kama_bar::<BOUNDED>(tail, period, period, &mut k);
+    out[start + period] = kama_bar::<BOUNDED>(tail, period, period, &mut k, &spill)
+        .map_err(|_| crate::admission::spill_error(workspace, "KAMA volatility"))?;
     let changes = tail.array_windows().zip(tail[period..].array_windows());
     for (offset, ((&[old_prev, old], &[prev, price]), result)) in
         changes.zip(&mut out[start + period + 1..]).enumerate()
@@ -40,7 +43,8 @@ fn kama_pass_rows<const BOUNDED: bool>(
         let slide = [price_change(old_prev, old), price_change(prev, price)];
         *result = kama_update::<BOUNDED>(&mut k, [old, price], Some(slide), || {
             &tail[offset + 1..=offset + period + 1]
-        });
+        }, &spill)
+        .map_err(|_| crate::admission::spill_error(workspace, "KAMA volatility"))?;
     }
     Ok(out)
 }
@@ -100,25 +104,28 @@ fn price_change(prev: f64, next: f64) -> f64 {
 /// the sum could not hold itself exactly), then step the recurrence. Returns the KAMA at
 /// `today`.
 #[inline]
-fn kama_bar<const BOUNDED: bool>(data: &[f64], period: usize, today: usize, k: &mut KamaState) -> f64 {
+fn kama_bar<const BOUNDED: bool>(
+    data: &[f64], period: usize, today: usize, k: &mut KamaState, budget: &SpillBudget,
+) -> Result<f64, SpillExhausted> {
     let start = today - period;
     let slide = (start != 0).then(|| [change(data, start), change(data, today)]);
-    kama_update::<BOUNDED>(k, [data[start], data[today]], slide, || &data[start..=today])
+    kama_update::<BOUNDED>(k, [data[start], data[today]], slide, || &data[start..=today], budget)
 }
 
 // Keep the compensated sum and EMA activity in registers across the batch loop.
 #[inline(always)]
 fn kama_update<'a, const BOUNDED: bool>(
     k: &mut KamaState, [old, price]: [f64; 2], slide: Option<[f64; 2]>, window: impl Fn() -> &'a [f64],
-) -> f64 {
+    budget: &SpillBudget,
+) -> Result<f64, SpillExhausted> {
     if let Some([outgoing, incoming]) = slide {
         k.sum_roc1.slide(outgoing, incoming);
     }
     if slide.is_none() || !k.sum_roc1.is_exact() {
-        k.sum_roc1 = volatility(window());
+        k.sum_roc1 = volatility(window(), budget)?;
     }
     k.kama = kama_step::<BOUNDED>(k.kama, price, old, k.sum_roc1.value(), || kama_sc_wide(window()));
-    k.kama
+    Ok(k.kama)
 }
 
 /// Dimensionless adaptive smoothing constant from the endpoint change and volatility sum.
@@ -197,9 +204,11 @@ fn kama_step<const BOUNDED: bool>(
     if BOUNDED { smoothing::ema_blend_plain(prev, x, sc) } else { smoothing::ema_blend(prev, x, sc) }
 }
 
-fn volatility(window: &[f64]) -> Csum {
-    Csum::try_of(window.array_windows().map(|&[prev, price]| price_change(prev, price)), None)
-        .expect("unbudgeted expansion cannot exhaust spill budget")
+fn volatility(window: &[f64], budget: &SpillBudget) -> Result<Csum, SpillExhausted> {
+    Csum::try_of(
+        window.array_windows().map(|&[prev, price]| price_change(prev, price)),
+        Some(budget),
+    )
 }
 
 /// Fit each difference and their sum before reading the scale-free efficiency.
@@ -215,8 +224,10 @@ fn kama_sc_wide_by(len: usize, at: impl Fn(usize) -> f64) -> f64 {
     let scale = volas_numeric::algebra::fit(2 * (len - 1));
     let price = |i: usize| at(i) * scale;
     let period_roc = price(len - 1) - price(0);
-    let sum = Csum::try_of((1..len).map(|i| (price(i) - price(i - 1)).abs()), None)
-        .expect("unbudgeted expansion cannot exhaust spill budget");
+    let mut sum = Csum::default();
+    for i in 1..len {
+        sum.add((price(i) - price(i - 1)).abs());
+    }
     kama_sc(period_roc, sum.value())
 }
 
@@ -242,21 +253,23 @@ fn kama_sc_ratio(er: f64) -> f64 {
 
 /// Final KAMA state `[kama, sum_roc1, comp]` as of the last row. `None` if KAMA
 /// never seeds (`period+1 > n`, or a leading-NaN prefix leaves too few finite values).
-pub(crate) fn kama_final_state(data: &[f64], period: usize) -> Option<Vec<f64>> {
+pub(crate) fn kama_final_state(
+    data: &[f64], period: usize, budget: &SpillBudget,
+) -> Result<Option<Vec<f64>>, SpillExhausted> {
     let n = data.len();
     if period == 0 || period >= n {
-        return None;
+        return Ok(None);
     }
     // Mirror `kama`'s leading-NaN skip: seed over the first finite values.
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if start > 0 {
-        return kama_final_state(&data[start..], period);
+        return kama_final_state(&data[start..], period, budget);
     }
     let mut k = KamaState::seed(data, period);
     for today in period..n {
-        kama_bar::<false>(data, period, today, &mut k);
+        kama_bar::<false>(data, period, today, &mut k, budget)?;
     }
-    Some(k.to_vec())
+    Ok(Some(k.to_vec()))
 }
 
 /// Single new-row [`kama`] resume: the KAMA value at `row` from `state` (as of
@@ -267,57 +280,58 @@ pub(crate) fn kama_resume_one(
     row: usize,
     state: &[f64],
     next: &mut [f64],
-) -> Option<f64> {
+    budget: &SpillBudget,
+) -> Result<Option<f64>, SpillExhausted> {
     let n = data.len();
     if period == 0 || row <= period || row >= n || next.len() != KAMA_STATE {
-        return None;
+        return Ok(None);
     }
-    let mut k = KamaState::from_state_in::<false>(state)?;
-    let value = kama_bar::<false>(data, period, row, &mut k);
+    let Some(mut k) = KamaState::from_state_in::<false>(state) else { return Ok(None); };
+    let value = kama_bar::<false>(data, period, row, &mut k, budget)?;
     k.write_state(next);
-    Some(value)
+    Ok(Some(value))
 }
 
 /// Update KAMA's raw-price volatility window and compute its dimensionless `sc`.
 #[inline]
-fn kama_window_step(prior: &[f64], newest: f64, state: &[f64]) -> Option<(KamaState, f64)> {
-    let (&oldest, window) = prior.split_first()?;
-    let (&start, &last) = (window.first()?, window.last()?);
-    let mut k = KamaState::from_state_in::<true>(state)?;
+fn kama_window_step(
+    prior: &[f64], newest: f64, state: &[f64], budget: &SpillBudget,
+) -> Result<Option<(KamaState, f64)>, SpillExhausted> {
+    let Some((&oldest, window)) = prior.split_first() else { return Ok(None); };
+    let (Some(&start), Some(&last)) = (window.first(), window.last()) else { return Ok(None); };
+    let Some(mut k) = KamaState::from_state_in::<true>(state) else { return Ok(None); };
     let newest_change = price_change(last, newest);
     k.sum_roc1.slide(price_change(oldest, start), newest_change);
     if !k.sum_roc1.is_exact() {
         k.sum_roc1 = Csum::try_of(
             window.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),
-            None,
-        )
-        .expect("unbudgeted expansion cannot exhaust spill budget");
+            Some(budget),
+        )?;
     }
     let sc = kama_sc_for::<false>(newest, start, k.sum_roc1.value(), || {
         kama_sc_wide_by(window.len() + 1, |i| window.get(i).copied().unwrap_or(newest))
     });
-    Some((k, sc))
+    Ok(Some((k, sc)))
 }
 
 /// Seed KAMA with its volatility window in raw price units and `kama` under `ScalePower`.
 #[cold]
 #[inline(never)]
 pub(super) fn kama_seed_scaled(
-    seed_prior: &[f64], newest: f64, kernel: &mut [f64; KAMA_STATE],
-) -> Option<(f64, ScalePower)> {
-    let (&start, &seed_price) = (seed_prior.first()?, seed_prior.last()?);
+    seed_prior: &[f64], newest: f64, kernel: &mut [f64; KAMA_STATE], budget: &SpillBudget,
+) -> Result<Option<(f64, ScalePower)>, SpillExhausted> {
+    let (Some(&start), Some(&seed_price)) = (seed_prior.first(), seed_prior.last()) else { return Ok(None); };
     let newest_change = price_change(seed_price, newest);
     let sum_roc1 = Csum::try_of(
         seed_prior.windows(2).map(|pair| price_change(pair[0], pair[1])).chain(std::iter::once(newest_change)),
-        None,
-    )
-    .expect("unbudgeted expansion cannot exhaust spill budget");
+        Some(budget),
+    )?;
     let sc = kama_sc_for::<false>(newest, start, sum_roc1.value(), || {
         kama_sc_wide_by(seed_prior.len() + 1, |i| seed_prior.get(i).copied().unwrap_or(newest))
     });
     let (kama, desired) = kama_step_scaled(seed_price, ScalePower::PLAIN, newest, sc, 1);
     KamaState { kama, sum_roc1 }.write_state(kernel);
-    Some((kama, desired))
+    Ok(Some((kama, desired)))
 }
 
 /// Step one KAMA row with the volatility window in raw price units and `kama` under `ScalePower`.
@@ -325,12 +339,13 @@ pub(super) fn kama_seed_scaled(
 #[inline(never)]
 pub(super) fn kama_step_one_scaled(
     prior: &[f64], newest: f64, state: &[f64], scale: ScalePower, next: &mut [f64],
-) -> Option<(f64, ScalePower)> {
-    let (mut k, sc) = kama_window_step(prior, newest, state)?;
+    budget: &SpillBudget,
+) -> Result<Option<(f64, ScalePower)>, SpillExhausted> {
+    let Some((mut k, sc)) = kama_window_step(prior, newest, state, budget)? else { return Ok(None); };
     let (kama, desired) = kama_step_scaled(k.kama, scale, newest, sc, 1);
     k.kama = kama;
     k.write_state(next);
-    Some((k.kama, desired))
+    Ok(Some((k.kama, desired)))
 }
 
 pub fn kama_state_admits(state: &[f64]) -> bool { KamaState::from_state_in::<true>(state).is_some() }

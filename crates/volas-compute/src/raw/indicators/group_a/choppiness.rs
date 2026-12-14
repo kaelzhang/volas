@@ -15,7 +15,8 @@ pub(crate) fn chop_with_workspace(
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
     let tr = super::super::tr_with_workspace(high, low, close, complete, workspace, 0)?;
     let tr_bytes = tr.capacity() as u128 * 8;
-    let mut ratios = super::super::sum_internal(&tr, n, origin, workspace, tr_bytes)?;
+    let _ = origin;
+    let mut ratios = super::super::sum_internal(&tr, n, workspace, tr_bytes)?;
     let extrema_live = tr_bytes + ratios.capacity() as u128 * 8;
     let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, workspace, extrema_live)?;
     let denom = (n as f64).log10();

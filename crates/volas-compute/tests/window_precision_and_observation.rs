@@ -1,9 +1,13 @@
 //! Regression tests for `volas-compute` window operations.
 
-use volas_compute::resume::obs_window::{ObsWindowCodec, ObsWindowOp};
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel};
 use volas_compute::window::{self, WindowMetric, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, DType, MemoryBudget, NanPolicy, ReductionOptions, Validity, VolasError};
+use volas_core::materialization::AdmittedWorkspace;
+use volas_core::{
+    Column, DType, MaterializationPlan, MemoryBudget, NanPolicy, Reduction, ReductionOptions,
+    Scalar, Validity, VolasError,
+};
 
 #[test]
 fn f32_rolling_sum_dense_and_with_na_are_bit_exact_single_rounded() {
@@ -316,13 +320,29 @@ fn peak_bytes_for_extent_with_options_matches_peak_bytes_with_options_error_prec
     }
 }
 
+fn test_workspace(bytes: u128) -> AdmittedWorkspace {
+    let mut plan = MaterializationPlan::new("window precision and observation contracts", 128);
+    let slot = plan.push_workspace(0, bytes);
+    let mut b = MemoryBudget::host_default();
+    let mut s = b.scope();
+    let mut admitted = plan.admit(&mut s).unwrap();
+    let ws = admitted.workspace(slot).unwrap();
+    admitted.finish();
+    s.commit();
+    ws
+}
+
 #[test]
-fn obs_window_i64_large_values_minmax_preserves_precision() {
+fn i64_minmax_near_2_60_preserves_precision_in_window_request_and_rejects_in_ring_reduction() {
     let big = 1i64 << 60;
     let obs = IndicatorOptions {
         window_clock: Clock::Observations,
         ..IndicatorOptions::default()
     };
+    let mut budget = MemoryBudget::host_default();
+
+    // Production WindowRequest::Trailing preserves I64 precision when the published
+    // minimum/maximum is representable in f64 even while 2^60+1 sits in the window.
     let min_req = WindowRequest::Trailing {
         window: 3,
         min_periods: 3,
@@ -330,36 +350,16 @@ fn obs_window_i64_large_values_minmax_preserves_precision() {
         metric: WindowMetric::Min,
         options: ReductionOptions::default(),
     };
-    let codec = ObsWindowCodec::new(ObsWindowOp::Window(min_req), obs).unwrap();
-    let mut budget = MemoryBudget::host_default();
-
     let full = Column::i64_with(
         vec![big, 12, 0, 7, big + 1],
         Validity::from_valid_iter(5, [true, true, false, true, true]).unwrap(),
     )
     .unwrap();
     let batch = min_req.run_with_options(&full, None, 0, obs, &mut budget).unwrap();
+    assert!(!batch.is_valid(2));
+    assert_eq!(batch.get_f64(3).to_bits(), 7.0_f64.to_bits());
+    assert_eq!(batch.get_f64(4).to_bits(), 7.0_f64.to_bits());
 
-    let prefix = full.slice(0, 2).unwrap();
-    let suffix = full.slice(2, 5).unwrap();
-    let cap = codec.capture_column(&prefix, 0, &[], &mut budget).unwrap();
-    let state = cap.after.expect("non-empty prefix captures state");
-    let (tail, _next) = codec
-        .resume_column(&state, &suffix, 2, 0, &mut budget)
-        .unwrap()
-        .expect("valid state resumes");
-    assert_eq!(tail.len(), 3);
-    assert!(!tail.is_valid(0));
-    assert_eq!(tail.get_f64(1).to_bits(), 7.0_f64.to_bits());
-    assert_eq!(tail.get_f64(2).to_bits(), 7.0_f64.to_bits());
-    for i in 0..3 {
-        assert_eq!(tail.is_valid(i), batch.is_valid(2 + i));
-        if tail.is_valid(i) {
-            assert_eq!(tail.get_f64(i).to_bits(), batch.get_f64(2 + i).to_bits());
-        }
-    }
-
-    // Max with -2^60 similarly preserves precision when published max is representable.
     let max_req = WindowRequest::Trailing {
         window: 3,
         min_periods: 3,
@@ -367,97 +367,155 @@ fn obs_window_i64_large_values_minmax_preserves_precision() {
         metric: WindowMetric::Max,
         options: ReductionOptions::default(),
     };
-    let max_codec = ObsWindowCodec::new(ObsWindowOp::Window(max_req), obs).unwrap();
     let neg_full = Column::i64_with(
         vec![-big, 12, 0, 19, -big - 1],
         Validity::from_valid_iter(5, [true, true, false, true, true]).unwrap(),
     )
     .unwrap();
-    let cap_max = max_codec
-        .capture_column(&neg_full.slice(0, 2).unwrap(), 0, &[], &mut budget)
+    let max_batch = max_req
+        .run_with_options(&neg_full, None, 0, obs, &mut budget)
         .unwrap();
-    let (max_tail, _) = max_codec
-        .resume_column(&cap_max.after.unwrap(), &neg_full.slice(2, 5).unwrap(), 2, 0, &mut budget)
-        .unwrap()
+    assert!(!max_batch.is_valid(2));
+    assert_eq!(max_batch.get_f64(3).to_bits(), 19.0_f64.to_bits());
+    assert_eq!(max_batch.get_f64(4).to_bits(), 19.0_f64.to_bits());
+
+    // Production ring WindowReduction (Min/Max) rejects unrepresentable I64 inputs (> 2^53).
+    let ws = test_workspace(1 << 20);
+    for reduction in [Reduction::Min, Reduction::Max] {
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::WindowReduction {
+                period: 3,
+                reduction,
+            },
+            obs,
+        )
         .unwrap();
-    assert!(!max_tail.is_valid(0));
-    assert_eq!(max_tail.get_f64(1).to_bits(), 19.0_f64.to_bits());
-    assert_eq!(max_tail.get_f64(2).to_bits(), 19.0_f64.to_bits());
+        let col = Column::i64(vec![10, (1i64 << 53) + 1, 20]);
+        let err = codec
+            .capture_pass(&[&col], 0, 0..col.len(), &[], &ws)
+            .err()
+            .expect("expected PrecisionLoss error");
+        assert!(
+            matches!(err, VolasError::PrecisionLoss(_)),
+            "expected PrecisionLoss for {reduction:?} on i64 > 2^53, got {err:?}"
+        );
+    }
 }
 
 #[test]
-fn obs_window_resume_reports_real_origin_on_nan_raise() {
+fn ring_window_reduction_reports_true_origin_on_nan_raise() {
     let raise = IndicatorOptions {
         window_clock: Clock::Observations,
         nan_policy: NanPolicy::Raise,
         ..IndicatorOptions::default()
     };
-    let req = WindowRequest::Trailing {
-        window: 4,
-        min_periods: 4,
-        center: false,
-        metric: WindowMetric::Median,
-        options: ReductionOptions::default(),
-    };
-    let codec = ObsWindowCodec::new(ObsWindowOp::Window(req), raise).unwrap();
-    let mut budget = MemoryBudget::host_default();
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::WindowReduction {
+            period: 4,
+            reduction: Reduction::Mean,
+        },
+        raise,
+    )
+    .unwrap();
+    let ws = test_workspace(1 << 20);
 
+    // Batch capture with non-zero origin reports true absolute row.
     let prefix = Column::f64(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
-    let cap = codec.capture_column(&prefix, 20, &[], &mut budget).unwrap();
-    let suffix = Column::f64(vec![6.0, 7.0, f64::NAN, 9.0]);
-    let err = codec
-        .resume_column(&cap.after.unwrap(), &suffix, 25, 20, &mut budget)
+    let cap = codec
+        .capture_pass(&[&prefix], 20, 0..prefix.len(), &[], &ws)
+        .unwrap();
+    let with_nan = Column::f64(vec![6.0, 7.0, f64::NAN, 9.0]);
+    let batch_err = codec
+        .capture_pass(&[&with_nan], 25, 0..with_nan.len(), &[], &ws)
+        .err()
+        .expect("expected NaN Value error");
+    match batch_err {
+        VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
+        other => panic!("expected Value error at row 27, got {other:?}"),
+    }
+
+    // Resumed scalar step reports the true absolute row as well.
+    let mut state = codec.restore(&cap.after, &ws).unwrap();
+    codec
+        .advance_scalar_row(&mut state, 25, &[Scalar::F64(6.0)], Clock::Observations, &ws)
+        .unwrap();
+    codec
+        .advance_scalar_row(&mut state, 26, &[Scalar::F64(7.0)], Clock::Observations, &ws)
+        .unwrap();
+    let step_err = codec
+        .advance_scalar_row(
+            &mut state,
+            27,
+            &[Scalar::F64(f64::NAN)],
+            Clock::Observations,
+            &ws,
+        )
         .unwrap_err();
-    match err {
-        VolasError::Value(msg) => {
-            assert_eq!(msg, "NaN in an indicator input at row 27");
-        }
+    match step_err {
+        VolasError::Value(msg) => assert_eq!(msg, "NaN in an indicator input at row 27"),
         other => panic!("expected Value error at row 27, got {other:?}"),
     }
 }
 
 #[test]
-fn obs_window_period_above_2_53_roundtrips_and_positions_rejects_high_mask_bits() {
+fn period_above_2_53_and_positions_ring_tail_validation() {
     let mut budget = MemoryBudget::host_default();
-    let huge_period = (1u64 << 53) + 17;
-    let obs = IndicatorOptions {
-        window_clock: Clock::Observations,
-        ..IndicatorOptions::default()
-    };
-    let huge_codec = ObsWindowCodec::new(ObsWindowOp::Generic { period: huge_period }, obs).unwrap();
+    let huge_period = (1usize << 53) + 17;
     let data = Column::f64(vec![10.0, 20.0, 30.0]);
-    let state = huge_codec.capture_tail(&data, 3, 0, 3, 0, &mut budget).unwrap();
-    assert!(huge_codec.is_valid_state(&state));
-    huge_codec.validate_words(0, 3, &state).unwrap();
-    let decoded = huge_codec.decode_tail(&state, &mut budget).unwrap().unwrap();
-    assert_eq!(decoded.len(), 3);
-    assert_eq!(decoded.get_f64(2), 30.0);
 
-    // Positions clock: non-zero unused high bit in the final mask word must be rejected.
+    // WindowRequest with period > 2^53 computes exact cumulative sums on short data without truncation.
+    for clock in [Clock::Observations, Clock::Positions] {
+        let opt = IndicatorOptions {
+            window_clock: clock,
+            ..IndicatorOptions::default()
+        };
+        let req = WindowRequest::Trailing {
+            window: huge_period,
+            min_periods: 1,
+            center: false,
+            metric: WindowMetric::Sum,
+            options: ReductionOptions::default(),
+        };
+        let out = req.run_with_options(&data, None, 0, opt, &mut budget).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.get_f64(0).to_bits(), 10.0_f64.to_bits());
+        assert_eq!(out.get_f64(1).to_bits(), 30.0_f64.to_bits());
+        assert_eq!(out.get_f64(2).to_bits(), 60.0_f64.to_bits());
+    }
+
+    // Ring WindowReduction under Clock::Positions validates retained tail state words
+    // and rejects corrupted tail rows or truncated/altered state.
+    let ws = test_workspace(1 << 20);
     let pos = IndicatorOptions {
         window_clock: Clock::Positions,
         ..IndicatorOptions::default()
     };
-    let req = WindowRequest::Trailing {
-        window: 4,
-        min_periods: 4,
-        center: false,
-        metric: WindowMetric::Median,
-        options: ReductionOptions::default(),
-    };
-    let pos_codec = ObsWindowCodec::new(ObsWindowOp::Window(req), pos).unwrap();
+    let codec = IndicatorCodec::new(
+        IndicatorKernel::WindowReduction {
+            period: 4,
+            reduction: Reduction::Sum,
+        },
+        pos,
+    )
+    .unwrap();
     let prefix = Column::f64_with(
         vec![1.0, 0.0, 3.0],
         Validity::from_valid_iter(3, [true, false, true]).unwrap(),
     )
     .unwrap();
-    let mut pos_state = pos_codec.capture_tail(&prefix, 3, 0, 3, 0, &mut budget).unwrap();
-    pos_codec.validate_words(0, 3, &pos_state).unwrap();
+    let cap = codec
+        .capture_pass(&[&prefix], 0, 0..prefix.len(), &[], &ws)
+        .unwrap();
+    codec
+        .inspect_words(cap.after.len(), |i| cap.after[i])
+        .unwrap();
+    codec.restore(&cap.after, &ws).unwrap();
 
-    // Corrupt bit 5 (unused since count == 3) in the final mask word.
-    let last = pos_state.len() - 1;
-    pos_state[last] = f64::from((pos_state[last] as u32) | (1u32 << 5));
-    assert!(pos_codec.validate_words(0, 3, &pos_state).is_err());
-    let suffix = Column::f64(vec![4.0, 5.0]);
-    assert!(pos_codec.resume_column(&pos_state, &suffix, 3, 0, &mut budget).unwrap().is_none());
+    // Corrupting the tail (setting an out-of-range row index / NaN sentinel in retained tail)
+    // must be rejected by both inspect_words and restore.
+    let mut corrupted = cap.after.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] = f64::NAN;
+    assert!(codec.inspect_words(corrupted.len(), |i| corrupted[i]).is_err());
+    assert!(codec.restore(&corrupted, &ws).is_err());
 }

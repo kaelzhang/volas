@@ -490,12 +490,17 @@ or datetime string. This rule also applies to datetime replacement values and
 fills. A bare number still represents epoch nanoseconds when passed to
 `Timestamp` or used as a datetime index label.
 
-`isin` follows `==` admission (`isin([a, b])` means `== a or == b`) on both
-`Series` and `DataFrame`: on a datetime column, datetime text is parsed with the
-same time-zone rules as `==` (unparseable text raises `ValueError`, sub-nanosecond
-text never matches), while integer values raise `DTypeError`; text values against
-numeric/bool columns and numeric values against `str` columns raise `DTypeError`.
-Numeric int/float equality and `bool` 0/1 promotion against numbers are preserved.
+`isin` accepts 1-D list-like containers — lists, tuples, ranges, `set` /
+`frozenset`, `Series`, and 1-D NumPy/pandas/Arrow arrays (plus `dict` /
+`DataFrame` on `DataFrame.isin`) — and rejects scalars, strings, generators, and
+dict views (`dict.keys()`, `dict.values()`, `dict.items()`) with `TypeError`.
+Element matching follows `==` admission (`isin([a, b])` means `== a or == b`) on
+both `Series` and `DataFrame`: on a datetime column, datetime text is parsed with
+the same time-zone rules as `==` (unparseable text raises `ValueError`,
+sub-nanosecond text never matches), while integer values raise `DTypeError`; text
+values against numeric/bool columns and numeric values against `str` columns
+raise `DTypeError`. Numeric int/float equality and `bool` 0/1 promotion against
+numbers are preserved.
 
 Datetime text with nonzero digits beyond nanosecond precision (fractional position
 10+) raises `PrecisionLossError` on value creation and writes (`to_datetime`,

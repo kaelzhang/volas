@@ -718,11 +718,16 @@ mod tests {
 
     #[test]
     fn decimal_past_float_range_returns_volas_overflow() {
-        let err = super::decimal_f64(arrow_buffer::i256::from_i128(1), -400).unwrap_err();
-        assert!(matches!(
-            err,
-            VolasError::Overflow(msg) if msg.contains("past the float range")
-        ));
+        for mantissa in [
+            arrow_buffer::i256::from_i128(1),
+            arrow_buffer::i256::from_parts(0, 1),
+        ] {
+            let err = super::decimal_f64(mantissa, -400).unwrap_err();
+            assert!(matches!(
+                err,
+                VolasError::Overflow(msg) if msg.contains("past the float range")
+            ));
+        }
     }
 
     #[test]

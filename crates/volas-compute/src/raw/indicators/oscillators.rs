@@ -104,24 +104,13 @@ fn cog_sums_newest_first(
     budget: &volas_numeric::SpillBudget,
 ) -> std::result::Result<[Csum; 2], volas_numeric::SpillExhausted> {
     let fast: [Csum; 2] = cog_seed(prices.clone());
-    if fast.iter().all(Csum::is_exact) {
-        return Ok(fast);
-    }
-    let mut num = volas_numeric::exact::ExactExpansion::with_budget(Some(budget));
-    let mut den = volas_numeric::exact::ExactExpansion::with_budget(Some(budget));
-    for (age, price) in prices.enumerate() {
-        num.try_add_product((age + 1) as f64, price)?;
-        den.try_add(price)?;
-    }
-    let settle = |c: Csum, ex: &volas_numeric::exact::ExactExpansion<'_>| {
-        if c.is_exact() {
-            Ok(c)
-        } else {
-            let (s, comp, exact) = ex.try_csum_words()?;
-            Ok(Csum::from_parts(s, comp, exact))
+    Csum::try_settle(fast, Some(budget), |[num, den]| {
+        for (age, price) in prices.enumerate() {
+            num.try_add_product((age + 1) as f64, price)?;
+            den.try_add(price)?;
         }
-    };
-    Ok([settle(fast[0], &num)?, settle(fast[1], &den)?])
+        Ok(())
+    })
 }
 
 #[cold]

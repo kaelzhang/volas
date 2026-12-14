@@ -494,6 +494,16 @@ impl Index {
         self.slice_buffer_kind(start, end).bytes()
     }
 
+    /// Capacity of the backing label allocations held by this index.
+    #[doc(hidden)] #[inline]
+    pub fn allocated_bytes(&self) -> u128 {
+        match &self.kind {
+            IndexKind::Range { .. } | IndexKind::IntRange(_) => 0,
+            IndexKind::Int64(v) | IndexKind::Datetime(v, _) => v.allocated_bytes(),
+            IndexKind::Str(v) => v.allocated_bytes(),
+        }
+    }
+
     /// Gather the given positions (preserving name and datetime tz). # Errors: `Index`/`Value`/`Memory` on out-of-bounds or invalid labels.
     pub fn take(&self, idx: &[usize]) -> Result<Index> {
         self.take_validated(idx)
@@ -983,14 +993,7 @@ fn continuation_from(last: Option<i64>, k: usize) -> Result<i64> {
     Ok(next)
 }
 
-#[cfg(test)]
-mod tests_order;
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod tests_invariants;
-
-#[cfg(test)]
-mod tests_cost;
+#[cfg(test)] mod tests_order;
+#[cfg(test)] mod tests;
+#[cfg(test)] mod tests_invariants;
+#[cfg(test)] mod tests_cost;

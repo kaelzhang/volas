@@ -440,7 +440,7 @@ fn large_float_row_selections_do_not_allocate_per_column() {
             bytes < 24_010_000,
             "copy only visible values, bounded lead and metadata: {bytes}"
         );
-        copy.set_data_column("input0", Column::f64(vec![2.0; 250_000]), 0)
+        copy.set_data_column_in("input0", Column::f64(vec![2.0; 250_000]), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         assert_eq!(
             frame.frame().column("input0").unwrap().as_f64().unwrap()[start],
@@ -696,7 +696,7 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
         (16..32).map(f64::from).collect::<Vec<_>>()
     );
     retained
-        .set_data_column("x", Column::i64(vec![99; 16]), 0)
+        .set_data_column_in("x", Column::i64(vec![99; 16]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         ints.frame().column("x").unwrap().to_f64_vec().unwrap()[16],

@@ -186,7 +186,7 @@ fn lead_uses_dtype_specific_missing_cells_for_columns_without_history() {
     )
     .unwrap();
 
-    let led = frame.led(&frame, 1).unwrap();
+    let led = frame.led_in(&frame, 1, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(led.origin(), 0);
     assert_eq!(
         led.frame().column("held").unwrap().as_i64().unwrap(),

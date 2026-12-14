@@ -40,16 +40,39 @@ def test_truncated_frame_zero_and_one_width_columns():
 
 
 def test_recursive_cached_column_after_dtype_widening_matches_full_history_oracle():
-    # Unbounded frame: int64 -> float64 dtype change on close with cached ema:3
+    # Unbounded frame: int64 -> float64 dtype change on close with cached ema:3 + ma:3
     u = DataFrame({"close": np.arange(1, 9, dtype=np.int64)})
     _ = u["ema:3"]
+    _ = u["ma:3"]
     u["close"] = u["close"].astype("float64")
 
-    unbounded_oracle = DataFrame({"close": np.arange(1, 9, dtype=np.float64)})["ema:3"].to_numpy()
-    u_copied = u.copy()
-    u_restored = pickle.loads(pickle.dumps(u))
-    for frame in (u, u_copied, u_restored):
-        np.testing.assert_array_equal(frame["ema:3"].to_numpy(), unbounded_oracle)
+    oracle_frame = DataFrame({"close": np.arange(1, 9, dtype=np.float64)})
+    ema_oracle = oracle_frame["ema:3"].to_numpy()
+    ma_oracle = oracle_frame["ma:3"].to_numpy()
+
+    # Before refresh: copy and pickle match full-history oracle
+    u_copied_before = u.copy()
+    u_restored_before = pickle.loads(pickle.dumps(u))
+    for frame in (u_copied_before, u_restored_before):
+        np.testing.assert_array_equal(frame["ema:3"].to_numpy(), ema_oracle)
+        np.testing.assert_array_equal(frame["ma:3"].to_numpy(), ma_oracle)
+
+    # Single fulfill() refreshes all cached columns leaving 0 stale columns
+    u.fulfill()
+    assert u.ready
+    _ = repr(u)
+    _ = u.to_numpy()
+    np.testing.assert_array_equal(u["ema:3"].to_numpy(), ema_oracle)
+    np.testing.assert_array_equal(u["ma:3"].to_numpy(), ma_oracle)
+
+    # After refresh: pickle matches copy() and full-history oracle
+    u_copied_after = u.copy()
+    u_restored_after = pickle.loads(pickle.dumps(u))
+    u_copied_restored = pickle.loads(pickle.dumps(u_copied_after))
+    for frame in (u_copied_after, u_restored_after, u_copied_restored):
+        assert frame.ready
+        np.testing.assert_array_equal(frame["ema:3"].to_numpy(), ema_oracle)
+        np.testing.assert_array_equal(frame["ma:3"].to_numpy(), ma_oracle)
 
     # Bounded compacted frame: int64 -> float64 widening on visible window
     w = DataFrame(
@@ -231,6 +254,120 @@ def test_isin_wide_uint64_containers_range_and_object_masked_array():
     huge = np.lib.stride_tricks.as_strided(base, shape=(10**12,), strides=(0,)).view(SubArray)
     with pytest.raises(MemoryError):
         s_i64.isin(huge)
+
+
+def test_isin_arrow_dictionary_uint64_and_pandas_arrow_dtype():
+    exact_big = 2**63
+    inexact_big = 2**63 + 1
+
+    s_f64 = _series([1.0, float(exact_big), 2.0, None], dtype="float64")
+    s_i64 = _series([1, 2, None], dtype="int64")
+    s_str = _series(["a", None], dtype="str")
+    s_dt = to_datetime(["2024-01-01", None])
+    df_f64 = DataFrame({"x": s_f64})
+
+    dict_exact = pa.array([1, exact_big, None], type=pa.uint64()).dictionary_encode()
+    dict_chunked = pa.chunked_array([dict_exact])
+    pd_arrow_dict = pd.Series(
+        [1, exact_big, None],
+        dtype=pd.ArrowDtype(pa.dictionary(pa.int8(), pa.uint64())),
+    )
+
+    for container in (dict_exact, dict_chunked, pd_arrow_dict):
+        assert s_f64.isin(container).to_list() == [True, True, False, True]
+        assert df_f64.isin(container)["x"].to_list() == [True, True, False, True]
+        assert s_i64.isin(container).to_list() == [True, False, True]
+        with pytest.raises(DTypeError):
+            s_str.isin(container)
+        with pytest.raises(DTypeError):
+            s_dt.isin(container)
+
+    dict_inexact = pa.array([inexact_big], type=pa.uint64()).dictionary_encode()
+    pd_arrow_inexact = pd.Series(
+        [inexact_big],
+        dtype=pd.ArrowDtype(pa.dictionary(pa.int8(), pa.uint64())),
+    )
+    for container in (dict_inexact, pa.chunked_array([dict_inexact]), pd_arrow_inexact):
+        with pytest.raises(PrecisionLossError):
+            s_f64.isin(container)
+        with pytest.raises(PrecisionLossError):
+            s_i64.isin(container)
+
+
+def test_isin_pandas_containers_match_constructor_missing_semantics():
+    s_str = _series(["1", "x", None], dtype="str")
+    df_str = DataFrame({"a": s_str})
+
+    str_containers = [
+        pd.Series(["1", None]),
+        pd.Index(["1", None]),
+        pd.array(["1", None], dtype="str"),
+        pd.Series(["1", None], dtype="category"),
+        pd.Series(["1", float("nan")], dtype=object),
+        pd.Series(["1", pd.NA], dtype=object),
+    ]
+    for container in str_containers:
+        assert s_str.isin(container).to_list() == [True, False, True]
+        assert df_str.isin(container)["a"].to_list() == [True, False, True]
+
+    s_dt = to_datetime(["2020-01-01", "2020-01-02", None])
+    df_dt = DataFrame({"t": s_dt})
+    for container in (
+        pd.Series(["2020-01-01", None]),
+        pd.Series(["2020-01-01", float("nan")], dtype=object),
+    ):
+        assert s_dt.isin(container).to_list() == [True, False, True]
+        assert df_dt.isin(container)["t"].to_list() == [True, False, True]
+
+    # Object-dtype pandas Series treats float('nan') as NA, matching constructor semantics
+    s_f64 = _series([1.0, float("nan"), None], dtype="float64")
+    pd_obj_nan = pd.Series([1.0, float("nan")], dtype=object)
+    ctor_col = DataFrame({"a": pd_obj_nan})["a"]
+    assert s_f64.isin(pd_obj_nan).to_list() == [True, False, True]
+    assert s_f64.isin(pd_obj_nan).to_list() == s_f64.isin(ctor_col).to_list()
+    assert s_f64.isin(pd_obj_nan).to_list() == s_f64.isin(pd.Series([1.0, float("nan")])).to_list()
+
+    # Wide ints + NaN in pandas object Series follow both NA and exact-f64 admission
+    s_wide = _series([float(2**63), float("nan"), None], dtype="float64")
+    assert s_wide.isin(pd.Series([2**63, float("nan")], dtype=object)).to_list() == [True, False, True]
+    with pytest.raises(DTypeError):
+        s_f64.isin(pd.Series([1.0, pd.NaT], dtype=object))
+
+
+def test_isin_accepts_sets_and_rejects_generators_and_dict_views():
+    s_i64 = _series([1, 2, 3, None], dtype="int64")
+    s_f64 = _series([1.0, float(2**63), None], dtype="float64")
+    s_dt = to_datetime(["2024-01-01 00:00:00", "2024-01-02 00:00:00", None])
+    df_i64 = DataFrame({"x": s_i64})
+
+    assert s_i64.isin({1, 3}).to_list() == [True, False, True, False]
+    assert df_i64.isin({1, 3})["x"].to_list() == [True, False, True, False]
+    assert s_i64.isin(frozenset([2, None])).to_list() == [False, True, False, True]
+    assert s_i64.isin(set()).to_list() == [False, False, False, False]
+    assert s_i64.isin(frozenset()).to_list() == [False, False, False, False]
+    assert s_f64.isin({2**63, None}).to_list() == [False, True, True]
+    assert s_dt.isin({"2024-01-01 00:00:00", "NaT"}).to_list() == [True, False, True]
+
+    with pytest.raises(DTypeError):
+        s_i64.isin({1, "a"})
+    with pytest.raises(PrecisionLossError):
+        s_f64.isin({2**63 + 1})
+
+    mapping = {1: "a", 2: "b"}
+    bad_inputs = [
+        (x for x in [1, 2]),
+        mapping.keys(),
+        mapping.values(),
+        mapping.items(),
+        mapping,
+        "12",
+        1,
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(TypeError, match=r"only list-like objects and sets are allowed to be passed to isin\(\)"):
+            s_i64.isin(bad)
+        with pytest.raises(TypeError, match=r"only list-like objects and sets are allowed to be passed to isin\(\)"):
+            df_i64.isin(bad)
 
 
 # --- bool column filled from aligned numeric Series -> DTypeError ------------

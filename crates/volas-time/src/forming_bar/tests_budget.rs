@@ -53,8 +53,8 @@ fn fold_batch_into_tight_budget_failure_leaves_target_bar_and_budget_unchanged()
     let incoming = make_bar(2 * MIN_NS, 7.0, &"c".repeat(4096), &"h".repeat(4096));
 
     // Measure exact bytes charged by fold_batch_checked alone.
-    let mut probe_fb = fb.clone();
     let mut probe_budget = MemoryBudget::host_default();
+    let mut probe_fb = fb.try_clone(&mut probe_budget).unwrap();
     let (_rows, _) = probe_fb
         .fold_batch_checked(&incoming, &Tz::Utc, None, &mut probe_budget, |_, _| Ok(()))
         .unwrap();
@@ -242,8 +242,8 @@ fn retained_bytes_matches_direct_measurement_after_rollover_and_update() {
         panic!("expected Open state with RunningAggregate");
     };
 
-    let bars_bytes = bars.storage_bytes();
-    let current_bytes = agg.current().storage_bytes();
+    let bars_bytes = bars.allocated_bytes();
+    let current_bytes = agg.current().allocated_bytes();
     assert!(agg.has_previous(), "update in new period creates previous checkpoint branch");
     let ops_bytes = (bars.width() as u128) * (std::mem::size_of::<(usize, usize, CombineOp)>() as u128);
     // Checkpoint has 2 branches (current + previous), each with 1 float Sum accumulator (Box<SliceSum>),

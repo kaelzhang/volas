@@ -481,7 +481,7 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
         let next_words = codec.max_state_words()?;
         let outcome = {
             let mut s = ring.step(RingRow::Last, next_words);
-            let outcome = codec.advance_ring(&mut s, 0, row, &[input], Clock::Positions, &workspace, resident)?;
+            let outcome = codec.advance_scalar_ring(&mut s, 0, row, &[input].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &workspace, resident)?;
             if reject {
                 return Err(VolasError::Value("candidate refused".into()));
             }

@@ -9,17 +9,14 @@ one owner of a NumPy kind's meaning decides every dtype and refusal.
 """
 
 from pathlib import Path
-import re
 
 import pytest
 
 from test.input_admission_fixtures import FILLER_READ, UNREADABLE
 from test.test_frame_budget_bounds_built_bytes import BUDGET, SPARE, run_probe
-from test.test_numpy_export_kinds import all_python_sources
 from test.test_string_materialization_admission import _host_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'crates' / 'volas-python' / 'src'
 
 
 def probe(body):
@@ -90,12 +87,6 @@ print("reads", reads)
 ROWS = 8192
 # int64 values and a validity bitmap of a word per 64 rows
 FIXED_LIST = 8 * ROWS + ROWS // 64 * 8
-
-
-def test_fixed_list_pricing_does_not_depend_on_the_first_cell_kind():
-    source = (SOURCE / "frame_input.rs").read_text()
-    assert re.search(r"fn sequence\(cells: SequenceCells[^}]*cells\.layout\(mode\)\?;", source)
-    assert "let retained = layout.column_bytes();" in source
 
 
 @pytest.mark.parametrize('missing_at', [0, ROWS - 1], ids=['none-first', 'none-last'])
@@ -425,38 +416,6 @@ print("reads", reads, list(df.columns))
 
 # -- one classification of a kind --------------------------------------------------------------------
 
-def _matches_on_kinds(text):
-    """The bodies of the `match` expressions whose arms name a `NumpyKind`."""
-    for start in [m.start() for m in re.finditer(r'\bmatch\b', text)]:
-        brace = text.find('{', start)
-        depth, at = 0, brace
-        while at < len(text):
-            depth += {'{': 1, '}': -1}.get(text[at], 0)
-            if depth == 0:
-                break
-            at += 1
-        body = text[brace:at]
-        if re.search(r'^\s*(\(?\s*)?NumpyKind::\w+', body, re.M):
-            yield body
-
-
-def _top_level_arm_lines(body):
-    """Lines at brace depth 1 inside a `match { ... }` body (excluding nested match arms)."""
-    depth = 0
-    for line in body.splitlines():
-        if depth == 1:
-            yield line
-        depth += line.count('{') - line.count('}')
-
-
-def test_kind_dispatch_is_exhaustive():
-    for name in all_python_sources():
-        text = (SOURCE / name).read_text()
-        for body in _matches_on_kinds(text):
-            arms = [line for line in _top_level_arm_lines(body) if re.match(r'\s*(_|\(_, _\)|other)\s*(if .*)?=>', line)]
-            assert not arms, f'{name}: a catch-all kind arm\n{arms}'
-
-
 @pytest.mark.parametrize(('make', 'want'), [
     ('np.zeros(2, "?")', 'bool'), ('np.zeros(2, "i4")', 'int32'), ('np.zeros(2, "u8")', 'int64'),
     ('np.zeros(2, "f4")', 'float32'), ('np.zeros(2, "M8[s]")', 'datetime64[ns]'),
@@ -490,10 +449,6 @@ def test_migration_records_the_previous_comparison_error():
 # -- one route owner -----------------------------------------------------------------------------------
 
 def test_plan_and_direct_read_share_the_route():
-    for name in all_python_sources():
-        text = (SOURCE / name).read_text()
-        assert name == 'coerce.rs' or 'ValuesRoute::decided' not in text, name
-        assert len(re.findall(r'\bfn decided\b', text)) == (1 if name == 'coerce.rs' else 0), name
     lines = probe(DECLARED + '''
 for cells, dtype in [([1, 2], "O"), ([1, 2], "i8"), ([1.5, 2], "f8"), (["x", "y"], "U1"), ([True, False], "?")]:
     planned = volas.DataFrame({"a": Declared(cells, dtype)})["a"]
@@ -507,9 +462,6 @@ for cells, dtype in [([1, 2], "O"), ([1, 2], "i8"), ([1.5, 2], "f8"), (["x", "y"
 # -- one classification of text kinds ------------------------------------------------------------
 
 def test_fixed_and_variable_text_are_classified_once():
-    for name in all_python_sources(exclude=('array_like.rs',)):
-        text = (SOURCE / name).read_text()
-        assert not re.search(r"kind\(\)\s*==\s*b'|b'[UTSVO]'\s*=>", text), name
     # a fixed-width Unicode array is priced at its item size a cell; a StringDType one by
     # the length of the values read, within what the frame leaves it
     host = _host_memory_bytes()

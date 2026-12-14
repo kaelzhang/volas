@@ -7,5 +7,5 @@ volas-compute|rolling_min|max|kernel: van-Herk rolling min
 volas-compute|sma_value_kernel|max|kernel: SMA from the directive's ValueSink
 volas-core|first_outside_f64|loop32|input: f64 SIMD input fact scan (instructions per 32 rows)
 volas-core|any_nonfinite_f32|loop32|input: f32 SIMD non-finite scan (instructions per 32 rows)
-volas-directive|execute|-|per-eval: AST entry via execute_with_resident and execute_frame
+volas-directive|execute|-|per-eval: AST entry via execute_with_resident_in and execute_frame_in
 volas-directive|dispatch|-|per-eval: indicator command switch (grows with the command set)

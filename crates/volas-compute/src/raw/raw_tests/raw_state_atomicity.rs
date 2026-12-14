@@ -70,7 +70,7 @@ fn check_codec(
                     let _ = codec.restore(&state, ws);
                     if borrowed {
                         let mut next = vec![SENTINEL; state.len()];
-                        if codec.advance_words(&state, &mut next, row, &row_vals, crate::Clock::Observations, ws).is_err()
+                        if codec.advance_scalar_words(&state, &mut next, row, &row_vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), crate::Clock::Observations, ws).is_err()
                             && next.iter().any(|x| x.to_bits() != SENTINEL.to_bits())
                         {
                             return false;
@@ -99,7 +99,7 @@ fn declined_raw_continuations_preserve_outputs() {
     check_step("dema_resume_one", &data, |state, next, row| ind::dema_resume_one(&data, 3, row, state, next), &mut faults);
     check_step("tema_resume_one", &data, |state, next, row| ind::tema_resume_one(&data, 3, row, state, next), &mut faults);
     check_step("t3_resume_one", &data, |state, next, row| ind::t3_resume_one(&data, 3, 0.5, row, state, next), &mut faults);
-    check_step("kama_resume_one", &data, |state, next, row| ind::kama_resume_one(&data, 3, row, state, next), &mut faults);
+    check_step("kama_resume_one", &data, |state, next, row| ind::kama_resume_one(&data, 3, row, state, next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap(), &mut faults);
     check_step("ema_resume_one", &data, |state, next, row| ind::ema_resume_one(&data, 3, row, state, next), &mut faults);
 
     for (name, kernel, ops) in [

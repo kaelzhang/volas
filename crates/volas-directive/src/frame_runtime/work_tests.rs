@@ -12,7 +12,7 @@ fn a_narrowed_window_rebinds_after_an_append_before_refresh() {
     let node = crate::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap();
     PreparedCache::prepare(&df, &node, name, 0, options).unwrap().publish(&mut df).unwrap();
     let old_key = df.computed_binding_key(name).unwrap().to_owned();
-    df.set_data_column("close", Column::f32(vec![0.5, 1.5, 2.5, 3.5, 7.5]), 4).unwrap();
+    df.set_data_column_in("close", Column::f32(vec![0.5, 1.5, 2.5, 3.5, 7.5]), 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.append_rows(
         &DataFrame::new(vec!["close".into()], vec![Column::f32(vec![8.5])], None).unwrap(),
         &mut volas_core::MemoryBudget::host_default(),
@@ -44,7 +44,7 @@ fn a_narrowed_window_rebinds_when_its_lead_uses_the_old_dtype() {
         .slice_rows(6, 9, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(tail.lead_rows() >= 2);
-    tail.set_data_column("close", Column::f32(vec![6.5, 57.5, 58.5]), 1).unwrap();
+    tail.set_data_column_in("close", Column::f32(vec![6.5, 57.5, 58.5]), 1, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     let (published, result) = refresh_cached(&mut tail, Some(name), None, &mut MemoryBudget::host_default());
     result.unwrap();
@@ -82,16 +82,10 @@ fn a_sliced_alma_counts_retained_observations_and_rejects_missing_history() {
         )
         .unwrap();
         let (published, refreshed) = refresh_cached(&mut tail, Some("alma:3"), None, &mut MemoryBudget::host_default());
-        if kept_observation.is_some() {
-            refreshed.unwrap();
-            assert!(published);
-            let wanted = crate::execute(&full, &node, options).unwrap().slice(11, 13).unwrap();
-            assert!(tail.frame().column("alma:3").unwrap().equals(&wanted));
-        } else {
-            assert!(matches!(refreshed, Err(VolasError::Shape(message)) if message.contains("cannot recompute")));
-            assert!(!published);
-            assert!(tail.has_stale_computed());
-        }
+        refreshed.unwrap();
+        assert!(published);
+        let wanted = crate::execute(&full, &node, options).unwrap().slice(11, 13).unwrap();
+        assert!(tail.frame().column("alma:3").unwrap().equals(&wanted));
     }
 }
 
@@ -484,7 +478,7 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
     };
     let fragmented = keep_lead(fragmented);
     let contiguous = keep_lead(LiveFrame::new(make(0, 64)).unwrap());
-    let expected = fragmented.led(&fragmented, 32).unwrap();
+    let expected = fragmented.led_in(&fragmented, 32, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let directory = expected.source_directory_bytes();
     assert!(directory > 0);
     let limited = execution_workspace(directory - 1);

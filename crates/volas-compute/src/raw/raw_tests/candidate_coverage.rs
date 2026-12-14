@@ -95,7 +95,7 @@ fn supertrend_requires_full_destination_words_even_with_valid_source_state() {
     let ws = workspace();
     let state = capture_words(kernel, &[&high[..2], &low[..2], &close[..2]], 0).unwrap();
     let mut next = [42.0; 4];
-    assert!(codec.advance_words(&state, &mut next, 2, &[Some(high[2]), Some(low[2]), Some(close[2])], Clock::Observations, &ws).is_err());
+    assert!(codec.advance_scalar_words(&state, &mut next, 2, &[Some(high[2]), Some(low[2]), Some(close[2])].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws).is_err());
     same(&next, &[42.0; 4]);
 }
 

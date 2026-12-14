@@ -23,7 +23,7 @@ pub(crate) fn sum_without_recovery(data: &[f64], period: usize, reserved: Vec<f6
 /// skips the leading NaNs on the fast path while preserving generated infinities
 /// on the window-local careful fallback, matching [`try_sum_row_with_terms`] bit for bit.
 pub(crate) fn sum_internal(
-    data: &[f64], period: usize, _origin: usize,
+    data: &[f64], period: usize,
     workspace: &AdmittedWorkspace, live: u128,
 ) -> VolasResult<Vec<f64>> {
     let n = data.len();
@@ -69,7 +69,6 @@ pub(crate) fn sum_internal(
 pub(crate) fn sum_pass_with_finiteness(
     data: &[f64],
     period: usize,
-    _origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<(Vec<f64>, bool)> {
     let (out, finite) = sum_with(data, period, workspace)?;
@@ -260,7 +259,7 @@ mod tests {
         // the fast loop, plus a non-finite window that falls back to sum_nonfinite.
         let clean = [f64::NAN, 1e35, 1e20, 1.3, -1e35, 2.0];
         let ws = crate::raw::codec_test_support::workspace();
-        let got = sum_internal(&clean, 3, 0, &ws, 0).unwrap();
+        let got = sum_internal(&clean, 3, &ws, 0).unwrap();
         assert!(got[..3].iter().all(|x| x.is_nan()));
         assert_eq!(got[3], 1e35 + 1e20 + 1.3);
         assert_eq!(got[4], 1e20 + 1.3 - 1e35);
@@ -268,15 +267,15 @@ mod tests {
         // Three scales entering and leaving a 2-row window: exact re-sum recovers
         // exactness once the spike leaves without leaving the fast loop.
         let spike = [f64::NAN, 1e35, 1e20, 1.3, 2.5];
-        let got_spike = sum_internal(&spike, 2, 0, &ws, 0).unwrap();
+        let got_spike = sum_internal(&spike, 2, &ws, 0).unwrap();
         assert!(got_spike[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_spike[2], 1e35 + 1e20);
         assert_eq!(got_spike[3], 1e20 + 1.3);
         assert_eq!(got_spike[4], 3.8);
-        assert!(sum_internal(&clean, 0, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
-        assert!(sum_internal(&clean, 6, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 0, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
+        assert!(sum_internal(&clean, 6, &ws, 0).unwrap().iter().all(|x| x.is_nan()));
         let with_inf = [f64::NAN, 1.0, f64::INFINITY, 2.0, 3.0];
-        let got_inf = sum_internal(&with_inf, 2, 0, &ws, 0).unwrap();
+        let got_inf = sum_internal(&with_inf, 2, &ws, 0).unwrap();
         assert!(got_inf[..2].iter().all(|x| x.is_nan()));
         assert_eq!(got_inf[2], f64::INFINITY);
         assert_eq!(got_inf[3], f64::INFINITY);

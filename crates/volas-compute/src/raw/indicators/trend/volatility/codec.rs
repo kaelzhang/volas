@@ -159,24 +159,48 @@ struct TrailingBands {
 
 impl TrailingBands {
     fn new(atr: Atr, extremes: [f64; 2], mult: f64) -> Self {
-        Self {
-            direction: -1.0,
-            upper: Threshold::new(atr, extremes, mult),
-            lower: Threshold::new(atr, extremes, -mult),
-        }
+        let upper = Threshold::new(atr, extremes, mult);
+        let lower = Threshold::new(atr, extremes, -mult);
+        let direction = if atr.value().is_nan() || extremes[0].is_nan() || extremes[1].is_nan() {
+            f64::NAN
+        } else {
+            -1.0
+        };
+        Self { direction, upper, lower }
     }
 
     fn advance(self, atr: Atr, extremes: [f64; 2], mult: f64, prior: f64, close: f64) -> Self {
-        let upper = Threshold::new(atr, extremes, mult);
-        let lower = Threshold::new(atr, extremes, -mult);
-        let upper = if upper.compare(self.upper) == Some(Ordering::Less) || self.upper.price(prior) == Some(Ordering::Less) { upper } else { self.upper };
-        let lower = if lower.compare(self.lower) == Some(Ordering::Greater) || self.lower.price(prior) == Some(Ordering::Greater) { lower } else { self.lower };
-        let direction = if self.direction < 0.0 {
-            if upper.price(close) == Some(Ordering::Less) { 1.0 } else { -1.0 }
-        } else if lower.price(close) == Some(Ordering::Greater) {
-            -1.0
+        let nan_threshold = Threshold { rounded: f64::NAN, side: Ordering::Equal };
+        let raw_upper = Threshold::new(atr, extremes, mult);
+        let raw_lower = Threshold::new(atr, extremes, -mult);
+        let upper = if prior.is_nan() || raw_upper.rounded.is_nan() || self.upper.rounded.is_nan() {
+            nan_threshold
+        } else if raw_upper.compare(self.upper) == Some(Ordering::Less) || self.upper.price(prior) == Some(Ordering::Less) {
+            raw_upper
         } else {
-            1.0
+            self.upper
+        };
+        let lower = if prior.is_nan() || raw_lower.rounded.is_nan() || self.lower.rounded.is_nan() {
+            nan_threshold
+        } else if raw_lower.compare(self.lower) == Some(Ordering::Greater) || self.lower.price(prior) == Some(Ordering::Greater) {
+            raw_lower
+        } else {
+            self.lower
+        };
+        let direction = if self.direction.is_nan() || close.is_nan() {
+            f64::NAN
+        } else if self.direction < 0.0 {
+            match upper.price(close) {
+                Some(Ordering::Less) => 1.0,
+                Some(_) => -1.0,
+                None => f64::NAN,
+            }
+        } else {
+            match lower.price(close) {
+                Some(Ordering::Greater) => -1.0,
+                Some(_) => 1.0,
+                None => f64::NAN,
+            }
         };
         Self { direction, upper, lower }
     }
@@ -205,7 +229,15 @@ impl TrailingBands {
 
     #[inline]
     fn value(self, direction: bool) -> f64 {
-        if direction { self.direction } else if self.direction > 0.0 { self.lower.rounded } else { self.upper.rounded }
+        if self.direction.is_nan() {
+            f64::NAN
+        } else if direction {
+            self.direction
+        } else if self.direction > 0.0 {
+            self.lower.rounded
+        } else {
+            self.upper.rounded
+        }
     }
 }
 
@@ -290,8 +322,16 @@ impl VolatilityCodec {
         self.atr_period == 1 && matches!(self.projection, Projection::Atr | Projection::Natr)
     }
 
-    pub(crate) fn is_atr(self) -> bool {
-        matches!(self.projection, Projection::Atr)
+    /// Whether this volatility line reads `close[i]` to compute row `i`'s output.
+    /// ATR only reads `close[i - 1]` via TR; Supertrend does not read `close` on
+    /// its seed row (`TrailingBands::new`) but reads `close[i]` on later rows;
+    /// NATR and channels read `close[i]` on every output row.
+    pub(crate) fn reads_current_close(self, is_seed_row: bool) -> bool {
+        match self.projection {
+            Projection::Atr => false,
+            Projection::Trend(..) => !is_seed_row,
+            Projection::Natr | Projection::Band(..) | Projection::Width(_) => true,
+        }
     }
 
     fn valid(self) -> bool {
@@ -510,6 +550,13 @@ impl VolatilityCodec {
 }
 
 impl VolatilityState {
+    /// Whether the state carries a permanent `NaN` that poisons subsequent rows
+    /// for non-memoryless volatility lines.
+    pub(crate) fn is_poisoned(self) -> bool {
+        self.atr.value().is_nan()
+            || matches!(self.live, Live::Trend(_, _, bands) if bands.direction.is_nan())
+    }
+
     /// The codec of the parameters this activity was captured with.
     fn codec(&self) -> VolatilityCodec {
         VolatilityCodec { atr_period: self.atr_period, ema_period: self.ema_period, projection: self.live.projection() }

@@ -42,7 +42,7 @@ fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], ws: &Ad
 
     let mut candidate = vec![0.0; words.len()];
     assert_invalid_state(
-        codec.advance_words(words, &mut candidate, 3, &[Some(104.0)], Clock::Observations, ws),
+        codec.advance_scalar_words(words, &mut candidate, 3, &[Some(104.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, ws),
         &format!("{label}: advance_words"),
     );
     assert_invalid_state(
@@ -83,7 +83,7 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
     codec.inspect_words(words.len(), |i| words[i]).unwrap();
     let mut candidate = vec![0.0; words.len()];
     codec
-        .advance_words(&words, &mut candidate, 3, &[Some(104.0)], Clock::Observations, &ws)
+        .advance_scalar_words(&words, &mut candidate, 3, &[Some(104.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
         .unwrap();
     codec
         .advance_scalar_words(

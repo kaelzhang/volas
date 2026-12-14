@@ -105,14 +105,15 @@ fn ma_family_state_guards() {
     let data = series(60);
     assert!(ema_final_state(&data, 0).is_none());
 
-    assert!(kama_final_state(&data, 0).is_none());
-    assert!(kama_final_state(&data[..5], 30).is_none());
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    assert!(kama_final_state(&data, 0, &budget).unwrap().is_none());
+    assert!(kama_final_state(&data[..5], 30, &budget).unwrap().is_none());
     let mut nan_head = series(60);
     for x in nan_head.iter_mut().take(3) {
         *x = f64::NAN;
     }
-    let via_head = kama_final_state(&nan_head, 10).unwrap();
-    let via_tail = kama_final_state(&nan_head[3..], 10).unwrap();
+    let via_head = kama_final_state(&nan_head, 10, &budget).unwrap().unwrap();
+    let via_tail = kama_final_state(&nan_head[3..], 10, &budget).unwrap().unwrap();
     assert_eq!(via_head[0].to_bits(), via_tail[0].to_bits(), "kama leading-NaN recursion");
     assert_eq!(via_head[1].to_bits(), via_tail[1].to_bits());
 

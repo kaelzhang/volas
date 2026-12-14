@@ -58,7 +58,7 @@ pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod recovery;
 pub use recovery::RecoveryBox;
 mod running;
-pub use running::{anchors_at, Anchors, StreamMean};
+pub use running::{anchors_at, certified_comoment, comoment, try_comoment, Anchors, StreamMean};
 
 #[cfg(any(test, volas_test_work))]
 #[doc(hidden)]
@@ -202,21 +202,6 @@ impl<'a> ExactExpansion<'a> {
             grow_wide(partials, Wide::of(x))
         } else {
             self.grow(x)
-        }
-    }
-
-    /// Add `a·b` as its rounded value and rounding error under the expansion's budget.
-    #[inline]
-    pub fn try_add_prod(&mut self, a: f64, b: f64) -> Result<(), SpillExhausted> {
-        if !a.is_finite() || !b.is_finite() {
-            return self.try_add(a * b);
-        }
-        let (product, error) = two_prod(a, b);
-        if product_error_lost(product, a, b) || product.is_infinite() {
-            self.try_add_product(a, b)
-        } else {
-            self.try_add(product)?;
-            self.try_add(error)
         }
     }
 
@@ -456,25 +441,7 @@ impl Csum {
         Ok(sums)
     }
 
-    /// The exact sums of a re-summing helper written once over [`Accumulator`]: `fast`
-    /// its result with compensated sums, `slow` the same helper over [`Exact`]
-    /// expansions — run only when a fast sum could not hold its sum exactly.
-    #[inline]
-    pub fn settle<const K: usize>(fast: [Csum; K], slow: impl FnOnce() -> [Exact; K]) -> [Self; K] {
-        if fast.iter().all(Csum::is_exact) {
-            return fast;
-        }
-        let slow = slow();
-        std::array::from_fn(|k| {
-            if fast[k].exact {
-                fast[k]
-            } else {
-                Self::from_exact(&slow[k])
-            }
-        })
-    }
-
-    /// Budgeted counterpart of [`settle`](Self::settle): returns `fast` when every
+    /// Budgeted settlement of `K` compensated sums: returns `fast` when every
     /// sum is already exact, otherwise initializes `K` [`ExactExpansion`] accumulators
     /// under `budget`, populates them via `slow`, and reads canonical [`Csum`] words
     /// under the same budget.
@@ -505,13 +472,14 @@ impl Csum {
     }
 
     /// Read the rounded value and its remainder from an expansion.
-    pub fn from_exact(expansion: &Exact) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_exact(expansion: &Exact) -> Self {
         let (sum, comp, exact) = expansion.csum_words();
         Self { sum, comp, exact }
     }
 
     /// Read the rounded value and its remainder from a budgeted expansion.
-    pub fn try_from_exact(expansion: &ExactExpansion<'_>) -> Result<Self, SpillExhausted> {
+    fn try_from_exact(expansion: &ExactExpansion<'_>) -> Result<Self, SpillExhausted> {
         let (sum, comp, exact) = expansion.try_csum_words()?;
         Ok(Self { sum, comp, exact })
     }
@@ -866,81 +834,6 @@ pub fn centred(n: f64, (sa, ka): (&Csum, f64), (sb, kb): (&Csum, f64), sum_dd: &
 pub fn square_terms(x: f64) -> [f64; 3] {
     let (h, l) = two_prod(x, x);
     [x, h, l]
-}
-
-/// `2⁻⁴⁰`: below this fraction of its terms' magnitude a co-moment estimate is too
-/// close to cancellation to trust, and [`comoment`] computes it exactly.
-const COMOMENT_FILTER: f64 = 1.0 / 1_099_511_627_776.0;
-
-/// `n·Σab − Σa·Σb` over a window of `n` rows — `n²` times its co-moment `Σ(a − ā)(b −
-/// b̄)` (with `a = b`, `n²` times its sum of squared deviations) — from the window's
-/// exact sums: `a` and `b` the canonical words of `Σa` and `Σb` ([`Csum::words`]; an
-/// exact constant `c` is `(c, 0)`), and `Σab` as the total of `sab` (the products' sums
-/// split as [`two_prod`] splits each product, or one exact sum).
-///
-/// The raw moments cancel: at a common offset of `12345` a variance of `1e-12` is lost
-/// in rounding entirely. So the difference is formed from the sums' canonical words
-/// ([`Csum::words`]): the high words' difference rounded once by FMA, plus the
-/// low-order terms — within an ulp of itself plus `~2⁻¹⁰⁴` of the terms' magnitude —
-/// and returned when it clears that magnitude by `2⁴⁰` (then it is within an ulp or
-/// two of the exact value, and its sign is exact). Closer to cancellation it
-/// is computed exactly, as an [`Exact`] sum of every partial product: a window whose
-/// `a` or `b` is constant gives exactly `0`, never rounding noise. A function of the
-/// exact sums only, so every path that reaches a window reads the same bits.
-#[inline(always)]
-pub fn comoment(n: f64, a: (f64, f64), b: (f64, f64), sab: &[Csum]) -> f64 {
-    ordinary(try_comoment(n, a, b, sab, None))
-}
-
-#[inline(always)]
-pub fn try_comoment(
-    n: f64,
-    a: (f64, f64),
-    b: (f64, f64),
-    sab: &[Csum],
-    budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    let (ah, al) = a;
-    let (bh, bl) = b;
-    let (ph, mut pl) = sab[0].words();
-    for s in &sab[1..] {
-        pl += s.value(); // the products' rounding errors: low-order already
-    }
-    // `n·ph − ah·bh` rounded once (FMA: `n·ph` exact inside it; `ah·bh` split exactly),
-    // then the low-order terms, each a `2⁻⁵²` fraction of the magnitude, rounded apart.
-    let (p2, e2) = two_prod(ah, bh);
-    let head = n.mul_add(ph, -p2);
-    let est = head + ((n * pl - e2) - ah.mul_add(bl, al * bh));
-    if est.abs() > (n * ph).abs().max(p2.abs()) * COMOMENT_FILTER {
-        return Ok(est);
-    }
-    try_comoment_exact(n, a, b, sab, budget)
-}
-
-#[cold]
-fn try_comoment_exact(
-    n: f64,
-    (ah, al): (f64, f64),
-    (bh, bl): (f64, f64),
-    sab: &[Csum],
-    budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    let mut exact = ExactExpansion::with_budget(budget);
-    for (h, l) in sab.iter().map(Csum::words) {
-        for w in [h, l] {
-            let (p, e) = two_prod(n, w);
-            exact.try_add(p)?;
-            exact.try_add(e)?;
-        }
-    }
-    for x in [ah, al] {
-        for y in [bh, bl] {
-            let (p, e) = two_prod(-x, y);
-            exact.try_add(p)?;
-            exact.try_add(e)?;
-        }
-    }
-    Ok(exact.try_csum_words()?.0)
 }
 
 impl Accumulator for Exact {

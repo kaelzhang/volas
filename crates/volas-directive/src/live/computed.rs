@@ -33,9 +33,36 @@ impl ComputedMeta {
 
     pub(super) fn retained_bytes(&self) -> u128 {
         self.state_bytes()
-            .saturating_add(self.checkpoint.as_ref().map_or(0, |cp| cp.allocated_bytes()))
-            .saturating_add(self.pending.as_ref().map_or(0, |cp| cp.allocated_bytes()))
+            .saturating_add(self.checkpoint.as_ref().map_or(0, |cp| cp.retained_bytes()))
+            .saturating_add(self.pending.as_ref().map_or(0, |cp| cp.retained_bytes()))
             .saturating_add(self.anchors.retained_bytes())
+    }
+
+    pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
+        let mut owned = if self.anchors.forked_state & Anchors::FORKED_ENDPOINTS != 0 {
+            0
+        } else {
+            match (self.state.as_ref(), self.state_before_last.as_ref()) {
+                (Some(a), Some(b)) if a.same_allocation(b) => a.charged_state_bytes(budget),
+                (Some(a), Some(b)) => a
+                    .charged_state_bytes(budget)
+                    .saturating_add(b.charged_state_bytes(budget)),
+                (Some(a), None) | (None, Some(a)) => a.charged_state_bytes(budget),
+                (None, None) => 0,
+            }
+        };
+        if self.anchors.forked_state & Anchors::FORKED_CHECKPOINTS == 0 {
+            if let Some(cp) = &self.checkpoint {
+                owned = owned.saturating_add(cp.charged_state_bytes(budget));
+            }
+            if let Some(cp) = &self.pending {
+                owned = owned.saturating_add(cp.charged_state_bytes(budget));
+            }
+        }
+        if self.anchors.forked_state & Anchors::FORKED_ANCHORS == 0 {
+            owned = owned.saturating_add(self.anchors.charged_state_bytes(budget));
+        }
+        owned
     }
 
     /// Invariant: `self.first_present` is always `None` or `Some(at)` with `at >= self.since`.
@@ -173,7 +200,7 @@ impl LiveFrame {
         let was_computed = self.is_computed(name);
         let promoting = !was_computed && computed.is_some();
         let anchors = if promoting {
-            self.prepare_raw_history_for_promotion(name, values.is_none())?
+            self.prepare_raw_history_for_promotion(name, values.is_none(), budget)?
         } else {
             if let Some(col) = &values {
                 self.check_lead_dtype(name, col)?;
@@ -243,7 +270,9 @@ impl LiveFrame {
             (Some(_), _, _) => Some(self.origin),
             (None, Some(_), _) => Some(self.origin),
             (_, _, Some(col)) if column.dtype() != col.dtype()
-                && (protected_rows != 0 || lossless_widening(column.dtype(), col.dtype())) =>
+                && (protected_rows != 0
+                    || lossless_widening(column.dtype(), col.dtype())
+                    || same_exact_f64_to_i64_prefix(column, col, height)) =>
                 Some(self.origin + protected_rows),
             (_, _, Some(col)) if column.dtype() != col.dtype() => Some(self.changed_column_start(name)),
             (_, _, Some(col)) => (protected_rows..height).find(|&row| !same_cell(column, row, col, row))
@@ -254,7 +283,12 @@ impl LiveFrame {
 
     #[cold]
     #[inline(never)]
-    fn prepare_raw_history_for_promotion(&self, name: &str, keep_anchors: bool) -> Result<Vec<(Arc<str>, Anchors)>> {
+    fn prepare_raw_history_for_promotion(
+        &self,
+        name: &str,
+        keep_anchors: bool,
+        budget: &mut MemoryBudget,
+    ) -> Result<Vec<(Arc<str>, Anchors)>> {
         let mut frozen = Vec::new();
         for (cached, meta) in &self.computed {
             let refuse = || {
@@ -265,7 +299,7 @@ impl LiveFrame {
             if meta.checkpoint.iter().chain(&meta.pending).any(|point| point.reads_raw_column(name)) {
                 return Err(refuse());
             }
-            let anchors = meta.anchors.frozen_without_raw_column(name)?.ok_or_else(refuse)?;
+            let anchors = meta.anchors.frozen_without_raw_column(name, budget)?.ok_or_else(refuse)?;
             if keep_anchors {
                 frozen.push((Arc::clone(cached), anchors));
             }
@@ -599,7 +633,28 @@ fn lossless_widening(old: DType, new: DType) -> bool {
     old != new && Column::history_join_dtype(old, new).is_ok_and(|dtype| dtype == new)
 }
 
+fn same_exact_f64_to_i64_prefix(old: &Column, new: &Column, rows: usize) -> bool {
+    if old.dtype() != DType::F64 {
+        return false;
+    }
+    let Some(i64s) = new.as_i64() else {
+        return false;
+    };
+    (0..rows).all(|row| match (old.is_valid(row), new.is_valid(row)) {
+        (false, false) => true,
+        (true, true) => {
+            let was = old.get_f64(row);
+            let now = i64s[row];
+            was.is_finite() && was.fract() == 0.0 && (now as f64) == was
+        }
+        _ => false,
+    })
+}
+
 pub(super) fn same_protected_prefix(old: &Column, new: &Column, rows: usize) -> bool {
+    if same_exact_f64_to_i64_prefix(old, new, rows) {
+        return true;
+    }
     if old.dtype() != DType::F64 || new.dtype() != DType::F32 {
         return same_lossless_prefix(old, new, rows);
     }
@@ -656,11 +711,11 @@ mod tests {
         let mut live = LiveFrame::new(df).unwrap();
         let options = IndicatorOptions::default();
         let ast = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| live.frame().has_column(c)).unwrap();
-        crate::PreparedCache::prepare(&live, &ast, "ema:5", 0, options)
-            .unwrap()
-            .publish(&mut live)
-            .unwrap();
         let mut host = MemoryBudget::host_default();
+        crate::PreparedCache::prepare_in(&live, &ast, "ema:5", 0, options, &mut host)
+            .unwrap()
+            .publish_in(&mut live, &mut host)
+            .unwrap();
         live.compact_to(16, &mut host).unwrap();
 
         // Find a cap where self.source.rewrite succeeds (charging budget) or prepared_trimmed_lead

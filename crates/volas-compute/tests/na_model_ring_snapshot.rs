@@ -74,7 +74,7 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
     {
         let mut step = ring.step(RingRow::Last, next_words);
         let outcome = codec
-            .advance_ring(&mut step, 0, 5, &[Some(3.0)], options.window_clock, &workspace, resident)
+            .advance_scalar_ring(&mut step, 0, 5, &[Some(3.0)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), options.window_clock, &workspace, resident)
             .unwrap();
         assert_eq!(outcome, StepOutcome::Value(None));
         assert!(step.prepare());
@@ -171,7 +171,7 @@ fn acceleration_bands_admit_ring_storage_for_the_next_physical_prefix() {
                 {
                     let mut step = r.step(RingRow::Last, next_words);
                     let value = codec
-                        .advance_ring(&mut step, 0, row, &values, codec.clock(), &workspace, resident)
+                        .advance_scalar_ring(&mut step, 0, row, &values.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), codec.clock(), &workspace, resident)
                         .unwrap();
                     assert_eq!(value, StepOutcome::Value(None));
                     assert!(step.prepare());

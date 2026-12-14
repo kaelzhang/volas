@@ -1,7 +1,8 @@
 //! Window variance history-independence, subnormal single-rounding,
 //! missing/infinite state handling, exact wide means, and budgeted settlement.
 
-use volas_numeric::exact::Csum;
+use volas_numeric::exact::{certified_comoment, try_comoment, Csum, StreamMean};
+use volas_numeric::ieee::two_prod;
 use volas_numeric::wide::{Wide, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
     SlidingSumState, SlidingWideSums, UnanchoredVariance, try_repair_wide_means,
@@ -285,4 +286,225 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
     assert_eq!(settled.words().1, 2.0_f64.powi(380));
     assert!(ample.peak_bytes() > 0);
     assert_eq!(ample.live_bytes(), 0);
+}
+
+/// Independent exact `Wide` reference for `n * Σ(x_i * y_i) - (Σx_i)(Σy_i)`
+/// computed directly as `(n - 1) * Σ(x_i * y_i) - Σ_{i != j} x_i * y_j`.
+fn exact_pair_comoment_reference(xs: &[f64], ys: &[f64]) -> Wide {
+    assert_eq!(xs.len(), ys.len());
+    let n = xs.len();
+    let mut total = WideSum::default();
+    for i in 0..n {
+        let wx = Wide::of(xs[i]);
+        let wy = Wide::of(ys[i]);
+        for _ in 1..n {
+            total.try_add_float_product_bounded(wx, wy).unwrap();
+        }
+        let neg_x = -wx;
+        for (j, &y) in ys.iter().enumerate() {
+            if j != i {
+                total.try_add_float_product_bounded(neg_x, Wide::of(y)).unwrap();
+            }
+        }
+    }
+    total.compress();
+    total.try_rounded_wide().unwrap()
+}
+
+fn csum_pair_sums(xs: &[f64], ys: &[f64], budget: &SpillBudget) -> (Csum, Csum, [Csum; 2]) {
+    let sa = Csum::try_of(xs.iter().copied(), Some(budget)).unwrap();
+    let sb = Csum::try_of(ys.iter().copied(), Some(budget)).unwrap();
+    let sab_hi = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).0), Some(budget)).unwrap();
+    let sab_lo = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).1), Some(budget)).unwrap();
+    (sa, sb, [sab_hi, sab_lo])
+}
+
+#[test]
+fn certified_comoment_matches_exact_wide_and_rejects_ambiguous_inputs() {
+    let budget = SpillBudget::new(u128::MAX);
+
+    // Windows where uncertified comoment previously diverged by 1 ULP from exact Wide.
+    let windows: &[(&[f64], &[f64])] = &[
+        (
+            &[-1.0097044625054918, 6.233922602257573, -4.221156691534134, -1.8756354892435487],
+            &[-1.0097044625054918, 6.233922602257573, -4.221156691534134, -1.8756354892435487],
+        ),
+        (
+            &[7.0245171401016115, -1.1170032310881406, -2.193103746002607],
+            &[7.0245171401016115, -1.1170032310881406, -2.193103746002607],
+        ),
+        (
+            &[
+                0.0012252752846631397,
+                0.00824217894655703,
+                0.002639876207718597,
+                0.00516939650526489,
+                0.0034225159321032736,
+            ],
+            &[
+                0.0012252752846631397,
+                0.00824217894655703,
+                0.002639876207718597,
+                0.00516939650526489,
+                0.0034225159321032736,
+            ],
+        ),
+        (
+            &[
+                0.00235936724752173,
+                0.006606883830765003,
+                0.010522552024461923,
+                0.0033813497816169054,
+                0.0018869027092323879,
+            ],
+            &[
+                0.002981156142889791,
+                0.010575855473423344,
+                0.0010943559617955134,
+                0.006776839788485514,
+                0.006773674460540916,
+            ],
+        ),
+    ];
+    for (idx, &(xs, ys)) in windows.iter().enumerate() {
+        let (sa, sb, sab) = csum_pair_sums(xs, ys, &budget);
+        let expected = exact_pair_comoment_reference(xs, ys).value();
+        let n = xs.len() as f64;
+        if let Some(got) = certified_comoment(n, sa.words(), sb.words(), &sab) {
+            assert_eq!(got.to_bits(), expected.to_bits(), "window {idx}: certified mismatch");
+        }
+        let exact_got = try_comoment(n, sa.words(), sb.words(), &sab, Some(&budget)).unwrap();
+        assert_eq!(exact_got.to_bits(), expected.to_bits(), "window {idx}: try_comoment mismatch");
+    }
+
+    // Exact positive and negative hand-computed comoments certify directly.
+    assert_eq!(
+        certified_comoment(2.0, (3.0, 0.0), (5.0, 0.0), &[Csum::from_parts(10.0, 0.0, true)]),
+        Some(5.0)
+    );
+    assert_eq!(
+        certified_comoment(2.0, (3.0, 0.0), (5.0, 0.0), &[Csum::from_parts(4.0, 0.0, true)]),
+        Some(-7.0)
+    );
+
+    // Near-midpoint inputs (positive and negative) must return None so exact fallback decides.
+    let half_ulp = 2.0_f64.powi(-53);
+    assert_eq!(
+        certified_comoment(1.0, (0.0, 0.0), (0.0, 0.0), &[Csum::from_parts(1.0, half_ulp, true)]),
+        None
+    );
+    assert_eq!(
+        certified_comoment(
+            1.0,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            &[Csum::from_parts(1.0, half_ulp, true), Csum::from_parts(-2.0_f64.powi(-105), 0.0, true)],
+        ),
+        None
+    );
+    assert_eq!(
+        certified_comoment(1.0, (0.0, 0.0), (0.0, 0.0), &[Csum::from_parts(-1.0, -half_ulp, true)]),
+        None
+    );
+
+    // Non-exact, non-finite, empty, constant, and underflowing inputs must return None.
+    assert_eq!(certified_comoment(2.0, (1.0, 0.0), (1.0, 0.0), &[]), None);
+    assert_eq!(
+        certified_comoment(2.0, (1.0, 0.0), (1.0, 0.0), &[Csum::from_parts(2.0, 0.0, false)]),
+        None
+    );
+    assert_eq!(
+        certified_comoment(f64::NAN, (1.0, 0.0), (1.0, 0.0), &[Csum::from_parts(2.0, 0.0, true)]),
+        None
+    );
+    assert_eq!(
+        certified_comoment(2.0, (2.0, 0.0), (2.0, 0.0), &[Csum::from_parts(2.0, 0.0, true)]),
+        None
+    );
+    assert_eq!(
+        certified_comoment(2.0, (1e-200, 0.0), (1e-200, 0.0), &[Csum::from_parts(1e-200, 0.0, true)]),
+        None
+    );
+
+    // Mixed-magnitude sweep across positive (x == y) and signed (x != y) windows.
+    let mut state = 0xa076_1d64_78bd_642f_u64;
+    let mut next_f64 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mant = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        mant * 2.0 - 1.0
+    };
+    let exps = [-60i32, -20, -5, 0, 5, 20, 60];
+    let mut certified_hits = 0usize;
+    for w in [2usize, 3, 5, 7] {
+        for trial in 0..40 {
+            let mut xs = Vec::with_capacity(w);
+            let mut ys = Vec::with_capacity(w);
+            for k in 0..w {
+                let ex = exps[(trial + k) % exps.len()];
+                let ey = exps[(trial * 3 + k) % exps.len()];
+                xs.push(next_f64() * 2.0_f64.powi(ex));
+                ys.push(if trial % 2 == 0 { xs[k] } else { next_f64() * 2.0_f64.powi(ey) });
+            }
+            let (sa, sb, sab) = csum_pair_sums(&xs, &ys, &budget);
+            if sa.is_exact() && sb.is_exact() && sab.iter().all(Csum::is_exact) {
+                if let Some(got) = certified_comoment(w as f64, sa.words(), sb.words(), &sab) {
+                    let expected = exact_pair_comoment_reference(&xs, &ys).value();
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.to_bits(),
+                        "w={w} trial={trial}: certified_comoment diverged from exact Wide"
+                    );
+                    certified_hits += 1;
+                }
+            }
+        }
+    }
+    assert!(certified_hits > 0, "expected certified_comoment fast path to certify ordinary windows");
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
+    // 18 non-overlapping dyadic terms force ExactExpansion to spill past 16 inline words.
+    let terms: [f64; 18] = std::array::from_fn(|i| 2.0_f64.powi(-500 + (i as i32) * 55));
+
+    let tight = SpillBudget::new(0);
+    let mut tight_mean = StreamMean::<18>::new();
+    let mut hit_exhausted = false;
+    for &x in &terms {
+        match tight_mean.try_push(x, Some(&tight)) {
+            Ok(()) => {}
+            Err(SpillExhausted) => {
+                hit_exhausted = true;
+                break;
+            }
+        }
+    }
+    assert!(hit_exhausted, "expected StreamMean::<18>::try_push to exhaust zero SpillBudget");
+    assert_eq!(tight_mean.mean(), None, "failed try_push must leave window state unchanged");
+    assert_eq!(tight.live_bytes(), 0);
+
+    let ample = SpillBudget::new(u128::MAX);
+    let mut exact_mean = StreamMean::<18>::new();
+    for &x in &terms {
+        exact_mean.try_push(x, Some(&ample)).unwrap();
+    }
+    // Exact sum is 2^435 + 2^380 + ..., so (sum / 18) = 2^430 * (16/9 + 2^-51 / 9),
+    // which rounds up by 1 ULP above 16/9 * 2^430.
+    let expected = (16.0_f64 / 9.0).next_up() * 2.0_f64.powi(430);
+    assert_eq!(exact_mean.mean().unwrap().to_bits(), expected.to_bits());
+    assert!(ample.peak_bytes() > 0);
+    assert_eq!(ample.live_bytes(), 0);
+
+    // Small fixed window (W = 3) fits inline without spilling even under a zero budget.
+    let mut small = StreamMean::<3>::new();
+    small.try_push(1.0, Some(&tight)).unwrap();
+    assert_eq!(small.mean(), None);
+    small.try_push(2.0, Some(&tight)).unwrap();
+    assert_eq!(small.mean(), None);
+    small.try_push(3.0, Some(&tight)).unwrap();
+    assert_eq!(small.mean(), Some(2.0));
+    small.try_push(4.0, Some(&tight)).unwrap();
+    assert_eq!(small.mean(), Some(3.0));
+    assert_eq!(tight.live_bytes(), 0);
 }

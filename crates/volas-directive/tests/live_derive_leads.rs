@@ -106,7 +106,7 @@ fn frame(rows: usize) -> LiveFrame {
 
 fn lead_of(df: &LiveFrame, name: &str) -> Vec<f64> {
     let n = df.lead_rows();
-    df.led(df, n)
+    df.led_in(df, n, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .frame()
         .column(name)
@@ -124,11 +124,11 @@ fn lead(df: &LiveFrame) -> Vec<f64> {
 fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
     for rows in [0, 5] {
         let mut df = frame(100);
-        df.set_data_column(
+        df.set_data_column_in(
             "open",
             Column::f64((0..100).map(|i| 1000.0 + i as f64).collect()),
             0,
-        )
+         &mut volas_core::MemoryBudget::host_default())
         .unwrap();
         let ma_open = (*parse("ma:3@open").unwrap()).clone();
         df.set_computed("ma", ma_open, reach(2, 3, 2, History::Window))
@@ -151,12 +151,12 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
         let n = tail.lead_rows();
         assert_eq!(&lead(&tail)[n - 3..], &[87.0, 88.0, 89.0]);
         assert_eq!(&lead_of(&tail, "open")[n - 3..], &[1087.0, 1088.0, 1089.0]);
-        df.set_data_column("open", Column::f64(vec![0.0; 100]), 0)
+        df.set_data_column_in("open", Column::f64(vec![0.0; 100]), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         drop(df);
-        tail.set_data_column("open", Column::f64(vec![7.0; rows]), 0)
+        tail.set_data_column_in("open", Column::f64(vec![7.0; rows]), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
-        let dropped = tail.drop_columns(&["close".into()]).unwrap();
+        let dropped = tail.drop_columns(&["close"], &mut volas_core::MemoryBudget::host_default()).unwrap();
         let dn = dropped.lead_rows();
         assert_eq!(
             &lead_of(&dropped, "open")[dn - 3..],
@@ -309,7 +309,7 @@ fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
     assert_eq!(tail.computed_resume_state("ema"), Some((&[9.0][..], 7)));
     assert_eq!(lead(&tail), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     assert_eq!(tail.lead_rows(), 7);
-    assert_eq!(tail.led(&tail, 4).unwrap().origin(), 3);
+    assert_eq!(tail.led_in(&tail, 4, &mut volas_core::MemoryBudget::host_default()).unwrap().origin(), 3);
     assert!(lead_of(&tail, "ma").iter().all(|v| v.is_nan())); // data rows only
                                                               // A one-row tail keeps no state before its only row.
     let one = df.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -325,7 +325,7 @@ fn a_tail_keeps_every_cached_column_with_its_states_and_lead() {
 #[test]
 fn a_recursion_without_a_state_keeps_its_whole_history() {
     let mut df = frame(10);
-    df.set_data_column("kcw", Column::f64(vec![0.0; 10]), 0)
+    df.set_data_column_in("kcw", Column::f64(vec![0.0; 10]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     df.set_computed("kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
         .unwrap();
@@ -341,19 +341,19 @@ fn a_recursion_without_a_state_keeps_its_whole_history() {
 #[test]
 fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
     let mut df = frame(10);
-    df.set_data_column(
+    df.set_data_column_in(
         "close",
         Column::f64((0..10).map(|i| i as f64 + 0.123456789).collect()),
         0,
-    )
+     &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     df.set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
     let tail = df.slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for col in [Column::i64(vec![7, 8, 9]), Column::f32(vec![7.5, 8.5, 9.5])] {
         let mut written = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-        written.set_data_column("close", col, 0).unwrap();
-        let led = written.led(&written, 3).unwrap();
+        written.set_data_column_in("close", col, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
+        let led = written.led_in(&written, 3, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let close = led.frame().column("close").unwrap();
         assert_eq!(
             (close.dtype(), close.to_f64_vec().unwrap()[0]),
@@ -363,7 +363,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
     let mut text = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = text.frame().column("close").unwrap().clone();
     assert!(matches!(
-        text.set_data_column("close", Column::str(vec!["a".into(); 3]), 0),
+        text.set_data_column_in("close", Column::str(vec!["a".into(); 3]), 0, &mut volas_core::MemoryBudget::host_default()),
         Err(VolasError::DType(_))
     ));
     assert!(text.frame().column("close").unwrap().equals(&before));
@@ -383,7 +383,7 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
         .unwrap();
     df.install_computed("ema:5", ema_ast(), IndicatorOptions::default(), &mut budget)
         .unwrap();
-    df.set_data_column("kcw", Column::f64(vec![0.0; 100]), 0)
+    df.set_data_column_in("kcw", Column::f64(vec![0.0; 100]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     df.set_computed("kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
         .unwrap();
@@ -401,7 +401,7 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     let tail = df.slice_rows(90, 100, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(tail.lead_rows(), 90);
     // Dropping kcw shrinks lead to what ma:3 + ema:5 need.
-    let dropped = tail.drop_columns(&["kcw".into(), "nope".into()]).unwrap();
+    let dropped = tail.drop_columns(&["kcw", "nope"], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         (
             dropped.is_computed("ema:5"),
@@ -426,10 +426,10 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     // A data column the lead does not hold takes any dtype.
     let mut added = bare.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     added
-        .set_data_column("x", Column::f64(vec![0.0; 10]), 0)
+        .set_data_column_in("x", Column::f64(vec![0.0; 10]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     added
-        .set_data_column("x", Column::str(vec!["a".into(); 10]), 0)
+        .set_data_column_in("x", Column::str(vec!["a".into(); 10]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 }
 
@@ -529,7 +529,7 @@ fn a_selection_of_a_selection_takes_its_lead_from_both() {
     assert_eq!(again.origin(), 7);
     assert_eq!(lead(&again), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let mut wide = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    wide.set_data_column("x", Column::f64(vec![1.0; 4]), 0)
+    wide.set_data_column_in("x", Column::f64(vec![1.0; 4]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let led = wide.slice_rows(1, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let x = lead_of(&led, "x");
@@ -540,16 +540,16 @@ fn a_selection_of_a_selection_takes_its_lead_from_both() {
 fn the_led_frame_puts_the_lead_rows_before_row_0() {
     let df = frame(10);
     let tail = df.slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let led = tail.led(&tail, 2).unwrap();
+    let led = tail.led_in(&tail, 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((led.origin(), led.height()), (5, 5));
     assert_eq!(
         led.frame().column("close").unwrap().to_f64_vec().unwrap(),
         vec![5.0, 6.0, 7.0, 8.0, 9.0]
     );
-    let led = tail.led(&tail, 9).unwrap();
+    let led = tail.led_in(&tail, 9, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(led.height(), 10);
     assert!(led.frame().column("ma").unwrap().to_f64_vec().unwrap()[0].is_nan());
-    assert!(df.led(&df, 3).unwrap().frame().equals(df.frame()));
+    assert!(df.led_in(&df, 3, &mut volas_core::MemoryBudget::host_default()).unwrap().frame().equals(df.frame()));
     assert_eq!(df.lead_rows(), 0);
 }
 

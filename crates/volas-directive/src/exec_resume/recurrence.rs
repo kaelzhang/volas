@@ -40,12 +40,6 @@ pub(crate) fn directive_carries_continuation(node: &Ast) -> bool {
     !matches!(node.continuation(), Continuation::None)
 }
 
-/// Single owner: whether a cached column carries continuation state across
-/// compaction, slicing, and checkpoint replay.
-pub(crate) fn carries_continuation(meta: &crate::live::ComputedMeta) -> bool {
-    meta.reach.history.recursive() || directive_carries_continuation(&meta.directive)
-}
-
 pub(crate) fn sum_kernel(period: usize) -> IndicatorKernel {
     IndicatorKernel::WindowReduction { period, reduction: Reduction::Sum }
 }
@@ -280,10 +274,10 @@ pub(crate) fn kernel(cmd: &super::BoundCommand<'_>) -> Result<Option<IndicatorKe
         },
         ("bbw", _) => IndicatorKernel::Bollinger { period: p(0), times: 2.0, line: BollLine::Width },
         ("sum", _) => sum_kernel(p(0)),
-        ("hhv", _) | ("donchian", Some("upper")) => {
+        ("hhv", _) | ("donchian", Some("upper")) | ("minmax", Some("max")) => {
             IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Max }
         }
-        ("llv", _) | ("donchian", Some("lower")) => {
+        ("llv", _) | ("donchian", Some("lower")) | ("minmax", Some("min")) => {
             IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Min }
         }
         ("var", _) => IndicatorKernel::WindowReduction { period: p(0), reduction: Reduction::Var { ddof: 0 } },

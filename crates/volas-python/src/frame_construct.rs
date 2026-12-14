@@ -121,10 +121,7 @@ impl PyDataFrame {
         let inner = self.read()?.tz_localize(Some(tzv.clone()), &mut budget).map_err(pyerr)?;
         self.derive_new_series_in(
             inner,
-            TfDerivation::Rezone(&|bars| {
-                let mut b = volas_core::MemoryBudget::host_default();
-                bars.tz_localize(Some(tzv.clone()), &mut b)
-            }),
+            TfDerivation::Rezone(&|bars, budget| bars.tz_localize(Some(tzv.clone()), budget)),
             &mut budget,
         )
     }
@@ -142,7 +139,10 @@ impl PyDataFrame {
     pub(crate) fn tz_convert(&self, tz: &Bound<'_, PyAny>) -> PyResult<PyDataFrame> {
         let tzv = tz_from_py(tz)?;
         let inner = self.read()?.tz_convert(tzv.clone()).map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Rezone(&|bars| bars.tz_convert(tzv.clone())))
+        self.derive_new_series(
+            inner,
+            TfDerivation::Rezone(&|bars, _| bars.tz_convert(tzv.clone())),
+        )
     }
 
     /// The column names, in order.
@@ -405,8 +405,18 @@ impl PyDataFrame {
             crate::frame_bounded::require_directive_declaration(&mut spec.bounds)?;
         }
         let (projected_inner, projected_tf) = if spec.time_frame.is_some() || spec.index.is_some() || spec.dtype.is_some() {
+            let mut budget = volas_core::MemoryBudget::host_default();
             let live = LiveFrame::new(inner).map_err(pyerr)?;
-            let tf = if spec.time_frame.is_some() { None } else { staged.tf.clone() };
+            let tf = if spec.time_frame.is_some() {
+                None
+            } else {
+                staged
+                    .tf
+                    .as_deref()
+                    .map(|bar| bar.try_clone(&mut budget).map(Box::new))
+                    .transpose()
+                    .map_err(pyerr)?
+            };
             (live, tf)
         } else {
             let projected = staged.derive_new_series(inner, TfDerivation::Project)?;
@@ -439,22 +449,30 @@ impl PyDataFrame {
             {
                 return source.copy();
             }
+            let mut budget = volas_core::MemoryBudget::host_default();
             let df = if spec.index.is_some() || spec.dtype.is_some() {
                 let view = source.read()?;
-                view.derive_data(Derivation::NewSeries)?
+                view.derive_data_in(Derivation::NewSeries, &mut budget)?
             } else if source.inner.window().is_some() {
                 let view = source.read()?;
-                view.derive_data(Derivation::Continue)?
+                view.derive_data_in(Derivation::Continue, &mut budget)?
             } else {
                 if spec.has_window || spec.time_frame.is_some() {
                     source.read()?;
                 }
+                source.inner.try_clone(&mut budget).map_err(pyerr)?
+            };
+            let tf = if spec.time_frame.is_some() {
+                None
+            } else {
                 source
-                    .inner
-                    .try_clone(&mut volas_core::MemoryBudget::host_default())
+                    .tf
+                    .as_deref()
+                    .map(|bar| bar.try_clone(&mut budget).map(Box::new))
+                    .transpose()
                     .map_err(pyerr)?
             };
-            (df, if spec.time_frame.is_some() { None } else { source.tf.clone() })
+            (df, tf)
         };
         Self::assemble(df, tf, spec)
     }
@@ -477,8 +495,8 @@ impl PyDataFrame {
         if !remask.iter().any(|&has_nan| has_nan) {
             return Ok(None);
         }
-        let data = view.derive_data(Derivation::NewSeries)?.into_frame();
         let mut budget = volas_core::MemoryBudget::host_default();
+        let data = view.derive_data_in(Derivation::NewSeries, &mut budget)?.into_frame();
         let columns = data.columns().iter().zip(remask).map(|(col, has_nan)| {
             if has_nan {
                 col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget).map_err(pyerr)
@@ -488,7 +506,7 @@ impl PyDataFrame {
         }).collect::<PyResult<Vec<_>>>()?;
         let inner = DataFrame::new(data.names().to_vec(), columns, Some(data.index().as_ref().clone()))
             .map_err(pyerr)?;
-        self.derive_new_series(inner, TfDerivation::Relabel).map(Some)
+        self.derive_new_series_in(inner, TfDerivation::Relabel, &mut budget).map(Some)
     }
 
     /// Assemble a derived frame with explicit labels, dtype and lifecycle settings.
