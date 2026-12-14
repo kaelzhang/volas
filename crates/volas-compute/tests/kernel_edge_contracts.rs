@@ -97,7 +97,7 @@ fn diff_positions_clock_ignores_isolated_nan_like_change() {
 
 #[test]
 fn bollinger_resume_refuses_tight_recovery_budget() {
-    // 24 non-overlapping binades force WideSum spill inside try_window_shifted_mean_std_in.
+    // 24 non-overlapping binades force spill in the wide Bollinger moment recovery.
     let mut vals = Vec::with_capacity(24);
     for k in 0..24 {
         vals.push(2.0_f64.powi(k * 60 - 700));

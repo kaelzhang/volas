@@ -1,4 +1,4 @@
-"""Systematic audit — conversion and interchange (boundary): the export surface.
+"""Export across output representations, dtypes, and missing-value states.
 
   Series.to_list / Series.to_numpy / __array__ / DataFrame.to_numpy
 
@@ -24,13 +24,13 @@ import numpy as np
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 _NO_NA = ("N0", "N4")  # dense, single — present values, nothing missing
 
 
 def _present_values(d: str, n: str):
-    """The non-NA values, in order, that audit_dims.series(d, n) carries."""
+    """The non-NA values, in order, that matrix_dims.series(d, n) carries."""
     p = A._PRESENT[d]
     return {
         "N0": [p[0], p[1], p[2]],

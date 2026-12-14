@@ -2,7 +2,9 @@
 //! language-neutral error wording tests for `volas-directive::live`.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
+use volas_core::index::Label;
+use volas_core::materialization::MemoryReservation;
+use volas_core::{CellWrite, Column, DataFrame, Index, IndexKind, MemoryBudget, VolasError};
 use volas_directive::live::{
     BoundRejectionKind, CachePublication, CacheStates, Checkpoint, ServiceError,
     ANCHOR_CHUNK_POINTS, ANCHOR_SPACING,
@@ -216,19 +218,20 @@ fn bounded_and_anchor_publish_enforce_tight_budget_with_real_cap() {
     let node = bind_live_frame(&live, &parse("ema:2").unwrap()).unwrap();
     let mut host = MemoryBudget::host_default();
     live.install_computed("ema:2", node, options, &mut host).unwrap();
+    let installed = host.committed();
+    let derived = live.drop_columns(&[], &mut host).unwrap();
+    assert_eq!(host.committed() - installed, derived.retained_bytes());
+    drop(derived);
+    assert_eq!(host.committed(), installed);
     live.compact_to(550, &mut host).unwrap();
 
-    let fresh_df = DataFrame::new(
-        vec!["close".into()],
-        vec![live.frame().column("close").unwrap().clone()],
-        None,
-    )
-    .unwrap();
+    let fresh_df = DataFrame::new(vec!["close".into()],
+        vec![live.frame().column("close").unwrap().clone()], None).unwrap();
     let mut fresh_live = LiveFrame::new(fresh_df).unwrap();
     let fresh_node = bind_live_frame(&fresh_live, &parse("ema:2").unwrap()).unwrap();
-    PreparedCache::prepare(&fresh_live, &fresh_node, "ema:2", 0, options)
+    PreparedCache::prepare_in(&fresh_live, &fresh_node, "ema:2", 0, options, &mut host)
         .unwrap()
-        .publish(&mut fresh_live)
+        .publish_in(&mut fresh_live, &mut host)
         .unwrap();
     let tail = fresh_live.frame().column("ema:2").unwrap().clone();
     let anchor = fresh_live
@@ -240,7 +243,7 @@ fn bounded_and_anchor_publish_enforce_tight_budget_with_real_cap() {
     let anchor_binding = live
         .checkpoint_binding(binding_key.clone().into(), options, 50, 50 + anchor.at + 1)
         .unwrap();
-    let anchor_cp = Checkpoint::with_state(anchor_binding, anchor.state.clone().unwrap()).unwrap();
+    let anchor_cp = Checkpoint::with_state_in(anchor_binding, anchor.state.clone().unwrap(), &mut host).unwrap();
     let source_binding = Some(live.checkpoint_binding(binding_key.into(), options, 50, 600).unwrap());
 
     let publish_cap = tail.allocated_bytes() as u64 + 16;
@@ -514,8 +517,7 @@ fn append_rows_fast_path_tracks_cached_columns_bitmap_index_and_widening_with_ze
 
 #[test]
 fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
-    // 1. Tight-budget test (< 2.1x retained, no false refusal) + zero-slack behavioral gate
-    //    proving zero +128 fudge constant in estimate_append_retained_upper.
+    // A sole-owner last-row fold fits at the exact size of its data and labels.
     let n = 100_001_usize;
     let idx = volas_core::Index::new(
         None,
@@ -529,8 +531,7 @@ fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
     )
     .unwrap();
     let mut live = LiveFrame::new(base).unwrap();
-    let exact_retained = live.retained_bytes();
-    let cap = exact_retained as u64;
+    let cap = (n * (size_of::<f64>() + size_of::<i64>())) as u64;
     let mut exact_budget = MemoryBudget::with_cap(Some(cap));
     let fold_idx = volas_core::Index::new(
         None,
@@ -543,14 +544,13 @@ fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
         Some(fold_idx),
     )
     .unwrap();
-    // Sole-owner in-place last-row fold needs 0 extra bytes; any +128 fudge would fail at cap == retained.
     live.append_folded(&fold_row, true, &mut exact_budget).unwrap();
     assert_eq!(exact_budget.committed(), live.retained_bytes());
     assert_eq!(live.frame().column("close").unwrap().get_f64(n - 1), 999_999.0);
     drop(live);
     assert_eq!(exact_budget.committed(), 0);
 
-    // 2. 4-shared-Arc-column CoW split (0 shortfall).
+    // Four columns sharing one buffer still admit each copy when they diverge.
     let shared_col = Column::f64((0..256).map(|i| i as f64).collect());
     let shared_idx = volas_core::Index::new(
         None,
@@ -581,7 +581,7 @@ fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
         "4 split f64 columns must charge at least 3 newly split buffers"
     );
 
-    // 3. Cross-budget rollback preserves B1.committed().
+    // A refused append on another budget preserves the original reservation.
     let b1_before = cow_budget.committed();
     let mut b2 = MemoryBudget::with_cap(Some(256));
     let big_tail_idx = volas_core::Index::new(
@@ -608,7 +608,7 @@ fn append_folded_tight_budget_cow_split_and_cross_budget_rollback() {
 }
 
 #[test]
-fn unbounded_and_sliced_recursive_install_rebind_preserves_proofs_and_siblings() {
+fn unbounded_and_sliced_recursive_rebind_preserves_proofs_and_siblings() {
     let options = IndicatorOptions::default();
     let mut budget = MemoryBudget::host_default();
     let i64_vals: Vec<i64> = (1..=12).collect();
@@ -627,7 +627,7 @@ fn unbounded_and_sliced_recursive_install_rebind_preserves_proofs_and_siblings()
         .unwrap();
     sliced.refresh_cached(None, &mut budget).unwrap();
     assert!(!sliced.has_stale_computed(), "single refresh on sliced frame must leave 0 stale columns");
-    assert!(sliced.continuation().is_ok(), "sliced continuation() must succeed after Install rebind");
+    assert!(sliced.continuation().is_ok(), "sliced continuation() must succeed after rebind");
 
     // Unbounded frame with both ema:3 and ma:3 after close i64 -> f64.
     live.set_data_column_in("close", Column::f64(f64_vals.clone()), 0, &mut budget)
@@ -636,10 +636,10 @@ fn unbounded_and_sliced_recursive_install_rebind_preserves_proofs_and_siblings()
     assert!(!live.has_stale_computed(), "single refresh_cached(None) must leave 0 stale columns");
     assert!(
         live.stale_computed_columns(None).is_empty(),
-        "sibling columns must not be invalidated by Install rebind"
+        "sibling columns must not be invalidated by rebind"
     );
     live.continuation()
-        .expect("continuation() must succeed after Install rebind (no missing source proof)");
+        .expect("continuation() must succeed after rebind (no missing source proof)");
 
     let oracle_df = close_df(&f64_vals);
     for expr in ["ema:3", "ma:3"] {
@@ -772,25 +772,229 @@ fn append_rows_in_enforces_budget_on_lossless_conversion() {
 
 #[test]
 fn append_folded_in_enforces_budget_on_tail_lossless_conversion() {
-    let base_idx = volas_core::Index::new(None, volas_core::IndexKind::Int64(vec![0, 1, 2, 3].into())).unwrap();
-    let base = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0, 4.0, 6.0, 8.0])], Some(base_idx)).unwrap();
-    let mut live = LiveFrame::new(base).unwrap();
-    let incoming_idx = volas_core::Index::new(None, volas_core::IndexKind::Int64((3..1028).collect::<Vec<i64>>().into())).unwrap();
-    let incoming = DataFrame::new(vec!["close".into()], vec![Column::i64((10..1035).collect())], Some(incoming_idx)).unwrap();
-    let same_dtype = DataFrame::new(
-        vec!["close".into()],
-        vec![Column::f64((10..1035).map(|v| v as f64).collect())],
-        Some(incoming.index().as_ref().clone()),
-    )
-    .unwrap();
-    let mut measure = MemoryBudget::host_default();
+    let labelled = |labels: std::ops::Range<i64>, col| DataFrame::new(vec!["close".into()], vec![col],
+        Some(Index::new(None, IndexKind::Int64(labels.collect::<Vec<_>>().into())).unwrap())).unwrap();
+    let mut live = LiveFrame::new(labelled(0..4, Column::f64(vec![2.0, 4.0, 6.0, 8.0]))).unwrap();
+    let incoming = labelled(3..1028, Column::i64((10..1035).collect()));
+    let same_dtype = labelled(3..1028, Column::f64((10..1035).map(|v| v as f64).collect()));
+    let cap = (2 * 1028 * size_of::<i64>() + 4096) as u64;
+    let mut measure = MemoryBudget::with_cap(Some(cap));
     let mut probe = live.try_clone(&mut MemoryBudget::host_default()).unwrap();
     probe.append_folded(&same_dtype, true, &mut measure).unwrap();
-    let cap = (measure.committed() as u64).saturating_add(4096);
     let mut tight = MemoryBudget::with_cap(Some(cap));
     let err = live.append_folded(&incoming, true, &mut tight).expect_err("tail lossless conversion in append_folded must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");
     assert_eq!(tight.committed(), 0, "refused append_folded must not leak budget");
     assert_eq!(live.frame().height(), 4, "frame height must stay unchanged");
     assert_eq!(live.frame().column("close").unwrap().get_f64(3), 8.0);
+}
+
+fn leave_headroom(budget: &mut MemoryBudget, bytes: u128) -> MemoryReservation {
+    let held = budget.remaining() - bytes;
+    MemoryReservation::try_reserve(budget, 1, held, "held buffer").unwrap()
+}
+
+#[test]
+fn spare_float_capacity_admits_appends_without_reserving_the_column_again() {
+    let mut values = Vec::with_capacity(4098);
+    values.resize(4096, 1.0);
+    let mut live = LiveFrame::new(DataFrame::new(
+        vec!["close".into()], vec![Column::f64(values)], None,
+    ).unwrap()).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(100_000));
+    let expected = (4098 * size_of::<f64>()) as u128;
+    live.append_rows(&close_df(&[]), &mut budget).unwrap();
+    assert_eq!(budget.committed(), expected);
+    live.append_rows_with_tf(&close_df(&[2.0]), None, &mut budget).unwrap();
+    let ballast = leave_headroom(&mut budget, 0);
+    live.append_rows(&close_df(&[3.0]), &mut budget).unwrap();
+    assert_eq!(budget.committed(), expected + ballast.bytes());
+    assert_eq!(&live.frame().column("close").unwrap().as_f64().unwrap()[4095..], &[1.0, 2.0, 3.0]);
+}
+
+#[test]
+fn fulfilled_write_does_not_label_the_next_append_as_a_write() {
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(close_df(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    let ast = bind_live_frame(&live, &parse("ma:2").unwrap()).unwrap();
+    live.install_computed("ma:2", ast, IndicatorOptions::default(), &mut budget).unwrap();
+    live.apply_cell_writes(vec![CellWrite { col: 0, rows: vec![1], values: Column::f64(vec![8.0]) }], &mut budget).unwrap();
+    assert_eq!(live.stale_cause(), Some("a column write"));
+    live.refresh_cached(None, &mut budget).unwrap();
+    assert_eq!(live.frame().column("ma:2").unwrap().get_f64(2), 5.5);
+    assert_eq!(live.stale_cause(), None);
+    live.append_rows(&close_df(&[5.0]), &mut budget).unwrap();
+    assert_eq!(live.stale_cause(), Some("an append"));
+}
+
+#[test]
+fn duplicate_install_updates_metadata_through_the_install_path() {
+    let mut budget = MemoryBudget::host_default();
+    let mut live = LiveFrame::new(close_df(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    let options = IndicatorOptions::default();
+    let ast = bind_live_frame(&live, &parse("ma:2").unwrap()).unwrap();
+    live.install_computed("ma:2", ast.clone(), options, &mut budget).unwrap();
+    let key: std::sync::Arc<str> = live.computed_binding_key("ma:2").unwrap().into();
+    let mut reach = volas_directive::lookback::reach(&ast);
+    reach.lookback += 1;
+    let values = live.frame().column("ma:2").unwrap().clone();
+    let source = live.checkpoint_binding(key.clone(), options, 0, 4).unwrap();
+    live.publish_computed_in("ma:2", CachePublication::Install {
+        values, directive: ast, reach, states: [None, None], anchors: Vec::new(),
+        options, binding_key: key.clone(), source_binding: Some(source.clone()),
+    }, &mut budget).unwrap();
+    assert_eq!(live.computed_binding_key("ma:2"), Some(key.as_ref()));
+    assert!(live.proves_checkpoint(&source));
+    live.append_rows(&close_df(&[5.0]), &mut budget).unwrap();
+    assert_eq!(live.stale_computed_columns(Some("ma:2"))[0].reach.lookback, reach.lookback);
+}
+
+#[test]
+fn cell_writes_admit_the_source_directory_and_preserve_refused_batches() {
+    use volas_directive::live::GenerationSpan;
+
+    let rows = |start: usize, end: usize| DataFrame::new(
+        vec!["close".into(), "volume".into()],
+        vec![Column::f64((start..end).map(|i| 100.0 + (i % 7) as f64).collect()),
+             Column::f64((start..end).map(|i| 1000.0 + i as f64).collect())],
+        None,
+    ).unwrap();
+    // Both rewrites reserve three span slots plus the shared vector owner.
+    let directory = (3 * size_of::<GenerationSpan>() + size_of::<Vec<GenerationSpan>>()
+        + 2 * size_of::<usize>()) as u128;
+    for bounded in [false, true] {
+        let mut refused = false;
+        let mut accepted = false;
+        for free in (0..=4096_u128).step_by(8) {
+            let mut budget = MemoryBudget::with_cap(Some(16_384));
+            let (mut live, col, row) = if bounded {
+                let mut live = LiveFrame::bounded(rows(0, 16), 3, &["ma:5"],
+                    IndicatorOptions::default(), &mut budget).unwrap();
+                for row in 16..19 {
+                    live.append_rows(&rows(row, row + 1), &mut budget).unwrap();
+                }
+                assert!(live.has_stale_computed());
+                let (start, visible) = live.logical_range();
+                (live, 1, start + visible - 2)
+            } else {
+                let mut live = LiveFrame::new(close_df(&(0..50).map(f64::from).collect::<Vec<_>>())).unwrap();
+                live.append_rows(&close_df(&[]), &mut budget).unwrap();
+                live.compact_to(36, &mut budget).unwrap();
+                live.append_rows(&close_df(&[0.0]), &mut budget).unwrap();
+                (live, 0, 18)
+            };
+            let start = live.logical_range().0;
+            let before_values = col_opt_f64(&live.frame().columns()[col]);
+            let before_data = live.frame().allocated_bytes();
+            let before = live.retained_bytes();
+            assert_eq!(budget.committed(), before);
+            let ballast = leave_headroom(&mut budget, free);
+            let result = if bounded {
+                live.write_cells_with_tf(vec![(col, vec![row - start], Column::f64(vec![777.0]))], None, &mut budget).map(drop)
+            } else {
+                live.apply_cell_writes(vec![CellWrite { col, rows: vec![row], values: Column::f64(vec![777.0]) }], &mut budget)
+            };
+            match result {
+                Err(VolasError::Memory(_)) => {
+                    refused = true;
+                    assert_eq!(col_opt_f64(&live.frame().columns()[col]), before_values);
+                    assert_eq!(live.frame().allocated_bytes(), before_data);
+                    assert_eq!(live.retained_bytes(), before);
+                    assert_eq!(budget.committed(), before + ballast.bytes());
+                }
+                Ok(()) => {
+                    accepted = true;
+                    let mut expected = before_values;
+                    expected[row] = Some(777.0);
+                    assert_eq!(col_opt_f64(&live.frame().columns()[col]), expected);
+                    let bytes = live.frame().allocated_bytes() + (before - before_data) + directory;
+                    assert_eq!(live.retained_bytes(), bytes);
+                    assert_eq!(budget.committed(), bytes + ballast.bytes());
+                    break;
+                }
+                Err(err) => panic!("unexpected cell-write error at {free} bytes of headroom: {err}"),
+            }
+        }
+        assert!(refused && accepted, "bounded={bounded}");
+    }
+}
+
+#[test]
+fn tracked_growth_and_assignment_charge_only_coexisting_new_buffers() {
+    const N: usize = 4096;
+    let input = |from: usize, len: usize| DataFrame::new(
+        ["close", "open", "high", "low", "volume"].map(str::to_owned).to_vec(),
+        (0..5).map(|col| Column::f64((from..from + len).map(|row| (row + col) as f64).collect())).collect(),
+        Some(Index::new(None, IndexKind::Int64((from as i64..(from + len) as i64).collect::<Vec<_>>().into())).unwrap()),
+    ).unwrap();
+    for directives in [&[][..], &["ma:5", "ema:10", "mom:3"][..]] {
+        let mut budget = MemoryBudget::with_cap(Some(2_000_000));
+        let mut live = LiveFrame::new(input(0, N)).unwrap();
+        for &expr in directives {
+            let ast = bind_live_frame(&live, &parse(expr).unwrap()).unwrap();
+            live.install_computed(expr, ast, IndicatorOptions::default(), &mut budget).unwrap();
+        }
+        live.append_rows(&input(N, 0), &mut budget).unwrap();
+        // Full buffers double. The new allocation coexists with the old one.
+        // Each cached output may also need a bitmap for its new missing row.
+        let words = (2 * N * size_of::<f64>()) as u128;
+        let mask = (2 * N / 8) as u128 + volas_core::BUFFER_OWNER_BYTES
+            + volas_core::materialization::VALIDITY_OWNER_BYTES;
+        let headroom = (6 + directives.len() as u128) * words + directives.len() as u128 * mask;
+        let ballast = leave_headroom(&mut budget, headroom);
+        live.append_rows(&input(N, 1), &mut budget).unwrap();
+        assert_eq!(live.frame().index().allocated_bytes(), words);
+        for (i, col) in live.frame().columns()[..5].iter().enumerate() {
+            assert_eq!(col.allocated_bytes(), words);
+            assert_eq!(col.get_f64(N), (N + i) as f64);
+        }
+        assert_eq!(budget.committed(), live.retained_bytes() + ballast.bytes());
+        drop(ballast);
+        let before = budget.committed();
+        let assignment_bytes = ((N + 1) * size_of::<f64>()) as u128;
+        let ballast = leave_headroom(&mut budget, assignment_bytes);
+        live.assign_column_with_tf("tag", Column::f64(vec![42.0; N + 1]), None, &mut budget).unwrap();
+        assert_eq!(budget.committed(), before + ballast.bytes() + assignment_bytes);
+        assert_eq!(live.frame().column("tag").unwrap().as_f64().unwrap(), &[42.0; N + 1]);
+    }
+}
+
+#[test]
+fn unlabelled_folded_tails_continue_positionally_and_keep_the_folded_value() {
+    let mut budget = MemoryBudget::host_default();
+    for (seed, batch, expected) in [
+        (&[0.0, 1.0, 2.0][..], &[20.0, 3.0, 4.0][..], &[0.0, 1.0, 20.0, 3.0, 4.0][..]),
+        (&[0.0, 1.0][..], &[10.0, 2.0][..], &[0.0, 10.0, 2.0][..]),
+    ] {
+        let mut live = LiveFrame::new(close_df(seed)).unwrap();
+        live.append_folded(&close_df(batch), true, &mut budget).unwrap();
+        assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), expected);
+        assert_eq!(live.height(), expected.len());
+        for i in 0..live.height() {
+            assert_eq!(live.frame().index().label_at(i), Label::I64(i as i64));
+        }
+    }
+    for (index, mismatch) in [
+        (IndexKind::Int64(vec![4, 8].into()), IndexKind::Int64(vec![7, 9].into())),
+        (IndexKind::Datetime(vec![4, 8].into(), volas_core::Tz::Utc), IndexKind::Datetime(vec![7, 9].into(), volas_core::Tz::Utc)),
+        (IndexKind::Str(volas_core::StrBuffer::from_vec(vec!["a".into(), "c".into()])),
+         IndexKind::Str(volas_core::StrBuffer::from_vec(vec!["b".into(), "d".into()]))),
+    ] {
+        let labelled = |kind| DataFrame::new(vec!["close".into()], vec![Column::f64(vec![1.0, 2.0])],
+            Some(Index::new(None, kind).unwrap())).unwrap();
+        let mut live = LiveFrame::new(labelled(index)).unwrap();
+        assert!(matches!(live.append_folded(&labelled(mismatch), true, &mut budget), Err(VolasError::Index(_))));
+        assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[1.0, 2.0]);
+    }
+    let seed: Vec<_> = (0..61).map(f64::from).collect();
+    let mut live = LiveFrame::bounded(close_df(&seed), 24, &["ma:5", "ema:10"],
+        IndicatorOptions::default(), &mut budget).unwrap();
+    let before = live.height();
+    live.append_folded(&close_df(&[600.0, 610.0, 620.0, 630.0, 640.0]), true, &mut budget).unwrap();
+    assert_eq!(live.height(), before + 4);
+    assert_eq!(&live.frame().column("close").unwrap().as_f64().unwrap()[before - 1..],
+        &[600.0, 610.0, 620.0, 630.0, 640.0]);
+    for i in 0..live.height() {
+        assert_eq!(live.frame().index().label_at(i), Label::I64((live.origin() + i) as i64));
+    }
 }

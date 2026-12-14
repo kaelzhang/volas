@@ -46,7 +46,7 @@ fn invalid_column_write(action: usize) {
     let src = Column::i64(vec![9]);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
         0 => col.set_last_from(&src, 1),
-        _ => col.write_rows(3, &src),
+        _ => col.write_rows(3, &src, &volas_core::MemoryBudget::host_default()),
     }));
     assert!(result.is_ok(), "action {action} panicked");
     assert!(result.unwrap().is_err());

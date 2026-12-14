@@ -1,10 +1,14 @@
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{Column, DataFrame, Scalar, Validity};
 use volas_directive::{
-    exec::{capture, execute},
+    exec::{execute},
     PreparedCache,
     live::LiveFrame,
     parse,
 };
+use session::capture;
 
 #[test]
 fn missing_history_carries_a_bounded_seed_through_completion() {
@@ -18,7 +22,7 @@ fn missing_history_carries_a_bounded_seed_through_completion() {
         let longer = capture(&df, &node, 150, Default::default()).unwrap().unwrap();
         assert_eq!(state.state.as_ref().unwrap().len(), longer.state.as_ref().unwrap().len(), "{d}");
         let mut live = LiveFrame::new(df.slice_data(0, 100).unwrap()).unwrap();
-        PreparedCache::prepare(&live, &node, d, 0, Default::default()).unwrap().publish(&mut live).unwrap();
+        PreparedCache::prepare_in(&live, &node, d, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut live, &mut volas_core::MemoryBudget::host_default()).unwrap();
         for row in 100..full.len() {
             // The caller has discarded all but its latest raw rows.
             live = live.slice_rows(live.height() - 2, live.height(), &mut volas_core::MemoryBudget::host_default()).unwrap();

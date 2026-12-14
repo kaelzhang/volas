@@ -1,11 +1,11 @@
 //! Bit-exact invariance across batch, checkpoint-restore, slice, and window APIs
 //! under mixed magnitudes, 1e-17 floating-point noise, and extreme regimes.
 
-use volas_compute::metadata::{BollLine, LinregLine, MaStage};
+use volas_compute::metadata::{BollLine, LinregLine, MaKind, MaStage};
 use volas_compute::resume::{IndicatorCodec, IndicatorKernel as K, StepOutcome};
 use volas_compute::window::{WindowMetric as M, WindowRequest};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions};
+use volas_core::{Column, MemoryBudget, Reduction, ReductionOptions, VolasError};
 
 fn ws() -> volas_core::materialization::AdmittedWorkspace {
     MemoryBudget::with_cap(Some(64 << 20)).workspace("moment-invariance")
@@ -228,10 +228,9 @@ fn window_request_second_moments_are_history_independent_across_regimes() {
 
 #[test]
 fn bollinger_dense_batch_matches_step_resume_and_slice_across_mixed_magnitudes() {
-    // Exact Decimal-120 oracle for Bollinger(3, 2.0, Upper) on
-    // [-7.324560000000003e149, 0.0, 2.2162999999999924e-152]:
-    // 4.464141393610319e149 (0x5f0174ca7f96570c).
-    const EXACT_BOLL_ROW4_BITS: u64 = 0x5f01_74ca_7f96_570c;
+    // Round the exact rational comoment RN(3·Σx² − (Σx)²), divide by 9,
+    // then take the square root. Add twice that deviation to RN(Σx/3).
+    const EXACT_BOLL_ROW4_BITS: u64 = 0x5f0174ca7f96570d;
     let fixture = vec![
         7.932240000000002e149,
         0.9427719999999999,
@@ -247,12 +246,7 @@ fn bollinger_dense_batch_matches_step_resume_and_slice_across_mixed_magnitudes()
     .unwrap();
     let mut budget = MemoryBudget::with_cap(None);
     let batch = col_values(&codec.column(&[&Column::f64(fixture.clone())], 0, &mut budget).unwrap());
-    assert!(
-        batch[4].unwrap().to_bits().abs_diff(EXACT_BOLL_ROW4_BITS) <= 1,
-        "row 4 bits {:016x} vs oracle {:016x}",
-        batch[4].unwrap().to_bits(),
-        EXACT_BOLL_ROW4_BITS,
-    );
+    assert_eq!(batch[4].unwrap().to_bits(), EXACT_BOLL_ROW4_BITS);
     assert_codec_paths_agree("boll_1e150_fixture", &codec, &[fixture], true);
 
     let mut rng = XorShift64(0x2545_f491_4f6c_dd1d);
@@ -332,4 +326,256 @@ fn extreme_magnitude_batch_matches_step_resume_and_slice_for_linreg_cci_kama_t3(
     )
     .unwrap();
     assert_codec_paths_agree("t3_subnormal", &t3_codec, &[subnormal], false);
+}
+
+#[test]
+fn linear_regression_rounds_the_exact_rational_window_across_batch_slice_and_resume() {
+    let codec = IndicatorCodec::new(
+        K::LinearRegression { period: 3, line: LinregLine::Value },
+        IndicatorOptions::default(),
+    ).unwrap();
+    let assert_series = |series: Vec<f64>, expected: &[u64]| {
+        let mut budget = MemoryBudget::with_cap(None);
+        let col = Column::f64(series.clone());
+        let batch = codec.column(&[&col], 0, &mut budget).unwrap();
+        assert_eq!(expected.len(), series.len() - 2);
+        for (i, &oracle) in expected.iter().enumerate() {
+            assert!(batch.is_valid(i + 2));
+            assert_eq!(batch.get_f64(i + 2).to_bits(), oracle, "row {}", i + 2);
+        }
+        assert_codec_paths_agree("exact linear regression", &codec, &[series], true);
+    };
+
+    // Independently generated with Python Fraction.from_float. For three
+    // points the last fitted value is RN((-oldest + 2·middle + 5·newest) / 6).
+    let cases = [
+        (0x4a7f901f7371c4ca, [1e+150, 1e-150, 1.0], [
+            0x5ee6c8e44ef93f9a, 0xdf07e1219e91180a, 0xdef7346cf377fad7,
+            0x5edbd9d06bf976a6, 0xdf101e33620e5a39, 0xdf003df8d8799d2e,
+            0x5ee2dd3e4fafc163, 0x5eb97532944e4434, 0xdef9857d95f4dcb1,
+            0x5ef6609dde023c76, 0x5ef22380d677c3cb, 0xdeda119c3dc0c8e9,
+            0x5f098da316c828f0, 0xdf01b7f831f9088f, 0xdf0049608cd4a185,
+            0x5ee65a1976f2cc44, 0x5ebb7e92c92153e7, 0x5ea5fedbd41aa985,
+            0xdf02ea471dcea1c7, 0xdeedfd423d0a4720, 0x5eddfd423d0a4720,
+            0xbfd0c00000000000,
+        ]),
+        (0xdcecfb25d6ed2c8f, [1e+300, 1e-300, 1.0], [
+            0xfe0f83612cb89b21, 0x818e3bdd24918dfc, 0x817bd1f5e61bd93e,
+            0x3fe60eaaaaaaaaab, 0x3fc35aaaaaaaaaab, 0xbfc8055555555555,
+            0x3f99800000000000, 0x019133e67f02d758, 0x3fd3a2aaaaaaaaab,
+            0xfe21939332b85686, 0x7e1d064589388ee1, 0x7e1843cd7a207773,
+            0x7e246c4468ec6489, 0x7e13c90220a06165, 0xfe03c90220a06165,
+            0x3fd2000000000000, 0x3fd08aaaaaaaaaab, 0x3fc0c00000000000,
+            0x3fa6c00000000000, 0x3fa6800000000000, 0xbf96800000000000,
+            0xbfe352aaaaaaaaab,
+        ]),
+        (0x0e93f43f45a439a0, [1e+307, 1.0, 1.0], [
+            0xff4fbe90264ae184, 0xffa34ea17796bd45, 0xff8ee4358c246208,
+            0x7f7ee4358c246208, 0x3fe7e95555555555, 0xbfad2aaaaaaaaaab,
+            0xff9a489f93be263c, 0xff8506e60fcb51c9, 0xff91dff0456990ee,
+            0x7f3005419221015b, 0x7f80dadcfc680ec4, 0xff5e68caaf72cc11,
+            0xbfbef55555555555, 0x3fc4f00000000000, 0xff9709edd9ff2aff,
+            0xff826e57e198ef33, 0x7f726e57e198ef33, 0xbfd45d5555555555,
+            0x3fe8115555555555, 0xbfa8400000000000, 0xffa330f68c62344c,
+            0xff92f8004de8db64,
+        ]),
+    ];
+    for (seed, scales, expected) in cases {
+        let mut rng = XorShift64(seed);
+        let series = (0..24).map(|_| {
+            let mantissa = ((rng.next_u64() % 2047) as f64 - 1023.0) / 1024.0;
+            mantissa * scales[(rng.next_u64() % 3) as usize]
+        }).collect();
+        assert_series(series, &expected);
+    }
+    assert_series(
+        vec![
+            5.916800000000002e149, 0.353942, 4.7086200000000005e149, -6.549890000000002e149,
+            -0.60225, -4.528290000000002e149, 4.952989999999997e-151, 5.299250000000002e149,
+            -4.602160000000001e149, 1.69326e-151, -0.49766699999999997,
+        ],
+        &[0x5ef6f98d89550216, 0xdefe6980fd8fc81a, 0xdef73650ebd854dc, 0xdef4f970a6953c3a, 0xdee79c0231d27330, 0x5f0438246ae09baf, 0xdef02dbe1f6da110, 0xdef2e78f083d3064, 0x5ed7fe9abff55627],
+    );
+    assert_series(
+        vec![
+            0.47151199999999993, 0.7044159999999999, -0.660031, -2.849120000000002e306,
+            -0.75766, 6.694610000000004e306, 0.680043, 0.8865369999999999,
+        ],
+        &[0xbfd9341d61c9011f, 0xff8b0c6d5c49b92c, 0xff75a38ab03afa89, 0x7fa13dd2a9030fd2, 0x7f896c29966566a9, 0xff796c29966566a9],
+    );
+}
+
+#[test]
+fn subnormal_t3_and_adaptive_period_banks_agree_with_capture() {
+    let selectors: Vec<_> = (0..40).map(|i| if i % 2 == 0 { 2.0 } else { 3.0 }).collect();
+    for scale in [1e-316, 1e-308] {
+        let series: Vec<_> = (1..=40).map(|i| i as f64 * scale).collect();
+        let close = Column::f64(series.clone());
+        let selection = Column::f64(selectors.clone());
+        let cases: [(K, &[&Column], usize); 3] = [
+            (K::MovingAverage(MaStage::new(2, 8).unwrap()), &[&close], 6),
+            (K::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(8).unwrap() }, &[&close, &selection], 12),
+            (K::Mavp { min_period: 2, max_period: 3, matype: MaKind::from_matype(6).unwrap() }, &[&close, &selection], if scale == 1e-316 { 5 } else { 22 }),
+        ];
+        for (case, (kernel, inputs, row)) in cases.into_iter().enumerate() {
+            let codec = IndicatorCodec::new(kernel, IndicatorOptions::default()).unwrap();
+            let mut budget = MemoryBudget::with_cap(None);
+            let batch = col_values(&codec.column(inputs, 0, &mut budget).unwrap());
+            let capture = col_values(&codec.capture_pass(inputs, 0, 0..40, &[], &ws()).unwrap().values);
+            assert_eq!(
+                batch.iter().map(|x| x.map(f64::to_bits)).collect::<Vec<_>>(),
+                capture.iter().map(|x| x.map(f64::to_bits)).collect::<Vec<_>>(),
+                "case {case}, scale {scale:e}",
+            );
+            let actual = batch[row].unwrap().to_bits();
+            if case == 2 {
+                // On this monotone ramp, |net change| equals the total variation,
+                // so the adaptive coefficient is (2/3)². These bits follow the
+                // scalar EMA recurrence, starting at the last seed input.
+                let oracle = if scale == 1e-316 { 0x5fd3113 } else { 0x438cc7aa63e141 };
+                assert_eq!(actual, oracle);
+            } else {
+                // Each seeded period-2 EMA lags the ramp by half a row.
+                // Three generalized DEMA stages with v=0.7 lag by 0.45 rows.
+                // Allow the intermediate EMA rounding here. The entry-point
+                // comparison above requires exact bits for every row.
+                let expected = (row as f64 + 0.55) * scale;
+                assert!(actual.abs_diff(expected.to_bits()) <= 4);
+            }
+        }
+    }
+}
+
+#[cfg(volas_test_work)]
+#[test]
+fn bollinger_overflowing_squares_do_not_rescan_each_window() {
+    use volas_numeric::exact::work::measure_work;
+
+    const N: usize = 10_000;
+    const W: usize = 2001;
+    let high = 2.0_f64.powi(600);
+    let input = Column::f64((0..N).map(|i| if i % 2 == 0 { high } else { 1.0 }).collect());
+    let codec = IndicatorCodec::new(
+        K::Bollinger { period: W, times: 2.0, line: BollLine::Upper },
+        IndicatorOptions::default(),
+    ).unwrap();
+    let mut budget = MemoryBudget::with_cap(None);
+    let (output, work) = measure_work(48 * N, || codec.column(&[&input], 0, &mut budget).unwrap());
+    assert!(work >= W, "the wide window recovery must be counted");
+    for row in W - 1..N {
+        let high_count = if row % 2 == 0 { W.div_ceil(2) } else { W / 2 };
+        let count = W as f64;
+        // In units of 2^600, the low price is below a rounding bit.
+        // The exact comoment rounds to high_count · low_count in these units.
+        let variance = (high_count * (W - high_count)) as f64 / (count * count);
+        let expected = high * (high_count as f64 / count + 2.0 * variance.sqrt());
+        assert_eq!(output.get_f64(row).to_bits(), expected.to_bits(), "row {row}");
+    }
+}
+
+#[test]
+fn indicator_extrema_share_window_reduction_integer_admission() {
+    // This is an input-conversion contract even for extrema that would select
+    // a different row. The neighboring exact integer remains admissible.
+    let opts = IndicatorOptions::default();
+    let rounded = Column::i64(vec![0, (1_i64 << 53) + 1]);
+    let exact = Column::i64(vec![0, 1_i64 << 53]);
+    let mut budget = MemoryBudget::with_cap(None);
+    for (reduction, indicator, from, expected) in [
+        (
+            Reduction::Max,
+            volas_compute::indicators::hhv as fn(&Column, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>,
+            volas_compute::indicators::hhv_from as fn(&Column, usize, usize, IndicatorOptions, &mut MemoryBudget) -> volas_core::Result<Column>,
+            (1_i64 << 53) as f64,
+        ),
+        (Reduction::Min, volas_compute::indicators::llv, volas_compute::indicators::llv_from, 0.0),
+    ] {
+        let codec = IndicatorCodec::new(K::WindowReduction { period: 2, reduction }, opts).unwrap();
+        // The directive lowers to this WindowReduction with the same options.
+        let error = codec.column(&[&rounded], 11, &mut budget).unwrap_err();
+        assert!(matches!(error, VolasError::PrecisionLoss(_)));
+        assert_eq!(from(&rounded, 2, 11, opts, &mut budget).unwrap_err().to_string(), error.to_string());
+        assert!(matches!(indicator(&rounded, 2, opts, &mut budget), Err(VolasError::PrecisionLoss(_))));
+        let output = indicator(&exact, 2, opts, &mut budget).unwrap();
+        assert!(!output.is_valid(0));
+        assert_eq!(output.get_f64(1).to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn squeeze_channel_uses_the_certified_deviation_on_dense_and_selected_rows() {
+    use volas_compute::indicators::ttm_squeeze_on;
+    use volas_core::Validity;
+
+    let options = IndicatorOptions::default();
+    // High=1 and low=0 give a true range of 1 on every complete row.
+    // Fraction.from_float for each close in [0.1, 0.55, 0.7] gives a
+    // population deviation of 0x1.0511de5a8265fp-2 under the certified
+    // moment rounding contract. The Bollinger and Keltner widths touch.
+    let width = f64::from_bits(0x3fd0_511d_e5a8_265f);
+    for (prices, validity) in [
+        (vec![0.5, 0.1, 0.55, 0.7], vec![true, true, true, true]),
+        (vec![0.5, 0.1, 0.0, 0.0, 0.0, 0.55, 0.7], vec![true, true, false, false, false, true, true]),
+    ] {
+        let n = prices.len();
+        let mask = Validity::from_valid_iter(n, validity).unwrap();
+        let high = Column::f64_with(vec![1.0; n], mask.clone()).unwrap();
+        let low = Column::f64_with(vec![0.0; n], mask.clone()).unwrap();
+        let close = Column::f64_with(prices, mask).unwrap();
+        let mut budget = MemoryBudget::with_cap(None);
+        let touching = ttm_squeeze_on(&high, &low, &close, 3, 1.0, width, 0, options, &mut budget).unwrap();
+        let inside = ttm_squeeze_on(&high, &low, &close, 3, 1.0, width.next_up(), 0, options, &mut budget).unwrap();
+        assert!(touching.is_valid(n - 1) && inside.is_valid(n - 1));
+        assert_eq!(touching.get_f64(n - 1), 0.0);
+        assert_eq!(inside.get_f64(n - 1), 1.0);
+    }
+}
+
+#[test]
+fn commodity_channel_reads_the_same_mean_deviation_in_dense_and_borrowed_windows() {
+    let codec = IndicatorCodec::new(K::CommodityChannel { period: 3 }, IndicatorOptions::default()).unwrap();
+    let series = vec![0.0, 0.0, 3.0, 0.0, 3.0];
+    let col = Column::f64(series.clone());
+    let mut budget = MemoryBudget::with_cap(None);
+    let actual = codec.column(&[&col, &col, &col], 0, &mut budget).unwrap();
+    // For [0, 0, 3], the mean is 1, the deviation is 4/3 and
+    // the numerator is 2. CCI reads 2 / (0.015 · 4/3).
+    assert_eq!(actual.get_f64(2).to_bits(), 100.0_f64.to_bits());
+    assert_codec_paths_agree("mean absolute deviation", &codec, &[series.clone(), series.clone(), series], true);
+}
+
+#[test]
+fn sample_variance_deviation_and_error_agree_with_hand_computed_moments() {
+    use volas_core::Validity;
+
+    // With one missing value the trailing window still observes [0, 0, 3].
+    // Its mean is 1 and its squared deviations sum to 6.
+    let valid = Validity::from_valid_iter(4, [true, false, true, true]).unwrap();
+    let masked = Column::f64_with(vec![0.0, 99.0, 0.0, 3.0], valid).unwrap();
+    let dense = Column::f64(vec![0.0, 0.0, 3.0]);
+    let mut budget = MemoryBudget::with_cap(None);
+    for (metric, reduction, expected) in [
+        (M::Var(1), Reduction::Var { ddof: 1 }, 3.0),
+        (M::Std(1), Reduction::Std { ddof: 1 }, 3.0_f64.sqrt()),
+        (M::Sem(1), Reduction::Sem { ddof: 1 }, 1.0),
+    ] {
+        let request = WindowRequest::Trailing {
+            window: 4,
+            min_periods: 3,
+            center: false,
+            metric,
+            options: ReductionOptions { skipna: true, ..ReductionOptions::default() },
+        };
+        let result = request.run(&masked, None, &mut budget).unwrap();
+        assert!(result.is_valid(3));
+        assert_eq!(result.get_f64(3).to_bits(), expected.to_bits());
+
+        let codec = IndicatorCodec::new(
+            K::WindowReduction { period: 3, reduction },
+            IndicatorOptions::default(),
+        ).unwrap();
+        let pass = codec.capture_pass(&[&dense], 0, 0..3, &[], &ws()).unwrap();
+        assert!(pass.values.is_valid(2));
+        assert_eq!(pass.values.get_f64(2).to_bits(), expected.to_bits());
+    }
 }

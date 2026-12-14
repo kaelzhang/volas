@@ -370,8 +370,8 @@ assert!(matches!(err, VolasError::Value(_)));
 
 APIs that accept `&mut volas::MemoryBudget` (such as `volas::compute::window`
 functions, `volas::LiveFrame`, `volas::time::FormingBar`, and
-`volas::time::Cumulator` streaming methods) bound allocations against a ceiling
-and return `VolasError::Memory` before exceeding it:
+`volas::time::Cumulator` streaming methods) check covered allocations against
+a ceiling and return `VolasError::Memory` before exceeding it.
 
 - `MemoryBudget::host_default()` — bounds allocations by the host's physical
   memory.
@@ -380,13 +380,20 @@ and return `VolasError::Memory` before exceeding it:
 - `budget.limit()`, `budget.committed()`, and `budget.remaining()` — inspect the
   effective ceiling, currently committed bytes, and remaining capacity.
 
-In streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), `committed()`
-tracks the allocated bytes held by the live objects attached to this budget:
-each live object (including derived objects from `try_clone`, `slice_rows`,
-`bounded`, and `Cumulator::into_parts`) holds a reservation resized to its
-allocated capacity (with copy-on-write shared buffers counted conservatively
-per holder) and refunded automatically when dropped, so head compaction, period
-rollover, or dropping a derived object returns those bytes to `remaining()`.
+In streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), resident bytes
+are the allocated capacity of data and state buffers, including spare capacity
+in column, index, and continuation buffers. `committed()` tracks that capacity
+for objects attached to the budget. Each live object, including derived objects
+from `try_clone`, `slice_rows`, `bounded`, and `Cumulator::into_parts`, holds its
+own reservation. Shared copy-on-write buffers are charged conservatively at full
+capacity per holder. When head compaction or period rollover releases capacity,
+the released bytes return to `remaining()`. Dropping an object refunds its
+reservation.
+
+Fixed per-object metadata, such as directive ASTs, name tables, and
+`ComputedMeta`, falls outside the reservation. Total heap use can exceed the
+budget ceiling because it also includes those allocations.
+
 Returned detached snapshots (`Cumulator::frame`, `Cumulator::last`, and emitted
 `FormingBar` rows) check transient peak admission without leaving a permanent
 charge. Reservations are admitted before publishing state changes, so a failed

@@ -4,13 +4,18 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
+#[path = "support/session.rs"]
+mod session;
+
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::exec::{
-    capture, execute, execute_for_cache, execute_resume, execute_with_states_and_anchors,
+    execute, execute_resume, execute_with_states_and_anchors_in,
 };
+use session::execute_for_cache;
+use session::capture;
 use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::{checkpoint_at_in, parse};
 
@@ -107,7 +112,7 @@ fn cached_exec_recursive_and_marks_refuse_huge_zero_col_frame() {
     ] {
         let node = parse(expr).unwrap();
         assert_memory_error(execute_for_cache(&huge, &node, Default::default()), expr);
-        assert_memory_error(execute_with_states_and_anchors(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute_with_states_and_anchors_in(&huge, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()), expr);
     }
 
     // 2^40 rows: marks alone would be 16 GiB (below 128 GiB RAM), while output is 8 TiB.
@@ -140,7 +145,7 @@ fn cached_exec_nonrecursive_and_formulas_propagate_memory_error() {
     ] {
         let node = parse(expr).unwrap();
         assert_memory_error(execute_for_cache(&huge, &node, Default::default()), expr);
-        assert_memory_error(execute_with_states_and_anchors(&huge, &node, Default::default()), expr);
+        assert_memory_error(execute_with_states_and_anchors_in(&huge, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()), expr);
         assert_memory_error(execute(&huge, &node, Default::default()), expr);
     }
 }
@@ -156,7 +161,7 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
 
     for expr in ["ema:5@(1)", "ma:5@(1)", "avgprice@(1),(1),(1),(1)", "ma:5@(ema:5@(1))"] {
         let node = parse(expr).unwrap();
-        let state = volas_directive::exec::capture(&huge, &node, small.height(), Default::default()).unwrap().expect("small state");
+        let state = session::capture(&huge, &node, small.height(), Default::default()).unwrap().expect("small state");
         assert!(
             matches!(execute_resume(&huge, &node, &state, 20..huge.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))),
             "{expr}: resume over huge zero-column frame must decline without aborting"
@@ -165,7 +170,7 @@ fn chain_capture_and_resume_refuse_huge_zero_col_frame() {
 
     let chain = parse("ma:5@(ema:5@(1))").unwrap();
     assert!(matches!(capture(&huge, &chain, huge.height(), Default::default()), Err(VolasError::Memory(_))));
-    assert!(matches!(execute_with_states_and_anchors(&huge, &chain, Default::default()), Err(VolasError::Memory(_))));
+    assert!(matches!(execute_with_states_and_anchors_in(&huge, &chain, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(VolasError::Memory(_))));
 }
 
 #[test]
@@ -190,7 +195,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
     carried.computed[0].state_before_last = None;
     let full = LiveFrame::new(zero_col_frame(origin + 10)).unwrap();
     carried.source_history = full.continuation().unwrap().source_history;
-    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(checkpoints::binding(&full, &node, 0, origin), Vec::new()).unwrap());
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw_in(checkpoints::binding(&full, &node, 0, origin), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
 
     let base = LiveFrame::new(DataFrame::new(vec![expr.to_string()], vec![col.clone()], None).unwrap()).unwrap();
     assert_memory_error(
@@ -206,7 +211,7 @@ fn raw_warmup_checkpoint_anchor_replay_refuses_huge_zero_col_frame() {
     carried.origin = over_work;
     let full = LiveFrame::new(zero_col_frame(over_work + 10)).unwrap();
     carried.source_history = full.continuation().unwrap().source_history;
-    carried.computed[0].checkpoint = Some(Checkpoint::with_raw(checkpoints::binding(&full, &node, 0, over_work), Vec::new()).unwrap());
+    carried.computed[0].checkpoint = Some(Checkpoint::with_raw_in(checkpoints::binding(&full, &node, 0, over_work), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
     let base2 = LiveFrame::new(DataFrame::new(vec![expr.to_string()], vec![col], None).unwrap()).unwrap();
     let frame = base2
         .with_continuation(

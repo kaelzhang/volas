@@ -154,11 +154,12 @@ fn row_order_is_exact_and_missing_aware() {
 
 #[test]
 fn reduction_scalars_keep_bool_and_missing() {
-    let bools = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))]).unwrap();
+    let mut budget = crate::MemoryBudget::host_default();
+    let bools = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::Bool, Scalar::NA(DType::Bool))], &mut budget).unwrap();
     assert_eq!((bools.dtype(), bools.truth_at(0), bools.is_valid(1)), (DType::Bool, Some(true), false));
-    let mixed = Column::from_scalars(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))]).unwrap();
+    let mixed = Column::from_scalars_in_budget(&[(DType::Bool, Scalar::Bool(true)), (DType::I64, Scalar::I64(3))], &mut budget).unwrap();
     assert_eq!(mixed, Column::i64(vec![1, 3]));
-    let ints = Column::from_scalars(&[(DType::I64, Scalar::NA(DType::I64))]).unwrap();
+    let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
     assert!(!ints.is_valid(0));
 }
 

@@ -6,7 +6,7 @@
 //! - **Plan/scope charges** (`MaterializationPlan::admit`, [`BudgetScope::charge_persistent`]):
 //!   scoped to an enclosing [`BudgetScope`]. Dropping an uncommitted `BudgetScope`
 //!   refunds its plan charges automatically with zero heap allocation.
-//! - **RAII live-object reservations** ([`MemoryReservation`]): held by streaming
+//! - **RAII live-object reservations** ([`MemoryReservation`](super::MemoryReservation)): held by streaming
 //!   objects (`LiveFrame`, `FormingBar`, `Cumulator`), resized to measured resident
 //!   bytes (checking headroom before publishing), and refunded automatically on drop.
 //! - **RAII state shares** (`StateWorkspace` / `StateShare`): charged when allocated and
@@ -19,7 +19,7 @@
 //!   coexists with persistent allocation at peak and is dropped before committing;
 //! - [`BudgetScope::commit_net`] when a scope retains a single object whose measured size
 //!   replaces its peak intermediates;
-//! - [`MemoryReservation`] for all persistent live-object byte tracking across streaming
+//! - [`MemoryReservation`](super::MemoryReservation) for all persistent live-object byte tracking across streaming
 //!   sessions.
 
 use std::ops::{Deref, DerefMut};
@@ -34,12 +34,42 @@ pub(super) enum CapSource {
     ExplicitCap { cap: u64, host: u64 },
 }
 
+impl CapSource {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn workspace_exhausted(self, count: usize, role: &str) -> VolasError {
+        let limit = match self {
+            Self::HostPhysical(host) => format!("the host's physical memory of {host} bytes"),
+            Self::ExplicitCap { cap, .. } => format!("the memory budget of {cap} bytes"),
+        };
+        VolasError::Memory(format!("cannot reserve {count} {role}: exceeds {limit}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
+        match self {
+            CapSource::HostPhysical(host) => VolasError::Memory(format!(
+                "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
+            )),
+            CapSource::ExplicitCap { cap: _, host } if bytes > u128::from(*host) => {
+                VolasError::Memory(format!(
+                    "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
+                ))
+            }
+            CapSource::ExplicitCap { cap, .. } => VolasError::Memory(format!(
+                "cannot reserve {count} {role}: {bytes} bytes exceed the memory budget of {cap} bytes"
+            )),
+        }
+    }
+}
+
 /// Memory budget ledger bounding both transient peak and live resident bytes
 /// against the host's physical memory (or a lower explicit cap).
 ///
 /// For streaming sessions (`LiveFrame`, `FormingBar`, `Cumulator`), each live
 /// object holds an RAII reservation on this budget's shared ledger: `committed()`
-/// equals the allocated backing capacity currently held by live objects charged
+/// equals the allocated data and state buffer capacity currently held by live objects charged
 /// to this budget (with copy-on-write buffers charged conservatively per holder),
 /// dropping a live object refunds its reservation automatically, returned snapshots
 /// are admitted as transient peaks only, and a failed operation leaves the object
@@ -47,24 +77,13 @@ pub(super) enum CapSource {
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: u128,
+    /// A local ceiling for a child using capacity already admitted by its parent.
+    workspace_ceiling: Option<u128>,
     /// Inline plan-committed counter used until `state_capacity` is materialized.
     /// Always `0` once `state_capacity` is `Some`.
-    inline_plan_committed: u128,
+    pub(super) inline_plan_committed: u128,
     cap_source: CapSource,
-    state_capacity: Option<StateShare<Capacity>>,
-}
-
-/// RAII byte reservation tying a live object's resident footprint to a
-/// [`MemoryBudget`]'s shared ledger.
-///
-/// Growing checks `committed + delta <= limit` before committing; shrinking
-/// infallibly refunds the released bytes; dropping refunds the entire
-/// reserved amount automatically.
-#[doc(hidden)]
-#[derive(Debug, Default)]
-pub struct MemoryReservation {
-    capacity: Option<StateShare<Capacity>>,
-    bytes: u64,
+    pub(super) state_capacity: Option<StateShare<Capacity>>,
 }
 
 /// Rollback guard for a multi-step operation sharing one [`MemoryBudget`].
@@ -82,6 +101,7 @@ pub struct MemoryReservation {
 pub struct BudgetScope<'a> {
     budget: &'a mut MemoryBudget,
     entry_plan: u128,
+    entry_committed: u128,
     transient_bytes: u128,
     committed: bool,
 }
@@ -93,6 +113,7 @@ impl MemoryBudget {
         let host = host_memory();
         Self {
             limit: u128::from(host),
+            workspace_ceiling: None,
             inline_plan_committed: 0,
             state_capacity: None,
             cap_source: CapSource::HostPhysical(host),
@@ -107,12 +128,14 @@ impl MemoryBudget {
         match max_bytes {
             Some(cap) if cap < host => Self {
                 limit: u128::from(cap),
+                workspace_ceiling: None,
                 inline_plan_committed: 0,
                 state_capacity: None,
                 cap_source: CapSource::ExplicitCap { cap, host },
             },
             _ => Self {
                 limit: u128::from(host),
+                workspace_ceiling: None,
                 inline_plan_committed: 0,
                 state_capacity: None,
                 cap_source: CapSource::HostPhysical(host),
@@ -120,10 +143,16 @@ impl MemoryBudget {
         }
     }
 
-    /// Effective byte ceiling (`min(cap, host_memory())`).
+    /// Effective caller cap (`min(cap, host_memory())`). A derived workspace
+    /// budget can have less local headroom.
     #[inline]
     pub fn limit(&self) -> u128 {
         self.limit
+    }
+
+    #[inline]
+    pub(super) fn ceiling(&self) -> u128 {
+        self.workspace_ceiling.unwrap_or(self.limit)
     }
 
     /// Derive a read-only workspace ceiling from this budget's remaining capacity,
@@ -138,7 +167,8 @@ impl MemoryBudget {
     pub(super) fn from_derived(parent_limit: u128, remaining: u128, cap_source: CapSource) -> Self {
         Self {
             limit: parent_limit,
-            inline_plan_committed: parent_limit.saturating_sub(remaining),
+            workspace_ceiling: Some(remaining.min(parent_limit)),
+            inline_plan_committed: 0,
             cap_source,
             state_capacity: None,
         }
@@ -162,7 +192,7 @@ impl MemoryBudget {
     }
 
     /// Bytes currently charged to this budget (unified total of active
-    /// plan/scope charges, live RAII [`MemoryReservation`] handles sized to
+    /// plan/scope charges, live RAII [`MemoryReservation`](super::MemoryReservation) handles sized to
     /// allocated capacity, and live RAII `StateShare` allocations).
     /// Dropping a live object or shrinking its reservation during compaction
     /// or rollover refunds the released capacity automatically.
@@ -218,14 +248,19 @@ impl MemoryBudget {
         }
     }
 
+    pub(super) fn new_state_capacity(&self) -> Capacity {
+        Capacity::new(
+            self.ceiling() as u64,
+            self.inline_plan_committed as u64,
+            self.limit,
+            self.cap_source,
+            self.workspace_ceiling.is_none(),
+        )
+    }
+
     pub(super) fn state_capacity(&mut self, role: &'static str) -> Result<StateShare<Capacity>> {
         if self.state_capacity.is_none() {
-            let initial = self.inline_plan_committed;
-            let cap = StateShare::try_new(
-                Capacity::new(self.limit as u64, initial as u64, self.limit, self.cap_source),
-                None,
-                role,
-            )?;
+            let cap = StateShare::try_new(self.new_state_capacity(), None, role)?;
             self.inline_plan_committed = 0;
             self.state_capacity = Some(cap);
         }
@@ -249,7 +284,7 @@ impl MemoryBudget {
     /// Remaining bytes available before hitting [`Self::limit`].
     #[inline]
     pub fn remaining(&self) -> u128 {
-        self.limit.saturating_sub(self.committed())
+        self.ceiling().saturating_sub(self.committed())
     }
 
     /// Begin a rollback-protected nested scope on this budget.
@@ -257,9 +292,11 @@ impl MemoryBudget {
     #[inline]
     pub fn scope(&mut self) -> BudgetScope<'_> {
         let entry_plan = self.plan_committed();
+        let entry_committed = self.committed();
         BudgetScope {
             budget: self,
             entry_plan,
+            entry_committed,
             transient_bytes: 0,
             committed: false,
         }
@@ -288,7 +325,7 @@ impl MemoryBudget {
     #[inline]
     pub(crate) fn check_transient_str(&self, count: usize, bytes: u128, role: &str) -> Result<()> {
         let total = self.committed().saturating_add(bytes);
-        if total <= self.limit {
+        if total <= self.ceiling() {
             Ok(())
         } else {
             Err(self.over_limit(count, role, total))
@@ -334,7 +371,7 @@ impl MemoryBudget {
         role: &'static str,
     ) -> Result<()> {
         let peak = peak.max(persistent);
-        if peak > self.limit {
+        if peak > self.ceiling() {
             return Err(self.over_limit(count, role, self.committed().saturating_add(peak)));
         }
         if let Some(capacity) = &self.state_capacity {
@@ -360,7 +397,7 @@ impl MemoryBudget {
         cap_label: &str,
     ) -> Option<String> {
         let bytes = self.committed().saturating_add(peak);
-        if bytes <= self.limit {
+        if bytes <= self.ceiling() {
             return None;
         }
         let over = match self.cap_source {
@@ -369,7 +406,11 @@ impl MemoryBudget {
                 format!("the host's physical memory of {host} bytes")
             }
         };
-        Some(format!("{action} would materialize {bytes} bytes, over {over}"))
+        Some(if self.workspace_ceiling.is_some() {
+            format!("{action} exceeds {over}")
+        } else {
+            format!("{action} would materialize {bytes} bytes, over {over}")
+        })
     }
 
     /// Build a [`VolasError::Memory`] reporting this budget's real cap when a
@@ -377,155 +418,15 @@ impl MemoryBudget {
     #[cold]
     #[inline(never)]
     pub(crate) fn spill_over_budget(&self, count: usize, role: &'static str) -> VolasError {
-        self.spill_over_budget_str(count, role)
+        self.cap_source.workspace_exhausted(count, role)
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn spill_over_budget_str(&self, count: usize, role: &str) -> VolasError {
-        match self.cap_source {
-            CapSource::HostPhysical(host) => VolasError::Memory(format!(
-                "cannot reserve {count} {role}: exceeds the host's physical memory of {host} bytes"
-            )),
-            CapSource::ExplicitCap { cap, .. } => VolasError::Memory(format!(
-                "cannot reserve {count} {role}: exceeds the memory budget of {cap} bytes"
-            )),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
     pub(super) fn over_limit(&self, count: usize, role: &str, bytes: u128) -> VolasError {
-        match self.cap_source {
-            CapSource::HostPhysical(host) => VolasError::Memory(format!(
-                "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
-            )),
-            CapSource::ExplicitCap { cap: _, host } if bytes > u128::from(host) => {
-                VolasError::Memory(format!(
-                    "cannot reserve {count} {role}: {bytes} bytes exceed the host's physical memory of {host} bytes"
-                ))
-            }
-            CapSource::ExplicitCap { cap, .. } => VolasError::Memory(format!(
-                "cannot reserve {count} {role}: {bytes} bytes exceed the memory budget of {cap} bytes"
-            )),
+        if self.workspace_ceiling.is_some() {
+            self.cap_source.workspace_exhausted(count, role)
+        } else {
+            self.cap_source.over_limit(count, role, bytes)
         }
-    }
-}
-
-impl MemoryReservation {
-    /// Empty untracked reservation (zero heap allocation, zero budget charges).
-    #[inline]
-    pub const fn untracked() -> Self { Self { capacity: None, bytes: 0 } }
-
-    /// Bytes currently reserved by this handle.
-    #[inline]
-    pub fn bytes(&self) -> u128 { u128::from(self.bytes) }
-
-    /// Whether this reservation is attached to `budget`'s shared ledger.
-    #[inline]
-    pub fn is_tracked_by(&self, budget: &MemoryBudget) -> bool {
-        matches!((&self.capacity, &budget.state_capacity), (Some(a), Some(b)) if a.identity() == b.identity())
-    }
-
-    /// Reserve `bytes` on `budget`'s shared ledger, returning an RAII handle
-    /// that refunds those bytes on drop.
-    pub fn try_reserve(
-        budget: &mut MemoryBudget,
-        count: usize,
-        bytes: u128,
-        role: &'static str,
-    ) -> Result<Self> {
-        if bytes > budget.limit {
-            return Err(budget.over_limit(count, role, budget.committed().saturating_add(bytes)));
-        }
-        let capacity = budget.state_capacity(role)?;
-        if bytes > 0 {
-            capacity
-                .get()
-                .reserve_reservation(bytes as u64)
-                .map_err(|used| budget.over_limit(count, role, u128::from(used).saturating_add(bytes)))?;
-        }
-        Ok(Self {
-            capacity: Some(capacity),
-            bytes: bytes as u64,
-        })
-    }
-
-    /// Resize this reservation to `new_bytes` on `budget`.
-    ///
-    /// - If already attached to `budget`: growing checks `committed + delta <= limit`
-    ///   atomically; shrinking refunds the excess infallibly.
-    /// - If untracked or attached to a different budget: reserves `new_bytes` on
-    ///   `budget` first; on error leaves `self` unchanged; on success releases the
-    ///   previous reservation automatically.
-    pub fn try_resize(
-        &mut self,
-        budget: &mut MemoryBudget,
-        count: usize,
-        new_bytes: u128,
-        role: &'static str,
-    ) -> Result<()> {
-        if self.is_tracked_by(budget) {
-            let old = u128::from(self.bytes);
-            if new_bytes == old {
-                return Ok(());
-            }
-            if new_bytes < old {
-                let refund = (old - new_bytes) as u64;
-                if let Some(cap) = &self.capacity {
-                    cap.get().refund_reservation(refund);
-                }
-                self.bytes = new_bytes as u64;
-                return Ok(());
-            }
-            let delta = new_bytes - old;
-            if delta > budget.limit {
-                return Err(budget.over_limit(count, role, budget.committed().saturating_add(delta)));
-            }
-            if let Some(cap) = &self.capacity {
-                cap.get()
-                    .reserve_reservation(delta as u64)
-                    .map_err(|used| {
-                        budget.over_limit(count, role, u128::from(used).saturating_add(delta))
-                    })?;
-            }
-            self.bytes = new_bytes as u64;
-            return Ok(());
-        }
-        let next = Self::try_reserve(budget, count, new_bytes, role)?;
-        *self = next;
-        Ok(())
-    }
-
-    /// Infallibly shrink this reservation to `new_bytes` if smaller than current.
-    #[inline]
-    pub fn shrink_to(&mut self, new_bytes: u128) {
-        let old = u128::from(self.bytes);
-        if new_bytes < old {
-            if let Some(cap) = &self.capacity {
-                cap.get().refund_reservation((old - new_bytes) as u64);
-            }
-            self.bytes = new_bytes as u64;
-        }
-    }
-
-    /// Infallibly refund all reserved bytes and detach from the ledger.
-    #[inline]
-    pub fn release(&mut self) {
-        if self.bytes > 0 {
-            if let Some(cap) = &self.capacity {
-                cap.get().refund_reservation(self.bytes);
-            }
-            self.bytes = 0;
-        }
-        self.capacity = None;
-    }
-}
-
-impl Drop for MemoryReservation {
-    #[inline]
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -550,6 +451,12 @@ impl BudgetScope<'_> {
         role: &'static str,
     ) -> Result<()> {
         self.budget.admit_peak_and_commit(count, peak, persistent, role)
+    }
+
+    /// Net additional bytes held since this scope began, including live shared state.
+    #[doc(hidden)]
+    pub fn added_bytes(&self) -> u128 {
+        self.budget.committed().saturating_sub(self.entry_committed)
     }
 
     /// Mark all plan charges made since entering this scope as transient
@@ -766,58 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_reservation_grows_shrinks_rebinds_and_refunds_on_drop() {
-        let mut budget = MemoryBudget::with_cap(Some(1024));
-        let mut r1 = MemoryReservation::try_reserve(&mut budget, 1, 200, "live").unwrap();
-        assert_eq!(r1.bytes(), 200);
-        assert_eq!(budget.committed(), 200);
-
-        // Grow and shrink on the same budget.
-        r1.try_resize(&mut budget, 1, 350, "live").unwrap();
-        assert_eq!(budget.committed(), 350);
-        r1.try_resize(&mut budget, 1, 120, "live").unwrap();
-        assert_eq!(budget.committed(), 120);
-        r1.shrink_to(100);
-        assert_eq!(budget.committed(), 100);
-
-        // Second live object shares the same budget independently.
-        let r2 = MemoryReservation::try_reserve(&mut budget, 1, 300, "live2").unwrap();
-        assert_eq!(budget.committed(), 400);
-
-        // Over-limit grow fails atomically and leaves both reservations intact.
-        let err = r1.try_resize(&mut budget, 1, 800, "live").unwrap_err();
-        assert!(matches!(err, VolasError::Memory(_)));
-        assert_eq!(r1.bytes(), 100);
-        assert_eq!(budget.committed(), 400);
-
-        // Coexistence with RAII StateShare.
-        let share_cost = share_bytes::<u64>() as u128;
-        let held = {
-            let mut ws = StateWorkspace::admit("state", 0, share_cost, &mut budget).unwrap();
-            ws.claim(1, share_cost).unwrap().share(99u64).unwrap()
-        };
-        assert_eq!(budget.state_committed(), share_cost);
-        assert_eq!(budget.committed(), 400 + share_cost);
-        drop(held);
-        assert_eq!(budget.state_committed(), 0);
-        assert_eq!(budget.committed(), 400);
-
-        // Rebinding to another budget reserves on target first and refunds source.
-        let mut other = MemoryBudget::with_cap(Some(256));
-        assert!(matches!(r1.try_resize(&mut other, 1, 300, "live"), Err(VolasError::Memory(_))));
-        assert_eq!(budget.committed(), 400);
-        assert_eq!(other.committed(), 0);
-        r1.try_resize(&mut other, 1, 150, "live").unwrap();
-        assert_eq!(budget.committed(), 300);
-        assert_eq!(other.committed(), 150);
-
-        drop(r1);
-        drop(r2);
-        assert_eq!(budget.committed(), 0);
-        assert_eq!(other.committed(), 0);
-    }
-
-    #[test]
     fn budget_scope_refunds_exact_transient_bytes_under_inner_shrink() {
         for (transient, shrink, expected) in [(300u128, 4000u128, 6000u128), (5000, 1000, 9000)] {
             let mut budget = MemoryBudget::with_cap(Some(20_000));
@@ -954,6 +809,7 @@ mod tests {
         let sub = ws.sub_budget(1, 124).unwrap();
         assert_eq!(sub.limit(), 1024);
         assert_eq!(sub.remaining(), 500);
+        assert_eq!(sub.committed(), 0);
         let err = sub.check_transient(1, 501, "child").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("memory budget of 1024 bytes"), "expected caller cap 1024 in {msg:?}");
@@ -972,7 +828,7 @@ mod tests {
         let err = host_sub.check_transient(1, u128::from(host_memory()), "too big").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("physical memory"), "expected physical memory in {msg:?}");
-        assert!(!msg.contains("exceed the memory budget of"), "must not forge explicit cap in {msg:?}");
+        assert!(!msg.contains("memory budget of"), "must not forge explicit cap in {msg:?}");
     }
 
     #[test]

@@ -21,14 +21,14 @@ pub(super) struct Mavp {
 pub(crate) fn values(ops: &Operands<'_>, args: &[ArgValue]) -> Result<Column> {
     let real = ops.column(0, "close")?;
     let resident = if let std::borrow::Cow::Owned(column) = &real {
-        column.storage_bytes()
+        column.allocated_bytes()
     } else {
         0
     };
     let periods = ops.column_in(1, "", resident)?;
     let resident = resident
         + if let std::borrow::Cow::Owned(column) = &periods {
-            column.storage_bytes()
+            column.allocated_bytes()
         } else {
             0
         };
@@ -352,7 +352,7 @@ fn write(
     let width = state
         .word_len()
         .checked_add(1)
-        .ok_or_else(|| VolasError::Memory("directive state words overflow".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive state words"))?;
     let mut words = workspace.alloc_vec(width, resident)?;
     words.resize(width, 0.0);
     words[0] = super::state::TYPED_NODE;

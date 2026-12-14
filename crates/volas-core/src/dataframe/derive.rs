@@ -529,7 +529,7 @@ impl DataFrame {
         let mut cols = Vec::with_capacity(self.width());
         for (pos, col) in self.columns().iter().enumerate() {
             let slot = admitted.slot(pos);
-            cols.push(col.interpolate_admitted(admitted.plan_mut(), slot)?);
+            cols.push(col.interpolate_admitted(admitted.plan_mut(), slot, &scope)?);
         }
         admitted.finish();
         scope.commit();

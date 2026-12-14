@@ -1,6 +1,8 @@
 //! A column remembers whether it holds a NaN; every way a frame's values change must
 //! keep that fact right.
 
+use crate::dataframe::replacement_row::append_replacement;
+
 use super::*;
 
 const NAN: f64 = f64::NAN;
@@ -61,7 +63,7 @@ fn replace_last_row_over_the_only_nan() {
     let mut df = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0, NAN])], None).unwrap();
     assert!(x(&df).has_nan());
     let src = DataFrame::new(vec!["x".into()], vec![Column::f64(vec![5.0])], None).unwrap();
-    df.replace_last_row(&src, 0).unwrap();
+    append_replacement(&mut df, &src, 0).unwrap();
     assert!(!x(&df).has_nan());
 }
 

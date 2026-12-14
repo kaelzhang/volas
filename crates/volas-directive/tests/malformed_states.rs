@@ -9,11 +9,15 @@
 mod matrix;
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{DataFrame, MemoryBudget};
 use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::types::{Ast, Continuation};
 
-use volas_directive::exec::{execute_resume, capture, replay_in_budget};
+use volas_directive::exec::{execute_resume, replay_in_budget};
+use session::capture;
 use volas_directive::parse;
 
 const ROWS: usize = 120;
@@ -254,7 +258,7 @@ fn a_chain_cursor_must_hold_at_least_one_row() {
     let span = state[0] as usize;
     state[0] = 0.0;
     state.truncate(state.len() - span);
-    let malformed = Checkpoint::with_state(checkpoint.binding().clone(), volas_compute::StateWords::from_vec_in(state, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let malformed = Checkpoint::with_state_in(checkpoint.binding().clone(), volas_compute::StateWords::from_vec_in(state, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!valid(&node, &malformed));
 }
 
@@ -392,9 +396,9 @@ fn raw_checkpoint_replay_requires_the_full_prefix_even_with_an_empty_tail() {
     let _live = LiveFrame::new(frame.clone()).unwrap();
     let node = parse("ema:5").unwrap();
     let raw = frame.column("close").unwrap().clone();
-    let valid = Checkpoint::with_raw(checkpoints::standalone_binding(&frame, &node, 0, 20), vec![("close".into(), raw.slice(0, 20).unwrap())]).unwrap();
+    let valid = Checkpoint::with_raw_in(checkpoints::standalone_binding(&frame, &node, 0, 20), vec![("close".into(), raw.slice(0, 20).unwrap())], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(replay_in_budget(&frame, &node, &valid, 21, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
-    let short = Checkpoint::with_raw(checkpoints::standalone_binding(&frame, &node, 16, 20), vec![("close".into(), raw.slice(16, 20).unwrap())]).unwrap();
+    let short = Checkpoint::with_raw_in(checkpoints::standalone_binding(&frame, &node, 16, 20), vec![("close".into(), raw.slice(16, 20).unwrap())], &mut volas_core::MemoryBudget::host_default()).unwrap();
     for end in [20, 21] {
         assert!(replay_in_budget(&frame, &node, &short, end, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{end}");
     }

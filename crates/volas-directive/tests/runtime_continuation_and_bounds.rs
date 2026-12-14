@@ -1,5 +1,7 @@
-//! Regression tests for directive runtime continuation, bounded windows,
-//! dtype rebinding, and replay publication atomicity.
+//! Continuation, bounded retention, dtype rebinding and replay publication.
+
+#[path = "support/session.rs"]
+mod session;
 
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, DType, DataFrame, MemoryBudget, Validity, VolasError};
@@ -601,8 +603,8 @@ fn rebind_checkpoint(
         .checkpoint_binding(key, b.options, b.history_start, b.covered.end)
         .unwrap();
     match point.state {
-        Some(words) => Checkpoint::with_state(bound, words).unwrap(),
-        None => Checkpoint::with_raw(bound, point.raw).unwrap(),
+        Some(words) => Checkpoint::with_state_in(bound, words, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        None => Checkpoint::with_raw_in(bound, point.raw, &mut volas_core::MemoryBudget::host_default()).unwrap(),
     }
 }
 
@@ -619,7 +621,7 @@ fn cached_replay_frame() -> (LiveFrame, volas_directive::types::Ast) {
     let node = bind_live_frame(&live, &parsed).unwrap();
     let options = IndicatorOptions::default();
     let (_, state, before, anchors) =
-        volas_directive::exec::execute_for_live_cache(live.frame(), &node, options, 0).unwrap();
+        session::execute_for_live_cache(live.frame(), &node, options).unwrap();
     let binding_key = volas_directive::exec::checkpoint_key(&node, |name| {
         live.frame().column(name).ok().map(Column::dtype)
     })
@@ -627,14 +629,14 @@ fn cached_replay_frame() -> (LiveFrame, volas_directive::types::Ast) {
     let point = rebind_checkpoint(
         &live,
         binding_key.clone(),
-        volas_directive::exec::capture(live.frame(), &node, 3, options)
+        session::capture(live.frame(), &node, 3, options)
             .unwrap()
             .unwrap(),
     );
     let pending = rebind_checkpoint(
         &live,
         binding_key.clone(),
-        volas_directive::exec::capture(live.frame(), &node, 2, options)
+        session::capture(live.frame(), &node, 2, options)
             .unwrap()
             .unwrap(),
     );
@@ -662,8 +664,8 @@ fn cached_replay_frame() -> (LiveFrame, volas_directive::types::Ast) {
         &mut MemoryBudget::host_default(),
     )
     .unwrap();
-    live.set_computed_checkpoint(NAME, Ok(point)).unwrap();
-    live.set_computed_pending(NAME, Some(pending)).unwrap();
+    live.set_computed_checkpoint(NAME, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    live.set_computed_pending(NAME, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
     (live, node)
 }
 
@@ -972,4 +974,27 @@ fn bounded_gapped_non_recursive_ma_rebinds_after_widening() {
         &oracle.slice(bounded.origin() + vis_start, bounded.origin() + bounded.height()).unwrap(),
         "bounded gapped ma:3 after i64->f64",
     );
+}
+
+#[test]
+fn hot_single_row_refresh_fits_a_tracked_near_capacity_frame() {
+    let options = IndicatorOptions::default();
+    let expression = "ema:5 + 1";
+    let data = close_frame(&(0..4097).map(|row| Some(f64::from(50 + row % 31))).collect::<Vec<_>>());
+    let node = parse(expression).unwrap();
+    let expected = execute(&data, &node, options).unwrap();
+    let mut setup = MemoryBudget::host_default();
+    let mut seed = LiveFrame::new(data.slice_data(0, 4096).unwrap()).unwrap();
+    seed.install_computed(expression, (*node).clone(), options, &mut setup).unwrap();
+    seed.append_rows(&data.slice_data(4096, 4097).unwrap(), &mut setup).unwrap();
+    let retained = seed.retained_bytes();
+    let cap = u64::try_from(retained + 32 * 1024).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(cap));
+    let mut tracked = seed.try_clone(&mut budget).unwrap();
+    drop(seed);
+    tracked.refresh_cached(Some(expression), &mut budget).unwrap();
+    assert_cols_bit_equal(tracked.frame().column(expression).unwrap(), &expected, expression);
+    assert_eq!(budget.committed(), tracked.retained_bytes());
+    drop(tracked);
+    assert_eq!(budget.committed(), 0);
 }

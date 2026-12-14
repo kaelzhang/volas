@@ -56,7 +56,7 @@ pub(crate) fn advance(
             } else {
                 codec.state_words_for_prefix(prefix)?
             };
-            let snapshot_words = width.checked_add(1).ok_or_else(capacity_error)?;
+            let snapshot_words = width.checked_add(1).ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
             let inline = InlineRecurrence::supports(count, snapshot_words);
             if count == 0 && !inline && snapshot_words != session.snapshot_words() {
                 return Ok(StepOutcome::Declined);
@@ -195,10 +195,6 @@ fn bad_ring() -> VolasError {
     VolasError::Value("invalid directive ring".into())
 }
 
-fn capacity_error() -> VolasError {
-    VolasError::Memory("directive ring capacity overflows".into())
-}
-
 fn successor_prefix(absolute: usize, since: usize) -> Result<usize> {
     absolute
         .checked_sub(since)
@@ -210,7 +206,7 @@ fn words_for_prefix(codec: &IndicatorCodec, prefix: usize) -> Result<usize> {
     codec
         .state_words_for_prefix(prefix)?
         .checked_add(1)
-        .ok_or_else(capacity_error)
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))
 }
 
 fn scalar(value: Option<f64>, dtype: DType) -> Scalar {
@@ -344,7 +340,7 @@ fn advance_chain(
     let prefix = successor_prefix(absolute, since)?;
     let mut count = 0usize;
     let mut width = 1usize;
-    let outputs = chain_output_words(plan.span).ok_or_else(capacity_error)?;
+    let outputs = chain_output_words(plan.span).ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
     for own in &plan.nodes {
         let Continuation::Own(command) = own.continuation() else {
             return Ok(StepOutcome::Declined);
@@ -356,11 +352,11 @@ fn advance_chain(
         count = count
             .checked_add(rings.max(1))
             .and_then(|n| n.checked_add(1))
-            .ok_or_else(capacity_error)?;
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
         width = width
             .checked_add(words_for_prefix(&codec, prefix)?)
             .and_then(|n| n.checked_add(outputs)?.checked_add(2))
-            .ok_or_else(capacity_error)?;
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("directive ring"))?;
     }
     if width != session.snapshot_words() {
         return Ok(StepOutcome::Declined);
@@ -727,7 +723,7 @@ mod tests {
         assert_eq!(advanced, Some(Scalar::F64(20.0)));
 
         let encoded = data
-            .copy_computed_checkpoint_words("chain")
+            .copy_computed_checkpoint_words_in("chain", &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -787,7 +783,7 @@ mod tests {
         let Continuation::Chain(plan) = node.continuation() else {
             panic!("expected chain plan");
         };
-        let (_, after, _, _) = crate::exec_resume::execute_for_cache(&df, &node, options).unwrap();
+        let (_, after, _, _) = crate::session_fixtures::execute_for_cache(&df, &node, options).unwrap();
         let valid_words = after.expect("chain state").to_vec();
         let span = chain_span(&valid_words).unwrap();
         assert_eq!(span, plan.span);

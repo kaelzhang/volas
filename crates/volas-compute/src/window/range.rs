@@ -5,7 +5,7 @@
 //! and spikes without per-window rescans.
 
 use super::win_start;
-use volas_numeric::window::{SlidingSumState, UnanchoredVariance, variance_from_moment};
+use volas_numeric::window::{SlidingSumState, UnanchoredVariance};
 use volas_numeric::wide::{Wide, WideExpansion};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -14,15 +14,13 @@ fn present(at: &impl Fn(usize) -> f64, window: usize, i: usize) -> impl DoubleEn
     (win_start(i, window)..=i).map(at).filter(|&x| !crate::missing::is_nan(x))
 }
 
-/// Whether the window ending at `i` is constant (told by its mean's level, else
-/// tracked row by row by `run`).
+/// Whether the present values of the window ending at `i` are constant.
 #[cold]
 #[inline(never)]
 pub(super) fn is_constant_window(
     at: &impl Fn(usize) -> f64,
     window: usize,
     i: usize,
-    _mean: f64,
     run: &mut volas_numeric::window::FlatRun,
 ) -> bool {
     let start = win_start(i, window);
@@ -124,7 +122,10 @@ pub(super) fn finish_var(
             out.push(read(0.0, count));
             continue;
         }
-        out.push(variance_from_moment(amort.try_moment()?, count, ddof, degree, read));
+        out.push(crate::raw::kernels::read_variance_statistic(
+            &[volas_numeric::exact::Csum::from_parts(0.0, 0.0, false); 3], count, ddof, degree, read,
+            || amort.try_moment(),
+        )?);
     }
     Ok(())
 }

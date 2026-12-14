@@ -87,14 +87,13 @@ impl MaStage {
     pub(crate) fn pass(
         &self,
         data: &[f64],
-        origin: usize,
         workspace: &volas_core::materialization::AdmittedWorkspace,
     ) -> volas_core::Result<Option<Vec<f64>>> {
         Ok(Some(match self.kind {
-            MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, origin, workspace)?,
+            MaKind::Finite(FiniteKind::Sma) => kernels::sma_pass(data, self.period, workspace)?,
             MaKind::Finite(FiniteKind::Wma) => super::wma_pass(data, self.period, workspace)?,
             MaKind::Finite(FiniteKind::Trima) => {
-                super::trima_pass(data, self.period, origin, workspace)?
+                super::trima_pass(data, self.period, workspace)?
             }
             MaKind::Recursive(kind) => return kind.pass(data, self.period, workspace).map(Some),
         }))
@@ -117,17 +116,6 @@ impl MaStage {
             MaKind::Finite(FiniteKind::Wma) => WMA_STATE,
             MaKind::Finite(FiniteKind::Trima) => super::cascade::TRIMA_STATE_WORDS,
             MaKind::Recursive(kind) => kind.state_len(self.period),
-        }
-    }
-
-    /// How many words its state ends with that are the series' own values: a recursive
-    /// stage keeps the last present inputs of its warm-up (oldest first, zero before the
-    /// first) after its kernel words; a finite one keeps none. Stages over one series
-    /// keep the same rows, so their owner may hold them once.
-    pub fn carried_inputs(&self) -> usize {
-        match self.kind {
-            MaKind::Finite(_) => 0,
-            MaKind::Recursive(kind) => kind.seed_len(self.period).saturating_add(1),
         }
     }
 
@@ -182,7 +170,7 @@ impl MaStage {
                 wma_row_in(self.period, row, &term, state, next, Some(budget))
             }
             MaKind::Recursive(kind) if state.len() == next.len() && next.len() == kind.state_len(self.period) => {
-                kind.step_then(self.period, term(row), state, next, budget, Some)
+                kind.step_then(self.period, term(row), state, next, budget, |value| Ok(Some(value)))
             }
             _ => Ok(None),
         }
@@ -193,7 +181,7 @@ impl MaStage {
     pub(in crate::raw::indicators) fn step_then<T>(
         &self, row: usize, term: impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
         budget: &volas_numeric::SpillBudget,
-        then: impl FnOnce(f64) -> Option<T>,
+        then: impl FnOnce(f64) -> Result<Option<T>, volas_numeric::SpillExhausted>,
     ) -> Result<Option<T>, volas_numeric::SpillExhausted> {
         debug_assert!(self.period > 0 && state.len() == self.state_len() && next.len() == state.len());
         match self.kind {
@@ -202,7 +190,7 @@ impl MaStage {
                 let mut words = [0.0; super::cascade::TRIMA_STATE_WORDS];
                 let staged = &mut words[..next.len()];
                 let Some(value) = self.step(row, term, state, staged, budget)? else { return Ok(None); };
-                let Some(result) = then(value) else { return Ok(None); };
+                let Some(result) = then(value)? else { return Ok(None); };
                 next.copy_from_slice(staged);
                 Ok(Some(result))
             }
@@ -230,31 +218,10 @@ impl MaStage {
         })
     }
 
-    /// Width of the initial state if it can seed within these rows.
-    pub fn initial_width(&self, rows: usize, origin: usize) -> Option<usize> {
-        if !self.can_capture(rows) { return None; }
-        if matches!(self.kind, MaKind::Finite(FiniteKind::Sma | FiniteKind::Trima))
-            && !crate::guard::origin_in_range(origin, rows)
-        {
-            return None;
-        }
-        Some(self.state_len())
-    }
-
     /// The length of its state as a stage over a series produced one row at a time:
     /// its own state, then the last [`reach`](Self::reach) values of that series.
     pub fn chained_len(&self) -> usize {
         self.state_len().saturating_add(self.reach())
-    }
-
-    /// Validate a recursive stage's own words (`[seen, kernel...]`) without its shared tail.
-    #[doc(hidden)]
-    #[cold]
-    #[inline(never)]
-    pub fn admits_own(&self, own: &[f64]) -> bool {
-        let MaKind::Recursive(kind) = self.kind else { return false;
-        };
-        kind.admit_own(self.period, own).is_some()
     }
 
     /// Validate the carried words of a standalone moving-average stage.
@@ -473,13 +440,13 @@ impl RecursiveKind {
     fn step_then<T>(
         self, p: usize, x: f64, state: &[f64], next: &mut [f64],
         budget: &volas_numeric::SpillBudget,
-        then: impl FnOnce(f64) -> Option<T>,
+        then: impl FnOnce(f64) -> Result<Option<T>, volas_numeric::SpillExhausted>,
     ) -> Result<Option<T>, volas_numeric::SpillExhausted> {
         let head_len = 1 + self.kernel_len();
         let (own, prior) = state.split_at(head_len);
         let Some(seen) = self.admit_own_and_tail(p, own, prior) else { return Ok(None); };
         if crate::missing::is_nan(x) {
-            let Some(result) = then(f64::NAN) else { return Ok(None); };
+            let Some(result) = then(f64::NAN)? else { return Ok(None); };
             next.copy_from_slice(state);
             return Ok(Some(result));
         }
@@ -491,7 +458,7 @@ impl RecursiveKind {
             || (seen >= seed && !matches!(self, Self::Kama | Self::Mama)));
         if !needs_tail {
             let Some(value) = self.advance(p, seen, own, &[x], staged, budget)? else { return Ok(None); };
-            let Some(result) = then(value) else { return Ok(None); };
+            let Some(result) = then(value)? else { return Ok(None); };
             let (head, tail) = next.split_at_mut(head_len);
             head.copy_from_slice(staged);
             tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
@@ -504,7 +471,7 @@ impl RecursiveKind {
             scratch[..prior.len() - 1].copy_from_slice(&prior[1..]);
             scratch[prior.len() - 1] = x;
             let Some(value) = self.advance(p, seen, own, scratch, staged, budget)? else { return Ok(None); };
-            let Some(result) = then(value) else { return Ok(None); };
+            let Some(result) = then(value)? else { return Ok(None); };
             let (head, tail) = next.split_at_mut(head_len);
             head.copy_from_slice(staged);
             tail.copy_from_slice(scratch);
@@ -514,7 +481,7 @@ impl RecursiveKind {
         tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
         tail[prior.len() - 1] = x;
         let Some(value) = self.advance(p, seen, own, tail, staged, budget)? else { return Ok(None); };
-        let Some(result) = then(value) else { return Ok(None); };
+        let Some(result) = then(value)? else { return Ok(None); };
         head.copy_from_slice(staged);
         Ok(Some(result))
     }
@@ -750,7 +717,7 @@ mod leading_missing_tests {
                     let mut data = vec![f64::NAN; prefix];
                     data.extend_from_slice(&rest);
                     let dc = col(&data);
-                    let plain = stage.pass(&data, 0, &ws).unwrap().unwrap();
+                    let plain = stage.pass(&data, &ws).unwrap().unwrap();
                     let captured = values(codec.capture_pass(&[&dc], 0, 0..data.len(), &[], &ws).unwrap().values);
                     let mut state = stage.initial(data.len(), 0).unwrap();
                     let mut next = state.clone();
@@ -778,6 +745,24 @@ mod test_methods {
     use crate::guard::ring_push;
 
     impl MaStage {
+        /// How many words its state ends with that are the series' own values: a recursive
+        /// stage keeps the last present inputs of its warm-up (oldest first, zero before the
+        /// first) after its kernel words; a finite one keeps none. Stages over one series
+        /// keep the same rows, so their owner may hold them once.
+        pub(crate) fn carried_inputs(&self) -> usize {
+            match self.kind {
+                MaKind::Finite(_) => 0,
+                MaKind::Recursive(kind) => kind.seed_len(self.period).saturating_add(1),
+            }
+        }
+
+        /// Validate a recursive stage's own words (`[seen, kernel...]`) without its shared tail.
+        pub(crate) fn admits_own(&self, own: &[f64]) -> bool {
+            let MaKind::Recursive(kind) = self.kind else { return false;
+            };
+            kind.admit_own(self.period, own).is_some()
+        }
+
         pub(crate) fn step_over(&self, own: &[f64], tail: &[f64], next: &mut [f64]) -> Option<f64> {
             let MaKind::Recursive(kind) = self.kind else {
                 return None;
@@ -861,11 +846,11 @@ mod boundary_tests {
     }
 
     #[test]
-    fn finite_stage_initial_width_refuses_overflowing_absolute_positions() {
+    fn finite_stage_initial_state_refuses_overflowing_absolute_positions() {
         for kind in [0, 5] {
             let stage = super::MaStage::new(2, kind).unwrap();
-            assert_eq!(stage.initial_width(2, 0), Some(stage.state_len()));
-            assert_eq!(stage.initial_width(2, usize::MAX), None);
+            assert_eq!(stage.initial(2, 0).map(|words| words.len()), Some(stage.state_len()));
+            assert_eq!(stage.initial(2, usize::MAX), None);
         }
     }
 }

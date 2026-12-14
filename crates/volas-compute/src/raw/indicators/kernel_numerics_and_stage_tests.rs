@@ -16,10 +16,10 @@ const NORMAL_MIN: f64 = f64::MIN_POSITIVE; // 2^-1022
 const SUBNORMAL_UNIT: f64 = f64::from_bits(1); // 2^-1074
 
 fn ttm_squeeze_on_f64(
-    h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
+    h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64,
 ) -> Vec<f64> {
     let ws = crate::raw::codec_test_support::workspace();
-    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], origin, &ws).unwrap()
+    raw::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], &ws).unwrap()
 }
 
 fn assert_close(got: f64, want: f64, rel: f64, label: &str) {
@@ -258,11 +258,11 @@ fn recursive_ppo_handles_overshooting_mas_above_f64_max() {
         let ppo = raw::RecursivePpo::new(3, 6, matype).unwrap();
         let got = ppo.pass(&xs, 0, false, &ws).unwrap();
         let ref_s = ppo.pass(&scaled, 0, false, &ws).unwrap();
-        let mut st = ppo.state(&xs[..32], 0).unwrap();
+        let mut st = ppo.state(&xs[..32], 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
         let mut next = vec![0.0; st.len()];
         let mut stepped = vec![f64::NAN; 32];
         for (row, &x) in xs.iter().enumerate().skip(32) {
-            stepped.push(ppo.step(x, row, &st, &mut next).unwrap());
+            stepped.push(ppo.step(x, row, &st, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap());
             std::mem::swap(&mut st, &mut next);
         }
         for &r in rows {
@@ -278,14 +278,14 @@ fn recursive_ppo_handles_overshooting_mas_above_f64_max() {
 
     // Overshooting fast DEMA with exact-zero slow DEMA follows the zero-base PPO rule -> 0.0
     let ppo0 = raw::RecursivePpo::new(2, 3, 3).unwrap();
-    let mut st0 = ppo0.state(&[-1.75e308; 10], 0).unwrap();
+    let mut st0 = ppo0.state(&[-1.75e308; 10], 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
     let lf = raw::MaStage::new(2, 3).unwrap().state_len();
     st0[1] = 1.75e308;
     st0[2] = -1.75e308;
     st0[lf + 1] = -1.75e308;
     st0[lf + 2] = 0.0;
     let mut next0 = vec![0.0; st0.len()];
-    let v0 = ppo0.step(1.75e308, 10, &st0, &mut next0).unwrap();
+    let v0 = ppo0.step(1.75e308, 10, &st0, &mut next0, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap();
     assert_eq!(v0, 0.0, "overshooting fast with zero slow DEMA");
 }
 
@@ -326,8 +326,8 @@ fn ttm_squeeze_compares_half_widths_without_basis_absorption_or_underflow() {
     let ls: Vec<f64> = l.iter().map(|&x| x * s).collect();
     let cs: Vec<f64> = c.iter().map(|&x| x * s).collect();
     assert_eq!(
-        ttm_squeeze_on_f64(&h, &l, &c, 3, 1.0, 6.0, 0)[3],
-        ttm_squeeze_on_f64(&hs, &ls, &cs, 3, 1.0, 6.0, 0)[3],
+        ttm_squeeze_on_f64(&h, &l, &c, 3, 1.0, 6.0)[3],
+        ttm_squeeze_on_f64(&hs, &ls, &cs, 3, 1.0, 6.0)[3],
         "ttm_squeeze.on small ATR"
     );
 
@@ -343,29 +343,29 @@ fn ttm_squeeze_compares_half_widths_without_basis_absorption_or_underflow() {
     let h1s: Vec<f64> = h1.iter().map(|&x| x * big).collect();
     let l1s: Vec<f64> = l1.iter().map(|&x| x * big).collect();
     let c1s: Vec<f64> = c1.iter().map(|&x| x * big).collect();
-    assert_eq!(ttm_squeeze_on_f64(&h1, &l1, &c1, 20, 2.0, 1.5, 0)[29], 1.0);
-    assert_eq!(ttm_squeeze_on_f64(&h1s, &l1s, &c1s, 20, 2.0, 1.5, 0)[29], 1.0);
+    assert_eq!(ttm_squeeze_on_f64(&h1, &l1, &c1, 20, 2.0, 1.5)[29], 1.0);
+    assert_eq!(ttm_squeeze_on_f64(&h1s, &l1s, &c1s, 20, 2.0, 1.5)[29], 1.0);
 
     // 3. Quiet consolidation absorbed into basis=100
     let mut hq = vec![100.0; 30];
     hq[29] = 100.0 + 6.0 * (100.0_f64.next_up() - 100.0);
     let lq = vec![100.0; 30];
     let cq = vec![100.0; 30];
-    assert_eq!(ttm_squeeze_on_f64(&hq, &lq, &cq, 20, 2.0, 1.5, 0)[29], 1.0);
+    assert_eq!(ttm_squeeze_on_f64(&hq, &lq, &cq, 20, 2.0, 1.5)[29], 1.0);
 
     // 4. Tiny multiplier product underflow
     let mut ht = vec![0.0; 30];
     ht[29] = 1e-10;
     let lt = vec![0.0; 30];
     let ct = vec![0.0; 30];
-    assert_eq!(ttm_squeeze_on_f64(&ht, &lt, &ct, 20, 2.0, 1e-320, 0)[29], 1.0);
+    assert_eq!(ttm_squeeze_on_f64(&ht, &lt, &ct, 20, 2.0, 1e-320)[29], 1.0);
 
     // 5. Subnormal close stddev alongside subnormal TR (sd = 0.5*q, atr = 0.5*q)
     let h_sub = [0.0, 0.0, q];
     let l_sub = [0.0, 0.0, 0.0];
     let c_sub = [0.0, 0.0, q];
-    assert_eq!(ttm_squeeze_on_f64(&h_sub, &l_sub, &c_sub, 2, 2.0, 1.5, 0)[2], 0.0);
-    assert_eq!(ttm_squeeze_on_f64(&h_sub, &l_sub, &c_sub, 2, 1.0, 2.0, 0)[2], 1.0);
+    assert_eq!(ttm_squeeze_on_f64(&h_sub, &l_sub, &c_sub, 2, 2.0, 1.5)[2], 0.0);
+    assert_eq!(ttm_squeeze_on_f64(&h_sub, &l_sub, &c_sub, 2, 1.0, 2.0)[2], 1.0);
 }
 
 #[test]
@@ -418,7 +418,7 @@ fn wvad_asi_and_ewm_mean_preserve_subnormal_precision() {
     let st = capture_words(wvad_k.clone(), &[&o[..1], &h[..1], &l[..1], &c[..1], &v[..1]], 0).unwrap();
     assert_eq!(resume_one(wvad_k, &[&o, &h, &l, &c, &v], 0, 1, &st).unwrap().0, q, "wvad step");
     assert_eq!(
-        raw::wvad_pass_with(&[0.0, 0.0], &[2.0, 2.0], &[0.0, 0.0], &[1.0, 1.0], &[10.0, 10.0], 2, 0, Some(InputFact::WithinBand), &test_ws()).unwrap()[1],
+        raw::wvad_pass_with(&[0.0, 0.0], &[2.0, 2.0], &[0.0, 0.0], &[1.0, 1.0], &[10.0, 10.0], 2, Some(InputFact::WithinBand), &test_ws()).unwrap()[1],
         10.0
     );
 
@@ -761,13 +761,13 @@ fn ttm_squeeze_on_wide_tr_uses_signed_high_minus_low() {
         let high = [-1.5 * s; 3];
         let low = [1.5 * s; 3];
         let close = [-0.75 * s, 0.75 * s, 1.0 * s];
-        let got = ttm_squeeze_on_f64(&high, &low, &close, 2, 20.0, 1.0, 0);
+        let got = ttm_squeeze_on_f64(&high, &low, &close, 2, 20.0, 1.0);
         assert!(got[0].is_nan() && got[1].is_nan(), "power={power} warmup");
         assert_eq!(got[2], 0.0, "power={power} inverted high/low must give 0.0");
 
         // Normal high >= low: signed high - low = 3*s, so true range is 3*s,
         // and 2.5*s < 3.0*s is true (1.0).
-        let got_norm = ttm_squeeze_on_f64(&low, &high, &close, 2, 20.0, 1.0, 0);
+        let got_norm = ttm_squeeze_on_f64(&low, &high, &close, 2, 20.0, 1.0);
         assert!(got_norm[0].is_nan() && got_norm[1].is_nan(), "power={power} normal warmup");
         assert_eq!(got_norm[2], 1.0, "power={power} normal high/low must give 1.0");
     }
@@ -827,14 +827,14 @@ fn ttm_squeeze_on_handles_zero_multiplier_with_overflowed_atr_and_min_positive_e
         let l = [-1.5 * s; 4];
         let c = [0.0; 4];
         for (bb_m, kc_m) in [(2.0, 0.0), (0.0, 0.0)] {
-            let out = ttm_squeeze_on_f64(&h, &l, &c, 2, bb_m, kc_m, 0);
+            let out = ttm_squeeze_on_f64(&h, &l, &c, 2, bb_m, kc_m);
             assert!(out[0].is_nan() && out[1].is_nan());
             assert_eq!(out[2], 0.0, "exp={exp} bb={bb_m} kc={kc_m} row 2");
             assert_eq!(out[3], 0.0, "exp={exp} bb={bb_m} kc={kc_m} row 3");
         }
         // bb_mult == 0.0 with positive kc_mult and non-flat closes still detects containment.
         let c_var = [-s, s, -s, s];
-        let out_bb0 = ttm_squeeze_on_f64(&h, &l, &c_var, 2, 0.0, 1.5, 0);
+        let out_bb0 = ttm_squeeze_on_f64(&h, &l, &c_var, 2, 0.0, 1.5);
         assert_eq!(out_bb0[2], 1.0, "exp={exp} bb=0 kc=1.5 row 2");
         assert_eq!(out_bb0[3], 1.0, "exp={exp} bb=0 kc=1.5 row 3");
     }
@@ -847,7 +847,7 @@ fn ttm_squeeze_on_handles_zero_multiplier_with_overflowed_atr_and_min_positive_e
     let c_edge = [0.0, 0.0, 2.0 * mp - u];
     let h_edge = [0.0, mp, mp];
     let l_edge = [0.0, 0.0, 0.0];
-    let got_edge = ttm_squeeze_on_f64(&h_edge, &l_edge, &c_edge, 2, 1.0, 1.0, 0)[2];
+    let got_edge = ttm_squeeze_on_f64(&h_edge, &l_edge, &c_edge, 2, 1.0, 1.0)[2];
     let want_edge = ttm_squeeze_on_f64(
         &h_edge.map(|v| v * s),
         &l_edge.map(|v| v * s),
@@ -855,7 +855,6 @@ fn ttm_squeeze_on_handles_zero_multiplier_with_overflowed_atr_and_min_positive_e
         2,
         1.0,
         1.0,
-        0,
     )[2];
     assert_eq!(want_edge, 1.0);
     assert_eq!(got_edge, want_edge, "sd rounding up to MIN_POSITIVE");
@@ -864,8 +863,8 @@ fn ttm_squeeze_on_handles_zero_multiplier_with_overflowed_atr_and_min_positive_e
     let bb_m = 2.0_f64.powi(-500);
     let c_prod = [0.0, 0.0, (2.0 * mp - u) * s];
     let h_prod = [0.0, mp * s, mp * s];
-    let got_prod = ttm_squeeze_on_f64(&h_prod, &l_edge, &c_prod, 2, bb_m, bb_m, 0)[2];
-    let want_prod = ttm_squeeze_on_f64(&h_prod, &l_edge, &c_prod, 2, 1.0, 1.0, 0)[2];
+    let got_prod = ttm_squeeze_on_f64(&h_prod, &l_edge, &c_prod, 2, bb_m, bb_m)[2];
+    let want_prod = ttm_squeeze_on_f64(&h_prod, &l_edge, &c_prod, 2, 1.0, 1.0)[2];
     assert_eq!(want_prod, 1.0);
     assert_eq!(got_prod, want_prod, "bb product rounding up to MIN_POSITIVE");
 
@@ -873,6 +872,6 @@ fn ttm_squeeze_on_handles_zero_multiplier_with_overflowed_atr_and_min_positive_e
     //    whereas truly zero TR keeps IEEE +inf * 0.0 = NaN.
     let h_tiny = [0.0, 0.0, u];
     let z = [0.0; 3];
-    assert_eq!(ttm_squeeze_on_f64(&h_tiny, &z, &z, 2, 2.0, f64::INFINITY, 0)[2], 1.0);
-    assert!(ttm_squeeze_on_f64(&z, &z, &z, 2, 2.0, f64::INFINITY, 0)[2].is_nan());
+    assert_eq!(ttm_squeeze_on_f64(&h_tiny, &z, &z, 2, 2.0, f64::INFINITY)[2], 1.0);
+    assert!(ttm_squeeze_on_f64(&z, &z, &z, 2, 2.0, f64::INFINITY)[2].is_nan());
 }

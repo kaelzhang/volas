@@ -1,5 +1,4 @@
-//! Regression tests for indicator formulas migrated from volas-numeric::algebra
-//! into volas-compute (symmetric_four_mean -> swma, weighted_average_ratio_product -> ultosc).
+//! Rounding contracts for the symmetric weighted mean and Ultimate Oscillator.
 
 use volas_compute::indicators::{swma, ultosc};
 use volas_core::{Column, MemoryBudget};
@@ -29,9 +28,7 @@ fn weighted_average_restores_a_subnormal_ratio_before_applying_its_factor() {
     let close = Column::f64(vec![0.0, bp]);
 
     let naive = (4.0 * (bp / scale) + 2.0 * (bp / scale) + (bp / scale)) / 7.0 * 100.0;
-    let exact = ((volas_numeric::wide::Wide::of(bp) / volas_numeric::wide::Wide::of(scale))
-        * volas_numeric::wide::Wide::of(100.0))
-    .value();
+    let exact = ((100.0 * bp) * 2.0_f64.powi(-1022)) * 0.5;
     assert_ne!(naive.to_bits(), exact.to_bits());
 
     let mut budget = MemoryBudget::with_cap(None);

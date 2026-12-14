@@ -245,7 +245,7 @@ mod tests {
         assert!(MaStage::new(1, 6).is_some() && MaStage::new(2, 6).is_some());
         // Recursive and finite stages publish the same continuation representation.
         let ws = crate::raw::codec_test_support::workspace();
-        assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], 0, &ws).unwrap().is_some());
+        assert!(MaStage::new(2, 6).unwrap().pass(&[3.0, 1.5, 4.25], &ws).unwrap().is_some());
         assert!(MaStage::new(0, 1).is_none());
         let x = [3.0, 1.5, 4.25];
         let kernel = IndicatorKernel::MovingAverage(MaStage::new(1, 7).unwrap());

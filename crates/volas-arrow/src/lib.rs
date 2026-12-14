@@ -22,8 +22,9 @@
 //! imports take that decision alike.
 //!
 //! ## Memory budget
-//! An import counts the bytes it would materialize before it allocates any of them and
-//! refuses past its budget: the host's physical memory, or [`ImportOptions::max_bytes`].
+//! An import plans the peak buffer capacity before allocating it. Standalone imports
+//! use the host's physical memory as their limit, which [`ImportOptions::max_bytes`]
+//! can lower. Imports with [`BudgetImportOptions`] use the caller's memory budget.
 
 #[cfg(test)]
 use volas_core::ColumnView;
@@ -50,18 +51,16 @@ mod stream;
 pub use export::ColumnExportPlan;
 #[cfg(test)]
 pub(crate) use export::column_to_arrow;
-pub use ffi::{
-    ArrowInput, column_from_c_capsules_in_budget, column_to_c_data, column_to_c_schema,
-    schema_dtype,
-};
+pub use ffi::{ArrowInput, column_to_c_data, column_to_c_schema, schema_dtype};
 #[cfg(test)]
 pub(crate) use ffi::column_from_c_capsules_with;
-pub use import::ImportOptions;
+pub use import::{BudgetImportOptions, ImportOptions};
 #[cfg(test)]
 pub(crate) use import::{column_from_arrow, column_from_arrow_with};
 pub use request::{check_column_request, check_frame_request, owned_column_budget};
 pub use stream::{
-    column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream, take_c_stream,
+    column_from_c_stream, column_from_c_stream_in_budget, frame_from_c_stream, frame_to_c_stream,
+    take_c_stream,
 };
 #[cfg(test)]
 pub(crate) use stream::frame_from_c_stream_with;

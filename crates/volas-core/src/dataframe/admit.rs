@@ -11,7 +11,6 @@
 //! exactly as it was: columns, index, and validity.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::column::fold::FoldValue;
@@ -378,54 +377,13 @@ impl DataFrame {
     }
 
     /// Whether `rows` carries this frame's leading columns, in order.
-    fn leads_with(&self, rows: &DataFrame) -> bool {
+    pub(super) fn leads_with(&self, rows: &DataFrame) -> bool {
         rows.width() <= self.width() && self.names[..rows.width()] == rows.names[..]
     }
 
     /// Grow the column at `pos` by `n` missing rows.
     fn pad_rows(&mut self, pos: usize, n: usize) {
         self.columns[pos].append_na(n);
-    }
-
-    /// Replace the last row whole with `src`'s row `src_row`, in place: each column
-    /// takes `src`'s value of the same name, or a missing value when `src` lacks it.
-    /// The label is unchanged. `src`'s values are admitted once, including lossless
-    /// dtype conversion; every column is checked before the first write, so on an
-    /// error nothing changes.
-    #[doc(hidden)]
-    pub fn replace_last_row(&mut self, src: &DataFrame, src_row: usize) -> Result<()> {
-        if self.height == 0 {
-            return Err(VolasError::Shape("no last row to replace".into()));
-        }
-        crate::bounds::check_pos(src_row, src.height, "row position")?;
-        let leads = self.leads_with(src);
-        let mut budget = MemoryBudget::host_default();
-        let mut converted: Option<HashMap<usize, Column>> = None;
-        for pos in 0..self.columns.len() {
-            if let Some(j) = Self::source_of(&self.names[pos], pos, src, leads) {
-                let to = self.columns[pos].dtype();
-                if src.columns[j].dtype() != to {
-                    let cell = src.columns[j].slice(src_row, src_row + 1)?.convert_lossless(to, &mut budget)?;
-                    converted.get_or_insert_with(HashMap::new).insert(j, cell);
-                }
-            }
-        }
-        let source = |pos, name: &str| {
-            Self::source_of(name, pos, src, leads).map(|j| {
-                match converted.as_ref().and_then(|cells| cells.get(&j)) {
-                    Some(cell) => (cell, 0),
-                    None => (&src.columns[j], src_row),
-                }
-            })
-        };
-        self.prepare_columns(src, leads, 0, true, Some(src_row), &mut budget)?;
-        self.write_last_row_with(source);
-        for col in &mut self.columns {
-            col.finish_growth();
-        }
-        #[cfg(debug_assertions)]
-        self.debug_check();
-        Ok(())
     }
 
     /// `src`'s column for this frame's column `pos` (named `name`): positional when

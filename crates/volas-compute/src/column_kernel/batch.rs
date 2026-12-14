@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Column, MemoryBudget, Result, VolasError};
+use volas_core::{Column, MemoryBudget, Result};
 use crate::{Clock, IndicatorOptions};
 
 use crate::missing::{KernelClock, KernelRow, ObservationPlan, ObservationRows, validate_inputs_at};
@@ -126,7 +126,7 @@ pub(crate) fn evaluate_with_layout<const N: usize>(
         let mut classes = Vec::new();
         let mut operand_classes = Vec::new();
         if (0..count).any(|i| plan.row(layout.position(i)) != KernelRow::Value) {
-            let capacity = count.checked_add(1).ok_or_else(|| VolasError::Memory("indicator span is too large".into()))?;
+            let capacity = count.checked_add(1).ok_or_else(|| volas_core::materialization::capacity_overflow("indicator span"))?;
             if support.is_some() {
                 operand_classes = workspace.alloc_vec(capacity, live)?;
                 let mut counts = [(0, 0); N];

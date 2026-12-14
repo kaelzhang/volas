@@ -1,61 +1,7 @@
 use super::LinregLine;
-use volas_numeric::exact::Csum;
-use volas_numeric::ieee::shift;
 use volas_numeric::wide::{Wide, WideExpansion};
-use volas_numeric::window::SlidingLinearState;
 use volas_numeric::{SpillBudget, SpillExhausted};
 
-pub(super) fn read_sliding(
-    sums: &SlidingLinearState<'_>,
-    period: usize,
-    line: LinregLine,
-    k: f64,
-    (sum_x, divisor): (f64, f64),
-    budget: &SpillBudget,
-    project: impl FnOnce(f64, f64) -> f64,
-) -> Result<f64, SpillExhausted> {
-    try_linreg_recover_read(
-        sums.scale_exponent(),
-        k,
-        line == LinregLine::Angle,
-        |s| sums.try_scaled_sums_at(s),
-        |ks, sy, sxy| super::linreg_fit_of::<false>(period as f64, sum_x, divisor, ks, sy, sxy),
-        project,
-        || sums.with_sums(|sy, sxy| try_linreg_exact_with_unit(sy, sxy, period, line, 1.0, budget)),
-    )
-}
-
-/// Single recovery rule shared by batch and resume linear regression: reuse ordinary
-/// scaled fit rounding when dividing every window row by `2^s` loses no input bits and
-/// the projection resolves above `EPSILON`; otherwise read the exact linear projection.
-pub(super) fn try_linreg_recover_read<E>(
-    scale_exp: Option<i32>,
-    k: f64,
-    is_angle: bool,
-    scaled_sums: impl FnOnce(i32) -> Result<(Csum, Csum), E>,
-    fit: impl FnOnce(f64, &Csum, &Csum) -> (f64, f64),
-    project: impl FnOnce(f64, f64) -> f64,
-    exact: impl FnOnce() -> Result<f64, E>,
-) -> Result<f64, E> {
-    if let Some(s) = scale_exp {
-        let (sy, sxy) = scaled_sums(s)?;
-        let (m, b) = fit(shift(k, -s), &sy, &sxy);
-        if is_angle {
-            if m.abs() > f64::EPSILON && shift(m, s).abs() > f64::MIN_POSITIVE {
-                return Ok(project(shift(m, s), shift(b, s)));
-            }
-        } else {
-            let value = project(m, b);
-            if value.abs() > f64::EPSILON {
-                return Ok(shift(value, s));
-            }
-        }
-    }
-    exact()
-}
-
-/// Exact O(1) linear-regression projection from exact `(Σy, Σ age·y)` sums.
-/// Uses `u128`/`i128` split into `(hi, lo)` `f64`s for exact integer weights at any period.
 pub(crate) fn try_linreg_exact_with_unit(
     sum_y: &WideExpansion<'_>,
     sum_xy: &WideExpansion<'_>,

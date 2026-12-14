@@ -251,8 +251,8 @@ impl DirectiveExecPlan {
         let mut working = base;
         for stage in &chain.nodes {
             let stage_capture = AnchorPlan::for_periodic(stage, count);
-            let live = base.saturating_add(columns).saturating_add(endpoints)
-                .saturating_add(points).saturating_add(metadata);
+            let retained = base.saturating_add(columns).saturating_add(points).saturating_add(metadata);
+            let live = retained.saturating_add(endpoints);
             let stage_plan = Self::prepare_for_prefix(df, stage, rows, prefix, ExecMode::WithStates, stage_capture, live);
             working = working.max(stage_plan.peak_bytes());
             let output_bytes = fixed_f64.bytes().saturating_add(column_owners);
@@ -260,10 +260,14 @@ impl DirectiveExecPlan {
             let math_words = super::anchor_plan::terminal_bytes(stage, prefix, options) / 24;
             let tail_words = super::state::chain_output_words(chain.span.min(rows)).unwrap_or(usize::MAX) as u128 + 2;
             let added = math_words.saturating_add(tail_words).saturating_mul(one_word);
+            let previous_endpoint = endpoints / 2;
             endpoints = endpoints.saturating_add(added.saturating_mul(2));
             let next_points = points.saturating_add(stage_capture.framed_words.saturating_mul(one_word))
                 .saturating_add((count as u128).saturating_mul(tail_words).saturating_mul(one_word));
-            let framing = live.saturating_add(output_bytes).saturating_add(endpoints)
+            // The endpoints grow in sequence. At most one old allocation
+            // coexists with the two new endpoint buffers.
+            let framing = retained.saturating_add(output_bytes).saturating_add(endpoints)
+                .saturating_add(previous_endpoint)
                 .saturating_add(stage_capture.peak_bytes).saturating_add(next_points)
                 .saturating_add(metadata).saturating_add(marks_bytes);
             working = working.max(framing);

@@ -1,4 +1,4 @@
-"""Systematic audit — public-API manifest + completeness meta-test.
+"""The public API inventory and its contract test coverage.
 
 Every public symbol (class member or top-level) MUST have a disposition:
   - an audit subject -> it is audited by that subject's matrix;

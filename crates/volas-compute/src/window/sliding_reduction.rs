@@ -8,10 +8,10 @@ use crate::missing::WindowClass;
 use crate::raw::exact_average::Numerator;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{Column, DType, NanPolicy, Reduction, ReductionOptions, Result, Scalar, VolasError};
-use volas_numeric::exact::{certified_comoment, Csum, SliceSum};
+use volas_numeric::exact::{Csum, SliceSum};
 use volas_numeric::wide::Wide;
 use volas_numeric::window::{
-    variance_from_moment, PairStatistic, SlidingPairState, SlidingPowerState, UnanchoredVariance,
+    PairStatistic, SlidingPairState, SlidingPowerState, UnanchoredVariance,
 };
 
 #[derive(Clone, Copy)]
@@ -610,46 +610,22 @@ impl<'a> SlidingReduction<'a> {
         narrow: &[Csum; 3],
         recovery: &RefCell<VarianceRecovery<'a>>,
     ) -> Result<f64> {
-        volas_numeric::fma_dispatch! {
-        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(never))]
-        fn variance(this: &SlidingReduction<'_>, narrow: &[Csum; 3], recovery: &RefCell<VarianceRecovery<'_>>) -> Result<f64> {
-            let ddof = match this.reduction {
-                Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof,
-                _ => unreachable!(),
-            };
-            let n = this.present;
-            let nf = n as f64;
-            let finish = |value: f64| match this.reduction {
-                Reduction::Sem { .. } => (value / nf).sqrt(),
+        let ddof = match self.reduction {
+            Reduction::Var { ddof } | Reduction::Std { ddof } | Reduction::Sem { ddof } => ddof,
+            _ => unreachable!(),
+        };
+        let degree = if matches!(self.reduction, Reduction::Var { .. }) { 2 } else { 1 };
+        crate::raw::kernels::read_variance_statistic(
+            narrow, self.present, ddof, degree,
+            &|value, count| match self.reduction {
+                Reduction::Sem { .. } => (value / count as f64).sqrt(),
                 Reduction::Std { .. } => value.sqrt(),
                 _ => value,
-            };
-            if narrow.iter().all(Csum::is_exact) {
-                if let Some(moment) = certified_comoment(nf, narrow[0].words(), narrow[0].words(), &narrow[1..]) {
-                    if volas_numeric::ieee::trusted(moment) {
-                        return Ok(finish(moment / (nf * (n - ddof) as f64)));
-                    }
-                }
-            }
-            let moment = recovery.borrow_mut().read(
-                &this.rows,
-                this.borrowed,
-                this.active,
-                this.inserted,
-                this.window,
-                this.workspace,
-            )?;
-            let (normalize, root) = match this.reduction {
-                Reduction::Var { .. } => (2, false),
-                _ => (1, true),
-            };
-            Ok(variance_from_moment(moment, n, ddof, normalize, &|value, count| {
-                if matches!(this.reduction, Reduction::Sem { .. }) { return (value / count as f64).sqrt(); }
-                if root { value.sqrt() } else { value }
-            }))
-        }
-        }
-        variance(self, narrow, recovery)
+            },
+            || recovery.borrow_mut().read(
+                &self.rows, self.borrowed, self.active, self.inserted, self.window, self.workspace,
+            ),
+        )
     }
 
     fn float(&self, value: f64) -> Scalar {

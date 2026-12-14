@@ -186,29 +186,6 @@ impl SmoothingCodec {
         Smoothed::decode(words).filter(|_| self.period != 0)
     }
 
-    /// Restore the state of the same bound operation. The activity is validated
-    /// before the configuration can advance it.
-    pub fn restore_bound(self, snapshot: &[f64]) -> Option<SmoothingState> {
-        let (activity, binding) = snapshot.split_at_checked(Self::WORDS)?;
-        (binding == self.binding())
-            .then(|| self.restore(activity))
-            .flatten()
-            .map(|live| SmoothingState { codec: self, live })
-    }
-
-    /// Append the bound snapshot. Activity of another rule or period is
-    /// rejected before any word is appended.
-    pub fn snapshot_bound(self, state: SmoothingState, words: &mut Vec<f64>) -> Result<()> {
-        self.admit(&state)?;
-        self.append_bound(state.live, words);
-        Ok(())
-    }
-
-    fn append_bound(self, live: Smoothed, words: &mut Vec<f64>) {
-        live.snapshot_into(words);
-        words.extend(self.binding());
-    }
-
     /// Write the bound snapshot into exactly [`Self::BOUND_WORDS`] words.
     /// Another width or activity of another rule or period is rejected before
     /// any word is written.
@@ -404,28 +381,7 @@ impl SmoothingCodec {
         }
     }
 
-    /// Advance consecutive rows with one activity and one caller-owned output span.
-    /// An output of another length than `data` or activity of another rule or
-    /// period is rejected before the activity or any output row changes.
-    pub fn advance_block(
-        self,
-        state: &mut SmoothingState,
-        data: &[f64],
-        output: &mut [f64],
-    ) -> Result<()> {
-        if data.len() != output.len() {
-            return Err(VolasError::Shape(format!(
-                "{} smoothing rows cannot fill an output of {} rows",
-                data.len(),
-                output.len()
-            )));
-        }
-        self.admit(state)?;
-        self.advance_rows(&mut state.live, data, output);
-        Ok(())
-    }
-
-    /// [`Self::advance_block`] over an output its caller has paired with `data`.
+    /// Advance consecutive rows into a caller-paired output span.
     pub(crate) fn advance_rows(self, live: &mut Smoothed, data: &[f64], output: &mut [f64]) {
         let [previous] = live.0.words();
         let next = if self.period > 1 && live.0.scale().is_plain() {
@@ -597,6 +553,49 @@ impl Smoothed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl SmoothingCodec {
+        /// Advance consecutive rows with one activity and one caller-owned output span.
+        /// An output of another length than `data` or activity of another rule or
+        /// period is rejected before the activity or any output row changes.
+        pub(crate) fn advance_block(
+            self,
+            state: &mut SmoothingState,
+            data: &[f64],
+            output: &mut [f64],
+        ) -> Result<()> {
+            if data.len() != output.len() {
+                return Err(VolasError::Shape(format!(
+                    "{} smoothing rows cannot fill an output of {} rows",
+                    data.len(),
+                    output.len()
+                )));
+            }
+            self.admit(state)?;
+            self.advance_rows(&mut state.live, data, output);
+            Ok(())
+        }
+
+        /// Restore the state of the same bound operation. The activity is validated
+        /// before the configuration can advance it.
+        pub(crate) fn restore_bound(self, snapshot: &[f64]) -> Option<SmoothingState> {
+            let (activity, binding) = snapshot.split_at_checked(Self::WORDS)?;
+            (binding == self.binding())
+                .then(|| self.restore(activity))
+                .flatten()
+                .map(|live| SmoothingState { codec: self, live })
+        }
+
+        /// Append the bound snapshot. Activity of another rule or period is
+        /// rejected before any word is appended.
+        pub(crate) fn snapshot_bound(self, state: SmoothingState, words: &mut Vec<f64>) -> Result<()> {
+            let mut bound = [0.0; Self::BOUND_WORDS];
+            self.write_bound(state, &mut bound)?;
+            words.extend(bound);
+            Ok(())
+        }
+
+    }
 
     #[test]
     fn tagged_smoothing_state_keeps_width_and_retains_poison_after_restore() {

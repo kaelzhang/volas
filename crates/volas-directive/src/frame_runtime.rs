@@ -130,19 +130,22 @@ pub fn advance_cached_in_budget(
     budget: &mut MemoryBudget,
 ) -> Result<Option<Scalar>> {
     let workspace = budget.workspace("cache row advance");
-    advance_cached_in(frame, name, node, position, led, &workspace)
+    advance_cached_with(frame, name, node, position, led, &workspace, None)
+        .map(|(value, _)| value)
 }
 
+#[cfg(test)]
 pub(crate) fn advance_cached_in(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
     workspace: &AdmittedWorkspace,
 ) -> Result<Option<Scalar>> {
-    advance_cached_with(frame, name, node, position, led, workspace).map(|(value, _)| value)
+    advance_cached_with(frame, name, node, position, led, workspace, None).map(|(value, _)| value)
 }
 
 fn advance_cached_with(
     frame: &mut LiveFrame, name: &str, node: &Ast, position: (usize, usize), led: Option<&LiveFrame>,
     workspace: &AdmittedWorkspace,
+    budget: Option<&mut MemoryBudget>,
 ) -> Result<(Option<Scalar>, StepOutcome)> {
     let bound = frame.computed_directive(name)
         .filter(|bound| *bound == node);
@@ -163,20 +166,33 @@ fn advance_cached_with(
             return Ok((None, StepOutcome::NotApplicable));
         }
         let Some(prior) = frame.computed_resume_buffer(name) else { return Ok((None, StepOutcome::NotApplicable)); };
-        let binding = history::source_binding(Frame::live(input, workspace).with_proof(frame).with_options(options), node, since, row + 1)?;
+        let binding = history::source_binding(Frame::live(frame, workspace).with_options(options), node, since, frame.height())?;
         let resident = prior.allocated_bytes() + frame.computed_resume_resident(name) + led.map_or(0, lead_bytes);
         let span = ResumeSpan { rows: row..row + 1, since, mark: None, resident, replay_only: false };
-        let mut budget = workspace.sub_budget(1, 0)?;
-        let Some(prepared) = prepare_resume(input, node, prior, span, options, &mut budget)? else {
+        let reserved = budget.is_some();
+        let mut local;
+        let budget = match budget {
+            Some(budget) => budget,
+            None => {
+                local = workspace.sub_budget(1, 0)?;
+                &mut local
+            }
+        };
+        let Some(prepared) = prepare_resume(input, node, prior, span, options, budget)? else {
             return Ok((None, StepOutcome::NotApplicable));
         };
         let value = prepared.output.numeric_scalar_at(0)?;
         let Some(from) = next.checked_sub(frame.origin()) else { return Ok((None, StepOutcome::NotApplicable)); };
-        frame.publish_computed_in(name, CachePublication::Rows {
+        let publication = CachePublication::Rows {
             from, tail: &prepared.output, continues: true,
             states: CacheStates::Endpoints(publication_endpoints(prepared.states, frame.height())),
             anchors: Vec::new(), pending: None, source_binding: Some(binding),
-        }, &mut budget)?;
+        };
+        if reserved {
+            install::publish_refresh_in(frame, name, publication, budget)?;
+        } else {
+            frame.publish_computed_in(name, publication, budget)?;
+        }
         return Ok((Some(value), StepOutcome::Stepped));
     }
     let mut outcome = StepOutcome::NotApplicable;
@@ -185,7 +201,10 @@ fn advance_cached_with(
         outcome = scalar::advance(session, led.unwrap_or(frame), node, position, options)?;
         Ok(())
     };
-    let value = frame.advance_computed_in(name, workspace, advance)?;
+    let value = match budget {
+        Some(budget) => frame.advance_computed_reserved_in(name, budget, advance)?,
+        None => frame.advance_computed_in(name, workspace, advance)?,
+    };
     debug_assert_eq!(value.is_some(), matches!(outcome, StepOutcome::Stepped));
     Ok((value, outcome))
 }
@@ -271,30 +290,18 @@ pub(super) fn retained_window_is_exact(
     }
     let target = vr.max(visible_start).saturating_sub(retained);
     if retained == 0 {
-        return window_context_is_exact(df, node, target, options, resident, budget);
+        return window_context_is_exact(df, node, (target, 0), options, resident, budget);
     }
     let ws = budget.workspace("frame slice bytes");
     let (slice_df, bytes) = df.slice_data_for_execution(retained, height, &ws, resident)?;
     window_context_is_exact(
         &slice_df,
         node,
-        target,
+        (target, 0),
         options,
         bytes.saturating_add(resident),
         budget,
     )
-}
-
-/// Single owner for whether a cached column needs observation-clock history
-/// retention before a head-dropping compaction or slice cut, and how many prior
-/// observations on its clock it requires (`None` = no observation-clock
-/// retention needed; `Some(n)` = keep enough rows to hold `n` observations on
-/// the column's clock before the cut, or seal a retention checkpoint).
-pub(crate) fn retention_observations_needed(
-    meta: &crate::live::ComputedMeta,
-    frame: &DataFrame,
-) -> Option<usize> {
-    install::retention_observations_needed_impl(meta, frame)
 }
 
 /// Execute a finite window over the retained rows `[start, height)` and align the
@@ -355,7 +362,7 @@ pub(super) fn compute_retained_window_in(
             resident.saturating_add(ep_bytes),
             &mut scope,
         )?;
-        let out_bytes = values.storage_bytes();
+        let out_bytes = values.allocated_bytes();
         scope.commit_net(values.len(), out_bytes, "retained cache column")?;
     } else {
         values = values.slice(vr - start, values.len())?;
@@ -381,39 +388,26 @@ impl CacheRefresh<'_> {
                 return Err(VolasError::Value("computed directive has no options".into()));
             };
             let cold = stale.first_present.is_none();
-            // A column without a first output yet reads its whole stale range: a
-            // restart at the retained rows would skip the output that ends its warm-up.
-            let upper = self
-                .inner
-                .retained_bytes()
-                .saturating_add(install::column_refresh_upper(self.inner, &stale.name, node, height));
             let window = self.window;
             let observe = self.observe;
             let name = &stale.name;
             let stale_cursor = Stale::of(&stale);
             let mut col_published = false;
-            let result = self.inner.with_atomic_reservation(
-                self.budget,
-                upper,
-                "live frame",
-                |inner, budget| {
-                    let mut scope = budget.scope();
-                    let mut step = CacheRefresh { inner, window, observe, budget: &mut scope };
-                    let res = match step.refresh_column(name, node, stale_cursor, height, cold, options) {
-                        Ok(()) => {
-                            col_published = true;
-                            Ok(())
-                        }
-                        Err(error @ VolasError::Memory(_)) => Err(error),
-                        Err(error) if cold => {
-                            step.refresh_cold(name, node, height, error, &mut col_published, options)
-                        }
-                        Err(error) => Err(error),
-                    };
-                    drop(scope);
-                    if observe && col_published { Ok(()) } else { res }
-                },
-            );
+            let result = self.budget.transient(|budget| {
+                let mut step = CacheRefresh { inner: self.inner, window, observe, budget };
+                let res = match step.refresh_column(name, node, stale_cursor, height, cold, options) {
+                    Ok(()) => {
+                        col_published = true;
+                        Ok(())
+                    }
+                    Err(error @ VolasError::Memory(_)) => Err(error),
+                    Err(error) if cold => {
+                        step.refresh_cold(name, node, height, error, &mut col_published, options)
+                    }
+                    Err(error) => Err(error),
+                };
+                if observe && col_published { Ok(()) } else { res }
+            });
             if col_published {
                 *published = true;
             }
@@ -486,7 +480,7 @@ impl CacheRefresh<'_> {
         let source_binding = publication_binding(
             Frame::live(&staged, &ws).with_proof(self.inner).with_options(options), node, since, done, vr,
         )?;
-        self.inner.publish_computed_in(name, CachePublication::Rows {
+        install::publish_refresh_in(self.inner, name, CachePublication::Rows {
             from: vr, tail: &tail, continues: false, states: CacheStates::Endpoints(states), anchors: Vec::new(), pending: None, source_binding,
         }, self.budget)?;
         Ok(true)
@@ -547,8 +541,9 @@ impl CacheRefresh<'_> {
     ) -> Result<()> {
         let Stale { reach, vr, since, warm, state_ready: mut has_state, .. } = stale;
         let origin = self.inner.origin();
-        let schema_changed = (self.inner.is_stale_by_write() || height - vr > 1)
-            && self.inner.computed_binding_key(name) != Some(history::key_for(self.inner, node)?.as_ref());
+        // Appends admit values against the existing input dtypes.
+        let schema_changed = self.inner.is_stale_by_write() && self.inner.computed_binding_key(name)
+            != Some(history::key_for(self.inner, node)?.as_ref());
         if !reach.history.recursive() && schema_changed {
             // The protected prefix survived the schema change. Recompute the stale
             // suffix from exact raw context before publishing any new endpoints.
@@ -574,33 +569,24 @@ impl CacheRefresh<'_> {
                 return self.recompute_stale(name, node, stale, height, options);
             }
         }
-        // A protected prefix can leave a valid endpoint under the old schema.
-        // Rebind its hidden raw boundary before attempting to lend that endpoint.
-        if since < origin && self.inner.is_stale_by_write()
-            && self.inner.computed_checkpoint(name).is_some_and(|point| history::raw_boundary_schema_changed(self.inner, point))
-        {
-            let pending = self.pending_boundary(reach, 0);
-            return replay_column_in(self.inner, self.window, name, node, (vr, height, since), pending, options, self.budget);
-        }
         if !exact && self.retained_window_is_exact(name, node, stale, options)? {
             let window = self.window.expect("a retained restart has a window");
             return self.refresh_retained_window(name, node, vr, window.retained_start, height, options);
         }
-        let carried = crate::exec::uses_resume_cache(node, options)
-            || matches!(node.continuation(), crate::types::Continuation::Chain(_));
+        let carried = crate::exec_resume::recurrence::directive_carries_continuation(node);
         let can_resume = (warm || carried) && vr >= node.resume_inputs();
-        let carries = crate::exec_resume::recurrence::directive_carries_continuation(node);
         let recovered = if can_resume
+            && !schema_changed
             && !has_state
             && vr > 0
-            && carries
+            && carried
             && (reach.history.recursive() || self.window.is_none())
         {
             crate::replay::stage_states_at_in(self.inner, name, vr, self.budget)?
         } else {
             None
         };
-        has_state |= recovered.is_some();
+        has_state = !schema_changed && (has_state || recovered.is_some());
         let lead = self.inner.lead_rows();
         let led = if since < origin && lead > 0 {
             let needed = if has_state && reach.history.recursive() { reach.resume } else { reach.lead() };
@@ -661,7 +647,7 @@ impl CacheRefresh<'_> {
             && !crate::exec_resume::uses_covered_prefix(node)
         {
             let ws = self.budget.workspace("cache row advance");
-            advance_cached_with(self.inner, name, node, (from_row + offset, since), led, &ws)?.1
+            advance_cached_with(self.inner, name, node, (from_row + offset, since), led, &ws, Some(self.budget))?.1
         } else {
             StepOutcome::NotApplicable
         };
@@ -688,7 +674,7 @@ impl CacheRefresh<'_> {
         let rows = from_row + offset..height + offset;
         let ws = self.budget.workspace("tail resume");
         let source_binding = publication_binding(
-            Frame::live(input, &ws).with_proof(self.inner).with_options(options), node, since, rows.end, rows.start,
+            Frame::live(self.inner, &ws).with_options(options), node, since, height, from_row,
         )?;
         let resident = StateBuffer::resident_bytes([Some(&prior), self.inner.computed_resume_buffer(name)])
             + self.inner.computed_resume_resident(name) + led.map_or(0, lead_bytes);
@@ -700,7 +686,7 @@ impl CacheRefresh<'_> {
             return Ok(false);
         };
         let states = publication_endpoints(prepared.states, height);
-        self.inner.publish_computed_in(name, CachePublication::Rows {
+        install::publish_refresh_in(self.inner, name, CachePublication::Rows {
             from: from_row, tail: &prepared.output, continues: from_row == 0 && since < origin,
             states: CacheStates::Endpoints(states), anchors, pending: prepared.pending, source_binding,
         }, self.budget)?;
@@ -717,7 +703,7 @@ impl CacheRefresh<'_> {
         )?;
         // The column's history and its first output stay: a restart at the retained
         // rows only leaves the rows before them without values.
-        self.inner.publish_computed_in(name, CachePublication::Rows {
+        install::publish_refresh_in(self.inner, name, CachePublication::Rows {
             from: vr, tail: &values, continues: true, states: CacheStates::Endpoints(endpoints), anchors: Vec::new(), pending: None, source_binding,
         }, self.budget)
     }
@@ -746,13 +732,13 @@ impl CacheRefresh<'_> {
             let resident = df.computed_state_bytes(name);
             let ws = self.budget.workspace("frame slice bytes");
             let (window, bytes) = df.frame().slice_data_for_execution(vr - win, height, &ws, resident)?;
-            if window_context_is_exact(&window, node, win, options, bytes.saturating_add(resident), self.budget)? {
+            if window_context_is_exact(&window, node, (win, 0), options, bytes.saturating_add(resident), self.budget)? {
                 return self.publish_window(name, node, Some((&window, df.origin() + (vr - win))), (stale, win), options, bytes);
             }
         }
         if !held {
             if !reach.history.recursive() {
-                if window_context_is_exact(df.frame(), node, vr, options, df.computed_state_bytes(name), self.budget)? {
+                if window_context_is_exact(df.frame(), node, (vr, 0), options, df.computed_state_bytes(name), self.budget)? {
                     return self.publish_window(name, node, None, (stale, vr), options, 0);
                 }
                 let rows = df.lead_rows().min(df.origin() - since);
@@ -815,7 +801,7 @@ impl CacheRefresh<'_> {
         let resident = bytes.saturating_add(self.inner.computed_state_bytes(name));
         if since < led.origin() {
             if !reach.history.recursive() {
-                if window_context_is_exact(led.frame(), node, vr + off, options, resident, self.budget)? {
+                if window_context_is_exact(led.frame(), node, (vr + off, 0), options, resident, self.budget)? {
                     return self.publish_window(name, node, Some((led.frame(), led.origin())), (stale, vr + off), options, bytes);
                 }
                 let base = &*self.inner;
@@ -832,17 +818,13 @@ impl CacheRefresh<'_> {
             drop(led);
             return replay_column_in(self.inner, self.window, name, node, (vr, height, since), None, options, self.budget);
         }
-        if rebind_window {
-            return self.publish_window(name, node, Some((led.frame(), led.origin())), (stale, vr + off), options, bytes);
-        }
         let schema_changed = self.inner.computed_binding_key(name)
             != Some(history::key_for(self.inner, node)?.as_ref());
         let from = if warm && !schema_changed { vr } else { 0 };
         let ws = self.budget.workspace("led cache recompute");
         let frame = Frame::live(&led, &ws).with_proof(self.inner).with_options(options);
-        let source_binding = publication_binding(
-            frame, node, since, height + off, from + off,
-        )?;
+        let target = Frame::live(self.inner, &ws).with_options(options);
+        let source_binding = publication_binding(target, node, since, height, from)?;
         work(led.height());
         let (recomputed, state, before, anchors) =
             crate::exec_resume::execute_for_live_cache_in(
@@ -850,7 +832,9 @@ impl CacheRefresh<'_> {
                 self.budget,
             )?;
         let tail = recomputed.slice(off + from, recomputed.len())?;
-        let anchors = if since == led.origin() { anchors } else { Vec::new() };
+        let anchors = if since == led.origin() {
+            history::checkpoints_for_target(target, node, since, anchors)?
+        } else { Vec::new() };
         let states = publication_endpoints([state, before], height);
         self.publish_recomputed(name, node, (from, &tail, true), CacheStates::Endpoints(states), anchors, source_binding)
     }
@@ -885,13 +869,13 @@ impl CacheRefresh<'_> {
                 _ => [None, None],
             };
             if !reach.history.recursive() {
-                return self.inner.publish_computed_in(name, CachePublication::RebindWindow {
+                return install::publish_refresh_in(self.inner, name, CachePublication::RebindWindow {
                     from, tail, states: endpoints, source_binding: binding,
                 }, self.budget);
             }
             if from == 0 && tail.len() == self.inner.height() {
                 let options = binding.options;
-                return self.inner.publish_computed_in(name, CachePublication::Install {
+                return install::publish_refresh_in(self.inner, name, CachePublication::RebindInstall {
                     values: tail.clone(),
                     directive: node.clone(),
                     reach,
@@ -902,11 +886,9 @@ impl CacheRefresh<'_> {
                     source_binding,
                 }, self.budget);
             }
-            return self.inner.publish_computed_in(name, CachePublication::Rows {
-                from, tail, continues, states: CacheStates::Endpoints(endpoints), anchors, pending: None, source_binding,
-            }, self.budget);
+            return Err(VolasError::Shape("rebound cache output must cover the retained rows".into()));
         }
-        self.inner.publish_computed_in(name, CachePublication::Rows {
+        install::publish_refresh_in(self.inner, name, CachePublication::Rows {
             from, tail, continues, states, anchors, pending: None, source_binding,
         }, self.budget)
     }
@@ -961,7 +943,8 @@ pub(crate) fn replay_cached_live(
     replay_column_in(frame, None, name, node, range, pending, options, budget)
 }
 
-pub(crate) use install::{execute_at_in, install_computed_live};
+pub use install::execute_at_in;
+pub(crate) use install::install_computed_live;
 
 #[cfg(test)]
 mod work_tests;

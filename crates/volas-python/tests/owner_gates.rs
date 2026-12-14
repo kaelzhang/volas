@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 mod prod_source;
 
 use prod_source::{
-    check_budget_committed_arithmetic, check_duplicate_policy_or_clock_tables, collect_rs_files,
+    check_duplicate_policy_or_clock_tables, collect_rs_files,
     is_test_file, prod_source, tokenize_rust, Token,
 };
 
@@ -396,131 +396,7 @@ fn static_gate_nan_policy_clock_and_keep_single_owners() {
     );
 }
 
-#[test]
-fn static_gate_no_unmapped_integer_extract_patterns() {
-    let int_types = [
-        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
-    ];
-    let mut offenders = Vec::new();
-    for path in prod_python_files() {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let text = prod_source(&fs::read_to_string(&path).expect("read"));
-        let is_pickle = path.to_string_lossy().contains("pickle");
-
-        // 1. Closure `|...|` containing `.extract::<int>()` without `.map_err(`
-        let mut cursor = 0;
-        while let Some(bar1_rel) = text[cursor..].find('|') {
-            let bar1 = cursor + bar1_rel;
-            let Some(bar2_rel) = text[bar1 + 1..].find('|') else {
-                break;
-            };
-            let bar2 = bar1 + 1 + bar2_rel;
-            if bar2 == bar1 + 1 {
-                let prev_non_ws = text[..bar1].trim_end().as_bytes().last().copied();
-                if matches!(
-                    prev_non_ws,
-                    Some(b')' | b']' | b'}' | b'"' | b'\'')
-                        | Some(b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_')
-                ) {
-                    cursor = bar2 + 1;
-                    continue;
-                }
-            }
-            let body_end = (bar2 + 1 + 300).min(text.len());
-            let mut end = body_end;
-            while end > bar2 + 1 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let window = &text[bar2 + 1..end];
-            let body = window.split(';').next().unwrap_or(window);
-            for ty in int_types {
-                let pat = format!(".extract::<{ty}>()");
-                if let Some(hit) = body.find(&pat) {
-                    let snippet = &text[bar1..bar2 + 1 + hit + pat.len()];
-                    let tail_start = bar2 + 1 + hit + pat.len();
-                    let mut tail_end = (tail_start + 40).min(text.len());
-                    while tail_end > tail_start && !text.is_char_boundary(tail_end) {
-                        tail_end -= 1;
-                    }
-                    let tail = &text[tail_start..tail_end];
-                    if !snippet.contains(".map_err(") && !tail.trim_start().starts_with(".map_err(")
-                    {
-                        let lineno = text[..bar1].matches('\n').count() + 1;
-                        let first_line = snippet.lines().next().unwrap_or("").trim();
-                        offenders.push(format!(
-                            "{name}:{lineno}: unmapped closure integer extract: {first_line}"
-                        ));
-                    }
-                }
-            }
-            cursor = bar2 + 1;
-        }
-
-        // 2. `-> PyResult<int> { ... .extract() }` outside pyheap.rs
-        if name != "pyheap.rs" {
-            for ty in int_types {
-                let needle = format!("PyResult<{ty}>");
-                let mut pos = 0;
-                while let Some(rel) = text[pos..].find(&needle) {
-                    let start = pos + rel;
-                    let after = &text[start + needle.len()..];
-                    if let Some(brace) = after.find('{') {
-                        if after[..brace].trim().is_empty() {
-                            let body_start = start + needle.len() + brace + 1;
-                            let mut body_end = (body_start + 300).min(text.len());
-                            while body_end > body_start && !text.is_char_boundary(body_end) {
-                                body_end -= 1;
-                            }
-                            let body = text[body_start..body_end].split('}').next().unwrap_or("");
-                            if body.contains(".extract()") && !body.contains(".map_err(") {
-                                let lineno = text[..start].matches('\n').count() + 1;
-                                offenders.push(format!(
-                                    "{name}:{lineno}: unmapped inferred closure integer extract: -> {needle}"
-                                ));
-                            }
-                        }
-                    }
-                    pos = start + needle.len();
-                }
-            }
-        }
-
-        // 3. Line-level checks
-        for (idx, line) in text.lines().enumerate() {
-            let lineno = idx + 1;
-            if line.contains("match ")
-                && line.contains(".getattr(")
-                && ["i64", "i128", "u64", "u128"]
-                    .iter()
-                    .any(|ty| line.contains(&format!("?.extract::<{ty}>()")))
-            {
-                offenders.push(format!(
-                    "{name}:{lineno}: unmapped match getattr integer extract: {}",
-                    line.trim()
-                ));
-            }
-            if is_pickle
-                && [
-                    "entry(state, \"start\")?.extract(",
-                    "entry(state, \"step\")?.extract(",
-                    "entry(state, \"len\")?.extract(",
-                ]
-                .iter()
-                .any(|p| line.contains(p))
-            {
-                offenders.push(format!(
-                    "{name}:{lineno}: unmapped pickle integer extract: {}",
-                    line.trim()
-                ));
-            }
-        }
-    }
-    assert!(
-        offenders.is_empty(),
-        "Integer extract ownership gate violations:\n{}",
-        offenders.join("\n")
-    );
-}
+mod error_ownership;
 
 #[test]
 fn static_gate_single_epoch_time_unit_owner() {
@@ -875,37 +751,26 @@ fn static_gate_numpy_kind_separates_fixed_and_var_text() {
 }
 
 #[test]
-fn static_gate_no_manual_budget_committed_arithmetic_in_python() {
-    let mut violations = Vec::new();
-    for path in prod_python_files() {
-        let rel = path.strip_prefix(python_src_dir()).unwrap_or(&path).display().to_string();
-        let text = fs::read_to_string(&path).expect("read");
-        violations.extend(check_budget_committed_arithmetic(&rel, &text));
-    }
-    assert!(
-        violations.is_empty(),
-        "manual .committed() arithmetic or forged with_cap in volas-python:\n{}",
-        violations.join("\n"),
-    );
-}
-
-#[test]
-fn static_gate_isin_single_owners() {
+fn isin_uses_the_shared_value_and_budget_owners() {
     let mut offenders = Vec::new();
+    let mut definitions = [0; 2];
     for path in prod_python_files() {
-        let rel = path.strip_prefix(python_src_dir()).unwrap_or(&path).display().to_string();
-        let text = prod_source(&fs::read_to_string(&path).expect("read"));
-        if text.contains("admit_comparison_dtypes") {
-            offenders.push(format!(
-                "{rel}: defines or calls removed admit_comparison_dtypes (use volas_core::column::pair::check_comparable_dtypes)"
-            ));
+        let source = prod_source(&fs::read_to_string(&path).expect("read"));
+        let tokens: Vec<_> = tokenize_rust(&source).into_iter().map(|(_, token)| token).collect();
+        for (i, name) in ["is_float_nan", "is_pandas_input"].into_iter().enumerate() {
+            definitions[i] += tokens.windows(2)
+                .filter(|pair| *pair == [Token::Ident("fn"), Token::Ident(name)]).count();
         }
     }
+    assert_eq!(definitions, [1, 1], "one owner each for NaN and pandas input checks");
     let isin_rs = prod_source(
         &fs::read_to_string(python_src_dir().join("isin.rs")).expect("read"),
     );
     for (needle, why) in [
-        ("host_default", "isin.rs must thread caller MemoryBudget instead of creating host_default()"),
+        ("host_default", "isin must use its caller's budget"),
+        ("reserve_rows", "isin must allocate through its caller's budget"),
+        ("pyany_to_column", "isin must materialize through materialize_input_in_budget"),
+        (".is_float_nan(", "isin must use array_like::is_float_nan"),
         ("\"is_uint64\"", "isin.rs must route Arrow uint64 checks through array_like::is_arrow_uint64"),
         ("cannot compare a datetime column with a non-datetime scalar", "isin.rs duplicates comparison error string"),
         ("a datetime scalar requires a datetime column", "isin.rs duplicates comparison error string"),
@@ -973,15 +838,38 @@ fn static_gate_arrow_capsule_and_continuation_refuse_single_owners() {
                 "{rel}: duplicates Arrow capsule_pointer outside arrow.rs"
             ));
         }
+        if contains_word(&text, "with_raw") || (rel == "pickle_continuation.rs" && text.contains("host_default()")) {
+            offenders.push(format!("{rel}: checkpoints must restore through the shared pickle budget"));
+        }
+        if rel == "pickle_continuation.rs" {
+            assert!(text.contains("checkpoint_raw_columns(node, options)"), "raw checkpoints must use the binding options");
+        }
         if text.contains("continuation is not its own") {
             offenders.push(format!(
                 "{rel}: hardcodes continuation refusal prefix instead of LiveContinuation::refuse"
             ));
         }
     }
-    assert!(
-        offenders.is_empty(),
-        "single-owner structural gate violations:\n{}",
-        offenders.join("\n")
-    );
+    let arrow = prod_source(&fs::read_to_string(python_src_dir().join("arrow.rs")).expect("read"));
+    let (_, take_stream) = arrow.split_once("fn take_stream(").expect("stream capsule owner");
+    let body = take_stream.split_once("\n}").expect("take_stream body").0;
+    let lookup = "\"__arrow_c_stream__\"";
+    assert_eq!(arrow.matches(lookup).count(), 1, "one production stream lookup");
+    assert!(body.contains(lookup), "stream lookup belongs to take_stream");
+    assert_eq!(arrow.matches("let stream = take_stream(").count(), 2);
+    assert!(offenders.is_empty(), "single-owner structural gate violations:\n{}", offenders.join("\n"));
+}
+
+#[test]
+fn frame_projection_entries_pass_one_budget_to_each_stage() {
+    for (path, entry) in [("frame_access.rs", "fn project("), ("frame_construct.rs", "fn from_frame_projection(")] {
+        let text = prod_source(&fs::read_to_string(python_src_dir().join(path)).expect("read"));
+        let body = text.split_once(entry).expect("projection entry").1
+            .split_once("\n    }").expect("projection body").0;
+        assert_eq!(body.matches("host_default()").count(), 1, "{entry} budget count");
+        for call in ["copy_in(", "project_staged(", "derive_new_series_in("] {
+            let args = body.split_once(call).expect("budgeted projection stage").1;
+            assert!(args.split_once('?').unwrap().0.trim_end().ends_with("&mut budget)"), "{entry} {call}");
+        }
+    }
 }

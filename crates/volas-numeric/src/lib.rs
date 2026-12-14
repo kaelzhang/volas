@@ -15,6 +15,7 @@ pub mod product;
 pub mod quotient;
 pub mod scale;
 pub mod wide;
+pub use wide::Wide;
 pub mod window;
 
 mod partials;

@@ -138,10 +138,6 @@ impl IndicatorCodec {
         })
     }
 
-    pub fn ring_layouts(&self, out: &mut [RingLayout]) -> Result<()> {
-        self.ring_layouts_for_prefix(usize::MAX, out)
-    }
-
     /// Admit the ring for a successor with at most `rows` physical rows since
     /// its history start. Re-admit when a successor needs a larger layout.
     pub fn ring_layouts_for_prefix(&self, rows: usize, out: &mut [RingLayout]) -> Result<()> {
@@ -233,7 +229,6 @@ impl IndicatorCodec {
             return Ok(Direction::advance_rating(self, ring, first_node, period, absolute, input, options)?);
         }
         let nodes = self.nodes().ok_or_else(invalid_state)?;
-        let recovery = workspace.remaining_for(1, resident).unwrap_or(0);
         let end_node = first_node.checked_add(nodes.len()).ok_or_else(invalid_state)?;
         for (i, index) in (first_node..end_node).enumerate() {
             let node = nodes.node(i);
@@ -256,7 +251,7 @@ impl IndicatorCodec {
             let (values, next) = Rolling::ultimate_input(absolute, input, clock, self.options.nan_policy, close.prev_kernel)?;
             close.next_kernel.copy_from_slice(&next);
             let (_, result) = self.advance_node(ring, first_node, absolute, values[0].is_some(),
-                None, nodes.node(0), &values, clock, clock, false, workspace, resident, recovery)?;
+                None, nodes.node(0), &values, clock, clock, false, workspace, resident)?;
             return Ok(result.map(|projection| projection.value));
         }
         if let Nodes::Pipeline(spec) = nodes {
@@ -268,7 +263,7 @@ impl IndicatorCodec {
                 let observed = values.iter().all(Option::is_some);
                 if i == 0 { global = Some(observed); }
                 let (prior, result) = self.advance_node(ring, first_node + i, absolute, global.unwrap_or(false), cursor,
-                    NodeSpec::stage(stage), values, clock, options.window_clock, true, workspace, resident, recovery)?;
+                    NodeSpec::stage(stage), values, clock, options.window_clock, true, workspace, resident)?;
                 cursor = Some(prior);
                 Ok(result)
             })?;
@@ -286,7 +281,7 @@ impl IndicatorCodec {
         let mut cursor = None;
         let mut step = |index, spec, values: &[Option<f64>], window_clock| {
             let (prior, value) = self.advance_node(ring, first_node + index, absolute, observed, cursor,
-                spec, values, clock, window_clock, false, workspace, resident, recovery)?;
+                spec, values, clock, window_clock, false, workspace, resident)?;
             cursor = Some(prior);
             Ok(value)
         };
@@ -304,7 +299,7 @@ impl IndicatorCodec {
     #[allow(clippy::too_many_arguments)]
     fn advance_node(&self, ring: &mut RingStep<'_>, index: usize, absolute: usize, observed: bool,
         cursor: Option<IndicatorCursor>, node: NodeSpec<'_>, values: &[Option<f64>],
-        clock: Clock, window_clock: Clock, stage_local: bool, workspace: &AdmittedWorkspace, resident: u128, recovery: u128) -> StepResult<(IndicatorCursor, Option<Projection>)> {
+        clock: Clock, window_clock: Clock, stage_local: bool, workspace: &AdmittedWorkspace, resident: u128) -> StepResult<(IndicatorCursor, Option<Projection>)> {
         let newest = Sample::new(absolute, values);
         let window_clock = match node {
             NodeSpec::Window(spec, _) => spec.clock(window_clock),
@@ -385,7 +380,7 @@ impl IndicatorCodec {
                 }
                 let get = |i| borrowed_sample(&operands.tails, operands.positions, start + i, spec.slots)
                     .expect("core ring admits matching position and operand tracks");
-                let spill = volas_numeric::SpillBudget::new(recovery);
+                let spill = crate::admission::admit_wide_spill(1, workspace, resident)?;
                 let (mut math, expired) = spec.advance(old, math_cursor, newest, window_clock, clock, get, true, &spill)
                     .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
                 if let Some(offset) = deque {
@@ -451,12 +446,12 @@ impl IndicatorCodec {
                     rolling.step(spec, old, math, newest, window_clock, cursor.history_start, get,
                         &current[SUMMARY..], &mut candidate[SUMMARY..], workspace, resident)?.map(Projection::value)
                 } else if spec.kind.bar_window() {
-                    spec.project_bars(math, newest, window_clock, recovery, workspace, |i| {
+                    spec.project_bars(math, newest, window_clock, &spill, workspace, |i| {
                         if i == math.len - 1 { newest } else { get(expired + i) }
                     })?.map(Projection::value)
                 } else if let WindowKind::LinearRegression(line) = spec.kind {
                     let len = math.len;
-                    project_linreg_borrowed(spec, line, &mut math, newest, window_clock, recovery, workspace, |i| {
+                    project_linreg_borrowed(spec, line, &mut math, newest, window_clock, resident, workspace, |i| {
                         if i == len - 1 { newest } else { get(expired + i) }
                     })?.map(Projection::value)
                 } else {
@@ -482,7 +477,7 @@ fn project_linreg_borrowed(
     math: &mut Math,
     newest: Sample,
     clock: Clock,
-    recovery: u128,
+    resident: u128,
     workspace: &AdmittedWorkspace,
     get: impl Fn(usize) -> Sample,
 ) -> Result<Option<f64>> {
@@ -490,7 +485,6 @@ fn project_linreg_borrowed(
     let entering = newest.values[0].unwrap_or(f64::NAN);
     let full_window = spec.full_window(*math, newest, clock, || get(0).row);
     let has_nonfinite = math.nans != 0 || math.positive != 0 || math.negative != 0;
-    let k = math.sums[4].words().0;
     let flat = (math.flat == spec.period).then_some(entering);
     let window_has_period = math.len == spec.period;
     let seq = math.seen - 1;
@@ -500,7 +494,6 @@ fn project_linreg_borrowed(
         spec.period,
         line,
         seq,
-        k,
         window_has_period,
         full_window,
         has_nonfinite,
@@ -510,7 +503,7 @@ fn project_linreg_borrowed(
         sum_y,
         sum_xy,
         workspace,
-        || Ok(recovery),
+        resident,
         |j| get(j).values[0].unwrap_or(f64::NAN),
     )
 }

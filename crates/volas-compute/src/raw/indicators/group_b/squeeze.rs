@@ -49,67 +49,17 @@ fn ttm_squeeze_fit(
     }
     let hh = kernels::rolling_max_in(high, n, workspace)?;
     let ll = kernels::rolling_min_in(low, n, &workspace.with_resident(hh.capacity() as u128 * 8))?;
-    let unusual = |j: usize| [high[j], low[j], close[j]].iter()
-        .any(|&x| x.is_finite() && x != 0.0 && !volas_numeric::ieee::is_ordinary(x));
-    let first_unusual = if n > 1 { (0..len).find(|&j| unusual(j)) } else { None };
-    let warmup = n - 1;
-    let mut delta = squeeze_delta_checked(close, &hh, &ll, n, workspace, (hh.capacity() + ll.capacity()) as u128 * 8)?;
-    // The residual's support fixes its start and projection. An IEEE NaN
-    // remains a residual slot and cannot select the fit used by other windows.
-    if n > 1 && warmup < len {
-        let live = (hh.capacity() + ll.capacity() + delta.capacity()) as u128 * 8;
-        let ws = workspace.with_resident(live);
-        let sub = if let Some(positions) = positions {
-            ind::statistic::linreg_residuals(&delta[warmup..], n, origin, &positions[warmup..], false, &ws)?
-        } else {
-            ind::linreg_pass_with(&delta[warmup..], n, ind::LinregLine::Value, origin + warmup, false, &ws)?
-        };
-        delta[warmup..].copy_from_slice(&sub);
+    let live = (hh.capacity() + ll.capacity()) as u128 * 8;
+    if n == 1 {
+        squeeze_delta_checked(close, &hh, &ll, n, workspace, live)
+    } else {
+        squeeze_momentum_fit(close, &hh, &ll, n, workspace, live)
     }
-    if let Some(first) = first_unusual {
-        let live = (hh.capacity() + ll.capacity() + delta.capacity()) as u128 * 8;
-        settle_unusual_windows(&mut delta, close, &hh, &ll, n, first, workspace, live, unusual)?;
-    }
-    Ok(delta)
 }
-}
-
-/// A momentum whose rows (its residual windows and their regression, `2n - 1`
-/// rows) hold a price outside the ordinary range is read exactly. Every other
-/// row keeps the ordinary read, so a later extreme price leaves the published
-/// prefix unchanged.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn settle_unusual_windows(
-    delta: &mut [f64],
-    close: &[f64],
-    hh: &[f64],
-    ll: &[f64],
-    n: usize,
-    first: usize,
-    workspace: &AdmittedWorkspace,
-    live: u128,
-    unusual: impl Fn(usize) -> bool,
-) -> volas_core::Result<()> {
-    let wide = squeeze_momentum_wide(close, hh, ll, n, workspace, live)?;
-    let reach = 2 * n - 1;
-    let mut last = None;
-    for i in first..delta.len() {
-        if unusual(i) {
-            last = Some(i);
-        }
-        if last.is_some_and(|j| i - j < reach) {
-            delta[i] = wide[i];
-        }
-    }
-    Ok(())
 }
 
 /// Fit the residual numerators before dividing by their common 4n unit.
-#[cold]
-#[inline(never)]
-fn squeeze_momentum_wide(
+fn squeeze_momentum_fit(
     close: &[f64],
     hh: &[f64],
     ll: &[f64],
@@ -385,53 +335,26 @@ fn squeeze_delta_checked(
 /// Channels (n, `kc_mult`·SMAₙ(TR)), else `0.0`; NaN until both warm up. Source: John Carter /
 /// StockCharts — TTM Squeeze (Carter's original SMA-of-range Keltner).
 pub(crate) fn ttm_squeeze_on_with_workspace(
-    bars: [&[f64]; 3],
-    n: usize,
-    mults: [f64; 2],
-    origin: usize,
-    workspace: &AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
-    ttm_squeeze_on_fit(bars, n, mults, origin, None, workspace)
-}
-
-pub(crate) fn ttm_squeeze_on_selected_with_workspace(
-    bars: [&[f64]; 3],
-    n: usize,
-    mults: [f64; 2],
-    origin: usize,
-    positions: &[usize],
-    workspace: &AdmittedWorkspace,
-) -> volas_core::Result<Vec<f64>> {
-    ttm_squeeze_on_fit(bars, n, mults, origin, Some(positions), workspace)
-}
-
-fn ttm_squeeze_on_fit(
     [high, low, close]: [&[f64]; 3],
     n: usize,
     [bb_mult, kc_mult]: [f64; 2],
-    origin: usize,
-    positions: Option<&[usize]>,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) {
         return Ok(Vec::new());
     }
     let len = high.len();
-    let reach = positions.and_then(|pos| pos.last().copied()).unwrap_or(0);
-    if n == 0 || n >= len || origin.checked_add(reach).is_none() {
+    if n == 0 || n >= len {
         return alloc_squeeze_nan(len, workspace, 0);
     }
     let tr = ind::tr_with_workspace(high, low, close, false, workspace, 0)?;
     let tr_bytes = tr.capacity() as u128 * 8;
-    let atr = kernels::sma_internal_pass(&tr, n, origin, &workspace.with_resident(tr_bytes))?;
+    let atr = kernels::sma_internal_pass(&tr, n, &workspace.with_resident(tr_bytes))?;
     let atr_live = tr_bytes + atr.capacity() as u128 * 8;
-    let sma = kernels::sma_value_kernel(close, n, origin, &workspace.with_resident(atr_live))?;
+    let sma = kernels::sma_value_kernel(close, n, &workspace.with_resident(atr_live))?;
     let sma_live = atr_live + sma.capacity() as u128 * 8;
     let sd_ws = workspace.with_resident(sma_live);
-    let sd = match positions {
-        Some(pos) => ind::statistic::stddev_selected_pass(close, n, 1.0, origin, pos, &sd_ws)?,
-        None => ind::stddev_pass(close, n, 1.0, origin, &sd_ws)?,
-    };
+    let sd = kernels::rolling_population_deviation(close, n, &sd_ws)?;
     let sd_live = sma_live + sd.capacity() as u128 * 8;
     let mut out = workspace.alloc_vec(len, sd_live)?;
     let live = sd_live + out.capacity() as u128 * 8;
@@ -478,7 +401,6 @@ fn ttm_squeeze_on_fit(
                 };
                 wide = Some(SqueezeWidths {
                     len,
-                    live: live + ring_bytes,
                     workspace,
                     deviation: UnanchoredVariance::with_budget(Some(budget)),
                     range,
@@ -502,7 +424,6 @@ fn ttm_squeeze_on_fit(
 
 struct SqueezeWidths<'a> {
     len: usize,
-    live: u128,
     workspace: &'a AdmittedWorkspace,
     deviation: UnanchoredVariance<'a>,
     range: SlidingWideSum,
@@ -536,29 +457,34 @@ impl SqueezeWidths<'_> {
         } else {
             Wide::of(sd)
         };
-        let atr = if atr.is_finite() && atr >= MOMENT_LOWEST {
-            Wide::of(atr)
-        } else {
+        let wide_range = !atr.is_finite() || atr < MOMENT_LOWEST;
+        if wide_range {
             self.range
                 .try_step(i, |j| ind::tr_wide([high[j], low[j], close[j - 1]]))
                 .map_err(|_| memory())?;
-            self.range.mean()
-        };
-        // Both bands share a basis: compare unrounded half-widths directly.
-        let mut bb = Wide::of(bb_mult) * sd;
+        }
+        let atr = if wide_range { self.range.mean() } else { Wide::of(atr) };
+        let bb = Wide::of(bb_mult) * sd;
         let kc = Wide::of(kc_mult) * atr;
-        // The shifted statistic used at the band boundary has its own
-        // rounding. Keep that read when its error bound can straddle the
-        // comparison, including the rounding of both widths.
-        if recover_sd && bb.is_finite() && kc.is_finite() && !bb.is_zero() && !kc.is_zero() {
+        // A rounded moment, square root, and range mean can each shift a
+        // near-boundary comparison. Cancel the common divisor and compare
+        // the exact squared widths when the rounded widths are too close.
+        if recover_sd && bb.is_finite() && kc.is_finite()
+            && !bb.is_zero() && !kc.is_zero() && bb.is_negative() == kc.is_negative()
+        {
             let bound = Wide::of((64.0 * n as f64 + 128.0) * f64::EPSILON);
             if (bb - kc).abs() <= bb.abs().max(kc.abs()) * bound {
-                let boundary = scaled_deviation_at_boundary(
-                    &close[i + 1 - n..=i],
-                    self.workspace,
-                    self.live,
-                )?;
-                bb = Wide::of(bb_mult) * boundary;
+                if !wide_range {
+                    self.range
+                        .try_step(i, |j| ind::tr_wide([high[j], low[j], close[j - 1]]))
+                        .map_err(|_| memory())?;
+                }
+                if let Some(range_sum) = self.range.finite_expansion() {
+                    let order = self.deviation
+                        .try_compare_population_width(bb_mult, range_sum, kc_mult)
+                        .map_err(|_| memory())?;
+                    return Ok(f64::from(u8::from(order.is_lt())));
+                }
             }
         }
         Ok(if bb.is_nan() || kc.is_nan() {
@@ -569,27 +495,9 @@ impl SqueezeWidths<'_> {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn scaled_deviation_at_boundary(
-    window: &[f64],
-    workspace: &AdmittedWorkspace,
-    live: u128,
-) -> volas_core::Result<Wide> {
-    #[cfg(all(test, volas_test_work))]
-    volas_numeric::exact::work::count_work(window.len());
-    let power = volas_numeric::window::window_max_exp(window.iter().copied());
-    let period = window.len();
-    let mut scaled = workspace.alloc_vec(period, live)?;
-    scaled.extend(window.iter().map(|&x| volas_numeric::ieee::shift(x, -power)));
-    let scaled_live = live + scaled.capacity() as u128 * 8;
-    let stddev = ind::stddev_pass(&scaled, period, 1.0, 0, &workspace.with_resident(scaled_live))?;
-    Ok(Wide::new(stddev[period - 1], i64::from(power)))
-}
-
 #[cfg(all(test, volas_test_work))]
 mod tests {
-    use volas_numeric::window::SlidingVariance;
+    use volas_numeric::window::UnanchoredVariance;
 
     #[test]
     fn subnormal_window_max_exponent_reaches_true_unbiased_exponent() {
@@ -599,8 +507,8 @@ mod tests {
             -1073
         );
         let data = [min_sub, 3.0 * min_sub];
-        let mut variance = SlidingVariance::new(data.len());
-        variance.try_step(1, 2, &|i| data[i]).unwrap();
+        let mut variance = UnanchoredVariance::with_budget(None);
+        variance.try_advance(1, 2, data.len(), &|i| data[i]).unwrap();
         let sd = variance.try_population_std_wide().unwrap();
         assert_eq!(sd.value(), min_sub);
     }

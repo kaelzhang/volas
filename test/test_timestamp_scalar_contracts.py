@@ -1,4 +1,4 @@
-"""Systematic audit — datetime scalars (scalar): Timestamp fields / arithmetic / comparison.
+"""Timestamp fields, arithmetic, and comparison.
 
 Datetime scalars are value-critical for a quant library. The input
 representation matters: a numpy datetime64 operand takes a

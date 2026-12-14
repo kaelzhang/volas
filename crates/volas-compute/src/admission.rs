@@ -24,22 +24,9 @@ pub(crate) fn wide_window_error(
     err: WideWindowError,
 ) -> VolasError {
     match err {
-        WideWindowError::Memory => workspace.over_budget_for_spill(role, 1),
+        WideWindowError::Memory => spill_error(workspace, role),
         WideWindowError::Invalid => VolasError::Value(format!("invalid {role} window")),
     }
-}
-
-/// Reserve the spill of an indicator's exact linear window before recovery begins.
-pub(crate) fn sum_recovery_budget(
-    input: &[f64],
-    period: usize,
-    workspace: &AdmittedWorkspace,
-    resident: u128,
-) -> Result<SpillBudget> {
-    Ok(SpillBudget::new(workspace.remaining_for(
-        input.len().min(period),
-        resident,
-    )?))
 }
 
 pub(crate) fn lazy_sum_recovery<'a>(
@@ -48,7 +35,7 @@ pub(crate) fn lazy_sum_recovery<'a>(
     workspace: &AdmittedWorkspace,
     resident: u128,
 ) -> Result<&'a SpillBudget> {
-    slot.get_or_init(|| workspace.remaining_for(rows, resident).map(SpillBudget::new))
+    slot.get_or_init(|| admit_wide_spill(rows, workspace, resident))
         .as_ref()
         .map_err(Clone::clone)
 }
@@ -92,10 +79,10 @@ pub(crate) struct QuotientRecovery<const WEIGHTED: bool> {
 }
 
 impl<const WEIGHTED: bool> QuotientRecovery<WEIGHTED> {
-    pub(crate) fn new(window: usize) -> Self {
+    pub(crate) fn new(window: usize, budget: SpillBudget) -> Self {
         Self {
             sum: SlidingQuotientSum::new(window),
-            budget: SpillBudget::new(0),
+            budget,
         }
     }
 }

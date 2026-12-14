@@ -1,4 +1,4 @@
-"""Systematic audit — reductions (reduce): Series reductions to a scalar.
+"""Series reductions to scalars and descriptive summaries.
 
   sum mean prod min max median count nunique · idxmax idxmin · any all · describe
 
@@ -16,7 +16,7 @@ from __future__ import annotations
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 _D = ("f64", "f32", "i64", "i32")
 

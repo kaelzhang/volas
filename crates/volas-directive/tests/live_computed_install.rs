@@ -67,7 +67,7 @@ fn computed_installation_publishes_one_schema_change() {
     assert!(frame.frame().equals(before.frame()));
     assert!(!frame.is_computed("bad"));
 
-    frame.set_computed("x", dummy_ast(), reach()).unwrap();
+    checkpoints::publish_fixture(&mut frame, "x", dummy_ast(), reach()).unwrap();
     assert!(!Arc::ptr_eq(&installed_names, frame.frame().names_arc()));
 }
 
@@ -93,7 +93,7 @@ fn marking_an_existing_column_computed_cannot_bypass_position_admission() {
         limit,
     );
     assert!(matches!(
-        frame.set_computed("x", dummy_ast(), reach()),
+        checkpoints::publish_fixture(&mut frame, "x", dummy_ast(), reach()),
         Err(VolasError::Overflow(_))
     ));
     assert!(!frame.is_computed("x"));

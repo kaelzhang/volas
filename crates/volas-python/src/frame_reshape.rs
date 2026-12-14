@@ -338,7 +338,8 @@ impl PyDataFrame {
         }
         // The data columns only, starting a new series: a cached directive column is not
         // data of the coarse frame — requested there, it is computed over the coarse bars.
-        let base = view.derive_data(Derivation::NewSeries)?.into_frame();
+        let mut budget = MemoryBudget::host_default();
+        let base = view.derive_data_in(Derivation::NewSeries, &mut budget)?.into_frame();
         let spec = build_agg_spec_for(cumulators, view.physical().frame(), |n| view.physical().is_computed(n))?
             .with_reduction_options(options);
         if let Some(tfs) = &self.tf {
@@ -348,22 +349,21 @@ impl PyDataFrame {
                         "cannot cumulate to the same time frame with different cumulators",
                     ));
                 }
-                return self.derive_new_series(base, TfDerivation::Keep);
+                return self.derive_new_series_in(base, TfDerivation::Keep, &mut budget);
             }
         }
         let (frame, tf) = py.detach(|| {
             let cum = Cumulator::from_frame(&base, target, spec.clone()).map_err(pyerr)?;
-            let mut budget = MemoryBudget::host_default();
             let (frame, forming) = cum.into_parts(&mut budget).map_err(pyerr)?;
             // The result is a fresh frame (no cached directive columns -> cursor 0)
             // that carries the open period's fine bars so further appends fold in.
             let tf = match forming {
                 Some(bar) => Box::new(bar),
-                None => Box::new(FormingBar::seeded(target, spec, &frame).map_err(pyerr)?),
+                None => Box::new(FormingBar::seeded(target, spec, &frame, &mut budget).map_err(pyerr)?),
             };
             Ok::<_, PyErr>((frame, tf))
         })?;
-        self.derive_new_series(frame, TfDerivation::Replace(tf))
+        self.derive_new_series_in(frame, TfDerivation::Replace(tf), &mut budget)
     }
 
     /// Rename columns (pandas `rename(columns={old: new})`), returning a new

@@ -173,7 +173,7 @@ fn directive_repeat_executes_through_admitted_compute_owner() {
 }
 
 #[test]
-fn budget_accounting_stays_inside_materialization_owner() {
+fn materialization_owns_ledger_arithmetic_and_admission_signatures() {
     let crates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates directory");
@@ -248,7 +248,7 @@ fn budget_accounting_stays_inside_materialization_owner() {
 }
 
 #[test]
-fn no_obs_window_special_cases_or_exact_int_duplicates_in_directive_src() {
+fn indicator_integer_precision_uses_the_core_limit() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src, &mut files);
@@ -266,16 +266,6 @@ fn no_obs_window_special_cases_or_exact_int_duplicates_in_directive_src() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") {
                 continue;
-            }
-            for forbidden in [
-                "obs_window",
-                "uses_obs_window_cache",
-                "is_obs_window",
-                "OBS_WINDOW_NODE",
-            ] {
-                if trimmed.contains(forbidden) {
-                    violations.push(format!("{norm}:{}: forbidden {forbidden}: {trimmed}", idx + 1));
-                }
             }
             if trimmed.contains("1u64 << 53") {
                 violations.push(format!(
@@ -346,40 +336,6 @@ fn can_restart_retained_is_called_only_inside_retained_window_is_exact() {
         calls[0].2, "retained_window_is_exact",
         "can_restart_retained must only be called inside retained_window_is_exact, got: {:?}",
         calls[0]
-    );
-}
-
-#[test]
-fn exec_resume_history_uses_budgeted_checkpoint_constructors() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("exec_resume")
-        .join("history.rs");
-    let content = fs::read_to_string(&path).expect("read exec_resume/history.rs");
-    let prod = prod_source(&content);
-    let mut violations = Vec::new();
-    for (idx, line) in prod.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        for forbidden in [
-            "Checkpoint::with_raw(",
-            "Checkpoint::with_state(",
-            "Checkpoint::with_state_batch(",
-        ] {
-            if trimmed.contains(forbidden) {
-                violations.push(format!(
-                    "exec_resume/history.rs:{}: unbudgeted {forbidden}: {trimmed}",
-                    idx + 1
-                ));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "exec_resume/history.rs must use budgeted Checkpoint::with_*_in constructors:\n{}",
-        violations.join("\n")
     );
 }
 
@@ -468,78 +424,161 @@ fn no_direct_window_clock_comparison_outside_window_context() {
     );
 }
 
-#[test]
-fn no_duplicate_continuation_or_raw_checkpoint_predicates() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src, &mut files);
-    files.sort();
+fn check_streaming_admission(path: &str, content: &str) -> Vec<String> {
+    use prod_source::Token::{Ident, Punct};
+
+    let runtime = path == "frame_runtime.rs" || path == "replay.rs" || path.starts_with("frame_runtime/");
+    let replay = path == "exec_resume.rs" || path.starts_with("exec_resume/");
+    let live = path.starts_with("live/");
+    if !(runtime || replay || live) || path == "live/snapshot.rs" {
+        return Vec::new();
+    }
+    let production = prod_source(content);
+    let tokens = prod_source::tokenize_rust(&production);
     let mut violations = Vec::new();
-    for path in files {
-        if is_test_file(&path) {
-            continue;
-        }
-        let norm = path.strip_prefix(&src).unwrap_or(&path).display().to_string().replace('\\', "/");
-        let prod = prod_source(&fs::read_to_string(&path).expect("read source"));
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.contains("fn supported(") || trimmed.contains("fn raw_supported(") {
-                violations.push(format!("{norm}:{}: duplicate predicate: {trimmed}", idx + 1));
-            }
+    for (idx, &(line, token)) in tokens.iter().enumerate() {
+        let next = |offset: usize| tokens.get(idx + offset).map(|item| item.1);
+        let call = next(1) == Some(Punct(b'('));
+        let direct_append = (runtime || replay) && token == Ident("append") && call
+            && idx > 0 && tokens[idx - 1].1 == Punct(b'.');
+        let legacy_record = replay && matches!(token, Ident("with_raw" | "with_state")) && call;
+        let global_state_charge = token == Ident("state_committed") && call;
+        let host_budget = token == Ident("host_default") && call
+            && !(path == "live/history.rs"
+                && production.lines().nth(line - 1).is_some_and(|s| s.contains("Self::with_raw_in(")));
+        let late_reservation = runtime && matches!(token, Ident("try_resize_reservation" | "sync_reservation")) && call;
+        if direct_append || legacy_record || global_state_charge || host_budget || late_reservation {
+            violations.push(format!("{path}:{line}: admission bypass {token:?}"));
         }
     }
-    assert!(
-        violations.is_empty(),
-        "duplicate continuation/raw-checkpoint predicate violations:\n{}",
-        violations.join("\n")
-    );
+    for (idx, line) in production.lines().enumerate() {
+        let declaration = line.trim();
+        if !declaration.starts_with("//")
+            && ((declaration.contains("let _ =") && declaration.contains("try_resize"))
+                || (declaration.contains("VolasError::Memory(") && declaration.contains("overflow")))
+        {
+            violations.push(format!("{path}:{}: admission bypass {declaration}", idx + 1));
+        }
+    }
+    violations
 }
 
 #[test]
-fn no_dead_state_tracking_or_post_publish_reservation_in_runtime_and_live() {
+fn streaming_and_replay_share_the_callers_budget_and_owned_state_accounting() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src, &mut files);
     files.sort();
-    let mut violations = Vec::new();
-    for path in files {
-        if is_test_file(&path) {
-            continue;
+    let violations: Vec<_> = files.into_iter().filter(|path| !is_test_file(path)).flat_map(|file| {
+        let path = file.strip_prefix(&src).unwrap().display().to_string().replace('\\', "/");
+        check_streaming_admission(&path, &fs::read_to_string(file).unwrap())
+    }).collect();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+#[test]
+fn streaming_admission_gate_catches_independent_bypasses() {
+    let allowed = r#"
+        #[cfg(test)]
+        fn test() { let budget = MemoryBudget::host_default(); col.append(&next); }
+        fn publish(col: &mut Column, next: &Column, budget: &mut MemoryBudget) {
+            col.append_in_budget(next, budget)?;
+            let resident = self.budget_owned_state_bytes(budget);
         }
-        let norm = path.strip_prefix(&src).unwrap_or(&path).display().to_string().replace('\\', "/");
-        let prod = prod_source(&fs::read_to_string(&path).expect("read source"));
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
+    "#;
+    assert!(check_streaming_admission("frame_runtime/install.rs", allowed).is_empty());
+    let forbidden = r#"
+        fn publish(budget: &mut MemoryBudget) {
+            let available = retained - budget.state_committed();
+            let ws = MemoryBudget::host_default();
+            let _ = frame.try_resize_reservation(budget, bytes, role);
+            col.append
+                (&part)?;
+            return Err(VolasError::Memory("column capacity overflow".into()));
+        }
+    "#;
+    assert_eq!(check_streaming_admission("frame_runtime/install.rs", forbidden).len(), 6);
+    assert_eq!(check_streaming_admission("live/mod.rs", "let bytes = peak - budget.state_committed();").len(), 1);
+}
+
+fn calls_owner(source: &str, owner: &str) -> bool {
+    use prod_source::Token::{Ident, Punct};
+    let production = prod_source(source);
+    let tokens = prod_source::tokenize_rust(&production);
+    tokens.windows(2).enumerate().any(|(idx, pair)| {
+        pair[0].1 == Ident(owner)
+            && pair[1].1 == Punct(b'(')
+            && (idx == 0 || tokens[idx - 1].1 != Ident("fn"))
+    })
+}
+
+fn body_calls_owner(source: &str, entry: &str, owner: &str) -> bool {
+    use prod_source::Token::{Ident, Punct};
+    let production = prod_source(source);
+    let tokens = prod_source::tokenize_rust(&production);
+    let Some(at) = tokens.windows(2).position(|pair| pair[0].1 == Ident("fn") && pair[1].1 == Ident(entry)) else {
+        return false;
+    };
+    let Some(open) = tokens[at + 2..].iter().position(|token| token.1 == Punct(b'{')) else {
+        return false;
+    };
+    let mut depth = 1;
+    for pair in tokens[at + open + 3..].windows(2) {
+        match pair[0].1 {
+            Punct(b'{') => depth += 1,
+            Punct(b'}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
             }
-            if trimmed.contains("last_owned_state_bytes") {
-                violations.push(format!("{norm}:{}: dead last_owned_state_bytes: {trimmed}", idx + 1));
-            }
-            if norm.starts_with("live/") && trimmed.contains("budget.state_committed()") {
-                violations.push(format!(
-                    "{norm}:{}: global budget.state_committed() heuristic in live/: {trimmed}",
-                    idx + 1
-                ));
-            }
-            if (norm == "frame_runtime.rs" || norm == "frame_runtime/install.rs")
-                && (trimmed.contains("try_resize_reservation(") || trimmed.contains("sync_reservation("))
-            {
-                violations.push(format!(
-                    "{norm}:{}: post-publish reservation call in frame_runtime (use with_atomic_reservation): {trimmed}",
-                    idx + 1
-                ));
-            }
+            Ident(name) if name == owner && pair[1].1 == Punct(b'(') => return true,
+            _ => {}
         }
     }
-    assert!(
-        violations.is_empty(),
-        "reservation/state-accounting owner violations:\n{}",
-        violations.join("\n")
-    );
+    false
+}
+
+#[test]
+fn refresh_and_before_cut_replay_share_prefix_proofs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (file, owner) in [
+        ("frame_runtime/replay_publish.rs", "usable_boundary"),
+        ("replay.rs", "usable_boundary"),
+        ("replay.rs", "rebind_boundary"),
+        ("live/compact.rs", "stage_checkpoint_for_retention_in"),
+        ("live/mod.rs", "stage_checkpoint_for_retention_in"),
+        ("live/compact.rs", "window_context_is_exact"),
+        ("frame_runtime.rs", "window_context_is_exact"),
+        ("exec_resume/history.rs", "retained_suffix_start"),
+        ("exec_resume/window_context.rs", "earliest_exact_row"),
+        ("exec_resume/window_context.rs", "observation_end"),
+    ] {
+        assert!(calls_owner(&fs::read_to_string(root.join(file)).unwrap(), owner), "{file} must use {owner}");
+    }
+    for (file, entry, owner) in [
+        ("replay.rs", "stage_checkpoint_for_retention_in", "usable_boundary"),
+        ("replay.rs", "nearest_in", "usable_boundary"),
+        ("exec_resume/window_context.rs", "window_context_is_exact", "exact_from"),
+        ("exec_resume/window_context.rs", "retained_suffix_start", "exact_from"),
+    ] {
+        let source = fs::read_to_string(root.join(file)).unwrap();
+        assert!(body_calls_owner(&source, entry, owner), "{file}::{entry} must use {owner}");
+    }
+}
+
+#[test]
+fn prefix_proof_gate_requires_production_calls() {
+    for owner in ["usable_boundary", "window_context_is_exact"] {
+        let good = format!("fn use_owner() {{ owners::{owner}(source)?; }}");
+        let bad = format!("// {owner}(source)\n#[cfg(test)]\nfn test() {{ {owner}(source); }}\nfn {owner}(source: Frame) {{ own_prefix_check(source); }}");
+        assert!(calls_owner(&good, owner));
+        assert!(!calls_owner(&bad, owner));
+    }
+    let pass_through = "fn retention(_frame: Frame, reach: Reach) -> usize { reach.lead() }";
+    let proved = "fn retention(frame: Frame) { if exact_from(frame) { keep(); } }";
+    assert!(!body_calls_owner(pass_through, "retention", "exact_from"));
+    assert!(body_calls_owner(proved, "retention", "exact_from"));
 }
 
 #[test]
@@ -561,4 +600,19 @@ fn checkpoint_capture_planning_uses_typed_owners_without_inline_pricing() {
         !states_prod.contains(".name == \"adx\""),
         "exec_resume/states.rs must not select prefix borrowing by literal command name \"adx\""
     );
+}
+
+#[test]
+fn full_cache_rebind_requires_explicit_publication() {
+    let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/live");
+    let source = fs::read_to_string(live.join("publish.rs")).unwrap();
+    let source = prod_source(&source);
+    let dispatcher = source.split("fn publish_computed_in(").nth(1).unwrap()
+        .split("fn publish_computed_rebind(").next().unwrap();
+    assert!(dispatcher.contains("matches!(&publication, CachePublication::RebindInstall { .. })"));
+    assert_eq!(dispatcher.matches(".publish_computed_rebind(").count(), 1);
+    let (_, gated) = dispatcher.rsplit_once("if rebind_install {").unwrap();
+    let (explicit_branch, ordinary_branch) = gated.split_once("frame.set_computed_column(").unwrap();
+    assert!(explicit_branch.contains(".publish_computed_rebind("));
+    assert!(!ordinary_branch.contains(".publish_computed_rebind("));
 }

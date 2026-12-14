@@ -307,10 +307,7 @@ fn volas_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // (`module = "volas_rs"`) — whatever file layout the extension is installed in.
     m.getattr("_unpickle")?.setattr("__module__", "volas_rs")?;
     m.add_class::<NaType>()?;
-    // Machine-readable vocabularies for the systematic audit's external anchors
-    //: the dtype set is generated FROM the Rust enum (a new dtype
-    // auto-extends the audit matrix), and the directive command list comes from
-    // the spec.rs registry (no hand-written command vocabulary).
+    // Export the dtype enum and directive registry as vocabularies for contract tests.
     m.add(
         "_dtypes",
         volas_core::DType::ALL

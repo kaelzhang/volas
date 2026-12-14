@@ -21,4 +21,4 @@ pub use forming_bar::{FoldOutcome, FormingBar, FormingBarSnapshot, RestoredOpenM
 pub use time_frame::{Span, TimeFrame};
 
 #[cfg(test)]
-mod cumulate_regression_tests;
+mod cumulate_fold_invariants;

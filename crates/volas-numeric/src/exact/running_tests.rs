@@ -29,9 +29,10 @@ fn a_compensated_sum_forgets_a_spike() {
 
 #[test]
 fn a_flat_window_has_its_value_as_mean() {
+    let sum_budget = SpillBudget::new(1 << 20);
     for c in [0.1, 100.1, 1234.5678, 1e-7 / 3.0, 7.0 / 3.0] {
         for n in 1..60 {
-            let s = Csum::of(std::iter::repeat_n(c, n));
+            let s = Csum::try_of(std::iter::repeat_n(c, n), Some(&sum_budget)).unwrap();
             assert_eq!(s.mean(n as f64), c, "{c} x{n}");
         }
     }
@@ -41,9 +42,9 @@ fn a_flat_window_has_its_value_as_mean() {
     assert_eq!(a.mean(7.0), b.mean(7.0));
     let mut p = Csum::default();
     p.add_prod(3.0, 0.1);
-    p.sub_sum(&Csum::of([0.1, 0.1, 0.1]));
+    p.sub_sum(&Csum::try_of([0.1, 0.1, 0.1], Some(&sum_budget)).unwrap());
     assert_eq!(p.value(), 0.0);
-    p.add_sum(&Csum::of([1.0]));
+    p.add_sum(&Csum::try_of([1.0], Some(&sum_budget)).unwrap());
     p.sub_prod(2.0, 0.5);
     assert_eq!(p.value(), 0.0);
     assert!(p.is_exact());
@@ -64,6 +65,7 @@ fn anchors_fall_on_multiples_of_the_period() {
 /// sees it, and the window re-summed is exact again.
 #[test]
 fn a_rounded_compensation_is_detected() {
+    let sum_budget = SpillBudget::new(1 << 20);
     let mut s = Csum::default();
     for x in [1.1, 1e35, 1e20, 1.3, 2.7] {
         s.add(x);
@@ -73,7 +75,7 @@ fn a_rounded_compensation_is_detected() {
     }
     assert!(!s.is_exact());
     assert_ne!(s.value(), 4.0);
-    let w = Csum::of([1.3, 2.7, 3.1, 4.9]);
+    let w = Csum::try_of([1.3, 2.7, 3.1, 4.9], Some(&sum_budget)).unwrap();
     assert!(w.is_exact());
     assert_eq!(w.value(), 12.0);
     // an inexact sum is carried with a NaN low word and read back inexact
@@ -238,6 +240,7 @@ fn slice_sums_accumulate_infinities_separately() {
 
 #[test]
 fn exact_sums_are_correctly_rounded() {
+    let sum_budget = SpillBudget::new(1 << 20);
     for seed in 0..400 {
         let t = terms(seed, 1 + (seed as usize % 37));
         let want = reference(&t);
@@ -246,7 +249,7 @@ fn exact_sums_are_correctly_rounded() {
             e.add(x);
         }
         assert_eq!(Csum::from_exact(&e).value().to_bits(), want.to_bits(), "seed {seed}");
-        let c = Csum::of(t.iter().copied());
+        let c = Csum::try_of(t.iter().copied(), Some(&sum_budget)).unwrap();
         assert_eq!(c.value().to_bits(), want.to_bits(), "seed {seed}");
         assert_eq!(Csum::from_exact(&e).value().to_bits(), want.to_bits(), "seed {seed}");
     }
@@ -256,6 +259,7 @@ fn exact_sums_are_correctly_rounded() {
 /// reads every window's correctly rounded sum.
 #[test]
 fn a_sliding_sum_re_summed_when_inexact_is_exact() {
+    let sum_budget = SpillBudget::new(1 << 20);
     let mut resums = 0;
     for seed in 0..60 {
         let t = terms(seed + 1000, 300);
@@ -268,7 +272,7 @@ fn a_sliding_sum_re_summed_when_inexact_is_exact() {
                 }
                 if !s.is_exact() && i + 1 >= w {
                     resums += 1;
-                    s = Csum::of(t[i + 1 - w..=i].iter().copied());
+                    s = Csum::try_of(t[i + 1 - w..=i].iter().copied(), Some(&sum_budget)).unwrap();
                 }
                 if i + 1 >= w {
                     let want = reference(&t[i + 1 - w..=i]);
@@ -281,9 +285,10 @@ fn a_sliding_sum_re_summed_when_inexact_is_exact() {
 }
 
 #[test]
-fn of_rows_resums_only_the_inexact_sums() {
+fn row_summation_recovers_only_the_inexact_channels() {
+    let sum_budget = SpillBudget::new(1 << 20);
     let rows = [[1e35, 1.0], [1e20, 2.0], [1.3, 3.0], [-1e35, 4.0], [-1e20, 5.0]];
-    let [a, b] = Csum::of_rows(rows);
+    let [a, b] = Csum::try_of_rows(rows, Some(&sum_budget)).unwrap();
     assert_eq!(a.value(), 1.3);
     assert!(a.is_exact());
     assert_eq!(b.value(), 15.0);
@@ -291,26 +296,28 @@ fn of_rows_resums_only_the_inexact_sums() {
 
 #[test]
 fn an_exact_sum_needing_three_words_is_read_correctly_but_marked_inexact() {
+    let sum_budget = SpillBudget::new(1 << 20);
     // 2^120 + 2^60 + 1: three words; the canonical pair keeps the correctly rounded
     // value and the rounded remainder.
     let t = [2f64.powi(120), 2f64.powi(60), 1.0];
-    let c = Csum::of(t);
+    let c = Csum::try_of(t, Some(&sum_budget)).unwrap();
     assert!(!c.is_exact());
     assert_eq!(c.value(), 2f64.powi(120));
     assert_eq!(c.comp, 2f64.powi(60) + 1.0);
     // the mean of a canonical pair is a function of the sum: equal to one built from
     // the same sum in another order
-    let d = Csum::of([1.0, 2f64.powi(60), 2f64.powi(120)]);
+    let d = Csum::try_of([1.0, 2f64.powi(60), 2f64.powi(120)], Some(&sum_budget)).unwrap();
     assert_eq!(c.mean(3.0).to_bits(), d.mean(3.0).to_bits());
 }
 
 #[test]
 fn the_remainder_is_nudged_off_a_tie_that_would_round_away() {
+    let sum_budget = SpillBudget::new(1 << 20);
     // hi = 1 + 2^-52 (odd), remainder just below half an ulp: rounded to nearest it
     // would be exactly half an ulp, a tie that rounds hi + lo up to an even neighbour.
     let ulp = 2f64.powi(-52);
     let t = [1.0 + ulp, ulp / 2.0, -ulp * 2f64.powi(-60)];
-    let c = Csum::of(t);
+    let c = Csum::try_of(t, Some(&sum_budget)).unwrap();
     assert_eq!(c.value(), 1.0 + ulp);
     assert!(c.comp < ulp / 2.0);
     assert!(!c.is_exact());
@@ -318,13 +325,14 @@ fn the_remainder_is_nudged_off_a_tie_that_would_round_away() {
 
 #[test]
 fn half_even_ties_follow_fsum() {
+    let sum_budget = SpillBudget::new(1 << 20);
     // a tie between 1 and 1 + 2^-52 broken upwards by a lower word
     let ulp = 2f64.powi(-52);
     let t = [1.0, ulp / 2.0, ulp * 2f64.powi(-60)];
-    assert_eq!(Csum::of(t).value(), 1.0 + ulp);
+    assert_eq!(Csum::try_of(t, Some(&sum_budget)).unwrap().value(), 1.0 + ulp);
     // the same tie unbroken goes to the even neighbour, and broken downwards stays
-    assert_eq!(Csum::of([1.0, ulp / 2.0]).value(), 1.0);
-    assert_eq!(Csum::of([1.0 + ulp, ulp / 2.0, -ulp * 2f64.powi(-60)]).value(), 1.0 + ulp);
+    assert_eq!(Csum::try_of([1.0, ulp / 2.0], Some(&sum_budget)).unwrap().value(), 1.0);
+    assert_eq!(Csum::try_of([1.0 + ulp, ulp / 2.0, -ulp * 2f64.powi(-60)], Some(&sum_budget)).unwrap().value(), 1.0 + ulp);
     let mut e = Exact::default();
     for x in [-1.0, -ulp / 2.0, -ulp * 2f64.powi(-60)] {
         e.add(x);
@@ -334,7 +342,8 @@ fn half_even_ties_follow_fsum() {
 
 #[test]
 fn non_finite_terms_sum_like_fsum() {
-    let sum = |t: &[f64]| Csum::of(t.iter().copied()).value();
+    let sum_budget = SpillBudget::new(1 << 20);
+    let sum = |t: &[f64]| Csum::try_of(t.iter().copied(), Some(&sum_budget)).unwrap().value();
     assert_eq!(sum(&[1.0, f64::INFINITY, 2.0]), f64::INFINITY);
     assert_eq!(sum(&[1.0, f64::NEG_INFINITY]), f64::NEG_INFINITY);
     assert!(sum(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
@@ -349,16 +358,17 @@ fn non_finite_terms_sum_like_fsum() {
 
 #[test]
 fn an_overflowing_window_is_summed_at_a_scale() {
+    let sum_budget = SpillBudget::new(1 << 20);
     let big = f64::MAX;
     // the true sums are finite though every pairwise total overflows
-    assert_eq!(Csum::of([big, big, -big]).value(), big);
-    assert_eq!(Csum::of([big, big, -big, -big, 3.0]).value(), 3.0);
-    assert_eq!(Csum::of([1e308, 1e308, -1e308, 0.5]).value(), 1e308);
+    assert_eq!(Csum::try_of([big, big, -big], Some(&sum_budget)).unwrap().value(), big);
+    assert_eq!(Csum::try_of([big, big, -big, -big, 3.0], Some(&sum_budget)).unwrap().value(), 3.0);
+    assert_eq!(Csum::try_of([1e308, 1e308, -1e308, 0.5], Some(&sum_budget)).unwrap().value(), 1e308);
     // a sum past the threshold is infinite
-    let c = Csum::of([big, big]);
+    let c = Csum::try_of([big, big], Some(&sum_budget)).unwrap();
     assert_eq!(c.value(), f64::INFINITY);
     assert!(!c.is_exact());
-    assert_eq!(Csum::of([-big, -big]).value(), f64::NEG_INFINITY);
+    assert_eq!(Csum::try_of([-big, -big], Some(&sum_budget)).unwrap().value(), f64::NEG_INFINITY);
     // a huge term entering an expansion already scaled: exact iff the sum fits in two words
     let mut e = Exact::default();
     for x in [big, big, -big, 1.0, -big / 2.0] {
@@ -419,6 +429,7 @@ fn a_default_stream_mean_starts_with_an_empty_window() {
 /// beside it keep every bit (`fsum`'s own result).
 #[test]
 fn a_huge_term_without_an_overflow_is_summed_unscaled() {
+    let sum_budget = SpillBudget::new(1 << 20);
     let t = [1.0, -2.25, 1.7e308, 3.5, -1.7e308, 1e-300, -2.25];
     let mut e = Exact::default();
     for x in t {
@@ -426,11 +437,12 @@ fn a_huge_term_without_an_overflow_is_summed_unscaled() {
     }
     assert_eq!(Csum::from_exact(&e).value(), 1e-300);
     assert!(Csum::from_exact(&e).is_exact());
-    assert_eq!(Csum::of(t).value(), 1e-300);
+    assert_eq!(Csum::try_of(t, Some(&sum_budget)).unwrap().value(), 1e-300);
 }
 
 #[test]
 fn overflow_and_cancellation_agree_between_accumulators() {
+    let sum_budget = SpillBudget::new(1 << 20);
     // The first two terms overflow, then cancel so the smallest subnormal survives.
     let smallest = f64::from_bits(1);
     let terms = [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, smallest];
@@ -439,7 +451,7 @@ fn overflow_and_cancellation_agree_between_accumulators() {
         exact.add(term);
     }
     assert_eq!(exact.csum_words().0.to_bits(), smallest.to_bits());
-    assert_eq!(Csum::of(terms).value().to_bits(), smallest.to_bits());
+    assert_eq!(Csum::try_of(terms, Some(&sum_budget)).unwrap().value().to_bits(), smallest.to_bits());
 }
 
 #[test]
@@ -454,7 +466,8 @@ fn anchor_schedule_does_not_restart_at_a_slice_boundary() {
 
 #[test]
 fn scaled_compensation_detects_underflow_in_the_low_word() {
-    let mut sum = Csum::of([1.0, f64::from_bits(1)]);
+    let sum_budget = SpillBudget::new(1 << 20);
+    let mut sum = Csum::try_of([1.0, f64::from_bits(1)], Some(&sum_budget)).unwrap();
     let down = sum.scaled(-1);
     assert_eq!(down.value(), 0.5);
     assert!(!down.is_exact());

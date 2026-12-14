@@ -341,14 +341,6 @@ fn either_iter<'a>(
 }
 
 impl Column {
-    /// Join historical rows with their continuation in a lossless common dtype,
-    /// allocating exact 1x capacity in one pass.
-    #[doc(hidden)]
-    pub fn join_lossless(self, tail: &Column) -> Result<Column> {
-        let workspace = crate::MemoryBudget::host_default().workspace("joined column bytes");
-        self.join_lossless_in(tail, &workspace, 0)
-    }
-
     /// Place missing rows before this column under the caller's memory budget.
     #[doc(hidden)]
     pub fn prepend_missing_in_budget(

@@ -12,9 +12,9 @@ use arrow_schema::DataType;
 use volas_core::{Column, MemoryBudget, Result, VolasError};
 
 use crate::arrow_error;
-use crate::ImportOptions;
+use crate::{BudgetImportOptions, ImportOptions};
 use crate::export::export_stream;
-use crate::import::{import_batches_in_budget, map_max_bytes_error, Imported};
+use crate::import::{materialize_batches, ImportBudget, Imported};
 use crate::ffi::{aligned_struct, check_array, check_schema, stream_fields, SchemaKind};
 
 /// Export a frame with an explicit row count, including zero-column frames.
@@ -81,23 +81,48 @@ pub unsafe fn frame_from_c_stream(
     stream: FFI_ArrowArrayStream,
     options: ImportOptions,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
-    let mut budget = MemoryBudget::with_cap(options.max_bytes);
-    frame_from_c_stream_in_budget(stream, options, &mut budget)
-        .map_err(|error| map_max_bytes_error(&budget, error))
+    materialize_stream(
+        stream,
+        options.data_options(),
+        ImportBudget::Standalone(options.max_bytes),
+    )
 }
 
-/// Consume a single-column owned `FFI_ArrowArrayStream` (such as a chunked
-/// Arrow column), charging directly against `budget` and reporting its real cap
-/// (ignoring `options.max_bytes`).
+/// Import one Arrow stream column under the standalone `max_bytes` policy.
+///
+/// # Safety
+/// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
+pub unsafe fn column_from_c_stream(
+    stream: FFI_ArrowArrayStream,
+    options: ImportOptions,
+) -> Result<Column> {
+    unsafe {
+        materialize_single_column_stream(
+            stream,
+            options.data_options(),
+            ImportBudget::Standalone(options.max_bytes),
+        )
+    }
+}
+
+/// Import one Arrow stream column against the caller's budget.
 ///
 /// # Safety
 /// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
 pub unsafe fn column_from_c_stream_in_budget(
     stream: FFI_ArrowArrayStream,
-    options: ImportOptions,
+    options: BudgetImportOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    let (_, mut cols, _) = frame_from_c_stream_in_budget(stream, options, budget)?;
+    unsafe { materialize_single_column_stream(stream, options, ImportBudget::Caller(budget)) }
+}
+
+unsafe fn materialize_single_column_stream(
+    stream: FFI_ArrowArrayStream,
+    options: BudgetImportOptions,
+    budget: ImportBudget<'_>,
+) -> Result<Column> {
+    let (_, mut cols, _) = unsafe { materialize_stream(stream, options, budget) }?;
     if cols.len() != 1 {
         return Err(VolasError::Value(format!(
             "expected a single-column Arrow stream, got {} columns",
@@ -107,15 +132,14 @@ pub unsafe fn column_from_c_stream_in_budget(
     Ok(cols.swap_remove(0))
 }
 
-/// Consume an owned `FFI_ArrowArrayStream`, charging directly against `budget`
-/// and reporting its real cap (ignoring `options.max_bytes`).
+/// Validate an owned stream and materialize its batches together.
 ///
 /// # Safety
 /// `stream` must satisfy [`frame_from_c_stream`]'s safety conditions.
-pub(crate) unsafe fn frame_from_c_stream_in_budget(
+unsafe fn materialize_stream(
     mut stream: FFI_ArrowArrayStream,
-    options: ImportOptions,
-    budget: &mut MemoryBudget,
+    options: BudgetImportOptions,
+    budget: ImportBudget<'_>,
 ) -> Result<(Vec<String>, Vec<Column>, usize)> {
     // Drive the stream by hand rather than through arrow-rs's reader, which builds each
     // batch from the producer's buffers unchecked: every batch is admitted against the
@@ -180,7 +204,7 @@ pub(crate) unsafe fn frame_from_c_stream_in_budget(
     } else {
         batches
     };
-    let cols = import_batches_in_budget(batches, height, options, budget)?;
+    let cols = materialize_batches(batches, height, options, budget)?;
     Ok((names, cols, height))
 }
 

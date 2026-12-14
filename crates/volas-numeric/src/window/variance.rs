@@ -1,301 +1,18 @@
-//! Amortized O(n) recovery for anchor-shifted dispersion kernels
-//! (`var`, `stddev`, `rolling_std`, `rolling_mean_std`, `boll`, `bbw`, `hv`).
+//! Amortized sliding recovery for exact unshifted second moments.
 //!
-//! Ordinary dispersion kernels shift each window by its anchor row `k` and read
-//! `spread(p, Σx, k, Σ(x − k)²)`. While the current window's finite nonzero
-//! exponents span at most [`SHIFTED_WIN_SPAN`] bits, scaling rows and `k` by a
-//! segment power of two `2^-exp` keeps every shifted square and residual normal
-//! without changing any significand, so `Scaled` mode preserves the ordinary
-//! rounding bit for bit in amortized `O(1)` per row. When a window's exponent span exceeds
-//! [`SHIFTED_WIN_SPAN`], both batch and single-window recovery switch to exact
-//! unscaled `WideSum` comoments.
+//! When a common power-of-two scale keeps products exact, carry three
+//! compensated sums for `Σx` and the two words of `Σx²`. Wider windows carry
+//! exact expansions. Both modes read the same rounded comoment.
 
-use crate::exact::RecoveryBox;
-use crate::exact::{shift_row, spread, Csum};
-use crate::exact::{shifted_terms, square_terms};
+use crate::exact::{square_terms, Csum, RecoveryBox};
 use crate::ieee::shift;
 use crate::wide::{Wide, WideExpansion};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{
-    charge, decide_segment, fits_scale, pick_scale, segment_end, unbiased_exponent,
-    variance_from_moment, wide_mean_from_csum, win_start, ExpWindow, ScaleChoice, SegmentAction,
-    QUAD_SPAN,
+    charge, decide_segment, fits_scale, pick_scale, segment_end, wide_mean_from_csum,
+    win_start, ScaleChoice, SegmentAction, QUAD_SPAN,
 };
-
-/// Window exponent span within which anchor-shifted scaled recovery preserves
-/// ordinary `spread` rounding bit for bit.
-const SHIFTED_WIN_SPAN: i32 = 300;
-
-#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn read_scaled_var_stat(
-    sums: &[Csum; 2],
-    ks: f64,
-    exp: i32,
-    period: usize,
-    stddev: Option<f64>,
-) -> f64 {
-    let p = period as f64;
-    let c = spread(p, &sums[0], ks, &sums[1]).1;
-    let variance = c / p;
-    match stddev {
-        None => Wide::new(variance, 2 * i64::from(exp)).value(),
-        Some(nbdev) if variance > 0.0 => {
-            (Wide::new(variance.sqrt(), i64::from(exp)) * Wide::of(nbdev)).value()
-        }
-        Some(_) => 0.0,
-    }
-}
-
-#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn read_scaled_mean_std(
-    sums: &[Csum; 2],
-    ks: f64,
-    exp: i32,
-    period: usize,
-    ddof: usize,
-) -> (f64, f64) {
-    let p = period as f64;
-    let denom = (period - ddof) as f64;
-    let (mean_s, c) = spread(p, &sums[0], ks, &sums[1]);
-    let mean = Wide::new(mean_s, i64::from(exp)).value();
-    let std = if c > 0.0 {
-        Wide::new((c / denom).sqrt(), i64::from(exp)).value()
-    } else {
-        0.0
-    };
-    (mean, std)
-}
-
-#[inline]
-fn var_stat_from_moment(moment: Wide, period: usize, stddev: Option<f64>) -> f64 {
-    let (sig, exp) = moment.parts();
-    let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
-    let p = period as f64;
-    let variance = norm / (p * p);
-    match stddev {
-        None => Wide::new(variance, exp.div_euclid(2) * 2).value(),
-        Some(nbdev) => (Wide::new(variance.sqrt(), exp.div_euclid(2)) * Wide::of(nbdev)).value(),
-    }
-}
-
-fn scaled_shifted_window(
-    rows: impl Iterator<Item = f64> + Clone,
-    k: f64,
-    budget: &SpillBudget,
-) -> Result<Option<(i32, [Csum; 2])>, SpillExhausted> {
-    let mut lo = i32::MAX;
-    let mut hi = i32::MIN;
-    let mut count = 0usize;
-    for x in rows.clone() {
-        count += 1;
-        if let Some(e) = unbiased_exponent(x) {
-            lo = lo.min(e);
-            hi = hi.max(e);
-        }
-    }
-    charge(count);
-    if lo > hi {
-        return Ok(Some((0, [Csum::default(); 2])));
-    }
-    if hi - lo <= SHIFTED_WIN_SPAN {
-        let ks = shift(k, -hi);
-        let sums = Csum::try_of_rows(rows.map(|x| shifted_terms(shift(x, -hi), ks)), Some(budget))?;
-        return Ok(Some((hi, sums)));
-    }
-    Ok(None)
-}
-
-fn try_wide_window_sums_in<'a>(
-    rows: impl Iterator<Item = f64>,
-    budget: Option<&'a SpillBudget>,
-) -> Result<(WideExpansion<'a>, WideExpansion<'a>), SpillExhausted> {
-    let mut sum = WideExpansion::with_budget(budget);
-    let mut sq = WideExpansion::with_budget(budget);
-    let mut visited = 0usize;
-    for x in rows {
-        visited += 1;
-        let w = Wide::of(x);
-        sum.try_add_bounded(w)?;
-        sq.try_add_float_product_bounded(w, w)?;
-    }
-    charge(visited);
-    sum.compress();
-    sq.compress();
-    Ok((sum, sq))
-}
-
-/// Single-window `var` / `stddev` recovery using the exact same span rule as
-/// [`SlidingVariance`], bounded by `budget`, so single-row `var_step` resumes
-/// match batch bit for bit.
-#[cold]
-#[inline(never)]
-pub fn try_window_shifted_var_stat_in(
-    rows: impl Iterator<Item = f64> + Clone,
-    k: f64,
-    period: usize,
-    stddev: Option<f64>,
-    budget: &SpillBudget,
-) -> Result<f64, SpillExhausted> {
-    if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k, budget)? {
-        return Ok(read_scaled_var_stat(&sums, shift(k, -exp), exp, period, stddev));
-    }
-    let (sum, sq) = try_wide_window_sums_in(rows, Some(budget))?;
-    let moment = sq.try_comoment_wide_bounded(&sum, &sum, period as f64)?;
-    Ok(var_stat_from_moment(moment, period, stddev))
-}
-
-/// Single-window `(mean, std)` recovery using the exact same span rule as
-/// [`SlidingVariance`], bounded by `budget`, so `mean_std_row` resumes match
-/// batch bit for bit.
-#[cold]
-#[inline(never)]
-pub fn try_window_shifted_mean_std_in(
-    rows: impl Iterator<Item = f64> + Clone,
-    k: f64,
-    period: usize,
-    ddof: usize,
-    budget: &SpillBudget,
-) -> Result<(f64, f64), SpillExhausted> {
-    if let Some((exp, sums)) = scaled_shifted_window(rows.clone(), k, budget)? {
-        return Ok(read_scaled_mean_std(&sums, shift(k, -exp), exp, period, ddof));
-    }
-    let (sum, sq) = try_wide_window_sums_in(rows, Some(budget))?;
-    let p = period as f64;
-    let moment = sq.try_comoment_wide_bounded(&sum, &sum, p)?;
-    let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
-    Ok((sum.try_divided_by_wide(Wide::of(p))?, std))
-}
-
-/// Recovery for full finite windows with a periodically renewed anchor.
-/// Storage stays in extended units across exponent-span changes. A narrow
-/// window reads the same rounded shifted-square terms as a scaled scan; a
-/// wide window reads the second moment from exact unshifted products.
-struct AnchoredVariance<'a> {
-    budget: Option<&'a SpillBudget>,
-    sum: WideExpansion<'a>,
-    squares: WideExpansion<'a>,
-    shifted: WideExpansion<'a>,
-    exps: ExpWindow<'a>,
-    anchor: f64,
-    next: Option<usize>,
-}
-
-impl<'a> AnchoredVariance<'a> {
-    fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        Self {
-            budget,
-            sum: WideExpansion::with_budget(budget),
-            squares: WideExpansion::with_budget(budget),
-            shifted: WideExpansion::with_budget(budget),
-            exps: ExpWindow::with_budget(budget),
-            anchor: 0.0,
-            next: None,
-        }
-    }
-
-    /// Advance to a full window. The anchor may change at each period boundary.
-    fn try_step(
-        &mut self,
-        i: usize,
-        period: usize,
-        k: f64,
-        row: &impl Fn(usize) -> f64,
-    ) -> Result<(), SpillExhausted> {
-        let start = i + 1 - period;
-        let anchor = Wide::of(k);
-        let consecutive = self.next == Some(i);
-        let reanchor = !consecutive || self.anchor.to_bits() != k.to_bits();
-        if consecutive {
-            let entered = row(i);
-            let left = row(i - period);
-            charge(2);
-            self.exps.try_advance(i, period, entered)?;
-            self.try_update(entered, 1.0)?;
-            self.try_update(left, -1.0)?;
-            if !reanchor {
-                self.shifted.try_add_bounded(Self::square(entered, anchor))?;
-                self.shifted.try_add_bounded(-Self::square(left, anchor))?;
-            }
-        } else {
-            self.exps.try_rebuild(start, i, row)?;
-            let (sum, squares) = try_wide_window_sums_in((start..=i).map(row), self.budget)?;
-            self.sum = sum;
-            self.squares = squares;
-        }
-        if reanchor {
-            let mut shifted = WideExpansion::with_budget(self.budget);
-            charge(period);
-            for j in start..=i {
-                shifted.try_add_bounded(Self::square(row(j), anchor))?;
-            }
-            self.anchor = k;
-            self.shifted = shifted;
-        }
-        self.next = Some(i + 1);
-        Ok(())
-    }
-
-    fn try_update(&mut self, value: f64, sign: f64) -> Result<(), SpillExhausted> {
-        let x = Wide::of(value);
-        let signed = Wide::of(value * sign);
-        self.sum.try_add_bounded(signed)?;
-        self.squares.try_add_float_product_bounded(signed, x)
-    }
-
-    fn square(value: f64, anchor: Wide) -> Wide {
-        let difference = Wide::of(value) - anchor;
-        difference * difference
-    }
-
-    fn try_scaled(&self) -> Result<Option<(i32, [Csum; 2])>, SpillExhausted> {
-        let (lo, hi) = self.exps.bounds().unwrap_or((0, 0));
-        if hi - lo > SHIFTED_WIN_SPAN {
-            return Ok(None);
-        }
-        let words = |sum: &WideExpansion<'_>, exp| -> Result<Csum, SpillExhausted> {
-            let (high, low) = sum.try_shifted_csum_words(exp)?;
-            Ok(Csum::from_parts(high, low, true))
-        };
-        Ok(Some((hi, [words(&self.sum, hi)?, words(&self.shifted, 2 * hi)?])))
-    }
-
-    /// Read population variance or a multiple of its standard deviation.
-    fn try_read_var_stat(&self, period: usize, stddev: Option<f64>) -> Result<f64, SpillExhausted> {
-        crate::fma_dispatch! {
-        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn read_var_stat(this: &AnchoredVariance<'_>, period: usize, stddev: Option<f64>) -> Result<f64, SpillExhausted> {
-            if let Some((exp, sums)) = this.try_scaled()? {
-                Ok(read_scaled_var_stat(&sums, shift(this.anchor, -exp), exp, period, stddev))
-            } else {
-                let moment = this.squares.try_comoment_wide_bounded(&this.sum, &this.sum, period as f64)?;
-                Ok(var_stat_from_moment(moment, period, stddev))
-            }
-        }
-        }
-        read_var_stat(self, period, stddev)
-    }
-
-    /// Read the mean and standard deviation with the given degrees of freedom.
-    fn try_read_mean_std(&self, period: usize, ddof: usize) -> Result<(f64, f64), SpillExhausted> {
-        crate::fma_dispatch! {
-        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn read_mean_std(this: &AnchoredVariance<'_>, period: usize, ddof: usize) -> Result<(f64, f64), SpillExhausted> {
-            if let Some((exp, sums)) = this.try_scaled()? {
-                Ok(read_scaled_mean_std(&sums, shift(this.anchor, -exp), exp, period, ddof))
-            } else {
-                let p = period as f64;
-                let moment = this.squares.try_comoment_wide_bounded(&this.sum, &this.sum, p)?;
-                let std = variance_from_moment(moment, period, ddof, 1, &|v, _| v.sqrt());
-                Ok((this.sum.try_divided_by_wide(Wide::of(p))?, std))
-            }
-        }
-        }
-        read_mean_std(self, period, ddof)
-    }
-}
 
 enum VarMode<'a> {
     Scaled {
@@ -602,6 +319,33 @@ impl<'a> UnanchoredVariance<'a> {
     pub fn try_population_std_wide(&self) -> Result<Wide, SpillExhausted> {
         Ok(population_std_from_moment(self.try_moment()?, self.count))
     }
+
+    /// Compare squared channel widths before rounding, with the common
+    /// population divisor already cancelled from both sides.
+    pub fn try_compare_population_width(
+        &self,
+        deviation_multiplier: f64,
+        range_sum: &WideExpansion<'_>,
+        range_multiplier: f64,
+    ) -> Result<std::cmp::Ordering, SpillExhausted> {
+        let n = self.count as f64;
+        let moment = match &self.mode {
+            VarMode::Scaled { exp, sums } => {
+                let (sum, sq) = scaled_moment_components(*exp, sums, self.budget)?;
+                sq.try_comoment_numerator(&sum, &sum, n)?
+            }
+            VarMode::Wide { sum, sq } => sq.try_comoment_numerator(sum, sum, n)?,
+        };
+        let mut measured = moment.try_scaled(deviation_multiplier)?.try_scaled(deviation_multiplier)?;
+        let mut range = WideExpansion::with_budget(self.budget);
+        range.try_add_scaled(range_sum, range_multiplier)?;
+        range.compress();
+        measured.try_add_product_bounded(&range, &range, -1.0)?;
+        measured.compress();
+        let order = measured.cmp_zero();
+        Ok(if deviation_multiplier.is_sign_negative() { order.reverse() } else { order })
+    }
+
 }
 
 /// Fast-path certified rounding of `n·Σx² − (Σx)²` from exact scaled `Csum`s,
@@ -630,6 +374,15 @@ fn scaled_moment_exact(
     sums: &[Csum; 3],
     budget: Option<&SpillBudget>,
 ) -> Result<Wide, SpillExhausted> {
+    let (sum, sq) = scaled_moment_components(exp, sums, budget)?;
+    sq.try_comoment_wide_bounded(&sum, &sum, n)
+}
+
+fn scaled_moment_components<'a>(
+    exp: i32,
+    sums: &[Csum; 3],
+    budget: Option<&'a SpillBudget>,
+) -> Result<(WideExpansion<'a>, WideExpansion<'a>), SpillExhausted> {
     let sum = super::csum_to_wide(sums[0], exp, budget);
     let mut sq = super::csum_to_wide(sums[1], 2 * exp, budget);
     let (h2, l2) = sums[2].words();
@@ -640,7 +393,7 @@ fn scaled_moment_exact(
         sq.try_add_bounded(Wide::new(l2, 2 * i64::from(exp)))?;
     }
     sq.compress();
-    sq.try_comoment_wide_bounded(&sum, &sum, n)
+    Ok((sum, sq))
 }
 
 #[inline]
@@ -649,177 +402,4 @@ fn population_std_from_moment(moment: Wide, count: usize) -> Wide {
     let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
     let p = count as f64;
     Wide::new((norm / (p * p)).sqrt(), exp.div_euclid(2))
-}
-
-enum VarianceState<'a> {
-    #[cfg(any(test, volas_test_work))]
-    Unanchored {
-        len: usize,
-        window: UnanchoredVariance<'a>,
-    },
-    Anchored {
-        origin: usize,
-        budget: Option<&'a SpillBudget>,
-        window: Option<RecoveryBox<'a, AnchoredVariance<'a>>>,
-    },
-}
-
-/// Sliding second moments with optional absolute-position anchors.
-pub struct SlidingVariance<'a> {
-    state: VarianceState<'a>,
-    count: usize,
-}
-
-impl<'a> SlidingVariance<'a> {
-    /// Variance over finite samples in rolling or expanding windows.
-    #[cfg(any(test, volas_test_work))]
-    pub fn new(len: usize) -> Self {
-        Self {
-            state: VarianceState::Unanchored {
-                len,
-                window: UnanchoredVariance::with_budget(None),
-            },
-            count: 0,
-        }
-    }
-
-    /// Fixed full-window variance with the same anchors as the ordinary
-    /// rolling dispersion kernels.
-    pub fn anchored(origin: usize, budget: Option<&'a SpillBudget>) -> Self {
-        Self {
-            state: VarianceState::Anchored {
-                origin,
-                budget,
-                window: None,
-            },
-            count: 0,
-        }
-    }
-
-    /// Advance the current window to `i`. An unanchored window can start
-    /// partway through its warm-up and skips missing terms. Anchored callers
-    /// provide full finite windows.
-    pub fn try_step(
-        &mut self,
-        i: usize,
-        period: usize,
-        row: &impl Fn(usize) -> f64,
-    ) -> Result<(), SpillExhausted> {
-        match &mut self.state {
-            #[cfg(any(test, volas_test_work))]
-            VarianceState::Unanchored { len, window } => {
-                window.try_advance(i, period, *len, row)?;
-                self.count = window.count;
-            }
-            VarianceState::Anchored { origin, budget, window } => {
-                let state = match window {
-                    Some(state) => state,
-                    None => window.insert(RecoveryBox::try_new(
-                        AnchoredVariance::with_budget(*budget),
-                        *budget,
-                    )?),
-                };
-                if state.next != Some(i + 1) {
-                    let anchor = row(shift_row(i, *origin + i, period));
-                    state.try_step(i, period, anchor, row)?;
-                }
-                self.count = period;
-            }
-        }
-        Ok(())
-    }
-
-    /// Keep an activated recovery in sync while the ordinary kernel supplies
-    /// the row's output.
-    pub fn try_advance_passthrough(
-        &mut self,
-        i: usize,
-        period: usize,
-        row: &impl Fn(usize) -> f64,
-    ) -> Result<(), SpillExhausted> {
-        if self.count != 0 {
-            self.try_step(i, period, row)?;
-        }
-        Ok(())
-    }
-
-    /// Number of finite samples in the current window.
-    #[inline]
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    /// Comoment `count·Σx² − (Σx)²` in extended exponent units.
-    #[cold]
-    #[inline(never)]
-    pub fn try_moment(&self) -> Result<Wide, SpillExhausted> {
-        match &self.state {
-            #[cfg(any(test, volas_test_work))]
-            VarianceState::Unanchored { window, .. } => window.try_moment(),
-            VarianceState::Anchored { window, .. } => match window {
-                Some(window) => window
-                    .squares
-                    .try_comoment_wide_bounded(&window.sum, &window.sum, self.count as f64),
-                None => Ok(Wide::default()),
-            },
-        }
-    }
-
-    /// Return the mean and comoment without narrowing their exponents.
-    pub fn try_mean_and_moment(&self) -> Result<(Wide, Wide), SpillExhausted> {
-        match &self.state {
-            #[cfg(any(test, volas_test_work))]
-            VarianceState::Unanchored { window, .. } => window.try_mean_and_moment(),
-            VarianceState::Anchored { window, .. } => match window {
-                Some(window) => Ok((window.sum.try_mean(self.count)?, self.try_moment()?)),
-                None => Ok((Wide::default(), Wide::default())),
-            },
-        }
-    }
-
-    /// Read the population standard deviation without narrowing its exponent.
-    pub fn try_population_std_wide(&self) -> Result<Wide, SpillExhausted> {
-        match &self.state {
-            #[cfg(any(test, volas_test_work))]
-            VarianceState::Unanchored { window, .. } => window.try_population_std_wide(),
-            VarianceState::Anchored { .. } => {
-                Ok(population_std_from_moment(self.try_moment()?, self.count))
-            }
-        }
-    }
-
-    /// Read population variance or a multiple of its standard deviation with
-    /// the rounding of the anchored dispersion kernel when using anchors.
-    #[cold]
-    #[inline(never)]
-    pub fn try_read_var_stat(&self, stddev: Option<f64>) -> Result<f64, SpillExhausted> {
-        match &self.state {
-            VarianceState::Anchored { window, .. } => match window {
-                Some(window) => window.try_read_var_stat(self.count, stddev),
-                None => Ok(0.0),
-            },
-            #[cfg(any(test, volas_test_work))]
-            VarianceState::Unanchored { .. } => {
-                Ok(var_stat_from_moment(self.try_moment()?, self.count, stddev))
-            }
-        }
-    }
-
-    /// Read the mean and standard deviation with the given degrees of freedom.
-    #[cold]
-    #[inline(never)]
-    pub fn try_read_mean_std(&self, ddof: usize) -> Result<(f64, f64), SpillExhausted> {
-        match &self.state {
-            VarianceState::Anchored { window, .. } => match window {
-                Some(window) => window.try_read_mean_std(self.count, ddof),
-                None => Ok((0.0, 0.0)),
-            },
-            #[cfg(any(test, volas_test_work))]
-            VarianceState::Unanchored { .. } => {
-                let (mean, moment) = self.try_mean_and_moment()?;
-                let std = variance_from_moment(moment, self.count, ddof, 1, &|v, _| v.sqrt());
-                Ok((mean.value(), std))
-            }
-        }
-    }
 }

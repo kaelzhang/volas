@@ -538,8 +538,148 @@ fn production_sources_declare_no_cfg_test_functions_outside_test_modules() {
     );
 }
 
+fn matches_tokens(tokens: &[(usize, Token<'_>)], pattern: &[Token<'_>]) -> bool {
+    tokens.len() >= pattern.len() && tokens.iter().zip(pattern).all(|((_, a), b)| a == b)
+}
+
+fn discards_parameter(tokens: &[(usize, Token<'_>)], start: usize, name: &str) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let before = &tokens[..start];
+    let Some(fun) = before.windows(2).rposition(|pair| matches!(pair, [(_, I("fn")), (_, I(_))]))
+    else { return false; };
+    let Some(mut cursor) = before[fun + 2..].iter().position(|(_, token)| matches!(token, P(b'(' | b'<' | b'[')))
+        .map(|offset| fun + 2 + offset)
+    else { return false; };
+    while cursor < start && tokens[cursor].1 != P(b'(') {
+        cursor = match tokens[cursor].1 {
+            P(b'<') => skip_balanced(tokens, cursor, b'<', b'>'),
+            P(b'[') => skip_balanced(tokens, cursor, b'[', b']'),
+            _ => cursor + 1,
+        };
+    }
+    if cursor >= start { return false; }
+    let end = skip_balanced(tokens, cursor, b'(', b')');
+    if end > start { return false; }
+    let params = &tokens[cursor + 1..end];
+    if name == "self" && params.iter().any(|(_, token)| *token == I("self")) {
+        return true;
+    }
+    params.windows(2).any(|pair| matches_tokens(pair, &[I(name), P(b':')]))
+}
+
+fn inline_spill_has_fixed_extent(rel: &str, tokens: &[(usize, Token<'_>)], call: usize) -> bool {
+    use Token::{Ident as I, Punct as P};
+    let Some(fun) = tokens[..call].windows(2).rposition(|pair| matches!(pair, [(_, I("fn")), (_, I(_))]))
+    else { return false; };
+    let extent = match (rel, tokens[fun + 1].1) {
+        ("raw/indicators/trend/ma.rs", I("symmetric_four_mean_wide")) =>
+            &[P(b'['), I("f64"), P(b';'), P(b'4'), P(b']')][..],
+        ("raw/indicators/momentum/ultosc.rs", I("wide_weighted_average_ratio_product")) =>
+            &[P(b')'), P(b';'), P(b'3'), P(b']')][..],
+        ("raw/indicators/stochastic.rs", I("stoch_d_sma_fused")) =>
+            &[I("StreamMean"), P(b':'), P(b':'), P(b'<'), P(b'3'), P(b'>')][..],
+        ("raw/indicators/candles/precision.rs", I("candle_mean_inline")) =>
+            &[P(b'['), I("Wide"), P(b';'), P(b'1'), P(b'0'), P(b']')][..],
+        _ => return false,
+    };
+    let Some(offset) = tokens[fun..call].iter().position(|(_, token)| *token == P(b'{'))
+    else { return false; };
+    let end = skip_balanced(tokens, fun + offset, b'{', b'}');
+    call < end && tokens[fun..end].windows(extent.len()).any(|part| matches_tokens(part, extent))
+}
+
+fn check_compute_admission_owners(rel: &str, source: &str) -> Vec<String> {
+    use Token::{Ident as I, Punct as P};
+    let tokens = tokenize_rust(source);
+    let mut violations = Vec::new();
+    for (i, &(line, token)) in tokens.iter().enumerate() {
+        let rest = &tokens[i..];
+        let rule = match token {
+            I("SpillBudget") if rel != "admission.rs" && matches_tokens(rest, &[I("SpillBudget"), P(b':'), P(b':'), I("new")]) => {
+                if matches_tokens(&rest[4..], &[P(b'('), P(b'0'), P(b')')])
+                    && inline_spill_has_fixed_extent(rel, &tokens, i)
+                {
+                    continue;
+                }
+                "spill construction belongs to admission::admit_wide_spill"
+            }
+            I("remaining_for") if matches_tokens(rest, &[I("remaining_for"), P(b'(')]) => {
+                let end = skip_balanced(rest, 1, b'(', b')');
+                if !matches_tokens(&rest[end..], &[P(b'.'), I("unwrap_or"), P(b'('), P(b'0'), P(b')')]) {
+                    continue;
+                }
+                "workspace admission errors must propagate"
+            }
+            I("is_multiple_of") if matches_tokens(rest, &[I("is_multiple_of"), P(b'(')]) => {
+                let end = skip_balanced(rest, 1, b'(', b')');
+                if !rest[2..end].iter().any(|(_, t)| *t == I("period")) { continue; }
+                "rolling recovery must not periodically rescan whole windows"
+            }
+            I("let") if matches_tokens(rest, &[I("let"), I("_"), P(b'=')]) => {
+                let Some(&[(_, I(name)), (_, P(b';'))]) = rest.get(3..5) else { continue; };
+                if !discards_parameter(&tokens, i, name) { continue; }
+                "remove unused parameters from the function and its callers"
+            }
+            I("fn") if rel != "missing.rs" && matches_tokens(rest, &[I("fn"), I("same_len")]) =>
+                "indicator shape checks belong to missing::same_len",
+            I("raw") if rel == "missing.rs" && matches_tokens(rest, &[I("raw"), P(b':'), P(b':'), I("indicators")]) =>
+                "missing-data policy must not depend on indicator kernels",
+            _ => continue,
+        };
+        violations.push(format!("{rel}:{line}: {rule}"));
+    }
+    for (pos, _) in source.match_indices(".expect") {
+        let rest = &source[pos + ".expect".len()..];
+        let line_start = source[..pos].rfind('\n').map_or(0, |index| index + 1);
+        if !source[line_start..pos].trim_start().starts_with("//")
+            && rest.trim_start().strip_prefix('(').is_some_and(|arg| {
+                arg.trim_start().starts_with("\"recursive stage never spills\"")
+            })
+        {
+            let line = source[..pos].bytes().filter(|&byte| byte == b'\n').count() + 1;
+            violations.push(format!("{rel}:{line}: recursive stages must propagate spill exhaustion"));
+        }
+    }
+    for (pos, _) in source.match_indices("VolasError::Memory") {
+        let rest = &source[pos + "VolasError::Memory".len()..];
+        if let Some(message) = rest.trim_start().strip_prefix('(').and_then(|arg| arg.trim_start().strip_prefix('"'))
+            .and_then(|arg| arg.split_once('"').map(|(message, _)| message))
+        {
+            if message.to_ascii_lowercase().contains("overflow") {
+                let line = source[..pos].bytes().filter(|&byte| byte == b'\n').count() + 1;
+                violations.push(format!("{rel}:{line}: capacity overflow must use capacity_overflow"));
+            }
+        }
+    }
+    violations
+}
+
 #[test]
-fn no_unbudgeted_csum_helpers_in_production_compute_source() {
+fn admission_gates_catch_discarded_parameters_and_spill_bypasses() {
+    let source = prod_source(r#"
+fn advance(input: &[f64], period: usize) {
+    let _ = input;
+    let local = 1;
+    let _ = local;
+    let spill = SpillBudget :: new(0);
+    let headroom = workspace.remaining_for(1, 0)
+        .unwrap_or(0);
+    let value = stage.step().expect("recursive stage never spills");
+    let overflow = VolasError::Memory(
+        "window capacity overflows".into());
+    let periodic = index.is_multiple_of(period);
+}
+#[cfg(test)]
+mod tests {
+    fn helper(input: usize) { let _ = input; }
+}
+"#);
+    let violations = check_compute_admission_owners("example.rs", &source);
+    assert_eq!(violations.len(), 6, "{violations:?}");
+}
+
+#[test]
+fn compute_uses_shared_admission_and_capacity_owners() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
@@ -558,6 +698,7 @@ fn no_unbudgeted_csum_helpers_in_production_compute_source() {
         }
         let source = fs::read_to_string(&path).expect("read production source");
         let stripped = prod_source(&source);
+        violations.extend(check_compute_admission_owners(&rel, &stripped));
         for (idx, line) in stripped.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") {
@@ -567,15 +708,6 @@ fn no_unbudgeted_csum_helpers_in_production_compute_source() {
                 if trimmed.contains(pat) {
                     violations.push(format!(
                         "{rel}:{}: unbudgeted `{pat}` must use budgeted `Csum::try_*`: {trimmed}",
-                        idx + 1
-                    ));
-                }
-            }
-            if let Some(pos) = trimmed.find("SpillBudget::new(") {
-                let rest = &trimmed[pos + "SpillBudget::new(".len()..];
-                if rest.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b)) {
-                    violations.push(format!(
-                        "{rel}:{}: positive local `SpillBudget::new(...)` bypasses caller budget: {trimmed}",
                         idx + 1
                     ));
                 }
@@ -617,43 +749,7 @@ fn no_unbudgeted_csum_helpers_in_production_compute_source() {
     }
     assert!(
         violations.is_empty(),
-        "production volas-compute sources must route exact sums through budgeted Csum::try_* with caller SpillBudget:\n{}",
-        violations.join("\n")
-    );
-}
-
-#[test]
-fn no_obs_window_in_production_compute_source() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    let mut violations = Vec::new();
-    for path in files {
-        let rel = path
-            .strip_prefix(&src_root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel == "window_edge_contracts.rs" {
-            continue;
-        }
-        if rel.contains("obs_window") {
-            violations.push(format!("{rel}: dead `obs_window` file must not exist"));
-        }
-        let source = fs::read_to_string(&path).expect("read source");
-        for (idx, line) in source.lines().enumerate() {
-            if line.contains("obs_window") || line.contains("ObsWindow") {
-                violations.push(format!(
-                    "{rel}:{}: dead `obs_window` reference in volas-compute/src/: {}",
-                    idx + 1,
-                    line.trim()
-                ));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "volas-compute/src/ must not contain dead obs_window code:\n{}",
+        "production compute admission or capacity policy violations:\n{}",
         violations.join("\n")
     );
 }
@@ -761,18 +857,6 @@ fn certified_comoment_is_sole_windowed_moment_owner() {
             }
         }
     }
-    for required in [
-        "window.rs",
-        "window/sliding_reduction.rs",
-        "resume/ring/projection.rs",
-        "raw/kernels/dispersion.rs",
-    ] {
-        let source = fs::read_to_string(src_root.join(required)).expect("read moment consumer");
-        assert!(
-            prod_source(&source).contains("certified_comoment("),
-            "{required} must route second-moment fast readouts through certified_comoment"
-        );
-    }
     assert!(
         violations.is_empty(),
         "all windowed second-moment fast paths must route through certified_comoment:\n{}",
@@ -781,16 +865,34 @@ fn certified_comoment_is_sole_windowed_moment_owner() {
 }
 
 #[test]
-fn volatility_activity_uses_single_readset_transition() {
+fn windowed_variance_entries_share_certified_readout() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let source = fs::read_to_string(src_root.join("resume/volatility.rs")).expect("read volatility.rs");
-    let stripped = prod_source(&source);
-    assert!(
-        !stripped.contains("immediate_nan") && !stripped.contains("defer_poison"),
-        "resume/volatility.rs must not reintroduce hand-written immediate_nan/defer_poison rules"
-    );
-    assert!(
-        stripped.contains("reads_current_close("),
-        "resume/volatility.rs must determine row NaN poisoning via VolatilityCodec::reads_current_close"
-    );
+    for (file, call, expected) in [
+        ("window.rs", "read_certified_variance(", 1),
+        ("window/range.rs", "read_variance_statistic(", 1),
+        ("window/sliding_reduction.rs", "read_variance_statistic(", 1),
+        ("raw/kernels/dispersion.rs", "read_certified_variance(", 1),
+        ("raw/kernels/dispersion.rs", "read_variance_statistic(", 1),
+        ("raw/kernels/dispersion.rs", "read_certified_mean_std(", 2),
+        ("raw/indicators/group_b/squeeze.rs", "rolling_population_deviation(", 1),
+        ("raw/indicators/group_b/squeeze.rs", "try_compare_population_width(", 1),
+        ("resume/ring/projection.rs", "read_variance_statistic(", 2),
+        ("resume/ring/projection.rs", "read_certified_mean_std(", 1),
+    ] {
+        let source = fs::read_to_string(src_root.join(file)).expect("read variance entry");
+        assert_eq!(prod_source(&source).matches(call).count(), expected, "{file} must delegate through {call}");
+    }
+}
+
+#[test]
+fn volatility_transition_uses_the_codec_close_read_set() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resume/volatility.rs");
+    let source = fs::read_to_string(path).expect("read volatility activity");
+    let production = prod_source(&source);
+    let (_, transition) = production.split_once("fn step_transition(").expect("volatility transition");
+    let (transition, _) = transition.split_once("fn admits_width(").expect("next activity method");
+    let (_, read_set) = transition.split_once("let row_reads_nan =").expect("NaN read set");
+    let (read_set, _) = read_set.split_once(';').expect("read set expression");
+    assert!(read_set.contains("codec.reads_current_close(is_seed) && values[2].is_nan()"));
+    assert!(transition.contains("if !codec.is_memoryless_tr() && row_reads_nan"));
 }

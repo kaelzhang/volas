@@ -29,10 +29,9 @@ fn replay_live_refuses_the_retained_copy_without_consuming_the_checkpoint() {
         .unwrap()
         .unwrap();
     let live = LiveFrame::new(df.clone()).unwrap();
-    let checkpoint = Checkpoint::with_state(
+    let checkpoint = Checkpoint::with_state_in(
         binding(&live, &node, 0, 8),
-        volas_compute::StateWords::from_vec_in(state.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap(),
-    )
+        volas_compute::StateWords::from_vec_in(state.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let cap = super::super::plan::test_workspace(size_of_val(state.as_slice()) * 2 - 1);
     let frame = Frame::live(&live, &cap);
@@ -62,10 +61,9 @@ fn chain_live_refuses_to_grow_the_copy_beside_retained_words() {
         .unwrap()
         .unwrap();
     let live = LiveFrame::new(df.clone()).unwrap();
-    let checkpoint = Checkpoint::with_state(
+    let checkpoint = Checkpoint::with_state_in(
         binding(&live, &node, 0, df.height()),
-        volas_compute::StateWords::from_vec_in(state.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap(),
-    )
+        volas_compute::StateWords::from_vec_in(state.clone(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let words = checkpoint.state.as_deref().unwrap();
     let cap = super::super::plan::test_workspace(size_of_val(words) + size_of::<f64>());
@@ -124,10 +122,9 @@ fn raw_anchor_replay_declines_when_the_next_grid_point_overflows() {
         origin,
     );
     let node = crate::parse("ema:2").unwrap();
-    let raw = Checkpoint::with_raw(
+    let raw = Checkpoint::with_raw_in(
         binding(&df, &node, origin, origin + 1),
-        vec![("close".into(), col.slice(0, 1).unwrap())],
-    )
+        vec![("close".into(), col.slice(0, 1).unwrap())], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let mut budget = MemoryBudget::host_default();
     let ws = budget.workspace("test");
@@ -175,19 +172,19 @@ fn a_checkpoint_whose_row_and_rows_disagree_is_not_replayed() {
             df.column("close").unwrap().slice(0, n).unwrap(),
         )]
     };
-    let own = Checkpoint::with_raw(binding(&live, &node, 0, 10), raw(10)).unwrap();
+    let own = Checkpoint::with_raw_in(binding(&live, &node, 0, 10), raw(10), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let ws = MemoryBudget::host_default().workspace("test");
     assert!(replay_in(Frame::live(&live, &ws), &node, &own, 20, 0)
         .unwrap()
         .is_some());
-    let sealed = capture(&df, &node, 10, Default::default())
+    let sealed = crate::session_fixtures::capture(&df, &node, 10, Default::default())
         .unwrap()
         .unwrap();
     assert!(sealed.state.is_some() && replay_in_budget(&df, &node, &sealed, 20, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     assert!(live
         .checkpoint_binding(own.binding().key.clone(), Default::default(), 0, usize::MAX)
         .is_err());
-    assert!(Checkpoint::with_raw(binding(&live, &node, 0, 3), raw(10)).is_err());
+    assert!(Checkpoint::with_raw_in(binding(&live, &node, 0, 3), raw(10), &mut volas_core::MemoryBudget::host_default()).is_err());
     let mut raw_off_end = own;
     raw_off_end.at = usize::MAX;
     let mut state_off_end = sealed;
@@ -230,69 +227,65 @@ fn checkpoint_admission_enforces_state_xor_raw_and_exact_column_set() {
 
     // Single recursive directive (ema:3)
     let ema = bind("ema:3");
-    let expected = checkpoint_raw_columns(&ema).unwrap();
+    let expected = checkpoint_raw_columns(&ema, Default::default()).unwrap();
     assert_eq!(expected, HashSet::from(["close".to_string()]));
-    let sealed = capture(&df, &ema, 4, Default::default()).unwrap().unwrap();
+    let sealed = crate::session_fixtures::capture(&df, &ema, 4, Default::default()).unwrap().unwrap();
     assert!(admits_checkpoint(&ema, &sealed));
     let mut mixed = sealed.clone();
     mixed.raw = vec![("close".into(), col())];
     assert!(!admits_checkpoint(&ema, &mixed));
     assert!(!admits_checkpoint(
         &ema,
-        &Checkpoint::with_state(binding(&live, &ema, 0, 4), volas_compute::StateWords::from_vec_in(vec![99.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
+        &Checkpoint::with_state_in(binding(&live, &ema, 0, 4), volas_compute::StateWords::from_vec_in(vec![99.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
     ));
     assert!(admits_checkpoint(
         &ema,
-        &Checkpoint::with_raw(binding(&live, &ema, 0, 3), vec![("close".into(), col())]).unwrap()
+        &Checkpoint::with_raw_in(binding(&live, &ema, 0, 3), vec![("close".into(), col())], &mut volas_core::MemoryBudget::host_default()).unwrap()
     ));
     let ema_binding = binding(&live, &ema, 0, 3);
     let mut empty_extent = ema_binding.clone();
     empty_extent.covered.start = empty_extent.covered.end;
-    assert!(Checkpoint::with_raw(empty_extent, Vec::new()).is_err());
+    assert!(Checkpoint::with_raw_in(empty_extent, Vec::new(), &mut volas_core::MemoryBudget::host_default()).is_err());
     assert!(!admits_checkpoint(
         &ema,
-        &Checkpoint::with_raw(
+        &Checkpoint::with_raw_in(
             ema_binding.clone(),
-            vec![("close".into(), col()), ("extra".into(), col())]
-        )
+            vec![("close".into(), col()), ("extra".into(), col())], &mut volas_core::MemoryBudget::host_default())
         .unwrap()
     ));
-    assert!(Checkpoint::with_raw(
+    assert!(Checkpoint::with_raw_in(
         ema_binding,
-        vec![("close".into(), col()), ("close".into(), col())]
-    )
+        vec![("close".into(), col()), ("close".into(), col())], &mut volas_core::MemoryBudget::host_default())
     .is_err());
 
     // Multi-column directive (atr:3)
     let atr = bind("atr:3");
     assert!(admits_checkpoint(
         &atr,
-        &Checkpoint::with_raw(
+        &Checkpoint::with_raw_in(
             binding(&live, &atr, 0, 3),
             vec![
                 ("high".into(), col()),
                 ("low".into(), col()),
                 ("close".into(), col())
-            ],
-        )
+            ], &mut volas_core::MemoryBudget::host_default())
         .unwrap()
     ));
     assert!(!admits_checkpoint(
         &atr,
-        &Checkpoint::with_raw(
+        &Checkpoint::with_raw_in(
             binding(&live, &atr, 0, 3),
-            vec![("high".into(), col()), ("low".into(), col())],
-        )
+            vec![("high".into(), col()), ("low".into(), col())], &mut volas_core::MemoryBudget::host_default())
         .unwrap()
     ));
 
     // Stateless directive (close + 1)
     let plain = bind("close + 1");
-    assert!(checkpoint_raw_columns(&plain).is_none());
+    assert!(checkpoint_raw_columns(&plain, Default::default()).is_none());
     assert!(!admits_checkpoint(
         &plain,
-        &Checkpoint::with_raw(binding(&live, &plain, 0, 3), vec![("close".into(), col())]).unwrap()
+        &Checkpoint::with_raw_in(binding(&live, &plain, 0, 3), vec![("close".into(), col())], &mut volas_core::MemoryBudget::host_default()).unwrap()
     ));
 }
 
@@ -305,7 +298,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     )
     .unwrap();
     let node = crate::parse("ema:3+wma:600+hhv:100@close").unwrap();
-    let _raw_cp = checkpoint(&full, &node, None, 550, true, Default::default())
+    let _raw_cp = crate::session_fixtures::raw_prefix(&full, &node, 550, Default::default())
         .unwrap()
         .unwrap();
     let prefix = LiveFrame::new(full.slice_data(0, 604).unwrap()).unwrap();
@@ -330,7 +323,7 @@ fn raw_warmup_replay_handles_pending_anchors_and_deferred_prefix() {
     .unwrap()
     .is_none());
     let seeded_cp =
-        Checkpoint::with_state(raw_cp.binding().clone(), volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+        Checkpoint::with_state_in(raw_cp.binding().clone(), volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(replay_raw_in(
         Frame::live(&tail_short, &ws),
         &node,
@@ -617,9 +610,9 @@ fn zero_column_raw_checkpoint_admits_and_replays_at_zero_and_nonzero_origin() {
     let ema = crate::parse("ema:3").unwrap();
     let binding = binding(&live, &ema, 0, 5);
     let short_column = vec![("close".into(), Column::f64(vec![1.0; 3]))];
-    assert!(Checkpoint::with_raw(binding.clone(), short_column.clone()).is_err());
+    assert!(Checkpoint::with_raw_in(binding.clone(), short_column.clone(), &mut volas_core::MemoryBudget::host_default()).is_err());
     let mut bad_cp =
-        Checkpoint::with_raw(binding, vec![("close".into(), Column::f64(vec![1.0; 5]))]).unwrap();
+        Checkpoint::with_raw_in(binding, vec![("close".into(), Column::f64(vec![1.0; 5]))], &mut volas_core::MemoryBudget::host_default()).unwrap();
     bad_cp.raw = short_column;
     assert!(replay_raw(&df, &ema, &bad_cp, None).unwrap().is_none());
     assert!(replay_raw_states(Frame::new(&df, &ws), &ema, &bad_cp, 9, true)
@@ -654,7 +647,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let full =
         LiveFrame::new(DataFrame::from_columns(vec![], vec![], over_work + 1).unwrap()).unwrap();
     let tail = retained(&full, over_work);
-    let cp = Checkpoint::with_raw(binding(&full, &ema, 0, over_work), vec![]).unwrap();
+    let cp = Checkpoint::with_raw_in(binding(&full, &ema, 0, over_work), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     let ws = MemoryBudget::host_default().workspace("test");
     for res in [
@@ -672,7 +665,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let full =
         LiveFrame::new(DataFrame::from_columns(vec![], vec![], over_raw + 1).unwrap()).unwrap();
     let tail_over = retained(&full, over_raw);
-    let cp_over = Checkpoint::with_raw(binding(&full, &mavp, 0, over_raw), vec![]).unwrap();
+    let cp_over = Checkpoint::with_raw_in(binding(&full, &mavp, 0, over_raw), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         replay_live_in(Frame::live(&tail_over, &ws), &mavp, &cp_over, 1, 0),
         Err(VolasError::Memory(_))
@@ -689,10 +682,10 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        super::super::execute_for_cache(&huge, &ema, Default::default()),
+        crate::session_fixtures::execute_for_cache(&huge, &ema, Default::default()),
         Err(VolasError::Memory(_))
     ));
-    let state_cp = capture(&huge, &ema, 1, Default::default())
+    let state_cp = crate::session_fixtures::capture(&huge, &ema, 1, Default::default())
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -720,10 +713,9 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     let ema_close = crate::parse("ema:3").unwrap();
     let raw_binding = binding(&df_f64, &ema_close, 0, 2);
     let df_f64 = retained(&df_f64, 2);
-    let missing_col_cp = Checkpoint::with_raw(
+    let missing_col_cp = Checkpoint::with_raw_in(
         raw_binding.clone(),
-        vec![("other".into(), Column::f64(vec![1.0; 2]))],
-    )
+        vec![("other".into(), Column::f64(vec![1.0; 2]))], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert!(replay_raw_in(
         Frame::live(&df_f64, &ws),
@@ -734,10 +726,9 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     )
     .unwrap()
     .is_none());
-    let bad_dtype_cp = Checkpoint::with_raw(
+    let bad_dtype_cp = Checkpoint::with_raw_in(
         raw_binding.clone(),
-        vec![("close".into(), Column::datetime(vec![1, 2]).unwrap())],
-    )
+        vec![("close".into(), Column::datetime(vec![1, 2]).unwrap())], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert!(replay_raw_in(
         Frame::live(&df_f64, &ws),
@@ -752,7 +743,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
         ("close".into(), Column::f64(vec![1.0; 2])),
         ("close".into(), Column::f64(vec![1.0; 2])),
     ];
-    assert!(Checkpoint::with_raw(raw_binding.clone(), duplicate.clone()).is_err());
+    assert!(Checkpoint::with_raw_in(raw_binding.clone(), duplicate.clone(), &mut volas_core::MemoryBudget::host_default()).is_err());
     let mut dup_col_cp = missing_col_cp;
     dup_col_cp.raw = duplicate;
     assert!(replay_raw_in(
@@ -765,7 +756,7 @@ fn oversized_raw_warmup_checkpoint_and_unbacked_frame_propagate_memory_error() {
     .unwrap()
     .is_none());
     // Missing required input column on an otherwise valid zero-column raw checkpoint declines cleanly.
-    let no_col_cp = Checkpoint::with_raw(raw_binding, vec![]).unwrap();
+    let no_col_cp = Checkpoint::with_raw_in(raw_binding, vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let empty_df = with_origin(DataFrame::from_columns(vec![], vec![], 3).unwrap(), 2);
     assert!(replay_raw_in(
         Frame::live(&empty_df, &ws),
@@ -801,14 +792,14 @@ fn replay_raw_anchors_refuses_huge_zero_column_frames_before_allocating_marks() 
         .unwrap();
     let tail = retained(&full, 10);
     let ema = crate::parse("ema:5@(1)").unwrap();
-    let raw_cp = Checkpoint::with_raw(binding(&full, &ema, 0, 10), Vec::new()).unwrap();
+    let raw_cp = Checkpoint::with_raw_in(binding(&full, &ema, 0, 10), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let ws = MemoryBudget::host_default().workspace("test");
     assert!(matches!(
         replay_raw_anchors(Frame::live(&tail, &ws), &ema, &raw_cp, huge_rows - 2, huge_rows - 1, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))
     ));
     let mavp = crate::parse("mavp:2,6,1@(1),(2)").unwrap();
-    let raw_cp = Checkpoint::with_raw(binding(&full, &mavp, 0, 10), Vec::new()).unwrap();
+    let raw_cp = Checkpoint::with_raw_in(binding(&full, &mavp, 0, 10), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(matches!(
         replay_raw_anchors(Frame::live(&tail, &ws), &mavp, &raw_cp, huge_rows - 2, huge_rows - 1, &mut MemoryBudget::host_default()),
         Err(VolasError::Memory(_))

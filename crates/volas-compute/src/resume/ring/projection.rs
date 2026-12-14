@@ -25,7 +25,7 @@ impl WindowSpec {
     }
 
     pub(super) fn project_bars(
-        self, math: Math, newest: Sample, clock: Clock, recovery: u128,
+        self, math: Math, newest: Sample, clock: Clock, budget: &volas_numeric::SpillBudget,
         workspace: &AdmittedWorkspace, get: impl Fn(usize) -> Sample,
     ) -> Result<Option<f64>> {
         if !self.full_window(math, newest, clock, || get(0).row) { return Ok(None); }
@@ -33,18 +33,16 @@ impl WindowSpec {
         match self.kind {
             WindowKind::CommodityChannel => {
                 if math.positive + math.negative != 0 { return Ok(Some(f64::NAN)); }
-                let budget = volas_numeric::SpillBudget::new(recovery);
                 crate::raw::indicators::cci_borrowed(self.period, |i| {
                     let row = get(i);
                     std::array::from_fn(|slot| row.values[slot].expect("complete CCI bar"))
-                }, &budget, workspace).map(Some)
+                }, budget, workspace).map(Some)
             }
             WindowKind::RelativeVigor { period, signal } => {
-                let budget = volas_numeric::SpillBudget::new(recovery);
                 crate::raw::indicators::rvi_borrowed(period, signal, |i| {
                     let row = get(i);
                     std::array::from_fn(|slot| row.values[slot].expect("complete relative vigor bar"))
-                }, &budget, workspace).map(Some)
+                }, budget, workspace).map(Some)
             }
             _ => unreachable!("price bar window"),
         }
@@ -214,23 +212,29 @@ impl WindowSpec {
                 }
                 WindowKind::ExtremeIndex(_) => unreachable!("extreme indices project through their queue"),
                 WindowKind::StandardDeviation { multiplier, ddof } => {
-                    if nonfinite { return Ok(Some(f64::NAN)); }
+                    if nonfinite || math.len <= ddof { return Ok(Some(f64::NAN)); }
                     if math.flat == this.period { return Ok(Some(0.0)); }
-                    let sums = [math.sums[1], math.sums[5]];
-                    let x = math.sums[0];
-                    if sums.iter().all(Csum::is_exact) && x.is_exact() {
-                        if let Some(moment) = certified_comoment(count, x.words(), x.words(), &sums) {
-                            if volas_numeric::ieee::trusted(moment) {
-                                let deviation = (moment / (count * (math.len - ddof) as f64)).sqrt() * multiplier;
-                                if deviation == 0.0 || volas_numeric::ieee::trusted(deviation.abs()) {
-                                    return Ok(Some(deviation));
-                                }
-                            }
-                        }
+                    let sums = [math.sums[0], math.sums[1], math.sums[5]];
+                    let mut recovered = None;
+                    let recover = || crate::raw::indicators::exact_window_moment(rows(), math.len).1;
+                    let deviation = crate::raw::kernels::read_variance_statistic(
+                        &sums, math.len, ddof, 1, &|v, _| v.sqrt(),
+                        || {
+                            let moment = recover();
+                            recovered = Some(moment);
+                            Ok::<_, volas_core::VolasError>(moment)
+                        },
+                    )?;
+                    let scaled = deviation * multiplier;
+                    if volas_numeric::ieee::trusted(scaled.abs())
+                        || (scaled == 0.0 && recovered.is_none())
+                    {
+                        scaled
+                    } else {
+                        let moment = recovered.unwrap_or_else(recover);
+                        let length = Wide::of(count) * (math.len - ddof) as f64;
+                        ((moment / length).sqrt() * multiplier).value()
                     }
-                    let shifted = crate::raw::indicators::exact_window_moment(rows(), math.len).1;
-                    let length = Wide::of(count) * (math.len - ddof) as f64;
-                    ((shifted / length).sqrt() * multiplier).value()
                 }
                 WindowKind::Correlation => {
                     if nonfinite { return Ok(Some(f64::NAN)); }
@@ -340,16 +344,6 @@ impl WindowSpec {
                                         get(i).values[0].expect("full window")
                                     })
                                     .and_then(|()| variance.try_mean_and_moment())
-                                    .map(|(mean, moment)| {
-                                        let std = volas_numeric::window::variance_from_moment(
-                                            moment,
-                                            math.len,
-                                            0,
-                                            1,
-                                            &|v, _| v.sqrt(),
-                                        );
-                                        (mean.value(), std)
-                                    })
                                     .map_err(|_| crate::admission::spill_error(workspace, "Bollinger recovery"))
                             },
                         )?
@@ -367,18 +361,14 @@ impl WindowSpec {
                             _ => variance.sqrt(),
                         };
                         if math.flat == this.period { return Ok(Some(finish(0.0, math.len))); }
-                        let x = math.sums[0].words();
-                        let squares = [math.sums[1], math.sums[5]];
-                        if squares.iter().all(Csum::is_exact) && math.sums[0].is_exact() {
-                            if let Some(moment) = certified_comoment(count, x, x, &squares) {
-                                if volas_numeric::ieee::trusted(moment) {
-                                    return Ok(Some(finish(moment / (count * (math.len - ddof) as f64), math.len)));
-                                }
-                            }
-                        }
-                        let moment = crate::raw::indicators::exact_window_moment(rows(), math.len).1;
+                        let sums = [math.sums[0], math.sums[1], math.sums[5]];
                         let degree = if matches!(reduction, Reduction::Var { .. }) { 2 } else { 1 };
-                        volas_numeric::window::variance_from_moment(moment, math.len, ddof, degree, &finish)
+                        crate::raw::kernels::read_variance_statistic(
+                            &sums, math.len, ddof, degree, &finish,
+                            || Ok::<_, volas_core::VolasError>(
+                                crate::raw::indicators::exact_window_moment(rows(), math.len).1,
+                            ),
+                        )?
                     }
                     Reduction::Cov { ddof } => {
                         if ddof >= math.len { return Ok(None); }
@@ -466,5 +456,25 @@ impl WindowSpec {
             return Ok(Some(composition.project_infinities(row, at).unwrap_or(f64::NAN)));
         }
         Ok(Some(projected))
+    }
+}
+
+#[cfg(test)]
+mod standard_deviation_tests {
+    use super::*;
+
+    #[test]
+    fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
+        let spec = WindowSpec::new(2, 1, WindowKind::StandardDeviation {
+            multiplier: f64::INFINITY,
+            ddof: 0,
+        });
+        let row = |i| Sample::new(i, &[Some(f64::MAX)]);
+        let mut math = Math { len: 2, seen: 2, flat: 2, ..Math::default() };
+        math.account(row(0), spec, true);
+        math.account(row(1), spec, true);
+        let budget = volas_numeric::SpillBudget::new(0);
+        let workspace = crate::raw::codec_test_support::workspace();
+        assert_eq!(spec.project(math, row(1), Clock::Observations, &[], &budget, &workspace, row).unwrap(), Some(0.0));
     }
 }

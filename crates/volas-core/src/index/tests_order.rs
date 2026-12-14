@@ -2,6 +2,7 @@
 //! `slice_locs`): ordered search on a monotonic index, exact bounds otherwise.
 
 use super::*;
+use crate::datetime::NAT;
 
 fn int(v: &[i64]) -> Index {
     Index::new(None, crate::IndexKind::Int64(v.to_vec().into())).unwrap()

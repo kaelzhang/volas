@@ -489,7 +489,7 @@ fn follow_preserves_raw_dtype_for_count_and_rejects_count_overwrite() {
         Some(idx2),
     )
     .unwrap();
-    let mut fb2 = FormingBar::from_cumulated(tf, spec.clone(), Some(open2), None).unwrap();
+    let mut fb2 = FormingBar::from_parts(tf, spec.clone(), Some(open2), None, None).unwrap();
     let idx_disp = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
     let disp2 = DataFrame::new(
         vec!["s".into(), "f".into(), "v".into()],
@@ -522,7 +522,7 @@ fn follow_preserves_raw_dtype_for_count_and_rejects_count_overwrite() {
         Some(idx1),
     )
     .unwrap();
-    let mut fb1 = FormingBar::from_cumulated(tf, spec, Some(open1), None).unwrap();
+    let mut fb1 = FormingBar::from_parts(tf, spec, Some(open1), None, None).unwrap();
     let disp1 = DataFrame::new(
         vec!["s".into(), "f".into(), "v".into()],
         vec![
@@ -567,7 +567,7 @@ fn fold_batch_streaming_single_rows_is_amortized_not_quadratic() {
 
     let tf = TimeFrame::from_label("1D").unwrap();
     let spec = AggSpec::new(Agg::Sum, []);
-    let mut fb = FormingBar::from_cumulated(tf, spec, None, None).unwrap();
+    let mut fb = FormingBar::from_parts(tf, spec, None, None, None).unwrap();
     let mut budget = MemoryBudget::host_default();
 
     let mut last_ptr: Option<*const f64> = None;
@@ -640,7 +640,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
     .unwrap();
 
     // Case 1a: fold_bar_checked failure in check_i64 must leave empty FormingBar unchanged.
-    let mut fb = FormingBar::from_cumulated(tf, spec.clone(), None, None).unwrap();
+    let mut fb = FormingBar::from_parts(tf, spec.clone(), None, None, None).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
     let err = fb
         .fold_bar_checked(&bar, 0, &mut budget, &mut |_, _| {
@@ -663,7 +663,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
     );
 
     // Case 1b: fold_batch_checked failure in check_i64 must leave empty FormingBar unchanged.
-    let mut fb_batch = FormingBar::from_cumulated(tf, spec.clone(), None, None).unwrap();
+    let mut fb_batch = FormingBar::from_parts(tf, spec.clone(), None, None, None).unwrap();
     let err = fb_batch
         .fold_batch_checked(&bar, &Tz::Utc, None, &mut budget, |_, _| {
             Err(VolasError::PrecisionLoss("too wide".into()))
@@ -685,7 +685,7 @@ fn fold_bar_and_follow_are_atomic_on_error() {
         Index::new(None, IndexKind::Datetime(Vec::<i64>::new().into(), Tz::Utc)).unwrap();
     let seed =
         DataFrame::new(vec!["x".into()], vec![Column::f64(vec![])], Some(empty_idx)).unwrap();
-    let mut fb_follow = FormingBar::from_cumulated(tf, spec, None, Some(seed)).unwrap();
+    let mut fb_follow = FormingBar::from_parts(tf, spec, None, Some(seed), None).unwrap();
     let bad_after = DataFrame::new(
         vec!["x".into()],
         vec![Column::str(vec!["bad".into()])],
@@ -713,7 +713,7 @@ fn prepared_checkpoint_commit_retains_persistent_budget_charge() {
 
     let tf = TimeFrame::from_label("1D").unwrap();
     let spec = AggSpec::new(Agg::Sum, []);
-    let mut fb = FormingBar::from_cumulated(tf, spec, None, None).unwrap();
+    let mut fb = FormingBar::from_parts(tf, spec, None, None, None).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
 
     let mk = |ts: i64, v: f64| {
@@ -759,7 +759,7 @@ fn admit_restored_open_meta_rejects_empty_open_ts_and_empty_fine_does_not_panic(
     .unwrap_err();
     assert!(matches!(err, VolasError::Value(_)));
 
-    let mut fb = FormingBar::from_cumulated(tf, spec, None, None).unwrap();
+    let mut fb = FormingBar::from_parts(tf, spec, None, None, None).unwrap();
     let empty_idx =
         Index::new(None, IndexKind::Datetime(Vec::<i64>::new().into(), Tz::Utc)).unwrap();
     let empty_fine =
@@ -819,7 +819,7 @@ fn fold_batch_rejects_tz_awareness_mismatch_including_empty_batch() {
         .unwrap()
     };
 
-    let mut fb = FormingBar::from_cumulated(TimeFrame::Day1, AggSpec::new(Agg::Sum, []), None, None).unwrap();
+    let mut fb = FormingBar::from_parts(TimeFrame::Day1, AggSpec::new(Agg::Sum, []), None, None, None).unwrap();
     let mut budget = MemoryBudget::host_default();
 
     let err = fb
@@ -865,8 +865,8 @@ fn from_bars_releases_row_positions_and_rolls_back_on_failure() {
     };
     let spec = AggSpec::new(Agg::Sum, []);
 
-    // Failure rollback: 850B fits 100 * 8B row_positions, but not RunningAggregatePlan.
-    let mut tight = MemoryBudget::with_cap(Some(850));
+    // The two raw word buffers and row positions fit, but RunningAggregatePlan does not.
+    let mut tight = MemoryBudget::with_cap(Some(100 * 2 * 8 + 850));
     let err = FormingBar::from_bars(make_bars(100), TimeFrame::Min1, spec.clone(), &mut tight)
         .err().expect("from_bars must fail under tight budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory, got {err}");
@@ -910,7 +910,7 @@ fn fold_bar_rollover_and_projected_enforce_caller_budget_on_admit_and_slice() {
 
     // EmptySeed start_first_bar path must also enforce budget on admit_cached.
     let empty_seed = DataFrame::new(names.clone(), (0..width).map(|_| Column::f64(vec![])).collect(), dt(vec![])).unwrap();
-    let mut seeded = FormingBar::from_cumulated(TimeFrame::Min1, spec, None, Some(empty_seed)).unwrap();
+    let mut seeded = FormingBar::from_parts(TimeFrame::Min1, spec, None, Some(empty_seed), None).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(512));
     let err = seeded.fold_bar(&wide_same, 0, &mut tiny).unwrap_err();
     assert!(matches!(err, VolasError::Memory(_)), "start_first_bar must enforce budget on admit_cached, got {err}");

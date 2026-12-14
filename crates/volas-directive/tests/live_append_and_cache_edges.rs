@@ -33,7 +33,7 @@ fn dummy_ast() -> volas_directive::Ast {
 fn cached(values: Vec<f64>) -> LiveFrame {
     let df = DataFrame::new(vec!["value".into()], vec![Column::f64(values)], None).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "value",
         dummy_ast(),
         Reach {
@@ -41,8 +41,7 @@ fn cached(values: Vec<f64>) -> LiveFrame {
             resume: 0,
             continuation: 1,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
     live
 }
@@ -254,8 +253,7 @@ fn computed_scalar_update_refreshes_valid_rows_and_reports_errors() {
     )
     .unwrap();
     let mut bool_live = LiveFrame::new(bool_df).unwrap();
-    bool_live
-        .set_computed(
+    role_fixtures::publish_fixture(&mut bool_live,
             "flag",
             dummy_ast(),
             Reach {
@@ -263,8 +261,7 @@ fn computed_scalar_update_refreshes_valid_rows_and_reports_errors() {
                 resume: 0,
                 continuation: 0,
                 history: History::Window,
-            },
-        )
+            })
         .unwrap();
     assert!(publish_rows(
         &mut bool_live,
@@ -286,7 +283,7 @@ fn a_cached_int_directive_appends_and_refreshes() {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "5",
         (*parse("5").unwrap()).clone(),
         Reach {
@@ -294,8 +291,7 @@ fn a_cached_int_directive_appends_and_refreshes() {
             resume: 0,
             continuation: 0,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     live.append_rows(&bar, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -389,7 +385,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     set_states(&mut live, "value", Some(vec![10.0]), Some(vec![9.0]));
     // Every row is valid: the row after the last is not a row of the frame, so the
     // continuation is not lent and the step never runs.
-    let stepped = live.advance_computed("value", |_, _| unreachable!("no row to advance"));
+    let stepped = live.advance_computed_in("value", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |_, _| unreachable!("no row to advance"));
     assert_eq!(stepped.unwrap(), None);
     let meta = &live.computed_columns()[0].1;
     assert_eq!(
@@ -416,7 +412,7 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "value",
         dummy_ast(),
         Reach {
@@ -424,15 +420,14 @@ fn a_failed_write_of_a_stepped_row_leaves_the_states_untouched() {
             resume: 0,
             continuation: 1,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
     set_states(&mut live, "value", Some(vec![10.0]), Some(vec![9.0]));
     live.append_rows(
         &DataFrame::new(vec!["close".into()], vec![Column::f64(vec![8.0])], None).unwrap(),
      &mut volas_core::MemoryBudget::host_default())
     .unwrap();
-    let stepped = live.advance_computed("value", |frame, session| {
+    let stepped = live.advance_computed_in("value", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, |_, prev, _, next| {
             next[0] = prev[0] + 1.0;
             Ok(Some(Scalar::F64(4.0)))
@@ -463,7 +458,7 @@ fn refold_rejects_an_interior_row_without_disturbing_computed_state() {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "ema",
         dummy_ast(),
         Reach {
@@ -471,8 +466,7 @@ fn refold_rejects_an_interior_row_without_disturbing_computed_state() {
             resume: 0,
             continuation: 2,
             history: History::Recursive,
-        },
-    )
+        })
     .unwrap();
     set_states(&mut live, "ema", Some(vec![2.25]), Some(vec![1.5]));
     let src = DataFrame::new(
@@ -500,7 +494,7 @@ fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
     let before = live.continuation().unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "absent",
         dummy_ast(),
         Reach {
@@ -508,8 +502,7 @@ fn marking_an_unknown_column_computed_preserves_schema_and_metadata() {
             resume: 0,
             continuation: 0,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
     assert!(!live.is_computed("absent"));
     assert_eq!(live.continuation().unwrap(), before);
@@ -539,3 +532,6 @@ fn a_frame_with_only_a_lead_keeps_its_origin() {
     assert!(!live.is_computed("x"));
     assert_eq!(live.origin(), 2);
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

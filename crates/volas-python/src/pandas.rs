@@ -140,10 +140,8 @@ struct PandasInspectCtx<'py> {
     types: Bound<'py, PyAny>,
     sparse_dtype_cls: Bound<'py, PyAny>,
     categorical_dtype_cls: Bound<'py, PyAny>,
-    interval_dtype_cls: Bound<'py, PyAny>,
     arrow_dtype_cls: Bound<'py, PyAny>,
     numpy_array_cls: Bound<'py, PyAny>,
-    extension_array_cls: Bound<'py, PyAny>,
     series_cls: Bound<'py, PyAny>,
     index_cls: Bound<'py, PyAny>,
     pd: Bound<'py, PyModule>,
@@ -156,26 +154,18 @@ impl<'py> PandasInspectCtx<'py> {
             types: api.getattr("types")?,
             sparse_dtype_cls: pd.getattr("SparseDtype")?,
             categorical_dtype_cls: pd.getattr("CategoricalDtype")?,
-            interval_dtype_cls: pd.getattr("IntervalDtype")?,
             arrow_dtype_cls: pd.getattr("ArrowDtype")?,
             numpy_array_cls: pd.getattr("arrays")?.getattr("NumpyExtensionArray")?,
-            extension_array_cls: api.getattr("extensions")?.getattr("ExtensionArray")?,
             series_cls: pd.getattr("Series")?,
             index_cls: pd.getattr("Index")?,
             pd: pd.clone(),
         })
     }
-
-    fn is_pandas_input(&self, v: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(v.is_instance(&self.index_cls)?
-            || v.is_instance(&self.series_cls)?
-            || v.is_instance(&self.extension_array_cls)?)
-    }
 }
 
 /// Resolve the underlying NumPy `dtype` descriptor of an extension pandas dtype
 /// including the subtype of a sparse dtype.
-fn resolve_numpy_descr<'py>(dtype: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
+pub(crate) fn resolve_numpy_descr<'py>(dtype: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
     for attr in ["numpy_dtype", "subtype"] {
         if let Some(d) = dtype.getattr_opt(attr)?.and_then(|d| d.cast_into::<PyArrayDescr>().ok()) {
             return Ok(Some(d));
@@ -224,11 +214,11 @@ fn converted_bytes((kind, itemsize): (NumpyKind, usize), len: usize) -> u128 {
 /// Whether the pandas `dtype` holds Arrow or pandas intervals, which have no volas dtype:
 /// recognized from the dtype's public type alone, before any pandas predicate or
 /// conversion runs on it.
-fn interval_dtype(ctx: &PandasInspectCtx<'_>, dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if dtype.is_instance(&ctx.interval_dtype_cls)? {
+pub(crate) fn interval_dtype(pd: &Bound<'_, PyModule>, dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if dtype.is_instance(&pd.getattr("IntervalDtype")?)? {
         return Ok(true);
     }
-    if !dtype.is_instance(&ctx.arrow_dtype_cls)? {
+    if !dtype.is_instance(&pd.getattr("ArrowDtype")?)? {
         return Ok(false);
     }
     let arrow_type = dtype.getattr("pyarrow_dtype")?;
@@ -249,7 +239,7 @@ pub(crate) fn declared(v: &Bound<'_, PyAny>) -> PyResult<Option<Materializes>> {
 }
 
 fn declared_dtype(ctx: &PandasInspectCtx<'_>, dtype: &Bound<'_, PyAny>) -> PyResult<Materializes> {
-    if interval_dtype(ctx, dtype)? {
+    if interval_dtype(&ctx.pd, dtype)? {
         return Err(crate::coerce::column_value_error());
     }
     if dtype.is_instance(&ctx.arrow_dtype_cls)? {
@@ -293,7 +283,7 @@ fn public_list_scratch(dtype: DType, rows: usize, public_mask: bool) -> u128 {
 }
 
 /// The public array of a Series or Index, or the array itself for a standalone input.
-fn pandas_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn pandas_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     Ok(obj.getattr_opt("array")?.unwrap_or_else(|| obj.clone()))
 }
 
@@ -434,7 +424,7 @@ impl<'py> PandasColumnPlan<'py> {
 
         // 0. An interval dtype (pandas' own, or an Arrow one) has no volas dtype: refused
         //    from its type, before any predicate or conversion runs on it.
-        if interval_dtype(ctx, dtype)? {
+        if interval_dtype(&ctx.pd, dtype)? {
             return Err(crate::coerce::column_value_error());
         }
 
@@ -530,7 +520,7 @@ impl<'py> PandasColumnPlan<'py> {
                     // A compatible object or a Series or Index subclass may supply its own
                     // public missing mask and must see its conversion callbacks.
                     let ty = obj.get_type();
-                    let public_mask = !ctx.is_pandas_input(obj)?
+                    let public_mask = !is_pandas_input(&ctx.pd, obj)?
                         || (obj.is_instance(&ctx.series_cls)? && !ty.is(&ctx.series_cls))
                         || (obj.is_instance(&ctx.index_cls)? && !ty.is(&ctx.index_cls));
                     let direct = match layout {
@@ -718,7 +708,7 @@ impl ColumnPlan for PandasColumnPlan<'_> {
                 }
                 crate::arrow::column_from_arrow_obj_in_budget(
                     &current,
-                    volas_arrow::ImportOptions { copy: true, max_bytes: None, nan_to_na: contract.mode() },
+                    volas_arrow::BudgetImportOptions { copy: true, nan_to_na: contract.mode() == FloatNaNMode::AsNA },
                     &mut budget,
                 )
             }

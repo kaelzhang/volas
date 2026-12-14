@@ -254,7 +254,7 @@ impl SlidingSumState<'_> {
     }
 }
 
-// --- 2. SlidingVariance (window::var/std/sem, dispersion, statistic::var) ---
+// --- Scaled sum conversion for variance and regression --------------------
 
 /// Repair only windows that could not be read by the ordinary internal SMA,
 /// charging ring storage to `budget`.

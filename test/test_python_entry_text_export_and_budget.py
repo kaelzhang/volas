@@ -102,18 +102,18 @@ def test_constructor_publishes_caches_on_success_and_continues_source():
     assert df['ema:2'].equals(expected)
 
 
-@pytest.mark.parametrize('finding', ['alignment', 'unknown'])
-def test_series_atomicity_regressions_detect_target_corruption(monkeypatch, finding):
+@pytest.mark.parametrize('mask_error', ['alignment', 'unknown'])
+def test_series_mask_write_checks_detect_target_mutation(monkeypatch, mask_error):
     from test import test_python_entry_contracts as cases
 
     def corrupt(target, mask, entry, write=False):
         series = target['x'] if isinstance(target, DataFrame) else target
         series[0] = 99
-        raise ValueError('different indexes' if finding == 'alignment' else 'boolean assignment mask contains volas.NA')
+        raise ValueError('different indexes' if mask_error == 'alignment' else 'boolean assignment mask contains volas.NA')
 
     monkeypatch.setattr(cases, 'select', corrupt)
     with pytest.raises(AssertionError):
-        if finding == 'alignment':
+        if mask_error == 'alignment':
             cases.test_boolean_series_key_requires_visible_label_alignment('series', True, None)
         else:
             cases.test_masked_array_key_rejects_unknown_signal('series', True)

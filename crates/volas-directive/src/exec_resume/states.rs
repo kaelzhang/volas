@@ -93,19 +93,10 @@ pub fn execute_with_states(
     let frame = Frame::new(df, &ws).with_options(options);
     crate::exec::validate_clocks(frame, node.node())?;
     let (column, state, before, _) = execute_marked(frame, &node, &[])?;
-    let frame = frame.with_resident(column.storage_bytes());
+    let frame = frame.with_resident(column.allocated_bytes());
     let (state, before) = super::mavp::seal_endpoints(frame, &node, df.height(), state, before)?;
     let (state, before) = freeze_endpoints(frame, state, before)?;
     Ok((column, state, before))
-}
-
-/// Compute values and capture anchor checkpoints that can replace earlier history.
-pub fn execute_with_states_and_anchors(
-    df: &DataFrame,
-    node: &Ast,
-    options: IndicatorOptions,
-) -> Result<WithCheckpoints> {
-    execute_with_states_and_anchors_in(df, node, options, &mut MemoryBudget::host_default())
 }
 
 /// Compute and capture checkpoints within the caller's materialization budget.
@@ -131,40 +122,6 @@ pub fn execute_with_states_and_anchors_in(
     let (state, before) = freeze_endpoints(frame, state, before)?;
     scope.commit();
     Ok((column, state, before, anchors))
-}
-
-/// Cache execution requests anchors only for carried recursions. Every node in a
-/// chain shares that root request and the same continuation encoder.
-pub fn execute_for_cache(
-    df: &DataFrame,
-    node: &Ast,
-    options: IndicatorOptions,
-) -> Result<WithCheckpoints> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    let mut budget = MemoryBudget::host_default();
-    let ws = budget.workspace("directive cache");
-    cache_pass_in_budget(Frame::new(df, &ws).with_options(options), &node, 0, 0, &mut budget, |frame, after, before| {
-        let (after, before) = freeze_endpoints(frame, after, before)?;
-        Ok([after, before])
-    })
-}
-
-/// Compute a cached column and prepare both endpoints for reuse by scalar refresh.
-#[doc(hidden)]
-pub fn execute_for_live_cache(
-    df: &DataFrame,
-    node: &Ast,
-    options: IndicatorOptions,
-    resident: u128,
-) -> Result<WithCheckpoints<StateBuffer>> {
-    let mut budget = MemoryBudget::host_default();
-    let ws = budget.workspace("directive cache");
-    execute_for_live_cache_in(
-        Frame::new(df, &ws).with_options(options),
-        node,
-        resident,
-        &mut budget,
-    )
 }
 
 pub(crate) fn execute_for_live_cache_in(

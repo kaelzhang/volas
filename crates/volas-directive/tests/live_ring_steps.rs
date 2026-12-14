@@ -74,7 +74,7 @@ fn growing_ring_preserves_each_endpoints_snapshot_width() {
                 .len(),
             2 * row + 1
         );
-        frame.advance_computed(&key, |data, session| {
+        frame.advance_computed_in(&key, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
             session.step_ring_words(
                 data,
                 &[LAYOUT],
@@ -224,7 +224,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
 
     frame.append_rows(&make(2.0), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let published = frame
-        .advance_computed("y", |data, session| {
+        .advance_computed_in("y", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
             session
                 .step_ring_words(
                     data,
@@ -248,7 +248,7 @@ fn borrowed_ring_snapshot_can_be_encoded_twice() {
         })
         .unwrap();
     assert_eq!(published, Some(Scalar::F64(2.0)));
-    let words = frame.copy_computed_checkpoint_words("y").unwrap().unwrap();
+    let words = frame.copy_computed_checkpoint_words_in("y", &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     let expected = [nan, 0.0, 0.0, 1.0, 1.0, -0.0].map(f64::to_bits);
     assert_eq!(
         words.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
@@ -275,7 +275,7 @@ fn rejected_incremental_kernel_step_preserves_both_queue_endpoints() {
         update: impl FnOnce(&mut RingStep<'_>) -> volas_core::Result<Option<Scalar>>,
         reject: bool,
     ) -> volas_core::Result<Option<Scalar>> {
-        frame.advance_computed("queue", |data, session| {
+        frame.advance_computed_in("queue", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
             session.step_ring_words(
                 data,
                 &[LAYOUT],

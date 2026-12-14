@@ -23,7 +23,7 @@ HELPERS = [
     ('test_warmup_boundary', '_bit_exact', False, True),
     ('test_append_replace', '_same', False, True),
     ('test_wrappers', '_bits_equal', False, False),
-    ('test_harness_defects', '_same', True, False),
+    ('test_differential_edge_contracts', '_same', True, False),
     ('test_mutation_parity', '_eq', False, False),
     ('test_typed_continuation', '_bits_equal', True, False),
     ('test_true_range_nonfinite', '_bits', False, False),

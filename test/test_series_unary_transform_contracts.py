@@ -1,4 +1,4 @@
-"""Systematic audit — elementwise (unary): shape-preserving element-wise transforms.
+"""Shape-preserving Series transforms.
 
   abs round clip · cumsum cumprod cummax cummin · shift diff · ffill bfill ·
   15 math fns (acos…tanh)
@@ -17,7 +17,7 @@ import math
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 _NUM = ("f64", "f32", "i64", "i32")
 _MATH = ("acos", "asin", "atan", "ceil", "cos", "cosh", "exp", "floor",

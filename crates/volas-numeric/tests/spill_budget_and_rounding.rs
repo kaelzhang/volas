@@ -11,9 +11,9 @@ use volas_numeric::quotient::{
 use volas_numeric::state_words::decode_unsigned;
 use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
-    PeakWindow, SlidingBetaState, SlidingCorrel, SlidingLinearState, SlidingShiftedSums,
-    SlidingVariance, SlidingWideSums, SlidingWmaState, UnanchoredVariance,
-    try_repair_wide_means, try_window_shifted_mean_std_in, try_window_shifted_var_stat_in,
+    PairStatistic, PeakWindow, SlidingBetaState, SlidingLinearState, SlidingPairState,
+    SlidingShiftedSums, SlidingWideSums, SlidingWmaState, UnanchoredVariance,
+    try_repair_wide_means, variance_from_moment,
 };
 use volas_numeric::{SpillBudget, SpillExhausted};
 
@@ -87,107 +87,64 @@ fn quotient_sum_divided_by_accounts_for_term_storage() {
 
 #[test]
 fn window_variance_single_window_respects_spill_budget() {
-    // Wide-span 18-term window (> 300-bit span) spills WideExpansion under tight budget.
     let wide_rows: Vec<f64> = (0..18).map(|i| 2.0_f64.powi(-500 + i * 55)).collect();
-    let ample = SpillBudget::new(u128::MAX);
-    let expected_var = try_window_shifted_var_stat_in(
-        wide_rows.iter().copied(),
-        wide_rows[0],
-        wide_rows.len(),
-        None,
-        &ample,
-    )
-    .unwrap();
-    let var_peak = ample.peak_bytes();
-    assert!(var_peak > 0);
-    assert_eq!(ample.live_bytes(), 0);
+    let read = |rows: &[f64], budget: &SpillBudget, ddof| -> Result<(f64, f64), SpillExhausted> {
+        let n = rows.len();
+        let mut state = UnanchoredVariance::with_budget(Some(budget));
+        state.try_advance(n - 1, n, n, &|i| rows[i])?;
+        let (mean, moment) = state.try_mean_and_moment()?;
+        let stat = if ddof == 0 {
+            variance_from_moment(moment, n, ddof, 2, &|v, _| v)
+        } else {
+            variance_from_moment(moment, n, ddof, 1, &|v, _| v.sqrt())
+        };
+        Ok((mean.value(), stat))
+    };
 
-    let tight_var = SpillBudget::new(var_peak - 1);
-    assert_eq!(
-        try_window_shifted_var_stat_in(
-            wide_rows.iter().copied(),
-            wide_rows[0],
-            wide_rows.len(),
-            None,
-            &tight_var,
-        ),
-        Err(SpillExhausted),
-    );
-    assert_eq!(tight_var.live_bytes(), 0);
+    let n = wide_rows.len();
+    let mut reference = WideSum::default();
+    for (i, &row) in wide_rows.iter().enumerate() {
+        let x = Wide::of(row);
+        for _ in 1..n {
+            reference.try_add_float_product_bounded(x, x).unwrap();
+        }
+        for &other in &wide_rows[i + 1..] {
+            reference.try_add_float_product_bounded((-x).scale_pow2(1), Wide::of(other)).unwrap();
+        }
+    }
+    let (sig, exp) = reference.try_rounded_wide().unwrap().parts();
+    let mean = (16.0_f64 / 9.0).next_up() * 2.0_f64.powi(430);
+    for ddof in [0, 1] {
+        let expected_stat = if ddof == 0 {
+            Wide::new(sig / (n * n) as f64, exp).value()
+        } else {
+            let norm = if exp & 1 == 0 { sig } else { sig * 2.0 };
+            Wide::new((norm / (n * (n - ddof)) as f64).sqrt(), exp.div_euclid(2)).value()
+        };
+        let expected = (mean.to_bits(), expected_stat.to_bits());
+        let ample = SpillBudget::new(u128::MAX);
+        let actual = read(&wide_rows, &ample, ddof).unwrap();
+        assert_eq!((actual.0.to_bits(), actual.1.to_bits()), expected);
+        let peak = ample.peak_bytes();
+        assert!(peak > 0);
+        assert_eq!(ample.live_bytes(), 0);
 
-    let ample_ms = SpillBudget::new(u128::MAX);
-    let expected_ms = try_window_shifted_mean_std_in(
-        wide_rows.iter().copied(),
-        wide_rows[0],
-        wide_rows.len(),
-        1,
-        &ample_ms,
-    )
-    .unwrap();
-    let ms_peak = ample_ms.peak_bytes();
-    assert!(ms_peak > 0);
-    assert_eq!(ample_ms.live_bytes(), 0);
+        let tight = SpillBudget::new(peak - 1);
+        assert_eq!(read(&wide_rows, &tight, ddof), Err(SpillExhausted));
+        assert_eq!(tight.live_bytes(), 0);
 
-    let tight_ms = SpillBudget::new(ms_peak - 1);
-    assert_eq!(
-        try_window_shifted_mean_std_in(
-            wide_rows.iter().copied(),
-            wide_rows[0],
-            wide_rows.len(),
-            1,
-            &tight_ms,
-        ),
-        Err(SpillExhausted),
-    );
-    assert_eq!(tight_ms.live_bytes(), 0);
+        let exact = SpillBudget::new(peak);
+        let actual = read(&wide_rows, &exact, ddof).unwrap();
+        assert_eq!((actual.0.to_bits(), actual.1.to_bits()), expected);
+        assert_eq!(exact.live_bytes(), 0);
+    }
 
-    let exact_var = SpillBudget::new(var_peak);
-    assert_eq!(
-        try_window_shifted_var_stat_in(
-            wide_rows.iter().copied(),
-            wide_rows[0],
-            wide_rows.len(),
-            None,
-            &exact_var,
-        )
-        .unwrap()
-        .to_bits(),
-        expected_var.to_bits(),
-    );
-    let exact_ms = SpillBudget::new(ms_peak);
-    let actual_ms = try_window_shifted_mean_std_in(
-        wide_rows.iter().copied(),
-        wide_rows[0],
-        wide_rows.len(),
-        1,
-        &exact_ms,
-    )
-    .unwrap();
-    assert_eq!(actual_ms.0.to_bits(), expected_ms.0.to_bits());
-    assert_eq!(actual_ms.1.to_bits(), expected_ms.1.to_bits());
-
-    // Narrow-span window exercises budgeted scaled_shifted_window (Csum::try_of_rows).
     let narrow_rows = [1.0, 2.0, 4.0, 8.0];
     let narrow_budget = SpillBudget::new(1024);
-    let var = try_window_shifted_var_stat_in(
-        narrow_rows.iter().copied(),
-        narrow_rows[0],
-        narrow_rows.len(),
-        None,
-        &narrow_budget,
-    )
-    .unwrap();
-    let (mean, std) = try_window_shifted_mean_std_in(
-        narrow_rows.iter().copied(),
-        narrow_rows[0],
-        narrow_rows.len(),
-        0,
-        &narrow_budget,
-    )
-    .unwrap();
-    assert_eq!(mean, 3.75);
-    assert_eq!(var, 7.1875);
-    assert_eq!(std, 7.1875_f64.sqrt());
+    assert_eq!(read(&narrow_rows, &narrow_budget, 0).unwrap(), (3.75, 7.1875));
+    let mut narrow = UnanchoredVariance::with_budget(Some(&narrow_budget));
+    narrow.try_advance(3, 4, 4, &|i| narrow_rows[i]).unwrap();
+    assert_eq!(narrow.try_population_std_wide().unwrap().value(), 7.1875_f64.sqrt());
     assert_eq!(narrow_budget.live_bytes(), 0);
 }
 
@@ -413,35 +370,31 @@ fn unanchored_variance_and_isa_fma_work_cross_platform() {
 }
 
 #[test]
-fn anchored_variance_correl_shifted_and_peak_respect_spill_budget() {
+fn variance_correlation_shifted_sums_and_peaks_respect_spill_budget() {
     let tight = SpillBudget::new(0);
     let ample = SpillBudget::new(u128::MAX);
     let wide_rows: Vec<f64> = (0..24).map(|i| 2.0_f64.powi(-900 + i * 70)).collect();
 
-    // 1. SlidingVariance::anchored
-    let mut var_tight = SlidingVariance::anchored(0, Some(&tight));
-    assert_eq!(var_tight.try_step(23, 24, &|i| wide_rows[i]), Err(SpillExhausted));
+    let mut var_tight = UnanchoredVariance::with_budget(Some(&tight));
+    assert_eq!(var_tight.try_advance(23, 24, 24, &|i| wide_rows[i]), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut var_ample = SlidingVariance::anchored(0, Some(&ample));
-    var_ample.try_step(23, 24, &|i| wide_rows[i]).unwrap();
+    let mut var_ample = UnanchoredVariance::with_budget(Some(&ample));
+    var_ample.try_advance(23, 24, 24, &|i| wide_rows[i]).unwrap();
     assert!(ample.live_bytes() > 0);
-    assert!(var_ample.try_read_var_stat(Some(1.0)).unwrap().is_finite());
+    assert!(var_ample.try_population_std_wide().unwrap().value().is_finite());
     drop(var_ample);
     assert_eq!(ample.live_bytes(), 0);
 
-    // 2. SlidingCorrel
-    let mut correl_tight = SlidingCorrel::with_budget(Some(&tight));
-    assert_eq!(
-        correl_tight.try_step(23, 24, &wide_rows, &wide_rows, (wide_rows[0], wide_rows[0])),
-        Err(SpillExhausted)
-    );
+    let mut correl_tight = SlidingPairState::with_budget(Some(&tight));
+    assert_eq!(wide_rows.iter().try_for_each(|&x| correl_tight.try_update((x, x), true, true)), Err(SpillExhausted));
     assert_eq!(tight.live_bytes(), 0);
 
-    let mut correl_ample = SlidingCorrel::with_budget(Some(&ample));
-    let r = correl_ample
-        .try_step(23, 24, &wide_rows, &wide_rows, (wide_rows[0], wide_rows[0]))
-        .unwrap();
+    let mut correl_ample = SlidingPairState::with_budget(Some(&ample));
+    for &x in &wide_rows {
+        correl_ample.try_update((x, x), true, true).unwrap();
+    }
+    let r = correl_ample.try_read(PairStatistic::Correlation).unwrap();
     assert!(ample.live_bytes() > 0);
     assert!((r - 1.0).abs() <= 1e-12);
     drop(correl_ample);

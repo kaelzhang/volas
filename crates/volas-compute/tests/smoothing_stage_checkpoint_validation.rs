@@ -32,8 +32,8 @@ fn assert_invalid_state<T>(result: volas_core::Result<T>, context: &str) {
 }
 
 fn assert_all_decode_paths_reject(codec: &IndicatorCodec, words: &[f64], ws: &AdmittedWorkspace, label: &str) {
-    let mut budget = MemoryBudget::host_default();
-    assert_invalid_state(codec.decode_state(words, &mut budget), &format!("{label}: decode_state"));
+    let budget = MemoryBudget::host_default();
+    assert_invalid_state(codec.restore(words, &budget.workspace("indicator checkpoint")), &format!("{label}: restore"));
     assert_invalid_state(codec.restore(words, ws), &format!("{label}: restore"));
     assert_invalid_state(
         codec.inspect_words(words.len(), |i| words[i]),
@@ -77,8 +77,8 @@ fn smoothing_malformed_seed_residual_rejected_on_every_decode_path() {
     assert_eq!(&words[RESIDUAL_OFFSET..RESIDUAL_OFFSET + 3], &[0.0, 0.0, 0.0]);
 
     // Sanity-check: untampered checkpoint decodes and advances cleanly on every path.
-    let mut budget = MemoryBudget::host_default();
-    assert!(codec.decode_state(&words, &mut budget).is_ok());
+    let budget = MemoryBudget::host_default();
+    assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_ok());
     assert!(codec.restore(&words, &ws).is_ok());
     codec.inspect_words(words.len(), |i| words[i]).unwrap();
     let mut candidate = vec![0.0; words.len()];

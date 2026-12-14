@@ -1,6 +1,7 @@
 //! Index behaviour: construction, lookup, slicing, alignment and the append rule.
 
 use super::*;
+use crate::datetime::NAT;
 
 #[test]
 fn resetting_a_stored_numeric_index_shares_its_label_storage() {

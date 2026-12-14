@@ -169,7 +169,7 @@ impl<T: Element + Clone> Buffer<T> {
         let needed = self
             .len
             .checked_add(additional)
-            .ok_or_else(crate::materialization::capacity_error)?;
+            .ok_or_else(|| crate::materialization::capacity_overflow("column growth"))?;
         // Preserve the spare of the amortized Vec growth policy while making the
         // requested allocation size explicit, including its initial capacity.
         let grow = |capacity, needed| {

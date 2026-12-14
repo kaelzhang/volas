@@ -13,9 +13,7 @@ use crate::agg::AggSpec;
 use crate::fold_plan::{
     defer_overflow, frame_output_floor, row_positions, FrameFold, GridLabels, OpenSpare, ROLE,
 };
-use crate::forming_bar::{
-    frame_append_upper_bytes, FormingBar, RunningAggregate, RunningAggregatePlan,
-};
+use crate::forming_bar::{FormingBar, RowLanding, RunningAggregate, RunningAggregatePlan};
 use crate::time_frame::{period_key, TimeFrame};
 
 /// A stateful, incremental OHLCV cumulator (the live `cum_append` engine). The
@@ -39,7 +37,7 @@ impl Cumulator {
             spec,
             closed: None,
             forming: None,
-            reservation: MemoryReservation::untracked(),
+            reservation: MemoryReservation::default(),
         }
     }
 
@@ -65,11 +63,12 @@ impl Cumulator {
             }
             let empty = fine.slice_rows(0, 0, SliceMode::ReadOnly)?;
             cumulator.closed = Some(cumulator.spec.empty_aggregate_frame(&empty)?);
-            cumulator.forming = Some(FormingBar::from_cumulated(
+            cumulator.forming = Some(FormingBar::from_parts(
                 tf,
                 cumulator.spec.clone(),
                 None,
                 Some(empty),
+                None,
             )?);
         } else {
             let mut host = MemoryBudget::host_default();
@@ -103,64 +102,6 @@ impl Cumulator {
         self.reservation.bytes()
     }
 
-    /// Single admit-before-publish reservation owner for [`Cumulator`].
-    ///
-    /// Admits `upper_bytes` on `budget` before running `op`, then infallibly
-    /// shrinks the reservation to `self.retained_bytes()`. On any error from
-    /// admission or `op`, `self.reservation` and `budget.committed()` are
-    /// restored unchanged (including when `self` was untracked or tracked on a
-    /// different budget).
-    fn with_atomic_reservation<R>(
-        &mut self,
-        budget: &mut MemoryBudget,
-        rows: usize,
-        upper_bytes: u128,
-        op: impl FnOnce(&mut Self, &mut MemoryBudget) -> Result<R>,
-    ) -> Result<R> {
-        if self.reservation.is_tracked_by(budget) {
-            let prev_bytes = self.reservation.bytes();
-            if upper_bytes > prev_bytes {
-                self.reservation
-                    .try_resize(budget, rows, upper_bytes, ROLE)?;
-            }
-            match budget.transient(|scope| op(self, scope)) {
-                Ok(out) => {
-                    let final_bytes = self.retained_bytes();
-                    debug_assert!(
-                        final_bytes <= self.reservation.bytes(),
-                        "Cumulator retained_bytes ({final_bytes}) exceeded pre-admitted upper bound ({})",
-                        self.reservation.bytes()
-                    );
-                    self.reservation.shrink_to(final_bytes);
-                    Ok(out)
-                }
-                Err(err) => {
-                    self.reservation.shrink_to(prev_bytes);
-                    Err(err)
-                }
-            }
-        } else {
-            let mut next_res = MemoryReservation::try_reserve(budget, rows, upper_bytes, ROLE)?;
-            match budget.transient(|scope| op(self, scope)) {
-                Ok(out) => {
-                    let final_bytes = self.retained_bytes();
-                    debug_assert!(
-                        final_bytes <= next_res.bytes(),
-                        "Cumulator retained_bytes ({final_bytes}) exceeded pre-admitted upper bound ({})",
-                        next_res.bytes()
-                    );
-                    next_res.shrink_to(final_bytes);
-                    self.reservation = next_res;
-                    Ok(out)
-                }
-                Err(err) => {
-                    drop(next_res);
-                    Err(err)
-                }
-            }
-        }
-    }
-
     fn validate_append_input(&self, fine: &DataFrame) -> Result<()> {
         self.spec.check(fine)?;
         if fine.height() == 0 {
@@ -191,76 +132,30 @@ impl Cumulator {
     /// out-of-order timestamps or schema mismatches, overflows, or fails to allocate.
     pub fn append(&mut self, fine: &DataFrame, budget: &mut MemoryBudget) -> Result<()> {
         self.validate_append_input(fine)?;
-        if let (Some(forming), IndexKind::Datetime(ts, _)) =
-            (self.forming.as_ref(), fine.index().kind())
-        {
-            if let (Some(_), Some(prev_row)) = (forming.bars(), forming.current_row()) {
-                if ts.len() == 1 {
-                    let closed_upper = match &self.closed {
-                        Some(closed) => frame_append_upper_bytes(closed, prev_row),
-                        None => prev_row.allocated_bytes().saturating_mul(2),
-                    };
-                    let upper = closed_upper.saturating_add(forming.in_place_step_upper_bytes(fine));
-                    let rows = self
-                        .closed
-                        .as_ref()
-                        .map_or(0, DataFrame::height)
-                        .saturating_add(1);
-                    match self.with_atomic_reservation(budget, rows, upper, |this, scope| {
-                        this.append_one(fine, scope)
-                    }) {
-                        Ok(true) => return Ok(()),
-                        // The general fold distinguishes an overflowing open period from
-                        // a period that must be finalized before publishing the input.
-                        Ok(false) | Err(VolasError::Overflow(_) | VolasError::PrecisionLoss(_)) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
+        match self.append_one(fine, budget) {
+            Ok(true) => return Ok(()),
+            // Rebuild the affected period to distinguish an overflowing open period
+            // from a closed period whose output must be representable.
+            Ok(false) | Err(VolasError::Overflow(_) | VolasError::PrecisionLoss(_)) => {}
+            Err(error) => return Err(error),
         }
 
-        let (closing, next_forming) =
-            budget.transient(|scope| self.stage_append_general(fine, false, scope))?;
-        match closing {
-            Some(rows_df) => match &self.closed {
-                Some(closed) => {
-                    let upper = frame_append_upper_bytes(closed, &rows_df)
-                        .saturating_add(next_forming.retained_bytes());
-                    let rows = closed.height().saturating_add(rows_df.height());
-                    self.with_atomic_reservation(budget, rows, upper, |this, scope| {
-                        this.closed
-                            .as_mut()
-                            .expect("checked Some above")
-                            .append_new_with_budget(&rows_df, scope)?;
-                        this.forming = Some(next_forming);
-                        Ok(())
-                    })
-                }
-                None => {
-                    let exact = rows_df
-                        .allocated_bytes()
-                        .saturating_add(next_forming.retained_bytes());
-                    let rows = rows_df.height();
-                    self.with_atomic_reservation(budget, rows, exact, |this, _| {
-                        this.closed = Some(rows_df);
-                        this.forming = Some(next_forming);
-                        Ok(())
-                    })
-                }
-            },
-            None => {
-                let exact = self
-                    .closed
-                    .as_ref()
-                    .map_or(0, DataFrame::allocated_bytes)
-                    .saturating_add(next_forming.retained_bytes());
-                let rows = self.closed.as_ref().map_or(0, DataFrame::height);
-                self.with_atomic_reservation(budget, rows, exact, |this, _| {
-                    this.forming = Some(next_forming);
-                    Ok(())
-                })
+        let resident = self.retained_bytes();
+        let (closing, next_forming) = budget.transient(|scope| {
+            if !self.reservation.is_tracked_by(scope) {
+                let mut baseline = scope.scope();
+                baseline.charge_persistent(fine.height(), resident, ROLE)?;
+                self.stage_append_general(fine, false, &mut baseline)
+            } else {
+                self.stage_append_general(fine, false, scope)
             }
-        }
+        })?;
+        publish_cumulation(
+            &mut self.closed, closing.map(Cow::Owned), next_forming.retained_bytes(), resident,
+            &mut self.reservation, budget,
+        )?;
+        self.forming = Some(next_forming);
+        Ok(())
     }
 
     fn stage_append_general(
@@ -317,8 +212,8 @@ impl Cumulator {
         Ok((closing, next_forming))
     }
 
-    /// The live path never clones or scans the raw open period. Invalid / bulk
-    /// feeds take the general transactional path, retaining its error ordering.
+    /// Fold a single admitted tick through the open period's checkpoint.
+    /// Bulk feeds take the general path with deferred open-period overflow.
     fn append_one(&mut self, fine: &DataFrame, budget: &mut MemoryBudget) -> Result<bool> {
         let Some(forming) = self.forming.as_mut() else {
             return Ok(false);
@@ -332,14 +227,7 @@ impl Cumulator {
         if ts.len() != 1 {
             return Ok(false);
         }
-        let closed = &mut self.closed;
-        forming.fold_bar_with_rollover(fine, 0, budget, |prev_row, budget| match closed {
-            Some(closed) => closed.append_new_with_budget(prev_row, budget),
-            None => {
-                *closed = Some(prev_row.try_clone()?);
-                Ok(())
-            }
-        })?;
+        forming.fold_cumulated(fine, &mut self.reservation, &mut self.closed, budget)?;
         Ok(true)
     }
 
@@ -406,18 +294,12 @@ impl Cumulator {
             }
         })?;
         if let Some(fb) = forming.as_mut() {
-            let next_res = if reservation.is_tracked_by(budget) {
-                let mut res = reservation;
-                res.shrink_to(fb.retained_bytes());
-                res
-            } else {
-                drop(reservation);
-                let rows = fb.bars().map_or(0, DataFrame::height);
-                MemoryReservation::try_reserve(budget, rows, fb.retained_bytes(), "forming bar")?
-            };
-            fb.adopt_reservation(next_res);
-        } else {
-            drop(reservation);
+            let mut reservation = reservation;
+            let bytes = fb.retained_bytes();
+            let rows = fb.bars().map_or(0, DataFrame::height);
+            let stage = reservation.stage_growth(budget, rows, bytes, "forming bar")?;
+            reservation.commit_stage(stage, bytes, rows, "forming bar")?;
+            fb.adopt_reservation(reservation);
         }
         Ok((frame, forming))
     }
@@ -476,6 +358,60 @@ impl Cumulator {
     pub fn forming_bar(&self) -> Option<&FormingBar> {
         self.forming.as_ref()
     }
+}
+
+/// Publish closed rows and admit the new open period on the cumulator's ledger.
+pub(crate) fn publish_cumulation(
+    closed: &mut Option<DataFrame>,
+    closing: Option<Cow<'_, DataFrame>>,
+    open_bytes: u128,
+    resident: u128,
+    reservation: &mut MemoryReservation,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    let closed_bytes = closed.as_ref().map_or(0, DataFrame::allocated_bytes);
+    let mut scope = budget.scope();
+    if !reservation.is_tracked_by(&scope) {
+        scope.charge_persistent(0, resident, ROLE)?;
+    }
+    let mut preparation = scope.scope();
+    let closing_bytes = closing.as_deref().map_or(0, DataFrame::allocated_bytes);
+    let new_closing_bytes = match &closing {
+        Some(Cow::Owned(_)) => closing_bytes,
+        _ => 0,
+    };
+    let rows = closed.as_ref().map_or(0, DataFrame::height)
+        .saturating_add(closing.as_deref().map_or(0, DataFrame::height));
+    preparation.charge_persistent(rows, open_bytes + new_closing_bytes, ROLE)?;
+
+    if let (Some(target), Some(incoming)) = (&mut *closed, &closing) {
+        // The cumulation plan emits complete schema-ordered, strictly later
+        // rows. The index proof binds their labels to the closed prefix.
+        let plan = target.index().admit_input(incoming.index())?.row_plan(0, 0)?;
+        let landing = RowLanding::new(target, incoming, plan)?.prepare(&mut preparation)?;
+        let after = open_bytes + landing.retained_bytes();
+        let peak = resident + preparation.added_bytes();
+        drop(preparation);
+        drop(scope);
+        let stage = reservation.stage_growth(budget, rows, peak.max(after), ROLE)?;
+        reservation.commit_stage(stage, after, rows, ROLE)?;
+        landing.land();
+    } else {
+        let after = closed_bytes + open_bytes + closing_bytes;
+        let peak = (resident + open_bytes + new_closing_bytes).max(after);
+        let closing = closing.map(|row| match row {
+            Cow::Owned(row) => Ok(row),
+            Cow::Borrowed(row) => row.try_clone(),
+        }).transpose()?;
+        drop(preparation);
+        drop(scope);
+        let stage = reservation.stage_growth(budget, rows, peak, ROLE)?;
+        reservation.commit_stage(stage, after, rows, ROLE)?;
+        if closing.is_some() {
+            *closed = closing;
+        }
+    }
+    Ok(())
 }
 
 /// Build a read-only exact-capacity snapshot concatenating `closed` and `open`

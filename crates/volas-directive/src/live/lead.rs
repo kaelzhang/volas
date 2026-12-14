@@ -59,7 +59,7 @@ pub(super) struct Lead {
 
 impl Lead {
     pub(super) fn metadata_bytes(&self) -> u128 {
-        lead_frame_metadata_bytes(self.columns.len())
+        self.columns.capacity() as u128 * size_of::<Option<Column>>() as u128
     }
 
     pub(super) fn columns(&self) -> impl Iterator<Item = &Column> {
@@ -199,6 +199,14 @@ impl Lead {
 
     pub(super) fn len(&self) -> usize {
         self.to - self.from
+    }
+
+    pub(super) fn has_dense_suffix(
+        &self, name: &str, rows: usize, gap: &impl Fn(&Column, usize) -> bool,
+    ) -> bool {
+        rows <= self.len() && self.column(name).is_some_and(|column| {
+            (self.to - rows..self.to).all(|row| !gap(column, row))
+        })
     }
 
     fn column(&self, name: &str) -> Option<&Column> {
@@ -831,12 +839,41 @@ impl LiveFrame {
         let metadata_slot = mat.push(
             BufferKind::Overhead { bytes: metadata_bytes }, SharingMode::Owned, Lifetime::Persistent,
         );
+        // Keep the execution dtype equal to the target's dtype whenever the held
+        // values can be represented exactly. Otherwise the original segments
+        // still need a common lossless dtype.
+        let mut cast_scope = scope.scope();
+        let casts_bytes = width as u128 * size_of::<Option<Column>>() as u128;
+        cast_scope.charge_persistent(width, casts_bytes, "lead cast directory")?;
+        let mut casts = volas_core::reserve_rows(width, "lead cast directory")?;
         for (name, col) in target.frame.names().iter().zip(target.frame.columns()) {
-            let lead_seg = match lead.column(name) {
-                Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
-                None => ColumnSegment::Missing(take),
+            let cast = match lead.column(name) {
+                Some(held) if held.dtype() != col.dtype() && held.dtype().is_numeric() && col.dtype().is_numeric() => {
+                    let held = held.slice(lead_range.start, lead_range.end)?;
+                    let cast = cast_scope.transient(|cast_budget| held.convert_lossless(col.dtype(), cast_budget));
+                    match cast {
+                        Ok(cast) if super::computed::same_indicator_f64_prefix(&held, &cast, take) => {
+                            let existing = held.allocated_bytes();
+                            let both = volas_core::DataFrame::allocated_storage_bytes([&held, &cast], None);
+                            cast_scope.charge_persistent(take, both - existing, "exact lead cast")?;
+                            Some(cast)
+                        }
+                        Ok(_) | Err(VolasError::PrecisionLoss(_) | VolasError::Overflow(_) | VolasError::DType(_) | VolasError::InvalidCastValue(_)) => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => None,
             };
-            let segs = [lead_seg, ColumnSegment::Slice(col, 0..col.len())];
+            casts.push(cast);
+        }
+        let leading = |pos: usize, name: &str| match &casts[pos] {
+            Some(cast) => ColumnSegment::Slice(cast, 0..take),
+            None => lead.column(name).map_or(ColumnSegment::Missing(take), |column| {
+                ColumnSegment::Slice(column, lead_range.clone())
+            }),
+        };
+        for (pos, (name, col)) in target.frame.names().iter().zip(target.frame.columns()).enumerate() {
+            let segs = [leading(pos, name), ColumnSegment::Slice(col, 0..col.len())];
             let join_plan = Column::plan_join_segments(&segs, col.dtype())?;
             let slot = mat.push(
                 join_plan.buffer_kind(),
@@ -845,20 +882,21 @@ impl LiveFrame {
             );
             planned.push((join_plan, slot));
         }
-        let mut admitted = mat.admit(&mut scope)?;
+        let mut admitted = mat.admit(&mut cast_scope)?;
         admitted.claim_external(planning_slot, planning_bytes);
         let mut columns = volas_core::reserve_rows(width, "lead frame columns")?;
         admitted.claim_external(metadata_slot, metadata_bytes);
-        for ((name, col), (join_plan, slot)) in target.frame.names().iter().zip(target.frame.columns()).zip(planned) {
-            let lead_seg = match lead.column(name) {
-                Some(lc) => ColumnSegment::Slice(lc, lead_range.clone()),
-                None => ColumnSegment::Missing(take),
-            };
-            let segs = [lead_seg, ColumnSegment::Slice(col, 0..col.len())];
+        for (pos, ((name, col), (join_plan, slot))) in target.frame.names().iter()
+            .zip(target.frame.columns()).zip(planned).enumerate()
+        {
+            let segs = [leading(pos, name), ColumnSegment::Slice(col, 0..col.len())];
             columns.push(Column::join_segments_admitted(&segs, join_plan, &mut admitted, slot)?);
         }
         admitted.finish();
         let frame = target.frame.same_schema(columns, Index::positional(out_rows)?)?;
+        drop(casts);
+        drop(cast_scope);
+        scope.charge_persistent(out_rows, frame.allocated_bytes() + metadata_bytes, "lead history bytes")?;
         scope.commit();
         Ok(LiveFrame {
             frame,
@@ -909,4 +947,51 @@ fn lead_inexact(name: &str, value: i64) -> VolasError {
              the common dtype of its new values and its rows before the frame's first row"
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volas_compute::IndicatorOptions;
+    use volas_core::DataFrame;
+
+    #[test]
+    fn narrowed_execution_keeps_recursive_history_with_window_lead() {
+        let sample = |row: usize| if row == 0 { 8.0 } else { row as f64 };
+        let data = |from, to, narrowed| {
+            let values = if narrowed {
+                Column::i32((from..to).map(|row| sample(row) as i32).collect())
+            } else {
+                Column::f64((from..to).map(sample).collect())
+            };
+            DataFrame::new(vec!["close".into()], vec![values], None).unwrap()
+        };
+        for delayed in [false, true] {
+            let mut budget = MemoryBudget::host_default();
+            let mut live = LiveFrame::bounded(
+                data(0, 40, false), 6, &["ema:3", "ma:4"], IndicatorOptions::default(), &mut budget,
+            ).unwrap();
+            let (start, rows) = live.logical_range();
+            let first = live.origin() + start;
+            let values = data(first, first + rows, true).column("close").unwrap().clone();
+            live.assign_column_with_tf("close", values, None, &mut budget).unwrap();
+            if !delayed {
+                live.refresh_cached(None, &mut budget).unwrap();
+            }
+            live.append_rows(&data(40, 55, true), &mut budget).unwrap();
+            live.refresh_cached(None, &mut budget).unwrap();
+            let mut ema = (sample(0) + sample(1) + sample(2)) / 3.0;
+            let ema_col = live.frame().column("ema:3").unwrap();
+            let (start, rows) = live.logical_range();
+            for absolute in 3..55 {
+                ema += (sample(absolute) - ema) * 0.5;
+                if (live.origin() + start..live.origin() + start + rows).contains(&absolute) {
+                    let row = absolute - live.origin();
+                    assert!(ema_col.is_valid(row));
+                    assert_eq!(ema_col.get_f64(row).to_bits(), ema.to_bits(), "{absolute}, {delayed}");
+                }
+            }
+            assert!(!live.is_stale_by_write());
+        }
+    }
 }

@@ -46,7 +46,7 @@ fn retained_cache_preserves_origin_and_f64_position_limit() {
 
     let live0 = LiveFrame::new(df.clone()).unwrap();
     let node0 = bind(&live0, "maxindex:2");
-    let (_, col0) = PreparedCache::prepare(&live0, &node0, "maxindex:2", 1, IndicatorOptions::default())
+    let (_, col0) = PreparedCache::prepare_in(&live0, &node0, "maxindex:2", 1, IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .into_values();
     assert_eq!(col_opt_f64(&col0), vec![None, None, Some(2.0), Some(3.0), Some(4.0)]);
@@ -54,14 +54,14 @@ fn retained_cache_preserves_origin_and_f64_position_limit() {
     let live100 = checkpoints::with_origin(df.clone(), 100);
     let node100 = bind(&live100, "maxindex:2");
     let (_, col100) =
-        PreparedCache::prepare(&live100, &node100, "maxindex:2", 1, IndicatorOptions::default())
+        PreparedCache::prepare_in(&live100, &node100, "maxindex:2", 1, IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .into_values();
     assert_eq!(col_opt_f64(&col100), vec![None, None, Some(102.0), Some(103.0), Some(104.0)]);
 
     let over = checkpoints::with_origin(df, (1usize << 53) - 2);
     let node_over = bind(&over, "maxindex:2");
-    let err = PreparedCache::prepare(&over, &node_over, "maxindex:2", 1, IndicatorOptions::default())
+    let err = PreparedCache::prepare_in(&over, &node_over, "maxindex:2", 1, IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default())
         .err()
         .expect("origin + height > 2^53 must raise Overflow");
     assert!(matches!(err, VolasError::Overflow(_)), "got {err:?}");
@@ -106,8 +106,8 @@ fn history_restart_keeps_newly_published_periodic_anchors() {
     .unwrap();
     let mut fresh_live = checkpoints::with_origin(fresh_df, 50);
     let fresh_node = bind(&fresh_live, "ema:2");
-    let prepared = PreparedCache::prepare(&fresh_live, &fresh_node, "ema:2", 0, options).unwrap();
-    prepared.publish(&mut fresh_live).unwrap();
+    let prepared = PreparedCache::prepare_in(&fresh_live, &fresh_node, "ema:2", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    prepared.publish_in(&mut fresh_live, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let tail = fresh_live.frame().column("ema:2").unwrap().clone();
     let anchor = fresh_live
         .computed_anchors_ref("ema:2")
@@ -118,10 +118,9 @@ fn history_restart_keeps_newly_published_periodic_anchors() {
     let anchor_binding = live
         .checkpoint_binding(binding_key.clone().into(), options, 50, anchor.at + 1)
         .unwrap();
-    let anchor_cp = volas_directive::live::Checkpoint::with_state(
+    let anchor_cp = volas_directive::live::Checkpoint::with_state_in(
         anchor_binding,
-        anchor.state.clone().unwrap(),
-    )
+        anchor.state.clone().unwrap(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let source_binding = Some(
         live.checkpoint_binding(binding_key.into(), options, 50, 600)
@@ -287,7 +286,7 @@ fn nan_policy_raise_allows_cold_retained_restart_and_accumulating_prepare_matche
     // Part B: PreparedCache::prepare admits History::Accumulating for retained restart.
     let live_acc = LiveFrame::new(i64_frame(&[bad, 10, 20, 30, 40, 50])).unwrap();
     let ma_node = bind(&live_acc, "ma:3");
-    let prepared = PreparedCache::prepare(&live_acc, &ma_node, "ma:3", 1, IndicatorOptions::default())
+    let prepared = PreparedCache::prepare_in(&live_acc, &ma_node, "ma:3", 1, IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default())
         .expect("History::Accumulating should restart at retained rows like History::Window");
     let (_, col) = prepared.into_values();
     assert_eq!(col_opt_f64(&col), vec![None, None, None, Some(20.0), Some(30.0), Some(40.0)]);
@@ -641,4 +640,311 @@ fn sliding_minmax_exact_int_admission_matches_across_batch_install_refresh() {
             assert_eq!(bounded_err.to_string(), batch_err.to_string(), "bounded {expr} {clock:?}");
         }
     }
+}
+
+#[test]
+fn stateless_median_keeps_bounded_observation_history() {
+    const ROWS: usize = 10_000;
+    const WINDOW: usize = 50;
+    let expression = "median:4";
+    let options = IndicatorOptions::default();
+    let participates = |row: usize| !matches!(row % 13, 1 | 2);
+    let frame = |start, end, unrelated_gap: bool| {
+        let close = (start..end).map(|row: usize| participates(row).then_some(row as f64)).collect::<Vec<_>>();
+        let open = Column::f64_with(
+            vec![1.0; end - start],
+            Validity::from_valid_iter(end - start, (start..end).map(|row| !unrelated_gap || row % 2 == 0)).unwrap(),
+        ).unwrap();
+        DataFrame::new(vec!["close".into(), "open".into()], vec![f64_frame(&close).columns()[0].clone(), open], None).unwrap()
+    };
+    let mut budget = MemoryBudget::with_cap(Some(128 * 1024));
+    let mut live = LiveFrame::bounded(frame(0, WINDOW, true), WINDOW, &[expression], options, &mut budget).unwrap();
+    let mut saw_raw = false;
+    for end in WINDOW + 1..=ROWS {
+        live.append_rows(&frame(end - 1, end, true), &mut budget).unwrap();
+        live.refresh_cached(None, &mut budget).unwrap();
+        if let Some(point) = live.computed_checkpoint(expression) {
+            saw_raw = true;
+            assert!(point.raw_rows <= 6, "raw rows at {end}: {}", point.raw_rows);
+            assert!(point.binding().history_start >= point.binding().covered.end.saturating_sub(6));
+        }
+        assert!(live.retained_bytes() <= 32 * 1024, "retained at {end}");
+        assert_eq!(budget.committed(), live.retained_bytes());
+    }
+
+    assert!(saw_raw);
+
+    // Monotone data has a median of the two middle participating rows.
+    let (start, len) = live.logical_range();
+    let output = live.frame().column(expression).unwrap();
+    for row in start..start + len {
+        let absolute = live.origin() + row;
+        let expected = participates(absolute).then(|| {
+            let mut observations = (0..=absolute).rev().filter(|&row| participates(row)).skip(1);
+            let upper = observations.next().unwrap();
+            let lower = observations.next().unwrap();
+            (upper + lower) as f64 / 2.0
+        });
+        assert_eq!(output.is_valid(row).then(|| output.get_f64(row)), expected, "row {absolute}");
+    }
+
+    let dense_with_unrelated_gaps = |start: usize, end: usize| {
+        let open = frame(start, end, true).column("open").unwrap().clone();
+        DataFrame::new(
+            vec!["close".into(), "open".into()],
+            vec![Column::f64((start..end).map(|row| row as f64).collect()), open],
+            None,
+        ).unwrap()
+    };
+    drop(live);
+    let mut live = LiveFrame::bounded(dense_with_unrelated_gaps(0, 12), 3, &[expression], options, &mut budget).unwrap();
+    for end in [15, 18, 21] {
+        live.append_rows(&dense_with_unrelated_gaps(end - 3, end), &mut budget).unwrap();
+        live.refresh_cached(None, &mut budget).unwrap();
+        assert!(live.computed_checkpoint(expression).is_none());
+    }
+}
+
+#[test]
+fn prior_bar_indicators_cross_independent_input_gaps() {
+    for (policy, gap) in [
+        (NanPolicy::Propagate, None),
+        (NanPolicy::Propagate, Some(f64::NAN)),
+        (NanPolicy::Omit, None),
+        (NanPolicy::Omit, Some(f64::NAN)),
+    ] {
+        let options = IndicatorOptions { nan_policy: policy, ..IndicatorOptions::default() };
+        let column = |vals: Vec<Option<f64>>| f64_frame(&vals).columns()[0].clone();
+        let high = (0..15).map(|row| Some(f64::from(102 + row % 5))).collect();
+        let low = (0..15).map(|row| if [11, 13].contains(&row) { gap } else { Some(f64::from(98 + row % 5)) }).collect();
+        let close = (0..15).map(|row| if row == 10 { gap } else { Some(f64::from(100 + row % 5)) }).collect();
+        let data = DataFrame::new(vec!["high".into(), "low".into(), "close".into()], vec![column(high), column(low), column(close)], None).unwrap();
+        for expression in ["tr", "cdp", "pivot_points"] {
+            let expected = execute(&data, &parse(expression).unwrap(), options).unwrap();
+            let mut budget = MemoryBudget::with_cap(Some(128 * 1024));
+            let mut live = LiveFrame::bounded(data.slice_data(0, 6).unwrap(), 1, &[expression], options, &mut budget).unwrap();
+            for (from, end) in [(6, 12), (12, 15)] {
+                live.append_rows(&data.slice_data(from, end).unwrap(), &mut budget).unwrap();
+                live.refresh_cached(None, &mut budget).unwrap_or_else(|error| panic!("{expression} {policy:?}, {from}..{end}: {error}"));
+                assert_visible_bits(&live, expression, &expected);
+                assert!(live.height() <= 5);
+                assert!(live.retained_bytes() <= 16 * 1024);
+            }
+        }
+    }
+}
+
+fn assert_visible_bits(live: &LiveFrame, expression: &str, expected: &Column) {
+    let (start, len) = live.logical_range();
+    let node = volas_directive::live::bind_live_frame(live, &parse(expression).unwrap()).unwrap();
+    let actual = live.frame().column(expression)
+        .or_else(|_| live.frame().column(&volas_directive::stringify(&node)))
+        .unwrap().slice(start, start + len).unwrap();
+    let absolute = live.origin() + start;
+    assert_column_bits_equal(&actual, &expected.slice(absolute, absolute + len).unwrap(), expression);
+}
+
+#[test]
+fn finite_minmax_subcommands_resume_through_the_extrema_kernel() {
+    let values = [Some(4.0), Some(1.0), None, Some(3.0), Some(5.0), Some(2.0), Some(6.0)];
+    let data = f64_frame(&values);
+    for (expression, sibling, expected) in [
+        ("minmax.min:3", "llv:3@close", [None, None, None, Some(1.0), Some(1.0), Some(2.0), Some(2.0)]),
+        ("minmax.max:3", "hhv:3@close", [None, None, None, Some(4.0), Some(5.0), Some(5.0), Some(6.0)]),
+    ] {
+        let mut budget = MemoryBudget::host_default();
+        let options = IndicatorOptions::default();
+        let mut live = LiveFrame::new(data.slice_data(0, 5).unwrap()).unwrap();
+        let node = bind(&live, expression);
+        assert!(matches!(node.continuation(), volas_directive::Continuation::Own(_)));
+        live.install_computed(expression, node, options, &mut budget).unwrap();
+        live.append_rows(&data.slice_data(5, 7).unwrap(), &mut budget).unwrap();
+        live.refresh_cached(None, &mut budget).unwrap();
+        let actual = live.frame().column(expression).unwrap();
+        assert_eq!(col_opt_f64(actual), expected);
+        assert_column_bits_equal(actual, &execute(&data, &parse(sibling).unwrap(), options).unwrap(), expression);
+    }
+}
+
+fn rebind_data(kind: &str, gaps: bool, changed: &str, end: usize) -> DataFrame {
+    let values = (0..end).map(|row| 100 + ((row * 37) % 23) as i32).collect::<Vec<_>>();
+    let mut close = typed_close_col(&values, if changed == "close" { kind } else { "f64" });
+    let volume = values.iter().map(|row| row % 7 + 1).collect::<Vec<_>>();
+    if gaps {
+        let present = Validity::from_valid_iter(end, (0..end).map(|row| row % 3 != 1)).unwrap();
+        close = match close.dtype() {
+            volas_core::DType::F64 => Column::f64_with(close.as_f64().unwrap().to_vec(), present).unwrap(),
+            volas_core::DType::I64 => Column::i64_with(values.iter().copied().map(i64::from).collect(), present).unwrap(),
+            _ => unreachable!("gapped cast cases use f64 and i64"),
+        };
+    }
+    DataFrame::new(
+        vec!["close".into(), "volume".into(), "open".into(), "high".into()],
+        vec![close, typed_close_col(&volume, if changed == "volume" { kind } else { "f64" }),
+            typed_close_col(&values, if changed == "open" { kind } else { "f64" }),
+            typed_close_col(&values, "f64")],
+        None,
+    ).unwrap()
+}
+
+fn assign_visible_dtype(live: &mut LiveFrame, data: &DataFrame, name: &str, budget: &mut MemoryBudget) {
+    let (start, len) = live.logical_range();
+    let start = live.origin() + start;
+    live.assign_column_with_tf(name, data.column(name).unwrap().slice(start, start + len).unwrap(), None, budget).unwrap();
+}
+
+#[test]
+fn exact_dtype_rebind_survives_window_siblings_and_repeated_compaction() {
+    let options = IndicatorOptions::default();
+    for (from, to) in [("i64", "f64"), ("i64", "i32"), ("f64", "i32"), ("f32", "i32"), ("f32", "i64")] {
+        let original = rebind_data(from, false, "close", 40);
+        let target = rebind_data(to, false, "close", 64);
+        for expressions in [
+            &["ema:5", "ma:4"][..], &["ema:5", "median:4"], &["ema:5", "hhv:4@close"],
+            &["ema:5", "change:3"], &["ma:3@(pivothigh:1,1)"], &["ma:2@(ema:3)"], &["ema:3 > ma:3"],
+        ] {
+            let mut budget = MemoryBudget::host_default();
+            let mut live = LiveFrame::bounded(original.clone(), 6, expressions, options, &mut budget).unwrap();
+            assign_visible_dtype(&mut live, &target, "close", &mut budget);
+            let initial_origin = live.origin();
+            for row in 40..64 {
+                live.append_rows(&target.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
+            }
+            assert!(live.origin() > initial_origin + 6);
+            live.refresh_cached(None, &mut budget)
+                .unwrap_or_else(|error| panic!("{from}->{to} {expressions:?}: {error}"));
+            for expression in expressions {
+                assert_visible_bits(&live, expression, &execute(&target, &parse(expression).unwrap(), options).unwrap());
+            }
+        }
+    }
+    for changed in ["volume", "open"] {
+        let expression = "obv";
+        let mut budget = MemoryBudget::host_default();
+        let seed = rebind_data("f64", false, changed, 30);
+        let target = rebind_data("i32", false, changed, 54);
+        let mut live = LiveFrame::bounded(seed, 6, &[expression], options, &mut budget).unwrap();
+        let key = live.computed_binding_key(expression).unwrap().to_owned();
+        assign_visible_dtype(&mut live, &target, changed, &mut budget);
+        for row in 30..54 {
+            live.append_rows(&target.slice_data(row, row + 1).unwrap(), &mut budget).unwrap();
+        }
+        live.refresh_cached(None, &mut budget).unwrap();
+        assert_eq!(live.computed_binding_key(expression) == Some(key.as_str()), changed == "open");
+        assert_visible_bits(&live, expression, &execute(&target, &parse(expression).unwrap(), options).unwrap());
+    }
+}
+
+#[test]
+fn exact_dtype_rebind_survives_slicing_before_and_after_assignment() {
+    let options = IndicatorOptions::default();
+    for (expression, gaps) in [
+        ("ema:5", false), ("obv@close,volume", false), ("ma:5", false),
+        ("ma:5", true), ("llv:4@close", true), ("sum:4", true),
+    ] {
+        let node = parse(expression).unwrap();
+        let changed = if expression.starts_with("obv") { "volume" } else { "close" };
+        for target_kind in ["f64", "i64"] {
+            let source = rebind_data("f64", gaps, changed, 22);
+            let target = rebind_data(target_kind, gaps, changed, 26);
+            let expected = execute(&target, &node, options).unwrap();
+            for (cut, append) in [(1, 1), (14, 1), (14, 4), (20, 4)] {
+                for assign_before_slice in [false, true] {
+                    let mut budget = MemoryBudget::host_default();
+                    let mut source = LiveFrame::new(source.clone()).unwrap();
+                    source.install_computed(expression, (*node).clone(), options, &mut budget).unwrap();
+                    if assign_before_slice {
+                        assign_visible_dtype(&mut source, &target, changed, &mut budget);
+                    }
+                    let mut sliced = source.slice_rows(cut, 22, &mut budget).unwrap();
+                    if !assign_before_slice {
+                        assign_visible_dtype(&mut sliced, &target, changed, &mut budget);
+                    }
+                    sliced.refresh_cached(None, &mut budget).unwrap();
+                    assert_visible_bits(&sliced, expression, &expected);
+                    sliced.append_rows(&target.slice_data(22, 22 + append).unwrap(), &mut budget).unwrap();
+                    sliced.refresh_cached(None, &mut budget).unwrap();
+                    assert_visible_bits(&sliced, expression, &expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gapped_composite_refresh_accounts_for_copy_and_history_before_publishing() {
+    use volas_core::materialization::MemoryReservation;
+    let options = IndicatorOptions::default();
+    let data = DataFrame::new(
+        ["open", "high", "low", "close", "volume"].map(str::to_owned).to_vec(),
+        [0.0, 1.5, -2.0, 0.5, 0.0].into_iter().enumerate().map(|(column, offset)| {
+            let values = (0..48).map(|row| {
+                (row % 2 == 0).then_some(if column == 4 { 2.0 } else { 100.0 + f64::from(row * 7 % 11) + offset })
+            }).collect::<Vec<_>>();
+            f64_frame(&values).columns()[0].clone()
+        }).collect(),
+        None,
+    ).unwrap();
+    for expression in ["hma:6", "dkx.ma:3"] {
+        let mut budget = MemoryBudget::with_cap(Some(512 * 1024));
+        let mut live = LiveFrame::bounded(data.slice_data(0, 1).unwrap(), 3, &[expression], options, &mut budget).unwrap();
+        let expected = execute(&data, &parse(expression).unwrap(), options).unwrap();
+        let mut denied = false;
+        for end in 2..=48 {
+            live.append_rows(&data.slice_data(end - 1, end).unwrap(), &mut budget).unwrap();
+            if live.has_stale_computed() {
+                let retained = live.retained_bytes();
+                let old = live.frame().column(expression).unwrap().clone();
+                let input = live.frame().column("close").unwrap().clone();
+                let origin = live.origin();
+                let free = budget.remaining();
+                let hold = MemoryReservation::try_reserve(&mut budget, 1, free, "reserve test headroom").unwrap();
+                let committed = budget.committed();
+                let result = live.refresh_cached(Some(expression), &mut budget);
+                assert!(matches!(result, Err(VolasError::Memory(_))), "{expression} row {end}: {result:?}");
+                assert_eq!(budget.committed(), committed);
+                assert_eq!(live.retained_bytes(), retained);
+                assert_eq!(live.origin(), origin);
+                assert!(live.has_stale_computed());
+                assert_column_bits_equal(live.frame().column(expression).unwrap(), &old, expression);
+                assert_column_bits_equal(live.frame().column("close").unwrap(), &input, "close");
+                drop(hold);
+                denied = true;
+            }
+            live.refresh_cached(None, &mut budget).unwrap();
+            assert_visible_bits(&live, expression, &expected);
+            assert_eq!(budget.committed(), live.retained_bytes());
+        }
+        assert!(denied, "{expression}");
+        drop(live);
+        assert_eq!(budget.committed(), 0);
+    }
+}
+
+#[test]
+fn refresh_keeps_an_earlier_column_commit_when_a_later_column_fails() {
+    let names = vec!["close".to_owned(), "volume".to_owned()];
+    let seed = DataFrame::new(names.clone(), vec![Column::f64(vec![1.0; 5]); 2], None).unwrap();
+    let mut live = LiveFrame::new(seed).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let options = IndicatorOptions { nan_policy: NanPolicy::Raise, ..IndicatorOptions::default() };
+    for expression in ["ema:2@close", "ema:2@volume"] {
+        live.install_computed(expression, (*parse(expression).unwrap()).clone(), options, &mut budget).unwrap();
+    }
+    let order = live.computed_columns().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    let first = order[0].as_str();
+    let second = order[1].as_str();
+    let values = if first.ends_with("close") { [4.0, f64::NAN] } else { [f64::NAN, 4.0] };
+    let tail = DataFrame::new(names, values.map(|value| Column::f64(vec![value])).to_vec(), None).unwrap();
+    live.append_rows(&tail, &mut budget).unwrap();
+
+    let (published, result) = live.refresh_cached_reporting(None, &mut budget);
+    assert!(published);
+    assert!(matches!(result, Err(VolasError::Value(_))), "{result:?}");
+    let succeeded = live.frame().column(first).unwrap();
+    assert!(succeeded.is_valid(5));
+    assert_eq!(succeeded.get_f64(5), 3.0);
+    assert!(!live.frame().column(second).unwrap().is_valid(5));
+    assert!(live.has_stale_computed());
+    assert_eq!(budget.committed(), live.retained_bytes());
 }

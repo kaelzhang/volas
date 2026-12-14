@@ -41,8 +41,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         .unwrap(),
     )
     .unwrap();
-    parent
-        .set_computed(
+    role_fixtures::publish_fixture(&mut parent,
             "ema",
             (*parse("ema:200").unwrap()).clone(),
             Reach {
@@ -50,8 +49,7 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
                 resume: 0,
                 continuation: 200,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
     let count = rows / 512 - 1;
     let width = 1200;
@@ -76,13 +74,13 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
         admitted.finish();
         scope.commit();
         parent
-            .keep_computed_anchors(
+            .keep_computed_anchors_in(
                 "ema",
                 states
                     .into_iter()
                     .enumerate()
                     .map(|(k, state)| {
-                        Checkpoint::with_state(
+                        Checkpoint::with_state_in(
                             parent
                                 .checkpoint_binding(
                                     "ema".into(),
@@ -91,21 +89,19 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
                                     (k + 1) * 512,
                                 )
                                 .unwrap(),
-                            state,
-                        )
+                            state, &mut volas_core::MemoryBudget::host_default())
                         .unwrap()
                     })
-                    .collect(),
-            )
+                    .collect(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     } else {
         let mut budget = volas_core::MemoryBudget::host_default();
         parent
-            .keep_computed_anchors(
+            .keep_computed_anchors_in(
                 "ema",
                 (0..count)
                     .map(|k| {
-                        Checkpoint::with_state(
+                        Checkpoint::with_state_in(
                             parent
                                 .checkpoint_binding(
                                     "ema".into(),
@@ -114,12 +110,10 @@ fn retained(rows: usize, middle: bool, chunked: bool) -> isize {
                                     (k + 1) * 512,
                                 )
                                 .unwrap(),
-                            StateWords::from_vec_in(vec![1.0; width], &mut budget).unwrap(),
-                        )
+                            StateWords::from_vec_in(vec![1.0; width], &mut budget).unwrap(), &mut volas_core::MemoryBudget::host_default())
                         .unwrap()
                     })
-                    .collect(),
-            )
+                    .collect(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     let end = if middle { rows / 2 + 100 } else { rows };
@@ -152,3 +146,6 @@ fn short_derivations_retain_bytes_independent_of_seed_length() {
         );
     }
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

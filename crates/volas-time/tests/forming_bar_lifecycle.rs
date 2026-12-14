@@ -84,7 +84,7 @@ fn forming_bar_rollover_refold_and_select_columns() {
         &[12.0, 16.0],
         &[40.0, 60.0],
     );
-    let mut fb = FormingBar::from_cumulated(TimeFrame::Min5, AggSpec::ohlcv(), Some(bars), None).unwrap();
+    let mut fb = FormingBar::from_cumulated(TimeFrame::Min5, AggSpec::ohlcv(), &bars, &mut budget).unwrap();
 
     // Refold computes the aggregate from the open bars.
     let row = fb.refold(&mut budget).unwrap();
@@ -109,7 +109,7 @@ fn forming_bar_rollover_refold_and_select_columns() {
 }
 
 #[test]
-fn forming_bar_two_phase_restore_admission_and_from_restored() {
+fn restored_period_rejects_off_grid_display_and_mismatched_open_bars() {
     let t0 = datetime::parse_ns("2024-01-01 00:00:00").unwrap();
     let t5 = datetime::parse_ns("2024-01-01 00:05:00").unwrap();
     let t_bad = datetime::parse_ns("2024-01-01 00:03:00").unwrap();
@@ -174,7 +174,8 @@ fn forming_bar_two_phase_restore_admission_and_from_restored() {
         Err(VolasError::Value(_))
     ));
 
-    let restored = FormingBar::from_restored(&main, TimeFrame::Min5, spec, Some(open), None).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let restored = FormingBar::from_restored(TimeFrame::Min5, spec, open, t5, &mut budget).unwrap();
     assert_eq!(restored.open_key(), Some(t5));
     assert_eq!(restored.raw_bars_or_seed().map(DataFrame::height), Some(1));
 }
@@ -210,12 +211,13 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
         &[11.0, 21.0],
         &[100.0, 50.0],
     );
-    let mut forming = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &bars).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::seeded(TimeFrame::Min5, AggSpec::ohlcv(), &bars, &mut budget).unwrap();
     assert_eq!(forming.last_ts(), Some(datetime::parse_ns("2024-01-01 00:05:00").unwrap()));
 
     let mut mapping = HashMap::new();
     mapping.insert("volume".to_string(), "vol".to_string());
-    let renamed = forming.renamed(&mapping).unwrap();
+    let renamed = forming.renamed(&mapping, &mut budget).unwrap();
     assert!(renamed.bars().unwrap().has_column("vol"));
 
     let mut rezone_budget = MemoryBudget::host_default();
@@ -255,4 +257,344 @@ fn forming_bar_seeded_rename_rezone_follow_and_fold_batch() {
     );
     assert!(forming.fold_batch(&stale, &Tz::Utc, None, &mut budget).is_err());
     assert_eq!(forming.last_ts(), Some(datetime::parse_ns("2024-01-01 00:10:00").unwrap()));
+}
+
+#[test]
+fn derived_periods_attach_to_the_destination_budget_and_refund_on_drop() {
+    use std::collections::HashMap;
+
+    let grid = TimeFrame::Min5;
+    let spec = AggSpec::new(Agg::Last, []);
+    let index = Index::new(None, IndexKind::Datetime(vec![0, 300_000_000_000].into(), Tz::Utc)).unwrap();
+    let display = DataFrame::new(
+        vec!["label".into()],
+        vec![Column::str(vec!["a".repeat(4_096), "b".repeat(4_096)])],
+        Some(index),
+    ).unwrap();
+    let mut source_budget = MemoryBudget::host_default();
+    let source = FormingBar::seeded(grid, spec.clone(), &display, &mut source_budget).unwrap();
+    let open = source.bars().unwrap();
+    let last_ts = 300_000_000_000;
+    let mapping = HashMap::from([("label".to_owned(), "name".to_owned())]);
+    let source_bytes = source_budget.committed();
+
+    let create = |entry, budget: &mut MemoryBudget| match entry {
+        "renamed" => source.renamed(&mapping, budget),
+        "relabelled" => source.relabelled(&display, budget).map(Option::unwrap),
+        "reseeded" => source.reseeded(&display, budget),
+        "seeded" => FormingBar::seeded(grid, spec.clone(), &display, budget),
+        "restored" => FormingBar::from_restored(grid, spec.clone(), open.try_clone()?, last_ts, budget),
+        "cumulated" => FormingBar::from_cumulated(grid, spec.clone(), open, budget),
+        _ => unreachable!(),
+    };
+
+    for entry in ["renamed", "relabelled", "reseeded", "seeded", "restored", "cumulated"] {
+        let mut budget = MemoryBudget::with_cap(Some(4_095));
+        assert!(matches!(create(entry, &mut budget), Err(VolasError::Memory(_))), "{entry}");
+        assert_eq!(budget.committed(), 0, "{entry}");
+        let mut budget = MemoryBudget::with_cap(Some(32_768));
+        let derived = create(entry, &mut budget).unwrap();
+        assert_eq!(derived.last_ts(), Some(last_ts), "{entry}");
+        assert_eq!(derived.bars().unwrap().height(), 1, "{entry}");
+        assert!(budget.committed() >= 4_096 + 2 * 4 + 8, "{entry}");
+        assert_eq!(budget.committed(), derived.reservation_bytes(), "{entry}");
+        assert_eq!(budget.committed(), derived.retained_bytes(), "{entry}");
+        drop(derived);
+        assert_eq!(budget.committed(), 0, "{entry}");
+        assert_eq!(source_budget.committed(), source_bytes, "{entry}");
+    }
+}
+
+#[test]
+fn readonly_numeric_slab_is_admitted_once_by_forming_bar() {
+    let rows = 500;
+    let width = 20;
+    let frame = DataFrame::new(
+        (0..width).map(|col| format!("x{col}")).collect(),
+        (0..width).map(|col| Column::f64(vec![col as f64 + 1.0; rows])).collect(),
+        Some(Index::new(None, IndexKind::Datetime(
+            (0..rows as i64).map(|row| row * 1_000_000_000).collect::<Vec<_>>().into(),
+            Tz::Utc,
+        )).unwrap()),
+    ).unwrap();
+    let slab = frame.slice_rows(0, rows, volas_core::SliceMode::ReadOnly).unwrap();
+    let mut budget = MemoryBudget::with_cap(Some(500_000));
+    let mut forming = FormingBar::from_bars(
+        slab, TimeFrame::Day1, AggSpec::new(Agg::Sum, []), &mut budget,
+    ).unwrap();
+    // Each input value and label is an f64/i64 word. The packed values
+    // occupy one allocation regardless of the number of column views.
+    assert!(budget.committed() >= ((1 + width) * rows * 8) as u128);
+    let row = forming.refold(&mut budget).unwrap();
+    for col in 0..width {
+        assert_eq!(row.columns()[col].get_f64(0), rows as f64 * (col as f64 + 1.0));
+    }
+    drop(forming);
+    assert_eq!(budget.committed(), 0);
+}
+
+// A signed net count detects freed live storage as well as leaked allocations.
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<Option<i128>> = const { Cell::new(None) };
+    }
+
+    struct Counting;
+
+    fn record(bytes: i128) {
+        let _ = LIVE.try_with(|live| {
+            if let Some(count) = live.get() {
+                live.set(Some(count + bytes));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                record(layout.size() as i128);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            record(-(layout.size() as i128));
+            unsafe { System.dealloc(ptr, layout) };
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let ptr = unsafe { System.realloc(ptr, layout, size) };
+            if !ptr.is_null() {
+                record(size as i128 - layout.size() as i128);
+            }
+            ptr
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    pub(super) fn measure<T>(op: impl FnOnce() -> T) -> (T, i128) {
+        LIVE.set(Some(0));
+        let out = op();
+        let bytes = LIVE.replace(None).expect("active heap measurement");
+        (out, bytes)
+    }
+}
+
+fn text_period_bars(ts: i64, bytes: usize) -> DataFrame {
+    DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::str(vec!["a".repeat(bytes)]), Column::str(vec!["b".repeat(bytes)])],
+        Some(Index::new(None, IndexKind::Datetime(vec![ts].into(), Tz::Utc)).unwrap()),
+    ).unwrap()
+}
+
+#[test]
+fn rejected_text_ticks_preserve_resident_heap_and_ledger() {
+    let spec = AggSpec::new(Agg::Last, []);
+    let input = text_period_bars(1_000_000_000, 50_400);
+
+    for forming_bar in [true, false] {
+        let (mut rejected, mut accepted) = (0, 0);
+        for cap in (16_000..=720_000).step_by(4_000).chain([605_560, 620_000]) {
+            let seed = text_period_bars(0, 8);
+            let mut budget = MemoryBudget::with_cap(Some(cap));
+            let mut forming = None;
+            let mut cumulator = Cumulator::new(TimeFrame::Min1, spec.clone());
+            if forming_bar {
+                forming = Some(FormingBar::from_bars(seed, TimeFrame::Min1, spec.clone(), &mut budget).unwrap());
+            } else {
+                cumulator.append(&seed, &mut budget).unwrap();
+            }
+            let retained = forming.as_ref().map_or_else(|| cumulator.retained_bytes(), FormingBar::retained_bytes);
+            let committed = budget.committed();
+            let (refused, leaked) = heap::measure(|| {
+                let attempt = if let Some(forming) = &mut forming {
+                    forming.fold_bar(&input, 0, &mut budget).map(drop)
+                } else {
+                    cumulator.append(&input, &mut budget)
+                };
+                match attempt {
+                    Ok(()) => false,
+                    Err(VolasError::Memory(_)) => true,
+                    Err(other) => panic!("cap {cap}: {other}"),
+                }
+            });
+            let after = forming.as_ref().map_or_else(|| cumulator.retained_bytes(), FormingBar::retained_bytes);
+            let open = forming.as_ref().or_else(|| cumulator.forming_bar()).unwrap();
+            if refused {
+                rejected += 1;
+                assert_eq!(after, retained, "cap {cap}");
+                assert_eq!(budget.committed(), committed, "cap {cap}");
+                assert_eq!(leaked, 0, "cap {cap}");
+                assert!(open.bars().unwrap().equals(&text_period_bars(0, 8)));
+            } else {
+                accepted += 1;
+                assert_eq!(budget.committed(), after);
+                assert_eq!(open.bars().unwrap().height(), 2);
+            }
+        }
+        assert!(rejected > 0 && accepted > 0);
+    }
+}
+
+#[test]
+fn sixteen_text_periods_share_the_heap_cap() {
+    const CAP: u64 = 620_000;
+    let input = text_period_bars(1_000_000_000, 50_400);
+    let spec = AggSpec::new(Agg::Last, []);
+    let mut bars = Vec::with_capacity(16);
+    let mut budget = MemoryBudget::with_cap(Some(CAP));
+    let (accepted, live) = heap::measure(|| {
+        let mut accepted = [false; 16];
+        for folded in &mut accepted {
+            let mut bar = FormingBar::from_bars(
+                text_period_bars(0, 8), TimeFrame::Min1, spec.clone(), &mut budget,
+            ).unwrap();
+            let bytes = bar.retained_bytes();
+            let committed = budget.committed();
+            match bar.fold_bar(&input, 0, &mut budget) {
+                Ok(_) => {
+                    *folded = true;
+                    assert_eq!(bar.bars().unwrap().height(), 2);
+                }
+                Err(VolasError::Memory(_)) => {
+                    assert_eq!(bar.retained_bytes(), bytes);
+                    assert_eq!(budget.committed(), committed);
+                    assert_eq!(bar.bars().unwrap().height(), 1);
+                }
+                Err(other) => panic!("{other}"),
+            }
+            bars.push(bar);
+        }
+        accepted
+    });
+    assert!(accepted.contains(&false));
+    assert!(accepted.contains(&true));
+    assert_eq!(bars.len(), 16);
+    // Count only fixed metadata. Empty positional frames with existing
+    // column owners measure the schema, column directory, and index wrapper
+    // without allocating data. The raw and aggregate frames each own two
+    // UTF-8 columns (offsets and bytes) and one datetime label buffer.
+    let empty = Column::str(Vec::new());
+    let (_schema, frame_metadata) = heap::measure(|| {
+        DataFrame::new(
+            vec!["a".into(), "b".into()],
+            vec![empty.clone(), empty.clone()],
+            None,
+        ).unwrap()
+    });
+    let buffer_owners = 5 * volas_core::BUFFER_OWNER_BYTES as i128;
+    // Each checkpoint owns a source field table. Successful folds also
+    // cache a separate table for admitting subsequent inputs. Each table
+    // has two String, DType, CombineOp records and a shared Vec owner.
+    let (_layout, layout_metadata) = heap::measure(|| {
+        std::sync::Arc::new(vec![
+            ("a".to_owned(), DType::Utf8, volas_core::CombineOp::Replace),
+            ("b".to_owned(), DType::Utf8, volas_core::CombineOp::Replace),
+        ])
+    });
+    let layout_count = bars.len() + accepted.into_iter().filter(|folded| *folded).count();
+    let fixed_metadata = (frame_metadata + buffer_owners) * 2 * bars.len() as i128
+        + layout_metadata * layout_count as i128;
+    let metered_heap = live - fixed_metadata;
+    assert!(metered_heap > 0 && metered_heap <= i128::from(CAP), "resident data and state heap {metered_heap}, cap {CAP}");
+    assert!(budget.committed() <= u128::from(CAP));
+    assert_eq!(budget.committed(), bars.iter().map(FormingBar::retained_bytes).sum());
+    drop(bars);
+    assert_eq!(budget.committed(), 0);
+}
+
+fn constant_float_bars(timestamps: Vec<i64>) -> DataFrame {
+    let len = timestamps.len();
+    DataFrame::new(
+        ["open", "high", "low", "close", "volume"].map(str::to_owned).to_vec(),
+        (0..5).map(|_| Column::f64(vec![1.0; len])).collect(),
+        Some(Index::new(None, IndexKind::Datetime(timestamps.into(), Tz::Utc)).unwrap()),
+    ).unwrap()
+}
+
+#[test]
+fn spare_raw_capacity_accepts_a_tick_with_only_checkpoint_headroom() {
+    const SEC: i64 = 1_000_000_000;
+    const RAW_BYTES: u128 = 6 * 2048 * 8;
+    const HEADROOM: u128 = 8_192;
+    let tf = TimeFrame::Day1;
+    let spec = AggSpec::ohlcv();
+    let mut source = MemoryBudget::host_default();
+    let mut fb = FormingBar::from_bars(constant_float_bars(vec![0]), tf, spec.clone(), &mut source).unwrap();
+    let mut cum = Cumulator::new(tf, spec);
+    cum.append(&constant_float_bars(vec![0]), &mut source).unwrap();
+    for t in 1..1500 {
+        let tick = constant_float_bars(vec![t * SEC]);
+        fb.fold_bar(&tick, 0, &mut source).unwrap();
+        cum.append(&tick, &mut source).unwrap();
+    }
+    assert_eq!(fb.bars().unwrap().allocated_bytes(), RAW_BYTES);
+    assert_eq!(cum.forming_bar().unwrap().bars().unwrap().allocated_bytes(), RAW_BYTES);
+    let tick = constant_float_bars(vec![1500 * SEC]);
+    let mut fb_budget = MemoryBudget::with_cap(Some((fb.retained_bytes() + HEADROOM) as u64));
+    let mut cum_budget = MemoryBudget::with_cap(Some((cum.retained_bytes() + HEADROOM) as u64));
+    let FoldOutcome::Updated { row, .. } = fb.fold_bar(&tick, 0, &mut fb_budget).unwrap() else {
+        panic!("expected same-period fold");
+    };
+    cum.append(&tick, &mut cum_budget).unwrap();
+    assert_eq!(row.column("volume").unwrap().get_f64(0), 1501.0);
+    let last = cum.last(&mut MemoryBudget::host_default()).unwrap().unwrap();
+    assert_eq!(last.column("volume").unwrap().get_f64(0), 1501.0);
+    assert_eq!(fb.bars().unwrap().allocated_bytes(), RAW_BYTES);
+    assert_eq!(cum.forming_bar().unwrap().bars().unwrap().allocated_bytes(), RAW_BYTES);
+    assert_eq!(source.committed(), 0);
+    assert_eq!(fb_budget.committed(), fb.retained_bytes());
+    assert_eq!(cum_budget.committed(), cum.retained_bytes());
+}
+
+#[test]
+fn single_tick_budget_threshold_is_at_most_three_tick_batch_threshold() {
+    fn first_passing_cap(batch: bool) -> u64 {
+        let seed = constant_float_bars((0..1500).map(|t| t * 1_000_000_000).collect());
+        let spec = AggSpec::ohlcv();
+        let ticks = constant_float_bars((1500..1503).map(|t| t * 1_000_000_000).collect());
+        let can_fold = |cap| {
+            let mut source = MemoryBudget::host_default();
+            let roomy_seed = seed.slice_rows(0, seed.height(), volas_core::SliceMode::LiveAppend).unwrap();
+            let mut bar = FormingBar::from_bars(roomy_seed, TimeFrame::Day1, spec.clone(), &mut source).unwrap();
+            let mut budget = MemoryBudget::with_cap(Some(cap));
+            let result = if batch {
+                bar.fold_batch(&ticks, &Tz::Utc, None, &mut budget).map(|(row, _)| row)
+            } else {
+                bar.fold_bar(&ticks, 0, &mut budget).map(|out| match out {
+                    FoldOutcome::Updated { row, .. } => row,
+                    FoldOutcome::RolledOver { .. } => panic!("expected same-period fold"),
+                })
+            };
+            match result {
+                Ok(row) => {
+                    assert_eq!(row.column("volume").unwrap().get_f64(0), if batch { 1503.0 } else { 1501.0 });
+                    true
+                }
+                Err(VolasError::Memory(_)) => false,
+                Err(error) => panic!("{error}"),
+            }
+        };
+        let (mut lower, mut upper) = (0, 1 << 20);
+        assert!(can_fold(upper));
+        while upper - lower > 1 {
+            let cap = lower + (upper - lower) / 2;
+            if can_fold(cap) {
+                upper = cap;
+            } else {
+                lower = cap;
+            }
+        }
+        assert!(!can_fold(lower));
+        assert!(can_fold(upper));
+        upper
+    }
+    assert!(first_passing_cap(false) <= first_passing_cap(true));
 }

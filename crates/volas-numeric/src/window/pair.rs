@@ -3,52 +3,10 @@
 mod beta;
 pub use beta::SlidingBetaState;
 
-use super::{charge, charge_statistic, ExpWindow};
-use crate::exact::{centred, deviation, Csum};
-use crate::ieee::shift;
+use super::charge_statistic;
 use crate::moments;
 use crate::wide::{Wide, WideExpansion, WideSum};
 use crate::{SpillBudget, SpillExhausted};
-
-/// Use the anchored reader only where its scaled products remain well-conditioned.
-const CORREL_WIN_SPAN: i32 = 300;
-/// Keep the shifted sums through smaller excursions outside the read band.
-const CORREL_RETAIN_SPAN: i32 = 400;
-
-/// Read ordinary shifted sums only when both variances and the cross term are resolved.
-#[inline(always)]
-pub fn correl_read_shifted(s: &[Csum; 5], (kx, ky): (f64, f64), p: f64) -> Option<f64> {
-    use crate::ieee::{level, trusted};
-    let xx = centred(p, (&s[0], kx), (&s[0], kx), &s[2]);
-    let yy = centred(p, (&s[1], ky), (&s[1], ky), &s[3]);
-    if (xx == 0.0 && s[2].value() == 0.0 && level(kx))
-        || (yy == 0.0 && s[3].value() == 0.0 && level(ky))
-    {
-        return Some(0.0);
-    }
-    if !trusted(xx) || !trusted(yy) || !s.iter().all(Csum::is_exact) {
-        return None;
-    }
-    let product_sum = s[4].value();
-    let correction = deviation(&s[0], p, kx) * deviation(&s[1], p, ky) / p;
-    let cross = product_sum - correction;
-    if super::cross_moment_is_doubtful(cross, product_sum, correction, xx, yy, p) {
-        None
-    } else {
-        // The shared correlation read: one root of the product, formed as the wide
-        // read forms it, at each moment's own even binary units (exact scalings),
-        // so the value is the same at every scale and the product cannot overflow.
-        use crate::ieee::{shift, unbiased_exponent};
-        let half = |moment: f64| unbiased_exponent(moment).map_or(0, |e| e.div_euclid(2));
-        let (hx, hy) = (half(xx), half(yy));
-        let units = [
-            shift(xx, -2 * hx),
-            shift(yy, -2 * hy),
-            shift(cross, -(hx + hy)),
-        ];
-        moments::read_correlation(units, false)
-    }
-}
 
 #[derive(Clone, Copy)]
 pub enum PairStatistic {
@@ -89,38 +47,6 @@ impl<'a> SlidingPairState<'a> {
             syy: empty(),
             sxy: empty(),
         }
-    }
-
-    fn compress(&mut self) {
-        self.sx.compress();
-        self.sy.compress();
-        self.sxx.compress();
-        self.syy.compress();
-        self.sxy.compress();
-    }
-
-    fn try_from_window(
-        x: &[f64],
-        y: &[f64],
-        start: usize,
-        end_inclusive: usize,
-        budget: Option<&'a SpillBudget>,
-    ) -> Result<Self, SpillExhausted> {
-        let mut wc = Self::with_budget(budget);
-        charge(end_inclusive + 1 - start);
-        for j in start..=end_inclusive {
-            wc.try_update((x[j], y[j]), true, true)?;
-        }
-        wc.compress();
-        Ok(wc)
-    }
-
-    fn try_directive_correlation(&self) -> Result<f64, SpillExhausted> {
-        if self.inf_count != 0 {
-            return Ok(f64::NAN);
-        }
-        let value = self.try_read(PairStatistic::Correlation)?;
-        Ok(if value.is_nan() { 0.0 } else { value })
     }
 
     #[inline]
@@ -219,263 +145,43 @@ impl<'a> SlidingPairState<'a> {
     }
 }
 
-/// Sliding recovery for rolling Pearson correlation. Unshifted products survive
-/// any excursion in exponent span. The shifted sums preserve narrow-window
-/// rounding and are re-anchored only when the kernel changes its anchor.
-pub struct SlidingCorrel<'a> {
-    budget: Option<&'a SpillBudget>,
-    totals: SlidingPairState<'a>,
-    shifted: Option<[WideExpansion<'a>; 3]>,
-    anchor: (f64, f64),
-    exps_x: ExpWindow<'a>,
-    exps_y: ExpWindow<'a>,
-    next: Option<usize>,
-}
-
-impl Default for SlidingCorrel<'_> {
-    fn default() -> Self {
-        Self::with_budget(None)
-    }
-}
-
-impl<'a> SlidingCorrel<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
-        Self {
-            budget,
-            totals: SlidingPairState::with_budget(budget),
-            shifted: None,
-            anchor: (0.0, 0.0),
-            exps_x: ExpWindow::with_budget(budget),
-            exps_y: ExpWindow::with_budget(budget),
-            next: None,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub fn try_step(
-        &mut self,
-        i: usize,
-        period: usize,
-        x: &[f64],
-        y: &[f64],
-        k: (f64, f64),
-    ) -> Result<f64, SpillExhausted> {
-        crate::fma_dispatch! {
-        #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline(always))]
-        fn step_correlation['a](
-            this: &mut SlidingCorrel<'a>,
-            i: usize,
-            period: usize,
-            x: &[f64],
-            y: &[f64],
-            k: (f64, f64),
-        ) -> Result<f64, SpillExhausted> {
-            if this.next != Some(i + 1) {
-                if let Some(next) = this.next.filter(|next| *next <= i && i - *next < period) {
-                    for row in next..=i {
-                        this.try_advance(row, period, x, y, k)?;
-                    }
-                } else {
-                    let start = i + 1 - period;
-                    let totals = SlidingPairState::try_from_window(x, y, start, i, this.budget)?;
-                    this.exps_x.try_rebuild(start, i, &|j| x[j])?;
-                    this.exps_y.try_rebuild(start, i, &|j| y[j])?;
-                    this.totals = totals;
-                    this.shifted = None;
-                    this.anchor = k;
-                    this.next = Some(i + 1);
-                }
-            }
-            this.try_read_current(i, period, x, y)
-        }
-        }
-        step_correlation(self, i, period, x, y, k)
-    }
-
-    /// Maintain a previously activated recovery through an ordinary clean row.
-    pub fn try_advance_passthrough(
-        &mut self,
-        i: usize,
-        period: usize,
-        x: &[f64],
-        y: &[f64],
-        k: (f64, f64),
-    ) -> Result<(), SpillExhausted> {
-        if self.next == Some(i) {
-            self.try_advance(i, period, x, y, k)?;
-        }
-        Ok(())
-    }
-
-    fn try_advance(
-        &mut self,
-        i: usize,
-        period: usize,
-        x: &[f64],
-        y: &[f64],
-        k: (f64, f64),
-    ) -> Result<(), SpillExhausted> {
-        charge(2);
-        let old = (x[i - period], y[i - period]);
-        let new = (x[i], y[i]);
-        self.exps_x.try_advance(i, period, new.0)?;
-        self.exps_y.try_advance(i, period, new.1)?;
-        self.totals.try_update(old, false, true)?;
-        self.totals.try_update(new, true, true)?;
-        if (self.anchor.0.to_bits(), self.anchor.1.to_bits()) != (k.0.to_bits(), k.1.to_bits()) {
-            self.anchor = k;
-            self.shifted = None;
-        }
-        if let Some(shifted) = &mut self.shifted {
-            Self::try_update_shifted(shifted, old, k, -1.0)?;
-            Self::try_update_shifted(shifted, new, k, 1.0)?;
-        } else if self.units(CORREL_RETAIN_SPAN).is_some() {
-            self.shifted = Some(Self::try_build_shifted(
-                i + 1 - period,
-                i,
-                x,
-                y,
-                self.anchor,
-                self.budget,
-            )?);
-        }
-        self.next = Some(i + 1);
-        Ok(())
-    }
-
-    fn units(&self, span: i32) -> Option<(i32, i32)> {
-        let (x0, x1) = self.exps_x.bounds().unwrap_or((0, 0));
-        let (y0, y1) = self.exps_y.bounds().unwrap_or((0, 0));
-        (x1 - x0 <= span && y1 - y0 <= span).then_some((x1, y1))
-    }
-
-    fn try_update_shifted(
-        shifted: &mut [WideExpansion<'_>; 3],
-        (x, y): (f64, f64),
-        (kx, ky): (f64, f64),
-        sign: f64,
-    ) -> Result<(), SpillExhausted> {
-        if x.is_finite() && y.is_finite() && kx.is_finite() && ky.is_finite() {
-            let dx = Wide::of(x) - Wide::of(kx);
-            let dy = Wide::of(y) - Wide::of(ky);
-            for (sum, value) in shifted.iter_mut().zip([dx * dx, dy * dy, dx * dy]) {
-                sum.try_add_bounded(if sign > 0.0 { value } else { -value })?;
-            }
-        }
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn try_build_shifted(
-        start: usize,
-        i: usize,
-        x: &[f64],
-        y: &[f64],
-        anchor: (f64, f64),
-        budget: Option<&'a SpillBudget>,
-    ) -> Result<[WideExpansion<'a>; 3], SpillExhausted> {
-        charge(i + 1 - start);
-        let mut shifted = std::array::from_fn(|_| WideExpansion::with_budget(budget));
-        for j in start..=i {
-            Self::try_update_shifted(&mut shifted, (x[j], y[j]), anchor, 1.0)?;
-        }
-        Ok(shifted)
-    }
-
-    #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-    fn try_read_current(
-        &mut self,
-        i: usize,
-        period: usize,
-        x: &[f64],
-        y: &[f64],
-    ) -> Result<f64, SpillExhausted> {
-        if self.totals.count() == period && self.totals.inf_count == 0
-            && self.anchor.0.is_finite() && self.anchor.1.is_finite()
-        {
-            if let Some((ex, ey)) = self.units(CORREL_WIN_SPAN) {
-                let p = period as f64;
-                let shifted = match &mut self.shifted {
-                    Some(shifted) => shifted,
-                    None => self.shifted.insert(Self::try_build_shifted(
-                        i + 1 - period,
-                        i,
-                        x,
-                        y,
-                        self.anchor,
-                        self.budget,
-                    )?),
-                };
-                let sums = [
-                    try_shifted_csum(&self.totals.sx, ex)?,
-                    try_shifted_csum(&self.totals.sy, ey)?,
-                    try_shifted_csum(&shifted[0], 2 * ex)?,
-                    try_shifted_csum(&shifted[1], 2 * ey)?,
-                    try_shifted_csum(&shifted[2], ex + ey)?,
-                ];
-                if let [Some(sx), Some(sy), Some(xx), Some(yy), Some(xy)] = sums {
-                    let anchor = (shift(self.anchor.0, -ex), shift(self.anchor.1, -ey));
-                    if let Some(value) = correl_read_shifted(&[sx, sy, xx, yy, xy], anchor, p) {
-                        return Ok(value);
-                    }
-                }
-            }
-        }
-        self.totals.compress();
-        self.totals.try_directive_correlation()
-    }
-}
-
-fn try_shifted_csum(sum: &WideExpansion<'_>, exp: i32) -> Result<Option<Csum>, SpillExhausted> {
-    let (hi, lo) = sum.try_shifted_csum_words(exp)?;
-    if !hi.is_finite() || !lo.is_finite() {
-        return Ok(None);
-    }
-    let mut residual = sum.try_clone()?;
-    residual.try_add_bounded(Wide::new(-hi, i64::from(exp)))?;
-    residual.try_add_bounded(Wide::new(-lo, i64::from(exp)))?;
-    Ok(residual.is_empty().then(|| Csum::from_parts(hi, lo, true)))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{try_shifted_csum, PairStatistic, SlidingCorrel, SlidingPairState};
+    use super::{PairStatistic, SlidingPairState};
     use crate::ieee::shift;
     use crate::wide::WideSum;
+    use crate::SpillBudget;
+
+    fn correlation(x: &[f64], y: &[f64]) -> f64 {
+        let budget = SpillBudget::new(1 << 20);
+        let mut pair = SlidingPairState::with_budget(Some(&budget));
+        for (&x, &y) in x.iter().zip(y) {
+            pair.try_update((x, y), true, true).unwrap();
+        }
+        pair.try_read(PairStatistic::Correlation).unwrap()
+    }
 
     #[test]
     fn sliding_correlation_propagates_infinite_rows_to_nan() {
         let rows = [1.0, f64::INFINITY, 2.0];
-        let mut correl = SlidingCorrel::default();
-        assert!(correl.try_step(2, 3, &rows, &rows, (1.0, 1.0)).unwrap().is_nan());
+        assert!(correlation(&rows, &rows).is_nan());
     }
 
     #[test]
-    fn sliding_correlation_rejects_a_sum_that_needs_three_words() {
-        // All three terms fit the scale span, but no pair of f64 words can
-        // represent their sum. The exact wide covariance equals its variance.
+    fn sliding_correlation_reads_a_sum_that_needs_three_words() {
         let rows = [1.0, shift(1.0, -120), shift(1.0, -240)];
-        let mut correl = SlidingCorrel::default();
-        assert_eq!(correl.try_step(2, 3, &rows, &rows, (0.0, 0.0)).unwrap(), 1.0);
-        let mut pair = SlidingPairState::with_budget(None);
-        for &v in &rows {
-            pair.try_update((v, v), true, true).unwrap();
-        }
-        assert_eq!(pair.try_read(PairStatistic::Correlation).unwrap(), 1.0);
+        assert_eq!(correlation(&rows, &rows), 1.0);
     }
 
     #[test]
-    fn shifted_sum_declines_a_unit_that_overflows_its_words() {
-        assert!(try_shifted_csum(&WideSum::of(1.0), -2048).unwrap().is_none());
+    fn shifted_sum_reports_overflow_in_its_requested_units() {
+        assert_eq!(WideSum::of(1.0).try_shifted_csum_words(-2048).unwrap(), (f64::INFINITY, 0.0));
     }
 
     #[test]
-    fn correlation_recovery_excludes_a_nonfinite_pair_from_shifted_products() {
+    fn correlation_excludes_missing_pairs_from_its_products() {
         let x = [f64::NAN, 1.0, 2.0];
         let y = [f64::NAN, -1.0, -2.0];
-        let recovered = SlidingCorrel::default().try_step(2, 3, &x, &y, (1.0, -1.0)).unwrap();
-        assert_eq!(recovered, -1.0);
+        assert_eq!(correlation(&x, &y), -1.0);
     }
 }

@@ -28,7 +28,7 @@ fn continued() -> LiveFrame {
         ).unwrap(),
     ).unwrap();
     let states = StateBuffer::word_pair([Some(vec![1.0, 2.0]), Some(vec![0.5])], 0).unwrap();
-    df.set_computed("m", directive(), reach(2)).unwrap();
+    role_fixtures::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
     let key: Arc<str> = Arc::from("m");
     let source_binding = df.checkpoint_binding(key.clone(), Default::default(), 0, 8).unwrap();
     df.publish_computed_in(
@@ -64,11 +64,11 @@ fn proof(carried: &LiveContinuation, at: usize) -> CheckpointBinding {
 }
 
 fn raw(carried: &LiveContinuation, at: usize, columns: Vec<(String, Column)>) -> Checkpoint {
-    Checkpoint::with_raw(proof(carried, at), columns).unwrap()
+    Checkpoint::with_raw_in(proof(carried, at), columns, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn state(carried: &LiveContinuation, at: usize, words: Vec<f64>) -> Checkpoint {
-    Checkpoint::with_state(proof(carried, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(proof(carried, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn admit(_: &Ast, _: Carried<'_>) -> bool { true }
@@ -113,7 +113,7 @@ fn mark_role_change(df: &mut LiveFrame, install: bool) -> Result<()> {
                 source_binding,
             },
          &mut volas_core::MemoryBudget::host_default())
-    } else { df.set_computed("x", directive(), reach(2)) }
+    } else { role_fixtures::publish_fixture(df, "x", directive(), reach(2)) }
 }
 
 /// `continued` with a checkpoint of its history up to `at` holding `raw` rows.
@@ -121,7 +121,7 @@ fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuati
     let mut carried = continued().continuation().unwrap();
     full_source(&mut carried);
     let raw_rows = raw_cols.first().map_or(0, |(_, column)| column.len());
-    let mut point = Checkpoint::with_raw(proof(&carried, at), Vec::new()).unwrap();
+    let mut point = Checkpoint::with_raw_in(proof(&carried, at), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     point.raw_rows = raw_rows;
     point.raw = raw_cols;
     carried.computed[0].checkpoint = Some(point);
@@ -186,8 +186,8 @@ fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_publish
     full_source(&mut carried);
     let point = raw(&carried, 3, vec![("x".into(), Column::f64(vec![0.0, 1.0, 2.0, 3.0]))]);
     let mut df = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit).unwrap();
-    df.set_computed_pending("m", Some(point.clone())).unwrap();
-    let rejected = df.set_computed("x", directive(), reach(2));
+    df.set_computed_pending("m", Some(point.clone()), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let rejected = role_fixtures::publish_fixture(&mut df, "x", directive(), reach(2));
     assert_eq!(df.take_computed_pending_in("m", 3, &mut volas_core::MemoryBudget::host_default()).unwrap(), Some(point));
     assert!(matches!(rejected, Err(VolasError::Value(_))));
     round_trip_role_change(&df);
@@ -195,7 +195,7 @@ fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_publish
 
 fn anchored_role_frame() -> LiveFrame {
     let mut df = rebuilt(&continued());
-    df.set_computed("m", directive(), Reach { history: History::Recursive,..reach(2) }).unwrap();
+    role_fixtures::publish_fixture(&mut df, "m", directive(), Reach { history: History::Recursive,..reach(2) }).unwrap();
     df
 }
 
@@ -204,12 +204,12 @@ fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
     let mut df = anchored_role_frame();
     let carried = df.continuation().unwrap();
     let point = raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))]);
-    let anchors = df.computed_anchors("m").unwrap();
-    anchors.keep(state(&carried, 0, vec![4.0])).unwrap();
+    let anchors = df.computed_anchors_ref("m").unwrap();
+    anchors.keep_all_in(vec![state(&carried, 0, vec![4.0])], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let first_bank = anchors.nearest(0).unwrap();
-    anchors.keep(point.clone()).unwrap();
+    anchors.keep_all_in(vec![point.clone()], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(first_bank.at, 0);
-    let rejected = df.set_computed("x", directive(), reach(2));
+    let rejected = role_fixtures::publish_fixture(&mut df, "x", directive(), reach(2));
     let slice = df.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     round_trip_role_change(&slice);
     assert_eq!(slice.computed_checkpoint("m"), Some(&point));
@@ -219,12 +219,13 @@ fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
 #[test]
 fn a_role_change_detaches_anchors_from_the_old_schema() {
     let mut df = anchored_role_frame();
-    let publisher = df.computed_anchors("m").unwrap();
+    let publisher = df.computed_anchors_ref("m").unwrap();
     let carried = df.continuation().unwrap();
     let st = state(&carried, 0, vec![4.0]);
-    publisher.keep(st.clone()).unwrap();
-    df.set_computed("x", directive(), reach(2)).unwrap();
-    publisher.keep(raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))],)).unwrap();
+    publisher.keep_all_in(vec![st.clone()], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let publisher = publisher.clone();
+    role_fixtures::publish_fixture(&mut df, "x", directive(), reach(2)).unwrap();
+    publisher.keep_all_in(vec![raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))],)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!df.proves_checkpoint(st.binding()));
     assert!(df.computed_anchors_ref("m").unwrap().nearest(3).is_none());
     let slice = df.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -484,7 +485,7 @@ fn raw_checkpoint_and_lead_are_admitted_together_before_installing_state() {
 fn zero_data_column_continuation_preserves_lead_row_extent() {
     let mut df = LiveFrame::new(DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 8])], None).unwrap())
     .unwrap();
-    df.set_computed("m", directive(), reach(2)).unwrap();
+    role_fixtures::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
     let sliced = df.slice_rows(5, 8, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((sliced.origin(), sliced.lead_rows()), (5, 3));
     let carried = sliced.continuation().unwrap();
@@ -535,7 +536,7 @@ fn unheld_lead_rows_past_host_memory_are_refused() {
 
     let mut zero_data = LiveFrame::new(DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 2])], None).unwrap())
     .unwrap();
-    zero_data.set_computed("m", directive(), reach(2)).unwrap();
+    role_fixtures::publish_fixture(&mut zero_data, "m", directive(), reach(2)).unwrap();
     let mut zero_cont = zero_data.continuation().unwrap();
     zero_cont.origin = over_f64;
     zero_cont.source_history = directory(over_f64 + zero_data.height());
@@ -664,7 +665,7 @@ fn zero_column_raw_checkpoint_preserves_and_validates_row_extent() {
     let mut bad = state(&template, 3, vec![1.0]);
     bad.raw_rows = 1;
     assert!(read(bad).is_err());
-    assert!(Checkpoint::with_raw(proof(&template, 3), vec![("x".into(), Column::f64(vec![1.0; 2]))]).is_err());
+    assert!(Checkpoint::with_raw_in(proof(&template, 3), vec![("x".into(), Column::f64(vec![1.0; 2]))], &mut volas_core::MemoryBudget::host_default()).is_err());
 }
 
 #[test]
@@ -677,7 +678,7 @@ fn zero_column_raw_checkpoint_exceeding_host_memory_is_refused() {
     let generation = SourceGeneration::from_words([77, 12, 1]).unwrap();
     let key: Arc<str> = Arc::from("indicator");
     let raw_to = |end| {
-        Checkpoint::with_raw(
+        Checkpoint::with_raw_in(
             CheckpointBinding {
                 key: key.clone(),
                 options: Default::default(),
@@ -686,8 +687,7 @@ fn zero_column_raw_checkpoint_exceeding_host_memory_is_refused() {
                 covered: 0..end,
                 phase: CheckpointPhase::Closed,
             },
-            Vec::new(),
-        ).unwrap()
+            Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap()
     };
     let directory = |end| SourceHistory { spans: vec![GenerationSpan { rows: 0..end, generation, }] };
 
@@ -742,3 +742,6 @@ fn zero_column_raw_checkpoint_exceeding_host_memory_is_refused() {
     let err = err_of(two.with_continuation(pair, bind, admit));
     assert!(matches!(&err, VolasError::Memory(msg) if msg.contains("checkpoint raw rows")), "{err}");
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

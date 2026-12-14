@@ -587,8 +587,12 @@ fn group_wide_ring_recoveries_respect_request_budget() {
     let sq_period = 12;
     let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_momentum(&ord_h, &ord_l, &ord_c, sq_period, 0, opts, b));
     let mut tight = MemoryBudget::with_cap(Some(cap));
-    assert!(matches!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, sq_period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
+    // A flat extreme window fits the same inline expansion as an ordinary one.
+    // Isolated exponents keep more independent terms live in the exact fit.
+    let spread = Column::f64((0..n).map(|i| 2.0_f64.powi(1020 - 64 * (i % 23) as i32)).collect());
+    assert!(matches!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &spread, sq_period, 0, opts, &mut tight), Err(VolasError::Memory(_))));
     assert_eq!(tight.committed(), 0);
+    assert!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &spread, sq_period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
     assert!(indicators::ttm_squeeze_momentum(&hi_max, &lo_neg, &hi_max, sq_period, 0, opts, &mut MemoryBudget::with_cap(Some(128 * 1024))).is_ok());
 
     let cap = minimal_admitted_cap(|b| indicators::ttm_squeeze_on(&ord_h, &ord_l, &ord_c, period, 2.0, 1.5, 0, opts, b));
@@ -609,7 +613,7 @@ fn pass_output_respects_workspace_cap() {
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
-        raw::stddev_pass(&data, 4, 1.0, 0, &tight()),
+        crate::raw::kernels::rolling_population_deviation(&data, 4, &tight()),
         Err(VolasError::Memory(_))
     ));
     assert!(matches!(
@@ -771,12 +775,12 @@ fn recursive_ppo_identity_stage_admits_value_pass_against_workspace() {
 
     assert!(
         matches!(
-            fast.pass(&prices, 0, &workspace(line_bytes - 1)),
+            fast.pass(&prices, &workspace(line_bytes - 1)),
             Err(VolasError::Memory(_))
         ),
         "identity stage in value-only pass must admit its copy against workspace"
     );
-    let admitted = fast.pass(&prices, 0, &workspace(line_bytes))
+    let admitted = fast.pass(&prices, &workspace(line_bytes))
         .expect("exact workspace must admit identity stage")
         .unwrap();
     check_bits(&admitted, &prices);
@@ -797,13 +801,13 @@ fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
     let full_bytes = (leading.len() * size_of::<f64>()) as u64;
     assert!(
         matches!(
-            kama.pass(&leading, 0, &workspace(suffix_bytes)),
+            kama.pass(&leading, &workspace(suffix_bytes)),
             Err(VolasError::Memory(_))
         ),
         "value-only pass must admit try_scatter growth against workspace"
     );
-    let expected_leading = kama.pass(&leading, 0, &workspace(1 << 20)).unwrap().unwrap();
-    let got_leading = kama.pass(&leading, 0, &workspace(full_bytes))
+    let expected_leading = kama.pass(&leading, &workspace(1 << 20)).unwrap().unwrap();
+    let got_leading = kama.pass(&leading, &workspace(full_bytes))
         .expect("full-length workspace must admit leading-NaN scatter")
         .unwrap();
     check_bits(&got_leading, &expected_leading);
@@ -813,13 +817,13 @@ fn recursive_value_pass_admits_nan_rows_gather_and_scatter() {
     let ema = raw::MaStage::new(2, 1).unwrap();
     assert!(
         matches!(
-            ema.pass(&sparse, 0, &workspace(0)),
+            ema.pass(&sparse, &workspace(0)),
             Err(VolasError::Memory(_))
         ),
         "value-only pass must admit NaNRows::try_of against workspace"
     );
-    let expected_sparse = ema.pass(&sparse, 0, &workspace(1 << 20)).unwrap().unwrap();
-    let got_sparse = ema.pass(&sparse, 0, &workspace(4096))
+    let expected_sparse = ema.pass(&sparse, &workspace(1 << 20)).unwrap().unwrap();
+    let got_sparse = ema.pass(&sparse, &workspace(4096))
         .expect("generous workspace must admit sparse value-only pass")
         .unwrap();
     check_bits(&got_sparse, &expected_sparse);
@@ -895,20 +899,20 @@ fn brar_and_vortex_settle_admit_all_buffers_against_workspace() {
     // BRAR holds inputs (2 lines) + means (2 lines) = 4 lines simultaneously.
     assert!(
         matches!(
-            raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, &workspace(4 * line - 1)),
+            raw::brar_ar_with_workspace(&open, &high, &low, 4, &workspace(4 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "brar_ar must admit inputs + means against workspace"
     );
     assert!(
         matches!(
-            raw::brar_br_with_workspace(&high, &low, &close, 4, 0, &workspace(4 * line - 1)),
+            raw::brar_br_with_workspace(&high, &low, &close, 4, &workspace(4 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "brar_br must admit inputs + means against workspace"
     );
-    let brar_ar_ref = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, &workspace(1 << 20)).unwrap();
-    let brar_ar_got = raw::brar_ar_with_workspace(&open, &high, &low, 4, 0, &workspace(4 * line)).unwrap();
+    let brar_ar_ref = raw::brar_ar_with_workspace(&open, &high, &low, 4, &workspace(1 << 20)).unwrap();
+    let brar_ar_got = raw::brar_ar_with_workspace(&open, &high, &low, 4, &workspace(4 * line)).unwrap();
     check_bits(&brar_ar_got, &brar_ar_ref);
 
     // Vortex settle path (triggered by an interior NaN) holds terms (2 lines) + means (2 lines) + out (1 line) = 5 lines.
@@ -916,13 +920,13 @@ fn brar_and_vortex_settle_admit_all_buffers_against_workspace() {
     vh[10] = f64::NAN;
     assert!(
         matches!(
-            raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, &workspace(5 * line - 1)),
+            raw::vortex_with_workspace([&vh, &low, &close], 4, true, false, &workspace(5 * line - 1)),
             Err(VolasError::Memory(_))
         ),
         "vortex_settle must admit output buffer against workspace"
     );
-    let vortex_ref = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, &workspace(1 << 20)).unwrap();
-    let vortex_got = raw::vortex_with_workspace([&vh, &low, &close], 4, true, 0, false, &workspace(8 * line)).unwrap();
+    let vortex_ref = raw::vortex_with_workspace([&vh, &low, &close], 4, true, false, &workspace(1 << 20)).unwrap();
+    let vortex_got = raw::vortex_with_workspace([&vh, &low, &close], 4, true, false, &workspace(8 * line)).unwrap();
     check_bits(&vortex_got, &vortex_ref);
 }
 
@@ -954,12 +958,12 @@ fn wvad_pass_with_within_band_admits_against_workspace() {
     let fact = Some(volas_core::missing::InputFact::WithinBand);
     assert!(
         matches!(
-            raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &workspace(line - 1)),
+            raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, fact, &workspace(line - 1)),
             Err(VolasError::Memory(_))
         ),
         "wvad_pass_with(WithinBand) must admit flows buffer against workspace"
     );
-    let expected = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &workspace(1 << 20)).unwrap();
-    let got = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, 0, fact, &workspace(2 * line)).unwrap();
+    let expected = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, fact, &workspace(1 << 20)).unwrap();
+    let got = raw::wvad_pass_with(&open, &high, &low, &close, &volume, 4, fact, &workspace(2 * line)).unwrap();
     check_bits(&got, &expected);
 }

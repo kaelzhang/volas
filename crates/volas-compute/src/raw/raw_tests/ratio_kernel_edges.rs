@@ -1,6 +1,6 @@
 use crate::indicators as prod;
 use crate::raw::indicators::test_support::{budget, col, prop_options, values};
-use crate::raw::indicators::{boll_band_pass, bop_value, relative_vigor_pass, stddev_pass, BollLine};
+use crate::raw::indicators::{boll_band_pass, bop_value, relative_vigor_pass, BollLine};
 
 #[test]
 fn bop_repairs_overflowing_differences_without_changing_other_rows() {
@@ -33,14 +33,8 @@ fn bollinger_edges_with_infinite_multipliers_keep_their_ieee_result() {
     assert!(prod::boll_upper(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
     assert!(prod::boll_lower(&pc, 2, f64::INFINITY, 0, opt, &mut budget()).is_err());
     let ws = crate::raw::codec_test_support::workspace();
-    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, 0, &ws).unwrap()[1], f64::INFINITY);
-    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, 0, &ws).unwrap()[1], f64::NEG_INFINITY);
-}
-
-#[test]
-fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
-    let ws = crate::raw::codec_test_support::workspace();
-    assert_eq!(stddev_pass(&[f64::MAX; 2], 2, f64::INFINITY, 0, &ws).unwrap()[1], 0.0);
+    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Upper, &ws).unwrap()[1], f64::INFINITY);
+    assert_eq!(boll_band_pass(&prices, 2, f64::INFINITY, BollLine::Lower, &ws).unwrap()[1], f64::NEG_INFINITY);
 }
 
 #[test]
@@ -49,16 +43,16 @@ fn squeeze_containment_propagates_nan_widths_with_an_overflowed_atr() {
     let low = [-1e308; 3];
     let close = [0.0; 3];
     for (bb, kc) in [(f64::NAN, 1.5), (2.0, f64::NAN), (f64::INFINITY, 1.5)] {
-        let values = super::ttm_squeeze_on_f64(&high, &low, &close, 2, bb, kc, 0);
+        let values = super::ttm_squeeze_on_f64(&high, &low, &close, 2, bb, kc);
         assert!(values[2].is_nan(), "bb={bb}, kc={kc}: {}", values[2]);
     }
-    assert_eq!(super::ttm_squeeze_on_f64(&high, &low, &close, 2, 2.0, 1.5, 0)[2], 1.0);
+    assert_eq!(super::ttm_squeeze_on_f64(&high, &low, &close, 2, 2.0, 1.5)[2], 1.0);
 }
 
 #[test]
 fn relative_vigor_pass_captures_the_row_before_its_first_ready_row() {
     let ws = crate::raw::codec_test_support::workspace();
-    let got = relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, 0, &ws).unwrap();
+    let got = relative_vigor_pass(&[1.0; 4], &[3.0; 4], &[1.0; 4], &[2.0; 4], 1, &ws).unwrap();
     assert_eq!(got[3], 0.5);
 }
 
@@ -80,4 +74,16 @@ fn sma_pass_captures_marks_in_the_leading_missing_prefix() {
         let prefix = capture_words_with(kernel.clone(), opt, &[&data[..end]], 17).unwrap();
         assert_eq!(bits(pass.points.at(17 + end).unwrap()), bits(&prefix), "at {end}");
     }
+}
+
+#[test]
+fn multiplied_standard_deviation_keeps_a_flat_window_at_zero_after_rescaling() {
+    let prices = col(&[f64::MAX; 2]);
+    let options = prop_options();
+    let output = prod::stddev(&prices, 2, f64::MAX, 0, options, &mut budget()).unwrap();
+    assert_eq!(output.get_f64(1), 0.0);
+    assert!(matches!(
+        prod::stddev(&prices, 2, f64::INFINITY, 0, options, &mut budget()),
+        Err(volas_core::VolasError::Value(message)) if message == "invalid standard deviation multiplier"
+    ));
 }

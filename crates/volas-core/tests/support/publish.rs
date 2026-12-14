@@ -73,7 +73,7 @@ impl Publish for DataFrame {
     fn resume_computed_value(
         &mut self, name: &str, step: impl FnOnce(&DataFrame, &[f64], usize, &mut [f64]) -> Option<f64>,
     ) -> Result<Option<f64>> {
-        let value = self.advance_computed(name, |frame, session| {
+        let value = self.advance_computed_in(name, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
             session.step_words(frame, |frame, words, origin, next| Ok(step(frame, words, origin, next).map(Scalar::F64))).map(drop)
         })?;
         Ok(value.map(|value| match value {

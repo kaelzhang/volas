@@ -1,4 +1,4 @@
-"""Contract tests for Python/IO export, pickle, CSV validation, and display."""
+"""CSV validation, array export, pickle round-trips, and frame display."""
 
 import pickle
 

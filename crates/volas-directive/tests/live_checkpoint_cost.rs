@@ -34,7 +34,7 @@ fn state_at(frame: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkp
     let key: Arc<str> = Arc::from(frame.computed_binding_key(name).unwrap_or(name));
     let options = frame.computed_options(name).unwrap_or_default();
     let binding = frame.checkpoint_binding(key, options, 0, at + 1).unwrap();
-    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn set_states(live: &mut LiveFrame, name: &str, state: Option<Vec<f64>>, prev: Option<Vec<f64>>) {
@@ -96,17 +96,16 @@ fn selecting_many_float_inputs_copies_their_bounded_history_together() {
         .to_vec();
     let columns = (0..6).map(|_| Column::f64(vec![1.0; 1000])).collect();
     let mut frame = LiveFrame::new(DataFrame::new(names, columns, None).unwrap()).unwrap();
-    frame
-        .set_computed(
+    let node = volas_directive::live::bind_live_frame(&frame, &parse("ma:20@close").unwrap()).unwrap();
+    role_fixtures::publish_fixture(&mut frame,
             "ma",
-            dummy_ast(),
+            node,
             Reach {
                 lookback: 19,
                 resume: 20,
                 continuation: 20,
                 history: History::Window,
-            },
-        )
+            })
         .unwrap();
     let (tail, calls, _) = measure(|| frame.slice_rows(900, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(tail.lead_rows(), 20);
@@ -123,17 +122,16 @@ fn an_interior_copy_and_its_raw_history_share_their_value_owner() {
         .to_vec();
     let columns = (0..6).map(|_| Column::f64(vec![1.0; 1000])).collect();
     let mut frame = LiveFrame::new(DataFrame::new(names, columns, None).unwrap()).unwrap();
-    frame
-        .set_computed(
+    let node = volas_directive::live::bind_live_frame(&frame, &parse("ma:20@close").unwrap()).unwrap();
+    role_fixtures::publish_fixture(&mut frame,
             "ma",
-            dummy_ast(),
+            node,
             Reach {
                 lookback: 19,
                 resume: 20,
                 continuation: 20,
                 history: History::Window,
-            },
-        )
+            })
         .unwrap();
     let mut budget = volas_core::MemoryBudget::host_default();
     let _ = frame.try_clone(&mut budget).unwrap();
@@ -157,8 +155,7 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
         .unwrap(),
     )
     .unwrap();
-    frame
-        .set_computed(
+    role_fixtures::publish_fixture(&mut frame,
             "ema",
             dummy_ast(),
             Reach {
@@ -166,10 +163,9 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
                 resume: 0,
                 continuation: 2,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
-    frame.invalidate_computed_on_write("x").unwrap();
+    role_fixtures::write_changed_input(&mut frame, "x").unwrap();
     let (old, calls, _) = measure(|| frame.stale_computed_columns(None));
     assert_eq!(old.len(), 1);
     assert!(calls >= 2, "the compatibility API owns its name and Vec");
@@ -185,22 +181,26 @@ fn a_single_shared_stale_snapshot_allocates_nothing() {
 
 #[test]
 fn a_live_checkpoint_allocates_one_shared_owner() {
-    let point = Checkpoint::with_raw(anchor_binding(7), vec![]).unwrap();
-    let (shared, calls, _) = measure(|| CheckpointRef::try_from(point).unwrap());
+    let point = Checkpoint::with_raw_in(anchor_binding(7), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let (shared, calls, _) = measure(|| CheckpointRef::admit_owned(point, 0, &mut budget).unwrap());
     assert_eq!(shared.at, 7);
     assert_eq!(
         calls, 1,
         "a live checkpoint needs no intermediate one-element Vec"
     );
+    assert_eq!(budget.committed(), CheckpointRef::HEADER_BYTES as u128);
+    drop(shared);
+    assert_eq!(budget.committed(), 0);
 }
 
 #[test]
 fn a_single_checkpoint_uses_the_admitted_one_point_page() {
     let seeded = volas_compute::StateWords::from_vec_in(vec![1.25], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let binding = anchor_binding(7);
-    let (one, calls, bytes) = measure(|| Checkpoint::with_state(binding.clone(), seeded).unwrap());
+    let (one, calls, bytes) = measure(|| Checkpoint::with_state_in(binding.clone(), seeded, &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!(calls, 1);
-    let (raw, calls, raw_bytes) = measure(|| Checkpoint::with_raw(binding, Vec::new()).unwrap());
+    let (raw, calls, raw_bytes) = measure(|| Checkpoint::with_raw_in(binding, Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
     assert_eq!((calls, raw_bytes), (1, bytes));
     assert_eq!(one.at, 7);
     assert_eq!(raw.at, 7);
@@ -210,9 +210,9 @@ fn a_single_checkpoint_uses_the_admitted_one_point_page() {
 fn a_computing_pass_pools_its_points_and_selections_allocate_nothing() {
     let anchors = Anchors::default();
     let points = (1..=2000)
-        .map(|k| Checkpoint::with_raw(anchor_binding(k * 512 - 1), vec![]).unwrap())
+        .map(|k| Checkpoint::with_raw_in(anchor_binding(k * 512 - 1), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap())
         .collect();
-    let (_, calls, _) = measure(|| anchors.keep_all(points));
+    let (_, calls, _) = measure(|| anchors.keep_all_in(points, &mut volas_core::MemoryBudget::host_default()));
     // Independent immutable chunks replace the whole-pass owner. Two allocations
     // per chunk (Vec + Arc), plus the chunk index and memo lock publication.
     let chunks = 2000usize.div_ceil(ANCHOR_CHUNK_POINTS);
@@ -231,8 +231,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
         DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![1.0; 1026])], None).unwrap(),
     )
     .unwrap();
-    parent
-        .set_computed(
+    role_fixtures::publish_fixture(&mut parent,
             "ema",
             dummy_ast(),
             Reach {
@@ -240,15 +239,14 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
                 resume: 0,
                 continuation: 0,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
     let (_, frame_calls, frame_bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let anchors = parent.computed_anchors_ref("ema").unwrap();
     for (at, value) in [(511, -0.0), (1023, 2.0)] {
         // Separate publications create two banks, the minimum heap directory.
         anchors
-            .keep_all(vec![state_at(&parent, "ema", at, vec![value])])
+            .keep_all_in(vec![state_at(&parent, "ema", at, vec![value])], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     let (first, first_calls, first_bytes) = measure(|| parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
@@ -262,12 +260,14 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
         "another copy of the same publication must share its admitted directory"
     );
 
-    let next = CheckpointRef::try_from(state_at(&parent, "ema", 1024, vec![3.0])).unwrap();
+    let next = state_at(&parent, "ema", 1024, vec![3.0]);
+    let mut budget = MemoryBudget::host_default();
+    let next = CheckpointRef::admit_owned(next, 0, &mut budget).unwrap();
     // A third bank grows the two-entry directory to four descriptors.
     // Each descriptor is a bank pointer and two positions.
     let (declined, fired) =
         allocation::refuse_next_layout(12 * size_of::<usize>(), align_of::<usize>(), || {
-            anchors.keep(next.clone())
+            anchors.keep_ref_in(next.clone(), &mut budget)
         });
     assert!(fired && matches!(declined, Err(VolasError::Memory(_))));
     assert_eq!(anchors.nearest(1024).unwrap().at, 1023);
@@ -278,7 +278,7 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
         "a declined append must keep sharing the original directory"
     );
 
-    anchors.keep(next).unwrap();
+    anchors.keep_ref_in(next, &mut budget).unwrap();
     assert_eq!(anchors.nearest(1024).unwrap().at, 1024);
     for child in [&first, &second] {
         let held = child.computed_anchors_ref("ema").unwrap();
@@ -292,9 +292,10 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
     // When the last snapshot goes away, the publisher can write its directory in place.
     drop(parent.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap());
     let open_bank = anchors.nearest(1024).unwrap();
-    let last = CheckpointRef::try_from(state_at(&parent, "ema", 1025, vec![4.0])).unwrap();
-    let (_, calls, bytes) = measure(|| anchors.keep(last).unwrap());
-    assert_eq!((calls, bytes), (0, 0));
+    let last = state_at(&parent, "ema", 1025, vec![4.0]);
+    let last = CheckpointRef::admit_owned(last, 0, &mut budget).unwrap();
+    let (_, calls, bytes) = measure(|| anchors.keep_ref_in(last, &mut budget).unwrap());
+    assert_eq!((calls, bytes), (0, 0), "an admitted reference needs no new bank or directory");
     assert_eq!(open_bank.at, 1024);
     assert_eq!(
         anchors.nearest(1025).unwrap().state.as_deref(),
@@ -303,21 +304,42 @@ fn another_full_frame_copy_reuses_the_published_anchor_directory() {
 }
 
 #[test]
+fn extending_a_unique_directory_in_bulk_allocates_only_the_new_bank() {
+    let anchors = Anchors::default();
+    let raw = |at| Checkpoint::with_raw_in(
+        anchor_binding(at), vec![], &mut MemoryBudget::host_default(),
+    ).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    for at in [511, 1023, 1024] {
+        anchors.keep_all_in(vec![raw(at)], &mut budget).unwrap();
+    }
+    let open_bank = anchors.nearest(1024).unwrap();
+    let last = raw(1025);
+    let single = last.clone();
+    let (_, bank_calls, bank_bytes) = measure(|| CheckpointRef::admit_owned(single, 0, &mut budget).unwrap());
+    let points = vec![last];
+    let (_, calls, bytes) = measure(|| anchors.keep_all_in(points, &mut budget).unwrap());
+    assert_eq!((calls, bytes), (bank_calls, bank_bytes), "the new bank must be the only allocation");
+    assert_eq!(open_bank.at, 1024);
+    assert_eq!(anchors.nearest(1025).unwrap().at, 1025);
+}
+
+#[test]
 fn grid_publication_and_append_do_not_allocate_per_anchor_handles() {
     let anchors = Anchors::default();
     let batch = |start: usize| {
         (start..start + 2000)
-            .map(|k| Checkpoint::with_raw(anchor_binding(k * 512 - 1), vec![]).unwrap())
+            .map(|k| Checkpoint::with_raw_in(anchor_binding(k * 512 - 1), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap())
             .collect()
     };
     let first = batch(1);
-    let (_, _, bytes) = measure(|| anchors.keep_all(first));
+    let (_, _, bytes) = measure(|| anchors.keep_all_in(first, &mut volas_core::MemoryBudget::host_default()));
     assert!(
         bytes < 2000 * 80,
         "publication should allocate chunks rather than per-point handles: {bytes} bytes"
     );
     let next = batch(2001);
-    let (_, _, bytes) = measure(|| anchors.keep_all(next));
+    let (_, _, bytes) = measure(|| anchors.keep_all_in(next, &mut volas_core::MemoryBudget::host_default()));
     assert!(
         bytes < 2000 * 80,
         "grid append should allocate only new chunks: {bytes} bytes"
@@ -340,9 +362,13 @@ fn first_publication_has_one_lazy_owner_and_one_chunk_index() {
     let platform_lock = std::sync::Mutex::new(());
     let (_, platform_calls, _) = measure(|| drop(platform_lock.lock().unwrap()));
     let anchors = Anchors::default();
-    let point = CheckpointRef::try_from(Checkpoint::with_raw(anchor_binding(511), vec![]).unwrap())
-        .unwrap();
-    let (_, calls, _) = measure(|| anchors.keep(point));
+    let point = Checkpoint::with_raw_in(anchor_binding(511), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let mut admission = MemoryBudget::host_default();
+    let point = CheckpointRef::admit_owned(point, 0, &mut admission).unwrap();
+    let mut budget = MemoryBudget::host_default();
+    let (result, calls, _) = measure(|| anchors.keep_ref_in(point, &mut budget));
+    result.unwrap();
+    assert_eq!(anchors.nearest(511).unwrap().at, 511);
     assert!(
         calls <= platform_calls + 2,
         "first publication needs only its owner and chunk index beyond the platform lock: {calls} allocations, platform {platform_calls}"
@@ -360,8 +386,7 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
         .unwrap(),
     )
     .unwrap();
-    frame
-        .set_computed(
+    role_fixtures::publish_fixture(&mut frame,
             "ema",
             dummy_ast(),
             Reach {
@@ -369,11 +394,10 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
                 resume: 0,
                 continuation: 0,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
     frame
-        .set_computed_checkpoint("ema", Err(Some(VolasError::DType("old loss".into()))))
+        .set_computed_checkpoint("ema", Err(Some(VolasError::DType("old loss".into()))), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let state = volas_compute::StateWords::from_vec_in(vec![-0.0, f64::from_bits(0x7ff8000000000123)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let words = state.as_ptr();
@@ -386,7 +410,7 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
         )
         .unwrap();
     frame
-        .set_computed_pending("ema", Some(Checkpoint::with_state(binding, state).unwrap()))
+        .set_computed_pending("ema", Some(Checkpoint::with_state_in(binding, state, &mut volas_core::MemoryBudget::host_default()).unwrap()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame.computed_history_lost("ema").is_some());
     assert!(frame.has_computed_pending("ema", 0));
@@ -412,18 +436,17 @@ fn large_float_row_selections_do_not_allocate_per_column() {
     let names = (0..12).map(|i| format!("input{i}")).collect();
     let columns = (0..12).map(|_| Column::f64(vec![1.0; 1_000_000])).collect();
     let mut frame = LiveFrame::new(DataFrame::new(names, columns, None).unwrap()).unwrap();
+    let node = volas_directive::live::bind_live_frame(&frame, &parse("ma:20@input0").unwrap()).unwrap();
     for i in 5..12 {
-        frame
-            .set_computed(
+        role_fixtures::publish_fixture(&mut frame,
                 &format!("input{i}"),
-                dummy_ast(),
+                node.clone(),
                 Reach {
                     lookback: 19,
                     resume: 20,
                     continuation: 20,
                     history: History::Window,
-                },
-            )
+                })
             .unwrap();
     }
     for (start, end) in [(250_000, 500_000), (750_000, 1_000_000)] {
@@ -472,8 +495,7 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
             .unwrap(),
         )
         .unwrap();
-        frame
-            .set_computed(
+        role_fixtures::publish_fixture(&mut frame,
                 "ema",
                 dummy_ast(),
                 Reach {
@@ -481,12 +503,11 @@ fn a_compacted_float_window_owns_writable_columns_until_its_next_drop() {
                     resume: 0,
                     continuation: 11,
                     history: History::Recursive,
-                },
-            )
+                })
             .unwrap();
         set_states(&mut frame, "ema", Some(vec![1.0]), Some(vec![1.0]));
         frame
-            .set_computed_checkpoint("ema", Ok(state_at(&frame, "ema", 15, vec![1.0])))
+            .set_computed_checkpoint("ema", Ok(state_at(&frame, "ema", 15, vec![1.0])), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let mut budget = MemoryBudget::host_default();
         let mut kept = frame.try_clone(&mut budget).unwrap();
@@ -541,8 +562,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
         .unwrap(),
     )
     .unwrap();
-    frame
-        .set_computed(
+    role_fixtures::publish_fixture(&mut frame,
             "ema",
             dummy_ast(),
             Reach {
@@ -550,8 +570,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
                 resume: 0,
                 continuation: 0,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
     set_states(&mut frame, "ema", Some(vec![2.0]), Some(vec![1.0]));
     let row = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
@@ -561,7 +580,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
     };
     frame.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame
-        .advance_computed("ema", |f, s| {
+        .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |f, s| {
             s.step_words(f, step)?;
             Ok(())
         })
@@ -572,7 +591,7 @@ fn live_retention_keeps_the_recycled_resume_buffer() {
     frame.append_rows(&row, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let (value, calls, bytes) = measure(|| {
         frame
-            .advance_computed("ema", |f, s| {
+            .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |f, s| {
                 s.step_words(f, step)?;
                 Ok(())
             })
@@ -708,3 +727,6 @@ fn live_compaction_bounds_shared_borrowed_and_oversized_owners() {
         16.0
     );
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

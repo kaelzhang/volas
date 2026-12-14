@@ -7,11 +7,13 @@ use std::ffi::{c_void, CStr};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyTuple};
 use volas_arrow::{
-    check_column_request, check_frame_request, column_to_c_data, column_to_c_schema,
-    frame_from_c_stream, frame_to_c_stream, owned_column_budget as arrow_owned_column_budget,
-    schema_dtype, take_c_stream, ArrowInput, FFI_ArrowSchema, ImportOptions,
+    check_column_request, check_frame_request, column_from_c_stream, column_from_c_stream_in_budget,
+    column_to_c_data, column_to_c_schema, frame_from_c_stream, frame_to_c_stream,
+    owned_column_budget as arrow_owned_column_budget,
+    schema_dtype, take_c_stream, ArrowInput, BudgetImportOptions, FFI_ArrowArrayStream,
+    FFI_ArrowSchema, ImportOptions,
 };
-use volas_core::{Column, FloatNaNMode};
+use volas_core::{Column, FloatNaNMode, MemoryBudget};
 
 use crate::array_like::Materializes;
 use crate::errors::pyerr;
@@ -88,71 +90,56 @@ pub(crate) fn column_to_pyarrow<'py>(
     )
 }
 
-/// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
-/// (such as a pyarrow `Array`) or a `pyarrow.ChunkedArray`, charging allocations
-/// against the caller's `MemoryBudget` while releasing the GIL for materialization.
-pub(crate) fn column_from_arrow_obj_in_budget(
-    obj: &Bound<'_, PyAny>,
-    options: ImportOptions,
-    budget: &mut volas_core::MemoryBudget,
-) -> PyResult<Column> {
-    if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
-        let input = arrow_input(&method)?;
-        return method
-            .py()
-            .detach(|| input.into_column_in_budget(options, budget))
-            .map_err(pyerr);
-    }
-    if let Some(pa) = chunked_array_module(obj)? {
-        let fields = PyDict::new(obj.py());
-        fields.set_item("values", obj)?;
-        let table = pa.call_method1("table", (fields,))?;
-        let method = table
-            .getattr_opt("__arrow_c_stream__")?
-            .ok_or_else(|| crate::errors::type_err("expected an object with __arrow_c_stream__"))?;
-        let cap = method.call0()?.extract::<Bound<'_, PyCapsule>>()?;
-        let ptr = capsule_pointer(&cap, STREAM_NAME)?;
-        // SAFETY: a valid, named `arrow_array_stream` capsule alive across this call
-        // while the GIL serializes capsule access; `take_c_stream` moves the struct
-        // out and leaves an empty (released) struct in the capsule.
-        let stream = unsafe { take_c_stream(ptr) }.map_err(pyerr)?;
-        drop(cap);
-        // SAFETY: `stream` is now exclusively owned and `Send`; `cap` is already empty.
-        return obj
-            .py()
-            .detach(move || unsafe {
-                volas_arrow::column_from_c_stream_in_budget(stream, options, budget)
-            })
-            .map_err(pyerr);
-    }
-    Err(crate::errors::type_err(
-        "expected an object with __arrow_c_array__ or a pyarrow.ChunkedArray",
-    ))
+enum ColumnImport<'a> {
+    Standalone(ImportOptions),
+    Caller(BudgetImportOptions, &'a mut MemoryBudget),
 }
 
-/// Build a `Column` from any object exposing the `__arrow_c_array__` protocol
-/// (such as a pyarrow `Array`) or a `pyarrow.ChunkedArray` — the import half of `from_arrow`.
+/// Import a C-Data array or a pyarrow.ChunkedArray within the caller's budget.
+pub(crate) fn column_from_arrow_obj_in_budget(
+    obj: &Bound<'_, PyAny>,
+    options: BudgetImportOptions,
+    budget: &mut MemoryBudget,
+) -> PyResult<Column> {
+    import_arrow_column(obj, ColumnImport::Caller(options, budget))
+}
+
+/// Import a C-Data array or a pyarrow.ChunkedArray using the standalone cap.
 pub(crate) fn column_from_arrow_obj(
     obj: &Bound<'_, PyAny>,
     options: ImportOptions,
 ) -> PyResult<Column> {
+    import_arrow_column(obj, ColumnImport::Standalone(options))
+}
+
+fn import_arrow_column(obj: &Bound<'_, PyAny>, admission: ColumnImport<'_>) -> PyResult<Column> {
     if let Some(method) = obj.getattr_opt("__arrow_c_array__")? {
-        return column_from_arrow_method(&method, options);
+        let input = arrow_input(&method)?;
+        return obj.py().detach(move || match admission {
+            ColumnImport::Standalone(options) => input.into_column(options),
+            ColumnImport::Caller(options, budget) => input.into_column_in_budget(options, budget),
+        }).map_err(pyerr);
     }
-    // Supplying a ChunkedArray as a table column only creates metadata.
-    // The stream importer budgets and materializes all its batches together.
-    if let Some(pa) = chunked_array_module(obj)? {
-        let fields = PyDict::new(obj.py());
-        fields.set_item("values", obj)?;
-        let table = pa.call_method1("table", (fields,))?;
-        let (_, mut columns, _) = frame_from_arrow_obj(&table, options)?;
-        return columns
-            .pop()
-            .ok_or_else(|| crate::errors::type_err("expected one Arrow column"));
-    }
-    Err(crate::errors::type_err(
+    let pa = chunked_array_module(obj)?.ok_or_else(|| crate::errors::type_err(
         "expected an object with __arrow_c_array__ or a pyarrow.ChunkedArray",
-    ))
+    ))?;
+    // Supplying a ChunkedArray as a table column creates metadata. Both cap
+    // modes import the same single-column stream and materialize its batches together.
+    let fields = PyDict::new(obj.py());
+    fields.set_item("values", obj)?;
+    let table = pa.call_method1("table", (fields,))?;
+    let stream = take_stream(&table)?;
+    obj.py().detach(move || {
+        // SAFETY: take_stream moved the valid stream out of its capsule under the GIL.
+        unsafe {
+            match admission {
+                ColumnImport::Standalone(options) => column_from_c_stream(stream, options),
+                ColumnImport::Caller(options, budget) => {
+                    column_from_c_stream_in_budget(stream, options, budget)
+                }
+            }
+        }
+    }).map_err(pyerr)
 }
 
 pub(crate) fn chunked_array_module<'py>(
@@ -240,14 +227,6 @@ pub(crate) fn arrow_materializes(dtype: &Bound<'_, PyAny>) -> PyResult<Materiali
     }
 }
 
-pub(crate) fn column_from_arrow_method(
-    method: &Bound<'_, PyAny>,
-    options: ImportOptions,
-) -> PyResult<Column> {
-    let input = arrow_input(method)?;
-    method.py().detach(|| input.into_column(options)).map_err(pyerr)
-}
-
 /// The Arrow array the `__arrow_c_array__` method `method` exports, taken out of its
 /// capsules and validated while holding the GIL, nothing of it materialized yet.
 pub(crate) fn arrow_input(method: &Bound<'_, PyAny>) -> PyResult<ArrowInput> {
@@ -292,20 +271,24 @@ pub(crate) fn frame_from_arrow_obj(
     obj: &Bound<'_, PyAny>,
     options: ImportOptions,
 ) -> PyResult<(Vec<String>, Vec<Column>, usize)> {
+    let stream = take_stream(obj)?;
+    // SAFETY: take_stream moved the valid stream out of its capsule under the GIL.
+    obj.py()
+        .detach(move || unsafe { frame_from_c_stream(stream, options) })
+        .map_err(pyerr)
+}
+
+fn take_stream(obj: &Bound<'_, PyAny>) -> PyResult<FFI_ArrowArrayStream> {
     let method = obj
         .getattr_opt("__arrow_c_stream__")?
         .ok_or_else(|| crate::errors::type_err("expected an object with __arrow_c_stream__"))?;
     let cap = method.call0()?.extract::<Bound<'_, PyCapsule>>()?;
     let ptr = capsule_pointer(&cap, STREAM_NAME)?;
-    // SAFETY: a valid, named `arrow_array_stream` capsule alive across this call
-    // while the GIL serializes capsule access; `take_c_stream` moves the struct
-    // out and leaves an empty (released) struct in the capsule.
+    // SAFETY: a valid, named capsule alive under the GIL. take_c_stream moves
+    // out the stream and leaves an empty (released) struct in the capsule.
     let stream = unsafe { take_c_stream(ptr) }.map_err(pyerr)?;
     drop(cap);
-    // SAFETY: `stream` is now exclusively owned and `Send`; `cap` is already empty.
-    obj.py()
-        .detach(move || unsafe { frame_from_c_stream(stream, options) })
-        .map_err(pyerr)
+    Ok(stream)
 }
 
 /// The `ArrowSchema` a consumer passes as `requested_schema`: an `arrow_schema`

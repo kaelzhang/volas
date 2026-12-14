@@ -8,7 +8,8 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use volas_compute::ring::{RingLayout, RingSnapshot, RingStep, RingTail};
 use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
-use volas_directive::exec::{capture, checkpoint_cached, execute_resume, validate_checkpoint_record, validate_state_record_by};
+use volas_directive::exec::{checkpoint_cached, execute_resume, validate_checkpoint_record, validate_state_record_by};
+use session::capture;
 use volas_directive::PreparedCache;
 use volas_directive::live::{CachePublication, CacheStates, Carried, Checkpoint, ComputedContinuation, LiveFrame};
 use volas_directive::{Ast, parse};
@@ -80,7 +81,7 @@ fn history(width: usize) -> DataFrame {
 
 fn cached(frame: DataFrame, node: &Ast, name: &str) -> LiveFrame {
     let mut frame = LiveFrame::new(frame).unwrap();
-    PreparedCache::prepare(&frame, node, name, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
+    PreparedCache::prepare_in(&frame, node, name, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame
 }
 
@@ -129,7 +130,7 @@ fn word_sessions_keep_two_committed_rows() {
         }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     }
     let step = |df: &mut LiveFrame, name: &str| {
-        df.advance_computed(name, |frame, session| {
+        df.advance_computed_in(name, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
             session.step_words(frame, |_, previous, _, trial| {
                 trial.copy_from_slice(previous);
                 Ok(Some(volas_core::Scalar::F64(2.0)))
@@ -163,7 +164,7 @@ fn word_sessions_keep_two_committed_rows() {
     );
     let codec = volas_compute::resume::IndicatorCodec::new(kernel, Default::default()).unwrap();
     let mut layouts = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let payload = layouts.iter().map(|layout| layout.live_bytes().unwrap()).sum::<u128>();
     let ring_bytes = ring.computed_state_bytes("rolling");
     assert!((payload..=payload + 512).contains(&ring_bytes), "{ring_bytes} bytes for {payload} bytes of ring words");
@@ -191,7 +192,7 @@ fn wide_atr_installs_both_rows_in_one_live_session() {
     let name = "atr:64";
     let node = parse(name).unwrap().as_ref().clone();
     let raw = bars(0..128);
-    let (_, last, before, _) = volas_directive::exec::execute_for_cache(&raw, &node, Default::default()).unwrap();
+    let (_, last, before, _) = session::execute_for_cache(&raw, &node, Default::default()).unwrap();
     let mut frame = cached(raw, &node, name);
     let session = frame.computed_resume_buffer(name).unwrap();
     assert!(session.words().is_none());
@@ -304,7 +305,7 @@ fn steady_updates_do_not_copy_window_width() {
             restored.compact_to(width + 12, &mut MemoryBudget::host_default()).unwrap();
             assert_endpoints(&frame, &restored);
             let state = endpoints(&frame).state.unwrap();
-            let point = Checkpoint::with_state(state.binding, volas_compute::StateWords::from_vec_in(state.words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+            let point = Checkpoint::with_state_in(state.binding, volas_compute::StateWords::from_vec_in(state.words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             assert!(validate_checkpoint_record(&node, &point.binding().key,
                 Default::default(), point.binding().history_start, &point).is_ok());
             for target in [&mut frame, &mut restored] {
@@ -320,7 +321,7 @@ fn steady_updates_do_not_copy_window_width() {
             if case == 0 {
                 let mut replayed_frame = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
                 let last_row = replayed_frame.height() - 1;
-                replayed_frame.set_computed_checkpoint(&expression, Ok(point)).unwrap();
+                replayed_frame.set_computed_checkpoint(&expression, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
                 replayed_frame.replay_cached(&expression, &node, (last_row, replayed_frame.height(), 0), None, &mut MemoryBudget::host_default()).unwrap();
                 assert_eq!(replayed_frame.frame().column(&expression).unwrap().get_f64(last_row).to_bits(), value.unwrap().to_bits());
                 assert_eq!(bits(&endpoints(&replayed_frame).state.unwrap().words), bits(&recorded.words));
@@ -335,7 +336,7 @@ fn steady_updates_do_not_copy_window_width() {
     }
 
     // The final expression declines after the supported child has staged its row.
-    let expression = "minmax.max:2@(ma:32)";
+    let expression = "midpoint:2@(ma:32)";
     let node = parse(expression).unwrap().as_ref().clone();
     let mut frame = cached(history(32), &node, expression);
     frame.append_rows(&input(vec![36.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -365,7 +366,7 @@ fn transactional_ring_preserves_its_endpoints() {
         step: impl FnOnce(&mut RingStep<'_>, usize) -> Result<Option<f64>>,
         fail: bool,
     ) -> Result<Option<volas_core::Scalar>> {
-        frame.advance_computed("probe", |frame, session| {
+        frame.advance_computed_in("probe", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
             session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
                 assert!(allow_decode, "a live source reopens from its logical spans");
                 seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
@@ -400,7 +401,7 @@ fn transactional_ring_preserves_its_endpoints() {
     }, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&input(vec![5.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let frozen = endpoints(&frame);
-    let malformed = frame.advance_computed("probe", |frame, session| {
+    let malformed = frame.advance_computed_in("probe", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_ring_words(frame, &[LAYOUT], 2, |words, seeds| {
             seeds[0].tails[0] = Some(RingTail::from_snapshot(words, &[3.0]).unwrap());
                 seeds[0].positions = &[0.0, 1.0];

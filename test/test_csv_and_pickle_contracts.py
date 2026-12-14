@@ -1,4 +1,4 @@
-"""Contracts for Python ingest/export, heap pricing, error mapping, and pickle admission."""
+"""Pickle state validation, NumPy import and export, and exception mapping."""
 
 import os
 import pickle

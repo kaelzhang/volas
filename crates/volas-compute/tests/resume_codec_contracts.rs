@@ -1,5 +1,4 @@
-//! Regression tests for compute-resume public contracts, ring rollback,
-//! single-pass fallible checkpoint decoding, and workspace scratch pricing.
+//! Checkpoint restoration, continuation, ring rollback, and workspace admission.
 
 use volas_compute::metadata::{
     indicator_scratch_bytes, KdjLine, MaStage, RecursivePpo, SmoothingCodec,
@@ -58,8 +57,8 @@ fn recursive_ppo_is_variable_width_and_captures_and_resumes_cleanly() {
     assert_eq!(pass.after.len(), codec.state_words_for_prefix(10).unwrap());
 
     // Single-pass fallible decode and continuation must match fresh row-by-row stepping.
-    let mut budget = MemoryBudget::with_cap(Some(1 << 20));
-    let mut decoded = codec.decode_state(&pass.after, &mut budget).unwrap();
+    let budget = MemoryBudget::with_cap(Some(1 << 20));
+    let mut decoded = codec.restore(&pass.after, &budget.workspace("indicator checkpoint")).unwrap();
     let step = codec
         .advance_row(&mut decoded, 10, &[Some(112.5)], codec.clock(), &ws)
         .unwrap();
@@ -69,8 +68,118 @@ fn recursive_ppo_is_variable_width_and_captures_and_resumes_cleanly() {
     assert!(val.is_finite());
 }
 
+fn price_block(block: i32, exponent: i32) -> f64 {
+    let significand = 0x001a_5a5a_5a5a_5a5b_u64 ^ ((block as u64) << 7);
+    significand as f64 * 2.0_f64.powi(exponent - 52)
+}
+
+fn ascending_binades() -> Vec<f64> {
+    let floor = 2.0_f64.powi(-400);
+    let mut prices = vec![floor, floor + 2.0_f64.powi(-452)];
+    prices.extend((0..16).map(|block| price_block(block, -399 + 53 * block)));
+    prices
+}
+
+fn alternating_binades() -> Vec<f64> {
+    let mut prices = vec![0.0];
+    for block in 0..16 {
+        prices.extend([price_block(block, 399 - 53 * block), 0.0]);
+    }
+    let floor = 2.0_f64.powi(-400);
+    let next = floor + 2.0_f64.powi(-452);
+    prices.extend([floor, next]);
+    prices.resize(40, next);
+    prices.push(1.0);
+    prices
+}
+
+fn naive_kama(prices: &[f64], period: usize) -> f64 {
+    let mut average = prices[period - 1];
+    for window in prices.windows(period + 1) {
+        let change = (window[period] - window[0]).abs();
+        let volatility: f64 = window.windows(2).map(|pair| (pair[1] - pair[0]).abs()).sum();
+        let efficiency = if volatility == 0.0 { 1.0 } else { (change / volatility).min(1.0) };
+        let alpha = (2.0 / 31.0 + efficiency * (2.0 / 3.0 - 2.0 / 31.0)).powi(2);
+        average += alpha * (window[period] - average);
+    }
+    average
+}
+
 #[test]
-fn decode_state_rejects_malformed_words_without_panicking() {
+fn recursive_ppo_column_recovers_kama_windows_spanning_many_binades() {
+    for (period, mut prices) in [(17, ascending_binades()), (40, alternating_binades())] {
+        // The complete windows have at least 17 nonoverlapping difference components.
+        // The zero tail also drives the fast recurrence below the ordinary decay band.
+        prices.resize(prices.len() + 4000, 0.0);
+        let codec = IndicatorCodec::new(
+            IndicatorKernel::RecursivePpo(RecursivePpo::new(2, period, 6).unwrap()),
+            IndicatorOptions::default(),
+        ).unwrap();
+        let input = Column::f64(prices.clone());
+        let output = codec.column(&[&input], 0, &mut MemoryBudget::with_cap(Some(1 << 20))).unwrap();
+        assert_eq!(output.len(), prices.len());
+        assert!((0..period).all(|row| !output.is_valid(row)));
+        for row in period..period + 8 {
+            let fast = naive_kama(&prices[..=row], 2);
+            let slow = naive_kama(&prices[..=row], period);
+            let expected = (fast - slow) / slow * 100.0;
+            let actual = output.get_f64(row);
+            assert!(output.is_valid(row));
+            assert!((actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+                "period {period}, row {row}: got {actual}, expected {expected}");
+        }
+
+        // The borrowed F64 input needs no gather buffer. Two dense result lines
+        // and the workspace owner fit exactly, leaving no room during the slow pass.
+        let cap = 2 * prices.len() as u128 * size_of::<f64>() as u128 + AdmittedWorkspace::owner_bytes();
+        let mut budget = MemoryBudget::with_cap(Some(cap as u64));
+        let error = codec.column(&[&input], 0, &mut budget).unwrap_err();
+        assert!(matches!(&error, VolasError::Memory(message) if message.contains("KAMA volatility")),
+            "period {period}: {error}");
+        assert_eq!(budget.committed(), 0);
+    }
+}
+
+#[test]
+fn recursive_ppo_scaled_kama_seed_reports_spill_exhaustion() {
+    let period = 36;
+    let ppo = RecursivePpo::new(2, period, 6).unwrap();
+    // Returning to zero after each isolated price prevents the volatility sum
+    // from telescoping into a single difference.
+    let mut prices = (0..18).flat_map(|block| [0.0, price_block(block, -500 + 53 * block)])
+        .collect::<Vec<_>>();
+    prices.push(2.0_f64.powi(-1000));
+
+    // Per KAMA stage: one count, three kernel words and period + 2 prices.
+    // PPO additionally carries two scale words for each stage.
+    let words = (2 + 6) + (period + 6) + 4;
+    let cap = 2 * words as u128 * size_of::<f64>() as u128;
+    let tight = workspace(cap);
+    assert!(ppo.state(&prices[..period], 0, &tight).unwrap().is_some());
+    let error = ppo.state(&prices, 0, &tight).unwrap_err();
+    assert!(matches!(&error, VolasError::Memory(message) if message.contains("PPO stage recovery")),
+        "{error}");
+    assert!(ppo.state(&prices, 0, &workspace(1 << 20)).unwrap().is_some());
+}
+
+#[test]
+fn ring_capacity_arithmetic_reports_overflow() {
+    let cases = [
+        RingLayout { reach: usize::MAX, slots: 1, kernel_words: 1 },
+        RingLayout { reach: 1, slots: 1, kernel_words: usize::MAX },
+    ];
+    for layout in cases {
+        assert!(matches!(layout.live_bytes(), Err(VolasError::Overflow(_))));
+        assert!(matches!(RingBuffer::required_bytes(&[layout]), Err(VolasError::Overflow(_))));
+    }
+
+    let node = RingLayout { reach: usize::MAX / 3, slots: 0, kernel_words: 0 };
+    assert!(node.live_bytes().is_ok());
+    assert!(matches!(RingBuffer::required_bytes(&[node; 2]), Err(VolasError::Overflow(_))));
+}
+
+#[test]
+fn restore_rejects_malformed_words_without_panicking() {
     let ws = workspace(1 << 20);
     let prices = Column::f64((0..12).map(|i| 100.0 + (i as f64) * 1.25).collect());
     let options = IndicatorOptions::default();
@@ -91,22 +200,22 @@ fn decode_state_rejects_malformed_words_without_panicking() {
     ];
 
     for (codec, inputs) in &cases {
-        let mut budget = MemoryBudget::with_cap(Some(1 << 20));
+        let budget = MemoryBudget::with_cap(Some(1 << 20));
         // Empty and truncated slices must return Err, never panic.
-        assert!(codec.decode_state(&[], &mut budget).is_err());
-        assert!(codec.decode_state(&[0.0; 4], &mut budget).is_err());
+        assert!(codec.restore(&[], &budget.workspace("indicator checkpoint")).is_err());
+        assert!(codec.restore(&[0.0; 4], &budget.workspace("indicator checkpoint")).is_err());
 
         let state = codec.capture(inputs, 0, 0..8, &ws).unwrap();
         let mut words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut words).unwrap();
 
         // Valid round-trip succeeds.
-        assert!(codec.decode_state(&words, &mut budget).is_ok());
+        assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_ok());
 
         // Corrupted schema word returns Err.
         let mut bad_schema = words.clone();
         bad_schema[0] = -1.0;
-        assert!(codec.decode_state(&bad_schema, &mut budget).is_err());
+        assert!(codec.restore(&bad_schema, &budget.workspace("indicator checkpoint")).is_err());
 
         // Negative zero injected into integer/count slots returns Err.
         let mut neg_zero = words.clone();
@@ -116,11 +225,11 @@ fn decode_state_rejects_malformed_words_without_panicking() {
                 break;
             }
         }
-        assert!(codec.decode_state(&neg_zero, &mut budget).is_err());
+        assert!(codec.restore(&neg_zero, &budget.workspace("indicator checkpoint")).is_err());
 
         // NaN payload injected across the whole slice returns Err.
         let all_nan = vec![f64::NAN; words.len()];
-        assert!(codec.decode_state(&all_nan, &mut budget).is_err());
+        assert!(codec.restore(&all_nan, &budget.workspace("indicator checkpoint")).is_err());
     }
 }
 

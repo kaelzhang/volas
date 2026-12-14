@@ -1,4 +1,4 @@
-"""Systematic audit — metadata (meta) + Row: identity / shape / copy / equals / repr.
+"""Frame and Row metadata, copy semantics, equality, and representation.
 
 These are the metadata and presentation surface: shape/columns/dtype, the
 copy & equals identity laws (copy isolation/equals), rename, is_computed (directive vs plain
@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 
 # --- shape / columns / dtype / index ---------------------------------------

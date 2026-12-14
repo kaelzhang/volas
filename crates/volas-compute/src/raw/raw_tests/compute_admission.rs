@@ -277,10 +277,15 @@ fn sma_values_need_no_absolute_position() {
     let opt = prop_options();
     let ws = crate::raw::codec_test_support::workspace();
     let codec = IndicatorCodec::new(IndicatorKernel::MovingAverage(ind::MaStage::new(2, 0).unwrap()), opt).unwrap();
-    for data in [[2.0, 4.0, 6.0, 8.0], [2.0, f64::NAN, 6.0, 8.0]] {
+    for (data, expected) in [
+        ([2.0, 4.0, 6.0, 8.0], [f64::NAN, 3.0, 5.0, 7.0]),
+        ([2.0, f64::NAN, 6.0, 8.0], [f64::NAN, f64::NAN, f64::NAN, 7.0]),
+    ] {
         let dc = col(&data);
         let ref_vals = values(kprod::sma(&dc, 2, 0, opt, &mut budget()).unwrap());
-        assert_eq!(bits(&kernels::sma_pass(&data, 2, value_only_origin, &ws).unwrap()), bits(&ref_vals));
+        let actual = kernels::sma_pass(&data, 2, &ws).unwrap();
+        assert_eq!(bits(&actual), bits(&expected));
+        assert_eq!(bits(&actual), bits(&ref_vals));
         assert!(kprod::sma(&dc, 2, value_only_origin, opt, &mut budget()).is_err());
         assert!(codec.capture_pass(&[&dc], value_only_origin, 0..4, &[], &ws).is_err());
     }
@@ -313,7 +318,7 @@ fn dpo_values_need_no_absolute_position() {
 fn accbands_zero_period_stays_missing_after_an_overflowing_edge() {
     // High = 2·low, so the upper edge is 7/3 times high and overflows.
     let out = ind::accbands_band_pass(
-        &[f64::MAX], &[f64::MAX / 2.0], 0, 0, true, false,
+        &[f64::MAX], &[f64::MAX / 2.0], 0, true, false,
         &crate::raw::codec_test_support::workspace(),
     ).unwrap();
     assert_eq!(bits(&out), [f64::NAN.to_bits()]);

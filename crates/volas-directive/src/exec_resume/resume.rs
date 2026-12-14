@@ -83,7 +83,7 @@ pub(crate) fn execute_resume_in(
     )?;
     scope.charge_persistent(
         values.len(),
-        values.storage_bytes() + super::history::checkpoint_bytes(&point),
+        values.allocated_bytes() + super::history::checkpoint_bytes(&point),
         "directive continuation result",
     )?;
     scope.commit();
@@ -133,7 +133,7 @@ mod tests {
                 open[i] = f64::NAN;
             }
             let df = frame(open);
-            let state = super::super::capture(&df, &node, 20, options).unwrap().unwrap();
+            let state = crate::session_fixtures::capture(&df, &node, 20, options).unwrap().unwrap();
             let mut budget = MemoryBudget::host_default();
             let (tail, next) = execute_resume(&df, &node, &state, 20..49, 0, options, &mut budget).unwrap().unwrap();
             let (final_row, last) = execute_resume(&df, &node, &next, 49..50, 0, options, &mut budget).unwrap().unwrap();
@@ -163,7 +163,7 @@ mod tests {
             .chain((0..32).map(|i| (i % 2 == 0).then_some(i + 32)));
         let df = DataFrame::new(vec!["open".into()], vec![Column::i64_from_options(cells)], None).unwrap();
         let options = IndicatorOptions::default();
-        let state = super::super::capture(&df, &node, 4, options).unwrap().unwrap();
+        let state = crate::session_fixtures::capture(&df, &node, 4, options).unwrap().unwrap();
         let mut budget = MemoryBudget::with_cap(Some((100 * size_of::<f64>()) as u64));
         let result = execute_resume(&df, &node, &state, 4..36, 0, options, &mut budget);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
@@ -179,13 +179,12 @@ mod tests {
         let options = IndicatorOptions::default();
         for text in ["rsi:3@open", "rsi:3@open > 50"] {
             let node = crate::parse(text).unwrap();
-            let state = super::super::capture(&source, &node, 30, options).unwrap().unwrap();
+            let state = crate::session_fixtures::capture(&source, &node, 30, options).unwrap().unwrap();
             let mut words = state.state.as_deref().unwrap().to_vec();
             words.push(0.0);
-            let invalid = Checkpoint::with_state(
+            let invalid = Checkpoint::with_state_in(
                 state.binding().clone(),
-                volas_compute::StateWords::from_vec_in(words.clone(), &mut MemoryBudget::host_default()).unwrap(),
-            ).unwrap();
+                volas_compute::StateWords::from_vec_in(words.clone(), &mut MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             let mut budget = MemoryBudget::host_default();
             assert!(execute_resume(&source, &node, &invalid, 30..source.height(), 0, options, &mut budget).unwrap().is_none());
             assert_eq!(invalid.state.as_deref().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -199,7 +198,7 @@ mod tests {
         let node = crate::parse("ma:2@open").unwrap();
         let df = frame(vec![1.0, 2.0, 3.0]);
         let options = IndicatorOptions::default();
-        let point = super::super::capture(&df, &node, 2, options).unwrap().unwrap();
+        let point = crate::session_fixtures::capture(&df, &node, 2, options).unwrap().unwrap();
         let prior = point.state.as_deref().unwrap().to_vec();
         let mut budget = MemoryBudget::with_cap(Some(size_of_val(prior.as_slice()) as u64));
         let result = execute_resume(&df, &node, &point, 2..3, 0, options, &mut budget);
@@ -214,7 +213,7 @@ mod tests {
         let close = [2.0, 3.0, 1.0, 4.0, 4.5, 3.5, 4.0, 5.0];
         let df = frame(close.to_vec());
         let options = IndicatorOptions::default();
-        let point = super::super::capture(&df, &node, 7, options).unwrap().unwrap();
+        let point = crate::session_fixtures::capture(&df, &node, 7, options).unwrap().unwrap();
         let mut budget = MemoryBudget::with_cap(Some((5 * size_of::<f64>()) as u64));
         let result = execute_resume(&df, &node, &point, 7..8, 0, options, &mut budget);
         assert!(matches!(result, Err(volas_core::VolasError::Memory(_))), "{result:?}");
@@ -228,7 +227,7 @@ mod tests {
         let source = frame(vec![1.0]);
         let node = crate::parse("ma:2@open").unwrap();
         let options = IndicatorOptions::default();
-        let point = super::super::capture(&source, &node, 1, options).unwrap().unwrap();
+        let point = crate::session_fixtures::capture(&source, &node, 1, options).unwrap().unwrap();
         let mut budget = MemoryBudget::host_default();
         assert!(execute_resume(&df, &node, &point, 0..(1usize << 53), 0, options, &mut budget).is_err());
         assert_eq!(budget.committed(), 0);

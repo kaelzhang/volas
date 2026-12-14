@@ -1,5 +1,6 @@
 use crate::exec::execute;
-use crate::exec_resume::{capture, execute_resume, execute_with_states};
+use crate::exec_resume::{execute_resume, execute_with_states};
+use crate::session_fixtures::capture;
 use crate::frame_runtime::{advance_cached_in_budget, PreparedCache};
 use crate::live::LiveFrame;
 use crate::{parse, Ast};
@@ -106,9 +107,9 @@ fn trima_signal_preserves_bits_with_linear_window_work() {
     );
 
     let mut cached = LiveFrame::new(prices(&data[..CUT])).unwrap();
-    PreparedCache::prepare(&cached, &node, NAME, 0, options)
+    PreparedCache::prepare_in(&cached, &node, NAME, 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut cached)
+        .publish_in(&mut cached, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let (_, reads) = measure_projection_reads(|| {
         for (row, &value) in data.iter().enumerate().skip(CUT) {

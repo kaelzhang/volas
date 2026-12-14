@@ -194,18 +194,18 @@ pub fn trima_workset(
 
 volas_numeric::fma_dispatch! {
 /// Fused TRIMA batch pass admitted under `workspace`.
-pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
         return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
     }
     if period == 1 {
-        return kernels::sma_pass(data, 1, origin, workspace);
+        return kernels::sma_pass(data, 1, workspace);
     }
     // Skip a leading-NaN warm-up prefix (see `wma`).
     let start = data.iter().position(|x| !x.is_nan()).unwrap_or(n);
     if start > 0 {
-        let sub = trima_pass(&data[start..], period, origin + start, workspace)?;
+        let sub = trima_pass(&data[start..], period, workspace)?;
         let mut out = workspace.alloc_vec(n, sub.capacity() as u128 * 8)?;
         out.resize(start, f64::NAN);
         out.extend(sub);
@@ -318,20 +318,19 @@ pub fn trima_pass(data: &[f64], period: usize, origin: usize, workspace: &Admitt
     drop(out);
     // Re-run the reference composition with guarded mean read-outs. Both SMAs
     // are window-local, so a missing row only reaches windows that hold it.
-    trima_composed(data, period, origin, workspace)
+    trima_composed(data, period, workspace)
 }
 }
 
 fn trima_composed(
     data: &[f64],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> VolasResult<Vec<f64>> {
     let (a, b) = trima_windows(period);
-    let inner = kernels::sma_pass(data, a, origin, workspace)?;
+    let inner = kernels::sma_pass(data, a, workspace)?;
     let resident = inner.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = kernels::sma_internal_pass(&inner, b, origin, &workspace.with_resident(resident))?;
+    let mut out = kernels::sma_internal_pass(&inner, b, &workspace.with_resident(resident))?;
     TrimaNumerator::new().project_rows(data, period, 0..data.len(), &mut out);
     Ok(out)
 }

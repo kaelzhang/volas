@@ -450,6 +450,10 @@ pub(crate) fn dtype_kind(v: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
         return Ok(Some(NumpyKind::of_dtype(&dtype)));
     }
     let Some(dtype) = v.getattr_opt("dtype")? else { return Ok(None) };
+    dtype_attr_kind(&dtype)
+}
+
+fn dtype_attr_kind(dtype: &Bound<'_, PyAny>) -> PyResult<Option<NumpyKind>> {
     let Some(kind) = dtype.getattr_opt("kind")? else { return Ok(None) };
     Ok(match kind.cast::<PyString>().ok().map(|kind| kind.to_str().map(str::as_bytes)).transpose()? {
         Some(&[kind]) => Some(NumpyKind::of(kind)),
@@ -474,26 +478,21 @@ pub(crate) fn is_arrow_uint64(
     types.call_method1("is_uint64", (&current,))?.is_truthy()
 }
 
-/// Whether `v`'s `dtype` is an unsigned 64-bit integer dtype (NumPy `uint64`, pandas
-/// `UInt64Dtype`, or PyArrow `uint64` / `dictionary<..., uint64>`).
-pub(crate) fn is_uint64_dtype(v: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if let Some(dtype) = numpy_dtype(v)? {
-        return Ok(NumpyKind::of_dtype(&dtype) == NumpyKind::Unsigned && dtype.itemsize() == 8);
+/// Whether a declared dtype holds unsigned 64-bit integers, including pandas
+/// nullable integers and Arrow dictionary values.
+pub(crate) fn is_uint64_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Ok(descr) = dtype.cast::<PyArrayDescr>() {
+        return Ok(NumpyKind::of_dtype(descr) == NumpyKind::Unsigned && descr.itemsize() == 8);
     }
-    let Some(dtype) = v.getattr_opt("dtype")? else {
-        return Ok(false);
-    };
-    if dtype_kind(v)? == Some(NumpyKind::Unsigned) {
+    if dtype_attr_kind(dtype)? == Some(NumpyKind::Unsigned) {
         if let Some(itemsize) = dtype.getattr_opt("itemsize")? {
-            if let Ok(int_obj) = itemsize.cast::<PyInt>() {
-                if matches!(py_int_range(int_obj), PyIntRange::Exact(8)) {
-                    return Ok(true);
-                }
+            if itemsize.cast::<PyInt>().is_ok_and(|n| matches!(py_int_range(n), PyIntRange::Exact(8))) {
+                return Ok(true);
             }
         }
     }
     if let Some(pa_dt) = dtype.getattr_opt("pyarrow_dtype")? {
-        if let Some(pa) = loaded_module(v.py(), "pyarrow")? {
+        if let Some(pa) = loaded_module(dtype.py(), "pyarrow")? {
             return is_arrow_uint64(&pa, &pa_dt);
         }
     }

@@ -138,7 +138,7 @@ impl Column {
         let mut counts = admitted.alloc_vec::<i64>(cnt_slot, n)?;
         for &(_, count, _) in &records {
             counts
-                .push(i64::try_from(count).map_err(|_| crate::materialization::capacity_error())?);
+                .push(i64::try_from(count).map_err(|_| crate::materialization::capacity_overflow("top counts"))?);
         }
         admitted.finish();
         scope.commit();
@@ -657,7 +657,7 @@ fn is_unique_typed<K: Eq + std::hash::Hash + Copy>(
 }
 
 #[cfg(test)]
-mod tests_budget_regressions {
+mod tests_order_admission {
     use super::*;
 
     #[test]

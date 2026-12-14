@@ -5,11 +5,11 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use volas_compute::ring::{RingLayout, RingSnapshot};
-use volas_core::materialization::MemoryBudget;
+use volas_core::materialization::{MaterializationPlan, MemoryBudget};
 use volas_core::{Column, DataFrame, Scalar, VolasError};
 use volas_directive::live::{
     Anchors, CachePublication, CacheStates, Checkpoint, CheckpointBinding, CheckpointPhase,
-    CheckpointRef, History, LiveFrame, Reach, SourceGeneration, StateBuffer,
+    History, LiveFrame, Reach, SourceGeneration, StateBuffer,
 };
 use volas_directive::{parse, Ast};
 
@@ -60,7 +60,7 @@ fn binding(frame: &LiveFrame, name: &str, since: usize, at: usize) -> Checkpoint
 }
 
 fn state_at(frame: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoint {
-    Checkpoint::with_state(binding(frame, name, 0, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding(frame, name, 0, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn anchor_binding(at: usize) -> CheckpointBinding {
@@ -121,7 +121,7 @@ fn make_ring_buffer(count: usize, value: f64) -> StateBuffer {
         kernel_words: count,
     }];
     frame
-        .advance_computed("ema", |df, session| {
+        .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |df, session| {
             session
                 .step_ring_words(
                     df,
@@ -249,8 +249,7 @@ fn failed_checkpoint_header_allocation_does_not_replace_the_old_checkpoint() {
     frame
         .set_computed_checkpoint(
             "ema",
-            Ok(Checkpoint::with_raw(binding(&frame, "ema", 0, 0), Vec::new()).unwrap()),
-        )
+            Ok(Checkpoint::with_raw_in(binding(&frame, "ema", 0, 0), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let checkpoint = state_at(&frame, "ema", 2, vec![-0.0]);
 
@@ -258,7 +257,7 @@ fn failed_checkpoint_header_allocation_does_not_replace_the_old_checkpoint() {
         fail_at: 1,
         ..Allocations::default()
     });
-    let result = frame.set_computed_checkpoint("ema", Ok(checkpoint));
+    let result = frame.set_computed_checkpoint("ema", Ok(checkpoint), &mut volas_core::MemoryBudget::host_default());
     ALLOCATIONS.set(Allocations::default());
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert_eq!(frame.computed_checkpoint("ema").unwrap().at, 0);
@@ -273,16 +272,15 @@ fn failed_anchor_reservations_do_not_commit_values_or_the_directory() {
         .unwrap();
         install_ema(&mut frame, Column::f64(vec![2.0; 4]), [None, None]);
         frame
-            .keep_computed_anchors(
+            .keep_computed_anchors_in(
                 "ema",
-                vec![Checkpoint::with_raw(binding(&frame, "ema", 0, 0), Vec::new()).unwrap()],
-            )
+                vec![Checkpoint::with_raw_in(binding(&frame, "ema", 0, 0), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap()], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         frame
     };
     let new_anchors = |frame: &LiveFrame| {
         [1, 2]
-            .map(|at| Checkpoint::with_raw(binding(frame, "ema", 0, at), Vec::new()).unwrap())
+            .map(|at| Checkpoint::with_raw_in(binding(frame, "ema", 0, at), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap())
             .to_vec()
     };
     let tail = Column::f64(vec![9.0]);
@@ -368,13 +366,12 @@ fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
     )
     .unwrap();
     install_ema(&mut frame, Column::f64(vec![2.0; 4]), [None, None]);
-    let point = Checkpoint::with_raw(
+    let point = Checkpoint::with_raw_in(
         binding(&frame, "ema", 0, 0),
-        vec![("close".into(), Column::f64(vec![2.0]))],
-    )
+        vec![("close".into(), Column::f64(vec![2.0]))], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     frame
-        .set_computed_pending("ema", Some(point.clone()))
+        .set_computed_pending("ema", Some(point.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let alias = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
 
@@ -424,13 +421,13 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
-        frame.copy_computed_checkpoint_words("ema").unwrap(),
+        frame.copy_computed_checkpoint_words_in("ema", &mut volas_core::MemoryBudget::host_default()).unwrap(),
         Some(vec![2.0])
     );
     let bar = DataFrame::new(vec!["close".into()], vec![Column::f64(vec![3.0])], None).unwrap();
     frame.append_folded(&bar, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let step = frame
-        .advance_computed("ema", |df, session| {
+        .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |df, session| {
             session
                 .step_words(df, |_, previous, _, next| {
                     assert_eq!(previous, [1.0]);
@@ -446,7 +443,7 @@ fn a_cached_word_step_snapshots_the_live_state_until_publication() {
         &[2.0, 3.0]
     );
     assert_eq!(
-        frame.copy_computed_checkpoint_words("ema").unwrap(),
+        frame.copy_computed_checkpoint_words_in("ema", &mut volas_core::MemoryBudget::host_default()).unwrap(),
         Some(vec![3.0])
     );
 }
@@ -481,7 +478,7 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
         },
      &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))));
-    frame.set_computed_pending("unknown", None).unwrap();
+    frame.set_computed_pending("unknown", None, &mut volas_core::MemoryBudget::host_default()).unwrap();
     ALLOCATIONS.set(Allocations {
         fail_at: 1,
         ..Allocations::default()
@@ -493,35 +490,33 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
 }
 
 #[test]
-fn shared_raw_anchor_copy_failure_keeps_the_open_bank_and_index() {
+fn a_refused_directory_growth_preserves_the_shared_raw_anchor() {
     let anchors = Anchors::default();
     anchors
-        .keep(
-            Checkpoint::with_raw(
+        .keep_all_in(vec![
+            Checkpoint::with_raw_in(
                 anchor_binding(0),
-                vec![("close".into(), Column::f64(vec![2.0]))],
-            )
-            .unwrap(),
-        )
+                vec![("close".into(), Column::f64(vec![2.0]))], &mut volas_core::MemoryBudget::host_default())
+            .unwrap()], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    let next = CheckpointRef::try_from(
-        Checkpoint::with_raw(
+    let held = anchors.nearest(0).unwrap();
+    let next = Checkpoint::with_raw_in(
             anchor_binding(1),
-            vec![("close".into(), Column::f64(vec![2.0, 3.0]))],
-        )
-        .unwrap(),
-    )
-    .unwrap();
+            vec![("close".into(), Column::f64(vec![2.0, 3.0]))], &mut volas_core::MemoryBudget::host_default())
+        .unwrap();
+    let points = vec![next.clone()];
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let _session = volas_core::materialization::MemoryReservation::try_reserve(&mut budget, 1, 0, "anchor session").unwrap();
     ALLOCATIONS.set(Allocations {
-        fail_at: 4,
+        fail_at: 3,
         ..Allocations::default()
     });
-    let result = anchors.keep(next.clone());
+    let result = anchors.keep_all_in(points, &mut budget);
     ALLOCATIONS.set(Allocations::default());
     assert!(matches!(result, Err(VolasError::Memory(_))));
-    assert_eq!(anchors.nearest(1).unwrap().at, 0);
-    anchors.keep(next.clone()).unwrap();
-    assert_eq!(*anchors.nearest(1).unwrap(), *next);
+    assert!(std::ptr::eq(&*anchors.nearest(1).unwrap(), &*held));
+    anchors.keep_all_in(vec![next.clone()], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    assert_eq!(*anchors.nearest(1).unwrap(), next);
 }
 
 #[test]
@@ -546,13 +541,23 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
         next[0] += 1.0;
         Ok(Some(Scalar::F64(next[0])))
     };
-    // Every fault injection starts with the same cold thread-local scratch pool.
+    let workspace = || {
+        let mut budget = MemoryBudget::host_default();
+        let mut plan = MaterializationPlan::new("cache step fixture", 1);
+        let slot = plan.push_workspace(0, 8192);
+        let mut scope = budget.scope();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        let workspace = admitted.workspace(slot).unwrap();
+        admitted.finish();
+        workspace
+    };
     let steps = std::thread::spawn(move || {
         let (mut measured, _held) = make();
+        let workspace = workspace();
         ALLOCATIONS.set(Allocations::default());
         assert_eq!(
             measured
-                .advance_computed("ema", |df, s| s.step_words(df, step).map(drop))
+                .advance_computed_in("ema", &workspace, |df, s| s.step_words(df, step).map(drop))
                 .unwrap(),
             Some(Scalar::F64(3.0))
         );
@@ -568,11 +573,12 @@ fn a_refused_word_session_copy_keeps_the_cached_column() {
         std::thread::spawn(move || {
             let (mut frame, held) = make();
             let before = format!("{:?}", frame.continuation().unwrap());
+            let workspace = workspace();
             ALLOCATIONS.set(Allocations {
                 fail_at,
                 ..Allocations::default()
             });
-            let result = frame.advance_computed("ema", |df, s| s.step_words(df, step).map(drop));
+            let result = frame.advance_computed_in("ema", &workspace, |df, s| s.step_words(df, step).map(drop));
             ALLOCATIONS.set(Allocations::default());
             assert!(
                 matches!(result, Err(VolasError::Memory(_))),

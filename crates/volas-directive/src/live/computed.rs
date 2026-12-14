@@ -33,54 +33,51 @@ impl ComputedMeta {
 
     pub(super) fn retained_bytes(&self) -> u128 {
         self.state_bytes()
-            .saturating_add(self.checkpoint.as_ref().map_or(0, |cp| cp.retained_bytes()))
-            .saturating_add(self.pending.as_ref().map_or(0, |cp| cp.retained_bytes()))
-            .saturating_add(self.anchors.retained_bytes())
+            .saturating_add(self.checkpoint_bytes(None))
+            .saturating_add(self.state_bindings.as_ref().map_or(0, |_| super::state_binding::STATE_PROOF_BYTES))
     }
 
     pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
-        let mut owned = if self.anchors.forked_state & Anchors::FORKED_ENDPOINTS != 0 {
-            0
-        } else {
-            match (self.state.as_ref(), self.state_before_last.as_ref()) {
-                (Some(a), Some(b)) if a.same_allocation(b) => a.charged_state_bytes(budget),
-                (Some(a), Some(b)) => a
-                    .charged_state_bytes(budget)
-                    .saturating_add(b.charged_state_bytes(budget)),
-                (Some(a), None) | (None, Some(a)) => a.charged_state_bytes(budget),
-                (None, None) => 0,
-            }
+        let endpoints = match (self.state.as_ref(), self.state_before_last.as_ref()) {
+            (Some(a), Some(b)) if a.same_allocation(b) => a.charged_state_bytes(budget),
+            (Some(a), Some(b)) => a
+                .charged_state_bytes(budget)
+                .saturating_add(b.charged_state_bytes(budget)),
+            (Some(a), None) | (None, Some(a)) => a.charged_state_bytes(budget),
+            (None, None) => 0,
         };
-        if self.anchors.forked_state & Anchors::FORKED_CHECKPOINTS == 0 {
-            if let Some(cp) = &self.checkpoint {
-                owned = owned.saturating_add(cp.charged_state_bytes(budget));
-            }
-            if let Some(cp) = &self.pending {
-                owned = owned.saturating_add(cp.charged_state_bytes(budget));
-            }
-        }
-        if self.anchors.forked_state & Anchors::FORKED_ANCHORS == 0 {
-            owned = owned.saturating_add(self.anchors.charged_state_bytes(budget));
-        }
-        owned
+        endpoints.saturating_add(self.checkpoint_bytes(Some(budget)))
     }
 
-    /// Invariant: `self.first_present` is always `None` or `Some(at)` with `at >= self.since`.
+    pub(super) fn mark_forked(&mut self) {
+        for state in self.state.iter_mut().chain(&mut self.state_before_last) {
+            state.mark_forked();
+        }
+        for point in self.checkpoint.iter_mut().chain(&mut self.pending) {
+            point.mark_forked();
+        }
+        self.forked_anchors = self.anchors.has_snapshot();
+    }
+
+    pub(super) fn first_present_row(&self) -> Option<usize> {
+        self.first_present.map(|at| at.get() - 1)
+    }
+
     pub(super) fn first_present_before(&self, end: usize) -> Option<usize> {
-        self.first_present.filter(|&at| at >= self.since && at < end)
+        self.first_present_row().filter(|&at| at >= self.since && at < end)
     }
 
     pub(super) fn restore_first_present(&mut self, at: Option<usize>) {
-        self.first_present = at.filter(|&p| p >= self.since);
+        self.first_present = at.filter(|&p| p >= self.since).and_then(|p| std::num::NonZeroUsize::new(p + 1));
     }
 
     pub(super) fn note_written(&mut self, col: &Column, origin: usize, from: usize, end: usize) {
-        if self.first_present.is_some_and(|f| f < origin + from) {
+        if self.first_present_row().is_some_and(|f| f < origin + from) {
             return;
         }
         let found = (from..end).find(|&i| col.is_valid(i)).map(|i| origin + i);
-        if found.is_some() || self.first_present.is_some_and(|f| f < origin + end) {
-            self.first_present = found;
+        if found.is_some() || self.first_present_row().is_some_and(|f| f < origin + end) {
+            self.restore_first_present(found);
         }
     }
 
@@ -112,11 +109,12 @@ impl ComputedMeta {
         self.checkpoint = None;
         self.pending = None;
         self.anchors = Anchors::default();
+        self.forked_anchors = false;
         self.lost = None;
     }
 
     fn rewind_endpoint(&mut self, at: usize, row: usize) {
-        self.first_present = self.first_present.filter(|&first| first >= self.since && first < at);
+        self.restore_first_present(self.first_present_before(at));
         if self.valid_rows <= row { return; }
         self.valid_rows = row;
         let before = row > 0 && self.proof_at(at, false).is_some();
@@ -129,6 +127,13 @@ impl ComputedMeta {
     pub(super) fn matches_binding(&self, binding: &CheckpointBinding) -> bool {
         binding.same_history(&self.binding_key, self.options, self.since)
     }
+
+    pub(super) fn matches_checkpoint(&self, point: &Checkpoint, current_key: impl FnOnce() -> bool) -> bool {
+        let binding = point.binding();
+        crate::exec_resume::history::checkpoint_history_start_matches(&self.directive, point, self.since)
+            && binding.options == self.options
+            && (binding.key == self.binding_key || current_key())
+    }
 }
 
 fn stale_snapshot<Name>(name: Name, meta: &ComputedMeta, origin: usize) -> StaleComputed<Name> {
@@ -140,7 +145,7 @@ fn stale_snapshot<Name>(name: Name, meta: &ComputedMeta, origin: usize) -> Stale
         since: meta.since,
         warm: meta.warm(origin),
         state_ready: meta.resume_ready(origin),
-        first_present: meta.first_present,
+        first_present: meta.first_present_row(),
     }
 }
 
@@ -168,18 +173,13 @@ impl LiveFrame {
     }
 
     pub(super) fn on_computed_removed(&mut self, removed: ComputedMeta) {
+        self.note_append();
         self.adjust_raw_checkpoints(removed.has_raw_checkpoint(), false);
         self.refresh_first_computed();
     }
 
     #[doc(hidden)]
-    pub fn set_computed(&mut self, name: &str, directive: Ast, reach: Reach) -> Result<()> {
-        let Some(pos) = self.frame.column_pos(name) else { return Ok(()) };
-        self.check_computed_positions()?;
-        self.replace_column_role(pos, name, None, Some((directive, reach, Arc::from(name), Default::default())), 0, &mut MemoryBudget::host_default())
-    }
-
-    pub(super) fn replace_column_role(
+    pub fn replace_column_role(
         &mut self,
         pos: usize,
         name: &str,
@@ -188,6 +188,12 @@ impl LiveFrame {
         protected_rows: usize,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        if self.frame.names().get(pos).is_none_or(|column| column != name) {
+            return Err(VolasError::ColumnNotFound(name.to_owned()));
+        }
+        if computed.is_some() {
+            self.check_computed_positions()?;
+        }
         if let Some(col) = &values {
             if col.len() != self.frame.height() {
                 return Err(VolasError::Shape(format!(
@@ -208,6 +214,26 @@ impl LiveFrame {
             }
             Vec::new()
         };
+        let exact_dtype_change = !was_computed && computed.is_none() && values.as_ref().is_some_and(|col| {
+            let previous = &self.frame.columns()[pos];
+            previous.dtype() != col.dtype() && same_indicator_f64_prefix(previous, col, col.len())
+        });
+        if exact_dtype_change {
+            self.frame.replace_column_at(pos, values.expect("exact replacement has values"))?;
+            let at = self.origin + protected_rows;
+            let mut affected = false;
+            for meta in self.computed.values_mut() {
+                let unrelated = crate::exec_resume::history::all_columns(meta.directive.node(), &mut |input| input != name);
+                if !unrelated {
+                    meta.rewind_endpoint(at, protected_rows);
+                    affected = true;
+                }
+            }
+            if affected {
+                self.note_write();
+            }
+            return Ok(());
+        }
         let mut scope = budget.scope();
         let next_lead = if was_computed {
             self.prepared_trimmed_lead(|k| k == name, &mut scope)?
@@ -222,6 +248,7 @@ impl LiveFrame {
                 self.prepare_cached_suffix_in(at, &mut scope)?,
             ))
         }).transpose()?;
+        let writer = self.prepare_anchor_writer(computed.as_ref(), &mut scope)?;
         let has_values = values.is_some();
         if let Some(col) = values {
             self.frame.replace_column_at(pos, col)?;
@@ -247,7 +274,7 @@ impl LiveFrame {
             }
         }
         if let Some(identity) = computed {
-            self.record_computed(name, identity);
+            self.record_computed(name, identity, writer);
         }
         scope.commit();
         Ok(())
@@ -271,8 +298,7 @@ impl LiveFrame {
             (None, Some(_), _) => Some(self.origin),
             (_, _, Some(col)) if column.dtype() != col.dtype()
                 && (protected_rows != 0
-                    || lossless_widening(column.dtype(), col.dtype())
-                    || same_exact_f64_to_i64_prefix(column, col, height)) =>
+                    || Column::history_join_dtype(column.dtype(), col.dtype()).is_ok_and(|joined| joined == col.dtype())) =>
                 Some(self.origin + protected_rows),
             (_, _, Some(col)) if column.dtype() != col.dtype() => Some(self.changed_column_start(name)),
             (_, _, Some(col)) => (protected_rows..height).find(|&row| !same_cell(column, row, col, row))
@@ -307,10 +333,23 @@ impl LiveFrame {
         Ok(frozen)
     }
 
+    pub(super) fn prepare_anchor_writer(
+        &self,
+        computed: Option<&(Ast, Reach, Arc<str>, IndicatorOptions)>,
+        budget: &mut MemoryBudget,
+    ) -> Result<Anchors> {
+        if computed.is_some_and(|(_, reach, _, _)| reach.history.recursive()) {
+            Anchors::with_writer_in(self.origin, self.height(), budget)
+        } else {
+            Ok(Anchors::default())
+        }
+    }
+
     pub(super) fn record_computed(
         &mut self,
         name: &str,
         (directive, reach, binding_key, options): (Ast, Reach, Arc<str>, IndicatorOptions),
+        anchors: Anchors,
     ) {
         let height = self.frame.height();
         if let Some(old) = self.computed.insert(
@@ -328,7 +367,8 @@ impl LiveFrame {
                 checkpoint: None,
                 checkpoint_lead_rows: 0,
                 pending: None,
-                anchors: Anchors::default(),
+                anchors,
+                forked_anchors: false,
                 lost: None,
                 first_present: None,
             },
@@ -340,6 +380,7 @@ impl LiveFrame {
             meta.note_written(&self.frame.columns()[pos], origin, 0, height);
         }
         self.refresh_first_computed();
+        self.note_append();
     }
 
     #[doc(hidden)]
@@ -380,7 +421,10 @@ impl LiveFrame {
     }
 
     pub(super) fn validate_checkpoint(&self, meta: &ComputedMeta, point: &Checkpoint) -> Result<()> {
-        if !point.valid_record() || !meta.matches_binding(point.binding()) || !self.proves_checkpoint(point.binding()) {
+        if !point.valid_record() || !meta.matches_checkpoint(point, || {
+            crate::exec_resume::history::key_for(self, &meta.directive)
+                .is_ok_and(|key| key == point.binding().key)
+        }) || !self.proves_checkpoint(point.binding()) {
             return Err(VolasError::Value("checkpoint does not match the computed column or its source".into()));
         }
         Ok(())
@@ -414,11 +458,7 @@ impl LiveFrame {
     }
 
     #[doc(hidden)]
-    pub fn copy_computed_checkpoint_words(&self, name: &str) -> Result<Option<Vec<f64>>> {
-        self.copy_computed_checkpoint_words_in(name, &mut MemoryBudget::host_default())
-    }
-
-    pub(crate) fn copy_computed_checkpoint_words_in(
+    pub fn copy_computed_checkpoint_words_in(
         &self,
         name: &str,
         budget: &mut MemoryBudget,
@@ -456,13 +496,13 @@ impl LiveFrame {
 
     #[doc(hidden)]
     pub fn computed_first_present(&self, name: &str) -> Option<usize> {
-        self.computed.get(name)?.first_present
+        self.computed.get(name)?.first_present_row()
     }
 
     #[doc(hidden)]
     pub fn computed_warmed_at(&self, name: &str, row: usize) -> bool {
         self.computed.get(name).is_some_and(|meta| {
-            if meta.first_present.is_none_or(|first| first > row) || meta.lost.is_some() {
+            if meta.first_present_row().is_none_or(|first| first > row) || meta.lost.is_some() {
                 return false;
             }
             if !meta.reach.history.recursive() {
@@ -541,24 +581,6 @@ impl LiveFrame {
         }
     }
 
-    #[doc(hidden)]
-    pub fn invalidate_computed_on_write(&mut self, written_name: &str) -> Result<()> {
-        let Some(pos) = self.frame.column_pos(written_name) else { return Ok(()); };
-        let at = self.changed_column_start(written_name);
-        let mut budget = MemoryBudget::host_default();
-        let source = self.source.rewrite(at, self.origin + self.frame.height(), &mut budget)?;
-        let anchors = self.prepare_cached_suffix_in(at, &mut budget)?;
-        let next_lead = self.prepared_trimmed_lead(|k| k == written_name, &mut budget)?;
-        self.remove_computed_role(pos);
-        if let Some(lead) = next_lead {
-            self.lead = lead;
-        }
-        self.source = source;
-        self.install_kept_anchors(anchors);
-        self.invalidate_cached_suffix(at, StaleCause::Write);
-        Ok(())
-    }
-
     pub(super) fn prepare_cached_suffix_in(
         &self,
         at: usize,
@@ -629,61 +651,25 @@ impl LiveFrame {
     }
 }
 
-fn lossless_widening(old: DType, new: DType) -> bool {
-    old != new && Column::history_join_dtype(old, new).is_ok_and(|dtype| dtype == new)
-}
-
-fn same_exact_f64_to_i64_prefix(old: &Column, new: &Column, rows: usize) -> bool {
-    if old.dtype() != DType::F64 {
+/// Whether both prefixes produce the same bit pattern at every valid indicator input.
+pub(crate) fn same_indicator_f64_prefix(
+    old: &volas_core::Column,
+    new: &volas_core::Column,
+    rows: usize,
+) -> bool {
+    if rows > old.len() || rows > new.len() || !old.dtype().is_numeric() || !new.dtype().is_numeric() {
         return false;
     }
-    let Some(i64s) = new.as_i64() else {
-        return false;
-    };
-    (0..rows).all(|row| match (old.is_valid(row), new.is_valid(row)) {
-        (false, false) => true,
-        (true, true) => {
-            let was = old.get_f64(row);
-            let now = i64s[row];
-            was.is_finite() && was.fract() == 0.0 && (now as f64) == was
-        }
-        _ => false,
-    })
-}
-
-pub(super) fn same_protected_prefix(old: &Column, new: &Column, rows: usize) -> bool {
-    if same_exact_f64_to_i64_prefix(old, new, rows) {
-        return true;
+    if !old.dtype().is_float() && !new.dtype().is_float() {
+        return (0..rows).all(|row| old.cell_key(row) == new.cell_key(row));
     }
-    if old.dtype() != DType::F64 || new.dtype() != DType::F32 {
-        return same_lossless_prefix(old, new, rows);
+    if old.inexact_i64_for_float(0, rows).is_some() || new.inexact_i64_for_float(0, rows).is_some() {
+        return false;
     }
     (0..rows).all(|row| match (old.is_valid(row), new.is_valid(row)) {
         (false, false) => true,
-        (true, true) => {
-            let was = old.get_f64(row);
-            let now = new.get_f64(row);
-            was.to_bits() == now.to_bits() || (was.is_nan() && now.is_nan())
-        }
+        (true, true) => old.get_f64(row).to_bits() == new.get_f64(row).to_bits(),
         _ => false,
-    })
-}
-
-pub(super) fn same_lossless_prefix(old: &Column, new: &Column, rows: usize) -> bool {
-    if old.dtype() == new.dtype() {
-        return (0..rows).all(|row| same_cell(old, row, new, row));
-    }
-    let float = new.dtype() == DType::F64;
-    if !lossless_widening(old.dtype(), new.dtype()) || float && old.inexact_i64_for_float(0, rows).is_some() {
-        return false;
-    }
-    (0..rows).all(|row| {
-        let present = old.is_valid(row);
-        present == new.is_valid(row) && (!present || if float {
-            old.get_f64(row).to_bits() == new.get_f64(row).to_bits()
-        } else {
-            old.membership_key(row) == new.membership_key(row)
-        })
     })
 }
 
@@ -692,8 +678,14 @@ pub(super) fn same_cell(left: &Column, row: usize, right: &Column, other: usize)
         return left.is_valid(row) == right.is_valid(other);
     }
     match (left.dtype(), right.dtype()) {
-        (DType::F64, DType::F64) | (DType::F32, DType::F32) => {
-            left.get_f64(row).to_bits() == right.get_f64(other).to_bits()
+        (DType::F64, DType::F64) => left.get_f64(row).to_bits() == right.get_f64(other).to_bits(),
+        (DType::F32, DType::F32) => {
+            match (left.numeric_scalar_at(row), right.numeric_scalar_at(other)) {
+                (Ok(volas_core::Scalar::F32(a)), Ok(volas_core::Scalar::F32(b))) => {
+                    a.to_bits() == b.to_bits()
+                }
+                _ => unreachable!("valid float32 cells"),
+            }
         }
         _ => left.cell_key(row) == right.cell_key(other),
     }
@@ -703,6 +695,92 @@ pub(super) fn same_cell(left: &Column, row: usize, right: &Column, other: usize)
 mod tests {
     use super::*;
     use volas_core::DataFrame;
+
+    #[test]
+    fn indicator_prefix_checks_integer_precision_validity_and_signed_zero() {
+        let columns = [
+            Column::i32(vec![4, -16]), Column::i64(vec![4, -16]),
+            Column::f32(vec![4.0, -16.0]), Column::f64(vec![4.0, -16.0]),
+        ];
+        for previous in &columns {
+            for current in &columns {
+                assert!(same_indicator_f64_prefix(previous, current, 2));
+                assert!(!same_indicator_f64_prefix(previous, current, 3));
+            }
+        }
+        let exact = 1_i64 << 53;
+        let rounded = Column::f64(vec![exact as f64]);
+        assert!(same_indicator_f64_prefix(&Column::i64(vec![exact]), &rounded, 1));
+        assert!(!same_indicator_f64_prefix(&Column::i64(vec![exact + 1]), &rounded, 1));
+        assert!(!same_indicator_f64_prefix(&Column::f64(vec![-0.0]), &Column::i32(vec![0]), 1));
+        let missing = Column::na_of(DType::F64, 1).unwrap();
+        assert!(!same_indicator_f64_prefix(&missing, &Column::f32(vec![0.0]), 1));
+        assert!(same_indicator_f64_prefix(&missing, &Column::na_of(DType::I32, 1).unwrap(), 1));
+    }
+
+    #[test]
+    fn gapped_slices_continue_after_exact_replacement_in_each_order() {
+        let data = |from: usize, to: usize, narrow: bool| {
+            let valid = volas_core::Validity::from_valid_iter(
+                to - from, (from..to).map(|row| row % 3 != 1),
+            ).unwrap();
+            let col = if narrow {
+                Column::f32_with((from..to).map(|row| (3 * row) as f32).collect(), valid)
+            } else {
+                Column::f64_with((from..to).map(|row| (3 * row) as f64).collect(), valid)
+            }.unwrap();
+            DataFrame::new(vec!["close".into()], vec![col], None).unwrap()
+        };
+        let replace = |frame: &mut LiveFrame, from, to, budget: &mut MemoryBudget| {
+            let col = data(from, to, true).column("close").unwrap().clone();
+            frame.assign_column_with_tf("close", col, None, budget).unwrap();
+        };
+        for order in 0..3 {
+            let mut budget = MemoryBudget::host_default();
+            let mut parent = LiveFrame::new(data(0, 22, false)).unwrap();
+            let ast = crate::bind_live_frame(&parent, &crate::parse("ma:3").unwrap()).unwrap();
+            parent.install_computed("ma:3", ast, IndicatorOptions::default(), &mut budget).unwrap();
+            if order < 2 {
+                replace(&mut parent, 0, 22, &mut budget);
+                if order == 0 {
+                    parent.refresh_cached(None, &mut budget).unwrap();
+                }
+            }
+            let mut slice = parent.slice_rows(14, 22, &mut budget).unwrap();
+            if order == 2 {
+                replace(&mut slice, 14, 22, &mut budget);
+            }
+            slice.refresh_cached(None, &mut budget).unwrap();
+            slice.append_rows(&data(22, 27, true), &mut budget).unwrap();
+            slice.refresh_cached(None, &mut budget).unwrap();
+            let values = slice.frame().column("ma:3").unwrap();
+            for row in 14..27 {
+                let local = row - 14;
+                assert_eq!(values.is_valid(local), row % 3 != 1, "{row}, {order}");
+                if row % 3 != 1 {
+                    let sum = (0..=row).rev().filter(|i| i % 3 != 1).take(3).sum::<usize>();
+                    assert_eq!(values.get_f64(local).to_bits(), (sum as f64).to_bits(), "{row}, {order}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreferenced_exact_dtype_change_preserves_the_recursive_cursor() {
+        let data = DataFrame::new(
+            vec!["close".into(), "volume".into(), "open".into()],
+            vec![Column::f64((1..=30).map(f64::from).collect()), Column::f64(vec![2.0; 30]),
+                Column::f64(vec![8.0; 30])],
+            None,
+        ).unwrap();
+        let name = "obv";
+        let mut budget = MemoryBudget::host_default();
+        let mut frame = LiveFrame::bounded(data, 6, &[name], IndicatorOptions::default(), &mut budget).unwrap();
+        let proof = frame.computed_state_binding(name, false).unwrap().clone();
+        frame.assign_column_with_tf("open", Column::i32(vec![8; 6]), None, &mut budget).unwrap();
+        assert!(!frame.has_stale_computed());
+        assert_eq!(frame.computed_state_binding(name, false), Some(&proof));
+    }
 
     #[test]
     fn replace_column_role_rolls_back_budget_on_failure() {

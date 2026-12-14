@@ -24,7 +24,7 @@ use crate::Clock;
 
 use std::collections::HashMap;
 use volas_numeric::exact::Center;
-use volas_numeric::exact::{certified_comoment, square_terms, Csum};
+use volas_numeric::exact::{read_certified_variance, square_terms, Csum};
 use volas_numeric::{SpillBudget, SpillExhausted};
 
 /// The trailing window over `i`: `[start, i]`.
@@ -211,7 +211,7 @@ fn recovery_square_terms(x: f64) -> [f64; 3] {
 volas_numeric::fma_dispatch! {
 /// The variance with `ddof` degrees of freedom of each window's present values, from
 /// their exact sums `[Σx, Σx²]` ([`square_terms`]): `(n·Σx² − (Σx)²) / (n·(n − ddof))`
-/// by [`volas_numeric::exact::certified_comoment`] — bit-identical to the exact `Wide`
+/// by [`read_certified_variance`] — bit-identical to the exact `Wide`
 /// fallback however the window's level dwarfs its spread, exactly zero for a constant
 /// window, NaN when the window holds no more than `ddof` values. A function of the
 /// window's values alone (no shift by an absolute position: this API is a stateless
@@ -239,20 +239,16 @@ fn present_var(
             if n <= ddof {
                 return Ok(Some(f64::NAN));
             }
-            let nf = n as f64;
-            let s = sums[0].words();
-            match certified_comoment(nf, s, s, &sums[1..]) {
-                Some(moment) if volas_numeric::ieee::trusted(moment) => {
-                    Ok(Some(read(moment / (nf * (n - ddof) as f64), n)))
+            let words = sums[0].words();
+            match read_certified_variance(
+                n, ddof, sums.iter().all(Csum::is_exact), words, words, &sums[1..],
+                || Err(()),
+            ) {
+                Ok(variance) => Ok(Some(read(variance, n))),
+                Err(()) if range::is_constant_window(&at, window, i, &mut run) => {
+                    Ok(Some(read(0.0, n)))
                 }
-                _ => {
-                    if s.0.is_finite()
-                        && range::is_constant_window(&at, window, i, s.0 / nf, &mut run)
-                    {
-                        return Ok(Some(read(0.0, n)));
-                    }
-                    Ok(None)
-                }
+                Err(()) => Ok(None),
             }
         },
         |start, out| range::finish_var((len, &at), window, min_periods, (ddof, degree), start, &read, out, budget),

@@ -305,7 +305,7 @@ pub(super) fn typed_work_bytes(
         return Ok(Some(0));
     }
     let words = codec.state_words_for_prefix(prefix)?.checked_add(1)
-        .ok_or_else(|| volas_core::VolasError::Memory("directive state words overflow".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive state words"))?;
     let endpoints = 4 * (words as u128 * 16
         + size_of::<crate::live::Checkpoint>() as u128 + volas_compute::StateWords::OWNED_HEADER_BYTES);
     // Block execution reads the typed operands directly. The row flags live
@@ -351,7 +351,7 @@ impl<'a> TypedInputs<'a> {
             } else {
                 (ops.column_in(slot, name, bytes)?, 0)
             };
-            if let Cow::Owned(column) = &input { bytes += column.storage_bytes(); }
+            if let Cow::Owned(column) = &input { bytes += column.allocated_bytes(); }
             columns[slot] = Some((input, offset));
         }
         Ok(Self { columns, len: names.len(), bytes })
@@ -378,8 +378,8 @@ impl<'a> TypedInputs<'a> {
             if *offset == 0 && end == column.len() { continue; }
             ops.frame().with_resident(inputs.bytes).storage().check(ops.len(), column.slice_bytes(*offset, end))?;
             let slice = column.slice(*offset, end)?;
-            if let Cow::Owned(column) = column { inputs.bytes -= column.storage_bytes(); }
-            inputs.bytes += slice.storage_bytes();
+            if let Cow::Owned(column) = column { inputs.bytes -= column.allocated_bytes(); }
+            inputs.bytes += slice.allocated_bytes();
             *column = Cow::Owned(slice);
             *offset = 0;
         }
@@ -412,7 +412,7 @@ pub(crate) fn typed_values(ops: &Operands<'_>, cmd: &super::BoundCommand<'_>) ->
     if let [name] = cmd.spec.series {
         let input = ops.column_in(0, name, 0)?;
         let owned = match &input {
-            Cow::Owned(column) => column.storage_bytes(),
+            Cow::Owned(column) => column.allocated_bytes(),
             Cow::Borrowed(_) => 0,
         };
         let mut budget = frame.with_resident(owned).sub_budget(ops.len())?;
@@ -541,7 +541,7 @@ fn write_typed(
     state: &volas_compute::resume::IndicatorState, resident: u128,
 ) -> Result<Vec<f64>> {
     let len = state.word_len().checked_add(1)
-        .ok_or_else(|| volas_core::VolasError::Memory("directive state words overflow".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive state words"))?;
     let cursor = state.cursor();
     let activity = codec.peak_state_bytes_for_prefix(cursor.next_row - cursor.history_start)?;
     let mut words = frame.repeat(0.0, len, "directive state words", resident.saturating_add(activity))?;
@@ -670,19 +670,10 @@ pub struct CacheResume {
     pub marked: Option<Vec<f64>>,
 }
 
-/// Reserve output and checkpoint slots before advancing a seeded cache entry.
-#[doc(hidden)]
-#[expect(clippy::too_many_arguments, reason = "the continuation entry admits an explicit range, checkpoint and workspace")]
-pub fn resume_cache(
-    df: &crate::live::LiveFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
-    since: usize, mark: Option<usize>, options: IndicatorOptions, resident: u128,
-) -> Result<Option<CacheResume>> {
-    resume_cache_in(df, node, previous, rows, since, mark, options, resident, &mut volas_core::MemoryBudget::host_default())
-}
-
 /// Reserve output and checkpoint slots within `budget` before advancing a seeded cache entry.
 #[expect(clippy::too_many_arguments, reason = "the continuation entry admits an explicit range, checkpoint and workspace")]
-pub(crate) fn resume_cache_in(
+#[doc(hidden)]
+pub fn resume_cache_in(
     df: &crate::live::LiveFrame, node: &Ast, previous: &StateBuffer, rows: std::ops::Range<usize>,
     since: usize, mark: Option<usize>, options: IndicatorOptions, resident: u128,
     budget: &mut volas_core::MemoryBudget,

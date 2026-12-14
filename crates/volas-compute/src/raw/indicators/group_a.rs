@@ -15,7 +15,7 @@ pub(crate) use choppiness::chop_with_workspace;
 
 /// Fallible workspace-admitted version of [`psy_with`].
 pub(crate) fn psy_with_workspace(
-    close: &[f64], n: usize, origin: usize, complete: bool,
+    close: &[f64], n: usize, complete: bool,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     let up = missing::map_terms_in(
@@ -23,7 +23,7 @@ pub(crate) fn psy_with_workspace(
         |i| [close[i], close[i - 1]], |_, [c, p]| psy_value(c, p),
     )?;
     let up_live = up.capacity() as u128 * size_of::<f64>() as u128;
-    let mut out = kernels::sma_pass(&up, n, origin, &workspace.with_resident(up_live))?;
+    let mut out = kernels::sma_pass(&up, n, &workspace.with_resident(up_live))?;
     for x in &mut out { *x *= 100.0; }
     Ok(out)
 }
@@ -39,11 +39,9 @@ pub fn cmf_pass(
     close: &[f64],
     volume: &[f64],
     n: usize,
-    origin: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close, volume]) { return Ok(Vec::new()); }
-    let _ = origin;
     let bars = [high, low, close, volume];
     let rows = close.len();
     let mut flow = workspace.alloc_vec::<f64>(rows, 0)?;
@@ -112,16 +110,16 @@ fn cmf_wide_at(
     use volas_numeric::wide::Wide;
 
     let failure = |_| crate::admission::spill_error(workspace, "money flow recovery");
-    let ring_bytes = if let Some((_, total_volume)) = wide.as_ref() {
-        total_volume.storage_bytes() as u128
+    if let Some((flow, total_volume)) = wide.as_mut() {
+        let resident = live.saturating_add(total_volume.storage_bytes() as u128);
+        let limit = workspace.remaining_for(n, resident)?;
+        flow.budget.set_limit(limit).map_err(failure)?;
     } else {
         let ([ring], bytes) = admit_wide_rings::<1>(n, workspace, live, "money flow recovery")?;
-        *wide = Some((QuotientRecovery::new(n), ring));
-        bytes
-    };
-    let limit = workspace.remaining_for(n, live.saturating_add(ring_bytes))?;
+        let spill = crate::admission::admit_wide_spill(n, workspace, live.saturating_add(bytes))?;
+        *wide = Some((QuotientRecovery::new(n, spill), ring));
+    }
     let (flow, total_volume) = wide.as_mut().expect("admitted recovery workspaces");
-    flow.budget.set_limit(limit).map_err(failure)?;
     flow.sum.try_step_in(i, &flow.budget, |j| {
         let [h, l, c, v] = bar(j);
         if missing::any_of(&[h, l, c, v]) {
@@ -145,10 +143,8 @@ fn cmf_wide_at(
 /// Batch computation admitted under `workspace`.
 pub fn kst_pass(
     close: &[f64],
-    origin: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    let _ = origin;
     kst_pass_with(close, false, workspace)
 }
 

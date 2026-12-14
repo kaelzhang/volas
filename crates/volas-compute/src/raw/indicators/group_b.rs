@@ -110,7 +110,7 @@ fn read_ratio(
 /// `+VI = Σₙ(+VM) / Σₙ(TR)`, `−VI = Σₙ(−VM) / Σₙ(TR)`. `plus` selects the +VI line.
 /// Source: StockCharts ChartSchool / Wikipedia — Vortex Indicator.
 pub(crate) fn vortex_with_workspace(
-    [high, low, close]: [&[f64]; 3], n: usize, plus: bool, origin: usize, complete: bool,
+    [high, low, close]: [&[f64]; 3], n: usize, plus: bool, complete: bool,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
@@ -132,7 +132,7 @@ pub(crate) fn vortex_with_workspace(
         ]));
     }
     let terms_live = terms.capacity() as u128 * size_of::<[f64; 2]>() as u128;
-    let means = kernels::sma_internal_pair(&terms, n, origin, 1, &workspace.with_resident(terms_live), |pair| pair)?;
+    let means = kernels::sma_internal_pair(&terms, n, 1, &workspace.with_resident(terms_live), |pair| pair)?;
     if !normal_ratio_operands::<false>(&means, n) && !vortex_terms_in_range(&terms) {
         return vortex_settle(means, terms, [high, low, close], n, plus, workspace);
     }
@@ -228,24 +228,24 @@ fn try_vortex_wide(
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
 /// Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub(crate) fn brar_ar_with_workspace(
-    open: &[f64], high: &[f64], low: &[f64], n: usize, origin: usize, workspace: &AdmittedWorkspace,
+    open: &[f64], high: &[f64], low: &[f64], n: usize, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[open, high, low]) { return Ok(Vec::new()); }
-    brar_with_workspace::<false>(high.len(), n, origin, workspace, |i| [high[i], low[i], open[i]])
+    brar_with_workspace::<false>(high.len(), n, workspace, |i| [high[i], low[i], open[i]])
 }
 
 /// BRAR — BR (意愿指标) = `Σₙ max(0, H − Cᵧ) / Σₙ max(0, Cᵧ − L) × 100`, `Cᵧ` = prior close.
 /// The `max(0, …)` clamp is the 通达信 convention (a high below — or low above — the prior
 /// close contributes nothing). Source: 通达信 / MBA智库 — 人气意愿指标 (BRAR).
 pub(crate) fn brar_br_with_workspace(
-    high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize, workspace: &AdmittedWorkspace,
+    high: &[f64], low: &[f64], close: &[f64], n: usize, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
-    brar_with_workspace::<true>(high.len(), n, origin, workspace, |i| [high[i], low[i], close[i - 1]])
+    brar_with_workspace::<true>(high.len(), n, workspace, |i| [high[i], low[i], close[i - 1]])
 }
 
 fn brar_with_workspace<const CLAMP: bool>(
-    len: usize, n: usize, origin: usize, workspace: &AdmittedWorkspace, prices: impl Fn(usize) -> [f64; 3],
+    len: usize, n: usize, workspace: &AdmittedWorkspace, prices: impl Fn(usize) -> [f64; 3],
 ) -> volas_core::Result<Vec<f64>> {
     let start = usize::from(CLAMP);
     let mut inputs = workspace.alloc_vec(len, 0)?;
@@ -256,7 +256,7 @@ fn brar_with_workspace<const CLAMP: bool>(
         [missing::term(&[high, base], clamp(high - base)), missing::term(&[base, low], clamp(base - low))]
     }));
     let inputs_live = inputs.capacity() as u128 * size_of::<[f64; 2]>() as u128;
-    let means = kernels::sma_internal_pair(&inputs, n, origin, start, &workspace.with_resident(inputs_live), |pair| pair)?;
+    let means = kernels::sma_internal_pair(&inputs, n, start, &workspace.with_resident(inputs_live), |pair| pair)?;
     drop(inputs);
     if normal_ratio_operands::<true>(&means, start.saturating_add(n.saturating_sub(1))) {
         let means_live = means.capacity() as u128 * size_of::<[f64; 2]>() as u128;
@@ -422,10 +422,14 @@ fn coppock_recover(
     use volas_numeric::quotient::QuotientSum;
     use volas_numeric::wide::WideSum;
 
-    let limit = workspace.remaining_for(w, live)?;
     let memory = |_| crate::admission::spill_error(workspace, "weighted change recovery");
-    let recovery = recovery.get_or_insert_with(|| QuotientRecovery::new(w));
-    recovery.budget.set_limit(limit).map_err(memory)?;
+    if let Some(active) = recovery.as_mut() {
+        active.budget.set_limit(workspace.remaining_for(w, live)?).map_err(memory)?;
+    } else {
+        let spill = crate::admission::admit_wide_spill(w, workspace, live)?;
+        *recovery = Some(QuotientRecovery::new(w, spill));
+    }
+    let recovery = recovery.as_mut().expect("admitted weighted change recovery");
     recovery.sum.try_step_in(row, &recovery.budget, |bar| {
         let mut terms = QuotientSum::default();
         let one = Wide::of(1.0);
@@ -454,8 +458,8 @@ pub fn wvad_pass(open: &[f64],
     close: &[f64],
     volume: &[f64],
     n: usize,
-    origin: usize, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
-    wvad_pass_with(open, high, low, close, volume, n, origin, None, workspace)
+    workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    wvad_pass_with(open, high, low, close, volume, n, None, workspace)
 }
 
 /// Batch pass using the caller's remembered numeric input fact.
@@ -466,7 +470,7 @@ pub fn wvad_pass_with(open: &[f64],
     close: &[f64],
     volume: &[f64],
     n: usize,
-    origin: usize, fact: Option<volas_core::missing::InputFact>, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
+    fact: Option<volas_core::missing::InputFact>, workspace: &AdmittedWorkspace) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[open, high, low, close, volume]) { return Ok(Vec::new()); }
     use volas_core::missing::InputFact;
     let len = close.len();
@@ -480,7 +484,6 @@ pub fn wvad_pass_with(open: &[f64],
         wvad_flows(open, high, low, close, volume, workspace, 0)?.0
     };
     let ws = workspace.with_resident(w.capacity() as u128 * 8);
-    let _ = origin;
     Ok(super::math_ops::sum_pass_with_finiteness(&w, n, &ws)?.0)
 }
 

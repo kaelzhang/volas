@@ -39,16 +39,17 @@ fn monotonic_is_typed() {
 
 #[test]
 fn from_scalars_takes_the_supertype_losslessly() {
-    let ints = Column::from_scalars(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::NA(DType::I64))]).unwrap();
+    let mut budget = crate::MemoryBudget::host_default();
+    let ints = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::I64, Scalar::NA(DType::I64))], &mut budget).unwrap();
     assert_eq!(ints.as_i64().unwrap()[0], B);
     assert!(!ints.is_valid(1));
-    let i32s = Column::from_scalars(&[(DType::I32, Scalar::I32(3))]).unwrap();
+    let i32s = Column::from_scalars_in_budget(&[(DType::I32, Scalar::I32(3))], &mut budget).unwrap();
     assert_eq!(i32s, Column::i32(vec![3]));
-    let mixed = Column::from_scalars(&[(DType::I64, Scalar::I64(1 << 60)), (DType::F32, Scalar::F32(0.5))]);
+    let mixed = Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(1 << 60)), (DType::F32, Scalar::F32(0.5))], &mut budget);
     assert!(mixed.unwrap().equals(&Column::f64(vec![(1u64 << 60) as f64, 0.5])));
-    assert!(Column::from_scalars(&[(DType::I64, Scalar::I64(B)), (DType::F64, Scalar::F64(0.5))]).is_err());
-    assert!(Column::from_scalars(&[(DType::I64, Scalar::Bool(true))]).unwrap().equals(&Column::i64(vec![1])));
-    assert_eq!(Column::from_scalars(&[]).unwrap().dtype(), DType::F64);
+    assert!(Column::from_scalars_in_budget(&[(DType::I64, Scalar::I64(B)), (DType::F64, Scalar::F64(0.5))], &mut budget).is_err());
+    assert!(Column::from_scalars_in_budget(&[(DType::I64, Scalar::Bool(true))], &mut budget).unwrap().equals(&Column::i64(vec![1])));
+    assert_eq!(Column::from_scalars_in_budget(&[], &mut budget).unwrap().dtype(), DType::F64);
     let dtypes = [Scalar::F64(0.0), Scalar::F32(0.0), Scalar::I64(0), Scalar::I32(0), Scalar::Bool(true)]
         .map(|s| s.dtype());
     assert_eq!(dtypes, [DType::F64, DType::F32, DType::I64, DType::I32, DType::Bool]);

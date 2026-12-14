@@ -1,5 +1,6 @@
 //! Mirrored circular tails for the two committed endpoints and one trial row.
 
+use volas_core::materialization::capacity_overflow;
 use volas_core::materialization::state::StateReservation;
 use volas_core::{Result, VolasError};
 
@@ -76,13 +77,13 @@ impl RingLayout {
         self.reach.checked_add(3)
             .and_then(|span| span.checked_mul(2 * (usize::from(self.slots) + 1)))
             .and_then(|tails| tails.checked_add(self.kernel_words.checked_mul(3)?))
-            .ok_or_else(|| VolasError::Memory("rolling state capacity overflows".into()))
+            .ok_or_else(|| capacity_overflow("rolling state"))
     }
 
     fn bitmap_words(self) -> Result<usize> {
         self.reach.checked_add(3).and_then(|span| span.checked_mul(2))
             .and_then(|cells| cells.div_ceil(32).checked_mul(usize::from(self.slots)))
-            .ok_or_else(|| VolasError::Memory("rolling validity capacity overflows".into()))
+            .ok_or_else(|| capacity_overflow("rolling validity"))
     }
 
     fn journal_index_words(self) -> usize {
@@ -92,7 +93,7 @@ impl RingLayout {
 
     fn journal_words(self) -> Result<usize> {
         self.kernel_words.checked_mul(3 * self.journal_index_words())
-            .ok_or_else(|| VolasError::Memory("rolling journal capacity overflows".into()))
+            .ok_or_else(|| capacity_overflow("rolling journal"))
     }
 
     fn span(self) -> usize { self.reach + 3 }
@@ -794,7 +795,7 @@ struct RingCapacity {
 impl RingCapacity {
     fn new(layouts: &[RingLayout]) -> Result<Self> {
         let mut capacity = Self { bytes: RingLayout::HEADER_BYTES, words: 0, bitmap: 0, edits: 0 };
-        let overflow = || VolasError::Memory("rolling state capacity overflows".into());
+        let overflow = || capacity_overflow("rolling state");
         for layout in layouts {
             capacity.bytes = capacity.bytes.checked_add(layout.live_bytes()?).ok_or_else(overflow)?;
             capacity.words = capacity.words.checked_add(layout.storage_words()?).ok_or_else(overflow)?;

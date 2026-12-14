@@ -74,14 +74,14 @@ fn maximum_scale_recursive_ratios_append_in_bounded_work() {
     assert!(out.len() == ROWS && out.iter().all(|&v| v == 0.0) && ops <= ROWS * 2);
 
     let ppo = RecursivePpo::new(3, 4, 1).unwrap();
-    let mut ppo_state = ppo.state(&seed_c, 0).unwrap();
+    let mut ppo_state = ppo.state(&seed_c, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
     ppo_state.last_chunk_mut::<2>().unwrap().copy_from_slice(&max_scale);
     let mut ppo_next = vec![0.0; ppo_state.len()];
     let (values, ops) = run_counted(ROWS * 12, || {
         let mut prev = ppo_state;
         let mut vals = Vec::with_capacity(ROWS);
         for row in n..n + ROWS {
-            vals.push(ppo.step(0.0, row, &prev, &mut ppo_next).unwrap());
+            vals.push(ppo.step(0.0, row, &prev, &mut ppo_next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap());
             std::mem::swap(&mut prev, &mut ppo_next);
         }
         vals
@@ -114,7 +114,7 @@ fn adaptive_ppo_scale_shifts_stay_bounded_in_work() {
 
     // Wide seed window where endpoint / 1-bar differences overflow on the seed bar.
     let wide_kama = RecursivePpo::new(1, 2, 6).unwrap();
-    assert!(wide_kama.state(&[-1e308, 1e308, 0.0], 0).is_some());
+    assert!(wide_kama.state(&[-1e308, 1e308, 0.0], 0, &crate::raw::codec_test_support::workspace()).unwrap().is_some());
 
     let mut mama_data = vec![1.0; 40];
     mama_data.resize(1600, 0.0);

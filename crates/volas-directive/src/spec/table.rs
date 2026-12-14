@@ -472,7 +472,8 @@ pub fn command_spec(name: &str, sub: Option<&str>) -> Option<CommandSpec> {
             .reads_past_lookback()
             .step()
             .lookback(|a| m1(n(a, 0))),
-        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"]).lookback(|a| m1(n(a, 0))),
+        ("minmax", Some("min" | "max")) => line(const { &[p_req()] }, &["close"])
+            .lookback(|a| m1(n(a, 0))).step(),
         ("natr", None) => line(const { &[p_req()] }, &["high", "low", "close"]).recursive().step().resume_inputs(|_| Rows(0)).lookback(|a| n(a, 0)),
         ("bop", None) => line(&[], &["open", "high", "low", "close"]).step(),
         // Linear-regression family: window >= 2 (a regression slope requires at least two points).

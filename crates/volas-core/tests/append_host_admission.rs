@@ -1,6 +1,10 @@
 //! Host-memory admission tests for append, replacement, single-column padding,
 //! joint column+index growth, and forming-row fold COW.
 
+#[path = "support/replacement_row.rs"]
+mod replacement_row;
+use replacement_row::append_replacement;
+
 use std::sync::Arc;
 use volas_core::{
     host_memory, CellWrite, Column, DataFrame, Index, IndexKind, VolasError, MAX_ROWS,
@@ -96,7 +100,7 @@ fn append_and_replace_admit_cumulative_cross_column_growth_against_host_memory()
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 
-    let err = wide.replace_last_row(&one, 0).unwrap_err();
+    let err = append_replacement(&mut wide, &one, 0).unwrap_err();
     assert!(matches!(&err, VolasError::Memory(m) if m.contains("physical memory")), "{err:?}");
     assert_eq!(wide.column("c0").unwrap().get_f64(nrows - 1), 1.0);
 

@@ -28,6 +28,7 @@ pub(crate) use index::IndexPlan;
 pub(crate) struct PickleBudget {
     budget: volas_core::MemoryBudget,
     workspace: u128,
+    transfer: Option<volas_core::MemoryReservation>,
 }
 
 impl PickleBudget {
@@ -35,6 +36,7 @@ impl PickleBudget {
         Self {
             budget: volas_core::MemoryBudget::host_default(),
             workspace: 0,
+            transfer: None,
         }
     }
 
@@ -43,6 +45,7 @@ impl PickleBudget {
         Self {
             budget: volas_core::MemoryBudget::with_cap(Some(cap)),
             workspace: 0,
+            transfer: None,
         }
     }
 
@@ -57,10 +60,38 @@ impl PickleBudget {
         self.budget
             .check_transient(count, bytes.saturating_add(self.workspace), storage)
             .map_err(pyerr)?;
+        if let Some(transfer) = &mut self.transfer {
+            let total = transfer.bytes().checked_add(bytes).ok_or_else(|| {
+                pyerr(volas_core::materialization::capacity_overflow(storage))
+            })?;
+            return transfer.try_resize(&mut self.budget, count, total, storage).map_err(pyerr);
+        }
         let mut scope = self.budget.scope();
         scope.charge_persistent(count, bytes, storage).map_err(pyerr)?;
         scope.commit();
         Ok(())
+    }
+
+    pub(crate) fn admit_transfer<T>(
+        &mut self,
+        admit: impl FnOnce(&mut Self) -> PyResult<T>,
+    ) -> PyResult<(T, volas_core::MemoryReservation)> {
+        assert!(self.transfer.is_none(), "pickle preflight transfers cannot nest");
+        self.transfer = Some(volas_core::MemoryReservation::untracked());
+        let result = admit(self);
+        let reservation = self.transfer.take().expect("active pickle preflight transfer");
+        result.map(|plan| (plan, reservation))
+    }
+
+    pub(crate) fn materialize<T>(
+        &mut self,
+        build: impl FnOnce(&mut volas_core::MemoryBudget) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let workspace = self.workspace;
+        self.budget.transient(|scope| {
+            scope.charge_persistent(1, workspace, "pickle replay workspace").map_err(pyerr)?;
+            build(scope)
+        })
     }
 
     /// Check whether a temporary `bytes` allocation fits alongside already committed
@@ -735,18 +766,31 @@ impl<'py> FramePlan<'py> {
             return Err(malformed("invalid open time frame record fields"));
         }
         let plan = FramePlan::admit(state, None, budget)?;
-        let open_dtypes: Vec<DType> = plan.columns.iter().map(ColumnPlan::dtype).collect();
-        plan.index.admit_open_timestamps(
+        plan.validate_open(spec, data_names, data_dtypes, main_tz, time_frame, forming)?;
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_open(
+        &self,
+        spec: &AggSpec,
+        data_names: &[String],
+        data_dtypes: &[DType],
+        main_tz: &Tz,
+        time_frame: volas_time::TimeFrame,
+        forming: Option<i64>,
+    ) -> PyResult<()> {
+        let open_dtypes: Vec<DType> = self.columns.iter().map(ColumnPlan::dtype).collect();
+        self.index.admit_open_timestamps(
             spec,
             data_names,
             data_dtypes,
             main_tz,
             time_frame,
             forming,
-            &plan.names,
+            &self.names,
             &open_dtypes,
-        )?;
-        Ok(plan)
+        )
     }
 
     pub(crate) fn names(&self) -> &[String] {

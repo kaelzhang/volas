@@ -43,6 +43,13 @@ use shared::{Allocation, SharedAllocation};
 #[path = "buffer/input_fact.rs"]
 mod input_fact;
 
+/// Identity of the byte allocation charged to a resident frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BufferAllocation {
+    RustVec(usize),
+    ForeignRange(usize, usize),
+}
+
 /// What keeps a view's bytes alive.
 enum Owner<T> {
     /// A volas-owned growable allocation, shared by every view cloned from it.
@@ -271,6 +278,20 @@ impl<T: Element> Buffer<T> {
                 .map_or(self.len, Vec::capacity),
         };
         (cap as u128).saturating_mul(std::mem::size_of::<T>() as u128)
+    }
+
+    pub(crate) fn allocation_identity(&self) -> BufferAllocation {
+        match &self.owner {
+            Owner::Shared(_) => BufferAllocation::RustVec(
+                self.owner.allocation().map_or(self.as_ptr() as usize, |owner| owner.ptr().as_ptr() as usize),
+            ),
+            Owner::Foreign(guard) if guard.downcast_ref::<Vec<T>>().is_some() => {
+                BufferAllocation::RustVec(Arc::as_ptr(guard).cast::<()>() as usize)
+            }
+            Owner::Foreign(_) => BufferAllocation::ForeignRange(
+                self.as_ptr() as usize, self.len * std::mem::size_of::<T>(),
+            ),
+        }
     }
 
     #[inline]

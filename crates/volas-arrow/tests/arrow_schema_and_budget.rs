@@ -16,10 +16,10 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use prod_source::{prod_source, tokenize_rust, Token};
+use prod_source::{collect_rs_files, prod_source, tokenize_rust, Token};
 use volas_arrow::{
-    column_from_c_capsules_in_budget, column_from_c_stream_in_budget, frame_from_c_stream,
-    owned_column_budget, schema_dtype, ArrowInput, ImportOptions,
+    column_from_c_stream_in_budget, frame_from_c_stream, owned_column_budget, schema_dtype,
+    ArrowInput, BudgetImportOptions, ImportOptions,
 };
 use volas_core::{DType, FloatNaNMode, MemoryBudget, VolasError};
 
@@ -189,10 +189,10 @@ fn instant_sources_convert_via_typed_time_unit() {
 }
 
 #[test]
-fn column_from_c_capsules_in_budget_reports_parent_real_cap_not_local_remaining() {
+fn capsule_arrow_input_import_charges_and_reports_parent_budget() {
     let values: Vec<i64> = (0..16).collect();
     let arr: ArrayRef = Arc::new(Int64Array::from(values.clone()));
-    let options = ImportOptions { copy: true, max_bytes: None, ..ImportOptions::default() };
+    let options = BudgetImportOptions { copy: true, nan_to_na: false };
 
     // Parent budget has cap = 1024 with 960 bytes already committed (remaining = 64).
     // Materializing 16 i64s needs 128 bytes > 64 remaining, so it must fail with
@@ -206,17 +206,9 @@ fn column_from_c_capsules_in_budget_reports_parent_real_cap_not_local_remaining(
     assert_eq!(budget.committed(), 960);
     assert_eq!(budget.remaining(), 64);
 
-    let (mut ffi_array, ffi_schema) = to_ffi(&arr.to_data()).unwrap();
-    // SAFETY: arrow-rs just exported a live C-Data pair.
-    let err = unsafe {
-        column_from_c_capsules_in_budget(
-            (&mut ffi_array as *mut FFI_ArrowArray).cast(),
-            (&ffi_schema as *const FFI_ArrowSchema).cast(),
-            options,
-            &mut budget,
-        )
-    }
-    .unwrap_err();
+    let err = make_arrow_input(&arr)
+        .into_column_in_budget(options, &mut budget)
+        .unwrap_err();
     match &err {
         VolasError::Memory(msg) => {
             assert!(msg.contains("1024"), "expected parent cap 1024 in error: {msg}");
@@ -229,17 +221,9 @@ fn column_from_c_capsules_in_budget_reports_parent_real_cap_not_local_remaining(
 
     // Importing within budget charges the 128 materialized bytes directly to the caller budget.
     let mut ok_budget = MemoryBudget::with_cap(Some(1024));
-    let (mut ffi_array, ffi_schema) = to_ffi(&arr.to_data()).unwrap();
-    // SAFETY: arrow-rs just exported a live C-Data pair.
-    let col = unsafe {
-        column_from_c_capsules_in_budget(
-            (&mut ffi_array as *mut FFI_ArrowArray).cast(),
-            (&ffi_schema as *const FFI_ArrowSchema).cast(),
-            options,
-            &mut ok_budget,
-        )
-    }
-    .unwrap();
+    let col = make_arrow_input(&arr)
+        .into_column_in_budget(options, &mut ok_budget)
+        .unwrap();
     assert_eq!(col.as_i64().unwrap(), values.as_slice());
     assert_eq!(ok_budget.committed(), 128);
 }
@@ -261,7 +245,7 @@ fn column_from_c_stream_in_budget_reports_parent_real_cap_and_charges_budget() {
         let reader = RecordBatchIterator::new(vec![Ok(b1), Ok(b2)], schema);
         FFI_ArrowArrayStream::new(Box::new(reader))
     };
-    let options = ImportOptions { copy: true, max_bytes: None, ..ImportOptions::default() };
+    let options = BudgetImportOptions { copy: true, nan_to_na: false };
 
     let mut budget = MemoryBudget::with_cap(Some(1024));
     {
@@ -292,7 +276,7 @@ fn column_from_c_stream_in_budget_reports_parent_real_cap_and_charges_budget() {
 }
 
 #[test]
-fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
+fn standalone_imports_enforce_max_bytes_and_caller_import_uses_parent_budget() {
     let values: Vec<i64> = (0..16).collect();
     let arr: ArrayRef = Arc::new(Int64Array::from(values.clone()));
     let make_stream = || {
@@ -311,7 +295,7 @@ fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
         FFI_ArrowArrayStream::new(Box::new(reader))
     };
 
-    // Standalone column import with max_bytes maps over-budget admission to VolasError::Value.
+    // A copied column of 16 i64s needs 128 bytes.
     let err = make_arrow_input(&arr)
         .into_column(ImportOptions {
             copy: true,
@@ -332,7 +316,7 @@ fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
         .unwrap();
     assert_eq!(ok_col.as_i64().unwrap(), values.as_slice());
 
-    // Standalone stream import with max_bytes maps over-budget admission to VolasError::Value.
+    // The two stream batches fill a single 16-element i64 buffer.
     // SAFETY: fresh valid stream owned by this test.
     let stream_err = unsafe {
         frame_from_c_stream(
@@ -365,8 +349,9 @@ fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
     assert_eq!(height, 16);
     assert_eq!(cols[0].as_i64().unwrap(), values.as_slice());
 
-    // Caller-budgeted ArrowInput::into_column_in_budget charges the parent budget directly
-    // and reports its real cap as VolasError::Memory (ignoring options.max_bytes).
+    // Caller-budgeted ArrowInput::into_column_in_budget charges the parent budget
+    // directly and reports its real cap as VolasError::Memory.
+    let options = BudgetImportOptions { copy: true, nan_to_na: false };
     let mut budget = MemoryBudget::with_cap(Some(1024));
     {
         let mut scope = budget.scope();
@@ -374,14 +359,7 @@ fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
         scope.commit();
     }
     let budgeted_err = make_arrow_input(&arr)
-        .into_column_in_budget(
-            ImportOptions {
-                copy: true,
-                max_bytes: Some(127),
-                ..ImportOptions::default()
-            },
-            &mut budget,
-        )
+        .into_column_in_budget(options, &mut budget)
         .unwrap_err();
     match &budgeted_err {
         VolasError::Memory(msg) => {
@@ -395,17 +373,74 @@ fn standalone_max_bytes_and_budgeted_imports_route_through_single_core() {
 
     let mut ok_budget = MemoryBudget::with_cap(Some(1024));
     let budgeted_col = make_arrow_input(&arr)
-        .into_column_in_budget(
-            ImportOptions {
-                copy: true,
-                max_bytes: None,
-                ..ImportOptions::default()
-            },
-            &mut ok_budget,
-        )
+        .into_column_in_budget(options, &mut ok_budget)
         .unwrap();
     assert_eq!(budgeted_col.as_i64().unwrap(), values.as_slice());
     assert_eq!(ok_budget.committed(), 128);
+}
+
+#[test]
+fn budgeted_column_and_stream_charge_only_the_requested_nan_mask() {
+    let array = Float64Array::from(vec![1.0, f64::from_bits(0x7ff8_0000_0000_1234)]);
+    let pointer = array.values().as_ptr();
+    let array: ArrayRef = Arc::new(array);
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, true)]));
+    let make_stream = || {
+        let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+        FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new([Ok(batch)], schema.clone())))
+    };
+
+    for nan_to_na in [false, true] {
+        let options = BudgetImportOptions { copy: false, nan_to_na };
+        // Two validity bits occupy one u64 word, and borrowed values cost zero bytes.
+        let mask_bytes = if nan_to_na { 8 } else { 0 };
+        let mut column_budget = MemoryBudget::with_cap(Some(mask_bytes));
+        let column = make_arrow_input(&array)
+            .into_column_in_budget(options, &mut column_budget)
+            .unwrap();
+        let mut stream_budget = MemoryBudget::with_cap(Some(mask_bytes));
+        // SAFETY: a fresh, valid stream backed by immutable Arrow storage.
+        let stream_column = unsafe {
+            column_from_c_stream_in_budget(make_stream(), options, &mut stream_budget)
+        }
+        .unwrap();
+        for result in [column, stream_column] {
+            let values = result.as_f64().unwrap();
+            assert_eq!(values.as_ptr(), pointer);
+            assert_eq!(values[0], 1.0);
+            assert_eq!(values[1].to_bits(), 0x7ff8_0000_0000_1234);
+            assert!(result.validity().is_valid(0));
+            assert_eq!(result.validity().is_valid(1), !nan_to_na);
+        }
+        assert_eq!(column_budget.committed(), u128::from(mask_bytes));
+        assert_eq!(stream_budget.committed(), u128::from(mask_bytes));
+    }
+}
+
+#[test]
+fn arrow_import_budget_refusal_does_not_parse_error_messages() {
+    let mut files = Vec::new();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    collect_rs_files(&src, &mut files);
+    for file in files {
+        let source = fs::read_to_string(&file).expect("read Arrow source");
+        assert!(
+            !source.contains("map_max_bytes_error"),
+            "{} contains an Arrow budget error mapper",
+            file.display(),
+        );
+        let parses_arrow_error = source.match_indices("split_once").any(|(offset, name)| {
+            source[offset + name.len()..]
+                .trim_start()
+                .strip_prefix('(')
+                .is_some_and(|arg| arg.trim_start().starts_with("\"Arrow import:"))
+        });
+        assert!(
+            !parses_arrow_error,
+            "{} parses Arrow budget error text",
+            file.display(),
+        );
+    }
 }
 
 fn check_single_budgeted_import_owner(rel: &str, source: &str) -> Vec<String> {
@@ -460,7 +495,7 @@ fn single_budgeted_import_gate_catches_twins_and_flag_and_ignores_comments_and_t
 
     let good = r#"
         // format_as_max_bytes fn import_batch fn import_batches fn column_from_imported
-        pub(crate) fn import_batches_in_budget() {}
+        pub(crate) fn materialize_batches() {}
         #[cfg(test)]
         mod tests {
             fn column_from_imported() {}

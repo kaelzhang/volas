@@ -56,7 +56,7 @@ fn assert_codec_resume_parity(name: &str, kernel: IndicatorKernel, inputs: &[&Co
     codec.write_words(&captured, &mut after).expect("write words");
 
     let mut state = codec
-        .decode_state(&after, &mut budget)
+        .restore(&after, &budget.workspace("indicator checkpoint"))
         .expect("decode captured state");
 
     for row in split..inputs[0].len() {
@@ -240,7 +240,7 @@ fn check_codec_splits(name: &str, kernel: IndicatorKernel, inputs: &[&Column], o
             .expect(name);
         let mut words = vec![0.0; captured.word_len()];
         codec.write_words(&captured, &mut words).expect(name);
-        let mut state = codec.decode_state(&words, &mut budget).expect(name);
+        let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
 
         for row in split..inputs[0].len() {
             let row_vals: Vec<Option<f64>> = inputs
@@ -623,7 +623,7 @@ fn a_malformed_state_or_argument_declines() {
     ] {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
         assert!(
-            codec.decode_state(&short, &mut budget).is_err(),
+            codec.restore(&short, &budget.workspace("indicator checkpoint")).is_err(),
             "{name}: short decode"
         );
         assert!(
@@ -681,7 +681,7 @@ fn a_malformed_state_or_argument_declines() {
     let cap = sd.capture(&[&flat_head], 0, 0..7, &ws).unwrap();
     let mut words = vec![0.0; cap.word_len()];
     sd.write_words(&cap, &mut words).unwrap();
-    let mut sd_state = sd.decode_state(&words, &mut budget).unwrap();
+    let mut sd_state = sd.restore(&words, &budget.workspace("indicator checkpoint")).unwrap();
     assert_eq!(
         sd.advance_row(&mut sd_state, 7, &[Some(5.0)], Clock::Observations, &ws)
             .unwrap(),
@@ -723,7 +723,7 @@ fn a_state_reading_rows_before_the_frame_declines() {
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
         // Stepping at row 40 succeeds; stepping at an earlier row (before the carried cursor) declines.
-        let mut state_ok = codec.decode_state(&words, &mut budget).expect(name);
+        let mut state_ok = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
         assert!(
             codec
                 .advance_row(
@@ -736,7 +736,7 @@ fn a_state_reading_rows_before_the_frame_declines() {
                 .is_ok(),
             "{name}: valid step at row 40"
         );
-        let mut state_bad = codec.decode_state(&words, &mut budget).expect(name);
+        let mut state_bad = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
         assert!(
             codec
                 .advance_row(
@@ -776,7 +776,7 @@ fn an_extreme_before_the_frame_is_rebuilt() {
         let cap = codec.capture(&[&head], 0, 0..5, &ws).unwrap();
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).unwrap();
-        let mut state = codec.decode_state(&words, &mut budget).unwrap();
+        let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).unwrap();
         for row in 5..col.len() {
             let StepOutcome::Value(Some(got)) = codec
                 .advance_row(

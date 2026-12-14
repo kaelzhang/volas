@@ -1,9 +1,13 @@
+#[path = "support/session.rs"]
+mod session;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use volas_compute::ring::{RingLayout, RingSnapshot, RingTail};
 use volas_core::{Column, DataFrame, MemoryBudget, NanPolicy, Result, VolasError};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_directive::exec::{capture, execute_resume, execute_with_states_and_anchors};
+use volas_directive::exec::{execute_resume, execute_with_states_and_anchors_in};
+use session::capture;
 use volas_directive::{advance_cached_in_budget, PreparedCache};
 use volas_directive::live::{CachePublication, Checkpoint, ComputedContinuation, LiveFrame};
 use volas_directive::{Ast, parse};
@@ -66,7 +70,7 @@ fn bound(frame: &LiveFrame, expression: &str) -> Ast {
 }
 
 fn prepare(frame: &mut LiveFrame, node: &Ast) {
-    PreparedCache::prepare(frame, node, CACHE, 0, Default::default()).unwrap().publish(frame).unwrap();
+    PreparedCache::prepare_in(frame, node, CACHE, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
 }
 
 fn words_bits(words: &[f64]) -> Vec<u64> {
@@ -92,7 +96,7 @@ fn assert_endpoints(left: &ComputedContinuation, right: &ComputedContinuation) {
 
 fn assert_fresh(frame: &LiveFrame, source: &DataFrame, node: &Ast) {
     let options = frame.computed_options(CACHE).unwrap();
-    let (values, after, before, _) = execute_with_states_and_anchors(source, node, options).unwrap();
+    let (values, after, before, _) = execute_with_states_and_anchors_in(source, node, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(values_bits(frame), words_bits(values.as_f64().unwrap()));
     let got = endpoints(frame);
     assert_eq!(got.valid_rows, frame.height());
@@ -181,8 +185,8 @@ fn stale_frozen_chain(width: usize) -> (LiveFrame, Ast) {
     let mut cached = LiveFrame::new(frame(0, n, None)).unwrap();
     let node = bound(&cached, &expression);
     // The physical window is reproducible from the child's carried output ring.
-    PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS)
-        .unwrap().publish(&mut cached).unwrap();
+    PreparedCache::prepare_in(&cached, &node, CACHE, 0, POSITIONS, &mut volas_core::MemoryBudget::host_default())
+        .unwrap().publish_in(&mut cached, &mut volas_core::MemoryBudget::host_default()).unwrap();
     cached.append_rows(&frame(n, n + 1, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     (cached, node)
 }
@@ -223,7 +227,7 @@ fn refresh_of_a_declined_frozen_step_allocates_only_the_new_chain_state() {
             IndicatorKernel::MovingAverage(MaStage::new(width, 0).unwrap()), Default::default(),
         ).unwrap();
         let mut math = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
-        codec.ring_layouts(&mut math).unwrap();
+        codec.ring_layouts_for_prefix(usize::MAX, &mut math).unwrap();
         // A single backing holds the mirrored position and payload lanes plus
         // three kernel lanes for every typed node. Validity has its own buffer.
         let ring_words: usize = math.iter().chain(std::iter::once(&output)).map(|layout| {
@@ -261,7 +265,7 @@ fn one_row_resume_propagates_recovery_memory_without_advancing_checkpoint() {
         execute_resume(&data, &node, point, ROW..ROW + 1, 0, options, budget)
     };
     let (value, next) = run(&prior, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    let (fresh, after, _, _) = execute_with_states_and_anchors(&data, &node, options).unwrap();
+    let (fresh, after, _, _) = execute_with_states_and_anchors_in(&data, &node, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(value.is_valid(0) && fresh.is_valid(ROW));
     assert_eq!(value.get_f64(0).to_bits(), fresh.get_f64(ROW).to_bits());
     assert_eq!(words_bits(next.state.as_deref().unwrap()), words_bits(&after.unwrap()));
@@ -272,7 +276,7 @@ fn one_row_resume_propagates_recovery_memory_without_advancing_checkpoint() {
     assert_eq!(short.committed(), 0);
     assert_eq!(words_bits(prior.state.as_deref().unwrap()), original);
 
-    let broken = Checkpoint::with_state(prior.binding().clone(), volas_compute::StateWords::from_vec_in(vec![0.0; PERIOD], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let broken = Checkpoint::with_state_in(prior.binding().clone(), volas_compute::StateWords::from_vec_in(vec![0.0; PERIOD], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::host_default();
     assert!(run(&broken, &mut budget).unwrap().is_none());
     assert_eq!(budget.committed(), 0);
@@ -287,7 +291,7 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
     cached.append_rows(&frame(64, 65, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let value = values_bits(&cached);
-    let error = cached.advance_computed(CACHE, |_, _| Err(VolasError::Value("discard candidate".into())));
+    let error = cached.advance_computed_in(CACHE, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |_, _| Err(VolasError::Value("discard candidate".into())));
     assert!(matches!(error, Err(VolasError::Value(_))));
     assert_endpoints(&endpoints(&cached), &before);
     assert_eq!(values_bits(&cached), value);
@@ -298,11 +302,11 @@ fn cache_transaction_contracts_have_independent_behavioral_checks() {
 #[test]
 fn declined_prepare_cannot_publish_partially_written_words() {
     let mut cached = LiveFrame::new(frame(0, 128, None)).unwrap();
-    let node = bound(&cached, "minmax.max:2@(ma:32)");
-    PreparedCache::prepare(&cached, &node, CACHE, 0, POSITIONS).unwrap().publish(&mut cached).unwrap();
+    let node = bound(&cached, "midpoint:2@(ma:32)");
+    PreparedCache::prepare_in(&cached, &node, CACHE, 0, POSITIONS, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut cached, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let checkpoint = capture(cached.frame(), &node, 128, POSITIONS).unwrap().unwrap().state.unwrap();
     let binding = cached.computed_state_binding(CACHE, false).unwrap().clone();
-    cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state(binding, checkpoint).unwrap())).unwrap();
+    cached.set_computed_checkpoint(CACHE, Ok(Checkpoint::with_state_in(binding, checkpoint, &mut volas_core::MemoryBudget::host_default()).unwrap()), &mut volas_core::MemoryBudget::host_default()).unwrap();
     cached.append_rows(&frame(128, 136, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let values = values_bits(&cached);
@@ -349,7 +353,7 @@ fn framed_tail_slots_are_validated_without_renumbering() {
     cached.append_rows(&frame(2, 3, None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = endpoints(&cached);
     let attempt = |cached: &mut LiveFrame, malformed: bool| -> Result<Option<volas_core::Scalar>> {
-        cached.advance_computed(CACHE, |data, session| {
+        cached.advance_computed_in(CACHE, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |data, session| {
             session.step_ring_words(data, &[LAYOUT], 6, |words, seeds| {
                 seeds[0].positions = &[0.0, 1.0];
                 for (slot, tail) in words.chunks_exact(2).enumerate() {

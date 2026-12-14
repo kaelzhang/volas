@@ -15,8 +15,8 @@ pub mod materialization;
 pub use materialization::{
     admit_bytes, admit_hashset, frame_shell_bytes, grow_hashset, grow_hashset_in_budget,
     grow_hashset_with_base, grow_vec_with_base, hashmap_table_bytes, hashset_table_bytes,
-    hashtable_bytes, index_storage_bytes, repeat_rows, reserve_row_storage, reserve_rows,
-    AdmittedPlan, BudgetScope, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot,
+    hashtable_bytes, repeat_rows, reserve_row_storage, reserve_rows,
+    AdmittedPlan, BudgetScope, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, MemoryReservation, PlanSlot, ReservationStage,
     ShareKey, SharingMode, ValiditySpec, BUFFER_OWNER_BYTES, VALIDITY_OWNER_BYTES,
 };
 pub mod column;

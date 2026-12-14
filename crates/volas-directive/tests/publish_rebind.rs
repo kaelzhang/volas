@@ -54,7 +54,7 @@ fn continued() -> LiveFrame {
     )
     .unwrap();
     let states = StateBuffer::word_pair([Some(vec![1.0, 2.0]), Some(vec![0.5])], 0).unwrap();
-    df.set_computed("m", directive(), reach(2)).unwrap();
+    role_fixtures::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
     let key: Arc<str> = Arc::from("m");
     let source_binding = df
         .checkpoint_binding(key.clone(), Default::default(), 0, 8)
@@ -101,7 +101,7 @@ fn with_checkpoint(at: usize, raw_cols: Vec<(String, Column)>) -> LiveContinuati
     let mut carried = continued().continuation().unwrap();
     carried.source_history.spans[0].rows.start = 0;
     let raw_rows = raw_cols.first().map_or(0, |(_, column)| column.len());
-    let mut point = Checkpoint::with_raw(proof(&carried, at), Vec::new()).unwrap();
+    let mut point = Checkpoint::with_raw_in(proof(&carried, at), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     point.raw_rows = raw_rows;
     point.raw = raw_cols;
     carried.computed[0].checkpoint = Some(point);
@@ -222,10 +222,9 @@ fn exact_narrowing_preserves_the_prefix_and_rebinds_fresh_window_endpoints() {
         .checkpoint_binding(narrow_key.clone(), options, 0, 4)
         .unwrap();
     frame
-        .keep_computed_anchors(
+        .keep_computed_anchors_in(
             "m",
-            vec![Checkpoint::with_state(prefix.clone(), volas_compute::StateWords::from_vec_in(vec![2.], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()],
-        )
+            vec![Checkpoint::with_state_in(prefix.clone(), volas_compute::StateWords::from_vec_in(vec![2.], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(frame
         .set_data_column_in("x", Column::f32(vec![0., f32::NAN, 7.5, 8.5]), 2, &mut volas_core::MemoryBudget::host_default())
@@ -315,8 +314,8 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
     let mut frame = raw_warmup_frame();
     let previous = frame.computed_checkpoint("m").unwrap().binding().clone();
     let old_anchor =
-        Checkpoint::with_state(previous.clone(), volas_compute::StateWords::from_vec_in(vec![3.], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
-    frame.keep_computed_anchors("m", vec![old_anchor]).unwrap();
+        Checkpoint::with_state_in(previous.clone(), volas_compute::StateWords::from_vec_in(vec![3.], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    frame.keep_computed_anchors_in("m", vec![old_anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let old_pending_binding = frame
         .checkpoint_binding(previous.key.clone(), previous.options, 0, 3)
         .unwrap();
@@ -324,13 +323,11 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
         .set_computed_pending(
             "m",
             Some(
-                Checkpoint::with_raw(
+                Checkpoint::with_raw_in(
                     old_pending_binding,
-                    vec![("x".into(), Column::i64(vec![0, 1, 2]))],
-                )
+                    vec![("x".into(), Column::i64(vec![0, 1, 2]))], &mut volas_core::MemoryBudget::host_default())
                 .unwrap(),
-            ),
-        )
+            ), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let f64_key = volas_directive::exec::checkpoint_key(
@@ -362,12 +359,12 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
             .checkpoint_binding(current.key.clone(), current.options, 0, end)
             .unwrap()
     };
-    let anchor = Checkpoint::with_state(key_at(5), states[1].clone()).unwrap();
-    let pending = Checkpoint::with_state(key_at(6), states[1].clone()).unwrap();
+    let anchor = Checkpoint::with_state_in(key_at(5), states[1].clone(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let pending = Checkpoint::with_state_in(key_at(6), states[1].clone(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = frame.continuation().unwrap();
     let old_values = frame.frame().column("m").unwrap().clone();
     let candidate =
-        |binding, raw| Checkpoint::with_raw(binding, vec![("x".into(), Column::f64(raw))]).unwrap();
+        |binding, raw| Checkpoint::with_raw_in(binding, vec![("x".into(), Column::f64(raw))], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let normalized = vec![0., 1., 2., 3.];
     let wrong_key = |binding: &CheckpointBinding| CheckpointBinding {
         key: "wrong".into(),
@@ -493,6 +490,9 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
     );
     assert!(frame.proves_checkpoint(&previous));
     let obsolete =
-        Checkpoint::with_raw(previous, vec![("x".into(), Column::i64(vec![0, 1, 2, 3]))]).unwrap();
-    assert!(frame.set_computed_checkpoint("m", Ok(obsolete)).is_err());
+        Checkpoint::with_raw_in(previous, vec![("x".into(), Column::i64(vec![0, 1, 2, 3]))], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    assert!(frame.set_computed_checkpoint("m", Ok(obsolete), &mut volas_core::MemoryBudget::host_default()).is_err());
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

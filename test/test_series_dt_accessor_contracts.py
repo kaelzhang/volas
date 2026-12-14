@@ -1,4 +1,4 @@
-"""Systematic audit — datetime accessors (dt): the `Series.dt` datetime accessor.
+"""Datetime properties and methods on the Series.dt accessor.
 
 Owner ruling 2026-06-12: fully pandas-aligned, Series-only (no DataFrame.dt).
 Every member is differential-tested against pandas on the same instants; the

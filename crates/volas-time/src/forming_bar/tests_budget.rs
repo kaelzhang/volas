@@ -111,7 +111,7 @@ fn fold_batch_into_tight_budget_failure_leaves_target_bar_and_budget_unchanged()
 #[test]
 fn fold_batch_into_same_period_batch_commits_exact_final_retained_bytes() {
     let spec = make_spec();
-    let mut fb = FormingBar::from_cumulated(TimeFrame::Hour1, spec, None, None).unwrap();
+    let mut fb = FormingBar::from_parts(TimeFrame::Hour1, spec, None, None, None).unwrap();
 
     let n = 40_i64;
     let mut batch = make_bar(MIN_NS, 1.0, &"m".repeat(4096), &"k".repeat(1024));

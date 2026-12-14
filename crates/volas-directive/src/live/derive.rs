@@ -58,12 +58,12 @@ impl TfDerivation<'_> {
             Self::Relabel => match source {
                 Some(t) => {
                     let data = derived.data_frame()?;
-                    Ok(t.relabelled(&data)?.map(Box::new))
+                    Ok(t.relabelled(&data, budget)?.map(Box::new))
                 }
                 None => Ok(None),
             },
             Self::Rename(mapping) => match source {
-                Some(t) => Ok(Some(Box::new(t.renamed(mapping)?))),
+                Some(t) => Ok(Some(Box::new(t.renamed(mapping, budget)?))),
                 None => Ok(None),
             },
             Self::Rezone(rezone) => match source {
@@ -74,6 +74,35 @@ impl TfDerivation<'_> {
                 None => Ok(None),
             },
             Self::Replace(t) => Ok(Some(t)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volas_core::{Column, Index, IndexKind, Tz, VolasError};
+    use volas_time::{AggSpec, TimeFrame};
+
+    #[test]
+    fn every_forming_bar_derivation_admits_its_buffers_on_the_supplied_budget() {
+        let data = DataFrame::new(
+            vec!["close".into()],
+            vec![Column::f64(vec![8.0])],
+            Some(Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap()),
+        ).unwrap();
+        let derived = LiveFrame::new(data).unwrap();
+        let mut host = MemoryBudget::host_default();
+        let source = FormingBar::seeded(TimeFrame::Min1, AggSpec::ohlcv(), derived.frame(), &mut host).unwrap();
+        let mapping = HashMap::from([("close".to_owned(), "open".to_owned())]);
+        let rezone = |bars: &DataFrame, _: &mut MemoryBudget| bars.try_clone();
+        let mut budget = MemoryBudget::with_cap(Some(0));
+        for derivation in [
+            TfDerivation::Keep, TfDerivation::Project, TfDerivation::Relabel,
+            TfDerivation::Rename(&mapping), TfDerivation::Rezone(&rezone),
+        ] {
+            assert!(matches!(derivation.apply(Some(&source), &derived, &mut budget), Err(VolasError::Memory(_))));
+            assert_eq!(budget.committed(), 0);
         }
     }
 }

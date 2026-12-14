@@ -430,13 +430,13 @@ fn range_at<P: Price>(range: RangeType, o: &[P], h: &[P], l: &[P], c: &[P], i: u
 /// position `origin`. With `p == 0`, the range of the bar itself.
 #[allow(clippy::too_many_arguments)]
 fn range_mean(
-    range: RangeType, p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize,
+    range: RangeType, p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64],
     mem: &mut CandleMem<'_>,
 ) -> volas_core::Result<Vec<f64>> {
     match range {
-        RangeType::RealBody => range_mean_for::<0>(p, o, h, l, c, origin, mem),
-        RangeType::HighLow => range_mean_for::<1>(p, o, h, l, c, origin, mem),
-        RangeType::Shadows => range_mean_for::<2>(p, o, h, l, c, origin, mem),
+        RangeType::RealBody => range_mean_for::<0>(p, o, h, l, c, mem),
+        RangeType::HighLow => range_mean_for::<1>(p, o, h, l, c, mem),
+        RangeType::Shadows => range_mean_for::<2>(p, o, h, l, c, mem),
     }
 }
 
@@ -451,7 +451,7 @@ fn range_at_for<const R: u8>(o: &[f64], h: &[f64], l: &[f64], c: &[f64], i: usiz
 volas_numeric::fma_dispatch! {
 #[allow(clippy::too_many_arguments)]
 fn range_mean_for[const R: u8]::[R](
-    p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], origin: usize, mem: &mut CandleMem<'_>,
+    p: usize, o: &[f64], h: &[f64], l: &[f64], c: &[f64], mem: &mut CandleMem<'_>,
 ) -> volas_core::Result<Vec<f64>> {
     let n = c.len();
     let r = |i: usize| range_at_for::<R>(o, h, l, c, i);
@@ -502,7 +502,7 @@ fn range_mean_for[const R: u8]::[R](
     mem.release(out_bytes);
     let mut ranges = mem.alloc::<f64>(n)?;
     ranges.extend((0..n).map(r));
-    let sma = kernels::sma_internal_pass(&ranges, p, origin, &mem.with_resident())?;
+    let sma = kernels::sma_internal_pass(&ranges, p, &mem.with_resident())?;
     let ranges_bytes = ranges.capacity() as u128 * size_of::<f64>() as u128;
     drop(ranges);
     mem.release(ranges_bytes);

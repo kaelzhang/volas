@@ -13,7 +13,7 @@
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyRange, PyTuple};
-use volas_arrow::ArrowInput;
+use volas_arrow::{ArrowInput, BudgetImportOptions};
 use volas_core::{Column, FloatNaNMode, TextCastPrice};
 
 use crate::array_like::{Materializes, NumpyKind};
@@ -362,14 +362,16 @@ impl<'py> Inspected<'py> {
 
     /// The input's plan: a pending sequence read, once, into the list of cells and
     /// classified in the same single pass into its [`CellLayout`].
-    pub(crate) fn read(self, peak: impl FnOnce() -> HeldPeak) -> PyResult<PyColumnPlan<'py>> {
+    pub(crate) fn read(
+        self, peak: impl FnOnce() -> HeldPeak, budget: &volas_core::MemoryBudget, role: &'static str,
+    ) -> PyResult<PyColumnPlan<'py>> {
         match self {
             Self::Planned(plan) => Ok(*plan),
             Self::Pending(v, rows, mode) => {
                 let peak = peak();
                 let (list, layout, held) =
                     held_rows_with_layout(&v, rows, "sequence", mode, |held, payload| {
-                        peak.hold(held, payload)
+                        peak.hold(held, payload, budget, role)
                     })?;
                 Ok(PyColumnPlan::from_sequence_layout(
                     SequenceCells::Read(list),
@@ -666,16 +668,21 @@ impl ColumnPlan for PyColumnPlan<'_> {
             }
             Self::Pandas(plan) => (*plan).materialize(budget, column_name),
             Self::Arrow { py, input, options, .. } => py
-                .detach(|| input.into_column_in_budget(options, &mut budget))
+                .detach(|| input.into_column_in_budget(
+                    BudgetImportOptions {
+                        copy: options.copy,
+                        nan_to_na: options.nan_to_na == FloatNaNMode::AsNA,
+                    },
+                    &mut budget,
+                ))
                 .map_err(pyerr),
             Self::ChunkedArrow {
                 value, contract, ..
             } => crate::arrow::column_from_arrow_obj_in_budget(
                 &value,
-                volas_arrow::ImportOptions {
+                BudgetImportOptions {
                     copy: true,
-                    max_bytes: None,
-                    nan_to_na: contract.mode(),
+                    nan_to_na: contract.mode() == FloatNaNMode::AsNA,
                 },
                 &mut budget,
             ),

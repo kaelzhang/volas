@@ -1,4 +1,4 @@
-"""Systematic audit — public method signatures.
+"""Public method signatures and their pandas-compatible parameters.
 
 The method-name surface differential is blind to *parameter*-level gaps: a method
 volas has, but missing a pandas kwarg. volas exposes reflectable signatures

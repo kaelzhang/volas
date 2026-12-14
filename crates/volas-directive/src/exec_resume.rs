@@ -57,21 +57,20 @@ mod working_set_tests;
 mod workset;
 pub(crate) use history::propagate_memory;
 pub use history::{
-    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns,
+    checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches, checkpoint_key, checkpoint_raw_columns,
     replay_in_budget, replay_live_in_budget, validate_checkpoint_record,
 };
 #[cfg(test)]
 pub use initial_state::initial_state;
 pub(crate) use recurrence::typed_values;
-pub use recurrence::{resume_cache, uses_resume_cache, CacheResume};
+pub use recurrence::{resume_cache_in, uses_resume_cache, CacheResume};
 pub use resume::execute_resume;
 pub use state::validate_state_record_by;
-pub use states::execute_for_live_cache;
 pub(crate) use states::execute_for_live_cache_in;
 #[cfg(test)]
 pub use states::execute_with_states;
 pub use states::{
-    execute_for_cache, execute_with_states_and_anchors, execute_with_states_and_anchors_in,
+    execute_with_states_and_anchors_in,
     WithCheckpoints, WithStates,
 };
 pub(crate) use states::{freeze_endpoints, publication_endpoints};

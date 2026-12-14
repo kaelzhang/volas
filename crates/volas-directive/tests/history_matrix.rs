@@ -11,10 +11,15 @@
 mod checkpoints;
 mod matrix;
 
+#[path = "support/session.rs"]
+mod session;
+
 use std::collections::BTreeSet;
 
 use volas_core::{Column, DataFrame};
-use volas_directive::exec::{capture, checkpoint, execute, replay_in_budget};
+use volas_directive::exec::{execute, replay_in_budget};
+use session::checkpoint;
+use session::capture;
 use volas_directive::live::{Checkpoint, History, LiveFrame};
 
 thread_local! {
@@ -55,7 +60,7 @@ fn check(df: &DataFrame, node: &Ast, operands: usize) -> Vec<String> {
         assert_eq!(cp.at, cut - 1);
         // the same history kept from a carried state
         if let Some(state) = cp.state.clone() {
-            if let Ok(kept) = Checkpoint::with_state(cp.binding().clone(), state) {
+            if let Ok(kept) = Checkpoint::with_state_in(cp.binding().clone(), state, &mut volas_core::MemoryBudget::host_default()) {
                 FROM_STATE.with(|c| c.set(c.get() + 1));
                 match replay_in_budget(df, node, &kept, n, 0, &mut volas_core::MemoryBudget::host_default()).unwrap() {
                     Some((got, _)) => {
@@ -306,7 +311,7 @@ fn a_replay_that_cannot_run_declines() {
     // can supply a warm-up checkpoint's raw rows.
     let state = cp.state.as_ref().map(|state| state.to_vec());
     let retained = checkpoints::retained(&live, 9);
-    let kept = Checkpoint::with_state(checkpoints::binding(&live, &ema, 0, 10), cp.state.clone().unwrap()).unwrap();
+    let kept = Checkpoint::with_state_in(checkpoints::binding(&live, &ema, 0, 10), cp.state.clone().unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(retained.proves_checkpoint(kept.binding()));
     assert!(replay_in_budget(&df, &ema, &cp, df.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     assert!(checkpoint(&df.slice_data(0, 40).unwrap(), &ema, None, 1, false, Default::default()).unwrap().is_none());
@@ -342,8 +347,8 @@ fn a_window_line_depends_on_its_lookback_rows_alone() {
                     let window = data.frame.slice_data(k - l, k + 1).unwrap();
                     let got = if matches!(text.split(':').next(), Some("maxindex" | "minindex" | "minmaxindex.min" | "minmaxindex.max")) {
                         let mut live = checkpoints::with_origin(window, k - l);
-                        let Ok(prepared) = volas_directive::PreparedCache::prepare(&live, &node, &text, 0, Default::default()) else { continue };
-                        prepared.publish(&mut live).unwrap();
+                        let Ok(prepared) = volas_directive::PreparedCache::prepare_in(&live, &node, &text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()) else { continue };
+                        prepared.publish_in(&mut live, &mut volas_core::MemoryBudget::host_default()).unwrap();
                         live.frame().column(&text).unwrap().to_f64_vec().unwrap()[l]
                     } else {
                         let Ok(part) = execute(&window, &node, Default::default()) else { continue };

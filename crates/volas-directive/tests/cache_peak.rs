@@ -3,7 +3,7 @@ use std::cell::Cell;
 
 use volas_core::materialization::state::share_bytes;
 use volas_core::{Column, DataFrame};
-use volas_directive::exec::{execute, execute_for_cache};
+use volas_directive::exec::{execute, execute_with_states_and_anchors_in};
 use volas_directive::live::CheckpointBinding;
 use volas_directive::parse;
 
@@ -67,7 +67,9 @@ fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
 fn assert_cache_peak(df: &DataFrame, expr: &str, extra: impl Fn(usize) -> usize) {
     let node = parse(expr).unwrap();
     let (uncached, full_peak) = measure(|| execute(df, &node, Default::default()).unwrap());
-    let ((cached, _, _, anchors), cache_peak) = measure(|| execute_for_cache(df, &node, Default::default()).unwrap());
+    let ((cached, _, _, anchors), cache_peak) = measure(|| {
+        execute_with_states_and_anchors_in(df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap()
+    });
     let anchor_words: usize = anchors.iter().map(|point| point.state.as_ref().unwrap().len()).sum();
     assert!(anchor_words <= df.height());
     assert_eq!(cached.len(), uncached.len());

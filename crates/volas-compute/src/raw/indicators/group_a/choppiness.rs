@@ -8,14 +8,13 @@ use volas_numeric::window::SlidingWideSum;
 /// CHOP Choppiness Index: `100 * log10( sum_n(TR) / (HHV_n(high) - LLV_n(low)) ) / log10(n)`.
 /// Source: TradingView — Choppiness Index.
 pub(crate) fn chop_with_workspace(
-    high: &[f64], low: &[f64], close: &[f64], n: usize, origin: usize,
+    high: &[f64], low: &[f64], close: &[f64], n: usize,
     fact: Option<InputFact>, workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let complete = fact.is_some_and(|fact| fact != InputFact::NonFinite);
     let tr = super::super::tr_with_workspace(high, low, close, complete, workspace, 0)?;
     let tr_bytes = tr.capacity() as u128 * 8;
-    let _ = origin;
     let mut ratios = super::super::sum_internal(&tr, n, workspace, tr_bytes)?;
     let extrema_live = tr_bytes + ratios.capacity() as u128 * 8;
     let (hh, ll) = kernels::rolling_max_min_in(&high[..close.len()], &low[..close.len()], n, workspace, extrema_live)?;
@@ -119,7 +118,7 @@ mod tests {
             .admit_with_conditional_workspace(&mut scope, scratch)
             .expect("tiny workspace admits");
         let err = chop_with_workspace(
-            &high, &low, &close, 4, 0, Some(InputFact::WithinBand), &workspace,
+            &high, &low, &close, 4, Some(InputFact::WithinBand), &workspace,
         )
         .expect_err("ratios output buffer must fail admission under a 64-byte workspace");
         assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err:?}");

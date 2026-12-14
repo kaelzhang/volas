@@ -14,10 +14,11 @@ use volas_compute::IndicatorOptions;
 
 mod binding;
 
-use binding::{all_columns, binding_for_key};
+use binding::binding_for_key;
+pub(crate) use binding::all_columns;
 pub(crate) use binding::{applicable, inputs_present, key_for, key_for_data, source_binding};
 pub use binding::{
-    checkpoint_key, checkpoint_raw_columns, validate_checkpoint_record,
+    checkpoint_history_start_is_valid, checkpoint_history_start_matches, checkpoint_key, checkpoint_raw_columns, validate_checkpoint_record,
 };
 
 /// Propagate schema, policy and allocation errors through checkpoint replay.
@@ -46,132 +47,99 @@ pub(crate) fn propagate_memory<T>(result: Result<T>) -> Result<Option<T>> {
 /// [`super::window_context::needs_observation_prefix`] (`kernel_uses_observations`)
 /// with zero direct `window_clock ==` bypasses.
 pub(crate) fn raw_checkpoint_supported(node: &Ast, options: IndicatorOptions) -> bool {
-    directive_carries_continuation(node)
-        || super::window_context::needs_observation_prefix(node.node(), options)
+    if bounded_raw_history(node) {
+        super::window_context::needs_observation_prefix(node.node(), options)
+    } else {
+        directive_carries_continuation(node)
+            || super::window_context::needs_observation_prefix(node.node(), options)
+    }
 }
 
-pub(crate) fn raw_boundary_schema_changed(frame: &crate::live::LiveFrame, point: &Checkpoint) -> bool {
-    point.at < frame.origin() && point.raw.iter().any(|(name, source)| {
-        frame.frame().column(name).is_ok_and(|column| column.dtype() != source.dtype())
-    })
-}
 
-/// Rebind a proven raw boundary preceding the held rows. Ordinary replay
-/// requires a checkpoint already bound to the current schema.
-pub(crate) fn widen_raw_boundary(
-    frame: Frame<'_>, node: &Ast, since: usize, point: &Checkpoint,
-) -> Result<Option<Checkpoint>> {
-    let Some((_, next)) = point.raw_span() else { return Ok(None); };
+/// Validate a checkpoint's original source proof, then adapt its input schema
+/// to the columns the caller will actually execute against. A second call on
+/// the destination frame produces the record that can be published there.
+pub(crate) fn rebind_boundary<'a>(
+    frame: Frame<'_>, node: &Ast, since: usize, point: &'a Checkpoint,
+) -> Result<Option<std::borrow::Cow<'a, Checkpoint>>> {
+    use crate::live::computed::same_indicator_f64_prefix;
+    use std::borrow::Cow;
+    use volas_core::column::CastTarget;
+
     let Some(proof) = frame.proof() else { return Ok(None); };
     let prior = point.binding();
-    if !raw_boundary_schema_changed(proof, point) || next < frame.origin()
-        || !proof.proves_checkpoint(prior)
-    {
+    let next = prior.covered.end;
+    if !proof.proves_checkpoint(prior) {
         return Ok(None);
     }
-    let key = key_for(proof, node)?;
-    if key == prior.key { return Ok(None); }
+    let key = key_for_data(frame.data(), node)?;
     validate_checkpoint_record(node, &prior.key, frame.options(), since, point)?;
+    if key == prior.key {
+        return Ok(Some(Cow::Borrowed(point)));
+    }
+    let binding = proof.checkpoint_binding(key, frame.options(), prior.history_start, next)?;
+    let boundary = if let Some(words) = point.state.as_ref() {
+        let mut budget = frame.sub_budget(1)?;
+        Checkpoint::with_state_in(binding, words.clone(), &mut budget)?
+    } else {
+        let budget = frame.sub_budget(point.raw_rows)?;
+        let mut raw = frame.alloc(point.raw.len(), "raw checkpoint rebind", terminal_proof_bytes())?;
+        let mut resident = terminal_proof_bytes() + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
+        for (name, source) in &point.raw {
+            let target = crate::operands::input_column(&frame, name)?.dtype();
+            let column = if target == source.dtype() {
+                source.clone()
+            } else {
+                let mut cast_budget = budget.workspace("raw checkpoint cast").sub_budget(source.len(), resident)?;
+                let cast = match source.astype_in_budget(CastTarget::DType(target), &mut cast_budget) {
+                    Ok(cast) => cast,
+                    Err(error @ VolasError::Memory(_)) => return Err(error),
+                    Err(_) => return Ok(None),
+                };
+                if !same_indicator_f64_prefix(source, &cast, source.len()) {
+                    return Ok(None);
+                }
+                cast
+            };
+            resident += column.allocated_bytes();
+            let mut bytes = frame.alloc(name.len(), "raw checkpoint input name", resident)?;
+            bytes.extend_from_slice(name.as_bytes());
+            resident += bytes.capacity() as u128;
+            raw.push((String::from_utf8(bytes).expect("copied UTF-8 column name"), column));
+        }
+        let mut budget = frame.with_resident(resident - terminal_proof_bytes()).sub_budget(1)?;
+        Checkpoint::with_raw_in(binding, raw, &mut budget)?
+    };
+    validate_checkpoint_record(node, &boundary.binding().key, frame.options(), since, &boundary)?;
+    Ok(Some(Cow::Owned(boundary)))
+}
 
-    let proof_bytes = terminal_proof_bytes();
-    let mut raw = frame.alloc(point.raw.len(), "raw checkpoint widening", proof_bytes)?;
-    let mut resident = proof_bytes + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
-    for (name, source) in &point.raw {
-        let target = crate::operands::input_column(proof.frame(), name)?.dtype();
-        let column = if Column::history_join_dtype(source.dtype(), target)? == target {
-            let mut plan = volas_core::MaterializationPlan::new("raw checkpoint widening", source.len());
-            let cast = source.plan_lossless_cast(target, &mut plan, volas_core::Lifetime::Persistent, 0)?;
-            frame.storage().check(source.len(), resident + plan.peak_bytes())?;
-            let mut budget = frame.sub_budget(source.len())?;
-            let mut scope = budget.scope();
-            let mut admitted = plan.admit(&mut scope)?;
-            let column = cast.execute(&mut admitted)?;
-            admitted.finish();
-            scope.commit();
-            column
-        } else if source.dtype() == volas_core::DType::F64 && target == volas_core::DType::I64 {
-            let mut values = frame.alloc(source.len(), "raw checkpoint exact narrowing", resident)?;
-            for row in 0..source.len() {
-                if !source.is_valid(row) {
-                    values.push(0i64);
-                    continue;
-                }
-                let v = source.get_f64(row);
-                if !v.is_finite() || v.fract() != 0.0 || v < i64::MIN as f64 || v >= 9223372036854775808.0 {
-                    return Err(VolasError::DType(format!("cannot rebind raw checkpoint column {name:?} to {target}")));
-                }
-                let narrowed = v as i64;
-                if (narrowed as f64).to_bits() != v.to_bits() && !(v == 0.0 && narrowed == 0) {
-                    return Err(VolasError::DType(format!("cannot rebind raw checkpoint column {name:?} to {target}")));
-                }
-                values.push(narrowed);
+pub(crate) fn checkpoint_for_target(
+    target: Frame<'_>, node: &Ast, since: usize, point: Checkpoint,
+) -> Result<Checkpoint> {
+    let rebound = rebind_boundary(target.with_resident(checkpoint_bytes(&point)), node, since, &point)?;
+    match rebound {
+        Some(std::borrow::Cow::Owned(rebound)) => Ok(rebound),
+        Some(std::borrow::Cow::Borrowed(_)) => Ok(point),
+        None => Err(VolasError::Value("checkpoint cannot be rebound to the target source".into())),
+    }
+}
+
+pub(crate) fn checkpoints_for_target(
+    target: Frame<'_>, node: &Ast, since: usize, mut points: Vec<Checkpoint>,
+) -> Result<Vec<Checkpoint>> {
+    let mut resident = anchors_bytes(&points, points.capacity());
+    for point in &mut points {
+        match rebind_boundary(target.with_resident(resident), node, since, point)? {
+            Some(std::borrow::Cow::Owned(rebound)) => {
+                resident += terminal_proof_bytes();
+                *point = rebound;
             }
-            Column::i64_with(values, source.validity().clone())?
-        } else {
-            return Err(VolasError::DType(format!("cannot widen raw checkpoint column {name:?} to {target}")));
-        };
-        resident += column.allocated_bytes();
-        let mut bytes = frame.alloc(name.len(), "raw checkpoint input name", resident)?;
-        bytes.extend_from_slice(name.as_bytes());
-        resident += bytes.capacity() as u128;
-        raw.push((String::from_utf8(bytes).expect("copied UTF-8 column name"), column));
+            Some(std::borrow::Cow::Borrowed(_)) => {}
+            None => return Err(VolasError::Value("anchor cannot be rebound to the target source".into())),
+        }
     }
-    let binding = proof.checkpoint_binding(key.clone(), frame.options(), since, next)?;
-    let mut proof_budget = frame.with_resident(resident).sub_budget(1)?;
-    let boundary = Checkpoint::with_raw_in(binding, raw, &mut proof_budget)?;
-    validate_checkpoint_record(node, &key, frame.options(), since, &boundary)?;
-    Ok(Some(boundary))
-}
-
-/// Rebind a proven state boundary after a data column changes dtype.
-/// State words are dtype-independent, so the boundary keeps the exact carried
-/// state under the new schema key when `proof` proves `[since..=point.at]` is
-/// an unchanged prefix (including `lead > 0` where `frame.origin() < proof.origin()`
-/// and `resume >= 1` where `point.at >= proof.origin()`).
-pub(crate) fn rebind_state_boundary(
-    frame: Frame<'_>, node: &Ast, since: usize, point: &Checkpoint,
-) -> Result<Option<Checkpoint>> {
-    let Some(words) = point.state.as_ref() else { return Ok(None); };
-    let Some(proof) = frame.proof() else { return Ok(None); };
-    let prior = point.binding();
-    if point.at < since
-        || point.at.checked_add(1).is_none_or(|next| next < proof.origin())
-        || !proof.proves_checkpoint(prior)
-    {
-        return Ok(None);
-    }
-    let key = key_for(proof, node)?;
-    if key == prior.key { return Ok(None); }
-    validate_checkpoint_record(node, &prior.key, frame.options(), since, point)?;
-    let binding = proof.checkpoint_binding(key.clone(), frame.options(), since, prior.covered.end)?;
-    let mut proof_budget = frame.sub_budget(1)?;
-    let boundary = Checkpoint::with_state_in(binding, words.clone(), &mut proof_budget)?;
-    validate_checkpoint_record(node, &key, frame.options(), since, &boundary)?;
-    Ok(Some(boundary))
-}
-
-pub fn capture(df: &DataFrame, node: &Ast, end: usize, options: IndicatorOptions) -> Result<Option<Checkpoint>> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    if !directive_carries_continuation(&node) || end == 0 || end > df.height() { return Ok(None); }
-    let mut budget = MemoryBudget::host_default();
-    let plan_ws = budget.workspace("directive capture");
-    let plan_frame = Frame::new(df, &plan_ws).with_options(options);
-    let ws = budget.transient(|scope| {
-        DirectiveExecPlan::execution_with_resident_in(plan_frame, &node, end, ExecMode::WithStates, 0, scope)
-    })?;
-    let frame = Frame::new(df, &ws).with_options(options);
-    let state = super::initial_state::capture_prefix(frame, &node, end)?;
-    if state.is_none() {
-        let prefix = df.slice_data(0, end)?;
-        crate::exec::execute_in(&prefix, &node, options, &mut budget)?;
-    }
-    checkpoint_in(frame, &node, state, end, true)
-}
-
-pub fn checkpoint(df: &DataFrame, node: &Ast, state: Option<Vec<f64>>, end: usize, whole: bool, options: IndicatorOptions) -> Result<Option<Checkpoint>> {
-    let node = crate::bind::bind_for_execution(df, node)?;
-    let ws = MemoryBudget::host_default().workspace("directive checkpoint");
-    checkpoint_in(Frame::new(df, &ws).with_options(options), &node, state, end, whole)
+    Ok(points)
 }
 
 /// Seal the current computed endpoint with the binding admitted at publication.
@@ -218,6 +186,27 @@ pub(crate) fn checkpoint_since(
 pub(crate) fn retain_checkpoint(
     frame: Frame<'_>, node: &Ast, point: Checkpoint, keep_from: usize,
 ) -> Result<Checkpoint> {
+    if point.has_raw_rows() && bounded_raw_history(node)
+        && point.raw_rows > crate::lookback::reach(node).lead()
+    {
+        let Some((start, _)) = point.raw_span() else { return Ok(point); };
+        let resident = checkpoint_bytes(&point);
+        let mut names = frame.alloc(point.raw.len(), "retained inputs", resident)?;
+        let names_bytes = names.capacity() as u128 * size_of::<String>() as u128;
+        let mut columns = frame.alloc(point.raw.len(), "retained input columns", resident + names_bytes)?;
+        let mut resident = resident + names_bytes + columns.capacity() as u128 * size_of::<Column>() as u128;
+        for (name, column) in &point.raw {
+            let mut bytes = frame.alloc(name.len(), "retained input name", resident)?;
+            bytes.extend_from_slice(name.as_bytes());
+            resident += bytes.capacity() as u128;
+            names.push(String::from_utf8(bytes).expect("copied UTF-8 column name"));
+            columns.push(column.clone());
+        }
+        let data = DataFrame::from_columns(names, columns, point.raw_rows)?;
+        let raw = Frame::new(&data, frame.storage_ref()).inherit_storage(frame).with_origin(start)
+            .with_proof_opt(frame.proof()).with_resident(resident);
+        return Ok(seal_checkpoint(raw, node, None, point.raw_rows, true, start)?.unwrap_or(point));
+    }
     Ok(seal_retained_checkpoint_in(frame, node, &point, keep_from)?.unwrap_or(point))
 }
 
@@ -231,6 +220,27 @@ pub(crate) fn seal_retained_checkpoint_in(
     let state = freeze_in(frame, sealed)?;
     let mut proof_budget = frame.sub_budget(1)?;
     Checkpoint::with_state_in(point.binding().clone(), state, &mut proof_budget).map(Some)
+}
+
+fn bounded_raw_history(node: &Ast) -> bool {
+    matches!(crate::lookback::history(node), crate::spec::History::Window)
+}
+
+pub(crate) fn checkpoint_retained_window(
+    frame: Frame<'_>, node: &Ast, at: usize,
+) -> Result<Option<Checkpoint>> {
+    if !bounded_raw_history(node) || !raw_checkpoint_supported(node, frame.options()) {
+        return Ok(None);
+    }
+    let Some(end) = at.checked_sub(frame.origin()).and_then(|offset| offset.checked_add(1)) else {
+        return Ok(None);
+    };
+    if end > frame.height()
+        || !super::window_context::retained_suffix_is_exact(frame, node, end, crate::lookback::reach(node))?
+    {
+        return Ok(None);
+    }
+    checkpoint_since(frame, node, None, end, true, frame.origin(), None)
 }
 
 fn seal_checkpoint(
@@ -247,6 +257,12 @@ fn seal_checkpoint(
         return Checkpoint::with_state_in(binding, state, &mut proof_budget).map(Some);
     }
     if !raw_checkpoint_supported(node, df.options()) || !whole || since != df.origin() { return Ok(None); }
+    let reach = crate::lookback::reach(node);
+    let start = if bounded_raw_history(node) {
+        super::window_context::retained_suffix_start(df, node, end, reach)?
+    } else {
+        0
+    };
     let mut raw: Vec<(String, Column)> = Vec::new();
     let mut resident = 0;
     let mut save = |name: &str| -> Result<()> {
@@ -256,7 +272,7 @@ fn seal_checkpoint(
         let live = resident + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
         let mut bytes = df.alloc(name.len(), "checkpoint input name", live)?;
         bytes.extend_from_slice(name.as_bytes());
-        let tail = slice_column(df.with_resident(live + bytes.capacity() as u128), column, 0, end)?;
+        let tail = slice_column(df.with_resident(live + bytes.capacity() as u128), column, start, end)?;
         resident += bytes.capacity() as u128 + tail.allocated_bytes();
         raw.push((String::from_utf8(bytes).expect("copied UTF-8 column name"), tail));
         Ok(())
@@ -269,7 +285,7 @@ fn seal_checkpoint(
     continued!(propagate_memory(result)?);
     let bytes = resident + raw.capacity() as u128 * size_of::<(String, Column)>() as u128;
     df.storage().check(end, bytes)?;
-    let binding = source_binding(df, node, since, end)?;
+    let binding = source_binding(df, node, since + start, end)?;
     let mut proof_budget = df.with_resident(bytes).sub_budget(1)?;
     Checkpoint::with_raw_in(binding, raw, &mut proof_budget).map(Some)
 }
@@ -356,7 +372,7 @@ fn checkpoint_words<'a>(
     states.into_iter().filter(move |(end, _)| carries && valid_checkpoint_end(df, *end)).map(move |(end, state)| {
         let binding = binding_for_key(df, df.origin(), end, || {
             key.get_or_insert_with(|| {
-                df.proof().map_or_else(|| key_for_data(df.data(), node), |live| key_for(live, node))
+                key_for_data(df.data(), node)
             })
             .clone()
         })?;
@@ -397,7 +413,7 @@ pub fn replay_live_in_budget(
     let ws = budget.workspace("directive replay");
     let frame = Frame::new(df, &ws).with_options(cp.binding().options);
     let (values, after, before) = continued!(replay_live_in(frame, &node, cp, end, since)?);
-    let frame = frame.with_resident(values.storage_bytes() + checkpoint_bytes(cp));
+    let frame = frame.with_resident(values.allocated_bytes() + checkpoint_bytes(cp));
     let (after, before) = super::mavp::seal_endpoints(frame, &node, end, after, before)?;
     let (after, before) = super::states::freeze_endpoints(frame, after, before)?;
     Ok(Some((values, after, before)))
@@ -428,7 +444,6 @@ pub(crate) fn replay_live_in(
     let Some(first) = next.checked_sub(df.origin()) else { return Ok(None); };
     if first > prev || end > df.height() { return Ok(None); }
     if cp.state.is_none() {
-        if cp.raw_span() != Some((since, next)) { return Ok(None); }
         let Some((values, after, before, _)) = replay_raw_in(df, node, cp, end, None)? else {
             return Ok(None);
         };
@@ -443,9 +458,9 @@ pub(crate) fn replay_live_in(
                 other => Ok(Some(other)),
             }
         };
-        let Some(before) = to_live(before, values.storage_bytes())? else { return Ok(None); };
+        let Some(before) = to_live(before, values.allocated_bytes())? else { return Ok(None); };
         let before_bytes = before.as_ref().map_or(0, Vec::capacity) as u128 * 8;
-        let Some(after) = to_live(after, values.storage_bytes() + before_bytes)? else { return Ok(None); };
+        let Some(after) = to_live(after, values.allocated_bytes() + before_bytes)? else { return Ok(None); };
         return Ok(Some((values, after, before)));
     }
     if first == prev {
@@ -484,20 +499,24 @@ pub(crate) fn replay_live_in(
         }
         None => None,
     };
-    let live = values.storage_bytes()
+    let live = values.allocated_bytes()
         + before.as_ref().map_or(0, Vec::capacity) as u128 * 8
         + checkpoint_bytes(&prev_point);
     let Some(replayed_last) = replay_for(df, node, &prev_point, end, since, live)? else {
         return Ok(None);
     };
-    let after = match replayed_last.point.state {
+    let after = match replayed_last.point.state.as_ref() {
         Some(words) => {
             let frame = df.with_storage(&replayed_last.copy_workspace);
-            Some(continued!(live_words(frame, node, &words)?))
+            Some(continued!(live_words(frame, node, words)?))
         }
         None => None,
     };
-    values.append(&replayed_last.values)?;
+    let after_bytes = after.as_ref().map_or(0, Vec::capacity) as u128 * 8;
+    let resident = live - values.allocated_bytes()
+        + after_bytes + replayed_last.values.allocated_bytes() + checkpoint_bytes(&replayed_last.point);
+    let mut budget = df.with_resident(resident).sub_budget(end)?;
+    values.append_in_budget(&replayed_last.values, &mut budget)?;
     Ok(Some((values, after, before)))
 }
 
@@ -545,7 +564,7 @@ fn join_raw(
         let frame_col = crate::operands::input_column(&df, n)?;
         joined_bytes = joined_bytes
             .saturating_add(n.len() as u128)
-            .saturating_add(c.storage_bytes())
+            .saturating_add(c.allocated_bytes())
             .saturating_add(frame_col.slice_bytes(first, end));
     }
     let mode = ExecMode::RawReplay { raw_rows: held };
@@ -713,10 +732,17 @@ pub(crate) fn replay_raw_anchors(
     budget: &mut MemoryBudget,
 ) -> Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
     let Some(end) = at.checked_add(1).and_then(|n| n.checked_sub(df.origin())) else { return Ok(None); };
-    let marks = RawMarks::Periodic { at, last_row };
+    let keep_raw = bounded_raw_history(node);
+    let marks = if keep_raw { RawMarks::None } else { RawMarks::Periodic { at, last_row } };
     let Some(RawInputs { frame: joined, origin, admitted, resident, .. }) = join_raw(df, node, cp, end, marks, 0, budget)?
     else { return Ok(None); };
     let frame = Frame::new(&joined, &admitted.storage).with_origin(origin).with_proof_opt(df.proof()).with_resident(resident).with_options(df.options());
+    if keep_raw {
+        // A trimmed window proves the retained observations only. A state
+        // record would claim that this suffix contains the original prefix.
+        return Ok(checkpoint_since(frame, node, None, frame.height(), true, frame.origin(), None)?
+            .map(|point| (point, Vec::new())));
+    }
     let schedule = AnchorSchedule::new(node);
     let Some((_, after, _, snapshots)) =
         propagate_memory(super::states::execute_planned(frame, node, &admitted.marks, true))?
@@ -818,7 +844,6 @@ fn replay_for(
     if first > end || end > df.height() { return Ok(None); }
     match cp.state.as_deref() {
         Some(words) if !super::state::configured(node, words, df.options()) => return Ok(None),
-        None if cp.raw_span() != Some((since, next)) => return Ok(None),
         _ => {}
     }
     if first == end {
@@ -827,13 +852,13 @@ fn replay_for(
         let (empty, bytes) = df.slice_data_for_execution(first, first, &ws, live_bytes)?;
         let frame = df.sliced(&empty, first).with_resident(bytes.saturating_add(live_bytes));
         let values = continued!(propagate_memory(crate::exec::evaluate_node(frame, node.node()))?);
-        let copy_workspace = frame.with_resident(values.storage_bytes()).storage();
+        let copy_workspace = frame.with_resident(values.allocated_bytes()).storage();
         let point = clone_checkpoint_in(
-            frame.with_resident(values.storage_bytes()),
+            frame.with_resident(values.allocated_bytes()),
             cp,
         )?;
-        let binding = source_binding(df, node, since, end)?;
-        let mut proof_budget = frame.with_resident(values.storage_bytes()).sub_budget(1)?;
+        let binding = source_binding(df, node, cp.binding().history_start, end)?;
+        let mut proof_budget = frame.with_resident(values.allocated_bytes()).sub_budget(1)?;
         let point = match point.state {
             Some(words) => Checkpoint::with_state_in(binding, words, &mut proof_budget)?,
             None => Checkpoint::with_raw_in(binding, point.raw, &mut proof_budget)?,
@@ -874,7 +899,7 @@ fn replay_for(
     let frame = Frame::new(&joined, &admitted.storage).with_origin(origin).with_proof_opt(df.proof()).with_resident(resident).with_options(df.options());
     let Some((values, state, _, _)) = propagate_memory(super::states::execute_marked(frame, node, &[]))?
     else { return Ok(None); };
-    let frame = frame.with_resident(values.storage_bytes());
+    let frame = frame.with_resident(values.allocated_bytes());
     let Some(point) = checkpoint_in(frame, node, state, joined.height(), true)? else { return Ok(None); };
     let tail = slice_column(frame.with_resident(checkpoint_bytes(&point)), &values, held, joined.height())?;
     let copy_workspace = admitted.storage.with_resident(live_bytes + tail.allocated_bytes());

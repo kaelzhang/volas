@@ -1,5 +1,8 @@
 //! Standalone allocator-instrumented integration tests for directive working-set admission.
 
+#[path = "support/session.rs"]
+mod session;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -7,9 +10,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use volas_compute::window::WindowMetric;
 use volas_core::{Column, DataFrame, MemoryBudget, Validity, VolasError};
 use volas_directive::exec::{
-    capture, execute, execute_resume, execute_with_resident_in,
+    execute, execute_resume, execute_with_resident_in,
     execute_with_states_and_anchors_in, DirectiveExecPlan,
 };
+use session::capture;
 use volas_directive::live::Checkpoint;
 use volas_directive::parse;
 

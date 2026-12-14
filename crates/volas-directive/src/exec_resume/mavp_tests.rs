@@ -84,7 +84,7 @@ fn cached_mavp_carries_only_complete_input_rows_during_warmup() {
         volas_core::Column::f64(vec![2.0; 3]),
     ], None).unwrap();
     let node = crate::parse("mavp:2,2,1@close,periods").unwrap();
-    let (values, after, _, _) = crate::exec::execute_for_cache(&df, &node, volas_compute::IndicatorOptions::default()).unwrap();
+    let (values, after, _, _) = crate::session_fixtures::execute_for_cache(&df, &node, volas_compute::IndicatorOptions::default()).unwrap();
     assert!(values.as_f64().unwrap().iter().all(|x| x.is_nan()));
     assert!(crate::exec::admits_state(&node, &after.unwrap()));
 }
@@ -380,7 +380,7 @@ fn mavp_with_missing_operands_fits_the_execution_plan() {
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame_resolved(&parsed, &|name| df.has_column(name).then(|| name.to_string())).unwrap();
     let expected = crate::exec::execute(&df, &node, volas_compute::IndicatorOptions::default()).unwrap();
-    let (cached, _, _, _) = crate::exec::execute_for_cache(&df, &node, volas_compute::IndicatorOptions::default()).unwrap();
+    let (cached, _, _, _) = crate::session_fixtures::execute_for_cache(&df, &node, volas_compute::IndicatorOptions::default()).unwrap();
     assert_eq!(cached.len(), n);
     assert!(cached.as_f64().unwrap().iter().zip(expected.as_f64().unwrap())
         .all(|(cached, expected)| cached.to_bits() == expected.to_bits()));

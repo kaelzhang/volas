@@ -32,7 +32,7 @@ fn ten_rows_lookback(lookback: usize) -> LiveFrame {
         None,
     ).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed("close", dummy_ast(), reach(lookback, 0, lookback, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut live, "close", dummy_ast(), reach(lookback, 0, lookback, History::Window)).unwrap();
     live
 }
 
@@ -109,7 +109,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
     assert_eq!(state_words(&meta_of(&df, "close").state), Some(vec![8.0]));
 
     // The step after replacement advances and records both endpoints.
-    df.advance_computed("close", |frame, session| {
+    df.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         let got = session.step_words(frame, |_, _, _, next| { next[0] = 9.5; Ok(Some(Scalar::F64(9.5))) })?;
         assert_eq!(got, Some(Scalar::F64(9.5)));
         Ok(())
@@ -130,7 +130,7 @@ fn a_replaced_last_row_restores_the_state_before_it() {
     assert_eq!(state_words(&meta_of(&df, "close").state), None);
 
     // Writing to a data column invalidates computed states completely.
-    df.invalidate_computed_on_write("x").unwrap();
+    checkpoints::write_changed_input(&mut df, "x").unwrap();
     assert_eq!(
         (state_words(&meta_of(&df, "close").state), state_words(&meta_of(&df, "close").state_before_last)),
         (None, None)
@@ -197,7 +197,7 @@ fn a_state_of_another_row_is_never_resumed() {
      &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(df.computed_resume_state("close"), None);
     let mut got = None;
-    df.advance_computed("close", |frame, session| {
+    df.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     }).unwrap();
@@ -224,12 +224,12 @@ fn a_step_advances_the_two_states() {
     let mut df = ten_rows();
     // No state attached -> step_words returns Ok(None).
     let mut got = None;
-    df.advance_computed("close", |frame, session| {
+    df.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     }).unwrap();
     assert_eq!(got, None);
-    let missing = df.advance_computed("missing", |frame, session| {
+    let missing = df.advance_computed_in("missing", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     });
@@ -237,7 +237,7 @@ fn a_step_advances_the_two_states() {
 
     let mut df2 = stale_last_row();
     let mut got = None;
-    df2.advance_computed("close", |frame, session| {
+    df2.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         got = session.step_words(frame, |data, prev, origin, next| {
             assert_eq!((data.height(), prev, origin, next.len()), (10, &[8.0][..], 0, 1));
             next[0] = 9.0;
@@ -253,7 +253,7 @@ fn a_step_advances_the_two_states() {
     );
     // A fresh column has no row to advance: untouched.
     let mut got = None;
-    df2.advance_computed("close", |frame, session| {
+    df2.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         got = session.step_words(frame, |_, _, _, _| Ok(Some(Scalar::F64(1.0))))?;
         Ok(())
     }).unwrap();
@@ -266,7 +266,7 @@ fn a_step_advances_the_two_states() {
     // Declined step: untouched.
     let mut df3 = stale_last_row();
     let mut got = None;
-    df3.advance_computed("close", |frame, session| { got = session.step_words(frame, |_, _, _, _| Ok(None))?; Ok(()) })
+    df3.advance_computed_in("close", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| { got = session.step_words(frame, |_, _, _, _| Ok(None))?; Ok(()) })
     .unwrap();
     assert_eq!(got, None);
     assert_eq!(state_words(&meta_of(&df3, "close").state), Some(vec![8.0]));
@@ -290,7 +290,7 @@ fn a_step_advances_the_two_states() {
     ));
 
     // A column with no valid row carries no state.
-    df3.invalidate_computed_on_write("x").unwrap();
+    checkpoints::write_changed_input(&mut df3, "x").unwrap();
     let empty_tail = Column::f64(vec![]);
     assert!(matches!(
         df3.publish_computed_in(
@@ -326,7 +326,7 @@ fn append_refuses_to_grow_past_the_last_absolute_position() {
 #[test]
 fn computed_tail_update_and_dtype_guard() {
     let mut df = LiveFrame::new(sample_df()).unwrap();
-    df.set_computed("a", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "a", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
     assert_eq!(df.computed_columns().len(), 1);
     // Overwrite the tail of the F64 column "a" with an F64 tail.
     let sb = binding_for(&df, "a", df.origin() + 3);
@@ -394,7 +394,9 @@ fn computed_writes_are_contiguous_and_inside_the_frame() {
     assert!(publish(&mut df, "close", 9, vec![1.0, 2.0]).is_err());
     assert!(publish(&mut df, "close", 10, vec![1.0]).is_err());
     assert!(publish(&mut df, "close", usize::MAX, vec![1.0]).is_err());
-    df.invalidate_computed_on_write("x").unwrap(); // valid_rows 0
+    checkpoints::write_changed_input(&mut df, "x").unwrap();
+    // Preserve the original data while leaving the computation invalidated.
+    checkpoints::write_changed_input(&mut df, "x").unwrap();
     assert!(publish(&mut df, "close", 5, vec![1.0]).is_err());
     assert!(df.frame().column("close").unwrap().equals(&before));
     assert_eq!(meta_of(&df, "close").valid_rows, 0);
@@ -417,7 +419,7 @@ fn empty_positions_and_masks_continue_from_the_first_row() {
         None,
     ).unwrap();
     let mut df = checkpoints::with_origin(raw, 3);
-    df.set_computed("cached", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "cached", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
     let empty = df.slice_rows(0, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((empty.origin(), empty.height(), empty.width()), (3, 0, 2));
     assert!(empty.is_computed("cached"));
@@ -446,9 +448,16 @@ fn frame_origin_keeps_the_exclusive_end_representable() {
 fn replacement_before_an_unmaterializable_tail_preserves_write_metadata() {
     let len = MAX_ROWS;
     let index = Index::new(None, IndexKind::Range { start: i64::MAX - (len as i64 - 1), len, }).unwrap();
-    let mut target = LiveFrame::new(DataFrame::new(vec![], vec![], Some(index)).unwrap()).unwrap();
-    target.invalidate_computed_on_write("close").unwrap();
+    let target = LiveFrame::new(DataFrame::new(vec![], vec![], Some(index)).unwrap()).unwrap();
+    let mut continuation = target.continuation().unwrap();
+    continuation.stale_by_write = true;
+    let mut target = target.with_continuation(
+        continuation,
+        |_| unreachable!("frame has no computed columns"),
+        |_, _| false,
+    ).unwrap();
     let before_stale = target.is_stale_by_write();
+    assert!(before_stale);
     let before_index = Arc::clone(target.frame().index());
     let rows = DataFrame::new(
         vec![],
@@ -466,7 +475,7 @@ fn slice_data_drops_computed_carry() {
     let mut df = LiveFrame::new(
         DataFrame::new(vec!["close".into()], vec![Column::f64((0..60).map(|i| i as f64).collect())], None).unwrap(),
     ).unwrap();
-    df.set_computed("close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
     set_states(&mut df, "close", Some(vec![42.0]), None).unwrap();
     assert_eq!(df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
     let data = LiveFrame::new(df.frame().slice_data(40, 60).unwrap()).unwrap();
@@ -480,7 +489,7 @@ fn slice_keeps_computed_with_history_before_short_selections() {
     let mut df = LiveFrame::new(
         DataFrame::new(vec!["close".into()], vec![Column::f64((0..60).map(|i| i as f64).collect())], None).unwrap(),
     ).unwrap();
-    df.set_computed("close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "close", dummy_ast(), reach(11, 0, 11, History::Window)).unwrap();
     set_states(&mut df, "close", Some(vec![42.0]), None).unwrap();
 
     let keep = df.slice_rows(40, 60, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -496,7 +505,7 @@ fn slice_keeps_computed_with_history_before_short_selections() {
     assert_eq!(too_short.computed_columns().len(), 1);
     assert_eq!(too_short.lead_rows(), 12);
 
-    df.set_computed("close", dummy_ast(), reach(11, 0, 12, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "close", dummy_ast(), reach(11, 0, 12, History::Window)).unwrap();
     assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_columns().len(), 1);
     assert_eq!(df.slice_rows(49, 60, &mut volas_core::MemoryBudget::host_default()).unwrap().lead_rows(), 12);
     assert_eq!(meta_of(&df.slice_rows(48, 60, &mut volas_core::MemoryBudget::host_default()).unwrap(), "close").reach.continuation, 12);
@@ -505,7 +514,7 @@ fn slice_keeps_computed_with_history_before_short_selections() {
 #[test]
 fn write_cells_drops_computed_status() {
     let mut df = LiveFrame::new(sample_df()).unwrap();
-    df.set_computed("a", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "a", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
     assert_eq!(df.computed_columns().len(), 1);
     df.apply_cell_writes(
         vec![CellWrite { col: 0, rows: vec![0], values: Column::f64(vec![7.0]), }],
@@ -524,7 +533,7 @@ fn cached_directive_columns_are_never_appended() {
         ).unwrap()
     };
     let mut df = LiveFrame::new(mk(&["open", "close", "ema:12"], vec![Column::f64(vec![1.0]); 3],)).unwrap();
-    df.set_computed("ema:12", dummy_ast(), reach(12, 0, 12, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "ema:12", dummy_ast(), reach(12, 0, 12, History::Window)).unwrap();
     let before = df.frame().try_clone().unwrap();
     let rows = mk(&["close", "ema:12"], vec![Column::f64(vec![2.0]); 2]);
     let err = df.append_rows(&rows, &mut volas_core::MemoryBudget::host_default()).unwrap_err();
@@ -538,8 +547,8 @@ fn cached_directive_columns_are_never_appended() {
     assert!(df.has_stale_computed());
 
     let mut wide = LiveFrame::new(mk(&["a", "b", "c1", "c2"], vec![Column::f64(vec![1.0]); 4])).unwrap();
-    wide.set_computed("c1", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
-    wide.set_computed("c2", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut wide, "c1", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut wide, "c2", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
     wide.append_rows(&mk(&["b"], vec![Column::f64(vec![2.0])]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(wide.append_rows(&mk(&["c2"], vec![Column::f64(vec![2.0])]), &mut volas_core::MemoryBudget::host_default()).is_err());
     assert_eq!(wide.height(), 2);
@@ -557,7 +566,7 @@ fn cells_frame() -> LiveFrame {
         None,
     ).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed("c", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut live, "c", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
     live
 }
 
@@ -611,8 +620,8 @@ fn schema_frame(rows: usize) -> LiveFrame {
         None,
     ).unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed("ma", dummy_ast(), reach(2, 0, 2, History::Window)).unwrap();
-    live.set_computed("ema", dummy_ast(), reach(3, 1, 3, History::Recursive)).unwrap();
+    checkpoints::publish_fixture(&mut live, "ma", dummy_ast(), reach(2, 0, 2, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut live, "ema", dummy_ast(), reach(3, 1, 3, History::Recursive)).unwrap();
     live
 }
 
@@ -636,7 +645,7 @@ fn a_time_zone_change_is_a_new_series() {
         Some(Index::new(None, IndexKind::Datetime(vec![0, 60_000_000_000].into(), Tz::Naive),).unwrap()),
     ).unwrap();
     let mut df = LiveFrame::new(raw).unwrap();
-    df.set_computed("ma", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut df, "ma", dummy_ast(), reach(1, 0, 1, History::Window)).unwrap();
     let data = df.data_frame().unwrap();
     let mut budget = volas_core::MemoryBudget::host_default();
     let utc = data.tz_localize(Some(Tz::Utc), &mut budget).unwrap();
@@ -698,7 +707,7 @@ fn known_clean_live() -> LiveFrame {
     assert!(!df.column("x").unwrap().has_nan());
     assert!(!df.column("c").unwrap().has_nan());
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed("c", dummy_ast(), reach(0, 1, 0, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut live, "c", dummy_ast(), reach(0, 1, 0, History::Window)).unwrap();
     live
 }
 
@@ -712,7 +721,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
         Some(Index::new(None, IndexKind::Range { start: 2, len: 1 }).unwrap()),
     ).unwrap();
     df.append_folded(&bar1, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.advance_computed("c", |frame, session| {
+    df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, |_, _, _, next| { next[0] = 0.0; Ok(Some(Scalar::F64(f64::NAN))) })?;
         Ok(())
     }).unwrap();
@@ -724,7 +733,7 @@ fn a_one_row_publication_writing_and_clearing_a_nan() {
         Some(Index::new(None, IndexKind::Range { start: 2, len: 1 }).unwrap()),
     ).unwrap();
     df.append_folded(&bar2, true, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.advance_computed("c", |frame, session| {
+    df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, |_, _, _, next| { next[0] = 0.0; Ok(Some(Scalar::F64(1.0))) })?;
         Ok(())
     }).unwrap();
@@ -755,7 +764,7 @@ fn range_append_column_capacity_error_preserves_frame_and_caches() {
     let rows = DataFrame::from_columns(vec![], vec![], MAX_ROWS - 1).unwrap();
     let mut target = LiveFrame::new(DataFrame::new(vec!["x".into()], vec![Column::f64(vec![1.0])], None).unwrap())
     .unwrap();
-    target.set_computed("x", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
+    checkpoints::publish_fixture(&mut target, "x", dummy_ast(), reach(0, 0, 0, History::Window)).unwrap();
     let before = target.frame().try_clone().unwrap();
     let before_stale = target.has_stale_computed();
     let before_since = target.computed_since("x");

@@ -578,8 +578,7 @@ pub(crate) fn mfi_step_at(
     let mut slide = Slide::<2>::from_state_for(Order::DropAdd, period, state)
         .and_then(|slide| slide.counting(Order::DropAdd, period, row - 1, |i| terms(i).1))
         .ok_or_else(|| volas_core::VolasError::Value("invalid indicator state".into()))?;
-    let allowance = workspace.remaining_for(1, resident).unwrap_or(0);
-    let scratch = volas_numeric::SpillBudget::new(allowance);
+    let scratch = crate::admission::admit_wide_spill(1, workspace, resident)?;
     let memory = |_| crate::admission::spill_error(workspace, "money flow index recovery");
     let failure = std::cell::Cell::new(false);
     let window = slide.row_with_recovery(Order::DropAdd, period, row - 1, terms, |rows| {

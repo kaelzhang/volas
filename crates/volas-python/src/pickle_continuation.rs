@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple};
-use volas_compute::StateWords;
-use volas_core::{Column, DType, ErrorKind, VolasError};
-use volas_compute::{Clock, IndicatorOptions};
+use volas_compute::{Clock, IndicatorOptions, StateWords};
+use volas_core::{Column, DType, ErrorKind, MemoryReservation, VolasError};
 use volas_directive::exec::{validate_checkpoint_record, validate_state_record_by};
 use volas_directive::live::{
     BoundStateWords, Carried, Checkpoint, CheckpointBinding, CheckpointPhase, ComputedContinuation,
@@ -328,6 +327,7 @@ impl<'py> RawPlan<'py> {
     fn admit(
         state: &Bound<'py, PyAny>,
         node: &Ast,
+        options: IndicatorOptions,
         raw_rows: usize,
         column: &str,
         history_dtypes: &HashMap<&str, DType>,
@@ -339,7 +339,7 @@ impl<'py> RawPlan<'py> {
             )))
         };
         let items = state.cast_exact::<PyList>()?;
-        let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node) else {
+        let Some(mut expected) = volas_directive::exec::checkpoint_raw_columns(node, options) else {
             return Err(refuse());
         };
         if items.len() != expected.len() {
@@ -481,7 +481,10 @@ impl<'py> LeadPlan<'py> {
 }
 
 enum CheckpointPlan<'py> {
-    State(StateWordsPlan<'py>),
+    State {
+        plan: StateWordsPlan<'py>,
+        reservation: MemoryReservation,
+    },
     Raw {
         binding: CheckpointBinding,
         columns: RawPlan<'py>,
@@ -489,17 +492,25 @@ enum CheckpointPlan<'py> {
 }
 
 impl CheckpointPlan<'_> {
-    fn materialize(self) -> PyResult<Checkpoint> {
+    fn materialize(self, budget: &mut PickleBudget) -> PyResult<Checkpoint> {
         match self {
-            Self::State(state) => {
-                let BoundStateWords { binding, words } = state.materialize()?;
-                let mut budget = volas_core::MemoryBudget::host_default();
-                let words = StateWords::from_vec_in(words, &mut budget).map_err(pyerr)?;
-                Checkpoint::with_state_in(binding, words, &mut budget)
+            Self::State { plan, mut reservation } => {
+                let BoundStateWords { binding, words } = plan.materialize()?;
+                // The vector was already covered by preflight. Its StateWords
+                // allocation now takes over that reservation on the same ledger.
+                reservation.release();
+                budget.materialize(|budget| {
+                    let words = StateWords::from_vec_in(words, budget).map_err(pyerr)?;
+                    Checkpoint::with_state_in(binding, words, budget).map_err(pyerr)
+                })
             }
-            Self::Raw { binding, columns } => Checkpoint::with_raw(binding, columns.materialize()?),
+            Self::Raw { binding, columns } => {
+                // ColumnPlan already charged these buffers during preflight.
+                budget.materialize(|budget| {
+                    Checkpoint::with_raw_in(binding, columns.materialize()?, budget).map_err(pyerr)
+                })
+            }
         }
-        .map_err(pyerr)
     }
 }
 
@@ -574,7 +585,7 @@ impl<'py> ComputedPlan<'py> {
         }
 
         let admit_binding =
-            |value: &Bound<'_, PyAny>, field_name: &str, budget: &mut PickleBudget| {
+            |value: &Bound<'_, PyAny>, field_name: &str, stateful: bool, budget: &mut PickleBudget| {
                 let binding = read_binding(value, budget)?;
                 let expected_phase = if height > 0 && binding.covered.end == held_end {
                     CheckpointPhase::Forming
@@ -583,8 +594,10 @@ impl<'py> ComputedPlan<'py> {
                 };
                 if binding.key.as_ref() != effective_key
                     || binding.options != options
-                    || binding.history_start != since
-                    || binding.covered.start != since
+                    || !volas_directive::exec::checkpoint_history_start_is_valid(
+                        node, stateful, binding.history_start, since,
+                    )
+                    || binding.covered.start != binding.history_start
                     || binding.covered.is_empty()
                     || binding.covered.end > held_end
                     || binding.phase != expected_phase
@@ -604,7 +617,7 @@ impl<'py> ComputedPlan<'py> {
                 if record.len() != 2 {
                     return Err(field(field_name));
                 }
-                let binding = admit_binding(&entry(record, "binding")?, field_name, budget)?;
+                let binding = admit_binding(&entry(record, "binding")?, field_name, true, budget)?;
                 if expected_end != Some(binding.covered.end) {
                     return Err(field(field_name));
                 }
@@ -633,27 +646,32 @@ impl<'py> ComputedPlan<'py> {
                 if point.len() != 3 {
                     return Err(field("checkpoint"));
                 }
-                let binding =
-                    admit_binding(&entry(point, "binding")?, "checkpoint.binding", budget)?;
                 let kind = entry(point, "kind")?;
-                Some(match kind.extract::<&str>()? {
+                let kind = kind.extract::<&str>()?;
+                let binding = admit_binding(
+                    &entry(point, "binding")?, "checkpoint.binding", kind != "raw", budget,
+                )?;
+                Some(match kind {
                     "state" => {
-                        let state = StateWordsPlan::admit(
-                            entry(point, "state")?,
-                            binding,
-                            node,
-                            (effective_key, options, since),
-                            (&name, "checkpoint.state"),
-                            StateWords::OWNED_HEADER_BYTES,
-                            budget,
-                        )?;
-                        CheckpointPlan::State(state)
+                        let (plan, reservation) = budget.admit_transfer(|budget| {
+                            StateWordsPlan::admit(
+                                entry(point, "state")?,
+                                binding,
+                                node,
+                                (effective_key, options, since),
+                                (&name, "checkpoint.state"),
+                                StateWords::OWNED_HEADER_BYTES,
+                                budget,
+                            )
+                        })?;
+                        CheckpointPlan::State { plan, reservation }
                     }
                     "raw" => {
                         let rows = binding.covered.len();
                         let columns = RawPlan::admit(
                             &entry(point, "columns")?,
                             node,
+                            binding.options,
                             rows,
                             &name,
                             history_dtypes,
@@ -680,7 +698,7 @@ impl<'py> ComputedPlan<'py> {
         })
     }
 
-    pub(crate) fn materialize(self) -> PyResult<ComputedContinuation> {
+    pub(crate) fn materialize(self, budget: &mut PickleBudget) -> PyResult<ComputedContinuation> {
         let state = self.state.map(StateWordsPlan::materialize).transpose()?;
         let state_before_last = self
             .state_before_last
@@ -688,7 +706,7 @@ impl<'py> ComputedPlan<'py> {
             .transpose()?;
         let checkpoint = self
             .checkpoint
-            .map(CheckpointPlan::materialize)
+            .map(|checkpoint| checkpoint.materialize(budget))
             .transpose()?;
         let lost = self.lost.map(LostPlan::materialize).transpose()?;
         Ok(ComputedContinuation {

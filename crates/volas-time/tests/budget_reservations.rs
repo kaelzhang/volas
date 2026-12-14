@@ -113,8 +113,11 @@ fn forming_bar_canceling_i64_sum_succeeds_across_all_paths() {
     };
     assert_eq!(new_row.column("volume").unwrap().as_i64().unwrap(), &[42]);
 
-    let mut unseeded =
-        FormingBar::from_cumulated(TimeFrame::Min5, spec.clone(), None, None).unwrap();
+    let mut unseeded = FormingBar::from_bars(
+        i64_bars(&[0], &[0]), TimeFrame::Min5, spec.clone(), &mut budget,
+    ).unwrap();
+    unseeded.follow(None, None, None, &mut budget).unwrap();
+    assert!(unseeded.raw_bars_or_seed().is_none());
     let (rows, replaces) = unseeded
         .fold_batch(&canceling, &Tz::Utc, None, &mut budget)
         .expect("Unseeded::fold_batch must not overflow on canceling same-period batch");
@@ -183,7 +186,8 @@ fn cumulator_streaming_methods_enforce_tight_memory_budget() {
 fn forming_bar_refold_rolls_back_budget_on_failure() {
     let spec = AggSpec::new(Agg::Last, []);
     let bars = str_bars(&[0, MIN], vec!["a".repeat(4096), "b".repeat(4096)]);
-    let mut fb = FormingBar::from_cumulated(TimeFrame::Min5, spec, Some(bars), None).unwrap();
+    let mut source = MemoryBudget::host_default();
+    let mut fb = FormingBar::from_cumulated(TimeFrame::Min5, spec, &bars, &mut source).unwrap();
 
     let baseline = 128_u128;
     let mut tight = MemoryBudget::with_cap(Some((baseline + 512) as u64));
@@ -202,8 +206,8 @@ fn forming_bar_refold_rolls_back_budget_on_failure() {
     let mut overflow_fb = FormingBar::from_cumulated(
         TimeFrame::Min5,
         AggSpec::new(Agg::Sum, []),
-        Some(overflow_bars),
-        None,
+        &overflow_bars,
+        &mut source,
     )
     .unwrap();
     let mut generous = MemoryBudget::host_default();
@@ -535,7 +539,7 @@ fn resident_heap_bounded_by_committed_after_doubling_appends() {
 #[test]
 fn multi_object_shared_cap_rejects_before_resident_heap_exceeds_cap() {
     const CAP: u64 = 600_000;
-    const SHELL_SLACK: u128 = 32_768;
+    const SHELL_SLACK: u128 = 8_192;
 
     let ((admitted, budget, rejected), resident_heap) = allocation::measure_net_live(|| {
         let mut budget = MemoryBudget::with_cap(Some(CAP));
@@ -626,11 +630,12 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
         assert!(saw_err, "expected at least one Memory refusal during Cumulator untracked sweep");
     }
 
-    // 2. Untracked FormingBar + fold_bar, rollover, and 1-row fold_batch_checked cap sweeps.
+    // 2. Move a derived FormingBar between budgets via each single-row entry.
     for entry in ["fold_bar", "rollover", "fold_single_row_batch"] {
         let seed = ohlcv_bars(&[0]);
+        let mut source = MemoryBudget::host_default();
         let mut fb =
-            FormingBar::from_cumulated(TimeFrame::Min1, spec.clone(), Some(seed), None).unwrap();
+            FormingBar::from_cumulated(TimeFrame::Min1, spec.clone(), &seed, &mut source).unwrap();
         let retained = fb.retained_bytes() as u64;
         let before_bars = fb.bars().unwrap().try_clone().unwrap();
         let before_key = fb.open_key();
@@ -656,7 +661,8 @@ fn streaming_cap_sweep_preserves_state_and_committed_on_error() {
                 Err(VolasError::Memory(_)) => {
                     saw_err = true;
                     assert_eq!(tight.committed(), 0, "{entry} cap={cap}: committed must stay 0");
-                    assert_eq!(fb.reservation_bytes(), 0, "{entry} cap={cap}: must stay untracked");
+                    assert_eq!(source.committed(), u128::from(retained));
+                    assert_eq!(fb.reservation_bytes(), u128::from(retained));
                     assert_eq!(fb.open_key(), before_key);
                     assert_eq!(fb.last_ts(), before_last_ts);
                     assert!(fb.bars().unwrap().equals(&before_bars));
@@ -835,7 +841,7 @@ fn cumulator_frame_snapshot_uses_exact_capacity_and_checks_transient() {
 }
 
 #[test]
-fn owner_gate_forming_bar_forbids_budget_free_clone_and_post_publish_sync() {
+fn owner_gate_time_mutations_use_core_reservations() {
     // Compile-time negative trait bound: if `FormingBar` ever implements `Clone`,
     // this associated item call becomes ambiguous and fails to compile.
     trait AmbiguousIfImpl<A> {
@@ -858,21 +864,38 @@ fn owner_gate_forming_bar_forbids_budget_free_clone_and_post_publish_sync() {
             .unwrap_or(&path)
             .display()
             .to_string();
+        if rel == "cumulate_fold_invariants.rs" {
+            continue;
+        }
         let content = fs::read_to_string(&path).expect("read volas-time source");
         let prod = prod_source::prod_source(&content);
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
+        use prod_source::Token::{Ident, Punct};
+        let tokens = prod_source::tokenize_rust(&prod);
+        let mut owner = "";
+        for window in tokens.windows(5) {
+            let [(line, first), (_, second), (_, third), (_, fourth), (_, fifth)] = window else {
+                unreachable!("five-token window");
+            };
+            if let (Ident("fn"), Ident(name)) = (first, second) {
+                owner = name;
             }
-            if trimmed.contains("impl Clone for FormingBar") {
-                violations.push(format!("{rel}:{}: budget-free FormingBar Clone: {trimmed}", idx + 1));
+            let path_call = matches!((second, third, fifth), (Punct(b':'), Punct(b':'), Punct(b'(')));
+            let forbidden = owner == "with_atomic_reservation"
+                || (path_call && matches!((first, fourth), (Ident("MemoryReservation"), Ident("untracked")))
+                    && !matches!(owner, "clone_untracked" | "from_parts")
+                    && (rel != "cumulate.rs" || owner != "from_frame"))
+                || (path_call && matches!((first, fourth), (Ident("FoldLayout"), Ident("admit_cached")))
+                    && !matches!(owner, "fold_one" | "stage_first_bar_inner"));
+            if forbidden {
+                violations.push(format!("{rel}:{line}: {first:?} in {owner}"));
             }
-            if trimmed.contains("sync_reservation") {
-                violations.push(format!("{rel}:{}: post-publish sync_reservation: {trimmed}", idx + 1));
-            }
-            if trimmed.contains("settle_net") {
-                violations.push(format!("{rel}:{}: boolean settle_net flag: {trimmed}", idx + 1));
+        }
+        for (offset, _) in prod.match_indices("VolasError::Memory(") {
+            let argument = prod[offset + "VolasError::Memory(".len()..].trim_start();
+            let message = argument.strip_prefix('"').and_then(|literal| literal.split('"').next());
+            if message.is_some_and(|literal| literal.to_ascii_lowercase().contains("overflow")) {
+                let line = prod[..offset].lines().count();
+                violations.push(format!("{rel}:{line}: capacity overflow uses Memory"));
             }
         }
     }

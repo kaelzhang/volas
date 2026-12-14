@@ -602,16 +602,18 @@ impl PyDataFrame {
                 let open_plan = if has_open {
                     let tz =
                         main_tz.expect("admit_restored_header required a strict DatetimeIndex");
-                    Some(FramePlan::admit_open(
-                        open_obj.cast_exact::<PyDict>()?,
-                        &cumulators,
-                        &data_names,
-                        &data_dtypes_vec,
-                        tz,
-                        tf_frame,
-                        forming,
-                        budget,
-                    )?)
+                    Some(budget.admit_transfer(|budget| {
+                        FramePlan::admit_open(
+                            open_obj.cast_exact::<PyDict>()?,
+                            &cumulators,
+                            &data_names,
+                            &data_dtypes_vec,
+                            tz,
+                            tf_frame,
+                            forming,
+                            budget,
+                        )
+                    })?)
                 } else {
                     None
                 };
@@ -619,7 +621,7 @@ impl PyDataFrame {
                     .as_ref()
                     .map(|raw| RawSchemaPlan::admit(raw, &data_names, budget))
                     .transpose()?;
-                Some((tf_frame, cumulators, open_plan, raw_schema))
+                Some((tf_frame, cumulators, open_plan, raw_schema, main_tz.cloned(), forming))
             }
         };
         let window = match entry(state, "window")? {
@@ -651,21 +653,45 @@ impl PyDataFrame {
             }
         };
 
+        // Window declarations can call Python after the open timestamps were checked.
+        if let Some((time_frame, spec, Some((open, _)), _, Some(tz), forming)) = &tf_plan {
+            open.validate_open(spec, &data_names, &data_dtypes_vec, tz, *time_frame, *forming)?;
+        }
+
         // Phase 2: materialize admitted buffers now that every invariant and the full
         // cumulative budget have been verified.
         let frame = frame_plan.materialize()?;
         let lead = lead_plan.materialize()?;
         let computed = computed_plans
             .into_iter()
-            .map(ComputedPlan::materialize)
+            .map(|plan| plan.materialize(budget))
             .collect::<PyResult<Vec<_>>>()?;
         let tf_materialized = tf_plan
-            .map(|(time_frame, spec, open, raw_schema)| {
-                let open = open.map(FramePlan::materialize).transpose()?;
-                let raw_seed = raw_schema
-                    .map(|raw| raw.materialize(data_names, frame.index()))
-                    .transpose()?;
-                Ok::<_, PyErr>((time_frame, spec, open, raw_seed))
+            .map(|(time_frame, spec, open, raw_schema, _, _)| {
+                let IndexKind::Datetime(labels, zone) = frame.index().kind() else {
+                    return Err(malformed("time frame has no DatetimeIndex"));
+                };
+                let last_ts = FormingBar::admit_labels(time_frame, zone, labels.iter().copied())
+                    .map_err(pyerr)?;
+                let (bars, reservation) = match (open, raw_schema) {
+                    (Some((plan, reservation)), None) => (plan.materialize()?, Some(reservation)),
+                    (None, Some(raw)) => {
+                        let seed = raw.materialize(data_names, frame.index())?;
+                        for (name, column) in seed.names().iter().zip(seed.columns()) {
+                            let op = spec.op_for(name);
+                            if !op.supports(column.dtype())
+                                || Some(op.result_dtype(column.dtype())) != frame.column(name).ok().map(Column::dtype)
+                            {
+                                return Err(crate::errors::val_err(
+                                    "raw schema must match the empty period frame's index and aggregate columns",
+                                ));
+                            }
+                        }
+                        (seed, None)
+                    }
+                    _ => return Err(malformed("invalid open bar and raw_schema combination")),
+                };
+                Ok((time_frame, spec, bars, last_ts.unwrap_or(0), reservation))
             })
             .transpose()?;
         let continuation = LiveContinuation {
@@ -691,22 +717,16 @@ impl PyDataFrame {
                 admits_carried,
             )
             .map_err(pyerr)?;
-        let tf = match tf_materialized {
-            None => None,
-            Some((tf_frame, cumulators, open, raw_seed)) => {
-                let data_only = inner.data_frame().map_err(pyerr)?;
-                Some(Box::new(
-                    FormingBar::from_restored(
-                        &data_only,
-                        tf_frame,
-                        cumulators,
-                        open,
-                        raw_seed,
-                    )
-                    .map_err(pyerr)?,
-                ))
-            }
-        };
+        let tf = tf_materialized
+            .map(|(time_frame, spec, bars, last_ts, reservation)| {
+                drop(reservation);
+                budget.materialize(|budget| {
+                    FormingBar::from_restored(time_frame, spec, bars, last_ts, budget)
+                        .map(Box::new)
+                        .map_err(pyerr)
+                })
+            })
+            .transpose()?;
         Ok(Self::from_parts(inner, tf))
     }
 }

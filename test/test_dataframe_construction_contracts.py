@@ -1,4 +1,4 @@
-"""Systematic audit — construction (construct): DataFrame / Timestamp construction.
+"""DataFrame and Timestamp construction across input representations.
 
 The constructor is the entry to every other subject, so its dtype *inference*
 must honour the contract: native-NA integers (a hole does NOT promote int->float

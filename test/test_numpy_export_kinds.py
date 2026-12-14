@@ -3,25 +3,11 @@
 Static Rust-source ownership gates live in `crates/volas-python/tests/owner_gates.rs`.
 """
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
 import volas
 from volas import DataFrame, errors, to_datetime
-
-
-SOURCE = Path(__file__).resolve().parents[1] / 'crates' / 'volas-python' / 'src'
-
-
-def all_python_sources(exclude=()):
-    excluded = set(exclude)
-    return tuple(
-        rel
-        for rel in sorted(p.relative_to(SOURCE).as_posix() for p in SOURCE.rglob('*.rs'))
-        if rel not in excluded
-    )
 
 
 @pytest.mark.parametrize('dtype', ['U0', '<U2', '>U2', 'S0', 'S2', 'T', 'O'])

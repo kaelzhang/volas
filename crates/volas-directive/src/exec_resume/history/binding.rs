@@ -12,7 +12,7 @@ use crate::types::{Ast, BoundNode, Node};
 
 use super::raw_checkpoint_supported;
 
-pub(super) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bool) -> bool {
+pub(crate) fn all_columns(node: &BoundNode, accepts: &mut impl FnMut(&str) -> bool) -> bool {
     match node {
         Node::Data(n) => accepts(n),
         Node::Name(n) if as_command(node).is_none() => accepts(n),
@@ -183,8 +183,10 @@ pub fn validate_checkpoint_record(
 ) -> Result<()> {
     let binding = point.binding();
     let invalid = || VolasError::Value("invalid directive checkpoint".into());
-    if binding.key.as_ref() != key || binding.options != options || binding.history_start != since
-        || binding.covered.start != since || binding.covered.is_empty()
+    let start = binding.history_start;
+    if binding.key.as_ref() != key || binding.options != options
+        || !checkpoint_history_start_matches(node, point, since)
+        || binding.covered.start != start || binding.covered.is_empty()
         || point.at.checked_add(1) != Some(binding.covered.end)
     {
         return Err(invalid());
@@ -198,8 +200,8 @@ pub fn validate_checkpoint_record(
     if !raw_checkpoint_supported(node, options) {
         return Err(invalid());
     }
-    let mut expected = checkpoint_raw_columns(node).ok_or_else(invalid)?;
-    if point.raw_span() != Some((since, binding.covered.end))
+    let mut expected = checkpoint_raw_columns(node, options).ok_or_else(invalid)?;
+    if point.raw_span() != Some((start, binding.covered.end))
         || point.raw.len() != expected.len()
         || !point.raw.iter().all(|(name, col)| col.len() == point.raw_rows && expected.remove(name))
     {
@@ -214,11 +216,23 @@ pub fn validate_checkpoint_record(
     Ok(())
 }
 
+/// A stateless finite window may carry only the suffix of its input history.
+pub fn checkpoint_history_start_matches(node: &Ast, point: &Checkpoint, since: usize) -> bool {
+    checkpoint_history_start_is_valid(node, point.state.is_some(), point.binding().history_start, since)
+}
+
+pub fn checkpoint_history_start_is_valid(
+    node: &Ast, stateful: bool, history_start: usize, since: usize,
+) -> bool {
+    history_start == since
+        || (!stateful && history_start > since && super::bounded_raw_history(node))
+}
+
 /// The data column names a raw checkpoint of `node` carries, or `None` when
 /// `node` does not support raw checkpoints (neither carries continuation state
 /// nor needs an observation-clock prefix).
-pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
-    if !raw_checkpoint_supported(node, IndicatorOptions::default()) {
+pub fn checkpoint_raw_columns(node: &Ast, options: IndicatorOptions) -> Option<HashSet<String>> {
+    if !raw_checkpoint_supported(node, options) {
         return None;
     }
     let mut seen = HashSet::new();
@@ -227,4 +241,31 @@ pub fn checkpoint_raw_columns(node: &Ast) -> Option<HashSet<String>> {
         true
     });
     Some(seen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossy_or_signed_zero_prefixes_cannot_rebind() {
+        use crate::live::computed::same_indicator_f64_prefix;
+        for (before, after) in [
+            (Column::f64(vec![(1u64 << 53) as f64]), Column::i64(vec![(1i64 << 53) + 1])),
+            (Column::f64(vec![-0.0]), Column::i64(vec![0])),
+        ] {
+            assert!(!same_indicator_f64_prefix(&before, &after, 1));
+            assert!(!same_indicator_f64_prefix(&after, &before, 1));
+        }
+        assert!(same_indicator_f64_prefix(&Column::f32(vec![42.0]), &Column::i32(vec![42]), 1));
+    }
+
+    #[test]
+    fn raw_checkpoint_inputs_follow_the_callers_window_clock() {
+        let node = crate::parse("median:4@close").unwrap();
+        let options = IndicatorOptions::default();
+        assert_eq!(checkpoint_raw_columns(&node, options), Some(HashSet::from(["close".into()])));
+        let options = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..options };
+        assert!(checkpoint_raw_columns(&node, options).is_none());
+    }
 }

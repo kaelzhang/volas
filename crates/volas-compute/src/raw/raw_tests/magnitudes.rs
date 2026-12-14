@@ -93,7 +93,7 @@ fn wvad_keeps_the_smallest_close_open_difference() {
     let batch = values(prod::wvad(&col(&open), &col(&high), &col(&low), &col(&close), &col(&volume), 1, 0, opt, &mut budget()).unwrap());
     assert_eq!(batch, [want]);
     let ws = crate::raw::codec_test_support::workspace();
-    let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, 0, Some(InputFact::Bounded), &ws).unwrap();
+    let admitted = ind::wvad_pass_with(&open, &high, &low, &close, &volume, 1, Some(InputFact::Bounded), &ws).unwrap();
     assert_eq!(admitted, [want]);
     let wvad_k = crate::IndicatorKernel::WilliamsVariableAccumulationDistribution { period: 1 };
     let state = capture_words_with(wvad_k.clone(), opt, &[&[], &[], &[], &[], &[]], 0).unwrap();
@@ -178,7 +178,7 @@ fn ease_of_movement_keeps_the_subnormal_flow_of_a_tiny_nonflat_bar() {
     assert_eq!(out[1], -f64::MIN_POSITIVE / 100.0);
     let ws = crate::raw::codec_test_support::workspace();
     for fact in [InputFact::Bounded, InputFact::Finite] {
-        let batch = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(fact), &ws).unwrap();
+        let batch = ind::emv_pass_with(&high, &low, &volume, 1, Some(fact), &ws).unwrap();
         assert_eq!(batch[1].to_bits(), out[1].to_bits());
     }
     let emv_k = crate::IndicatorKernel::EaseOfMovement { period: 1 };

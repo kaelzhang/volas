@@ -10,7 +10,7 @@ fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoin
     let binding = df
         .checkpoint_binding(Arc::from(name), Default::default(), 0, at + 1)
         .unwrap();
-    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn restored_binding(
@@ -34,8 +34,7 @@ fn testing_a_pending_position_never_reads_its_cold_bank() {
         DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![1.0; 4])], None).unwrap(),
     )
     .unwrap();
-    frame
-        .set_computed(
+    crate::checkpoint_fixtures::publish_fixture(&mut frame,
             "ema",
             dummy_ast(),
             Reach {
@@ -43,14 +42,13 @@ fn testing_a_pending_position_never_reads_its_cold_bank() {
                 resume: 0,
                 continuation: 2,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
     let binding = frame
         .checkpoint_binding(Arc::from("ema"), Default::default(), 0, 3)
         .unwrap();
-    let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![42.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
-    frame.set_computed_pending("ema", Some(point)).unwrap();
+    let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![42.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    frame.set_computed_pending("ema", Some(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
     BANK_READS.with(|reads| reads.set(0));
     assert!(frame.has_computed_pending("ema", 2));
     assert!(!frame.has_computed_pending("ema", 3));
@@ -96,7 +94,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
             origin,
         );
         for i in 0..count {
-            df.set_computed(&format!("c{i}"), dummy_ast(), reach)
+            crate::checkpoint_fixtures::publish_fixture(&mut df, &format!("c{i}"), dummy_ast(), reach)
                 .unwrap();
         }
         df
@@ -109,9 +107,9 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut df = build_cached(count, 0, 6);
         for i in 0..count {
             let name = format!("c{i}");
-            df.set_computed_checkpoint(&name, Ok(state_at(&df, &name, 1, vec![1.0])))
+            df.set_computed_checkpoint(&name, Ok(state_at(&df, &name, 1, vec![1.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
-            df.set_computed_pending(&name, Some(state_at(&df, &name, 2, vec![2.0])))
+            df.set_computed_pending(&name, Some(state_at(&df, &name, 2, vec![2.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
         }
         take_checks();
@@ -130,14 +128,14 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         for i in 0..count {
             let name = format!("c{i}");
             df_set
-                .set_computed_checkpoint(&name, Ok(state_at(&df_set, &name, 1, vec![1.0])))
+                .set_computed_checkpoint(&name, Ok(state_at(&df_set, &name, 1, vec![1.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
         }
         take_checks();
         for i in 0..count {
             let name = format!("c{i}");
             df_set
-                .set_computed_checkpoint(&name, Ok(state_at(&df_set, &name, 2, vec![2.0])))
+                .set_computed_checkpoint(&name, Ok(state_at(&df_set, &name, 2, vec![2.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
         }
         let replace_checks = take_checks();
@@ -160,7 +158,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         for i in 0..count {
             let name = format!("c{i}");
             df_init
-                .set_computed_checkpoint(&name, Ok(state_at(&df_init, &name, 2, vec![2.0])))
+                .set_computed_checkpoint(&name, Ok(state_at(&df_init, &name, 2, vec![2.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
         }
         let init_checks = take_checks();
@@ -177,18 +175,16 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         for meta in &mut carried.computed {
             meta.since = 0;
             meta.checkpoint = Some(
-                Checkpoint::with_state(
+                Checkpoint::with_state_in(
                     restored_binding(&carried.source_history, meta, 1),
-                    volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(),
-                )
+                    volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default())
                 .unwrap(),
             );
         }
         carried.computed[count].checkpoint = Some(
-            Checkpoint::with_raw(
+            Checkpoint::with_raw_in(
                 restored_binding(&carried.source_history, &carried.computed[count], 1),
-                vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
-            )
+                vec![("x".into(), Column::f64(vec![1.0, 2.0]))], &mut volas_core::MemoryBudget::host_default())
             .unwrap(),
         );
         let raw_name = format!("c{count}");
@@ -239,7 +235,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         for i in 0..count {
             let name = format!("c{i}");
             df_inv
-                .set_computed_checkpoint(&name, Ok(state_at(&df_inv, &name, 1, vec![1.0])))
+                .set_computed_checkpoint(&name, Ok(state_at(&df_inv, &name, 1, vec![1.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
         }
         let raw_binding = df_inv
@@ -248,12 +244,10 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         df_inv
             .set_computed_checkpoint(
                 &raw_name,
-                Ok(Checkpoint::with_raw(
+                Ok(Checkpoint::with_raw_in(
                     raw_binding,
-                    vec![("x".into(), Column::f64(vec![1.0, 2.0]))],
-                )
-                .unwrap()),
-            )
+                    vec![("x".into(), Column::f64(vec![1.0, 2.0]))], &mut volas_core::MemoryBudget::host_default())
+                .unwrap()), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let mut df_inv = df_inv
             .slice_rows(2, 3, &mut MemoryBudget::host_default())
@@ -262,7 +256,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         let mut df_rec = df_inv.try_clone(&mut MemoryBudget::host_default()).unwrap();
 
         take_checks();
-        df_inv.invalidate_computed_on_write(&raw_name).unwrap();
+        crate::checkpoint_fixtures::write_changed_input(&mut df_inv, &raw_name).unwrap();
         let inv_checks = take_checks();
         assert!(
             inv_checks <= 1,
@@ -280,7 +274,7 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
         );
 
         take_checks();
-        df_rec.set_computed(&raw_name, dummy_ast(), reach).unwrap();
+        crate::checkpoint_fixtures::publish_fixture(&mut df_rec, &raw_name, dummy_ast(), reach).unwrap();
         let rec_checks = take_checks();
         assert!(
             rec_checks <= 1,
@@ -309,7 +303,7 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
         .unwrap(),
     )
     .unwrap();
-    base.set_computed("m", dummy_ast(), reach).unwrap();
+    crate::checkpoint_fixtures::publish_fixture(&mut base, "m", dummy_ast(), reach).unwrap();
     let continued = base
         .slice_rows(4, 8, &mut MemoryBudget::host_default())
         .unwrap();
@@ -338,10 +332,9 @@ fn installing_a_computed_role_releases_only_its_raw_lead() {
         covered: carried.computed[0].since..4,
         phase: CheckpointPhase::Closed,
     };
-    let checkpoint = Checkpoint::with_raw(
+    let checkpoint = Checkpoint::with_raw_in(
         cp_binding,
-        vec![("peer".into(), Column::f64(vec![16.0, 17.0, 18.0, 19.0]))],
-    )
+        vec![("peer".into(), Column::f64(vec![16.0, 17.0, 18.0, 19.0]))], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     carried.computed[0].checkpoint = Some(checkpoint.clone());
     let mut df = source

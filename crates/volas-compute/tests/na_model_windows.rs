@@ -461,7 +461,7 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
     let input = samples(&[2.0; 68], &std::array::from_fn::<_, 68, _>(|row| row != 3));
     let full = codec.capture_pass(&[&input], 0, 0..input.len(), &[], &workspace).unwrap();
     let mut layouts = [RingLayout::default()];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
     let mut state_ws = StateWorkspace::admit_host("test endpoints", 0, required * 2).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
@@ -478,7 +478,7 @@ fn borrowed_bitmap_ring_keeps_both_endpoints_and_bounds_dense_step_traffic() {
     };
     let step = |ring: &mut RingBuffer, row, input: Option<f64>, reject| -> volas_core::Result<Option<f64>> {
         let resident = ring.allocated_bytes();
-        let next_words = codec.max_state_words()?;
+        let next_words = codec.state_words_for_prefix(usize::MAX)?;
         let outcome = {
             let mut s = ring.step(RingRow::Last, next_words);
             let outcome = codec.advance_scalar_ring(&mut s, 0, row, &[input].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Positions, &workspace, resident)?;

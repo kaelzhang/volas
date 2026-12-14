@@ -494,17 +494,12 @@ impl WindowRequest {
         let (mut plan, slot) = MaterializationPlan::single(role, n, layout.output);
         let scratch = layout.workspace;
         let scratch_slot = plan.push(BufferKind::Overhead { bytes: scratch }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
-        let capacity = budget.remaining();
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
         let workspace = scope.workspace(role);
         let out = admitted.alloc_vec(slot, n)?;
         admitted.claim_external(scratch_slot, scratch);
-        let spill = SpillBudget::new(
-            capacity
-                .saturating_sub(layout.output.bytes())
-                .saturating_sub(layout.workspace),
-        );
+        let spill = crate::admission::admit_wide_spill(n, &workspace, scratch)?;
         let values = if matches!(metric, WindowMetric::Skew | WindowMetric::Kurt) {
             let (_, normalized) = layout.kernel.moment_buffers();
             let normalized = volas_core::reserve_rows(normalized, role)?;
@@ -809,7 +804,7 @@ impl WindowMetric {
     ) -> Result<Vec<f64>> {
         let rows = x.len();
         let fixed = live.saturating_add(layout.bytes());
-        let budget = SpillBudget::new(workspace.remaining_for(rows, fixed)?);
+        let budget = crate::admission::admit_wide_spill(rows, workspace, fixed)?;
         let spill = Some(&budget);
         Ok(match self {
             Self::Sum => super::sum_into(x, window, minimum, out, spill)

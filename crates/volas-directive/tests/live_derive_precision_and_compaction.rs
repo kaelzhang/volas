@@ -1,6 +1,9 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{CellWrite, Column, DType, DataFrame, Index, IndexKind, MemoryBudget, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{
@@ -85,9 +88,9 @@ fn frame(rows: usize) -> LiveFrame {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
+    checkpoints::publish_fixture(&mut live, "ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
-    live.set_computed("ema", ema_ast(), reach(4, 0, 4, History::Recursive))
+    checkpoints::publish_fixture(&mut live, "ema", ema_ast(), reach(4, 0, 4, History::Recursive))
         .unwrap();
     publish_all(&mut live, "ma");
     publish_all(&mut live, "ema");
@@ -99,7 +102,7 @@ fn shared_stale_snapshots_match_owned_snapshots_and_survive_refresh_writes() {
     let mut df = frame(4).slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for invalidated in [false, true] {
         if invalidated {
-            df.invalidate_computed_on_write("close").unwrap();
+            checkpoints::write_changed_input(&mut df, "close").unwrap();
         }
         for only in [None, Some("ma"), Some("ema"), Some("close"), Some("absent")] {
             let owned = df.stale_computed_columns(only);
@@ -147,7 +150,7 @@ fn interleaved_raw_float_history_preserves_known_clean_facts_and_independent_ran
     assert!(!raw.column("raw_a").unwrap().has_nan());
     assert!(!raw.column("raw_b").unwrap().has_nan());
     let mut df = LiveFrame::new(raw).unwrap();
-    df.set_computed("ma", ma_ast(), reach(19, 20, 20, History::Window))
+    checkpoints::publish_fixture(&mut df, "ma", (*parse("ma:3@raw_a").unwrap()).clone(), reach(19, 20, 20, History::Window))
         .unwrap();
     let mut copied = df.slice_rows(900, 950, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(copied.lead_rows(), 20);
@@ -340,8 +343,7 @@ fn an_integer_history_keeps_native_integer_folds_outside_float_precision() {
     )
     .unwrap();
     let mut source = LiveFrame::new(raw).unwrap();
-    source
-        .set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
+    checkpoints::publish_fixture(&mut source, "ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
     let mut tail = source.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let folded = DataFrame::new(
@@ -414,7 +416,7 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
             &mut MemoryBudget::host_default(),
         )
         .unwrap();
-    let cp = volas_directive::exec::capture(
+    let cp = session::capture(
         &source.data_frame().unwrap(),
         &ast,
         80,
@@ -424,9 +426,9 @@ fn a_checkpoint_lead_keeps_raw_operands_but_does_not_duplicate_carried_tails() {
     .unwrap();
     let cp = checkpoints::rebind(&source, &ast, cp);
     source
-        .computed_anchors("ema:5 + ma:8")
+        .computed_anchors_ref("ema:5 + ma:8")
         .unwrap()
-        .keep(cp)
+        .keep_all_in(vec![cp], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let tail = source.slice_rows(90, 100, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
@@ -463,7 +465,7 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
             &mut budget,
         )
         .unwrap();
-    let cp = volas_directive::exec::capture(
+    let cp = session::capture(
         &source.data_frame().unwrap(),
         &ast,
         600,
@@ -473,9 +475,9 @@ fn a_lazy_anchor_keeps_its_borrowed_raw_rows_in_the_lead() {
     .unwrap();
     let cp = checkpoints::rebind(&source, &ast, cp);
     source
-        .computed_anchors("ema:5 + ma:8")
+        .computed_anchors_ref("ema:5 + ma:8")
         .unwrap()
-        .keep(cp)
+        .keep_all_in(vec![cp], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -522,9 +524,9 @@ fn a_nested_slice_uses_an_earlier_anchor_when_the_latest_lacks_raw_coverage() {
             &mut MemoryBudget::host_default(),
         )
         .unwrap();
-    let anchors = source.computed_anchors("ema:5").unwrap();
+    let anchors = source.computed_anchors_ref("ema:5").unwrap();
     for at in [599, 619, 639] {
-        let cp = volas_directive::exec::capture(
+        let cp = session::capture(
             &source.data_frame().unwrap(),
             &ast,
             at + 1,
@@ -533,7 +535,7 @@ fn a_nested_slice_uses_an_earlier_anchor_when_the_latest_lacks_raw_coverage() {
         .unwrap()
         .unwrap();
         anchors
-            .keep(checkpoints::rebind(&source, &ast, cp))
+            .keep_all_in(vec![checkpoints::rebind(&source, &ast, cp)], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     let tail = source.slice_rows(610, 700, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -617,7 +619,7 @@ fn compaction_replaces_a_pending_point_with_its_sealed_record() {
             &mut budget,
         )
         .unwrap();
-    let pending = volas_directive::exec::capture(
+    let pending = session::capture(
         &source.data_frame().unwrap(),
         &ast,
         620,
@@ -626,7 +628,7 @@ fn compaction_replaces_a_pending_point_with_its_sealed_record() {
     .unwrap()
     .unwrap();
     let pending = checkpoints::rebind(&source, &ast, pending);
-    source.set_computed_pending("ema:5", Some(pending)).unwrap();
+    source.set_computed_pending("ema:5", Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(source.has_computed_pending("ema:5", 619));
     source.compact_to(80, &mut budget).unwrap();
     assert_eq!(source.origin(), 620);

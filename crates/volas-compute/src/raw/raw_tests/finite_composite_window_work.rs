@@ -181,7 +181,7 @@ fn trima_near_zero_uses_only_window_boundary_reads() {
             let extra = 2 * width + 32;
             if term == tiny { values[extra] = tiny; }
             let ws = crate::raw::codec_test_support::workspace();
-            let capture = || ind::trima_pass(&values, width, 7, &ws).unwrap();
+            let capture = || ind::trima_pass(&values, width, &ws).unwrap();
             let batch = {
                 let (output, [reads, _, _]) = measure_finite_composition_work(capture);
                 assert!(reads <= 4 * values.len(), "width {width}: {reads} capture reads");
@@ -248,6 +248,6 @@ fn sma_writes_the_prevalidated_output_extent() {
         let prod_sma = col_values(kprod::sma(&col(&input), period, 7, prop_options(), &mut budget()).unwrap());
         assert_eq!(prod_sma.len(), input.len());
         same_bits(&prod_sma, &expected);
-        same_bits(&kernels::sma_pass(&input, period, 7, &ws).unwrap(), &expected);
+        same_bits(&kernels::sma_pass(&input, period, &ws).unwrap(), &expected);
     }
 }

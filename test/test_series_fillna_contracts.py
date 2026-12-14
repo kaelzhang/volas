@@ -1,4 +1,4 @@
-"""Systematic audit — fills and masks (fill / conditional select): Series.fillna.
+"""Series.fillna across fill types, dtypes, and missing-value states.
 
 The full inherent×parameter matrix: receiver dtype (D=7) × NA-state (N=5) ×
 fill-value type (P=6) = 210 cells. The oracle is the *intended* behaviour
@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 # P — the fill-value parameter types (one representative value each). `ts` is an
 # actual volas.Timestamp (a distinct datetime scalar type) so it is unambiguous —

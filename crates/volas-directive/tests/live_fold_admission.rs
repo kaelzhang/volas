@@ -55,7 +55,7 @@ fn dropping_a_computed_cell_retires_its_previous_fold_layout() {
         .unwrap(),
     )
     .unwrap();
-    target.set_computed("cache", dummy_ast(), reach()).unwrap();
+    role_fixtures::publish_fixture(&mut target, "cache", dummy_ast(), reach()).unwrap();
     let names_before = Arc::clone(target.frame().names_arc());
     assert_eq!(target.data_frame().unwrap().names(), &["x"]);
     let both = DataFrame::new(
@@ -96,7 +96,7 @@ fn incoming_computed_values_become_complete_admitted_data() {
         .unwrap(),
     )
     .unwrap();
-    source.set_computed("y", dummy_ast(), reach()).unwrap();
+    role_fixtures::publish_fixture(&mut source, "y", dummy_ast(), reach()).unwrap();
 
     let target_idx = Index::new(None, IndexKind::Datetime(vec![0].into(), Tz::Utc)).unwrap();
     let mut target = LiveFrame::new(
@@ -156,7 +156,7 @@ fn restoring_different_computed_roles_retires_fold_proofs() {
     .unwrap();
     let restore = |name: &str| {
         let mut cached = LiveFrame::new(plain.clone()).unwrap();
-        cached.set_computed(name, dummy_ast(), reach()).unwrap();
+        role_fixtures::publish_fixture(&mut cached, name, dummy_ast(), reach()).unwrap();
         LiveFrame::new(plain.clone())
             .unwrap()
             .with_continuation(
@@ -208,3 +208,6 @@ fn append_folded_compacts_dropped_prefix_when_tail_reuses_label() {
     );
     assert_eq!(live.frame().column("close").unwrap().as_f64().unwrap(), &[2.0, 3.5, 4.0]);
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

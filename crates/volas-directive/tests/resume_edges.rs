@@ -1,9 +1,13 @@
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{Column, DataFrame};
 use volas_directive::{
-    exec::{execute, execute_resume, capture},
+    exec::{execute, execute_resume},
     live::{Checkpoint, LiveFrame},
     parse,
 };
+use session::capture;
 
 fn ohlcv(n: usize) -> DataFrame {
     let close: Vec<f64> = (0..n)
@@ -336,7 +340,7 @@ fn resume_decline_paths_cover_question_mark_branches() {
         let node = p(directive);
         let key = volas_directive::exec::checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
         let binding = live.checkpoint_binding(key, Default::default(), 0, 1).unwrap();
-        let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![0.0; 8], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+        let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![0.0; 8], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(
             execute_resume(&df, &node, &point, 0..df.height(), 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(),
             "{directive}"
@@ -349,7 +353,7 @@ fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
     let df = ohlcv(20);
     for text in ["ma:999999999999", "close-ma:999999999999+obv"] {
         let node = parse(text).unwrap();
-        let point = volas_directive::exec::capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
+        let point = session::capture(&df, &node, df.height(), Default::default()).unwrap().unwrap();
         let state = point.state.as_deref().unwrap();
         assert!(state.len() < 256, "{text}: {} words for {} rows", state.len(), df.height());
     }
@@ -361,7 +365,7 @@ fn a_huge_window_does_not_allocate_its_declared_size_before_warmup() {
 
     let extended = ohlcv(21);
     let options = volas_compute::IndicatorOptions::default();
-    let point = volas_directive::exec::capture(&extended, &node, 20, options).unwrap().unwrap();
+    let point = session::capture(&extended, &node, 20, options).unwrap().unwrap();
     let (tail, next) = execute_resume(
         &extended, &node, &point, 20..21, 0, options, &mut volas_core::MemoryBudget::host_default(),
     ).unwrap().unwrap();

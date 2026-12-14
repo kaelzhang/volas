@@ -388,7 +388,7 @@ fn write_rows_copies_a_shared_full_bitmap_word() {
     let present = std::array::from_fn::<_, 65, _>(|row| row != 0);
     let snapshot = na_i64(&[7; 65], &present);
     let mut column = snapshot.clone();
-    column.write_rows(0, &Column::i64(vec![9])).unwrap();
+    column.write_rows(0, &Column::i64(vec![9]), &crate::MemoryBudget::host_default()).unwrap();
 
     let mut expected = [7.0; 65];
     expected[0] = 9.0;

@@ -32,7 +32,7 @@ fn wide_acceleration_bands_refresh_from_short_rings() {
         let mut data = LiveFrame::new(bars(10)).unwrap();
         let parsed = crate::parse(text).unwrap();
         let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-        PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+        PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
         data.append_rows(&bars(1), &mut MemoryBudget::host_default())
             .unwrap();
         assert!(advance_cached_in(&mut data, CACHE, &node, (10, 0), None, &step_workspace(16_384))
@@ -67,7 +67,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     let text = "kama:2048";
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     data.append_rows(&frame(&[Some(31.0)]), &mut MemoryBudget::host_default())
         .unwrap();
     let row = data.height() - 1;
@@ -78,7 +78,7 @@ fn adaptive_cache_steps_in_its_ring_without_owned_restore_capacity() {
     let row = data.height() - 1;
     let state = data.computed_resume_buffer(CACHE).unwrap();
     // Leave room for the candidate and borrowed scratch, below the owned restore peak.
-    let bytes = state.allocated_bytes() + codec.max_state_words().unwrap() as u128 * 8
+    let bytes = state.allocated_bytes() + codec.state_words_for_prefix(usize::MAX).unwrap() as u128 * 8
         + codec.peak_state_bytes().unwrap() - period as u128 * 8;
     assert!(advance_cached_in(&mut data, CACHE, &node, (row, 0), None, &step_workspace(bytes))
         .unwrap().is_some());
@@ -106,7 +106,7 @@ fn mavp_advance_cached_in_enforces_workspace_budget() {
     let mut data = LiveFrame::new(bars(10, 0)).unwrap();
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     data.append_rows(&bars(1, 10), &mut MemoryBudget::host_default())
         .unwrap();
     let err = advance_cached_in(&mut data, CACHE, &node, (10, 0), None, &step_workspace(1)).unwrap_err();
@@ -120,7 +120,7 @@ fn prepare_resume_enforces_caller_budget_on_resume_cache() {
     let mut data = LiveFrame::new(frame(&[Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)])).unwrap();
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     data.append_rows(&frame(&[Some(6.0), Some(7.0)]), &mut MemoryBudget::host_default())
         .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
@@ -147,7 +147,7 @@ fn checkpoint_for_retention_in_enforces_lead_budget() {
     ])).unwrap();
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Slice from row 2 so the live frame retains a 2-row lead (lead_rows() > 0).
     let mut sliced = data
         .slice_rows(2, 6, &mut MemoryBudget::host_default())
@@ -156,7 +156,7 @@ fn checkpoint_for_retention_in_enforces_lead_budget() {
     // Install a valid pending checkpoint at row 4 so checkpoint_for_retention_in hits rows_with_lead()
     // and returns directly via clone_checkpoint + retain_checkpoint without entering stage_at_in_budget.
     let pending = crate::replay::checkpoint_at_in(&sliced, CACHE, 4, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    sliced.set_computed_pending(CACHE, Some(pending)).unwrap();
+    sliced.set_computed_pending(CACHE, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = crate::replay::checkpoint_for_retention_in(&sliced, CACHE, 4, 5, &mut tiny)
         .expect_err("lead materialization in checkpoint_for_retention_in must obey caller budget");
@@ -172,7 +172,7 @@ fn checkpoint_for_retention_in_enforces_anchored_prefix_budget() {
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let parsed = crate::parse(text).unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Wide-spacing kernel (spacing > ANCHOR_SPACING) enters replay_anchored_prefix when no anchor exists.
     let mut tiny = MemoryBudget::with_cap(Some(1));
     let err = crate::replay::checkpoint_for_retention_in(&data, CACHE, period + 10, period + 11, &mut tiny)
@@ -262,7 +262,7 @@ fn prepare_resume_enforces_caller_budget_on_marked_checkpoint() {
     let mut data = LiveFrame::new(frame(&[Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)])).unwrap();
     let parsed = crate::parse("ema:5").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     data.append_rows(
         &frame(&[Some(6.0), Some(7.0), Some(8.0)]),
         &mut MemoryBudget::host_default(),
@@ -286,7 +286,7 @@ fn prepare_resume_enforces_caller_budget_on_marked_checkpoint() {
     let tiny = MemoryBudget::with_cap(Some(1));
     let tiny_ws = tiny.workspace("test");
     let cp_frame = crate::operands::Frame::live(&data, &tiny_ws).with_options(options);
-    let words = data.copy_computed_checkpoint_words(CACHE).unwrap().unwrap();
+    let words = data.copy_computed_checkpoint_words_in(CACHE, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     let err = crate::exec_resume::history::checkpoint_since(
         cp_frame, &node, Some(words), 5, false, 0, None,
     ).expect_err("checkpoint_since must obey caller budget");
@@ -299,7 +299,7 @@ fn prepare_resume_chain_enforces_caller_budget_on_marked_checkpoint() {
     let mut data = LiveFrame::new(frame(&(0..12).map(|i| Some(10.0 + i as f64)).collect::<Vec<_>>())).unwrap();
     let parsed = crate::parse("ema:3@(ema:3)").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     data.append_rows(
         &frame(&[Some(22.0), Some(23.0), Some(24.0)]),
         &mut MemoryBudget::host_default(),
@@ -341,7 +341,7 @@ fn mavp_publish_endpoints_enforces_caller_budget() {
     let mut data = LiveFrame::new(bars(10, 0)).unwrap();
     let parsed = crate::parse("mavp:2,8,1@close,p").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     data.append_rows(&bars(1, 10), &mut MemoryBudget::host_default())
         .unwrap();
     let prior = data.computed_resume_buffer(CACHE).unwrap().clone();
@@ -393,8 +393,8 @@ fn apply_cell_writes_enforces_budget_on_lead_trimming() {
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let long_node = crate::bind_frame(&crate::parse("ma:1000").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     let short_node = crate::bind_frame(&crate::parse("ma:400").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &long_node, "long", 0, options).unwrap().publish(&mut data).unwrap();
-    PreparedCache::prepare(&data, &short_node, "short", 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &long_node, "long", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    PreparedCache::prepare_in(&data, &short_node, "short", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Slice to the last 100 rows so lead holds 999 rows; removing "long" trims lead to 399 rows (2 * 399 < 999).
     let mut sliced = data
         .slice_rows(1100, 1200, &mut MemoryBudget::host_default())
@@ -421,7 +421,7 @@ fn apply_cell_writes_enforces_budget_on_lossless_conversion() {
     let values: Vec<Option<f64>> = (0..rows).map(|i| Some(i as f64)).collect();
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let node = crate::bind_frame(&crate::parse("ma:2").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let cache_col = data.frame().column_pos(CACHE).unwrap();
     // Keep the column uniquely owned (no clone of the buffer) so scatter_growth_bytes is 0
     // and only the lossless conversion exceeds the tight budget.
@@ -447,7 +447,7 @@ fn prepare_resume_chain_enforces_caller_budget_on_output_append() {
     let mut data = LiveFrame::new(frame(&(0..12).map(|i| Some(10.0 + i as f64)).collect::<Vec<_>>())).unwrap();
     let parsed = crate::parse("ema:3@(ema:3)").unwrap();
     let node = crate::bind_frame(&parsed, &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Append 1024 rows: chain resume splits into [12..1035] and [1035..1036], then appends the
     // final row onto the 1023-row output column (growing it to 2046 f64s = 16368 bytes).
     data.append_rows(
@@ -481,8 +481,8 @@ fn publish_computed_in_install_enforces_budget_on_lead_trimming() {
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let long_node = crate::bind_frame(&crate::parse("ma:1000").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     let short_node = crate::bind_frame(&crate::parse("ma:400").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &long_node, "long", 0, options).unwrap().publish(&mut data).unwrap();
-    PreparedCache::prepare(&data, &short_node, "short", 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &long_node, "long", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    PreparedCache::prepare_in(&data, &short_node, "short", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Slice to the last 100 rows so lead holds 1000 rows; reinstalling "long" triggers Lead::trimmed to 400 rows.
     let mut sliced = data
         .slice_rows(1100, 1200, &mut MemoryBudget::host_default())
@@ -520,7 +520,7 @@ fn publish_computed_in_install_rolls_back_anchor_budget_on_rejection() {
     let values: Vec<Option<f64>> = (0..600).map(|i| Some(10.0 + (i % 19) as f64)).collect();
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let anchor = crate::replay::checkpoint_at_in(&data, CACHE, 511, &mut MemoryBudget::host_default()).unwrap().unwrap();
     let col = data.frame().column(CACHE).unwrap().clone();
     let binding_key: std::sync::Arc<str> = std::sync::Arc::from(data.computed_binding_key(CACHE).unwrap());
@@ -554,7 +554,7 @@ fn publish_computed_in_rows_enforces_budget_on_non_replay_anchors() {
     let values: Vec<Option<f64>> = (0..600).map(|i| Some(10.0 + (i % 19) as f64)).collect();
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let anchor = crate::replay::checkpoint_at_in(&data, CACHE, 511, &mut MemoryBudget::host_default()).unwrap().unwrap();
     let tail = Column::f64(vec![data.frame().column(CACHE).unwrap().get_f64(599)]);
     let ws = MemoryBudget::host_default().workspace("test");
@@ -597,7 +597,7 @@ fn compact_to_rolls_back_continued_column_budget_on_failure() {
     ).unwrap();
     let mut data = LiveFrame::new(df).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut lo = 0_u64;
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {
@@ -639,9 +639,9 @@ fn slice_rows_in_budget_rolls_back_continued_column_budget_on_failure() {
     ).unwrap();
     let mut data = LiveFrame::new(df).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap().publish(&mut data).unwrap();
+    PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let pending = crate::replay::checkpoint_at_in(&data, CACHE, 699, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    data.set_computed_pending(CACHE, Some(pending)).unwrap();
+    data.set_computed_pending(CACHE, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut lo = 0_u64;
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {
@@ -668,7 +668,7 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
     let values: Vec<Option<f64>> = (0..1200).map(|i| Some(10.0 + (i % 19) as f64)).collect();
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
-    let prepared = PreparedCache::prepare(&data, &node, CACHE, 0, options).unwrap();
+    let prepared = PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Install without pre-populated anchors so checkpoint_for_retention_in replays and persists anchors.
     let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
@@ -691,8 +691,11 @@ fn checkpoint_for_retention_in_charges_persisted_anchors_to_budget() {
         source_binding: Some(binding),
     }, &mut MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
-    let cp = crate::replay::checkpoint_for_retention_in(&data, CACHE, 1100, 1101, &mut budget).unwrap();
-    assert!(cp.is_some());
+    let (cp, anchors) =
+        crate::replay::stage_checkpoint_for_retention_in(&data, CACHE, 1100, 1101, &mut budget)
+            .unwrap().unwrap();
+    data.keep_computed_anchors_in(CACHE, anchors, &mut budget).unwrap();
+    assert!(cp.at <= 1100);
     assert!(
         budget.committed() > 0,
         "checkpoint_for_retention_in must charge persisted anchors to caller budget, got 0",
@@ -706,7 +709,7 @@ fn refresh_cached_in_enforces_caller_budget_on_single_row_advance() {
     for expr in ["ema:5", "ema:3@(ma:5)", "stddev:5"] {
         let mut data = LiveFrame::new(frame(&values)).unwrap();
         let node = crate::bind_frame(&crate::parse(expr).unwrap(), &|name| data.frame().has_column(name)).unwrap();
-        PreparedCache::prepare(&data, &node, expr, 0, options).unwrap().publish(&mut data).unwrap();
+        PreparedCache::prepare_in(&data, &node, expr, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
         data.append_rows(&frame(&[Some(25.0)]), &mut MemoryBudget::host_default())
             .unwrap();
         assert!(data.has_stale_computed(), "{expr}");
@@ -755,7 +758,7 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
     // Thread B advances an independent LiveFrame with a tight budget that fits only B's own work.
     let mut small = LiveFrame::new(frame(&values[..16])).unwrap();
     let small_node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|n| small.frame().has_column(n)).unwrap();
-    PreparedCache::prepare(&small, &small_node, "ema:5", 0, options).unwrap().publish(&mut small).unwrap();
+    PreparedCache::prepare_in(&small, &small_node, "ema:5", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut small, &mut volas_core::MemoryBudget::host_default()).unwrap();
     small
         .append_rows(&frame(&[Some(200.0)]), &mut MemoryBudget::host_default())
         .unwrap();
@@ -781,7 +784,7 @@ fn concurrent_wide_word_scratch_does_not_starve_other_thread_advance() {
     let done_a = Arc::clone(&done);
 
     let handle_a = std::thread::spawn(move || {
-        let stepped = wide.advance_computed("wide", |f, session| {
+        let stepped = wide.advance_computed_in("wide", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |f, session| {
             let _ = session.step_words(f, |_, words, _, next| {
                 next.copy_from_slice(words);
                 entered_a.wait();

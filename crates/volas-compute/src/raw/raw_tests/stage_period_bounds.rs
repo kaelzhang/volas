@@ -24,7 +24,7 @@ fn an_unmet_recursive_average_does_not_publish_a_period_sized_state() {
     let ws = workspace();
     for matype in [1, 3, 4, 6, 8] {
         let stage = MaStage::new(PERIOD, matype).unwrap();
-        let values = stage.pass(&CLOSE, 0, &ws).unwrap().unwrap();
+        let values = stage.pass(&CLOSE, &ws).unwrap().unwrap();
         assert_eq!(values.len(), CLOSE.len());
         assert!(values.iter().all(|x| x.is_nan()));
     }

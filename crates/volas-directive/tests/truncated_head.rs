@@ -8,9 +8,13 @@ mod checkpoints;
 #[allow(dead_code)]
 mod matrix;
 
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{Column, DataFrame, MemoryBudget};
 use volas_compute::{Clock, IndicatorOptions};
-use volas_directive::exec::{capture, execute, execute_resume, replay_in_budget};
+use volas_directive::exec::{execute, execute_resume, replay_in_budget};
+use session::capture;
 use volas_directive::PreparedCache;
 use volas_directive::live::{Checkpoint, LiveFrame};
 use volas_directive::lookback::{lookback, reach};
@@ -344,11 +348,10 @@ fn a_checkpoint_of_an_empty_or_later_history_is_none() {
     let cached = |mut df: LiveFrame| {
         let col = execute(df.frame(), &node, Default::default()).unwrap();
         df.set_data_column_in("ema:5", col, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
-        df.set_computed(
+        checkpoints::publish_fixture(&mut df,
             "ema:5",
             (*node).clone(),
-            volas_directive::lookback::reach(&node),
-        )
+            volas_directive::lookback::reach(&node))
         .unwrap();
         df
     };
@@ -406,12 +409,12 @@ fn every_resume_accepts_its_declared_input_reach() {
         let bound =
             volas_directive::bind_frame(&node, &|name| head.frame().has_column(name))
                 .unwrap();
-        if PreparedCache::prepare(&head, &bound, &text, 0, Default::default()).is_err() {
+        if PreparedCache::prepare_in(&head, &bound, &text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).is_err() {
             continue;
         }
-        PreparedCache::prepare(&head, &bound, &text, 0, Default::default())
+        PreparedCache::prepare_in(&head, &bound, &text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default())
             .unwrap()
-            .publish(&mut head)
+            .publish_in(&mut head, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let mut view = head.slice_rows(CUT - lead, CUT, &mut volas_core::MemoryBudget::host_default()).unwrap();
         view.append_rows(&df.slice_data(CUT, ROWS).unwrap(), &mut volas_core::MemoryBudget::host_default())

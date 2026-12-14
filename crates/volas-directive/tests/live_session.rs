@@ -59,7 +59,7 @@ fn resume_computed_value(
     name: &str,
     step: impl FnOnce(&LiveFrame, &[f64], usize, &mut [f64]) -> Result<Option<Scalar>>,
 ) -> Result<Option<Scalar>> {
-    df.advance_computed(name, |frame, session| {
+    df.advance_computed_in(name, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, step).map(drop)
     })
 }
@@ -82,7 +82,7 @@ fn replaced(column: Column) -> LiveFrame {
         continuation: 0,
         history: History::Recursive,
     };
-    df.set_computed("c", directive(), reach).unwrap();
+    role_fixtures::publish_fixture(&mut df, "c", directive(), reach).unwrap();
     let states = StateBuffer::word_pair([Some(vec![7.0]), Some(vec![3.0])], 0).unwrap();
     let source_binding = df
         .checkpoint_binding("c".into(), Default::default(), 0, 3)
@@ -134,7 +134,7 @@ fn ema_words() -> LiveFrame {
         .unwrap(),
     )
     .unwrap();
-    df.set_computed(
+    role_fixtures::publish_fixture(&mut df,
         "ema",
         (*volas_directive::parse("close").unwrap()).clone(),
         Reach {
@@ -142,8 +142,7 @@ fn ema_words() -> LiveFrame {
             resume: 0,
             continuation: 4,
             history: History::Recursive,
-        },
-    )
+        })
     .unwrap();
     set_computed_states(&mut df, "ema", Some(vec![3.0]), Some(vec![2.0]));
     df
@@ -233,7 +232,7 @@ fn every_refusal_restores_the_column_and_both_endpoints() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
     let before = carried(&df);
     let declined = df
-        .advance_computed("c", |frame, session| {
+        .advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
             let layout = RingLayout {
                 reach: 1,
                 slots: 1,
@@ -274,7 +273,7 @@ fn the_one_row_entry_refuses_a_name_that_is_not_a_cached_column() {
 #[test]
 fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
-    let published = df.advance_computed("c", |frame, session| {
+    let published = df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         assert_eq!(session.step_words(frame, add)?, Some(Scalar::F64(8.0)));
         assert_eq!(
             session.step_words(frame, |_, _, _, _| unreachable!(
@@ -292,11 +291,11 @@ fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
 
     let mut df = replaced(Column::f64(vec![1.0, 3.0, 7.0]));
     let before = carried(&df);
-    let refused = df.advance_computed("c", |_, _| Err(VolasError::Value("before the step".into())));
+    let refused = df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |_, _| Err(VolasError::Value("before the step".into())));
     assert!(matches!(refused, Err(VolasError::Value(_))));
     assert_eq!(carried(&df), before);
 
-    let after = df.advance_computed("c", |frame, session| {
+    let after = df.advance_computed_in("c", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         assert_eq!(session.step_words(frame, add)?, Some(Scalar::F64(8.0)));
         Err(VolasError::Value("after the step".into()))
     });
@@ -331,7 +330,7 @@ fn a_session_advances_one_row_and_publishes_only_when_the_closure_succeeds() {
     );
     append(&mut df);
     let before = carried_words(&df);
-    let after = df.advance_computed("ema", |frame, session| {
+    let after = df.advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         assert_eq!(session.step_words(frame, step)?, Some(Scalar::F64(5.0)));
         Err(VolasError::Value("after the step".into()))
     });
@@ -380,7 +379,7 @@ fn a_panicking_closure_hands_the_session_back_unchanged() {
             }
             panic!("the closure panics")
         };
-        let unwound = catch_unwind(AssertUnwindSafe(|| df.advance_computed("ema", advance)));
+        let unwound = catch_unwind(AssertUnwindSafe(|| df.advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), advance)));
         assert!(unwound.is_err());
         assert_eq!(carried_words(&df), before, "after_step={after_step}");
         assert_eq!(
@@ -515,3 +514,6 @@ fn a_word_session_is_copied_only_while_another_owner_holds_it() {
         }
     }
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

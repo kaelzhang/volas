@@ -1,4 +1,4 @@
-//! Corrupt-state rejection sweep through IndicatorCodec::decode_state.
+//! Corrupt-state rejection sweep through IndicatorCodec::restore.
 
 use volas_compute::metadata::{BollLine, LinregLine, SmoothingCodec, VolatilityCodec};
 use volas_compute::{IndicatorCodec, IndicatorKernel};
@@ -34,26 +34,26 @@ fn decode_state_rejects_truncated_extended_and_malformed_words() {
     for kernel in kernels {
         let codec = IndicatorCodec::new(kernel, options).expect("codec");
         let ws = workspace(1 << 20);
-        let mut budget = MemoryBudget::with_cap(None);
+        let budget = MemoryBudget::with_cap(None);
         let state = codec.capture(&[&close], 0, 0..close.len(), &ws).expect("capture");
         let mut valid = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut valid).expect("write words");
 
         // Truncated state must return Err, never panic.
-        if !valid.is_empty() { assert!(codec.decode_state(&valid[..valid.len() - 1], &mut budget).is_err()); }
+        if !valid.is_empty() { assert!(codec.restore(&valid[..valid.len() - 1], &budget.workspace("indicator checkpoint")).is_err()); }
         // Extended state must return Err, never panic.
         let mut extended = valid.clone();
         extended.push(0.0);
-        assert!(codec.decode_state(&extended, &mut budget).is_err());
+        assert!(codec.restore(&extended, &budget.workspace("indicator checkpoint")).is_err());
 
         // Empty state must return Err.
-        assert!(codec.decode_state(&[], &mut budget).is_err());
+        assert!(codec.restore(&[], &budget.workspace("indicator checkpoint")).is_err());
 
         // Corrupting the header/schema word must return Err.
         if !valid.is_empty() {
             let mut bad_header = valid.clone();
             bad_header[0] = f64::NAN;
-            assert!(codec.decode_state(&bad_header, &mut budget).is_err());
+            assert!(codec.restore(&bad_header, &budget.workspace("indicator checkpoint")).is_err());
         }
     }
 
@@ -62,14 +62,14 @@ fn decode_state_rejects_truncated_extended_and_malformed_words() {
     let low = Column::f64((0..64).map(|i| 95.0 + (i as f64 * 0.2).sin()).collect());
     let atr = IndicatorCodec::new(IndicatorKernel::Volatility(VolatilityCodec::atr(14)), options).expect("atr codec");
     let ws = workspace(1 << 20);
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
     let state = atr.capture(&[&high, &low, &close], 0, 0..close.len(), &ws).expect("capture atr");
     let mut valid = vec![0.0; state.word_len()];
     atr.write_words(&state, &mut valid).expect("write atr words");
-    assert!(atr.decode_state(&valid[..valid.len() - 1], &mut budget).is_err());
+    assert!(atr.restore(&valid[..valid.len() - 1], &budget.workspace("indicator checkpoint")).is_err());
     let mut bad = valid;
     bad[0] = -1.0;
-    assert!(atr.decode_state(&bad, &mut budget).is_err());
+    assert!(atr.restore(&bad, &budget.workspace("indicator checkpoint")).is_err());
 }
 
 fn sweep_bars(n: usize) -> [Column; 4] {
@@ -156,13 +156,13 @@ fn no_resume_entry_panics_on_a_state_of_any_shape_or_value() {
     let codecs: Vec<(&str, IndicatorCodec, usize)> = kernels.into_iter()
         .map(|(name, k, n_in)| (name, IndicatorCodec::new(k, options).expect(name), n_in)).collect();
 
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
     for state in hostile_states() {
         let mut candidate = vec![0.0; state.len()];
         for &(name, ref codec, n_in) in &codecs {
             let vals = vec![Some(101.0); n_in];
-            let r1 = catch_unwind(AssertUnwindSafe(|| codec.decode_state(&state, &mut budget)));
-            assert!(r1.is_ok(), "{name} panicked in decode_state on len={}", state.len());
+            let r1 = catch_unwind(AssertUnwindSafe(|| codec.restore(&state, &budget.workspace("indicator checkpoint"))));
+            assert!(r1.is_ok(), "{name} panicked in restore on len={}", state.len());
             let r2 = catch_unwind(AssertUnwindSafe(|| {
                 codec.advance_scalar_words(&state, &mut candidate, 40, &vals.iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &ws)
             }));
@@ -189,8 +189,8 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
     let mut state = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut state).expect("write");
 
-    let mut budget = MemoryBudget::with_cap(None);
-    assert!(codec.decode_state(&state, &mut budget).is_ok());
+    let budget = MemoryBudget::with_cap(None);
+    assert!(codec.restore(&state, &budget.workspace("indicator checkpoint")).is_ok());
 
     // Locate the days-since-crossing word (an integral non-negative word in the Hilbert state
     // where i32::MAX is still admitted while -1.0 / 0.5 / 2^31 are declined).
@@ -201,8 +201,8 @@ fn a_trend_mode_state_declines_a_day_count_that_is_not_one() {
             probe_big[idx] = 2_147_483_648.0;
             let mut probe_max = state.clone();
             probe_max[idx] = i32::MAX as f64;
-            codec.decode_state(&probe_neg, &mut budget).is_err() && codec.decode_state(&probe_big, &mut budget).is_err()
-                && codec.decode_state(&probe_max, &mut budget).is_ok()
+            codec.restore(&probe_neg, &budget.workspace("indicator checkpoint")).is_err() && codec.restore(&probe_big, &budget.workspace("indicator checkpoint")).is_err()
+                && codec.restore(&probe_max, &budget.workspace("indicator checkpoint")).is_ok()
         }).expect("days counter word in ht_trendmode state");
 
     assert!(state[days_idx] >= 0.0 && state[days_idx].fract() == 0.0);
@@ -262,7 +262,7 @@ fn early_marks_carry_complete_rings() {
         ("rvi", IndicatorKernel::RelativeVigor { period: 5, signal: true, }, vec![&o, &h, &l, &c]),
     ];
 
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
     for (name, kernel, inputs) in cases {
         let codec = IndicatorCodec::new(kernel, options).expect(name);
         let head_cols: Vec<Column> = inputs.iter().map(|col| col.slice(0, mark).unwrap()).collect();
@@ -270,7 +270,7 @@ fn early_marks_carry_complete_rings() {
         let cap = codec.capture(&head_refs, 0, 0..mark, &ws).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
-        let mut state = codec.decode_state(&words, &mut budget).expect(name);
+        let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
         let vals: Vec<Option<f64>> = inputs.iter().map(|col| Some(col.get_f64(mark))).collect();
         let res = codec.advance_row(&mut state, mark, &vals, Clock::Observations, &ws).expect(name);
         assert!(
@@ -325,9 +325,9 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
     let [h, l, c, v] = sweep_bars(60);
     let ws = workspace(1 << 20);
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
 
-    // Corrupted final states for mass, crsi, smi must fail decode_state.
+    // Corrupted final states for mass, crsi, smi must fail restore.
     for (name, kernel, inputs) in [
         ("mass", IndicatorKernel::MassIndex { period: 5 }, vec![&h, &l]),
         ("crsi", IndicatorKernel::ConnorsRsi { rsi_len: 3, streak_len: 2, rank_len: 5, }, vec![&c]),
@@ -338,7 +338,7 @@ fn empty_tails_admit_state_and_missing_rows_preserve_minimum_history() {
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
         words[0] = f64::NAN;
-        assert!(codec.decode_state(&words, &mut budget).is_err(), "{name}: corrupted state accepted");
+        assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_err(), "{name}: corrupted state accepted");
     }
 
     // Missing row on malformed state for cumulative/momentum kernels declines without mutating candidate.
@@ -409,7 +409,7 @@ fn resume_scale_markers_are_validated_before_reading() {
     let [h, l, c, v] = sweep_bars(60);
     let ws = workspace(1 << 20);
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
 
     let bad_scales = [
         ScalePower::from_exponent(-1).encode(),
@@ -448,7 +448,7 @@ fn resume_scale_markers_are_validated_before_reading() {
             let mut trial = valid.clone();
             trial[idx] = probe_invalid[0];
             trial[idx + 1] = probe_invalid[1];
-            codec.decode_state(&trial, &mut budget).is_err()
+            codec.restore(&trial, &budget.workspace("indicator checkpoint")).is_err()
         });
         if let Some(pos) = scale_pos {
             for [lo, hi] in bad_scales {
@@ -477,7 +477,7 @@ fn resume_scale_markers_are_validated_before_reading() {
     let atr_pos = (0..atr_words.len()).find(|&idx| {
             let mut trial = atr_words.clone();
             trial[idx] = -1.0;
-            atr.decode_state(&trial, &mut budget).is_err()
+            atr.restore(&trial, &budget.workspace("indicator checkpoint")).is_err()
         }).expect("atr value word");
     for bad in [-1.0, -f64::MAX, f64::NEG_INFINITY] {
         let mut forged = atr_words.clone();
@@ -494,7 +494,7 @@ fn resume_scale_markers_are_validated_before_reading() {
             "atr: negative value {bad} accepted"
         );
         assert!(next.iter().all(|&x| x == 42.0));
-        assert!(atr.decode_state(&forged, &mut budget).is_err());
+        assert!(atr.restore(&forged, &budget.workspace("indicator checkpoint")).is_err());
     }
 }
 
@@ -509,15 +509,15 @@ fn smi_empty_tail_checks_signal_stage_even_if_the_value_would_be_missing() {
     let cap = codec.capture(&[&h, &l, &c], 0, 0..60, &ws).expect("capture");
     let mut words = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut words).expect("write");
-    let mut budget = MemoryBudget::with_cap(None);
-    assert!(codec.decode_state(&words, &mut budget).is_ok());
+    let budget = MemoryBudget::with_cap(None);
+    assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_ok());
 
-    // Corrupting the signal stage word near the end of the state must fail decode_state.
+    // Corrupting the signal stage word near the end of the state must fail restore.
     let mut rejected = false;
     for idx in (0..words.len()).rev() {
         let mut trial = words.clone();
         trial[idx] = -1.0;
-        if codec.decode_state(&trial, &mut budget).is_err() {
+        if codec.restore(&trial, &budget.workspace("indicator checkpoint")).is_err() {
             rejected = true;
             break;
         }
@@ -530,7 +530,7 @@ fn honest_empty_tails_preserve_their_state_and_output() {
     let [h, l, c, _] = sweep_bars(60);
     let ws = workspace(1 << 20);
     let options = IndicatorOptions::default();
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
 
     let cases: [(&str, IndicatorKernel, Vec<&Column>); 3] = [
         ("crsi", IndicatorKernel::ConnorsRsi { rsi_len: 3, streak_len: 2, rank_len: 5, }, vec![&c]),
@@ -543,7 +543,7 @@ fn honest_empty_tails_preserve_their_state_and_output() {
         let cap = codec.capture(&inputs, 0, 0..60, &ws).expect(name);
         let mut words = vec![0.0; cap.word_len()];
         codec.write_words(&cap, &mut words).expect(name);
-        let decoded = codec.decode_state(&words, &mut budget).expect(name);
+        let decoded = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect(name);
         let mut roundtrip = vec![0.0; decoded.word_len()];
         codec.write_words(&decoded, &mut roundtrip).expect(name);
         assert_eq!(
@@ -573,8 +573,8 @@ fn a_lowered_atr_state_from_the_kernel_is_admitted() {
     let mut words3 = vec![0.0; cap3.word_len()];
     codec.write_words(&cap3, &mut words3).expect("write 3");
 
-    let mut budget = MemoryBudget::with_cap(None);
-    assert!(codec.decode_state(&words3, &mut budget).is_ok());
+    let budget = MemoryBudget::with_cap(None);
+    assert!(codec.restore(&words3, &budget.workspace("indicator checkpoint")).is_ok());
 
     let mut next = vec![0.0; words3.len()];
     let StepOutcome::Value(Some(val)) = codec
@@ -664,16 +664,16 @@ fn stochrsi_declines_an_invalid_carried_rsi_with_an_empty_tail() {
     let mut words = vec![0.0; cap.word_len()];
     codec.write_words(&cap, &mut words).expect("write");
 
-    let mut budget = MemoryBudget::with_cap(None);
-    assert!(codec.decode_state(&words, &mut budget).is_ok());
+    let budget = MemoryBudget::with_cap(None);
+    assert!(codec.restore(&words, &budget.workspace("indicator checkpoint")).is_ok());
 
-    // Setting a carried RSI value to 101.0 (outside 0..=100) must fail decode_state.
+    // Setting a carried RSI value to 101.0 (outside 0..=100) must fail restore.
     let mut rejected = false;
     for idx in (0..words.len()).rev() {
         if words[idx].is_finite() && (0.0..=100.0).contains(&words[idx]) {
             let mut trial = words.clone();
             trial[idx] = 101.0;
-            if codec.decode_state(&trial, &mut budget).is_err() {
+            if codec.restore(&trial, &budget.workspace("indicator checkpoint")).is_err() {
                 rejected = true;
                 break;
             }

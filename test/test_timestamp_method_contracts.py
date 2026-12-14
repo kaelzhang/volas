@@ -1,4 +1,4 @@
-"""Systematic audit — Timestamp methods, behaviour-checked vs pandas.
+"""Timestamp methods checked against pandas.
 
 The 43 align-backlog methods landed; each is value-diffed against pandas on a
 fixed instant (behavior as well as availability).

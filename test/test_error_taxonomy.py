@@ -288,22 +288,6 @@ def test_wide_integer_and_complex64_fill_distinguish_overflow_from_precision_los
     assert not isinstance(ei.value, OverflowError)
 
 
-def test_all_pyerr_constructions_go_through_errors_rs():
-    import pathlib
-    import re
-
-    src_root = pathlib.Path(__file__).resolve().parent.parent / "crates" / "volas-python" / "src"
-    pattern = re.compile(r"\b(Py[A-Za-z]*Error::new_err|PyErr::new|PyErr::from_type)\b")
-    offenders: list[str] = []
-    for path in sorted(src_root.rglob("*.rs")):
-        if path.name == "errors.rs":
-            continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            if pattern.search(line):
-                offenders.append(f"{path.relative_to(src_root)}:{lineno}: {line.strip()}")
-    assert offenders == [], "Ad-hoc PyErr constructions found outside errors.rs:\n" + "\n".join(offenders)
-
-
 def test_integer_target_na_value_errors_use_volas_error_hierarchy():
     holes = DataFrame({"x": [1, None]})
     with pytest.raises(errors.InvalidCastValueError) as ei:
@@ -428,60 +412,3 @@ def test_extract_integer_arguments_overflow_use_volas_out_of_bounds_error():
         with pytest.raises(errors.OutOfBoundsError, match="out of the int64 range") as ei:
             op()
         _assert_exception_classes(ei.value, errors.OutOfBoundsError, OverflowError)
-
-
-def test_no_unmapped_bare_integer_extract_in_volas_python():
-    import pathlib
-    import re
-
-    src_root = pathlib.Path(__file__).resolve().parent.parent / "crates" / "volas-python" / "src"
-    pattern = re.compile(
-        r"(?:extract::<[iu](?:8|16|32|64|128|size)>\(\)\?|integer_argument\([^)]*\)\?\.extract(?:::<[^>]*>)?\(\))"
-    )
-    direct_bind_re = re.compile(r"\blet\s+(?:Some\()?(\w+)\)?\s*=\s*[^;]*(?:index_integer|integer_argument)\(")
-    match_arm_re = re.compile(r"\bSome\((\w+)\)\s*=>")
-    allowlist = {
-        ("arrow.rs", 'let chunks = obj.getattr("num_chunks")?.extract::<usize>()?;'),
-        ("arrow.rs", 'let has_nulls = chunk.getattr("null_count")?.extract::<usize>()? != 0;'),
-        ("cell_scalar.rs", "Some(DType::I32) => Ok(Some(Column::i32(vec![item.extract::<i32>()?]))),"),
-        ("cell_scalar.rs", "Some(DType::I64) => Ok(Some(Column::i64(vec![item.extract::<i64>()?]))),"),
-        ("cell_scalar.rs", "Ok(bytes.extract::<usize>()? as u128)"),
-        ("coerce.rs", 'let raw = obj.call_method1("astype", ("int64",))?.call_method0("item")?.extract::<i64>()?;'),
-        ("pyheap.rs", 'let basic = ty.getattr("__basicsize__")?.extract::<u128>()?;'),
-        ("pyheap.rs", 'let gc = if ty.getattr("__flags__")?.extract::<u64>()? & HAVE_GC != 0 { layout.sizes.gc_header } else { 0 };'),
-    }
-    offenders: list[str] = []
-    for path in sorted(src_root.rglob("*.rs")):
-        rel = str(path.relative_to(src_root))
-        lines = path.read_text(encoding="utf-8").splitlines()
-        active_vars: dict[str, int] = {}
-        pending_match_until = 0
-        for lineno, line in enumerate(lines, start=1):
-            stripped = line.strip()
-            if pattern.search(stripped) and (rel, stripped) not in allowlist:
-                offenders.append(f"{rel}:{lineno}: {stripped}")
-            if rel == "convert.rs":
-                continue
-            if "index_integer(" in stripped or "integer_argument(" in stripped:
-                match = direct_bind_re.search(stripped)
-                if match:
-                    active_vars[match.group(1)] = lineno + 8
-                elif stripped.startswith("match "):
-                    pending_match_until = lineno + 3
-            if lineno <= pending_match_until:
-                arm = match_arm_re.search(stripped)
-                if arm:
-                    active_vars[arm.group(1)] = lineno + 4
-            expired = [name for name, until in active_vars.items() if lineno > until]
-            for name in expired:
-                del active_vars[name]
-            for name in active_vars:
-                if (
-                    re.search(rf"\b{name}\.extract(?:::<[^>]*>)?\(\)", stripped)
-                    and not re.search(rf"\b(?:if\s+let\s+Ok\([^)]*\)\s*=|match)\s+{name}\.extract", stripped)
-                    and "applies(" not in stripped
-                    and ".unwrap_or" not in stripped
-                    and ".map_err" not in stripped
-                ):
-                    offenders.append(f"{rel}:{lineno}: {stripped}")
-    assert offenders == [], "Unmapped bare integer extract()? found in volas-python:\n" + "\n".join(offenders)

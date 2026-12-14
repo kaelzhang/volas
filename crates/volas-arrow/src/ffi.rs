@@ -13,8 +13,8 @@ use volas_core::{Column, MemoryBudget, Result, TextCastPrice, VolasError};
 
 use crate::align::{present, View};
 use crate::arrow_error;
-use crate::import::{column_from_imported_in_budget, map_max_bytes_error, Imported};
-use crate::ImportOptions;
+use crate::import::{materialize_column, ImportBudget, Imported};
+use crate::{BudgetImportOptions, ImportOptions};
 
 /// A column as the two owned Arrow C-Data structs (array + schema). The data buffer is
 /// shared (no copy) — the structs carry a release callback that drops the keep-alive.
@@ -572,22 +572,6 @@ pub(crate) unsafe fn column_from_c_capsules_with(
     ArrowInput::from_c_capsules(array, schema)?.into_column(options)
 }
 
-/// Consume live capsule payloads into a `Column`, charging directly against
-/// `budget` and reporting its real cap (ignoring `options.max_bytes`).
-///
-/// # Safety
-/// `array` / `schema` must be the live capsule payloads of a valid C-Data pair
-/// (named `"arrow_array"` / `"arrow_schema"`), not yet consumed. For `copy=false`,
-/// all producer aliases must remain immutable for the borrow lifetime.
-pub unsafe fn column_from_c_capsules_in_budget(
-    array: *mut c_void,
-    schema: *const c_void,
-    options: ImportOptions,
-    budget: &mut MemoryBudget,
-) -> Result<Column> {
-    ArrowInput::from_c_capsules(array, schema)?.into_column_in_budget(options, budget)
-}
-
 /// An Arrow array taken out of the two PyCapsule payload pointers of the
 /// `__arrow_c_array__` protocol and admitted, nothing of it materialized yet. Arrow
 /// data is immutable, so what an import of it materializes ([`ArrowInput::import_bytes`])
@@ -702,20 +686,21 @@ impl ArrowInput {
 
     /// Import the array, under the crate's ownership contract for `options.copy`.
     pub fn into_column(self, options: ImportOptions) -> Result<Column> {
-        let mut budget = MemoryBudget::with_cap(options.max_bytes);
-        self.into_column_in_budget(options, &mut budget)
-            .map_err(|error| map_max_bytes_error(&budget, error))
+        materialize_column(
+            self.imported,
+            options.data_options(),
+            ImportBudget::Standalone(options.max_bytes),
+        )
     }
 
     /// Import the array under the crate's ownership contract for `options.copy`,
-    /// charging directly against `budget` and reporting its real cap (ignoring
-    /// `options.max_bytes`).
+    /// charging directly against `budget` and reporting its real cap.
     pub fn into_column_in_budget(
         self,
-        options: ImportOptions,
+        options: BudgetImportOptions,
         budget: &mut MemoryBudget,
     ) -> Result<Column> {
-        column_from_imported_in_budget(self.imported, options, budget)
+        materialize_column(self.imported, options, ImportBudget::Caller(budget))
     }
 }
 

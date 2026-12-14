@@ -1,8 +1,12 @@
+#[path = "support/session.rs"]
+mod session;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use volas_core::{Column, DataFrame, VolasError};
-use volas_directive::exec::{capture, replay_in_budget};
+use volas_directive::exec::{replay_in_budget};
+use session::capture;
 use volas_directive::{bind_frame, parse};
 
 thread_local! {

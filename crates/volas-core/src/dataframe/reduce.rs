@@ -183,7 +183,7 @@ impl DataFrame {
     ) -> Result<Scalar> {
         let columns = self.columns.iter().filter(|col| col.require_numeric().is_ok());
         let count = columns.clone().count().checked_mul(self.height).ok_or_else(|| {
-            VolasError::Memory("whole-frame reduction input length overflow".into())
+            crate::materialization::capacity_overflow("whole-frame reduction input")
         })?;
         // The flattened scalar slice is transient; dropping `scope` without
         // committing releases it once the scalar result is returned.

@@ -161,6 +161,6 @@ fn raw_squeeze_on_compares_half_widths_only_after_true_range_warmup() {
     // times its multiplier, and an equal width does not strictly contain it.
     for (mult, expected) in [(1.0, 1.0), (0.0, 0.0)] {
         let expected = [NAN, NAN, expected, expected];
-        same(&super::ttm_squeeze_on_f64(&high, &low, &close, 2, 2.0, mult, 0), &expected);
+        same(&super::ttm_squeeze_on_f64(&high, &low, &close, 2, 2.0, mult), &expected);
     }
 }

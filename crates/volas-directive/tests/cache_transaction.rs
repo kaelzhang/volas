@@ -12,7 +12,8 @@ use volas_core::{Column, DataFrame, Scalar, VolasError};
 #[path = "support/session.rs"]
 mod session;
 use session::advance_cached_session;
-use volas_directive::exec::{capture, execute_for_live_cache};
+use session::execute_for_live_cache;
+use session::capture;
 use volas_directive::live::{CachePublication, LiveFrame, StateBuffer};
 use volas_directive::parse;
 
@@ -22,7 +23,7 @@ fn bars(prices: Vec<f64>) -> DataFrame {
 
 fn cache(df: &mut LiveFrame, name: &str) {
     let node = parse(name).unwrap();
-    let (values, state, before, _) = execute_for_live_cache(df.frame(), &node, Default::default(), 0).unwrap();
+    let (values, state, before, _) = execute_for_live_cache(df.frame(), &node, Default::default()).unwrap();
     let proof = checkpoints::binding(df, &node, df.origin(), df.origin() + df.height());
     df.publish_computed_in(name, CachePublication::Install {
         values, directive: (*node).clone(), reach: volas_directive::lookback::reach(&node),
@@ -115,7 +116,7 @@ fn a_refreshed_chain_steps_one_word_session_in_place() {
     for name in ["ema:5@(rsi:5)", "rsi:5"] {
         let mut df = LiveFrame::new(close(0..40)).unwrap();
         let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| column == "close").unwrap();
-        PreparedCache::prepare(&df, &node, name, 0, Default::default()).unwrap().publish(&mut df).unwrap();
+        PreparedCache::prepare_in(&df, &node, name, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut budget = volas_core::MemoryBudget::host_default();
         for row in 40..46 {
             df.append_rows(&close(row..row + 1), &mut budget).unwrap();
@@ -180,8 +181,8 @@ fn a_declined_replay_publication_keeps_the_cached_column() {
     let pending = checkpoints::raw_state(&df, &node, 0, 2, &[10.0]);
     checkpoints::install_words(&mut df, name, &node, Column::f64(vec![-10.0; 8]),
         [Some(volas_compute::StateWords::from_vec_in(vec![12.0], &mut volas_core::MemoryBudget::host_default()).unwrap()), Some(volas_compute::StateWords::from_vec_in(vec![11.0], &mut volas_core::MemoryBudget::host_default()).unwrap())], Vec::new());
-    df.set_computed_checkpoint(name, Ok(point)).unwrap();
-    df.set_computed_pending(name, Some(pending)).unwrap();
+    df.set_computed_checkpoint(name, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    df.set_computed_pending(name, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = carried(&df);
     let mut refused = MemoryBudget::with_cap(Some(0));
     let error = df.replay_cached(name, &node, (3, 8, 0), Some(4), &mut refused);
@@ -239,7 +240,7 @@ fn a_recurrence_keeps_one_live_session_through_its_warm_up() {
     for name in ["ema:5", "atr:5"] {
         let mut df = LiveFrame::new(bars(closes[..3].to_vec())).unwrap();
         let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| ["high", "low", "close"].contains(&column)).unwrap();
-        PreparedCache::prepare(&df, &node, name, 0, Default::default()).unwrap().publish(&mut df).unwrap();
+        PreparedCache::prepare_in(&df, &node, name, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut budget = volas_core::MemoryBudget::host_default();
         for row in 3..24 {
             df.append_rows(&bars(vec![closes[row]]), &mut budget).unwrap();

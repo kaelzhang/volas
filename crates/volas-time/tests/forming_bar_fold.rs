@@ -99,7 +99,7 @@ fn a_fold_that_overflows_changes_nothing() {
     )
     .unwrap();
     let mut fb2 =
-        FormingBar::from_cumulated(TimeFrame::Hour1, spec, Some(period.clone()), None).unwrap();
+        FormingBar::from_cumulated(TimeFrame::Hour1, spec, &period, &mut budget).unwrap();
     let bad_rev = bar_i64(1, &["high", "volume"], &[4, 1]);
     assert!(matches!(
         fb2.fold_bar(&bad_rev, 0, &mut budget),

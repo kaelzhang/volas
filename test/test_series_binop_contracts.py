@@ -1,4 +1,4 @@
-"""Audit of Series arithmetic / comparison / corr·cov.
+"""Series arithmetic, comparisons, correlation, and covariance.
 
 The operand space is large (LHS-D × RHS-D × N × op), so the matrix
 is the *unambiguous core* + the high-risk NA cells, not the full cartesian:
@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 _ARITH_D = ("f64", "f32", "i64", "i32")  # numeric, excl. bool (bool-arith deferred)
 ARITH = {"+": operator.add, "-": operator.sub, "*": operator.mul,

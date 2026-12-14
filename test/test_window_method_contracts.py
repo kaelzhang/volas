@@ -1,4 +1,4 @@
-"""Systematic audit — window methods (window): rolling / expanding / ewm, pandas-differential.
+"""Rolling, expanding, and exponentially weighted window methods checked against pandas.
 
 Owner rulings 2026-06-12: the window API is pandas-aligned COMPATIBILITY surface
 (directives are the recommended path; results do not join the directive cache).

@@ -118,8 +118,8 @@ fn starting_a_period_uses_the_destination_index_name() {
         Some(Index::new(Some("target".into()), IndexKind::Datetime(vec![].into(), Tz::Utc)).unwrap()),
     )
     .unwrap();
-    let mut forming = FormingBar::from_cumulated(TimeFrame::Min5, AggSpec::ohlcv(), None, Some(empty_target)).unwrap();
     let mut budget = MemoryBudget::host_default();
+    let mut forming = FormingBar::from_cumulated(TimeFrame::Min5, AggSpec::ohlcv(), &empty_target, &mut budget).unwrap();
     let rows = named_bar(5 * MIN, None);
     let FoldOutcome::Updated { row, .. } = forming.fold_bar(&rows, 0, &mut budget).unwrap() else {
         panic!("expected initial period start");

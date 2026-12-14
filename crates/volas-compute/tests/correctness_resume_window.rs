@@ -25,7 +25,7 @@ fn ample_workspace() -> AdmittedWorkspace {
 
 #[test]
 fn tillson_checkpoint_roundtrips_underflowing_cascade_state() {
-    let mut b = budget();
+    let b = budget();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Tillson { period: 5, vfactor: 0.7 },
         IndicatorOptions::default(),
@@ -36,13 +36,13 @@ fn tillson_checkpoint_roundtrips_underflowing_cascade_state() {
     let state = codec.capture(&[&data], 0, 0..5, &ws).unwrap();
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
-    let decoded = codec.decode_state(&words, &mut b);
+    let decoded = codec.restore(&words, &b.workspace("indicator checkpoint"));
     assert!(decoded.is_ok(), "Tillson checkpoint must roundtrip: {:?}", decoded.err());
 }
 
 #[test]
 fn smi_checkpoint_roundtrips_after_scale_switch() {
-    let mut b = budget();
+    let b = budget();
     let codec = IndicatorCodec::new(
         IndicatorKernel::StochasticMomentum { period: 1, smoothing: 3, signal: None },
         IndicatorOptions::default(),
@@ -55,13 +55,13 @@ fn smi_checkpoint_roundtrips_after_scale_switch() {
     let state = codec.capture(&[&high, &low, &close], 0, 0..2, &ws).unwrap();
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
-    let decoded = codec.decode_state(&words, &mut b);
+    let decoded = codec.restore(&words, &b.workspace("indicator checkpoint"));
     assert!(decoded.is_ok(), "SMI checkpoint must roundtrip: {:?}", decoded.err());
 }
 
 #[test]
 fn mavp_covered_decode_state_admits_retained_prefix_memory() {
-    let mut b = budget();
+    let b = budget();
     let codec = IndicatorCodec::new(
         IndicatorKernel::Mavp { min_period: 2, max_period: 2, matype: volas_compute::resume::MaKind::from_matype(1).unwrap() },
         IndicatorOptions::default(),
@@ -78,7 +78,7 @@ fn mavp_covered_decode_state_admits_retained_prefix_memory() {
     };
     let ws = ample_workspace();
     let pass = codec.capture_mavp_pass(&source, 0..n, &[], &ws).unwrap();
-    let decoded = codec.decode_state(&pass.after, &mut b);
+    let decoded = codec.restore(&pass.after, &b.workspace("indicator checkpoint"));
     assert!(
         decoded.is_ok(),
         "MAVP covered checkpoint must decode under host budget: {:?}",

@@ -1,3 +1,7 @@
+#[path = "support/replacement_row.rs"]
+mod replacement_row;
+use replacement_row::append_replacement;
+
 use std::sync::Arc;
 use volas_core::{
     datetime, BinOp, Buffer, BufferKind, CastTarget, ClipBound, Column, CombineOp, DataFrame,
@@ -298,7 +302,14 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         let c = col.clone();
         cases.push(("Column::take", Box::new(move || c.take(&[pos]).is_err())));
         let c = col.clone();
-        cases.push(("Column::take_optional", Box::new(move || c.take_optional(&[Some(pos)]).is_err())));
+        cases.push(("Column::optional_gather_admitted", Box::new(move || {
+            let mut budget = MemoryBudget::host_default();
+            let kind = BufferKind::Overhead { bytes: 0 };
+            let (plan, slot) = MaterializationPlan::single("optional gather", 1, kind);
+            let mut scope = budget.scope();
+            let mut admitted = plan.admit(&mut scope).unwrap();
+            c.optional_gather_admitted([Some(pos)].into_iter(), kind, &mut admitted, slot).is_err()
+        })));
         let c = col.clone();
         cases.push(("Column::gather_admitted", Box::new(move || {
             let mut budget = MemoryBudget::host_default();
@@ -342,7 +353,7 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         cases.push(("DataFrame::take", Box::new(move || d.take(&[pos]).is_err())));
         let mut d = df.clone();
         let src = df.clone();
-        cases.push(("DataFrame::replace_last_row", Box::new(move || d.replace_last_row(&src, pos).is_err())));
+        cases.push(("replacement source row", Box::new(move || append_replacement(&mut d, &src, pos).is_err())));
         let mut d = df.clone();
         cases.push(("CellWrites::data_row_after", Box::new(move || {
             let mut budget = MemoryBudget::host_default();
@@ -360,7 +371,7 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         cases.push(("Column::scatter_growth_bytes", Box::new(move || c.scatter_growth_bytes(start, false).is_err())));
         let mut c = col.clone();
         let o = one.clone();
-        cases.push(("Column::write_rows", Box::new(move || c.write_rows(start, &o).is_err())));
+        cases.push(("Column::write_rows", Box::new(move || c.write_rows(start, &o, &volas_core::MemoryBudget::host_default()).is_err())));
     }
 
     // Column-position APIs on DataFrame reject `width`, `width + 1`, `usize::MAX`.
@@ -370,7 +381,7 @@ fn class_a_table_driven_checked_positions_and_ranges_never_panic() {
         cases.push(("DataFrame::replace_column_at", Box::new(move || d.replace_column_at(pos, c.clone()).is_err())));
         let mut d = df.clone();
         let o = one.clone();
-        cases.push(("DataFrame::write_column_rows", Box::new(move || d.write_column_rows(pos, 0, &o).is_err())));
+        cases.push(("DataFrame::write_column_rows", Box::new(move || d.write_column_rows(pos, 0, &o, &volas_core::MemoryBudget::host_default()).is_err())));
         let mut d = df.clone();
         cases.push(("DataFrame::prepare_column_scatter", Box::new(move || {
             let ws = MemoryBudget::host_default().workspace("test");

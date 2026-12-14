@@ -15,9 +15,8 @@
 //!   function of the window's terms alone, whatever the words. A first-moment slide is
 //!   therefore re-summed only where its compensation could not hold the sum. A
 //!   **re-anchor** — recomputing the sums from the window's own rows at each row whose
-//!   absolute position is a multiple of the window length `W` — is where a shifted
-//!   second moment changes its shift (see "second moments" below), and guarded slides re-anchor there on every kernel; either way
-//!   a re-anchoring costs `O(W)` once per `W` rows, amortized `O(1)` per row.
+//!   absolute position is a multiple of the window length `W` — refreshes guarded
+//!   running sums in `O(W)` once per `W` rows, amortized `O(1)` per row.
 //!
 //! **How a sum stays exact.** A [`Csum`] is two words, `sum + comp`, updated by
 //! error-free transformations: each add splits `sum + x` into its rounded value and
@@ -30,10 +29,10 @@
 //! real number once: the correctly rounded window sum. When a check fails — terms whose
 //! magnitudes differ by more than `comp` can hold beside `sum` (`1e35`, `1e20` and
 //! `1.3` in one window), or an overflow — the sum is marked inexact, and the kernel
-//! **re-anchors at that row**, as at a scheduled anchor: [`Csum::of`] re-sums the
+//! **re-anchors at that row**, as at a scheduled anchor: [`Csum::try_of`] re-sums the
 //! window, and when even the fast form cannot hold that sum exactly it falls back to
-//! an [`Exact`] expansion (Shewchuk's partials, `fsum`'s algorithm), which never
-//! rounds. Its value is rounded once, correctly (with `fsum`'s half-even fix-up), and
+//! an [`ExactExpansion`] with the caller's spill budget. The expansion keeps
+//! Shewchuk partials exactly. Its value rounds once with `fsum`'s half-even fix-up and is
 //! kept as a canonical pair `(hi, lo)`: `hi` the correctly rounded sum and `lo` the
 //! remainder, so the next row's reading and mean depend only on the exact sum. A sum
 //! that still needs more than two words stays marked inexact, so every row re-sums
@@ -58,7 +57,7 @@ pub use center::{Center, Compensated, ExactDeviation, StepWeights};
 mod recovery;
 pub use recovery::RecoveryBox;
 mod running;
-pub use running::{anchors_at, certified_comoment, comoment, try_comoment, Anchors, StreamMean};
+pub use running::{anchors_at, certified_comoment, read_certified_variance, Anchors, StreamMean};
 
 #[cfg(any(test, volas_test_work))]
 #[doc(hidden)]
@@ -115,7 +114,7 @@ impl Exact {
         }
         let (hi, rest, power) = if let Some(words) = &self.wide {
             let power = expansion_power(words);
-            let (hi, rest, _) = ordinary(try_normalized_wide_words(words, power, None));
+            let (hi, rest, _) = ordinary(try_normalized_wide_words(words, power, words.budget()));
             (hi, rest, power)
         } else {
             let (hi, _, rest) = round_native(&self.partials);
@@ -368,34 +367,8 @@ impl Csum {
     /// re-sums itself (see [`from_state`](Self::from_state)).
     pub const STATE: usize = 2;
 
-    /// The exact sum of `terms`, added in order: the fast form when it holds the sum
-    /// exactly (the common case), else the canonical pair of an [`Exact`] expansion
-    /// (exact unless the sum needs more than two words — then marked inexact, its
-    /// value still the correctly rounded sum).
-    #[inline]
-    pub fn of<I>(terms: I) -> Self
-    where
-        I: IntoIterator<Item = f64>,
-        I::IntoIter: Clone,
-    {
-        let [s] = Csum::of_rows(terms.into_iter().map(|x| [x]));
-        s
-    }
-
-    /// [`of`](Self::of) for `K` sums at once, from rows of `K` terms each — one pass
-    /// over the rows in the common case. Out of line and cold: a kernel's slide calls it
-    /// once per `W` rows at most (a second moment's anchor) or where a sum went inexact,
-    /// so its loop stays small.
-    #[cold]
-    #[inline(never)]
-    pub fn of_rows<const K: usize, I>(rows: I) -> [Self; K]
-    where
-        I: IntoIterator<Item = [f64; K]>,
-        I::IntoIter: Clone,
-    {
-        ordinary(Self::try_of_rows(rows, None))
-    }
-
+    /// Sum `terms` in order, using `budget` for exact recovery. The result carries
+    /// the correctly rounded value even when the exact sum needs more than two words.
     pub fn try_of<I>(terms: I, budget: Option<&SpillBudget>) -> Result<Self, SpillExhausted>
     where
         I: IntoIterator<Item = f64>,
@@ -405,6 +378,8 @@ impl Csum {
         Ok(sum)
     }
 
+    /// Like [`try_of`](Self::try_of) for `K` sums from rows of `K` terms each.
+    /// The common case needs one pass over the rows.
     #[cold]
     #[inline(never)]
     pub fn try_of_rows<const K: usize, I>(
@@ -725,7 +700,7 @@ impl CsumPair {
     }
 }
 
-/// [`Csum::of_rows`]'s slow path: re-sum each inexact sum as an [`Exact`] expansion.
+/// Re-sum inexact channels from [`Csum::try_of_rows`] using budgeted exact expansions.
 #[cold]
 #[inline(never)]
 fn resum_exactly<const K: usize>(
@@ -754,41 +729,6 @@ fn resum_exactly<const K: usize>(
     Ok(())
 }
 
-// --- second moments from shifted data --------------------------------------------
-//
-// A variance, covariance or regression slope is a difference of raw moments —
-// `Σx² − (Σx)²/n` — that cancels catastrophically when the window's level dwarfs its
-// spread (at `12345.67` a variance of `1e-12` is pure rounding noise). The standard cure
-// is to shift the data by a value `K` inside the window: the deviations `d = x − K` are
-// of the window's own spread, so `Σd² − (Σd)²/n` carries no cancellation beyond a
-// factor of the window length. The shift is the value at the window's **anchor row** —
-// the row whose absolute position is the multiple of the window length `W` inside the
-// window ([`shift_row`]): any `W` consecutive positions hold exactly one, a sliding sum
-// re-anchors there already (and so rebuilds its sums with the new shift), and it is a
-// function of the absolute position alone, so every path of a kernel shifts by the same
-// value. `Σx` itself stays an exact sum (means and bands keep their exact values); the
-// linear deviation `Σd = Σx − n·K` is taken from its exact words ([`deviation`]).
-//
-// Accuracy (`u = 2⁻⁵³`, `n` rows, `R` the window's range, `C` its exact centred sum of
-// squares `Σ(x − x̄)²`, no deviation / square / product underflowing): each `d` and `d²`
-// is rounded once (`≤ 3u·d²` together, as `|x − K| ≤ R`), their sum is exact (then
-// rounded once), and `Σd` is within `2u|Σd| + 4u²n|K|` of exact — so the computed `C` is
-// within `10·u·n·R² + 8u²·n·|K|·R + u|C|` of exact. Distinct doubles near `K` differ by
-// at least `u·|K|` (a double's spacing exceeds `u` times its magnitude), so `u|K| ≤ R`,
-// and a window spanning `R` has `C ≥ R²/2`: within `(36n + 2)·u` **relative**. A flat
-// window has `d = 0` and `Σd = 0` exactly: `C` is exactly `0`. A covariance is bounded
-// the same way against `sqrt(Cxx·Cyy)`.
-
-/// The row (index into the rows of the series, row `i` at absolute position `pos`) whose
-/// value shifts a `period`-row window ending at row `i`: its anchor row, the one whose
-/// absolute position is a multiple of `period`. A window that starts before the series
-/// does (the warm-up of a series whose first position is not a multiple) uses its first
-/// row until the first anchor arrives (a re-anchoring row, which rebuilds the sums).
-#[inline(always)]
-pub fn shift_row(i: usize, pos: usize, period: usize) -> usize {
-    i.saturating_sub(pos % period)
-}
-
 /// `Σx − n·K` from an exact sum `Σx`: its canonical words less the exact product `n·K`
 /// ([`two_prod`]) — the deviations' sum without the cancellation of rounding `Σx`
 /// first. Exactly `0` for `n` copies of `K`.
@@ -799,37 +739,9 @@ pub fn deviation(sum: &Csum, n: f64, k: f64) -> f64 {
     (hi - p) + (lo - e)
 }
 
-/// A window's mean and centred sum of squares `Σ(x − x̄)²` from its exact sums `Σx`
-/// and `Σ(x − k)²` — [`Csum::mean`] and [`centred`] from one normalization of `Σx`.
-#[inline(always)]
-pub fn spread(n: f64, sum: &Csum, k: f64, sum_sq: &Csum) -> (f64, f64) {
-    let words = sum.words();
-    let (p, e) = two_prod(n, k);
-    let d = (words.0 - p) + (words.1 - e);
-    (mean_of_words(words, n), sum_sq.value() - d * d / n)
-}
-
-/// The centred cross moment `Σ(a − ā)(b − b̄)` of a window of `n` rows from its exact
-/// sums `Σa`, `Σb` (shifted by `ka`, `kb`) and the exact sum of the shifted products
-/// `Σ(a − ka)(b − kb)`: `Σdadb − Σda·Σdb/n` (with `a = b`, the centred sum of squares).
-#[inline(always)]
-pub fn centred(n: f64, (sa, ka): (&Csum, f64), (sb, kb): (&Csum, f64), sum_dd: &Csum) -> f64 {
-    sum_dd.value() - deviation(sa, n, ka) * deviation(sb, n, kb) / n
-}
-
-// --- second moments of a stateless window ----------------------------------------
-//
-// The pandas-style window API is a snapshot: a window's value depends on its values
-// alone, never on where the series starts, so it cannot shift by an anchor row (whose
-// position is absolute). Its variances come from exact `Σx` and an exact `Σx²` (each
-// square split into its rounded value and its rounding error, summed apart), the
-// centred difference `n·Σx² − (Σx)²` formed from their canonical words — a function of
-// the window's exact sums only, so any slice or bounded frame reads the full
-// computation's bits.
-
 /// The per-row terms of an exact `[Σx, Σx²]`: `x`, and `x²` split into its rounded
 /// value and its rounding error ([`two_prod`]) — summed apart, so the squares' sum is
-/// exact and [`comoment`] can take a window's deviation from it.
+/// exact for [`read_certified_variance`].
 #[inline(always)]
 pub fn square_terms(x: f64) -> [f64; 3] {
     let (h, l) = two_prod(x, x);
@@ -864,13 +776,6 @@ impl Accumulator for Exact {
 
 #[cfg(test)]
 mod running_tests;
-
-/// The terms of a window's `[Σx, Σ(x − k)²]` for the row value `x` under the shift `k`.
-#[inline(always)]
-pub fn shifted_terms(x: f64, k: f64) -> [f64; 2] {
-    let d = x - k;
-    [x, d * d]
-}
 
 #[cfg(test)]
 mod tests;

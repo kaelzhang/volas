@@ -58,11 +58,10 @@ pub fn boll_band_pass(
     period: usize,
     times: f64,
     line: BollLine,
-    origin: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
     kernels::rolling_dispersion_projected(
-        close, period, origin, workspace,
+        close, period, workspace,
         |m, s| boll_project(m, s, times, line),
         |m, s| boll_needs_wide(m, s, times, line),
         |m, s| boll_project_wide(m, s, times, line),
@@ -150,7 +149,6 @@ pub fn accbands_band_pass(
     high: &[f64],
     low: &[f64],
     period: usize,
-    origin: usize,
     upper: bool,
     within_band: bool,
     workspace: &volas_core::materialization::AdmittedWorkspace,
@@ -165,7 +163,6 @@ pub fn accbands_band_pass(
     let mut out = kernels::sma_internal_pass(
         &raw,
         period,
-        origin,
         &workspace.with_resident(raw.capacity() as u128 * 8),
     )?;
     drop(raw);

@@ -79,7 +79,7 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
         .capture_pass(&[&ch, &cl, &cc], 0, 0..split, &[], &ws)
         .unwrap();
     let mut layouts = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let mut seeds = vec![RingSeed::default(); layouts.len()];
     codec.seed_ring(&prefix.after, &mut seeds).unwrap();
     let mut state_ws = StateWorkspace::admit_host("adxr na ring", 0, 1 << 20).unwrap();
@@ -122,11 +122,11 @@ fn adxr_ring_snapshot_roundtrip_with_na_rows() {
             (StepOutcome::Value(None), None) => {}
             other => panic!("adxr mismatch at row {row}: {other:?}"),
         }
-        // Round-trip snapshot through decode_state, restore, and seed_ring at every step.
+        // Round-trip snapshot through restore, restore, and seed_ring at every step.
         let mut snap = vec![0.0; ring.snapshot_len(RingRow::Last)];
         ring.write_snapshot(RingRow::Last, &mut snap).unwrap();
-        let mut b = MemoryBudget::host_default();
-        codec.decode_state(&snap, &mut b).unwrap();
+        let b = MemoryBudget::host_default();
+        codec.restore(&snap, &b.workspace("indicator checkpoint")).unwrap();
         codec.restore(&snap, &ws).unwrap();
         let mut re_seeds = vec![RingSeed::default(); layouts.len()];
         codec.seed_ring(&snap, &mut re_seeds).unwrap();
@@ -168,8 +168,8 @@ fn directional_stage_poisoned_without_extremes_roundtrips() {
     let mut words = vec![0.0; state.word_len()];
     codec.write_words(&state, &mut words).unwrap();
 
-    let mut budget = MemoryBudget::host_default();
-    codec.decode_state(&words, &mut budget).unwrap();
+    let budget = MemoryBudget::host_default();
+    codec.restore(&words, &budget.workspace("indicator checkpoint")).unwrap();
     let mut restored = codec.restore(&words, &ws).unwrap();
 
     // Advance both original and restored with a subsequent valid bar; both must stay poisoned (NaN).

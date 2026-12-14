@@ -107,8 +107,9 @@ mod tests {
     fn publish_computed_in_enforces_state_proof_budget() {
         let mut live = ema_live(&[10.0, 11.0, 12.0, 13.0]);
         let node = parse("ema:2").unwrap();
+        let mut host = MemoryBudget::host_default();
         let prepared =
-            PreparedCache::prepare(&live, &node, "ema", 0, IndicatorOptions::default()).unwrap();
+            PreparedCache::prepare_in(&live, &node, "ema", 0, IndicatorOptions::default(), &mut host).unwrap();
         let mut tight = MemoryBudget::with_cap(Some(STATE_PROOF_BYTES as u64 - 1));
         let err = prepared.publish_in(&mut live, &mut tight).unwrap_err();
         assert!(
@@ -121,9 +122,10 @@ mod tests {
     fn publish_rows_replay_enforces_state_proof_budget() {
         let mut live = ema_live(&[10.0, 11.0, 12.0, 13.0]);
         let node = parse("ema:2").unwrap();
-        PreparedCache::prepare(&live, &node, "ema", 0, IndicatorOptions::default())
+        let mut host = MemoryBudget::host_default();
+        PreparedCache::prepare_in(&live, &node, "ema", 0, IndicatorOptions::default(), &mut host)
             .unwrap()
-            .publish(&mut live)
+            .publish_in(&mut live, &mut host)
             .unwrap();
         let words: StateWords = volas_compute::StateWords::from_vec_in(vec![1.0, 2.0, 3.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
         let extra = DataFrame::new(
@@ -176,9 +178,10 @@ mod tests {
     fn advance_computed_in_enforces_shared_state_proof_budget() {
         let mut base = ema_live(&[10.0, 11.0, 12.0, 13.0]);
         let node = parse("ema:2").unwrap();
-        PreparedCache::prepare(&base, &node, "ema", 0, IndicatorOptions::default())
+        let mut host = MemoryBudget::host_default();
+        PreparedCache::prepare_in(&base, &node, "ema", 0, IndicatorOptions::default(), &mut host)
             .unwrap()
-            .publish(&mut base)
+            .publish_in(&mut base, &mut host)
             .unwrap();
         let extra = DataFrame::new(
             vec!["close".to_owned()],
@@ -191,7 +194,7 @@ mod tests {
         probe.append_rows(&extra, &mut MemoryBudget::host_default()).unwrap();
         let mut observed_resident = 0u128;
         probe
-            .advance_computed("ema", |frame, session| {
+            .advance_computed_in("ema", &host.workspace("shared step proof"), |frame, session| {
                 session.step_words_in(frame, |_, words, _, next, _, resident| {
                     observed_resident = resident;
                     next.copy_from_slice(words);

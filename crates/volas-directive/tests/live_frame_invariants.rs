@@ -1,11 +1,15 @@
 //! Regression tests for live directive execution, bounded window retention,
 //! directive namespace validation, error formatting, and scalar truth semantics.
 
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::namespace::{self, ColumnRole};
 use volas_directive::live::{LiveFrame, StateBuffer, WindowState};
-use volas_directive::{execute, parse, refresh_frame};
+use volas_directive::{execute, parse};
+use session::refresh_frame;
 
 fn sample_df(values: Vec<f64>) -> DataFrame {
     DataFrame::new(vec!["close".into()], vec![Column::f64(values)], None).expect("sample frame")
@@ -128,7 +132,7 @@ fn execute_resume_seven_arg_contract() {
     let df = sample_df((1..=10).map(f64::from).collect());
     let ast = parse("ema:3").expect("parse");
     let options = IndicatorOptions::default();
-    let cp = volas_directive::exec::capture(&df, &ast, 5, options)
+    let cp = session::capture(&df, &ast, 5, options)
         .expect("capture")
         .expect("checkpoint");
     let mut budget = MemoryBudget::host_default();

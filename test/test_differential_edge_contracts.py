@@ -1,9 +1,4 @@
-"""Minimal regressions for defects discovered by the differential harness.
-
-Each test asserts the contract (see ``harness/contracts.py``). Resolved defects are
-ordinary passing tests, and the property machines exercise their operation classes
-again once the matching ``OPEN_DEFECTS`` entry is removed.
-"""
+"""Frame mutation, indicator continuation, and time-folding edge cases."""
 
 import numpy as np
 import pytest

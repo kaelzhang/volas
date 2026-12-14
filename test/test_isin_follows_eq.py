@@ -180,3 +180,186 @@ def test_isin_uint64_swapped_and_strided_layouts():
     with pytest.raises(PrecisionLossError):
         flt_col.isin(inexact_swapped)
 
+
+
+def test_pandas_object_series_treats_numpy_float_nans_as_missing():
+    nans = [np.float64("nan"), np.float32("nan"), np.float16("nan")]
+    cases = [
+        (DataFrame({"x": ["hit", "miss", None]})["x"], "hit"),
+        (DataFrame({"x": [1.0, float("nan"), None]}, dtype="float64")["x"], 1.0),
+        (to_datetime(["2024-01-01", "2024-01-02", None]), pd.Timestamp("2024-01-01")),
+    ]
+    for values, hit in cases:
+        df = DataFrame({"x": values})
+        probes = pd.Series([hit, *nans], dtype=object)
+        assert DataFrame({"x": probes})["x"].isna().to_list() == [False, True, True, True]
+        assert values.isin(probes).to_list() == [True, False, True]
+        assert df.isin(probes)["x"].to_list() == [True, False, True]
+
+
+def test_pandas_object_extension_probes_keep_scalar_missing_semantics():
+    probes = [
+        pd.arrays.NumpyExtensionArray(np.array(["match", np.float32("nan")], dtype=object)),
+        pd.Categorical(["match", None], categories=pd.Index(["match"], dtype=object)),
+        pd.arrays.SparseArray(
+            ["match", np.nan], dtype=pd.SparseDtype(np.dtype("object"), np.nan)
+        ),
+    ]
+    df = DataFrame({"x": ["match", "different", None]})
+    for probe in probes:
+        assert df["x"].isin(probe).to_list() == [True, False, True]
+        assert df.isin(probe)["x"].to_list() == [True, False, True]
+
+
+def test_pandas_uint64_extension_probes_preserve_exact_integers_and_missing_codes():
+    wide = np.array([2**53 + 1, 2**63], dtype=np.uint64)
+    categories = pd.Index(wide)
+    categorical = pd.Categorical.from_codes([0, 1, -1], categories)
+    sparse = pd.arrays.SparseArray(wide, fill_value=np.uint64(0))
+    numeric = DataFrame({"x": [2**53, 2**53 + 1, 1, None]}, dtype="int64")
+    floats = DataFrame({"x": [float(2**53), float(2**63), float("nan"), None]}, dtype="float64")
+    for probe in [categorical, pd.Series(categorical), pd.CategoricalIndex(categorical), sparse]:
+        has_missing = probe is not sparse
+        for df, expected in [
+            (numeric, [False, True, False, has_missing]),
+            (floats, [False, True, False, has_missing]),
+        ]:
+            assert df["x"].isin(probe).to_list() == expected
+            assert df.isin(probe)["x"].to_list() == expected
+
+    inexact = np.array([2**63 + 1], dtype=np.uint64)
+    for probe in [pd.Categorical(inexact), pd.arrays.SparseArray(inexact, fill_value=np.uint64(0))]:
+        with pytest.raises(PrecisionLossError):
+            numeric["x"].isin(probe)
+        with pytest.raises(PrecisionLossError):
+            numeric.isin(probe)
+
+
+@pytest.mark.parametrize("probe", [
+    np.int64(1),
+    np.str_("a"),
+    np.float32(1.0),
+    np.bool_(True),
+    np.datetime64("2024-01-01"),
+    np.array(1),
+    np.array([[1]]),
+    np.ma.masked,
+    pd.period_range("2020", periods=2, freq="Y"),
+    pd.interval_range(0, 2),
+], ids=[
+    "numpy-int", "numpy-text", "numpy-float", "numpy-bool", "numpy-datetime",
+    "zero-dimensional", "two-dimensional", "masked-scalar", "period-index", "interval-index",
+])
+def test_isin_rejects_scalar_multidimensional_and_unsupported_index_probes(probe):
+    df = DataFrame({"x": [1, None]})
+    for target in (df["x"], df):
+        with pytest.raises(TypeError, match=r"passed to isin\(\), got"):
+            target.isin(probe)
+
+
+def test_arrow_null_probes_match_only_missing_rows_and_empty_probes_match_none():
+    pa = pytest.importorskip("pyarrow")
+    df = DataFrame({
+        "s": ["a", None, "b"],
+        "t": to_datetime(["2024-01-01", None, "2024-01-02"]),
+        "i": [1, None, 2],
+        "f": [float("nan"), None, 2.0],
+        "b": [True, None, False],
+    })
+    for rows, expected in [(2, [False, True, False]), (0, [False, False, False])]:
+        array = pa.nulls(rows)
+        for probe in (array, pa.chunked_array([array], type=pa.null())):
+            frame_result = df.isin(probe)
+            for name in ("s", "t", "i", "f", "b"):
+                assert df[name].isin(probe).to_list() == expected
+                assert frame_result[name].to_list() == expected
+
+
+def _trailing_observation_means(values, period):
+    previous = []
+    result = []
+    for value in values:
+        if value is None:
+            result.append(np.nan)
+            continue
+        previous.append(value)
+        result.append(sum(previous[-period:]) / period if len(previous) >= period else np.nan)
+    return np.asarray(result)
+
+
+def test_bounded_sparse_pivot_chain_survives_lossless_widening():
+    high = [
+        119, 115, 119, 112, 113, 118, 111, 110, 113, 116, 111, 118, 113,
+        112, 115, 118, 118, 118, 113, 110, 117, 117, 117, 110, 110, 120, 110,
+    ]
+    directive = "ma:3@(pivothigh:1,1)"
+    frame = DataFrame({"high": np.array(high[:20], dtype=np.int64)},
+                      window=6, max_lookback=[directive])
+    pivots = [None, None] + [
+        middle if left < middle > right else None
+        for left, middle, right in zip(high, high[1:], high[2:])
+    ]
+    expected = _trailing_observation_means(pivots, 3)
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[14:20])
+    frame.append(DataFrame({"high": np.array(high[20:25], dtype=np.int64)}))
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[19:25])
+
+    frame["high"] = frame["high"].astype("float64")
+    assert frame.dtypes["high"] == "float64"
+    frame.fulfill()
+    assert frame.ready
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[19:25])
+
+    frame.append(DataFrame({"high": np.array(high[25:], dtype=np.float64)}))
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[-6:])
+
+
+def _ema_three(values):
+    ema = [None, None, sum(values[:3]) / 3]
+    for value in values[3:]:
+        ema.append((ema[-1] + value) / 2)
+    return ema
+
+
+@pytest.mark.parametrize("directive", ["ma:2@(ema:3)", "ema:3 > ma:3"])
+def test_bounded_recursive_chain_survives_exact_integer_narrowing(directive):
+    close = [*range(1, 21), 31, 20, 12]
+    ema = _ema_three(close)
+    if directive == "ma:2@(ema:3)":
+        expected = _trailing_observation_means(ema, 2)
+    else:
+        means = _trailing_observation_means(close, 3)
+        expected = np.asarray([value is not None and value > mean for value, mean in zip(ema, means)])
+    frame = DataFrame({"close": np.array(close[:20], dtype=np.int64)},
+                      window=6, max_lookback=[directive])
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[14:20])
+
+    frame["close"] = frame["close"].astype("int32")
+    assert frame.dtypes["close"] == "int32"
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[14:20])
+
+    frame.append(DataFrame({"close": np.array(close[20:], dtype=np.int32)}))
+    np.testing.assert_array_equal(frame[directive].to_numpy(), expected[-6:])
+
+
+def test_fulfill_clears_the_write_staleness_cause_before_the_next_append():
+    frame = DataFrame({"close": np.arange(1, 9, dtype=np.float64)})
+    directive = "ema:3"
+    np.testing.assert_array_equal(frame[directive].to_numpy()[2:], [2, 3, 4, 5, 6, 7])
+    frame.iloc[2, 0] = 30.0
+    with pytest.raises(ValueError, match="after a column write"):
+        frame.to_numpy()
+    assert frame.__reduce__()[1][0]["stale_by_write"] is True
+
+    frame.fulfill()
+    assert frame.ready
+    assert frame.__reduce__()[1][0]["stale_by_write"] is False
+
+    frame.append({"close": 10.0})
+    with pytest.raises(ValueError, match="after an append"):
+        frame.to_numpy()
+    assert frame.__reduce__()[1][0]["stale_by_write"] is False
+    frame.fulfill()
+    result = frame[directive].to_numpy()
+    assert np.isnan(result[:2]).all()
+    np.testing.assert_array_equal(result[2:], _ema_three([1, 2, 30, 4, 5, 6, 7, 8, 10])[2:])

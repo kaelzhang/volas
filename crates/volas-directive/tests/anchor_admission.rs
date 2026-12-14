@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use volas_core::{Column, DataFrame, VolasError};
 use volas_directive::exec::{
-    capture, execute, execute_for_cache, execute_with_states_and_anchors,
-    execute_with_states_and_anchors_in, replay_in_budget,
+    execute, execute_with_states_and_anchors_in, replay_in_budget,
 };
+use session::execute_for_cache;
+use session::capture;
 use volas_directive::live::{CachePublication, Checkpoint, LiveFrame, StateBuffer, ANCHOR_SPACING};
 use volas_directive::{checkpoint_at_in, parse};
 
@@ -49,7 +50,7 @@ fn cached_ema_does_not_store_a_snapshot_before_its_seed() {
 
 #[test]
 fn resident_smoothing_captures_only_the_requested_endpoint() {
-    use volas_directive::exec::resume_cache;
+    use volas_directive::resume_cache_in;
 
     let df = LiveFrame::new(
         DataFrame::new(
@@ -64,7 +65,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
     let state = |end| state_words(df.frame(), &node, end).unwrap();
     let base = StateBuffer::try_from(state(3)).unwrap();
     for mark in [4, 6] {
-        let result = resume_cache(
+        let result = resume_cache_in(
             &df,
             &node,
             &base,
@@ -72,8 +73,7 @@ fn resident_smoothing_captures_only_the_requested_endpoint() {
             0,
             Some(mark),
             Default::default(),
-            0,
-        )
+            0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .unwrap();
         assert_eq!(result.output.as_f64().unwrap(), &[6.0, 8.0, 10.0]);
@@ -114,7 +114,7 @@ fn cached_after_append(name: &str) -> LiveFrame {
     )
     .unwrap();
     let (values, state, before, _) =
-        volas_directive::exec::execute_for_live_cache(df.frame(), &node, Default::default(), 0)
+        session::execute_for_live_cache(df.frame(), &node, Default::default())
             .unwrap();
     let proof = checkpoints::binding(&df, &node, 0, df.height());
     df.publish_computed_in(
@@ -138,7 +138,7 @@ fn cached_after_append(name: &str) -> LiveFrame {
 #[test]
 fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     use session::advance_cached_session;
-    use volas_directive::exec::{resume_cache, uses_resume_cache};
+    use volas_directive::{resume_cache_in, exec::uses_resume_cache};
 
     let ema = parse("ema:3").unwrap();
     let smma = parse("smma:3").unwrap();
@@ -169,22 +169,22 @@ fn resident_smoothing_refuses_foreign_binding_and_checkpoint_position() {
     let base =
         StateBuffer::try_from(state_words(&df.data_frame().unwrap(), &ema, 3).unwrap()).unwrap();
     assert!(
-        resume_cache(&df, &other, &base, 3..4, 0, None, Default::default(), 0)
+        resume_cache_in(&df, &other, &base, 3..4, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        resume_cache(&df, &rsi, &base, 3..4, 0, None, Default::default(), 0)
+        resume_cache_in(&df, &rsi, &base, 3..4, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        resume_cache(&df, &ema, &base, 3..3, 0, None, Default::default(), 0)
+        resume_cache_in(&df, &ema, &base, 3..3, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
     assert!(
-        resume_cache(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), 0)
+        resume_cache_in(&df, &ema, &base, 3..4, 0, Some(3), Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .is_none()
     );
@@ -226,7 +226,7 @@ fn a_resident_step_reuses_its_staged_slot() {
 
 #[test]
 fn a_resident_block_passes_a_missing_close_without_advancing() {
-    use volas_directive::exec::resume_cache;
+    use volas_directive::resume_cache_in;
 
     // From the seed 4 of 2, 4, 6: the close 8 moves EMA(3) to 6, the missing
     // close leaves it there and yields NA, and the close 12 moves it to 9.
@@ -244,7 +244,7 @@ fn a_resident_block_passes_a_missing_close_without_advancing() {
     let ema = parse("ema:3").unwrap();
     let base =
         StateBuffer::try_from(state_words(&df.data_frame().unwrap(), &ema, 3).unwrap()).unwrap();
-    let result = resume_cache(&df, &ema, &base, 3..6, 0, None, Default::default(), 0)
+    let result = resume_cache_in(&df, &ema, &base, 3..6, 0, None, Default::default(), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
         .unwrap();
     let values = result.output.as_f64().unwrap();
@@ -335,7 +335,7 @@ fn assert_same_values(actual: &Column, expected: &Column, context: &str) {
 fn check_cache(df: &DataFrame, expr: &str, explicit: bool) {
     let node = parse(expr).unwrap();
     let result = if explicit {
-        execute_with_states_and_anchors(df, &node, Default::default())
+        execute_with_states_and_anchors_in(df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default())
     } else {
         execute_for_cache(df, &node, Default::default())
     };
@@ -533,7 +533,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
         carried.computed[0].since = 0;
         carried.source_history = full.continuation().unwrap().source_history;
         carried.computed[0].checkpoint =
-            Some(Checkpoint::with_raw(point_binding, Vec::new()).unwrap());
+            Some(Checkpoint::with_raw_in(point_binding, Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap());
         let base = LiveFrame::new(
             DataFrame::new(
                 frame.frame().names().to_vec(),
@@ -554,10 +554,9 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
         ),
         Ok(Some(checkpoint)) => {
             assert_eq!(checkpoint.at, rows - 2);
-            let standalone = Checkpoint::with_state(
+            let standalone = Checkpoint::with_state_in(
                 checkpoints::standalone_binding(full.frame(), &node, 0, checkpoint.at + 1),
-                checkpoint.state.unwrap(),
-            )
+                checkpoint.state.unwrap(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
             let (actual, _) = replay_in_budget(full.frame(), &node, &standalone, full.height(), 0, &mut volas_core::MemoryBudget::host_default())
                 .unwrap()

@@ -57,7 +57,7 @@ fn allocations(d: &str, height: usize) -> usize {
     ).unwrap();
     let mut frame = LiveFrame::new(df.slice_data(0, height - 2).unwrap()).unwrap();
     let node = volas_directive::bind_frame(&parse(d).unwrap(), &|name| frame.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&frame, &node, d, 0, Default::default()).unwrap().publish(&mut frame).unwrap();
+    PreparedCache::prepare_in(&frame, &node, d, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame.append_rows(&df.slice_data(height - 2, height - 1).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(advance_cached_in_budget(&mut frame, d, &node, (height - 2, 0), None, &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
     let incoming = df.slice_data(height - 1, height).unwrap();

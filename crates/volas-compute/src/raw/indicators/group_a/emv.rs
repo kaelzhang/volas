@@ -14,10 +14,9 @@ pub fn emv_pass(
     low: &[f64],
     volume: &[f64],
     n: usize,
-    origin: usize,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    emv_pass_with(high, low, volume, n, origin, None, workspace)
+    emv_pass_with(high, low, volume, n, None, workspace)
 }
 
 /// Batch pass using the caller’s numeric input fact.
@@ -27,7 +26,6 @@ pub fn emv_pass_with(
     low: &[f64],
     volume: &[f64],
     n: usize,
-    origin: usize,
     fact: Option<volas_core::missing::InputFact>,
     workspace: &volas_core::materialization::AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
@@ -43,7 +41,6 @@ pub fn emv_pass_with(
     let mut out = kernels::sma_internal_pass(
         &terms,
         n,
-        origin,
         &workspace.with_resident(terms.capacity() as u128 * 8),
     )?;
     drop(terms);

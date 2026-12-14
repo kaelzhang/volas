@@ -30,12 +30,20 @@ fn ordered_extremes_share_prefix_and_whole_column_participation() {
         }
 
         let minimum = source.cumulatively_reduce(Reduction::Min, min_two, &mut budget).unwrap();
-        let expected = source.take_optional(&[None, Some(1), None, Some(1), Some(1)]).unwrap();
+        let expected = match source.dtype() {
+            DType::Utf8 => Column::str_from_options([None, Some("a".into()), None, Some("a".into()), Some("a".into())]),
+            DType::Datetime => Column::datetime_with(vec![i64::MIN, epoch, i64::MIN, epoch, epoch], mask(&[false, true, false, true, true])).unwrap(),
+            _ => unreachable!(),
+        };
         assert_eq!(minimum.dtype(), source.dtype());
         assert_eq!(minimum.validity_mask(true).unwrap(), [false, true, false, true, true]);
         assert!(minimum.equals(&expected));
         let maximum = source.cumulatively_reduce(Reduction::Max, skip_none, &mut budget).unwrap();
-        let expected = source.take_optional(&[Some(0), Some(0), None, None, None]).unwrap();
+        let expected = match source.dtype() {
+            DType::Utf8 => Column::str_from_options([Some("b".into()), Some("b".into()), None, None, None]),
+            DType::Datetime => Column::datetime_with(vec![epoch + 1, epoch + 1, i64::MIN, i64::MIN, i64::MIN], mask(&[true, true, false, false, false])).unwrap(),
+            _ => unreachable!(),
+        };
         assert_eq!(maximum.dtype(), source.dtype());
         assert_eq!(maximum.validity_mask(true).unwrap(), [true, true, false, false, false]);
         assert!(maximum.equals(&expected));

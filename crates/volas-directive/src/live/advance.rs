@@ -12,7 +12,7 @@ use super::state_binding::PreparedStateProofs;
 use super::state_buffer::WordScratch;
 use super::{CheckpointBinding, LiveFrame, StateBuffer};
 
-/// The continuation of one cached column, lent by [`LiveFrame::advance_computed`] to
+/// The continuation of one cached column, lent by [`LiveFrame::advance_computed_in`] to
 /// its closure and bound to that call (`'id`): it can only be stepped there.
 pub struct CacheSession<'id> {
     committed: StateBuffer,
@@ -22,7 +22,6 @@ pub struct CacheSession<'id> {
     word_scratch: Option<WordScratch>,
     dtype: DType,
     workspace: AdmittedWorkspace,
-    fresh_workspace: bool,
     _call: PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
@@ -137,15 +136,8 @@ impl CacheSession<'_> {
     }
 
     fn state_resident(&self) -> u128 {
-        if self.fresh_workspace {
-            StateBuffer::resident_bytes([Some(&self.committed), self.before.as_ref()])
-        } else {
-            self.committed.workspace_resident(&self.workspace)
-                + self
-                    .before
-                    .as_ref()
-                    .map_or(0, |state| state.workspace_resident(&self.workspace))
-        }
+        self.committed.workspace_resident(&self.workspace)
+            + self.before.as_ref().map_or(0, |state| state.workspace_resident(&self.workspace))
     }
 
     pub(crate) fn recovery_workspace(
@@ -284,6 +276,21 @@ impl CacheSession<'_> {
 }
 
 impl LiveFrame {
+    pub(crate) fn advance_computed_reserved_in(
+        &mut self,
+        name: &str,
+        budget: &mut MemoryBudget,
+        advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
+    ) -> Result<Option<Scalar>> {
+        let untracked = if self.reservation.is_tracked_by(budget) {
+            0
+        } else {
+            self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget))
+        };
+        let workspace = budget.workspace("cache row advance").with_resident(untracked);
+        self.advance_computed_with(name, &workspace, Some(budget), advance)
+    }
+
     /// Advance cached column `name` by its next row through `advance`.
     ///
     /// The session is bound to this call: it cannot leave the closure, be published on
@@ -311,49 +318,44 @@ impl LiveFrame {
     /// ```
     ///
     /// ```compile_fail,E0521
+    /// # use volas_core::MemoryBudget;
     /// # use volas_directive::live::LiveFrame;
     /// fn swap(a: &mut LiveFrame, b: &mut LiveFrame) -> volas_core::Result<Option<volas_core::Scalar>> {
-    ///     a.advance_computed("x", |_, ours| {
-    ///         b.advance_computed("x", |_, theirs| { std::mem::swap(ours, theirs); Ok(()) })?;
+    ///     let workspace = volas_core::MemoryBudget::host_default().workspace("state step");
+    ///     a.advance_computed_in("x", &workspace, |_, ours| {
+    ///         b.advance_computed_in("x", &workspace, |_, theirs| { std::mem::swap(ours, theirs); Ok(()) })?;
     ///         Ok(())
     ///     })
     /// }
     /// ```
     ///
     /// ```compile_fail,E0521
+    /// # use volas_core::MemoryBudget;
     /// # use volas_directive::live::LiveFrame;
     /// fn keep(a: &mut LiveFrame) {
     ///     let mut kept = None;
-    ///     let _ = a.advance_computed("x", |_, session| { kept = Some(session); Ok(()) });
+    ///     let workspace = volas_core::MemoryBudget::host_default().workspace("state step");
+    ///     let _ = a.advance_computed_in("x", &workspace, |_, session| { kept = Some(session); Ok(()) });
     /// }
     /// ```
     #[doc(hidden)]
-    pub fn advance_computed(
-        &mut self,
-        name: &str,
-        advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
-    ) -> Result<Option<Scalar>> {
-        let workspace = MemoryBudget::host_default().workspace("cache row advance");
-        self.advance_computed_with(name, &workspace, true, advance)
-    }
-
-    pub(crate) fn advance_computed_in(
+    pub fn advance_computed_in(
         &mut self,
         name: &str,
         workspace: &AdmittedWorkspace,
         advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<Scalar>> {
-        self.advance_computed_with(name, workspace, false, advance)
+        self.advance_computed_with(name, workspace, None, advance)
     }
 
     fn advance_computed_with(
         &mut self,
         name: &str,
         workspace: &AdmittedWorkspace,
-        fresh_workspace: bool,
+        reservation: Option<&mut MemoryBudget>,
         advance: impl for<'id> FnOnce(&LiveFrame, &mut CacheSession<'id>) -> Result<()>,
     ) -> Result<Option<Scalar>> {
-        let Some((pos, prior, mut session)) = self.lend_computed(name, workspace.clone(), fresh_workspace)? else {
+        let Some((pos, prior, mut session)) = self.lend_computed(name, workspace.clone())? else {
             return Ok(None);
         };
         let frame = &*self;
@@ -387,6 +389,11 @@ impl LiveFrame {
                         return Err(error);
                     }
                 };
+                if let Some(budget) = reservation {
+                    return self.publish_reserved_step(
+                        name, (pos, row), value, session, candidate, bindings, budget,
+                    );
+                }
                 let proof_bytes = if bindings.replaces() {
                     super::state_binding::STATE_PROOF_BYTES
                 } else {
@@ -423,8 +430,7 @@ impl LiveFrame {
         &mut self,
         name: &str,
         workspace: AdmittedWorkspace,
-        fresh_workspace: bool,
-    ) -> Result<Option<(usize, CheckpointBinding, CacheSession<'id>)>> {
+        ) -> Result<Option<(usize, CheckpointBinding, CacheSession<'id>)>> {
         let (origin, height) = (self.origin, self.frame.height());
         let proof = self.computed_state_binding(name, false).cloned();
         let (Some(pos), Some(meta)) = (self.frame.column_pos(name), self.computed.get_mut(name))
@@ -459,7 +465,6 @@ impl LiveFrame {
                 advanced: None,
                 word_scratch: None,
                 workspace,
-                fresh_workspace,
                 _call: PhantomData,
             },
         )))
@@ -482,6 +487,86 @@ impl LiveFrame {
         meta.state = Some(committed);
     }
 
+    #[expect(clippy::too_many_arguments, reason = "scalar publication carries its prepared candidate and loan")]
+    fn publish_reserved_step(
+        &mut self,
+        name: &str,
+        (pos, row): (usize, usize),
+        value: Scalar,
+        session: CacheSession<'_>,
+        candidate: Candidate,
+        bindings: PreparedStateProofs,
+        budget: &mut MemoryBudget,
+    ) -> Result<Option<Scalar>> {
+        let role = "cache row publication";
+        let missing = matches!(value, Scalar::NA(_));
+        let next = match &candidate {
+            Candidate::Exclusive(_) => &session.committed,
+            Candidate::Copied(copy) | Candidate::StagedCopy(copy, _) => copy,
+        };
+        let next_bytes = next.allocated_bytes();
+        let credited = next.charged_state_bytes(budget);
+        let proof_delta = if bindings.replaces()
+            && self.computed.get(name).is_some_and(|meta| meta.state_bindings.is_none())
+        {
+            super::state_binding::STATE_PROOF_BYTES
+        } else {
+            0
+        };
+        let prepared = (|| -> Result<(Option<volas_core::DataFrame>, u128)> {
+            let data = if self.frame.columns()[pos].scatter_growth_bytes(row, missing)? == 0 {
+                None
+            } else {
+                let mut data = self.frame.try_clone()?;
+                let copied = match &candidate {
+                    Candidate::Exclusive(_) => 0,
+                    Candidate::Copied(copy) | Candidate::StagedCopy(copy, _) => copy.allocated_bytes(),
+                };
+                let scratch = session.word_scratch.as_ref().map_or(0, WordScratch::allocated_bytes);
+                let proofs = if bindings.replaces() { super::state_binding::STATE_PROOF_BYTES } else { 0 };
+                data.prepare_column_scatter(
+                    pos, row, missing, copied + scratch + proofs, &session.workspace, role,
+                )?;
+                Some(data)
+            };
+            // Both endpoints are still in the loan. Measure the destination's
+            // data, source directory, anchors and other columns with the loan out.
+            let resident = match data {
+                Some(mut data) => {
+                    std::mem::swap(&mut self.frame, &mut data);
+                    let resident = self.retained_bytes();
+                    std::mem::swap(&mut self.frame, &mut data);
+                    return Ok((Some(data), resident));
+                }
+                None => self.retained_bytes(),
+            };
+            Ok((None, resident))
+        })();
+        let (data, resident) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(candidate);
+                self.hand_back(name, session);
+                return Err(error);
+            }
+        };
+        let peak = resident.saturating_add(proof_delta).saturating_add(next_bytes.saturating_sub(credited));
+        let mut prepared = Some((data, session, candidate, bindings));
+        let result = self.with_staged_reservation(budget, 1, peak, role, |frame, _| {
+            let (data, session, candidate, bindings) = prepared.take().expect("prepared cache row");
+            if let Some(data) = data {
+                frame.frame = data;
+            }
+            frame.publish_next(name, (pos, row), value, session, candidate, bindings);
+            Ok(Some(value))
+        });
+        if let Some((_, session, candidate, _)) = prepared {
+            drop(candidate);
+            self.hand_back(name, session);
+        }
+        result
+    }
+
     fn publish_next(
         &mut self,
         name: &str,
@@ -496,7 +581,6 @@ impl LiveFrame {
             mut word_scratch,
             ..
         } = session;
-        let replaced_state = matches!(candidate, Candidate::Copied(_) | Candidate::StagedCopy(_, _));
         let advanced = match candidate {
             Candidate::Exclusive(write) => {
                 write.commit(&mut committed, &mut word_scratch);
@@ -519,9 +603,7 @@ impl LiveFrame {
         meta.valid_rows = row + 1;
         meta.state_before_last = advanced.previous();
         meta.state = Some(advanced);
-        if replaced_state {
-            meta.anchors.forked_state &= !super::Anchors::FORKED_ENDPOINTS;
-        }
         bindings.land(meta);
+        self.note_append();
     }
 }

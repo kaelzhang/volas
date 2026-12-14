@@ -1,14 +1,10 @@
-"""Shared dimension vocabulary + fixture factory for the systematic API audit.
+"""Shared dtype and missing-value fixtures for API contract matrices.
 
-The audit treats the bug space as a Cartesian product
-``API × inherent-data-state × parameter-config``; this module builds the
-``inherent-data-state`` axis — every dtype (D) in every NA-combination state (N)
-— so each contract matrix module only declares its parameter axis (P) and its
-oracle table, and the parametrization enumerates the full product.
+Each API supplies its parameter cases and expected results. The fixtures
+combine those cases with every storage dtype and missing-value state.
 
-Dimensions shared by the generated test matrices:
-  D — the 7 storage dtypes: f64 f32 i64 i32 bool str datetime
-  N — missing-value state: dense, partially missing, all missing, empty, or single value
+Dtype cases include f64, f32, i64, i32, bool, str, and datetime. Missing-value
+cases include dense, partially missing, all missing, empty, and single value.
 """
 
 from __future__ import annotations

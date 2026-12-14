@@ -5,7 +5,6 @@ mod wma;
 
 use crate::guard::{RowGuard, Unguarded};
 use crate::missing;
-use crate::raw::kernels;
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result as VolasResult;
 use volas_numeric::exact::{Accumulator, Csum};
@@ -14,12 +13,6 @@ use volas_numeric::{SpillBudget, SpillExhausted};
 
 mod alma;
 pub(crate) use alma::alma_with_workspace;
-/// Simple moving average; row 0 is at absolute position `origin` (see
-/// [`volas_numeric::exact`]).
-pub fn ma(close: &[f64], period: usize, origin: usize, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
-    kernels::sma_pass(close, period, origin, workspace)
-}
-
 pub(crate) use crate::raw::smoothing::Smoothed;
 pub use crate::raw::smoothing::SmoothingCodec;
 

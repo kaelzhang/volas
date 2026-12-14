@@ -31,7 +31,7 @@ fn kama_pass_rows<const BOUNDED: bool>(
     if period == 0 || period >= tail.len() {
         return Ok(out);
     }
-    let spill = crate::admission::sum_recovery_budget(tail, period, workspace, out.capacity() as u128 * 8)?;
+    let spill = crate::admission::admit_wide_spill(tail.len().min(period), workspace, out.capacity() as u128 * 8)?;
     // The caller runs KAMA on the complete rows of its input (see `crate::missing`).
     let mut k = KamaState::seed(tail, period);
     out[start + period] = kama_bar::<BOUNDED>(tail, period, period, &mut k, &spill)

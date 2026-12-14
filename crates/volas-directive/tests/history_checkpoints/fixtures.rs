@@ -34,7 +34,7 @@ pub(crate) fn frame(rows: usize) -> LiveFrame {
         continuation: 2,
         history: History::Recursive,
     };
-    df.set_computed("ema", directive_close(), reach).unwrap();
+    checkpoint_fixtures::publish_fixture(&mut df, "ema", directive_close(), reach).unwrap();
     df
 }
 
@@ -73,7 +73,7 @@ fn anchor_binding(at: usize) -> CheckpointBinding {
 }
 
 pub(crate) fn checkpoint(at: usize) -> Checkpoint {
-    Checkpoint::with_state(anchor_binding(at), volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(anchor_binding(at), volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 pub(crate) fn binding(df: &LiveFrame, name: &str, since: usize, at: usize) -> CheckpointBinding {
@@ -84,7 +84,7 @@ pub(crate) fn binding(df: &LiveFrame, name: &str, since: usize, at: usize) -> Ch
 
 pub(crate) fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoint {
     let since = df.computed_since(name).unwrap();
-    Checkpoint::with_state(binding(df, name, since, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding(df, name, since, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 pub(crate) fn restored_binding(
@@ -224,7 +224,7 @@ pub(crate) fn resume_computed_value(
     name: &str,
     step: impl FnOnce(&LiveFrame, &[f64], usize, &mut [f64]) -> Result<Option<Scalar>>,
 ) -> Result<Option<Scalar>> {
-    df.advance_computed(name, |frame, session| {
+    df.advance_computed_in(name, &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, step).map(drop)
     })
 }
@@ -241,7 +241,7 @@ pub(crate) fn anchor_frame(rows: usize) -> LiveFrame {
         DataFrame::new(vec!["ema".into()], vec![Column::f64(vec![0.0; rows])], None).unwrap(),
     )
     .unwrap();
-    df.set_computed(
+    checkpoint_fixtures::publish_fixture(&mut df,
         "ema",
         (*volas_directive::parse("ema").unwrap()).clone(),
         Reach {
@@ -249,8 +249,10 @@ pub(crate) fn anchor_frame(rows: usize) -> LiveFrame {
             resume: 0,
             continuation: 0,
             history: History::Recursive,
-        },
-    )
+        })
     .unwrap();
     df
 }
+
+#[path = "../support/checkpoints.rs"]
+pub(super) mod checkpoint_fixtures;

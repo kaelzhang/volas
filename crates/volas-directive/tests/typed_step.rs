@@ -1,6 +1,10 @@
 //! Stateless expressions must have identical typed semantics in both continuations.
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{Column, DataFrame, MemoryBudget, Scalar};
-use volas_directive::{parse, exec::{capture, execute, execute_resume}};
+use volas_directive::{parse, exec::{execute, execute_resume}};
+use session::capture;
 
 fn last<T: Clone>(base: T, edge: T) -> Vec<T> {
     let mut values = vec![base; 12];

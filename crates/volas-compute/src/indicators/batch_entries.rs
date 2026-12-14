@@ -22,7 +22,7 @@ pub fn accbands_lower(
     validate_period(period)?;
     evaluate([high, low], warmup(period), origin, options, budget, |[high, low], workspace| {
         workspace.check(high.len(), raw::accbands_workset(high.len()).peak_bytes)?;
-        raw::accbands_band_pass(high, low, period, origin, false, false, &workspace)
+        raw::accbands_band_pass(high, low, period, false, false, &workspace)
     })
 }
 pub fn accbands_upper(
@@ -32,7 +32,7 @@ pub fn accbands_upper(
     validate_period(period)?;
     evaluate([high, low], warmup(period), origin, options, budget, |[high, low], workspace| {
         workspace.check(high.len(), raw::accbands_workset(high.len()).peak_bytes)?;
-        raw::accbands_band_pass(high, low, period, origin, true, false, &workspace)
+        raw::accbands_band_pass(high, low, period, true, false, &workspace)
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -136,7 +136,7 @@ pub fn brar_ar(
     validate_period(n)?;
     evaluate([open, high, low], warmup(n), origin, options, budget, |[open, high, low], workspace| {
         workspace.check(open.len(), raw_lines(open.len(), 4).peak_bytes)?;
-        raw::brar_ar_with_workspace(open, high, low, n, origin, &workspace)
+        raw::brar_ar_with_workspace(open, high, low, n, &workspace)
     })
 }
 pub fn brar_br(
@@ -150,7 +150,7 @@ pub fn brar_br(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             workspace.check(high.len(), raw_lines(high.len(), 4).peak_bytes)?;
-            raw::brar_br_with_workspace(high, low, close, n, origin, &workspace)
+            raw::brar_br_with_workspace(high, low, close, n, &workspace)
         },
     )
 }
@@ -161,7 +161,7 @@ pub fn cci(
     validate_period(period)?;
     evaluate([high, low, close], warmup(period), origin, options, budget, |[high, low, close], workspace| {
         workspace.check(high.len(), raw::cci_workset(high.len(), period).peak_bytes)?;
-        raw::cci_pass(high, low, close, period, origin, &workspace)
+        raw::cci_pass(high, low, close, period, &workspace)
     })
 }
 pub fn chop(
@@ -175,7 +175,7 @@ pub fn chop(
         [high, low, close], n, [support.as_slice(), support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 6).peak_bytes)?;
-            raw::chop_with_workspace(high, low, close, n, origin, None, &workspace)
+            raw::chop_with_workspace(high, low, close, n, None, &workspace)
         },
     )
 }
@@ -188,7 +188,7 @@ pub fn cmf(
     evaluate([high, low, close, volume], warmup(n), origin, options, budget,
         |[high, low, close, volume], workspace| {
             workspace.check(high.len(), raw::cmf_workset(high.len()).peak_bytes)?;
-            raw::cmf_pass(high, low, close, volume, n, origin, &workspace)
+            raw::cmf_pass(high, low, close, volume, n, &workspace)
         })
 }
 pub fn cog(
@@ -300,7 +300,7 @@ pub fn kst(
 ) -> Result<Column> {
     evaluate([close], 44, origin, options, budget, |[close], workspace| {
         workspace.check(close.len(), raw_lines(close.len(), 6).peak_bytes)?;
-        raw::kst_pass(close, origin, &workspace)
+        raw::kst_pass(close, &workspace)
     })
 }
 
@@ -309,9 +309,7 @@ macro_rules! regression {
         /// Rolling linear regression projection over `period`.
         ///
         /// `origin` is part of the input contract: it gives the absolute row index of row 0
-        /// and sets the block-anchor shift phase. Passing the true `origin` keeps batch,
-        /// resume, and bounded slices bit-identical; recomputing a slice with `origin = 0`
-        /// can differ by up to 1 ULP.
+        /// and keeps batch, resume, and bounded slices aligned to the same rows.
         pub fn $name(
             data: &Column, period: usize, origin: usize,
             options: IndicatorOptions, budget: &mut MemoryBudget,
@@ -428,7 +426,7 @@ pub fn psy(
     validate_period(n)?;
     evaluate([close], n, origin, options, budget, |[close], workspace| {
         workspace.check(close.len(), raw_lines(close.len(), 2).peak_bytes)?;
-        raw::psy_with_workspace(close, n, origin, false, &workspace)
+        raw::psy_with_workspace(close, n, false, &workspace)
     })
 }
 pub fn rci(
@@ -453,7 +451,7 @@ pub fn relative_vigor(
     evaluate([open, high, low, close], n.saturating_add(2), origin, options, budget,
         |[open, high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 7).peak_bytes)?;
-            raw::relative_vigor_pass(open, high, low, close, n, origin, &workspace)
+            raw::relative_vigor_pass(open, high, low, close, n, &workspace)
         })
 }
 #[allow(clippy::too_many_arguments)]
@@ -465,7 +463,7 @@ pub fn relative_vigor_signal(
     evaluate([open, high, low, close], n.saturating_add(5), origin, options, budget,
         |[open, high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 8).peak_bytes)?;
-            raw::relative_vigor_signal_pass(open, high, low, close, n, origin, &workspace)
+            raw::relative_vigor_signal_pass(open, high, low, close, n, &workspace)
         })
 }
 #[allow(clippy::too_many_arguments)]
@@ -571,7 +569,7 @@ pub fn ttm_squeeze_on(
     high: &Column, low: &Column, close: &Column, n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
     options: IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    use crate::column_kernel::batch::{Layout, evaluate_with_layout};
+    use crate::column_kernel::batch::evaluate_with_layout;
 
     validate_period(n)?;
     require_finite(&[bb_mult, kc_mult])?;
@@ -579,16 +577,9 @@ pub fn ttm_squeeze_on(
     let cl = [(0, n)];
     evaluate_with_layout(
         [high, low, close], n, Some([hl.as_slice(), hl.as_slice(), cl.as_slice()]), origin, options, budget,
-        |[high, low, close], workspace, layout| {
+        |[high, low, close], workspace, _| {
             workspace.check(close.len(), raw_lines(close.len(), 9).peak_bytes)?;
-            match layout {
-                Layout::Positions(rows) => raw::ttm_squeeze_on_with_workspace(
-                    [high, low, close], n, [bb_mult, kc_mult], origin.saturating_add(rows.start), &workspace,
-                ),
-                Layout::Selected(positions) => raw::ttm_squeeze_on_selected_with_workspace(
-                    [high, low, close], n, [bb_mult, kc_mult], origin, positions, &workspace,
-                ),
-            }
+            raw::ttm_squeeze_on_with_workspace([high, low, close], n, [bb_mult, kc_mult], &workspace)
         },
     )
 }
@@ -614,7 +605,7 @@ pub fn vortex(
         [high_support.as_slice(), low_support.as_slice(), close_support.as_slice()],
         origin, options, budget, |[high, low, close], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 8).peak_bytes)?;
-            raw::vortex_with_workspace([high, low, close], n, plus, origin, false, &workspace)
+            raw::vortex_with_workspace([high, low, close], n, plus, false, &workspace)
         },
     )
 }
@@ -651,7 +642,7 @@ pub fn wvad(
     evaluate([open, high, low, close, volume], warmup(n), origin, options, budget,
         |[open, high, low, close, volume], workspace| {
             workspace.check(close.len(), raw_lines(close.len(), 3).peak_bytes)?;
-            raw::wvad_pass(open, high, low, close, volume, n, origin, &workspace)
+            raw::wvad_pass(open, high, low, close, volume, n, &workspace)
         })
 }
 

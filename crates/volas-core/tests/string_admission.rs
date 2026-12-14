@@ -1,5 +1,9 @@
 //! Host-memory admission for string buffers, columns, indexes, writes and strftime.
 
+#[path = "support/optional_gather.rs"]
+mod optional_gather;
+use optional_gather::gather_positions;
+
 use volas_core::{
     datetime::{Strftime, NAT},
     host_memory, CellWrite, CmpOp, Column, CombineOp, DataFrame, Index, IndexKind, RowGroups,
@@ -116,7 +120,7 @@ fn column_string_gather_optional_fill_and_scatter_admit_total_bytes() {
     assert!(matches!(single.take(&repeated), Err(VolasError::Memory(_))));
     let opt = vec![Some(0usize); rows];
     assert!(matches!(
-        single.take_optional(&opt),
+        gather_positions(&single, &opt),
         Err(VolasError::Memory(_))
     ));
     let groups: Vec<Vec<usize>> = (0..rows).map(|_| vec![0]).collect();

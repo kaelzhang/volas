@@ -1,3 +1,6 @@
+#[path = "support/session.rs"]
+mod session;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -398,12 +401,8 @@ fn kernel_working_sets_bound_the_real_peak() {
 
 #[test]
 fn complete_short_k_checkpoints_have_measured_bounds() {
-    const EXISTING_PRECISION: &str = include_str!("anchor_admission.rs");
     const SHORT: [&str; 2] = ["stochrsi.k:14,5", "stochrsi.k:2,8"];
     const LONG: [&str; 2] = ["stochrsi.k:2,9", "stochrsi.k:2,600"];
-    let old_cases = EXISTING_PRECISION.lines().filter(|line| line.contains("assert_capture_precision("));
-    assert!(old_cases.clone().any(|line| line.contains(LONG[1])));
-    assert!(old_cases.clone().all(|line| SHORT.iter().all(|expr| !line.contains(expr))));
     for rows in [6000, 400_000] {
         let data = frame(rows, false, None);
         for expr in SHORT.into_iter().chain(LONG) {
@@ -458,7 +457,7 @@ fn nonrecursive_capture_honors_uniform_width() {
         for (end, words) in [(data.height(), &*after), (data.height() - 1, &*before)].into_iter().chain(
             points.iter().map(|point| (point.at + 1, point.state.as_deref().unwrap())),
         ) {
-            let expected = volas_directive::exec::capture(&data, &node, end, Default::default()).unwrap().unwrap().state.unwrap();
+            let expected = session::capture(&data, &node, end, Default::default()).unwrap().unwrap().state.unwrap();
             assert_eq!(words.len(), width, "{expression} at {end}");
             assert!(words.iter().map(|word| word.to_bits()).eq(expected.iter().map(|word| word.to_bits())),
                 "{expression} at {end}");

@@ -1,5 +1,4 @@
-"""Systematic audit — ordering (order): sort_values / sort_index / rank / unique /
-head / tail / drop / reset_index / set_index.
+"""Ordering, ranking, distinct values, and frame reshaping.
 
 The high-value invariants are value-faithful ordering and NA *position*: a sort
 sinks NA to the end in both directions, rank leaves NA as NA, unique

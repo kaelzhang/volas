@@ -41,7 +41,7 @@ unsafe impl GlobalAlloc for Counter {
 fn same_pass_foreign_snapshots_do_not_allocate_per_anchor() {
     use std::{ptr::NonNull, sync::Arc};
     use volas_core::Buffer;
-    use volas_directive::exec::execute_with_states_and_anchors;
+    use volas_directive::exec::execute_with_states_and_anchors_in;
     for mode in ["clean", "leading", "interior"] {
         let mut values: Vec<_> = (0..65_536).map(|i| 100.0 + (i as f64 * 0.01).sin()).collect();
         if mode == "leading" { values[..1027].fill(f64::NAN); }
@@ -58,7 +58,7 @@ fn same_pass_foreign_snapshots_do_not_allocate_per_anchor() {
             let counts = frames.each_ref().map(|df| {
                 ALLOCS.store(0, Ordering::Relaxed);
                 ENABLED.store(true, Ordering::Relaxed);
-                let result = execute_with_states_and_anchors(df, &node, Default::default()).unwrap();
+                let result = execute_with_states_and_anchors_in(df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
                 ENABLED.store(false, Ordering::Relaxed);
                 let count = ALLOCS.load(Ordering::Relaxed);
                 assert!(result.3.len() > 100);

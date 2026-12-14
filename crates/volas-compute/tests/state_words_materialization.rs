@@ -154,7 +154,7 @@ fn overflowing_the_live_layout_is_refused_before_initialization() {
     }];
     assert!(matches!(
         RingBuffer::required_bytes(&layout),
-        Err(VolasError::Memory(_))
+        Err(VolasError::Overflow(_))
     ));
 }
 

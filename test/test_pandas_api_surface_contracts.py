@@ -1,4 +1,4 @@
-"""Systematic audit — pandas API surface alignment.
+"""Coverage of the pandas-compatible method surface.
 
 The surface differential `pub(pd.X) − pub(volas.X)` is dispositioned in
 the supported pandas surface. Here the `align` backlog (what volas

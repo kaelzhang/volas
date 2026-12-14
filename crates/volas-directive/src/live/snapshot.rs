@@ -157,7 +157,7 @@ impl LiveFrame {
                     binding_key: meta.binding_key.clone(),
                     valid_rows: meta.valid_rows,
                     since: meta.since,
-                    first_present: meta.first_present,
+                    first_present: meta.first_present_row(),
                     state: self.snapshot_endpoint(
                         name,
                         false,
@@ -381,16 +381,20 @@ impl LiveFrame {
                     return Err(field("lost"));
                 }
                 if let Some(point) = &column.checkpoint {
-                    if point.at.checked_add(1) != Some(point.binding().covered.end)
-                        || !bound_to_column(point.binding())
-                    {
+                    let binding = point.binding();
+                    let matches_checkpoint = binding.key == column.binding_key
+                        && binding.options == column.options
+                        && crate::exec_resume::history::checkpoint_history_start_matches(&directive, point, column.since)
+                        && source_history.proves(binding)
+                        && binding.fits_frame(origin, height);
+                    if point.at.checked_add(1) != Some(binding.covered.end) || !matches_checkpoint {
                         return Err(field("checkpoint.at"));
                     }
                     if !point.valid_record() {
                         return Err(field("checkpoint.raw"));
                     }
                     if point.state.is_none()
-                        && (point.raw_rows != point.at - column.since + 1
+                        && (point.raw_rows != binding.covered.len()
                             || !point.raw.iter().all(|(col_name, col)| {
                                 data.contains(col_name)
                                     && self
@@ -480,8 +484,9 @@ impl LiveFrame {
                     checkpoint_lead_rows,
                     pending: None,
                     anchors: Anchors::default(),
+                    forked_anchors: false,
                     lost,
-                    first_present,
+                    first_present: first_present.and_then(|row| std::num::NonZeroUsize::new(row + 1)),
                 },
             );
         }

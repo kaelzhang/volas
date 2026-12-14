@@ -411,21 +411,22 @@ impl WindowSpec {
 
     pub(super) fn finish_scalar(
         self, cursor: IndicatorCursor, absolute: usize, value: Option<f64>,
-        clock: Clock, current: Words<'_>, next: &mut [f64],
-    ) -> Option<super::pipeline::Projection> {
+        clock: Clock, (current, next): (Words<'_>, &mut [f64]), workspace: &AdmittedWorkspace,
+    ) -> Result<Option<super::pipeline::Projection>> {
         let prior = self.for_prefix(cursor.range().len());
         let spec = self.for_prefix(absolute + 1 - cursor.history_start);
         let old = Math::read(prior, current).expect("owned scalar checkpoint");
         let get = |i| prior.read_sample(current, SUMMARY, i);
         let newest = Sample::new(absolute, &[value]);
         let push = clock == Clock::Positions || value.is_some();
-        let (math, expired) = spec.advance(old, cursor, newest, clock, clock, get, push, &volas_numeric::SpillBudget::new(0))
-            .expect("scalar extrema window never spills");
+        let spill = crate::admission::admit_wide_spill(1, workspace, 0)?;
+        let (math, expired) = spec.advance(old, cursor, newest, clock, clock, get, push, &spill)
+            .map_err(|_| crate::admission::spill_error(workspace, "window recovery"))?;
         let retained = |i| if push && i + 1 == math.len { newest } else { get(expired + i) };
         math.write(spec, next);
         write_payload(spec, retained, math.len, &mut next[SUMMARY..]);
-        if !push { return None; }
-        spec.project_scalar_tail(math, newest, clock, cursor.history_start, retained)
+        if !push { return Ok(None); }
+        Ok(spec.project_scalar_tail(math, newest, clock, cursor.history_start, retained))
     }
 
     fn math_width(self, composition: Option<&FiniteComposition>) -> usize {
@@ -817,7 +818,6 @@ impl Window {
         };
         let full_window = spec.full_window(update.math, update.newest, clock, first_row);
         let has_nonfinite = update.math.nans != 0 || update.math.positive != 0 || update.math.negative != 0;
-        let k = update.math.sums[4].words().0;
         let flat = (update.math.flat == spec.period).then_some(entering);
         let [sum_y, .., sum_xy] = &mut update.math.sums;
         let window_has_period = update.math.len == spec.period;
@@ -829,7 +829,6 @@ impl Window {
             spec.period,
             line,
             seq,
-            k,
             window_has_period,
             full_window,
             has_nonfinite,
@@ -839,7 +838,7 @@ impl Window {
             sum_y,
             sum_xy,
             workspace,
-            || workspace.remaining_for(spec.period, base_bytes),
+            base_bytes,
             |j| if j + 1 == len { entering } else { rows.sample(expired + j).values[0].unwrap_or(f64::NAN) },
         )
     }
@@ -865,8 +864,8 @@ impl Window {
             self.auxiliary.fixed_mut().copy_from_slice(next);
             value
         } else if spec.kind.bar_window() {
-            let recovery = workspace.remaining_for(1, self.allocated_bytes()).unwrap_or(0);
-            spec.project_bars(update.math, update.newest, clock, recovery, workspace, |i| {
+            let spill = crate::admission::admit_wide_spill(1, workspace, self.allocated_bytes())?;
+            spec.project_bars(update.math, update.newest, clock, &spill, workspace, |i| {
                 if i == update.math.len - 1 { update.newest } else { self.rows.sample(update.expired + i) }
             })?
         } else if let WindowKind::LinearRegression(line) = spec.kind {

@@ -4,7 +4,7 @@
 //! ingestion: one [`CastTarget`]) rewrites the columns built.
 
 use pyo3::{prelude::*, types::PyString};
-use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode};
+use volas_core::{plan_astype_unbuilt, plan_cast_unbuilt, CastTarget, Column, DType, FloatNaNMode, MemoryBudget};
 
 use crate::frame_input::{
     check_column_dtype, check_index_dtype, declared, ColumnBudget, ColumnPlan, Inspected, PyColumnPlan,
@@ -44,11 +44,13 @@ pub(crate) struct HeldPeak {
 
 impl HeldPeak {
     /// Refuse the peak before, during or after building the column from its held cells.
-    pub(crate) fn hold(self, held: u128, payload: u128) -> PyResult<()> {
+    pub(crate) fn hold(
+        self, held: u128, payload: u128, budget: &MemoryBudget, role: &'static str,
+    ) -> PyResult<()> {
         let bytes = self.before.saturating_add(held)
             .max(self.building.saturating_add(held).saturating_add(payload))
             .max(self.after.saturating_add(payload));
-        volas_core::admit_bytes(self.rows, bytes, STORAGE).map_err(pyerr)
+        budget.check_transient(self.rows, bytes, role).map_err(pyerr)
     }
 }
 
@@ -126,6 +128,17 @@ impl<'a> FrameBudget<'a> {
         names: &[String],
         mode: Option<FloatNaNMode>,
     ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
+        Self::plan_in(values, index, cast, names, mode, &MemoryBudget::host_default())
+    }
+
+    pub(crate) fn plan_in<'py>(
+        values: &[Bound<'py, PyAny>],
+        index: Option<&Bound<'py, PyAny>>,
+        cast: Option<CastTarget<'_>>,
+        names: &[String],
+        mode: Option<FloatNaNMode>,
+        budget: &MemoryBudget,
+    ) -> PyResult<(Vec<PyColumnPlan<'py>>, Option<PyColumnPlan<'py>>)> {
         preflight(values, index, cast, names)?;
         let inspected = values.iter().map(|value| PyColumnPlan::inspect(value, mode)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|value| PyColumnPlan::inspect(value, None)).transpose()?;
@@ -136,11 +149,11 @@ impl<'a> FrameBudget<'a> {
         );
         let mut columns = Vec::with_capacity(inspected.len());
         for (at, input) in inspected.into_iter().enumerate() {
-            let plan = input.read(|| frame.held_peak(Some(at)))?;
+            let plan = input.read(|| frame.held_peak(Some(at)), budget, STORAGE)?;
             frame.columns[at] = plan.budget();
             columns.push(plan);
         }
-        let index = index.map(|input| input.read(|| frame.held_peak(None)).map(PyColumnPlan::into_labels)).transpose()?;
+        let index = index.map(|input| input.read(|| frame.held_peak(None), budget, STORAGE).map(PyColumnPlan::into_labels)).transpose()?;
         if cast.is_some_and(|target| target.dtype() == DType::Utf8) {
             for plan in &mut columns {
                 plan.read_text_price()?;
@@ -176,8 +189,9 @@ impl<'a> FrameBudget<'a> {
     /// Admit the frame — an input past the host's physical memory by itself refused by
     /// its own admission ([`ColumnPlan::admit_single`]), then the frame's peak — and start
     /// building it.
-    fn admit<P: ColumnPlan, E: ColumnPlan>(plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>) -> PyResult<FrameBuild<'a>> {
-        let budget = volas_core::MemoryBudget::host_default();
+    fn admit<P: ColumnPlan, E: ColumnPlan>(
+        plans: &[P], index: Option<&E>, cast: Option<CastTarget<'a>>, budget: MemoryBudget,
+    ) -> PyResult<FrameBuild<'a>> {
         let host = budget.limit();
         let columns = plans.iter().map(|plan| single(plan, host)).collect::<PyResult<Vec<_>>>()?;
         let index = index.map(|plan| single(plan, host)).transpose()?;
@@ -188,20 +202,29 @@ impl<'a> FrameBudget<'a> {
     }
 }
 
-/// Read one inspected source under the same admission as a frame column, naming it in
+/// Read one inspected source under the caller's admission, naming it in
 /// declared-dtype refusals.
-pub(crate) fn materialize_input_named(input: Inspected<'_>, column_name: Option<&str>) -> PyResult<Column> {
+pub(crate) fn materialize_input_in_budget(
+    input: Inspected<'_>,
+    column_name: Option<&str>,
+    role: Option<&'static str>,
+    budget: &mut MemoryBudget,
+) -> PyResult<Column> {
+    let check_input = role.is_none();
+    let role = role.unwrap_or(STORAGE);
     let plan = match input {
         Inspected::Planned(plan) => *plan,
         pending => {
-            let budget = pending.budget();
-            volas_core::admit_bytes(budget.rows, budget.peak, STORAGE).map_err(pyerr)?;
-            let frame = FrameBudget::new(vec![budget], None, None);
-            pending.read(|| frame.held_peak(Some(0)))?
+            let price = pending.budget();
+            budget.check_transient(price.rows, price.peak, role).map_err(pyerr)?;
+            let frame = FrameBudget::new(vec![price], None, None);
+            pending.read(|| frame.held_peak(Some(0)), budget, role)?
         }
     };
-    plan.admit_single()?;
-    plan.build(volas_core::MemoryBudget::host_default(), column_name)
+    if check_input {
+        plan.admit_single()?;
+    }
+    plan.build_in_budget(budget, column_name, role)
 }
 
 /// The refusals what the inputs declare decides, before any value or extent of any input
@@ -271,7 +294,7 @@ impl FrameBuild<'_> {
         if b.borrowed {
             return Ok(());
         }
-        let bytes = col.storage_bytes();
+        let bytes = col.allocated_bytes();
         let mut scope = self.budget.scope();
         scope.charge_persistent(col.len(), bytes, STORAGE).map_err(pyerr)?;
         scope.commit();
@@ -304,7 +327,7 @@ impl FrameBuild<'_> {
         let bytes = if col.dtype() == DType::I32 {
             (col.len() as u128).saturating_mul(8)
         } else if !eb.borrowed {
-            col.storage_bytes()
+            col.allocated_bytes()
         } else {
             return Ok(());
         };
@@ -335,6 +358,16 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     cast: Option<CastTarget<'_>>,
     names: &[String],
 ) -> PyResult<(Vec<Column>, Option<Column>, volas_core::MemoryBudget)> {
+    materialize_plans_in(plans, index, cast, names, MemoryBudget::host_default())
+}
+
+pub(crate) fn materialize_plans_in<P: ColumnPlan, E: ColumnPlan>(
+    plans: Vec<P>,
+    index: Option<E>,
+    cast: Option<CastTarget<'_>>,
+    names: &[String],
+    budget: MemoryBudget,
+) -> PyResult<(Vec<Column>, Option<Column>, MemoryBudget)> {
     // Refusals the dtypes alone decide come before any admission or value: an input
     // with no volas dtype, an index dtype that labels no row, a column dtype the cast
     // does not take — the cast's own rule, for a `dtype=` cast and an ingestion alike.
@@ -344,7 +377,7 @@ pub(crate) fn materialize_plans<P: ColumnPlan, E: ColumnPlan>(
     for plan in &plans {
         plan.budget().check_column(cast)?;
     }
-    let mut build = FrameBudget::admit(&plans, index.as_ref(), cast)?;
+    let mut build = FrameBudget::admit(&plans, index.as_ref(), cast, budget)?;
     let mut cols = Vec::with_capacity(plans.len());
     for (at, plan) in plans.into_iter().enumerate() {
         let b = plan.budget();

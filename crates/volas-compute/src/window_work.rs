@@ -139,7 +139,7 @@ mod tests {
             assert!(out[N - 1].is_finite(), "trima {label}: used={used}");
 
             let ws = crate::raw::codec_test_support::workspace();
-            let (out, used) = measure_work(BUDGET, || ind::stddev_pass(data, W, 1.0, 0, &ws).unwrap());
+            let (out, used) = measure_work(BUDGET, || crate::raw::kernels::rolling_population_deviation(data, W, &ws).unwrap());
             assert!(out[N - 1].is_finite(), "stddev {label}: used={used}");
 
             let (out, used) = measure_work(BUDGET, || p_var(data, W));
@@ -218,7 +218,7 @@ mod tests {
         let ref_wma = p_wma(&base_x, p);
         let ref_trima = p_trima(&base_x, p);
         let ws = crate::raw::codec_test_support::workspace();
-        let ref_stddev = ind::stddev_pass(&base_x, p, 1.0, 0, &ws).unwrap();
+        let ref_stddev = crate::raw::kernels::rolling_population_deviation(&base_x, p, &ws).unwrap();
         let ref_var = p_var(&base_x, p);
         let ref_boll = p_boll(&base_x, p);
         let ref_upper = p_bu(&base_x, p, 2.0);
@@ -249,7 +249,7 @@ mod tests {
             check_scaled("ma", &p_ma(&sx, p), &ref_ma, exp, 1);
             check_scaled("wma", &p_wma(&sx, p), &ref_wma, exp, 1);
             check_scaled("trima", &p_trima(&sx, p), &ref_trima, exp, 1);
-            check_scaled("stddev", &ind::stddev_pass(&sx, p, 1.0, 0, &ws).unwrap(), &ref_stddev, exp, 1);
+            check_scaled("stddev", &crate::raw::kernels::rolling_population_deviation(&sx, p, &ws).unwrap(), &ref_stddev, exp, 1);
             check_scaled("var", &p_var(&sx, p), &ref_var, exp, 2);
             check_scaled("boll", &p_boll(&sx, p), &ref_boll, exp, 1);
             check_scaled("boll_upper", &p_bu(&sx, p, 2.0), &ref_upper, exp, 1);
@@ -275,12 +275,12 @@ mod tests {
         assert_eq!(window_values(&spike, 4, 4, window::WindowMetric::Std(1))[3], shift(1.0, 1016));
         // Population std of [1, 1, big, 1]: sqrt(3/16) * (big - 1) -> sqrt(3)/4 * big.
         let want_pop_std = (3.0_f64.sqrt() * 0.25) * big;
-        assert!((ind::stddev_pass(&spike, 4, 1.0, 0, &ws).unwrap()[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
+        assert!((crate::raw::kernels::rolling_population_deviation(&spike, 4, &ws).unwrap()[3] - want_pop_std).abs() <= want_pop_std * 2.0 * f64::EPSILON);
         // After spike leaves at row 6? Row 5 window is [big, 1, 1, 1]; row 6 isn't present.
         // Add one more row so spike leaves completely at row 6 -> exact [1, 1, 1, 1]: mean=1, std=0!
         let spike_leave = [1.0, 1.0, big, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(p_ma(&spike_leave, 4)[6], 1.0);
-        assert_eq!(ind::stddev_pass(&spike_leave, 4, 1.0, 0, &ws).unwrap()[6], 0.0);
+        assert_eq!(crate::raw::kernels::rolling_population_deviation(&spike_leave, 4, &ws).unwrap()[6], 0.0);
         assert_eq!(window_values(&spike_leave, 4, 4, window::WindowMetric::Std(1))[6], 0.0);
         assert_eq!(p_wma(&spike_leave, 4)[6], 1.0);
         assert_eq!(p_lr(&spike_leave, 4)[6], 1.0);
@@ -369,7 +369,7 @@ mod tests {
         let neg_inf_series = [1.0, f64::NEG_INFINITY, 1e200, 1e200, 1e200, 2.0];
         let (sum_int, _) = ind::sum_pass_with_finiteness(&neg_inf_series, 2, &ws).unwrap();
         assert_eq!(sum_int[1], f64::NEG_INFINITY);
-        let sma_int = kernels::sma_internal_pass(&neg_inf_series, 2, 0, &ws).unwrap();
+        let sma_int = kernels::sma_internal_pass(&neg_inf_series, 2, &ws).unwrap();
         assert_eq!(sma_int[1], f64::NEG_INFINITY);
         let boll_neg = p_bu(&neg_inf_series, 2, 1.0);
         assert!(boll_neg[1].is_nan() && boll_neg[3] == 1e200);
@@ -452,8 +452,8 @@ mod tests {
                 st = nx;
             }
         }
-        // Overflowing segment whose later window has smaller exponent (exp=1022, win_exp=1021 -> d=1)
-        // and still overflows linreg_fit_of so `scaled_sums_at` runs with d != 0.
+        // A fit with sums beyond binary64 remains finite as the window
+        // moves to smaller values.
         let fit_over = [
             shift(1.5, 1022), shift(1.5, 1022), shift(1.5, 1022), shift(1.5, 1022),
             shift(1.5, 1021), shift(1.25, 1021), shift(1.5, 1021), shift(1.25, 1021),
@@ -508,15 +508,10 @@ mod tests {
         let r_hi = shift(1.0, 520) + shift(1.0, 468);
         let three_band = [r_lo, r_mid, r_hi];
         assert!(window_values(&three_band, 3, 3, window::WindowMetric::Std(1))[2].is_finite());
-        let test_budget = volas_numeric::SpillBudget::new(1 << 20);
-        assert!(volas_numeric::window::try_window_shifted_var_stat_in(three_band.into_iter(), r_lo, 3, None, &test_budget).unwrap() > 0.0);
-        assert!(volas_numeric::window::try_window_shifted_mean_std_in(three_band.into_iter(), r_lo, 3, 0, &test_budget).unwrap().1 > 0.0);
-        let correl_window = |xs: &[f64], ys: &[f64], k| {
-            volas_numeric::window::SlidingCorrel::with_budget(None)
-                .try_step(xs.len() - 1, xs.len(), xs, ys, k)
-                .unwrap()
-        };
-        assert!(correl_window(&three_band, &[r_mid, r_lo, r_hi], (r_lo, r_mid)).is_finite());
+        assert!(p_var(&three_band, 3)[2] > 0.0);
+        assert!(kernels::rolling_population_deviation(&three_band, 3, &ws).unwrap()[2] > 0.0);
+        let correl_window = |xs: &[f64], ys: &[f64]| p_correl(xs, ys, xs.len())[xs.len() - 1];
+        assert!(correl_window(&three_band, &[r_mid, r_lo, r_hi]).is_finite());
         assert!(p_correl(&three_band, &[r_mid, r_lo, r_hi], 3)[2].is_finite());
 
         // 8. Correl Wide -> Scaled transition BEFORE seg_end, narrow lookahead skipping NaN then
@@ -532,7 +527,7 @@ mod tests {
         let ox = [1e200, 2e200, 1e200, 2e200];
         let oy = [1e200, 1e200, 2e200, 2e200];
         assert_eq!(p_correl(&ox, &oy, 4)[3], 0.0);
-        assert_eq!(correl_window(&ox, &oy, (1e200, 1e200)), 0.0);
+        assert_eq!(correl_window(&ox, &oy), 0.0);
 
         // 9. TRIMA capture pass hitting delayed `ahead` inexact re-sum and overflow break.
         let tr = [1e20, 1.0, 1e-20, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -553,50 +548,38 @@ mod tests {
         let wide_drop = [1e308, 1e308, 1e-200, 1e308, 1e308];
         assert!(sum_codec.capture_pass(&[&col(&wide_drop)], 0, 0..wide_drop.len(), &[3, 4], &ws).is_ok());
 
-        // 11. Direct unit checks for amortized helpers on all-zero and constant windows (Scaled & Wide).
+        // Population variance, deviation and Bollinger still handle zero
+        // windows and windows whose squares exceed the binary64 range.
+        let zeros = [0.0; 3];
+        assert_eq!(p_var(&zeros, 3)[2], 0.0);
+        assert_eq!(kernels::rolling_population_deviation(&zeros, 3, &ws).unwrap()[2], 0.0);
+        assert_eq!((p_ma(&zeros, 3)[2], p_rstd(&zeros, 3, 0)[2]), (0.0, 0.0));
+        let spike = [1.0, 1.0, shift(1.0, 600)];
+        // M rounds to 2·(2^600)^2 and the population divisor is 9.
+        let expected = shift((2.0_f64 / 9.0).sqrt(), 600);
+        assert_eq!(kernels::rolling_population_deviation(&spike, 3, &ws).unwrap()[2], expected);
+        assert_eq!(p_rstd(&spike, 3, 0)[2], expected);
         assert_eq!(
-            volas_numeric::window::try_window_shifted_var_stat_in([0.0, 0.0, 0.0].into_iter(), 0.0, 3, None, &test_budget).unwrap(),
+            correl_window(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0]),
             0.0
         );
         assert_eq!(
-            volas_numeric::window::try_window_shifted_var_stat_in([0.0, 0.0, 0.0].into_iter(), 0.0, 3, Some(1.0), &test_budget).unwrap(),
+            correl_window(&[1e200, 1e200, 1e200], &[1e200, 2e200, 3e200]),
             0.0
         );
         assert_eq!(
-            volas_numeric::window::try_window_shifted_mean_std_in([0.0, 0.0, 0.0].into_iter(), 0.0, 3, 0, &test_budget).unwrap(),
-            (0.0, 0.0)
-        );
-        assert_eq!(
-            volas_numeric::window::try_window_shifted_var_stat_in([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, Some(1.0), &test_budget).unwrap(),
-            ind::stddev_pass(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 1.0, 0, &ws).unwrap()[2]
-        );
-        assert_eq!(
-            volas_numeric::window::try_window_shifted_mean_std_in([1.0, 1.0, 2.0_f64.powi(600)].into_iter(), 1.0, 3, 0, &test_budget).unwrap().1,
-            p_rstd(&[1.0, 1.0, 2.0_f64.powi(600)], 3, 0)[2]
-        );
-        assert_eq!(
-            correl_window(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0], (0.0, 1.0)),
-            0.0
-        );
-        assert_eq!(
-            correl_window(&[1e200, 1e200, 1e200], &[1e200, 2e200, 3e200], (1e200, 1e200)),
-            0.0
-        );
-        assert_eq!(
-            correl_window(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200], (1e200, 1e-200)),
+            correl_window(&[1e200, 1e200, 1e200], &[1e-200, 1e200, 2e200]),
             0.0
         );
     }
 
     /// Purpose-built non-exact-mantissa fixtures verifying bitwise power-of-two scale
-    /// invariance and batch-vs-step parity across anchor-shifted dispersion kernels and
-    /// stateless window variance, plus Scaled <-> Wide mode transitions and NaN gaps.
+    /// invariance and batch-vs-step parity across indicator and window dispersion, plus Scaled <-> Wide mode transitions and NaN gaps.
     #[test]
-    fn shifted_dispersion_and_window_var_scale_bitwise_and_match_steps() {
+    fn indicator_dispersion_and_window_variance_scale_bitwise_and_match_steps() {
         use volas_numeric::ieee::shift;
 
-        // Small deterministic series with non-dyadic mantissas so shifted `spread`
-        // rounding and fast `comoment` rounding both differ from `comoment_exact`.
+        // Trigonometric prices exercise rounding across power-of-two scales.
         let base: Vec<f64> = (0..24)
             .map(|i| {
                 let t = i as f64;
@@ -924,4 +907,5 @@ mod tests {
 mod window_edge_contracts;
 
 #[cfg(test)]
-mod remainder;
+#[path = "window_work/remainder.rs"]
+mod composite_window_work;

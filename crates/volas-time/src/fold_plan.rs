@@ -1,6 +1,7 @@
 //! A frame layer over the core column folds. Each column's immutable groups,
 //! operation and storage slot are established before the first output allocation.
 
+use volas_core::materialization::capacity_overflow;
 use volas_core::{
     AdmittedPlan, BufferKind, Column, DType, DataFrame, FoldPlan, Index, IndexKind, Lifetime,
     MaterializationPlan, MemoryBudget, PlanSlot, Result, RowGroups, SharingMode, Tz, VolasError,
@@ -38,7 +39,7 @@ impl OpenSpare<'_> {
         &self, mat: &MaterializationPlan, source: &DataFrame, groups: RowGroups<'_>, spec: &AggSpec,
     ) -> Result<()> {
         let rows = self.closed_groups.checked_add(self.rows)
-            .ok_or_else(|| VolasError::Memory("cannot reserve cumulated row capacity".into()))?;
+            .ok_or_else(|| capacity_overflow(ROLE))?;
         let mut floor = MaterializationPlan::new(ROLE, self.closed_groups);
         // With zero groups there are no values to read. Reserving all output
         // rows as spare uses Core's growing layout, including its UTF-8 offset
@@ -246,7 +247,7 @@ mod tests {
         let spare = OpenSpare { closed_groups: 1, rows: usize::MAX, open: 0..1, coexisting_bytes: 0, budget: &budget };
         assert!(matches!(
             FrameFold::new(&mut mat, &source, groups, &AggSpec::new(Agg::Last, []), Some(spare)),
-            Err(VolasError::Memory(_))
+            Err(VolasError::Overflow(_))
         ));
     }
 
@@ -266,7 +267,10 @@ mod tests {
                 &mut mat, &source, groups, &AggSpec::new(Agg::Last, []), Some(spare),
             );
             assert!(
-                matches!(&result, Err(VolasError::Memory(_))),
+                match rows {
+                    usize::MAX => matches!(&result, Err(VolasError::Overflow(_))),
+                    _ => matches!(&result, Err(VolasError::Memory(_))),
+                },
                 "expected capacity refusal before endpoint access, got {:?}", result.err(),
             );
         }

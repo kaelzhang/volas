@@ -1,8 +1,9 @@
 //! Running-window schedules and the streamed sliding mean over exact sums.
 
-use super::{Csum, ExactExpansion};
-use crate::ieee::{two_diff, two_prod, two_sum};
-use crate::partials::ordinary;
+use super::Csum;
+use crate::ieee::{trusted, two_diff, two_prod, two_sum};
+use crate::window::variance_from_moment;
+use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
 /// Whether the row at absolute position `pos` re-anchors a running sum over a window
@@ -219,55 +220,31 @@ pub fn certified_comoment(
     }
 }
 
-/// `n·Σab − Σa·Σb` over a window of `n` rows — `n²` times its co-moment `Σ(a − ā)(b −
-/// b̄)` (with `a = b`, `n²` times its sum of squared deviations) — from the window's
-/// exact sums: `a` and `b` the canonical words of `Σa` and `Σb` ([`Csum::words`]; an
-/// exact constant `c` is `(c, 0)`), and `Σab` as the total of `sab` (the products' sums
-/// split as [`two_prod`] splits each product, or one exact sum).
-///
-/// Uses [`certified_comoment`] on the fast path and falls back to an [`ExactExpansion`]
-/// sum of every partial product whenever the rounding midpoint cannot be certified.
-#[inline(always)]
-pub fn comoment(n: f64, a: (f64, f64), b: (f64, f64), sab: &[Csum]) -> f64 {
-    ordinary(try_comoment(n, a, b, sab, None))
-}
-
-#[inline(always)]
-pub fn try_comoment(
-    n: f64,
+/// Normalize a certified second moment or recover it in extended exponent units.
+/// `a` and `b` are the words of the running sums, and `sab` contains the product
+/// sums. Set `exact` only when both running sums and the product inputs are exact.
+/// `recover` supplies the exact rounded `n·Σab − Σa·Σb` if the narrow read cannot
+/// certify a trusted moment. Returns NaN for `n <= ddof` without reading the sums.
+#[inline]
+pub fn read_certified_variance<E, F>(
+    n: usize,
+    ddof: usize,
+    exact: bool,
     a: (f64, f64),
     b: (f64, f64),
     sab: &[Csum],
-    budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    if let Some(est) = certified_comoment(n, a, b, sab) {
-        return Ok(est);
+    recover: F,
+) -> Result<f64, E>
+where
+    F: FnOnce() -> Result<crate::Wide, E>,
+{
+    if n <= ddof {
+        return Ok(f64::NAN);
     }
-    try_comoment_exact(n, a, b, sab, budget)
-}
-
-#[cold]
-fn try_comoment_exact(
-    n: f64,
-    (ah, al): (f64, f64),
-    (bh, bl): (f64, f64),
-    sab: &[Csum],
-    budget: Option<&SpillBudget>,
-) -> Result<f64, SpillExhausted> {
-    let mut exact = ExactExpansion::with_budget(budget);
-    for (h, l) in sab.iter().map(Csum::words) {
-        for w in [h, l] {
-            let (p, e) = two_prod(n, w);
-            exact.try_add(p)?;
-            exact.try_add(e)?;
-        }
-    }
-    for x in [ah, al] {
-        for y in [bh, bl] {
-            let (p, e) = two_prod(-x, y);
-            exact.try_add(p)?;
-            exact.try_add(e)?;
-        }
-    }
-    Ok(exact.try_csum_words()?.0)
+    let certified = if exact { certified_comoment(n as f64, a, b, sab) } else { None };
+    let moment = match certified {
+        Some(moment) if trusted(moment) => Wide::of(moment),
+        _ => recover()?,
+    };
+    Ok(variance_from_moment(moment, n, ddof, 2, &|variance, _| variance))
 }

@@ -274,7 +274,7 @@ impl<T> Drop for SharedAllocation<T> {
 }
 
 impl<T> Owner<T> {
-    fn allocation(&self) -> Option<&Allocation<T>> {
+    pub(super) fn allocation(&self) -> Option<&Allocation<T>> {
         match self {
             Owner::Shared(alloc) => alloc.header(),
             Owner::Foreign(_) => None,

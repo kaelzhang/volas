@@ -4,14 +4,14 @@
 //! standalone symbol so `scripts/asm_diff.sh` can disassemble and count its
 //! instructions, holding the count byte-stable against `scripts/asm_baseline.txt`.
 use std::hint::black_box;
-use volas_compute::metadata::{ema, ma};
+use volas_compute::metadata::{ema, sma_pass};
 use volas_core::MemoryBudget;
 
 #[inline(never)]
 #[no_mangle]
 pub fn probe_ma(close: &[f64], period: usize) -> Vec<f64> {
     let ws = MemoryBudget::host_default().workspace("probe ma");
-    ma(close, period, 0, &ws).expect("probe ma")
+    sma_pass(close, period, &ws).expect("probe ma")
 }
 
 #[inline(never)]

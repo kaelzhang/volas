@@ -12,9 +12,13 @@
 
 mod matrix;
 
+#[path = "support/session.rs"]
+mod session;
+
 use volas_numeric::isa;
 use volas_core::{Column, DataFrame, MemoryBudget};
-use volas_directive::exec::{capture, execute, execute_resume, execute_with_states_and_anchors};
+use volas_directive::exec::{execute, execute_resume, execute_with_states_and_anchors_in};
+use session::capture;
 use volas_directive::parse;
 use volas_directive::types::Ast;
 
@@ -30,7 +34,7 @@ fn outputs(df: &DataFrame, node: &Ast) -> Vec<Vec<f64>> {
     let options = Default::default();
     let Ok(whole) = execute(df, node, options) else { return out };
     out.extend(values(&whole));
-    if let Ok((col, state, before, _)) = execute_with_states_and_anchors(df, node, options) {
+    if let Ok((col, state, before, _)) = execute_with_states_and_anchors_in(df, node, options, &mut volas_core::MemoryBudget::host_default()) {
         out.extend(values(&col));
         out.extend(state.into_iter().map(|words| words.to_vec()));
         out.extend(before.into_iter().map(|words| words.to_vec()));

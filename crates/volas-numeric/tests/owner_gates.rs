@@ -95,70 +95,69 @@ fn decay_does_not_define_wide_ema_seed() {
     assert!(!numeric.contains("fn wide_ema_seed"), "cascade warm-up belongs to the indicator kernel");
 }
 
-fn has_pub_fn(source: &str, fn_name: &str) -> bool {
-    let stripped = prod_source(source);
-    let tokens = tokenize_rust(&stripped);
-    for (idx, &(_, tok)) in tokens.iter().enumerate() {
-        if tok == Token::Ident("pub")
-            && matches!(tokens.get(idx + 1), Some((_, Token::Ident("fn"))))
-            && matches!(tokens.get(idx + 2), Some((_, Token::Ident(name))) if *name == fn_name)
-        {
-            return true;
+fn unbudgeted_exact_calls(rel: &str, source: &str) -> Vec<String> {
+    let source = prod_source(source);
+    let tokens = tokenize_rust(&source);
+    let mut scopes = Vec::new();
+    let mut violations = Vec::new();
+    for (i, &(line, token)) in tokens.iter().enumerate() {
+        let previous = i.checked_sub(1).map(|i| tokens[i].1);
+        match token {
+            Token::Punct(b'(') => scopes.push(match previous {
+                Some(Token::Ident(name @ (
+                    "with_budget" | "with_budget_ref" | "try_new" | "try_new_ref" |
+                    "try_of" | "try_of_rows" | "try_push" | "try_settle" | "try_normalized_wide_words"
+                ))) => Some(name),
+                _ => None,
+            }),
+            Token::Punct(b'[' | b'{') => scopes.push(None),
+            Token::Punct(b')' | b']' | b'}') => { scopes.pop(); }
+            Token::Ident("None")
+                if matches!(previous, Some(Token::Punct(b'(' | b',')))
+                    && matches!(tokens.get(i + 1), Some((_, Token::Punct(b')' | b',')))) =>
+            {
+                if let Some(Some(name)) = scopes.last() {
+                    violations.push(format!("{rel}:{line}: {name} must use its spill budget"));
+                }
+            }
+            _ => {}
         }
     }
-    false
-}
-
-fn has_pub_fn_by_value_self(source: &str, fn_name: &str) -> bool {
-    let stripped = prod_source(source);
-    let tokens = tokenize_rust(&stripped);
-    for (idx, &(_, tok)) in tokens.iter().enumerate() {
-        if tok == Token::Ident("pub")
-            && matches!(tokens.get(idx + 1), Some((_, Token::Ident("fn"))))
-            && matches!(tokens.get(idx + 2), Some((_, Token::Ident(name))) if *name == fn_name)
-            && matches!(tokens.get(idx + 3), Some((_, Token::Punct(b'('))))
-            && matches!(tokens.get(idx + 4), Some((_, Token::Ident("self"))))
-        {
-            return true;
-        }
-    }
-    false
+    violations
 }
 
 #[test]
-fn no_dead_infallible_wrappers_reintroduced() {
+fn exact_recovery_threads_the_spill_budget() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let forbidden: &[(&str, &[&str])] = &[
-        ("wide.rs", &["negated", "add_product"]),
-        ("exact.rs", &["add_exact", "settle", "try_add_prod", "from_exact", "try_from_exact"]),
-        ("exact/running.rs", &["push"]),
-        ("exact/center.rs", &["of"]),
-        ("scale/decay.rs", &["advance_signed_decay"]),
-        ("window/sum.rs", &["try_csum_state_without"]),
-        ("algebra.rs", &["try_value_minus_mean", "value_minus_window_mean"]),
-        ("window.rs", &["window_lsb_exp_bounds"]),
-        ("window/wide_ring.rs", &["push", "step", "has_nonfinite"]),
-        ("window/wide_ring/indexed.rs", &["write_finite_checkpoint", "try_from_finite_checkpoint"]),
-        ("window/wide_ring/codec.rs", &["max_words", "encode_into", "decode"]),
-    ];
+    let mut files = vec![src.join("exact.rs")];
+    collect_rs_files(&src.join("exact"), &mut files);
     let mut violations = Vec::new();
-    for &(rel, names) in forbidden {
-        let content = fs::read_to_string(src.join(rel)).expect("read numeric source");
-        for &name in names {
-            if has_pub_fn(&content, name) {
-                violations.push(format!("{rel}: dead infallible wrapper `pub fn {name}` reintroduced"));
-            }
+    for path in files {
+        if is_test_file(&path) {
+            continue;
         }
+        let rel = path.strip_prefix(&src).unwrap().display().to_string();
+        let source = fs::read_to_string(path).expect("read exact source");
+        violations.extend(unbudgeted_exact_calls(&rel, &source));
     }
-    let exact_src = fs::read_to_string(src.join("exact.rs")).expect("read exact.rs");
-    if has_pub_fn_by_value_self(&exact_src, "mean") {
-        violations.push("exact.rs: dead infallible wrapper `Exact::mean(self, ..)` reintroduced".to_string());
-    }
-    assert!(
-        violations.is_empty(),
-        "dead infallible wrappers must not be reintroduced:\n{}",
-        violations.join("\n")
-    );
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+#[test]
+fn spill_budget_gate_handles_nested_and_multiline_calls() {
+    let source = r#"
+        fn read(budget: &SpillBudget) {
+            Csum::try_of_rows(rows.map(|row| [row, row * row]),
+                None,
+            );
+            let (value, status) = (0.0, None);
+            Csum::try_of([value], Some(budget));
+            RecoveryBox::try_new(words, None);
+        }
+        #[cfg(test)]
+        fn unbounded_fixture() { Csum::try_of(rows, None); }
+    "#;
+    assert_eq!(unbudgeted_exact_calls("fixture.rs", source).len(), 2);
 }
 
 /// Independent exact `Wide` reference for `n * Σx² - (Σx)² = (n - 1) * Σx² - 2 * Σ_{i<j} x_i x_j`.
@@ -233,29 +232,102 @@ fn unanchored_variance_try_moment_matches_exact_wide_reference_across_mixed_scal
 }
 
 #[test]
-fn certified_comoment_is_sole_midpoint_certification_owner() {
+fn certified_variance_has_one_readout_owner() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let variance = prod_source(&fs::read_to_string(src.join("window/variance.rs")).expect("read variance.rs"));
-    let variance_tokens = tokenize_rust(&variance);
-    assert!(
-        variance_tokens.iter().any(|&(_, t)| t == Token::Ident("certified_comoment")),
-        "window/variance.rs must delegate scaled moment certification to exact::certified_comoment"
-    );
-    assert!(
-        !variance_tokens.iter().any(|&(_, t)| t == Token::Ident("ERR_FACTOR")),
-        "window/variance.rs must not duplicate midpoint-certification error constants"
-    );
     let mut files = Vec::new();
     collect_rs_files(&src, &mut files);
-    let mut def_count = 0usize;
+    let owner = src.join("exact/running.rs");
+    let scaled = src.join("window/variance.rs");
+    let mut certificates = Vec::new();
+    let mut readouts = Vec::new();
+    let mut certificate_calls = Vec::new();
     for path in files {
         if is_test_file(&path) {
             continue;
         }
-        let content = fs::read_to_string(&path).expect("read numeric source");
-        if has_pub_fn(&content, "certified_comoment") {
-            def_count += 1;
+        let source = prod_source(&fs::read_to_string(&path).expect("read numeric source"));
+        let tokens = tokenize_rust(&source);
+        for triple in tokens.windows(3) {
+            match triple {
+                [(_, Token::Ident("fn")), (_, Token::Ident("certified_comoment")), _] => certificates.push(path.clone()),
+                [(_, Token::Ident("fn")), (_, Token::Ident("read_certified_variance")), _] => readouts.push(path.clone()),
+                [_, (_, Token::Ident("certified_comoment")), (_, Token::Punct(b'('))] => certificate_calls.push(path.clone()),
+                _ => {}
+            }
         }
     }
-    assert_eq!(def_count, 1, "certified_comoment must have exactly one public definition");
+    assert_eq!(certificates.as_slice(), std::slice::from_ref(&owner));
+    assert_eq!(readouts.as_slice(), std::slice::from_ref(&owner));
+    certificate_calls.sort();
+    assert_eq!(certificate_calls.as_slice(), &[owner.clone(), scaled]);
+
+    let source = prod_source(&fs::read_to_string(owner).expect("read certified moment owner"));
+    let tokens = tokenize_rust(&source);
+    let body = tokens.split(|&(_, token)| token == Token::Ident("fn"))
+        .find(|item| matches!(item.first(), Some((_, Token::Ident("read_certified_variance")))))
+        .expect("readout definition");
+    for dependency in ["certified_comoment", "trusted", "recover", "variance_from_moment"] {
+        assert!(body.windows(2).any(|pair| matches!(pair,
+            [(_, Token::Ident(name)), (_, Token::Punct(b'('))] if *name == dependency
+        )), "read_certified_variance must call {dependency}");
+    }
+
+    let source = prod_source(&fs::read_to_string(src.join("window/variance.rs")).expect("read variance.rs"));
+    let tokens = tokenize_rust(&source);
+    assert!(!tokens.iter().any(|&(_, token)| token == Token::Ident("ERR_FACTOR")),
+        "midpoint error bounds belong to certified_comoment");
+}
+
+#[test]
+fn binary64_helpers_live_in_numeric_and_indicator_policy_lives_with_callers() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace crates");
+    let mut violations = Vec::new();
+    for name in ["volas-core", "volas-compute", "volas-directive", "volas-numeric"] {
+        let mut files = Vec::new();
+        collect_rs_files(&crates.join(name).join("src"), &mut files);
+        for path in files.into_iter().filter(|path| !is_test_file(path)) {
+            let raw = fs::read_to_string(&path).expect("read crate source");
+            let source = prod_source(&raw);
+            let tokens = tokenize_rust(&source);
+            if name == "volas-numeric" {
+                let indicator_docs = [
+                    "cci", "trix", "tsi", "smi", "mass index", "kcw", "ppo", "obv", "pvt", "wad", "asi",
+                ];
+                let has_indicator_doc = source.lines().filter_map(|line| line.trim_start().strip_prefix("///"))
+                    .any(|doc| {
+                        let words: Vec<_> = doc.to_ascii_lowercase()
+                            .split(|ch: char| !ch.is_ascii_alphanumeric())
+                            .filter(|word| !word.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        let normalized = format!(" {} ", words.join(" "));
+                        indicator_docs.iter().any(|indicator| normalized.contains(&format!(" {indicator} ")))
+                    });
+                if has_indicator_doc || tokens.iter().any(|(_, token)| *token == Token::Ident("TA_IS_ZERO")) {
+                    violations.push(format!("{}: indicator policy in numeric", path.display()));
+                }
+                continue;
+            }
+
+            let defines_helper = tokens.windows(3).any(|window| match window {
+                [(_, Token::Ident("struct")), (_, Token::Ident(ty)), _] => ty.starts_with("Wide"),
+                [(_, Token::Ident("fn")), (_, Token::Ident(function)), (_, Token::Punct(b'('))] =>
+                    matches!(*function, "two_sum" | "two_prod" | "fast_two_sum" | "fast_two_prod"
+                        | "binade" | "unbiased_exponent" | "fast_binade" | "fast_unbiased_exponent"),
+                _ => false,
+            });
+            let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let constants = ["1023-960", "1023-380", "1023+480", ">>52)&0x7ff"];
+            let has_exponent_constants = constants.iter().any(|&formula| {
+                compact.match_indices(formula).any(|(offset, _)| {
+                    compact.as_bytes().get(offset + formula.len())
+                        .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+                })
+            });
+            if defines_helper || has_exponent_constants {
+                violations.push(format!("{}: binary64 implementation belongs in numeric", path.display()));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
 }

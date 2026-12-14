@@ -17,14 +17,14 @@ fn every_dtype_takes_missing_placeholders_and_a_tail_write() {
     for (mut col, tail) in cols {
         col.append(&Column::na_of(col.dtype(), 2).unwrap()).unwrap();
         assert_eq!(present(&col), [true, true, false, false], "{}", col.dtype());
-        col.write_rows(2, &tail).unwrap();
+        col.write_rows(2, &tail, &volas_core::MemoryBudget::host_default()).unwrap();
         let want_last = tail.is_valid(1);
         assert_eq!(present(&col), [true, true, true, want_last], "{}", col.dtype());
-        col.write_rows(3, &tail).unwrap(); // a tail running past the end writes what fits
+        col.write_rows(3, &tail, &volas_core::MemoryBudget::host_default()).unwrap(); // a tail running past the end writes what fits
         assert_eq!(col.len(), 4);
-        assert!(col.write_rows(0, &Column::f64(vec![0.0])).is_err() == (col.dtype() != volas_core::DType::F64));
+        assert!(col.write_rows(0, &Column::f64(vec![0.0]), &volas_core::MemoryBudget::host_default()).is_err() == (col.dtype() != volas_core::DType::F64));
     }
     let mut s = Column::str(vec!["a".into(), "b".into(), "c".into()]);
-    s.write_rows(1, &Column::str(vec!["x".into()])).unwrap();
+    s.write_rows(1, &Column::str(vec!["x".into()]), &volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((s.str_at(1), s.str_at(2)), (Some("x"), Some("c"))); // later rows kept
 }

@@ -73,7 +73,7 @@ pub fn standalone_binding(frame: &DataFrame, node: &Ast, since: usize, end: usiz
 pub fn standalone_state(
     frame: &DataFrame, node: &Ast, since: usize, end: usize, words: &[f64],
 ) -> Checkpoint {
-    Checkpoint::with_state(standalone_binding(frame, node, since, end), volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(standalone_binding(frame, node, since, end), volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
@@ -81,15 +81,15 @@ pub fn rebind(frame: &LiveFrame, node: &Ast, point: Checkpoint) -> Checkpoint {
     let key = checkpoint_key(node, |name| frame.frame().column(name).ok().map(Column::dtype)).unwrap();
     let bound = frame.checkpoint_binding(key, b.options, b.history_start, b.covered.end).unwrap();
     match point.state {
-        Some(words) => Checkpoint::with_state(bound, words).unwrap(),
-        None => Checkpoint::with_raw(bound, point.raw).unwrap(),
+        Some(words) => Checkpoint::with_state_in(bound, words, &mut volas_core::MemoryBudget::host_default()).unwrap(),
+        None => Checkpoint::with_raw_in(bound, point.raw, &mut volas_core::MemoryBudget::host_default()).unwrap(),
     }
 }
 
 pub fn raw_state(
     frame: &LiveFrame, node: &Ast, since: usize, end: usize, words: &[f64],
 ) -> Checkpoint {
-    Checkpoint::with_state(binding(frame, node, since, end), volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding(frame, node, since, end), volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 pub fn install_words(
@@ -115,4 +115,38 @@ pub fn install_words(
         binding_key,
         source_binding: proof,
     }, &mut volas_core::MemoryBudget::host_default()).unwrap();
+}
+
+
+/// Mark values supplied by a fixture through the column-role transaction.
+pub fn publish_fixture(
+    live: &mut LiveFrame,
+    name: &str,
+    directive: Ast,
+    reach: volas_directive::live::Reach,
+) -> volas_core::Result<()> {
+    let Some(pos) = live.frame().column_pos(name) else { return Ok(()); };
+    live.replace_column_role(
+        pos, name, None,
+        Some((directive, reach, std::sync::Arc::from(name), Default::default())),
+        0, &mut volas_core::MemoryBudget::host_default(),
+    )
+}
+
+/// Replace the first input cell so invalidation follows the actual write path.
+pub fn write_changed_input(live: &mut LiveFrame, name: &str) -> volas_core::Result<()> {
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let source = live.frame().column(name)?;
+    if live.is_computed(name) {
+        return live.set_data_column_in(name, source.clone(), 0, &mut budget);
+    }
+    let value = match source.dtype() {
+        volas_core::DType::F64 => Column::f64(vec![if source.get_f64(0) == 0.0 { 1.0 } else { 0.0 }]),
+        volas_core::DType::F32 => Column::f32(vec![if source.get_f64(0) == 0.0 { 1.0 } else { 0.0 }]),
+        volas_core::DType::I64 => Column::i64(vec![if source.get_f64(0) == 0.0 { 1 } else { 0 }]),
+        volas_core::DType::I32 => Column::i32(vec![if source.get_f64(0) == 0.0 { 1 } else { 0 }]),
+        _ => return Err(volas_core::VolasError::DType("fixture needs numeric input".into())),
+    };
+    let col = live.frame().column_pos(name).expect("fixture input");
+    live.apply_cell_writes(vec![volas_core::CellWrite { col, rows: vec![0], values: value }], &mut budget)
 }

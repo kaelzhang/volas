@@ -119,7 +119,7 @@ fn state_at(frame: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkp
     let binding = frame
         .checkpoint_binding(name.into(), Default::default(), 0, at + 1)
         .unwrap();
-    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 #[test]
@@ -140,13 +140,12 @@ fn a_declined_anchor_directory_leaves_compaction_unpublished() {
         continuation: 0,
         history: History::Recursive,
     };
-    frame
-        .set_computed("cache", (*parse("cache").unwrap()).clone(), reach)
+    checkpoints::publish_fixture(&mut frame, "cache", (*parse("cache").unwrap()).clone(), reach)
         .unwrap();
     let points = (0..count - 1)
         .map(|at| state_at(&frame, "cache", at, vec![1.0]))
         .collect();
-    frame.keep_computed_anchors("cache", points).unwrap();
+    frame.keep_computed_anchors_in("cache", points, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let before = frame.continuation().unwrap();
 
     // The computed map reserves first, then the selected directory's workspace.
@@ -346,8 +345,7 @@ fn a_staged_invalid_checkpoint_compacts_without_replaying_the_boundary() {
         .unwrap(),
     )
     .unwrap();
-    frame
-        .set_computed(
+    checkpoints::publish_fixture(&mut frame,
             "m",
             (*parse("ema:2").unwrap()).clone(),
             Reach {
@@ -355,12 +353,11 @@ fn a_staged_invalid_checkpoint_compacts_without_replaying_the_boundary() {
                 resume: 0,
                 continuation: 1,
                 history: History::Recursive,
-            },
-        )
+            })
         .unwrap();
     let lost = VolasError::Overflow("input exceeds 2^53".into());
     frame
-        .set_computed_checkpoint("m", Err(Some(lost.clone())))
+        .set_computed_checkpoint("m", Err(Some(lost.clone())), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame
         .compact_to(2, &mut MemoryBudget::host_default())
@@ -408,7 +405,7 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
 
     let ast = (*parse("ema:2").unwrap()).clone();
     for name in ["ema_promote", "ema_lost"] {
-        frame.set_computed(name, ast.clone(), reach).unwrap();
+        checkpoints::publish_fixture(&mut frame, name, ast.clone(), reach).unwrap();
     }
     let old_promote = state_at(&frame, "ema_promote", 1, vec![1.0]);
     let pending_state = volas_compute::StateWords::from_vec_in(vec![30.0], &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -416,24 +413,22 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     let old_lost = VolasError::Value("lost history".into());
 
     frame
-        .set_computed_checkpoint("ema_promote", Ok(old_promote.clone()))
+        .set_computed_checkpoint("ema_promote", Ok(old_promote.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame
         .set_computed_pending(
             "ema_promote",
             Some(
-                Checkpoint::with_state(
+                Checkpoint::with_state_in(
                     frame
                         .checkpoint_binding("ema_promote".into(), Default::default(), 0, 4)
                         .unwrap(),
-                    pending_state,
-                )
+                    pending_state, &mut volas_core::MemoryBudget::host_default())
                 .unwrap(),
-            ),
-        )
+            ), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame
-        .set_computed_checkpoint("ema_lost", Err(Some(old_lost.clone())))
+        .set_computed_checkpoint("ema_lost", Err(Some(old_lost.clone())), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     // Start == 0 is a no-op.
@@ -644,7 +639,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
         .unwrap(),
     )
     .unwrap();
-    base.set_computed("ma", dummy_ast(), reach_win).unwrap();
+    checkpoints::publish_fixture(&mut base, "ma", dummy_ast(), reach_win).unwrap();
 
     // Slice [4..12]: origin=4, height=8, lead holds rows [0..4] (4 rows).
     let mut sub = base.slice_rows(4, 12, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -697,11 +692,9 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
         raw_frame.frame().column(n).ok().map(Column::dtype)
     })
     .unwrap();
-    raw_frame
-        .set_computed("ema_pad", ema_ast.clone(), reach_car)
+    checkpoints::publish_fixture(&mut raw_frame, "ema_pad", ema_ast.clone(), reach_car)
         .unwrap();
-    raw_frame
-        .set_computed("ema_exact", ema_ast.clone(), reach_car)
+    checkpoints::publish_fixture(&mut raw_frame, "ema_exact", ema_ast.clone(), reach_car)
         .unwrap();
     let mut cont = raw_frame.continuation().unwrap();
     cont.source_history.spans[0].rows.start = 0;
@@ -709,7 +702,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
     cont.computed[0].since = 2;
     cont.computed[0].binding_key = ema_key.clone();
     cont.computed[0].checkpoint = Some(
-        Checkpoint::with_raw(
+        Checkpoint::with_raw_in(
             CheckpointBinding {
                 key: ema_key.clone(),
                 options: Default::default(),
@@ -718,14 +711,13 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
                 covered: 2..6,
                 phase: CheckpointPhase::Closed,
             },
-            vec![("close".into(), Column::f64(vec![1.0; 4]))],
-        )
+            vec![("close".into(), Column::f64(vec![1.0; 4]))], &mut volas_core::MemoryBudget::host_default())
         .unwrap(),
     );
     cont.computed[1].since = 0;
     cont.computed[1].binding_key = ema_key.clone();
     cont.computed[1].checkpoint = Some(
-        Checkpoint::with_raw(
+        Checkpoint::with_raw_in(
             CheckpointBinding {
                 key: ema_key,
                 options: Default::default(),
@@ -734,8 +726,7 @@ fn lead_before_bytes_covers_older_lead_missing_cols_and_raw_checkpoints() {
                 covered: 0..6,
                 phase: CheckpointPhase::Closed,
             },
-            vec![("tag".into(), Column::str(vec!["p".into(); 6]))],
-        )
+            vec![("tag".into(), Column::str(vec!["p".into(); 6]))], &mut volas_core::MemoryBudget::host_default())
         .unwrap(),
     );
     let mut restored = LiveFrame::new(

@@ -190,7 +190,7 @@ impl Direction {
                 if self.lag.len() == self.lag.capacity() {
                     let needed = self.lag.len() + 1;
                     let admitted =
-                        workspace.remaining_for(1, 0).unwrap_or(0) / Self::lag_bytes(1);
+                        workspace.remaining_for(1, 0)? / Self::lag_bytes(1);
                     let admitted = usize::try_from(admitted).unwrap_or(usize::MAX);
                     let capacity = self
                         .lag
@@ -495,8 +495,8 @@ mod tests {
     fn directional_decode_rejects_corrupt_core_without_panicking() {
         let (codec, mut words) = capture_directional_words(DirectionalLine::Adx, 3, 8);
         words[HEADER] = f64::NAN;
-        let mut budget = MemoryBudget::host_default();
-        let err = codec.decode_state(&words, &mut budget).err();
+        let budget = MemoryBudget::host_default();
+        let err = codec.restore(&words, &budget.workspace("indicator checkpoint")).err();
         assert!(matches!(err, Some(VolasError::Value(_))));
     }
 
@@ -513,9 +513,9 @@ mod tests {
         // 1. Invalid rating position word must return Err instead of panicking in .expect.
         let mut bad_pos = valid.clone();
         bad_pos[lag_start + COUNT] = -1.0;
-        let mut budget = MemoryBudget::host_default();
+        let budget = MemoryBudget::host_default();
         assert!(matches!(
-            codec.decode_state(&bad_pos, &mut budget),
+            codec.restore(&bad_pos, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
@@ -523,7 +523,7 @@ mod tests {
         let mut truncated = valid[..lag_start + COUNT].to_vec();
         write_integer(0, &mut truncated[lag_start..lag_start + COUNT]);
         assert!(matches!(
-            codec.decode_state(&truncated, &mut budget),
+            codec.restore(&truncated, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
@@ -531,7 +531,7 @@ mod tests {
         let mut bad_count = valid.clone();
         write_integer(count - 1, &mut bad_count[lag_start..lag_start + COUNT]);
         assert!(matches!(
-            codec.decode_state(&bad_count, &mut budget),
+            codec.restore(&bad_count, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
@@ -539,7 +539,7 @@ mod tests {
         let mut non_mono = valid.clone();
         non_mono[lag_start + COUNT + 1] = non_mono[lag_start + COUNT];
         assert!(matches!(
-            codec.decode_state(&non_mono, &mut budget),
+            codec.restore(&non_mono, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
@@ -547,7 +547,7 @@ mod tests {
         let mut bad_latest = valid.clone();
         bad_latest[lag_start + COUNT + 2 * count - 1] += 1.0;
         assert!(matches!(
-            codec.decode_state(&bad_latest, &mut budget),
+            codec.restore(&bad_latest, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
@@ -555,11 +555,11 @@ mod tests {
         let mut bad_bitmap = valid.clone();
         *bad_bitmap.last_mut().unwrap() = 0.0;
         assert!(matches!(
-            codec.decode_state(&bad_bitmap, &mut budget),
+            codec.restore(&bad_bitmap, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
         // Sanity: valid checkpoint still decodes cleanly.
-        assert!(codec.decode_state(&valid, &mut budget).is_ok());
+        assert!(codec.restore(&valid, &budget.workspace("indicator checkpoint")).is_ok());
     }
 }

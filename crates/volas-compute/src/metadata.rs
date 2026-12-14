@@ -10,7 +10,8 @@ pub use crate::raw::indicators::{
 };
 
 #[doc(hidden)]
-pub use crate::raw::indicators::{ema, ma};
+pub use crate::raw::indicators::ema;
+pub use crate::raw::kernels::sma_pass;
 
 /// Upper-bound scratch bytes required to evaluate `kernel` over `rows` rows.
 ///

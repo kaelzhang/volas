@@ -72,6 +72,10 @@ impl Bitmap {
         }
     }
 
+    fn tail_bytes(&self) -> u128 {
+        if self.full.len() < words_for(self.len) { size_of::<u64>() as u128 } else { 0 }
+    }
+
     /// Buffer range and spare needed to grow after moving the final word inline.
     fn growth_range(&self, total: usize) -> Option<(usize, usize)> {
         let prefix = if self.len.is_multiple_of(64) {
@@ -386,7 +390,14 @@ impl Validity {
 
     pub(crate) fn allocated_bytes(&self) -> u128 {
         self.packed().map_or(0, |bitmap| {
-            bitmap.full.allocated_bytes() + size_of::<u64>() as u128
+            bitmap.full.allocated_bytes() + bitmap.tail_bytes()
+        })
+    }
+
+    /// Physical owners of the inline word and the heap-backed full words.
+    pub(crate) fn resident_words(&self) -> Option<(usize, &Buffer<u64>, u128, bool)> {
+        self.packed().map(|bitmap| {
+            (Arc::as_ptr(bitmap) as usize, &bitmap.full, bitmap.tail_bytes(), Arc::strong_count(bitmap) > 1)
         })
     }
 
@@ -585,7 +596,8 @@ impl Validity {
         if self.is_unmasked_storage() && !missing {
             return Ok(0);
         }
-        let total = len.checked_add(added).ok_or_else(crate::materialization::capacity_error)?;
+        let total = len.checked_add(added)
+            .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed() {
             let Some((from, add)) = arc.growth_range(total) else { return Ok(0); };
@@ -620,7 +632,8 @@ impl Validity {
             let cur = arc.full.len();
             let word = (from / 64).min(cur);
             if cloned || Arc::strong_count(arc) > 1 {
-                return arc.full.growth_bytes_after_clone(word, 0);
+                return arc.full.growth_bytes_after_clone(word, 0)
+                    .map(|bytes| bytes + arc.tail_bytes());
             }
             return arc.full.growth_bytes(word, 0);
         }
@@ -677,6 +690,9 @@ impl Validity {
         }
         if let Some(arc) = self.packed_mut() {
             let word = (from / 64).min(arc.full.len());
+            if Arc::strong_count(arc) > 1 {
+                admitted.claim_external(slot, arc.tail_bytes());
+            }
             let bitmap = Arc::make_mut(arc);
             bitmap.full.try_reserve_from_admitted(word, 0, admitted, slot)?;
             return Ok(None);
@@ -729,7 +745,8 @@ impl Validity {
         slot: crate::PlanSlot,
     ) -> Result<()> {
         if self.is_unmasked_storage() && !missing { return Ok(()); }
-        let total = len.checked_add(added).ok_or_else(crate::materialization::capacity_error)?;
+        let total = len.checked_add(added)
+            .ok_or_else(|| crate::materialization::capacity_overflow("validity words"))?;
         let full = words_for(total).saturating_sub(1);
         if let Some(arc) = self.packed_mut() {
             let bitmap = Arc::make_mut(arc);

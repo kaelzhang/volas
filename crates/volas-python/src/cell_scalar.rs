@@ -158,12 +158,6 @@ impl<'a, 'py> CellScalar<'a, 'py> {
         matches!(self.source, Source::Missing | Source::MissingInstant)
     }
 
-    /// Whether this scalar is a floating-point NaN (used when a pandas `object` container
-    /// spells missing cells as `float('nan')`).
-    pub(crate) fn is_float_nan(&self) -> bool {
-        matches!(self.source, Source::Float(x) if x.is_nan())
-    }
-
     /// A NaT: missing, and of the datetime kind when a list infers its dtype.
     pub(crate) fn is_missing_instant(&self) -> bool {
         self.source == Source::MissingInstant

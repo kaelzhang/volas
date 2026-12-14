@@ -201,7 +201,7 @@ impl Column {
     /// dtype (else a [`VolasError::DType`] error). Backs a cached directive's tail
     /// write after a refresh. A `str` tail is rewritten by rebuilding from `from`.
     #[doc(hidden)]
-    pub fn write_rows(&mut self, from: usize, src: &Column) -> Result<()> {
+    pub fn write_rows(&mut self, from: usize, src: &Column, budget: &crate::MemoryBudget) -> Result<()> {
         let n = self.len();
         crate::bounds::check_start(from, n, "column write start")?;
         if self.dtype() != src.dtype() {
@@ -221,6 +221,20 @@ impl Column {
             }
         };
         if let (ColumnValues::Str(a), ColumnValues::Str(b)) = (&mut self.data, &src.data) {
+            let replaced = a.slice_payload_bytes(from, from + k);
+            let incoming = b.slice_payload_bytes(0, k);
+            let payload_bytes = a.slice_payload_bytes(0, n) - replaced + incoming;
+            let output = crate::BufferKind::StrColumn {
+                rows: n,
+                spare_rows: 0,
+                payload_bytes,
+                spare_bytes: 0,
+                validity: crate::ValiditySpec::None,
+            };
+            let validity = self.validity.scatter_growth_bytes(n, from, src.has_missing())?;
+            let bytes = output.bytes().checked_add(validity)
+                .ok_or_else(|| crate::materialization::capacity_overflow("cached string scatter"))?;
+            budget.check_transient(k, bytes, "cached string scatter")?;
             let rebuilt = StrBuffer::try_from_slices((0..n).map(|i| {
                 if i >= from && i < from + k {
                     b.get(i - from)

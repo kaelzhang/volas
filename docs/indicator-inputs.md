@@ -134,94 +134,58 @@ denominator, it uses the original bars to retain fractional parts of subnormal
 typical prices. Long windows center their power, product or ordered prefix
 sums before rounding.
 
-`var`, `stddev`, `boll`, `hv`, `correl`, `beta` and the `linearreg` family take each
-window's spread from **shifted data**; the window API's `var()` / `std()` / `sem()` from
-**exact sums of squares** (see [Why two methods](#why-two-methods) below). The
-one-pass raw moments `Σx²/n − (Σx/n)²` (TA-Lib's) cancel catastrophically when a
-window's level dwarfs its spread: at a price of `12345.67` a variance of `1e-12` reads
-`0`, a variance can go negative, a regression slope of `1e-9` per bar is off by `6e-4`,
-a correlation exceeds `1`, and a flat window's correlation can read `-1`.
+The variance and deviation used by `var`, `stddev`, `boll`, `hv`, the
+Bollinger band in `ttm_squeeze`, and the window API's `var()`, `std()`, and
+`sem()` come from **unshifted exact sums of squares** and a certified readout.
+`correl` also uses unshifted sums, including the paired products for its cross
+moment. Ordinary float64 raw moments `Σx²/n − (Σx/n)²` can lose the spread
+when the window's level dwarfs it. For example, at a price of `12345.67` a
+variance of `1e-12` can round to zero in that calculation.
 
-volas subtracts a **shift** `K` that lies inside the window from every value before
-squaring: `d = x − K`, and the centred sum of squares is `C = Σd² − (Σd)²/n`. `K` is the
-value at the window's anchor row — the row whose absolute position is a multiple of the
-window length (any `W` consecutive rows hold exactly one; where a new anchor enters, the
-sums are rebuilt from the window's own rows with its value — `O(W)` once per `W` rows).
-It is a function of the absolute position alone, so the full computation, a resume, a
-live append, a slice and a bounded frame all shift by the same value and agree bit for
-bit. `Σx` stays an exact sum (so `boll`'s middle band is `ma`'s exact mean), `Σd²` is
-the exact sum of the rounded squares, and `Σd` is taken from `Σx`'s exact value less
-the exact product `n·K`. The `linearreg` family (`linearreg`, `linearreg_slope`,
-`linearreg_intercept`, `linearreg_angle`, `tsf`; `period` must be `>= 2`) slides
-the exact sums `Σy` and `Σ age·y` (the
-weighted terms are exact products, so no shift is needed to keep them exact) and reads
-them on the data shifted by the same anchor value `K`: `Σd = Σy − n·K` and `Σ age·d =
-Σ age·y − K·Σage` from their exact words, then `m = (n·Σ age·d − Σage·Σd) / divisor`
-and the intercept `K + (Σd − m·Σage) / n`.
+`beta` centers returns using a block anchor tied to absolute row position.
+In a dense window of length `W`, the anchor row's absolute position is a
+multiple of `W`. When the anchor changes, `beta` rebuilds its shifted product
+sums in `O(W)`, once per `W` rows. It sums the rounded shifted squares and
+cross products and computes each sum of deviations as `Σx − n·K` from the
+unshifted sum of returns.
 
-**Accuracy.** Let `u = 2⁻⁵³`, `n` the window's rows, `R` its range (max − min), `C*` its
-exact centred sum of squares, and assume no deviation, square or product underflows
-(every nonzero one is at least `2⁻¹⁰²²` in magnitude; deviations of normal-range prices
-are far from that). Every `|x − K| ≤ R` and `|Σd| ≤ n·R`. Rounding each deviation and
-each square costs at most `3u·d²`, the exact sum of the squares is rounded once (`u`),
-and `Σd` is within `2u·|Σd| + 4u²·n·|K|` of exact; squaring and dividing it adds `2u`.
-So the computed `C` is within `10·u·n·R² + 8u²·n·|K|·R + u·|C|` of `C*`. Two distinct
-doubles near `K` differ by at least `u·|K|` (a double's spacing exceeds `u` times its
-magnitude), so `u·|K| ≤ R`, and a window spanning `R` has `C* ≥ R²/2`; hence
-
-- a variance is within **`(36·n + 2)·2⁻⁵³` relative** of the exact one (a standard
-  deviation within half that, plus its square root's rounding) — `≈ 8e-14` for `n =
-  20`, whatever the level;
-- a correlation is within `(72·n + 6)·2⁻⁵³` absolute of the exact one (its covariance
-  is bounded the same way against `sqrt(Cxx·Cyy)`), and is clamped to `[-1, 1]`
-  (Cauchy–Schwarz can only be overshot by that rounding);
-- a regression slope `m` is within `90·2⁻⁵³·R/(n + 1) + 2⁻⁵³·|m|` absolute of the exact
-  one (each shifted sum within `6u` of its bound — `n·R`, `Σage·R` — the numerator
-  within `15u·n·Σage·R`, the divisor `n²(n² − 1)/12`);
-- a **flat window** has every `d = 0` and `Σd = 0` exactly: its variance, deviation and
-  slope are exactly `0`.
+The `linearreg` family (`linearreg`, `linearreg_slope`, `linearreg_intercept`,
+`linearreg_angle`, `tsf`; period at least two) slides exact sums of `y` and
+`age·y`. It projects the fitted line from those exact sums, with wide recovery
+when the two-word sums leave their exact range. Supply the true absolute row
+position as `origin` when computing a slice or restoring a checkpoint.
 
 ### Values whose squares leave the float range
 
-The bounds above assume no square or product under- or overflows. Finite inputs can
-break that although the statistic itself is an ordinary number: the squares of values
-beyond `1.3e154` overflow, those of deviations below `1.5e-162` underflow to zero, and
-the sum of two values near `1.8e308` overflows while their mean does not. One rule
-covers every such window, on every path (full computation, resume, live append):
+Finite inputs can have squares that overflow or underflow even when the
+statistic fits in float64. The unshifted moment readout recovers with exact
+sums in scaled or extended-exponent units when it cannot certify the narrow
+calculation. A standard deviation can take its square root before projecting
+back to float64, which can preserve a representable result even when the
+variance itself rounds to infinity or zero.
 
-- a reading is **trusted** while the centred sum of squares it comes from lies in
-  `[2⁻⁹⁶⁰, +inf)` — every square was then formed with its full precision, or is too
-  small beside the sum to matter. The clean-data pass keeps its arithmetic and only
-  follows the least such sum it read; when one was below the range (a constant
-  window's zero, or squares that underflowed) its readings stand if every input is
-  zero or of a magnitude in `[2⁻³⁸⁰, 2⁴⁸⁰]` — checked once — and else the careful pass
-  runs, which settles each window;
-- a moment below that belongs to a **constant window** (exactly `0`, as before) or to a
-  window whose deviations are too small to square. A window whose anchor value is at
-  least `2⁻³⁸⁰` in magnitude cannot hold a smaller nonzero deviation, so it is constant;
-  any other is told by its own rows (followed row by row, amortized `O(1)`);
-- the remaining dispersion windows are computed from their own rows scaled
-  by a power of two. Linear regression and CORREL use the ordinary formula on
-  the scaled rows when scaling preserves the inputs and the signed result
-  resolves at the working precision. When scaling or cancellation would lose
-  small terms, recovery uses the original inputs in a wide-exponent expansion.
-  Weighted means, BETA, and both window and whole-column skewness use such
-  expansions whenever cancellation or scaling makes rounded moments unreliable.
-  BETA uses the shifted x sum of squares and an upper bound on the shifted y
-  sum of squares to bound the absolute shifted products and centring correction.
-  A carried bound that cannot resolve the moment is tightened from the current
-  window. A cross moment within the combined bound times
-  128u is recomputed from the window's returns, with both centred moments held
-  in exact expansions until the ratio is rounded. Where a price quotient
-  overflows, recovery carries its three-word quotient expansion alongside a
-  rigorous bound on the remaining division error through the centred moments or
-  weighted sum. Whenever cancellation or a near-tie leaves the final float64
-  rounding undetermined, it evaluates the exact rational result from the
-  original finite binary inputs over a common denominator and rounds once to
-  float64. BETA, Coppock, KST, the Relative Vigor signal, EMV and CMF all share
-  this exact quotient-sum recovery. Division of an expansion uses a compensated
-  quotient estimate and an exact remainder comparison to round it in a fixed
-  number of steps.
+Linear regression and CORREL use the ordinary formula on scaled rows when
+scaling preserves the inputs and the signed result resolves at the working
+precision. When scaling or cancellation would lose small terms, recovery uses
+the original inputs in a wide-exponent expansion. Weighted means, BETA, and
+both window and whole-column skewness use such expansions whenever
+cancellation or scaling makes rounded moments unreliable.
+
+BETA uses the shifted x sum of squares and an upper bound on the shifted y
+sum of squares to bound the absolute shifted products and centring correction.
+A carried bound that cannot resolve the moment is tightened from the current
+window. A cross moment within the combined bound times `128·2⁻⁵³` is
+recomputed from the window's returns, with both centred moments held
+in exact expansions until the ratio is rounded. Where a price quotient
+overflows, recovery carries its three-word quotient expansion alongside a
+rigorous bound on the remaining division error through the centred moments or
+weighted sum. Whenever cancellation or a near-tie leaves the final float64
+rounding undetermined, it evaluates the exact rational result from the
+original finite binary inputs over a common denominator and rounds once to
+float64. BETA, Coppock, KST, the Relative Vigor signal, EMV and CMF all share
+this exact quotient-sum recovery. Division of an expansion uses a compensated
+quotient estimate and an exact remainder comparison to round it in a fixed
+number of steps.
 
 So `ma`, `wma`, `trima`, `cci`, `boll` / `bbw`, `stddev`, `var`, `correl`, `beta` and the
 `linearreg` family return, for prices near `1e-200` or `1e200`, the ordinary result
@@ -463,23 +427,20 @@ exact zero test agrees with TA-Lib's wherever a guarded quantity is zero or at l
 
 ### Why two methods
 
-A directive kernel is resumed from carried
-state and refreshed live, so it must reach a window by the same arithmetic on every path;
-the absolute row position is already part of that state (it is what a bounded frame or
-a slice keeps), and shifting by the anchor-row value costs no more than the raw moments.
-The window API (`rolling` / `expanding` `var()` / `std()` / `sem()`) is a stateless
-snapshot whose contract is that a window's value depends on its values alone — the same
-for a series, a slice of it, a bounded frame or a fresh series of those rows — so it
-cannot shift by a value chosen by absolute position. It keeps exact `Σx` and an exact
-`Σx²` (each square split into its rounded value and its rounding error, summed apart)
-and forms `n·Σx² − (Σx)²` from their canonical words: rounded once by FMA with the
-low-order terms added, or, within `2⁻⁴⁰` of cancellation, summed exactly. That is within
-an ulp or two of the exact variance, exactly `0` for a constant window, and a function of
-the window's values only; amortized O(n) across both ordinary and extreme-magnitude inputs
-(ordinary windows run in one sliding pass; windows whose sums leave the trusted range
-either prove constant in amortized O(1) or hand off to segment-amortized scaled / wide
-sliding sums that rebuild at most once per window length, or doubling segments for
-expanding windows).
+The window API and the second-moment indicators accumulate the values and
+products in their original units. The ordinary path splits each square or
+cross product into its rounded value and rounding error. It combines the
+sums for `n·Σx² − (Σx)²` or `n·Σxy − Σx·Σy` with fused multiply-add and
+checks whether the error bound certifies the rounded moment. When that
+check fails, recovery reads the moment from exact sums. This makes the
+second-moment readout depend on the participating values alone, whether
+they come from a full computation, a resume, a live append, a slice, or a
+bounded frame. A constant window has exactly zero variance, and
+Bollinger's middle band uses the same exact mean as `ma`.
+
+`beta` shifts by the anchor value `K` chosen from the absolute row position.
+The absolute starting row (`origin`) is part of its input contract and aligns
+the anchor across a full computation, resume, live append and bounded slice.
 
 A window with a constant series (zero variance, tested exactly) has `correl` and `beta`
 `0` — TA-Lib's result there, which TA-Lib reaches through an absolute `1e-14` threshold

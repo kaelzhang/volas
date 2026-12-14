@@ -52,6 +52,9 @@ pub(crate) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_cor
     crate::exec::validate_clocks(df, node.node())?;
     let end = end.min(df.height());
     if end == 0 || !super::states::can_carry_prefix(node, df.options(), Some(end)) { return Ok(None); }
+    if super::chain::chained(node) {
+        return super::chain::capture(df, node, end);
+    }
     let plan = super::plan::DirectiveExecPlan::prepare(
         Some(df),
         node,
@@ -61,9 +64,6 @@ pub(crate) fn capture_prefix(df: Frame<'_>, node: &Ast, end: usize) -> volas_cor
         0,
     );
     df.storage().check(end, plan.peak_bytes())?;
-    if super::chain::chained(node) {
-        return super::chain::capture(df, node, end);
-    }
     let crate::types::Continuation::Own(cmd) = node.continuation() else { return Ok(None); };
     let cmd = super::bound(cmd);
     let ops = Operands::rows(df, cmd.series, 0, end);

@@ -318,16 +318,16 @@ fn recursive_ppo_declines_extreme_positions_without_panicking() {
         assert!(all_missing(&values2, 2), "matype {matype}: {values2:?}");
 
         // State capture at extreme positions must decline, for both finite and missing inputs.
-        assert!(ppo_id.state(&[1e-300], usize::MAX).is_none(), "matype {matype}: state finite at usize::MAX");
-        assert!(ppo_pair.state(&[f64::NAN; 20], usize::MAX - 19).is_none(), "matype {matype}: state missing at usize::MAX");
+        assert!(ppo_id.state(&[1e-300], usize::MAX, &crate::raw::codec_test_support::workspace()).unwrap().is_none(), "matype {matype}: state finite at usize::MAX");
+        assert!(ppo_pair.state(&[f64::NAN; 20], usize::MAX - 19, &crate::raw::codec_test_support::workspace()).unwrap().is_none(), "matype {matype}: state missing at usize::MAX");
 
         // Step at usize::MAX must decline unconditionally (finite AND missing inputs), leaving next untouched.
         let seed: Vec<f64> = (0..40).map(|i| 10.0 + (i % 5) as f64).collect();
         for ppo in [ppo_id, ppo_pair] {
-            let state = ppo.state(&seed, 0).unwrap();
+            let state = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
             for input in [1.0, 1e-300, f64::NAN, f64::INFINITY] {
                 let mut next = vec![42.0; state.len()];
-                assert_eq!(ppo.step(input, usize::MAX, &state, &mut next), None,
+                assert_eq!(ppo.step(input, usize::MAX, &state, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap(), None,
                     "matype {matype}: step({input}, usize::MAX) should decline");
                 assert_eq!(next, vec![42.0; state.len()],
                     "matype {matype}: step({input}, usize::MAX) mutated next");

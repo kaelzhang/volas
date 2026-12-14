@@ -30,15 +30,6 @@ fn range_f64_frame(name: &str, rows: usize) -> DataFrame {
     DataFrame::new(vec![name.into()], vec![Column::f64(vec![1.0; rows])], None).unwrap()
 }
 
-fn range_utf8_frame(name: &str, rows: usize) -> DataFrame {
-    DataFrame::new(
-        vec![name.into()],
-        vec![Column::str(vec!["bad".to_string(); rows])],
-        None,
-    )
-    .unwrap()
-}
-
 fn assert_same_error(case: &str, empty_res: Result<(), VolasError>, non_empty_res: Result<(), VolasError>) {
     let empty_err = empty_res.unwrap_err_or_panic(case, "empty");
     let non_empty_err = non_empty_res.unwrap_err_or_panic(case, "non-empty");
@@ -62,12 +53,15 @@ impl<T> UnwrapErrCase for Result<T, VolasError> {
 }
 
 fn make_unseeded() -> FormingBar {
-    FormingBar::from_cumulated(TF, AggSpec::ohlcv(), None, None).unwrap()
+    let mut open = make_open();
+    open.follow(None, None, None, &mut MemoryBudget::host_default()).unwrap();
+    assert!(open.raw_bars_or_seed().is_none());
+    open
 }
 
 fn make_empty_seed() -> FormingBar {
     let seed = f64_frame("volume", &[], Tz::Utc);
-    FormingBar::from_cumulated(TF, AggSpec::ohlcv(), None, Some(seed)).unwrap()
+    FormingBar::from_cumulated(TF, AggSpec::ohlcv(), &seed, &mut MemoryBudget::host_default()).unwrap()
 }
 
 fn make_open() -> FormingBar {
@@ -180,15 +174,15 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
         );
     }
 
-    // 7. FormingBar::from_cumulated (open_bars = Some)
+    // 7. FormingBar::from_cumulated admits open bars and empty raw seeds
     for (label, empty_df, non_empty_df) in [
         ("open_bars utf8 volume", &empty_utf8_vol, &one_utf8_vol),
         ("open_bars range index", &empty_range, &one_range),
     ] {
         assert_same_error(
             &format!("FormingBar::from_cumulated({label})"),
-            FormingBar::from_cumulated(TF, spec.clone(), Some(empty_df.clone()), None).map(|_| ()),
-            FormingBar::from_cumulated(TF, spec.clone(), Some(non_empty_df.clone()), None).map(|_| ()),
+            FormingBar::from_cumulated(TF, spec.clone(), empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
+            FormingBar::from_cumulated(TF, spec.clone(), non_empty_df, &mut MemoryBudget::host_default()).map(|_| ()),
         );
     }
 
@@ -197,23 +191,23 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
     let on_grid_utf8 = utf8_frame("volume", &[t0], Tz::Utc);
     assert_same_error(
         "FormingBar::seeded(utf8 volume)",
-        FormingBar::seeded(TF, spec.clone(), &empty_utf8_vol).map(|_| ()),
-        FormingBar::seeded(TF, spec.clone(), &on_grid_utf8).map(|_| ()),
+        FormingBar::seeded(TF, spec.clone(), &empty_utf8_vol, &mut MemoryBudget::host_default()).map(|_| ()),
+        FormingBar::seeded(TF, spec.clone(), &on_grid_utf8, &mut MemoryBudget::host_default()).map(|_| ()),
     );
     assert_same_error(
         "FormingBar::seeded(range index)",
-        FormingBar::seeded(TF, spec.clone(), &empty_range).map(|_| ()),
-        FormingBar::seeded(TF, spec.clone(), &one_range).map(|_| ()),
+        FormingBar::seeded(TF, spec.clone(), &empty_range, &mut MemoryBudget::host_default()).map(|_| ()),
+        FormingBar::seeded(TF, spec.clone(), &one_range, &mut MemoryBudget::host_default()).map(|_| ()),
     );
     assert_same_error(
         "FormingBar::reseeded(utf8 volume)",
-        open_fb.reseeded(&empty_utf8_vol).map(|_| ()),
-        open_fb.reseeded(&on_grid_utf8).map(|_| ()),
+        open_fb.reseeded(&empty_utf8_vol, &mut MemoryBudget::host_default()).map(|_| ()),
+        open_fb.reseeded(&on_grid_utf8, &mut MemoryBudget::host_default()).map(|_| ()),
     );
     assert_same_error(
         "FormingBar::relabelled(utf8 volume)",
-        open_fb.relabelled(&empty_utf8_vol).map(|_| ()),
-        open_fb.relabelled(&on_grid_utf8).map(|_| ()),
+        open_fb.relabelled(&empty_utf8_vol, &mut MemoryBudget::host_default()).map(|_| ()),
+        open_fb.relabelled(&on_grid_utf8, &mut MemoryBudget::host_default()).map(|_| ()),
     );
 
     // 9. FormingBar::fold_batch / fold_batch_checked / fold_batch_into across all 3 states
@@ -344,49 +338,29 @@ fn table_empty_and_non_empty_bad_inputs_match_across_volas_time() {
     );
     assert_same_error(
         "FormingBar::from_restored(utf8 volume)",
-        FormingBar::from_restored(&empty_utf8_vol, TF, spec.clone(), None, Some(empty_utf8_vol.clone()))
+        FormingBar::from_restored(TF, spec.clone(), empty_utf8_vol.clone(), t0, &mut MemoryBudget::host_default())
             .map(|_| ()),
-        FormingBar::from_restored(&on_grid_utf8, TF, spec.clone(), Some(on_grid_utf8.clone()), None)
+        FormingBar::from_restored(TF, spec.clone(), on_grid_utf8.clone(), t0, &mut MemoryBudget::host_default())
             .map(|_| ()),
     );
 }
 
 #[test]
-fn from_cumulated_validates_empty_raw_seed_and_mutual_exclusion() {
+fn from_cumulated_rejects_invalid_empty_raw_schemas() {
     let spec = AggSpec::ohlcv();
-    let t0 = ts("2024-01-01 00:00:00");
 
     // Bad dtype on empty_raw_seed -> DType
     let bad_dtype_seed = utf8_frame("volume", &[], Tz::Utc);
-    let err = FormingBar::from_cumulated(TF, spec.clone(), None, Some(bad_dtype_seed))
+    let err = FormingBar::from_cumulated(TF, spec.clone(), &bad_dtype_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("utf8 volume empty_raw_seed must be rejected");
     assert!(matches!(err, VolasError::DType(_)), "expected DType, got {err:?}");
 
     // Non-DatetimeIndex on empty_raw_seed -> Value
     let bad_index_seed = range_f64_frame("volume", 0);
-    let err = FormingBar::from_cumulated(TF, spec.clone(), None, Some(bad_index_seed))
+    let err = FormingBar::from_cumulated(TF, spec.clone(), &bad_index_seed, &mut MemoryBudget::host_default())
         .err()
         .expect("range-indexed empty_raw_seed must be rejected");
     assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err:?}");
 
-    // Non-empty frame passed as empty_raw_seed -> Value (and bad dtype + non-empty -> DType)
-    let non_empty_seed = f64_frame("volume", &[t0], Tz::Utc);
-    let err = FormingBar::from_cumulated(TF, spec.clone(), None, Some(non_empty_seed.clone()))
-        .err()
-        .expect("non-empty empty_raw_seed must be rejected");
-    assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err:?}");
-
-    let non_empty_bad_seed = range_utf8_frame("volume", 1);
-    assert!(
-        FormingBar::from_cumulated(TF, spec.clone(), None, Some(non_empty_bad_seed)).is_err(),
-        "non-empty range-indexed utf8 empty_raw_seed must be rejected"
-    );
-
-    // Both open_bars and empty_raw_seed -> Value
-    let valid_seed = f64_frame("volume", &[], Tz::Utc);
-    let err = FormingBar::from_cumulated(TF, spec, Some(non_empty_seed), Some(valid_seed))
-        .err()
-        .expect("both open_bars and empty_raw_seed must be rejected");
-    assert!(matches!(err, VolasError::Value(_)), "expected Value, got {err:?}");
 }

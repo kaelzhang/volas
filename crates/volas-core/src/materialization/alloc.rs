@@ -86,21 +86,12 @@ impl AdmittedWorkspace {
         Ok(self.capacity() - live_bytes)
     }
 
-    /// Build a [`crate::VolasError::Memory`] reporting this workspace's true budget
-    /// limit and cap source when a spill allocation of `requested_bytes` cannot fit.
+    /// Report the caller's cap when a spill cannot fit the admitted workspace.
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
-    pub fn over_budget_for_spill(&self, role: &str, requested_bytes: u128) -> crate::VolasError {
-        let budget =
-            super::MemoryBudget::from_derived(self.parent_limit, self.capacity(), self.cap_source);
-        let used = self.parent_limit.saturating_sub(self.capacity());
-        let total = used.saturating_add(requested_bytes);
-        if total > self.parent_limit {
-            budget.over_limit(1, role, total)
-        } else {
-            budget.spill_over_budget_str(1, role)
-        }
+    pub fn over_budget_for_spill(&self, role: &str, _requested_bytes: u128) -> crate::VolasError {
+        self.cap_source.workspace_exhausted(1, role)
     }
 
     pub(super) fn state_capacity(
@@ -142,19 +133,11 @@ impl AdmittedWorkspace {
 
     /// Check a concurrent allocation against this workspace's admitted capacity.
     pub fn check(&self, count: usize, bytes: u128) -> Result<()> {
-        let Some(remaining) = self.remaining else {
-            let derived = super::MemoryBudget::from_derived(self.parent_limit, 0, self.cap_source);
-            derived.check_transient(count, bytes.max(1), self.role)?;
-            return Err(derived.spill_over_budget_str(count, self.role));
-        };
-        let capacity = u128::from(remaining);
-        if bytes > capacity {
-            let derived =
-                super::MemoryBudget::from_derived(self.parent_limit, capacity, self.cap_source);
-            derived.check_transient(count, bytes, self.role)?;
-            return Err(derived.spill_over_budget_str(count, self.role));
+        if self.remaining.is_some_and(|remaining| bytes <= u128::from(remaining)) {
+            Ok(())
+        } else {
+            Err(self.cap_source.workspace_exhausted(count, self.role))
         }
-        Ok(())
     }
 
     /// Reserve a buffer with its sibling buffers still live in the workspace.
@@ -329,7 +312,7 @@ impl AdmittedPlan {
         )
         .expect("admitted within host memory");
         let state_capacity = super::state::StateShare::try_new(
-            super::state::Capacity::new(capacity, 0, self.parent_limit, self.cap_source),
+            super::state::Capacity::new(capacity, 0, self.parent_limit, self.cap_source, false),
             None,
             self.role,
         )?;
@@ -408,10 +391,19 @@ impl AdmittedPlan {
         }
     }
 
+    /// Redeem a state slot backed by a single-use RAII credit. Use a transient
+    /// plan slot for its peak so the returned owner supplies the persistent charge.
     #[doc(hidden)]
-    pub fn share<T>(&mut self, slot: PlanSlot, value: T) -> Result<super::state::StateShare<T>> {
-        self.charge_slot(slot, super::state::share_bytes::<T>() as u128);
-        super::state::StateShare::try_new(value, None, self.role)
+    pub fn share<T>(
+        &mut self,
+        slot: PlanSlot,
+        value: T,
+        credit: super::StateCredit,
+    ) -> Result<super::state::StateShare<T>> {
+        let bytes = super::state::share_bytes::<T>();
+        let charge = credit.into_charge(bytes as u64)?;
+        self.charge_slot(slot, bytes as u128);
+        super::state::StateShare::try_new(value, Some(charge), self.role)
     }
 
     /// Redeem a fixed-width `Vec<T>` with exact capacity `capacity`.

@@ -1,4 +1,8 @@
 //! Failed reservations are ordinary errors before any logical frame publication.
+#[path = "support/replacement_row.rs"]
+mod replacement_row;
+use replacement_row::append_replacement;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
@@ -109,12 +113,12 @@ fn replacement_reserves_later_string_payload_before_the_first_value_write() {
     let source = DataFrame::new(vec!["x".into(), "s".into()], vec![Column::f64(vec![2.]), Column::str(vec!["b".repeat(65536)])], None).unwrap();
     let before = target.clone();
     FAIL_LARGE.with(|n| n.set(1));
-    let result = target.replace_last_row(&source, 0);
+    let result = append_replacement(&mut target, &source, 0);
     FAIL_LARGE.with(|n| n.set(0));
     assert!(matches!(result, Err(VolasError::Memory(_))));
     assert!(target.equals(&before));
     assert!(Arc::ptr_eq(target.index(), before.index()));
-    target.replace_last_row(&source, 0).unwrap();
+    append_replacement(&mut target, &source, 0).unwrap();
     assert_eq!(target.column("x").unwrap().get_f64(0), 2.);
     assert_eq!(target.column("s").unwrap().str_at(0).unwrap().len(), 65536);
 }
@@ -141,7 +145,7 @@ fn last_string_replacement_reserves_only_its_net_payload_growth() {
     let source = DataFrame::new(vec!["s".into()], vec![Column::str(vec!["b".repeat(2048)])], None).unwrap();
     let snapshot = target.series("s").unwrap();
     start_recording();
-    let result = target.replace_last_row(&source, 0);
+    let result = append_replacement(&mut target, &source, 0);
     let (_, largest) = stop_recording();
     result.unwrap();
     assert!(largest <= 65536, "a replacement that fits the original payload reserved {largest} bytes");

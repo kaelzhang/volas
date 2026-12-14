@@ -59,7 +59,7 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
 
     // Row 5: open the ring on the fixed-width endpoint and advance with `encode_twice`.
     let mut layouts = [RingLayout::default()];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
     let mut state_ws = StateWorkspace::admit_host("ring snapshot state", 0, required * 2).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
@@ -69,7 +69,7 @@ fn production_encoder_accepts_the_same_ring_snapshot_twice() {
         .unwrap()
         .unwrap();
 
-    let next_words = codec.max_state_words().unwrap();
+    let next_words = codec.state_words_for_prefix(usize::MAX).unwrap();
     let resident = ring.allocated_bytes();
     {
         let mut step = ring.step(RingRow::Last, next_words);

@@ -38,12 +38,12 @@ fn keep(
     );
     let extra = super::state::chain_output_words(span)
         .and_then(|width| width.checked_add(state.len())?.checked_add(2))
-        .ok_or_else(|| VolasError::Memory("chain state capacity overflows".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("chain state"))?;
     df.reserve(
         chain,
         extra,
         "chain continuation",
-        size_of_val(state) as u128 + col.storage_bytes(),
+        size_of_val(state) as u128 + col.allocated_bytes(),
     )?;
     chain.push(state.len() as f64);
     chain.push(math_nodes as f64);
@@ -205,10 +205,51 @@ pub(super) fn capture(
     let head = if end == df.height() {
         None
     } else {
-        Some(continued!(super::propagate_memory(df.slice_data(0, end))?))
+        Some(df.slice_data_for_execution(0, end, &df.storage(), 0)?)
     };
-    let frame = head.as_ref().map_or(df, |head| df.sliced(head, 0));
-    Ok(continued!(super::propagate_memory(evaluate(frame, node, &[]))?).1)
+    let frame = head.as_ref().map_or(df, |(head, bytes)| df.sliced(head, 0).with_resident(*bytes));
+    let plan = chain_plan(node);
+    let span = end.min(plan.span);
+    let mut slots = frame.alloc(plan.nodes.len(), "chain slots", 0)?;
+    let frame = frame.with_resident(slots.capacity() as u128 * size_of::<Column>() as u128);
+    let mut words = frame.repeat(span as f64, 1, "continuation state", 0)?;
+    let mut slot_bytes = 0;
+    for (index, stage) in plan.nodes.iter().enumerate() {
+        let Continuation::Own(command) = stage.continuation() else {
+            unreachable!("chain stage");
+        };
+        let bound = super::bound(command);
+        let live = frame.with_resident(slot_bytes + words.capacity() as u128 * 8);
+        let stage_frame = Frame::with_slots(frame.data(), &slots, frame.storage_ref())
+            .with_origin(frame.origin())
+            .with_proof_opt(frame.proof())
+            .inherit_storage(live)
+            .in_chain();
+        let operands = crate::exec::operands::Operands::new(stage_frame, bound.series);
+        let Some(state) = super::recurrence::typed_capture(&operands, &bound)? else {
+            return Ok(None);
+        };
+        let values_frame = stage_frame.with_resident(state.capacity() as u128 * 8);
+        let col = crate::exec::evaluate_node(values_frame, stage.node())?;
+        let math_nodes = super::recurrence::typed_codec(&bound, frame.options())?
+            .filter(|(codec, _)| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
+            .map(|(codec, _)| codec.ring_node_count())
+            .transpose()?
+            .unwrap_or(0);
+        // The final encoder only reads the last stage's output and state.
+        // Release the operand columns before growing the checkpoint vector.
+        let last = index + 1 == plan.nodes.len();
+        if last {
+            slots.clear();
+            slot_bytes = 0;
+        }
+        keep(frame.with_resident(slot_bytes), &mut words, &state, math_nodes, &col, end, span)?;
+        if !last {
+            slot_bytes += col.allocated_bytes();
+            slots.push(col);
+        }
+    }
+    Ok(Some(words))
 }
 
 pub(super) fn live(df: Frame<'_>, node: &Ast, words: &[f64]) -> Result<Option<Vec<f64>>> {
@@ -258,7 +299,7 @@ pub(super) fn resume(
     let next_l = l
         .checked_add(new)
         .map(|span| span.min(plan.span))
-        .ok_or_else(|| VolasError::Memory("chain range overflows".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("chain range"))?;
     let mut next = df.repeat(next_l as f64, 1, "continuation state", chain_bytes)?;
     let mut at = 1;
     for own in &plan.nodes {
@@ -275,7 +316,7 @@ pub(super) fn resume(
         };
         let resident = chain_bytes
             + next.capacity() as u128 * 8
-            + col.storage_bytes()
+            + col.allocated_bytes()
             + state.capacity() as u128 * 8;
         let stored = l - held..l;
         let expect = df
@@ -337,8 +378,8 @@ pub(super) fn resume(
         let recent = l - retained..l;
         let next_width = super::state::chain_output_words(next_l)
             .and_then(|width| width.checked_add(state.len())?.checked_add(2))
-            .ok_or_else(|| VolasError::Memory("chain state capacity overflows".into()))?;
-        df.with_resident(resident + values.storage_bytes())
+            .ok_or_else(|| volas_core::materialization::capacity_overflow("chain state"))?;
+        df.with_resident(resident + values.allocated_bytes())
             .reserve(&mut next, next_width, "chain continuation", 0)?;
         next.push(state.len() as f64);
         next.push(ring.layout[1]);
@@ -362,7 +403,7 @@ pub(super) fn resume(
                 }
             },
         );
-        df = df.with_resident(values.storage_bytes());
+        df = df.with_resident(values.allocated_bytes());
         slots.push(values);
     }
     if at != chain.len() {
@@ -380,7 +421,7 @@ pub(super) fn resume(
     let output = if held == 0 {
         top
     } else {
-        let live = chain_bytes + next.capacity() as u128 * 8 + top.storage_bytes();
+        let live = chain_bytes + next.capacity() as u128 * 8 + top.allocated_bytes();
         workspace.check(new, live + top.slice_bytes(held, held + new))?;
         top.slice(held, held + new)?
     };
@@ -435,7 +476,7 @@ mod tests {
         .unwrap();
         let options = IndicatorOptions::default();
         let df1 = df.slice_data(0, 1).unwrap();
-        let (_, after1, _, _) = crate::exec_resume::execute_for_cache(&df1, &node, options).unwrap();
+        let (_, after1, _, _) = crate::session_fixtures::execute_for_cache(&df1, &node, options).unwrap();
         let mut words = after1.expect("1-row chain state").to_vec();
         let span = super::super::state::chain_span(&words).unwrap();
         let mut at = 1;

@@ -233,7 +233,7 @@ pub(crate) fn ppo_dense_column(
         .ok_or_else(|| VolasError::Value("PPO range overflows".into()))?;
     let lookback = ppo.lookback();
     let line_bytes = len as u128 * size_of::<f64>() as u128;
-    let state_bytes = ppo.state_len() as u128 * 4 * size_of::<f64>() as u128;
+    let state_bytes = ppo.state_len() as u128 * 2 * size_of::<f64>() as u128;
     let input_bytes = contiguous_input_bytes(data);
     let kernel_peak = (2 * line_bytes).max(line_bytes + state_bytes);
     dense_output(

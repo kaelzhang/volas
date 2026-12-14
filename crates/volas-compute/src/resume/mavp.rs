@@ -676,14 +676,14 @@ mod tests {
         }
         let mut warmup_words = vec![0.0; state.word_len()];
         codec.write_words(&state, &mut warmup_words).unwrap();
-        let mut budget = MemoryBudget::host_default();
-        assert!(codec.decode_state(&warmup_words, &mut budget).is_ok());
+        let budget = MemoryBudget::host_default();
+        assert!(codec.restore(&warmup_words, &budget.workspace("indicator checkpoint")).is_ok());
 
         // Corrupt warmup record: NaN observation under Raise policy.
         let mut bad_warmup = warmup_words.clone();
         bad_warmup[HEADER] = f64::NAN;
         assert!(matches!(
-            codec.decode_state(&bad_warmup, &mut budget),
+            codec.restore(&bad_warmup, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
 
@@ -699,13 +699,13 @@ mod tests {
         let pass = codec
             .capture_mavp_pass(&source, 0..7, &[], &workspace)
             .unwrap();
-        assert!(codec.decode_state(&pass.after, &mut budget).is_ok());
+        assert!(codec.restore(&pass.after, &budget.workspace("indicator checkpoint")).is_ok());
 
         // Corrupt covered record: truncate trailing lane word.
         let mut bad_covered = pass.after.clone();
         bad_covered.pop();
         assert!(matches!(
-            codec.decode_state(&bad_covered, &mut budget),
+            codec.restore(&bad_covered, &budget.workspace("indicator checkpoint")),
             Err(VolasError::Value(_))
         ));
     }

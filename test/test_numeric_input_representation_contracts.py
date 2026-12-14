@@ -1,4 +1,4 @@
-"""Systematic audit — numeric input-representation + value-boundary census.
+"""Numeric input representations and value boundaries.
 
 Generalises the per-parameter value-category census from datetime to the numeric
 surface: construction element-types, scalar operands, and the V-axis boundaries
@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 
 import volas
-from . import audit_irep as I
+from . import input_categories as I
 
 _col = lambda xs: volas.DataFrame({"x": xs})["x"]
 

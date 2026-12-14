@@ -18,10 +18,14 @@
 
 mod matrix;
 
+#[path = "support/session.rs"]
+mod session;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use volas_core::{Column, DataFrame};
-use volas_directive::exec::{execute, execute_resume, capture};
+use volas_directive::exec::{execute, execute_resume};
+use session::capture;
 use volas_directive::lookback::lookback;
 use volas_directive::parse;
 use volas_directive::types::Ast;
@@ -241,7 +245,7 @@ fn resume_equals_full_recompute_for_every_line_class_and_point() {
 /// after it gives — on every line, data class and a range of heights.
 #[test]
 fn a_computation_with_its_states_is_the_full_computation() {
-    use volas_directive::exec::execute_with_states_and_anchors;
+    use volas_directive::exec::execute_with_states_and_anchors_in;
     let mut fails = Vec::new();
     let mut one_pass = 0usize;
     for rows in [7, 40, 160] {
@@ -255,14 +259,14 @@ fn a_computation_with_its_states_is_the_full_computation() {
                 {
                     let node = parse(&text).unwrap();
                     let Some(whole) = full(df, &node) else { continue };
-                    let (col, state, before, _) = execute_with_states_and_anchors(df, &node, Default::default()).unwrap();
+                    let (col, state, before, _) = execute_with_states_and_anchors_in(df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
                     if let Some(d) = first_diff(&values(&col), &whole) {
                         fails.push(format!("{text} [{} {rows}]: values {d}", data.name));
                     }
                     // A batch checkpoint, like a sealed prefix, can retain a
                     // finite seed before the public initial state is available.
                     let want = if text.starts_with("mavp") {
-                        let (_, after, prev, _) = volas_directive::exec::execute_for_cache(df, &node, Default::default()).unwrap();
+                        let (_, after, prev, _) = session::execute_for_cache(df, &node, Default::default()).unwrap();
                         (after, prev)
                     } else {
                         let endpoint = |end| capture(df, &node, end, Default::default()).unwrap()
@@ -434,7 +438,7 @@ fn every_executable_recursive_line_and_ma_combination_has_a_resume() {
 /// inside the first window. Publishing a batch state must preserve that warm-up.
 #[test]
 fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
-    use volas_directive::exec::execute_with_states_and_anchors;
+    use volas_directive::exec::execute_with_states_and_anchors_in;
     use volas_core::{Column, DataFrame};
     for present in [0, 1, 2, 5, 20, 60] {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -442,7 +446,7 @@ fn batch_terminal_states_include_unseeded_and_poisoned_windows() {
             let df = DataFrame::new(vec!["close".into()], vec![Column::f64(x)], None).unwrap();
             for text in ["ma:5", "wma:5", "trima:5", "trima:6", "hma:9", "bbi", "boll.upper:5", "stddev:5", "sum:5", "linearreg:5", "bias:5", "dma.ama:3,5,4", "macdext.signal:3,2,5,5,4,2"] {
                 let node = parse(text).unwrap();
-                let (col, after, before, _) = execute_with_states_and_anchors(&df, &node, Default::default()).unwrap();
+                let (col, after, before, _) = execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
                 assert!(first_diff(&values(&col), &full(&df, &node).unwrap()).is_none(), "{text} {present} {bad}: values");
                 for (got, end) in [(after, 80), (before, 79)] {
                     let want = capture(&df, &node, end, Default::default()).unwrap().unwrap().state.unwrap();

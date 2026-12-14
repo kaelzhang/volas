@@ -1,4 +1,4 @@
-"""Systematic audit — external vocabulary anchors.
+"""Contract test vocabularies match the published dtype and directive registries.
 
 The audit's vocabularies are GENERATED from machine-readable sources, never
 hand-written:
@@ -15,11 +15,11 @@ import pathlib
 import volas
 import volas_rs
 
-from . import audit_dims as A
+from . import matrix_dims as A
 
 
 def test_dtype_vocabulary_is_rust_sourced():
-    """audit_dims.DTYPES == the Rust DType enum: a new Rust dtype auto-extends
+    """matrix_dims.DTYPES == the Rust DType enum: a new Rust dtype auto-extends
     the audit matrix (or trips here until the fixture factory learns it)."""
     rust = set(volas_rs._dtypes)
     audit = {A._DTYPE_STR[d] for d in A.DTYPES}

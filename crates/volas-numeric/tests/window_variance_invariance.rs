@@ -1,11 +1,12 @@
 //! Window variance history-independence, subnormal single-rounding,
 //! missing/infinite state handling, exact wide means, and budgeted settlement.
 
-use volas_numeric::exact::{certified_comoment, try_comoment, Csum, StreamMean};
+use volas_numeric::exact::{certified_comoment, read_certified_variance, Csum, StreamMean};
 use volas_numeric::ieee::two_prod;
 use volas_numeric::wide::{Wide, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
-    SlidingSumState, SlidingWideSums, UnanchoredVariance, try_repair_wide_means,
+    PairStatistic, SlidingPairState, SlidingSumState, SlidingWideSums, UnanchoredVariance,
+    try_repair_wide_means,
     variance_from_moment,
 };
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -290,7 +291,7 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
 
 /// Independent exact `Wide` reference for `n * Σ(x_i * y_i) - (Σx_i)(Σy_i)`
 /// computed directly as `(n - 1) * Σ(x_i * y_i) - Σ_{i != j} x_i * y_j`.
-fn exact_pair_comoment_reference(xs: &[f64], ys: &[f64]) -> Wide {
+fn exact_pair_comoment_terms(xs: &[f64], ys: &[f64]) -> WideSum {
     assert_eq!(xs.len(), ys.len());
     let n = xs.len();
     let mut total = WideSum::default();
@@ -308,7 +309,11 @@ fn exact_pair_comoment_reference(xs: &[f64], ys: &[f64]) -> Wide {
         }
     }
     total.compress();
-    total.try_rounded_wide().unwrap()
+    total
+}
+
+fn exact_pair_comoment_reference(xs: &[f64], ys: &[f64]) -> Wide {
+    exact_pair_comoment_terms(xs, ys).try_rounded_wide().unwrap()
 }
 
 fn csum_pair_sums(xs: &[f64], ys: &[f64], budget: &SpillBudget) -> (Csum, Csum, [Csum; 2]) {
@@ -317,6 +322,58 @@ fn csum_pair_sums(xs: &[f64], ys: &[f64], budget: &SpillBudget) -> (Csum, Csum, 
     let sab_hi = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).0), Some(budget)).unwrap();
     let sab_lo = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).1), Some(budget)).unwrap();
     (sa, sb, [sab_hi, sab_lo])
+}
+
+#[test]
+fn certified_variance_matches_exact_wide_through_rounding_and_overflow() {
+    let budget = SpillBudget::new(1 << 20);
+    let windows: &[(&[f64], Option<bool>)] = &[
+        (&[1.0, 2.0, 4.0], Some(false)),
+        // The exact squared difference is just above the midpoint below 1.
+        (&[1.0, 2.0_f64.powi(-55)], Some(true)),
+        // The exact squared difference is just above the midpoint above 1.
+        (&[1.0, -2.0_f64.powi(-54)], Some(true)),
+        // The exact moment is 2^1024, but the normalized variance fits in f64.
+        (&[0.0, 2.0_f64.powi(512)], Some(true)),
+        // Wide-spanning Bollinger window with the large negative row still present.
+        (&[-7.324560000000003e149, 0.0, 2.2162999999999924e-152], None),
+    ];
+    for &(rows, needs_recovery) in windows {
+        let (sum, _, squares) = csum_pair_sums(rows, rows, &budget);
+        let n = rows.len();
+        let reference = exact_pair_comoment_reference(rows, rows);
+        let (significand, exponent) = reference.parts();
+        for ddof in [0, 1] {
+            let expected = Wide::new(significand / (n * (n - ddof)) as f64, exponent).value();
+            let mut recovered = false;
+            let got = read_certified_variance(n, ddof, sum.is_exact(), sum.words(), sum.words(), &squares, || {
+                recovered = true;
+                let mut variance = UnanchoredVariance::with_budget(Some(&budget));
+                variance.try_advance(n - 1, n, n, &|j| rows[j])?;
+                variance.try_moment()
+            })
+            .unwrap();
+            assert_eq!(got.to_bits(), expected.to_bits(), "{rows:?}, ddof={ddof}");
+            if let Some(needs_recovery) = needs_recovery {
+                assert_eq!(recovered, needs_recovery, "{rows:?}, ddof={ddof}");
+            }
+        }
+    }
+    assert_eq!(budget.live_bytes(), 0);
+}
+
+#[test]
+fn certified_variance_recovers_inexact_sums_and_propagates_spill_failure() {
+    let words = (3.0, 0.0);
+    let squares = [Csum::from_parts(5.0, 0.0, true)];
+    for (exact, squares) in [(false, squares), (true, [Csum::from_parts(5.0, 0.0, false)])] {
+        let result = read_certified_variance(2, 0, exact, words, words, &squares, || Err(SpillExhausted));
+        assert_eq!(result, Err(SpillExhausted));
+    }
+    let result = read_certified_variance::<SpillExhausted, _>(2, 2, true, words, words, &squares, || {
+        panic!("insufficient degrees of freedom must skip recovery")
+    });
+    assert!(result.unwrap().is_nan());
 }
 
 #[test]
@@ -368,13 +425,19 @@ fn certified_comoment_matches_exact_wide_and_rejects_ambiguous_inputs() {
     ];
     for (idx, &(xs, ys)) in windows.iter().enumerate() {
         let (sa, sb, sab) = csum_pair_sums(xs, ys, &budget);
-        let expected = exact_pair_comoment_reference(xs, ys).value();
+        let reference = exact_pair_comoment_terms(xs, ys);
+        let expected = reference.try_rounded_wide().unwrap().value();
         let n = xs.len() as f64;
         if let Some(got) = certified_comoment(n, sa.words(), sb.words(), &sab) {
             assert_eq!(got.to_bits(), expected.to_bits(), "window {idx}: certified mismatch");
         }
-        let exact_got = try_comoment(n, sa.words(), sb.words(), &sab, Some(&budget)).unwrap();
-        assert_eq!(exact_got.to_bits(), expected.to_bits(), "window {idx}: try_comoment mismatch");
+        let mut pair = SlidingPairState::with_budget(Some(&budget));
+        for (&x, &y) in xs.iter().zip(ys) {
+            pair.try_update((x, y), true, false).unwrap();
+        }
+        let got = pair.try_read(PairStatistic::Covariance(0)).unwrap();
+        let expected_covariance = reference.try_divided_by_wide(Wide::of(n)).unwrap() / n;
+        assert_eq!(got.to_bits(), expected_covariance.to_bits(), "window {idx}: covariance mismatch");
     }
 
     // Exact positive and negative hand-computed comoments certify directly.

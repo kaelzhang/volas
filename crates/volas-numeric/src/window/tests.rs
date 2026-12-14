@@ -91,11 +91,12 @@ mod moved_tests {
     #[test]
     fn a_mean_past_the_range_is_read_from_scaled_rows() {
         let budget = crate::SpillBudget::new(1 << 20);
-        let sum = crate::exact::Csum::of([1e308, 1e308, 1.5e308]);
+        let sum = crate::exact::Csum::try_of([1e308, 1e308, 1.5e308], Some(&budget)).unwrap();
         assert!(!sum.mean(3.0).is_finite());
         let got = try_mean_in(&sum, 3.0, || [1e308, 1e308, 1.5e308].into_iter().map(|x| (1.0, x)), &budget).unwrap();
         assert!((got / 1e308 - 3.5 / 3.0).abs() < 1e-15, "{got}");
-        let small = crate::exact::Csum::of([1.0, 2.0]);
+        let [small, shifted] = crate::exact::Csum::try_of_rows([[1.0, 4.0], [2.0, 5.0]], Some(&budget)).unwrap();
+        assert_eq!(shifted.value(), 9.0);
         assert_eq!(try_mean_in(&small, 2.0, std::iter::empty::<(f64, f64)>, &budget).unwrap(), 1.5);
         // weighted: (1·a + 2·b) / 3
         assert_eq!(try_mean_of_in([(1.0, 1e308), (2.0, 1e308)].into_iter(), 3.0, &budget).unwrap(), 1e308);

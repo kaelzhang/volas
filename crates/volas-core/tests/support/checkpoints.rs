@@ -7,5 +7,5 @@ pub fn binding(frame: &DataFrame, name: &str, since: usize, at: usize) -> Checkp
 }
 
 pub fn state_at(frame: &DataFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoint {
-    Checkpoint::with_state(binding(frame, name, frame.origin(), at), words.try_into().unwrap()).unwrap()
+    Checkpoint::with_state_in(binding(frame, name, frame.origin(), at), words.try_into().unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }

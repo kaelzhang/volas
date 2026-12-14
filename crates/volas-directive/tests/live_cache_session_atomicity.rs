@@ -64,7 +64,7 @@ fn sum_step(
 }
 
 fn advance(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
-    frame.advance_computed("total", |frame, session| {
+    frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_words(frame, sum_step).map(drop)
     })
 }
@@ -141,7 +141,7 @@ fn total_step(frame: &mut LiveFrame) -> Result<Option<Scalar>> {
         out[0] = snapshot.node(0).unwrap().kernel[0];
         Ok(())
     }
-    frame.advance_computed("total", |frame, session| {
+    frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session
             .step_ring_words(
                 frame,
@@ -173,7 +173,7 @@ fn publication_requires_a_decided_source() {
     frame.append_rows(&input(vec![4.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Declining a staged ring step leaves endpoints unchanged; a subsequent step commits cleanly.
     let before_ring = endpoints(&frame);
-    let declined_ring = frame.advance_computed("total", |frame, session| {
+    let declined_ring = frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         const LAYOUT: RingLayout = RingLayout {
             reach: 0,
             slots: 0,
@@ -235,7 +235,7 @@ fn publication_requires_a_decided_source() {
     let before = endpoints(&frame);
     assert_eq!(
         frame
-            .advance_computed("total", |frame, session| {
+            .advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
                 assert_eq!(
                     session.step_words(frame, |_, _, _, next| {
                         next[0] = 99.0;
@@ -249,7 +249,7 @@ fn publication_requires_a_decided_source() {
         None
     );
     assert_eq!(endpoints(&frame), before);
-    let error = frame.advance_computed("total", |frame, session| {
+    let error = frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         assert_eq!(
             session.step_words(frame, sum_step)?,
             Some(Scalar::F64(25.0))
@@ -259,7 +259,7 @@ fn publication_requires_a_decided_source() {
     assert!(matches!(error, Err(VolasError::Value(_))));
     assert_eq!(endpoints(&frame), before);
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        frame.advance_computed("total", |frame, session| {
+        frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
             assert_eq!(
                 session.step_words(frame, sum_step)?,
                 Some(Scalar::F64(25.0))
@@ -274,7 +274,7 @@ fn publication_requires_a_decided_source() {
     nested.append_rows(&input(vec![8.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame
-            .advance_computed("total", |frame, session| {
+            .advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
                 session
                     .step_words(frame, |_, prior, _, next| {
                         next[0] = prior[0] + 7.0;
@@ -296,7 +296,7 @@ fn publication_requires_a_decided_source() {
     frame.append_folded(&input(vec![10.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         frame
-            .advance_computed("total", |frame, session| {
+            .advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
                 std::thread::scope(|scope| {
                     scope
                         .spawn(move || session.step_words(frame, sum_step).map(drop))
@@ -365,7 +365,7 @@ fn staged_tape(frame: &mut LiveFrame, width: usize, decline: bool) -> Result<Opt
         slots: 0,
         kernel_words: width,
     };
-    frame.advance_computed("total", |frame, session| {
+    frame.advance_computed_in("total", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session.step_ring_words(
             frame,
             &[layout],
@@ -505,7 +505,7 @@ fn frozen_state_seeds_every_storage_word() {
     }
     assert!(matches!(
         staged_tape(&mut frame, usize::MAX, false),
-        Err(VolasError::Memory(_))
+        Err(VolasError::Overflow(_))
     ));
     assert_eq!(bits(&endpoints(&frame).state.unwrap().words), bits(&values));
     assert_eq!(

@@ -1,4 +1,4 @@
-use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
+use volas_core::{Column, DType, DataFrame, MemoryBudget, Result, VolasError};
 use volas_compute::IndicatorOptions;
 
 use crate::exec_resume::history;
@@ -12,23 +12,6 @@ use super::{
 };
 
 impl PreparedCache {
-    pub fn prepare(
-        input: &LiveFrame,
-        node: &Ast,
-        name: &str,
-        retained: usize,
-        options: IndicatorOptions,
-    ) -> Result<PreparedCache> {
-        Self::prepare_in(
-            input,
-            node,
-            name,
-            retained,
-            options,
-            &mut MemoryBudget::host_default(),
-        )
-    }
-
     #[doc(hidden)]
     pub fn prepare_in(
         input: &LiveFrame,
@@ -118,10 +101,6 @@ impl PreparedCache {
         (self.name, self.values)
     }
 
-    pub fn publish(self, frame: &mut LiveFrame) -> Result<String> {
-        self.publish_in(frame, &mut MemoryBudget::host_default())
-    }
-
     #[doc(hidden)]
     pub fn publish_in(self, frame: &mut LiveFrame, budget: &mut MemoryBudget) -> Result<String> {
         let Self {
@@ -163,7 +142,8 @@ impl PreparedCache {
 }
 
 /// Execute a bound directive over `data` starting at `live.origin() + offset`.
-pub(crate) fn execute_at_in(
+#[doc(hidden)]
+pub fn execute_at_in(
     live: &LiveFrame,
     data: &DataFrame,
     offset: usize,
@@ -203,62 +183,50 @@ pub(crate) fn install_computed_live(
             )));
         }
     }
-    let mut scope = budget.scope();
-    let prepared = PreparedCache::prepare_in(
-        frame,
-        &bound,
-        name,
-        frame.retained_start(),
-        options,
-        &mut scope,
-    )?;
-    drop(scope);
-    let src_upper = frame.source_allocated_bytes().saturating_add(256);
-    let anchor_meta: u128 = prepared
-        .anchors
-        .iter()
-        .map(|cp| cp.allocated_bytes().saturating_add(128))
-        .fold(0u128, u128::saturating_add)
-        .saturating_add(if prepared.anchors.is_empty() { 0 } else { 256 });
-    let upper = frame
-        .retained_bytes()
-        .saturating_add(prepared.values.allocated_bytes())
-        .saturating_add(anchor_meta)
-        .saturating_add(src_upper);
-    frame.with_atomic_reservation(budget, upper, "live frame", |frame, budget| {
-        prepared.publish_in(frame, budget)?;
-        Ok(())
-    })
+    let prepared = budget.transient(|scope| {
+        if !frame.reservation.is_tracked_by(scope) {
+            let resident = frame.retained_bytes().saturating_sub(frame.budget_owned_state_bytes(scope));
+            scope.charge_persistent(frame.height(), resident, "cache install source")?;
+        }
+        PreparedCache::prepare_in(frame, &bound, name, frame.retained_start(), options, scope)
+    })?;
+    prepared.publish_in(frame, budget)?;
+    Ok(())
 }
 
-pub(super) fn retention_observations_needed_impl(
-    meta: &crate::live::ComputedMeta,
-    _frame: &DataFrame,
-) -> Option<usize> {
-    if meta.reach.history.recursive() {
-        return Some(meta.reach.lead().max(1));
+/// Prepare a replacement through the live publication owner. The candidate's
+/// measured capacity includes any COW buffers and newly retained checkpoint
+/// banks. The frame reservation only covers capacity without a same-ledger credit.
+pub(super) fn publish_refresh_in(
+    frame: &mut LiveFrame,
+    name: &str,
+    publication: CachePublication<'_>,
+    budget: &mut MemoryBudget,
+) -> Result<()> {
+    if matches!(&publication, CachePublication::Install { .. } | CachePublication::RebindInstall { .. }) {
+        return frame.publish_computed_in(name, publication, budget);
     }
-    if !crate::exec_resume::window_context::needs_observation_prefix(
-        meta.directive.node(),
-        meta.options,
-    ) {
-        return None;
-    }
-    let needed = meta.reach.lead();
-    (needed > 0).then_some(needed)
-}
-
-pub(super) fn column_refresh_upper(frame: &LiveFrame, name: &str, node: &Ast, height: usize) -> u128 {
-    let bitmap = (height.div_ceil(64) as u128).saturating_mul(8);
-    let old_meta = frame.computed_retained_bytes(name);
-    let col_upper = (height as u128)
-        .saturating_mul(8)
-        .saturating_mul(2)
-        .saturating_add(bitmap)
-        .saturating_add(old_meta.saturating_mul(2).max(8192));
-    if !matches!(node.node(), crate::types::Node::Command(_)) {
-        return col_upper;
-    }
-    let old_bytes = frame.frame().column(name).ok().map_or(0, Column::allocated_bytes);
-    col_upper.saturating_sub(old_bytes).saturating_add(bitmap)
+    let (candidate, ()) = frame.stage_mutation_in(budget, |candidate, budget| {
+        let mut scope = budget.scope();
+        let rows = match &publication {
+            CachePublication::Rows { from, tail, .. } | CachePublication::RebindWindow { from, tail, .. } => Some((*from, *tail)),
+            _ => None,
+        };
+        if let Some((from, tail)) = rows.filter(|(_, tail)| !tail.is_empty() && tail.dtype() != DType::Utf8) {
+            let pos = candidate.frame.column_pos(name).ok_or_else(|| VolasError::ColumnNotFound(name.to_owned()))?;
+            let output = &candidate.frame.columns()[pos];
+            if output.dtype() == tail.dtype() {
+                let growth = output.scatter_growth_bytes(from, tail.has_missing())?;
+                let workspace = scope.workspace("cache tail copy");
+                scope.charge_persistent(tail.len(), growth, "cache tail copy")?;
+                if growth > 0 && output.dtype() != DType::Datetime {
+                    candidate.frame.prepare_column_scatter(
+                        pos, from, tail.has_missing(), 0, &workspace, "cache tail copy",
+                    )?;
+                }
+            }
+        }
+        candidate.publish_computed_in(name, publication, &mut scope)
+    })?;
+    frame.commit_staged_candidate(candidate, budget)
 }

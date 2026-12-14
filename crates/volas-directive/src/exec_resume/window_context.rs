@@ -46,21 +46,22 @@ pub(crate) fn needs_observation_prefix(node: &BoundNode, options: IndicatorOptio
 fn exact_from(
     df: &DataFrame,
     node: &BoundNode,
-    end: usize,
+    rows: std::ops::Range<usize>,
+    extra: usize,
     options: IndicatorOptions,
     resident: u128,
     budget: &mut MemoryBudget,
 ) -> Result<usize> {
     Ok(match node {
-        Node::Unary { operand, .. } => exact_from(df, operand, end, options, resident, budget)?,
+        Node::Unary { operand, .. } => exact_from(df, operand, rows, extra, options, resident, budget)?,
         Node::Binary { left, op, right } => {
-            let left = exact_from(df, left, end, options, resident, budget)?;
-            let right = exact_from(df, right, end, options, resident, budget)?;
+            let left = exact_from(df, left, rows.clone(), extra, options, resident, budget)?;
+            let right = exact_from(df, right, rows, extra, options, resident, budget)?;
             left.max(right).saturating_add(op.lookback())
         }
         _ => match super::as_command(node) {
-            Some(cmd) => command_exact_from(df, &cmd, end, options, resident, budget)?,
-            None => 0,
+            Some(cmd) => command_exact_from(df, &cmd, rows, extra, options, resident, budget)?,
+            None => rows.start,
         },
     })
 }
@@ -68,7 +69,8 @@ fn exact_from(
 fn command_exact_from(
     df: &DataFrame,
     cmd: &Command<Bound>,
-    end: usize,
+    rows: std::ops::Range<usize>,
+    extra: usize,
     options: IndicatorOptions,
     mut resident: u128,
     budget: &mut MemoryBudget,
@@ -77,10 +79,11 @@ fn command_exact_from(
         return Ok(usize::MAX);
     }
     let slots = cmd.args.spec.read_slots_range();
-    let mut first = 0;
+    let mut first = rows.start;
+    let end = rows.end;
     for slot in slots.clone() {
         if let Some(node) = operand(&cmd.series, slot) {
-            first = first.max(exact_from(df, node, end, options, resident, budget)?);
+            first = first.max(exact_from(df, node, rows.clone(), 0, options, resident, budget)?);
         }
     }
     let prior = cmd.args.spec.lookback_of(&cmd.args.values);
@@ -89,6 +92,7 @@ fn command_exact_from(
     if prior == 0 || !observes {
         return Ok(first.saturating_add(prior));
     }
+    let prior = prior.saturating_add(extra);
     if first > end || end.saturating_sub(first) < prior {
         return Ok(usize::MAX);
     }
@@ -100,8 +104,10 @@ fn command_exact_from(
             Some(node) => {
                 let mut ast = crate::bind::seal_bound(node.clone());
                 ast.frame_bound = true;
-                let column = execute_with_resident_in(df, &ast, options, resident, budget)?;
-                resident = resident.saturating_add(column.storage_bytes());
+                let column = budget.transient(|scope| {
+                    execute_with_resident_in(df, &ast, options, resident, scope)
+                })?;
+                resident = resident.saturating_add(column.allocated_bytes());
                 Cow::Owned(column)
             }
             None => {
@@ -140,10 +146,45 @@ fn command_exact_from(
 pub(crate) fn window_context_is_exact(
     df: &DataFrame,
     node: &Ast,
-    from: usize,
+    (from, extra): (usize, usize),
     options: IndicatorOptions,
     resident: u128,
     budget: &mut MemoryBudget,
 ) -> Result<bool> {
-    Ok(exact_from(df, node.node(), from, options, resident, budget)? <= from)
+    Ok(exact_from(df, node.node(), 0..from, extra, options, resident, budget)? <= from)
+}
+
+pub(crate) fn retained_suffix_is_exact(
+    frame: crate::operands::Frame<'_>,
+    node: &Ast,
+    end: usize,
+    reach: crate::lookback::Reach,
+) -> Result<bool> {
+    let extra = reach.lead().saturating_sub(reach.lookback);
+    let mut budget = frame.sub_budget(end)?;
+    window_context_is_exact(frame.data(), node, (end, extra), frame.options(), 0, &mut budget)
+}
+
+/// Find the latest start that supplies the finite window's raw lead, including
+/// its observation-clock warm-up. Gaps are evaluated on the same operand slots
+/// and NaN policy as the retained-window replay proof.
+pub(super) fn retained_suffix_start(
+    frame: crate::operands::Frame<'_>,
+    node: &Ast,
+    end: usize,
+    reach: crate::lookback::Reach,
+) -> Result<usize> {
+    let lead = reach.lead();
+    let extra = lead.saturating_sub(reach.lookback);
+    let mut budget = frame.sub_budget(end)?;
+    let (mut start, mut limit) = (0, end.saturating_sub(lead));
+    while start < limit {
+        let candidate = start + (limit - start).div_ceil(2);
+        if exact_from(frame.data(), node.node(), candidate..end, extra, frame.options(), 0, &mut budget)? <= end {
+            start = candidate;
+        } else {
+            limit = candidate - 1;
+        }
+    }
+    Ok(start)
 }

@@ -19,8 +19,6 @@ Besides:
 Each probe runs in a child process; none allocates host-sized memory.
 """
 
-import re
-
 import pytest
 
 from test.test_frame_budget_bounds_built_bytes import BUDGET, N, SPARE, outcome, text_bytes
@@ -34,18 +32,9 @@ def budget(setup):
         _host_memory_bytes() - 8 * rows
 
 
-def over_host_memory(rows, total, host):
-    return (f"MemoryError: cannot reserve {rows} str values: {total} bytes exceed "
-            f"the host's physical memory of {host} bytes")
-
-
-def held_to_budget(refused, built, left):
-    """Whether `refused` is the refusal of a six-row string column of `built` bytes
-    before it is copied, reporting the real host physical memory cap with total bytes
-    at least `(host - left) + built` (the six-row index takes its share)."""
-    host = _host_memory_bytes()
-    found = re.fullmatch(over_host_memory(N, r'(\d+)', host), refused)
-    return found is not None and int(found.group(1)) >= (host - left) + built
+def string_budget_refusal():
+    return (f"MemoryError: cannot reserve {N} str values: exceeds "
+            f"the host's physical memory of {_host_memory_bytes()} bytes")
 
 
 # -- an input that grows another route after it was planned --------------------------------
@@ -88,7 +77,8 @@ def test_an_array_like_growing_an_arrow_array_stays_within_the_frame_budget():
     setup += 'def change(): col.grown = True\n'
     refused, arrow = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                              after='print("arrow", arrow_calls)').splitlines()
-    assert held_to_budget(refused, text_bytes(10_000), left), refused
+    assert text_bytes(10_000) > left
+    assert refused == string_budget_refusal()
     assert arrow == 'arrow 0'
 
 
@@ -124,7 +114,8 @@ def test_an_array_like_turning_into_a_pandas_series_stays_within_the_frame_budge
     setup += 'def change(): Turns.turned = True\n'
     refused, isna = outcome(setup, 'volas.DataFrame({"a": col, "b": filler}, index=Later(n))',
                             after='print("isna", isna_calls)').splitlines()
-    assert held_to_budget(refused, text_bytes(10_000), left), refused
+    assert text_bytes(10_000) > left
+    assert refused == string_budget_refusal()
     assert isna == 'isna 0'
 
 

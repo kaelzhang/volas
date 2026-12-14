@@ -1,4 +1,4 @@
-"""Systematic audit — conversion and interchange (boundary): Series.astype, the dtype-conversion grid.
+"""Series.astype conversions across source dtypes, target dtypes, and missingness.
 
 Matrix: source dtype (D=7) × target dtype (7) × NA-state (N=5) = 245 cells.
 
@@ -27,7 +27,7 @@ from __future__ import annotations
 import pytest
 import volas
 
-from . import audit_dims as A
+from . import matrix_dims as A
 
 _NUMERIC = set(A.NUMERIC)  # f64 f32 i64 i32 bool
 

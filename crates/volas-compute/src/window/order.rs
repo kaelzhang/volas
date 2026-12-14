@@ -124,9 +124,9 @@ impl Order<'_> {
     ) -> Result<Self> {
         let (coordinates, nodes) = scratch_sizes(rows, window);
         let coordinates = usize::try_from(coordinates)
-            .map_err(|_| volas_core::VolasError::Memory("window order workspace too large".into()))?;
+            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
         let nodes = usize::try_from(nodes)
-            .map_err(|_| volas_core::VolasError::Memory("window order workspace too large".into()))?;
+            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
         let values = workspace.alloc_vec(coordinates, live)?;
         let live = live + bytes::<f64>(coordinates);
         let counts = workspace.alloc_vec(nodes, live)?;
@@ -347,7 +347,7 @@ impl<'a> DevStorage<'a> {
         order.budget = Some(budget);
         let (_, nodes) = scratch_sizes(rows, window);
         let nodes = usize::try_from(nodes)
-            .map_err(|_| volas_core::VolasError::Memory("window order workspace too large".into()))?;
+            .map_err(|_| volas_core::materialization::capacity_overflow("window order workspace"))?;
         order.sums = workspace.alloc_vec(nodes, live + scratch_bytes(rows, window, false))?;
         Ok(Self { present, order })
     }

@@ -206,64 +206,6 @@ impl Column {
             }
         })
     }
-
-    /// Gather optional positions into a new column of the SAME dtype: `Some(i)`
-    /// reads row `i`, `None` is a dtype-preserving missing cell. Backs the window
-    /// `first` / `last` aggregations.
-    #[doc(hidden)]
-    pub fn take_optional(&self, idx: &[Option<usize>]) -> Result<Column> {
-        crate::bounds::check_optional_positions(idx.iter().copied(), self.len(), "column gather position")?;
-        let len = idx.len();
-        let has_missing_pos = idx.iter().any(Option::is_none);
-        let has_validity = len > 0 && (has_missing_pos || self.has_missing());
-        let layout = |payload| super::selection::storage(self.dtype(), len, has_validity, payload);
-        let mut budget = crate::MemoryBudget::host_default();
-        budget.check_transient(len, layout(0).bytes(), "column values")?;
-        let str_payload = match &self.data {
-            ColumnValues::Str(v) => idx
-                .iter()
-                .map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(0, |i| v.get(i).len() as u128))
-                .sum(),
-            _ => 0,
-        };
-        let (plan, slot) = crate::MaterializationPlan::single("column values", len, layout(str_payload));
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let valid = if has_validity {
-            admitted.alloc_validity_from_iter(
-                slot, len, idx.iter().map(|p| p.is_some_and(|i| self.is_valid(i))),
-            )?
-        } else {
-            Validity::dense()
-        };
-        macro_rules! take_opt_fixed {
-            ($v:expr, $ty:ty, $variant:ident) => {{
-                let mut out = admitted.alloc_vec::<$ty>(slot, len)?;
-                out.extend(idx.iter().map(|p| p.filter(|&i| self.is_valid_in_bounds(i)).map_or(Default::default(), |i| $v[i])));
-                Column { data: ColumnValues::$variant(Buffer::from_vec(out)), validity: valid }
-            }};
-        }
-        let out = match &self.data {
-            ColumnValues::F64(v) => take_opt_fixed!(v, f64, F64),
-            ColumnValues::F32(v) => take_opt_fixed!(v, f32, F32),
-            ColumnValues::Bool(v) => take_opt_fixed!(v, bool, Bool),
-            ColumnValues::I64(v) => take_opt_fixed!(v, i64, I64),
-            ColumnValues::I32(v) => take_opt_fixed!(v, i32, I32),
-            ColumnValues::Datetime(v) => take_opt_fixed!(v, i64, Datetime),
-            ColumnValues::Str(v) => {
-                let payload = usize::try_from(str_payload)
-                    .map_err(|_| crate::materialization::reservation_error(len, "string bytes"))?;
-                let mut builder = admitted.alloc_str_builder(slot, len, 0, payload, 0)?;
-                for p in idx {
-                    builder.push(p.filter(|&i| self.is_valid_in_bounds(i)).map_or("", |i| v.get(i)));
-                }
-                Column { data: ColumnValues::Str(builder.finish()), validity: valid }
-            }
-        };
-        admitted.finish();
-        scope.commit();
-        Ok(out)
-    }
 }
 
 /// Single owner of the `(row_cap, data_cap)` reservation plan shared by string

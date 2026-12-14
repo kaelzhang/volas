@@ -35,6 +35,16 @@ pub enum CachePublication<'a> {
         binding_key: Arc<str>,
         source_binding: Option<CheckpointBinding>,
     },
+    RebindInstall {
+        values: Column,
+        directive: Ast,
+        reach: Reach,
+        states: [Option<StateBuffer>; 2],
+        anchors: Vec<Checkpoint>,
+        options: IndicatorOptions,
+        binding_key: Arc<str>,
+        source_binding: Option<CheckpointBinding>,
+    },
     Rows {
         from: usize,
         tail: &'a Column,
@@ -72,8 +82,18 @@ impl LiveFrame {
         publication: CachePublication<'_>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
+        let rebind_install = matches!(&publication, CachePublication::RebindInstall { .. });
         match publication {
             CachePublication::Install {
+                values,
+                directive,
+                reach,
+                states,
+                anchors,
+                options,
+                binding_key,
+                source_binding,
+            } | CachePublication::RebindInstall {
                 values,
                 directive,
                 reach,
@@ -103,62 +123,56 @@ impl LiveFrame {
                     end,
                     values.is_empty(),
                 )?;
-                self.check_publication_records(&anchors, &binding_key, options, since, end)?;
+                self.check_publication_records(&directive, &anchors, &binding_key, options, since, end)?;
                 Self::check_endpoint_slots(&states, values.len())?;
-                let mut scope = budget.scope();
-                let bindings = super::state_binding::own_state_proofs_in(
-                    self.endpoint_bindings(&binding_key, options, since, end, &states)?,
-                    &scope,
-                )?;
-                let history = Anchors::default();
-                history.keep_all_in(anchors, &mut scope)?;
-                let rebinding_existing = self.computed.get(name).is_some_and(|meta| {
-                    meta.directive.as_ref() == &directive
-                        && meta.options == options
-                        && (meta.since >= self.origin || since == meta.since)
-                });
-                if rebinding_existing {
-                    self.publish_computed_rebind(
-                        name,
-                        values,
-                        binding_key,
-                        since,
-                        states,
-                        bindings,
-                        history,
-                    )?;
-                    scope.commit();
-                    return Ok(());
-                }
-                if self.frame.column_pos(name).is_some_and(|pos| {
+                if rebind_install {
+                    let meta = self.require_computed(name)?;
+                    if meta.binding_key == binding_key
+                        || meta.directive.as_ref() != &directive
+                        || meta.options != options
+                        || (meta.since < self.origin && since != meta.since)
+                        || crate::exec_resume::history::key_for(self, &directive)? != binding_key
+                    {
+                        return Err(VolasError::Value(
+                            "computed rebind does not match the target directive and source".into(),
+                        ));
+                    }
+                } else if self.frame.column_pos(name).is_some_and(|pos| {
                     self.column_replacement_start(
-                        pos,
-                        name,
-                        Some(&values),
-                        Some((&binding_key, options)),
-                        0,
-                    )
-                    .is_some()
+                        pos, name, Some(&values), Some((&binding_key, options)), 0,
+                    ).is_some()
                 }) {
-                    return Err(VolasError::Value(
-                        "cache installation would change its source".into(),
-                    ));
+                    return Err(VolasError::Value("cache installation would change its source".into()));
                 }
-                self.set_computed_column(
-                    name,
-                    values,
-                    (directive, reach, binding_key, options),
-                    &mut scope,
-                )?;
-                let meta = self
-                    .computed
-                    .get_mut(name)
-                    .expect("installed computed column");
-                meta.since = since;
-                meta.attach_endpoints(states, bindings);
-                self.install_computed_anchors(name, history);
-                scope.commit();
-                Ok(())
+
+                let (candidate, ()) = self.stage_mutation_in(budget, |frame, budget| {
+                    let mut scope = budget.scope();
+                    frame.admit_column_input(&values, &mut scope)?;
+                    let state_bytes = StateBuffer::resident_bytes([states[0].as_ref(), states[1].as_ref()]);
+                    let credit = |slot: usize| states[slot].as_ref().map_or(0, |state| state.charged_state_bytes(&scope));
+                    let credited = match (&states[0], &states[1]) {
+                        (Some(a), Some(b)) if a.same_allocation(b) => credit(0).max(credit(1)),
+                        _ => credit(0) + credit(1),
+                    };
+                    scope.charge_persistent(values.len(), state_bytes.saturating_sub(credited), "computed endpoint state")?;
+                    let endpoint_proofs = frame.endpoint_bindings(&binding_key, options, since, end, &states)?;
+                    let bindings = super::state_binding::own_state_proofs_in(endpoint_proofs, &scope)?;
+                    if bindings.is_some() {
+                        scope.charge_persistent(1, super::state_binding::STATE_PROOF_BYTES, "computed endpoint proofs")?;
+                    }
+                    let history = Anchors::default();
+                    history.keep_all_in(anchors, &mut scope)?;
+                    if rebind_install {
+                        return frame.publish_computed_rebind(name, values, binding_key, since, states, bindings, history);
+                    }
+                    frame.set_computed_column(name, values, (directive, reach, binding_key, options), &mut scope)?;
+                    let meta = frame.computed.get_mut(name).expect("installed computed column");
+                    meta.since = since;
+                    meta.attach_endpoints(states, bindings);
+                    frame.install_computed_anchors(name, history);
+                    Ok(())
+                })?;
+                self.commit_staged_candidate(candidate, budget)
             }
             CachePublication::Rows {
                 from,
@@ -197,6 +211,7 @@ impl LiveFrame {
                     tail.is_empty(),
                 )?;
                 self.check_publication_records(
+                    &meta.directive,
                     &anchors,
                     &meta.binding_key,
                     meta.options,
@@ -205,6 +220,7 @@ impl LiveFrame {
                 )?;
                 if let Some(point) = pending.as_ref().and_then(Option::as_ref) {
                     self.check_publication_point(
+                        &meta.directive,
                         point,
                         &meta.binding_key,
                         meta.options,
@@ -218,6 +234,7 @@ impl LiveFrame {
                 } = &states
                 {
                     self.check_publication_point(
+                        &meta.directive,
                         point,
                         &meta.binding_key,
                         meta.options,
@@ -277,7 +294,7 @@ impl LiveFrame {
         }
     }
 
-    /// Single owner for in-place `Install` rebind of an existing cached computed
+    /// Single owner for a full-column rebind of an existing cached computed
     /// column: updates column values, binding key, endpoints, and anchors without
     /// rewriting `self.source` or invalidating sibling cached columns.
     #[allow(clippy::too_many_arguments)]
@@ -308,10 +325,12 @@ impl LiveFrame {
         meta.lost = None;
         meta.first_present = None;
         meta.anchors = history;
+        meta.forked_anchors = false;
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, 0, height);
         self.adjust_raw_checkpoints(was_raw, false);
+        self.note_append();
         Ok(())
     }
 
@@ -360,7 +379,7 @@ impl LiveFrame {
             self.endpoint_bindings(key, meta.options, since, origin + height, &states)?,
             budget,
         )?;
-        self.frame.write_column_rows(pos, from, tail)?;
+        self.frame.write_column_rows(pos, from, tail, budget)?;
 
         let meta = self
             .computed
@@ -375,6 +394,7 @@ impl LiveFrame {
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, from, height);
         self.adjust_raw_checkpoints(was_raw, false);
+        self.note_append();
         Ok(())
     }
 
@@ -410,7 +430,7 @@ impl LiveFrame {
         {
             return Err(invalid_boundary());
         }
-        self.check_publication_point(&boundary, &key, options, since, end)?;
+        self.check_publication_point(&meta.directive, &boundary, &key, options, since, end)?;
         let boundary_ok = if is_state {
             Self::same_state_boundary(old, &boundary)
         } else {
@@ -434,9 +454,9 @@ impl LiveFrame {
         }
         values.check_layout()?;
         self.check_publication_source(Some(source_binding), &key, options, since, end, false)?;
-        self.check_publication_records(&anchors, &key, options, since, end)?;
+        self.check_publication_records(&meta.directive, &anchors, &key, options, since, end)?;
         if let Some(point) = pending {
-            self.check_publication_point(point, &key, options, since, end)?;
+            self.check_publication_point(&meta.directive, point, &key, options, since, end)?;
         }
         Self::check_endpoint_slots(&states, height)?;
 
@@ -486,6 +506,7 @@ impl LiveFrame {
         meta.lost = None;
         meta.pending = pending;
         meta.anchors = history;
+        meta.forked_anchors = false;
         meta.attach_endpoints(states, bindings);
         meta.valid_rows = height;
         meta.note_written(&self.frame.columns()[pos], origin, 0, height);
@@ -518,14 +539,13 @@ impl LiveFrame {
                         && after.dtype() == visible.dtype()
                         && !self.is_computed(name)
                         && after.len() == before.len()
-                        && (super::computed::same_lossless_prefix(before, after, before.len())
-                            || super::computed::same_lossless_prefix(after, before, before.len()))
+                        && if before.dtype().is_numeric() && after.dtype().is_numeric() {
+                            super::computed::same_indicator_f64_prefix(before, after, before.len())
+                        } else {
+                            before.dtype() == after.dtype()
+                                && (0..before.len()).all(|row| super::computed::same_cell(before, row, after, row))
+                        }
                 })
-            })
-            && old.raw.iter().any(|(name, before)| {
-                self.frame
-                    .column(name)
-                    .is_ok_and(|column| column.dtype() != before.dtype())
             })
     }
 
@@ -556,16 +576,20 @@ impl LiveFrame {
 
     fn check_publication_point(
         &self,
+        node: &Ast,
         point: &Checkpoint,
         key: &str,
         options: IndicatorOptions,
         since: usize,
         end: usize,
     ) -> Result<()> {
+        let binding = point.binding();
         if !point.valid_record()
-            || point.binding().covered.end > end
-            || !point.binding().same_history(key, options, since)
-            || !self.proves_checkpoint(point.binding())
+            || binding.covered.end > end
+            || binding.key.as_ref() != key
+            || binding.options != options
+            || !crate::exec_resume::history::checkpoint_history_start_matches(node, point, since)
+            || !self.proves_checkpoint(binding)
         {
             return Err(VolasError::Value(
                 "computed publication has an invalid checkpoint".into(),
@@ -576,6 +600,7 @@ impl LiveFrame {
 
     fn check_publication_records(
         &self,
+        node: &Ast,
         anchors: &[Checkpoint],
         key: &str,
         options: IndicatorOptions,
@@ -583,7 +608,7 @@ impl LiveFrame {
         end: usize,
     ) -> Result<()> {
         for point in anchors {
-            self.check_publication_point(point, key, options, since, end)?;
+            self.check_publication_point(node, point, key, options, since, end)?;
             self.check_anchor_endpoint(point)?;
         }
         Ok(())
@@ -754,7 +779,7 @@ impl LiveFrame {
         let staged = self.stage_states(meta, states, tail, since, valid, growth + anchor_bytes, budget)?;
         let dtype = self.frame.columns()[pos].dtype();
         self.frame
-            .write_column_rows(pos, from, tail)
+            .write_column_rows(pos, from, tail, budget)
             .map_err(|err| match err {
                 VolasError::DType(_) => VolasError::DType(format!(
                     "computed tail dtype {} does not match column \"{name}\" dtype {dtype}",
@@ -779,7 +804,6 @@ impl LiveFrame {
             meta.attach_endpoints(states, bindings);
             if let Some(point) = staged_pending {
                 meta.pending = Some(point);
-                meta.anchors.forked_state &= !Anchors::FORKED_CHECKPOINTS;
             }
         } else if !meta.resume_ready(origin) {
             meta.state = None;
@@ -788,11 +812,11 @@ impl LiveFrame {
         }
         if let Some(point) = pending {
             meta.pending = point;
-            meta.anchors.forked_state &= !Anchors::FORKED_CHECKPOINTS;
         }
         if cleared_raw_checkpoint {
             self.adjust_raw_checkpoints(true, false);
         }
+        self.note_append();
         Ok(())
     }
 
@@ -873,6 +897,5 @@ impl ComputedMeta {
         self.state = state;
         self.state_before_last = before;
         self.state_bindings = bindings;
-        self.anchors.forked_state &= !Anchors::FORKED_ENDPOINTS;
     }
 }

@@ -22,7 +22,7 @@ MODE="${1:?usage: audit_harness.sh release|checked}"
 PYTHON="${VOLAS_PYTHON:-${PYTHON:-python}}"
 PY_PREFIX="$("$PYTHON" -c 'import sys; print(sys.prefix)')"
 export VIRTUAL_ENV="$PY_PREFIX" CONDA_PREFIX="$PY_PREFIX"
-TESTS=(test/test_harness_machines.py test/test_harness_schedules.py test/test_harness_defects.py)
+TESTS=(test/test_harness_machines.py test/test_harness_schedules.py test/test_differential_edge_contracts.py)
 OWNED_ARGS=()
 
 case "$MODE" in

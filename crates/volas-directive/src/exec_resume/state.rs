@@ -23,7 +23,7 @@ pub(super) fn wrap_typed(frame: Frame<'_>, math: &[f64]) -> volas_core::Result<V
     let len = math
         .len()
         .checked_add(1)
-        .ok_or_else(|| volas_core::VolasError::Memory("directive state words overflow".into()))?;
+        .ok_or_else(|| volas_core::materialization::capacity_overflow("directive state words"))?;
     let mut words = frame.alloc(len, "directive state words", 0)?;
     words.push(TYPED_NODE);
     words.extend_from_slice(math);

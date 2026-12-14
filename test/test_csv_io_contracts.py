@@ -1,4 +1,4 @@
-"""Systematic audit — conversion and interchange CSV I/O census (read_csv / to_csv).
+"""CSV input and output across options, dtypes, and missing-value states.
 
 read_csv is the primary ingestion boundary. Most of it is sound (float/str/NA,
 parse_dates, round-trip of value columns); the finding is that an integer column

@@ -180,7 +180,7 @@ impl PipelineSpec {
 
     pub(in crate::resume) fn finish_from_scalar_tail(
         self, cursor: IndicatorCursor, absolute: usize, input: RowInput<'_>, options: IndicatorOptions,
-        mut current: &[f64], mut next: &mut [f64],
+        (mut current, mut next): (&[f64], &mut [f64]), workspace: &AdmittedWorkspace,
     ) -> Result<(bool, Option<f64>)> {
         self.advance(input, options, |_, stage, values| {
             let width = LOCAL + stage.for_prefix(cursor.range().len()).word_len()?;
@@ -196,7 +196,9 @@ impl PipelineSpec {
             if let StageSpec::Window(window) = stage {
                 let at = |i| source[LOCAL + i];
                 let words = Words { at: &at, start: 0, len: width - LOCAL };
-                Ok(window.finish_scalar(local, absolute, values[0], options.window_clock, words, &mut destination[LOCAL..]))
+                Ok(window.finish_scalar(
+                    local, absolute, values[0], options.window_clock, (words, &mut destination[LOCAL..]), workspace,
+                )?)
             } else {
                 crate::resume::borrowed::advance_stage(stage, local, absolute, values,
                     options.recursive_clock, options.nan_policy, &source[LOCAL..], &mut destination[LOCAL..])

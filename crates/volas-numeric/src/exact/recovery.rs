@@ -63,8 +63,7 @@ impl Clone for Exact {
         let wide = self
             .wide
             .as_deref()
-            .cloned()
-            .map(|words| ordinary(RecoveryBox::try_new(words, None)));
+            .map(|words| ordinary(RecoveryBox::try_new_ref(words.clone(), words.budget_ref())));
         Self {
             partials: self.partials.clone(),
             special: self.special,

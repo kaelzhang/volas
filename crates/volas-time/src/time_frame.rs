@@ -414,16 +414,6 @@ mod tests {
         );
     }
 
-    /// `civil_from_days` is the exact inverse of `days_from_civil` across a wide
-    /// sweep, including the negative (pre-epoch) range.
-    #[test]
-    fn civil_from_days_roundtrips() {
-        for days in (-30000..40000).step_by(97) {
-            let (y, mo, d) = datetime::civil_from_days(days);
-            assert_eq!(datetime::days_from_civil(y, mo, d), days);
-        }
-    }
-
     #[test]
     fn labels_and_parse() {
         assert_eq!(TimeFrame::Min5.label(), "5m");

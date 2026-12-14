@@ -1,4 +1,4 @@
-"""Systematic audit — the public pandas parameter manifest.
+"""The parameter manifest for pandas-compatible methods.
 
 For every method volas shares with pandas, the parameter sets are diffed by
 reflection; EVERY pandas parameter volas lacks must be dispositioned here —

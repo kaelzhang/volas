@@ -2,6 +2,8 @@
 //! folds): a row appended under the last row's label replaces it, cell by cell, for
 //! every dtype; every rejected row set leaves the frame exactly as it was.
 
+use crate::dataframe::replacement_row::append_replacement;
+
 use super::*;
 use crate::tz::Tz;
 use crate::{Column, DType, Index};
@@ -49,7 +51,7 @@ fn frame(names: &[&str], cols: Vec<Column>, index: Index) -> DataFrame {
 fn every_dtype_replaces_its_last_cell() {
     let mut df = every_dtype(3, 0);
     let src = every_dtype(1, 100);
-    df.replace_last_row(&src, 0).unwrap();
+    append_replacement(&mut df, &src, 0).unwrap();
     assert_eq!(df.height(), 3);
     for (name, col) in df.names().iter().zip(df.columns()) {
         let want = &src.columns()[src.column_pos(name).unwrap()];
@@ -68,7 +70,7 @@ fn every_dtype_replaces_its_last_cell() {
 fn a_missing_column_becomes_missing_and_a_mistyped_one_is_rejected_whole() {
     let mut df = every_dtype(2, 0);
     let src = DataFrame::new(vec!["f64".into()], vec![Column::f64(vec![7.0])], None).unwrap();
-    df.replace_last_row(&src, 0).unwrap();
+    append_replacement(&mut df, &src, 0).unwrap();
     assert_eq!(df.column("f64").unwrap().get_f64(1), 7.0);
     for name in ["f32", "i64", "i32", "bool", "str", "dt"] {
         assert!(!df.column(name).unwrap().is_valid(1), "{name}");
@@ -83,7 +85,7 @@ fn a_missing_column_becomes_missing_and_a_mistyped_one_is_rejected_whole() {
         None,
     )
     .unwrap();
-    let err = df.replace_last_row(&bad, 0).unwrap_err();
+    let err = append_replacement(&mut df, &bad, 0).unwrap_err();
     assert!(matches!(err, VolasError::PrecisionLoss(_)), "{err}");
     assert_eq!(snapshot(&df), before);
 }
@@ -92,13 +94,21 @@ fn a_missing_column_becomes_missing_and_a_mistyped_one_is_rejected_whole() {
 fn replacing_needs_a_last_row_and_a_source_row() {
     let mut empty = every_dtype(0, 0);
     let src = every_dtype(1, 0);
-    assert!(empty.replace_last_row(&src, 0).is_err());
+    assert!(append_replacement(&mut empty, &src, 0).is_err());
     let mut df = every_dtype(2, 0);
-    assert!(df.replace_last_row(&src, 1).is_err());
-    // the column-level primitives: an empty column has no last cell
+    assert!(append_replacement(&mut df, &src, 1).is_err());
+    // The column-level primitive still accepts an explicit source position.
+    let source = Column::f64(vec![1.0]);
     let mut col = Column::f64(vec![]);
-    assert!(col.set_last_from(&Column::f64(vec![1.0]), 0).is_err());
+    assert!(matches!(col.set_last_from(&source, 0), Err(VolasError::Shape(_))));
     col.set_last_na().unwrap(); // no-op
+
+    let unchanged = Column::f64(vec![-0.0, 2.0]);
+    let mut col = unchanged.clone();
+    for row in [source.len(), source.len() + 1, usize::MAX] {
+        assert!(matches!(col.set_last_from(&source, row), Err(VolasError::Index(_))));
+        assert_eq!(col, unchanged);
+    }
     // another dtype converts losslessly (as an append does); a lossy value raises
     let mut f = Column::f64(vec![1.0]);
     f.set_last_from(&Column::i64(vec![7]), 0).unwrap();
@@ -121,7 +131,7 @@ fn set_last_na_marks_each_dtype_missing() {
         assert!(!c.is_valid(1) || c.get_f64(1).is_nan(), "{col}");
     }
     let src = DataFrame::new(vec!["other".into()], vec![Column::f64(vec![1.0])], None).unwrap();
-    df.replace_last_row(&src, 0).unwrap();
+    append_replacement(&mut df, &src, 0).unwrap();
     assert!(!df.column("f64").unwrap().is_valid(1));
     assert!(!df.column("f32").unwrap().is_valid(1));
     assert!(!df.column("dt").unwrap().is_valid(1));

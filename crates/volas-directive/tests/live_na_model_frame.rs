@@ -70,7 +70,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     frame.append_rows(&source(vec![2.0]), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let wrong = frame.advance_computed("y", |frame, session| {
+    let wrong = frame.advance_computed_in("y", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
         session
             .step_words(frame, |_, _, _, next| {
                 next[0] = 99.0;
@@ -81,7 +81,7 @@ fn typed_cache_publication_rolls_back_wrong_dtype_and_preserves_valid_nan() {
     assert!(matches!(wrong, Err(VolasError::DType(_))));
     assert!(!frame.frame().column("y").unwrap().is_valid(1));
     let value = frame
-        .advance_computed("y", |frame, session| {
+        .advance_computed_in("y", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
             session
                 .step_words(frame, |_, words, _, next| {
                     assert_eq!(words, [1.0]);
@@ -174,14 +174,14 @@ fn publication_and_forming_rewind_keep_the_closed_proof() {
     let closed = frame.computed_state_binding("y", true).cloned().unwrap();
     assert_eq!(closed.phase, CheckpointPhase::Closed);
     for (binding, bytes) in [(closed.clone(), 2.0), (forming.clone(), 3.0)] {
-        let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![bytes], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
-        frame.set_computed_pending("y", Some(point)).unwrap();
+        let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![bytes], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        frame.set_computed_pending("y", Some(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
     }
     let wrong = frame
         .checkpoint_binding(Arc::from("wrong"), options, 0, 2)
         .unwrap();
-    let wrong = Checkpoint::with_state(wrong, volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
-    assert!(frame.set_computed_pending("y", Some(wrong)).is_err());
+    let wrong = Checkpoint::with_state_in(wrong, volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    assert!(frame.set_computed_pending("y", Some(wrong), &mut volas_core::MemoryBudget::host_default()).is_err());
     assert!(frame.has_computed_pending("y", 2));
 
     frame.append_folded(&make(vec![30.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -252,9 +252,9 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
         SourceGeneration::from_words(proof.source.words()).unwrap(),
         proof.source
     );
-    let raw = Checkpoint::with_raw(boundary.clone(), Vec::new()).unwrap();
+    let raw = Checkpoint::with_raw_in(boundary.clone(), Vec::new(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(raw.raw_span(), Some((0, 2)));
-    assert!(Checkpoint::with_raw(boundary, vec![("x".into(), Column::f64(vec![1.0]))]).is_err());
+    assert!(Checkpoint::with_raw_in(boundary, vec![("x".into(), Column::f64(vec![1.0]))], &mut volas_core::MemoryBudget::host_default()).is_err());
     frame
         .publish_computed_in(
             "y",
@@ -273,7 +273,7 @@ fn continuation_checks_independent_source_records_and_retains_zero_column_warmup
             },
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    frame.set_computed_checkpoint("y", Ok(raw.clone())).unwrap();
+    frame.set_computed_checkpoint("y", Ok(raw.clone()), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let left = frame.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(left.computed_checkpoint("y"), Some(&raw));
     assert_eq!(left.computed_state_binding("y", false), Some(&proof));

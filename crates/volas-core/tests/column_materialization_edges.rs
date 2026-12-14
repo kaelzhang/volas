@@ -1,4 +1,8 @@
 //! Exact results and storage for small edge cases in column materialization.
+#[path = "support/optional_gather.rs"]
+mod optional_gather;
+use optional_gather::gather_positions;
+
 #[path = "support/allocation.rs"]
 mod allocation;
 use volas_core::{
@@ -56,7 +60,7 @@ fn forward_fill_of_a_dense_column_charges_no_output_storage() {
 #[test]
 fn a_dense_optional_integer_gather_keeps_its_dtype_and_has_no_mask() {
     let source = Column::i32(vec![-7, 12]);
-    let result = source.take_optional(&[Some(1)]).unwrap();
+    let result = gather_positions(&source, &[Some(1)]).unwrap();
     assert!(result.equals(&Column::i32(vec![12])));
     assert_eq!(result.storage_bytes(), 4);
 }
@@ -64,7 +68,7 @@ fn a_dense_optional_integer_gather_keeps_its_dtype_and_has_no_mask() {
 #[test]
 fn a_string_gather_preserves_source_nulls_and_missing_positions() {
     let source = Column::str_from_options([Some("é".into()), None]);
-    let result = source.take_optional(&[Some(1), Some(0), None]).unwrap();
+    let result = gather_positions(&source, &[Some(1), Some(0), None]).unwrap();
     assert_eq!(result.len(), 3);
     assert!(!result.is_valid(0));
     assert_eq!(result.str_at(0), Some(""));
@@ -118,7 +122,7 @@ fn same_dtype_casts_plan_zero_persistent_and_transient_storage() {
 #[test]
 fn a_dense_optional_gather_never_builds_a_validity_mask() {
     for source in [Column::bool(vec![false, true]), Column::i64(vec![11, 13])] {
-        let result = source.take_optional(&[Some(1)]).unwrap();
+        let result = gather_positions(&source, &[Some(1)]).unwrap();
         let expected = source.slice(1, 2).unwrap();
         assert!(result.equals(&expected));
         assert_eq!(result.null_count(), 0);
@@ -145,7 +149,7 @@ fn optional_gather_propagates_a_refused_validity_word() {
         // Two slots require one bitmap word. Their value storage cannot have
         // the same eight-byte, eight-aligned layout as the word.
         let (result, fired) =
-            allocation::refuse_next_layout(8, 8, || column.take_optional(&[None, Some(0)]));
+            allocation::refuse_next_layout(8, 8, || gather_positions(&column, &[None, Some(0)]));
         assert!(fired, "{}", column.dtype());
         assert_eq!(
             result.unwrap_err(),
@@ -159,7 +163,7 @@ fn optional_gather_propagates_a_refused_validity_word() {
 #[test]
 fn optional_gather_of_dense_text_keeps_its_utf8_without_a_bitmap() {
     let column = Column::str(vec!["é".into()]);
-    let out = column.take_optional(&[Some(0)]).unwrap();
+    let out = gather_positions(&column, &[Some(0)]).unwrap();
     assert_eq!(out.str_at(0), Some("é"));
     assert_eq!(out.storage_bytes(), 2 * 8 + 2);
 }

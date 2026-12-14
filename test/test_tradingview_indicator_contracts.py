@@ -1,4 +1,4 @@
-"""Systematic audit — TradingView / Pine Script `ta.*` indicators added to volas.
+"""TradingView-compatible indicator values and defaults.
 
 These directives fill the Pine-Script gap (2026-06-14 gap analysis): MA family
 (vwma / alma / hma / swma) first, oscillators/stats and pivots in later batches.

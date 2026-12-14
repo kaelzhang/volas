@@ -347,7 +347,12 @@ pub(crate) fn pyany_to_column_named(
     mode: Option<FloatNaNMode>,
     column_name: Option<&str>,
 ) -> PyResult<Column> {
-    crate::frame_budget::materialize_input_named(PyColumnPlan::inspect(v, mode)?, column_name)
+    crate::frame_budget::materialize_input_in_budget(
+        PyColumnPlan::inspect(v, mode)?,
+        column_name,
+        None,
+        &mut volas_core::MemoryBudget::host_default(),
+    )
 }
 
 /// A `range`'s integers, read directly (an empty one is an empty float64 column:

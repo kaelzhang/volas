@@ -875,7 +875,7 @@ mod tests {
         let mut admitted = plan.admit(&mut _s).unwrap();
         let workspace = admitted.workspace(slot).unwrap();
         admitted.finish(); _s.commit();
-        let mut budget = MemoryBudget::host_default();
+        let budget = MemoryBudget::host_default();
 
         // Case 1: Difference pipeline (MovingAverageDifference with signal: stages 0 and 1 are sources)
         let diff_kernel = IndicatorKernel::MovingAverageDifference {
@@ -909,8 +909,8 @@ mod tests {
             "inspect_words must reject stage 0 mismatch"
         );
         assert!(
-            diff.decode_state(&bad_s0, &mut budget).is_err(),
-            "decode_state must reject stage 0 mismatch"
+            diff.restore(&bad_s0, &budget.workspace("indicator checkpoint")).is_err(),
+            "restore must reject stage 0 mismatch"
         );
 
         // 1b. Source stage 1 (in Difference pipeline) spliced from rows - 1
@@ -922,8 +922,8 @@ mod tests {
             "inspect_words must reject stage 1 mismatch"
         );
         assert!(
-            diff.decode_state(&bad_s1, &mut budget).is_err(),
-            "decode_state must reject stage 1 mismatch"
+            diff.restore(&bad_s1, &budget.workspace("indicator checkpoint")).is_err(),
+            "restore must reject stage 1 mismatch"
         );
 
         // Case 2: Non-Difference multi-stage pipeline (Stochastic with two EMA stages):
@@ -956,8 +956,8 @@ mod tests {
             "inspect_words must reject downstream > upstream"
         );
         assert!(
-            stoch.decode_state(&bad_monotone, &mut budget).is_err(),
-            "decode_state must reject downstream > upstream"
+            stoch.restore(&bad_monotone, &budget.workspace("indicator checkpoint")).is_err(),
+            "restore must reject downstream > upstream"
         );
     }
 }

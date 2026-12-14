@@ -136,7 +136,7 @@ fn percentage_checkpoint_preflight_and_borrowed_step_share_the_full_projection()
     codec.seed_ring(&pass.after, &mut seeds).unwrap();
     assert_eq!(seeds[0].tails[0].unwrap().get(0), Some(Some(2.0 * unit)));
     let mut layouts = [RingLayout::default()];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
     let mut state_ws = StateWorkspace::admit_host("percentage test endpoints", 0, required * 2).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
@@ -150,7 +150,7 @@ fn percentage_checkpoint_preflight_and_borrowed_step_share_the_full_projection()
     .unwrap()
     .unwrap();
     let resident = ring.allocated_bytes();
-    let next_words = codec.max_state_words().unwrap();
+    let next_words = codec.state_words_for_prefix(usize::MAX).unwrap();
     let result = {
         let mut s = ring.step(RingRow::Last, next_words);
         let outcome = codec
@@ -365,7 +365,7 @@ fn check_borrowed_columns(kernel: IndicatorKernel, inputs: &[&Column], options: 
     let storage = admits_workspace(1 << 22);
     let origin = 71;
     let len = inputs[0].len();
-    let width = codec.max_state_words().unwrap();
+    let width = codec.state_words_for_prefix(usize::MAX).unwrap();
     let full = codec.capture_pass(inputs, origin, 0..len, &[], &storage).unwrap();
     let column = codec.column(inputs, origin, &mut MemoryBudget::host_default()).unwrap();
     let mut current = vec![0.0; width];
@@ -562,7 +562,7 @@ fn borrowed_mixed_signal_rolls_back_all_stages_on_internal_raise() {
     let nodes = codec.ring_node_count().unwrap();
     assert_eq!(nodes, 3);
     let mut layouts = vec![RingLayout::default(); nodes];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     let required = RingBuffer::required_bytes(&layouts).unwrap();
     let mut state_ws = StateWorkspace::admit_host("signal endpoints", 0, required * 2).unwrap();
     let mut reservation = state_ws.claim(1, required).unwrap();
@@ -585,7 +585,7 @@ fn borrowed_mixed_signal_rolls_back_all_stages_on_internal_raise() {
     let before = snapshot_words(&ring);
     let attempt = |ring: &mut RingBuffer, price| -> volas_core::Result<Option<f64>> {
         let resident = ring.allocated_bytes();
-        let next_words = codec.max_state_words()?;
+        let next_words = codec.state_words_for_prefix(usize::MAX)?;
         let outcome = {
             let mut s = ring.step(RingRow::Last, next_words);
             let outcome = codec.advance_scalar_ring(&mut s, 0, 2, &[Some(price)].iter().map(|v: &Option<f64>| v.map_or(volas_core::Scalar::NA(volas_core::DType::F64), volas_core::Scalar::F64)).collect::<Vec<_>>(), Clock::Observations, &storage, resident)?;

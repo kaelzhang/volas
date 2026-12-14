@@ -10,7 +10,7 @@ fn a_narrowed_window_rebinds_after_an_append_before_refresh() {
     ).unwrap()).unwrap();
     let parsed = crate::parse(name).unwrap();
     let node = crate::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&df, &node, name, 0, options).unwrap().publish(&mut df).unwrap();
+    PreparedCache::prepare_in(&df, &node, name, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let old_key = df.computed_binding_key(name).unwrap().to_owned();
     df.set_data_column_in("close", Column::f32(vec![0.5, 1.5, 2.5, 3.5, 7.5]), 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.append_rows(
@@ -38,7 +38,7 @@ fn a_narrowed_window_rebinds_when_its_lead_uses_the_old_dtype() {
     ).unwrap()).unwrap();
     let parsed = crate::parse(name).unwrap();
     let node = crate::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap();
-    PreparedCache::prepare(&df, &node, name, 0, options).unwrap().publish(&mut df).unwrap();
+    PreparedCache::prepare_in(&df, &node, name, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let old_key = df.computed_binding_key(name).unwrap().to_owned();
     let mut tail = df
         .slice_rows(6, 9, &mut volas_core::MemoryBudget::host_default())
@@ -71,7 +71,7 @@ fn a_sliced_alma_counts_retained_observations_and_rejects_missing_history() {
         let close = Column::f64_with(values.iter().map(|value| value.unwrap_or_default()).collect(), mask).unwrap();
         let full = DataFrame::new(vec!["close".into()], vec![close], None).unwrap();
         let mut base = LiveFrame::new(full.slice_data(0, 12).unwrap()).unwrap();
-        PreparedCache::prepare(&base, &node, "alma:3", 0, options).unwrap().publish(&mut base).unwrap();
+        PreparedCache::prepare_in(&base, &node, "alma:3", 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut base, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let mut tail = base
             .slice_rows(11, 12, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
@@ -99,21 +99,21 @@ fn coverage_excludes_a_derived_operands_synthetic_warmup() {
     let options = IndicatorOptions { nan_policy: NanPolicy::Omit, ..IndicatorOptions::default() };
     let mut budget = MemoryBudget::host_default();
     let nested = crate::parse("close > alma:3@(ma:2)").unwrap();
-    assert!(!window_context_is_exact(&df, &nested, 3, options, 0, &mut budget).unwrap());
-    assert!(window_context_is_exact(&df, &nested, 4, options, 0, &mut budget).unwrap());
+    assert!(!window_context_is_exact(&df, &nested, (3, 0), options, 0, &mut budget).unwrap());
+    assert!(window_context_is_exact(&df, &nested, (4, 0), options, 0, &mut budget).unwrap());
     let direct = crate::parse("increase:3").unwrap();
-    assert!(!window_context_is_exact(&df, &direct, 3, options, 0, &mut budget).unwrap());
-    assert!(window_context_is_exact(&df, &direct, 4, options, 0, &mut budget).unwrap());
+    assert!(!window_context_is_exact(&df, &direct, (3, 0), options, 0, &mut budget).unwrap());
+    assert!(window_context_is_exact(&df, &direct, (4, 0), options, 0, &mut budget).unwrap());
     let positions = IndicatorOptions { window_clock: volas_compute::Clock::Positions, ..options };
-    assert!(!window_context_is_exact(&df, &direct, 2, positions, 0, &mut budget).unwrap());
-    assert!(window_context_is_exact(&df, &direct, 3, positions, 0, &mut budget).unwrap());
+    assert!(!window_context_is_exact(&df, &direct, (2, 0), positions, 0, &mut budget).unwrap());
+    assert!(window_context_is_exact(&df, &direct, (3, 0), positions, 0, &mut budget).unwrap());
 }
 
 fn rows_after_appends(appends: usize) -> usize {
     let missing = || DataFrame::new(vec!["close".into()], vec![Column::na_of(DType::F64, 1).unwrap()], None).unwrap();
     let mut frame = LiveFrame::new(missing()).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close").unwrap();
-    PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
+    PreparedCache::prepare_in(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     REFRESH_ROWS.with(|count| count.set(0));
     for _ in 0..appends {
         frame
@@ -142,7 +142,7 @@ fn probes_while_failing_at_the_cursor(held: usize, appends: usize) -> usize {
     let ints = |values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap();
     let mut frame = LiveFrame::new(ints(vec![10])).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close").unwrap();
-    PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
+    PreparedCache::prepare_in(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     frame
         .append_rows(
             &ints(vec![(1 << 53) + 1]),
@@ -182,7 +182,7 @@ fn a_later_failure_publishes_the_prefix_found_by_growing_probes() {
     let ints = |values: Vec<i64>| DataFrame::new(vec!["close".into()], vec![Column::i64(values)], None).unwrap();
     let mut frame = LiveFrame::new(ints(vec![10])).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close").unwrap();
-    PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
+    PreparedCache::prepare_in(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut batch = vec![10; 12];
     batch[9] = (1 << 53) + 1;
     frame
@@ -206,7 +206,7 @@ fn a_warm_block_resumes_from_the_carried_state() {
     for text in ["ema:3", "rsi:3", "ema:3@(rsi:3)"] {
         let mut frame = LiveFrame::new(closes(all[..9].to_vec())).unwrap();
         let node = crate::bind_frame(&crate::parse(text).unwrap(), &|name| name == "close").unwrap();
-        PreparedCache::prepare(&frame, &node, text, 0, volas_compute::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
+        PreparedCache::prepare_in(&frame, &node, text, 0, volas_compute::IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
         frame
             .append_rows(
                 &closes(all[9..].to_vec()),
@@ -231,9 +231,9 @@ fn a_cold_column_with_a_lost_history_is_not_observed() {
     let missing = || DataFrame::new(vec!["close".into()], vec![Column::na_of(DType::F64, 1).unwrap()], None).unwrap();
     let mut frame = LiveFrame::new(missing()).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:3").unwrap(), &|name| name == "close").unwrap();
-    PreparedCache::prepare(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default()).unwrap().publish(&mut frame).unwrap();
+    PreparedCache::prepare_in(&frame, &node, "ema:3", 0, volas_compute::IndicatorOptions::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let why = VolasError::Value("an input past 2^53".into());
-    frame.set_computed_checkpoint("ema:3", Err(Some(why.clone()))).unwrap();
+    frame.set_computed_checkpoint("ema:3", Err(Some(why.clone())), &mut volas_core::MemoryBudget::host_default()).unwrap();
     REFRESH_ROWS.with(|count| count.set(0));
     STAGED_PREFIXES.with(|count| count.set(0));
     for _ in 0..8 {
@@ -259,7 +259,7 @@ fn window_context_reports_missing_input_as_directive_error() {
         ).unwrap()).unwrap();
         let parsed = crate::parse(expr).unwrap();
         let node = crate::bind_frame(&parsed, &|name| df.frame().has_column(name)).unwrap();
-        PreparedCache::prepare(&df, &node, expr, 0, options).unwrap().publish(&mut df).unwrap();
+        PreparedCache::prepare_in(&df, &node, expr, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
         let snapshot = df.continuation().unwrap();
         let reach = crate::lookback::reach(&node);
@@ -274,7 +274,7 @@ fn window_context_reports_missing_input_as_directive_error() {
         .unwrap();
 
         let expected = format!("column \"{missing}\" not found");
-        let direct = window_context_is_exact(df.frame(), &node, 6, options, 0, &mut MemoryBudget::host_default());
+        let direct = window_context_is_exact(df.frame(), &node, (6, 0), options, 0, &mut MemoryBudget::host_default());
         assert!(
             matches!(&direct, Err(VolasError::Directive(message)) if message == &expected),
             "{expr}: expected Directive({expected:?}), got {direct:?}"
@@ -304,13 +304,13 @@ fn mike_strong_lines_do_not_read_close_in_window_context() {
     let mut budget = MemoryBudget::host_default();
     for expr in ["mike.strongr:3", "mike.strongs:3"] {
         let node = crate::parse(expr).unwrap();
-        assert!(!window_context_is_exact(&df, &node, 1, options, 0, &mut budget).unwrap(), "{expr} at 1");
-        assert!(window_context_is_exact(&df, &node, 2, options, 0, &mut budget).unwrap(), "{expr} at 2");
+        assert!(!window_context_is_exact(&df, &node, (1, 0), options, 0, &mut budget).unwrap(), "{expr} at 1");
+        assert!(window_context_is_exact(&df, &node, (2, 0), options, 0, &mut budget).unwrap(), "{expr} at 2");
     }
     for expr in ["mike.weakr:3", "mike.midr:3", "mike.weaks:3", "mike.mids:3"] {
         let node = crate::parse(expr).unwrap();
-        assert!(!window_context_is_exact(&df, &node, 2, options, 0, &mut budget).unwrap(), "{expr} at 2");
-        assert!(!window_context_is_exact(&df, &node, 4, options, 0, &mut budget).unwrap(), "{expr} at 4");
+        assert!(!window_context_is_exact(&df, &node, (2, 0), options, 0, &mut budget).unwrap(), "{expr} at 2");
+        assert!(!window_context_is_exact(&df, &node, (4, 0), options, 0, &mut budget).unwrap(), "{expr} at 4");
     }
 }
 
@@ -365,15 +365,14 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
     let closed = frame
         .checkpoint_binding(key.clone(), options, 0, 3)
         .unwrap();
-    let point = Checkpoint::with_raw(
+    let point = Checkpoint::with_raw_in(
         closed.clone(),
-        vec![("x".into(), Column::f64(vec![1.0, 2.0, 3.0]))],
-    )
+        vec![("x".into(), Column::f64(vec![1.0, 2.0, 3.0]))], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     frame
-        .set_computed_checkpoint("y", Ok(point.clone()))
+        .set_computed_checkpoint("y", Ok(point.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    frame.set_computed_pending("y", Some(point)).unwrap();
+    frame.set_computed_pending("y", Some(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let selected = frame
         .slice_rows(1, 5, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
@@ -479,7 +478,10 @@ fn lead_materialization_spends_the_workspace_on_the_retained_directory() {
     let fragmented = keep_lead(fragmented);
     let contiguous = keep_lead(LiveFrame::new(make(0, 64)).unwrap());
     let expected = fragmented.led_in(&fragmented, 32, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let directory = expected.source_directory_bytes();
+    let snapshot = expected.continuation().unwrap();
+    let directory = (std::mem::size_of_val(snapshot.source_history.spans.as_slice())
+        + std::mem::size_of_val(&snapshot.source_history.spans)
+        + 2 * std::mem::size_of::<usize>()) as u128;
     assert!(directory > 0);
     let limited = execution_workspace(directory - 1);
     assert!(lead_frame_in(&contiguous, 32, &limited, 0).is_ok());
@@ -561,9 +563,7 @@ fn a_shared_raw_checkpoint_admits_its_names_and_slots_together() {
         phase: CheckpointPhase::Closed,
     };
     let raw = Column::f64(vec![2.0, 3.0]);
-    let source = CheckpointRef::try_from(
-        Checkpoint::with_raw(binding, vec![("close".into(), raw)]).unwrap(),
-    )
+    let source = CheckpointRef::admit_owned(Checkpoint::with_raw_in(binding, vec![("close".into(), raw)], &mut volas_core::MemoryBudget::host_default()).unwrap(), 0, &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     let peak = (std::mem::size_of::<(String, Column)>() + "close".len()) as u64;
     let mut short = MemoryBudget::with_cap(Some(peak - 1));

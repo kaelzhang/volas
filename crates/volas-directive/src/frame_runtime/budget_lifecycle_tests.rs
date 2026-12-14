@@ -38,7 +38,7 @@ fn multi_col_f64_frame(rows: usize) -> DataFrame {
 fn install_unanchored_ema(data: &mut LiveFrame, name: &str) {
     let options = IndicatorOptions::default();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| data.frame().has_column(c)).unwrap();
-    let prepared = PreparedCache::prepare(data, &node, name, 0, options).unwrap();
+    let prepared = PreparedCache::prepare_in(data, &node, name, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
         crate::operands::Frame::live(data, &ws).with_proof(data).with_options(options),
@@ -221,9 +221,9 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
     let full = LiveFrame::new(f64_frame(200, 0)).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| full.frame().has_column(c)).unwrap();
     let mut full = full;
-    PreparedCache::prepare(&full, &node, "ema5", 0, options)
+    PreparedCache::prepare_in(&full, &node, "ema5", 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut full)
+        .publish_in(&mut full, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     // Slice at start=50, then strip checkpoint/anchors by re-installing with origin=50, since=0.
     let mut sliced = full
@@ -243,7 +243,7 @@ fn compact_to_does_not_leak_discarded_execute_probe_budget() {
     // Baseline: same frame but with history_lost already recorded, so compact_to skips execute_in.
     let mut with_lost = sliced.try_clone(&mut MemoryBudget::host_default()).unwrap();
     with_lost
-        .set_computed_checkpoint("ema5", Err(Some(VolasError::Overflow("lost".into()))))
+        .set_computed_checkpoint("ema5", Err(Some(VolasError::Overflow("lost".into()))), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let _pin_lost = with_lost.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut lost_budget = MemoryBudget::with_cap(Some(4 * 1024 * 1024));
@@ -269,9 +269,9 @@ fn append_rows_in_with_compaction_and_state_share_does_not_double_charge() {
         let node =
             crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| live.frame().has_column(c))
                 .unwrap();
-        PreparedCache::prepare(&live, &node, "ema5", 0, options)
+        PreparedCache::prepare_in(&live, &node, "ema5", 0, options, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
-            .publish(&mut live)
+            .publish_in(&mut live, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         live.set_window(crate::live::WindowState::new(32, 0).unwrap());
         live
@@ -335,7 +335,7 @@ fn retained_cache_in_does_not_leak_transient_slice_or_values() {
     let (_, col) = prepared.into_values();
     assert_eq!(
         budget.committed(),
-        col.storage_bytes(),
+        col.allocated_bytes(),
         "retained_cache_in must commit only final prepended column bytes, not transient slice + pre-prepend values",
     );
 }
@@ -374,9 +374,9 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
     let mut one_unanchored = LiveFrame::new(f64_frame(4096, 0)).unwrap();
     let options = IndicatorOptions::default();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| one_unanchored.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&one_unanchored, &node, "ema5", 0, options)
+    PreparedCache::prepare_in(&one_unanchored, &node, "ema5", 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut one_unanchored)
+        .publish_in(&mut one_unanchored, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     install_unanchored_ema(&mut one_unanchored, "ema5_b");
 
@@ -386,6 +386,7 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
 
     let keep = 16;
     let head = 4096 - keep;
+    let starting_resident = one_unanchored.retained_bytes().max(both_unanchored.retained_bytes());
     let min_cap = |frame: &LiveFrame| -> u64 {
         let mut lo = 0_u64;
         let mut hi = 4 * 1024 * 1024_u64;
@@ -393,7 +394,11 @@ fn compact_to_counts_staged_checkpoints_across_multiple_recursive_columns() {
             let mid = lo + (hi - lo) / 2;
             let mut probe = frame.try_clone(&mut MemoryBudget::host_default()).unwrap();
             let mut b = MemoryBudget::with_cap(Some(mid));
-            if probe.compact_to(keep, &mut b).is_ok() {
+            // The preseeded fixture holds its original anchors and endpoint
+            // storage during replay. Match that starting footprint in both probes.
+            let extra = starting_resident.saturating_sub(probe.retained_bytes());
+            let baseline = volas_core::materialization::MemoryReservation::try_reserve(&mut b, 1, extra, "comparison source");
+            if baseline.is_ok() && probe.compact_to(keep, &mut b).is_ok() {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -453,8 +458,7 @@ fn execute_in_downstream_failure_rolls_back_admitted_output_budget() {
 
 #[test]
 fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_columns() {
-    // Use 4096 rows and build a fresh LiveFrame per probe because slice_rows_in_budget
-    // publishes staged anchors into `self.computed[name].anchors` (interior mutability).
+    // Build fresh frames so each probe begins with an independent source reservation.
     let rows = 4096;
     let keep = 16;
     let head = rows - keep;
@@ -463,9 +467,9 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
     let make_one_unanchored = || {
         let mut frame = LiveFrame::new(f64_frame(rows, 0)).unwrap();
         let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|c| frame.frame().has_column(c)).unwrap();
-        PreparedCache::prepare(&frame, &node, "ema5", 0, options)
+        PreparedCache::prepare_in(&frame, &node, "ema5", 0, options, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
-            .publish(&mut frame)
+            .publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         install_unanchored_ema(&mut frame, "ema5_b");
         frame
@@ -505,7 +509,8 @@ fn slice_rows_in_budget_counts_staged_checkpoints_across_multiple_recursive_colu
     .unwrap()
     .expect("unanchored ema must stage a retention checkpoint");
     let staged_one = crate::exec_resume::history::checkpoint_bytes(&cp)
-        + anchors.iter().map(crate::exec_resume::history::checkpoint_bytes).sum::<u128>();
+        + anchors.iter().filter(|point| point.at >= head && point.at < rows - 1)
+            .map(crate::exec_resume::history::checkpoint_bytes).sum::<u128>();
     assert!(staged_one > 0, "staged checkpoint + anchors must be non-empty");
 
     let cap_one = min_cap(&make_one_unanchored);
@@ -554,8 +559,8 @@ fn compact_to_counts_live_checkpoints_during_final_slice_admission() {
     assert!(staged_two > 0);
 
     let mut pre_checkpointed = unanchored.try_clone(&mut MemoryBudget::host_default()).unwrap();
-    pre_checkpointed.set_computed_checkpoint("ema5", Ok(cp1)).unwrap();
-    pre_checkpointed.set_computed_checkpoint("ema5_b", Ok(cp2)).unwrap();
+    pre_checkpointed.set_computed_checkpoint("ema5", Ok(cp1), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    pre_checkpointed.set_computed_checkpoint("ema5_b", Ok(cp2), &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     let min_headroom = |frame: &LiveFrame| -> u64 {
         let base = u64::try_from(frame.retained_bytes()).unwrap();

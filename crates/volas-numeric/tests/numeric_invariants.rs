@@ -1,6 +1,15 @@
 use volas_numeric::algebra::doubled_minus_midpoint;
 use volas_numeric::ieee::mean_of_words;
-use volas_numeric::window::{SlidingCorrel, SlidingShiftedSums};
+use volas_numeric::window::{PairStatistic, SlidingPairState, SlidingShiftedSums};
+
+fn correlation(x: &[f64], y: &[f64]) -> f64 {
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut pair = SlidingPairState::with_budget(Some(&budget));
+    for (&x, &y) in x.iter().zip(y) {
+        pair.try_update((x, y), true, true).unwrap();
+    }
+    pair.try_read(PairStatistic::Correlation).unwrap()
+}
 
 #[test]
 fn mean_of_words_rounds_exact_when_exponent_gap_exceeds_74() {
@@ -44,8 +53,7 @@ fn sliding_shifted_sums_try_retire_refreshes_state_sums_when_wide_active() {
 fn sliding_correl_uses_valid_pair_count_with_nonfinite_entries() {
     let x = [f64::NAN, 1.0, 2.0, 4.0];
     let y = [f64::NAN, 2.0, 1.0, 5.0];
-    let mut correl = SlidingCorrel::default();
-    let got = correl.try_step(3, 4, &x, &y, (1.0, 2.0)).unwrap();
+    let got = correlation(&x, &y);
     let expected = 16.0 / 364.0_f64.sqrt();
     assert!((got - expected).abs() < 1e-12, "got {got}, expected {expected}");
 }
@@ -130,10 +138,10 @@ fn mean_of_words_and_csum_preserve_ieee_infinities_and_subnormal_divisors() {
     assert_eq!(mean_of_words((f64::MAX, 0.0), 0.5), f64::INFINITY);
     assert_eq!(mean_of_words((f64::from_bits(1), 0.0), f64::from_bits(1)), 1.0);
 
-    let inf_sum = Csum::of([f64::INFINITY, 1.0]);
+    let inf_sum = Csum::try_of([f64::INFINITY, 1.0], Some(&volas_numeric::SpillBudget::new(1 << 20))).unwrap();
     assert_eq!(inf_sum.words(), (f64::INFINITY, 0.0));
     assert_eq!(inf_sum.mean(2.0), f64::INFINITY);
-    let neg_sum = Csum::of([f64::NEG_INFINITY, 1.0]);
+    let neg_sum = Csum::try_of([f64::NEG_INFINITY, 1.0], Some(&volas_numeric::SpillBudget::new(1 << 20))).unwrap();
     assert_eq!(neg_sum.words(), (f64::NEG_INFINITY, 0.0));
     assert_eq!(neg_sum.mean(2.0), f64::NEG_INFINITY);
 }
@@ -175,7 +183,7 @@ fn exact_total_and_wide_sum_round_subnormals_once() {
 }
 
 #[test]
-fn window_accumulators_propagate_infinities_and_correl_handles_nonfinite_anchor() {
+fn window_accumulators_propagate_infinities_and_skip_missing_pairs() {
     use volas_numeric::window::{
         PairStatistic, SlidingPairState, SlidingPowerState, SlidingSumState, SlidingWmaState,
         UnanchoredVariance,
@@ -219,15 +227,12 @@ fn window_accumulators_propagate_infinities_and_correl_handles_nonfinite_anchor(
     assert_eq!(var.count(), 4);
     assert!(var.try_moment().unwrap().value().is_nan());
 
-    // SlidingCorrel with +inf and with non-finite anchor on finite data
     let d_inf = [1.0, f64::INFINITY, 2.0];
-    let mut correl_inf = SlidingCorrel::default();
-    assert!(correl_inf.try_step(2, 3, &d_inf, &d_inf, (1.0, 1.0)).unwrap().is_nan());
+    assert!(correlation(&d_inf, &d_inf).is_nan());
 
-    let d_fin = [1.0, 2.0, 3.0];
-    let mut correl_nan_anchor = SlidingCorrel::default();
-    let got = correl_nan_anchor.try_step(2, 3, &d_fin, &d_fin, (f64::NAN, 2.0)).unwrap();
-    assert!((got - 1.0).abs() < 1e-12, "expected 1.0 with NaN anchor, got {got}");
+    let d_fin = [f64::NAN, 1.0, 2.0, 3.0];
+    let got = correlation(&d_fin, &d_fin);
+    assert!((got - 1.0).abs() < 1e-12, "expected 1.0 with a missing pair, got {got}");
 }
 
 #[test]
@@ -288,7 +293,7 @@ fn exact_and_wide_subnormal_and_max_boundary_vectors() {
     assert!(mean.is_finite() && mean > 5.99e307 && mean < 6.0e307);
 
     // 3. Csum with -inf and +inf mixed.
-    let mixed = Csum::of([f64::INFINITY, f64::NEG_INFINITY, 1.0]);
+    let mixed = Csum::try_of([f64::INFINITY, f64::NEG_INFINITY, 1.0], Some(&volas_numeric::SpillBudget::new(1 << 20))).unwrap();
     assert!(mixed.words().0.is_nan());
     assert!(mixed.mean(3.0).is_nan());
 }

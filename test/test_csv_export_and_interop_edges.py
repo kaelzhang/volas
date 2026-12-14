@@ -1,4 +1,4 @@
-"""Regression tests for Python/IO correctness edge cases."""
+"""Array export, Arrow and pandas import, and frame validation edge cases."""
 import pickle
 
 import numpy as np

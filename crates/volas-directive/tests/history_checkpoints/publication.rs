@@ -55,11 +55,11 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     let mut df = frame(10);
     assert_eq!(df.computed_checkpoint("ema"), None);
     let point = state_at(&df, "ema", 5, vec![5.0]);
-    df.set_computed_checkpoint("ema", Ok(point.clone()))
+    df.set_computed_checkpoint("ema", Ok(point.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    df.set_computed_checkpoint("close", Ok(checkpoint(5)))
+    df.set_computed_checkpoint("close", Ok(checkpoint(5)), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    df.keep_computed_anchors("close", vec![checkpoint(5)])
+    df.keep_computed_anchors_in("close", vec![checkpoint(5)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(df.computed_checkpoint("close"), None);
     assert_eq!(df.computed_checkpoint("ema"), Some(&point));
@@ -81,7 +81,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
     )
     .unwrap();
     assert_eq!(df.computed_checkpoint("ema"), Some(&point));
-    df.set_computed_checkpoint("ema", Err(None)).unwrap();
+    df.set_computed_checkpoint("ema", Err(None), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         (
             df.computed_checkpoint("ema"),
@@ -90,7 +90,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
         (None, None)
     );
     let why = VolasError::Value("an input past 2^53".into());
-    df.set_computed_checkpoint("ema", Err(Some(why.clone())))
+    df.set_computed_checkpoint("ema", Err(Some(why.clone())), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         df.slice_rows(6, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().computed_history_lost("ema"),
@@ -102,7 +102,7 @@ fn a_checkpoint_moves_with_the_window_drop_only() {
 #[test]
 fn a_replay_continues_the_column() {
     let mut df = frame(10).slice_rows(4, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.invalidate_computed_on_write("close").unwrap();
+    super::fixtures::checkpoint_fixtures::write_changed_input(&mut df, "close").unwrap();
     let since = df.computed_since("ema").unwrap();
     continue_computed(
         &mut df,
@@ -236,7 +236,7 @@ fn computed_boolean_scalars_preserve_nulls_and_copy_on_write() {
         .unwrap(),
     )
     .unwrap();
-    df.set_computed(
+    super::fixtures::checkpoint_fixtures::publish_fixture(&mut df,
         "signal",
         directive_close(),
         Reach {
@@ -244,10 +244,9 @@ fn computed_boolean_scalars_preserve_nulls_and_copy_on_write() {
             resume: 0,
             continuation: 0,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
-    df.invalidate_computed_on_write("close").unwrap();
+    super::fixtures::checkpoint_fixtures::write_changed_input(&mut df, "close").unwrap();
     let old = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
     for (row, value) in [0.0, 1.0, f64::NAN].into_iter().enumerate() {
         update_computed_value(&mut df, "signal", row, value).unwrap();
@@ -282,7 +281,7 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
         .unwrap(),
     )
     .unwrap();
-    df.set_computed(
+    super::fixtures::checkpoint_fixtures::publish_fixture(&mut df,
         "integer",
         directive_close(),
         Reach {
@@ -290,10 +289,9 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
             resume: 0,
             continuation: 0,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
-    df.invalidate_computed_on_write("close").unwrap();
+    super::fixtures::checkpoint_fixtures::write_changed_input(&mut df, "close").unwrap();
     let err = update_computed_value(&mut df, "integer", 0, 1.5).unwrap_err();
     assert!(matches!(err, VolasError::DType(_)));
     assert!(
@@ -311,36 +309,38 @@ fn computed_scalar_rejects_an_integer_column_without_writing_or_advancing() {
 #[test]
 fn an_empty_derived_memo_is_lazy_and_shares_later_publication_with_its_copies() {
     let parent_df = anchor_frame(2000);
-    let parent = parent_df.computed_anchors("ema").unwrap();
+    let parent = parent_df.computed_anchors_ref("ema").unwrap();
     let selected_df = parent_df.slice_rows(0, 2000, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let selected = selected_df.computed_anchors("ema").unwrap();
+    let selected = selected_df.computed_anchors_ref("ema").unwrap();
     assert!(selected.nearest(1000).is_none());
     let handle = selected.clone();
-    selected.keep(checkpoint(511)).unwrap();
+    selected.keep_all_in(vec![checkpoint(511)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(handle.nearest(1000).unwrap().at, 511);
     assert!(parent.nearest(1000).is_none());
     let empty_df = selected_df.slice_rows(1000, 1500, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let empty = empty_df.computed_anchors("ema").unwrap();
+    let empty = empty_df.computed_anchors_ref("ema").unwrap();
     assert!(empty.nearest(usize::MAX).is_none());
     assert!(empty_df
         .slice_rows(0, 200, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .computed_anchors("ema")
+        .computed_anchors_ref("ema")
         .unwrap()
         .nearest(usize::MAX)
         .is_none());
     let empty_copy = empty.clone();
-    let sibling_empty = selected_df
+    let sibling_empty_frame = selected_df
         .slice_rows(1000, 1500, &mut volas_core::MemoryBudget::host_default())
-        .unwrap()
-        .computed_anchors("ema")
         .unwrap();
-    let other_slice = selected_df
+    let sibling_empty = sibling_empty_frame
+        .computed_anchors_ref("ema")
+        .unwrap();
+    let other_slice_frame = selected_df
         .slice_rows(0, 1500, &mut volas_core::MemoryBudget::host_default())
-        .unwrap()
-        .computed_anchors("ema")
         .unwrap();
-    empty.keep(checkpoint(1023)).unwrap();
+    let other_slice = other_slice_frame
+        .computed_anchors_ref("ema")
+        .unwrap();
+    empty.keep_all_in(vec![checkpoint(1023)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let from_empty = empty.nearest(usize::MAX).unwrap();
     let from_copy = empty_copy.nearest(usize::MAX).unwrap();
     assert_eq!(from_empty.at, 1023);
@@ -352,15 +352,16 @@ fn an_empty_derived_memo_is_lazy_and_shares_later_publication_with_its_copies() 
 #[test]
 fn derived_history_shares_checkpoint_and_word_chunks() {
     let df = anchor_frame(32 * 512);
-    let anchors = df.computed_anchors("ema").unwrap();
+    let anchors = df.computed_anchors_ref("ema").unwrap();
     anchors
-        .keep_all((0..32).map(|i| checkpoint((i + 1) * 512 - 1)).collect())
+        .keep_all_in((0..32).map(|i| checkpoint((i + 1) * 512 - 1)).collect(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let original = anchors.nearest(8191).unwrap();
-    let selected = df
+    let selected_frame = df
         .slice_rows(8000, 9000, &mut volas_core::MemoryBudget::host_default())
-        .unwrap()
-        .computed_anchors("ema")
+        .unwrap();
+    let selected = selected_frame
+        .computed_anchors_ref("ema")
         .unwrap();
     let derived = selected.nearest(8191).unwrap();
     assert!(std::ptr::eq(&*original, &*derived));
@@ -381,37 +382,36 @@ fn chunk_selections_merge_later_publications_without_pinning_the_parent() {
             }
         };
         let parent_df = anchor_frame(row(80) + 2);
-        let parent = parent_df.computed_anchors("ema").unwrap();
+        let parent = parent_df.computed_anchors_ref("ema").unwrap();
         parent
-            .keep_all((0..80).map(|i| checkpoint(row(i))).collect())
+            .keep_all_in((0..80).map(|i| checkpoint(row(i))).collect(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let selected_df = parent_df.slice_rows(row(8), row(32), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let selected = selected_df.computed_anchors("ema").unwrap();
+        let selected = selected_df.computed_anchors_ref("ema").unwrap();
         let original = parent.nearest(row(9)).unwrap();
         assert!(std::ptr::eq(
             &*original,
             &*selected.nearest(row(9)).unwrap()
         ));
-        selected.keep(checkpoint(row(9))).unwrap();
+        selected.keep_all_in(vec![checkpoint(row(9))], &mut volas_core::MemoryBudget::host_default()).unwrap();
         selected
-            .keep_all(vec![checkpoint(row(8)), checkpoint(row(9))])
+            .keep_all_in(vec![checkpoint(row(8)), checkpoint(row(9))], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
-        selected.keep(checkpoint(row(9) + 1)).unwrap();
+        selected.keep_all_in(vec![checkpoint(row(9) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         selected
-            .keep_all(vec![checkpoint(row(10)), checkpoint(row(31) + 1)])
+            .keep_all_in(vec![checkpoint(row(10)), checkpoint(row(31) + 1)], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
-        selected.keep(checkpoint(row(7) + 1)).unwrap();
+        selected.keep_all_in(vec![checkpoint(row(7) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(selected.nearest(row(7) + 1).unwrap().at, row(7) + 1);
         let nested_df = selected_df.slice_rows(0, row(32) - row(8), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let nested = nested_df.computed_anchors("ema").unwrap();
+        let nested = nested_df.computed_anchors_ref("ema").unwrap();
         assert_eq!(nested.nearest(row(31) + 1).unwrap().at, row(31) + 1);
         assert_eq!(nested.nearest(row(9) + 1).unwrap().at, row(9) + 1);
         assert!(std::ptr::eq(&*original, &*nested.nearest(row(9)).unwrap()));
         let clipped_df = parent_df.slice_rows(row(0), row(3), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let clipped = clipped_df.computed_anchors("ema").unwrap();
-        drop(parent);
+        let clipped = clipped_df.computed_anchors_ref("ema").unwrap();
         drop(parent_df);
-        clipped.keep(checkpoint(row(6) + 1)).unwrap();
+        clipped.keep_all_in(vec![checkpoint(row(6) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(clipped.nearest(row(5)).unwrap().at, row(2));
         assert_eq!(clipped.nearest(row(6) + 1).unwrap().at, row(6) + 1);
     }
@@ -437,19 +437,19 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
             }
         };
         let parent_df = anchor_frame(row(300) + 2);
-        let parent = parent_df.computed_anchors("ema").unwrap();
+        let parent = parent_df.computed_anchors_ref("ema").unwrap();
         parent
-            .keep_all((0..300).map(|i| checkpoint(row(i))).collect())
+            .keep_all_in((0..300).map(|i| checkpoint(row(i))).collect(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let selected_df = parent_df.slice_rows(row(8), row(180), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let selected = selected_df.computed_anchors("ema").unwrap();
-        selected.keep(checkpoint(row(181))).unwrap();
-        selected.keep(checkpoint(row(7) + 1)).unwrap();
+        let selected = selected_df.computed_anchors_ref("ema").unwrap();
+        selected.keep_all_in(vec![checkpoint(row(181))], &mut volas_core::MemoryBudget::host_default()).unwrap();
+        selected.keep_all_in(vec![checkpoint(row(7) + 1)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         for (first, upto) in [(row(9), row(12)), (row(179), row(180))] {
             let sub = selected_df
                 .slice_rows(first - selected_df.origin(), upto - selected_df.origin(), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
-            let range = sub.computed_anchors("ema").unwrap();
+            let range = sub.computed_anchors_ref("ema").unwrap();
             assert!(range.nearest(first - 1).is_none());
             assert_eq!(
                 range.nearest(first).unwrap().at,
@@ -460,10 +460,11 @@ fn selection_keeps_the_boundary_and_only_its_rows_from_one_history_snapshot() {
                 selected.nearest(upto - 1).unwrap().at
             );
         }
-        let empty = parent_df
+        let empty_frame = parent_df
             .slice_rows(0, 1, &mut volas_core::MemoryBudget::host_default())
-            .unwrap()
-            .computed_anchors("ema")
+            .unwrap();
+        let empty = empty_frame
+            .computed_anchors_ref("ema")
             .unwrap();
         assert!(empty.nearest(0).is_none());
     }
@@ -488,18 +489,18 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
                 cp
             };
             let parent_df = anchor_frame(row(310) + 2);
-            let parent = parent_df.computed_anchors("ema").unwrap();
-            parent.keep_all((0..300).map(point).collect()).unwrap();
+            let parent = parent_df.computed_anchors_ref("ema").unwrap();
+            parent.keep_all_in((0..300).map(point).collect(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             let clipped_df = parent_df.slice_rows(row(64), row(300), &mut volas_core::MemoryBudget::host_default()).unwrap();
-            parent.keep(point(300)).unwrap();
-            parent.keep_all((301..310).map(point).collect()).unwrap();
+            parent.keep_all_in(vec![point(300)], &mut volas_core::MemoryBudget::host_default()).unwrap();
+            parent.keep_all_in((301..310).map(point).collect(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             let nested_df = clipped_df
                 .slice_rows(
                     row(96) - clipped_df.origin(),
                     row(290) - clipped_df.origin(),
                  &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
-            let nested = nested_df.computed_anchors("ema").unwrap();
+            let nested = nested_df.computed_anchors_ref("ema").unwrap();
             for i in 0..310 {
                 assert_eq!(
                     parent.nearest(row(i)).unwrap().state.as_ref().unwrap()[0],
@@ -520,18 +521,18 @@ fn regular_chunk_lookup_survives_clipping_and_irregular_later_publications() {
 #[test]
 fn a_publication_identity_differs_from_an_unopened_independent_owner() {
     let owner_df = anchor_frame(2000);
-    let owner = owner_df.computed_anchors("ema").unwrap();
+    let owner = owner_df.computed_anchors_ref("ema").unwrap();
     let observer = owner.clone();
     let independent = Anchors::default();
 
-    owner.keep(checkpoint(511)).unwrap();
+    owner.keep_all_in(vec![checkpoint(511)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let from_owner = owner.nearest(1000).unwrap();
     let from_observer = observer.nearest(1000).unwrap();
     assert_eq!(from_owner.at, 511);
     assert!(std::ptr::eq(&*from_owner, &*from_observer));
     assert!(independent.nearest(1000).is_none());
 
-    independent.keep(checkpoint(1023)).unwrap();
+    independent.keep_all_in(vec![checkpoint(1023)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(independent.nearest(2000).unwrap().at, 1023);
     assert_eq!(owner.nearest(2000).unwrap().at, 511);
     assert_eq!(observer.nearest(2000).unwrap().at, 511);
@@ -541,8 +542,8 @@ fn a_publication_identity_differs_from_an_unopened_independent_owner() {
 fn promoting_a_pending_boundary_preserves_its_checkpoint_owner() {
     let mut df = frame(3);
     let cp =
-        Checkpoint::with_state(binding(&df, "ema", 0, 0), volas_compute::StateWords::from_vec_in(vec![0.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
-    df.set_computed_pending("ema", Some(cp)).unwrap();
+        Checkpoint::with_state_in(binding(&df, "ema", 0, 0), volas_compute::StateWords::from_vec_in(vec![0.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    df.set_computed_pending("ema", Some(cp), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(df.has_computed_pending("ema", 0));
     let mut budget = MemoryBudget::host_default();
     df.compact_to(2, &mut budget).unwrap();
@@ -588,7 +589,7 @@ fn stale_snapshots_vouch_for_the_exact_carried_cursor_without_owning_its_state()
             rows > 0,
             "a snapshot survives subsequent writes"
         );
-        df.invalidate_computed_on_write("close").unwrap();
+        super::fixtures::checkpoint_fixtures::write_changed_input(&mut df, "close").unwrap();
         assert!(
             !df.shared_stale_computed_columns(Some("ema"))
                 .next()

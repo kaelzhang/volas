@@ -1,6 +1,7 @@
 //! Budgeted branches of an open-period reduction.
 
 use super::*;
+use crate::forming_bar::{FoldAccount, RowLanding};
 use volas_core::{
     column::fold::{ColumnFold, FoldCellValue, FoldValue},
     dataframe::FoldTargetPlan,
@@ -16,7 +17,7 @@ struct FoldText(StateShare<String>);
 
 impl FoldText {
     fn retained_bytes(&self) -> u128 {
-        self.0.get().len() as u128 + share_bytes::<String>() as u128
+        self.0.get().capacity() as u128 + share_bytes::<String>() as u128
     }
 
     fn identity(&self) -> usize {
@@ -225,7 +226,9 @@ impl CheckpointFold {
         };
         let width = self.source.len();
         let mut scope = budget.scope();
-        let mut values = reserve_values(width, &scope)?;
+        let value_bytes = width as u128 * size_of::<FoldCellValue<FoldText>>() as u128;
+        scope.charge_persistent(width, value_bytes, "fold candidate values")?;
+        let mut values = reserve_rows(width, "fold candidate values")?;
         let mut candidate = reserve_branch(width, &mut scope)?;
         for (i, (source, &(dst, from, _))) in self.source.iter().zip(ops).enumerate() {
             let (mut state, mut text) = match base {
@@ -294,47 +297,102 @@ impl PreparedCheckpoint<'_, '_> {
         budget: &mut MemoryBudget,
         reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<T>,
     ) -> Result<T> {
-        self.land_checked(budget, reserve_raw, &mut |_, _| Ok(()))
+        self.land_checked(
+            budget, 0, |budget| reserve_raw(budget).map(|raw| (raw, 0)),
+            None, &mut |_, _| Ok(()),
+        )
     }
 
     pub(crate) fn land_checked<T>(
         self,
         budget: &mut MemoryBudget,
-        reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<T>,
+        raw_growth: u128,
+        reserve_raw: impl FnOnce(&mut MemoryBudget) -> Result<(T, u128)>,
+        account: Option<FoldAccount<'_>>,
         check_i64: &mut impl FnMut(&str, i64) -> Result<()>,
     ) -> Result<T> {
-        let Self {
-            checkpoint,
-            current,
-            raw,
-            ops,
-            replace,
-        } = self;
-        let mut budget = budget.scope();
+        const ROLE: &str = "forming bar";
+        let Self { checkpoint, current, raw, ops, replace } = self;
+        let mut resident = budget.scope();
+        if let Some(account) = &account {
+            if !account.reservation.is_tracked_by(&resident) {
+                resident.charge_persistent(account.rows, account.resident, ROLE)?;
+            }
+        }
+        let mut scope = resident.scope();
         let (candidate, values) = checkpoint.candidate(
-            raw,
-            0,
-            current.names(),
-            ops,
-            replace,
-            &mut budget,
-            check_i64,
+            raw, 0, current.names(), ops, replace, &mut scope, check_i64,
         )?;
-        let mut mat = MaterializationPlan::new("column write bytes", current.height());
         let output = || values.iter().map(FoldCellValue::as_fold_value);
+        let mut mat = MaterializationPlan::new("column write bytes", current.height());
+        let mut current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
+        let mut staged = if mat.peak_bytes() > 0 || current.columns().iter().any(Column::has_missing) {
+            Some(current.try_clone()?)
+        } else {
+            None
+        };
+        if let Some(draft) = &staged {
+            mat = MaterializationPlan::new("column write bytes", draft.height());
+            current_plan = FoldTargetPlan::new(draft, ops, output(), &mut mat)?;
+        }
 
-        let current_plan = FoldTargetPlan::new(current, ops, output(), &mut mat)?;
-        let mut admitted = mat.admit(&mut budget)?;
-        let current = current_plan.reserve(current, ops, &mut admitted)?;
-        let raw = reserve_raw(&mut budget)?;
-        current.land(output());
+        // Admit both sets of storage before preparing either. The current plan
+        // stays charged while the raw plan redeems the remaining headroom.
+        let mut admitted = mat.admit(&mut scope)?;
+        scope.check_transient(current.height(), raw_growth, ROLE)?;
+        let (raw, raw_bytes) = reserve_raw(&mut scope)?;
+        let current_bytes = if let Some(draft) = &mut staged {
+            current_plan.reserve(draft, ops, &mut admitted)?.land(output());
+            draft.allocated_bytes()
+        } else {
+            current.allocated_bytes()
+        };
+
+        let mut direct = if staged.is_none() {
+            Some(current_plan.reserve(current, ops, &mut admitted)?)
+        } else {
+            None
+        };
+        if let Some(account) = account {
+            let previous = if replace {
+                checkpoint.previous.as_ref()
+            } else {
+                Some(&checkpoint.current)
+            };
+            let branch_after = branch_bytes(&checkpoint.source, &candidate, None)
+                + previous.map_or(0, |branch| {
+                    branch_bytes(&checkpoint.source, branch, Some(&candidate))
+                });
+            let after = account.fixed + raw_bytes + current_bytes + branch_after;
+            let growth = scope.added_bytes();
+            let peak = (account.resident + growth).max(after);
+            drop(scope);
+            drop(resident);
+            let stage = account.reservation.stage_growth(budget, account.rows, peak, ROLE)?;
+            account.reservation.commit_stage(stage, after, account.rows, ROLE)?;
+        } else {
+            scope.commit();
+            resident.commit();
+        }
+        if let Some(direct) = direct.take() {
+            direct.land(output());
+        }
+        drop(direct);
+        if let Some(draft) = staged {
+            *current = draft;
+        }
         let old = std::mem::replace(&mut checkpoint.current, candidate);
         if !replace {
             checkpoint.previous = Some(old);
         }
         admitted.finish();
-        budget.commit();
         Ok(raw)
+    }
+}
+
+impl<'f, 'r> AdmittedAppend<'f, 'r> {
+    pub(crate) fn into_landing(self) -> Result<RowLanding<'f, 'r>> {
+        RowLanding::new(self.frame, self.rows, self.plan)
     }
 }
 
@@ -348,15 +406,6 @@ fn observation(col: &Column, row: usize, op: CombineOp) -> FoldValue<'_> {
     } else {
         col.fold_value_at(row)
     }
-}
-
-fn reserve_values(width: usize, budget: &MemoryBudget) -> Result<Vec<FoldCellValue<FoldText>>> {
-    budget.check_transient(
-        width,
-        width as u128 * std::mem::size_of::<FoldCellValue<FoldText>>() as u128,
-        "fold candidate values",
-    )?;
-    reserve_rows(width, "fold candidate values")
 }
 
 fn branch_bytes(

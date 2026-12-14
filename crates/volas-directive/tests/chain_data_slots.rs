@@ -1,12 +1,17 @@
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{Column, DataFrame};
 use volas_directive::{
     bind_command,
-    exec::{capture, execute_for_cache, execute_resume, execute_with_states_and_anchors},
+    exec::{execute_resume, execute_with_states_and_anchors_in},
     execute,
     live::Checkpoint,
     types::{Command, Cst, Node, Op},
     Ast,
 };
+use session::execute_for_cache;
+use session::capture;
 
 fn fixture(slot: usize) -> (DataFrame, Ast) {
     let name = format!("\u{1}chain{slot}");
@@ -85,11 +90,11 @@ fn scalar_resume_reads_physical_columns_with_colliding_names() {
         let (frame, node) = fixture(slot);
         let head = frame.slice_data(0, 31).unwrap();
         let (_, cached, _, _) = execute_for_cache(&head, &node, Default::default()).unwrap();
-        let (_, captured, _, _) = execute_with_states_and_anchors(&head, &node, Default::default()).unwrap();
+        let (_, captured, _, _) = execute_with_states_and_anchors_in(&head, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         let expected = execute(&frame, &node, Default::default()).unwrap();
         for state in [cached.unwrap(), captured.unwrap()] {
             let prior = capture(&frame, &node, 31, Default::default()).unwrap().unwrap();
-            let point = Checkpoint::with_state(prior.binding().clone(), volas_compute::StateWords::from_vec_in(state.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+            let point = Checkpoint::with_state_in(prior.binding().clone(), volas_compute::StateWords::from_vec_in(state.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             let (actual, _) = execute_resume(&frame, &node, &point, 31..32, 0, Default::default(),
                 &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
             assert!(actual.is_valid(0));

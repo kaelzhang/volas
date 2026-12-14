@@ -1,4 +1,4 @@
-"""Systematic audit — directives (directive): parser / schema / guard robustness.
+"""Directive parser, schema, and validation contracts.
 
 The directive tests sample representative combinations: indicator value
 correctness is owned by the talib / stock-pandas parity suites (not duplicated

@@ -19,7 +19,7 @@ fn anchor_binding(at: usize) -> CheckpointBinding {
 }
 
 fn point(at: usize, value: f64) -> Checkpoint {
-    Checkpoint::with_state(anchor_binding(at), volas_compute::StateWords::from_vec_in(vec![value], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(anchor_binding(at), volas_compute::StateWords::from_vec_in(vec![value], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn anchor_frame(rows: usize) -> LiveFrame {
@@ -33,7 +33,7 @@ fn anchor_frame(rows: usize) -> LiveFrame {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "ema",
         (*parse("close").unwrap()).clone(),
         Reach {
@@ -41,8 +41,7 @@ fn anchor_frame(rows: usize) -> LiveFrame {
             resume: 0,
             continuation: 4,
             history: History::Recursive,
-        },
-    )
+        })
     .unwrap();
     live
 }
@@ -51,13 +50,13 @@ fn anchor_frame(rows: usize) -> LiveFrame {
 fn a_regular_batch_appends_to_sparse_history_without_replacing_existing_points() {
     let anchors = Anchors::default();
     anchors
-        .keep_all(vec![point(10, 1.0), point(20, 2.0)])
+        .keep_all_in(vec![point(10, 1.0), point(20, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     anchors
-        .keep_all(vec![point(511, 3.0), point(1023, 4.0)])
+        .keep_all_in(vec![point(511, 3.0), point(1023, 4.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     anchors
-        .keep_all(vec![point(20, 99.0), point(1535, 5.0)])
+        .keep_all_in(vec![point(20, 99.0), point(1535, 5.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         anchors.nearest(10).unwrap().state,
@@ -91,7 +90,7 @@ fn nearest_anchor_predicts_the_regular_grid_and_checks_sparse_or_irregular_rows(
     for rows in [vec![511, 1023, 1535], vec![511, 1535], vec![511, 515, 1023]] {
         let anchors = Anchors::default();
         for &at in &rows {
-            anchors.keep(checkpoint(at)).unwrap();
+            anchors.keep_all_in(vec![checkpoint(at)], &mut volas_core::MemoryBudget::host_default()).unwrap();
         }
         for at in [
             0,
@@ -118,11 +117,11 @@ fn nearest_anchor_predicts_the_regular_grid_and_checks_sparse_or_irregular_rows(
 fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
     let anchors = Anchors::default();
     anchors
-        .keep_all(vec![point(1023, 1.0), point(1535, 2.0)])
+        .keep_all_in(vec![point(1023, 1.0), point(1535, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    anchors.keep(point(1535, 9.0)).unwrap(); // old point wins; the grid remains intact
+    anchors.keep_all_in(vec![point(1535, 9.0)], &mut volas_core::MemoryBudget::host_default()).unwrap(); // old point wins; the grid remains intact
     anchors
-        .keep_all(vec![point(2047, 3.0), point(2559, 4.0)])
+        .keep_all_in(vec![point(2047, 3.0), point(2559, 4.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(anchors.nearest(1022).is_none());
     assert_eq!(anchors.nearest(usize::MAX).unwrap().at, 2559);
@@ -130,16 +129,16 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
         anchors.nearest(1535).unwrap().state,
         Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
-    anchors.keep(point(1200, 5.0)).unwrap(); // invalidate the grid; ordered fallback finds it
+    anchors.keep_all_in(vec![point(1200, 5.0)], &mut volas_core::MemoryBudget::host_default()).unwrap(); // invalidate the grid; ordered fallback finds it
     assert_eq!(anchors.nearest(1400).unwrap().at, 1200);
-    anchors.keep(point(511, 6.0)).unwrap(); // a point before the initial bulk remains ordered
+    anchors.keep_all_in(vec![point(511, 6.0)], &mut volas_core::MemoryBudget::host_default()).unwrap(); // a point before the initial bulk remains ordered
     assert_eq!(anchors.nearest(900).unwrap().at, 511);
 
     let high = Anchors::default();
-    high.keep_all(vec![
+    high.keep_all_in(vec![
         point(usize::MAX - 1024, 1.0),
         point(usize::MAX - 512, 2.0),
-    ])
+    ], &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert_eq!(high.nearest(usize::MAX).unwrap().at, usize::MAX - 512);
     assert_eq!(
@@ -149,28 +148,28 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
 
     // Selection bounds via LiveFrame::slice_rows keep only points inside the selected range.
     let df = anchor_frame(2600);
-    let live_anchors = df.computed_anchors("ema").unwrap();
+    let live_anchors = df.computed_anchors_ref("ema").unwrap();
     live_anchors
-        .keep_all(vec![point(1023, 1.0), point(1535, 2.0)])
+        .keep_all_in(vec![point(1023, 1.0), point(1535, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert!(df
         .slice_rows(0, 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .computed_anchors("ema")
+        .computed_anchors_ref("ema")
         .unwrap()
         .nearest(usize::MAX)
         .is_none());
     assert!(df
         .slice_rows(0, 1023, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .computed_anchors("ema")
+        .computed_anchors_ref("ema")
         .unwrap()
         .nearest(usize::MAX)
         .is_none());
     assert_eq!(
         df.slice_rows(0, 1535, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
-            .computed_anchors("ema")
+            .computed_anchors_ref("ema")
             .unwrap()
             .nearest(usize::MAX)
             .unwrap()
@@ -183,13 +182,13 @@ fn dense_anchor_bounds_survive_duplicates_batches_and_selection_limits() {
 fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() {
     let source = Anchors::default();
     source
-        .keep_all((1..=4).map(|k| point(k * 512 - 1, k as f64)).collect())
+        .keep_all_in((1..=4).map(|k| point(k * 512 - 1, k as f64)).collect(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let borrowed = source.nearest(1023).unwrap();
     let target = Anchors::default();
-    target.keep(borrowed).unwrap();
-    target.keep(point(1535, 5.0)).unwrap();
-    target.keep_all(vec![point(2047, 6.0)]).unwrap();
+    target.keep_all_in(vec![borrowed.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap()], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    target.keep_all_in(vec![point(1535, 5.0)], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    target.keep_all_in(vec![point(2047, 6.0)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(
         target.nearest(1023).unwrap().state,
         Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
@@ -198,7 +197,7 @@ fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() 
     // Overlap preserves the existing point while an off-grid insertion switches
     // to sparse order. Previously returned points retain their immutable bank.
     target
-        .keep_all(vec![point(1535, 99.0), point(1600, 7.0)])
+        .keep_all_in(vec![point(1535, 99.0), point(1600, 7.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         target.nearest(1535).unwrap().state,
@@ -208,7 +207,7 @@ fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() 
     drop(source);
     drop(target);
     assert_eq!(
-        retained.into_owned().unwrap().state,
+        retained.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().state,
         Some(volas_compute::StateWords::from_vec_in(vec![6.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
 }
@@ -216,35 +215,35 @@ fn a_retained_batch_point_can_seed_another_grid_and_survive_sparse_conversion() 
 #[test]
 fn shared_checkpoint_row_metadata_matches_its_opaque_payload_across_owners() {
     let pt = |at: usize| point(at, at as f64);
-    let single = CheckpointRef::try_from(pt(17)).unwrap();
+    let single = CheckpointRef::admit_owned(pt(17), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut external = Arc::new(pt(19));
-    let shared = CheckpointRef::try_from(Arc::clone(&external)).unwrap();
+    let shared = CheckpointRef::admit_owned(external.try_clone_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     Arc::make_mut(&mut external).at = 20;
     assert_eq!(shared.at, 19);
     for cp in [single, shared] {
         let at = cp.at;
         assert_eq!(
-            cp.into_owned().unwrap().state,
+            cp.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().state,
             Some(volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap())
         );
     }
     let anchors = Anchors::default();
     anchors
-        .keep_all((1..=4).map(|k| pt(k * 512 - 1)).collect())
+        .keep_all_in((1..=4).map(|k| pt(k * 512 - 1)).collect(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     anchors
-        .keep_all((5..=8).map(|k| pt(k * 512 - 1)).collect())
+        .keep_all_in((5..=8).map(|k| pt(k * 512 - 1)).collect(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let moved = Anchors::default();
-    moved.keep(anchors.nearest(1535).unwrap()).unwrap(); // original bank's nonzero slot
-    moved.keep(pt(2047)).unwrap();
-    anchors.keep(pt(1800)).unwrap(); // convert the dense banks to sparse handles
+    moved.keep_all_in(vec![anchors.nearest(1535).unwrap().into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap()], &mut volas_core::MemoryBudget::host_default()).unwrap(); // original bank's nonzero slot
+    moved.keep_all_in(vec![pt(2047)], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    anchors.keep_all_in(vec![pt(1800)], &mut volas_core::MemoryBudget::host_default()).unwrap(); // convert the dense banks to sparse handles
     for store in [&anchors, &moved] {
         for row in [1535, 1800, 2047, 4095, usize::MAX] {
             let cp = store.nearest(row).unwrap();
             let at = cp.at;
             assert_eq!(
-                cp.into_owned().unwrap().state,
+                cp.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().state,
                 Some(volas_compute::StateWords::from_vec_in(vec![at as f64], &mut volas_core::MemoryBudget::host_default()).unwrap())
             );
         }
@@ -255,10 +254,10 @@ fn shared_checkpoint_row_metadata_matches_its_opaque_payload_across_owners() {
 fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_values() {
     let irregular = Anchors::default();
     irregular
-        .keep_all(vec![point(10, 1.0), point(20, 2.0)])
+        .keep_all_in(vec![point(10, 1.0), point(20, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     irregular
-        .keep_all(vec![point(30, 3.0), point(40, 4.0)])
+        .keep_all_in(vec![point(30, 3.0), point(40, 4.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         irregular.nearest(35).unwrap().state,
@@ -266,18 +265,18 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
     );
     assert_eq!(irregular.nearest(29).unwrap().at, 20);
     let grid = Anchors::default();
-    grid.keep_all(vec![point(511, 1.0), point(1023, 2.0)])
+    grid.keep_all_in(vec![point(511, 1.0), point(1023, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    grid.keep_all(vec![point(511, 9.0), point(1023, 10.0)])
+    grid.keep_all_in(vec![point(511, 9.0), point(1023, 10.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         grid.nearest(1023).unwrap().state,
         Some(volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
     let gap = Anchors::default();
-    gap.keep_all(vec![point(511, 1.0), point(1023, 2.0)])
+    gap.keep_all_in(vec![point(511, 1.0), point(1023, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    gap.keep_all(vec![point(2047, 3.0), point(2559, 4.0)])
+    gap.keep_all_in(vec![point(2047, 3.0), point(2559, 4.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(gap.nearest(1535).unwrap().at, 1023);
     assert_eq!(
@@ -289,12 +288,12 @@ fn irregular_anchor_batches_append_and_overlapping_grid_batches_keep_existing_va
 #[test]
 fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
     let df = anchor_frame(2100);
-    let anchors = df.computed_anchors("ema").unwrap();
+    let anchors = df.computed_anchors_ref("ema").unwrap();
     anchors
-        .keep_all(vec![point(511, 1.0), point(1023, 2.0)])
+        .keep_all_in(vec![point(511, 1.0), point(1023, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     anchors
-        .keep_all(vec![point(1535, 3.0), point(2047, 4.0)])
+        .keep_all_in(vec![point(1535, 3.0), point(2047, 4.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         anchors.nearest(1600).unwrap().state,
@@ -303,12 +302,12 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
     // Unordered points are sorted stably; both old and intra-batch duplicates keep
     // the first value exactly as repeated `keep` calls do.
     anchors
-        .keep_all(vec![
+        .keep_all_in(vec![
             point(1400, 5.0),
             point(700, 6.0),
             point(700, 7.0),
             point(1535, 8.0),
-        ])
+        ], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(
         anchors.nearest(700).unwrap().state,
@@ -320,15 +319,15 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
     );
 
     let sub = df.slice_rows(0, 1000, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let selected = sub.computed_anchors("ema").unwrap();
+    let selected = sub.computed_anchors_ref("ema").unwrap();
     selected
-        .keep_all(vec![point(800, 9.0), point(1100, 10.0)])
+        .keep_all_in(vec![point(800, 9.0), point(1100, 10.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     assert_eq!(selected.nearest(2000).unwrap().at, 1100);
     assert_eq!(anchors.nearest(1100).unwrap().at, 1023);
     // Empty and future publications never expand the parent's owner.
-    selected.keep_all(vec![]).unwrap();
-    selected.keep_all(vec![point(1200, 11.0)]).unwrap();
+    selected.keep_all_in(vec![], &mut volas_core::MemoryBudget::host_default()).unwrap();
+    selected.keep_all_in(vec![point(1200, 11.0)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(anchors.nearest(1200).unwrap().at, 1023);
 }
 
@@ -336,7 +335,7 @@ fn batch_anchors_keep_sorted_sparse_and_duplicate_points_with_the_same_owner() {
 fn batch_checkpoint_references_share_the_pool_and_keep_it_alive() {
     let anchors = Anchors::default();
     anchors
-        .keep_all(vec![point(511, 1.0), point(1023, 2.0)])
+        .keep_all_in(vec![point(511, 1.0), point(1023, 2.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let selected = anchors.nearest(600).unwrap();
     assert_eq!(
@@ -348,32 +347,32 @@ fn batch_checkpoint_references_share_the_pool_and_keep_it_alive() {
     assert_eq!(selected, clone);
     assert!(format!("{clone:?}").contains("511"));
     assert_eq!(
-        clone.into_owned().unwrap().state,
+        clone.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().state,
         Some(volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     );
-    let cp = Arc::new(Checkpoint::with_raw(anchor_binding(7), vec![]).unwrap());
-    let borrowed = CheckpointRef::try_from(Arc::clone(&cp)).unwrap();
+    let cp = Arc::new(Checkpoint::with_raw_in(anchor_binding(7), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap());
+    let borrowed = CheckpointRef::admit_owned(cp.try_clone_in(&mut volas_core::MemoryBudget::host_default()).unwrap(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(borrowed.at, cp.at);
     assert_eq!(
-        CheckpointRef::try_from(cp)
+        CheckpointRef::admit_owned(Arc::try_unwrap(cp).unwrap(), 0, &mut volas_core::MemoryBudget::host_default())
             .unwrap()
-            .into_owned()
+            .into_owned_in(&mut volas_core::MemoryBudget::host_default())
             .unwrap()
             .at,
         7
     );
     let one =
-        CheckpointRef::try_from(Checkpoint::with_raw(anchor_binding(8), vec![]).unwrap()).unwrap();
+        CheckpointRef::admit_owned(Checkpoint::with_raw_in(anchor_binding(8), vec![], &mut volas_core::MemoryBudget::host_default()).unwrap(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let one_alias = one.clone();
-    assert_eq!(one.into_owned().unwrap().at, 8); // shared single-point owner
-    assert_eq!(one_alias.into_owned().unwrap().at, 8); // uniquely owned single point
+    assert_eq!(one.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().at, 8); // shared single-point owner
+    assert_eq!(one_alias.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().at, 8); // uniquely owned single point
     let pool = Anchors::default();
-    pool.keep_all(vec![point(511, 3.0), point(1023, 4.0)])
+    pool.keep_all_in(vec![point(511, 3.0), point(1023, 4.0)], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let sole_point = pool.nearest(1023).unwrap();
     drop(pool);
     assert_eq!(
-        sole_point.into_owned().unwrap().state,
+        sole_point.into_owned_in(&mut volas_core::MemoryBudget::host_default()).unwrap().state,
         Some(volas_compute::StateWords::from_vec_in(vec![4.0], &mut volas_core::MemoryBudget::host_default()).unwrap())
     ); // unique batch owner
 }
@@ -397,7 +396,7 @@ fn slice_rows_propagates_memory_error_from_checkpoint_retention() {
     )
     .unwrap();
     // Clear any anchors so slicing past ANCHOR_SPACING must call checkpoint_for_retention_in.
-    live.invalidate_computed_on_write("close").unwrap();
+    role_fixtures::write_changed_input(&mut live, "close").unwrap();
     // Tight budget: enough for the 2-row slice (2 * 2 * 8 = 32 B + small metadata),
     // far too small for replaying 598 rows of ema:5 (~598 * 8 = 4784 B+).
     let mut tight = volas_core::MemoryBudget::with_cap(Some(2048));
@@ -413,3 +412,6 @@ fn slice_rows_propagates_memory_error_from_checkpoint_retention() {
         "expected Memory error, got {err:?}"
     );
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

@@ -101,8 +101,7 @@ fn rolling_frame() -> LiveFrame {
         .unwrap(),
     )
     .unwrap();
-    frame
-        .set_computed(
+    role_fixtures::publish_fixture(&mut frame,
             "ma",
             (*parse("price").unwrap()).clone(),
             Reach {
@@ -110,8 +109,7 @@ fn rolling_frame() -> LiveFrame {
                 resume: 0,
                 continuation: 1,
                 history: History::Window,
-            },
-        )
+            })
         .unwrap();
     frame
 }
@@ -204,3 +202,6 @@ fn lead_uses_dtype_specific_missing_cells_for_columns_without_history() {
     assert!(tag.is_valid(1));
     assert_eq!((tag.str_at(0), tag.str_at(1)), (Some(""), Some("é")));
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

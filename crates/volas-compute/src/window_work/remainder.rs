@@ -11,7 +11,7 @@ fn alternating(a: f64, b: f64) -> Vec<f64> {
 }
 
 #[test]
-fn remainder_dpo_overflow_does_not_reanchor_every_window() {
+fn dpo_overflow_does_not_reanchor_every_window() {
     let close = col(&[f64::MAX; N]);
     let opt = prop_options();
     let (out, used) = measure_work(8 * N, || values(prod::dpo(&close, W, 0, opt, &mut budget()).unwrap()));
@@ -20,7 +20,7 @@ fn remainder_dpo_overflow_does_not_reanchor_every_window() {
 }
 
 #[test]
-fn remainder_cmf_overflowing_volume_slides() {
+fn cmf_overflowing_volume_slides() {
     let high = col(&[2.0; N]);
     let low = col(&[0.0; N]);
     let volume = col(&[f64::MAX; N]);
@@ -31,7 +31,7 @@ fn remainder_cmf_overflowing_volume_slides() {
 }
 
 #[test]
-fn remainder_mfi_overflowing_flows_slide() {
+fn mfi_overflowing_flows_slide() {
     let price = col(&alternating(1.0, 2.0));
     let volume = col(&[f64::MAX; N]);
     let opt = prop_options();
@@ -41,7 +41,7 @@ fn remainder_mfi_overflowing_flows_slide() {
 }
 
 #[test]
-fn remainder_imi_overflowing_moves_slide() {
+fn imi_overflowing_moves_slide() {
     let open = col(&alternating(f64::MAX, -f64::MAX));
     let close = col(&alternating(-f64::MAX, f64::MAX));
     let opt = prop_options();
@@ -51,7 +51,7 @@ fn remainder_imi_overflowing_moves_slide() {
 }
 
 #[test]
-fn remainder_ultosc_overflowing_ranges_slide() {
+fn ultosc_overflowing_ranges_slide() {
     let price = col(&alternating(-f64::MAX, f64::MAX));
     let opt = prop_options();
     let (out, used) = measure_work(24 * N, || {
@@ -62,7 +62,7 @@ fn remainder_ultosc_overflowing_ranges_slide() {
 }
 
 #[test]
-fn remainder_coppock_overflowing_roc_slides() {
+fn coppock_overflowing_roc_slides() {
     let close = col(&alternating(f64::MIN_POSITIVE, f64::MAX));
     let opt = prop_options();
     let (out, used) = measure_work(8 * N, || values(prod::coppock(&close, W, 1, 1, 0, opt, &mut budget()).unwrap()));
@@ -71,38 +71,38 @@ fn remainder_coppock_overflowing_roc_slides() {
 }
 
 #[test]
-fn remainder_squeeze_overflowing_atr_slides() {
+fn squeeze_overflowing_atr_slides() {
     let high = [f64::MAX; N];
     let low = [-f64::MAX; N];
     let close = [0.0; N];
     let (out, used) = measure_work(24 * N, || {
         let ws = crate::raw::codec_test_support::workspace();
-        ind::ttm_squeeze_on_with_workspace([&high, &low, &close], W, [1.0, 1.0], 0, &ws).unwrap()
+        ind::ttm_squeeze_on_with_workspace([&high, &low, &close], W, [1.0, 1.0], &ws).unwrap()
     });
     assert_eq!(out[N - 1].to_bits(), 1.0_f64.to_bits());
     eprintln!("Squeeze: {used}");
 }
 
 #[test]
-fn remainder_squeeze_subnormal_deviation_slides() {
+fn squeeze_subnormal_deviation_slides() {
     let unit = f64::from_bits(1);
     let close = alternating(unit, 3.0 * unit);
     let (out, used) = measure_work(24 * N, || {
         let ws = crate::raw::codec_test_support::workspace();
-        ind::ttm_squeeze_on_with_workspace([&close, &close, &close], W, [1.0, 1.0], 0, &ws).unwrap()
+        ind::ttm_squeeze_on_with_workspace([&close, &close, &close], W, [1.0, 1.0], &ws).unwrap()
     });
     assert_eq!(out[N - 1].to_bits(), 1.0_f64.to_bits());
     eprintln!("Squeeze deviation: {used}");
 }
 
 #[test]
-fn remainder_squeeze_preserves_the_scaled_read_at_the_band_boundary() {
+fn squeeze_preserves_the_scaled_read_at_the_band_boundary() {
     // A true range and deviation near the subnormal recovery scale. The
     // multiplier makes the rounded bands touch in the scaled window.
     let close = [1.0, 0.1, 0.1, 0.3].map(|value| value * 2.0_f64.powi(-1000));
     let multiplier = 0.25712973861328997;
     let ws = crate::raw::codec_test_support::workspace();
-    let out = ind::ttm_squeeze_on_with_workspace([&close, &close, &close], 3, [1.0, multiplier], 0, &ws).unwrap();
+    let out = ind::ttm_squeeze_on_with_workspace([&close, &close, &close], 3, [1.0, multiplier], &ws).unwrap();
     assert_eq!(out[3].to_bits(), 0.0_f64.to_bits());
 }
 
@@ -122,7 +122,7 @@ fn squeeze_reads_plain_atr_when_only_the_deviation_needs_recovery() {
     let unit = f64::from_bits(1);
     let close = [unit, 3.0 * unit, unit];
     let ws = crate::raw::codec_test_support::workspace();
-    let out = ind::ttm_squeeze_on_with_workspace([&[1.0; 3], &[0.0; 3], &close], 2, [1.0, 1.0], 0, &ws).unwrap();
+    let out = ind::ttm_squeeze_on_with_workspace([&[1.0; 3], &[0.0; 3], &close], 2, [1.0, 1.0], &ws).unwrap();
     assert_eq!(out[2].to_bits(), 1.0_f64.to_bits());
 }
 

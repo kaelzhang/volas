@@ -39,9 +39,9 @@ fn dpo_can_resume_before_its_first_full_window() {
         .write_words(&captured, &mut words)
         .expect("write words");
 
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
     let mut state = codec
-        .decode_state(&words, &mut budget)
+        .restore(&words, &budget.workspace("indicator checkpoint"))
         .expect("decode pre-window");
     let StepOutcome::Value(Some(value)) = codec
         .advance_row(&mut state, 7, &[Some(6.0)], Clock::Observations, &ws)
@@ -72,8 +72,8 @@ fn remainder_dpo_resumes_overflowing_sums_without_rescanning() {
         .write_words(&captured, &mut words)
         .expect("write words");
 
-    let mut budget = MemoryBudget::with_cap(None);
-    let mut state = codec.decode_state(&words, &mut budget).expect("decode");
+    let budget = MemoryBudget::with_cap(None);
+    let mut state = codec.restore(&words, &budget.workspace("indicator checkpoint")).expect("decode");
     let ((), used) = measure_work(8 * N, || {
         for row in W..N {
             let StepOutcome::Value(Some(value)) = codec

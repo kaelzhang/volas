@@ -1,5 +1,9 @@
 //! Columnar fold, last-row replacement, range step, and timed-append admission tests.
 
+#[path = "support/replacement_row.rs"]
+mod replacement_row;
+use replacement_row::append_replacement;
+
 #[allow(dead_code)]
 #[path = "support/allocation.rs"]
 mod allocation;
@@ -163,7 +167,7 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
     )
     .unwrap();
     let index = target.index().clone();
-    target.replace_last_row(&source, 1).unwrap();
+    append_replacement(&mut target, &source, 1).unwrap();
     assert_eq!(target.columns()[0].get_f64(0), 8.);
     assert_eq!(target.columns()[1].as_i64().unwrap(), &[4]);
     assert_eq!(target.columns()[2].as_bool().unwrap(), &[true]);
@@ -176,11 +180,11 @@ fn checked_replacement_lands_converted_cells_once_and_keeps_missing_payloads() {
         None,
     )
     .unwrap();
-    assert!(target.replace_last_row(&bad, 0).is_err());
+    assert!(append_replacement(&mut target, &bad, 0).is_err());
     assert!(target.equals(&before));
 
     let absent = DataFrame::new(vec!["extra".into()], vec![Column::i64(vec![0])], None).unwrap();
-    target.replace_last_row(&absent, 0).unwrap();
+    append_replacement(&mut target, &absent, 0).unwrap();
     assert!(!target.columns()[0].is_valid(0));
     assert!(!target.columns()[1].is_valid(0));
     assert_eq!(target.columns()[1].as_i64().unwrap(), &[4]);

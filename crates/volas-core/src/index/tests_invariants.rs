@@ -1,5 +1,6 @@
 //! Index owns construction and derivation invariants before a frame can exist.
 use super::*;
+use crate::datetime::NAT;
 use crate::DataFrame;
 
 fn frame(kind: IndexKind) -> Result<DataFrame> {

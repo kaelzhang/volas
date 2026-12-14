@@ -45,7 +45,7 @@ fn recursive_ppo_step_rejects_malformed_state_on_missing_row() {
     let mut accepted = Vec::new();
     for matype in [1usize, 3, 4, 6, 7, 8] {
         let ppo = RecursivePpo::new(2, 4, matype).unwrap();
-        let valid = ppo.state(&data, 0).unwrap();
+        let valid = ppo.state(&data, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
         let last_slow = valid.len() - 3; // last word of slow stage before the 2 scale words
         for (label, idx, bad) in [
             ("fast_kernel_nan", 1usize, f64::NAN),
@@ -55,7 +55,7 @@ fn recursive_ppo_step_rejects_malformed_state_on_missing_row() {
             let mut tampered = valid.clone();
             tampered[idx] = bad;
             let mut next = vec![123.0; tampered.len()];
-            let out = ppo.step(f64::NAN, data.len(), &tampered, &mut next);
+            let out = ppo.step(f64::NAN, data.len(), &tampered, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
             if out.is_some() || next != vec![123.0; tampered.len()] {
                 accepted.push(format!("matype={matype} {label}: out={out:?}"));
             }
@@ -66,7 +66,7 @@ fn recursive_ppo_step_rejects_malformed_state_on_missing_row() {
         let len = tampered_scaled.len();
         tampered_scaled[len - 2] = 512.0; // non-plain scale (BLOCK = 512) for fast stage
         let mut next = vec![123.0; len];
-        let out = ppo.step(f64::NAN, data.len(), &tampered_scaled, &mut next);
+        let out = ppo.step(f64::NAN, data.len(), &tampered_scaled, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         if out.is_some() || next != vec![123.0; len] {
             accepted.push(format!("matype={matype} fast_scaled_kernel_nan: out={out:?}"));
         }

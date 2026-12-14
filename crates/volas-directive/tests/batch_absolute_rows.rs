@@ -1,6 +1,9 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
+#[path = "support/session.rs"]
+mod session;
+use session::TestFrameExecution;
 use volas_core::{Column, DataFrame, NanPolicy, Validity, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::{live::LiveFrame, parse};
@@ -239,7 +242,7 @@ fn batch_kernel_errors_report_absolute_rows_after_a_head_cut() {
             }
         };
         for frame in [&data, &retained] {
-            match frame.execute_at(frame.frame(), 0, &node, options, 0) {
+            match frame.execute_from(frame.frame(), 0, &node, options, 0) {
                 Err(VolasError::Value(message)) if message.ends_with(&expected) => (),
                 Err(error) => {
                     failures.push(format!("{expression} (origin {}): {error}", frame.origin()))
@@ -273,7 +276,7 @@ fn expression_operand_errors_report_absolute_rows_at_the_read() {
     ] {
         let data = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let error = data
-            .execute_at(
+            .execute_from(
                 data.frame(),
                 0,
                 &parse(expression).unwrap(),
@@ -310,7 +313,7 @@ fn lagged_change_reports_the_absolute_row_of_a_failed_read() {
     let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for frame in [&data, &retained] {
         let error = frame
-            .execute_at(frame.frame(), 0, &node, options, 0)
+            .execute_from(frame.frame(), 0, &node, options, 0)
             .unwrap_err();
         assert!(
             matches!(&error, VolasError::Value(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))),
@@ -330,7 +333,7 @@ fn lagged_change_reports_i64_precision_at_the_failing_absolute_step() {
     let retained = data.slice_rows(7, ROWS, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for frame in [&data, &retained] {
         let error = frame
-            .execute_at(frame.frame(), 0, &node, Default::default(), 0)
+            .execute_from(frame.frame(), 0, &node, Default::default(), 0)
             .unwrap_err();
         assert!(
             matches!(&error, VolasError::PrecisionLoss(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))),
@@ -358,9 +361,9 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         "repeat:2@close",
     ] {
         let node = parse(expression).unwrap();
-        let full = data.execute_at(data.frame(), 0, &node, options, 0).unwrap();
+        let full = data.execute_from(data.frame(), 0, &node, options, 0).unwrap();
         let sliced = retained
-            .execute_at(retained.frame(), 0, &node, options, 0)
+            .execute_from(retained.frame(), 0, &node, options, 0)
             .unwrap();
         let row = BAD - cut;
         assert_eq!(sliced.is_valid(row), full.is_valid(BAD), "{expression}");
@@ -376,7 +379,7 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
     let rank_node = parse("rank:8").unwrap();
     for frame_in in [&data, &retained] {
         let err = frame_in
-            .execute_at(frame_in.frame(), 0, &rank_node, options, 0)
+            .execute_from(frame_in.frame(), 0, &rank_node, options, 0)
             .unwrap_err();
         assert!(
             matches!(&err, VolasError::Value(message) if message.ends_with(&format!(" at row {}", ORIGIN + BAD))),
@@ -387,9 +390,9 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         nan_policy: NanPolicy::Propagate,
         ..Default::default()
     };
-    let rank_full = data.execute_at(data.frame(), 0, &rank_node, propagate, 0).unwrap();
+    let rank_full = data.execute_from(data.frame(), 0, &rank_node, propagate, 0).unwrap();
     let rank_sliced = retained
-        .execute_at(retained.frame(), 0, &rank_node, propagate, 0)
+        .execute_from(retained.frame(), 0, &rank_node, propagate, 0)
         .unwrap();
     assert!(rank_full.is_valid(BAD) && rank_full.get_f64(BAD).is_nan());
     assert!(rank_sliced.is_valid(BAD - cut) && rank_sliced.get_f64(BAD - cut).is_nan());
@@ -399,7 +402,7 @@ fn comparison_and_rank_branches_keep_their_row_semantics_at_nonzero_origin() {
         let clock_options = IndicatorOptions { window_clock: clock, ..options };
         for frame in [&data, &retained] {
             let error = frame
-                .execute_at(frame.frame(), 0, &increase_node, clock_options, 0)
+                .execute_from(frame.frame(), 0, &increase_node, clock_options, 0)
                 .unwrap_err();
             assert!(
                 matches!(&error, VolasError::Value(message) if message.ends_with(&expected)),
@@ -430,7 +433,7 @@ fn mavp_reports_the_absolute_row_of_an_invalid_period_operand() {
         let node = parse(&format!("mavp:2,6,{matype}@close,periods")).unwrap();
         for frame in [&data, &retained] {
             let error = frame
-                .execute_at(frame.frame(), 0, &node, options, 0)
+                .execute_from(frame.frame(), 0, &node, options, 0)
                 .unwrap_err();
             assert!(
                 matches!(&error, VolasError::Value(message) if message.ends_with(&expected)),

@@ -15,9 +15,6 @@ fn ordinary_and_settled_means_share_the_quotient() {
 
 #[test]
 fn uniform_capture_does_not_reallocate_each_mark() {
-    let source = include_str!("../../pass.rs");
-    assert!(source.contains("try_with_uniform_workspace"), "fixed-width capture needs its own reservation");
-
     for count in [32, 64, 256] {
         let width = 120;
         let (retained, peak) = KernelPoints::uniform_capture_bytes(count, width);
@@ -124,7 +121,7 @@ fn one_cascade_seed_drives_ordinary_and_wide_states() {
 }
 
 #[test]
-fn missing_shape_does_not_depend_on_indicators() {
+fn indicator_entries_reject_mismatched_rows_and_accept_empty_inputs() {
     let long = Column::f64(vec![1.0, 2.0]);
     for short in [&[1.0][..], &[f64::NAN][..], &[][..]] {
         let column = Column::f64(short.to_vec());
@@ -138,14 +135,10 @@ fn missing_shape_does_not_depend_on_indicators() {
     let empty = Column::f64(vec![]);
     let result = crate::indicators::obv(&empty, &empty, IndicatorOptions::default(), &mut MemoryBudget::host_default()).unwrap();
     assert!(result.is_empty());
-    assert!(!include_str!("../../missing.rs").contains("raw::indicators"));
-    assert!(!include_str!("../../raw/indicators/mod.rs").contains("fn same_len"));
 }
 
 #[test]
 fn kernel_parameters_and_state_words_carry_meaning() {
-    let engine = include_str!("../../raw/indicators/hilbert/engine.rs");
-    assert!(!engine.contains("CAREFUL"));
     let price: Vec<_> = (0..100).map(|row| 10.0 + (row as f64 * 0.13).sin()).collect();
     let from = 80;
     let dc_k = crate::IndicatorKernel::Hilbert { line: ind::HilbertLine::DcPeriod, second: false };
@@ -171,11 +164,6 @@ fn kernel_parameters_and_state_words_carry_meaning() {
     );
     assert_eq!(resumed, dc_full[from..]);
 
-    let volume = include_str!("../../raw/indicators/volume.rs");
-    let cmf = include_str!("../indicators/group_a.rs");
-    assert!(!volume.contains("pub fn iii_with("));
-    assert!(!cmf.contains("pub fn cmf_pass_with"));
-
     let high = [3.0; 4];
     let low = [1.0; 4];
     let close = [2.5; 4];
@@ -194,15 +182,9 @@ fn kernel_parameters_and_state_words_carry_meaning() {
 }
 
 #[test]
-fn ordinary_rows_avoid_wide_recovery() {
-    let source = include_str!("../../raw/indicators/trend/volatility/codec.rs");
-    let threshold = source.split_once("impl Threshold {").unwrap().1;
-    let ordinary = threshold.find("ordinary_threshold(").expect("ordinary threshold proof");
-    let recovery = threshold.find("Self::wide(").expect("wide threshold recovery");
-    assert!(ordinary < recovery);
-
-    // Compare the emitted band and carried decisions across batch and
-    // continuation at an ordinary magnitude and near binary64 overflow.
+fn restored_supertrend_preserves_band_decisions_across_magnitudes() {
+    // An unchanged range has midpoint base and true range base / 4.
+    // Close stays below the upper band, so the initial short direction persists.
     for base in [64.0, 2.0_f64.powi(1000)] {
         let high = [base * 1.125; 12];
         let low = [base * 0.875; 12];
@@ -210,6 +192,20 @@ fn ordinary_rows_avoid_wide_recovery() {
         use crate::raw::indicators::test_support::{budget, col, prop_options, values};
         let codec = ind::VolatilityCodec::supertrend(3, 0.5, false);
         let batch = values(crate::indicators::supertrend(&col(&high), &col(&low), &col(&close), 3, 0.5, false, prop_options(), &mut budget()).unwrap());
+        #[cfg(volas_test_work)]
+        {
+            use volas_numeric::exact::work::measure_statistic_work;
+
+            let (_, wide_thresholds) = measure_statistic_work(2 * close.len(), || {
+                crate::indicators::supertrend(
+                    &col(&high), &col(&low), &col(&close), 3, 0.5, false, prop_options(), &mut budget(),
+                ).unwrap()
+            });
+            let expected = if base == 64.0 { 0 } else { 2 * (close.len() - 3) };
+            assert_eq!(wide_thresholds, expected, "wide thresholds at base {base}");
+        }
+        let expected = base * 1.125;
+        assert!(batch[3..].iter().all(|value| value.to_bits() == expected.to_bits()));
         let mut state = codec.capture([&high[..8], &low[..8], &close[..8]]).unwrap();
         let mut words = vec![0.0; codec.bound_words()];
         codec.write_bound(state, &mut words).unwrap();

@@ -29,17 +29,12 @@ mod weighted;
 mod wide_ring;
 use exp::ExpWindow;
 pub use exp::PeakWindow;
-pub use pair::{
-    correl_read_shifted, PairStatistic, SlidingBetaState, SlidingCorrel, SlidingPairState,
-};
+pub use pair::{PairStatistic, SlidingBetaState, SlidingPairState};
 pub use power::{read_kurt, SlidingPowerState};
 pub use quotient::SlidingQuotientSum;
 pub use shifted::SlidingShiftedSums;
 pub use sum::{try_repair_wide_means, SlidingSumState};
-pub use variance::{
-    try_window_shifted_mean_std_in, try_window_shifted_var_stat_in, SlidingVariance,
-    UnanchoredVariance,
-};
+pub use variance::UnanchoredVariance;
 pub use weighted::{SlidingLinearState, SlidingWmaState};
 pub use wide_ring::{SlidingWideSum, SlidingWideSums, WideWindowError};
 
@@ -191,22 +186,6 @@ fn decide_segment(
         }
     }
     SegmentAction::Rebuild
-}
-
-/// Bound rounding from the shifted row terms and the centering subtraction.
-#[inline(always)]
-fn cross_moment_is_doubtful(
-    cross: f64,
-    product_sum: f64,
-    correction: f64,
-    xx: f64,
-    yy: f64,
-    count: f64,
-) -> bool {
-    let row_bound = xx.sqrt() * yy.sqrt();
-    let scale = product_sum.abs().max(correction.abs()).max(row_bound);
-    let error = scale * ((12.0 * count + 16.0) * f64::EPSILON);
-    !cross.is_finite() || cross.abs() <= error
 }
 
 /// Convert a scaled `Csum` at `2^exp` into an exact `WideExpansion` (always fits inline).

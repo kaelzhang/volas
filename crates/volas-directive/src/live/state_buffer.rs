@@ -17,7 +17,7 @@ use crate::exec_resume::state::inline::InlineRecurrence;
 /// row earlier: [`previous`](Self::previous) projects the same allocation at that
 /// row, so both endpoints of a cached column hold one physical session.
 #[derive(Clone)]
-pub struct StateBuffer(StateShare<StateStorage>, RingRow);
+pub struct StateBuffer(StateShare<StateStorage>, RingRow, bool);
 
 enum StateStorage {
     Words(WordRows),
@@ -400,7 +400,7 @@ impl StateBuffer {
             reservation.adopt_vec(before)?;
         }
         let state = reservation.share(StateStorage::Words(words))?;
-        Ok(Self(state, RingRow::Last))
+        Ok(Self(state, RingRow::Last, false))
     }
 
     pub(super) fn copy_word_pair_in(
@@ -426,6 +426,7 @@ impl StateBuffer {
         let state = Self(
             reservation.share(StateStorage::Words(words))?,
             RingRow::Last,
+            false,
         );
         let previous = state.previous();
         Ok([Some(state), previous])
@@ -453,7 +454,7 @@ impl StateBuffer {
         };
         reservation
             .share(StateStorage::WordSession(session))
-            .map(|state| Self(state, RingRow::Last))
+            .map(|state| Self(state, RingRow::Last, false))
     }
 
     /// The inline recurrence at the row this handle describes, if stored inline.
@@ -487,7 +488,7 @@ impl StateBuffer {
                 staged: None,
             })?;
             let state = reservation.share(StateStorage::Inline(buffer))?;
-            *slot = Some(Self(state, RingRow::Last));
+            *slot = Some(Self(state, RingRow::Last, false));
         } else {
             let state = slot.as_mut().expect("exclusive state slot");
             state.1 = RingRow::Last;
@@ -541,16 +542,19 @@ impl StateBuffer {
             StateStorage::Ring { buffer, .. } => buffer.has_previous(),
             StateStorage::Inline(buffer) => buffer.has_previous(),
         };
-        (self.1 == RingRow::Last && has_previous).then(|| Self(self.0.clone(), RingRow::Previous))
+        (self.1 == RingRow::Last && has_previous).then(|| Self(self.0.clone(), RingRow::Previous, self.2))
     }
 
     pub(crate) fn same_allocation(&self, other: &Self) -> bool {
         self.0.identity() == other.0.identity()
     }
 
-    #[inline]
+    pub(super) fn mark_forked(&mut self) {
+        self.2 = true;
+    }
+
     pub(super) fn charged_state_bytes(&self, budget: &MemoryBudget) -> u128 {
-        budget.state_bytes(&self.0)
+        if self.2 { 0 } else { budget.state_bytes(&self.0) }
     }
 
     pub(super) fn can_step_words(&mut self) -> bool {
@@ -762,7 +766,7 @@ impl StateBuffer {
         let buffer = reservation.alloc_box(buffer)?;
         reservation
             .share(StateStorage::Ring { buffer, bytes })
-            .map(|state| Self(state, RingRow::Last))
+            .map(|state| Self(state, RingRow::Last, false))
     }
 
     /// Freeze `words` into an admitted [`StateBuffer`] charged to `budget`.
@@ -801,7 +805,8 @@ impl TryFrom<Vec<f64>> for StateBuffer {
     }
 }
 
-#[cfg(all(test, volas_test_work))]
+#[cfg(test)]
+#[cfg(volas_test_work)]
 mod tests {
     use super::*;
 

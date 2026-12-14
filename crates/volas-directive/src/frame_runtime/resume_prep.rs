@@ -11,8 +11,7 @@ use crate::types::Ast;
 use super::work;
 
 pub(super) fn lead_bytes(frame: &LiveFrame) -> u128 {
-    crate::live::lead_frame_metadata_bytes(frame.width()) + frame.source_directory_bytes()
-        + frame.frame().columns().iter().map(Column::storage_bytes).sum::<u128>()
+    crate::live::lead_frame_metadata_bytes(frame.width()) + frame.retained_bytes()
 }
 
 pub(super) fn position_error() -> VolasError {
@@ -48,6 +47,27 @@ pub(super) fn recomputed_binding(
         }
     }
     publication_binding(input, node, since, rows.end, rows.start)
+}
+
+/// Align replay output to the destination, including any already valid rows
+/// before a boundary that lies inside the retained margin.
+pub(super) fn align_rebound_values(
+    target: Frame<'_>, name: &str, next: usize, values: Column,
+) -> Result<Column> {
+    let origin = target.origin();
+    if next < origin {
+        return history::slice_column(target.with_resident(values.allocated_bytes()), &values, origin - next, values.len());
+    }
+    if next == origin {
+        return Ok(values);
+    }
+    let target = target.with_resident(values.allocated_bytes());
+    let mut prefix = history::slice_column(target, crate::operands::input_column(&target, name)?, 0, next - origin)?;
+    if !values.is_empty() {
+        let mut budget = target.sub_budget(target.height())?;
+        prefix.append_in_budget(&values, &mut budget)?;
+    }
+    Ok(prefix)
 }
 
 pub(super) struct ResumeSpan {
@@ -116,7 +136,7 @@ pub(super) fn prepare_resume(
             replay, node, &snapshot, rows, since,
         )? else { return Ok(None); };
         drop(snapshot);
-        let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident + output.storage_bytes(), &mut budget)?;
+        let [after, _] = StateBuffer::word_pair_in_budget([Some(after), None], resident + output.allocated_bytes(), &mut budget)?;
         budget.commit();
         return Ok(Some(PreparedResume { output, states: [after, Some(prior.clone())], pending: None }));
     }
@@ -137,7 +157,7 @@ pub(super) fn prepare_resume(
     let mut from = rows.start;
     for end in [mark.filter(|&end| end < rows.end - 1), Some(rows.end - 1), Some(rows.end)].into_iter().flatten() {
         if end <= from { continue; }
-        let live = output.as_ref().map_or(0, Column::storage_bytes)
+        let live = output.as_ref().map_or(0, Column::allocated_bytes)
             + before.as_ref().map_or(0, |words: &Vec<f64>| words.capacity() as u128 * 8);
         let active = frame.with_resident(live);
         let current: &[f64] = state.as_deref().unwrap_or(&snapshot);
@@ -163,9 +183,9 @@ pub(super) fn prepare_resume(
     drop(snapshot);
     let output = output.expect("resume has at least one row");
     let states = if before.is_some() {
-        StateBuffer::word_pair_in_budget([state, before], resident + output.storage_bytes(), &mut budget)?
+        StateBuffer::word_pair_in_budget([state, before], resident + output.allocated_bytes(), &mut budget)?
     } else {
-        let [after, _] = StateBuffer::word_pair_in_budget([state, None], resident + output.storage_bytes(), &mut budget)?;
+        let [after, _] = StateBuffer::word_pair_in_budget([state, None], resident + output.allocated_bytes(), &mut budget)?;
         [after, Some(prior.clone())]
     };
     budget.commit();
@@ -188,44 +208,51 @@ pub(super) struct PreparedRawRebind {
     reason = "raw rebind preparation carries replay coordinates and failure closure"
 )]
 pub(super) fn prepare_raw_rebind(
-    base: &LiveFrame,
+    target: Frame<'_>,
     input: Frame<'_>,
+    name: &str,
     node: &Ast,
     old: &Checkpoint,
-    boundary: Checkpoint,
-    (origin, height, since, end): (usize, usize, usize, usize),
+    execution_boundary: &Checkpoint,
+    since: usize,
     pending: Option<usize>,
-    options: IndicatorOptions,
     fail: &impl Fn() -> VolasError,
 ) -> Result<PreparedRawRebind> {
     use crate::exec_resume::{freeze_endpoints, history::checkpoint_bytes, publication_endpoints};
     use volas_compute::StateWords;
 
-    let live = input.with_resident(checkpoint_bytes(&boundary));
+    let end = target.origin().checked_add(target.height()).and_then(|end| end.checked_sub(input.origin()))
+        .ok_or_else(position_error)?;
+    let boundary_bytes = checkpoint_bytes(execution_boundary);
+    let live = input.with_resident(boundary_bytes);
     let history::RawReplayPass {
         replay: (values, after, before, kept),
         anchors,
         anchor_bytes,
-    } = history::replay_rebound_raw(live, node, &boundary, end, pending)?.ok_or_else(fail)?;
-    let from = origin - boundary.binding().covered.end;
-    let [after, before] = publication_endpoints([after, before], height);
+    } = history::replay_rebound_raw(live, node, execution_boundary, end, pending)?.ok_or_else(fail)?;
+    let [after, before] = publication_endpoints([after, before], target.height());
     let replay_resident =
         values.allocated_bytes() + kept.as_ref().map_or(0, checkpoint_bytes) + anchor_bytes;
-    let live = live.with_resident(replay_resident);
-    let (after, before) = freeze_endpoints(live, after, before)?;
-    let values = if from == 0 {
-        values
-    } else {
-        let resident = [&after, &before]
-            .into_iter()
-            .flatten()
-            .map(|words| size_of_val(words.as_ref()) as u128 + StateWords::OWNED_HEADER_BYTES)
-            .sum();
-        history::slice_column(live.with_resident(resident), &values, from, values.len())?
-    };
+    let (after, before) = freeze_endpoints(live.with_resident(replay_resident), after, before)?;
+    let endpoint_bytes: u128 = [&after, &before]
+        .into_iter()
+        .flatten()
+        .map(|words| size_of_val(words.as_ref()) as u128 + StateWords::OWNED_HEADER_BYTES)
+        .sum();
+    let target = target.with_resident(boundary_bytes + replay_resident - values.allocated_bytes() + endpoint_bytes);
+    let next = execution_boundary.binding().covered.end;
+    let values = align_rebound_values(target, name, next, values)?;
+    let target = target.with_resident(values.allocated_bytes());
     let previous_boundary = old.binding().clone();
-    let source_binding =
-        history::source_binding(Frame::live(base, input.storage_ref()).with_options(options), node, since, height)?;
+    let target_boundary = history::rebind_boundary(target, node, since, old)?.ok_or_else(fail)?;
+    let boundary = match target_boundary {
+        std::borrow::Cow::Borrowed(point) => history::clone_checkpoint_in(target, point)?,
+        std::borrow::Cow::Owned(point) => point,
+    };
+    let target = target.with_resident(checkpoint_bytes(&boundary));
+    let kept = kept.map(|point| history::checkpoint_for_target(target, node, since, point)).transpose()?;
+    let anchors = history::checkpoints_for_target(target, node, since, anchors)?;
+    let source_binding = history::source_binding(target, node, since, target.height())?;
     Ok(PreparedRawRebind {
         previous_boundary,
         boundary,
@@ -258,7 +285,7 @@ pub(super) fn prepare_raw_replay(
     let (tail, after, before, kept) =
         history::replay_raw_in(frame, node, checkpoint, end, pending)?.ok_or_else(fail)?;
     let frame =
-        frame.with_resident(tail.storage_bytes() + kept.as_ref().map_or(0, checkpoint_bytes));
+        frame.with_resident(tail.allocated_bytes() + kept.as_ref().map_or(0, checkpoint_bytes));
     let [after, before] = publication_endpoints([after, before], height);
     let (after, before) = freeze_endpoints(frame, after, before)?;
     Ok((tail, after, before, kept))
@@ -292,24 +319,17 @@ pub(super) fn prepare_stateful_replay(
             .flatten()
             .next()
             .unwrap_or(checkpoint);
-        let resident = tail.as_ref().map_or(0, Column::storage_bytes)
+        let resident = tail.as_ref().map_or(0, Column::allocated_bytes)
             + points.iter().flatten().map(checkpoint_bytes).sum::<u128>();
         let (part, next) = history::replay_in(frame.with_resident(resident), node, at, end, since)?
             .ok_or_else(fail)?;
         if !part.is_empty() {
             match &mut tail {
                 Some(tail) => {
-                    let rows = tail.len() + part.len();
-                    frame
-                        .with_resident(resident)
-                        .storage()
-                        .check(
-                            rows,
-                            checkpoint_bytes(&next)
-                                + part.storage_bytes()
-                                + 2 * rows as u128 * size_of::<f64>() as u128,
-                        )?;
-                    tail.append(&part)?;
+                    let resident = resident - tail.allocated_bytes()
+                        + checkpoint_bytes(&next) + part.allocated_bytes();
+                    let mut budget = frame.with_resident(resident).sub_budget(end)?;
+                    tail.append_in_budget(&part, &mut budget)?;
                 }
                 None => tail = Some(part),
             }

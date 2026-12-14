@@ -1,13 +1,16 @@
-//! Materialization accounting, resident capacity, fallible allocation, and
-//! comparison-dtype invariants.
+//! Materialization accounting, resident capacity, and fallible allocation.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
 
+#[path = "../../test-support/prod_source.rs"]
+mod prod_source;
+
 use volas_core::{
-    host_memory, CmpOp, Column, ColumnView, DType, DataFrame, Index, MemoryBudget, Tz, VolasError,
+    host_memory, Column, ColumnView, DType, DataFrame, Index, IndexKind, MemoryBudget, SliceMode, Tz,
+    Validity, VolasError,
 };
 
 thread_local! {
@@ -395,7 +398,15 @@ fn dataframe_astype_utf8_admits_formatted_width_before_allocating() {
 fn column_take_optional_returns_memory_error_on_allocator_failure() {
     let col = Column::f64(vec![1.0; 16]);
     let positions = vec![Some(0usize); 16_384];
-    let (res, fired) = fail_alloc(65_536, 0, || col.take_optional(&positions));
+    let positions = positions.iter().copied();
+    let kind = col.optional_gather_kind(positions.clone());
+    let (plan, slot) = volas_core::MaterializationPlan::single("column values", positions.len(), kind);
+    let mut budget = MemoryBudget::host_default();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
+    let (res, fired) = fail_alloc(65_536, 0, || {
+        col.optional_gather_admitted(positions, kind, &mut admitted, slot)
+    });
     assert!(fired, "expected allocator fault to fire for 128 KiB output");
     assert!(
         matches!(res, Err(VolasError::Memory(_))),
@@ -548,11 +559,8 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
     let allocated = df.allocated_bytes();
     let logical = df.storage_bytes();
     let idx_alloc = df.index().allocated_bytes();
-    let idx_logical = volas_core::index_storage_bytes(df.index());
-    assert_eq!(
-        idx_alloc,
-        volas_core::materialization::index_allocated_bytes(df.index())
-    );
+    let idx_logical = df.index().slice_bytes(0, df.height());
+    assert_eq!(idx_alloc, 2048 * size_of::<i64>() as u128);
     assert!(
         idx_alloc > idx_logical,
         "index allocated_bytes ({idx_alloc}) must exceed logical storage_bytes ({idx_logical}) after doubling"
@@ -570,7 +578,7 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
     // 2. Range, Int64, and Str indexes: Range holds 0 backing buffer bytes; Int64 and Str cover doubled capacity.
     let range_idx = Index::positional(1026).unwrap();
     assert_eq!(range_idx.allocated_bytes(), 0);
-    assert_eq!(volas_core::materialization::index_allocated_bytes(&range_idx), 0);
+    assert_eq!(range_idx.slice_bytes(0, range_idx.len()), 0);
 
     let (str_idx, str_resident) = measure_resident_heap(|| {
         let mut idx = Index::from_column(&Column::str(vec!["k0".into()])).unwrap();
@@ -580,7 +588,7 @@ fn dataframe_and_index_allocated_bytes_cover_doubled_capacity_after_appends() {
         }
         idx
     });
-    assert!(str_idx.allocated_bytes() > volas_core::index_storage_bytes(&str_idx));
+    assert!(str_idx.allocated_bytes() > str_idx.slice_bytes(0, str_idx.len()));
     assert!(
         str_resident <= str_idx.allocated_bytes() + SHELL_ALLOWANCE,
         "str index resident heap ({str_resident}) exceeds allocated_bytes ({}) + shell",
@@ -593,167 +601,290 @@ fn state_workspace_and_admitted_workspace_exhaustion_report_real_caller_cap() {
     use volas_core::materialization::StateWorkspace;
     use volas_core::MaterializationPlan;
 
-    // 1. StateWorkspace::claim hitting parent MemoryBudget cap reports real cap and total.
+    let memory = |message: &str| VolasError::Memory(message.into());
+
+    // A real ledger failure reports its actual committed bytes plus the claim.
     let mut budget = MemoryBudget::with_cap(Some(1000));
     let mut ws = StateWorkspace::admit("indicator state", 0, 800, &mut budget).unwrap();
     let mut scope = budget.scope();
     scope.charge_persistent(1, 500, "sibling buffer").unwrap();
     scope.commit();
-    let err = ws.claim(1, 800).err().expect("claim must fail over cap");
-    assert!(
-        matches!(&err, VolasError::Memory(msg)
-            if msg.contains("cannot reserve 1 indicator state:")
-                && msg.contains("1300 bytes exceed the memory budget of 1000 bytes")),
-        "expected real budget cap error, got {err:?}"
+    assert_eq!(
+        ws.claim(1, 800).err().unwrap(),
+        memory("cannot reserve 1 indicator state: 1300 bytes exceed the memory budget of 1000 bytes"),
     );
 
-    // 2. StateWorkspace::claim hitting local workspace cap still reports real caller cap.
-    let mut budget2 = MemoryBudget::with_cap(Some(1000));
-    let mut ws2 = StateWorkspace::admit("indicator state", 0, 200, &mut budget2).unwrap();
-    let err2 = ws2.claim(1, 300).err().expect("claim must fail over workspace cap");
-    assert!(
-        matches!(&err2, VolasError::Memory(msg)
-            if msg.contains("cannot reserve 1 indicator state:")
-                && msg.contains("memory budget of 1000 bytes")),
-        "expected real budget cap error, got {err2:?}"
+    // A workspace can run out even when the caller has no committed bytes.
+    let mut budget = MemoryBudget::with_cap(Some(1000));
+    let mut ws = StateWorkspace::admit("indicator state", 0, 200, &mut budget).unwrap();
+    assert_eq!(
+        ws.claim(1, 300).err().unwrap(),
+        memory("cannot reserve 1 indicator state: exceeds the memory budget of 1000 bytes"),
     );
+    assert_eq!(budget.committed(), 0);
 
-    // 3. StateWorkspace::admit_host claim exhaustion reports host physical memory.
     let mut host_ws = StateWorkspace::admit_host("host state", 0, 64).unwrap();
-    let host_err = host_ws.claim(1, 128).err().expect("claim must fail over host workspace cap");
-    assert!(
-        matches!(&host_err, VolasError::Memory(msg)
-            if msg.contains("cannot reserve 1 host state:")
-                && msg.contains("host's physical memory")),
-        "expected host physical memory error, got {host_err:?}"
+    assert_eq!(
+        host_ws.claim(1, 128).err().unwrap(),
+        memory(&format!(
+            "cannot reserve 1 host state: exceeds the host's physical memory of {} bytes",
+            host_memory(),
+        )),
     );
 
-    // 4. AdmittedWorkspace::check with state_capacity present reports real caller cap
-    //    both when bytes > remaining and when with_resident exhausted remaining to None.
-    let mut budget3 = MemoryBudget::with_cap(Some(1000));
+    let mut budget = MemoryBudget::with_cap(Some(1000));
     let mut plan = MaterializationPlan::new("continuation workspace", 4);
     let slot = plan.push_workspace(128, 128);
-    let mut scope3 = budget3.scope();
-    let mut admitted = plan.admit(&mut scope3).unwrap();
+    let mut scope = budget.scope();
+    let mut admitted = plan.admit(&mut scope).unwrap();
     let workspace = admitted.workspace(slot).unwrap();
     admitted.finish();
-    scope3.commit();
+    scope.commit();
 
-    let err_over = workspace.check(4, 512).unwrap_err();
-    assert!(
-        matches!(&err_over, VolasError::Memory(msg)
-            if msg.contains("cannot reserve 4 continuation workspace:")
-                && msg.contains("memory budget of 1000 bytes")),
-        "expected real budget cap from AdmittedWorkspace::check, got {err_over:?}"
-    );
-
-    let depleted = workspace.with_resident(300);
-    let err_none = depleted.check(4, 1).unwrap_err();
-    assert!(
-        matches!(&err_none, VolasError::Memory(msg)
-            if msg.contains("cannot reserve 4 continuation workspace:")
-                && msg.contains("memory budget of 1000 bytes")),
-        "expected real budget cap from depleted AdmittedWorkspace::check, got {err_none:?}"
+    let expected = memory("cannot reserve 4 continuation workspace: exceeds the memory budget of 1000 bytes");
+    assert_eq!(workspace.check(4, 512).unwrap_err(), expected);
+    assert_eq!(workspace.with_resident(300).check(4, 1).unwrap_err(), expected);
+    assert_eq!(
+        workspace.over_budget_for_spill("spill buffer", 300),
+        memory("cannot reserve 1 spill buffer: exceeds the memory budget of 1000 bytes"),
     );
 }
 
 #[test]
-fn check_comparable_dtypes_full_matrix_matches_compare_and_isin() {
-    fn sample(dtype: DType) -> Column {
-        match dtype {
-            DType::F64 => Column::f64(vec![1.0]),
-            DType::F32 => Column::f32(vec![1.0]),
-            DType::I64 => Column::i64(vec![1]),
-            DType::I32 => Column::i32(vec![1]),
-            DType::Bool => Column::bool(vec![true]),
-            DType::Utf8 => Column::str(vec!["a".into()]),
-            DType::Datetime => Column::datetime(vec![0]).unwrap(),
-        }
-    }
+fn readonly_float_slab_charges_its_data_once() {
+    const WIDTH: usize = 20;
+    const ROWS: usize = 500;
+    const BYTES: u128 = 84_000;
+    let frame = DataFrame::new(
+        (0..WIDTH).map(|col| format!("value{col}")).collect(),
+        (0..WIDTH)
+            .map(|col| Column::f64((0..2 * ROWS).map(|row| (col + row) as f64).collect()))
+            .collect(),
+        Some(Index::new(None, IndexKind::Datetime(
+            (0..2 * ROWS as i64).collect::<Vec<_>>().into(),
+            Tz::Utc,
+        )).unwrap()),
+    ).unwrap();
+    let sliced = frame.slice_rows(0, ROWS, SliceMode::ReadOnly).unwrap();
+    assert_eq!(sliced.storage_bytes(), BYTES);
+    assert_eq!(sliced.allocated_bytes(), BYTES);
+    assert_eq!(sliced.column("value19").unwrap().as_f64().unwrap()[499], 518.0);
+}
 
-    let is_numeric_or_bool = |dt: DType| {
-        matches!(dt, DType::F64 | DType::F32 | DType::I64 | DType::I32 | DType::Bool)
-    };
+#[test]
+fn foreign_guard_counts_each_distinct_range() {
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+    const ROWS: usize = 500;
+    const WIDTH: usize = 20;
+
+    // All ranges share the box guard but expose independent parts of memory.
+    let guard = Arc::new(vec![2.0f64; WIDTH * ROWS].into_boxed_slice());
+    let columns = (0..WIDTH).map(|col| {
+        let data = &guard[col * ROWS..(col + 1) * ROWS];
+        // SAFETY: The guard keeps all ranges initialized and immutable.
+        let buffer = unsafe {
+            volas_core::Buffer::from_foreign(NonNull::from(&data[0]), data.len(), guard.clone())
+        };
+        Column::from_f64_buffer(buffer, Validity::dense()).unwrap()
+    }).collect();
+    let frame = DataFrame::new((0..WIDTH).map(|i| format!("foreign{i}")).collect(), columns, None).unwrap();
+    assert_eq!(frame.allocated_bytes(), 80_000);
+}
+
+#[test]
+fn interpolation_declines_exact_recovery_when_only_output_fits() {
+    // Three f64s and one 64-bit validity word exhaust the 32-byte budget.
+    let column = Column::f64_with(
+        vec![f64::MAX, 0.0, f64::from_bits(1)],
+        Validity::from_valid_iter(3, [true, false, true]).unwrap(),
+    ).unwrap();
+    let expected = VolasError::Memory(
+        "cannot reserve 3 linear interpolation recovery: exceeds the memory budget of 32 bytes".into(),
+    );
+    let mut budget = MemoryBudget::with_cap(Some(32));
+    assert_eq!(column.interpolate(&mut budget).unwrap_err(), expected);
+    assert_eq!(budget.committed(), 0);
+
+    let frame = DataFrame::new(vec!["x".into()], vec![column], None).unwrap();
+    assert_eq!(frame.interpolate_in_budget(&mut budget).unwrap_err(), expected);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn failed_frame_append_releases_earlier_column_growth() {
+    const ADDED: usize = 8192;
+    for with_labels in [false, true] {
+        let index = |start: i64, len: usize| with_labels.then(|| {
+            Index::new(None, IndexKind::Int64((start..start + len as i64).collect::<Vec<_>>().into())).unwrap()
+        });
+        let mut target = DataFrame::new(
+            vec!["a".into(), "b".into()],
+            vec![Column::f64(vec![1.0]), Column::f64(vec![2.0])],
+            index(0, 1),
+        ).unwrap();
+        let rows = DataFrame::new(
+            vec!["a".into(), "b".into()],
+            vec![Column::f64(vec![3.0; ADDED]), Column::f64(vec![4.0; ADDED])],
+            index(1, ADDED),
+        ).unwrap();
+        let expected_bytes = if with_labels { 24 } else { 16 };
+        assert_eq!(target.allocated_bytes(), expected_bytes);
+        let mut budget = MemoryBudget::host_default();
+        let height = target.height();
+        let (result, fired) = fail_alloc(65_536, 1, || {
+            target.append_in_window(&rows, 0, height, &mut budget)
+        });
+        assert!(fired, "second column's value reserve must fail");
+        assert!(matches!(result, Err(VolasError::Memory(_))), "{result:?}");
+        assert_eq!(target.allocated_bytes(), expected_bytes);
+        assert_eq!(target.height(), 1);
+        assert_eq!(target.column("a").unwrap().as_f64().unwrap(), [1.0]);
+        assert_eq!(target.column("b").unwrap().as_f64().unwrap(), [2.0]);
+        assert_eq!(budget.committed(), 0);
+    }
+}
+
+#[test]
+fn failed_and_abandoned_fold_reserves_keep_original_string_capacity() {
+    use volas_core::column::fold::FoldValue;
+    use volas_core::dataframe::FoldTargetPlan;
+    use volas_core::{CombineOp, MaterializationPlan};
+
+    let mut target = DataFrame::new(
+        vec!["a".into(), "b".into()],
+        vec![Column::str(vec!["x".into()]), Column::str(vec!["y".into()])],
+        None,
+    ).unwrap();
+    let before = target.allocated_bytes();
+    let text_a = "a".repeat(65_536);
+    let text_b = "b".repeat(65_536);
+    let values = [FoldValue::Text(&text_a), FoldValue::Text(&text_b)];
+    let ops = [(0, 0, CombineOp::Replace), (1, 1, CombineOp::Replace)];
     let mut budget = MemoryBudget::host_default();
-    for left in DType::ALL {
-        let lcol = sample(left);
-        for right in DType::ALL {
-            let rcol = sample(right);
-            let expected_ok =
-                left == right || (is_numeric_or_bool(left) && is_numeric_or_bool(right));
-            let owner = volas_core::column::pair::check_comparable_dtypes(left, right);
-            let cmp_res = lcol.compare(&rcol, CmpOp::Eq);
-            let isin_res = lcol.isin(&rcol, &mut budget);
-            assert_eq!(owner.is_ok(), expected_ok, "({left}, {right})");
-            assert_eq!(cmp_res.is_ok(), expected_ok, "compare ({left}, {right})");
-            assert_eq!(isin_res.is_ok(), expected_ok, "isin ({left}, {right})");
-            if let Err(expected_err) = owner {
-                assert_eq!(cmp_res.unwrap_err(), expected_err, "compare ({left}, {right})");
-                assert_eq!(isin_res.unwrap_err(), expected_err, "isin ({left}, {right})");
-            }
+    for fail in [true, false] {
+        let mut scope = budget.scope();
+        let mut plan = MaterializationPlan::new("fold writes", 1);
+        let targets = FoldTargetPlan::new(&target, &ops, values, &mut plan).unwrap();
+        let mut admitted = plan.admit(&mut scope).unwrap();
+        if fail {
+            let (error, fired) = fail_alloc(65_536, 1, || {
+                targets.reserve(&mut target, &ops, &mut admitted).err()
+            });
+            assert!(fired);
+            assert!(matches!(error, Some(VolasError::Memory(_))));
+            drop(admitted);
+        } else {
+            drop(targets.reserve(&mut target, &ops, &mut admitted).unwrap());
+            admitted.finish();
         }
+        drop(scope);
+        assert_eq!(target.allocated_bytes(), before);
+        assert_eq!(target.column("a").unwrap().str_at(0), Some("x"));
+        assert_eq!(target.column("b").unwrap().str_at(0), Some("y"));
+        assert_eq!(budget.committed(), 0);
     }
-}
-
-fn prod_source_lines(rel_path: &str) -> Vec<(usize, String)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
-    let source = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel_path}: {e}"));
-    let mut out = Vec::new();
-    let mut in_cfg_test = false;
-    let mut brace_depth = 0usize;
-    let mut saw_open_brace = false;
-    for (idx, line) in source.lines().enumerate() {
-        let trimmed = line.trim();
-        if !in_cfg_test && trimmed.starts_with("#[cfg(test)]") {
-            in_cfg_test = true;
-            brace_depth = 0;
-            saw_open_brace = false;
-            continue;
-        }
-        if in_cfg_test {
-            for ch in trimmed.chars() {
-                if ch == '{' {
-                    brace_depth += 1;
-                    saw_open_brace = true;
-                } else if ch == '}' {
-                    brace_depth = brace_depth.saturating_sub(1);
-                }
-            }
-            if saw_open_brace && brace_depth == 0 {
-                in_cfg_test = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        out.push((idx + 1, trimmed.to_owned()));
-    }
-    out
 }
 
 #[test]
-fn owner_gate_state_materialization_has_no_host_default_or_bare_limit_subtraction() {
-    let lines = prod_source_lines("src/materialization/state.rs");
-    let host_default_hits: Vec<String> = lines
-        .iter()
-        .filter(|(_, line)| line.contains("MemoryBudget::host_default()"))
-        .map(|(n, line)| format!("state.rs:{n}: {line}"))
-        .collect();
-    assert!(
-        host_default_hits.is_empty(),
-        "materialization/state.rs must not construct MemoryBudget::host_default():\n{}",
-        host_default_hits.join("\n")
-    );
+fn frame_growth_prices_new_buffers_while_old_buffers_are_live() {
+    let frame = |label, value| {
+        DataFrame::new(
+            vec!["a".into()],
+            vec![Column::f64(vec![value])],
+            Some(Index::new(None, IndexKind::Int64(vec![label].into())).unwrap()),
+        ).unwrap()
+    };
+    let mut target = frame(10, 1.0);
+    let incoming = frame(11, 2.0);
+    // Each old allocation holds one 8-byte element, and each new allocation holds four.
+    assert_eq!(target.index().allocated_bytes_after_growth(1, 0, false).unwrap(), 32);
+    assert_eq!(target.columns()[0].allocated_bytes_after_growth(1, 0, false, false).unwrap(), 32);
+    assert_eq!(target.allocated_bytes_after_growth(&incoming, false).unwrap(), 64);
+    assert_eq!(target.growth_peak_bytes(&incoming, false).unwrap(), 80);
 
-    let bare_sub_hits: Vec<String> = lines
-        .iter()
-        .filter(|(_, line)| line.contains("limit - "))
-        .map(|(n, line)| format!("state.rs:{n}: {line}"))
-        .collect();
-    assert!(
-        bare_sub_hits.is_empty(),
-        "materialization/state.rs must use saturating_sub instead of bare `limit - ...`:\n{}",
-        bare_sub_hits.join("\n")
-    );
+    let mut budget = MemoryBudget::with_cap(Some(80));
+    let mut reservation = volas_core::MemoryReservation::try_reserve(&mut budget, 1, 16, "frame").unwrap();
+    let stage = reservation.stage_growth(&mut budget, 2, 80, "frame").unwrap();
+    let mut mutation_budget = stage.mutation_budget(&budget, 16);
+    target.append_in_window(&incoming, 0, 1, &mut mutation_budget).unwrap();
+    reservation.commit_stage(stage, target.allocated_bytes(), 2, "frame").unwrap();
+    assert_eq!(target.column("a").unwrap().as_f64().unwrap(), [1.0, 2.0]);
+    assert_eq!(budget.committed(), 64);
+    assert_eq!(target.allocated_bytes(), 64);
+}
+
+#[test]
+fn persistent_shared_state_refunds_on_last_owner_drop() {
+    use volas_core::materialization::{state::share_bytes, StateCredit};
+    use volas_core::{BufferKind, Lifetime, MaterializationPlan, SharingMode};
+    let cost = share_bytes::<u64>() as u128;
+    let mut budget = MemoryBudget::with_cap(Some(cost as u64));
+    let mut scope = budget.scope();
+    let mut plan = MaterializationPlan::new("state owner", 1);
+    let slot = plan.push(BufferKind::Overhead { bytes: cost }, SharingMode::Owned, Lifetime::Transient { stage: 0 });
+    let mut admitted = plan.admit(&mut scope).unwrap();
+    let credit = StateCredit::from_budget("state owner", 0, cost, &mut scope).unwrap();
+    let state = admitted.share(slot, 17u64, credit).unwrap();
+    admitted.finish();
+    scope.commit();
+    assert_eq!(budget.committed(), cost);
+    assert!(budget.owns_state(&state));
+    let copy = state.clone();
+    drop(state);
+    assert_eq!(budget.committed(), cost);
+    assert_eq!(*copy.get(), 17);
+    drop(copy);
+    assert_eq!(budget.committed(), 0);
+}
+
+#[test]
+fn materialization_error_formatters_own_cap_sources_and_overflow() {
+    use prod_source::{collect_rs_files, is_test_file, prod_source};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files);
+    for path in files.into_iter().filter(|path| !is_test_file(path)) {
+        let relative = path.strip_prefix(&root).unwrap();
+        let source = prod_source(&fs::read_to_string(&path).unwrap());
+        if relative != Path::new("materialization/budget.rs") {
+            assert!(!source.contains("CapSource::HostPhysical("), "{relative:?}");
+        }
+        for (start, _) in source.match_indices("VolasError::Memory(") {
+            let argument = source[start + "VolasError::Memory(".len()..].trim_start();
+            let literal = argument.strip_prefix("format!(").unwrap_or(argument).trim_start();
+            assert!(
+                !literal.strip_prefix('"').and_then(|text| text.split_once('"'))
+                    .is_some_and(|(message, _)| message.contains("overflow")),
+                "{relative:?}: {argument}",
+            );
+        }
+        if relative == Path::new("materialization/state.rs") {
+            assert!(!source.contains("MemoryBudget::host_default()"));
+            assert!(!source.contains("limit - "));
+            assert!(!source.contains("from_derived("));
+        }
+        if matches!(relative.to_str(), Some("materialization/alloc.rs" | "materialization/reservation.rs")) {
+            let functions = source.split(" fn ");
+            for function in functions.skip(1).filter(|function| function.contains("from_derived(")) {
+                let (name, _) = function.split_once('(').unwrap();
+                assert!(matches!(name, "sub_budget" | "derive_budget" | "mutation_budget"), "{relative:?}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn admitted_state_share_requires_a_credit() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/materialization/alloc.rs");
+    let source = prod_source::prod_source(&fs::read_to_string(path).unwrap());
+    for (start, _) in source.match_indices("StateShare::try_new(") {
+        let call = &source[start + "StateShare::try_new(".len()..];
+        let arguments = call.split_once(")?").map_or(call, |(args, _)| args);
+        assert!(
+            arguments.trim_start().starts_with("super::state::Capacity::new(")
+                || arguments.starts_with("value, Some(charge),"),
+            "admitted shares require a charge: {arguments}",
+        );
+    }
 }

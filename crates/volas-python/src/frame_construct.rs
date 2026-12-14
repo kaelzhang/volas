@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use volas_core::{CmpOp, DataFrame, FloatNaNMode, ReductionOptions, Tz, VolasError};
+use volas_core::{CmpOp, DataFrame, FloatNaNMode, MemoryBudget, ReductionOptions, Tz, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{BoundedOptions, Derivation, LiveFrame, TfDerivation};
 use volas_time::FormingBar;
@@ -385,27 +385,27 @@ impl PyDataFrame {
         require_directive: bool,
         mut spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
+        let mut budget = MemoryBudget::host_default();
         let (revision, mut staged) = {
             let source = cell.try_borrow()?;
             if spec.index.is_some() || spec.dtype.is_some() || spec.has_window || spec.time_frame.is_some() {
                 source.read()?;
             }
-            let staged = source.remask_for_construction(spec.float_mode)?;
+            let staged = source.remask_for_construction(spec.float_mode, &mut budget)?;
             let revision = (staged.is_none() && indicator_options == defaults).then(|| source.revision());
             (
                 revision,
                 match staged {
                     Some(staged) => staged,
-                    None => source.copy()?,
+                    None => source.copy_in(&mut budget)?,
                 },
             )
         };
-        let inner = staged.project_staged(cols, Some(indicator_options))?;
+        let inner = staged.project_staged(cols, Some(indicator_options), &mut budget)?;
         if require_directive && !inner.names().iter().any(|name| staged.inner.is_computed(name)) {
             crate::frame_bounded::require_directive_declaration(&mut spec.bounds)?;
         }
         let (projected_inner, projected_tf) = if spec.time_frame.is_some() || spec.index.is_some() || spec.dtype.is_some() {
-            let mut budget = volas_core::MemoryBudget::host_default();
             let live = LiveFrame::new(inner).map_err(pyerr)?;
             let tf = if spec.time_frame.is_some() {
                 None
@@ -419,11 +419,11 @@ impl PyDataFrame {
             };
             (live, tf)
         } else {
-            let projected = staged.derive_new_series(inner, TfDerivation::Project)?;
+            let projected = staged.derive_new_series_in(inner, TfDerivation::Project, &mut budget)?;
             (projected.inner, projected.tf)
         };
         let cache = staged.into_projection_cache().zip(revision);
-        let result = Self::assemble(projected_inner, projected_tf, spec)?;
+        let result = Self::assemble(projected_inner, projected_tf, spec, budget)?;
         if let Some((cache, revision)) = cache {
             let mut source = cell.try_borrow_mut()?;
             if source.revision() == revision {
@@ -437,9 +437,10 @@ impl PyDataFrame {
         cell: &Bound<'_, PyDataFrame>,
         spec: BuildSpec<'_, '_>,
     ) -> PyResult<Self> {
+        let mut budget = MemoryBudget::host_default();
         let (df, tf) = {
             let source = cell.try_borrow()?;
-            let remasked = source.remask_for_construction(spec.float_mode)?;
+            let remasked = source.remask_for_construction(spec.float_mode, &mut budget)?;
             let source = remasked.as_ref().unwrap_or(&source);
             if spec.index.is_none()
                 && spec.dtype.is_none()
@@ -447,9 +448,8 @@ impl PyDataFrame {
                 && spec.time_frame.is_none()
                 && spec.cumulators.is_none()
             {
-                return source.copy();
+                return source.copy_in(&mut budget);
             }
-            let mut budget = volas_core::MemoryBudget::host_default();
             let df = if spec.index.is_some() || spec.dtype.is_some() {
                 let view = source.read()?;
                 view.derive_data_in(Derivation::NewSeries, &mut budget)?
@@ -474,12 +474,14 @@ impl PyDataFrame {
             };
             (df, tf)
         };
-        Self::assemble(df, tf, spec)
+        Self::assemble(df, tf, spec, budget)
     }
 
     /// Reclassifying source values creates a new series of bars. Its derived
     /// directives bind to the reclassified values and leave the caller's cache alone.
-    fn remask_for_construction(&self, mode: Option<FloatNaNMode>) -> PyResult<Option<Self>> {
+    fn remask_for_construction(
+        &self, mode: Option<FloatNaNMode>, budget: &mut MemoryBudget,
+    ) -> PyResult<Option<Self>> {
         if mode != Some(FloatNaNMode::AsNA) {
             return Ok(None);
         }
@@ -495,18 +497,17 @@ impl PyDataFrame {
         if !remask.iter().any(|&has_nan| has_nan) {
             return Ok(None);
         }
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let data = view.derive_data_in(Derivation::NewSeries, &mut budget)?.into_frame();
+        let data = view.derive_data_in(Derivation::NewSeries, budget)?.into_frame();
         let columns = data.columns().iter().zip(remask).map(|(col, has_nan)| {
             if has_nan {
-                col.fill_nan_in_budget(volas_core::Replacement::Missing, &mut budget).map_err(pyerr)
+                col.fill_nan_in_budget(volas_core::Replacement::Missing, budget).map_err(pyerr)
             } else {
                 Ok(col.clone())
             }
         }).collect::<PyResult<Vec<_>>>()?;
         let inner = DataFrame::new(data.names().to_vec(), columns, Some(data.index().as_ref().clone()))
             .map_err(pyerr)?;
-        self.derive_new_series_in(inner, TfDerivation::Relabel, &mut budget).map(Some)
+        self.derive_new_series_in(inner, TfDerivation::Relabel, budget).map(Some)
     }
 
     /// Assemble a derived frame with explicit labels, dtype and lifecycle settings.
@@ -514,14 +515,17 @@ impl PyDataFrame {
         df: LiveFrame,
         tf: Option<Box<FormingBar>>,
         spec: BuildSpec<'_, '_>,
+        budget: MemoryBudget,
     ) -> PyResult<Self> {
-        let (_, index_plan) = crate::frame_budget::FrameBudget::plan(&[], spec.index, None, &[], None)?;
+        let (_, index_plan) =
+            crate::frame_budget::FrameBudget::plan_in(&[], spec.index, None, &[], None, &budget)?;
         let cast_target = spec.dtype.map(parse_cast_target).transpose()?;
-        let (_, labels, budget) = crate::frame_budget::materialize_plans(
+        let (_, labels, budget) = crate::frame_budget::materialize_plans_in(
             Vec::<crate::frame_input::PyColumnPlan<'_>>::new(),
             index_plan,
             None,
             &[],
+            budget,
         )?;
         Self::assemble_planned(df, tf, labels, cast_target, budget, spec)
     }
@@ -568,7 +572,7 @@ impl PyDataFrame {
             let frame = resolve_time_frame(tf_obj)?;
             let data = df.data_frame().map_err(pyerr)?;
             let spec = build_agg_spec_for(cumulators, &data, |_| false)?.with_reduction_options(reduction_options);
-            let tf = FormingBar::seeded(frame, spec, &data).map_err(pyerr)?;
+            let tf = FormingBar::seeded(frame, spec, &data, &mut budget).map_err(pyerr)?;
             let df = if data.height() == 0 {
                 let mut tabular = if df.has_computed() {
                     data.into_owned()
@@ -590,7 +594,7 @@ impl PyDataFrame {
         let tf = match tf {
             Some(mut t) if has_index || cast_target.is_some() => {
                 let data = df.data_frame().map_err(pyerr)?;
-                *t = t.reseeded(&data).map_err(pyerr)?;
+                *t = t.reseeded(&data, &mut budget).map_err(pyerr)?;
                 Some(t)
             }
             tf => tf,

@@ -245,11 +245,11 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
             let fast_len = fast_stage.state_len();
 
             // 1. Bad slow stage count: fast succeeds, slow declines -> next untouched (finite & missing input).
-            let mut bad_count = ppo.state(&seed, 0).unwrap();
+            let mut bad_count = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
             bad_count[fast_len] = -1.0;
             for input in [12.0, 0.0, f64::NAN] {
                 let mut next = vec![SENTINEL; bad_count.len()];
-                assert!(ppo.step(input, seed.len(), &bad_count, &mut next).is_none(),
+                assert!(ppo.step(input, seed.len(), &bad_count, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none(),
                     "matype {matype} ({fast},{slow}) input {input} bad slow count");
                 assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()),
                     "matype {matype} ({fast},{slow}) input {input} partial write on bad slow count");
@@ -258,20 +258,20 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
             // 2. Slow seeding failure (EMA-family and KAMA decline NaN seeds; KAMA/MAMA reject pre-seed or dual scale).
             let mut next = vec![SENTINEL; bad_count.len()];
             if matches!(matype, 1 | 3 | 4 | 6 | 8) {
-                let mut bad_seed = ppo.state(&seed, 0).unwrap();
+                let mut bad_seed = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
                 let slow_carried = slow_stage.carried_inputs();
                 let slow_tail_start = fast_len + slow_stage.state_len() - slow_carried;
                 bad_seed[fast_len] = (slow_carried - 2) as f64;
                 bad_seed[slow_tail_start..fast_len + slow_stage.state_len()].fill(f64::NAN);
                 for input in [12.0, 0.0] {
                     next.fill(SENTINEL);
-                    assert!(ppo.step(input, seed.len(), &bad_seed, &mut next).is_none(),
+                    assert!(ppo.step(input, seed.len(), &bad_seed, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none(),
                         "matype {matype} ({fast},{slow}) input {input} slow seed failure");
                     assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()),
                         "matype {matype} ({fast},{slow}) input {input} partial write on slow seed failure");
                 }
                 if matype == 6 {
-                    let valid = ppo.state(&seed, 0).unwrap();
+                    let valid = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
                     let slow_decay_idx = valid.len() - 2;
                     let mut pre_seed_scaled = valid;
                     pre_seed_scaled[fast_len] = 1.0;
@@ -279,18 +279,18 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                     assert!(!ppo.admits(&pre_seed_scaled));
                     for input in [0.0, f64::NAN] {
                         next.fill(SENTINEL);
-                        assert!(ppo.step(input, seed.len(), &pre_seed_scaled, &mut next).is_none());
+                        assert!(ppo.step(input, seed.len(), &pre_seed_scaled, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
                         assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()));
                     }
                 }
             } else if matype == 7 {
                 // Reject invalid scales, scales before seeding, and a second encoded MAMA scale.
-                let valid = ppo.state(&seed, 0).unwrap();
+                let valid = ppo.state(&seed, 0, &crate::raw::codec_test_support::workspace()).unwrap().unwrap();
                 let mama_scale_idx = fast_len + ind::MAMA_STATE_LEN - 1;
                 let mut bad_mama_scale = valid.clone();
                 bad_mama_scale[mama_scale_idx] = 42.0;
                 next.fill(SENTINEL);
-                assert!(ppo.step(0.0, seed.len(), &bad_mama_scale, &mut next).is_none());
+                assert!(ppo.step(0.0, seed.len(), &bad_mama_scale, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
                 assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()));
 
                 let mut pre_seed_scaled = valid.clone();
@@ -299,7 +299,7 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                 assert!(!ppo.admits(&pre_seed_scaled));
                 for input in [0.0, f64::NAN] {
                     next.fill(SENTINEL);
-                    assert!(ppo.step(input, seed.len(), &pre_seed_scaled, &mut next).is_none());
+                    assert!(ppo.step(input, seed.len(), &pre_seed_scaled, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
                     assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()));
                 }
 
@@ -310,13 +310,13 @@ fn recursive_ppo_declined_step_preserves_caller_next_buffer() {
                 assert!(!ppo.admits(&dual_scale));
                 for input in [0.0, f64::NAN] {
                     next.fill(SENTINEL);
-                    assert!(ppo.step(input, seed.len(), &dual_scale, &mut next).is_none());
+                    assert!(ppo.step(input, seed.len(), &dual_scale, &mut next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
                     assert!(next.iter().all(|x| x.to_bits() == SENTINEL.to_bits()));
                 }
             }
 
             check_step(&format!("RecursivePpo({fast},{slow},{matype})"), &seed, |state, next, row| {
-                ppo.step(seed.get(row).copied().unwrap_or(f64::NAN), row, state, next)
+                ppo.step(seed.get(row).copied().unwrap_or(f64::NAN), row, state, next, &volas_numeric::SpillBudget::new(1 << 20)).unwrap()
             }, &mut faults);
         }
     }

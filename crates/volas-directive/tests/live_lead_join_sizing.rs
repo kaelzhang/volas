@@ -89,7 +89,7 @@ fn lead_history_join_allocates_exact_single_capacity() {
         .unwrap(),
     )
     .unwrap();
-    base.set_computed("ma", (*parse("x").unwrap()).clone(), reach)
+    role_fixtures::publish_fixture(&mut base, "ma", (*parse("x").unwrap()).clone(), reach)
         .unwrap();
 
     // First slice creates a shared lead of n + 1 rows; second slice joins n older rows + 1 own row.
@@ -116,3 +116,6 @@ fn lead_history_join_allocates_exact_single_capacity() {
         "led join must allocate exact 1x ({exact_led} B), not doubled (largest={largest_led})"
     );
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

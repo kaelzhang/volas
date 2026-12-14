@@ -7,6 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use volas_core::materialization::capacity_overflow;
 use volas_core::{MemoryBudget, Result, VolasError};
 use volas_compute::IndicatorOptions;
 
@@ -99,7 +100,7 @@ impl SourceHistory {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct SourceDirectory {
     sealed: Option<Arc<Vec<GenerationSpan>>>,
     sealed_base: Option<GenerationSpan>,
@@ -127,7 +128,7 @@ impl SourceDirectory {
     }
 
     pub(super) fn fork(&self) -> Self {
-        Self { sealed: self.sealed.clone(), sealed_base: self.sealed_base.clone(), inline_seal: self.inline_seal, tail: self.tail.clone(), forming: self.forming.clone(), extends: false }
+        Self { extends: false, ..self.clone() }
     }
 
     pub(super) fn restored(mut history: SourceHistory) -> Self {
@@ -158,10 +159,12 @@ impl SourceDirectory {
     }
 
     pub(super) fn allocated_bytes(&self) -> u128 {
-        self.sealed.as_ref().map_or(0, |spans| {
-            spans.capacity() as u128 * size_of::<GenerationSpan>() as u128
-                + (size_of::<Vec<GenerationSpan>>() + 2 * size_of::<usize>()) as u128
-        })
+        self.sealed.as_ref().map_or(0, |spans| Self::span_buffer_bytes(spans.capacity()))
+    }
+
+    fn span_buffer_bytes(capacity: usize) -> u128 {
+        capacity as u128 * size_of::<GenerationSpan>() as u128
+            + (size_of::<Vec<GenerationSpan>>() + 2 * size_of::<usize>()) as u128
     }
 
     pub(super) fn snapshot(&self) -> Result<SourceHistory> {
@@ -240,8 +243,7 @@ impl SourceDirectory {
     fn reserve_spans(
         count: usize, scratch: u128, role: &'static str, scope: &mut volas_core::BudgetScope<'_>,
     ) -> Result<Vec<GenerationSpan>> {
-        let header = (size_of::<Vec<GenerationSpan>>() + 2 * size_of::<usize>()) as u128;
-        let bytes = count as u128 * size_of::<GenerationSpan>() as u128 + header;
+        let bytes = Self::span_buffer_bytes(count);
         scope.admit_peak_and_commit(count, bytes + scratch, bytes, role)?;
         volas_core::reserve_rows(count, role)
     }
@@ -257,7 +259,7 @@ impl SourceDirectory {
         debug_assert_eq!(end, old_tail.rows.end);
         if from >= end { return Ok(self.fork()); }
         let count = self.spans().count().checked_add(1)
-            .ok_or_else(|| VolasError::Overflow("source history spans".into()))?;
+            .ok_or_else(|| capacity_overflow("source history"))?;
         let mut scope = budget.scope();
         let mut spans = Self::reserve_spans(count, 0, "revised source history", &mut scope)?;
         let generation = SourceGeneration::issue()?;
@@ -280,27 +282,6 @@ impl SourceDirectory {
         next.extends = true;
         scope.commit();
         Ok(next)
-    }
-
-    fn reserve_sealed(&mut self, added: usize, budget: &mut MemoryBudget) -> Result<Option<Arc<Vec<GenerationSpan>>>> {
-        let current = self.sealed().len();
-        let needed = current.checked_add(added)
-            .ok_or_else(|| VolasError::Overflow("source history spans".into()))?;
-        let exclusive = self.sealed.as_mut().and_then(Arc::get_mut);
-        if exclusive.as_ref().is_some_and(|spans| needed <= spans.capacity()) {
-            return Ok(None);
-        }
-        let count = volas_core::materialization::growth_capacity(current, needed);
-        let header = (size_of::<Vec<GenerationSpan>>() + 2 * size_of::<usize>()) as u128;
-        let bytes = count as u128 * size_of::<GenerationSpan>() as u128 + header;
-        let resident = self.allocated_bytes();
-        let mut scope = budget.scope();
-        scope.check_transient(count, bytes + resident, "source history")?;
-        scope.charge_persistent(count, bytes, "source history")?;
-        let mut next = volas_core::reserve_rows(count, "source history")?;
-        next.extend_from_slice(self.sealed());
-        scope.commit();
-        Ok(Some(Arc::new(next)))
     }
 
     fn seal(&mut self, span: GenerationSpan) {
@@ -332,16 +313,39 @@ impl SourceDirectory {
         Ok(PreparedSourceAppend { forming, appended, new_tail, sealed: None })
     }
 
-    pub(super) fn reserve_append(&mut self, prepared: &mut PreparedSourceAppend, budget: &mut MemoryBudget) -> Result<()> {
-        if prepared.new_tail.is_some() {
-            let forming = prepared.forming.as_ref().or(self.forming.as_ref());
-            let seals_tail = self.tail.as_ref().is_some_and(|tail| {
-                forming.is_none_or(|forming| tail.rows.start < forming.rows.start)
-            });
-            let added = usize::from(seals_tail) + usize::from(forming.is_some());
-            if added > 0 && !(added == 1 && self.inline_seal && self.sealed().is_empty()) {
-                prepared.sealed = self.reserve_sealed(added, budget)?;
-            }
+    fn append_span_capacity(&self, prepared: &PreparedSourceAppend) -> Result<Option<usize>> {
+        if prepared.new_tail.is_none() {
+            return Ok(None);
+        }
+        let forming = prepared.forming.as_ref().or(self.forming.as_ref());
+        let seals_tail = self.tail.as_ref().is_some_and(|tail| {
+            forming.is_none_or(|forming| tail.rows.start < forming.rows.start)
+        });
+        let added = usize::from(seals_tail) + usize::from(forming.is_some());
+        let current = self.sealed().len();
+        if added == 0 || (added == 1 && self.inline_seal && current == 0) {
+            return Ok(None);
+        }
+        let needed = current.checked_add(added).ok_or_else(|| capacity_overflow("source history"))?;
+        if self.sealed.as_ref().is_some_and(|spans| {
+            Arc::strong_count(spans) == 1 && needed <= spans.capacity()
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(volas_core::materialization::growth_capacity(current, needed)))
+    }
+
+    pub(super) fn append_allocation_bytes(&self, prepared: &PreparedSourceAppend) -> Result<u128> {
+        Ok(self.append_span_capacity(prepared)?.map_or(0, Self::span_buffer_bytes))
+    }
+
+    pub(super) fn reserve_append(&self, prepared: &mut PreparedSourceAppend, budget: &mut MemoryBudget) -> Result<()> {
+        if let Some(count) = self.append_span_capacity(prepared)? {
+            let mut scope = budget.scope();
+            let mut next = Self::reserve_spans(count, 0, "source history", &mut scope)?;
+            next.extend_from_slice(self.sealed());
+            prepared.sealed = Some(Arc::new(next));
+            scope.commit();
         }
         Ok(())
     }
@@ -384,18 +388,10 @@ impl LiveFrame {
         self.source.prepare_append(end..appended_end, changed)
     }
 
-    pub(super) fn commit_source_append(&mut self, prepared: PreparedSourceAppend) -> bool {
-        let changed = prepared.forming.is_some();
+    pub(super) fn commit_source_append(&mut self, prepared: PreparedSourceAppend) {
         self.source.commit_append(prepared);
-        if changed {
-            self.invalidate_computed_forming_row(self.frame.height() - 1);
-        }
-        changed
     }
 
-    pub(crate) fn source_directory_bytes(&self) -> u128 {
-        self.source.allocated_bytes()
-    }
 
     #[doc(hidden)]
     pub fn checkpoint_binding(

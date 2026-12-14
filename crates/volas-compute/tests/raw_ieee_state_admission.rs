@@ -131,8 +131,8 @@ fn directional_family_raw_ieee_states_resume() {
                 }
                 let mut cand = vec![SENTINEL; words.len()];
                 assert!(
-                    codec.decode_state(&forged, &mut budget).is_err(),
-                    "{name}: forged header {bad} must fail decode_state"
+                    codec.restore(&forged, &budget.workspace("indicator checkpoint")).is_err(),
+                    "{name}: forged header {bad} must fail restore"
                 );
                 assert!(
                     codec

@@ -155,14 +155,14 @@ fn lead_trimmed_continuation_and_led_return_memory_errors_atomically() {
 
     // set_computed on existing ma_long triggers Lead::trimmed(3) -> MemoryError, frame unchanged.
     assert!(matches!(
-        sub.set_computed("ma_long", dummy_ast(), window_reach(full_lead)),
+        checkpoints::publish_fixture(&mut sub, "ma_long", dummy_ast(), window_reach(full_lead)),
         Err(VolasError::Memory(_))
     ));
     assert_eq!(sub.lead_rows(), full_lead);
 
     // invalidate_computed_on_write triggers Lead::trimmed(3) -> MemoryError, frame unchanged.
     assert!(matches!(
-        sub.invalidate_computed_on_write("ma_long"),
+        checkpoints::write_changed_input(&mut sub, "ma_long"),
         Err(VolasError::Memory(_))
     ));
     assert!(sub.is_computed("ma_long"));
@@ -247,7 +247,7 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
             state: None,
             state_before_last: None,
             checkpoint: Some(
-                Checkpoint::with_raw(
+                Checkpoint::with_raw_in(
                     CheckpointBinding {
                         key: "rec".into(),
                         options: Default::default(),
@@ -256,8 +256,7 @@ fn lead_before_with_older_lead_and_raw_checkpoint_admits_total_bytes() {
                         covered: 6..8,
                         phase: CheckpointPhase::Closed,
                     },
-                    vec![("close".to_string(), Column::f64(vec![-2.0, -1.0]))],
-                )
+                    vec![("close".to_string(), Column::f64(vec![-2.0, -1.0]))], &mut volas_core::MemoryBudget::host_default())
                 .unwrap(),
             ),
             lost: None,
@@ -312,8 +311,7 @@ fn small_frame_lead_trim_succeeds_across_column_and_cell_writes() {
 
     // set_computed on existing ma_long resets since=origin and trims lead from 6 to 2.
     let mut via_mark = base.slice_rows(9, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    via_mark
-        .set_computed("ma_long", dummy_ast(), window_reach(6))
+    checkpoints::publish_fixture(&mut via_mark, "ma_long", dummy_ast(), window_reach(6))
         .unwrap();
     assert_eq!(via_mark.lead_rows(), 2);
 

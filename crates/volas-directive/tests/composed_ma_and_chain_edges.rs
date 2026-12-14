@@ -14,7 +14,7 @@ fn execute_with_states(
     node: &Ast,
     options: volas_compute::IndicatorOptions,
 ) -> volas_core::Result<exec::WithStates> {
-    let (col, after, before, _) = exec::execute_with_states_and_anchors(df, node, options)?;
+    let (col, after, before, _) = exec::execute_with_states_and_anchors_in(df, node, options, &mut volas_core::MemoryBudget::host_default())?;
     Ok((col, after, before))
 }
 
@@ -421,7 +421,7 @@ fn composed_mas_recover_tiny_values_after_extreme_leaves_window() {
     let clean_long: Vec<f64> = (0..volas_directive::live::ANCHOR_SPACING + 20)
         .map(|i| 100.0 + (i % 7) as f64)
         .collect();
-    let (_, _, _, anchors) = exec::execute_with_states_and_anchors(&frame(clean_long), &parse("macdext.signal:1,0,3,0,2,0").unwrap(), Default::default())
+    let (_, _, _, anchors) = exec::execute_with_states_and_anchors_in(&frame(clean_long), &parse("macdext.signal:1,0,3,0,2,0").unwrap(), Default::default(), &mut volas_core::MemoryBudget::host_default())
     .unwrap();
     assert!(!anchors.is_empty());
 
@@ -560,14 +560,14 @@ fn composite_step_declines_mama_shift_past_admitted_spread() {
     let mut xs = vec![-1.7e308; 45];
     xs.push(1.7e308); // row 45: line = 1.7e308 - (-1.7e308) = +inf -> triggers -10 shift
     let source = frame(xs);
-    let prior = exec::capture(&source, &node, 45, Default::default()).unwrap().unwrap();
+    let prior = session::capture(&source, &node, 45, Default::default()).unwrap().unwrap();
     let mut state = prior.state.as_deref().unwrap().to_vec();
     // The last stage ends in the core scale pair and the adaptive MAMA tail
     // (value, following value, phase and its two scale words).
     let spread = state.len() - 5 - 4;
     state[spread..spread + 2].copy_from_slice(&volas_numeric::scale::ScalePower::from_exponent(1095).encode());
     state[spread + 2..spread + 4].fill(0.0);
-    let point = Checkpoint::with_state(prior.binding().clone(), volas_compute::StateWords::from_vec_in(state, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let point = Checkpoint::with_state_in(prior.binding().clone(), volas_compute::StateWords::from_vec_in(state, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(valid(&node, &point), "crafted spread=-1095 must be admitted");
 
     let mut budget = MemoryBudget::host_default();
@@ -577,3 +577,6 @@ fn composite_step_declines_mama_shift_past_admitted_spread() {
     assert_eq!(budget.committed(), 0);
     assert!(point.state.as_deref().unwrap().iter().map(|word| word.to_bits()).eq(previous));
 }
+
+#[path = "support/session.rs"]
+mod session;

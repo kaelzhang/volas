@@ -15,7 +15,7 @@ use operands::Operands;
 
 pub use crate::exec_resume::plan::DirectiveExecPlan;
 #[doc(hidden)]
-pub use crate::exec_resume::{execute_for_live_cache, resume_cache, uses_resume_cache, CacheResume};
+pub use crate::exec_resume::{uses_resume_cache, CacheResume};
 
 /// Execute a directive node against `df`.
 ///
@@ -39,6 +39,7 @@ pub(crate) fn execute_in(df: &DataFrame, node: &Ast, options: IndicatorOptions, 
 }
 
 /// Execute while the caller's scratch input remains live (unit tests only).
+#[cfg(test)]
 #[cfg(test)]
 pub(crate) fn execute_with_resident(df: &DataFrame, node: &Ast, options: IndicatorOptions, resident: u128) -> Result<Column> {
     execute_with_resident_in(df, node, options, resident, &mut MemoryBudget::host_default())
@@ -356,9 +357,10 @@ fn execute_inputs(ops: &Operands, cmd: &crate::exec_resume::BoundCommand) -> Res
 }
 
 pub use crate::exec_resume::{
-    capture, checkpoint, checkpoint_cached, checkpoint_key, checkpoint_raw_columns,
-    execute_for_cache, execute_resume, execute_with_states_and_anchors,
-    execute_with_states_and_anchors_in, replay_in_budget, replay_live_in_budget, WithCheckpoints, WithStates,
+    checkpoint_cached, checkpoint_history_start_is_valid, checkpoint_history_start_matches,
+    checkpoint_key, checkpoint_raw_columns,
+    execute_resume, execute_with_states_and_anchors_in, replay_in_budget, replay_live_in_budget,
+    WithCheckpoints, WithStates,
 };
 pub use crate::exec_resume::{validate_checkpoint_record, validate_state_record_by};
 
@@ -909,7 +911,7 @@ mod tests {
             let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
             // At the beginning of history there can be no incoming checkpoint.
             let binding = live.checkpoint_binding(key, options, 0, first.max(1)).unwrap();
-            let point = crate::live::Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+            let point = crate::live::Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             assert!(execute_resume(&df, &node, &point, first..df.height(), 0, options,
                 &mut volas_core::MemoryBudget::host_default()).unwrap().is_none(), "{text}");
         };
@@ -930,7 +932,7 @@ mod tests {
             let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
             let options = IndicatorOptions::default();
             let binding = live.checkpoint_binding(key, options, 0, 5).unwrap();
-            let malformed = crate::live::Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+            let malformed = crate::live::Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![1.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             assert!(execute_resume(&df, &node, &malformed, 5..6, 0, options,
                 &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
         }

@@ -10,7 +10,11 @@ mod checkpoints;
 #[allow(dead_code)] // the shared matrix module: this test reads its data classes only
 mod matrix;
 
-use volas_directive::exec::{execute, execute_resume, capture, execute_with_states_and_anchors};
+#[path = "support/session.rs"]
+mod session;
+
+use volas_directive::exec::{execute, execute_resume, execute_with_states_and_anchors_in};
+use session::capture;
 use volas_directive::live::{Checkpoint, History};
 use volas_directive::parse;
 
@@ -72,7 +76,7 @@ fn a_chain_continues_bit_for_bit() {
             let node = parse(text).unwrap();
             let full = execute(df, &node, Default::default()).unwrap();
             let whole = values(&full);
-            let (col, after, before, _) = execute_with_states_and_anchors(df, &node, Default::default()).unwrap();
+            let (col, after, before, _) = execute_with_states_and_anchors_in(df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
             if !values(&col).iter().zip(&whole).all(|(a, b)| same(*a, *b)) {
                 fails.push(format!("{text} [{}]: values with states differ", data.name));
             }
@@ -131,7 +135,7 @@ fn a_chain_declines_what_does_not_fit_it() {
     assert!(matches!(execute_resume(df, &node, &chain, range, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()), Err(volas_core::VolasError::Shape(_))));
     let mut words = chain.state.as_deref().unwrap().to_vec();
     words.push(0.0);
-    let longer = Checkpoint::with_state(chain.binding().clone(), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let longer = Checkpoint::with_state_in(chain.binding().clone(), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(execute_resume(df, &node, &longer, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     assert!(execute_resume(df, &node, &chain, 60..80, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().is_some());
 }
@@ -148,7 +152,8 @@ fn a_crsi_operand_carries_its_continuation() {
 
 #[test]
 fn chains_replay_from_a_window_checkpoint() {
-    use volas_directive::exec::{capture, replay_in_budget};
+    use volas_directive::exec::{replay_in_budget};
+use session::capture;
     for data in matrix::classes(120) {
         for &text in CHAINED {
             let node = parse(text).unwrap();

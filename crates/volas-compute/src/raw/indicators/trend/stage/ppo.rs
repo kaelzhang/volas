@@ -10,6 +10,7 @@ use crate::raw::indicators::hilbert::{
 };
 use volas_core::materialization::AdmittedWorkspace;
 use volas_core::Result as VolasResult;
+use volas_numeric::{SpillBudget, SpillExhausted};
 use volas_numeric::ieee::near_decay;
 use volas_numeric::scale::{ScalePower, ScaledState};
 
@@ -52,12 +53,12 @@ impl RecursivePpo {
         bounded: bool,
         workspace: &AdmittedWorkspace,
     ) -> VolasResult<Vec<f64>> {
-        let Some(mut fast) = self.fast.pass(data, origin, workspace)? else {
+        let Some(mut fast) = self.fast.pass(data, workspace)? else {
             return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
         };
         let Some(slow) = self
             .slow
-            .pass(data, origin, &workspace.with_resident(fast.capacity() as u128 * 8))?
+            .pass(data, &workspace.with_resident(fast.capacity() as u128 * 8))?
         else {
             return crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0);
         };
@@ -93,34 +94,55 @@ impl RecursivePpo {
         workspace: &AdmittedWorkspace,
     ) -> VolasResult<Vec<f64>> {
         let mut out = crate::pass::alloc_filled(workspace, data.len(), f64::NAN, 0)?;
-        let Some(mut state) = self.initial(data.len(), origin) else {
+        let out_bytes = out.capacity() as u128 * size_of::<f64>() as u128;
+        let Some((mut state, mut next)) = self.buffers(data.len(), origin, workspace, out_bytes)? else {
             return Ok(out);
         };
-        let mut next = state.clone();
-        for (row, &x) in data.iter().enumerate() {
-            out[row] = self
-                .step(x, origin + row, &state, &mut next)
-                .unwrap_or(f64::NAN);
-            std::mem::swap(&mut state, &mut next);
+        let live = out_bytes + (state.capacity() as u128 + next.capacity() as u128) * size_of::<f64>() as u128;
+        let spill = crate::admission::admit_wide_spill(data.len(), workspace, live)?;
+        for (offset, &input) in data.iter().enumerate() {
+            let value = self.step(input, origin + offset, &state, &mut next, &spill)
+                .map_err(|_| crate::admission::spill_error(workspace, "PPO stage recovery"))?;
+            if let Some(value) = value {
+                out[offset] = value;
+                std::mem::swap(&mut state, &mut next);
+            }
         }
         Ok(out)
     }
 
-    /// Capture over all rows already admitted for this stage.
-    pub fn state(self, data: &[f64], origin: usize) -> Option<Vec<f64>> {
-        origin.checked_add(data.len())?;
-        crate::guard::state_after(
-            self.initial(data.len(), origin)?,
-            data.len(),
-            |row, state, next| self.step(data[row], origin + row, state, next),
-        )
+    /// Capture over all rows under the caller's workspace.
+    pub fn state(self, data: &[f64], origin: usize, workspace: &AdmittedWorkspace) -> VolasResult<Option<Vec<f64>>> {
+        let Some((mut state, mut next)) = self.buffers(data.len(), origin, workspace, 0)? else {
+            return Ok(None);
+        };
+        let live = (state.capacity() as u128 + next.capacity() as u128) * size_of::<f64>() as u128;
+        let spill = crate::admission::admit_wide_spill(data.len(), workspace, live)?;
+        for (offset, &input) in data.iter().enumerate() {
+            if self.step(input, origin + offset, &state, &mut next, &spill)
+                .map_err(|_| crate::admission::spill_error(workspace, "PPO stage recovery"))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            std::mem::swap(&mut state, &mut next);
+        }
+        Ok(Some(state))
     }
 
-    fn initial(self, rows: usize, origin: usize) -> Option<Vec<f64>> {
-        let mut state = self.fast.initial(rows, origin)?;
-        state.extend(self.slow.initial(rows, origin)?);
-        state.resize(self.state_len(), 0.0);
-        Some(state)
+    fn buffers(
+        self, rows: usize, origin: usize, workspace: &AdmittedWorkspace, resident: u128,
+    ) -> VolasResult<Option<(Vec<f64>, Vec<f64>)>> {
+        if origin.checked_add(rows).is_none() || !self.fast.can_capture(rows) || !self.slow.can_capture(rows) {
+            return Ok(None);
+        }
+        // Recursive MA state and the plain scale both have an all-zero initial encoding.
+        let width = self.state_len();
+        workspace.check(rows, resident + 2 * width as u128 * size_of::<f64>() as u128)?;
+        let state = crate::pass::alloc_filled(workspace, width, 0.0, resident)?;
+        let resident = resident + state.capacity() as u128 * size_of::<f64>() as u128;
+        let next = crate::pass::alloc_filled(workspace, width, 0.0, resident)?;
+        Ok(Some((state, next)))
     }
 
     /// Exact word length of a persisted recursive PPO state.
@@ -167,51 +189,51 @@ impl RecursivePpo {
     }
 
     /// Continue one row, including both the price stages and their output ratio.
-    pub fn step(self, input: f64, row: usize, state: &[f64], next: &mut [f64]) -> Option<f64> {
-        if row == usize::MAX {
-            return None;
+    pub fn step(
+        self, input: f64, row: usize, state: &[f64], next: &mut [f64], spill: &SpillBudget,
+    ) -> Result<Option<f64>, SpillExhausted> {
+        if row == usize::MAX || next.len() != state.len() {
+            return Ok(None);
         }
-        let (fast, slow, [f, s]) = self.parts(state)?;
-        if next.len() != state.len() {
-            return None;
-        }
+        let Some((fast, slow, [f, s])) = self.parts(state) else { return Ok(None); };
         let (n_fast, rest) = next.split_at_mut(fast.len());
         let (n_slow, next_scales) = rest.split_at_mut(slow.len());
         let mut run_slow = |fast_val: f64, f_scale: ScalePower| {
-            let (slow_val, _, s_scale, _) = advance(self.slow, row, input, slow, s, n_slow, None)?;
-            Some((fast_val, slow_val, f_scale, s_scale))
+            Ok(advance(self.slow, (row, input), slow, s, n_slow, spill, None)?
+                .map(|(slow_val, _, s_scale, _)| (fast_val, slow_val, f_scale, s_scale)))
         };
-        let (fast_val, slow_val, f, s) =
-            advance(self.fast, row, input, fast, f, n_fast, Some(&mut run_slow))?;
+        let Some((fast_val, slow_val, f, s)) =
+            advance(self.fast, (row, input), fast, f, n_fast, spill, Some(&mut run_slow))?
+        else {
+            return Ok(None);
+        };
         let value = if fast_val.is_infinite() || slow_val.is_infinite() {
-            read_overshoot(
+            let Some(value) = read_overshoot(
                 self.fast, n_fast, fast_val, f, self.slow, n_slow, slow_val, s,
-            )?
+            ) else { return Ok(None); };
+            value
         } else {
             read(fast_val, slow_val, f, s)
         };
-        let mut next_scales = next_scales.chunks_exact_mut(ScalePower::WORDS);
+        let mut scales = next_scales.chunks_exact_mut(ScalePower::WORDS);
         for (stage, scale) in [(self.fast, f), (self.slow, s)] {
             if !has_own_scale(stage) {
-                next_scales.next()?.copy_from_slice(&scale.encode());
+                // parts has already validated the number of scale words.
+                scales.next().unwrap().copy_from_slice(&scale.encode());
             }
         }
-        Some(value)
+        Ok(Some(value))
     }
 }
 
-type After<'a> =
-    Option<&'a mut dyn FnMut(f64, ScalePower) -> Option<(f64, f64, ScalePower, ScalePower)>>;
+type Advanced = Result<Option<(f64, f64, ScalePower, ScalePower)>, SpillExhausted>;
+type After<'a> = Option<&'a mut dyn FnMut(f64, ScalePower) -> Advanced>;
 
 #[inline(always)]
-fn finish(
-    value: f64,
-    scale: ScalePower,
-    after: After<'_>,
-) -> Option<(f64, f64, ScalePower, ScalePower)> {
+fn finish(value: f64, scale: ScalePower, after: After<'_>) -> Advanced {
     match after {
         Some(f) => f(value, scale),
-        None => Some((value, 0.0, scale, scale)),
+        None => Ok(Some((value, 0.0, scale, scale))),
     }
 }
 
@@ -239,18 +261,18 @@ fn admits_stage(stage: MaStage, state: &[f64], scale: ScalePower) -> bool {
 #[inline(never)]
 fn advance(
     stage: MaStage,
-    row: usize,
-    input: f64,
+    (row, input): (usize, f64),
     state: &[f64],
     scale: ScalePower,
     next: &mut [f64],
+    spill: &SpillBudget,
     after: After<'_>,
-) -> Option<(f64, f64, ScalePower, ScalePower)> {
+) -> Advanced {
     let MaKind::Recursive(kind) = stage.kind else {
-        return None;
+        return Ok(None);
     };
     if !admits_stage(stage, state, scale) {
-        return None;
+        return Ok(None);
     }
     if stage.period == 1 {
         return stage.step_then(
@@ -258,27 +280,27 @@ fn advance(
             |_| input,
             state,
             next,
-            &volas_numeric::SpillBudget::new(0),
+            spill,
             |value| finish(value, scale, after),
-        ).expect("recursive stage never spills");
+        );
     }
     if kind == RecursiveKind::Kama {
-        return advance_kama(stage, row, input, state, scale, next, after);
+        return advance_kama(stage, (row, input), state, scale, next, spill, after);
     }
     if kind == RecursiveKind::Mama {
-        return advance_mama(stage, row, input, state, scale, next, after);
+        return advance_mama(stage, (row, input), state, scale, next, spill, after);
     }
     let seed = kind.seed_len(stage.period);
-    let count = kind.seen(stage.period, state[0])?;
+    let Some(count) = kind.seen(stage.period, state[0]) else { return Ok(None); };
     if crate::missing::is_nan(input) || count + 1 < seed {
         return stage.step_then(
             row,
             |_| input,
             state,
             next,
-            &volas_numeric::SpillBudget::new(0),
+            spill,
             |value| finish(value, scale, after),
-        ).expect("recursive stage never spills");
+        );
     }
     let (own, prior) = state.split_at(1 + kind.kernel_len());
     if count < seed {
@@ -289,21 +311,22 @@ fn advance(
                 |_| input,
                 state,
                 next,
-                &volas_numeric::SpillBudget::new(0),
+                spill,
                 |value| finish(value, scale, after),
-            ).expect("recursive stage never spills");
+            );
         }
         let mut staged = [0.0; 7];
         let staged = &mut staged[..own.len()];
-        let (value, desired) = stage.seed_wide_ppo(kind, warmup, input, &mut staged[1..])?;
+        let Some((value, desired)) = stage.seed_wide_ppo(kind, warmup, input, &mut staged[1..]) else { return Ok(None); };
         staged[0] = seed as f64;
-        let result = finish(value, desired, after)?;
+        let Some(result) = finish(value, desired, after)? else { return Ok(None); };
         write_stage(next, staged, prior, input);
-        return Some(result);
+        return Ok(Some(result));
     }
     let mut words = [0.0; 6];
     if kind == RecursiveKind::Ema {
-        words[0] = stage.ema_activity(state)?.value();
+        let Some(ema) = stage.ema_activity(state) else { return Ok(None); };
+        words[0] = ema.value();
     } else {
         words[..kind.kernel_len()].copy_from_slice(&own[1..]);
     }
@@ -316,27 +339,25 @@ fn advance(
             |_| input,
             state,
             next,
-            &volas_numeric::SpillBudget::new(0),
+            spill,
             |value| finish(value, scale, after),
-        ).expect("recursive stage never spills");
+        );
     }
     let mut converted = [0.0; 7];
     let converted = &mut converted[..own.len()];
     converted.copy_from_slice(own);
     if kind == RecursiveKind::Ema {
-        stage.rebase_ema(converted, scale, desired)?;
+        if stage.rebase_ema(converted, scale, desired).is_none() { return Ok(None); }
     } else {
         converted[1..].copy_from_slice(&carry.words()[..kind.kernel_len()]);
     }
     let mut staged = [0.0; 7];
     let staged = &mut staged[..own.len()];
-    let inline = volas_numeric::SpillBudget::new(0);
-    let value = kind
-        .advance(stage.period, count, converted, &[desired.input(input)], staged, &inline)
-        .ok()??;
-    let result = finish(value, desired, after)?;
+    let Some(value) = kind.advance(stage.period, count, converted, &[desired.input(input)], staged, spill)?
+    else { return Ok(None); };
+    let Some(result) = finish(value, desired, after)? else { return Ok(None); };
     write_stage(next, staged, prior, input);
-    Some(result)
+    Ok(Some(result))
 }
 
 fn write_stage(next: &mut [f64], own: &[f64], prior: &[f64], input: f64) {
@@ -349,19 +370,19 @@ fn write_stage(next: &mut [f64], own: &[f64], prior: &[f64], input: f64) {
 #[inline(never)]
 fn advance_kama(
     stage: MaStage,
-    row: usize,
-    input: f64,
+    (row, input): (usize, f64),
     state: &[f64],
     scale: ScalePower,
     next: &mut [f64],
+    spill: &SpillBudget,
     after: After<'_>,
-) -> Option<(f64, f64, ScalePower, ScalePower)> {
+) -> Advanced {
     let seed = RecursiveKind::Kama.seed_len(stage.period);
-    let count = RecursiveKind::Kama.seen(stage.period, state[0])?;
+    let Some(count) = RecursiveKind::Kama.seen(stage.period, state[0]) else { return Ok(None); };
     if crate::missing::is_nan(input) {
-        let result = finish(f64::NAN, scale, after)?;
+        let Some(result) = finish(f64::NAN, scale, after)? else { return Ok(None); };
         next.copy_from_slice(state);
-        return Some(result);
+        return Ok(Some(result));
     }
     if count + 1 < seed || (scale == ScalePower::PLAIN && ScalePower::ordinary_input(input)) {
         return stage.step_then(
@@ -369,44 +390,44 @@ fn advance_kama(
             |_| input,
             state,
             next,
-            &volas_numeric::SpillBudget::new(0),
+            spill,
             |value| finish(value, scale, after),
-        ).expect("recursive stage never spills");
+        );
     }
     let head_len = 1 + KAMA_STATE;
     let (own, prior) = state.split_at(head_len);
     let mut staged = [0.0; 1 + KAMA_STATE];
-    let inline = volas_numeric::SpillBudget::new(0);
-    let (value, next_scale) = if count < seed {
-        kama_seed_scaled(&prior[2..], input, (&mut staged[1..]).try_into().unwrap(), &inline).ok()??
+    let recovered = if count < seed {
+        kama_seed_scaled(&prior[2..], input, (&mut staged[1..]).try_into().unwrap(), spill)?
     } else {
-        kama_step_one_scaled(&prior[1..], input, &own[1..], scale, &mut staged[1..], &inline).ok()??
+        kama_step_one_scaled(&prior[1..], input, &own[1..], scale, &mut staged[1..], spill)?
     };
+    let Some((value, next_scale)) = recovered else { return Ok(None); };
     staged[0] = seed as f64;
-    let result = finish(value, next_scale, after)?;
+    let Some(result) = finish(value, next_scale, after)? else { return Ok(None); };
     let (head, tail) = next.split_at_mut(head_len);
     head.copy_from_slice(&staged);
     tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
     tail[prior.len() - 1] = input;
-    Some(result)
+    Ok(Some(result))
 }
 
 #[inline(never)]
 fn advance_mama(
     stage: MaStage,
-    row: usize,
-    input: f64,
+    (row, input): (usize, f64),
     state: &[f64],
     scale: ScalePower,
     next: &mut [f64],
+    spill: &SpillBudget,
     after: After<'_>,
-) -> Option<(f64, f64, ScalePower, ScalePower)> {
+) -> Advanced {
     let seed = MAMA_LOOKBACK + 1;
-    let count = RecursiveKind::Mama.seen(stage.period, state[0])?;
+    let Some(count) = RecursiveKind::Mama.seen(stage.period, state[0]) else { return Ok(None); };
     if crate::missing::is_nan(input) {
-        let result = finish(f64::NAN, scale, after)?;
+        let Some(result) = finish(f64::NAN, scale, after)? else { return Ok(None); };
         next.copy_from_slice(state);
-        return Some(result);
+        return Ok(Some(result));
     }
     if count + 1 < seed {
         return stage.step_then(
@@ -414,9 +435,9 @@ fn advance_mama(
             |_| input,
             state,
             next,
-            &volas_numeric::SpillBudget::new(0),
+            spill,
             |value| finish(value, scale, after),
-        ).expect("recursive stage never spills");
+        );
     }
     let head_len = 1 + MAMA_STATE_LEN;
     let (own, prior) = state.split_at(head_len);
@@ -431,15 +452,17 @@ fn advance_mama(
         let mut prices = [0.0; MAMA_LOOKBACK + 2];
         prices[..seed].copy_from_slice(&prior[1..]);
         prices[seed] = input;
-        mama_step_one_scaled(&prices, 0.5, 0.05, seed, &own[1..], &mut staged[1..])?
+        let Some(recovered) = mama_step_one_scaled(&prices, 0.5, 0.05, seed, &own[1..], &mut staged[1..])
+        else { return Ok(None); };
+        recovered
     };
     staged[0] = seed as f64;
-    let result = finish(value, next_scale, after)?;
+    let Some(result) = finish(value, next_scale, after)? else { return Ok(None); };
     let (head, tail) = next.split_at_mut(head_len);
     head.copy_from_slice(&staged);
     tail[..prior.len() - 1].copy_from_slice(&prior[1..]);
     tail[prior.len() - 1] = input;
-    Some(result)
+    Ok(Some(result))
 }
 
 #[cold]
@@ -488,14 +511,15 @@ mod tests {
     #[test]
     fn ppo_refuses_a_scale_on_its_identity_stage() {
         let ppo = RecursivePpo::new(1, 2, 1).unwrap();
-        let mut state = ppo.initial(2, 0).unwrap();
+        let workspace = crate::raw::codec_test_support::workspace();
+        let (mut state, _) = ppo.buffers(2, 0, &workspace, 0).unwrap().unwrap();
         assert!(ppo.admits(&state));
         let fast_scale = state.len() - 2 * ScalePower::WORDS;
         state[fast_scale..fast_scale + ScalePower::WORDS]
             .copy_from_slice(&ScalePower::from_exponent(512).encode());
         let mut next = vec![42.0; state.len()];
         assert!(!ppo.admits(&state));
-        assert!(ppo.step(0.0, 0, &state, &mut next).is_none());
+        assert!(ppo.step(0.0, 0, &state, &mut next, &SpillBudget::new(0)).unwrap().is_none());
         assert_eq!(next, vec![42.0; state.len()]);
     }
 

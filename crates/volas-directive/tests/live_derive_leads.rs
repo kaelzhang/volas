@@ -1,6 +1,9 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
+#[path = "support/session.rs"]
+mod session;
+
 use volas_core::{CellWrite, Column, DType, DataFrame, MemoryBudget, Scalar, VolasError};
 use volas_compute::IndicatorOptions;
 use volas_directive::live::{
@@ -45,7 +48,7 @@ fn state_at(df: &LiveFrame, name: &str, at: usize, words: Vec<f64>) -> Checkpoin
     let binding = df
         .checkpoint_binding(key.into(), opts, since, at + 1)
         .unwrap();
-    Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap()
+    Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn raw_at(df: &LiveFrame, name: &str, at: usize) -> Checkpoint {
@@ -55,7 +58,7 @@ fn raw_at(df: &LiveFrame, name: &str, at: usize) -> Checkpoint {
     let binding = df
         .checkpoint_binding(key.into(), opts, since, at + 1)
         .unwrap();
-    Checkpoint::with_raw(binding, vec![]).unwrap()
+    Checkpoint::with_raw_in(binding, vec![], &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 fn set_states(df: &mut LiveFrame, name: &str, last: Option<Vec<f64>>, prev: Option<Vec<f64>>) {
@@ -94,9 +97,9 @@ fn frame(rows: usize) -> LiveFrame {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
+    checkpoints::publish_fixture(&mut live, "ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
-    live.set_computed("ema", ema_ast(), reach(4, 0, 4, History::Recursive))
+    checkpoints::publish_fixture(&mut live, "ema", ema_ast(), reach(4, 0, 4, History::Recursive))
         .unwrap();
     set_states(&mut live, "ma", None, None);
     let last = rows as f64 - 1.0;
@@ -131,9 +134,9 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
          &mut volas_core::MemoryBudget::host_default())
         .unwrap();
         let ma_open = (*parse("ma:3@open").unwrap()).clone();
-        df.set_computed("ma", ma_open, reach(2, 3, 2, History::Window))
+        checkpoints::publish_fixture(&mut df, "ma", ma_open, reach(2, 3, 2, History::Window))
             .unwrap();
-        let cp = volas_directive::exec::capture(
+        let cp = session::capture(
             &df.data_frame().unwrap(),
             &ema_ast(),
             90,
@@ -141,9 +144,9 @@ fn a_multi_column_float_lead_keeps_copied_history_after_writes_and_drops() {
         )
         .unwrap()
         .unwrap();
-        df.computed_anchors("ema")
+        df.computed_anchors_ref("ema")
             .unwrap()
-            .keep(checkpoints::rebind(&df, &ema_ast(), cp))
+            .keep_all_in(vec![checkpoints::rebind(&df, &ema_ast(), cp)], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         let mut tail = df.slice_rows(90, 90 + rows, &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert_eq!(tail.height(), rows);
@@ -190,7 +193,7 @@ fn a_joint_visible_and_lead_slab_preserves_float_bits_and_separate_nan_facts() {
     .unwrap();
     assert!(raw.column("x").unwrap().has_nan());
     let mut df = LiveFrame::new(raw).unwrap();
-    df.set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
+    checkpoints::publish_fixture(&mut df, "ma", (*parse("ma:3@x").unwrap()).clone(), reach(2, 3, 2, History::Window))
         .unwrap();
     let copied = df.slice_rows(90, 95, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(copied.lead_rows(), 3);
@@ -221,7 +224,7 @@ fn a_prefix_copy_writes_only_its_visible_range_and_releases_the_source() {
     .unwrap();
     assert!(!raw.column("x").unwrap().has_nan());
     let mut df = LiveFrame::new(raw).unwrap();
-    df.set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
+    checkpoints::publish_fixture(&mut df, "ma", (*parse("ma:3@x").unwrap()).clone(), reach(2, 3, 2, History::Window))
         .unwrap();
     let mut copied = df.slice_rows(90, 95, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(lead_of(&copied, "x"), vec![87.0, 88.0, 89.0]);
@@ -327,14 +330,14 @@ fn a_recursion_without_a_state_keeps_its_whole_history() {
     let mut df = frame(10);
     df.set_data_column_in("kcw", Column::f64(vec![0.0; 10]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    df.set_computed("kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
+    checkpoints::publish_fixture(&mut df, "kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
         .unwrap();
     let tail = df.slice_rows(6, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(lead(&tail), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
     let again = tail.slice_rows(3, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(lead(&again), (0..9).map(f64::from).collect::<Vec<_>>());
     let mut stale = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    stale.invalidate_computed_on_write("close").unwrap(); // every state dropped
+    checkpoints::write_changed_input(&mut stale, "close").unwrap(); // every state dropped
     assert_eq!(stale.slice_rows(8, 10, &mut volas_core::MemoryBudget::host_default()).unwrap().lead_rows(), 8);
 }
 
@@ -347,7 +350,7 @@ fn a_lead_keeps_its_history_whatever_dtype_a_column_takes() {
         0,
      &mut volas_core::MemoryBudget::host_default())
     .unwrap();
-    df.set_computed("ma", ma_ast(), reach(2, 3, 2, History::Window))
+    checkpoints::publish_fixture(&mut df, "ma", ma_ast(), reach(2, 3, 2, History::Window))
         .unwrap();
     let tail = df.slice_rows(7, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     for col in [Column::i64(vec![7, 8, 9]), Column::f32(vec![7.5, 8.5, 9.5])] {
@@ -385,10 +388,10 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
         .unwrap();
     df.set_data_column_in("kcw", Column::f64(vec![0.0; 100]), 0, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    df.set_computed("kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
+    checkpoints::publish_fixture(&mut df, "kcw", ema_ast(), reach(1, 0, 1, History::Recursive))
         .unwrap();
     // Anchor ema:5 at row 89.
-    let anchor = volas_directive::exec::capture(
+    let anchor = session::capture(
         &df.data_frame().unwrap(),
         &ema_ast(),
         90,
@@ -397,7 +400,7 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     .unwrap()
     .unwrap();
     let anchor = checkpoints::rebind(&df, &ema_ast(), anchor);
-    df.computed_anchors("ema:5").unwrap().keep(anchor).unwrap();
+    df.computed_anchors_ref("ema:5").unwrap().keep_all_in(vec![anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let tail = df.slice_rows(90, 100, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(tail.lead_rows(), 90);
     // Dropping kcw shrinks lead to what ma:3 + ema:5 need.
@@ -416,12 +419,12 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
     );
     // Writing kcw stops it being cached and shrinks lead.
     let mut written = tail.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    written.invalidate_computed_on_write("kcw").unwrap();
+    checkpoints::write_changed_input(&mut written, "kcw").unwrap();
     assert!(written.lead_rows() <= 3);
     // Dropping all computed columns releases the entire lead.
     let mut bare = dropped.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    bare.invalidate_computed_on_write("ema:5").unwrap();
-    bare.invalidate_computed_on_write("ma:3").unwrap();
+    checkpoints::write_changed_input(&mut bare, "ema:5").unwrap();
+    checkpoints::write_changed_input(&mut bare, "ma:3").unwrap();
     assert_eq!(bare.lead_rows(), 0);
     // A data column the lead does not hold takes any dtype.
     let mut added = bare.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -436,34 +439,35 @@ fn a_lead_shrinks_with_the_columns_that_read_it() {
 #[test]
 fn anchors_follow_the_rows_and_a_write_drops_them() {
     let mut df = frame(10);
-    let anchors = df.computed_anchors("ema").unwrap();
+    let anchors = df.computed_anchors_ref("ema").unwrap();
     for at in [2, 5, 8, 5] {
         anchors
-            .keep(state_at(&df, "ema", at, vec![at as f64]))
+            .keep_all_in(vec![state_at(&df, "ema", at, vec![at as f64])], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     assert_eq!(anchors.nearest(6).map(|cp| cp.at), Some(5));
     assert_eq!(anchors.nearest(1), None);
-    let copied = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap().computed_anchors("ema").unwrap();
+    let copied_frame = df.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
+    let copied = copied_frame.computed_anchors_ref("ema").unwrap();
     assert!(std::ptr::eq(
         &*copied.nearest(5).unwrap(),
         &*anchors.nearest(5).unwrap()
     ));
     let sub = df.slice_rows(4, 9, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let shared = sub.computed_anchors("ema").unwrap();
+    let shared = sub.computed_anchors_ref("ema").unwrap();
     assert_eq!(shared.nearest(7).map(|cp| cp.at), Some(5));
     for at in [6, 8] {
-        shared.keep(raw_at(&df, "ema", at)).unwrap();
+        shared.keep_all_in(vec![raw_at(&df, "ema", at)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     }
     assert_eq!(anchors.nearest(7).map(|cp| cp.at), Some(5));
     assert_eq!(shared.nearest(7).map(|cp| cp.at), Some(6));
-    df.invalidate_computed_on_write("close").unwrap();
+    checkpoints::write_changed_input(&mut df, "close").unwrap();
     assert!(df
-        .computed_anchors("ema")
+        .computed_anchors_ref("ema")
         .unwrap()
         .nearest(usize::MAX)
         .is_none());
-    assert!(df.computed_anchors("close").is_none());
+    assert!(df.computed_anchors_ref("close").is_none());
 }
 
 #[test]
@@ -569,7 +573,7 @@ fn checkpoints_follow_the_rows_they_cover() {
         &mut MemoryBudget::host_default(),
     )
     .unwrap();
-    let cp = volas_directive::exec::capture(
+    let cp = session::capture(
         &df.data_frame().unwrap(),
         &ema_ast(),
         5,
@@ -578,9 +582,9 @@ fn checkpoints_follow_the_rows_they_cover() {
     .unwrap()
     .unwrap();
     let cp = checkpoints::rebind(&df, &ema_ast(), cp);
-    df.computed_anchors("ema:5")
+    df.computed_anchors_ref("ema:5")
         .unwrap()
-        .keep(cp.clone())
+        .keep_all_in(vec![cp.clone()], &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let kept = df.slice_rows(5, 10, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(kept.computed_checkpoint("ema:5"), Some(&cp));
@@ -610,7 +614,7 @@ fn a_selection_keeps_the_nearest_point_of_a_history_within_the_anchor_spacing() 
     );
     // Install an anchor within ANCHOR_SPACING before `first`.
     let at = ANCHOR_SPACING - 1;
-    let anchor = volas_directive::exec::capture(
+    let anchor = session::capture(
         &df.data_frame().unwrap(),
         &ema_ast(),
         at + 1,
@@ -619,7 +623,7 @@ fn a_selection_keeps_the_nearest_point_of_a_history_within_the_anchor_spacing() 
     .unwrap()
     .unwrap();
     let anchor = checkpoints::rebind(&df, &ema_ast(), anchor);
-    df.computed_anchors("ema").unwrap().keep(anchor).unwrap();
+    df.computed_anchors_ref("ema").unwrap().keep_all_in(vec![anchor], &mut volas_core::MemoryBudget::host_default()).unwrap();
     let near = df.slice_rows(first, n, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(near.computed_checkpoint("ema").map(|cp| cp.at), Some(at));
     assert_eq!(near.lead_rows(), first - at - 1);
@@ -642,10 +646,10 @@ fn a_selection_of_an_anchored_history_replays_no_boundary() {
         &mut MemoryBudget::host_default(),
     )
     .unwrap();
-    let anchors = df.computed_anchors("ema:5").unwrap();
+    let anchors = df.computed_anchors_ref("ema:5").unwrap();
     for k in 1..3 {
         let at = k * ANCHOR_SPACING - 1;
-        let cp = volas_directive::exec::capture(
+        let cp = session::capture(
             &df.data_frame().unwrap(),
             &ema_ast(),
             at + 1,
@@ -654,7 +658,7 @@ fn a_selection_of_an_anchored_history_replays_no_boundary() {
         .unwrap()
         .unwrap();
         anchors
-            .keep(checkpoints::rebind(&df, &ema_ast(), cp))
+            .keep_all_in(vec![checkpoints::rebind(&df, &ema_ast(), cp)], &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
     for (start, end) in [
@@ -691,7 +695,7 @@ fn a_selection_shares_immutable_states_and_continues_independently() {
              &mut volas_core::MemoryBudget::host_default())
             .unwrap();
         selected
-            .advance_computed("ema", |frame, session| {
+            .advance_computed_in("ema", &volas_core::MemoryBudget::host_default().workspace("cache step fixture"), |frame, session| {
                 session.step_words(frame, |_, prior, _, next| {
                     next.copy_from_slice(prior);
                     next[0] += 1.0;

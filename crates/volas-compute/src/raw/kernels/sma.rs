@@ -8,10 +8,9 @@ use volas_numeric::exact::{Csum, CsumPair};
 pub(crate) fn sma_in_band(
     data: &[f64],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
-) -> VolasResult<Vec<f64>> {
-    sma_pass_with::<false, true>(data, period, origin, false, workspace)
+) -> volas_core::Result<Vec<f64>> {
+    sma_values::<false, true>(data, period, false, workspace)
 }
 
 /// SMA batch pass admitted under `workspace`.
@@ -19,10 +18,9 @@ pub(crate) fn sma_in_band(
 pub fn sma_pass(
     data: &[f64],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
-) -> VolasResult<Vec<f64>> {
-    sma_pass_with::<false, false>(data, period, origin, false, workspace)
+) -> volas_core::Result<Vec<f64>> {
+    sma_values::<false, false>(data, period, false, workspace)
 }
 
 // Keep the production SMA specialization visible to assembly inspection.
@@ -30,20 +28,18 @@ pub fn sma_pass(
 pub(crate) fn sma_value_kernel(
     data: &[f64],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
-) -> VolasResult<Vec<f64>> {
-    sma_pass_with::<false, false>(data, period, origin, false, workspace)
+) -> volas_core::Result<Vec<f64>> {
+    sma_values::<false, false>(data, period, false, workspace)
 }
 
 /// SMA pass for internal arithmetic terms.
 pub(crate) fn sma_internal_pass(
     data: &[f64],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
-) -> VolasResult<Vec<f64>> {
-    sma_internal_admitted_pass(data, period, origin, false, workspace)
+) -> volas_core::Result<Vec<f64>> {
+    sma_internal_admitted_pass(data, period, false, workspace)
 }
 
 /// A producing pass can already have proved its finite terms are bounded by
@@ -51,16 +47,15 @@ pub(crate) fn sma_internal_pass(
 pub(crate) fn sma_internal_admitted_pass(
     data: &[f64],
     period: usize,
-    origin: usize,
     bounded: bool,
     workspace: &AdmittedWorkspace,
-) -> VolasResult<Vec<f64>> {
-    sma_pass_with::<true, false>(data, period, origin, bounded, workspace)
+) -> volas_core::Result<Vec<f64>> {
+    sma_values::<true, false>(data, period, bounded, workspace)
 }
 
 volas_numeric::fma_dispatch! {
 #[inline]
-fn sma_pass_with[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](data: &[f64], period: usize, origin: usize, bounded: bool, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
+fn sma_values[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](data: &[f64], period: usize, bounded: bool, workspace: &AdmittedWorkspace) -> VolasResult<Vec<f64>> {
     let n = data.len();
     if period == 0 || period > n {
         return crate::pass::alloc_filled(workspace, n, f64::NAN, 0);
@@ -155,12 +150,12 @@ volas_numeric::fma_dispatch! {
 /// Project two internal SMAs with the same known leading NaN prefix.
 #[inline(never)]
 pub(crate) fn sma_internal_pair[T: Copy, P: Fn([f64; 2]) -> T]::[T, P](
-    terms: &[[f64; 2]], period: usize, origin: usize, first: usize,
+    terms: &[[f64; 2]], period: usize, first: usize,
     workspace: &AdmittedWorkspace, project: P,
 ) -> VolasResult<Vec<T>> {
     let len = terms.len();
     if period == 0 || period > len || len <= first {
-        return sma_pair_checked(terms, period, origin, workspace, project);
+        return sma_pair_checked(terms, period, workspace, project);
     }
     let divisor = period as f64;
     let ready = first + (period - 1).min(len - first);
@@ -189,7 +184,7 @@ pub(crate) fn sma_internal_pair[T: Copy, P: Fn([f64; 2]) -> T]::[T, P](
         Ok(out)
     } else {
         drop(out);
-        sma_pair_checked(terms, period, origin, workspace, project)
+        sma_pair_checked(terms, period, workspace, project)
     }
 }
 }
@@ -199,7 +194,6 @@ pub(crate) fn sma_internal_pair[T: Copy, P: Fn([f64; 2]) -> T]::[T, P](
 fn sma_pair_checked<T>(
     terms: &[[f64; 2]],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
     project: impl Fn([f64; 2]) -> T,
 ) -> VolasResult<Vec<T>> {
@@ -212,10 +206,10 @@ fn sma_pair_checked<T>(
         right_in.push(y);
     }
     let inputs_live = left_bytes + right_in.capacity() as u128 * 8;
-    let left = sma_internal_pass(&left_in, period, origin, &workspace.with_resident(inputs_live))?;
+    let left = sma_internal_pass(&left_in, period, &workspace.with_resident(inputs_live))?;
     drop(left_in);
     let right_live = right_in.capacity() as u128 * 8 + left.capacity() as u128 * 8;
-    let right = sma_internal_pass(&right_in, period, origin, &workspace.with_resident(right_live))?;
+    let right = sma_internal_pass(&right_in, period, &workspace.with_resident(right_live))?;
     drop(right_in);
     let pairs_live = (left.capacity() + right.capacity()) as u128 * 8;
     let mut out = workspace.alloc_vec::<T>(len, pairs_live)?;
@@ -240,21 +234,12 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
     }
     let mut sum = Csum::default();
     let mut bad = super::NonFiniteCounts::default();
-    let scratch = std::cell::OnceCell::<volas_numeric::SpillBudget>::new();
+    let scratch = std::cell::OnceCell::new();
     let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     let memory = |_| crate::admission::spill_error(workspace, "indicator sum recovery");
-    let recovery = |live| {
-        if scratch.get().is_none() {
-            let grant = crate::admission::sum_recovery_budget(data, period, workspace, live)?;
-            let _ = scratch.set(grant);
-        }
-        let budget = scratch.get().expect("admitted sum recovery");
-        let limit = workspace.remaining_for(n.min(period), live)?;
-        budget.set_limit(limit).map_err(memory)?;
-        Ok::<_, volas_core::VolasError>(Some(budget))
-    };
     let row = |j: usize| data[j];
     let live = out.capacity() as u128 * 8;
+    let recovery = || crate::admission::lazy_sum_recovery(&scratch, period, workspace, live).map(Some);
     for i in 0..n {
         let x = data[i];
         if x.is_finite() {
@@ -276,10 +261,9 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
         }
         if i + 1 >= period {
             if let Some(a) = &mut amort {
-                recovery(live)?;
                 a.try_step(i, period, n, &row).map_err(memory)?;
             } else if !sum.is_exact() {
-                let budget = recovery(live)?;
+                let budget = recovery()?;
                 sum = Csum::try_of(
                     data[i + 1 - period..=i]
                         .iter()
@@ -309,7 +293,7 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
                         if m.is_finite() {
                             m
                         } else {
-                            let budget = recovery(live)?;
+                            let budget = recovery()?;
                             let mut a =
                                 volas_numeric::window::SlidingSumState::with_budget(budget);
                             a.try_step(i, period, n, &row).map_err(memory)?;

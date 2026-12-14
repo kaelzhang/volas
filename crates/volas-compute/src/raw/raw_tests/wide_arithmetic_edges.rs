@@ -104,7 +104,7 @@ fn subnormal_binary_exponent_reaches_true_unbiased_exponent() {
     let close = [min_sub, 2.0 * min_sub, min_sub, 2.0 * min_sub, min_sub];
     let high = [4.0 * min_sub; 5];
     let low = [0.0; 5];
-    let squeeze = super::ttm_squeeze_on_f64(&high, &low, &close, 3, 2.0, 1.5, 0);
+    let squeeze = super::ttm_squeeze_on_f64(&high, &low, &close, 3, 2.0, 1.5);
     assert_eq!(squeeze[3], 1.0);
     assert_eq!(squeeze[4], 1.0);
 }

@@ -21,12 +21,13 @@ pub use bind::{bind_command, bind_dataframe, bind_form, bind_frame, bind_frame_r
 pub use exec::execute;
 pub use frame_runtime::PreparedCache;
 #[doc(hidden)]
-pub use frame_runtime::advance_cached_in_budget;
+pub use frame_runtime::{advance_cached_in_budget, execute_at_in};
 pub use live::{bind_live_frame, namespace, ComputedMeta, LiveFrame};
 #[doc(hidden)]
 pub use live::{BoundedLookback, BoundedOptions, WindowState};
 pub use parser::{canonical_data_name, parse, parse_cst};
-pub use replay::refresh_frame;
+#[doc(hidden)]
+pub use exec_resume::resume_cache_in;
 #[doc(hidden)]
 pub use replay::{checkpoint_at_in, stage_checkpoint_at_in_budget, states_at_in};
 pub use spec::is_bare_command;
@@ -38,3 +39,7 @@ extern crate self as volas_directive;
 #[cfg(test)]
 #[path = "../tests/support/checkpoints.rs"]
 mod checkpoint_fixtures;
+
+#[cfg(test)]
+#[path = "../tests/support/session.rs"]
+mod session_fixtures;

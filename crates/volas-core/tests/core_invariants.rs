@@ -1,5 +1,9 @@
 //! Core storage, admission, bounds, write-domain, datetime, and reduction invariants.
 
+#[path = "support/replacement_row.rs"]
+mod replacement_row;
+use replacement_row::append_replacement;
+
 #[path = "support/allocation.rs"]
 mod allocation;
 
@@ -12,7 +16,7 @@ use volas_core::datetime::{
     locate_ns_in_tz, parse_freq_ns, parse_ns, parse_ns_format, rescale_exact, TimeUnit,
 };
 use volas_core::{
-    explicit_infinity, f16_bits_to_f64, frame_shell_bytes, hashtable_bytes, index_storage_bytes,
+    explicit_infinity, f16_bits_to_f64, frame_shell_bytes, hashtable_bytes,
     reduce_bool_scalars, reduce_scalars, validate_quantile, BoolReduction, CastTarget, CellWrite,
     CmpOp, Column, CombineOp, DType, DataFrame, DuplicateKeep, Index, IndexKind, Lifetime,
     MaterializationPlan, MemoryBudget, PeriodGranularity, Reduction, ReductionOptions, Replacement,
@@ -316,7 +320,7 @@ fn bounds_and_oob_return_index_error() {
     // scatter / take / reduce_selection / dataframe OOB return VolasError::Index.
     let mut mut_col = col.clone();
     assert!(matches!(mut_col.scatter(&[2], &Column::i64(vec![9])), Err(VolasError::Index(_))));
-    assert!(matches!(mut_col.write_rows(3, &Column::i64(vec![9])), Err(VolasError::Index(_))));
+    assert!(matches!(mut_col.write_rows(3, &Column::i64(vec![9]), &volas_core::MemoryBudget::host_default()), Err(VolasError::Index(_))));
     assert!(matches!(idx.take(&[2]), Err(VolasError::Index(_))));
     assert!(matches!(
         col.reduce_selection(CombineOp::Sum, &[2], ReductionOptions::default()),
@@ -325,8 +329,9 @@ fn bounds_and_oob_return_index_error() {
 
     let mut df = DataFrame::new(vec!["x".into()], vec![col.clone()], None).unwrap();
     assert!(matches!(df.replace_column_at(1, col.clone()), Err(VolasError::Index(_))));
-    assert!(matches!(df.write_column_rows(1, 0, &col), Err(VolasError::Index(_))));
-    assert!(matches!(df.replace_last_row(&df.clone(), 5), Err(VolasError::Index(_))));
+    assert!(matches!(df.write_column_rows(1, 0, &col, &volas_core::MemoryBudget::host_default()), Err(VolasError::Index(_))));
+    let source = df.clone();
+    assert!(matches!(append_replacement(&mut df, &source, 5), Err(VolasError::Index(_))));
     let mut budget = MemoryBudget::host_default();
     assert!(matches!(
         df.check_writes(
@@ -684,7 +689,7 @@ fn hashtable_bytes_and_owner_pricing_constants() {
     }
 
     let idx = Index::new(None, IndexKind::Int64(vec![1, 2, 3].into())).unwrap();
-    assert!(index_storage_bytes(&idx) >= 24);
+    assert!(idx.slice_bytes(0, idx.len()) >= 24);
     assert!(frame_shell_bytes(3, 12) >= 12);
 }
 

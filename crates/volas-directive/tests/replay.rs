@@ -5,6 +5,7 @@
 mod checkpoints;
 #[path = "support/session.rs"]
 mod session;
+use session::TestFrameExecution;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
@@ -12,13 +13,15 @@ use std::cell::Cell;
 
 use volas_core::materialization::state::share_bytes;
 use volas_core::{Column, DataFrame, VolasError};
-use volas_directive::exec::{capture, execute_for_cache};
+use session::execute_for_cache;
+use session::capture;
 use volas_directive::live::{
     CachePublication, CacheStates, Carried, Checkpoint, CheckpointBinding, CheckpointRef,
     LiveFrame, ANCHOR_SPACING,
 };
 use session::{checkpoint_at, stage_checkpoint_at, states_at};
-use volas_directive::{execute, parse, refresh_frame};
+use volas_directive::{execute, parse};
+use session::refresh_frame;
 
 thread_local! {
     static COUNT_ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -122,7 +125,7 @@ fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
     assert_ne!(std::mem::size_of_val(expected.state.as_deref().unwrap()), CheckpointRef::HEADER_BYTES);
     let values = execute(&raw, &node, Default::default()).unwrap();
     checkpoints::install_words(&mut frame, text, &node, values, [None, None], Vec::new());
-    frame.set_computed_checkpoint(text, Ok(seed)).unwrap();
+    frame.set_computed_checkpoint(text, Ok(seed), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let expected_binding_allocs = usize::from(share_bytes::<CheckpointBinding>() == CheckpointRef::HEADER_BYTES);
     let (result, matches, fired, calls, bytes) = watch_layout(
         CheckpointRef::HEADER_BYTES,
@@ -138,14 +141,35 @@ fn a_replayed_boundary_allocates_no_checkpoint_reference_until_publication() {
     assert!(anchors.is_empty());
     assert_eq!(frame.computed_checkpoint(text).unwrap().at, 2);
 
+    let cold = CheckpointRef::COLD_ALLOCATION_LAYOUT;
+    let (staged, cold_matches, cold_fired, _, _) = watch_layout(cold.size(), cold.align(), 1, || {
+        stage_checkpoint_at(&frame, text, 3)
+    });
+    assert!(!cold_fired && cold_matches == 0, "staging must not allocate a cold CheckpointRef");
+    let (staged, anchors) = staged.unwrap().unwrap();
+    assert_eq!(staged, expected);
+    assert!(anchors.is_empty());
+
+    let mut budget = volas_core::MemoryBudget::host_default();
+    let (published, pub_matches, pub_fired, _, _) = watch_layout(cold.size(), cold.align(), 1, || {
+        CheckpointRef::admit_owned(point, 0, &mut budget)
+    });
+    assert!(pub_fired && pub_matches == 1, "cold publication must allocate the header and ledger");
+    assert!(matches!(published, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), 0);
+
+    let _ledger = volas_core::materialization::MemoryReservation::try_reserve(
+        &mut budget, 1, 0, "checkpoint publication ledger",
+    ).unwrap();
     let (published, pub_matches, pub_fired, _, _) = watch_layout(
         CheckpointRef::HEADER_BYTES,
         align_of::<usize>(),
         1,
-        || CheckpointRef::try_from(point),
+        || CheckpointRef::admit_owned(staged, 0, &mut budget),
     );
     assert!(pub_fired && pub_matches == 1, "publication must allocate the CheckpointRef header");
     assert!(matches!(published, Err(VolasError::Memory(_))));
+    assert_eq!(budget.committed(), 0);
 }
 
 fn closes(n: usize) -> DataFrame {
@@ -189,7 +213,7 @@ fn checkpoint_admission_rejects_a_finite_but_invalid_projection_payload() {
     for (slot, malformed) in [(first_position + 1, 3.0), (first_position + 6, 0.5), (words.len() - 1, 1000.0)] {
         let mut invalid = words.clone();
         invalid[slot] = malformed;
-        let bad = Checkpoint::with_state(good.binding().clone(), volas_compute::StateWords::from_vec_in(invalid, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+        let bad = Checkpoint::with_state_in(good.binding().clone(), volas_compute::StateWords::from_vec_in(invalid, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         assert!(!valid(&bad), "invalid payload word {slot}");
     }
     assert!(valid(&good));
@@ -208,7 +232,8 @@ fn a_single_row_without_continuation_publishes_no_replay_state() {
 
 #[test]
 fn an_unseeded_mavp_checkpoint_keeps_only_the_rows_read() {
-    use volas_directive::exec::{capture, replay_in_budget, replay_live_in_budget};
+    use volas_directive::exec::{replay_in_budget, replay_live_in_budget};
+use session::capture;
 
     let mut df = closes(140);
     let periods = (0..df.height()).map(|row| if row < 80 { 2.0 } else { 32.0 });
@@ -294,7 +319,7 @@ fn a_replay_gives_the_states_a_full_computation_ends_with() {
     let long_raw = closes(2 * ANCHOR_SPACING);
     let mut long = LiveFrame::new(long_raw.clone()).unwrap();
     long.set_data_column_in("ema:5", execute(&long_raw, &node, Default::default()).unwrap(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    long.set_computed("ema:5", node.clone(), volas_directive::lookback::reach(&node)).unwrap();
+    checkpoints::publish_fixture(&mut long, "ema:5", node.clone(), volas_directive::lookback::reach(&node)).unwrap();
     assert!(states_at(&long, "ema:5", long.height()).unwrap().is_none());
     // a name that is not a cached column, or one that does not parse, has no history
     assert_eq!(checkpoint_at(&df, "close", 6).unwrap(), None);
@@ -325,7 +350,7 @@ fn a_computation_over_a_long_history_keeps_its_anchors() {
     let finite = parse("ma:5").unwrap();
     assert!(execute_for_cache(&df, &finite, Default::default()).unwrap().3.is_empty());
     assert_eq!(
-        volas_directive::exec::execute_with_states_and_anchors(&df, &finite, Default::default()).unwrap().3.len(),
+        volas_directive::exec::execute_with_states_and_anchors_in(&df, &finite, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().3.len(),
         3
     );
     // an anchor at the row before the last: the state before the last is the anchor's
@@ -341,7 +366,7 @@ fn stored_anchors(anchors: &volas_directive::live::Anchors, end: usize) -> Vec<v
     let mut cursor = end;
     while let Some(cp) = anchors.nearest(cursor) {
         let at = cp.at;
-        out.push(cp.try_clone().unwrap());
+        out.push(cp.try_clone_in(&mut volas_core::MemoryBudget::host_default()).unwrap());
         if at == 0 { break; }
         cursor = at - 1;
     }
@@ -357,16 +382,16 @@ fn state_words_at_origin(
     end: usize,
 ) -> Option<Vec<f64>> {
     let mut f = checkpoints::with_origin(raw.slice_data(0, end).unwrap(), origin);
-    volas_directive::PreparedCache::prepare(&f, node, text, 0, Default::default()).unwrap()
-        .publish(&mut f).unwrap();
-    f.copy_computed_checkpoint_words(text).unwrap()
+    volas_directive::PreparedCache::prepare_in(&f, node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap()
+        .publish_in(&mut f, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    f.copy_computed_checkpoint_words_in(text, &mut volas_core::MemoryBudget::host_default()).unwrap()
 }
 
 /// Every checkpoint carries the same framed state as a full prefix, including chains
 /// and complete-row compaction at raw anchor boundaries.
 #[test]
 fn same_pass_anchors_match_prefix_continuations() {
-    use volas_directive::exec::execute_with_states_and_anchors;
+    use volas_directive::exec::execute_with_states_and_anchors_in;
     use volas_directive::PreparedCache;
     for origin in [0, 17] {
         for missing in [false, true] {
@@ -436,10 +461,10 @@ fn same_pass_anchors_match_prefix_continuations() {
                 "stochf.d",
             ] {
                 let node = parse(text).unwrap();
-                let expected = base.execute_at(base.frame(), 0, &node, Default::default(), 0).unwrap();
+                let expected = base.execute_from(base.frame(), 0, &node, Default::default(), 0).unwrap();
                 if origin == 0 {
                     let (col, state, before, anchors) =
-                        execute_with_states_and_anchors(&df, &node, Default::default()).unwrap();
+                        execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
                     assert!(
                         col.to_f64_vec().unwrap().iter().zip(expected.to_f64_vec().unwrap())
                             .all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
@@ -460,7 +485,7 @@ fn same_pass_anchors_match_prefix_continuations() {
                     assert_eq!(format!("{before:?}"), format!("{:?}", state_words(&df, &node, n - 1)), "{text}");
                 }
                 let mut live = base.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-                PreparedCache::prepare(&live, &node, text, 0, Default::default()).unwrap().publish(&mut live).unwrap();
+                PreparedCache::prepare_in(&live, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut live, &mut volas_core::MemoryBudget::host_default()).unwrap();
                 let col = live.frame().column(text).unwrap();
                 assert!(
                     col.to_f64_vec().unwrap().iter().zip(expected.to_f64_vec().unwrap())
@@ -507,7 +532,7 @@ fn relative_vigor_uses_columns_with_a_known_input_band() {
 
     let node = parse("relative_vigor:3").unwrap();
     let direct = execute(&df, &node, Default::default()).unwrap();
-    let (carried, state, _, _) = volas_directive::exec::execute_with_states_and_anchors(&df, &node, Default::default())
+    let (carried, state, _, _) = volas_directive::exec::execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     assert!(state.is_some());
     for column in [direct, carried] {
@@ -527,14 +552,12 @@ fn replay_starts_from_the_newest_available_checkpoint() {
     let node = parse("ema:5").unwrap();
     let values = execute(&raw, &node, Default::default()).unwrap();
     checkpoints::install_words(&mut df, "ema:5", &node, values, [None, None], Vec::new());
-    df.keep_computed_anchors(
+    df.keep_computed_anchors_in(
         "ema:5",
-        vec![checkpoints::rebind(&df, &node, capture(&raw, &node, 512, Default::default()).unwrap().unwrap(),)],
-    ).unwrap();
+        vec![checkpoints::rebind(&df, &node, capture(&raw, &node, 512, Default::default()).unwrap().unwrap(),)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     df.set_computed_checkpoint(
         "ema:5",
-        Ok(checkpoints::rebind(&df, &node, capture(&raw, &node, 901, Default::default()).unwrap().unwrap(),)),
-    ).unwrap();
+        Ok(checkpoints::rebind(&df, &node, capture(&raw, &node, 901, Default::default()).unwrap().unwrap(),)), &mut volas_core::MemoryBudget::host_default()).unwrap();
     let carried = states_at(&df, "ema:5", 1101).unwrap().unwrap();
     assert_eq!(carried.last, state_words(&raw, &node, 1101));
     assert_eq!(carried.before_last, state_words(&raw, &node, 1100));
@@ -544,7 +567,7 @@ fn replay_starts_from_the_newest_available_checkpoint() {
 /// to evaluate the first new row after a checkpoint.
 #[test]
 fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
-    use volas_directive::exec::execute_with_states_and_anchors;
+    use volas_directive::exec::execute_with_states_and_anchors_in;
     for text in ["ema:20@(change:)", "ema:20@(roc:7)", "ema:20@(close//open)"] {
         let n = 1200;
         let close: Vec<_> = (0..n).map(|i| 100.0 + (i as f64 * 0.7).sin()).collect();
@@ -554,7 +577,7 @@ fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
         let mut df = LiveFrame::new(raw.clone()).unwrap();
         let node = parse(text).unwrap();
         let (column, state, before, anchors) =
-            execute_with_states_and_anchors(&raw, &node, Default::default()).unwrap();
+            execute_with_states_and_anchors_in(&raw, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         checkpoints::install_words(&mut df, text, &node, column, [state, before], anchors);
         let part = df.slice_rows(900, 1100, &mut volas_core::MemoryBudget::host_default()).unwrap();
         let got = states_at(&part, text, part.height()).unwrap().unwrap();
@@ -590,7 +613,7 @@ fn persisted_anchor_states_share_one_framed_word_pool() {
     let df = closes(1600);
     for text in ["ema:20", "ma:20", "crsi", "close>ma:20"] {
         let node = parse(text).unwrap();
-        let (_, _, _, anchors) = volas_directive::exec::execute_with_states_and_anchors(&df, &node, Default::default())
+        let (_, _, _, anchors) = volas_directive::exec::execute_with_states_and_anchors_in(&df, &node, Default::default(), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
         assert_eq!(anchors.len(), 3);
         for adjacent in anchors.windows(2) {
@@ -628,7 +651,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
             ] {
                 let node = parse(text).unwrap();
                 let mut cached = source.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-                PreparedCache::prepare(&cached, &node, text, 0, Default::default()).unwrap().publish(&mut cached)
+                PreparedCache::prepare_in(&cached, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut cached, &mut volas_core::MemoryBudget::host_default())
                     .unwrap();
                 let anchors = stored_anchors(cached.computed_anchors_ref(text).unwrap(), origin + n);
                 let seed = volas_directive::lookback::lookback(&node) + 1;
@@ -673,7 +696,7 @@ fn anchor_boundaries_before_a_long_seed_remain_resumable() {
                         .all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
                     "append {text}, {mode}, origin {origin}"
                 );
-                let next = part.copy_computed_checkpoint_words(text).unwrap().unwrap();
+                let next = part.copy_computed_checkpoint_words_in(text, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
                 assert_eq!(
                     format!("{next:?}"),
                     format!("{:?}", state_words_at_origin(&raw, origin, text, &node, 1800).unwrap()),
@@ -694,13 +717,13 @@ fn a_short_first_anchor_replays_when_the_frame_holds_its_nonzero_history_start()
     let text = "ema:5@(willr:5)";
     let node = parse(text).unwrap();
     assert_eq!(node.resume_rows(), 4);
-    volas_directive::PreparedCache::prepare(&frame, &node, text, 0, Default::default()).unwrap()
-    .publish(&mut frame).unwrap();
+    volas_directive::PreparedCache::prepare_in(&frame, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap()
+    .publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let want_at = |end: usize| {
         let mut f = checkpoints::with_origin(raw.slice_data(0, end).unwrap(), 511);
-        volas_directive::PreparedCache::prepare(&f, &node, text, 0, Default::default()).unwrap()
-        .publish(&mut f).unwrap();
-        f.copy_computed_checkpoint_words(text).unwrap().unwrap()
+        volas_directive::PreparedCache::prepare_in(&f, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap()
+        .publish_in(&mut f, &mut volas_core::MemoryBudget::host_default()).unwrap();
+        f.copy_computed_checkpoint_words_in(text, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap()
     };
     let anchor = frame.computed_anchors_ref(text).unwrap().nearest(1023).unwrap();
     assert_eq!(anchor.at, 1023);
@@ -726,7 +749,7 @@ fn warming_integer_checkpoint() -> (LiveFrame, std::rc::Rc<volas_directive::Ast>
     let point = checkpoints::rebind(
         &full,
         &node,
-        volas_directive::exec::checkpoint(&raw_full, &node, None, 550, true, Default::default()).unwrap().unwrap(),
+        session::raw_prefix(&raw_full, &node, 550, Default::default()).unwrap().unwrap(),
     );
     let values = execute(&raw_full, &node, Default::default()).unwrap().slice(550, 580).unwrap();
     let mut frame = checkpoints::retained(&full, 550);
@@ -798,9 +821,9 @@ fn cached_raw_and_deferred_replay_respect_the_request_cap() {
         metadata.since = 0;
         carried.source_history = prefix.continuation().unwrap().source_history;
         metadata.checkpoint = if raw {
-            Some(Checkpoint::with_raw(checkpoints::binding(&prefix, &node, 0, end), data_rows(0, end),).unwrap())
+            Some(Checkpoint::with_raw_in(checkpoints::binding(&prefix, &node, 0, end), data_rows(0, end), &mut volas_core::MemoryBudget::host_default()).unwrap())
         } else {
-            volas_directive::exec::capture(&source_raw, &node, end, Default::default()).unwrap()
+            session::capture(&source_raw, &node, end, Default::default()).unwrap()
                 .map(|cp| checkpoints::rebind(&prefix, &node, cp))
         };
         assert_eq!(metadata.checkpoint.as_ref().unwrap().state.is_none(), raw);
@@ -873,7 +896,7 @@ fn numeric_widening_requires_a_new_raw_checkpoint_binding() {
     let mut widened = (1..=550).map(f64::from).collect::<Vec<_>>();
     widened.extend([100.5; 30]);
     let source = DataFrame::new(vec!["close".into()], vec![Column::f64(widened)], None).unwrap();
-    let point = volas_directive::exec::checkpoint(&source, &node, None, 550, true, Default::default()).unwrap()
+    let point = session::raw_prefix(&source, &node, 550, Default::default()).unwrap()
             .unwrap();
     let (values, _) = volas_directive::exec::replay_in_budget(&source, &node, &point, source.height(), 0, &mut volas_core::MemoryBudget::host_default()).unwrap().unwrap();
     assert_eq!(values.len(), 30);
@@ -928,7 +951,7 @@ fn a_directive_cannot_emit_rounded_absolute_extremum_positions() {
         let node = parse(text).unwrap();
         assert!(
             matches!(
-                volas_directive::PreparedCache::prepare(&frame, &node, text, 0, Default::default()),
+                volas_directive::PreparedCache::prepare_in(&frame, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default()),
                 Err(volas_core::VolasError::Overflow(_))
             ),
             "{text}"

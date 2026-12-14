@@ -6,8 +6,8 @@ fn check_terminal_replay_cost(text: &str, start: usize) {
     let mut frame = crate::live::LiveFrame::new(DataFrame::new(vec!["close".into(), "p".into()],
         vec![Column::f64((0..800).map(|x| 10. + f64::from(x).sin()).collect()),
              Column::f64(vec![2.; 800])], None).unwrap()).unwrap();
-    crate::frame_runtime::PreparedCache::prepare(&frame, &node, text, 0, Default::default())
-        .unwrap().publish(&mut frame).unwrap();
+    crate::frame_runtime::PreparedCache::prepare_in(&frame, &node, text, 0, Default::default(), &mut volas_core::MemoryBudget::host_default())
+        .unwrap().publish_in(&mut frame, &mut volas_core::MemoryBudget::host_default()).unwrap();
 
     let slice = frame.slice_rows(start, 700).unwrap();
     let work = BOUNDARY_ADVANCES.replace(0);

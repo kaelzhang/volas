@@ -1,4 +1,4 @@
-"""Systematic audit — timezones (tz): tz_localize / tz_convert / .tz.
+"""Timezone localization, conversion, and timezone metadata.
 
 A tz-aware frame must be distinguishable from a naive one, and the round-trip
 localize -> convert must carry the zone faithfully.

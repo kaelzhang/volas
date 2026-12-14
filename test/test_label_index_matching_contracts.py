@@ -1,4 +1,4 @@
-"""Systematic audit — the I-axis (index) census.
+"""Label matching across index types, duplicate labels, and partial datetime keys.
 
 Label matching via .loc across index kinds (str / int64 / datetime), and the
 high-risk index shapes (missing label, duplicate label, datetime partial-string).

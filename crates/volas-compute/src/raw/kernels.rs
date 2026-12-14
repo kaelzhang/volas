@@ -18,7 +18,6 @@ use volas_numeric::wide::{Wide, WideSum};
 pub(crate) mod clock;
 mod extrema;
 mod sma;
-pub(crate) use dispersion::{certified_absolute_deviations, checked_absolute_deviations};
 pub(crate) use extrema::{
     canonical_zero, flat_run_length, rolling_max_in, rolling_max_min_in, rolling_min_in,
     SlidingExtrema,

@@ -1,4 +1,4 @@
-"""Systematic audit — missingness (na-mask): isna / notna.
+"""Missing-value detection and the isna and notna masks.
 
 isna is the NA *oracle* the rest of the audit leans on, so it must detect every
 missing form — validity-NA, in-band float NaN, datetime NaT — while treating
@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 # the NA mask each (d, n) fixture is built to carry.
 _MASK = {

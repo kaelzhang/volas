@@ -247,7 +247,7 @@ impl RingHarness {
         slots: &[Scalar],
         clock: Clock,
     ) -> Result<Option<Scalar>> {
-        let next_words = codec.max_state_words()?;
+        let next_words = codec.state_words_for_prefix(usize::MAX)?;
         let ring = self.ensure_ring(codec, layouts)?;
         let resident = ring.allocated_bytes();
         let outcome = {
@@ -305,7 +305,7 @@ fn assert_scalar(got: Result<Option<Scalar>>, expected: Option<f64>) {
 
 fn layouts(codec: &IndicatorCodec) -> Vec<RingLayout> {
     let mut layouts = vec![RingLayout::default(); codec.ring_node_count().unwrap()];
-    codec.ring_layouts(&mut layouts).unwrap();
+    codec.ring_layouts_for_prefix(usize::MAX, &mut layouts).unwrap();
     layouts
 }
 

@@ -507,7 +507,7 @@ impl Column {
         let mut scope = budget.scope();
         let mut admitted = plan.admit(&mut scope)?;
         let slot = admitted.slot(0);
-        let output = self.interpolate_admitted(admitted.plan_mut(), slot)?;
+        let output = self.interpolate_admitted(admitted.plan_mut(), slot, &scope)?;
         admitted.finish();
         scope.commit();
         Ok(output)
@@ -515,19 +515,27 @@ impl Column {
 
     /// Interpolate into storage admitted by a cumulative column plan.
     #[doc(hidden)]
-    pub fn interpolate_admitted(&self, admitted: &mut crate::AdmittedPlan, slot: crate::PlanSlot) -> Result<Column> {
+    pub fn interpolate_admitted(
+        &self,
+        admitted: &mut crate::AdmittedPlan,
+        slot: crate::PlanSlot,
+        budget: &crate::MemoryBudget,
+    ) -> Result<Column> {
         self.require_numeric()?;
         self.check_f64_domain("interpolate")?;
         let mut out = admitted.alloc_vec(slot, self.len())?;
         out.extend((0..self.len()).map(|i| if self.is_valid_in_bounds(i) { self.get_f64(i) } else { 0.0 }));
+        let spill = volas_numeric::SpillBudget::new(budget.remaining());
         let mut previous = None;
         for i in 0..out.len() {
             if self.is_valid_in_bounds(i) {
                 if let Some(left) = previous {
                     if i > left + 1 {
                         let (a, b) = (out[left], out[i]);
-                        volas_numeric::quotient::interpolate_linear_gap(a, b, &mut out[left + 1..i], None)
-                            .map_err(|_| crate::VolasError::Memory("cannot reserve linear interpolation recovery".into()))?;
+                        volas_numeric::quotient::interpolate_linear_gap(
+                            a, b, &mut out[left + 1..i], Some(&spill),
+                        )
+                        .map_err(|_| budget.spill_over_budget(self.len(), "linear interpolation recovery"))?;
                     }
                 }
                 previous = Some(i);

@@ -3,11 +3,15 @@
 #[path = "support/checkpoints.rs"]
 mod checkpoints;
 
+#[path = "support/session.rs"]
+mod session;
+
 use std::ops::Range;
 
 use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
-use volas_directive::{exec::{execute, execute_resume, execute_with_states_and_anchors}, live::{Checkpoint, LiveFrame}, parse};
-use volas_directive::exec::{capture, checkpoint_key, replay_in_budget};
+use volas_directive::{exec::{execute, execute_resume, execute_with_states_and_anchors_in}, live::{Checkpoint, LiveFrame}, parse};
+use volas_directive::exec::{checkpoint_key, replay_in_budget};
+use session::capture;
 
 fn resume(df: &DataFrame, node: &volas_directive::Ast, point: &Checkpoint, rows: Range<usize>) -> Result<Option<(Column, Checkpoint)>> {
     execute_resume(df, node, point, rows, 0, Default::default(), &mut MemoryBudget::host_default())
@@ -97,14 +101,14 @@ fn a_chain_declines_an_impossible_retained_span() {
     let state = capture(&df, &node, 30, Default::default()).unwrap().unwrap();
     let mut words = state.state.as_deref().unwrap().to_vec();
     words[0] = f64::INFINITY;
-    let malformed = Checkpoint::with_state(state.binding().clone(), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let malformed = Checkpoint::with_state_in(state.binding().clone(), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(resume(&df, &node, &malformed, 30..60).unwrap().is_none());
 }
 
 #[test]
 fn an_empty_history_has_no_terminal_states() {
     let df = frame().slice_data(0, 0).unwrap();
-    let (values, after, before, _) = execute_with_states_and_anchors(&df, &parse("ema:3").unwrap(), Default::default()).unwrap();
+    let (values, after, before, _) = execute_with_states_and_anchors_in(&df, &parse("ema:3").unwrap(), Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!(values.len(), 0);
     assert!(after.is_none() && before.is_none());
 }
@@ -150,7 +154,7 @@ fn cog_resume_declines_a_foreign_node_header() {
     let live = LiveFrame::new(df.clone()).unwrap();
     let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
     let binding = live.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
-    let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
     assert_eq!(point.state.as_deref().unwrap(), &words);
 }
@@ -163,6 +167,6 @@ fn batch_resume_checks_command_header_even_for_a_shorter_valid_kernel_tail() {
     let words = [7., 2., 1., 2., 3., 0., 0., 0., 0., 0., 0., 2., 0., 10., 20., 0., 0., 0.];
     let key = checkpoint_key(&node, |name| df.column(name).ok().map(Column::dtype)).unwrap();
     let binding = live.checkpoint_binding(key, Default::default(), 0, 2).unwrap();
-    let point = Checkpoint::with_state(binding, volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap()).unwrap();
+    let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(words.to_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(resume(&df, &node, &point, 2..3).unwrap().is_none());
 }

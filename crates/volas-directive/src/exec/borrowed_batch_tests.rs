@@ -88,8 +88,8 @@ fn borrowed_batch_requires_dense_bounded_raw_f64() {
     let mut df = crate::live::LiveFrame::new(frame(Column::f64(vec![1.0, 2.0, 4.0]))).unwrap();
     let options = IndicatorOptions::default();
     let cached = parse("close").unwrap();
-    crate::frame_runtime::PreparedCache::prepare(&df, &cached, "cached", 0, options)
-        .unwrap().publish(&mut df).unwrap();
+    crate::frame_runtime::PreparedCache::prepare_in(&df, &cached, "cached", 0, options, &mut volas_core::MemoryBudget::host_default())
+        .unwrap().publish_in(&mut df, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let node = parse("sum:2@cached").unwrap();
     let bound = crate::bind_frame(&node, &|name| df.frame().has_column(name)).unwrap();
     let ws = MemoryBudget::host_default().workspace("test");

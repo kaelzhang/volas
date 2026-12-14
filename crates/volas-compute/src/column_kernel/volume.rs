@@ -2,7 +2,7 @@ use volas_core::materialization::AdmittedWorkspace;
 use volas_core::{NanPolicy, Result};
 use crate::IndicatorOptions;
 use volas_numeric::scale::{ScaledState, Total};
-use volas_numeric::{wide::Wide, SpillBudget};
+use volas_numeric::wide::Wide;
 
 use crate::column_kernel::row_input::{IndicatorCursor, RowInput};
 use crate::raw::indicators::group_a::{index_advance, pvt_add};
@@ -290,6 +290,6 @@ fn flow(
     if values.iter().any(|value| value.is_infinite()) {
         return Ok(Some(ieee()));
     }
-    let spill = SpillBudget::new(workspace.remaining_for(1, 0).unwrap_or(0));
+    let spill = crate::admission::admit_wide_spill(1, workspace, 0)?;
     money_flow_volume_in(values, workspace, || Ok(&spill)).map(Some)
 }

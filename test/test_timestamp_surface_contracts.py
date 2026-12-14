@@ -1,4 +1,4 @@
-"""Audit the Timestamp surface and datetime input categories against pandas.
+"""Timestamp methods and datetime input categories checked against pandas.
 
 Every pandas Timestamp member absent from volas has an explicit disposition.
 Construction and timezone arguments use the shared value-category fixtures
@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 
 import volas
-from . import audit_irep as I
+from . import input_categories as I
 
 _pub = lambda o: {n for n in dir(o) if not n.startswith("_")}
 

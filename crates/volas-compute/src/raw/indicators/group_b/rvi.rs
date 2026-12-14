@@ -16,10 +16,8 @@ pub fn relative_vigor_pass(
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    let _ = origin;
     relative_vigor_pass_with(open, high, low, close, n, false, workspace)
 }
 
@@ -247,10 +245,8 @@ pub fn relative_vigor_signal_pass(
     low: &[f64],
     close: &[f64],
     n: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> volas_core::Result<Vec<f64>> {
-    let _ = origin;
     relative_vigor_signal_pass_with(open, high, low, close, n, false, workspace)
 }
 

@@ -243,7 +243,7 @@ fn coppock_step_from(
         }
     };
     let mut staged = [0.0; WMA_STATE];
-    let budget = volas_numeric::SpillBudget::new(workspace.remaining_for(1, live)?);
+    let budget = crate::admission::admit_wide_spill(1, workspace, live)?;
     let value = wma_row_in(w, row, &sum, state, &mut staged, Some(&budget))
         .map_err(|_| crate::admission::spill_error(workspace, "weighted moving average recovery"))?;
     let Some(value) = value else {

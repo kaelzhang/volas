@@ -1,5 +1,8 @@
 //! Regression tests for live frame history restarts, compaction, binding, and service operations.
 
+#[path = "support/session.rs"]
+mod session;
+
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, DataFrame, DType, MemoryBudget, NanPolicy, Validity};
 use volas_directive::{
@@ -38,9 +41,9 @@ fn restart_history_clears_stale_first_present_before_origin() {
     let mut live = LiveFrame::new(close_df(&values)).unwrap();
     let options = IndicatorOptions::default();
     let ast = bind_frame(&parse("ema:5").unwrap(), &|c| live.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&live, &ast, "ema:5", 0, options)
+    PreparedCache::prepare_in(&live, &ast, "ema:5", 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut live)
+        .publish_in(&mut live, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     let mut budget = MemoryBudget::host_default();
@@ -88,9 +91,9 @@ fn compact_to_smaller_than_resume_reach_preserves_replay_after_write() {
     let options = IndicatorOptions::default();
     let expr = "ema:2@(ma:5)";
     let ast = bind_frame(&parse(expr).unwrap(), &|c| live.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&live, &ast, expr, 0, options)
+    PreparedCache::prepare_in(&live, &ast, expr, 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut live)
+        .publish_in(&mut live, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut budget = MemoryBudget::host_default();
     live.install_window(WindowState::new(10, 10).unwrap(), &mut budget)
@@ -143,12 +146,13 @@ fn rank_window_context_follows_nan_policy_under_observations() {
     };
     let mut live_omit = LiveFrame::new(DataFrame::new(vec!["close".into()], vec![raw.clone()], None).unwrap()).unwrap();
     let ast = bind_frame(&parse("rank:3").unwrap(), &|c| live_omit.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&live_omit, &ast, "rank:3", 0, omit).unwrap().publish(&mut live_omit).unwrap();
+    PreparedCache::prepare_in(&live_omit, &ast, "rank:3", 0, omit, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut live_omit, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::host_default();
     live_omit.compact_to(3, &mut budget).unwrap();
     live_omit.set_data_column_in("close", Column::f64(vec![2.0, f64::NAN, 4.0]), 2, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let err = live_omit.refresh_cached(None, &mut budget).unwrap_err();
-    assert!(matches!(err, volas_core::VolasError::Shape(_)), "expected Shape error under Omit, got {err}");
+    live_omit.refresh_cached(None, &mut budget).unwrap();
+    // The complete discarded prefix was missing, so it cannot supply the third observation.
+    assert_eq!(col_opts(live_omit.frame().column("rank:3").unwrap()), vec![None; 3]);
 
     // Under Propagate + Observations, NaN counts as an observation so exact recompute succeeds.
     let df = DataFrame::new(vec!["close".into()], vec![raw], None).unwrap();
@@ -159,9 +163,9 @@ fn rank_window_context_follows_nan_policy_under_observations() {
     };
     let mut live = LiveFrame::new(df).unwrap();
     let ast = bind_frame(&parse("rank:3").unwrap(), &|c| live.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&live, &ast, "rank:3", 0, options)
+    PreparedCache::prepare_in(&live, &ast, "rank:3", 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut live)
+        .publish_in(&mut live, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
 
     live.compact_to(3, &mut budget).unwrap();
@@ -202,11 +206,42 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
     let options = IndicatorOptions::default();
     let expr = "ema:2@(ma:200)";
     let ast = bind_frame(&parse(expr).unwrap(), &|c| base.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&base, &ast, expr, 0, options)
+    let mut budget = MemoryBudget::host_default();
+    PreparedCache::prepare_in(&base, &ast, expr, 0, options, &mut budget)
         .unwrap()
-        .publish(&mut base)
+        .publish_in(&mut base, &mut budget)
         .unwrap();
+    assert!(base.computed_state_binding(expr, false).is_some());
+    assert!(base.computed_state_binding(expr, true).is_some());
+    assert!(base.computed_resume_state(expr).is_some());
 
+    assert_compaction_cap_and_rollback(&base, expr);
+}
+
+#[test]
+fn compact_to_admits_a_checkpoint_staged_without_live_endpoints() {
+    let values: Vec<f64> = (1..=500).map(|i| i as f64).collect();
+    let mut base = LiveFrame::new(close_df(&values)).unwrap();
+    let options = IndicatorOptions::default();
+    let expr = "ema:2@(ma:200)";
+    let ast = bind_frame(&parse(expr).unwrap(), &|c| base.frame().has_column(c)).unwrap();
+    let binding_key = volas_directive::exec::checkpoint_key(&ast, |name| {
+        base.frame().column(name).ok().map(Column::dtype)
+    }).unwrap();
+    let values = execute(base.frame(), &ast, options).unwrap();
+    let source_binding = base.checkpoint_binding(binding_key.clone(), options, 0, base.height()).unwrap();
+    let reach = volas_directive::lookback::reach(&ast);
+    // Compaction must stage the checkpoint itself, with no independent live
+    // endpoint consuming part of the replay allowance.
+    base.publish_computed_in(expr, CachePublication::Install {
+        values, directive: ast, reach, states: [None, None], anchors: Vec::new(),
+        options, binding_key, source_binding: Some(source_binding),
+    }, &mut MemoryBudget::host_default()).unwrap();
+
+    assert_compaction_cap_and_rollback(&base, expr);
+}
+
+fn assert_compaction_cap_and_rollback(base: &LiveFrame, expr: &str) {
     let keep = 250;
     let mut lo = 0_u64;
     let mut hi = 512 * 1024_u64;
@@ -225,7 +260,7 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
     // Failure at min_cap - 1 must leave budget.committed() completely unchanged.
     let mut fail_probe = base.try_clone(&mut MemoryBudget::host_default()).unwrap();
     let mut fail_budget = MemoryBudget::with_cap(Some(min_cap - 1));
-    assert!(fail_probe.compact_to(keep, &mut fail_budget).is_err());
+    let refusal = fail_probe.compact_to(keep, &mut fail_budget).unwrap_err();
     assert_eq!(
         fail_budget.committed(),
         0,
@@ -244,12 +279,10 @@ fn compact_to_does_not_double_charge_staged_checkpoint_and_rolls_back_on_failure
         .iter()
         .map(|(_, c)| c.allocated_bytes())
         .sum::<u128>();
-    // Baseline double-charged peak for ema:2@(ma:200) compact_to(250) was 73584;
-    // eliminating the duplicate transient charge on staged checkpoints/anchors drops min_cap
-    // by at least the staged checkpoint payload (~1.6 KiB+).
+    // The admitted peak must fit within the replay allowance at this cut.
     assert!(
         min_cap < 72_000,
-        "compact_to min_cap ({min_cap}) still reflects double-charged staged checkpoint (committed={committed}, cp_raw={cp_bytes})"
+        "compact_to min_cap ({min_cap}) still reflects double-charged staged checkpoint (committed={committed}, cp_raw={cp_bytes}): {refusal}"
     );
 }
 
@@ -259,9 +292,9 @@ fn continuation_rejects_first_present_before_since() {
     let mut live = LiveFrame::new(close_df(&values)).unwrap();
     let options = IndicatorOptions::default();
     let ast = bind_frame(&parse("ema:5").unwrap(), &|c| live.frame().has_column(c)).unwrap();
-    PreparedCache::prepare(&live, &ast, "ema:5", 0, options)
+    PreparedCache::prepare_in(&live, &ast, "ema:5", 0, options, &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut live)
+        .publish_in(&mut live, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     let mut budget = MemoryBudget::host_default();
     live.compact_to(10, &mut budget).unwrap();
@@ -349,7 +382,7 @@ fn zero_row_resume_cloning_state_checkpoint_obeys_caller_budget() {
     let df = close_df(&[10.0, 12.0, 11.0, 13.0, 14.0, 15.0, 16.0, 17.0]);
     let options = IndicatorOptions::default();
     let node = parse("ema:3").unwrap();
-    let cp = volas_directive::exec::capture(&df, &node, 8, options)
+    let cp = session::capture(&df, &node, 8, options)
         .unwrap()
         .unwrap();
     assert!(cp.state.is_some());

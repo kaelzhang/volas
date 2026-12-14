@@ -285,15 +285,7 @@ impl PyDataFrame {
     /// A copy of the frame — preserving the cached directive columns / cursor and
     /// (for a tf-aware frame) the cumulation state, so the copy keeps folding.
     pub(crate) fn copy(&self) -> PyResult<PyDataFrame> {
-        let mut budget = volas_core::MemoryBudget::host_default();
-        let inner = self.inner.try_clone(&mut budget).map_err(pyerr)?;
-        let tf = self
-            .tf
-            .as_deref()
-            .map(|bar| bar.try_clone(&mut budget).map(Box::new))
-            .transpose()
-            .map_err(pyerr)?;
-        Ok(Self::from_parts(inner, tf))
+        self.copy_in(&mut volas_core::MemoryBudget::host_default())
     }
 
     /// Convert to a `pandas.DataFrame`, keeping the index and its zone.
@@ -672,6 +664,17 @@ impl PyDataFrame {
 }
 
 impl PyDataFrame {
+    pub(crate) fn copy_in(&self, budget: &mut volas_core::MemoryBudget) -> PyResult<Self> {
+        let inner = self.inner.try_clone(budget).map_err(pyerr)?;
+        let tf = self
+            .tf
+            .as_deref()
+            .map(|bar| bar.try_clone(budget).map(Box::new))
+            .transpose()
+            .map_err(pyerr)?;
+        Ok(Self::from_parts(inner, tf))
+    }
+
     /// The NumPy export of the visible rows ([`to_numpy`](Self::to_numpy)) as `dtype`
     /// asks — any NumPy dtype-like: a `to_numpy` spelling, or the descriptor NumPy's
     /// array protocol passes (a subarray dtype kept whole).

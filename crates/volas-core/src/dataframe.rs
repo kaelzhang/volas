@@ -10,6 +10,8 @@ use crate::materialization::MemoryBudget;
 use crate::seeded_hash::SeededHashMap;
 use crate::series::Series;
 
+use admit_prepare::ResidentCapacity;
+
 /// Memory layout mode for [`DataFrame::slice_rows`] and
 /// [`DataFrame::slice_rows_in_budget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,14 +76,72 @@ impl DataFrame {
     #[doc(hidden)]
     pub fn storage_bytes(&self) -> u128 {
         crate::column::capacity::distinct_column_bytes(self.columns.iter(), Column::storage_bytes)
-            .saturating_add(crate::materialization::index_storage_bytes(&self.index))
+            .saturating_add(self.index.slice_bytes(0, self.index.len()))
     }
 
     /// Capacity of the distinct backing column and index allocations currently held by this frame.
     #[doc(hidden)]
     pub fn allocated_bytes(&self) -> u128 {
-        crate::column::capacity::distinct_column_bytes(self.columns.iter(), Column::allocated_bytes)
-            .saturating_add(crate::materialization::index_allocated_bytes(&self.index))
+        Self::allocated_storage_bytes(&self.columns, Some(self.index.as_ref()))
+    }
+
+    #[doc(hidden)]
+    pub fn allocated_storage_bytes<'a>(
+        columns: impl IntoIterator<Item = &'a Column>,
+        index: Option<&crate::Index>,
+    ) -> u128 {
+        let mut capacity = ResidentCapacity::default();
+        for col in columns {
+            col.visit_resident_allocations(|id, bytes| capacity.add(id, bytes));
+        }
+        if let Some(index) = index {
+            index.visit_resident_allocations(|id, bytes| capacity.add(id, bytes));
+        }
+        capacity.total
+    }
+
+    /// Backing capacity after appending validated incoming rows, optionally
+    /// replacing the last row with the first incoming row.
+    #[doc(hidden)]
+    pub fn allocated_bytes_after_growth(&self, incoming: &DataFrame, replaces_last: bool) -> Result<u128> {
+        self.row_growth_capacity(incoming, replaces_last, false)
+    }
+
+    /// Peak backing capacity while preparing the same row mutation.
+    #[doc(hidden)]
+    pub fn growth_peak_bytes(&self, incoming: &DataFrame, replaces_last: bool) -> Result<u128> {
+        self.row_growth_capacity(incoming, replaces_last, true)
+    }
+
+    fn row_growth_capacity(&self, incoming: &DataFrame, replaces_last: bool, peak: bool) -> Result<u128> {
+        let added = incoming.height.saturating_sub(usize::from(replaces_last));
+        let replaces = replaces_last && incoming.height != 0 && self.height != 0;
+        let role = "frame row growth";
+        let len = self.height.checked_add(added)
+            .ok_or_else(|| crate::materialization::capacity_overflow(role))?;
+        crate::index::admit_rows(len)?;
+        let mut capacity = ResidentCapacity::default();
+        let mut add = |id, current, grown: Option<u128>| {
+            if peak || grown.is_none() {
+                capacity.add(id, current);
+            }
+            capacity.total += grown.unwrap_or(0);
+        };
+        let leads = self.leads_with(incoming);
+        for (pos, col) in self.columns.iter().enumerate() {
+            if added == 0 && !replaces {
+                col.visit_resident_allocations(|id, bytes| add(id, bytes, None));
+            } else {
+                let source = Self::source_of(&self.names[pos], pos, incoming, leads)
+                    .map(|j| &incoming.columns[j]);
+                col.visit_frame_growth(added, source, replaces, peak, &mut add)?;
+            }
+        }
+        self.index.visit_frame_growth(
+            incoming.index(), added, replaces, Arc::strong_count(&self.index) > 1,
+            |id, current, grown| add(id, current, (grown > 0).then_some(grown)),
+        )?;
+        Ok(capacity.total)
     }
 }
 
@@ -307,9 +367,9 @@ impl DataFrame {
     /// Overwrite rows `[from, from + tail.len())` of column `pos` with `tail`,
     /// preserving frame height and layout invariants.
     #[doc(hidden)]
-    pub fn write_column_rows(&mut self, pos: usize, from: usize, tail: &Column) -> Result<()> {
+    pub fn write_column_rows(&mut self, pos: usize, from: usize, tail: &Column, budget: &MemoryBudget) -> Result<()> {
         crate::bounds::check_pos(pos, self.columns.len(), "column position")?;
-        self.columns[pos].write_rows(from, tail)?;
+        self.columns[pos].write_rows(from, tail, budget)?;
         #[cfg(debug_assertions)]
         self.debug_check();
         Ok(())
@@ -786,12 +846,15 @@ mod tests_cells;
 #[cfg(test)]
 mod tests_derive;
 #[cfg(test)]
+#[path = "../tests/support/replacement_row.rs"]
+mod replacement_row;
+#[cfg(test)]
 mod tests_nan_fact;
 #[cfg(test)]
 mod tests_reduce;
 
 #[cfg(test)]
-mod tests_budget_regressions {
+mod tests_row_duplicate_admission {
     use super::*;
 
     #[test]
@@ -879,8 +942,8 @@ mod tests_budget_regressions {
             None,
         )
         .unwrap();
-        assert!(df.write_column_rows(1, 0, &Column::f64(vec![9.0])).is_err());
-        df.write_column_rows(0, 1, &Column::f64(vec![20.0, 30.0]))
+        assert!(df.write_column_rows(1, 0, &Column::f64(vec![9.0]), &crate::MemoryBudget::host_default()).is_err());
+        df.write_column_rows(0, 1, &Column::f64(vec![20.0, 30.0]), &crate::MemoryBudget::host_default())
             .unwrap();
         assert_eq!(df.columns()[0].to_f64_vec().unwrap(), vec![1.0, 20.0, 30.0]);
 

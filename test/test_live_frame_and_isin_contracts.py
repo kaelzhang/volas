@@ -1,4 +1,4 @@
-"""Python contracts for repr truncation, pickle widening, isin, fill_into strides, and interop."""
+"""Live frame state, membership filtering, fill operations, and interop."""
 
 from collections import deque
 import pickle
@@ -343,6 +343,7 @@ def test_isin_accepts_sets_and_rejects_generators_and_dict_views():
     assert s_i64.isin({1, 3}).to_list() == [True, False, True, False]
     assert df_i64.isin({1, 3})["x"].to_list() == [True, False, True, False]
     assert s_i64.isin(frozenset([2, None])).to_list() == [False, True, False, True]
+    assert df_i64.isin(frozenset([2, None]))["x"].to_list() == [False, True, False, True]
     assert s_i64.isin(set()).to_list() == [False, False, False, False]
     assert s_i64.isin(frozenset()).to_list() == [False, False, False, False]
     assert s_f64.isin({2**63, None}).to_list() == [False, True, True]
@@ -360,6 +361,8 @@ def test_isin_accepts_sets_and_rejects_generators_and_dict_views():
         mapping.values(),
         mapping.items(),
         mapping,
+        DataFrame({"x": [1, 3]}),
+        pd.DataFrame({"x": [1, 3]}),
         "12",
         1,
     ]

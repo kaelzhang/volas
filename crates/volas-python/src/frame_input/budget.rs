@@ -515,6 +515,19 @@ pub(crate) trait ColumnPlan: Sized {
         column_name: Option<&str>,
     ) -> PyResult<Column>;
 
+    /// Build using the headroom left by the enclosing operation.
+    fn build_in_budget(
+        self,
+        budget: &volas_core::MemoryBudget,
+        column_name: Option<&str>,
+        role: &'static str,
+    ) -> PyResult<Column> {
+        let price = self.budget();
+        budget.check_transient(price.rows, price.peak, role).map_err(pyerr)?;
+        let workspace = budget.workspace(role).sub_budget(price.rows, 0).map_err(pyerr)?;
+        self.build(workspace, column_name)
+    }
+
     /// Build the column: every allocation from a planned source first checks that the
     /// source still has the extent it was admitted at.
     fn build(

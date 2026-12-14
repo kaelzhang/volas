@@ -41,13 +41,15 @@ fn assert_bits_eq(label: &str, actual: &[f64], expected: &[f64]) {
 }
 
 #[test]
-fn dense_squeeze_momentum_retains_the_periodic_anchor_bits() {
+fn dense_squeeze_momentum_rounds_the_exact_fit_of_midpoint_residuals() {
     let close: Vec<_> = (0..12).map(|row| 100.0 + f64::from(row * 11 % 17) * 0.125).collect();
     let high: Vec<_> = close.iter().map(|value| value + 1.0).collect();
     let low: Vec<_> = close.iter().map(|value| value - 1.0).collect();
     let out = super::ttm_squeeze_momentum_f64(&high, &low, &close, 3, 0);
+    // The three-point endpoint fit uses weights -1/6, 1/3 and 5/6.
+    // Substituting the exact midpoint and mean gives 55/288 and 59/192.
     assert_eq!(out[4].to_bits(), 0x3fc8_71c7_1c71_c71c);
-    assert_eq!(out[7].to_bits(), 0x3fd3_aaaa_aaaa_aaac);
+    assert_eq!(out[7].to_bits(), 0x3fd3_aaaa_aaaa_aaab);
 }
 
 #[test]
@@ -162,7 +164,7 @@ fn cci_avoids_typical_price_rounding_distortion_on_narrow_and_extreme_ranges() {
     let close = [1.0, 1.0, 1.0, 1.0 + u];
 
     let full = cci_prod(&high, &low, &close, 3, 0);
-    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &crate::raw::codec_test_support::workspace()).unwrap();
+    let bounded = ind::cci_pass_with(&high, &low, &close, 3, true, &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[0].is_nan() && full[1].is_nan());
     assert_eq!(full[2], 100.0);
     assert_eq!(full[3], 100.0);
@@ -280,7 +282,7 @@ fn emv_avoids_midpoint_rounding_before_bar_to_bar_difference() {
     let want2 = 1e8 * u * u;
 
     let full = emv_prod(&high, &low, &volume, 1, 0);
-    let banded = ind::emv_pass_with(&high, &low, &volume, 1, 0, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
+    let banded = ind::emv_pass_with(&high, &low, &volume, 1, Some(InputFact::WithinBand), &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[0].is_nan());
     assert!((full[1] - want1).abs() <= want1 * 1e-14, "bar1 got={} want={want1}", full[1]);
     assert!((full[2] - want2).abs() <= want2 * 1e-14, "bar2 got={} want={want2}", full[2]);
@@ -493,7 +495,7 @@ fn cci_wide_window_near_zero_last_deviation_avoids_sign_flip_and_zeroing() {
         0,
     );
     let full = cci_prod(&high, &low, &close, 3, 0);
-    let bounded = ind::cci_pass_with(&high, &low, &close, 3, 0, true, &crate::raw::codec_test_support::workspace()).unwrap();
+    let bounded = ind::cci_pass_with(&high, &low, &close, 3, true, &crate::raw::codec_test_support::workspace()).unwrap();
     assert!(full[2] < 0.0, "expected negative CCI, got {}", full[2]);
     assert_eq!(full[2].to_bits(), ctrl[2].to_bits());
     assert_bits_eq("cci sign-flip bounded vs full", &bounded, &full);

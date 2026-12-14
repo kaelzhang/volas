@@ -37,10 +37,14 @@ INTERNAL_REFERENCE = re.compile(
           | (?i:test)[_-]review[_-]                                                              # test_review_*
           | (?i:ledger)[_-][a-z]\d+(?![A-Za-z0-9])                                               # ledger_b6 (allows test/harness/ledger.py)
           | (?i:ex)[_-]fixes(?![A-Za-z0-9])                                                      # test_ex_fixes
-          | (?i:test)[_-]audit[_-][a-z0-9_-]+\.(?:py|rs)(?![A-Za-z0-9])                          # test_audit_*.py / .rs
-          | (?i:[a-z0-9_-]+[_-](?:regressions|followups|residuals))\.(?:py|rs)(?![A-Za-z0-9])    # *_regressions / *_followups / *_residuals
+          | (?i:(?:test[_-])?audit[_-][a-z0-9_-]+\.(?:py|rs))(?!\w)
+          | (?i:[a-z0-9_-]+[_-](?:defects|followups|residuals))\.(?:py|rs)(?!\w)
+          | (?i:(?:[a-z0-9_-]*[_-])?(?<!linear[_-])regressions?(?:[_-][a-z0-9_-]+)?\.(?:py|rs))(?!\w)
+          | (?i:test[_-](?:[a-z0-9_-]+[_-]defects|python[_-](?:io[_-][a-z0-9_-]+|frame[_-]and[_-]isin[_-]contracts)))(?![\w-])
           | (?i:(?:test[_-])?consolidation[_-]contracts)\.(?:py|rs)(?![A-Za-z0-9])               # test_consolidation_contracts.py
       )
+    | \bmod[ \t]+(?:r\#)?(?:[A-Za-z0-9_]*_)?(?<!linear_)regress\w*\b
+    | (?i:\bsystematic[ \t]+audit\b)
     | (?<!\bconst\s)\bfn\s+p\d+_                                                                 # Rust test fn p1_* (allows non-test p1 and const fn p2_req)
     """,
     re.VERBOSE,
@@ -148,6 +152,18 @@ def test_public_source_and_docs_have_no_private_tracking_references():
         "mod ledger_b6_tests {",
         "test/test_ex_fixes.py",
         "test/test_audit_astype.py",
+        "test/audit_dims.py",
+        "test/fixtures/audit_order.rs",
+        "crates/volas-time/src/cumulate_regression_tests.rs",
+        "crates/volas-core/tests/materialization_regression.rs",
+        "mod tests_budget_regressions {",
+        "mod tests_budget_regress;",
+        "test/test_harness_defects.py",
+        "test_harness_defects",
+        "crates/volas-time/tests/fold_defects.rs",
+        "test/test_python_io_correctness_edges.py",
+        "test/test_python_frame_and_isin_contracts.py",
+        '"""Systematic audit of column constructors."""',
         "test/test_long_harness_regressions.py",
         "crates/volas-core/tests/materialization_regressions.rs",
         "test/test_admission_followups.py",
@@ -171,6 +187,10 @@ def test_internal_reference_rejects_private_process_and_round_names(sample):
         "test/test_round_exact.py",
         "test/harness/ledger.py",
         "linreg_residuals",
+        "linear_regression",
+        "mod linear_regression;",
+        "test/test_linear_regression_contracts.py",
+        "scripts/audit_harness.sh",
         "def test_audit_shell_initializes_owned_inputs(tmp_path, mode):",
         "test/test_astype_contracts.py",
         "test/test_domain_rule_contracts.py",
@@ -178,6 +198,30 @@ def test_internal_reference_rejects_private_process_and_round_names(sample):
 )
 def test_internal_reference_allows_ordinary_domain_and_math_identifiers(sample):
     assert INTERNAL_REFERENCE.search(sample) is None, f"unexpected INTERNAL_REFERENCE match on {sample!r}"
+
+
+def test_wording_scan_checks_test_and_fixture_sources(tmp_path):
+    files = {
+        "Makefile": "\tbash scripts/audit_harness.sh\n",
+        "test/fixtures/audit_order.rs": "mod tests_budget_regressions;\n",
+        "test/fixtures/disassembly.txt": "Systematic audit\n",
+        "test/fixtures/host_cap.c": "/* Systematic audit */\n",
+        "test/test_window_contracts.py": '"""Systematic audit of windows."""\n',
+    }
+    for name, content in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    assert _wording_findings(tmp_path, list(files)) == (
+        5,
+        [
+            "test/fixtures/audit_order.rs",
+            "test/fixtures/audit_order.rs:1: mod tests_budget_regressions;",
+            "test/fixtures/host_cap.c:1: /* Systematic audit */",
+            'test/test_window_contracts.py:1: """Systematic audit of windows."""',
+        ],
+    )
 
 
 @pytest.mark.parametrize(("name", "heading"), [("README.md", "License"), ("README.zh-CN.md", "许可证")])

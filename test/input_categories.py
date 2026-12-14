@@ -1,10 +1,7 @@
-"""Value-category taxonomy for the per-parameter census.
+"""Shared input categories for constructor and scalar operand tests.
 
-"All categories" of a parameter is *defined here* — the one hand-authored piece
-of the generated-completeness method, deliberately small, reused across APIs
-(Timestamp / to_datetime / column construction / scalar operands), and grown by
-accretion: every newly-discovered category (e.g. `tz=8`) is added once and every
-future sweep covers it automatically.
+Timestamp, to_datetime, column construction, and scalar operands use these
+cases to cover the same input representations and numeric boundaries.
 """
 
 from __future__ import annotations

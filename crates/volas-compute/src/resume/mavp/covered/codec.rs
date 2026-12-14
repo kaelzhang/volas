@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use volas_core::{BufferKind, DType, ValiditySpec};
+use volas_core::{BufferKind, DType, MaterializationPlan, ValiditySpec};
 
 use super::{
     activity_bytes, grown_capacity, quote_scratch_words, ready, record_words, retained_price_bytes,
@@ -12,7 +12,7 @@ use super::{
 use crate::resume::mavp::Observation;
 use crate::resume::{
     capacity_error, invalid_state, AdmittedWorkspace, Body, Column, IndicatorCodec,
-    IndicatorCursor, IndicatorState, KernelPass, KernelPoints, MaterializationPlan,
+    IndicatorCursor, IndicatorState, KernelPass, KernelPoints,
     Result, StageSpecs, Words,
 };
 

@@ -392,17 +392,7 @@ impl Column {
         Pair::of(self, Operand::Column(other)).map_order_rows(|o| o)
     }
 
-    /// A column of per-column reduction results (a DataFrame `sum` / `min` / …),
-    /// each part `(dtype it contributes, value)`. The column's dtype is the
-    /// supertype of the parts (all int64 → int64, int32 → int32, all bool → bool, any float →
-    /// float), and every value converts to it losslessly: an
-    /// integer past the float's exact range raises. A typed NA becomes a missing result cell.
-    #[doc(hidden)]
-    pub fn from_scalars(parts: &[(DType, Scalar)]) -> Result<Column> {
-        Self::from_scalars_in_budget(parts, &mut MemoryBudget::host_default())
-    }
-
-    /// Budgeted variant of [`Self::from_scalars`], admitting the output column and
+    /// Construct a losslessly promoted column, admitting its output and
     /// optional validity bitmap against `budget` before allocating.
     #[doc(hidden)]
     pub fn from_scalars_in_budget(

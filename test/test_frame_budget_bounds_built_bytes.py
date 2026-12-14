@@ -174,10 +174,9 @@ def test_a_pandas_python_string_series_is_read_from_its_backing_when_built():
         "built 6 {'a': 'str'}\n['bb', 'bb', 'bb', 'bb', 'bb', 'bb']"
     host = _host_memory_bytes()
     filler_rows = (host - SPARE) // 8
-    total = 8 * filler_rows + text_bytes(1000)
     setup = BUDGET.format(filler_rows=filler_rows, setup='col = pd.Series(["x" * 1000] * n, dtype="string[python]")')
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: {total} bytes exceed "
+        f"MemoryError: cannot reserve {N} str values: exceeds "
         f"the host's physical memory of {host} bytes")
 
 
@@ -283,12 +282,9 @@ col = Values()''',
 def test_text_a_conversion_makes_past_the_frame_budget_is_refused_before_it_is_built(source):
     host = _host_memory_bytes()
     filler_rows = (host - SPARE) // 8
-    # The conversion keeps one object slot per row while it builds the string column.
-    committed = 8 * filler_rows + struct.calcsize('P') * N
     setup = BUDGET.format(filler_rows=filler_rows, setup=UNPRICED[source])
-    built = text_bytes(1000)
     assert outcome(setup, 'volas.DataFrame({"a": col, "b": filler})') == (
-        f"MemoryError: cannot reserve {N} str values: {committed + built} bytes exceed "
+        f"MemoryError: cannot reserve {N} str values: exceeds "
         f"the host's physical memory of {host} bytes")
 
 

@@ -368,9 +368,10 @@ impl PyDataFrame {
     /// `df[[...]]` (and the constructor's `columns=`): delegates resolution, caching,
     /// refresh, and projection to [`LiveFrame`].
     pub(crate) fn project(&mut self, list: &[String]) -> PyResult<PyDataFrame> {
-        let mut next = self.copy()?;
-        let data = next.project_staged(list, None)?;
-        let result = next.derive_new_series(data, TfDerivation::Project)?;
+        let mut budget = MemoryBudget::host_default();
+        let mut next = self.copy_in(&mut budget)?;
+        let data = next.project_staged(list, None, &mut budget)?;
+        let result = next.derive_new_series_in(data, TfDerivation::Project, &mut budget)?;
         if let Some(cache) = next.into_projection_cache() {
             self.install_projection_cache(cache);
         }
@@ -390,11 +391,11 @@ impl PyDataFrame {
         &mut self,
         list: &[String],
         options: Option<IndicatorOptions>,
+        budget: &mut MemoryBudget,
     ) -> PyResult<DataFrame> {
-        let mut budget = MemoryBudget::host_default();
         let (projected, mutated) = self
             .inner
-            .project_columns(list, options, &mut budget)
+            .project_columns(list, options, budget)
             .map_err(crate::frame_bounded::format_service_error)?;
         if mutated {
             self.record_write();
@@ -439,6 +440,7 @@ mod tests {
                 volas_time::TimeFrame::from_label("5m").unwrap(),
                 volas_time::AggSpec::ohlcv(),
                 &inner,
+                &mut MemoryBudget::host_default(),
             )
             .unwrap();
             let mut source =

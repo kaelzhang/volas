@@ -1,4 +1,4 @@
-"""Systematic audit — indexing (index): iloc / loc / at / iat / getitem / setitem.
+"""Selection and assignment through iloc, loc, at, iat, and bracket access.
 
 The high-value invariants here are the *container* law (the selection shape
 determines the return type) and the *bounds guard* (V_IDX: out-of-range raises a
@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 
 def _s():

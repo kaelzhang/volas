@@ -139,13 +139,7 @@ impl LiveFrame {
             let (name, col) = prepared.into_values();
             return Ok((CachedColumn::Detached(name, col), false));
         }
-        let (mut next, name) = budget.transient(|scope| -> Result<_> {
-            let mut candidate = self.clone_untracked_in(scope)?;
-            let name = prepared.publish_in(&mut candidate, scope)?;
-            Ok((candidate, name))
-        })?;
-        next.reservation.release();
-        self.commit_staged_candidate(next, budget)?;
+        let name = prepared.publish_in(self, budget)?;
         Ok((CachedColumn::Frame(name), true))
     }
 
@@ -356,15 +350,14 @@ impl LiveFrame {
         empty_next: Option<&DataFrame>,
         budget: &mut MemoryBudget,
     ) -> Result<Box<FormingBar>> {
-        let before = self
-            .frame
-            .height()
-            .checked_sub(1)
-            .map(|last| self.data_slice(last, last + 1))
-            .transpose()?;
-        let mut staged = Box::new(tfs.try_clone(budget)?);
-        staged.follow(before.as_ref(), after, empty_next, budget)?;
-        Ok(staged)
+        budget.transient(|scope| {
+            let before = self.height().checked_sub(1).map(|last| {
+                self.data_frame()?.slice_rows_in_budget(last, last + 1, volas_core::SliceMode::ReadOnly, scope)
+            }).transpose()?;
+            let mut staged = Box::new(tfs.try_clone(scope)?);
+            staged.follow(before.as_ref(), after, empty_next, scope)?;
+            Ok(staged)
+        })
     }
 
     /// Fold incoming fine bars into a time-frame [`LiveFrame`] atomically.
@@ -448,8 +441,6 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         let converts_cached_column = self.is_computed(name);
-        let (col, protected_rows) =
-            budget.transient(|scope| self.prepare_whole_column_in(name, values, scope))?;
         let names = [name];
         let introduced = if converts_cached_column || !self.frame.has_column(name) {
             &names[..]
@@ -457,12 +448,11 @@ impl LiveFrame {
             &[]
         };
         let adds_rows =
-            self.frame.height() == 0 && self.frame.width() == 0 && !col.is_empty();
+            self.frame.height() == 0 && self.frame.width() == 0 && !values.is_empty();
         self.admit_assignment(introduced, adds_rows, tf.is_some())?;
-        let (mut next, staged_tf) = budget.transient(|scope| -> Result<_> {
-            let mut next = self.clone_untracked_in(scope)?;
-            next.set_data_column_in(name, col, protected_rows, scope)?;
-            next.reservation.release();
+        let (next, staged_tf) = self.stage_mutation_in(budget, |next, scope| {
+            let (col, protected_rows) = scope.transient(|prepare| next.prepare_whole_column_in(name, values, prepare))?;
+            next.stage_data_column_in(name, col, protected_rows, scope)?;
             if converts_cached_column {
                 next.prune_window_declarations();
             }
@@ -481,7 +471,9 @@ impl LiveFrame {
                         .frame
                         .height()
                         .checked_sub(1)
-                        .map(|last| next.data_slice(last, last + 1))
+                        .map(|last| next.data_frame()?.slice_rows_in_budget(
+                            last, last + 1, volas_core::SliceMode::ReadOnly, scope,
+                        ))
                         .transpose()?;
                     let empty_next = if next.frame.height() == 0 {
                         Some(next.data_frame()?)
@@ -497,9 +489,8 @@ impl LiveFrame {
                 }
                 None => None,
             };
-            Ok((next, staged_tf))
+            Ok(staged_tf)
         })?;
-        next.reservation.release();
         self.commit_staged_candidate(next, budget)?;
         if let (Some(tfs), Some(staged)) = (tf, staged_tf) {
             *tfs = staged;
@@ -523,21 +514,25 @@ impl LiveFrame {
         let writes: Vec<CellWrite> = writes
             .into_iter()
             .map(|(col, mut rows, values)| {
+                let name = self.frame.names().get(col).ok_or_else(|| {
+                    VolasError::Shape(format!("cell write column {col} is outside the frame"))
+                })?;
                 if !rows.is_empty() {
                     has_rows = true;
-                    let name = self.frame.names()[col].as_str();
                     if self.is_computed(name) {
-                        introduced.push(name);
+                        introduced.push(name.as_str());
                     }
                     if start != 0 {
                         for r in &mut rows {
-                            *r += start;
+                            *r = r.checked_add(start).ok_or_else(|| {
+                                VolasError::Shape("cell write row is outside the frame".into())
+                            })?;
                         }
                     }
                 }
-                CellWrite { col, rows, values }
+                Ok(CellWrite { col, rows, values })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         self.admit_assignment(&introduced, false, tf.is_some())?;
         let converts_cached_columns = !introduced.is_empty();
         if let Some(tfs) = tf {

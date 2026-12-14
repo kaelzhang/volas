@@ -25,7 +25,7 @@ import math
 import pytest
 
 import volas
-from . import audit_dims as A
+from . import matrix_dims as A
 
 
 def _present(s):

@@ -14,6 +14,8 @@ pub use raw::{
     BollLine, CdpLine, IchimokuLine, KdjLine, LinregLine, MikeLine, Momentum, PivotLine,
 };
 
+/// Upper Bollinger band. `origin` is the absolute row index of `close[0]`
+/// and aligns the output and input diagnostics to the source series.
 pub fn boll_upper(
     close: &Column,
     period: usize,
@@ -33,6 +35,7 @@ pub fn boll_upper(
     )
 }
 
+/// Lower Bollinger band. Supply the absolute row index of `close[0]` as `origin`.
 pub fn boll_lower(
     close: &Column,
     period: usize,
@@ -52,6 +55,7 @@ pub fn boll_lower(
     )
 }
 
+/// Bollinger bandwidth. Supply the absolute row index of `close[0]` as `origin`.
 pub fn bbw(
     close: &Column,
     period: usize,
@@ -99,7 +103,10 @@ pub fn hhv_from(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    technical::statistic(data, period, WindowMetric::Max, origin, options, budget)
+    IndicatorCodec::new(
+        IndicatorKernel::WindowReduction { period, reduction: volas_core::Reduction::Max },
+        options,
+    )?.column(&[data], origin, budget)
 }
 
 pub fn llv(
@@ -118,7 +125,10 @@ pub fn llv_from(
     options: IndicatorOptions,
     budget: &mut MemoryBudget,
 ) -> Result<Column> {
-    technical::statistic(data, period, WindowMetric::Min, origin, options, budget)
+    IndicatorCodec::new(
+        IndicatorKernel::WindowReduction { period, reduction: volas_core::Reduction::Min },
+        options,
+    )?.column(&[data], origin, budget)
 }
 
 pub fn midprice(

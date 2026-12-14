@@ -12,7 +12,7 @@ use crate::types::Ast;
 
 mod advance;
 mod compact;
-mod computed;
+pub(crate) mod computed;
 mod derive;
 mod generation;
 mod history;
@@ -81,8 +81,9 @@ pub struct ComputedMeta {
     pub(super) checkpoint_lead_rows: usize,
     pub(super) pending: Option<CheckpointRef>,
     pub(super) anchors: Anchors,
+    pub(super) forked_anchors: bool,
     pub(super) lost: Option<VolasError>,
-    pub(super) first_present: Option<usize>,
+    pub(super) first_present: Option<std::num::NonZeroUsize>,
 }
 
 /// Concrete live frame combining a pure tabular [`DataFrame`] with cached directive
@@ -118,32 +119,6 @@ pub(crate) fn bind_for_live<'a>(frame: &LiveFrame, node: &'a Ast) -> Result<Cow<
 pub(super) fn retention_earliest(held: usize, head: usize) -> usize {
     held.max(head.saturating_sub(ANCHOR_SPACING))
 }
-
-pub(super) fn charge_staged_checkpoint_bytes(
-    checkpoint: Option<&Checkpoint>,
-    anchors: &[Checkpoint],
-    budget: &mut volas_core::BudgetScope<'_>,
-    role: &'static str,
-) -> Result<()> {
-    let mut staged_bytes = checkpoint.map_or(0, crate::exec_resume::history::checkpoint_bytes);
-    if !anchors.is_empty() {
-        staged_bytes = staged_bytes.saturating_add(
-            anchors
-                .iter()
-                .map(crate::exec_resume::history::checkpoint_bytes)
-                .sum::<u128>(),
-        );
-    }
-    if staged_bytes > 0 {
-        budget.charge_persistent(1, staged_bytes, role)?;
-    }
-    Ok(())
-}
-
-type ContinuedColumns = (
-    SeededHashMap<Arc<str>, ComputedMeta>,
-    Vec<(Arc<str>, Vec<Checkpoint>)>,
-);
 
 impl LiveFrame {
     /// Wrap a pure tabular [`DataFrame`] in a fresh [`LiveFrame`].
@@ -196,11 +171,10 @@ impl LiveFrame {
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> u128 {
         let mut total = if let Some(lead) = &self.lead {
-            volas_core::distinct_column_bytes(
+            DataFrame::allocated_storage_bytes(
                 self.frame.columns().iter().chain(lead.columns()),
-                Column::allocated_bytes,
+                Some(self.frame.index().as_ref()),
             )
-            .saturating_add(self.frame.index().allocated_bytes())
             .saturating_add(lead.metadata_bytes())
         } else {
             self.frame.allocated_bytes()
@@ -219,14 +193,6 @@ impl LiveFrame {
         self.reservation.bytes()
     }
 
-    pub(crate) fn source_allocated_bytes(&self) -> u128 {
-        self.source.allocated_bytes()
-    }
-
-    pub(crate) fn computed_retained_bytes(&self, name: &str) -> u128 {
-        self.computed.get(name).map_or(0, ComputedMeta::retained_bytes)
-    }
-
     /// Bytes of this frame's continuation state exclusively charged to `budget`
     /// via RAII `StateShare` credits (never deducting shares inherited from a
     /// live parent via `try_clone` or `slice_rows`).
@@ -237,109 +203,54 @@ impl LiveFrame {
             .fold(0u128, u128::saturating_add)
     }
 
-    /// Resize this live frame's RAII reservation on `budget` to `bytes`
-    /// (excluding `StateShare` bytes already exclusively charged to `budget`).
-    pub(crate) fn try_resize_reservation(
+    /// Admit peak capacity before mutation and settle to the remaining resident buffers.
+    pub(crate) fn with_staged_reservation<T, F>(
         &mut self,
-        budget: &mut MemoryBudget,
-        bytes: u128,
+        budget: &mut volas_core::MemoryBudget,
+        count: usize,
+        peak_bytes: u128,
         role: &'static str,
-    ) -> Result<()> {
-        let owned_state = self.budget_owned_state_bytes(budget);
-        let target = bytes.saturating_sub(owned_state);
-        self.reservation.try_resize(budget, self.height(), target, role)
-    }
-
-    /// Infallibly shrink this live frame's RAII reservation to `bytes` after an
-    /// operation completes or rolls back partially.
-    pub(crate) fn commit_reservation(&mut self, budget: &MemoryBudget, bytes: u128) {
+        op: F,
+    ) -> volas_core::Result<T>
+    where
+        F: FnOnce(&mut Self, &mut volas_core::MemoryBudget) -> volas_core::Result<T>,
+    {
         let owned = self.budget_owned_state_bytes(budget);
-        let target = bytes.saturating_sub(owned);
-        debug_assert!(
-            target <= self.reservation.bytes(),
-            "reservation under-estimated: target {target} > reserved {}",
-            self.reservation.bytes()
-        );
-        self.reservation.shrink_to(target);
-    }
-
-    /// Admit a reservation up to `upper_bytes` on `budget` before running `op`,
-    /// shrinking to exact `retained_bytes()` on `Ok` and restoring the prior
-    /// reservation (including cross-budget reservations) on `Err`.
-    pub(crate) fn with_atomic_reservation<T, F>(
-        &mut self, budget: &mut MemoryBudget, upper_bytes: u128, role: &'static str, op: F,
-    ) -> Result<T>
-    where F: FnOnce(&mut Self, &mut MemoryBudget) -> Result<T> {
-        self.with_atomic_reservation_for(budget, self.height(), upper_bytes, role, op)
-    }
-
-    pub(crate) fn with_atomic_reservation_for<T, F>(
-        &mut self, budget: &mut MemoryBudget, count: usize, upper_bytes: u128, role: &'static str, op: F,
-    ) -> Result<T>
-    where F: FnOnce(&mut Self, &mut MemoryBudget) -> Result<T> {
-        let owned_before = self.budget_owned_state_bytes(budget);
-        let target = upper_bytes.saturating_sub(owned_before);
-        if self.reservation.is_tracked_by(budget) {
-            let prev_bytes = self.reservation.bytes();
-            if target > prev_bytes {
-                self.reservation.try_resize(budget, count, target, role)?;
+        let stage = self.reservation.stage_growth(
+            budget, count, peak_bytes.saturating_sub(owned), role,
+        )?;
+        let resident = self.retained_bytes().saturating_sub(owned);
+        let mut mutation = stage.mutation_budget(budget, resident);
+        match op(self, &mut mutation) {
+            Ok(result) => {
+                let retained = self.retained_bytes();
+                let credited = self.budget_owned_state_bytes(budget);
+                self.reservation.commit_stage(
+                    stage, retained.saturating_sub(credited), count, role,
+                )?;
+                Ok(result)
             }
-            match op(self, budget) {
-                Ok(out) => {
-                    let after = self.retained_bytes();
-                    let owned_after = self.budget_owned_state_bytes(budget);
-                    let final_target = after.saturating_sub(owned_after);
-                    let admitted_total = upper_bytes
-                        .max(prev_bytes.saturating_add(owned_before))
-                        .saturating_add(owned_after.saturating_sub(owned_before));
-                    debug_assert!(
-                        after <= admitted_total,
-                        "reservation under-estimated: after {after} > admitted {admitted_total} (upper {upper_bytes}, prev {prev_bytes}, owned {owned_before}->{owned_after})"
-                    );
-                    if final_target > self.reservation.bytes() {
-                        let _ = self.reservation.try_resize(budget, self.height(), final_target, role);
-                    } else {
-                        self.reservation.shrink_to(final_target);
-                    }
-                    Ok(out)
-                }
-                Err(err) => {
-                    self.reservation.shrink_to(prev_bytes);
-                    Err(err)
-                }
-            }
-        } else {
-            let mut staged = MemoryReservation::try_reserve(budget, count, target, role)?;
-            match op(self, budget) {
-                Ok(out) => {
-                    let after = self.retained_bytes();
-                    let owned_after = self.budget_owned_state_bytes(budget);
-                    let final_target = after.saturating_sub(owned_after);
-                    let admitted_total = upper_bytes
-                        .saturating_add(owned_after.saturating_sub(owned_before));
-                    debug_assert!(
-                        after <= admitted_total,
-                        "staged reservation under-estimated: after {after} > admitted {admitted_total} (upper {upper_bytes}, owned {owned_before}->{owned_after})"
-                    );
-                    if final_target > staged.bytes() {
-                        let _ = staged.try_resize(budget, self.height(), final_target, role);
-                    } else {
-                        staged.shrink_to(final_target);
-                    }
-                    self.reservation = staged;
-                    Ok(out)
-                }
-                Err(err) => {
-                    drop(staged);
-                    Err(err)
-                }
+            Err(error) => {
+                self.reservation.rollback_stage(stage);
+                Err(error)
             }
         }
     }
 
+    /// Attach the reservation for an independently retained derivative.
+    pub(crate) fn finalize_derived(
+        &mut self, budget: &mut volas_core::MemoryBudget,
+    ) -> volas_core::Result<()> {
+        for meta in self.computed.values_mut() {
+            meta.mark_forked();
+        }
+        self.note_append();
+        self.sync_reservation(budget)
+    }
+
     pub(super) fn sync_reservation(&mut self, budget: &mut MemoryBudget) -> Result<()> {
-        let retained = self.retained_bytes();
-        self.try_resize_reservation(budget, retained, "live frame")
+        let owed = self.retained_bytes().saturating_sub(self.budget_owned_state_bytes(budget));
+        self.reservation.try_resize(budget, self.height(), owed, "live frame")
     }
 
     pub(super) fn clone_untracked_in(&self, budget: &mut MemoryBudget) -> Result<Self> {
@@ -370,10 +281,7 @@ impl LiveFrame {
     /// Returns [`VolasError::Memory`] if cloning frame metadata or continuation state exceeds `budget`.
     pub fn try_clone(&self, budget: &mut MemoryBudget) -> Result<Self> {
         let mut cloned = budget.transient(|scope| self.clone_untracked_in(scope))?;
-        for meta in cloned.computed.values_mut() {
-            meta.anchors.forked_state = Anchors::FORKED_ALL;
-        }
-        cloned.sync_reservation(budget)?;
+        cloned.finalize_derived(budget)?;
         Ok(cloned)
     }
 
@@ -503,8 +411,9 @@ impl LiveFrame {
         if let Some(pos) = self.frame.column_pos(name) {
             self.replace_column_role(pos, name, Some(values), Some(computed), 0, budget)
         } else {
+            let writer = self.prepare_anchor_writer(Some(&computed), budget)?;
             self.frame.set_column(name, values)?;
-            self.record_computed(name, computed);
+            self.record_computed(name, computed, writer);
             Ok(())
         }
     }
@@ -549,7 +458,7 @@ impl LiveFrame {
         end: usize,
         updates: Vec<(String, CompactionCheckpoint)>,
         budget: &mut volas_core::BudgetScope<'_>,
-    ) -> Result<ContinuedColumns> {
+    ) -> Result<SeededHashMap<Arc<str>, ComputedMeta>> {
         let new_origin = self.origin + start;
         let new_height = end - start;
 
@@ -570,7 +479,6 @@ impl LiveFrame {
         let held = self.origin.saturating_sub(self.lead_rows());
         let earliest = retention_earliest(held, new_origin);
         let mut next_computed = SeededHashMap::default();
-        let mut staged_anchors: Vec<(Arc<str>, Vec<Checkpoint>)> = Vec::new();
         if !self.computed.is_empty() {
             volas_core::reserve_row_storage(self.computed.len(), "computed metadata", |n| {
                 next_computed.try_reserve(n)
@@ -597,7 +505,11 @@ impl LiveFrame {
             } else {
                 (Anchors::default(), None)
             };
-            record.anchors = anchors;
+            record.anchors = if meta.anchors.has_writer() && !anchors.has_snapshot() {
+                Anchors::with_writer_in(new_origin, new_height, budget)?
+            } else {
+                anchors
+            };
             record.checkpoint = self.selection_point_in(
                 record
                     .checkpoint
@@ -650,8 +562,7 @@ impl LiveFrame {
                 }
             } else if start > 0
                 && new_height > 0
-                && self.needs_retention_checkpoint(meta)
-                && meta.since < new_origin
+                && self.needs_retention_checkpoint(meta, new_origin, budget)?
             {
                 let own = record
                     .checkpoint
@@ -674,9 +585,11 @@ impl LiveFrame {
                         new_origin,
                         budget,
                     ) {
-                        Ok(Some((cp, anchors))) => {
+                        Ok(Some((cp, mut anchors))) => {
+                            self.validate_checkpoint(meta, &cp)?;
+                            anchors.retain(|point| point.at >= new_origin && point.at < new_origin + new_height - 1);
                             let lead_rows = cp.lead_rows_required(&meta.directive)?;
-                            charge_staged_checkpoint_bytes(
+                            history::charge_staged_checkpoint_bytes(
                                 Some(&cp),
                                 &anchors,
                                 budget,
@@ -684,12 +597,11 @@ impl LiveFrame {
                             )?;
                             record.checkpoint_lead_rows = lead_rows;
                             record.checkpoint = Some(CheckpointRef::admit_staged(cp, budget)?);
-                            if !anchors.is_empty() {
-                                volas_core::reserve_row_storage(1, "staged slice anchors", |n| {
-                                    staged_anchors.try_reserve(n)
-                                })?;
-                                staged_anchors.push((Arc::clone(name), anchors));
+                            for point in &anchors {
+                                self.validate_checkpoint(meta, point)?;
+                                self.check_anchor_endpoint(point)?;
                             }
+                            record.anchors.keep_staged_in(anchors, budget)?;
                         }
                         Ok(None) => {}
                         Err(error) if crate::frame_runtime::error_allows_retained_restart(&error) => {
@@ -710,10 +622,10 @@ impl LiveFrame {
                 new_height > 0,
                 budget,
             )?;
-            record.first_present = record.first_present_before(new_origin + new_height);
+            record.restore_first_present(record.first_present_before(new_origin + new_height));
             next_computed.insert(Arc::clone(name), record);
         }
-        Ok((next_computed, staged_anchors))
+        Ok(next_computed)
     }
 
     pub(super) fn slice_rows_with_updates(
@@ -730,7 +642,7 @@ impl LiveFrame {
         let new_height = end - start;
 
         let mut live = budget.transient(|scope| -> Result<Self> {
-            let (next_computed, staged_anchors) =
+            let next_computed =
                 self.prepare_continued_columns(start, end, updates, scope)?;
 
             let use_float_slab = new_height > 0
@@ -862,9 +774,6 @@ impl LiveFrame {
                 (sliced, lead, source, None, true)
             };
 
-            for (name, anchors) in staged_anchors {
-                self.keep_staged_anchors_in(&name, anchors, scope)?;
-            }
             let mut live = Self {
                 frame: sliced,
                 computed: SeededHashMap::default(),
@@ -878,15 +787,12 @@ impl LiveFrame {
                 reservation: MemoryReservation::untracked(),
             };
             live.replace_computed(next_computed);
-            for meta in live.computed.values_mut() {
-                meta.anchors.forked_state = Anchors::FORKED_ALL;
-            }
             if refresh_first {
                 live.refresh_first_computed();
             }
             Ok(live)
         })?;
-        live.sync_reservation(budget)?;
+        live.finalize_derived(budget)?;
         Ok(live)
     }
 
@@ -909,8 +815,7 @@ impl LiveFrame {
         only: Option<&str>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let window = self.cache_window();
-        crate::frame_runtime::refresh_cached(self, only, window, budget).1
+        self.refresh_cached_reporting(only, budget).1
     }
 
     /// Refresh stale cached columns on this live frame, returning whether any column
@@ -922,7 +827,9 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> (bool, Result<()>) {
         let window = self.cache_window();
-        crate::frame_runtime::refresh_cached(self, only, window, budget)
+        let result = crate::frame_runtime::refresh_cached(self, only, window, budget);
+        self.note_append();
+        result
     }
 
     /// Replay a cached directive column from its retained checkpoint or frame history.
@@ -935,26 +842,7 @@ impl LiveFrame {
         pending: Option<usize>,
         budget: &mut MemoryBudget,
     ) -> Result<()> {
-        let needed = self
-            .retained_bytes()
-            .saturating_sub(self.budget_owned_state_bytes(budget));
-        if !self.reservation.is_tracked_by(budget) {
-            budget.check_transient(self.height(), needed, "checkpoint replay publication")?;
-        }
-        let mut next = budget.transient(|scope| -> Result<Self> {
-            let mut candidate = self.clone_untracked_in(scope)?;
-            crate::frame_runtime::replay_cached_live(
-                &mut candidate,
-                name,
-                node,
-                range,
-                pending,
-                scope,
-            )?;
-            Ok(candidate)
-        })?;
-        next.reservation.release();
-        self.commit_staged_candidate(next, budget)
+        crate::frame_runtime::replay_cached_live(self, name, node, range, pending, budget)
     }
 
     /// Evaluate and install a directive as a cached computed column on this live frame.
@@ -975,26 +863,5 @@ impl LiveFrame {
         budget: &mut MemoryBudget,
     ) -> Result<()> {
         crate::frame_runtime::install_computed_live(self, name, ast, options, budget)
-    }
-
-    /// Execute a bound directive over `data` starting at `self.origin() + offset`.
-    #[doc(hidden)]
-    pub fn execute_at(
-        &self,
-        data: &DataFrame,
-        offset: usize,
-        node: &Ast,
-        options: IndicatorOptions,
-        resident: u128,
-    ) -> Result<Column> {
-        crate::frame_runtime::execute_at_in(
-            self,
-            data,
-            offset,
-            node,
-            options,
-            resident,
-            &mut MemoryBudget::host_default(),
-        )
     }
 }

@@ -72,9 +72,9 @@ fn resume_tail(
         .write_words(&captured, &mut words)
         .expect("write words");
 
-    let mut budget = MemoryBudget::with_cap(None);
+    let budget = MemoryBudget::with_cap(None);
     let mut state = codec
-        .decode_state(&words, &mut budget)
+        .restore(&words, &budget.workspace("indicator checkpoint"))
         .expect("decode state");
     let mut out = Vec::with_capacity(inputs[0].len() - from);
     for row in from..inputs[0].len() {
@@ -211,7 +211,7 @@ fn adxr_batch_resume_moves_a_single_window() {
         .write_words(&captured, &mut initial)
         .expect("write words");
 
-    let mut state = codec.decode_state(&initial, &mut budget).expect("decode");
+    let mut state = codec.restore(&initial, &budget.workspace("indicator checkpoint")).expect("decode");
     let (batch, _) = measure_work(4 * (N - START + W), || {
         let mut out = Vec::with_capacity(N - START);
         for (offset, &val) in close_v[START..N].iter().enumerate() {
@@ -228,13 +228,13 @@ fn adxr_batch_resume_moves_a_single_window() {
         out
     });
 
-    // Cross-check every row against a fresh decode_state + advance_row and full column.
+    // Cross-check every row against a fresh restore + advance_row and full column.
     let mut prev_words = initial;
     for (idx, got) in batch.into_iter().enumerate() {
         let row = START + idx;
         let v = Some(close_v[row]);
         let mut step_state = codec
-            .decode_state(&prev_words, &mut budget)
+            .restore(&prev_words, &budget.workspace("indicator checkpoint"))
             .expect("decode step");
         let StepOutcome::Value(expected) = codec
             .advance_row(&mut step_state, row, &[v, v, v], Clock::Observations, &ws)

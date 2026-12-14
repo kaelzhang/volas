@@ -1,4 +1,5 @@
-use crate::exec::{capture, DirectiveExecPlan};
+use crate::exec::DirectiveExecPlan;
+use crate::session_fixtures::capture;
 use crate::frame_runtime::{advance_cached_in, PreparedCache};
 use crate::live::LiveFrame;
 use crate::operands::Frame;
@@ -38,9 +39,9 @@ fn a_refused_cache_workspace_keeps_the_row_and_endpoints() {
     const NAME: &str = "average";
     let mut data = LiveFrame::new(frame(256, |_| false)).unwrap();
     let node: Ast = crate::bind_frame(&parse("ma:20").unwrap(), &|name| name == "close").unwrap();
-    PreparedCache::prepare(&data, &node, NAME, 0, Default::default())
+    PreparedCache::prepare_in(&data, &node, NAME, 0, Default::default(), &mut volas_core::MemoryBudget::host_default())
         .unwrap()
-        .publish(&mut data)
+        .publish_in(&mut data, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
     data.append_rows(&frame(1, |_| false), &mut MemoryBudget::host_default())
         .unwrap();

@@ -18,13 +18,10 @@ pub(super) fn test_ws(bytes: u128) -> volas_core::materialization::AdmittedWorks
 }
 
 pub(super) fn ttm_squeeze_on_f64(
-    h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64, origin: usize,
+    h: &[f64], l: &[f64], c: &[f64], n: usize, bb_mult: f64, kc_mult: f64,
 ) -> Vec<f64> {
     let ws = test_ws(1 << 20);
-    crate::raw::indicators::ttm_squeeze_on_with_workspace(
-        [h, l, c], n, [bb_mult, kc_mult], origin, &ws,
-    )
-    .unwrap()
+    crate::raw::indicators::ttm_squeeze_on_with_workspace([h, l, c], n, [bb_mult, kc_mult], &ws).unwrap()
 }
 
 pub(super) fn ttm_squeeze_momentum_f64(

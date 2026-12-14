@@ -1,5 +1,5 @@
 use volas_core::materialization::AdmittedWorkspace;
-use volas_core::{Result, VolasError};
+use volas_core::Result;
 use volas_numeric::exact::{Center, Csum};
 use volas_numeric::wide::{Wide, WideExpansion, WideSum};
 use volas_numeric::{SpillBudget, SpillExhausted};
@@ -15,17 +15,15 @@ pub fn cci_pass(
     low: &[f64],
     close: &[f64],
     period: usize,
-    origin: usize,
     workspace: &AdmittedWorkspace,
 ) -> Result<Vec<f64>> {
-    cci_pass_with(high, low, close, period, origin, false, workspace)
+    cci_pass_with(high, low, close, period, false, workspace)
 }
 
 volas_numeric::fma_dispatch! {
 /// CCI batch pass. `bounded` requires all three inputs to be finite and within
 /// the input magnitude limit.
-pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, origin: usize, bounded: bool, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
-    let _ = origin;
+pub fn cci_pass_with(high: &[f64], low: &[f64], close: &[f64], period: usize, bounded: bool, workspace: &AdmittedWorkspace) -> Result<Vec<f64>> {
     if !crate::missing::same_len(&[high, low, close]) { return Ok(Vec::new()); }
     let n = close.len();
     if period == 0 || period > n {
@@ -71,15 +69,17 @@ fn cci_slide(
         sum.add(x);
     }
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
+    let spill = crate::admission::admit_wide_spill(period, workspace, out.capacity() as u128 * 8)?;
     let mut clean = true;
     for i in (period - 1)..n {
         sum.add(tp[i]);
         let center = Center::from_sum(sum.words(), period as f64);
         let prices = tp[i + 1 - period..=i].iter().copied();
-        let Some(value) = (sum.is_exact() && center.high().is_finite())
-            .then(|| cci_parts(prices, center, period))
-            .flatten()
-        else {
+        if !sum.is_exact() || !center.high().is_finite() {
+            clean = false;
+            break;
+        }
+        let Some(value) = cci_parts(prices, center, period, &spill, workspace)? else {
             clean = false;
             break;
         };
@@ -101,22 +101,11 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let mut sum = Csum::default();
     let mut bad = 0usize;
-    let scratch = std::cell::OnceCell::new();
-    let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     let memory = |_| crate::admission::spill_error(workspace, "deviation recovery");
-    let recovery = |live| {
-        if scratch.get().is_none() {
-            let grant = crate::admission::sum_recovery_budget(tp, period, workspace, live)?;
-            let _ = scratch.set(grant);
-        }
-        let budget = scratch.get().expect("admitted deviation recovery");
-        let limit = workspace.remaining_for(n.min(period), live)?;
-        budget.set_limit(limit).map_err(memory)?;
-        Ok::<_, VolasError>(Some(budget))
-    };
     let row = |j: usize| tp[j];
     let pf = period as f64;
-    let live = out.capacity() as u128 * 8;
+    let spill = crate::admission::admit_wide_spill(period, workspace, out.capacity() as u128 * 8)?;
+    let mut amort: Option<volas_numeric::window::SlidingSumState<'_>> = None;
     for i in 0..n {
         let x = tp[i];
         if x.is_finite() {
@@ -128,15 +117,13 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
         }
         let full = i + 1 >= period;
         if let Some(a) = &mut amort {
-            recovery(live)?;
             a.try_step(i, period, n, &row).map_err(memory)?;
         } else if full && !sum.is_exact() {
-            let budget = recovery(live)?;
             sum = Csum::try_of(
-                tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), budget,
+                tp[i + 1 - period..=i].iter().copied().filter(|&v| v.is_finite()), Some(&spill),
             ).map_err(memory)?;
             if !sum.is_exact() {
-                let mut a = volas_numeric::window::SlidingSumState::with_budget(budget);
+                let mut a = volas_numeric::window::SlidingSumState::with_budget(Some(&spill));
                 a.try_step(i, period, n, &row).map_err(memory)?;
                 amort = Some(a);
             }
@@ -146,15 +133,15 @@ fn cci_nonfinite(bars: [&[f64]; 3], tp: &[f64], period: usize, workspace: &Admit
             if bad == 0 {
                 let prices = tp[i + 1 - period..=i].iter().copied();
                 let cur_sum = amort.as_ref().map_or(Ok(sum), |a| a.try_csum_state()).map_err(memory)?;
-                out[i] = cci_value_with(prices, period, &cur_sum, |unit| {
+                out[i] = cci_value_with(prices, period, &cur_sum, &spill, workspace, |unit| {
                     if amort.is_none() {
-                        let mut fresh = volas_numeric::window::SlidingSumState::with_budget(recovery(live)?);
+                        let mut fresh = volas_numeric::window::SlidingSumState::with_budget(Some(&spill));
                         fresh.try_step(i, period, n, &row).map_err(memory)?;
                         amort = Some(fresh);
                     }
                     amort.as_ref().expect("recovery was initialized").try_scaled_center_at(unit, pf).map_err(memory)
                 }, || {
-                    cci_exact_window(bars, i + 1 - period..=i, workspace, || recovery(live))
+                    cci_exact_window(bars, i + 1 - period..=i, workspace, || Ok(Some(&spill)))
                 })?;
             }
             if leaving.is_finite() {
@@ -203,16 +190,18 @@ fn settle_mixed_typical(tp: &mut [f64], [high, low, close]: [&[f64]; 3]) {
 /// CCI of the last price in a nonempty window and its exact sum.
 #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), inline)]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
-fn cci_value_with<E>(
+fn cci_value_with(
     prices: impl DoubleEndedIterator<Item = f64> + Clone,
     period: usize,
     sum: &Csum,
-    scaled_center: impl FnOnce(i32) -> std::result::Result<Center, E>,
-    exact: impl FnOnce() -> std::result::Result<f64, E>,
-) -> std::result::Result<f64, E> {
+    budget: &SpillBudget,
+    workspace: &AdmittedWorkspace,
+    scaled_center: impl FnOnce(i32) -> Result<Center>,
+    exact: impl FnOnce() -> Result<f64>,
+) -> Result<f64> {
     let center = Center::from_sum(sum.words(), period as f64);
     if center.high().is_finite() && sum.is_exact() {
-        if let Some(value) = cci_parts(prices.clone(), center, period) {
+        if let Some(value) = cci_parts(prices.clone(), center, period, budget, workspace)? {
             return Ok(value);
         }
     }
@@ -228,7 +217,9 @@ fn cci_value_with<E>(
             prices.map(|p| volas_numeric::ieee::shift(p, -unit)),
             center,
             period,
-        ) {
+            budget,
+            workspace,
+        )? {
             return Ok(value);
         }
     }
@@ -241,16 +232,26 @@ fn cci_parts(
     prices: impl DoubleEndedIterator<Item = f64> + Clone,
     center: Center,
     period: usize,
-) -> Option<f64> {
+    budget: &SpillBudget,
+    workspace: &AdmittedWorkspace,
+) -> Result<Option<f64>> {
     let num = center
         .exact_deviation(prices.clone().next_back().unwrap())
         .value();
-    let sum = crate::raw::kernels::checked_absolute_deviations(prices, center)?;
+    let Some(sum) = crate::raw::kernels::certified_absolute_deviations(
+        prices, center, None, Some(budget),
+    ).map_err(|_| crate::admission::spill_error(workspace, "deviation recovery"))? else {
+        return Ok(None);
+    };
     let total = sum.value();
     if cci_parts_trusted(num, total, center, period) && total >= cci_low_limit(period) {
-        Some(num / (0.015 * sum.mean(period as f64)))
+        // Scale the numerator before division to avoid rounding the mean
+        // deviation before applying the CCI coefficient.
+        let numerator = Wide::of(num) * period as f64;
+        let denominator = Wide::of(total) * 0.015;
+        Ok(Some((numerator / denominator).value()))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -302,7 +303,7 @@ pub(crate) fn cci_borrowed(
     }
     let memory = |_| crate::admission::spill_error(workspace, "deviation recovery");
     let sum = Csum::try_of(prices.clone(), Some(budget)).map_err(memory)?;
-    cci_value_with(prices, period, &sum, |unit| {
+    cci_value_with(prices, period, &sum, budget, workspace, |unit| {
         let mut slider = volas_numeric::window::SlidingSumState::with_budget(Some(budget));
         slider.try_step(period - 1, period, period, &tp).map_err(memory)?;
         slider.try_scaled_center_at(unit, period as f64).map_err(memory)

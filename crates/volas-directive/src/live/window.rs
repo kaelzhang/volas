@@ -3,7 +3,7 @@
 //! absolute-origin admission.
 
 use volas_compute::IndicatorOptions;
-use volas_core::{Column, DType, DataFrame, MemoryBudget, Result, VolasError};
+use volas_core::{Column, DataFrame, MemoryBudget, Result, VolasError};
 
 use super::history::History;
 use super::LiveFrame;
@@ -588,18 +588,13 @@ impl LiveFrame {
                 state.check_kept_structured(directive, name)?;
             }
         }
-        let staged = budget.transient(|scope| self.stage_carried_checkpoints(scope))?;
-        let added_bytes: u128 = staged
-            .iter()
-            .filter_map(|(_, cp, _)| cp.as_ref().ok())
-            .map(|cp| cp.retained_bytes())
-            .sum();
-        let upper = self.retained_bytes().saturating_add(added_bytes);
-        self.with_atomic_reservation(budget, upper, "live frame", |frame, _| {
+        let (candidate, ()) = self.stage_mutation_in(budget, |frame, scope| {
+            let staged = frame.stage_carried_checkpoints(scope)?;
             frame.commit_carried_checkpoints(staged)?;
             frame.set_window(state);
             Ok(())
         })?;
+        self.commit_staged_candidate(candidate, budget)?;
         Ok(())
     }
 
@@ -660,7 +655,7 @@ impl LiveFrame {
     ///
     /// An unbounded frame stores `values` as they are. A windowed frame writes its visible
     /// rows only: its hidden margin keeps the history it holds — an existing column's own
-    /// values converted losslessly into `values.dtype()` (including exact `f64 -> f32`
+    /// values converted losslessly into `values.dtype()` (including exact numeric
     /// narrowing) — or, for a new column, missing values.
     #[doc(hidden)]
     pub fn prepare_whole_column_in(
@@ -698,25 +693,14 @@ impl LiveFrame {
                 let kept = hidden
                     .convert_lossless(dtype, budget)
                     .map_err(|e| e.with_message(hidden_msg()))?;
-                let narrows_float = old.dtype() == DType::F64 && dtype == DType::F32;
-                if narrows_float
-                    && (0..start).any(|row| {
-                        if !hidden.is_valid(row) {
-                            return false;
-                        }
-                        let was = hidden.get_f64(row);
-                        let now = kept.get_f64(row);
-                        was.to_bits() != now.to_bits() && !(was.is_nan() && now.is_nan())
-                    })
-                {
-                    return Err(VolasError::PrecisionLoss(hidden_msg()));
-                }
-                let narrows_exact_int = old.dtype() == DType::F64 && dtype == DType::I64;
-                let preserves_raw = !self.is_computed(name)
-                    && (narrows_float
-                        || narrows_exact_int
-                        || Column::history_join_dtype(old.dtype(), dtype)
-                            .is_ok_and(|joined| joined == dtype));
+                let preserves_raw = if hidden.dtype().is_numeric() && kept.dtype().is_numeric() {
+                    if !super::computed::same_indicator_f64_prefix(&hidden, &kept, start) {
+                        return Err(VolasError::PrecisionLoss(hidden_msg()));
+                    }
+                    !self.is_computed(name)
+                } else {
+                    !self.is_computed(name) && hidden.dtype() == kept.dtype()
+                };
                 (kept, if preserves_raw { start } else { 0 })
             }
             Err(_) => {

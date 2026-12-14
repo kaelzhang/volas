@@ -1,6 +1,6 @@
 use volas_core::{MemoryBudget, Result};
 
-use super::{anchors::AnchorSnapshot, Anchors, Checkpoint};
+use super::{anchors::{bank_range, AnchorSnapshot}, Anchors, Checkpoint, ANCHOR_SPACING};
 
 impl Checkpoint {
     pub(in crate::live) fn reads_raw_column(&self, name: &str) -> bool {
@@ -9,6 +9,20 @@ impl Checkpoint {
 }
 
 impl Anchors {
+    /// Reserve a writer for a range that can publish a periodic checkpoint.
+    pub(in crate::live) fn with_writer_in(origin: usize, rows: usize, budget: &mut MemoryBudget) -> Result<Self> {
+        let anchors = Self::default();
+        if rows >= ANCHOR_SPACING - origin % ANCHOR_SPACING {
+            anchors.try_share_in(budget)
+        } else {
+            Ok(anchors)
+        }
+    }
+
+    pub(in crate::live) fn has_writer(&self) -> bool { self.held.get().is_some() }
+
+    pub(in crate::live) fn has_snapshot(&self) -> bool { self.frozen.is_some() }
+
     /// Take an immutable view of the anchors over the old schema. A publisher
     /// still holding that schema cannot add to this view after the role changes.
     pub(in crate::live) fn frozen_without_raw_column(
@@ -20,7 +34,7 @@ impl Anchors {
         let reads = |point: &Checkpoint| point.reads_raw_column(name);
         let has_input = match &anchors.frozen {
             None => false,
-            Some(AnchorSnapshot::Dense(range) | AnchorSnapshot::Sparse(range)) => range.points().iter().any(reads),
+            Some(AnchorSnapshot::Bank { points, start, len, .. }) => bank_range(points.get(), *start, *len).iter().any(reads),
             Some(AnchorSnapshot::Many(store)) => {
                 let mut previous_end = 0;
                 store.get().chunks.iter().any(|chunk| {

@@ -39,7 +39,7 @@ fn sliced_cached_frame() -> LiveFrame {
     )
     .unwrap();
     let mut live = LiveFrame::new(df).unwrap();
-    live.set_computed(
+    role_fixtures::publish_fixture(&mut live,
         "ma",
         (*parse("close").unwrap()).clone(),
         Reach {
@@ -47,8 +47,7 @@ fn sliced_cached_frame() -> LiveFrame {
             resume: 1,
             continuation: 1,
             history: History::Window,
-        },
-    )
+        })
     .unwrap();
     // Contiguous tail slice starting at row 2: origin = 2, carries cached "ma" and lead.
     live.slice_rows(2, 6, &mut volas_core::MemoryBudget::host_default()).unwrap()
@@ -234,3 +233,6 @@ fn all_public_new_series_core_derivations_reset_origin_while_drop_columns_contin
         );
     }
 }
+
+#[path = "support/checkpoints.rs"]
+mod role_fixtures;

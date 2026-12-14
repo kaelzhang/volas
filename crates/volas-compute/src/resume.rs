@@ -1,7 +1,7 @@
 //! Typed indicator activity and the current mathematical checkpoint format.
 
-use volas_core::materialization::{AdmittedWorkspace, MaterializationPlan};
-use volas_core::{Column, MemoryBudget, NanPolicy, Reduction, Result, Scalar, VolasError};
+use volas_core::materialization::{AdmittedWorkspace, capacity_overflow};
+use volas_core::{Column, NanPolicy, Reduction, Result, Scalar, VolasError};
 use crate::{Clock, IndicatorOptions};
 
 use crate::column_kernel::gain_loss::{GainLossActivity, GainLossCodec};
@@ -249,7 +249,7 @@ pub(crate) fn invalid_state() -> VolasError {
 }
 
 fn capacity_error() -> VolasError {
-    VolasError::Memory("indicator state capacity overflows".into())
+    capacity_overflow("indicator state")
 }
 
 fn clock_word(clock: Clock) -> f64 {
@@ -322,46 +322,8 @@ impl IndicatorCodec {
         if matches!(specs, StageSpecs::Mavp { .. }) { return Ok(Body::MavpWarmup(mavp::Warmup::default())); }
         specs.start_bank(rows, workspace)
     }
-    /// Single-pass fallible decode of a serialized checkpoint under `budget`.
-    pub fn decode_state(&self, words: &[f64], budget: &mut MemoryBudget) -> Result<IndicatorState> {
-        let at = |i| words[i];
-        let reader = Words { at: &at, start: 0, len: words.len() };
-        if let Some(codec) = self.kernel.smoothing() {
-            let spec = self.kernel.stage_specs().expect("single smoothing stage").at(0);
-            let (cursor, stage) = smoothing::read(spec, codec, self.options, reader)?;
-            return Ok(self.assemble(cursor, Body::Stage(StageState::Smooth([stage; 6]))));
-        }
-        let peak_bytes = self.decode_peak_bytes(reader)?;
-        let mut plan = MaterializationPlan::new("indicator state decode", 1);
-        let slot = plan.push_workspace(0, peak_bytes);
-        let mut scope = budget.scope();
-        let mut admitted = plan.admit(&mut scope)?;
-        let workspace = admitted.workspace(slot)?;
-        admitted.finish();
-        scope.commit();
-        self.decode_in(words, &workspace)
-    }
-
+    /// Restore a serialized checkpoint under the caller's admitted workspace.
     pub fn restore(&self, words: &[f64], workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
-        self.decode_in(words, workspace)
-    }
-
-    fn decode_peak_bytes(&self, reader: Words<'_>) -> Result<u128> {
-        if let Some(specs @ StageSpecs::Mavp { .. }) = self.kernel.stage_specs() {
-            if mavp::covered::Covered::is_record(reader) {
-                return mavp::covered::Covered::decode_peak_bytes(self, specs, reader);
-            }
-            if mavp::Warmup::is_record(reader) {
-                let (history_start, next_row, ..) = mavp::Warmup::read_header(specs, self.options, reader)?;
-                return self.peak_state_bytes_for_prefix(next_row - history_start);
-            }
-            return self.peak_state_bytes();
-        }
-        let cursor = wire::read_standard_header(&self.binding, reader)?;
-        self.peak_state_bytes_for_prefix(cursor.range().len())
-    }
-
-    fn decode_in(&self, words: &[f64], workspace: &AdmittedWorkspace) -> Result<IndicatorState> {
         let at = |i| words[i];
         let reader = Words { at: &at, start: 0, len: words.len() };
         if let Some(codec) = self.kernel.smoothing() {
@@ -485,8 +447,6 @@ impl IndicatorCodec {
         state.write(words);
         Ok(())
     }
-
-    pub fn max_state_words(&self) -> Result<usize> { self.state_words_for_prefix(usize::MAX) }
 
     /// The outer input clock of the bound kernel after resolving compositions.
     pub fn clock(&self) -> Clock { self.kernel.clock(self.options) }
