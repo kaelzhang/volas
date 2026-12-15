@@ -206,7 +206,7 @@ fn advance_volatility<I: Iterator<Item = f64> + Clone>(
         sum.slide(outgoing, incoming);
     }
     if slide.is_none() || !sum.is_exact() {
-        *sum = Csum::try_of(terms(), Some(budget))?;
+        *sum = Csum::try_of(terms(), budget)?;
     }
     Ok(())
 }

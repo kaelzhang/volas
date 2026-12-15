@@ -281,15 +281,10 @@ impl CheckpointRef {
 
     #[doc(hidden)]
     pub fn into_owned_in(self, budget: &mut MemoryBudget) -> Result<Checkpoint> {
-        self.take_owned_in(budget).map_err(|(error, _)| error)
-    }
-
-    fn take_owned_in(self, budget: &mut MemoryBudget) -> std::result::Result<Checkpoint, (VolasError, Self)> {
         match self.points.try_unwrap() {
             Ok(CheckpointBank::One(point)) => Ok(point),
             Ok(CheckpointBank::Many { mut points, .. }) => Ok(points.swap_remove(usize::from(self.slot))),
-            Err(points) => points.get().point(usize::from(self.slot)).try_clone_in(budget)
-                .map_err(|error| (error, Self { points, ..self })),
+            Err(points) => points.get().point(usize::from(self.slot)).try_clone_in(budget),
         }
     }
 }
@@ -394,7 +389,8 @@ impl ComputedMeta {
         &self, origin: usize, independent: bool, budget: &mut MemoryBudget,
     ) -> Result<Self> {
         let upto = origin + self.valid_rows;
-        let mut fork = self.with_anchors(self.anchors.bounded_in(0, upto, budget)?);
+        let (anchors, _) = self.anchors.selection_in(0, upto, None, budget)?;
+        let mut fork = self.with_anchors(anchors);
         if independent {
             fork.mark_forked();
         }

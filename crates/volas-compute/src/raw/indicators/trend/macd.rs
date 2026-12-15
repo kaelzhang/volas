@@ -176,7 +176,7 @@ fn macd_signal_scaled(
     for &x in &close[sf + 1..=ss] {
         pf = smoothing::ema(pf, x, kf);
     }
-    let mut sig_sum = volas_numeric::wide::WideExpansion::with_budget(Some(&spill));
+    let mut sig_sum = volas_numeric::wide::WideExpansion::with_budget(&spill);
     let mut sig_cnt = 0usize;
     let mut seed_overflow = false;
     let mut seed_idx = None;
@@ -235,4 +235,3 @@ fn macd_signal_scaled(
     }
     Ok(out)
 }
-

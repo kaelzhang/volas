@@ -67,7 +67,7 @@ impl<const W: usize> StreamMean<W> {
     /// expansion if the compensated sum goes inexact. On `Err(SpillExhausted)`,
     /// the window state is left unchanged. Read the current mean via [`mean`](Self::mean).
     #[inline(always)]
-    pub fn try_push(&mut self, x: f64, budget: Option<&SpillBudget>) -> Result<(), SpillExhausted> {
+    pub fn try_push(&mut self, x: f64, budget: &SpillBudget) -> Result<(), SpillExhausted> {
         let slot = self.count % W;
         let mut next_sum = self.sum;
         next_sum.add(x);
@@ -93,13 +93,6 @@ impl<const W: usize> StreamMean<W> {
         self.sum = next_sum;
         self.clean = next_clean;
         Ok(())
-    }
-
-    /// Test-only helper: push without a spill budget and return the current mean.
-    #[cfg(test)]
-    pub(crate) fn push(&mut self, x: f64) -> Option<f64> {
-        self.try_push(x, None).expect("test StreamMean::push");
-        self.mean()
     }
 
     /// The current mean once the window is full.

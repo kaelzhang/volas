@@ -197,7 +197,7 @@ impl<const K: usize> Slide<K> {
     fn reanchor(
         rows: std::ops::RangeInclusive<usize>,
         term: &impl Fn(usize) -> ([f64; K], bool),
-        budget: Option<&volas_numeric::SpillBudget>,
+        budget: &volas_numeric::SpillBudget,
     ) -> Result<[Csum; K], volas_numeric::SpillExhausted> {
         Csum::try_of_rows(
             rows.filter_map(|j| {
@@ -245,7 +245,7 @@ impl<const K: usize> Slide<K> {
         &self,
         rows: std::ops::RangeInclusive<usize>,
         term: impl Fn(usize) -> [f64; K],
-        budget: Option<&volas_numeric::SpillBudget>,
+        budget: &volas_numeric::SpillBudget,
     ) -> Result<Option<[Csum; K]>, volas_numeric::SpillExhausted> {
         if self.bad != 0 {
             return Ok(None);
@@ -278,7 +278,7 @@ impl<const K: usize> Slide<K> {
         period: usize,
         i: usize,
         term: impl Fn(usize) -> ([f64; K], bool),
-        budget: Option<&volas_numeric::SpillBudget>,
+        budget: &volas_numeric::SpillBudget,
     ) -> Result<Window<K>, volas_numeric::SpillExhausted> {
         self.try_slide(order, period, i, false, &term, |rows| Self::reanchor(rows, &term, budget))
     }
@@ -375,7 +375,7 @@ pub(crate) fn try_recover_slide_sums<'a, const K: usize>(
     wide: &mut Option<volas_numeric::window::SlidingWideSums<'a, K>>,
     period: usize,
     row: usize,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
     term: impl Fn(usize) -> ([f64; K], bool),
 ) -> Result<[Csum; K], volas_numeric::SpillExhausted> {
     let wide = wide.get_or_insert_with(|| volas_numeric::window::SlidingWideSums::with_budget(period, budget));
@@ -467,7 +467,7 @@ mod tests {
         }
         let mut slide = Slide::<K>::at(origin);
         for i in 0..n {
-            match slide.row(order, period, i, |j| all_finite(term(j)), None).unwrap() {
+            match slide.row(order, period, i, |j| all_finite(term(j)), &volas_numeric::SpillBudget::new(1 << 20)).unwrap() {
                 Window::Partial => {}
                 Window::Sums(s) => emit(i, s.map(|c| c.value())),
                 Window::Bad => emit(i, own_sums(i + 1 - period..=i, &term)),
@@ -610,21 +610,21 @@ mod tests {
         for x in [1.0, 2.0] {
             exact_slide.enter(([x], true));
         }
-        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN], None).unwrap().unwrap()[0].value(), 3.0);
+        assert_eq!(exact_slide.window(0..=1, |_| [f64::NAN], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap()[0].value(), 3.0);
 
         // Deserialized inexact sum (comp = NaN) re-sums from the window's rows.
-        let expected = Csum::try_of(win5, None).unwrap();
+        let expected = Csum::try_of(win5, &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
         assert!(!expected.is_exact());
         let mut raw = [0.0; Slide::<1>::STATE];
         Slide { sums: [expected], bad: 0, pos: 5 }.write_state(&mut raw);
         assert!(raw[1].is_nan());
         let restored = Slide::<1>::from_state(&raw).unwrap();
-        let [got] = restored.window(0..=4, |k| [win5[k]], None).unwrap().unwrap();
+        let [got] = restored.window(0..=4, |k| [win5[k]], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().unwrap();
         assert_eq!(got.mean(5.0).to_bits(), expected.mean(5.0).to_bits());
 
         // Slide holding a non-finite row returns None.
         let mut bad_slide = Slide::<1>::at(0);
         bad_slide.enter(([0.0], false));
-        assert!(bad_slide.window(0..=0, |_| [0.0], None).unwrap().is_none());
+        assert!(bad_slide.window(0..=0, |_| [0.0], &volas_numeric::SpillBudget::new(1 << 20)).unwrap().is_none());
     }
 }

@@ -154,7 +154,7 @@ fn expand_signed_words<'a>(
     let negative = words.last().is_some_and(|word| word >> 63 != 0);
     let sign = if negative { -1.0 } else { 1.0 };
     let mut carry = negative;
-    let mut sum = volas_numeric::wide::WideExpansion::with_budget(Some(budget));
+    let mut sum = volas_numeric::wide::WideExpansion::with_budget(budget);
     for (i, &limb) in words.iter().enumerate() {
         let limb = if negative {
             let (value, overflow) = (!limb).overflowing_add(u64::from(carry));

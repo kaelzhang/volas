@@ -558,7 +558,7 @@ fn admit_stages<'py>(
             item.cast_exact::<PyTuple>()?.extract()?;
         let limit = match &layout {
             CheckpointStageLayout::Window(limit) => *limit,
-            CheckpointStageLayout::State(_) => 0,
+            CheckpointStageLayout::State(_) | CheckpointStageLayout::Covered(_) => 0,
         };
         let positions = admit_positions(&positions, budget, limit, binding.covered.clone())?;
         let plan = budget.admit_live(|budget| ColumnPlan::inspect(&input, budget))?;
@@ -568,6 +568,9 @@ fn admit_stages<'py>(
                 width > 0 && positions.is_empty() && plan.dtype() == volas_core::DType::F64
                     && plan.len() == width
             }
+            CheckpointStageLayout::Covered(layout) => plan.inspect_f64_words(|view| {
+                layout.accepts(binding.covered.clone(), view.len(), |i| view.get(i))
+            })?,
         };
         if !valid { return Err(invalid()); }
         stages.push((positions, plan));

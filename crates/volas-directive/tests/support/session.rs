@@ -1,7 +1,7 @@
 //! Test-only convenience wrappers around budgeted directive runtime entries.
 use volas_core::{MemoryBudget, Result};
 use volas_directive::{
-    live::{CarriedStates, Checkpoint, LiveFrame},
+    live::{Checkpoint, LiveFrame},
     types::Ast,
 };
 
@@ -19,25 +19,6 @@ pub fn advance_cached_session(
             volas_core::Scalar::NA(_) => f64::NAN,
         }
     }))
-}
-
-#[allow(dead_code)]
-pub fn checkpoint_at(frame: &LiveFrame, name: &str, at: usize) -> Result<Option<Checkpoint>> {
-    volas_directive::checkpoint_at_in(frame, name, at, &mut MemoryBudget::host_default())
-}
-
-#[allow(dead_code)]
-pub fn states_at(frame: &LiveFrame, name: &str, end: usize) -> Result<Option<CarriedStates>> {
-    volas_directive::states_at_in(frame, name, end, &mut MemoryBudget::host_default())
-}
-
-#[allow(dead_code)]
-pub fn stage_checkpoint_at(
-    frame: &LiveFrame,
-    name: &str,
-    at: usize,
-) -> Result<Option<(Checkpoint, Vec<Checkpoint>)>> {
-    volas_directive::stage_checkpoint_at_in_budget(frame, name, at, &mut MemoryBudget::host_default())
 }
 
 /// Capture a standalone record through the budgeted execution and checkpoint paths.
@@ -73,9 +54,15 @@ fn capture_window(
     frame: &volas_core::DataFrame, node: &Ast, prefix: volas_core::DataFrame, end: usize,
     options: volas_compute::IndicatorOptions, budget: &mut MemoryBudget,
 ) -> Result<Option<Checkpoint>> {
-    let mut live = LiveFrame::new(prefix)?;
-    live.install_computed("_cached", node.clone(), options, budget)?;
-    let Some(point) = volas_directive::checkpoint_at_in(&live, "_cached", end - 1, budget)? else {
+    let point = if let Some(seed) = raw_prefix(&prefix, node, 1, options)? {
+        volas_directive::exec::replay_in_budget(&prefix, node, &seed, end, 0, budget)?
+            .map(|(_, point)| point)
+    } else {
+        let mut live = LiveFrame::new(prefix)?;
+        live.install_computed("_cached", node.clone(), options, budget)?;
+        volas_directive::exec::checkpoint_cached(&live, "_cached", budget)?
+    };
+    let Some(point) = point else {
         return Ok(None);
     };
     let mut binding = point.binding().clone();

@@ -224,9 +224,10 @@ impl PyDataFrame {
                 next_inner = next_inner.drop_columns(&drop_refs, &mut budget).map_err(pyerr)?;
                 let next = PyDataFrame::from_parts(next_inner, None);
                 let inner = next.read()?.derive_data_in(Derivation::Continue, &mut budget)?;
-                return Ok(pf.derive_frame_in(
+                return Ok(Self::derive_frame_in(
                     inner,
                     Derivation::Continue,
+                    pf.tf.as_deref(),
                     TfDerivation::Project,
                     &mut budget,
                 )?);

@@ -30,7 +30,7 @@ impl Anchors {
         name: &str,
         budget: &mut MemoryBudget,
     ) -> Result<Option<Self>> {
-        let anchors = self.bounded_in(0, usize::MAX, budget)?;
+        let (anchors, _) = self.selection_in(0, usize::MAX, None, budget)?;
         let reads = |point: &Checkpoint| point.reads_raw_column(name);
         let has_input = match &anchors.frozen {
             None => false,

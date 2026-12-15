@@ -362,7 +362,7 @@ pub(crate) fn tr_endpoints(reads @ [h, l, prev]: [f64; 3]) -> [f64; 2] {
         Some(std::cmp::Ordering::Greater) => from_high,
         Some(std::cmp::Ordering::Less) => from_low,
         _ => {
-            let mut difference = volas_numeric::wide::WideExpansion::with_budget(None);
+            let mut difference = volas_numeric::wide::WideSum::default();
             for price in [a, -b, -c, d] {
                 difference.try_add(Wide::of(price)).expect("four prices fit inline");
             }
@@ -443,4 +443,3 @@ mod tests {
 
 #[cfg(test)]
 mod activity_tests;
-

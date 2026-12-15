@@ -204,10 +204,13 @@ fn checkpoint_for_retention_in_enforces_lead_budget() {
     assert!(sliced.lead_rows() > 0);
     // Install a valid pending checkpoint at row 4 so checkpoint_for_retention_in hits rows_with_lead()
     // and returns directly via clone_checkpoint + retain_checkpoint without entering stage_at_in_budget.
-    let pending = crate::replay::checkpoint_at_in(&sliced, CACHE, 4, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    sliced.set_computed_pending(CACHE, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let pending = crate::replay::stage_checkpoint_for_retention_in(&sliced, CACHE, 4, 5, &mut MemoryBudget::host_default()).unwrap().unwrap().0;
+    crate::checkpoint_fixtures::publish_pending(&mut sliced, CACHE, pending, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut tiny = MemoryBudget::with_cap(Some(1));
-    let err = crate::replay::checkpoint_for_retention_in(&sliced, CACHE, 4, 5, &mut tiny)
+    let err = tiny.transient(|scope| {
+        sliced.admit_current_in(scope)?;
+        crate::replay::stage_checkpoint_for_retention_in(&sliced, CACHE, 4, 5, scope)
+    })
         .expect_err("lead materialization in checkpoint_for_retention_in must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
 }
@@ -224,7 +227,10 @@ fn checkpoint_for_retention_in_enforces_anchored_prefix_budget() {
     PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
     // Wide-spacing kernel (spacing > ANCHOR_SPACING) enters replay_anchored_prefix when no anchor exists.
     let mut tiny = MemoryBudget::with_cap(Some(1));
-    let err = crate::replay::checkpoint_for_retention_in(&data, CACHE, period + 10, period + 11, &mut tiny)
+    let err = tiny.transient(|scope| {
+        data.admit_current_in(scope)?;
+        crate::replay::stage_checkpoint_for_retention_in(&data, CACHE, period + 10, period + 11, scope)
+    })
         .expect_err("replay_anchored_prefix must obey caller budget");
     assert!(matches!(err, VolasError::Memory(_)), "expected Memory error, got {err}");
 }
@@ -582,7 +588,7 @@ fn publish_computed_in_install_rolls_back_anchor_budget_on_rejection() {
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let anchor = crate::replay::checkpoint_at_in(&data, CACHE, 511, &mut MemoryBudget::host_default()).unwrap().unwrap();
+    let anchor = data.computed_anchors_ref(CACHE).unwrap().nearest(511).unwrap().into_owned_in(&mut MemoryBudget::host_default()).unwrap();
     let col = data.frame().column(CACHE).unwrap().clone();
     let binding_key: std::sync::Arc<str> = std::sync::Arc::from(data.computed_binding_key(CACHE).unwrap());
     let reach = crate::lookback::reach(&node);
@@ -616,7 +622,7 @@ fn publish_computed_in_rows_enforces_budget_on_non_replay_anchors() {
     let mut data = LiveFrame::new(frame(&values)).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let anchor = crate::replay::checkpoint_at_in(&data, CACHE, 511, &mut MemoryBudget::host_default()).unwrap().unwrap();
+    let anchor = data.computed_anchors_ref(CACHE).unwrap().nearest(511).unwrap().into_owned_in(&mut MemoryBudget::host_default()).unwrap();
     let tail = Column::f64(vec![data.frame().column(CACHE).unwrap().get_f64(599)]);
     let ws = MemoryBudget::host_default().workspace("test");
     let binding = crate::exec_resume::history::source_binding(
@@ -701,8 +707,8 @@ fn slice_rows_in_budget_rolls_back_continued_column_budget_on_failure() {
     let mut data = LiveFrame::new(df).unwrap();
     let node = crate::bind_frame(&crate::parse("ema:5").unwrap(), &|name| data.frame().has_column(name)).unwrap();
     PreparedCache::prepare_in(&data, &node, CACHE, 0, options, &mut volas_core::MemoryBudget::host_default()).unwrap().publish_in(&mut data, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let pending = crate::replay::checkpoint_at_in(&data, CACHE, 699, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    data.set_computed_pending(CACHE, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    let pending = crate::replay::stage_checkpoint_for_retention_in(&data, CACHE, 699, 700, &mut MemoryBudget::host_default()).unwrap().unwrap().0;
+    crate::checkpoint_fixtures::publish_pending(&mut data, CACHE, pending, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut lo = 0_u64;
     let mut hi = 4 * 1024 * 1024_u64;
     while lo < hi {

@@ -729,6 +729,16 @@ impl<'py> ColumnPlan<'py> {
         }
     }
 
+    pub(crate) fn inspect_f64_words(
+        &self, inspect: impl FnOnce(&NumpyView<'_, f64>) -> bool,
+    ) -> PyResult<bool> {
+        if self.na.is_some() {
+            return Ok(false);
+        }
+        let ColumnPayload::F64(values, _) = &self.payload else { return Ok(false); };
+        Ok(NumpyView::<f64>::inspect(values)?.as_ref().is_some_and(inspect))
+    }
+
     pub(crate) fn materialize(self) -> PyResult<Column> {
         let len = self.len();
         let validity = match self.na {

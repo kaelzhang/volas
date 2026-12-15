@@ -48,7 +48,7 @@ pub(crate) fn sum_internal(
             finite &= total.value().is_finite();
             if finite {
                 let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, live + out_bytes)?;
-                total = Csum::try_of(data[i + 1 - period..=i].iter().copied(), Some(budget))
+                total = Csum::try_of(data[i + 1 - period..=i].iter().copied(), budget)
                     .map_err(|_| crate::admission::spill_error(workspace, "indicator sum recovery"))?;
                 finite &= total.is_exact();
             }
@@ -159,12 +159,12 @@ pub(super) fn try_sum_row_with_terms<'a>(
         let result = budget().and_then(|budget| {
             let memory = |_| crate::admission::spill_error(workspace, "indicator sum recovery");
             let first = *rows.start();
-            let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), Some(budget)).map_err(memory)?;
+            let sum = Csum::try_of(rows.map(&recover_term).filter(|&x| present(x)), budget).map_err(memory)?;
             if !sum.is_exact() {
                 // A rounded, inexact full sum cannot drop an outgoing term.
                 // Capture the retained window from its original terms instead.
                 retained.set(Some(Csum::try_of(
-                    (first + 1..=row).map(&recover_term).filter(|&x| present(x)), Some(budget),
+                    (first + 1..=row).map(&recover_term).filter(|&x| present(x)), budget,
                 ).map_err(memory)?));
             }
             Ok(sum)

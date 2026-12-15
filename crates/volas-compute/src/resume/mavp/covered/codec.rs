@@ -6,7 +6,7 @@ use std::ops::Range;
 use volas_core::{BufferKind, DType, MaterializationPlan, ValiditySpec};
 
 use super::{
-    activity_bytes, evicted_lookback, quote_scratch_words, ready, record_words, retained_price_bytes,
+    activity_bytes, evicted_lookback, quote_scratch_words, read_header, ready, record_words, retained_price_bytes,
     Covered, History, MavpQuote, MavpSource, MavpStepQuote, RECORD,
 };
 use crate::resume::{
@@ -56,6 +56,27 @@ impl IndicatorCodec {
         Ok(retained_to)
     }
 
+    /// Validate a covered record whose caller will replay with no old operand rows.
+    pub fn inspect_packed_mavp(
+        &self, len: usize, word_at: impl Fn(usize) -> f64, max_prices: usize,
+    ) -> Result<IndicatorCursor> {
+        let words = Words { at: &word_at, start: 0, len };
+        let (cursor, _, _, retained_to, kept) = read_header(self, words)?;
+        if retained_to != cursor.next_row || kept > max_prices {
+            return Err(invalid_state());
+        }
+        Covered::inspect(self, self.mavp_specs()?, words).map(|(cursor, _)| cursor)
+    }
+
+    /// Displaced prices still needed by dormant lanes in this activity.
+    pub fn mavp_retained_prices(&self, state: &IndicatorState) -> Result<usize> {
+        self.require_state(state)?;
+        match &state.body {
+            Body::MavpCovered(activity) => Ok(activity.prefix.len()),
+            _ => Err(invalid_state()),
+        }
+    }
+
     /// Scratch for the selector scan, admitted separately from captured activity.
     pub fn mavp_quote_scratch_bytes(&self, rows: usize) -> Result<u128> {
         Ok(quote_scratch_words(self.mavp_specs()?, rows) as u128 * size_of::<usize>() as u128)
@@ -89,6 +110,7 @@ impl IndicatorCodec {
             point_words: 0,
             peak_state_bytes: 0,
             retained_price_bytes: 0,
+            after_retained_prices: 0,
         };
         let mut retained = 0;
         let mut visible = 0;
@@ -147,6 +169,7 @@ impl IndicatorCodec {
         quote.peak_state_bytes = activity_bytes(specs, rows.len(), lanes.into_iter())
             + self.mavp_quote_scratch_bytes(rows.len())?;
         quote.retained_price_bytes = retained_price_bytes(peak_retained);
+        quote.after_retained_prices = retained;
         Ok(quote)
     }
 

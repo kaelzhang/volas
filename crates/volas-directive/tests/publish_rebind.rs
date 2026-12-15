@@ -328,16 +328,12 @@ fn raw_rebind_validates_both_proofs_and_installs_the_complete_replay() {
     let old_pending_binding = frame
         .checkpoint_binding(previous.key.clone(), previous.options, 0, 3)
         .unwrap();
-    frame
-        .set_computed_pending(
-            "m",
-            Some(
-                Checkpoint::with_raw_in(
-                    old_pending_binding,
-                    vec![("x".into(), Column::i64(vec![0, 1, 2]))], &mut volas_core::MemoryBudget::host_default())
-                .unwrap(),
-            ), &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
+    let pending = Checkpoint::with_raw_in(
+        old_pending_binding,
+        vec![("x".into(), Column::i64(vec![0, 1, 2]))],
+        &mut MemoryBudget::host_default(),
+    ).unwrap();
+    role_fixtures::publish_pending(&mut frame, "m", pending, &mut MemoryBudget::host_default()).unwrap();
 
     let f64_key = volas_directive::exec::checkpoint_key(
         &raw_directive(&frame),

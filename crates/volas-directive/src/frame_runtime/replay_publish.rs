@@ -160,14 +160,13 @@ pub(super) fn replay_column_in(
             }
             None => {
                 let at = origin.checked_sub(1).ok_or_else(fail)?;
-                let (point, anchors) = crate::replay::stage_checkpoint_at_in(base, name, frame, at, budget)?.ok_or_else(fail)?;
-                let resident = checkpoint_bytes(&point);
-                (Cow::Owned(point), anchors, resident)
+                let staged = crate::replay::stage_checkpoint_at_in(base, name, frame, at, budget)?.ok_or_else(fail)?;
+                (Cow::Owned(staged.point), staged.anchors, staged.bytes)
             }
         };
         let from = checkpoint.binding().covered.end.checked_sub(origin).ok_or_else(fail)?;
         let source_binding = publication_binding(target, node, since, height, from)?;
-        let anchors = history::checkpoints_for_target(target, node, since, anchors)?;
+        let anchors = history::checkpoints_for_target(target.with_resident(boundary_resident), node, since, anchors)?;
         let anchor_resident = anchors_bytes(&anchors, anchors.capacity());
         let frame = frame.with_resident(anchor_resident + boundary_resident);
         if checkpoint.state.is_none() {

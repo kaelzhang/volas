@@ -55,7 +55,7 @@ pub fn wma_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) -> V
     }
     let live = (n - start) as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let (values, finite) = wma_with::<Unguarded>(&data[start..], period, workspace, Some(&spill))?;
+    let (values, finite) = wma_with::<Unguarded>(&data[start..], period, workspace, &spill)?;
     let values = if finite {
         values
     } else {
@@ -87,7 +87,7 @@ fn wma_nonfinite(data: &[f64], period: usize, workspace: &AdmittedWorkspace, sta
     let mut next = WMA_INITIAL;
     for i in 0..data_tail.len() {
         let row = start + i;
-        let value = match wma_row_in(period, row, &|j| data[j], &prev, &mut next, Some(&spill)) {
+        let value = match wma_row_in(period, row, &|j| data[j], &prev, &mut next, &spill) {
             Ok(Some(value)) => value,
             Ok(None) => return Ok(Vec::new()),
             Err(_) => {
@@ -107,7 +107,7 @@ pub(crate) fn wma_finite_in(
     workspace: &AdmittedWorkspace,
     budget: &SpillBudget,
 ) -> VolasResult<Vec<f64>> {
-    let (mut values, finite) = wma_with::<Unguarded>(data, period, workspace, Some(budget))?;
+    let (mut values, finite) = wma_with::<Unguarded>(data, period, workspace, budget)?;
     if finite { return Ok(values); }
     values.clear();
     Ok(wma::wma_finite_wide(data, period, values))
@@ -117,7 +117,7 @@ volas_numeric::fma_dispatch! {
 /// The sliding WMA under a row guard (`period <= data.len()`); also returns whether
 /// the running sums stayed finite. A window holding a non-finite row is weighted
 /// directly on its own rows.
-fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget: Option<&SpillBudget>) -> VolasResult<(Vec<f64>, bool)> {
+fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedWorkspace, budget: &SpillBudget) -> VolasResult<(Vec<f64>, bool)> {
     let n = data.len();
     let mut out = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let denom = wma_weight_sum(period);
@@ -130,12 +130,10 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedW
     // careful pass, whose sums hold finite rows only, always re-sums.
     let mut reanchor = |guard: &G, sum: &mut Csum, wsum: &mut Csum, end: usize| -> VolasResult<bool> {
         finite &= sum.value().is_finite() && wsum.value().is_finite();
-        if budget.is_some() || finite || !guard.counts(false) {
-            (*sum, *wsum) = wma_sums_in_budget(data[end + 1 - period..=end].iter().copied(),
-                |x| guard.counts(!crate::missing::is_nan(x)), budget).map_err(memory)?;
-            finite &= sum.is_exact() && wsum.is_exact();
-        }
-        Ok(budget.is_some() && !finite)
+        (*sum, *wsum) = wma_sums_in_budget(data[end + 1 - period..=end].iter().copied(),
+            |x| guard.counts(!crate::missing::is_nan(x)), budget).map_err(memory)?;
+        finite &= sum.is_exact() && wsum.is_exact();
+        Ok(!finite)
     };
     let exact = |a: &Csum, b: &Csum| a.is_exact() && b.is_exact();
     // Seed the first full window directly.
@@ -182,7 +180,7 @@ fn wma_with[G: RowGuard]::[G](data: &[f64], period: usize, workspace: &AdmittedW
 #[inline(always)]
 fn wma_mean_in(
     wsum: &Csum, denom: f64, fast: bool, rows: impl Iterator<Item = f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let mean = wsum.mean(denom);
     if fast || mean.is_finite() { return Ok(mean); }
@@ -192,7 +190,7 @@ fn wma_mean_in(
 #[cold]
 #[inline(never)]
 fn wma_wide_mean(
-    denom: f64, rows: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
+    denom: f64, rows: impl Iterator<Item = f64>, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let mut weighted = WideExpansion::with_budget(budget);
     let mut ieee = 0.0;
@@ -210,7 +208,7 @@ fn wma_wide_mean(
 #[cold]
 pub(super) fn wma_sums_in_budget(
     rows: impl Iterator<Item = f64> + Clone, admit: impl Fn(f64) -> bool,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(Csum, Csum), SpillExhausted> {
     let [mut sum, mut weighted] = wma_sums_in::<Csum>(rows.clone(), &admit);
     if sum.is_exact() && weighted.is_exact() { return Ok((sum, weighted)); }
@@ -444,7 +442,7 @@ volas_numeric::fma_dispatch! {
 /// leading-NaN skip included), from `state` into `next`.
 pub(crate) fn wma_row_in(
     period: usize, row: usize, term: &impl Fn(usize) -> f64, state: &[f64], next: &mut [f64],
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<Option<f64>, SpillExhausted> {
     // Every caller (`MaStage::step`, the HMA / DKX / Coppock steps) checks both lengths.
     debug_assert!(state.len() == WMA_STATE && next.len() == WMA_STATE);
@@ -524,7 +522,7 @@ mod tests {
             let budget = SpillBudget::new(32 * 1024);
             for row in 0..data.len() {
                 let mut next = wma_initial();
-                wma_row_in(2, row, &|j| data[j], &expected_after, &mut next, Some(&budget)).unwrap().unwrap();
+                wma_row_in(2, row, &|j| data[j], &expected_after, &mut next, &budget).unwrap().unwrap();
                 expected_after = next;
             }
             let ws = crate::raw::codec_test_support::workspace();
@@ -544,16 +542,16 @@ mod tests {
         let mut next = WMA_INITIAL;
         let admitted = SpillBudget::new(32 * 1024);
         for i in 0..row {
-            wma_row_in(period, i, &at, &previous, &mut next, Some(&admitted)).unwrap().unwrap();
+            wma_row_in(period, i, &at, &previous, &mut next, &admitted).unwrap().unwrap();
             std::mem::swap(&mut previous, &mut next);
         }
-        let expected = wma_row_in(period, row, &at, &previous, &mut next, Some(&admitted)).unwrap().unwrap();
+        let expected = wma_row_in(period, row, &at, &previous, &mut next, &admitted).unwrap().unwrap();
         assert!(expected.is_finite());
         let mut candidate = [17.0; WMA_STATE];
         let zero = SpillBudget::new(0);
-        assert_eq!(wma_row_in(period, row, &at, &previous, &mut candidate, Some(&zero)), Err(SpillExhausted));
+        assert_eq!(wma_row_in(period, row, &at, &previous, &mut candidate, &zero), Err(SpillExhausted));
         assert_eq!(candidate, [17.0; WMA_STATE]);
-        let actual = wma_row_in(period, row, &at, &previous, &mut candidate, Some(&admitted)).unwrap().unwrap();
+        let actual = wma_row_in(period, row, &at, &previous, &mut candidate, &admitted).unwrap().unwrap();
         assert_eq!(actual.to_bits(), expected.to_bits());
         assert_eq!(candidate.map(f64::to_bits), next.map(f64::to_bits));
         let mut input = data.clone();

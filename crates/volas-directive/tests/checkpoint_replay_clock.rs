@@ -1,6 +1,6 @@
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, DataFrame, MemoryBudget, Validity};
-use volas_directive::{bind_live_frame, checkpoint_at_in, parse, LiveFrame};
+use volas_directive::{bind_live_frame, parse, LiveFrame};
 
 fn prices(start: usize, end: usize) -> DataFrame {
     DataFrame::new(
@@ -30,7 +30,10 @@ fn weighted_psychological_line_preserves_its_observation_clock_after_repeated_cu
         // Both complete PSY windows are all increases. Every one of the
         // three weighted PSY inputs is exactly 100.
         assert_eq!(col.get_f64(last).to_bits(), 100.0_f64.to_bits());
-        let point = checkpoint_at_in(&live, name, row, &mut budget).unwrap().unwrap();
+        let mut fork = live.try_clone(&mut budget).unwrap();
+        fork.append_rows(&prices(row + 1, row + 2), &mut budget).unwrap();
+        let continued = fork.slice_rows(last + 1, last + 2, &mut budget).unwrap();
+        let point = continued.computed_checkpoint(name).unwrap();
         assert_eq!(point.at, row);
         assert!(point.raw_rows <= 7);
         assert_eq!(point.stage_history().len(), 1);

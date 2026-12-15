@@ -260,7 +260,7 @@ impl Center {
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of(
         values: impl Iterator<Item = f64> + Clone,
-        budget: Option<&SpillBudget>,
+        budget: &SpillBudget,
     ) -> Result<Self, SpillExhausted> {
         let [center] = Self::try_of_rows(values.map(|value| [value]), budget)?;
         Ok(center)
@@ -270,7 +270,7 @@ impl Center {
     #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), inline(always))]
     pub(crate) fn try_of_rows<const N: usize>(
         rows: impl Iterator<Item = [f64; N]> + Clone,
-        budget: Option<&SpillBudget>,
+        budget: &SpillBudget,
     ) -> Result<[Self; N], SpillExhausted> {
         let mut count = 0;
         let mut sums = [(0.0, 0.0, true); N];
@@ -329,7 +329,7 @@ impl Center {
 #[inline(never)]
 fn sum_words(
     values: impl Iterator<Item = f64>,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<(f64, f64), SpillExhausted> {
     let mut sum = ExactExpansion::with_budget(budget);
     for value in values {
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn center_of_rows_powers_and_map_preserve_exact_residuals() {
-        let [cx, cy] = Center::try_of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter(), None).unwrap();
+        let [cx, cy] = Center::try_of_rows([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]].into_iter(), &SpillBudget::new(1 << 20)).unwrap();
         assert_eq!((cx.high(), cx.low()), (2.0, 0.0));
         assert_eq!(cy.deviation(30.0), 10.0);
         let mapped = cx.map(|v| v * 2.0);
@@ -378,12 +378,12 @@ mod tests {
 
         // Force exact expansion fallback (`sum_words`) when compensated_add loses exactness.
         let wide_gap = [1e40, 1e20, 1.0, -1e40, -1e20, 0.0, 0.0, 0.0];
-        let c = Center::try_of(wide_gap.iter().copied(), None).unwrap();
+        let c = Center::try_of(wide_gap.iter().copied(), &SpillBudget::new(1 << 20)).unwrap();
         assert_eq!(c.high(), 0.125);
         assert_eq!(c.low(), 0.0);
-        let (s2, s3, m3) = Center::try_of([1.0, 2.0, 6.0].into_iter(), None).unwrap().third_powers([1.0, 2.0, 6.0].into_iter());
+        let (s2, s3, m3) = Center::try_of([1.0, 2.0, 6.0].into_iter(), &SpillBudget::new(1 << 20)).unwrap().third_powers([1.0, 2.0, 6.0].into_iter());
         assert!((s2 - 14.0).abs() < 1e-12 && (s3 - 18.0).abs() < 1e-12 && m3 >= s3.abs());
-        let (f2, f4) = Center::try_of([1.0, 2.0, 3.0].into_iter(), None).unwrap().fourth_powers([1.0, 2.0, 3.0].into_iter());
+        let (f2, f4) = Center::try_of([1.0, 2.0, 3.0].into_iter(), &SpillBudget::new(1 << 20)).unwrap().fourth_powers([1.0, 2.0, 3.0].into_iter());
         assert!((f2 - 2.0).abs() < 1e-12 && (f4 - 2.0).abs() < 1e-12);
     }
 }

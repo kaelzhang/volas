@@ -32,8 +32,6 @@ pub use exec_resume::resume_cache_in;
 pub use exec_resume::history::raw_checkpoint_extent_is_valid;
 #[doc(hidden)]
 pub use exec_resume::window_history::CheckpointStageLayout;
-#[doc(hidden)]
-pub use replay::{checkpoint_at_in, stage_checkpoint_at_in_budget, states_at_in};
 pub use spec::is_bare_command;
 pub use stringify::{stringify, Render};
 pub use types::{Ast, Continuation, Op};
@@ -51,3 +49,11 @@ mod session_fixtures;
 #[cfg(test)]
 #[path = "../../volas-core/tests/support/allocation.rs"]
 mod test_allocation;
+
+#[cfg(test)]
+#[path = "../tests/support/replay_staging.rs"]
+mod replay_staging_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/pending_records.rs"]
+mod pending_record_tests;

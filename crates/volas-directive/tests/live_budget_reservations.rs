@@ -1,5 +1,8 @@
 //! Resident buffer accounting and transactional mutation of live frames.
 
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use volas_compute::IndicatorOptions;
@@ -272,7 +275,8 @@ fn cell_writes_assign_column_with_tf_and_replay_cached_track_reservations() {
     assert_eq!(budget.committed(), live.retained_bytes());
     live.compact_to(2, &mut budget).unwrap();
     assert_eq!(budget.committed(), live.retained_bytes());
-    live.replay_cached("ema:2", &ast, (0, 2, 0), None, &mut budget).unwrap();
+    checkpoints::revisit_close_from(&mut live, 0, &mut budget);
+    live.refresh_cached(Some("ema:2"), &mut budget).unwrap();
     assert_eq!(budget.committed(), live.retained_bytes());
     drop(live);
     assert_eq!(budget.committed(), 0);
@@ -615,17 +619,18 @@ fn untracked_and_cross_budget_cap_sweep_atomicity_across_live_entries() {
                 assert_eq!(b.committed(), 0);
             }
         }
-        // replay_cached on cross-budget compacted frame
+        // Serving replay on a compacted frame funded by another ledger.
         {
             let mut b_old = MemoryBudget::host_default();
             let mut live = LiveFrame::new(close_df(&seed)).unwrap();
             let ast = bind_live_frame(&live, &parse("ema:5").unwrap()).unwrap();
             live.install_computed("ema:5", ast.clone(), opts, &mut b_old).unwrap();
             live.compact_to(16, &mut b_old).unwrap();
+            checkpoints::revisit_close_from(&mut live, 0, &mut b_old);
             let old_c = b_old.committed();
             let before = live.frame().try_clone().unwrap();
             let mut b = MemoryBudget::with_cap(Some(cap));
-            if let Err(VolasError::Memory(_)) = live.replay_cached("ema:5", &ast, (0, 16, 0), None, &mut b) {
+            if let Err(VolasError::Memory(_)) = live.refresh_cached(Some("ema:5"), &mut b) {
                 saw_any[4] = true;
                 assert!(live.frame().equals(&before));
                 assert_eq!(b.committed(), 0);
@@ -661,45 +666,6 @@ fn untracked_and_cross_budget_cap_sweep_atomicity_across_live_entries() {
         }
     }
     assert!(saw_any.iter().all(|&hit| hit), "every entry must hit OOM in cap sweep: {saw_any:?}");
-}
-
-#[test]
-fn compact_and_replay_header_failures_leave_checkpoints_and_pending_unchanged() {
-    let mut host = MemoryBudget::host_default();
-    let seed: Vec<f64> = (1..=24).map(|i| i as f64).collect();
-    let mut live = LiveFrame::bounded(
-        close_df(&seed),
-        4,
-        &["ema:3", "ema:4"],
-        IndicatorOptions::default(),
-        &mut host,
-    )
-    .unwrap();
-    let before = live.frame().try_clone().unwrap();
-    let cont_before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut tight = MemoryBudget::with_cap(Some(128));
-    let err = live.compact_to(6, &mut tight).unwrap_err();
-    assert!(matches!(err, VolasError::Memory(_)));
-    assert_eq!(tight.committed(), 0);
-    assert!(live.frame().equals(&before));
-    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), cont_before);
-    live.compact_to(8, &mut host).unwrap();
-    let ast = bind_live_frame(&live, &parse("ema:3").unwrap()).unwrap();
-    let r_before = live.frame().try_clone().unwrap();
-    let r_cont = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let mut saw_replay_oom = false;
-    for cap in [0_u64, 64, 256, 512, 1024] {
-        let mut b = MemoryBudget::with_cap(Some(cap));
-        if let Err(VolasError::Memory(_)) =
-            live.replay_cached("ema:3", &ast, (0, live.height(), 0), Some(live.origin() + 2), &mut b)
-        {
-            saw_replay_oom = true;
-            assert_eq!(b.committed(), 0);
-            assert!(live.frame().equals(&r_before));
-            assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), r_cont);
-        }
-    }
-    assert!(saw_replay_oom);
 }
 
 #[test]

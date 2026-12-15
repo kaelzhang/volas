@@ -351,9 +351,9 @@ impl<'a> SlidingBetaState<'a> {
         let budget = self.budget;
         match &mut self.mode {
             BetaMode::Scaled { ex, ey, sums } => {
-                let sx = csum_to_wide(sums[0], *ex, Some(self.budget));
-                let sy = csum_to_wide(sums[1], *ey, Some(self.budget));
-                let mut sxx = csum_to_wide(sums[2], 2 * *ex, Some(self.budget));
+                let sx = csum_to_wide(sums[0], *ex, self.budget);
+                let sy = csum_to_wide(sums[1], *ey, self.budget);
+                let mut sxx = csum_to_wide(sums[2], 2 * *ex, self.budget);
                 let (l_hi, l_lo) = sums[3].words();
                 if l_hi != 0.0 {
                     sxx.try_add(Wide::new(l_hi, 2 * i64::from(*ex)))?;
@@ -361,7 +361,7 @@ impl<'a> SlidingBetaState<'a> {
                 if l_lo != 0.0 {
                     sxx.try_add(Wide::new(l_lo, 2 * i64::from(*ex)))?;
                 }
-                let mut sxy = csum_to_wide(sums[4], *ex + *ey, Some(self.budget));
+                let mut sxy = csum_to_wide(sums[4], *ex + *ey, self.budget);
                 let (c_hi, c_lo) = sums[5].words();
                 if c_hi != 0.0 {
                     sxy.try_add(Wide::new(c_hi, i64::from(*ex + *ey)))?;

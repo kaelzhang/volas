@@ -383,7 +383,7 @@ pub(crate) fn cascade_warmup_wide<const S: usize>(
         |(sum, exact): &mut (Wide, Option<WideExpansion<'_>>), x, period, ready| {
             *sum = *sum + x;
             if x.is_finite() {
-                exact.get_or_insert_with(|| WideExpansion::with_budget(Some(budget))).try_add_bounded(x)?;
+                exact.get_or_insert_with(|| WideExpansion::with_budget(budget)).try_add_bounded(x)?;
             }
             if ready && sum.is_zero() {
                 exact.as_ref().map_or(Ok(Wide::of(0.0)), |total| total.try_mean(period))

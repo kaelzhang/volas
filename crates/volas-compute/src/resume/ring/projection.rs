@@ -391,7 +391,8 @@ impl WindowSpec {
                         if nonfinite { f64::NAN } else {
                             let at = |i| auxiliary[i];
                             PowerSums::read(Words { at: &at, start: 0, len: auxiliary.len() }, kurt)
-                                .expect("validated running powers").project(math.len, kurt)
+                                .expect("validated running powers").project(math.len, kurt, budget)
+                                .map_err(|_| crate::admission::spill_error(workspace, "window moment recovery"))?
                         }
                     }
                     _ => unreachable!("validated reduction"),

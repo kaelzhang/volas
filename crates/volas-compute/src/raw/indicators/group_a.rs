@@ -210,9 +210,11 @@ fn kst_value_wide(
                 let weight = Wide::of(weight * 100.0);
                 let mut scaled = volas_numeric::wide::WideSum::default();
                 scaled.try_add_float_product_bounded(Wide::of(prior), Wide::of(DIVISOR))?;
-                sum.try_add_weighted_sum_ratio_in(
-                    volas_numeric::wide::WideSum::from_wide(Wide::of(current)),
-                    scaled, weight, budget,
+                sum.try_add_weighted_expansion_ratio_in(
+                    &volas_numeric::wide::WideSum::of(current),
+                    &scaled,
+                    weight,
+                    budget,
                 )?;
                 sum.try_add_weighted_ratio_in(-weight, Wide::of(DIVISOR), Wide::of(1.0), budget)?;
             } else {

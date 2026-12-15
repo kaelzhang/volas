@@ -167,35 +167,6 @@ fn a_refused_copy_of_a_shared_session_keeps_both_frames() {
     assert_eq!(sibling.frame().column(name).unwrap().get_f64(3), 5.5);
 }
 
-#[test]
-fn a_declined_replay_publication_keeps_the_cached_column() {
-    // EMA(3) over closes 1..8 with a placeholder column of -10, a checkpoint at row 2
-    // and a pending boundary at row 1: a replay_in_budget refused by a zero cap publishes
-    // nothing, and the same replay_in_budget under the host budget writes rows 3..8.
-    use volas_core::MemoryBudget;
-    let name = "ema:3";
-    let mut df = LiveFrame::new(DataFrame::new(vec!["close".into()], vec![Column::f64((1..=8).map(f64::from).collect())], None).unwrap()).unwrap();
-    let node = volas_directive::bind_frame(&parse(name).unwrap(), &|column| df.frame().has_column(column)).unwrap();
-    let state = capture(df.frame(), &node, 3, Default::default()).unwrap().unwrap().state.unwrap();
-    let point = checkpoints::raw_state(&df, &node, 0, 3, &state);
-    let pending = checkpoints::raw_state(&df, &node, 0, 2, &[10.0]);
-    checkpoints::install_words(&mut df, name, &node, Column::f64(vec![-10.0; 8]),
-        [Some(volas_compute::StateWords::from_vec_in(vec![12.0], &mut volas_core::MemoryBudget::host_default()).unwrap()), Some(volas_compute::StateWords::from_vec_in(vec![11.0], &mut volas_core::MemoryBudget::host_default()).unwrap())], Vec::new());
-    df.set_computed_checkpoint(name, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.set_computed_pending(name, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let before = carried(&df);
-    let mut refused = MemoryBudget::with_cap(Some(0));
-    let error = df.replay_cached(name, &node, (3, 8, 0), Some(4), &mut refused);
-    assert!(matches!(error, Err(VolasError::Memory(_))));
-    assert_eq!(refused.committed(), 0);
-    assert_eq!(carried(&df), before);
-    assert!(df.has_computed_pending(name, 1));
-
-    df.replay_cached(name, &node, (3, 8, 0), Some(4), &mut MemoryBudget::host_default()).unwrap();
-    assert_eq!(df.frame().column(name).unwrap().as_f64().unwrap(), &[-10., -10., -10., 3., 4., 5., 6., 7.]);
-    assert!(df.has_computed_pending(name, 4));
-}
-
 /// A recurrence whose warm-up has not seeded it yet keeps one live session: the first
 /// cache holds it live, a row with a missing input advances that session in place, and
 /// it never becomes state words. Each row equals a fresh compute bit for bit, the

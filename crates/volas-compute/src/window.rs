@@ -81,7 +81,7 @@ fn present_sums_at<const K: usize>(
             sums = Csum::try_of_rows(
                 rows.filter(|&x| !crate::missing::is_nan(x))
                     .map(&recovery_terms),
-                Some(budget),
+                budget,
             )?;
             if !sums.iter().all(Csum::is_exact) {
                 finish(i, &mut out)?;
@@ -196,7 +196,7 @@ fn is_constant(b: &[f64]) -> bool {
 
 #[inline(always)]
 fn try_window_center(rows: &[f64], budget: &SpillBudget) -> Result<Center, SpillExhausted> {
-    let sum = Csum::try_of(rows.iter().copied(), Some(budget))?;
+    let sum = Csum::try_of(rows.iter().copied(), budget)?;
     Ok(Center::from_sum(sum.words(), rows.len() as f64))
 }
 
@@ -258,7 +258,7 @@ fn present_var(
 #[inline(always)]
 fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     let count = rows.len() as f64;
-    let total = Csum::try_of(rows.iter().copied(), Some(budget))?;
+    let total = Csum::try_of(rows.iter().copied(), budget)?;
     if !total.is_exact() {
         return range::abs_dev_of(rows, budget);
     }
@@ -267,7 +267,7 @@ fn abs_dev(rows: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         rows.iter().copied(),
         center,
         Some(total),
-        Some(budget),
+        budget,
     )? {
         Some(sum) => Ok(sum.mean(count)),
         None => range::abs_dev_of(rows, budget),

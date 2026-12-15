@@ -98,17 +98,12 @@ impl StateWords {
         Self::new(words, range)
     }
 
-    /// Copy two checkpoint endpoints for a caller that owns the returned vectors.
+    /// Copy two checkpoint endpoints with the caller's uncovered live storage.
     #[doc(hidden)]
     pub fn copy_pair(
-        after: &Self, before: Option<&Self>, budget: &mut MemoryBudget,
+        after: &Self, before: Option<&Self>, resident: u128, budget: &mut MemoryBudget,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         const ROLE: &str = "checkpoint replay words";
-        let uncovered = |words: &Self| {
-            words.allocated_bytes().saturating_sub(words.charged_state_bytes(budget))
-        };
-        let resident = uncovered(after) + before.filter(|words| words.identity() != after.identity())
-            .map_or(0, uncovered);
         let mut plan = MaterializationPlan::new(ROLE, 1);
         let mut plan_copy = |source: &Self| {
             plan.push(

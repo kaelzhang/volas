@@ -225,10 +225,14 @@ fn assert_endpoints(frame: &LiveFrame, oracle: &LiveFrame) {
 }
 
 fn freeze(frame: &LiveFrame, node: &Ast, name: &str) -> LiveFrame {
+    restore(frame, node, name, frame.continuation(&mut MemoryBudget::host_default()).unwrap())
+}
+
+fn restore(frame: &LiveFrame, node: &Ast, name: &str, carried: volas_directive::live::LiveContinuation) -> LiveFrame {
     let columns = ["close", name].map(|name| frame.frame().column(name).unwrap().clone()).to_vec();
     LiveFrame::new(DataFrame::new(vec!["close".into(), name.into()], columns, None).unwrap()).unwrap()
         .with_continuation(
-            frame.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(),
+            carried,
             |_| Ok((node.clone(), volas_directive::lookback::reach(node))),
             |_, carried| match carried {
                 Carried::State { binding, words } => validate_state_record_by(node, &binding.key,
@@ -319,10 +323,35 @@ fn steady_updates_do_not_copy_window_width() {
             assert!(validate_state_record_by(&node, &recorded.binding.key, Default::default(),
                 recorded.binding.history_start, &recorded.binding, recorded.words.len(), |i| recorded.words[i]).is_ok());
             if case == 0 {
-                let mut replayed_frame = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-                let last_row = replayed_frame.height() - 1;
-                replayed_frame.set_computed_checkpoint(&expression, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
-                replayed_frame.replay_cached(&expression, &node, (last_row, replayed_frame.height(), 0), None, &mut MemoryBudget::host_default()).unwrap();
+                let mut budget = MemoryBudget::host_default();
+                let mut carried = frame.continuation(&mut budget).unwrap();
+                carried.lead_rows = 0;
+                carried.lead.clear();
+                let saved = &mut carried.computed[0];
+                saved.state = None;
+                saved.state_before_last = None;
+                let last_row = frame.height() - 1;
+                let mut replayed_frame = restore(&frame, &node, &expression, carried);
+                assert_eq!(replayed_frame.origin(), frame.origin());
+                assert_eq!(replayed_frame.height(), frame.height());
+                assert_eq!(replayed_frame.lead_rows(), 0);
+                replayed_frame.set_computed_checkpoint(&expression, Ok(point.clone()), &mut budget).unwrap();
+                checkpoints::revisit_close_from(&mut replayed_frame, last_row, &mut budget);
+                let stale = endpoints(&replayed_frame);
+                assert_eq!(stale.valid_rows, last_row);
+                assert!(stale.state.is_none() && stale.state_before_last.is_none());
+                assert_eq!(replayed_frame.computed_checkpoint(&expression), Some(&point));
+
+                // A raw-window refresh can recover the value, but only the saved
+                // record lets this stale cache recover its continuation words.
+                let mut without_checkpoint = replayed_frame.try_clone(&mut budget).unwrap();
+                without_checkpoint.set_computed_checkpoint(&expression, Err(None), &mut budget).unwrap();
+                without_checkpoint.refresh_cached(Some(&expression), &mut budget).unwrap();
+                assert_eq!(without_checkpoint.frame().column(&expression).unwrap().get_f64(last_row).to_bits(), value.unwrap().to_bits());
+                let rebuilt = endpoints(&without_checkpoint);
+                assert!(rebuilt.state.is_none() && rebuilt.state_before_last.is_none());
+
+                replayed_frame.refresh_cached(Some(&expression), &mut budget).unwrap();
                 assert_eq!(replayed_frame.frame().column(&expression).unwrap().get_f64(last_row).to_bits(), value.unwrap().to_bits());
                 assert_eq!(bits(&endpoints(&replayed_frame).state.unwrap().words), bits(&recorded.words));
             }

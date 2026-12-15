@@ -21,8 +21,9 @@ use volas_directive::lookback::{lookback, reach};
 use volas_directive::parse;
 use volas_directive::types::Ast;
 
-const ROWS: usize = 80;
-const CUT: usize = 40;
+#[path = "support/truncated_rows.rs"]
+mod truncated_rows;
+use truncated_rows::{frame, CUT, ROWS};
 
 fn clocks() -> [IndicatorOptions; 2] {
     [
@@ -32,18 +33,6 @@ fn clocks() -> [IndicatorOptions; 2] {
             ..Default::default()
         },
     ]
-}
-
-fn frame() -> DataFrame {
-    let names = ["open", "high", "low", "close"];
-    let wave =
-        |i: usize, k: usize| 100.0 + 9.0 * ((i * (k + 3)) as f64 * 0.37).sin() + (i % 7) as f64;
-    let cols = names
-        .iter()
-        .enumerate()
-        .map(|(k, _)| Column::f64((0..ROWS).map(|i| wave(i, k)).collect()))
-        .collect();
-    DataFrame::new(names.iter().map(|s| s.to_string()).collect(), cols, None).unwrap()
 }
 
 fn bits(col: &Column) -> Vec<Option<u64>> {
@@ -158,13 +147,7 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
         for lead in 0..need {
             let mut short =
                 truncated_with_checkpoint(&full, text, &node, options, cp.clone(), CUT, lead);
-            let result = short.replay_cached(
-                text,
-                &node,
-                (lead, short.height(), 0),
-                None,
-                &mut MemoryBudget::host_default(),
-            );
+            let result = short.refresh_cached(Some(text), &mut MemoryBudget::host_default());
             if raw || lead >= inputs {
                 result.unwrap_or_else(|e| {
                     panic!("{text}: replay_in_budget declined with {lead} lead rows: {e}")
@@ -190,13 +173,7 @@ fn a_replay_over_a_frame_missing_the_rows_it_reads_declines() {
         // the rows it reads: exact, and so is the replay_in_budget continued from its checkpoint
         let mut held =
             truncated_with_checkpoint(&full, text, &node, options, cp.clone(), CUT, need);
-        held.replay_cached(
-            text,
-            &node,
-            (need, held.height(), 0),
-            None,
-            &mut MemoryBudget::host_default(),
-        )
+        held.refresh_cached(Some(text), &mut MemoryBudget::host_default())
         .unwrap_or_else(|e| panic!("{text}: declined with its lead: {e}"));
         let got = held
             .frame()
@@ -338,50 +315,6 @@ fn a_replay_over_no_rows_keeps_the_directives_dtype() {
             "{text}"
         );
     }
-}
-
-/// The history of a cached column in a frame without rows has no checkpoint — and
-/// none before the row it starts at.
-#[test]
-fn a_checkpoint_of_an_empty_or_later_history_is_none() {
-    let node = parse("ema:5").unwrap();
-    let cached = |mut df: LiveFrame| {
-        let col = execute(df.frame(), &node, Default::default()).unwrap();
-        df.set_data_column_in("ema:5", col, 0, &mut volas_core::MemoryBudget::host_default()).unwrap();
-        checkpoints::publish_fixture(&mut df,
-            "ema:5",
-            (*node).clone(),
-            volas_directive::lookback::reach(&node))
-        .unwrap();
-        df
-    };
-    let empty = cached(LiveFrame::new(frame().slice_data(0, 0).unwrap()).unwrap());
-    for at in [0, 1, 7] {
-        assert_eq!(
-            volas_directive::checkpoint_at_in(&empty, "ema:5", at, &mut volas_core::MemoryBudget::host_default()).unwrap(),
-            None,
-            "an empty frame, row {at}"
-        );
-    }
-    assert!(volas_directive::states_at_in(&empty, "ema:5", 0, &mut volas_core::MemoryBudget::host_default())
-        .unwrap()
-        .is_none());
-    // a history that starts at absolute row 40: no checkpoint as of a row before it
-    let later = cached(checkpoints::with_origin(
-        frame().slice_data(CUT, ROWS).unwrap(),
-        CUT,
-    ));
-    assert_eq!(later.origin(), CUT);
-    for at in [0, CUT - 2, CUT - 1] {
-        assert_eq!(
-            volas_directive::checkpoint_at_in(&later, "ema:5", at, &mut volas_core::MemoryBudget::host_default()).unwrap(),
-            None,
-            "row {at} before the history"
-        );
-    }
-    assert!(volas_directive::checkpoint_at_in(&later, "ema:5", CUT + 10, &mut volas_core::MemoryBudget::host_default())
-        .unwrap()
-        .is_some());
 }
 
 #[test]

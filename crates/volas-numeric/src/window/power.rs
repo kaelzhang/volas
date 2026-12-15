@@ -16,7 +16,7 @@ pub struct SlidingPowerState<'a> {
 
 impl<'a> SlidingPowerState<'a> {
     pub fn with_budget(budget: &'a SpillBudget) -> Self {
-        let empty = || WideExpansion::with_budget(Some(budget));
+        let empty = || WideExpansion::with_budget(budget);
         Self { n: 0, inf_count: 0, p1: empty(), p2: empty(), p3: empty(), p4: empty() }
     }
 
@@ -31,9 +31,9 @@ impl<'a> SlidingPowerState<'a> {
             return Ok(());
         }
         let sign = if enter { 1.0 } else { -1.0 };
-        let mut input = WideExpansion::with_budget_ref(self.p1.budget_ref());
+        let mut input = WideExpansion::with_budget(self.p1.budget());
         input.try_add_f64(x)?;
-        let mut square = WideExpansion::with_budget_ref(self.p1.budget_ref());
+        let mut square = WideExpansion::with_budget(self.p1.budget());
         square.try_add_product(&input, &input, 1.0)?;
         self.p1.try_add_bounded(Wide::of(sign * x))?;
         self.p2.try_add_signed_sum(&square, sign)?;
@@ -112,7 +112,7 @@ impl<'a> SlidingPowerState<'a> {
     pub fn count(&self) -> usize { self.n }
 
     fn sum_squared(&self) -> Result<WideExpansion<'a>, SpillExhausted> {
-        let mut square = WideExpansion::with_budget_ref(self.p1.budget_ref());
+        let mut square = WideExpansion::with_budget(self.p1.budget());
         square.try_add_product(&self.p1, &self.p1, 1.0)?;
         Ok(square)
     }
@@ -121,4 +121,3 @@ impl<'a> SlidingPowerState<'a> {
 pub fn read_kurt(n: f64, m2: f64, higher: f64) -> f64 {
     ((n + 1.0) * higher / (m2 * m2) - 3.0 * (n - 1.0)) * (n - 1.0) / ((n - 2.0) * (n - 3.0))
 }
-

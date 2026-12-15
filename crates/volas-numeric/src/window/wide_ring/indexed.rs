@@ -10,15 +10,15 @@ use super::super::shifted::NonFinite;
 pub struct SlidingWideSums<'a, const K: usize> {
     window: usize,
     next: Option<usize>,
-    budget: Option<&'a SpillBudget>,
+    budget: &'a SpillBudget,
     sums: [WideExpansion<'a>; K],
     missing: [usize; K],
     nonfinite: [NonFinite; K],
 }
 
 impl<'a, const K: usize> SlidingWideSums<'a, K> {
-    /// Create a window with no retained rows under an optional spill budget.
-    pub fn with_budget(window: usize, budget: Option<&'a SpillBudget>) -> Self {
+    /// Create a window with no retained rows under the caller’s spill budget.
+    pub fn with_budget(window: usize, budget: &'a SpillBudget) -> Self {
         assert!(window > 0);
         Self {
             window,
@@ -28,12 +28,6 @@ impl<'a, const K: usize> SlidingWideSums<'a, K> {
             missing: [0; K],
             nonfinite: [NonFinite::default(); K],
         }
-    }
-
-    /// Create an unbudgeted window for test consumers.
-    #[cfg(any(test, volas_test_work))]
-    pub fn new(window: usize) -> Self {
-        Self::with_budget(window, None)
     }
 
     fn try_advance(

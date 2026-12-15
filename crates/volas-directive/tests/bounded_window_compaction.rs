@@ -21,6 +21,15 @@ fn col_opt_f64(col: &Column) -> Vec<Option<f64>> {
         .collect()
 }
 
+fn slice_after_last_row(live: &LiveFrame, following: f64, budget: &mut MemoryBudget) -> LiveFrame {
+    let end = live.height();
+    let mut continued = live.try_clone(budget).unwrap();
+    continued.append_rows(&close_df(&[following]), budget).unwrap();
+    // Make the second slice cross a retained lead even when the source is dense.
+    let tail = continued.slice_rows(end - 2, end + 1, budget).unwrap();
+    tail.slice_rows(2, 3, budget).unwrap()
+}
+
 #[test]
 fn bounded_live_frame_ten_thousand_appends_and_refreshes_track_resident_bytes() {
     let mut budget = MemoryBudget::with_cap(Some(1024 * 1024));
@@ -472,7 +481,8 @@ fn nested_medians_retain_a_fixed_number_of_observations_across_large_gaps() {
         let cached = live.frame().column(text).unwrap();
         assert!(cached.is_valid(end));
         assert_eq!(cached.get_f64(end), 6.0);
-        let point = volas_directive::checkpoint_at_in(&live, text, end, &mut budget).unwrap().unwrap();
+        let continued = slice_after_last_row(&live, 9.0, &mut budget);
+        let point = continued.computed_checkpoint(text).unwrap();
         assert_eq!(point.at, end);
         assert_eq!(point.raw_rows, 4);
         if spacing > 1 {
@@ -495,8 +505,8 @@ fn nested_medians_keep_their_own_observations_when_the_inner_median_emits_nan() 
     let options = IndicatorOptions { nan_policy: volas_core::NanPolicy::Omit, ..Default::default() };
     let mut budget = MemoryBudget::with_cap(Some(16 * 1024 * 1024));
     let mut live = sparse_checkpoint_frame(&history, text, options, &mut budget);
-    let end = live.height() - 1;
-    let point = volas_directive::checkpoint_at_in(&live, text, end, &mut budget).unwrap().unwrap();
+    let continued = slice_after_last_row(&live, 4.0, &mut budget);
+    let point = continued.computed_checkpoint(text).unwrap();
     assert!(point.raw_rows <= 4, "retained {} input rows", point.raw_rows);
     let [outer] = point.stage_history() else { panic!("expected one derived stage") };
     assert_eq!(outer.positions, [1024, 2048]);
@@ -515,8 +525,8 @@ fn a_nested_absolute_extremum_uses_original_rows_across_checkpoint_gaps() {
     let text = "median:3@(maxindex:2@close)";
     let mut budget = MemoryBudget::with_cap(Some(16 * 1024 * 1024));
     let mut live = sparse_checkpoint_frame(&[1.0, 3.0, 2.0, 5.0], text, Default::default(), &mut budget);
-    let end = live.height() - 1;
-    let point = volas_directive::checkpoint_at_in(&live, text, end, &mut budget).unwrap().unwrap();
+    let continued = slice_after_last_row(&live, 4.0, &mut budget);
+    let point = continued.computed_checkpoint(text).unwrap();
     assert!(point.raw_rows <= 4, "retained {} input rows", point.raw_rows);
 
     live.compact_to(1, &mut budget).unwrap();
@@ -552,7 +562,8 @@ fn a_positional_repeat_keeps_the_missing_row_before_the_checkpoint_boundary() {
     let mut live = LiveFrame::new(data).unwrap();
     let ast = bind_live_frame(&live, &parse(text).unwrap()).unwrap();
     live.install_computed(text, ast, Default::default(), &mut budget).unwrap();
-    let point = volas_directive::checkpoint_at_in(&live, text, len - 1, &mut budget).unwrap().unwrap();
+    let continued = slice_after_last_row(&live, 1.0, &mut budget);
+    let point = continued.computed_checkpoint(text).unwrap();
     assert_eq!(point.observation_positions(), Some([len - 2, len - 1].as_slice()));
 
     live.compact_to(1, &mut budget).unwrap();

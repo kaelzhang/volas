@@ -294,7 +294,8 @@ fn a_replay_that_cannot_run_declines() {
     assert!(capture(&df, &ema, 41, Default::default()).unwrap().is_none());
     assert!(replay_in_budget(&df, &parse("alma:5").unwrap(), &cp, 40, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     let past = checkpoints::retained(&live, 11);
-    assert!(volas_directive::checkpoint_at_in(&past, "ema:5", 9, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none()); // starts after the row
+    assert!(past.origin() > cp.at);
+    assert!(volas_directive::exec::checkpoint_cached(&past, "ema:5", &mut volas_core::MemoryBudget::host_default()).unwrap().is_none());
     assert!(replay_in_budget(&df, &ema, &cp, 41, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none()); // past the frame
     assert!(replay_in_budget(&df, &ema, &cp, 5, 0, &mut volas_core::MemoryBudget::host_default()).unwrap().is_none()); // ends before the checkpoint
     let atr = parse("atr:5").unwrap();

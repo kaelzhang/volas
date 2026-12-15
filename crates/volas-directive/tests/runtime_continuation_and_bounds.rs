@@ -1,12 +1,10 @@
 //! Continuation, bounded retention, dtype rebinding and replay publication.
 
-#[path = "support/session.rs"]
-mod session;
 
 use volas_compute::{Clock, IndicatorOptions};
 use volas_core::{Column, DType, DataFrame, MemoryBudget, Validity, VolasError};
 use volas_directive::live::{
-    CachePublication, Checkpoint, ComputedContinuation, History, LiveContinuation, LiveFrame, Reach,
+    ComputedContinuation, History, LiveContinuation, LiveFrame, Reach,
 };
 use volas_directive::{bind_live_frame, execute, parse, Render};
 
@@ -593,100 +591,6 @@ fn window_stat_interior_slice_continues_after_append() {
     }
 }
 
-fn rebind_checkpoint(
-    live: &LiveFrame,
-    key: std::sync::Arc<str>,
-    point: Checkpoint,
-) -> Checkpoint {
-    let b = point.binding();
-    let bound = live
-        .checkpoint_binding(key, b.options, b.history_start, b.covered.end)
-        .unwrap();
-    match point.state {
-        Some(words) => Checkpoint::with_state_in(bound, words, &mut volas_core::MemoryBudget::host_default()).unwrap(),
-        None => Checkpoint::with_raw_in(bound, point.raw.into_vec(), &mut volas_core::MemoryBudget::host_default()).unwrap(),
-    }
-}
-
-fn cached_replay_frame() -> (LiveFrame, volas_directive::types::Ast) {
-    const NAME: &str = "ema:3";
-    let base = DataFrame::new(
-        vec!["close".into()],
-        vec![Column::f64((1..=8).map(f64::from).collect())],
-        None,
-    )
-    .unwrap();
-    let mut live = LiveFrame::new(base).unwrap();
-    let parsed = parse(NAME).unwrap();
-    let node = bind_live_frame(&live, &parsed).unwrap();
-    let options = IndicatorOptions::default();
-    let (_, state, before, anchors) =
-        session::execute_for_live_cache(live.frame(), &node, options).unwrap();
-    let binding_key = volas_directive::exec::checkpoint_key(&node, |name| {
-        live.frame().column(name).ok().map(Column::dtype)
-    })
-    .unwrap();
-    let point = rebind_checkpoint(
-        &live,
-        binding_key.clone(),
-        session::capture(live.frame(), &node, 3, options)
-            .unwrap()
-            .unwrap(),
-    );
-    let pending = rebind_checkpoint(
-        &live,
-        binding_key.clone(),
-        session::capture(live.frame(), &node, 2, options)
-            .unwrap()
-            .unwrap(),
-    );
-    let source_binding = Some(
-        live.checkpoint_binding(
-            binding_key.clone(),
-            options,
-            live.origin(),
-            live.origin() + live.frame().height(),
-        )
-        .unwrap(),
-    );
-    live.publish_computed_in(
-        NAME,
-        CachePublication::Install {
-            values: Column::f64(vec![-10.0; 8]),
-            directive: node.clone(),
-            reach: volas_directive::lookback::reach(&node),
-            states: [state, before],
-            anchors,
-            options,
-            binding_key,
-            source_binding,
-        },
-        &mut MemoryBudget::host_default(),
-    )
-    .unwrap();
-    live.set_computed_checkpoint(NAME, Ok(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    live.set_computed_pending(NAME, Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    (live, node)
-}
-
-#[test]
-fn declined_replay_publication_returns_memory_error_and_leaves_frame_unchanged() {
-    const NAME: &str = "ema:3";
-    let (mut live, node) = cached_replay_frame();
-    let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let values = live.frame().column(NAME).unwrap().clone();
-    let mut budget = MemoryBudget::with_cap(Some(0));
-    let error = live
-        .replay_cached(NAME, &node, (3, 8, 0), Some(4), &mut budget)
-        .unwrap_err();
-    assert!(matches!(error, VolasError::Memory(_)), "got {error:?}");
-    assert_eq!(budget.committed(), 0);
-    assert_eq!(live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), before);
-    assert_eq!(*live.frame().column(NAME).unwrap(), values);
-    assert!(live.has_computed_pending(NAME, 1));
-    assert!(!live.has_computed_pending(NAME, 4));
-}
-
 #[test]
 fn declined_replay_cannot_publish_anchors_from_its_lead() {
     const NAME: &str = "ema:3";
@@ -738,10 +642,12 @@ fn declined_replay_cannot_publish_anchors_from_its_lead() {
         .unwrap()
         .with_continuation(continuation, bind, |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
+    live.install_window(volas_directive::live::WindowState::new(2, 2).unwrap(), &mut MemoryBudget::host_default()).unwrap();
+    assert!(live.computed_checkpoint(NAME).is_none());
     let before = live.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     let mut budget = MemoryBudget::with_cap(Some(0));
     let error = live
-        .replay_cached(NAME, &node, (0, 8, 0), Some(603), &mut budget)
+        .refresh_cached(Some(NAME), &mut budget)
         .unwrap_err();
     assert!(matches!(error, VolasError::Memory(_)), "got {error:?}");
     assert!(error.to_string().contains("checkpoint replay publication"));
@@ -750,7 +656,7 @@ fn declined_replay_cannot_publish_anchors_from_its_lead() {
     assert!(!live.has_computed_pending(NAME, 603));
     assert_eq!(live.frame().column(NAME).unwrap().as_f64().unwrap(), &[-10.0; 8]);
 
-    live.replay_cached(NAME, &node, (0, 8, 0), Some(603), &mut MemoryBudget::host_default())
+    live.refresh_cached(Some(NAME), &mut MemoryBudget::host_default())
         .unwrap();
     assert_eq!(live.frame().column(NAME).unwrap().as_f64().unwrap(), &[1.0; 8]);
     assert_eq!(live.computed_anchors_ref(NAME).unwrap().nearest(599).unwrap().at, 511);

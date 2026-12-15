@@ -79,7 +79,9 @@ fn check_terminal_replay(name: &str, start: usize) {
     let node = crate::bind_live_frame(&parent, &ast).unwrap();
     parent.install_computed(name, node, Default::default(), &mut budget).unwrap();
     let selected = parent.slice_rows(start, 700, &mut budget).unwrap();
-    let replay = || crate::replay::states_at_in(&selected, name, selected.height(), &mut budget).unwrap().unwrap();
+    let replay = || budget.transient(|scope| {
+        crate::replay::stage_states_at_in(&selected, name, selected.height(), scope).unwrap().unwrap().0
+    });
     #[cfg(volas_test_work)]
     let actual = {
         let (states, work) = volas_numeric::exact::work::measure_unselected_mavp_work(0, replay);

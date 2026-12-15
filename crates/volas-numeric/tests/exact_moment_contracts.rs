@@ -2,9 +2,10 @@
 
 /// Independent exact `Wide` reference for `n * Σx² - (Σx)² = (n - 1) * Σx² - 2 * Σ_{i<j} x_i x_j`.
 fn exact_wide_comoment_reference(window: &[f64]) -> volas_numeric::wide::Wide {
-    use volas_numeric::wide::{Wide, WideSum};
+    use volas_numeric::wide::{Wide, WideExpansion};
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
     let n = window.len();
-    let mut total = WideSum::default();
+    let mut total = WideExpansion::with_budget(&budget);
     for (i, &xi) in window.iter().enumerate() {
         let wx = Wide::of(xi);
         for _ in 1..n {
@@ -106,7 +107,7 @@ fn simultaneous_expansions_share_one_allowance_and_refund_each_owner() {
         Ok::<_, SpillExhausted>(())
     };
     let measured = SpillBudget::new(4 << 10);
-    let mut baseline = WideExpansion::with_budget(Some(&measured));
+    let mut baseline = WideExpansion::with_budget(&measured);
     fill(&mut baseline).unwrap();
     let one = measured.live_bytes();
     assert!(one >= 17 * size_of::<Wide>() as u128);
@@ -115,15 +116,15 @@ fn simultaneous_expansions_share_one_allowance_and_refund_each_owner() {
     assert_eq!(measured.live_bytes(), 0);
 
     let shared = SpillBudget::new(2 * one - 1);
-    let mut first = WideExpansion::with_budget(Some(&shared));
-    let mut second = WideExpansion::with_budget(Some(&shared));
+    let mut first = WideExpansion::with_budget(&shared);
+    let mut second = WideExpansion::with_budget(&shared);
     fill(&mut first).unwrap();
     assert_eq!(fill(&mut second), Err(SpillExhausted));
     assert_eq!(shared.live_bytes(), one);
     assert_eq!(first.try_rounded_wide().unwrap().parts(), (1.0, 960));
     drop(first);
     assert_eq!(shared.live_bytes(), 0);
-    let mut retry = WideExpansion::with_budget(Some(&shared));
+    let mut retry = WideExpansion::with_budget(&shared);
     fill(&mut retry).unwrap();
     assert_eq!(retry.try_rounded_wide().unwrap().parts(), (1.0, 960));
     drop(retry);

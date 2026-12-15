@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use volas_core::index::{RowSelection, RowStride};
 use volas_core::{DataFrame, MemoryBudget, MemoryReservation};
 use volas_directive::live::{Derivation, LiveFrame, TfDerivation};
+use volas_time::FormingBar;
 
 use crate::errors::pyerr;
 use crate::frame::{visible_frame_in, Fresh, PyDataFrame};
@@ -100,7 +101,7 @@ impl PyDataFrame {
         budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {
         let live = LiveFrame::from_projected_in(df, credit, budget).map_err(pyerr)?;
-        self.derive_frame_in(live, Derivation::NewSeries, tf_rule, budget)
+        Self::derive_frame_in(live, Derivation::NewSeries, self.tf.as_deref(), tf_rule, budget)
     }
 
     /// Finalize a derived `PyDataFrame` from a pure tabular `DataFrame` (new series).
@@ -120,9 +121,9 @@ impl PyDataFrame {
     /// history, or `stale_by_write`; schema directive-identity uniqueness is enforced
     /// once here and any bounded window wrapper is dropped.
     pub(crate) fn derive_frame_in(
-        &self,
         inner: LiveFrame,
         mode: Derivation,
+        source_tf: Option<&FormingBar>,
         tf_rule: TfDerivation<'_>,
         budget: &mut MemoryBudget,
     ) -> PyResult<PyDataFrame> {
@@ -136,7 +137,7 @@ impl PyDataFrame {
             );
         }
         let tf = tf_rule
-            .apply(self.tf.as_deref(), &inner, budget)
+            .apply(source_tf, &inner, budget)
             .map_err(pyerr)?;
         Ok(Self::from_parts(inner, tf))
     }
@@ -195,7 +196,7 @@ impl PyDataFrame {
         };
         let ends_forming = range.is_some_and(|(a, b)| b > a && b == view.rows());
         let tf_rule = if ends_forming { TfDerivation::Keep } else { TfDerivation::Relabel };
-        let result = self.derive_frame_in(inner, mode, tf_rule, &mut scope)?;
+        let result = Self::derive_frame_in(inner, mode, self.tf.as_deref(), tf_rule, &mut scope)?;
         scope.commit();
         Ok(result)
     }

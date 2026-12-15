@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
 
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideSum};
 use crate::{SpillBudget, SpillExhausted};
 
 /// Allocation and its charge travel together until ownership moves to the
@@ -375,9 +375,9 @@ impl<'a> Dyadic<'a> {
         })
     }
 
-    pub(super) fn sum(budget: &'a SpillBudget, value: &WideExpansion<'_>) -> Result<Self, SpillExhausted> {
+    pub(super) fn sum(budget: &'a SpillBudget, value: impl AsRef<[Wide]>) -> Result<Self, SpillExhausted> {
         let mut sum = Self::zero(budget)?;
-        for &word in value.words_slice() {
+        for &word in value.as_ref() {
             sum = sum.add(&Self::wide(budget, word)?, budget)?;
         }
         Ok(sum)
@@ -648,11 +648,11 @@ impl LimbTotals {
         })
     }
 
-    pub(crate) fn divided_by(&self, weighted: bool, divisor: &WideSum, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
+    pub(crate) fn divided_by(&self, weighted: bool, divisor: &[Wide], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         let (num, negative, exp) = &self.numerator[usize::from(weighted)];
-        if !divisor.is_finite() {
+        if divisor.last().is_some_and(|term| !term.is_finite()) {
             let sign = if num.is_empty() { 0.0 } else if *negative { -1.0 } else { 1.0 };
-            return Ok(sign / divisor.sign_f64());
+            return Ok(sign / crate::wide::expansion_sign(divisor));
         }
         let div = Dyadic::sum(budget, divisor)?;
         if div.magnitude.is_empty() {

@@ -7,93 +7,11 @@ use volas_core::{CellWrite, Column, DataFrame, MemoryBudget, Result, Validity, V
 use volas_directive::live::{
     CachePublication, Carried, Checkpoint, CheckpointBinding, CheckpointPhase,
     ComputedContinuation, GenerationSpan, History, LiveContinuation, LiveFrame, Reach,
-    SourceGeneration, SourceHistory, StateBuffer,
+    SourceGeneration, SourceHistory,
 };
 use volas_directive::types::Ast;
 
-fn reach(lookback: usize) -> Reach {
-    Reach { lookback, resume: lookback, continuation: lookback, history: History::Window }
-}
-
-fn directive() -> Ast { (*volas_directive::parse("x").unwrap()).clone() }
-
-/// Rows `[4, 8)` of an 8-row frame caching `m` (lookback 2): a frame with an origin,
-/// a lead, a cursor and carried states.
-fn continued() -> LiveFrame {
-    let mut df = LiveFrame::new(
-        DataFrame::new(
-            vec!["x".into(), "m".into()],
-            vec![Column::f64((0..8).map(f64::from).collect()), Column::f64(vec![f64::NAN; 8])],
-            None,
-        ).unwrap(),
-    ).unwrap();
-    let states = StateBuffer::word_pair([Some(vec![1.0, 2.0]), Some(vec![0.5])], 0).unwrap();
-    role_fixtures::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
-    let key: Arc<str> = Arc::from("m");
-    let source_binding = df.checkpoint_binding(key.clone(), Default::default(), 0, 8).unwrap();
-    df.publish_computed_in(
-        "m",
-        CachePublication::Install {
-            values: Column::f64(vec![f64::NAN; 8]),
-            directive: directive(),
-            reach: reach(2),
-            states,
-            anchors: Vec::new(),
-            options: Default::default(),
-            binding_key: key,
-            source_binding: Some(source_binding),
-        },
-     &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.slice_rows(4, 8, &mut volas_core::MemoryBudget::host_default()).unwrap()
-}
-
-fn full_source(carried: &mut LiveContinuation) { carried.source_history.spans[0].rows.start = 0; }
-
-fn proof(carried: &LiveContinuation, at: usize) -> CheckpointBinding {
-    let column = &carried.computed[0];
-    let end = at.checked_add(1).unwrap_or(at);
-    let held_end = carried.source_history.spans.last().unwrap().rows.end;
-    CheckpointBinding {
-        key: column.binding_key.clone(),
-        options: column.options,
-        source: carried.source_history.generation_at(at).unwrap_or(carried.source_history.spans[0].generation),
-        history_start: column.since,
-        covered: column.since..end,
-        phase: if end == held_end && held_end > carried.origin { CheckpointPhase::Forming } else { CheckpointPhase::Closed },
-    }
-}
-
-fn raw(carried: &LiveContinuation, at: usize, columns: Vec<(String, Column)>) -> Checkpoint {
-    Checkpoint::with_raw_in(proof(carried, at), columns, &mut volas_core::MemoryBudget::host_default()).unwrap()
-}
-
-fn state(carried: &LiveContinuation, at: usize, words: Vec<f64>) -> Checkpoint {
-    Checkpoint::with_state_in(proof(carried, at), volas_compute::StateWords::from_vec_in(words, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap()
-}
-
-fn admit(_: &Ast, _: Carried<'_>) -> bool { true }
-
 fn err_of(result: Result<LiveFrame>) -> VolasError { result.err().expect("expected Err") }
-
-fn rebuilt(df: &LiveFrame) -> LiveFrame {
-    let inner = df.frame();
-    LiveFrame::new(
-        DataFrame::new(inner.names().to_vec(), inner.columns().to_vec(), Some((**inner.index()).clone())).unwrap(),
-    ).unwrap()
-}
-
-fn round_trip_role_change(df: &LiveFrame) -> LiveContinuation {
-    let carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let cols = df.computed_columns();
-    let bind = |name: &str| {
-        let (_, meta) = cols.iter().find(|(n, _)| n == name).unwrap();
-        Ok(((*meta.directive).clone(), meta.reach))
-    };
-    let back = rebuilt(df).with_continuation(carried.clone(), bind, admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert!(back.frame().equals(df.frame()));
-    assert_eq!(back.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap(), carried);
-    carried
-}
 
 fn mark_role_change(df: &mut LiveFrame, install: bool) -> Result<()> {
     if install {
@@ -113,7 +31,7 @@ fn mark_role_change(df: &mut LiveFrame, install: bool) -> Result<()> {
                 source_binding,
             },
          &mut volas_core::MemoryBudget::host_default())
-    } else { role_fixtures::publish_fixture(df, "x", directive(), reach(2)) }
+    } else { checkpoints::publish_fixture(df, "x", directive(), reach(2)) }
 }
 
 /// `continued` with a checkpoint of its history up to `at` holding `raw` rows.
@@ -179,23 +97,9 @@ fn installing_a_computed_role_refuses_a_retained_raw_operand_atomically() {
     refuses_a_retained_raw_operand_atomically(true);
 }
 
-#[test]
-fn a_pending_raw_operand_cannot_become_computed_before_its_checkpoint_is_published() {
-    let df = continued();
-    let mut carried = df.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    full_source(&mut carried);
-    let point = raw(&carried, 3, vec![("x".into(), Column::f64(vec![0.0, 1.0, 2.0, 3.0]))]);
-    let mut df = rebuilt(&df).with_continuation(carried, |_| Ok((directive(), reach(2))), admit, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.set_computed_pending("m", Some(point.clone()), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let rejected = role_fixtures::publish_fixture(&mut df, "x", directive(), reach(2));
-    assert_eq!(df.take_computed_pending_in("m", 3, &mut volas_core::MemoryBudget::host_default()).unwrap(), Some(point));
-    assert!(matches!(rejected, Err(VolasError::Value(_))));
-    round_trip_role_change(&df);
-}
-
 fn anchored_role_frame() -> LiveFrame {
     let mut df = rebuilt(&continued());
-    role_fixtures::publish_fixture(&mut df, "m", directive(), Reach { history: History::Recursive,..reach(2) }).unwrap();
+    checkpoints::publish_fixture(&mut df, "m", directive(), Reach { history: History::Recursive,..reach(2) }).unwrap();
     df
 }
 
@@ -208,7 +112,7 @@ fn a_raw_anchor_cannot_become_an_invalid_boundary_after_a_role_change() {
     let first_bank = df.computed_anchors_ref("m").unwrap().nearest(0).unwrap();
     df.keep_computed_anchors_in("m", vec![point.clone()], &mut MemoryBudget::host_default()).unwrap();
     assert_eq!(first_bank.at, 0);
-    let rejected = role_fixtures::publish_fixture(&mut df, "x", directive(), reach(2));
+    let rejected = checkpoints::publish_fixture(&mut df, "x", directive(), reach(2));
     let slice = df.slice_rows(2, 4, &mut volas_core::MemoryBudget::host_default()).unwrap();
     round_trip_role_change(&slice);
     assert_eq!(slice.computed_checkpoint("m"), Some(&point));
@@ -222,7 +126,7 @@ fn a_role_change_detaches_anchors_from_the_old_schema() {
     let st = state(&carried, 0, vec![4.0]);
     df.keep_computed_anchors_in("m", vec![st.clone()], &mut MemoryBudget::host_default()).unwrap();
     let publisher = df.computed_anchors_ref("m").unwrap().snapshot_in(&mut MemoryBudget::host_default()).unwrap();
-    role_fixtures::publish_fixture(&mut df, "x", directive(), reach(2)).unwrap();
+    checkpoints::publish_fixture(&mut df, "x", directive(), reach(2)).unwrap();
     publisher.keep_all_in(vec![raw(&carried, 1, vec![("x".into(), Column::f64(vec![4.0, 5.0]))],)], &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert!(!df.proves_checkpoint(st.binding()));
     assert!(df.computed_anchors_ref("m").unwrap().nearest(3).is_none());
@@ -483,7 +387,7 @@ fn raw_checkpoint_and_lead_are_admitted_together_before_installing_state() {
 fn zero_data_column_continuation_preserves_lead_row_extent() {
     let mut df = LiveFrame::new(DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 8])], None).unwrap())
     .unwrap();
-    role_fixtures::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
+    checkpoints::publish_fixture(&mut df, "m", directive(), reach(2)).unwrap();
     let sliced = df.slice_rows(5, 8, &mut volas_core::MemoryBudget::host_default()).unwrap();
     assert_eq!((sliced.origin(), sliced.lead_rows()), (5, 3));
     let carried = sliced.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
@@ -534,7 +438,7 @@ fn unheld_lead_rows_past_host_memory_are_refused() {
 
     let mut zero_data = LiveFrame::new(DataFrame::new(vec!["m".into()], vec![Column::f64(vec![1.0; 2])], None).unwrap())
     .unwrap();
-    role_fixtures::publish_fixture(&mut zero_data, "m", directive(), reach(2)).unwrap();
+    checkpoints::publish_fixture(&mut zero_data, "m", directive(), reach(2)).unwrap();
     let mut zero_cont = zero_data.continuation(&mut volas_core::MemoryBudget::host_default()).unwrap();
     zero_cont.origin = over_f64;
     zero_cont.source_history = directory(over_f64 + zero_data.height());
@@ -742,7 +646,11 @@ fn zero_column_raw_checkpoint_exceeding_host_memory_is_refused() {
 }
 
 #[path = "support/checkpoints.rs"]
-mod role_fixtures;
+mod checkpoints;
+
+#[path = "support/snapshot_fixtures.rs"]
+mod snapshot_fixtures;
+use snapshot_fixtures::{admit, continued, directive, full_source, proof, raw, reach, rebuilt, round_trip_role_change, state};
 
 #[test]
 fn restored_bollinger_refuses_a_forged_narrow_square_sum() {
@@ -796,7 +704,8 @@ fn continuous_checkpoint_extent_uses_the_same_limit_at_capture_and_restore() {
         let node = volas_directive::bind_live_frame(&live, &parsed).unwrap();
         let reach = volas_directive::lookback::reach(&node);
         live.install_computed(name, node.clone(), Default::default(), &mut budget).unwrap();
-        let recorded = volas_directive::checkpoint_at_in(&live, name, 10, &mut budget).unwrap().unwrap();
+        let tail = live.slice_rows(11, 12, &mut budget).unwrap();
+        let recorded = tail.computed_checkpoint(name).unwrap();
         if name == "sum:3" {
             assert!(recorded.state.is_some());
         } else {

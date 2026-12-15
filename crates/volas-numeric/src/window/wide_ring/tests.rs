@@ -218,7 +218,7 @@ fn compact_frame_keeps_disjoint_binary_terms_at_both_exponent_limits() {
     for power in (-1400..=1200).step_by(53) {
         ring.try_push(Wide::new(1.0, power)).unwrap();
     }
-    assert_eq!(ring.finite_expansion().unwrap().word_count(), 50);
+    assert_eq!(ring.finite_expansion().unwrap().len(), 50);
     let words = snapshot(&ring);
     assert_eq!(words.len(), 309);
     assert_eq!(SlidingWideSum::max_words(50, true), Some(351));
@@ -252,12 +252,14 @@ fn a_full_compact_expansion_compacts_before_adding_one_more_term() {
         ring.try_push(term).unwrap();
     }
     // This exact disjoint expansion occupies all available records on the wire.
-    ring.sum.restore_words(&terms);
+    ring.sum.clear();
+    ring.sum.extend_from_slice(&terms);
     let frame = snapshot(&ring);
     let mut restored = SlidingWideSum::decode(window, &frame, usize::MAX).unwrap();
     restored.try_push(Wide::of(0.5)).unwrap();
-    assert!(restored.finite_expansion().unwrap().word_count() <= COMPACT_TERMS);
-    ring.sum.compress();
+    assert!(restored.finite_expansion().unwrap().len() <= COMPACT_TERMS);
+    let len = crate::wide::compress_words(&mut ring.sum);
+    ring.sum.truncate(len);
     ring.try_push(Wide::of(0.5)).unwrap();
     assert_eq!(restored.total(), ring.total());
 }

@@ -113,10 +113,13 @@ pub(super) fn seal_checkpoint(
         return Checkpoint::with_state_in(binding, state, &mut proof_budget).map(Some);
     }
     if !raw_checkpoint_supported(node, df.options()) || !whole || since != df.origin() { return Ok(None); }
-    if window_history::supported(node, df.options()) {
+    let reach = crate::lookback::reach(node);
+    let dormant_mavp = window_history::has_dormant_recursive_mavp(node, df.options());
+    // A short, complete prefix already fits the raw warm-up record. Beyond
+    // that extent a covered stage must prove a bounded displaced-price bank.
+    if window_history::supported(node, df.options()) && (!dormant_mavp || end > reach.lead()) {
         return window_history::seal(df, node, end).map(Some);
     }
-    let reach = crate::lookback::reach(node);
     let start = if bounded_raw_history(node) {
         let start = super::super::window_context::retained_suffix_start(df, node, end, reach)?;
         if !raw_checkpoint_extent_is_valid(node, df.options(), end - start, false) {
@@ -125,7 +128,7 @@ pub(super) fn seal_checkpoint(
         start
     } else {
         if !raw_checkpoint_extent_is_valid(node, df.options(), end, false) {
-            if window_history::needs_unbounded_mavp_prices(node, df.options()) {
+            if dormant_mavp {
                 return Err(super::super::window_context::missing_observation_history(&crate::stringify(node)));
             }
             let carried = match node.continuation() {

@@ -230,8 +230,8 @@ impl<'a> UnanchoredVariance<'a> {
     ) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
         let (mut sum, mut sq) = (
-            WideExpansion::with_budget(Some(self.budget)),
-            WideExpansion::with_budget(Some(self.budget)),
+            WideExpansion::with_budget(self.budget),
+            WideExpansion::with_budget(self.budget),
         );
         let mut count = 0usize;
         let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
@@ -334,7 +334,7 @@ impl<'a> UnanchoredVariance<'a> {
     pub fn try_compare_population_width(
         &self,
         deviation_multiplier: f64,
-        [upper, lower]: [&WideExpansion<'_>; 2],
+        [upper, lower]: [&[Wide]; 2],
         range_multiplier: f64,
     ) -> Result<std::cmp::Ordering, SpillExhausted> {
         let n = self.count as f64;
@@ -346,7 +346,7 @@ impl<'a> UnanchoredVariance<'a> {
             VarMode::Wide { sum, sq } => sq.try_comoment_numerator(sum, sum, n)?,
         };
         let mut measured = moment.try_scaled(deviation_multiplier)?.try_scaled(deviation_multiplier)?;
-        let mut range = WideExpansion::with_budget(Some(self.budget));
+        let mut range = WideExpansion::with_budget(self.budget);
         range.try_add_scaled(upper, range_multiplier)?;
         range.try_add_scaled(lower, -range_multiplier)?;
         range.compress();
@@ -393,8 +393,8 @@ fn scaled_moment_components<'a>(
     sums: &[Csum; 3],
     budget: &'a SpillBudget,
 ) -> Result<(WideExpansion<'a>, WideExpansion<'a>), SpillExhausted> {
-    let sum = super::csum_to_wide(sums[0], exp, Some(budget));
-    let mut sq = super::csum_to_wide(sums[1], 2 * exp, Some(budget));
+    let sum = super::csum_to_wide(sums[0], exp, budget);
+    let mut sq = super::csum_to_wide(sums[1], 2 * exp, budget);
     let (h2, l2) = sums[2].words();
     if h2 != 0.0 {
         sq.try_add_bounded(Wide::new(h2, 2 * i64::from(exp)))?;

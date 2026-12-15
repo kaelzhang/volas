@@ -48,7 +48,7 @@ fn testing_a_pending_position_never_reads_its_cold_bank() {
         .checkpoint_binding(Arc::from("ema"), Default::default(), 0, 3)
         .unwrap();
     let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![42.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    frame.set_computed_pending("ema", Some(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    crate::checkpoint_fixtures::publish_pending(&mut frame, "ema", point, &mut volas_core::MemoryBudget::host_default()).unwrap();
     BANK_READS.with(|reads| reads.set(0));
     assert!(frame.has_computed_pending("ema", 2));
     assert!(!frame.has_computed_pending("ema", 3));
@@ -109,8 +109,8 @@ fn raw_checkpoint_maintenance_scales_linearly_across_compaction_and_updates() {
             let name = format!("c{i}");
             df.set_computed_checkpoint(&name, Ok(state_at(&df, &name, 1, vec![1.0])), &mut volas_core::MemoryBudget::host_default())
                 .unwrap();
-            df.set_computed_pending(&name, Some(state_at(&df, &name, 2, vec![2.0])), &mut volas_core::MemoryBudget::host_default())
-                .unwrap();
+            let pending = state_at(&df, &name, 2, vec![2.0]);
+            crate::checkpoint_fixtures::publish_pending(&mut df, &name, pending, &mut MemoryBudget::host_default()).unwrap();
         }
         take_checks();
         df.compact_to(3, &mut MemoryBudget::host_default()).unwrap();

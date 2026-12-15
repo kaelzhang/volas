@@ -40,7 +40,7 @@ fn scalar_windows(
         let mut peak = 0;
         for i in 0..n {
             sum.try_step(i, |j| Wide::of(data[j])).unwrap();
-            peak = peak.max(sum.finite_expansion().expect("compact input domain").word_count());
+            peak = peak.max(sum.finite_expansion().expect("compact input domain").len());
             if read {
                 emit(
                     i,
@@ -53,7 +53,8 @@ fn scalar_windows(
         eprintln!("wide sum N={n}: {peak} / 64 partials");
     });
     work("wide sums", n, || {
-        let mut sums = SlidingWideSums::new(period);
+        let budget = SpillBudget::new(1 << 20);
+        let mut sums = SlidingWideSums::with_budget(period, &budget);
         for i in 0..n {
             sums.try_step_values(i, |j| [data[j], data[j].abs()]).unwrap();
             for k in 0..2 {
@@ -249,8 +250,8 @@ fn sliding_owners_bound_work_across_threshold_oscillations() {
         );
         let end = W - 1 + i;
         variance.try_advance(end, W, N, &|j| data[j]).unwrap();
-        let mut sum = WideExpansion::with_budget(Some(&budget));
-        let mut squares = WideExpansion::with_budget(Some(&budget));
+        let mut sum = WideExpansion::with_budget(&budget);
+        let mut squares = WideExpansion::with_budget(&budget);
         for &value in &data[i..=end] {
             let value = Wide::of(value);
             sum.try_add_bounded(value).unwrap();
@@ -370,7 +371,8 @@ fn variance_replays_skipped_rows_and_supports_both_reads() {
 #[test]
 fn wide_channels_retire_missing_rows_independently() {
     let data = [[f64::NAN, 1.0], [2.0, 3.0], [4.0, 5.0]];
-    let mut wide = SlidingWideSums::new(2);
+    let budget = SpillBudget::new(1 << 20);
+    let mut wide = SlidingWideSums::with_budget(2, &budget);
     wide.try_step_values(1, |i| data[i]).unwrap();
     assert!(wide.try_values().unwrap()[0].is_nan());
     assert_eq!(wide.try_values().unwrap()[1], 4.0);

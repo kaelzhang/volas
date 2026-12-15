@@ -55,7 +55,7 @@ impl SlidingWideSum {
             self.sparse.records(|_| count += 1);
             count
         } else {
-            self.sum.word_count()
+            self.sum.len()
         }
     }
 
@@ -82,7 +82,7 @@ impl SlidingWideSum {
             let mut chunks = expansion.chunks_exact_mut(RECORD_WORDS);
             self.sparse.records(|record| chunks.next().unwrap().copy_from_slice(&record_words(record)));
         } else {
-            for (&term, slot) in self.sum.words_slice().iter().zip(expansion.chunks_exact_mut(VALUE_WORDS)) {
+            for (&term, slot) in self.sum.iter().zip(expansion.chunks_exact_mut(VALUE_WORDS)) {
                 slot.copy_from_slice(&term.state_words());
             }
         }
@@ -160,7 +160,7 @@ impl SlidingWideSum {
         if !self.sum.is_empty() {
             return Err(WideWindowError::Invalid);
         }
-        self.sum.restore_words(&terms[..expansion.len() / VALUE_WORDS]);
+        self.sum.extend_from_slice(&terms[..expansion.len() / VALUE_WORDS]);
         Ok(())
     }
 }

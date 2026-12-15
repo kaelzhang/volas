@@ -165,7 +165,7 @@ fn beta_rebuild(
             peak.set(peak.get().max(square));
             terms
         }),
-        Some(budget),
+        budget,
     )?;
     Ok((sums, peak.get()))
 }
@@ -481,7 +481,7 @@ fn beta_row(slide: &mut Slide<4>, y_peak: &mut f64, bar: impl Fn(usize) -> [f64;
                 let (terms, _, valid) = if t == j { incoming } else { term(t) };
                 (terms, valid)
             },
-            Some(&spill),
+            &spill,
         )
         .map_err(|_| crate::admission::spill_error(workspace, "beta recovery"))?;
     match window {

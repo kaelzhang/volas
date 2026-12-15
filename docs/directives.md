@@ -166,10 +166,12 @@ the checkpoint shares the displaced prices among the period states. Selecting
 a dormant recursive period may replay that shared history. Once every required
 recursive state is initialized, the checkpoint releases those prices. MAMA
 shares a single recursion across periods greater than one.
-When a mixed expression needs a packed checkpoint and a dormant recursive
-MAVP period could require an unbounded displaced price history, a head-dropping
-operation that needs that checkpoint raises a history error. A frame holding
-the full input history can still evaluate the expression.
+A packed checkpoint for a mixed expression keeps the selected MAVP period
+states and the displaced jointly participating prices, up to the expression's
+declared replay reach. A finite average only needs its trailing prices. A
+dormant recursive period may need the whole participating prefix. If that
+prefix exceeds the bound, the head-dropping operation raises a history error.
+A frame holding the full input history can still evaluate the expression.
 
 Window frames, head-dropping slices, and their pickle round-trips produce the
 same float64 values bit for bit as `exec` on the full history, including finite

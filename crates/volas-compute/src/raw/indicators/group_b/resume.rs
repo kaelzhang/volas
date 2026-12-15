@@ -114,7 +114,7 @@ pub(super) fn wvad_wide(
     let mut range = volas_numeric::wide::WideSum::of(h);
     location.add_f64(-o);
     range.add_f64(-l);
-    term.try_add_weighted_sum_ratio_in(location, range, Wide::of(v), &spill)
+    term.try_add_weighted_expansion_ratio_in(&location, &range, Wide::of(v), &spill)
         .map_err(memory)?;
     term.divided_by(Wide::of(1.0), &spill).map_err(memory)
 }
@@ -244,7 +244,7 @@ fn coppock_step_from(
     };
     let mut staged = [0.0; WMA_STATE];
     let budget = crate::admission::admit_wide_spill(1, workspace, live)?;
-    let value = wma_row_in(w, row, &sum, state, &mut staged, Some(&budget))
+    let value = wma_row_in(w, row, &sum, state, &mut staged, &budget)
         .map_err(|_| crate::admission::spill_error(workspace, "weighted moving average recovery"))?;
     let Some(value) = value else {
         return Ok(None);

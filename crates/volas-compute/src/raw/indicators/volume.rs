@@ -164,7 +164,7 @@ pub(super) fn add_money_flow_quotient_in<'a>(
     // The range and location together contain at most five input words.
     let mut range = WideSum::of(high);
     range.add_f64(-low);
-    sum.try_add_weighted_sum_ratio_in(location, range, Wide::of(volume), budget)
+    sum.try_add_weighted_expansion_ratio_in(&location, &range, Wide::of(volume), budget)
 }
 
 /// ADOSC's running state — the A/D line and its fast / slow EMAs — and the one owner of

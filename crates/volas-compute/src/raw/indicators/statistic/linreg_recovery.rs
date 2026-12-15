@@ -42,11 +42,11 @@ pub(crate) fn try_linreg_exact_with_unit(
     let narrow = denominator.filter(|&denom| {
         denom != 0 && denom.ilog2() + 1 - denom.trailing_zeros() <= f64::MANTISSA_DIGITS
     });
-    let mut exact = WideExpansion::with_budget(Some(budget));
+    let mut exact = WideExpansion::with_budget(budget);
     if narrow.is_none() {
         exact.try_add_f64(1.0)?;
         for factor in factors {
-            let mut product = WideExpansion::with_budget(Some(budget));
+            let mut product = WideExpansion::with_budget(budget);
             add_i128_scaled(&mut product, &exact, factor)?;
             exact = product;
         }
@@ -61,7 +61,7 @@ pub(crate) fn try_linreg_exact_with_unit(
     match line {
         LinregLine::Slope | LinregLine::Angle => {
             // Σ 6·(2j - span)·y_j = 6·span·Σy - 12·Σ(age·y)
-            let mut num = WideExpansion::with_budget(Some(budget));
+            let mut num = WideExpansion::with_budget(budget);
             add_i128_scaled(&mut num, sum_y, 6 * sp)?;
             add_i128_scaled(&mut num, sum_xy, -12)?;
             let slope = divide(&num)?;
@@ -70,7 +70,7 @@ pub(crate) fn try_linreg_exact_with_unit(
             }
             let degrees = 180.0 / std::f64::consts::PI;
             if slope.abs() <= f64::MIN_POSITIVE {
-                let mut scaled = WideExpansion::with_budget(Some(budget));
+                let mut scaled = WideExpansion::with_budget(budget);
                 scaled.try_add_scaled(&num, degrees)?;
                 divide(&scaled)
             } else {
@@ -89,7 +89,7 @@ pub(crate) fn try_linreg_exact_with_unit(
             //             = (square + 3·(2·pos - span)·span) - 6·(2·pos - span)·age
             let a = sq + 3 * two_pos_minus_span * sp;
             let b = -6 * two_pos_minus_span;
-            let mut num = WideExpansion::with_budget(Some(budget));
+            let mut num = WideExpansion::with_budget(budget);
             add_i128_scaled(&mut num, sum_y, a)?;
             add_i128_scaled(&mut num, sum_xy, b)?;
             divide(&num)

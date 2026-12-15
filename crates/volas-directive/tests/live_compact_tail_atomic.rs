@@ -415,18 +415,9 @@ fn compact_tail_with_checkpoints_atomicity_and_transitions() {
     frame
         .set_computed_checkpoint("ema_promote", Ok(old_promote.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    frame
-        .set_computed_pending(
-            "ema_promote",
-            Some(
-                Checkpoint::with_state_in(
-                    frame
-                        .checkpoint_binding("ema_promote".into(), Default::default(), 0, 4)
-                        .unwrap(),
-                    pending_state, &mut volas_core::MemoryBudget::host_default())
-                .unwrap(),
-            ), &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
+    let binding = frame.checkpoint_binding("ema_promote".into(), Default::default(), 0, 4).unwrap();
+    let pending = Checkpoint::with_state_in(binding, pending_state, &mut MemoryBudget::host_default()).unwrap();
+    checkpoints::publish_pending(&mut frame, "ema_promote", pending, &mut MemoryBudget::host_default()).unwrap();
     frame
         .set_computed_checkpoint("ema_lost", Err(Some(old_lost.clone())), &mut volas_core::MemoryBudget::host_default())
         .unwrap();

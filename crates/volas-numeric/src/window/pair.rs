@@ -27,7 +27,7 @@ pub struct SlidingPairState<'a> {
 
 impl<'a> SlidingPairState<'a> {
     pub fn with_budget(budget: &'a SpillBudget) -> Self {
-        let empty = || WideExpansion::with_budget(Some(budget));
+        let empty = || WideExpansion::with_budget(budget);
         Self {
             n: 0,
             inf_count: 0,

@@ -6,7 +6,7 @@ use volas_core::{Column, DataFrame};
 use volas_directive::{
     exec::checkpoint_key,
     live::{
-        CachePublication, Checkpoint, CheckpointBinding, CheckpointPhase, GenerationSpan,
+        CachePublication, CacheStates, Checkpoint, CheckpointBinding, CheckpointPhase, CheckpointRef, GenerationSpan,
         LiveFrame, SourceGeneration,
     },
     types::Ast,
@@ -167,4 +167,47 @@ pub fn write_changed_input(live: &mut LiveFrame, name: &str) -> volas_core::Resu
     };
     let col = live.frame().column_pos(name).expect("fixture input");
     live.apply_cell_writes(vec![volas_core::CellWrite { col, rows: vec![0], values: value }], &mut budget)
+}
+
+/// Revisit the cached suffix through a source edit with identical values.
+pub fn revisit_close_from(frame: &mut LiveFrame, from: usize, budget: &mut volas_core::MemoryBudget) {
+    let values = frame.frame().column("close").unwrap().clone();
+    let value = values.get_f64(from);
+    let replacement = if value == 0.0 { 1.0 } else { 0.0 };
+    let changed = match values.dtype() {
+        volas_core::DType::F64 => Column::f64(vec![replacement]),
+        volas_core::DType::F32 => Column::f32(vec![replacement as f32]),
+        volas_core::DType::I64 => Column::i64(vec![replacement as i64]),
+        volas_core::DType::I32 => Column::i32(vec![replacement as i32]),
+        dtype => panic!("unexpected fixture dtype {dtype}"),
+    };
+    let col = frame.frame().column_pos("close").unwrap();
+    frame.apply_cell_writes(vec![volas_core::CellWrite { col, rows: vec![from], values: changed }], budget).unwrap();
+    frame.set_data_column_in("close", values, from, budget).unwrap();
+}
+
+/// Attach a deliberately constructed pending point through cache publication.
+pub fn publish_pending(
+    frame: &mut LiveFrame,
+    name: &str,
+    point: Checkpoint,
+    budget: &mut volas_core::MemoryBudget,
+) -> volas_core::Result<CheckpointRef> {
+    let since = frame.computed_since(name).unwrap();
+    let options = frame.computed_options(name).unwrap();
+    let key = frame.computed_binding_key(name).unwrap().into();
+    let end = point.binding().covered.end.saturating_sub(frame.origin()).max(1);
+    let tail = frame.frame().column(name)?.slice(0, end)?;
+    let proof = frame.checkpoint_binding(key, options, since, frame.origin() + end)?;
+    let point = CheckpointRef::admit_owned(point, 0, budget)?;
+    frame.publish_computed_in(name, CachePublication::Rows {
+        from: 0,
+        tail: &tail,
+        continues: false,
+        states: CacheStates::Unchanged,
+        anchors: Vec::new(),
+        pending: Some(Some(point.clone())),
+        source_binding: Some(proof),
+    }, budget)?;
+    Ok(point)
 }

@@ -102,7 +102,8 @@ fn window_variance_single_window_respects_spill_budget() {
     };
 
     let n = wide_rows.len();
-    let mut reference = WideSum::default();
+    let oracle = SpillBudget::new(1 << 20);
+    let mut reference = WideExpansion::with_budget(&oracle);
     for (i, &row) in wide_rows.iter().enumerate() {
         let x = Wide::of(row);
         for _ in 1..n {
@@ -175,18 +176,19 @@ fn wide_expansion_try_rounded_value_avoids_subnormal_double_rounding() {
     );
 
     // Exact subnormal midpoints still round to nearest even.
-    let mut tie_even = WideExpansion::with_budget(None);
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut tie_even = WideExpansion::with_budget(&budget);
     tie_even.try_add_bounded(Wide::new(1.0, -1073)).unwrap();
     tie_even.try_add_bounded(Wide::new(1.0, -1075)).unwrap();
     assert_eq!(tie_even.try_rounded_value().unwrap().to_bits(), 2);
 
-    let mut tie_odd = WideExpansion::with_budget(None);
+    let mut tie_odd = WideExpansion::with_budget(&budget);
     tie_odd.try_add_bounded(Wide::new(1.5, -1073)).unwrap();
     tie_odd.try_add_bounded(Wide::new(1.0, -1075)).unwrap();
     assert_eq!(tie_odd.try_rounded_value().unwrap().to_bits(), 4);
 
     // Negative subnormal midpoint just below -2.5 * 2^-1074 rounds to -3 * 2^-1074.
-    let mut neg_above = WideExpansion::with_budget(None);
+    let mut neg_above = WideExpansion::with_budget(&budget);
     neg_above.try_add_bounded(Wide::new(-1.0, -1073)).unwrap();
     neg_above.try_add_bounded(Wide::new(-1.0, -1075)).unwrap();
     neg_above.try_add_bounded(Wide::new(-1.0, -1200)).unwrap();
@@ -207,7 +209,8 @@ fn sliding_wide_sums_tracks_infinities_separately_from_nan() {
         [7.0, 11.0],
         [13.0, 17.0],
     ];
-    let mut sums = SlidingWideSums::<2>::with_budget(2, None);
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut sums = SlidingWideSums::<2>::with_budget(2, &budget);
 
     // Window [0..=1]: [+inf + 2.0 = +inf, 1.0 + (-inf) = -inf]
     sums.try_step_values(1, |i| rows[i]).unwrap();
@@ -498,7 +501,7 @@ fn paired_updates_refund_the_entire_failed_candidate() {
 #[test]
 fn copied_quotient_expansions_share_storage_credit_and_refund_failed_copies() {
     let ledger = SpillBudget::new(1 << 20);
-    let mut numerator = WideExpansion::with_budget(Some(&ledger));
+    let mut numerator = WideExpansion::with_budget(&ledger);
     for i in 0..18 {
         numerator.try_add_bounded(Wide::new(1.0, i * 60)).unwrap();
     }

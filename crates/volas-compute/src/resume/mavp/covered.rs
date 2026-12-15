@@ -62,6 +62,7 @@ pub struct MavpQuote {
     pub point_words: usize,
     pub peak_state_bytes: u128,
     pub retained_price_bytes: u128,
+    pub after_retained_prices: usize,
 }
 
 /// Storage for one covered successor checkpoint.

@@ -1,3 +1,6 @@
+#[path = "support/checkpoints.rs"]
+mod checkpoints;
+
 use std::sync::Arc;
 
 use volas_core::{CellWrite, Column, DType, DataFrame, Index, IndexKind, MaterializationPlan, MemoryBudget, NanPolicy, Scalar, VolasError};
@@ -175,13 +178,13 @@ fn publication_and_forming_rewind_keep_the_closed_proof() {
     assert_eq!(closed.phase, CheckpointPhase::Closed);
     for (binding, bytes) in [(closed.clone(), 2.0), (forming.clone(), 3.0)] {
         let point = Checkpoint::with_state_in(binding, volas_compute::StateWords::from_vec_in(vec![bytes], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-        frame.set_computed_pending("y", Some(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+        checkpoints::publish_pending(&mut frame, "y", point, &mut MemoryBudget::host_default()).unwrap();
     }
     let wrong = frame
         .checkpoint_binding(Arc::from("wrong"), options, 0, 2)
         .unwrap();
     let wrong = Checkpoint::with_state_in(wrong, volas_compute::StateWords::from_vec_in(vec![2.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    assert!(frame.set_computed_pending("y", Some(wrong), &mut volas_core::MemoryBudget::host_default()).is_err());
+    assert!(checkpoints::publish_pending(&mut frame, "y", wrong, &mut MemoryBudget::host_default()).is_err());
     assert!(frame.has_computed_pending("y", 2));
 
     frame.append_folded(&make(vec![30.0]), true, &mut volas_core::MemoryBudget::host_default()).unwrap();

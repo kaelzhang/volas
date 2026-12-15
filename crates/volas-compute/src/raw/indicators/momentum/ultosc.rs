@@ -56,7 +56,7 @@ fn ultosc_slide<const BOUNDED: bool>(
     for (row, value) in values.iter_mut().enumerate() {
         *value = ultosc_row::<BOUNDED>(
             |j| terms[j], |i| [bars[0][i], bars[1][i], bars[2][i], bars[2][i - 1]], periods, lookback, row,
-            &mut slides, &mut wide, &mut slide_recovery, Some(&spill),
+            &mut slides, &mut wide, &mut slide_recovery, &spill,
         )
         .map_err(|_| crate::admission::spill_error(workspace, "ultimate oscillator recovery"))?;
     }
@@ -125,7 +125,7 @@ fn ultosc_row<'a, const BOUNDED: bool>(
     term: impl Fn(usize) -> [f64; 2], bar: impl Fn(usize) -> [f64; 4], periods: [usize; 3], lookback: usize,
     row: usize, slides: &mut [Slide<2>; 3], wide: &mut [Option<SlidingWideSums<'a, 2>>; 3],
     slide_recovery: &mut [Option<SlidingWideSums<'a, 2>>; 3],
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     if row == 0 {
         return Ok(f64::NAN);
@@ -161,7 +161,7 @@ fn ultosc_row<'a, const BOUNDED: bool>(
 #[inline(never)]
 fn ultosc_wide<'a>(
     bar: impl Fn(usize) -> [f64; 4], period: usize, row: usize,
-    wide: &mut Option<SlidingWideSums<'a, 2>>, budget: Option<&'a volas_numeric::SpillBudget>,
+    wide: &mut Option<SlidingWideSums<'a, 2>>, budget: &'a volas_numeric::SpillBudget,
 ) -> Result<[f64; 2], volas_numeric::SpillExhausted> {
     let scale = volas_numeric::algebra::fit(period.saturating_mul(2));
     try_difference_window(wide, period, row - 1, budget, |j| {
@@ -194,7 +194,7 @@ pub(crate) fn ultosc_step_at(
     let spill = crate::admission::admit_wide_spill(lookback, workspace, resident)?;
     let value = ultosc_row::<false>(
         term, &bar, periods, lookback, row, &mut slides,
-        &mut [None, None, None], &mut [None, None, None], Some(&spill),
+        &mut [None, None, None], &mut [None, None, None], &spill,
     )
     .map_err(|_| crate::admission::spill_error(workspace, "ultimate oscillator recovery"))?;
     for (k, slide) in slides.iter().enumerate() {

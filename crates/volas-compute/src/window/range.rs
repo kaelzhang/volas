@@ -137,12 +137,12 @@ pub(super) fn abs_dev_of(rows: &[f64], budget: &SpillBudget) -> Result<f64, Spil
     if super::is_constant(rows) {
         return Ok(0.0);
     }
-    let mut total = WideExpansion::with_budget(Some(budget));
+    let mut total = WideExpansion::with_budget(budget);
     for &value in rows {
         total.try_add(Wide::of(value))?;
     }
     let floor = total.try_mean_floor(rows.len())?;
-    let mut prefix = WideExpansion::with_budget(Some(budget));
+    let mut prefix = WideExpansion::with_budget(budget);
     let mut below = 0;
     for &value in rows {
         if value <= floor {

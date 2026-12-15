@@ -457,7 +457,7 @@ pub(super) fn typed_pass(
             let end = ops.origin() + ops.len();
             let keep_from = super::mavp::keep_from(ops.frame(), cmd, ops.origin(), end);
             let source = super::mavp::source(&inputs, ops, keep_from)?;
-            super::mavp::capture(&codec, &source, ops.origin()..end, marks, &storage)?
+            super::mavp::capture(&codec, &source, ops.origin()..end, marks, &storage, None)?
         } else {
             codec.capture_pass(&columns[..inputs.len], origin, rows, marks, &storage)?
         };
@@ -516,16 +516,7 @@ pub(super) fn typed_capture(
 ) -> Result<Option<Vec<f64>>> {
     let Some((codec, _)) = typed_codec(cmd, ops.frame().options())? else { return Ok(None); };
     if codec.retention_policy() == volas_compute::resume::RetentionPolicy::CoveredPrefix {
-        let inputs = TypedInputs::for_capture(ops, cmd)?;
-        let storage = ops.frame().with_resident(inputs.bytes).storage();
-        let end = ops.origin() + ops.len();
-        let source = super::mavp::source(&inputs, ops, end)?;
-        let pass = super::mavp::capture(&codec, &source, ops.origin()..end, &[], &storage)?;
-        return super::state::wrap_typed(
-            ops.frame().with_resident(inputs.bytes + pass.values.allocated_bytes()
-                + (pass.before.capacity() + pass.after.capacity()) as u128 * 8),
-            &pass.after,
-        ).map(Some);
+        return super::mavp::capture_record(ops, cmd, &codec, None).map(Some);
     }
     let inputs = TypedInputs::for_capture(ops, cmd)?;
     let (origin, rows) = inputs.capture_range(ops).expect("resolved capture range");

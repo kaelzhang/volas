@@ -167,7 +167,7 @@ impl MaStage {
                 super::trima_row(self.period, row, &term, state, next, budget)
             }
             MaKind::Finite(FiniteKind::Wma) if state.len() == WMA_STATE && next.len() == WMA_STATE => {
-                wma_row_in(self.period, row, &term, state, next, Some(budget))
+                wma_row_in(self.period, row, &term, state, next, budget)
             }
             MaKind::Recursive(kind) if state.len() == next.len() && next.len() == kind.state_len(self.period) => {
                 kind.step_then(self.period, term(row), state, next, budget, |value| Ok(Some(value)))

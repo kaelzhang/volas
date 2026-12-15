@@ -191,7 +191,7 @@ fn rolling_mean_std_each[const BOLLINGER: bool]::[BOLLINGER](
             && !sums.iter().all(Csum::is_exact)
         {
             let rows = &data[i + 1 - period..=i];
-            sums = Csum::try_of_rows(rows.iter().copied().map(square_terms), Some(spill))
+            sums = Csum::try_of_rows(rows.iter().copied().map(square_terms), spill)
                 .map_err(|_| memory())?;
         }
         if !full {
@@ -239,7 +239,7 @@ pub(crate) fn certified_absolute_deviations(
     values: impl Iterator<Item = f64>,
     center: volas_numeric::exact::Center,
     total: Option<volas_numeric::exact::Csum>,
-    budget: Option<&volas_numeric::SpillBudget>,
+    budget: &volas_numeric::SpillBudget,
 ) -> Result<Option<volas_numeric::exact::Csum>, volas_numeric::SpillExhausted> {
     use volas_numeric::exact::Csum;
     use volas_numeric::ieee::two_diff;

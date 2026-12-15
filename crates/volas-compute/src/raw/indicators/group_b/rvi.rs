@@ -130,8 +130,8 @@ fn rvi_wide_parts_with<'a>(
     row: usize,
     budget: &'a SpillBudget,
 ) -> Result<Option<(WideExpansion<'a>, WideExpansion<'a>)>, SpillExhausted> {
-    let mut num = WideExpansion::with_budget(Some(budget));
-    let mut den = WideExpansion::with_budget(Some(budget));
+    let mut num = WideExpansion::with_budget(budget);
+    let mut den = WideExpansion::with_budget(budget);
     for i in row + 1 - n..=row {
         for (lag, weight) in [1.0, 2.0, 2.0, 1.0].into_iter().enumerate() {
             let prices @ [open, high, low, close] = bar(i - lag);
@@ -213,7 +213,7 @@ pub(crate) fn rvi_borrowed(
             resume::swma4_at(|j| differences(j)[1], i),
         ];
         let span = row + 1 - n..=row;
-        let sums = Csum::try_of_rows(span.clone().map(terms), Some(budget)).map_err(memory)?;
+        let sums = Csum::try_of_rows(span.clone().map(terms), budget).map_err(memory)?;
         // Match the rolling SMA legs, including windows whose exact sums
         // need more words than a Csum or whose sums overflow before division.
         let means = [

@@ -140,7 +140,7 @@ fn mfi_nonfinite(
     let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = values.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let budget = Some(&spill);
+    let budget = &spill;
     let memory = || {
         crate::admission::spill_error(
             workspace,
@@ -195,7 +195,7 @@ fn mfi_reanchor(
     *clean &= sums.iter().all(|sum| sum.value().is_finite());
     if *clean {
         let (before, after) = ring.split_at(oldest);
-        *sums = Csum::try_of_rows(after.iter().chain(before).copied(), Some(budget))?;
+        *sums = Csum::try_of_rows(after.iter().chain(before).copied(), budget)?;
         // A sum that still needs more than two words belongs to the
         // removable expansion used by the careful pass.
         *clean = sums.iter().all(Csum::is_exact);
@@ -391,7 +391,7 @@ fn mfi_settled<'a>(
     j: usize,
     value: f64,
     wide: &mut Option<WideFlows<'a>>,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     if value.is_finite() {
         Ok(value)
@@ -403,7 +403,7 @@ fn mfi_settled<'a>(
 fn mfi_wide_ratio<'a>(
     pos: &volas_numeric::wide::WideExpansion<'a>,
     neg: &volas_numeric::wide::WideExpansion<'a>,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     use volas_numeric::wide::WideExpansion;
 
@@ -436,7 +436,7 @@ fn mfi_wide<'a>(
     j: usize,
     value: f64,
     wide: &mut Option<WideFlows<'a>>,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     use volas_numeric::wide::{Wide, WideSum};
 
@@ -587,7 +587,7 @@ pub(crate) fn mfi_step_at(
                 let (terms, finite) = terms(i);
                 finite.then_some(terms)
             }),
-            Some(&scratch),
+            &scratch,
         )
         .unwrap_or_else(|_| {
             failure.set(true);
@@ -607,7 +607,7 @@ pub(crate) fn mfi_step_at(
         return Ok(Some(value));
     }
 
-    let mut totals = std::array::from_fn::<_, 2, _>(|_| WideExpansion::with_budget(Some(&scratch)));
+    let mut totals = std::array::from_fn::<_, 2, _>(|_| WideExpansion::with_budget(&scratch));
     let mut specials = [[false; 2]; 2];
     for i in row - period..row {
         let (terms, flags) = exact_mfi_terms(prices(i + 1), prices(i), bar(i + 1)[3]);
@@ -631,7 +631,7 @@ pub(crate) fn mfi_step_at(
         return Ok(Some(if negative { -0.0 } else { 0.0 }));
     }
     let [pos, neg] = totals;
-    let value = mfi_wide_ratio(&pos, &neg, Some(&scratch)).map_err(memory)?;
+    let value = mfi_wide_ratio(&pos, &neg, &scratch).map_err(memory)?;
     Ok(Some(value))
 }
 

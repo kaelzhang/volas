@@ -385,19 +385,6 @@ use resume_prep::{
     window_history_lost, ResumeSpan,
 };
 
-/// Replay and publish a cache tail on a [`LiveFrame`] with an explicit publication budget.
-pub(crate) fn replay_cached_live(
-    frame: &mut LiveFrame,
-    name: &str,
-    node: &Ast,
-    range: (usize, usize, usize),
-    pending: Option<usize>,
-    budget: &mut MemoryBudget,
-) -> Result<()> {
-    let options = frame.computed_options(name).ok_or_else(position_error)?;
-    replay_column_in(frame, None, name, node, range, pending, options, budget)
-}
-
 pub use install::execute_at_in;
 pub(crate) use install::install_computed_live;
 
@@ -409,3 +396,7 @@ mod ring_budget_tests;
 
 #[cfg(test)]
 mod budget_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/replay_publication.rs"]
+mod replay_publication_tests;

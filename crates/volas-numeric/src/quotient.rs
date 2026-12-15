@@ -208,26 +208,6 @@ impl<'a> QuotientSum<'a> {
         Ok(())
     }
 
-    pub fn try_add_weighted_sum_ratio_in(
-        &mut self, num: WideSum, den: WideSum, weight: Wide, budget: &'a SpillBudget,
-    ) -> Result<(), SpillExhausted> {
-        if den.is_empty() || !num.is_finite() || !den.is_finite() || !weight.is_finite() {
-            self.special += (num.sign_f64() / den.sign_f64()) * weight.parts().0;
-        } else if !num.is_empty() && !weight.is_zero() {
-            if let ([n], [d]) = (num.words_slice(), den.words_slice()) {
-                return self.try_add_weighted_ratio_in(*n, *d, weight, budget);
-            }
-            let extra = (size_of::<(WideSum, WideSum)>() as u128)
-                .saturating_add(num.spill_bytes())
-                .saturating_add(den.spill_bytes());
-            self.try_push_term(budget, extra, || {
-                let parts = crate::partials::try_box((num, den))?;
-                Ok(ExactTerm::WeightedSumRatio { parts, weight })
-            })?;
-        }
-        Ok(())
-    }
-
     /// Add a single `Wide` term (finite or IEEE non-finite) under `budget`.
     pub fn try_add_wide_in(&mut self, value: Wide, budget: &'a SpillBudget) -> Result<(), SpillExhausted> {
         if !value.is_finite() {
@@ -335,7 +315,7 @@ pub(crate) struct CenteredQuotientSums<'a> {
 
 impl<'a> CenteredQuotientSums<'a> {
     pub fn with_budget(budget: &'a SpillBudget) -> Self {
-        let empty = || WideExpansion::with_budget(Some(budget));
+        let empty = || WideExpansion::with_budget(budget);
         Self {
             sx: empty(),
             sy: empty(),
@@ -634,7 +614,7 @@ mod tests {
         let mut bounded = QuotientSum::default();
         bounded.try_add_weighted_ratio_in(Wide::of(0.0), Wide::of(3.0), Wide::of(1.0), &budget).unwrap();
         bounded.try_add_weighted_ratio_in(Wide::of(1.0), Wide::of(3.0), Wide::of(0.0), &budget).unwrap();
-        bounded.try_add_weighted_sum_ratio_in(WideSum::of(1.0), WideSum::of(3.0), Wide::of(1.0), &budget).unwrap();
+        bounded.try_add_weighted_expansion_ratio_in(&WideSum::of(1.0), &WideSum::of(3.0), Wide::of(1.0), &budget).unwrap();
         assert_eq!(bounded.divided_by(Wide::of(1.0), &budget).unwrap(), 1.0 / 3.0);
 
         let mut multi = QuotientSum::default();
@@ -647,8 +627,8 @@ mod tests {
         num_ws.add(Wide::of(1.0));
         let mut den_ws = WideSum::default();
         den_ws.add(Wide::of(-2.0 * tiny));
-        multi.try_add_weighted_sum_ratio_in(num_ws, den_ws, Wide::of(1.0), &budget).unwrap();
-        multi.try_add_weighted_sum_ratio_in(WideSum::default(), WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
+        multi.try_add_weighted_expansion_ratio_in(&num_ws, &den_ws, Wide::of(1.0), &budget).unwrap();
+        multi.try_add_weighted_expansion_ratio_in(&WideSum::default(), &WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
         assert_eq!(multi.divided_by(Wide::of(1.0), &budget).unwrap(), -2.0_f64.powi(599));
 
         let mut pos_ws = WideSum::default();
@@ -681,7 +661,7 @@ mod tests {
         assert_eq!(zero_cancel(1.0), f64::INFINITY);
         assert_eq!(zero_cancel(-1.0), f64::NEG_INFINITY);
         let mut exact_zero_div = QuotientSum::default();
-        exact_zero_div.try_add_weighted_sum_ratio_in(pos_ws, WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
+        exact_zero_div.try_add_weighted_expansion_ratio_in(&pos_ws, &WideSum::of(1.0), Wide::of(1.0), &budget).unwrap();
         assert_eq!(exact_zero_div.divided_by_sum(WideSum::default(), &budget).unwrap(), f64::INFINITY);
 
         let mut s_inf = QuotientSum::default();
@@ -698,7 +678,7 @@ mod tests {
         assert_eq!(s_ratio.divided_by(Wide::of(1.0), &budget).unwrap(), f64::INFINITY);
 
         let mut s_sum_ratio = QuotientSum::default();
-        s_sum_ratio.try_add_weighted_sum_ratio_in(WideSum::of(1.0), WideSum::default(), Wide::of(1.0), &budget).unwrap();
+        s_sum_ratio.try_add_weighted_expansion_ratio_in(&WideSum::of(1.0), &WideSum::default(), Wide::of(1.0), &budget).unwrap();
         assert_eq!(s_sum_ratio.divided_by(Wide::of(1.0), &budget).unwrap(), f64::INFINITY);
     }
 
@@ -799,7 +779,7 @@ mod tests {
         let budget = SpillBudget::new(1 << 20);
         let mut try_nan_over_zero = QuotientSum::default();
         try_nan_over_zero
-            .try_add_weighted_sum_ratio_in(WideSum::of(f64::NAN), WideSum::default(), Wide::of(1.0), &budget)
+            .try_add_weighted_expansion_ratio_in(&WideSum::of(f64::NAN), &WideSum::default(), Wide::of(1.0), &budget)
             .unwrap();
         assert!(try_nan_over_zero.divided_by_sum(WideSum::of(1.0), &budget).unwrap().is_nan());
 

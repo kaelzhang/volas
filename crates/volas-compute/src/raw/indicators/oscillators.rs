@@ -104,7 +104,7 @@ fn cog_sums_newest_first(
     budget: &volas_numeric::SpillBudget,
 ) -> std::result::Result<[Csum; 2], volas_numeric::SpillExhausted> {
     let fast: [Csum; 2] = cog_seed(prices.clone());
-    Csum::try_settle(fast, Some(budget), |[num, den]| {
+    Csum::try_settle(fast, budget, |[num, den]| {
         for (age, price) in prices.enumerate() {
             num.try_add_product((age + 1) as f64, price)?;
             den.try_add(price)?;

@@ -6,6 +6,7 @@ use volas_core::materialization::{
     state::share_bytes, AdmittedWorkspace, BufferKind, Lifetime, MaterializationPlan, MemoryBudget, PlanSlot,
     SharingMode, StateWorkspace,
 };
+use volas_core::MemoryReservation;
 
 use super::{Checkpoint, CheckpointBank, CheckpointMemory, CheckpointRef, Result, StateShare};
 
@@ -24,6 +25,7 @@ pub struct Anchors {
     initialize: StateLock<()>,
     pub(super) frozen: Option<AnchorSnapshot>,
     new_frozen_directory: bool,
+    detached_credit: Option<StateShare<MemoryReservation>>,
 }
 
 /// Immutable batches have one shared bank, not one Arc handle per point. The
@@ -106,6 +108,23 @@ impl AnchorStore {
     /// Admit a directory header while the directory and its banks are resident.
     fn shared_owner(self, budget: &mut MemoryBudget) -> Result<StateShare<Self>> {
         budget.share_state("retained anchor directory", self.index().retained_bytes()?, self)
+    }
+
+    fn descriptor_bytes(&self) -> u128 {
+        self.chunks.heap_capacity() as u128 * size_of::<AnchorChunk>() as u128
+    }
+
+    /// Own the new immutable directory's descriptors for as long as a snapshot
+    /// holds them. Its banks keep their existing physical owners.
+    fn freeze_in(self, resident: u128, budget: &mut MemoryBudget) -> Result<AnchorSnapshot> {
+        let ChunkDirectory::Heap(chunks) = &self.chunks else {
+            unreachable!("only a multi-bank snapshot needs a directory");
+        };
+        let bytes = self.descriptor_bytes() + share_bytes::<Self>() as u128;
+        let mut workspace = StateWorkspace::admit("selected anchor directory", resident, bytes, budget)?;
+        let mut allocation = workspace.claim(chunks.len(), bytes)?;
+        allocation.adopt_vec(chunks)?;
+        Ok(AnchorSnapshot::Many(allocation.share(self)?))
     }
 
     fn copy_directory(&self, additional: usize, resident: u128, budget: &mut MemoryBudget) -> Result<Self> {
@@ -516,6 +535,7 @@ impl Clone for Anchors {
             initialize: StateLock::new(()),
             frozen: self.frozen.clone(),
             new_frozen_directory: self.new_frozen_directory,
+            detached_credit: self.detached_credit.clone(),
         }
     }
 }
@@ -536,6 +556,7 @@ impl Anchors {
             initialize: StateLock::new(()),
             frozen: self.frozen.clone(),
             new_frozen_directory: self.new_frozen_directory,
+            detached_credit: self.detached_credit.clone(),
         })
     }
 
@@ -572,16 +593,29 @@ impl Anchors {
 
     pub(in crate::live) fn prepare_truncate_in(&self, from: usize, budget: &mut MemoryBudget) -> Result<Option<Self>> {
         if self.nearest(usize::MAX).is_some_and(|point| point.position() >= from) {
-            self.bounded_in(0, from, budget).map(Some)
+            self.selection_in(0, from, None, budget).map(|(anchors, _)| Some(anchors))
         } else {
             Ok(None)
         }
     }
 
-    /// Freeze the selected range into a standalone anchor directory.
+    /// Freeze and fund the selected directory and banks independently of this holder.
     #[doc(hidden)]
     pub fn bounded_in(&self, first: usize, upto: usize, budget: &mut MemoryBudget) -> Result<Anchors> {
-        self.selection_in(first, upto, None, budget).map(|selection| selection.0)
+        let (mut snapshot, _) = self.selection_in(first, upto, None, budget)?;
+        let Some(frozen) = &snapshot.frozen else { return Ok(snapshot); };
+        if let Some(credit) = self.detached_credit.as_ref().filter(|credit| {
+            credit.get().is_tracked_by(budget) && self.frozen.as_ref().is_some_and(|old| old.same_range(frozen))
+        }) {
+            snapshot.detached_credit = Some(credit.clone());
+            return Ok(snapshot);
+        }
+        let mut funded = CheckpointMemory::new(Some(budget));
+        snapshot.visit_allocations(&mut funded, false);
+        let bytes = snapshot.resident_bytes()?.saturating_sub(funded.total()?);
+        let reservation = MemoryReservation::try_reserve(budget, frozen.len(), bytes, "detached anchor directory")?;
+        snapshot.detached_credit = Some(budget.share_state("detached anchor holder", 0, reservation)?);
+        Ok(snapshot)
     }
 
     #[inline(always)]
@@ -648,6 +682,10 @@ mod chunk_index_tests;
 #[cfg(test)]
 #[path = "storage_edge_tests.rs"]
 mod storage_edge_tests;
+
+#[cfg(test)]
+#[path = "holder_census_tests.rs"]
+mod holder_census_tests;
 
 mod accounting;
 mod publication;

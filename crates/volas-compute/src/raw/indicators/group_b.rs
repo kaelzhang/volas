@@ -214,15 +214,18 @@ fn try_vortex_wide(
     let [vm, tr] = sums.as_mut().expect("admitted vortex rings");
     vm.try_step(row, |i| Wide::of(vortex_movement(high, low, i, plus, scale))).map_err(memory)?;
     tr.try_step(row, |i| Wide::of(super::tr_scaled([high[i], low[i], close[i - 1]], scale))).map_err(memory)?;
-    let mean = |sum: &SlidingWideSum| {
+    let spill = crate::admission::admit_wide_spill(n, workspace, live + *recovery_bytes)?;
+    let mean = |sum: &SlidingWideSum| -> volas_core::Result<f64> {
         let total = sum.total();
         if !total.is_finite() {
-            return total.value();
+            return Ok(total.value());
         }
-        let (hi, lo, exact) = sum.finite_expansion().expect("compact input domain").csum_words();
-        volas_numeric::exact::Csum::from_parts(hi, lo, exact).mean(n as f64)
+        let (hi, lo, exact) = sum.try_finite_csum_words(&spill)
+            .map_err(|error| memory(error.into()))?
+            .expect("compact input domain");
+        Ok(volas_numeric::exact::Csum::from_parts(hi, lo, exact).mean(n as f64))
     };
-    Ok(sum_ratio::<false>(mean(vm), mean(tr), n))
+    Ok(sum_ratio::<false>(mean(vm)?, mean(tr)?, n))
 }
 
 /// BRAR — AR (人气指标) = `Σₙ(H − O) / Σₙ(O − L) × 100`. `H − O` and `O − L` are always ≥ 0.
@@ -446,7 +449,7 @@ fn coppock_recover(
         Ok(Some(terms))
     }).map_err(memory)?;
     let w = w as f64;
-    Ok(recovery.sum.try_divided_by_in(&WideSum::of(w * (w + 1.0) * 0.5), &recovery.budget)
+    Ok(recovery.sum.try_divided_by_in(WideSum::of(w * (w + 1.0) * 0.5), &recovery.budget)
         .map_err(memory)?.unwrap_or(f64::NAN))
 }
 

@@ -1,6 +1,6 @@
 use super::sum::{COMPRESS_THRESHOLD, TOP_WORDS, is_strictly_nonoverlapping};
 use super::*;
-use crate::exact::{Compensated, Exact};
+use crate::exact::{Compensated, ExactExpansion};
 
 #[test]
 fn wide_preserves_ratio_at_max_decay_scale() {
@@ -244,6 +244,7 @@ fn bounded_comoment_matches_full_comoment_for_multi_band_expansions() {
 
 #[test]
 fn csum_words_matches_exact_words_across_scales_and_ties() {
+    let exact_budget = crate::SpillBudget::new(1 << 20);
     let cases: &[&[f64]] = &[
         &[],
         &[1.0, 2.0, 3.0],
@@ -254,14 +255,14 @@ fn csum_words_matches_exact_words_across_scales_and_ties() {
         &[1e308, 1e308, -1e308],
     ];
     for rows in cases {
-        let mut ex = Exact::default();
+        let mut ex = ExactExpansion::with_budget(&exact_budget);
         let mut ws = WideSum::default();
         for &x in *rows {
-            ex.add(x);
+            ex.try_add(x).unwrap();
             ws.add_bounded(Wide::of(x));
         }
         ws.compress();
-        let (eh, el, e_exact) = ex.csum_words();
+        let (eh, el, e_exact) = ex.try_csum_words().unwrap();
         let (wh, wl, w_exact) = ws.csum_words();
         assert_eq!(wh.to_bits(), eh.to_bits(), "hi mismatch for {rows:?}");
         assert_eq!(wl.to_bits(), el.to_bits(), "lo mismatch for {rows:?}");
@@ -295,19 +296,20 @@ fn compress_cancellation_threshold_and_fallback_edges() {
     neg.add(Wide::of(-1.0));
     assert_eq!(WideSum::of(1.0).try_divided_by_exact_ref(&neg).unwrap(), None);
     let mut cancel = WideSum::default();
-    cancel.0.push(Wide::of(1.0));
-    cancel.0.push(Wide::of(-1.0));
+    cancel.0.try_push(Wide::of(1.0)).unwrap();
+    cancel.0.try_push(Wide::of(-1.0)).unwrap();
     cancel.compress();
     assert_eq!(cancel.word_count(), 0);
     let mut partial = WideSum::default();
-    partial.0.push(Wide::new(1.0, -200));
-    partial.0.push(Wide::of(1.0));
-    partial.0.push(Wide::of(-1.0));
+    partial.0.try_push(Wide::new(1.0, -200)).unwrap();
+    partial.0.try_push(Wide::of(1.0)).unwrap();
+    partial.0.try_push(Wide::of(-1.0)).unwrap();
     partial.compress();
     assert_eq!(partial.rounded_value(), 2.0_f64.powi(-200));
-    let mut wide = WideSum::default();
+    let budget = SpillBudget::new(1 << 20);
+    let mut wide = WideExpansion::with_budget(&budget);
     for k in 0..100 {
-        wide.add_bounded(Wide::new(1.0 + (k as f64) * 1e-6, -2000 + k * 40));
+        wide.try_add_bounded(Wide::new(1.0 + (k as f64) * 1e-6, -2000 + k * 40)).unwrap();
     }
     assert!(wide.word_count() <= COMPRESS_THRESHOLD);
     let mut a = WideSum::default();
@@ -346,7 +348,7 @@ fn compress_skips_zero_accumulator_in_bottom_up_pass_preserving_ascending_order(
         (1.0, 100),
         (1.0, 1023),
     ] {
-        asc_case.0.push(Wide::new(sig, pow));
+        asc_case.0.try_push(Wide::new(sig, pow)).unwrap();
     }
     asc_case.compress();
     assert!(is_strictly_nonoverlapping(&asc_case.0), "bottom-up zero cancel broke postcondition: {:?}", &*asc_case.0);
@@ -371,7 +373,7 @@ fn compress_does_not_inject_zero_word_that_flips_divided_by_wide_sticky_sign() {
         (-1.5, 249),
         (1.0, 302),
     ] {
-        sticky_case.0.push(Wide::new(sig, pow));
+        sticky_case.0.try_push(Wide::new(sig, pow)).unwrap();
     }
     let divisor = Wide::new(2.0 - f64::EPSILON, 300);
     let mut exact_sticky = WideSum::default();
@@ -399,7 +401,7 @@ fn compress_eliminates_residual_overlap_after_first_pass() {
     ];
     let mut overlap = WideSum::default();
     for (sig, pow) in overlap_words {
-        overlap.0.push(Wide::new(sig, pow));
+        overlap.0.try_push(Wide::new(sig, pow)).unwrap();
     }
     let expected_before = overlap.clone().divided_by(Wide::new(1.0, 1199));
     overlap.compress();
@@ -457,12 +459,12 @@ fn bounded_comoment_resolves_exact_half_ulp_tie_from_omitted_tail() {
     let empty = WideSum::default();
     assert_eq!(single.try_comoment_wide_bounded(&empty, &five, 2.0).unwrap().parts(), (1.5, 2));
     let mut only_zero = WideSum::default();
-    only_zero.0.push(Wide::of(0.0));
+    only_zero.0.try_push(Wide::of(0.0)).unwrap();
     only_zero.compress();
     assert!(only_zero.is_empty());
     let mut zero_and_one = WideSum::default();
-    zero_and_one.0.push(Wide::of(0.0));
-    zero_and_one.0.push(Wide::of(1.0));
+    zero_and_one.0.try_push(Wide::of(0.0)).unwrap();
+    zero_and_one.0.try_push(Wide::of(1.0)).unwrap();
     zero_and_one.compress();
     assert!(is_strictly_nonoverlapping(&zero_and_one.0));
     assert_eq!(zero_and_one.word_count(), 1);
@@ -500,7 +502,7 @@ fn bounded_comoment_resolves_exact_half_ulp_tie_from_omitted_tail() {
         (1.0 + f64::EPSILON, 99),
         (1.0, 100),
     ] {
-        carry_swap.0.push(Wide::new(sig, pow));
+        carry_swap.0.try_push(Wide::new(sig, pow)).unwrap();
     }
     let carry_exact = carry_swap.clone().divided_by(Wide::new(1.0, 100));
     carry_swap.compress();
@@ -571,11 +573,11 @@ fn wide_and_widesum_auxiliary_operations_cover_all_paths() {
 
     // try_divided_by_exact_ref when numerator and divisor have overlapping words (not strictly non-overlapping).
     let mut num_ov = WideSum::default();
-    num_ov.0.push(Wide::new(1.0, 10));
-    num_ov.0.push(Wide::new(1.0, 10));
+    num_ov.0.try_push(Wide::new(1.0, 10)).unwrap();
+    num_ov.0.try_push(Wide::new(1.0, 10)).unwrap();
     let mut den_ov = WideSum::default();
-    den_ov.0.push(Wide::new(1.0, 9));
-    den_ov.0.push(Wide::new(1.0, 9));
+    den_ov.0.try_push(Wide::new(1.0, 9)).unwrap();
+    den_ov.0.try_push(Wide::new(1.0, 9)).unwrap();
     assert_eq!(num_ov.try_divided_by_exact_ref(&den_ov).unwrap(), Some(2.0));
     assert_eq!(WideSum::default().try_divided_by_exact_ref(&den_ov).unwrap(), Some(0.0));
     assert_eq!(num_ov.try_divided_by_exact_ref(&WideSum::of(-1.0)).unwrap(), None);

@@ -48,33 +48,15 @@ impl Drop for Charge<'_> {
     }
 }
 
-/// Borrowed or shared handle to a request's [`SpillBudget`].
-#[derive(Clone, Debug)]
-pub(crate) enum BudgetRef<'a> {
-    Borrowed(&'a SpillBudget),
-    #[cfg(test)]
-    Shared(std::sync::Arc<SpillBudget>),
-}
-
-impl std::ops::Deref for BudgetRef<'_> {
-    type Target = SpillBudget;
-
-    #[inline]
-    fn deref(&self) -> &SpillBudget {
-        match self {
-            Self::Borrowed(budget) => budget,
-            #[cfg(test)]
-            Self::Shared(budget) => budget,
-        }
-    }
-}
-
 /// The request or allocator could not supply expansion storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpillExhausted;
 
+/// A proof-backed bounded operation can use inline storage only.
+pub(crate) static INLINE_ONLY: SpillBudget = SpillBudget::new(0);
+
 impl SpillBudget {
-    pub fn new(bytes: u128) -> Self {
+    pub const fn new(bytes: u128) -> Self {
         Self { locked: AtomicBool::new(false), usage: UnsafeCell::new(Usage { limit: bytes, live: 0, peak: 0 }) }
     }
 

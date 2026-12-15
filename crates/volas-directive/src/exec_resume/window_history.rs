@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use volas_compute::resume::{IndicatorCodec, IndicatorKernel, RetentionPolicy};
 use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, Lifetime, MaterializationPlan, Result, SharingMode, VolasError};
 
@@ -18,10 +19,14 @@ use crate::types::{Ast, Bound, BoundNode, Command, Node};
 use super::history::{all_columns, slice_column, source_binding};
 use super::window_context::{CommandParticipation, copy_input_name, kernel_uses_observations, uses_observations};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageKind {
     Window,
     Typed,
+    Covered,
 }
 
 fn stage_kind(cmd: &Command<Bound>, options: IndicatorOptions) -> Option<StageKind> {
@@ -34,15 +39,15 @@ fn stage_kind(cmd: &Command<Bound>, options: IndicatorOptions) -> Option<StageKi
     {
         return Some(StageKind::Window);
     }
-    fixed_codec(cmd, options).map(|_| StageKind::Typed)
+    typed_codec(cmd, options).map(|codec| match codec.retention_policy() {
+        RetentionPolicy::Fixed => StageKind::Typed,
+        RetentionPolicy::CoveredPrefix => StageKind::Covered,
+    })
 }
 
-fn fixed_codec(
-    cmd: &Command<Bound>, options: IndicatorOptions,
-) -> Option<volas_compute::resume::IndicatorCodec> {
+fn typed_codec(cmd: &Command<Bound>, options: IndicatorOptions) -> Option<IndicatorCodec> {
     super::recurrence::typed_codec(&super::bound(cmd), options).ok().flatten()
         .map(|(codec, _)| codec)
-        .filter(|codec| codec.retention_policy() == volas_compute::resume::RetentionPolicy::Fixed)
 }
 
 /// Walk command occurrences in source order, with every operand before its
@@ -87,7 +92,7 @@ fn stage_count(node: &Ast, options: IndicatorOptions) -> Option<usize> {
     let mut typed = false;
     visit_windows(node.node(), options, &mut |_, _, kind| {
         count += 1;
-        typed |= kind == StageKind::Typed;
+        typed |= kind != StageKind::Window;
         true
     }).then_some(count).filter(|count| {
         if typed {
@@ -102,16 +107,13 @@ pub(crate) fn supported(node: &Ast, options: IndicatorOptions) -> bool {
     stage_count(node, options).is_some()
 }
 
-/// A dormant recursive MAVP lane can first be selected arbitrarily late. Its
-/// seed requires every prior participating price. The packed stage format
-/// only retains bounded inputs and cannot reconstruct that seed.
-pub(super) fn needs_unbounded_mavp_prices(node: &Ast, options: IndicatorOptions) -> bool {
+/// A dormant recursive MAVP lane may need the entire participating price prefix.
+pub(super) fn has_dormant_recursive_mavp(node: &Ast, options: IndicatorOptions) -> bool {
     fn contains(node: &BoundNode) -> bool {
         match node {
             Node::Unary { operand, .. } => contains(operand),
             Node::Binary { left, right, .. } => contains(left) || contains(right),
             _ => super::as_command(node).is_some_and(|cmd| {
-                use volas_compute::resume::IndicatorKernel;
                 matches!(super::recurrence::kernel(&super::bound(&cmd)),
                     Ok(Some(IndicatorKernel::Mavp { min_period, max_period, matype }))
                         if min_period < max_period && !matype.is_finite())
@@ -228,7 +230,7 @@ fn typed_history(frame: Frame<'_>, words: Vec<f64>) -> Result<StageHistory> {
 
 fn record_width(kind: StageKind, first: bool, cmd: &Command<Bound>) -> usize {
     match kind {
-        StageKind::Typed => 1,
+        StageKind::Typed | StageKind::Covered => 1,
         StageKind::Window if first => 0,
         StageKind::Window => cmd.args.spec.read_slots_range().len(),
     }
@@ -243,8 +245,14 @@ pub(super) fn seal(frame: Frame<'_>, node: &Ast, end: usize) -> Result<Checkpoin
     for (index, (_, cmd, kind)) in commands.iter().enumerate() {
         let active = frame.with_resident(resident);
         let ops = Operands::rows(active, &cmd.series, 0, end);
-        if *kind == StageKind::Typed {
-            let words = super::recurrence::typed_capture(&ops, &super::bound(cmd))?.ok_or_else(invalid_history)?;
+        if *kind != StageKind::Window {
+            let bound = super::bound(cmd);
+            let words = if *kind == StageKind::Covered {
+                let codec = typed_codec(cmd, frame.options()).ok_or_else(invalid_history)?;
+                super::mavp::capture_record(&ops, &bound, &codec, Some(node))?
+            } else {
+                super::recurrence::typed_capture(&ops, &bound)?.ok_or_else(invalid_history)?
+            };
             let history = typed_history(active, words)?;
             resident += history.allocated_bytes();
             stages.push(history);
@@ -272,7 +280,7 @@ fn seal_leaf(
     // input has its own, smaller frontier and never relies on that allowance.
     let count = crate::lookback::lookback(node).max(1);
     let frame = frame.with_resident(stage_bytes);
-    let mut selected = if *kind == StageKind::Typed {
+    let mut selected = if *kind != StageKind::Window {
         // The leaf's cursor contains its actual history. The raw row image
         // supplies the schema and the absolute endpoint for the record.
         frame.repeat(end - 1, 1, "checkpoint endpoint", 0)?
@@ -437,13 +445,21 @@ pub(super) fn replay(
         let input_frame = Frame::with_slots(&data, &values, active.storage_ref())
             .inherit_storage(active).with_origin(next);
         let ops = Operands::new(input_frame, &series);
-        if *kind == StageKind::Typed {
-            let codec = fixed_codec(cmd, frame.options()).ok_or_else(invalid_history)?;
+        if *kind != StageKind::Window {
+            let codec = typed_codec(cmd, frame.options()).ok_or_else(invalid_history)?;
             let words = saved[0].input.as_f64().ok_or_else(invalid_history)?;
             let mut bound = super::bound(cmd);
             bound.series = &series;
             let mark = seal_end.map(|end| end - held);
-            let (output, words) = super::recurrence::replay_window_stage(&ops, &bound, &codec, words, mark)?;
+            let (output, words) = if *kind == StageKind::Covered {
+                let words = super::state::typed_words(words).ok_or_else(invalid_history)?;
+                let mut stage = super::mavp::Continuation::restore(
+                    input_frame, &bound, &codec, words, &ops, next + ops.len(),
+                )?.ok_or_else(invalid_history)?;
+                stage.replay_packed_stage(node, ops.len(), mark)?
+            } else {
+                super::recurrence::replay_window_stage(&ops, &bound, &codec, words, mark)?
+            };
             if let Some(words) = words {
                 let stage = typed_history(active.with_resident(output.allocated_bytes()), words)?;
                 resident += stage.allocated_bytes();
@@ -520,7 +536,7 @@ pub(super) fn validate(node: &Ast, options: IndicatorOptions, point: &Checkpoint
     let end = point.binding().covered.end;
     visit_windows(node.node(), options, &mut |_, cmd, kind| {
         let first = std::mem::replace(&mut first, false);
-        if kind == StageKind::Typed {
+        if kind != StageKind::Window {
             let Some((saved, rest)) = stages.split_first() else { return false; };
             stages = rest;
             if !saved.positions.is_empty() || saved.input.null_count() != 0 {
@@ -529,8 +545,14 @@ pub(super) fn validate(node: &Ast, options: IndicatorOptions, point: &Checkpoint
             if first && point.observation_positions() != Some(&[end - 1][..]) {
                 return false;
             }
-            let Some(words) = saved.input.as_f64().and_then(super::state::typed_words) else { return false; };
-            return fixed_codec(&cmd, options).is_some_and(|codec| {
+            let Some(words) = saved.input.as_f64() else { return false; };
+            if kind == StageKind::Covered {
+                return covered_stage(node, &cmd, options).is_some_and(|layout| {
+                    layout.accepts(point.binding().covered.clone(), words.len(), |i| words[i])
+                });
+            }
+            let Some(words) = super::state::typed_words(words) else { return false; };
+            return typed_codec(&cmd, options).is_some_and(|codec| {
                 codec.inspect_words(words.len(), |i| words[i]).is_ok_and(|cursor| {
                     cursor.history_start == point.binding().history_start && cursor.next_row == end
                 })
@@ -571,6 +593,43 @@ fn contiguous(rows: &[usize], end: usize) -> bool {
 pub enum CheckpointStageLayout {
     Window(usize),
     State(usize),
+    Covered(CoveredCheckpointStage),
+}
+
+/// Binding and price limit of a self-contained covered MAVP stage.
+pub struct CoveredCheckpointStage {
+    min_period: usize,
+    max_period: usize,
+    matype: volas_compute::resume::MaKind,
+    options: IndicatorOptions,
+    max_prices: usize,
+}
+
+impl CoveredCheckpointStage {
+    /// Inspect the exact variable-width record without allocating its activity.
+    pub fn accepts(&self, covered: std::ops::Range<usize>, len: usize, word_at: impl Fn(usize) -> f64) -> bool {
+        if len == 0 || word_at(0) != super::state::TYPED_NODE {
+            return false;
+        }
+        let kernel = IndicatorKernel::Mavp {
+            min_period: self.min_period, max_period: self.max_period, matype: self.matype,
+        };
+        IndicatorCodec::new(kernel, self.options).is_ok_and(|codec| {
+            codec.inspect_packed_mavp(len - 1, |i| word_at(i + 1), self.max_prices)
+                .is_ok_and(|cursor| cursor.history_start == covered.start && cursor.next_row == covered.end)
+        })
+    }
+}
+
+fn covered_stage(node: &Ast, cmd: &Command<Bound>, options: IndicatorOptions) -> Option<CoveredCheckpointStage> {
+    let IndicatorKernel::Mavp { min_period, max_period, matype } =
+        super::recurrence::kernel(&super::bound(cmd)).ok().flatten()?
+    else { return None; };
+    Some(CoveredCheckpointStage {
+        min_period, max_period, matype,
+        options,
+        max_prices: super::mavp::packed_price_limit(node),
+    })
 }
 
 /// Bounds for stage records in the same order used by capture and replay.
@@ -590,11 +649,14 @@ pub fn checkpoint_stage_lookbacks<E>(
                     (0..count).try_for_each(|_| entry(CheckpointStageLayout::Window(limit)))
                 }
                 StageKind::Typed => {
-                    let width = fixed_codec(&cmd, options)
+                    let width = typed_codec(&cmd, options)
                         .and_then(|codec| codec.state_words_for_prefix(covered).ok())
                         .and_then(|width| width.checked_add(1)).unwrap_or(0);
                     entry(CheckpointStageLayout::State(width))
                 }
+                StageKind::Covered => entry(CheckpointStageLayout::Covered(
+                    covered_stage(node, &cmd, options).expect("classified covered stage"),
+                )),
             };
             result.is_ok()
         });

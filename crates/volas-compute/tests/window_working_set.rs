@@ -308,7 +308,7 @@ fn spill_grant_covers_clones_and_releases_finished_expansions() {
 
         let budget = SpillBudget::new(bytes);
         let build = || -> Result<_, volas_numeric::SpillExhausted> {
-            let mut sum = WideExpansion::with_budget(Some(&budget));
+            let mut sum = WideExpansion::with_budget(&budget);
             for i in 0..words {
                 sum.try_add(Wide::new(1.0, i as i64 * 60))?;
             }

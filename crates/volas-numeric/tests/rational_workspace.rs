@@ -119,7 +119,7 @@ fn exact_division_admits_live_limbs_before_mutation() {
         let mut two_words = WideSum::from_wide(num);
         two_words.add(Wide::new(1.0, -4000));
         oracle
-            .try_add_weighted_sum_ratio_in(two_words, WideSum::from_wide(den), Wide::of((row + 1) as f64), &oracle_budget)
+            .try_add_weighted_expansion_ratio_in(&two_words, &WideSum::from_wide(den), Wide::of((row + 1) as f64), &oracle_budget)
             .unwrap();
         oracle.try_add_weighted_ratio_in(Wide::new(-1.0, -4000), den, Wide::of((row + 1) as f64), &oracle_budget).unwrap();
     }

@@ -12,8 +12,8 @@ use volas_compute::IndicatorOptions;
 use volas_directive::exec::{checkpoint_key, execute_resume, execute_with_states_and_anchors_in};
 use session::capture;
 use volas_directive::PreparedCache;
-use volas_directive::live::{CachePublication, Checkpoint, CheckpointPhase, LiveFrame, ANCHOR_SPACING};
-use volas_directive::{checkpoint_at_in, execute, parse, Ast};
+use volas_directive::live::{CachePublication, Checkpoint, CheckpointPhase, LiveFrame};
+use volas_directive::{execute, parse, Ast};
 
 const CACHE: &str = "average";
 const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0042);
@@ -259,60 +259,6 @@ fn replacing_the_last_row_matches_fresh_execution() {
     refresh(&mut cached);
     assert_eq!(cached.height(), 3);
     assert_same(cached.frame().column(CACHE).unwrap(), &eval(&frame(&[Some(2.0), Some(4.0), Some(9.0)]), "ema:2"));
-}
-
-#[test]
-fn truncation_and_compaction_keep_absolute_anchors() {
-    let values: Vec<_> = (1..=1600).map(|row| Some(f64::from(row))).collect();
-    let raw = frame(&values);
-    let data = checkpoints::with_origin(raw.clone(), 100);
-    let mut cached = data.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-    let node = directive("ema:2");
-    let opts = IndicatorOptions::default();
-    let (full, _, _, _) = execute_with_states_and_anchors_in(&raw, &node, opts, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    install(&mut cached, &node, opts);
-    assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(1023).is_some_and(|a| a.at == 1023));
-    let mut retained = cached.slice_rows(500, 1300, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    retained.compact_to(500, &mut MemoryBudget::host_default()).unwrap();
-    assert_eq!(retained.origin(), 900);
-    let checkpoint = checkpoint_at_in(&retained, CACHE, 1023, &mut MemoryBudget::host_default()).unwrap().unwrap();
-    assert_eq!(checkpoint.at, 1023);
-    let mut check_tail = retained.slice_rows(123, 124, &mut volas_core::MemoryBudget::host_default()).unwrap();
-    check_tail.append_rows(&retained.data_slice_in_budget(124, 125, &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    refresh(&mut check_tail);
-    assert_same(&check_tail.frame().column(CACHE).unwrap().slice(1, 2).unwrap(), &full.slice(924, 925).unwrap());
-}
-
-#[test]
-fn checkpoint_queries_rebind_without_publishing_anchors() {
-    let end = ANCHOR_SPACING + 1;
-    let at = ANCHOR_SPACING - 1;
-    let mut cached = LiveFrame::new(frame(&vec![Some(2.0); end])).unwrap();
-    let node = directive("ma:2");
-    install(&mut cached, &node, IndicatorOptions::default());
-    assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
-
-    let mut budget = MemoryBudget::host_default();
-    cached.set_data_column_in("close", Column::i64(vec![2; end]), 0, &mut budget).unwrap();
-    let retained = cached.retained_bytes();
-    let (point, staged) = volas_directive::stage_checkpoint_at_in_budget(&cached, CACHE, at, &mut budget)
-        .unwrap().unwrap();
-    assert_eq!(staged.len(), 1);
-    assert!(cached.proves_checkpoint(point.binding()));
-    let actual = checkpoint_at_in(&cached, CACHE, at, &mut budget).unwrap().unwrap();
-    assert_eq!(actual.binding(), point.binding());
-    assert!(actual.binding().key.contains("int64"));
-    assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
-    assert_eq!(cached.retained_bytes(), retained);
-
-    cached.set_data_column_in("close", Column::f64(vec![2.0; end]), 0, &mut budget).unwrap();
-    let (point, anchors) = volas_directive::stage_checkpoint_at_in_budget(&cached, CACHE, at, &mut budget)
-        .unwrap().unwrap();
-    assert!(cached.proves_checkpoint(point.binding()));
-    assert!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).is_none());
-    cached.keep_computed_anchors_in(CACHE, anchors, &mut budget).unwrap();
-    assert_eq!(cached.computed_anchors_ref(CACHE).unwrap().nearest(at).unwrap().binding(), point.binding());
-    assert!(budget.committed() >= cached.retained_bytes());
 }
 
 #[test]

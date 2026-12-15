@@ -325,8 +325,8 @@ fn ratio_product_wide(a: f64, b: f64, c: f64, ieee: f64) -> f64 {
     if c == 0.0 {
         return if a.is_sign_negative() ^ b.is_sign_negative() { -c } else { c };
     }
-    let mut numerator = crate::exact::Exact::default();
-    numerator.add_product(a, if b.is_sign_negative() { -c } else { c });
+    let mut numerator = WideSum::default();
+    numerator.add_float_product(Wide::of(a), Wide::of(if b.is_sign_negative() { -c } else { c }));
     numerator.divided_by(Wide::of(b.abs()))
 }
 
@@ -377,7 +377,7 @@ pub fn try_mean_in<R: Iterator<Item = (f64, f64)>>(
 pub fn try_mean_of_in(
     rows: impl Iterator<Item = (f64, f64)>, n: f64, budget: &crate::SpillBudget,
 ) -> Result<f64, crate::SpillExhausted> {
-    let mut sum = crate::exact::ExactExpansion::with_budget(Some(budget));
+    let mut sum = crate::exact::ExactExpansion::with_budget(budget);
     #[cfg(any(test, volas_test_work))]
     let mut visited = 0usize;
     for (w, v) in rows {

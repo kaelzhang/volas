@@ -59,7 +59,7 @@ pub(super) fn wma_careful(
             (*sum, *wsum) = wma_sums_in_budget(
                 data[i + 1 - period..=i].iter().copied(),
                 |x| !crate::missing::is_nan(x),
-                Some(spill),
+                spill,
             )?;
             if !(sum.is_exact() && wsum.is_exact()) {
                 let mut a = volas_numeric::window::SlidingWmaState::with_budget(spill);

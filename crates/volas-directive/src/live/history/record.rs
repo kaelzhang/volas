@@ -272,7 +272,7 @@ impl Checkpoint {
             |words, (_, column)| words.saturating_add(column.len()))
     }
 
-    pub(in crate::live) fn raw_copy_bytes(&self) -> u128 {
+    pub(crate) fn raw_copy_bytes(&self) -> u128 {
         self.raw.len() as u128 * size_of::<(String, Column)>() as u128
             + self.raw.iter().map(|(name, _)| name.len() as u128).sum::<u128>()
     }
@@ -450,23 +450,6 @@ impl LiveFrame {
         self.computed.get(name)?.lost.as_ref()
     }
 
-    #[doc(hidden)]
-    pub fn set_computed_pending(
-        &mut self,
-        name: &str,
-        checkpoint: Option<Checkpoint>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        let Some(meta) = self.computed.get(name) else { return Ok(()); };
-        if checkpoint.is_none() && meta.pending.is_none() {
-            return Ok(());
-        }
-        let pending = checkpoint.map(|point| self.prepare_boundary(meta, point, budget)).transpose()?;
-        let mut candidate = meta.clone();
-        candidate.pending = pending;
-        self.publish_boundary(name, candidate, budget)
-    }
-
     fn prepare_boundary(
         &self, meta: &ComputedMeta, mut point: Checkpoint, budget: &mut MemoryBudget,
     ) -> Result<CheckpointRef> {
@@ -536,31 +519,6 @@ impl LiveFrame {
         })?;
         self.computed.get_mut(name).expect("published column").anchors = owner;
         Ok(out)
-    }
-
-    #[doc(hidden)] pub fn take_computed_pending_in(
-        &mut self,
-        name: &str,
-        at: usize,
-        budget: &mut MemoryBudget,
-    ) -> Result<Option<Checkpoint>> {
-        let end = self.origin + self.frame.height();
-        if !self.has_computed_pending(name, at) { return Ok(None); }
-        let meta = self.computed.get_mut(name).expect("tracked column");
-        let Some(point) = meta.pending.as_ref().filter(|point| point.position() == at) else { return Ok(None); };
-        let closed = (point.binding().covered.end < end && point.binding().phase != CheckpointPhase::Closed)
-            .then(|| point.rebind_phase_in(CheckpointPhase::Closed, budget)).transpose()?;
-        let point = meta.pending.take().expect("validated pending checkpoint");
-        match point.take_owned_in(budget) {
-            Ok(mut point) => {
-                if let Some(closed) = closed { point.binding = closed; }
-                Ok(Some(point))
-            }
-            Err((error, point)) => {
-                meta.pending = Some(point);
-                Err(error)
-            }
-        }
     }
 
     #[doc(hidden)] pub fn has_computed_pending(&self, name: &str, at: usize) -> bool {

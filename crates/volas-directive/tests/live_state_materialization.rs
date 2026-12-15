@@ -1,5 +1,6 @@
 //! Live state buffer, checkpoint, anchor, and word-session materialization tests.
 
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -360,41 +361,6 @@ fn copying_a_borrowed_frozen_snapshot_preserves_its_bits() {
 }
 
 #[test]
-fn failed_raw_name_copy_preserves_the_pending_checkpoint() {
-    let mut frame = LiveFrame::new(
-        DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 4])], None).unwrap(),
-    )
-    .unwrap();
-    install_ema(&mut frame, Column::f64(vec![2.0; 4]), [None, None]);
-    let point = Checkpoint::with_raw_in(
-        binding(&frame, "ema", 0, 0),
-        vec![("close".into(), Column::f64(vec![2.0]))], &mut volas_core::MemoryBudget::host_default())
-    .unwrap();
-    frame
-        .set_computed_pending("ema", Some(point.clone()), &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
-    let alias = frame.try_clone(&mut volas_core::MemoryBudget::host_default()).unwrap();
-
-    // Capacity ledgers, then slots, then the raw name. None may consume the saved point.
-    for fail_at in 1..=4 {
-        ALLOCATIONS.set(Allocations {
-            fail_at,
-            ..Allocations::default()
-        });
-        let result = frame.take_computed_pending_in("ema", 0, &mut volas_core::MemoryBudget::host_default());
-        ALLOCATIONS.set(Allocations::default());
-        assert!(
-            matches!(result, Err(VolasError::Memory(_))),
-            "allocation {fail_at}"
-        );
-        assert!(frame.has_computed_pending("ema", 0));
-    }
-    assert_eq!(frame.take_computed_pending_in("ema", 0, &mut volas_core::MemoryBudget::host_default()).unwrap(), Some(point));
-    assert!(!frame.has_computed_pending("ema", 0));
-    assert!(alias.has_computed_pending("ema", 0));
-}
-
-#[test]
 fn a_cached_word_step_snapshots_the_live_state_until_publication() {
     let mut frame = LiveFrame::new(
         DataFrame::new(vec!["close".into()], vec![Column::f64(vec![2.0; 2])], None).unwrap(),
@@ -478,7 +444,8 @@ fn continuation_export_and_frozen_adoption_propagate_a_declined_workspace() {
         },
      &mut volas_core::MemoryBudget::host_default());
     assert!(matches!(refused, Err(VolasError::ColumnNotFound(_))));
-    frame.set_computed_pending("unknown", None, &mut volas_core::MemoryBudget::host_default()).unwrap();
+    assert!(frame.computed_since("unknown").is_none());
+    assert!(!frame.has_computed_pending("unknown", 0));
     let mut budget = volas_core::MemoryBudget::host_default();
     ALLOCATIONS.set(Allocations {
         fail_at: 1,

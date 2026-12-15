@@ -407,6 +407,19 @@ impl LiveFrame {
         self.frame
     }
 
+    /// Start a new series from selected columns, transferring this consumed
+    /// frame's reservation to the buffers retained by the projection.
+    #[doc(hidden)]
+    pub fn into_projection(mut self, names: &[String], budget: &mut MemoryBudget) -> Result<Self> {
+        let frame = self.project(names, 0, self.height(), budget)?;
+        let credit = std::mem::replace(&mut self.reservation, MemoryReservation::untracked());
+        drop(self);
+        let mut projected = Self::new(frame)?;
+        projected.reservation = credit;
+        projected.sync_reservation(budget)?;
+        Ok(projected)
+    }
+
     /// Absolute row index of row `0` in the current physical frame.
     #[inline]
     pub fn origin(&self) -> usize {
@@ -892,19 +905,6 @@ impl LiveFrame {
         let result = crate::frame_runtime::refresh_cached(self, only, window, budget);
         self.note_append();
         result
-    }
-
-    /// Replay a cached directive column from its retained checkpoint or frame history.
-    #[doc(hidden)]
-    pub fn replay_cached(
-        &mut self,
-        name: &str,
-        node: &Ast,
-        range: (usize, usize, usize),
-        pending: Option<usize>,
-        budget: &mut MemoryBudget,
-    ) -> Result<()> {
-        crate::frame_runtime::replay_cached_live(self, name, node, range, pending, budget)
     }
 
     /// Evaluate and install a directive as a cached computed column on this live frame.

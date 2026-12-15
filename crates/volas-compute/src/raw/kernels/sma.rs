@@ -82,7 +82,7 @@ fn sma_values[const INTERNAL: bool, const IN_BAND: bool]::[INTERNAL, IN_BAND](da
                 clean = clean && sum.value().is_finite();
                 if clean {
                     let budget = crate::admission::lazy_sum_recovery(&spill, period, workspace, out_bytes)?;
-                    sum = Csum::try_of(src[(i + 1 - period).max(start)..=i].iter().copied(), Some(budget))
+                    sum = Csum::try_of(src[(i + 1 - period).max(start)..=i].iter().copied(), budget)
                         .map_err(|_| crate::admission::spill_error(workspace, "SMA recovery"))?;
                     clean = sum.is_exact();
                 }
@@ -269,7 +269,7 @@ pub(crate) fn try_window_sum_careful<const MEAN: bool>(
                         .iter()
                         .copied()
                         .filter(|&v| v.is_finite()),
-                    Some(budget),
+                    budget,
                 )
                 .map_err(memory)?;
                 if !sum.is_exact() {
@@ -371,7 +371,7 @@ fn sma_row_with(
             let x = term(j);
             ([x], x.is_finite())
         },
-        Some(budget),
+        budget,
     )? {
         Window::Partial => Ok(f64::NAN),
         Window::Sums([sum]) => mean_from_sum(&sum, period, || (i + 1 - period..=i).map(term), budget),
@@ -438,7 +438,7 @@ impl Slide<1> {
                 ([value], present(value))
             },
             |rows| match budget().and_then(|budget| {
-                Csum::try_of(rows.map(&term).filter(|&x| present(x)), Some(budget)).map_err(memory)
+                Csum::try_of(rows.map(&term).filter(|&x| present(x)), budget).map_err(memory)
             }) {
                 Ok(sum) => [sum],
                 Err(error) => {

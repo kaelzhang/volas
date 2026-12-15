@@ -68,7 +68,7 @@ fn squeeze_momentum_fit(
     let ([mut close_sum], ring_bytes) =
         admit_wide_rings::<1>(n, workspace, fixed_live, "ttm squeeze momentum recovery")?;
     let try_add_scaled_bounded =
-        |acc: &mut WideExpansion<'_>, other: &WideExpansion<'_>, factor: f64| {
+        |acc: &mut WideExpansion<'_>, other: &[Wide], factor: f64| {
             acc.try_add_scaled(other, factor)?;
             if acc.word_count() > 96 {
                 acc.compress();
@@ -87,8 +87,8 @@ fn squeeze_momentum_fit(
     let spill = admit_wide_spill(close.len(), workspace, resident)?;
     let mut residuals = queued_residuals;
     let (mut total, mut ages) = (
-        WideExpansion::with_budget(Some(&spill)),
-        WideExpansion::with_budget(Some(&spill)),
+        WideExpansion::with_budget(&spill),
+        WideExpansion::with_budget(&spill),
     );
     let mut missing = 0;
     let n_float = n as f64;
@@ -99,7 +99,7 @@ fn squeeze_momentum_fit(
         let residual = if [close[i], hh[i], ll[i]].iter().all(|x| x.is_finite())
             && close_sum.total().is_finite()
         {
-            let mut residual = WideExpansion::with_budget(Some(&spill));
+            let mut residual = WideExpansion::with_budget(&spill);
             residual
                 .try_add_float_product_bounded(Wide::of(close[i]), Wide::of(4.0 * n_float))
                 .map_err(|_| memory())?;
@@ -119,18 +119,18 @@ fn squeeze_momentum_fit(
         } else {
             None
         };
-        try_add_scaled_bounded(&mut ages, &total, 1.0).map_err(|_| memory())?;
+        try_add_scaled_bounded(&mut ages, total.as_ref(), 1.0).map_err(|_| memory())?;
         if residuals.len() == n {
             match residuals.pop_front().unwrap() {
                 Some(old) => {
-                    try_add_scaled_bounded(&mut ages, &old, -n_float).map_err(|_| memory())?;
-                    try_add_scaled_bounded(&mut total, &old, -1.0).map_err(|_| memory())?;
+                    try_add_scaled_bounded(&mut ages, old.as_ref(), -n_float).map_err(|_| memory())?;
+                    try_add_scaled_bounded(&mut total, old.as_ref(), -1.0).map_err(|_| memory())?;
                 }
                 None => missing -= 1,
             }
         }
         if let Some(value) = &residual {
-            try_add_scaled_bounded(&mut total, value, 1.0).map_err(|_| memory())?;
+            try_add_scaled_bounded(&mut total, value.as_ref(), 1.0).map_err(|_| memory())?;
         } else {
             missing += 1;
         }

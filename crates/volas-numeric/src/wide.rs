@@ -6,9 +6,11 @@ pub(crate) use expansion::{
     divide_partials, expansion_power, grow_product, grow_wide, normalized_wide_words,
     try_normalized_wide_words, try_rounded_wide_words, try_wide_csum_words,
 };
-use expansion::{grow_wide_prefix, product_words, try_normalized_words_exact};
+pub(crate) use expansion::grow_wide_prefix;
+use expansion::{product_words, try_normalized_words_exact};
+pub(crate) use sum::{compact_mean, compress_words};
 #[cfg(test)]
-pub(crate) use expansion::{quotient_at_midpoint, quotient_estimate};
+pub(crate) use expansion::{try_quotient_at_midpoint, try_quotient_estimate};
 #[cfg(test)]
 mod tests;
 
@@ -16,7 +18,7 @@ use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::ieee::{mean_of_words, shift, shift_wide_exp, two_sum, unbiased_exponent};
-use crate::partials::{self, ordinary, Partials};
+use crate::partials::{self, ordinary, Partials, INLINE_ONLY};
 use crate::{SpillBudget, SpillExhausted};
 
 /// Maximum absolute binary exponent encoded in a two-word `[significand, power]`
@@ -399,12 +401,34 @@ impl Div<f64> for Wide {
 
 /// Exact sum of signed products with separate binary exponents. Adding the
 /// negative of an observation removes its terms even after a larger term has
-/// passed through the sum. Common expansions stay in inline storage.
+/// passed through the sum. Its default and one-word constructors allow inline storage only.
 pub type WideSum = WideExpansion<'static>;
 
-/// Exact wide expansion whose heap storage can borrow a request allowance.
-#[derive(Debug, Default)]
+/// Exact wide expansion whose heap storage is charged to the caller’s allowance.
+#[derive(Debug)]
 pub struct WideExpansion<'a>(Partials<'a, Wide>);
+
+pub(crate) fn expansion_sign(words: &[Wide]) -> f64 {
+    words.last().map_or(0.0, |word| {
+        if word.is_finite() {
+            1.0_f64.copysign(word.significand)
+        } else {
+            word.significand
+        }
+    })
+}
+
+impl AsRef<[Wide]> for WideExpansion<'_> {
+    fn as_ref(&self) -> &[Wide] {
+        self.words_slice()
+    }
+}
+
+impl Default for WideSum {
+    fn default() -> Self {
+        Self::with_budget(&INLINE_ONLY)
+    }
+}
 
 impl Clone for WideSum {
     fn clone(&self) -> Self {
@@ -413,20 +437,12 @@ impl Clone for WideSum {
 }
 
 impl<'a> WideExpansion<'a> {
-    pub fn with_budget(budget: Option<&'a SpillBudget>) -> Self {
+    pub fn with_budget(budget: &'a SpillBudget) -> Self {
         Self(Partials::new(budget))
     }
 
-    pub(crate) fn with_budget_ref(budget: Option<crate::partials::BudgetRef<'a>>) -> Self {
-        Self(Partials::with_budget_ref(budget))
-    }
-
-    pub(crate) fn budget(&self) -> Option<&SpillBudget> {
+    pub(crate) fn budget(&self) -> &'a SpillBudget {
         self.0.budget()
-    }
-
-    pub(crate) fn budget_ref(&self) -> Option<crate::partials::BudgetRef<'a>> {
-        self.0.budget_ref()
     }
 
     pub fn try_clone(&self) -> Result<Self, SpillExhausted> {
@@ -472,13 +488,7 @@ impl<'a> WideExpansion<'a> {
     }
 
     pub(crate) fn sign_f64(&self) -> f64 {
-        self.0.last().map_or(0.0, |word| {
-            if !word.is_finite() {
-                word.significand
-            } else {
-                1.0_f64.copysign(word.significand)
-            }
-        })
+        expansion_sign(&self.0)
     }
 
     #[inline]
@@ -500,11 +510,11 @@ impl<'a> WideExpansion<'a> {
     #[cold]
     pub fn try_add_scaled(
         &mut self,
-        other: &WideExpansion<'_>,
+        other: impl AsRef<[Wide]>,
         factor: f64,
     ) -> Result<(), SpillExhausted> {
         let factor = Wide::of(factor);
-        for &word in &*other.0 {
+        for &word in other.as_ref() {
             self.try_add_float_product(word, factor)?;
         }
         Ok(())
@@ -512,7 +522,7 @@ impl<'a> WideExpansion<'a> {
 
     #[cold]
     pub(crate) fn try_scaled(&self, factor: f64) -> Result<Self, SpillExhausted> {
-        let mut result = Self::with_budget_ref(self.budget_ref());
+        let mut result = Self::with_budget(self.budget());
         result.try_add_scaled(self, factor)?;
         Ok(result)
     }
@@ -625,7 +635,7 @@ impl<'a> WideExpansion<'a> {
         let mut numerator = self.try_scaled(2.0 * prefix_count as f64)?;
         numerator.try_add_scaled(prefix, -2.0 * count as f64)?;
         let count = Wide::of(count as f64);
-        let mut square = Self::with_budget_ref(self.budget_ref());
+        let mut square = Self::with_budget(self.budget());
         square.try_add_float_product(count, count)?;
         Ok(numerator
             .try_divided_by_exact_ref(&square)?
@@ -639,27 +649,15 @@ impl<'a> WideExpansion<'a> {
     }
 
     pub(crate) fn try_copy_in<'b>(&self, budget: &'b SpillBudget) -> Result<WideExpansion<'b>, SpillExhausted> {
-        Ok(WideExpansion(self.0.try_clone_in(Some(budget))?))
+        Ok(WideExpansion(self.0.try_clone_in(budget)?))
     }
 
     pub(crate) fn charged_bytes(&self) -> u128 {
-        self.budget().map_or(0, |_| self.spill_bytes())
+        self.spill_bytes()
     }
-
 }
 
 impl WideSum {
-    pub(crate) fn try_reserve(&mut self, terms: usize) -> Result<(), SpillExhausted> {
-        self.0.try_reserve(terms)
-    }
-
-    pub(crate) fn restore_words(&mut self, words: &[Wide]) {
-        self.0.clear();
-        for &word in words {
-            self.0.push(word);
-        }
-    }
-
     pub fn from_wide(value: Wide) -> Self {
         let mut sum = Self::default();
         sum.add(value);
@@ -709,29 +707,14 @@ impl WideExpansion<'_> {
     pub(crate) fn ordered_mean(
         &self,
         count: usize,
-        budget: Option<&SpillBudget>,
+        budget: &SpillBudget,
     ) -> Result<Wide, SpillExhausted> {
         let power = expansion_power(&self.0);
         let (hi, lo, _) = try_normalized_words_exact(
             self.0.iter().map(|word| word.at(power)),
-            budget.or_else(|| self.budget()),
+            budget,
         )?;
         Ok(Wide::new(mean_of_words(two_sum(hi, lo), count as f64), power))
-    }
-
-    /// Exact correctly-rounded quotient `self / divisor` using `budget` (falling
-    /// back to `self`'s own budget), single-rounding subnormals directly to `f64`.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn try_divided_by_wide_in(
-        &self,
-        divisor: Wide,
-        budget: Option<&SpillBudget>,
-    ) -> Result<f64, SpillExhausted> {
-        if !divisor.significand.is_finite() || divisor.significand <= 0.0 {
-            return Ok(f64::NAN);
-        }
-        divide_partials(&self.0, &[divisor], budget.or_else(|| self.budget()))
     }
 
     pub(crate) fn spill_bytes(&self) -> u128 {
@@ -747,7 +730,7 @@ impl WideExpansion<'_> {
 pub fn try_wide_mean_in(
     terms: impl IntoIterator<Item = Wide>, count: usize, budget: &SpillBudget,
 ) -> Result<Wide, SpillExhausted> {
-    let mut partials = Partials::<Wide>::new(Some(budget));
+    let mut partials = Partials::<Wide>::new(budget);
     let mut special = 0.0;
     for term in terms {
         if !term.significand.is_finite() {
@@ -759,7 +742,7 @@ pub fn try_wide_mean_in(
     if !special.is_finite() {
         return Ok(Wide::of(special));
     }
-    WideExpansion(partials).ordered_mean(count, Some(budget))
+    WideExpansion(partials).ordered_mean(count, budget)
 }
 
 impl crate::ieee::BinaryScale {

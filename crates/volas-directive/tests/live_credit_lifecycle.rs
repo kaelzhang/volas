@@ -5,6 +5,7 @@ use std::cell::Cell;
 use volas_compute::IndicatorOptions;
 use volas_core::{Column, DataFrame, MemoryBudget, VolasError};
 use volas_directive::{bind_live_frame, parse, LiveFrame};
+use volas_directive::live::Checkpoint;
 
 struct CountingAlloc;
 thread_local! {
@@ -75,6 +76,18 @@ fn installed(data: DataFrame, names: &[&str], budget: &mut MemoryBudget) -> Live
         live.install_computed(name, ast, IndicatorOptions::default(), budget).unwrap();
     }
     live
+}
+
+fn capture_closed_endpoint(frame: &LiveFrame, name: &str, end: usize, budget: &mut MemoryBudget) -> Checkpoint {
+    let prefix = frame.data_slice_in_budget(0, end, budget).unwrap();
+    let node = frame.computed_directive(name).unwrap();
+    let options = frame.computed_options(name).unwrap();
+    let (_, after, _, _) = volas_directive::exec::execute_with_states_and_anchors_in(
+        &prefix, node, options, budget,
+    ).unwrap();
+    let key = frame.computed_binding_key(name).unwrap().into();
+    let binding = frame.checkpoint_binding(key, options, 0, end).unwrap();
+    Checkpoint::with_state_in(binding, after.unwrap(), budget).unwrap()
 }
 
 #[test]
@@ -238,8 +251,7 @@ fn checkpoint_publication_follows_the_holder_to_a_new_budget() {
     let name = "ema:3";
     let mut frame = installed(close_df(&[8.0; 12]), &[name], &mut first);
     let mut staging = MemoryBudget::with_cap(Some(1024 * 1024));
-    let (checkpoint, _) = volas_directive::stage_checkpoint_at_in_budget(&frame, name, 7, &mut staging)
-        .unwrap().unwrap();
+    let checkpoint = capture_closed_endpoint(&frame, name, 8, &mut staging);
     frame.set_computed_checkpoint(name, Ok(checkpoint), &mut first).unwrap();
     assert_eq!(first.committed(), frame.retained_bytes());
 
@@ -262,8 +274,7 @@ fn externally_funded_checkpoint_words_follow_the_live_holder() {
         let mut external = MemoryBudget::with_cap(Some(1024 * 1024));
         let mut frame = installed(close_df(&[8.0; 12]), &[name], &mut first);
         let mut staging = MemoryBudget::with_cap(Some(1024 * 1024));
-        let (point, _) = volas_directive::stage_checkpoint_at_in_budget(&frame, name, 7, &mut staging)
-            .unwrap().unwrap();
+        let point = capture_closed_endpoint(&frame, name, 8, &mut staging);
         let expected_words = point.state.as_ref().unwrap().to_vec();
         let funding = if funded_by_holder { &mut first } else { &mut external };
         let prior_commitment = funding.committed();

@@ -4,7 +4,7 @@ use std::ptr;
 
 use volas_compute::window::{self as w, WindowMetric, WindowRequest};
 use volas_core::{Column, DType, DataFrame, MemoryBudget, NanPolicy, ReductionOptions, VolasError};
-use volas_numeric::wide::{Wide, WideSum};
+use volas_numeric::wide::{Wide, WideExpansion, WideSum};
 
 thread_local! {
     static LIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -175,37 +175,37 @@ fn spill_refusal_returns_without_unwinding() {
 extern "C" fn check_spill_refusal_in_child() {
     let inline = WideSum::INLINE_WORDS;
     let bytes = (2 * inline * size_of::<Wide>()) as u128;
-    use volas_numeric::wide::WideExpansion;
 
     let tiny = volas_numeric::SpillBudget::new(bytes - 1);
     let ample = volas_numeric::SpillBudget::new(bytes);
-    let mut limited = WideExpansion::with_budget(Some(&tiny));
-    let mut full = WideExpansion::with_budget(Some(&ample));
-    let mut ordinary = WideSum::default();
+    let mut limited = WideExpansion::with_budget(&tiny);
+    let mut full = WideExpansion::with_budget(&ample);
+    let oracle = volas_numeric::SpillBudget::new(1 << 20);
+    let mut ordinary = WideExpansion::with_budget(&oracle);
     for i in 0..inline {
         let term = Wide::new(1.0, 60 * i as i64);
         limited.try_add(term).unwrap();
         full.try_add(term).unwrap();
-        ordinary.add(term);
+        ordinary.try_add(term).unwrap();
     }
     let next = Wide::new(1.0, 60 * inline as i64);
     assert_eq!(limited.try_add(next), Err(volas_numeric::SpillExhausted));
     assert_eq!(limited.word_count(), inline);
-    assert_eq!(limited.try_csum_words().unwrap(), ordinary.csum_words());
+    assert_eq!(limited.try_csum_words().unwrap(), ordinary.try_csum_words().unwrap());
     full.try_add(next).unwrap();
-    ordinary.add(next);
+    ordinary.try_add(next).unwrap();
     assert_eq!(full.word_count(), inline + 1);
     let divisor = Wide::of(7.0);
     assert_eq!(
         full.try_divided_by_wide(divisor).unwrap().to_bits(),
-        ordinary.divided_by_wide(divisor).to_bits()
+        ordinary.try_divided_by_wide(divisor).unwrap().to_bits()
     );
 
     // Growth needs the previous buffer and its replacement at the same time.
     let short_growth = volas_numeric::SpillBudget::new(3 * bytes - 1);
     let exact_growth = volas_numeric::SpillBudget::new(3 * bytes);
-    let mut short = WideExpansion::with_budget(Some(&short_growth));
-    let mut exact = WideExpansion::with_budget(Some(&exact_growth));
+    let mut short = WideExpansion::with_budget(&short_growth);
+    let mut exact = WideExpansion::with_budget(&exact_growth);
     for i in 0..2 * inline {
         let term = Wide::new(1.0, 60 * i as i64);
         short.try_add(term).unwrap();
@@ -244,7 +244,7 @@ extern "C" fn check_spill_refusal_in_child() {
 
 #[test]
 fn full_span_growth_fits_its_admitted_layout() {
-    use volas_numeric::exact::Exact;
+    use volas_numeric::exact::ExactExpansion;
 
     let spanning = (-1000..=1000)
         .step_by(57)
@@ -252,19 +252,20 @@ fn full_span_growth_fits_its_admitted_layout() {
         .chain([2.0_f64.powi(1000)])
         .collect::<Vec<_>>();
     let ((quotient, native_live, promotion_peak, division_growth), _) = measure(|| {
-        let mut exact = Exact::default();
+        let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
+        let mut exact = ExactExpansion::with_budget(&exact_budget);
         for &value in &spanning {
-            exact.add(value);
+            exact.try_add(value).unwrap();
         }
         let (native_live, _) = allocation_sample();
         // Force native overflow while the old native capacity and the promoted
         // expansion are live, then retain the original words through division.
         for value in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX] {
-            exact.add(value);
+            exact.try_add(value).unwrap();
         }
         let (wide_live, promotion_peak) = allocation_sample();
         LIVE.with(|state| state.set(Some((wide_live, wide_live))));
-        let quotient = exact.divided_by(Wide::of(7.0));
+        let quotient = exact.try_divided_by(Wide::of(7.0)).unwrap();
         let (_, division_peak) = allocation_sample();
         (
             quotient,
@@ -273,13 +274,14 @@ fn full_span_growth_fits_its_admitted_layout() {
             division_peak - wide_live,
         )
     });
-    let mut ordinary = WideSum::default();
+    let oracle = volas_numeric::SpillBudget::new(1 << 20);
+    let mut ordinary = WideExpansion::with_budget(&oracle);
     for &value in &spanning {
-        ordinary.add_f64(value);
+        ordinary.try_add_f64(value).unwrap();
     }
     assert_eq!(
         quotient.to_bits(),
-        ordinary.divided_by(Wide::of(7.0)).to_bits()
+        ordinary.try_divided_by(Wide::of(7.0)).unwrap().to_bits()
     );
     let initial_capacity = 2 * WideSum::INLINE_WORDS;
     assert!(native_live >= initial_capacity * size_of::<f64>());

@@ -81,7 +81,7 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
             budget,
             active: false,
             sums: [Csum::default(); K],
-            wide: std::array::from_fn(|_| WideExpansion::with_budget(Some(budget))),
+            wide: std::array::from_fn(|_| WideExpansion::with_budget(budget)),
             nonfinite: [NonFinite::default(); K],
         }
     }
@@ -238,7 +238,7 @@ impl<'a, const K: usize> SlidingShiftedSums<'a, K> {
         row_terms: impl Fn(usize) -> Option<[f64; K]>,
     ) -> Result<Option<[Csum; K]>, SpillExhausted> {
         let mut wide: [WideExpansion<'a>; K] =
-            std::array::from_fn(|_| WideExpansion::with_budget(Some(self.budget)));
+            std::array::from_fn(|_| WideExpansion::with_budget(self.budget));
         let mut nonfinite = [NonFinite::default(); K];
         let mut visited = 0usize;
         for j in range {

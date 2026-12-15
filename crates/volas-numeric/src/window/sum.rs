@@ -143,7 +143,7 @@ impl<'a> SlidingSumState<'a> {
     #[inline(never)]
     fn promote_wide(&mut self, i: usize, window: usize, n: usize, row: &impl Fn(usize) -> f64) -> Result<(), SpillExhausted> {
         let start = win_start(i, window);
-        let mut sum = WideExpansion::with_budget(Some(self.budget));
+        let mut sum = WideExpansion::with_budget(self.budget);
         let mut count = 0usize;
         let (mut pos_inf, mut neg_inf) = (0usize, 0usize);
         charge(i + 1 - start);
@@ -276,9 +276,8 @@ pub fn try_repair_wide_means(
     for (i, value) in out.iter_mut().enumerate().skip(period - 1) {
         if !value.is_finite() {
             sum.try_step(i, &term).map_err(|_| SpillExhausted)?;
-            *value = sum.ordered_mean_f64(Some(budget))?;
+            *value = sum.ordered_mean_f64(budget)?;
         }
     }
     Ok(())
 }
-

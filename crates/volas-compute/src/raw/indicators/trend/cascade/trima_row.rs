@@ -205,7 +205,7 @@ fn trima_row_checked(
     let Some(mut slide) = Slide::<1>::from_state(s_out).and_then(|s| s.counting(Order::AddDrop, b, row, finite)) else {
         return if exhausted.get() { Err(volas_numeric::SpillExhausted) } else { Ok(None) };
     };
-    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], x.is_finite()) }, Some(budget))? {
+    let value = match slide.row(Order::AddDrop, b, row, |j| { let x = means(j); ([x], x.is_finite()) }, budget)? {
         Window::Partial => f64::NAN,
         Window::Bad => crate::guard::own_sums(row + 1 - b..=row, |j| [means(j)])[0] / b as f64,
         Window::Sums([sum]) => kernels::mean_from_sum(&sum, b, || (row + 1 - b..=row).map(means), budget)?,
@@ -237,7 +237,7 @@ fn trima_window_mean(
     slide: Slide<1>, a: usize, j: usize, term: &impl Fn(usize) -> f64, budget: &volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     let rows = j + 1 - a..=j;
-    match slide.window(rows.clone(), |k| [term(k)], Some(budget))? {
+    match slide.window(rows.clone(), |k| [term(k)], budget)? {
         Some([sum]) => kernels::mean_from_sum(&sum, a, || rows.map(term), budget),
         None => Ok(crate::guard::own_sums(rows, |k| [term(k)])[0] / a as f64),
     }
@@ -253,6 +253,6 @@ fn trima_inner_mean(
     if j + 1 < a || (j + 1 - a..=j).any(|k| crate::missing::is_nan(term(k))) {
         return Ok(f64::NAN);
     }
-    let sum = Csum::try_of((j + 1 - a..=j).map(term), Some(budget))?;
+    let sum = Csum::try_of((j + 1 - a..=j).map(term), budget)?;
     kernels::mean_from_sum(&sum, a, || (j + 1 - a..=j).map(term), budget)
 }

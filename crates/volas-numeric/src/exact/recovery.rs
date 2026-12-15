@@ -2,8 +2,8 @@
 
 #[cfg(any(test, volas_test_work))]
 use super::work;
-use super::{Exact, ExactExpansion};
-use crate::partials::{BudgetRef, ordinary, try_box};
+use super::ExactExpansion;
+use crate::partials::{Charge, try_box};
 use crate::wide::Wide;
 use crate::{SpillBudget, SpillExhausted};
 
@@ -11,36 +11,15 @@ use crate::{SpillBudget, SpillExhausted};
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct RecoveryBox<'a, T> {
-    value: Option<Box<T>>,
-    budget: Option<BudgetRef<'a>>,
+    value: Box<T>,
+    _charge: Charge<'a>,
 }
 
 impl<'a, T> RecoveryBox<'a, T> {
     pub fn try_new(value: T, budget: &'a SpillBudget) -> Result<Self, SpillExhausted> {
-        Self::try_new_ref(value, Some(BudgetRef::Borrowed(budget)))
-    }
-
-    pub(crate) fn try_new_ref(value: T, budget: Option<BudgetRef<'a>>) -> Result<Self, SpillExhausted> {
-        let charge = budget
-            .as_deref()
-            .map(|budget| budget.hold(size_of::<T>() as u128))
-            .transpose()?;
+        let charge = budget.hold(size_of::<T>() as u128)?;
         let value = try_box(value)?;
-        // Transfer the charge to the new owner.
-        std::mem::forget(charge);
-        Ok(Self {
-            value: Some(value),
-            budget,
-        })
-    }
-}
-
-impl<T> Drop for RecoveryBox<'_, T> {
-    fn drop(&mut self) {
-        drop(self.value.take());
-        if let Some(budget) = self.budget.as_deref() {
-            budget.release(size_of::<T>() as u128);
-        }
+        Ok(Self { value, _charge: charge })
     }
 }
 
@@ -48,27 +27,13 @@ impl<T> std::ops::Deref for RecoveryBox<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value.as_deref().expect("live recovery box")
+        &self.value
     }
 }
 
 impl<T> std::ops::DerefMut for RecoveryBox<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.value.as_deref_mut().expect("live recovery box")
-    }
-}
-
-impl Clone for Exact {
-    fn clone(&self) -> Self {
-        let wide = self
-            .wide
-            .as_deref()
-            .map(|words| ordinary(RecoveryBox::try_new_ref(words.clone(), words.budget_ref())));
-        Self {
-            partials: self.partials.clone(),
-            special: self.special,
-            wide,
-        }
+        &mut self.value
     }
 }
 
@@ -80,7 +45,7 @@ impl<'a> ExactExpansion<'a> {
         divisor: f64,
         budget: &'a SpillBudget,
     ) -> Result<f64, SpillExhausted> {
-        let mut sum = Self::with_budget(Some(budget));
+        let mut sum = Self::with_budget(budget);
         for value in rows {
             #[cfg(any(test, volas_test_work))]
             work::count_work(1);
@@ -96,7 +61,7 @@ fn native_overflow_box_stays_charged_until_drop() {
 
     let box_bytes = size_of::<Partials<'_, Wide>>() as u128;
     let budget = SpillBudget::new(box_bytes - 1);
-    let mut sum = ExactExpansion::with_budget(Some(&budget));
+    let mut sum = ExactExpansion::with_budget(&budget);
     sum.try_add(f64::MAX).unwrap();
     assert_eq!(sum.try_add(f64::MAX), Err(SpillExhausted));
     assert_eq!(

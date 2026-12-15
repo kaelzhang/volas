@@ -7,6 +7,7 @@ use volas_directive::live::{
     Anchors, CachePublication, Checkpoint, History, LiveFrame, Reach, StateBuffer,
 };
 
+use crate::fixtures::checkpoint_fixtures;
 use crate::fixtures::{
     anchor_frame, binding, checkpoint, continue_computed, directive_close, frame, nullable_f64,
     resume_computed_value, set_computed_states, state_at, update_computed_tail,
@@ -582,7 +583,7 @@ fn promoting_a_pending_boundary_preserves_its_checkpoint_owner() {
     let mut df = frame(3);
     let cp =
         Checkpoint::with_state_in(binding(&df, "ema", 0, 0), volas_compute::StateWords::from_vec_in(vec![0.0], &mut volas_core::MemoryBudget::host_default()).unwrap(), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    df.set_computed_pending("ema", Some(cp), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    checkpoint_fixtures::publish_pending(&mut df, "ema", cp, &mut MemoryBudget::host_default()).unwrap();
     assert!(df.has_computed_pending("ema", 0));
     let mut budget = MemoryBudget::host_default();
     df.compact_to(2, &mut budget).unwrap();

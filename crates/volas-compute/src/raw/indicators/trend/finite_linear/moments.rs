@@ -172,13 +172,13 @@ impl PowerSums {
         }
     }
 
-    pub(crate) fn project(&self, count: usize, kurtosis: bool) -> f64 {
+    pub(crate) fn project(&self, count: usize, kurtosis: bool, budget: &volas_numeric::SpillBudget) -> Result<f64, volas_numeric::SpillExhausted> {
         let n = Uint::from_word(count as u64);
         let second = self.second.scaled(&n, false);
         let first_squared = self.first.magnitude.mul(&self.first.magnitude);
         let mut centered = second;
         centered.add(&Int::new(first_squared, true));
-        if centered.magnitude == Uint::ZERO { return if kurtosis { -3.0 } else { 0.0 }; }
+        if centered.magnitude == Uint::ZERO { return Ok(if kurtosis { -3.0 } else { 0.0 }); }
         let nf = count as f64;
         let variance = wide_ratio(centered.magnitude, count as u64, -2148) / Wide::of(nf);
 
@@ -189,14 +189,14 @@ impl PowerSums {
             third.add(&self.first.scaled(&inner.magnitude, !inner.negative));
             // Keep the integer cube exact until the statistic applies its bias
             // correction and divides by the variance in the same scale.
-            let mut cube = volas_numeric::wide::WideSum::default();
+            let mut cube = volas_numeric::wide::WideExpansion::with_budget(budget);
             for (i, &word) in third.magnitude.0.iter().enumerate() {
                 let sign = if third.negative { -1.0 } else { 1.0 };
                 let units = -3222 + 64 * i as i64;
-                cube.add_bounded(Wide::new(sign * f64::from(word as u32), units));
-                cube.add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), units + 32));
+                cube.try_add_bounded(Wide::new(sign * f64::from(word as u32), units))?;
+                cube.try_add_bounded(Wide::new(sign * f64::from((word >> 32) as u32), units + 32))?;
             }
-            return volas_numeric::moments::read_wide_skew(variance, cube, count);
+            return volas_numeric::moments::try_read_wide_skew(variance, cube, count);
         }
 
         let n2 = n.mul(&n);
@@ -210,6 +210,6 @@ impl PowerSums {
         let higher = wide_ratio(fourth.magnitude, count as u64, -4296) / nw / nw / nw;
         let (v, exponent) = variance.parts();
         let m2 = if exponent & 1 == 0 { v } else { v * 2.0 };
-        volas_numeric::window::read_kurt(nf, m2, higher.at(exponent.div_euclid(2) * 4))
+        Ok(volas_numeric::window::read_kurt(nf, m2, higher.at(exponent.div_euclid(2) * 4)))
     }
 }

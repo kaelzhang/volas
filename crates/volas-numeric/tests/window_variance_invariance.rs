@@ -3,7 +3,7 @@
 
 use volas_numeric::exact::{certified_comoment, read_certified_variance, Csum, StreamMean};
 use volas_numeric::ieee::two_prod;
-use volas_numeric::wide::{Wide, WideSum, try_wide_mean_in};
+use volas_numeric::wide::{Wide, WideExpansion, WideSum, try_wide_mean_in};
 use volas_numeric::window::{
     PairStatistic, SlidingPairState, SlidingSumState, SlidingWideSums, UnanchoredVariance,
     try_repair_wide_means,
@@ -176,7 +176,8 @@ fn shifted_csum_and_residual_words_single_round_subnormals() {
 
 #[test]
 fn sliding_wide_sums_try_csum_states_reports_nan_when_channel_has_missing_rows() {
-    let mut sums = SlidingWideSums::<2>::with_budget(2, None);
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut sums = SlidingWideSums::<2>::with_budget(2, &budget);
     let rows: [[Option<WideSum>; 2]; 3] = [
         [Some(WideSum::of(42.0)), Some(WideSum::of(10.0))],
         [None, Some(WideSum::of(20.0))],
@@ -265,7 +266,7 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
     assert!(!fast.is_exact());
 
     let tight = SpillBudget::new(0);
-    let err = Csum::try_settle([fast], Some(&tight), |acc| {
+    let err = Csum::try_settle([fast], &tight, |acc| {
         for &x in &terms {
             acc[0].try_add(x)?;
         }
@@ -275,7 +276,7 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
     assert_eq!(tight.live_bytes(), 0);
 
     let ample = SpillBudget::new(u128::MAX);
-    let [settled] = Csum::try_settle([fast], Some(&ample), |acc| {
+    let [settled] = Csum::try_settle([fast], &ample, |acc| {
         for &x in &terms {
             acc[0].try_add(x)?;
         }
@@ -292,10 +293,10 @@ fn csum_try_settle_enforces_spill_budget_and_matches_exact_sum() {
 
 /// Independent exact `Wide` reference for `n * Σ(x_i * y_i) - (Σx_i)(Σy_i)`
 /// computed directly as `(n - 1) * Σ(x_i * y_i) - Σ_{i != j} x_i * y_j`.
-fn exact_pair_comoment_terms(xs: &[f64], ys: &[f64]) -> WideSum {
+fn exact_pair_comoment_terms<'a>(xs: &[f64], ys: &[f64], budget: &'a SpillBudget) -> WideExpansion<'a> {
     assert_eq!(xs.len(), ys.len());
     let n = xs.len();
-    let mut total = WideSum::default();
+    let mut total = WideExpansion::with_budget(budget);
     for i in 0..n {
         let wx = Wide::of(xs[i]);
         let wy = Wide::of(ys[i]);
@@ -314,14 +315,16 @@ fn exact_pair_comoment_terms(xs: &[f64], ys: &[f64]) -> WideSum {
 }
 
 fn exact_pair_comoment_reference(xs: &[f64], ys: &[f64]) -> Wide {
-    exact_pair_comoment_terms(xs, ys).try_rounded_wide().unwrap()
+    let budget = SpillBudget::new(1 << 20);
+    let expansion = exact_pair_comoment_terms(xs, ys, &budget);
+    expansion.try_rounded_wide().unwrap()
 }
 
 fn csum_pair_sums(xs: &[f64], ys: &[f64], budget: &SpillBudget) -> (Csum, Csum, [Csum; 2]) {
-    let sa = Csum::try_of(xs.iter().copied(), Some(budget)).unwrap();
-    let sb = Csum::try_of(ys.iter().copied(), Some(budget)).unwrap();
-    let sab_hi = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).0), Some(budget)).unwrap();
-    let sab_lo = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).1), Some(budget)).unwrap();
+    let sa = Csum::try_of(xs.iter().copied(), budget).unwrap();
+    let sb = Csum::try_of(ys.iter().copied(), budget).unwrap();
+    let sab_hi = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).0), budget).unwrap();
+    let sab_lo = Csum::try_of(xs.iter().zip(ys).map(|(&x, &y)| two_prod(x, y).1), budget).unwrap();
     (sa, sb, [sab_hi, sab_lo])
 }
 
@@ -426,7 +429,8 @@ fn certified_comoment_matches_exact_wide_and_rejects_ambiguous_inputs() {
     ];
     for (idx, &(xs, ys)) in windows.iter().enumerate() {
         let (sa, sb, sab) = csum_pair_sums(xs, ys, &budget);
-        let reference = exact_pair_comoment_terms(xs, ys);
+        let oracle = SpillBudget::new(1 << 20);
+        let reference = exact_pair_comoment_terms(xs, ys, &oracle);
         let expected = reference.try_rounded_wide().unwrap().value();
         let n = xs.len() as f64;
         if let Some(got) = certified_comoment(n, sa.words(), sb.words(), &sab) {
@@ -536,7 +540,7 @@ fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
     let mut tight_mean = StreamMean::<18>::new();
     let mut hit_exhausted = false;
     for &x in &terms {
-        match tight_mean.try_push(x, Some(&tight)) {
+        match tight_mean.try_push(x, &tight) {
             Ok(()) => {}
             Err(SpillExhausted) => {
                 hit_exhausted = true;
@@ -551,7 +555,7 @@ fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
     let ample = SpillBudget::new(u128::MAX);
     let mut exact_mean = StreamMean::<18>::new();
     for &x in &terms {
-        exact_mean.try_push(x, Some(&ample)).unwrap();
+        exact_mean.try_push(x, &ample).unwrap();
     }
     // Exact sum is 2^435 + 2^380 + ..., so (sum / 18) = 2^430 * (16/9 + 2^-51 / 9),
     // which rounds up by 1 ULP above 16/9 * 2^430.
@@ -562,13 +566,13 @@ fn stream_mean_try_push_respects_spill_budget_and_matches_exact_mean() {
 
     // Small fixed window (W = 3) fits inline without spilling even under a zero budget.
     let mut small = StreamMean::<3>::new();
-    small.try_push(1.0, Some(&tight)).unwrap();
+    small.try_push(1.0, &tight).unwrap();
     assert_eq!(small.mean(), None);
-    small.try_push(2.0, Some(&tight)).unwrap();
+    small.try_push(2.0, &tight).unwrap();
     assert_eq!(small.mean(), None);
-    small.try_push(3.0, Some(&tight)).unwrap();
+    small.try_push(3.0, &tight).unwrap();
     assert_eq!(small.mean(), Some(2.0));
-    small.try_push(4.0, Some(&tight)).unwrap();
+    small.try_push(4.0, &tight).unwrap();
     assert_eq!(small.mean(), Some(3.0));
     assert_eq!(tight.live_bytes(), 0);
 }

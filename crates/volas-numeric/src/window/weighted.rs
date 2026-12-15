@@ -157,8 +157,8 @@ impl<'a> SlidingWmaState<'a> {
     #[inline(never)]
     fn promote_wide(&mut self, i: usize, period: usize, data: &[f64]) -> Result<(), SpillExhausted> {
         let start = i + 1 - period;
-        let mut sum = WideExpansion::with_budget(Some(self.budget));
-        let mut wsum = WideExpansion::with_budget(Some(self.budget));
+        let mut sum = WideExpansion::with_budget(self.budget);
+        let mut wsum = WideExpansion::with_budget(self.budget);
         let mut nonfinite = NonFinite::default();
         charge(period);
         for (offset, &x) in data[start..=i].iter().enumerate() {
@@ -383,8 +383,8 @@ impl<'a> SlidingLinearState<'a> {
         seg_end: usize,
         window: &impl Fn(usize) -> f64,
     ) -> Result<(), SpillExhausted> {
-        let mut sum_y = WideExpansion::with_budget(Some(self.budget));
-        let mut sum_xy = WideExpansion::with_budget(Some(self.budget));
+        let mut sum_y = WideExpansion::with_budget(self.budget);
+        let mut sum_xy = WideExpansion::with_budget(self.budget);
         charge(period);
         for j in 0..period {
             let y = window(j);
@@ -409,7 +409,7 @@ impl<'a> SlidingLinearState<'a> {
         match &self.mode {
             LinregMode::Scaled { exp, sum_y, sum_xy } => {
                 let to_wide = |sum: Csum| {
-                    let mut out = WideExpansion::with_budget(Some(self.budget));
+                    let mut out = WideExpansion::with_budget(self.budget);
                     let (hi, lo) = sum.words();
                     let _ = out.try_add_bounded(Wide::new(hi, i64::from(*exp)));
                     if lo != 0.0 {
@@ -438,4 +438,3 @@ impl<'a> SlidingLinearState<'a> {
         }
     }
 }
-

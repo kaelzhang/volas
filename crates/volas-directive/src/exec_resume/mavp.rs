@@ -145,11 +145,42 @@ pub(super) fn capture(
     rows: Range<usize>,
     marks: &[usize],
     workspace: &AdmittedWorkspace,
+    packed: Option<&Ast>,
 ) -> Result<volas_compute::resume::KernelPass> {
     workspace.check(rows.len(), codec.planning_scratch_bytes(rows.len(), rows.len())?)?;
     let quote = codec.quote_mavp(source, rows.clone(), marks, workspace)?;
+    if let Some(node) = packed {
+        require_packed_prices(node, quote.after_retained_prices)?;
+    }
     super::anchor_plan::AnchorPlan::check_mavp_capture(&quote, rows.len(), marks.len(), workspace)?;
     codec.capture_mavp_pass(source, rows, marks, workspace)
+}
+
+/// The expression's replay reach bounds each packed covered stage's price history.
+pub(super) fn packed_price_limit(node: &Ast) -> usize {
+    crate::lookback::reach(node).lead()
+}
+
+fn require_packed_prices(node: &Ast, prices: usize) -> Result<()> {
+    if prices > packed_price_limit(node) {
+        return Err(super::window_context::missing_observation_history(&crate::stringify(node)));
+    }
+    Ok(())
+}
+
+pub(super) fn capture_record(
+    ops: &Operands<'_>, cmd: &super::BoundCommand<'_>, codec: &IndicatorCodec, packed: Option<&Ast>,
+) -> Result<Vec<f64>> {
+    let inputs = TypedInputs::for_capture(ops, cmd)?;
+    let storage = ops.frame().with_resident(inputs.bytes).storage();
+    let end = ops.origin() + ops.len();
+    let source = source(&inputs, ops, end)?;
+    let pass = capture(codec, &source, ops.origin()..end, &[], &storage, packed)?;
+    super::state::wrap_typed(
+        ops.frame().with_resident(inputs.bytes + pass.values.allocated_bytes()
+            + (pass.before.capacity() + pass.after.capacity()) as u128 * 8),
+        &pass.after,
+    )
 }
 
 pub(crate) fn required_raw_from(
@@ -352,6 +383,22 @@ impl<'a, 'input> Continuation<'a, 'input> {
             workspace,
             resident + self.activity_bytes,
         )
+    }
+
+    pub(super) fn replay_packed_stage(
+        &mut self, node: &Ast, len: usize, mark: Option<usize>,
+    ) -> Result<(Column, Option<Vec<f64>>)> {
+        let workspace = self.workspace.clone();
+        let mut saved: Option<Vec<f64>> = None;
+        let values = super::recurrence::collect_rows(0..len, volas_core::DType::F64, &workspace, |row, workspace| {
+            let next = self.advance(&workspace.with_resident(word_bytes(saved.as_ref())))?;
+            if mark == Some(row + 1) {
+                require_packed_prices(node, self.codec.mavp_retained_prices(&self.state)?)?;
+                saved = Some(self.write(workspace, 0)?);
+            }
+            Ok(Some(next))
+        })?.expect("covered stages always resume");
+        Ok((values, saved))
     }
 }
 

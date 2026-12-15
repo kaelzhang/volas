@@ -158,7 +158,7 @@ fn mean_of_words_exact(mut hi: f64, mut lo: f64, divisor: f64) -> f64 {
                 return crate::wide::divide_partials(
                     &[crate::wide::Wide::of(lo), crate::wide::Wide::of(hi)],
                     &[crate::wide::Wide::of(divisor)],
-                    None,
+                    &crate::partials::INLINE_ONLY,
                 )
                 .expect("unbudgeted two-word quotient");
             }

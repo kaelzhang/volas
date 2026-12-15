@@ -92,16 +92,17 @@ fn wide_words_and_decode_unsigned_reject_non_canonical_and_malformed_inputs() {
 #[test]
 fn quotient_sum_counts_spilled_wide_sum_bytes_in_budget() {
     use volas_numeric::quotient::QuotientSum;
-    use volas_numeric::wide::{Wide, WideSum};
+    use volas_numeric::wide::{Wide, WideExpansion, WideSum};
     use volas_numeric::SpillBudget;
 
     // Build two WideSums with >16 non-overlapping binades so both spill to heap.
-    let mut num = WideSum::default();
-    let mut den = WideSum::default();
+    let source = SpillBudget::new(1 << 20);
+    let mut num = WideExpansion::with_budget(&source);
+    let mut den = WideExpansion::with_budget(&source);
     for k in 0..24 {
         let exp = (k as i64) * 60 - 700;
-        num.add(Wide::new(1.0 + (k as f64) * 1e-6, exp));
-        den.add(Wide::new(1.5 + (k as f64) * 1e-6, exp));
+        num.try_add(Wide::new(1.0 + (k as f64) * 1e-6, exp)).unwrap();
+        den.try_add(Wide::new(1.5 + (k as f64) * 1e-6, exp)).unwrap();
     }
     // Budget large enough for 1 Vec<ExactTerm> slot + Box<(WideSum, WideSum)> shell,
     // but too small to also hold the spilled Partials buffers of num and den.
@@ -109,7 +110,7 @@ fn quotient_sum_counts_spilled_wide_sum_bytes_in_budget() {
     let budget = SpillBudget::new(shell_only);
     let mut q = QuotientSum::default();
     assert!(
-        q.try_add_weighted_sum_ratio_in(num, den, Wide::of(1.0), &budget).is_err(),
+        q.try_add_weighted_expansion_ratio_in(&num, &den, Wide::of(1.0), &budget).is_err(),
         "tight budget smaller than spilled WideSum storage must refuse"
     );
 }
@@ -146,10 +147,10 @@ fn mean_of_words_and_csum_preserve_ieee_infinities_and_subnormal_divisors() {
     assert_eq!(mean_of_words((f64::MAX, 0.0), 0.5), f64::INFINITY);
     assert_eq!(mean_of_words((f64::from_bits(1), 0.0), f64::from_bits(1)), 1.0);
 
-    let inf_sum = Csum::try_of([f64::INFINITY, 1.0], Some(&volas_numeric::SpillBudget::new(1 << 20))).unwrap();
+    let inf_sum = Csum::try_of([f64::INFINITY, 1.0], &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
     assert_eq!(inf_sum.words(), (f64::INFINITY, 0.0));
     assert_eq!(inf_sum.mean(2.0), f64::INFINITY);
-    let neg_sum = Csum::try_of([f64::NEG_INFINITY, 1.0], Some(&volas_numeric::SpillBudget::new(1 << 20))).unwrap();
+    let neg_sum = Csum::try_of([f64::NEG_INFINITY, 1.0], &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
     assert_eq!(neg_sum.words(), (f64::NEG_INFINITY, 0.0));
     assert_eq!(neg_sum.mean(2.0), f64::NEG_INFINITY);
 }
@@ -169,14 +170,15 @@ fn compare_sum3_orders_signed_infinities() {
 
 #[test]
 fn exact_total_and_wide_sum_round_subnormals_once() {
-    use volas_numeric::exact::Exact;
+    let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
+    use volas_numeric::exact::ExactExpansion;
     use volas_numeric::wide::{Wide, WideSum};
 
-    let mut e = Exact::default();
-    e.add_product(2.0_f64.powi(-538), 2.0_f64.powi(-537)); // 2^-1075
-    e.add_product(2.0_f64.powi(-565), 2.0_f64.powi(-565)); // 2^-1130
-    assert_eq!(e.total().to_bits(), 1, "2^-1075 + 2^-1130 rounds up to 2^-1074");
-    assert_eq!(e.total().to_bits(), e.divided_by(Wide::of(1.0)).to_bits());
+    let mut e = ExactExpansion::with_budget(&exact_budget);
+    e.try_add_product(2.0_f64.powi(-538), 2.0_f64.powi(-537)).unwrap(); // 2^-1075
+    e.try_add_product(2.0_f64.powi(-565), 2.0_f64.powi(-565)).unwrap(); // 2^-1130
+    assert_eq!(e.try_total().unwrap().to_bits(), 1, "2^-1075 + 2^-1130 rounds up to 2^-1074");
+    assert_eq!(e.try_total().unwrap().to_bits(), e.try_divided_by(Wide::of(1.0)).unwrap().to_bits());
 
     let mut w = WideSum::default();
     w.add(Wide::new(1.0, -1075));
@@ -250,8 +252,9 @@ fn quotient_sum_checks_budget_before_cloning_expansion_ratio() {
     use volas_numeric::wide::{Wide, WideExpansion};
     use volas_numeric::SpillBudget;
 
-    let mut num = WideExpansion::with_budget(None);
-    let mut den = WideExpansion::with_budget(None);
+    let source = SpillBudget::new(1 << 20);
+    let mut num = WideExpansion::with_budget(&source);
+    let mut den = WideExpansion::with_budget(&source);
     for k in 0..24 {
         let exp = (k as i64) * 60 - 700;
         num.try_add(Wide::new(1.0 + (k as f64) * 1e-6, exp)).unwrap();
@@ -266,7 +269,8 @@ fn quotient_sum_checks_budget_before_cloning_expansion_ratio() {
 
 #[test]
 fn exact_and_wide_subnormal_and_max_boundary_vectors() {
-    use volas_numeric::exact::{Csum, Exact};
+    let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
+    use volas_numeric::exact::{Csum, ExactExpansion};
     use volas_numeric::wide::{Wide, WideSum};
 
     // Boundary vectors verified against exact rationals (Python fractions):
@@ -294,15 +298,15 @@ fn exact_and_wide_subnormal_and_max_boundary_vectors() {
     }
 
     // 2. MAX overflow with exact Csum and mixed signs.
-    let mut e = Exact::default();
-    e.add(f64::MAX);
-    e.add(2.0_f64.powi(969));
-    e.add(2.0_f64.powi(969));
-    let mean = e.divided_by(Wide::of(3.0));
+    let mut e = ExactExpansion::with_budget(&exact_budget);
+    e.try_add(f64::MAX).unwrap();
+    e.try_add(2.0_f64.powi(969)).unwrap();
+    e.try_add(2.0_f64.powi(969)).unwrap();
+    let mean = e.try_divided_by(Wide::of(3.0)).unwrap();
     assert!(mean.is_finite() && mean > 5.99e307 && mean < 6.0e307);
 
     // 3. Csum with -inf and +inf mixed.
-    let mixed = Csum::try_of([f64::INFINITY, f64::NEG_INFINITY, 1.0], Some(&volas_numeric::SpillBudget::new(1 << 20))).unwrap();
+    let mixed = Csum::try_of([f64::INFINITY, f64::NEG_INFINITY, 1.0], &volas_numeric::SpillBudget::new(1 << 20)).unwrap();
     assert!(mixed.words().0.is_nan());
     assert!(mixed.mean(3.0).is_nan());
 }

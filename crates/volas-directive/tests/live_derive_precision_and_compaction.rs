@@ -620,7 +620,7 @@ fn compaction_replaces_a_pending_point_with_its_sealed_record() {
     .unwrap()
     .unwrap();
     let pending = checkpoints::rebind(&source, &ast, pending);
-    source.set_computed_pending("ema:5", Some(pending), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    checkpoints::publish_pending(&mut source, "ema:5", pending, &mut MemoryBudget::host_default()).unwrap();
     assert!(source.has_computed_pending("ema:5", 619));
     source.compact_to(80, &mut budget).unwrap();
     assert_eq!(source.origin(), 620);

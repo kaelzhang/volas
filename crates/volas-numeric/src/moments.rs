@@ -4,7 +4,7 @@ use crate::exact::Center;
 use crate::ieee::{binade, is_moment_safe, BinaryScale, MOMENT_LOWEST};
 #[cfg(test)]
 use crate::ieee::shift;
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideExpansion};
 use crate::partials::ordinary;
 use crate::{SpillBudget, SpillExhausted};
 
@@ -52,7 +52,7 @@ pub fn try_var_ddof(v: &[f64], ddof: usize, budget: &SpillBudget) -> Result<f64,
 fn try_squared_deviations(
     xs: impl Iterator<Item = f64> + Clone, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
-    let center = Center::try_of(xs.clone(), Some(budget))?;
+    let center = Center::try_of(xs.clone(), budget)?;
     Ok(xs.map(|x| {
         let delta = center.deviation(x);
         delta * delta
@@ -204,22 +204,22 @@ fn trusted_third_moment(third: f64, magnitude: f64) -> bool {
 /// Exact/wide recovery is bounded by `budget`.
 pub fn try_skew(v: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     if !v.iter().any(|x| x.is_nan()) {
-        return try_skew_present(v, Some(budget));
+        return try_skew_present(v, budget);
     }
     let xs = v.iter().copied().filter(|x| !x.is_nan());
     let n = xs.clone().count();
-    try_skew_iter(xs, n, Some(budget))
+    try_skew_iter(xs, n, budget)
 }
 
 /// Sample skewness of a NaN-free slice (`len >= 3`), shared by whole-column
 /// [`try_skew`] and direct windows. Finite constants return `0.0`; infinities return `NaN`.
-pub fn try_skew_present(xs: &[f64], budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+pub fn try_skew_present(xs: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     try_skew_iter(xs.iter().copied(), xs.len(), budget)
 }
 
 crate::fma_dispatch! {
 fn try_skew_iter(
-    xs: impl Iterator<Item = f64> + Clone, n: usize, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, n: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if n < 3 {
         return Ok(f64::NAN);
@@ -237,7 +237,7 @@ fn try_skew_iter(
 #[cold]
 #[inline(never)]
 fn recover_skew(
-    xs: impl Iterator<Item = f64> + Clone, n: usize, m2: f64, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, n: usize, m2: f64, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if xs.clone().any(|x| !x.is_finite()) {
         return Ok(f64::NAN);
@@ -260,7 +260,7 @@ fn recover_skew(
 
 #[cold]
 #[inline(never)]
-fn wide_skew(xs: impl Iterator<Item = f64>, n: usize, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+fn wide_skew(xs: impl Iterator<Item = f64>, n: usize, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     let empty = || WideExpansion::with_budget(budget);
     let (mut p1, mut p2, mut p3) = (empty(), empty(), empty());
     for x in xs {
@@ -286,11 +286,7 @@ fn wide_skew(xs: impl Iterator<Item = f64>, n: usize, budget: Option<&SpillBudge
 /// Read skewness from a nonzero exact wide variance `m2 = Σδ²/n` and exact
 /// unrounded centered cube `n²·Σx³ − 3n·Σx·Σx² + 2·(Σx)³`.
 #[doc(hidden)]
-pub fn read_wide_skew(variance: Wide, cube: WideSum, n: usize) -> f64 {
-    ordinary(try_read_wide_skew(variance, cube, n))
-}
-
-pub(crate) fn try_read_wide_skew(
+pub fn try_read_wide_skew(
     variance: Wide, cube: WideExpansion<'_>, n: usize,
 ) -> Result<f64, SpillExhausted> {
     let nf = n as f64;
@@ -323,16 +319,16 @@ fn read_exact_skew(cube: WideExpansion<'_>, n: f64, m2: f64, scale: Wide) -> Res
 /// Exact-sum recovery is bounded by `budget`.
 pub fn try_kurt(v: &[f64], budget: &SpillBudget) -> Result<f64, SpillExhausted> {
     if !v.iter().any(|x| x.is_nan()) {
-        return try_kurt_iter(v.iter().copied(), v.len(), Some(budget));
+        return try_kurt_iter(v.iter().copied(), v.len(), budget);
     }
     let xs = v.iter().copied().filter(|x| !x.is_nan());
     let n = xs.clone().count();
-    try_kurt_iter(xs, n, Some(budget))
+    try_kurt_iter(xs, n, budget)
 }
 
 crate::fma_dispatch! {
 fn try_kurt_iter(
-    xs: impl Iterator<Item = f64> + Clone, n: usize, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, n: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if n < 4 {
         return Ok(f64::NAN);
@@ -355,7 +351,7 @@ fn try_kurt_iter(
 #[cold]
 #[inline(never)]
 fn recover_kurt(
-    xs: impl Iterator<Item = f64> + Clone, budget: Option<&SpillBudget>,
+    xs: impl Iterator<Item = f64> + Clone, budget: &SpillBudget,
     read: impl Fn(f64, f64) -> f64,
 ) -> Result<f64, SpillExhausted> {
     let scale = sample_scale(xs.clone());
@@ -374,16 +370,16 @@ pub fn try_cov(
     let len = x.len().min(y.len());
     let (x, y) = (&x[..len], &y[..len]);
     if !x.iter().any(|a| a.is_nan()) && !y.iter().any(|b| b.is_nan()) {
-        return try_cov_iter(x.iter().copied().zip(y.iter().copied()), len, ddof, Some(budget));
+        return try_cov_iter(x.iter().copied().zip(y.iter().copied()), len, ddof, budget);
     }
     let rows = x.iter().copied().zip(y.iter().copied()).filter(|(a, b)| !a.is_nan() && !b.is_nan());
     let n = rows.clone().count();
-    try_cov_iter(rows, n, ddof, Some(budget))
+    try_cov_iter(rows, n, ddof, budget)
 }
 
 fn try_cov_iter(
     rows: impl Iterator<Item = (f64, f64)> + Clone, n: usize, ddof: usize,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if n <= ddof {
         return Ok(f64::NAN);
@@ -396,7 +392,7 @@ fn try_cov_iter(
 
 crate::fma_dispatch! {
 pub fn try_deviation_products(
-    pairs: impl Iterator<Item = (f64, f64)> + Clone, budget: Option<&SpillBudget>,
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let [mx, my] = Center::try_of_rows(pairs.clone().map(|(a, b)| [a, b]), budget)?;
     let (mut cross, mut magnitude) = (0.0, 0.0);
@@ -437,7 +433,7 @@ pub fn try_covariance_from(
 
 pub fn try_recover_covariance(
     pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize, dof: usize,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
     let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
@@ -454,7 +450,7 @@ pub fn try_recover_covariance(
 #[cold]
 #[inline(never)]
 fn wide_comoments<const CORRELATION: bool>(
-    pairs: impl Iterator<Item = (f64, f64)>, n: usize, budget: Option<&SpillBudget>,
+    pairs: impl Iterator<Item = (f64, f64)>, n: usize, budget: &SpillBudget,
 ) -> Result<[Wide; 3], SpillExhausted> {
     let [mut x, mut y, mut xy, mut xx, mut yy] = std::array::from_fn(|_| WideExpansion::with_budget(budget));
     for (a, b) in pairs {
@@ -485,15 +481,15 @@ pub fn try_corr(x: &[f64], y: &[f64], budget: &SpillBudget) -> Result<f64, Spill
     let len = x.len().min(y.len());
     let (x, y) = (&x[..len], &y[..len]);
     if !x.iter().any(|a| a.is_nan()) && !y.iter().any(|b| b.is_nan()) {
-        return try_corr_iter(x.iter().copied().zip(y.iter().copied()), len, Some(budget));
+        return try_corr_iter(x.iter().copied().zip(y.iter().copied()), len, budget);
     }
     let rows = x.iter().copied().zip(y.iter().copied()).filter(|(a, b)| !a.is_nan() && !b.is_nan());
     let n = rows.clone().count();
-    try_corr_iter(rows, n, Some(budget))
+    try_corr_iter(rows, n, budget)
 }
 
 fn try_corr_iter(
-    rows: impl Iterator<Item = (f64, f64)> + Clone, n: usize, budget: Option<&SpillBudget>,
+    rows: impl Iterator<Item = (f64, f64)> + Clone, n: usize, budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     if n < 2 {
         return Ok(f64::NAN);
@@ -506,7 +502,7 @@ fn try_corr_iter(
 
 crate::fma_dispatch! {
 pub fn try_deviation_sums(
-    pairs: impl Iterator<Item = (f64, f64)> + Clone, budget: Option<&SpillBudget>,
+    pairs: impl Iterator<Item = (f64, f64)> + Clone, budget: &SpillBudget,
 ) -> Result<[f64; 3], SpillExhausted> {
     let [mx, my] = Center::try_of_rows(pairs.clone().map(|(a, b)| [a, b]), budget)?;
     let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
@@ -550,7 +546,7 @@ pub fn try_correlation_from(
 
 pub fn try_recover_correlation(
     pairs: impl Iterator<Item = (f64, f64)> + Clone, n: usize,
-    budget: Option<&SpillBudget>,
+    budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let x = BinaryScale::of(pairs.clone().map(|(x, _)| x));
     let y = BinaryScale::of(pairs.clone().map(|(_, y)| y));
@@ -678,9 +674,9 @@ mod tests {
 
     #[test]
     fn constant_samples_are_centered_exactly() {
-        assert!(Center::try_of(std::iter::empty(), None).unwrap().deviation(0.0).is_nan());
-        assert_eq!(Center::try_of([101.37; 20].into_iter(), None).unwrap().deviation(101.37), 0.0);
-        assert_eq!(Center::try_of([1.0, 2.0].into_iter(), None).unwrap().deviation(1.5), 0.0);
+        assert!(Center::try_of(std::iter::empty(), &SpillBudget::new(1 << 20)).unwrap().deviation(0.0).is_nan());
+        assert_eq!(Center::try_of([101.37; 20].into_iter(), &SpillBudget::new(1 << 20)).unwrap().deviation(101.37), 0.0);
+        assert_eq!(Center::try_of([1.0, 2.0].into_iter(), &SpillBudget::new(1 << 20)).unwrap().deviation(1.5), 0.0);
         let flat = [101.37; 20];
         let sem_of = |xs: &[f64]| std_ddof(xs, 1) / (xs.iter().filter(|x| !x.is_nan()).count() as f64).sqrt();
         assert_eq!((var_ddof(&flat, 1), sem_of(&flat), skew(&flat), kurt(&flat)), (0.0, 0.0, 0.0, 0.0));
@@ -790,12 +786,12 @@ mod tests {
         assert!(matches!(try_std_ddof(&wide_gap, 1, &zero), Err(SpillExhausted)));
         assert!(matches!(try_kurt(&wide_gap, &zero), Err(SpillExhausted)));
         assert!(matches!(try_skew(&wide_gap, &zero), Err(SpillExhausted)));
-        assert!(matches!(try_skew_present(&wide_gap, Some(&zero)), Err(SpillExhausted)));
+        assert!(matches!(try_skew_present(&wide_gap, &zero), Err(SpillExhausted)));
         assert_eq!(try_var_ddof(&wide_gap, 1, &ample).unwrap().to_bits(), var_ddof(&wide_gap, 1).to_bits());
         assert_eq!(try_std_ddof(&wide_gap, 1, &ample).unwrap().to_bits(), std_ddof(&wide_gap, 1).to_bits());
         assert_eq!(try_kurt(&wide_gap, &ample).unwrap().to_bits(), kurt(&wide_gap).to_bits());
         assert_eq!(try_skew(&wide_gap, &ample).unwrap().to_bits(), skew(&wide_gap).to_bits());
-        assert_eq!(try_skew_present(&wide_gap, Some(&ample)).unwrap().to_bits(), skew(&wide_gap).to_bits());
+        assert_eq!(try_skew_present(&wide_gap, &ample).unwrap().to_bits(), skew(&wide_gap).to_bits());
 
         let wide_rev: Vec<f64> = wide_gap.iter().rev().copied().collect();
         assert!(matches!(try_cov(&wide_gap, &wide_rev, 1, &zero), Err(SpillExhausted)));
@@ -806,7 +802,7 @@ mod tests {
         // Cancellation also triggers wide_skew / wide_comoments under SpillBudget.
         let cancelled = [1.0, -1.0, 1e-16];
         assert_eq!(try_skew(&cancelled, &ample).unwrap().to_bits(), skew(&cancelled).to_bits());
-        assert_eq!(try_skew_present(&cancelled, Some(&ample)).unwrap().to_bits(), skew(&cancelled).to_bits());
+        assert_eq!(try_skew_present(&cancelled, &ample).unwrap().to_bits(), skew(&cancelled).to_bits());
 
         // NaN-filtered and extreme-scale paths match present-only slices bit-for-bit.
         let with_nan_x = [shift(1.0, 600), f64::NAN, shift(2.0, 600), shift(5.0, 600), shift(9.0, 600)];

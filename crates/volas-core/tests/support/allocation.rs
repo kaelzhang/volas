@@ -8,10 +8,17 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TOTAL: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static LAYOUT_COUNT: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
-    static REFUSED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static REFUSED: Cell<Option<Refusal>> = const { Cell::new(None) };
     static LIVE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
 }
 struct Counting;
+
+#[derive(Clone, Copy)]
+struct Refusal {
+    layout: Option<(usize, usize)>,
+    remaining: usize,
+}
+
 fn record(bytes: usize, align: usize) {
     let _ = LAYOUT_COUNT.try_with(|state| {
         if let Some((wanted_bytes, wanted_align, count)) = state.get() {
@@ -39,12 +46,14 @@ fn shift_live(delta: isize) {
 }
 fn refuse(size: usize, align: usize) -> bool {
     REFUSED.try_with(|target| {
-        if target.get() == Some((size, align)) {
-            target.set(None);
-            true
-        } else {
-            false
+        let Some(mut refusal) = target.get() else { return false; };
+        if refusal.layout.is_some_and(|layout| layout != (size, align)) {
+            return false;
         }
+        refusal.remaining -= 1;
+        let fired = refusal.remaining == 0;
+        target.set((!fired).then_some(refusal));
+        fired
     }).unwrap_or(false)
 }
 unsafe impl GlobalAlloc for Counting {
@@ -110,7 +119,22 @@ pub fn measure_peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 #[allow(dead_code, reason = "only tests that inject a reservation failure use this helper")]
 pub fn refuse_next_layout<T>(size: usize, align: usize, f: impl FnOnce() -> T) -> (T, bool) {
-    assert!(REFUSED.with(|target| target.replace(Some((size, align)))).is_none());
+    refuse_nth_layout(size, align, 1, f)
+}
+
+pub fn refuse_nth_layout<T>(size: usize, align: usize, ordinal: usize, f: impl FnOnce() -> T) -> (T, bool) {
+    with_refusal(Some((size, align)), ordinal, f)
+}
+
+#[allow(dead_code, reason = "only tests that sweep allocation ordinals use this helper")]
+pub fn refuse_nth_allocation<T>(ordinal: usize, f: impl FnOnce() -> T) -> (T, bool) {
+    with_refusal(None, ordinal, f)
+}
+
+fn with_refusal<T>(layout: Option<(usize, usize)>, ordinal: usize, f: impl FnOnce() -> T) -> (T, bool) {
+    assert!(ordinal > 0);
+    let refusal = Refusal { layout, remaining: ordinal };
+    assert!(REFUSED.with(|target| target.replace(Some(refusal))).is_none());
     let result = f();
     let fired = REFUSED.with(|target| target.replace(None)).is_none();
     (result, fired)

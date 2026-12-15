@@ -75,12 +75,12 @@ fn stoch_d_sma_fused[const STAGES: usize, const BOUNDED: bool]::[STAGES, BOUNDED
         }
         let fastk = fastk::<BOUNDED>(c, hi, lo);
 
-        k_mean.try_push(fastk, Some(&inline)).ok()?;
+        k_mean.try_push(fastk, &inline).ok()?;
         if let Some(slowk) = k_mean.mean() {
             if STAGES == 1 {
                 out[today] = slowk;
             } else {
-                d_mean.try_push(slowk, Some(&inline)).ok()?;
+                d_mean.try_push(slowk, &inline).ok()?;
                 if let Some(slowd) = d_mean.mean() {
                     out[today] = slowd;
                 }

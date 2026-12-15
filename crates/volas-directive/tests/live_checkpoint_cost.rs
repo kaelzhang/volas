@@ -434,9 +434,8 @@ fn promoting_a_pending_boundary_allocates_nothing_and_clears_only_its_loss() {
             1,
         )
         .unwrap();
-    frame
-        .set_computed_pending("ema", Some(Checkpoint::with_state_in(binding, state, &mut volas_core::MemoryBudget::host_default()).unwrap()), &mut volas_core::MemoryBudget::host_default())
-        .unwrap();
+    let pending = Checkpoint::with_state_in(binding, state, &mut MemoryBudget::host_default()).unwrap();
+    role_fixtures::publish_pending(&mut frame, "ema", pending, &mut MemoryBudget::host_default()).unwrap();
     assert!(frame.computed_history_lost("ema").is_some());
     assert!(frame.has_computed_pending("ema", 0));
 

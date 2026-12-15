@@ -44,12 +44,23 @@ impl AnchorSnapshot {
             let chunk = store.chunks.pop().expect("one chunk");
             Ok(Self::one(store.grid.is_some(), chunk.points, chunk.start, store.len))
         } else {
-            Ok(Self::Many(store.shared_owner(budget)?))
+            let resident = store.index().retained_bytes()? - store.descriptor_bytes();
+            store.freeze_in(resident, budget)
         }
     }
 
     pub(in crate::live::history) fn len(&self) -> usize {
         match self { Self::Bank { len, .. } => usize::from(*len), Self::Many(store) => store.get().len }
+    }
+
+    pub(super) fn same_range(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Many(a), Self::Many(b)) => a.identity() == b.identity(),
+            (Self::Bank { points: a, start, len, .. }, Self::Bank { points: b, start: other_start, len: other_len, .. }) => {
+                a.identity() == b.identity() && start == other_start && len == other_len
+            }
+            _ => false,
+        }
     }
     pub(in crate::live::history) fn position(&self, slot: usize) -> usize {
         match self {
@@ -224,12 +235,9 @@ impl AnchorIndex<'_> {
             stride: if self.stride != 0 && start.is_multiple_of(self.stride as usize) { self.stride } else { 0 },
         };
         admitted.finish();
-        let bytes = share_bytes::<AnchorStore>() as u128;
-        let peak = resident + store.chunks.heap_capacity() as u128 * size_of::<AnchorChunk>() as u128;
-        let mut workspace = StateWorkspace::admit("selected anchor directory", peak, bytes, &mut scope)?;
-        let owner = workspace.claim(1, bytes)?.share(store)?;
+        let snapshot = store.freeze_in(resident, &mut scope)?;
         scope.commit();
-        Ok(AnchorSnapshot::Many(owner))
+        Ok(snapshot)
     }
 
     pub(in crate::live::history) fn nearest(&self, at: usize) -> Option<CheckpointRef> {

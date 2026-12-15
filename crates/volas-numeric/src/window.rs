@@ -179,7 +179,7 @@ fn decide_segment(
 
 /// Convert a scaled `Csum` at `2^exp` into an exact `WideExpansion` (always fits inline).
 #[inline]
-fn csum_to_wide<'a>(sum: Csum, exp: i32, budget: Option<&'a SpillBudget>) -> WideExpansion<'a> {
+fn csum_to_wide<'a>(sum: Csum, exp: i32, budget: &'a SpillBudget) -> WideExpansion<'a> {
     let mut wide = WideExpansion::with_budget(budget);
     let (hi, lo) = sum.words();
     if hi != 0.0 {
@@ -194,7 +194,7 @@ fn csum_to_wide<'a>(sum: Csum, exp: i32, budget: Option<&'a SpillBudget>) -> Wid
 /// Convert a scaled `Csum` at `2^exp` into an exact `WideSum`.
 #[inline]
 fn csum_to_wide_sum(sum: Csum, exp: i32) -> WideSum {
-    csum_to_wide(sum, exp, None)
+    csum_to_wide(sum, exp, &crate::partials::INLINE_ONLY)
 }
 
 /// Exact correctly-rounded quotient `(sum * 2^exp) / denom` from an exact scaled `Csum`.

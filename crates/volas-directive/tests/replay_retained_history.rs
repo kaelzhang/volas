@@ -5,13 +5,18 @@ mod checkpoints;
 #[path = "support/session.rs"]
 mod session;
 
-use volas_core::{Column, DataFrame};
+use volas_core::{Column, DataFrame, MemoryBudget};
 use volas_directive::live::{CachePublication, CacheStates, Carried, Checkpoint, CheckpointRef, LiveFrame};
 use volas_directive::{execute, parse};
-use session::{capture, execute_for_cache, states_at};
+use session::{capture, execute_for_cache};
 
 fn state_words(df: &DataFrame, node: &volas_directive::Ast, end: usize) -> Option<Vec<f64>> {
     capture(df, node, end, Default::default()).unwrap().and_then(|cp| cp.state.map(|s| s.to_vec()))
+}
+
+fn published_states(frame: &LiveFrame, name: &str, budget: &mut MemoryBudget) -> [Option<Vec<f64>>; 2] {
+    let (_, states) = frame.computed_tail_in(name, frame.height(), budget).unwrap();
+    states.map(|state| state.map(|state| state.copy_snapshot(0, budget).unwrap().into_owned()))
 }
 
 fn closes(n: usize) -> DataFrame {
@@ -292,9 +297,16 @@ fn replay_starts_from_the_newest_available_checkpoint() {
     df.set_computed_checkpoint(
         "ema:5",
         Ok(checkpoints::rebind(&df, &node, capture(&raw, &node, 901, Default::default()).unwrap().unwrap(),)), &mut volas_core::MemoryBudget::host_default()).unwrap();
-    let carried = states_at(&df, "ema:5", 1101).unwrap().unwrap();
-    assert_eq!(carried.last, state_words(&raw, &node, 1101));
-    assert_eq!(carried.before_last, state_words(&raw, &node, 1100));
+    let mut budget = MemoryBudget::host_default();
+    let mut retained = df.slice_rows(511, 1100, &mut budget).unwrap();
+    assert_eq!(retained.lead_rows(), 0);
+    assert_eq!(retained.computed_anchors_ref("ema:5").unwrap().nearest(1100).unwrap().at, 511);
+    assert_eq!(retained.computed_checkpoint("ema:5").unwrap().at, 900);
+    retained.append_rows(&raw.slice_data(1100, 1101).unwrap(), &mut budget).unwrap();
+    retained.refresh_cached(Some("ema:5"), &mut budget).unwrap();
+    let [last, before_last] = published_states(&retained, "ema:5", &mut budget);
+    assert_eq!(last, state_words(&raw, &node, 1101));
+    assert_eq!(before_last, state_words(&raw, &node, 1100));
 }
 
 /// Checkpoints keep kernel inputs, while raw operands still retain the prefix needed
@@ -313,10 +325,13 @@ fn checkpoint_replay_keeps_stateless_operand_prefix_rows() {
         let (column, state, before, anchors) =
             execute_with_states_and_anchors_in(&raw, &node, Default::default(), &mut volas_core::MemoryBudget::host_default()).unwrap();
         checkpoints::install_words(&mut df, text, &node, column, [state, before], anchors);
-        let part = df.slice_rows(900, 1100, &mut volas_core::MemoryBudget::host_default()).unwrap();
-        let got = states_at(&part, text, part.height()).unwrap().unwrap();
-        assert_eq!(format!("{:?}", got.last), format!("{:?}", state_words(&raw, &node, 1100)), "{text}");
-        assert_eq!(format!("{:?}", got.before_last), format!("{:?}", state_words(&raw, &node, 1099)), "{text}");
+        let mut budget = MemoryBudget::host_default();
+        let mut part = df.slice_rows(900, 1099, &mut budget).unwrap();
+        part.append_rows(&raw.slice_data(1099, 1100).unwrap(), &mut budget).unwrap();
+        part.refresh_cached(Some(text), &mut budget).unwrap();
+        let [last, before_last] = published_states(&part, text, &mut budget);
+        assert_eq!(format!("{:?}", last), format!("{:?}", state_words(&raw, &node, 1100)), "{text}");
+        assert_eq!(format!("{:?}", before_last), format!("{:?}", state_words(&raw, &node, 1099)), "{text}");
     }
 }
 

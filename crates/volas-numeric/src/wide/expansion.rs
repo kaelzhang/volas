@@ -1,5 +1,5 @@
 use crate::ieee::{shift_wide_exp, two_sum};
-use crate::partials::{self, Partials, ordinary};
+use crate::partials::{self, Partials, INLINE_ONLY, ordinary};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::Wide;
@@ -106,7 +106,7 @@ pub(crate) fn grow_wide(partials: &mut Partials<'_, Wide>, term: Wide) -> Result
 }
 
 #[inline(always)]
-pub(super) fn grow_wide_prefix(partials: &mut [Wide], term: Wide) -> (usize, Wide) {
+pub(crate) fn grow_wide_prefix(partials: &mut [Wide], term: Wide) -> (usize, Wide) {
     update_wide_prefix(partials, term, true)
 }
 
@@ -146,7 +146,7 @@ pub(crate) fn expansion_power(partials: &[Wide]) -> i64 {
 }
 
 pub(crate) fn try_rounded_wide_words(
-    partials: &[Wide], budget: Option<&SpillBudget>,
+    partials: &[Wide], budget: &SpillBudget,
 ) -> Result<Wide, SpillExhausted> {
     if partials.is_empty() {
         return Ok(Wide::of(0.0));
@@ -176,7 +176,7 @@ fn shift_wide_exp_rounded(hi: f64, lo: f64, power: i64) -> f64 {
 }
 
 pub(crate) fn try_wide_csum_words(
-    partials: &[Wide], budget: Option<&SpillBudget>,
+    partials: &[Wide], budget: &SpillBudget,
 ) -> Result<(f64, f64, bool), SpillExhausted> {
     if partials.is_empty() {
         return Ok((0.0, 0.0, true));
@@ -196,12 +196,12 @@ pub(crate) fn try_wide_csum_words(
 }
 
 pub(crate) fn normalized_wide_words(partials: &[Wide], power: i64) -> (f64, f64) {
-    let (hi, lo, _) = ordinary(try_normalized_wide_words(partials, power, None));
+    let (hi, lo, _) = ordinary(try_normalized_wide_words(partials, power, &INLINE_ONLY));
     (hi, lo)
 }
 
 pub(crate) fn try_normalized_wide_words(
-    partials: &[Wide], power: i64, budget: Option<&SpillBudget>,
+    partials: &[Wide], power: i64, budget: &SpillBudget,
 ) -> Result<(f64, f64, bool), SpillExhausted> {
     let split = partials.partition_point(|word| power.saturating_sub(word.power) > 1022);
     let (below, normal) = partials.split_at(split);
@@ -214,7 +214,7 @@ pub(crate) fn try_normalized_wide_words(
 }
 
 pub(super) fn try_normalized_words_exact(
-    terms: impl Iterator<Item = f64>, budget: Option<&SpillBudget>,
+    terms: impl Iterator<Item = f64>, budget: &SpillBudget,
 ) -> Result<(f64, f64, bool), SpillExhausted> {
     let mut partials = Partials::new(budget);
     let mut special = 0.0;
@@ -233,7 +233,7 @@ pub(super) fn try_normalized_words_exact(
 }
 
 pub(crate) fn divide_partials(
-    terms: &[Wide], divisor: &[Wide], budget: Option<&SpillBudget>,
+    terms: &[Wide], divisor: &[Wide], budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let Some(top) = terms.last() else { return Ok(0.0) };
     let estimate = try_quotient_estimate(terms, top.parts().1, divisor, budget)?;
@@ -249,14 +249,9 @@ pub(crate) fn divide_partials(
     Ok(rounded)
 }
 
-#[cfg(test)]
-pub(crate) fn quotient_estimate(terms: &[Wide], power: i64, divisor: &[Wide]) -> f64 {
-    ordinary(try_quotient_estimate(terms, power, divisor, None))
-}
-
 #[cold]
 pub(crate) fn try_quotient_estimate(
-    terms: &[Wide], power: i64, divisor: &[Wide], budget: Option<&SpillBudget>,
+    terms: &[Wide], power: i64, divisor: &[Wide], budget: &SpillBudget,
 ) -> Result<f64, SpillExhausted> {
     let (hi, lo, _) = try_normalized_wide_words(terms, power, budget)?;
     let divisor_power = expansion_power(divisor);
@@ -277,21 +272,14 @@ pub(crate) fn try_quotient_estimate(
         .clamp(-f64::MAX, f64::MAX))
 }
 
-#[cfg(test)]
-pub(crate) fn quotient_at_midpoint(
-    terms: &[Wide], divisor: &[Wide], quotient: f64, residual: &mut impl QuotientResidual,
-) -> f64 {
-    ordinary(try_quotient_at_midpoint(terms, divisor, quotient, residual))
-}
-
 #[cold]
 pub(crate) fn try_quotient_at_midpoint(
     terms: &[Wide],
     divisor: &[Wide],
     quotient: f64,
-    residual: &mut impl QuotientResidual,
+    residual: &mut Partials<'_, Wide>,
 ) -> Result<f64, SpillExhausted> {
-    residual.reset(terms)?;
+    residual.try_replace(terms)?;
     grow_residual_product(residual, Wide::of(-quotient), divisor)?;
     let Some(&error) = residual.last() else { return Ok(quotient) };
     let up = !error.is_negative();
@@ -313,47 +301,12 @@ pub(crate) fn try_quotient_at_midpoint(
 
 #[cold]
 fn grow_residual_product(
-    residual: &mut impl QuotientResidual, a: Wide, divisor: &[Wide],
+    residual: &mut Partials<'_, Wide>, a: Wide, divisor: &[Wide],
 ) -> Result<(), SpillExhausted> {
     for &b in divisor {
         for word in product_words(a, b) {
-            residual.add_word(word)?;
+            grow_wide(residual, word)?;
         }
     }
     Ok(())
-}
-
-pub(crate) trait QuotientResidual: std::ops::DerefMut<Target = [Wide]> {
-    fn reset(&mut self, terms: &[Wide]) -> Result<(), SpillExhausted>;
-    fn add_word(&mut self, word: Wide) -> Result<(), SpillExhausted>;
-}
-
-impl QuotientResidual for Partials<'_, Wide> {
-    fn reset(&mut self, terms: &[Wide]) -> Result<(), SpillExhausted> {
-        self.try_replace(terms)
-    }
-
-    fn add_word(&mut self, word: Wide) -> Result<(), SpillExhausted> {
-        grow_wide(self, word)
-    }
-}
-
-#[cfg(test)]
-impl QuotientResidual for Vec<Wide> {
-    fn reset(&mut self, terms: &[Wide]) -> Result<(), SpillExhausted> {
-        self.clear();
-        self.extend_from_slice(terms);
-        Ok(())
-    }
-
-    fn add_word(&mut self, word: Wide) -> Result<(), SpillExhausted> {
-        if !word.is_zero() {
-            let (len, tail) = grow_wide_prefix(self, word);
-            self.truncate(len);
-            if !tail.is_zero() {
-                self.push(tail);
-            }
-        }
-        Ok(())
-    }
 }

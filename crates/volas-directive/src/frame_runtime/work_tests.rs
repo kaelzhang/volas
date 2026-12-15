@@ -372,7 +372,7 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
     frame
         .set_computed_checkpoint("y", Ok(point.clone()), &mut volas_core::MemoryBudget::host_default())
         .unwrap();
-    frame.set_computed_pending("y", Some(point), &mut volas_core::MemoryBudget::host_default()).unwrap();
+    crate::checkpoint_fixtures::publish_pending(&mut frame, "y", point, &mut volas_core::MemoryBudget::host_default()).unwrap();
     let selected = frame
         .slice_rows(1, 5, &mut volas_core::MemoryBudget::host_default())
         .unwrap();
@@ -381,7 +381,7 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
         &closed
     );
 
-    let mut staged = selected
+    let staged = selected
         .stage_prefix_in("y", 2, &mut MemoryBudget::host_default())
         .unwrap();
     let staged_point = staged
@@ -395,8 +395,7 @@ fn staged_prefix_rephases_raw_checkpoint_without_changing_its_source() {
     assert_eq!(staged_point.raw[0].1.as_f64().unwrap(), [1.0, 2.0, 3.0]);
     assert_eq!(
         staged
-            .take_computed_pending_in("y", 2, &mut volas_core::MemoryBudget::host_default())
-            .unwrap()
+            .computed_pending_checkpoint("y", 2)
             .unwrap()
             .binding(),
         &forming

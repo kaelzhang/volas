@@ -63,15 +63,15 @@ fn direct_rows(
 ) -> Result<f64, SpillExhausted> {
     match statistic {
         PairStatistic::Covariance(ddof) => {
-            let sum = moments::try_deviation_products(rows.clone(), Some(budget))?;
+            let sum = moments::try_deviation_products(rows.clone(), budget)?;
             moments::try_covariance_from(sum, n - ddof, false, || {
-                moments::try_recover_covariance(rows, n, n - ddof, Some(budget))
+                moments::try_recover_covariance(rows, n, n - ddof, budget)
             })
         }
         PairStatistic::Correlation => {
-            let sums = moments::try_deviation_sums(rows.clone(), Some(budget))?;
+            let sums = moments::try_deviation_sums(rows.clone(), budget)?;
             moments::try_correlation_from(sums, false, || {
-                moments::try_recover_correlation(rows, n, Some(budget))
+                moments::try_recover_correlation(rows, n, budget)
             })
         }
     }

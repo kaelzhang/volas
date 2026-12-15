@@ -246,7 +246,7 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
         }
         if clean && i + 1 >= a && !ahead.is_exact() {
             let budget = crate::admission::lazy_sum_recovery(&spill, a, workspace, live)?;
-            ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), Some(budget))
+            ahead = Csum::try_of((i + 1 - a..=i).map(delayed).filter(|x| !crate::missing::is_nan(*x)), budget)
                 .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
             clean &= ahead.is_exact();
         }
@@ -258,7 +258,7 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
             clean &= sum1.value().is_finite();
             if clean {
                 let budget = crate::admission::lazy_sum_recovery(&spill, a, workspace, live)?;
-                sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), Some(budget))
+                sum1 = Csum::try_of(data[i + 1 - a..=i].iter().copied(), budget)
                     .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
                 clean &= sum1.is_exact();
             }
@@ -285,7 +285,7 @@ pub fn trima_pass(data: &[f64], period: usize, workspace: &AdmittedWorkspace) ->
                     // the window's inner means, oldest first (fewer than `b` at the start)
                     let m = inner_cnt.min(b);
                     let budget = crate::admission::lazy_sum_recovery(&spill, b, workspace, live)?;
-                    sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), Some(budget))
+                    sum2 = Csum::try_of((0..m).map(|k| ring[(slot + b - m + k) % b]), budget)
                         .map_err(|_| crate::admission::spill_error(workspace, "TRIMA recovery"))?;
                     clean &= sum2.is_exact();
                 }

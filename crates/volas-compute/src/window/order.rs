@@ -39,7 +39,7 @@ impl<'a> Total<'a> {
                 extended: None,
             });
         }
-        let mut sum = WideExpansion::with_budget(Some(budget));
+        let mut sum = WideExpansion::with_budget(budget);
         sum.try_add_float_product(Wide::of(value), Wide::of(count as f64))?;
         Self::extended(sum, budget)
     }
@@ -57,7 +57,7 @@ impl<'a> Total<'a> {
                 extended: None,
             });
         }
-        let mut sum = WideExpansion::with_budget(Some(budget));
+        let mut sum = WideExpansion::with_budget(budget);
         left.add_to(&mut sum, 1.0)?;
         right.add_to(&mut sum, 1.0)?;
         Self::extended(sum, budget)
@@ -70,7 +70,7 @@ impl<'a> Total<'a> {
 
     fn add_to(&self, sum: &mut WideExpansion<'_>, sign: f64) -> std::result::Result<(), SpillExhausted> {
         if let Some(extended) = &self.extended {
-            sum.try_add_scaled(extended, sign)?;
+            sum.try_add_scaled(extended.as_ref(), sign)?;
         } else {
             let (hi, lo) = self.compact.words();
             let factor = Wide::of(sign);
@@ -286,10 +286,10 @@ impl<'a> Order<'a> {
 
     fn dev(&self) -> std::result::Result<f64, SpillExhausted> {
         let n = self.len();
-        let mut total = WideExpansion::with_budget(Some(self.budget));
+        let mut total = WideExpansion::with_budget(self.budget);
         self.sums[1].add_to(&mut total, 1.0)?;
         let floor = total.try_mean_floor(n)?;
-        let mut prefix = WideExpansion::with_budget(Some(self.budget));
+        let mut prefix = WideExpansion::with_budget(self.budget);
         let below = self.prefix(
             |x| x <= floor,
             |node| self.sums[node].add_to(&mut prefix, 1.0),

@@ -689,12 +689,13 @@ fn sliding_and_direct_paths_agree_across_the_inline_word_boundary() {
         })
         .collect();
     symmetric[W - 1] = 1.0;
-    let mut p1 = volas_numeric::wide::WideSum::default();
-    let mut p2 = volas_numeric::wide::WideSum::default();
+    let budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut p1 = volas_numeric::wide::WideExpansion::with_budget(&budget);
+    let mut p2 = volas_numeric::wide::WideExpansion::with_budget(&budget);
     for &v in &symmetric {
         let w = volas_numeric::wide::Wide::of(v);
-        p1.add(w);
-        p2.add_float_product(w, w);
+        p1.try_add(w).unwrap();
+        p2.try_add_float_product(w, w).unwrap();
     }
     assert!(p1.word_count() <= 3 && p2.word_count() > volas_numeric::wide::WideSum::INLINE_WORDS);
     let ref_kurt = direct_moment(&symmetric, W, W, true)[W - 1];

@@ -1,30 +1,31 @@
-use volas_numeric::exact::{Accumulator, Exact};
+use volas_numeric::exact::ExactExpansion;
 use volas_numeric::moments::mean;
 
 #[test]
 fn exact_add_prod_preserves_ieee_infinities_and_finite_overflows() {
-    let mut pos = Exact::default();
-    pos.add_prod(1.0, f64::INFINITY);
-    assert_eq!(pos.total(), f64::INFINITY);
+    let exact_budget = volas_numeric::SpillBudget::new(1 << 20);
+    let mut pos = ExactExpansion::with_budget(&exact_budget);
+    pos.try_add_product(1.0, f64::INFINITY).unwrap();
+    assert_eq!(pos.try_total().unwrap(), f64::INFINITY);
 
-    let mut neg = Exact::default();
-    neg.add_prod(-2.0, f64::INFINITY);
-    assert_eq!(neg.total(), f64::NEG_INFINITY);
+    let mut neg = ExactExpansion::with_budget(&exact_budget);
+    neg.try_add_product(-2.0, f64::INFINITY).unwrap();
+    assert_eq!(neg.try_total().unwrap(), f64::NEG_INFINITY);
 
-    let mut zero_inf = Exact::default();
-    zero_inf.add_prod(0.0, f64::INFINITY);
-    assert!(zero_inf.total().is_nan());
+    let mut zero_inf = ExactExpansion::with_budget(&exact_budget);
+    zero_inf.try_add_product(0.0, f64::INFINITY).unwrap();
+    assert!(zero_inf.try_total().unwrap().is_nan());
 
-    let mut mixed = Exact::default();
-    mixed.add_prod(1.0, f64::INFINITY);
-    mixed.add_prod(-1.0, f64::INFINITY);
-    assert!(mixed.total().is_nan());
+    let mut mixed = ExactExpansion::with_budget(&exact_budget);
+    mixed.try_add_product(1.0, f64::INFINITY).unwrap();
+    mixed.try_add_product(-1.0, f64::INFINITY).unwrap();
+    assert!(mixed.try_total().unwrap().is_nan());
 
-    let mut finite_cancel = Exact::default();
-    finite_cancel.add_prod(1e308, 1e10);
-    finite_cancel.add_prod(-1e308, 1e10);
-    finite_cancel.add_prod(3.0, 4.0);
-    assert_eq!(finite_cancel.total(), 12.0);
+    let mut finite_cancel = ExactExpansion::with_budget(&exact_budget);
+    finite_cancel.try_add_product(1e308, 1e10).unwrap();
+    finite_cancel.try_add_product(-1e308, 1e10).unwrap();
+    finite_cancel.try_add_product(3.0, 4.0).unwrap();
+    assert_eq!(finite_cancel.try_total().unwrap(), 12.0);
 }
 
 #[test]

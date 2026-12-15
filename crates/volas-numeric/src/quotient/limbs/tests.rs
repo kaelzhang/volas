@@ -105,7 +105,7 @@ fn dyadic_zero_stays_canonical_across_mul_negate_and_totals() {
     let moved = LimbTotals::default()
         .updated(&budget, (None, false), (None, false), 0, true)
         .unwrap();
-    let val = moved.divided_by(true, &WideSum::of(1.0), &budget).unwrap();
+    let val = moved.divided_by(true, &[Wide::of(1.0)], &budget).unwrap();
     assert_eq!(
         val.to_bits(),
         0.0_f64.to_bits(),
@@ -114,7 +114,7 @@ fn dyadic_zero_stays_canonical_across_mul_negate_and_totals() {
 
     // Preserve IEEE 0.0 / (-1.0) == -0.0 in round_limbs.
     let neg_zero = LimbTotals::default()
-        .divided_by(false, &WideSum::of(-1.0), &budget)
+        .divided_by(false, &[Wide::of(-1.0)], &budget)
         .unwrap();
     assert_eq!(neg_zero.to_bits(), (-0.0_f64).to_bits());
 }
@@ -230,7 +230,7 @@ fn rational_rounding_matches_ieee_boundaries_and_multi_limb_edges() {
     let mut z = Buffer::new(&budget, 0).unwrap();
     assert_eq!(strip_twos(&mut z), 0);
     assert!(sum_limb_ratios(&[], &budget).unwrap().is_zero());
-    assert!(Dyadic::sum(&budget, &WideSum::default())
+    assert!(Dyadic::sum(&budget, WideSum::default())
         .unwrap()
         .magnitude
         .is_empty());

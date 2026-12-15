@@ -243,9 +243,9 @@ fn emv_window_wide_at(
             } else {
                 let mut num = WideSum::default();
                 num.add_float_product(distance, range);
-                sum.try_add_weighted_sum_ratio_in(
-                    num,
-                    WideSum::of(vol),
+                sum.try_add_weighted_expansion_ratio_in(
+                    &num,
+                    &WideSum::of(vol),
                     Wide::of(VOLUME_SCALE),
                     spill,
                 )

@@ -11,7 +11,7 @@ pub use indexed::SlidingWideSums;
 
 use std::mem::size_of;
 
-use crate::wide::{Wide, WideExpansion, WideSum};
+use crate::wide::{Wide, WideExpansion, compact_mean, compress_words, divide_partials, grow_wide_prefix};
 use crate::{SpillBudget, SpillExhausted};
 
 use super::{charge, shifted::NonFinite};
@@ -97,7 +97,7 @@ pub struct SlidingWideSum {
     window: usize,
     values: Vec<Wide>,
     cursor: Cursor,
-    sum: WideSum,
+    sum: Vec<Wide>,
     sparse: SparseSum,
 }
 
@@ -139,8 +139,8 @@ impl SlidingWideSum {
         values
             .try_reserve_exact(window)
             .map_err(|_| WideWindowError::Allocation(window))?;
-        let mut sum = WideSum::default();
-        sum.try_reserve(WORK_TERMS).map_err(|_| WideWindowError::Allocation(WORK_TERMS))?;
+        let mut sum = Vec::new();
+        sum.try_reserve_exact(WORK_TERMS).map_err(|_| WideWindowError::Allocation(WORK_TERMS))?;
         let mut sparse = SparseSum::default();
         sparse.try_reserve_bytes(sparse_bytes).map_err(|_| WideWindowError::Allocation(sparse_bytes))?;
         Ok(Self {
@@ -154,7 +154,7 @@ impl SlidingWideSum {
 
     /// Heap bytes retained by the FIFO, expansion and sparse slab.
     pub fn storage_bytes(&self) -> usize {
-        self.values.capacity() * size_of::<Wide>() + self.sum.spill_bytes() as usize + self.sparse.capacity_bytes()
+        self.values.capacity() * size_of::<Wide>() + self.sum.capacity() * size_of::<Wide>() + self.sparse.capacity_bytes()
     }
 
     /// Add one value under the storage limit, leaving the active state unchanged on error.
@@ -194,7 +194,7 @@ impl SlidingWideSum {
 
     #[cold]
     fn promote(&mut self) -> Result<(), WideWindowError> {
-        for &term in self.sum.words_slice() {
+        for &term in &self.sum {
             if let Err(error) = self.sparse.prepare().map_err(WideWindowError::from) {
                 self.sparse.discard_promotion();
                 return Err(error);
@@ -229,11 +229,17 @@ impl SlidingWideSum {
         if self.sparse.is_active() {
             self.sparse.add(value);
         } else {
-            if self.sum.word_count() == COMPACT_TERMS {
-                self.sum.compress();
+            if self.sum.len() == COMPACT_TERMS {
+                let len = compress_words(&mut self.sum);
+                self.sum.truncate(len);
             }
-            self.sum.add_bounded(value);
-            debug_assert!(self.sum.word_count() <= COMPACT_TERMS);
+            let (len, tail) = grow_wide_prefix(&mut self.sum, value);
+            self.sum.truncate(len);
+            if !tail.is_zero() {
+                assert!(self.sum.len() < self.sum.capacity(), "reserved compact expansion capacity");
+                self.sum.push(tail);
+            }
+            debug_assert!(self.sum.len() <= COMPACT_TERMS);
         }
     }
 
@@ -263,9 +269,14 @@ impl SlidingWideSum {
         Ok(())
     }
 
+    /// Read compensated words under the caller's arithmetic allowance.
+    pub fn try_finite_csum_words(&self, budget: &SpillBudget) -> Result<Option<(f64, f64, bool)>, SpillExhausted> {
+        self.finite_expansion().map(|words| crate::wide::try_wide_csum_words(words, budget)).transpose()
+    }
+
     /// The finite expansion when the window's input domain fits compact storage.
-    pub fn finite_expansion(&self) -> Option<&WideSum> {
-        (!self.sparse.is_active()).then_some(&self.sum)
+    pub fn finite_expansion(&self) -> Option<&[Wide]> {
+        (!self.sparse.is_active()).then_some(self.sum.as_slice())
     }
 
     /// Read the mean using the current window length and IEEE special values.
@@ -280,7 +291,7 @@ impl SlidingWideSum {
 
     /// Single-rounded `f64` mean of the retained window under `budget`, avoiding
     /// intermediate 53-bit `Wide` rounding when the quotient falls in the subnormal range.
-    pub(super) fn ordered_mean_f64(&self, budget: Option<&SpillBudget>) -> Result<f64, SpillExhausted> {
+    pub(super) fn ordered_mean_f64(&self, budget: &SpillBudget) -> Result<f64, SpillExhausted> {
         if self.cursor.counts.special.any() {
             Ok(self.cursor.counts.special.special())
         } else if self.is_empty() {
@@ -297,12 +308,12 @@ impl SlidingWideSum {
                     }
                 }
                 exact.compress();
-                exact.try_divided_by_wide_in(Wide::of(self.len() as f64), budget)
+                divide_partials(exact.as_ref(), &[Wide::of(self.len() as f64)], budget)
             } else {
                 Ok(wide.value())
             }
         } else {
-            self.sum.try_divided_by_wide_in(Wide::of(self.len() as f64), budget)
+            divide_partials(&self.sum, &[Wide::of(self.len() as f64)], budget)
         }
     }
 
@@ -316,7 +327,7 @@ impl SlidingWideSum {
         } else if self.sparse.is_active() {
             self.sparse.mean(count)
         } else {
-            self.sum.compact_mean::<{ COMPACT_TERMS + 4 }>(count)
+            compact_mean::<{ COMPACT_TERMS + 4 }>(&self.sum, count)
         }
     }
 
@@ -333,7 +344,7 @@ impl SlidingWideSum {
     /// Discard the window and reuse its FIFO and expansion storage.
     pub fn reset(&mut self) {
         self.cursor = Cursor::default();
-        self.sum.restore_words(&[]);
+        self.sum.clear();
         self.sparse.clear();
     }
 }

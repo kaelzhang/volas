@@ -38,7 +38,7 @@ fn direct_rows<const KURTOSIS: bool, const FINITE: bool>(
         return Ok(f64::NAN);
     }
     if !KURTOSIS {
-        return moments::try_skew_present(rows, Some(budget));
+        return moments::try_skew_present(rows, budget);
     }
     if is_constant(rows) {
         return Ok(-3.0);

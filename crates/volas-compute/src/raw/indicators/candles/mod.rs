@@ -471,7 +471,7 @@ fn range_mean_for[const R: u8]::[R](
     let spill = std::cell::OnceCell::new();
     let mut sum = {
         let budget = crate::admission::lazy_sum_recovery(&spill, p, mem.workspace, mem.live)?;
-        Csum::try_of((0..p).map(r), Some(budget))
+        Csum::try_of((0..p).map(r), budget)
             .map_err(|_| crate::admission::spill_error(mem.workspace, "candle range sum"))?
     };
     let mut clean = sum.value().is_finite();
@@ -488,7 +488,7 @@ fn range_mean_for[const R: u8]::[R](
                     break;
                 }
                 let budget = crate::admission::lazy_sum_recovery(&spill, p, mem.workspace, mem.live)?;
-                sum = Csum::try_of((i + 1 - p..=i).map(r), Some(budget))
+                sum = Csum::try_of((i + 1 - p..=i).map(r), budget)
                     .map_err(|_| crate::admission::spill_error(mem.workspace, "candle range sum"))?;
             }
             out.push(sum.mean(pf));

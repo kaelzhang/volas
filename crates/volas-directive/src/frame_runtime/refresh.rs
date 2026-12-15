@@ -208,6 +208,17 @@ impl CacheRefresh<'_> {
             None
         };
         has_state = !schema_changed && (has_state || recovered.is_some());
+        // A retained lead can recover the missing boundary and its periodic anchors in
+        // the same replay that seals the next interior compaction point.
+        if !has_state && vr == 0 && since < origin && self.inner.lead_rows() > 0
+            && self.inner.computed_checkpoint(name).is_none()
+        {
+            if let Some(pending) = self.pending_row(name, reach, vr) {
+                return replay_column_in(
+                    self.inner, self.window, name, node, (vr, height, since), Some(pending), options, self.budget,
+                );
+            }
+        }
         let lead = self.inner.lead_rows();
         let led = if since < origin && lead > 0 {
             let needed = if has_state && reach.history.recursive() { reach.resume } else { reach.lead() };

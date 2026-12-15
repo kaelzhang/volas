@@ -193,7 +193,7 @@ fn imi_slide<const BOUNDED: bool>(
     let values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = values.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let budget = Some(&spill);
+    let budget = &spill;
     let (mut up_sum, mut down_sum) = (Csum::default(), Csum::default());
     for i in 0..lookback {
         let (u, d) = updown(i);
@@ -246,7 +246,7 @@ fn imi_nonfinite(
     let mut values = crate::pass::alloc_filled(workspace, n, f64::NAN, 0)?;
     let live = values.capacity() as u128 * 8;
     let spill = crate::admission::admit_wide_spill(period, workspace, live)?;
-    let budget = Some(&spill);
+    let budget = &spill;
     let memory = || {
         crate::admission::spill_error(
             workspace,
@@ -328,7 +328,7 @@ pub(crate) fn imi_step_at(
     let failure = std::cell::Cell::new(false);
     let mut slide_recovery = None;
     let sums = match slide.row_with_recovery(Order::AddReadDrop, period, row, term, |_| {
-        crate::guard::try_recover_slide_sums(&mut slide_recovery, period, row, Some(&spill), term)
+        crate::guard::try_recover_slide_sums(&mut slide_recovery, period, row, &spill, term)
             .unwrap_or_else(|_| {
                 failure.set(true);
                 [Csum::default(); 2]
@@ -346,7 +346,7 @@ pub(crate) fn imi_step_at(
     }
     let [up, down] = sums;
     let value = if (up + down).is_infinite() {
-        imi_wide_at(get, period, row, &mut None, Some(&spill))
+        imi_wide_at(get, period, row, &mut None, &spill)
             .map_err(|_| crate::admission::spill_error(workspace, "intraday momentum recovery"))?
     } else {
         imi_value(up, down)
@@ -385,7 +385,7 @@ fn imi_read<'a>(
     row: usize,
     [up, down]: [f64; 2],
     wide: &mut Option<SlidingWideSums<'a, 2>>,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     if (up + down).is_infinite() {
         imi_wide(open, close, period, row, wide, budget)
@@ -402,7 +402,7 @@ fn imi_wide<'a>(
     period: usize,
     row: usize,
     wide: &mut Option<SlidingWideSums<'a, 2>>,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     imi_wide_at(|i| [open[i], close[i]], period, row, wide, budget)
 }
@@ -412,7 +412,7 @@ fn imi_wide_at<'a>(
     period: usize,
     row: usize,
     wide: &mut Option<SlidingWideSums<'a, 2>>,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
 ) -> Result<f64, volas_numeric::SpillExhausted> {
     let scale = volas_numeric::algebra::fit(period.saturating_mul(2));
     let [up, down] = try_difference_window(wide, period, row, budget, |i| {
@@ -426,7 +426,7 @@ pub(super) fn try_difference_window<'a>(
     wide: &mut Option<SlidingWideSums<'a, 2>>,
     period: usize,
     row: usize,
-    budget: Option<&'a volas_numeric::SpillBudget>,
+    budget: &'a volas_numeric::SpillBudget,
     term: impl Fn(usize) -> [f64; 2],
 ) -> Result<[f64; 2], volas_numeric::SpillExhausted> {
     let wide = wide.get_or_insert_with(|| SlidingWideSums::with_budget(period, budget));

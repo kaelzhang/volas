@@ -17,7 +17,7 @@ use volas_directive::exec::{
 use session::execute_for_cache;
 use session::capture;
 use volas_directive::live::{CachePublication, Checkpoint, LiveFrame, StateBuffer, ANCHOR_SPACING};
-use volas_directive::{checkpoint_at_in, parse};
+use volas_directive::parse;
 
 fn state_words(df: &DataFrame, node: &volas_directive::Ast, end: usize) -> Option<Vec<f64>> {
     capture(df, node, end, Default::default())
@@ -547,16 +547,18 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
             .with_continuation(carried, |_| Ok(((*node).clone(), reach)), |_, _| true, volas_core::materialization::MemoryReservation::untracked(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
     }
-    match checkpoint_at_in(&frame, &expr, rows - 2, &mut volas_core::MemoryBudget::host_default()) {
+    let last = rows - 1 - frame.origin();
+    match frame.slice_rows(last, last + 1, &mut volas_core::MemoryBudget::host_default()) {
         Err(VolasError::Memory(message)) => assert!(
             message.contains("cannot reserve") && message.contains("physical memory"),
             "{expr}: {message}"
         ),
-        Ok(Some(checkpoint)) => {
+        Ok(tail) => {
+            let checkpoint = tail.computed_checkpoint(&expr).expect("the retained boundary");
             assert_eq!(checkpoint.at, rows - 2);
             let standalone = Checkpoint::with_state_in(
                 checkpoints::standalone_binding(full.frame(), &node, 0, checkpoint.at + 1),
-                checkpoint.state.unwrap(), &mut volas_core::MemoryBudget::host_default())
+                checkpoint.state.clone().unwrap(), &mut volas_core::MemoryBudget::host_default())
             .unwrap();
             let (actual, _) = replay_in_budget(full.frame(), &node, &standalone, full.height(), 0, &mut volas_core::MemoryBudget::host_default())
                 .unwrap()
@@ -567,7 +569,7 @@ fn raw_warmup_and_lazy_checkpoint_anchor_replay_refuse_over_memory_anchors() {
                 .unwrap();
             assert_same_values(&actual, &expected, &expr);
         }
-        other => panic!("{expr}: {other:?}"),
+        Err(other) => panic!("{expr}: {other:?}"),
     }
 }
 

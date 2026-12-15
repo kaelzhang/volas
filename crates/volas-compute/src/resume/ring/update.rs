@@ -109,7 +109,7 @@ impl WindowSpec {
                             let p = x * w;
                             Some([x, p, x.mul_add(w, -p)])
                         });
-                    let [total, mut weighted, weighted_err] = Csum::try_of_rows(rows, Some(budget))?;
+                    let [total, mut weighted, weighted_err] = Csum::try_of_rows(rows, budget)?;
                     weighted.add_sum(&weighted_err);
                     math.sums[0] = total;
                     math.sums[7] = weighted;
@@ -124,7 +124,7 @@ impl WindowSpec {
                         .map(&get)
                         .chain(std::iter::once(newest))
                         .filter_map(|row| row.values[0].filter(|x| x.is_finite()));
-                    math.sums[0] = Csum::try_of(values, Some(budget))?;
+                    math.sums[0] = Csum::try_of(values, budget)?;
                 }
             } else if matches!(this.kind, WindowKind::Average(crate::raw::indicators::FiniteKind::Trima)) {
                 if !this.signal_terms() { this.advance_triangle_means(&old, &mut math, newest, expired, &get, budget)?; }
@@ -169,7 +169,7 @@ impl WindowSpec {
                         .chain(std::iter::once(newest))
                         .filter_map(|row| row.values[0].filter(|x| x.is_finite()))
                         .map(square_terms);
-                    let [x, square, residual] = Csum::try_of_rows(values, Some(budget))?;
+                    let [x, square, residual] = Csum::try_of_rows(values, budget)?;
                     math.sums[0] = x;
                     math.sums[1] = square;
                     math.sums[5] = residual;
@@ -213,7 +213,7 @@ impl WindowSpec {
                             let rp = x.mul_add(y, -p);
                             Some([x, sx, y, sy, p, rx, ry, rp])
                         });
-                    math.sums = Csum::try_of_rows(pairs, Some(budget))?;
+                    math.sums = Csum::try_of_rows(pairs, budget)?;
                 }
             } else if matches!(this.kind, WindowKind::VolumeWeightedAverage) {
                 if heal
@@ -232,7 +232,7 @@ impl WindowSpec {
                                 Some([volume, 0.0, 1.0])
                             }
                         });
-                    let [volume, term, overflow] = Csum::try_of_rows(rows, Some(budget))?;
+                    let [volume, term, overflow] = Csum::try_of_rows(rows, budget)?;
                     math.sums[2] = volume;
                     math.sums[4] = term;
                     math.sums[6] = overflow;
@@ -384,8 +384,8 @@ impl WindowSpec {
                     outer.add(crate::raw::kernels::mean_from_sum(inner, inner_width, || (len - inner_width..len).map(&next), budget)?);
                 }
             } else {
-                *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), Some(budget))?;
-                *leading = Csum::try_of((0..len.min(inner_width)).map(&next), Some(budget))?;
+                *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), budget)?;
+                *leading = Csum::try_of((0..len.min(inner_width)).map(&next), budget)?;
                 *outer = Csum::default();
                 WindowSpec::visit_triangle_inner_means(inner_width, len, next, budget, |mean| outer.add(mean))?;
                 *outer = if outer.is_exact() {
@@ -396,10 +396,10 @@ impl WindowSpec {
             }
             if anchors_at(newest.row, this.period) {
                 if !inner.is_exact() || !inner.is_finite() {
-                    *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), Some(budget))?;
+                    *inner = Csum::try_of((len.saturating_sub(inner_width)..len).map(&next), budget)?;
                 }
                 if !leading.is_exact() || !leading.is_finite() {
-                    *leading = Csum::try_of((0..len.min(inner_width)).map(&next), Some(budget))?;
+                    *leading = Csum::try_of((0..len.min(inner_width)).map(&next), budget)?;
                 }
                 if (!outer.is_exact() || !outer.is_finite()) && len >= inner_width {
                     let mut rebuilt = Csum::default();
@@ -441,7 +441,7 @@ impl WindowSpec {
     fn recover_triangle_sum(
         width: usize, len: usize, get: impl Fn(usize) -> f64, budget: &volas_numeric::SpillBudget,
     ) -> Result<Csum, volas_numeric::SpillExhausted> {
-        let mut exact = ExactExpansion::with_budget(Some(budget));
+        let mut exact = ExactExpansion::with_budget(budget);
         let mut exhausted = false;
         Self::visit_triangle_inner_means(width, len, get, budget, |mean| {
             if !exhausted && exact.try_add_product(1.0, mean).is_err() {

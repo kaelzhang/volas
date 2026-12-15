@@ -378,8 +378,9 @@ fn an_arena_checkpoint_pair_borrows_one_backing_block_during_the_copy() {
     let (before, after) = (&published[0], &published[1]);
     assert_eq!(before.identity(), after.identity());
     let mut budget = MemoryBudget::host_default();
+    let resident = after.allocated_bytes();
     ALLOCATIONS.set(Allocations::default());
-    let (after, before) = StateWords::copy_pair(after, Some(before), &mut budget).unwrap();
+    let (after, before) = StateWords::copy_pair(after, Some(before), resident, &mut budget).unwrap();
     let measured = ALLOCATIONS.replace(Allocations::default());
     assert_eq!(after[0].to_bits(), (-0.0f64).to_bits());
     assert_eq!(after[1], 3.0);
